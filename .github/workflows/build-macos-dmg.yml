@@ -177,8 +177,6 @@ jobs:
             pip-win64-py312-
 
       - name: Build Windows x64 Full portable ZIP
-        env:
-          QT_QPA_PLATFORM: offscreen
         run: |
           powershell -ExecutionPolicy Bypass -File build.ps1 -Full -OutRoot "${{ runner.temp }}\cozone-win"
 
