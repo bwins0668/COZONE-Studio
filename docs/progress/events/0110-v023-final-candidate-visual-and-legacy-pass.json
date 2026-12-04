@@ -1,0 +1,23 @@
+{
+  "id": "0110-v023-final-candidate-visual-and-legacy-pass",
+  "title": "0.23最终候选300P1既有skip，键盘/完整表单红转绿及双主题DPR最终8图通过",
+  "at": "2026-11-13T10:22:51.012591+00:00",
+  "status": "v023_final_targeted_candidate_verified_full_collection_and_phases_next",
+  "summary": "0.23.0候选852a618下301节点实际300P1既有skip，80.37秒，含全部95新用例，源/HEAD/17依赖稳定。视觉从真实CtrlEnd/表单裁剪红例修复后，两主题×DPR1/1.5、420/720×480最终8PNG、键盘和正常退出完整验收。当前开始完整全项目collect及双阶段，不提前声称发布完成。",
+  "changes": [
+    "CtrlEnd诊断实际flags=1/tabFalse、正确focus/active但cursor0/4634不动；仅2行显式键盘选择和Tab修复后四node转绿。Root实际看中间8图发现添加标签字段被form滚动隐藏，新字段及label可见oracle实际红；仅1行完整form sizeHint最小高度后四node全绿，最终只用form-green05八图。",
+    "旧库合并回归首次299P1F1skip/82.60秒，剩余无作者菜单分支同样缺新入口。现仅3个预期常量添加（同一grid函数2处+delete函数1处），整个旧模块移除这3新增值后AST与13309bf完全相同，所有assert数不变；单独5P和最终301中两完整旧函数及3新菜单action均过。",
+    "重试反馈按真实已加载预览数量报告；未加载作品明确提示加载后再试，避免把Signal请求总数当实际发起数。95个新增节点来自12模块：纯core组织/ownership为F，其余真实Qt/worker/图像/子进程为T。"
+  ],
+  "validation": [
+    "最终301正常退出0、全部节点逐阶段无重复/缺失、原skip规则保留、session_finish0/unconfigure/空trace，674验证文件/17锁定依赖前后稳定；原件路径/SHA在evidence/v023-final-candidate-regression.json。",
+    "最终视觉form-green05实际4P1.96秒，8PNG均由Root和架构组查看；字段/label/按钮完整，CtrlEnd尾部与Tab/Esc正常，字面HTML实体不解释；DPR1 PNG720/420×480、DPR1.5 PNG1080/630×720。四child各2原worker finished、进程exit0/原handleclosed/无timeout-kill/SQLiteclosed/orphans0/own-home guards/禁外部调用0。",
+    "五轮视觉原件及像素SHA、键盘debug、源diff、隔离与正常退出完整链在evidence/v023-visual-summary.json，原字节SHA b71a0a92bfb9f8ca4072404f9d43e848421a04b1bbb1aa57b6470bb99de2669c。原marker严格oracle与18个早期失败节点对应函数未削弱，菜单仅完整对比新增值，无node迁移。",
+    "producer/collector-v2与verifier生成器均已独立静态审计，v2补producer实际工具和raw四事件/空trace provenance；尚未执行正式collect或联合main。"
+  ],
+  "remaining": [
+    "提交文档冻结候选，实际运行additions及全项目all/F/T三次collect，完整保原7173节点与分区；count/map/HEAD/deps由实际报告为准。",
+    "串行完整functional/timing及严格联合verifier，独立审计通过再doc-only发布源码归档、full/lite构建、17冻结/80helper/ZIP逐文件、tag七文件交付和完整bundle断点。",
+    "仅offscreen实际DPR/键盘，不证明原生桌面/多屏/读屏；旧TAIL/舍入/吞吐/RSS/历史T7未知及真实平台/账号/Explorer限制保留，目标继续至0.30。"
+  ]
+}

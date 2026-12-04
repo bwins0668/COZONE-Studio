@@ -1,0 +1,138 @@
+{
+  "status": "six_bt_screenshots_manually_reviewed",
+  "out": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a",
+  "seconds": 7.583456499996828,
+  "execution_sha256": "e57ed9d57e01c6177751fec1ce56d64800f75bfc4f342d822c744e39bf6e0131",
+  "source_changed": [],
+  "delta_from_web_matrix": {
+    "omnigrab/gui/input_details.py": {
+      "before": "54b6e2d8aeab9ec8b07350435cd071688d6b3fc38bb3744f87da0a18909a9762",
+      "after": "6f0a137e878780335f7e45e4808ff5505b2050dc1e7841a976f3189d022a03e7"
+    },
+    "omnigrab/core/input_analysis.py": {
+      "before": "70a6b0531aa4038816eeff1e7e2420ed3c3d4fb89a4ab1145451747a3d36d372",
+      "after": "03ec8346253ea8ab2eb3e7251c6af48381fc2cd3babca207391edf1bbec5d79c"
+    },
+    "omnigrab/gui/mw_bulk.py": {
+      "before": "5ebdb4d17f33aa8a3dc5279b58bf88fcbd247fcdc088b245f9bb3369bb66a89e",
+      "after": "f504e1168393ea3ccf1c113280d60617ceea1b13a5cec7ba4377cd4789358b6f"
+    },
+    "omnigrab/gui/mw_input.py": {
+      "before": "a29c3945ff0cc3f45bf095f3a6821f246d0f9f25a95d72df4baf433327ae1a95",
+      "after": "3f5b1936864eb403552ae470aa8b16f6f79a5208f507069522113b1fcfa14eea"
+    },
+    "omnigrab/gui/input_experience.py": {
+      "before": "cdedd25d5428a5f79f6cc92968621287df51985ff7be0228f7e4f6377fec1798",
+      "after": "d90cf875807daab4b631fa109097f44456e8d19b53467f54da704246273563c5"
+    },
+    "omnigrab/gui/mw_layout.py": {
+      "before": "13f81db5a2e829f639540f7cc9de96ec2a592a27f1c4f8d4f76dac5ccb94f258",
+      "after": "6afd2c1a5ef171cba82dff4dd17fe0744f20a052dd3ce935b00f379cc9824361"
+    }
+  },
+  "shots": [
+    {
+      "state": "bt-config-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-config-light\\bt-config-1280x600.png",
+      "sha256": "1f862b618887b78df7c812719e58e24c3029a31527db92f08321ce2597dfcbfc",
+      "raw": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-config-light\\result.json",
+      "raw_sha256": "3a70d545d47eade8ed2355f351bfdecbc3637ee1b40e9f857e9602b85150cce2",
+      "context": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-config-light\\profile\\配置BT根目录",
+        "note": "BT 保存位置；续传以实际任务保存根为准；目录及写入权限尚未检查",
+        "settings_bt_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-config-light\\profile\\配置BT根目录",
+        "settings_web_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-config-light\\profile\\downloads\\保存根目录与长路径示例\\only-synthetic",
+        "tab": "bt",
+        "rule": "BT 保存位置；续传以实际任务保存根为准",
+        "helper_started": 0
+      },
+      "manual_view": "accepted exact saved view_image PNG; no product blocker"
+    },
+    {
+      "state": "bt-config-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-config-dark\\bt-config-1280x600.png",
+      "sha256": "9ee8bbc2b5e0dba80a26d9b6296b8fd906bc3e88bef6c58f39877d336dcaae3c",
+      "raw": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-config-dark\\result.json",
+      "raw_sha256": "db81aecb1682399f5e085daa87394f55745e8201e7525c03f02cdbf05e76aca3",
+      "context": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-config-dark\\profile\\配置BT根目录",
+        "note": "BT 保存位置；续传以实际任务保存根为准；目录及写入权限尚未检查",
+        "settings_bt_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-config-dark\\profile\\配置BT根目录",
+        "settings_web_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-config-dark\\profile\\downloads\\保存根目录与长路径示例\\only-synthetic",
+        "tab": "bt",
+        "rule": "BT 保存位置；续传以实际任务保存根为准",
+        "helper_started": 0
+      },
+      "manual_view": "accepted exact saved view_image PNG; no product blocker"
+    },
+    {
+      "state": "bt-pinned-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-pinned-light\\bt-pinned-1280x600.png",
+      "sha256": "5276315b53c2351558f78a9b38b7f84801d6fd39f703a98479068b7be0fcd1a5",
+      "raw": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-pinned-light\\result.json",
+      "raw_sha256": "464ab60419201c352bb15ca1ee020d03e2d7d05ea813a0d9cc137fe76b662799",
+      "context": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-pinned-light\\profile\\实际续传Pinned根",
+        "note": "以实际任务保存根为准；目录及写入权限尚未检查",
+        "settings_bt_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-pinned-light\\profile\\配置BT根目录",
+        "settings_web_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-pinned-light\\profile\\downloads\\保存根目录与长路径示例\\only-synthetic",
+        "tab": "bt",
+        "rule": "以实际任务保存根为准",
+        "helper_started": 0
+      },
+      "manual_view": "accepted exact saved view_image PNG; no product blocker"
+    },
+    {
+      "state": "bt-pinned-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-pinned-dark\\bt-pinned-1280x600.png",
+      "sha256": "eda72b75b63169a45029d75436dd3b9272155e153f0eb1449105f2260719e786",
+      "raw": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-pinned-dark\\result.json",
+      "raw_sha256": "e27aad7daac7c6bde61c52aca768b55f1ace1676aa9118ce39e450d1ac565c93",
+      "context": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-pinned-dark\\profile\\实际续传Pinned根",
+        "note": "以实际任务保存根为准；目录及写入权限尚未检查",
+        "settings_bt_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-pinned-dark\\profile\\配置BT根目录",
+        "settings_web_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-pinned-dark\\profile\\downloads\\保存根目录与长路径示例\\only-synthetic",
+        "tab": "bt",
+        "rule": "以实际任务保存根为准",
+        "helper_started": 0
+      },
+      "manual_view": "accepted exact saved view_image PNG; no product blocker"
+    },
+    {
+      "state": "bt-mixed-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-light\\bt-mixed-1280x600.png",
+      "sha256": "07705a6326af2c11384476fbc8501a57e74179bad07f539843185c3b150b33bb",
+      "raw": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-light\\result.json",
+      "raw_sha256": "c50ad074208978143c6f99009b34e7eadc4d88a83b5db51259443a0b9ad28d50",
+      "context": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-light\\profile\\实际续传Pinned根",
+        "note": "本次使用多个保存位置：C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-light\\profile\\实际续传Pinned根；C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-light\\profile\\downloads\\保存根目录与长路径示例\\only-synthetic；目录及写入权限尚未检查",
+        "settings_bt_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-light\\profile\\配置BT根目录",
+        "settings_web_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-light\\profile\\downloads\\保存根目录与长路径示例\\only-synthetic",
+        "tab": "general",
+        "rule": "本次使用多个保存位置：C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-light\\profile\\实际续传Pinned根；C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-light\\profile\\downloads\\保存根目录与长路径示例\\only-synthetic",
+        "helper_started": 0
+      },
+      "manual_view": "accepted exact saved view_image PNG; no product blocker"
+    },
+    {
+      "state": "bt-mixed-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-dark\\bt-mixed-1280x600.png",
+      "sha256": "79415a47806f9b31ca623071e429221c731f5bb0bf0eb683e5843738bb024f9c",
+      "raw": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-dark\\result.json",
+      "raw_sha256": "67415d016fb915e0f478d03caf314b4b6b079a6e3990e41269ba6ddcefae19d6",
+      "context": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-dark\\profile\\实际续传Pinned根",
+        "note": "本次使用多个保存位置：C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-dark\\profile\\实际续传Pinned根；C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-dark\\profile\\downloads\\保存根目录与长路径示例\\only-synthetic；目录及写入权限尚未检查",
+        "settings_bt_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-dark\\profile\\配置BT根目录",
+        "settings_web_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-dark\\profile\\downloads\\保存根目录与长路径示例\\only-synthetic",
+        "tab": "general",
+        "rule": "本次使用多个保存位置：C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-dark\\profile\\实际续传Pinned根；C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-aca97cad3a\\bt-mixed-dark\\profile\\downloads\\保存根目录与长路径示例\\only-synthetic",
+        "helper_started": 0
+      },
+      "manual_view": "accepted exact saved view_image PNG; no product blocker"
+    }
+  ],
+  "initial_harness_failure": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-bt-eefbb226aa\\preparation-failure.json"
+}

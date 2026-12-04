@@ -1,0 +1,24 @@
+{
+  "id": "0043-v019-clone-guard-and-legacy-link-composition",
+  "title": "0.19定向139通过1失败保留，非法刷新副本修复与旧规则组合孔洞复核",
+  "at": "2026-11-12T21:38:30.539628+00:00",
+  "status": "clone_guard_fixed_legacy_composition_in_progress",
+  "summary": "DONE GUI三项3 passed/1.03秒（真实stale adapter先1 failed/0.84秒），相关矩阵最终139 passed/1 failed/55.08秒；失败为旧v018 route pin对新harvest组合的拒绝，不能称140通过。G2补非法detached id/url后留QUEUED却报stale的缺口，正式2 failed/0.45秒→四文件123 passed/0.98秒。G1/G3独立确认router提取自15e未变、旧helper在无效磁力恢复递归时漏原old整行generic bare；正构建严格外层组合适配，旧规则不改。",
+  "changes": [
+    "非法clone若live仍current，丢整个副本的非法identity及outdir/Cookie/options，保live原身份与合法已准备options，锁外日志，按实际受理返回requeued；live已失效仍返回stale不改他人状态。scheduler SHA256 53F37752151649DAF552076FD7580D2339C10B177110048DBBA6AC2133455CE2；DONE测试34项SHA58E4FA31F8769B8AF40F087FA6CBD8208312049F1EBBC0CA2D78FCA24C151B84。",
+    "G3只读确认新readmit与bulk的claim/hold/forget/settle/unload/pause-resume守卫链未见新阻塞；实际BulkDispatcher并发集成未跑，不能冒称实物反证。",
+    "routes失败原文本含整行www.flickr.com/photos/someone/、magnet:?dn=no-hash与中文逗号后photo.jpg、重复bare。旧old顺序photo/flickr，新为源序flickr/photo。旧oracle invalid恢复后ref_links只扫描http(s)，漏old已证的bare，然后把Flickr当未声明extras拒绝；这是提取行为已存在的规则组合缺口，尚待冻结15e实物见证。",
+    "新组合只允许restored每个frozen-ref URL独立整行，补项来自old且original/restored均同一完整物理bare行并符合旧fallback形状；old任一未解释项(含合法magnet)拒。aug按严格整行最早位置排序，先精确new==unique aug再AND原rule，堵原unchanged捷径接受倒序。嵌套/glued/trim无整行证据保守拒。",
+    "G1独占测试/新helper与自有tests，旧refs/golden/MUTANTS/原helper/router字节禁止改变；仅原旧rule拒绝后精确外层组合，不删harvest，不改seed，不接受任意与当前产品相同。"
+  ],
+  "validation": [
+    "DONE GUI独立只读审查通过当前接线，stale真实forget后调用原API而非fake DTO；保原输入/偏好/IDs/对象守卫。",
+    "139P1F raw Temp/og/v019-done-readmission-green-focused.log；非法clone2F/123P raw Temp/og/v019-done-invalid-clone-red.log及-final.log，原121与后123分开保留。",
+    "当前全部修改Python的Ruff曾通过；新增legacy组合尚在实施，完成后需重新静态与定向收口。"
+  ],
+  "remaining": [
+    "原失败case及严格反例、冻结15e==current提取见证、新组合独立审查与所有受影响旧route pins。",
+    "重新收集精确所有节点，不重不漏；同源完整serial/functional、clean archive/full+lite/真实冻结helper仍待完成，0.19不发布。",
+    "新源码节点总数将随新增防御/组合反证变化，先前静态预期6660仅对应此前61新增，不能套用最终collection。0.20仍规划，0.30目标active。"
+  ]
+}

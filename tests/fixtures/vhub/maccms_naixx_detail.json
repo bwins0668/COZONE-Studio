@@ -1,0 +1,160 @@
+{
+  "code": 1,
+  "msg": "数据列表",
+  "page": 1,
+  "pagecount": 120,
+  "limit": "20",
+  "total": 2400,
+  "class": [
+    {
+      "type_id": 1,
+      "type_name": "精品国产"
+    },
+    {
+      "type_id": 2,
+      "type_name": "精品日韩"
+    },
+    {
+      "type_id": 3,
+      "type_name": "中文字幕"
+    },
+    {
+      "type_id": 4,
+      "type_name": "欧美精选"
+    }
+  ],
+  "list": [
+    {
+      "vod_id": 88001,
+      "vod_name": "STARS-901 奶香香高清精选正片 1",
+      "type_id": 3,
+      "type_name": "中文字幕",
+      "vod_pic": "https://guzwiayz.com/20261202/Item01/1.jpg",
+      "vod_remarks": "1080P中字",
+      "vod_duration": "01:58:20",
+      "vod_play_from": "naixxm3u8",
+      "vod_play_url": "正片$https://vostrely.com/20261202/Item01/index.m3u8"
+    },
+    {
+      "vod_id": 88002,
+      "vod_name": "STARS-902 奶香香高清精选正片 2",
+      "type_id": 3,
+      "type_name": "中文字幕",
+      "vod_pic": "https://guzwiayz.com/20261202/Item02/1.jpg",
+      "vod_remarks": "1080P中字",
+      "vod_duration": "01:58:20",
+      "vod_play_from": "naixxm3u8",
+      "vod_play_url": "正片$https://vostrely.com/20261202/Item02/index.m3u8"
+    },
+    {
+      "vod_id": 88003,
+      "vod_name": "STARS-903 奶香香高清精选正片 3",
+      "type_id": 3,
+      "type_name": "中文字幕",
+      "vod_pic": "https://guzwiayz.com/20261202/Item03/1.jpg",
+      "vod_remarks": "1080P中字",
+      "vod_duration": "01:58:20",
+      "vod_play_from": "naixxm3u8",
+      "vod_play_url": "正片$https://vostrely.com/20261202/Item03/index.m3u8"
+    },
+    {
+      "vod_id": 88004,
+      "vod_name": "STARS-904 奶香香高清精选正片 4",
+      "type_id": 3,
+      "type_name": "中文字幕",
+      "vod_pic": "https://guzwiayz.com/20261202/Item04/1.jpg",
+      "vod_remarks": "1080P中字",
+      "vod_duration": "01:58:20",
+      "vod_play_from": "naixxm3u8",
+      "vod_play_url": "正片$https://vostrely.com/20261202/Item04/index.m3u8"
+    },
+    {
+      "vod_id": 88005,
+      "vod_name": "STARS-905 奶香香高清精选正片 5",
+      "type_id": 3,
+      "type_name": "中文字幕",
+      "vod_pic": "https://guzwiayz.com/20261202/Item05/1.jpg",
+      "vod_remarks": "1080P中字",
+      "vod_duration": "01:58:20",
+      "vod_play_from": "naixxm3u8",
+      "vod_play_url": "正片$https://vostrely.com/20261202/Item05/index.m3u8"
+    },
+    {
+      "vod_id": 88006,
+      "vod_name": "STARS-906 奶香香高清精选正片 6",
+      "type_id": 3,
+      "type_name": "中文字幕",
+      "vod_pic": "https://guzwiayz.com/20261202/Item06/1.jpg",
+      "vod_remarks": "1080P中字",
+      "vod_duration": "01:58:20",
+      "vod_play_from": "naixxm3u8",
+      "vod_play_url": "正片$https://vostrely.com/20261202/Item06/index.m3u8"
+    },
+    {
+      "vod_id": 88007,
+      "vod_name": "STARS-907 奶香香高清精选正片 7",
+      "type_id": 3,
+      "type_name": "中文字幕",
+      "vod_pic": "https://guzwiayz.com/20261202/Item07/1.jpg",
+      "vod_remarks": "1080P中字",
+      "vod_duration": "01:58:20",
+      "vod_play_from": "naixxm3u8",
+      "vod_play_url": "正片$https://vostrely.com/20261202/Item07/index.m3u8"
+    },
+    {
+      "vod_id": 88008,
+      "vod_name": "STARS-908 奶香香高清精选正片 8",
+      "type_id": 3,
+      "type_name": "中文字幕",
+      "vod_pic": "https://guzwiayz.com/20261202/Item08/1.jpg",
+      "vod_remarks": "1080P中字",
+      "vod_duration": "01:58:20",
+      "vod_play_from": "naixxm3u8",
+      "vod_play_url": "正片$https://vostrely.com/20261202/Item08/index.m3u8"
+    },
+    {
+      "vod_id": 88009,
+      "vod_name": "STARS-909 奶香香高清精选正片 9",
+      "type_id": 3,
+      "type_name": "中文字幕",
+      "vod_pic": "https://guzwiayz.com/20261202/Item09/1.jpg",
+      "vod_remarks": "1080P中字",
+      "vod_duration": "01:58:20",
+      "vod_play_from": "naixxm3u8",
+      "vod_play_url": "正片$https://vostrely.com/20261202/Item09/index.m3u8"
+    },
+    {
+      "vod_id": 88010,
+      "vod_name": "STARS-910 奶香香高清精选正片 10",
+      "type_id": 3,
+      "type_name": "中文字幕",
+      "vod_pic": "https://guzwiayz.com/20261202/Item10/1.jpg",
+      "vod_remarks": "1080P中字",
+      "vod_duration": "01:58:20",
+      "vod_play_from": "naixxm3u8",
+      "vod_play_url": "正片$https://vostrely.com/20261202/Item10/index.m3u8"
+    },
+    {
+      "vod_id": 88011,
+      "vod_name": "STARS-911 奶香香高清精选正片 11",
+      "type_id": 3,
+      "type_name": "中文字幕",
+      "vod_pic": "https://guzwiayz.com/20261202/Item11/1.jpg",
+      "vod_remarks": "1080P中字",
+      "vod_duration": "01:58:20",
+      "vod_play_from": "naixxm3u8",
+      "vod_play_url": "正片$https://vostrely.com/20261202/Item11/index.m3u8"
+    },
+    {
+      "vod_id": 88012,
+      "vod_name": "STARS-912 奶香香高清精选正片 12",
+      "type_id": 3,
+      "type_name": "中文字幕",
+      "vod_pic": "https://guzwiayz.com/20261202/Item12/1.jpg",
+      "vod_remarks": "1080P中字",
+      "vod_duration": "01:58:20",
+      "vod_play_from": "naixxm3u8",
+      "vod_play_url": "正片$https://vostrely.com/20261202/Item12/index.m3u8"
+    }
+  ]
+}

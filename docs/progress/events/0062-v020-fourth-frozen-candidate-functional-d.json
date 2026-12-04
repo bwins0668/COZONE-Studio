@@ -1,0 +1,21 @@
+{
+  "id": "0062-v020-fourth-frozen-candidate-functional-d",
+  "title": "0.20第四候选b99c3a1精确收集6810项、完整历史bundle与功能D",
+  "at": "2026-11-13T02:45:40.193174+00:00",
+  "status": "v020_fourth_candidate_functional_d_running_not_passed",
+  "summary": "资源修复与完整红绿证据提交b99c3a11db723a64df09d7204d7b15f7930afd13。独立三次collect核实6810=6506功能+304串行，原6690节点及阶段保留，新增120=110功能+10串行。完整功能D正在执行；43,505,798字节、8引用完整历史bundle校验通过。",
+  "changes": [
+    "第四候选只在第三候选之上增加完成且已确认退出后释放Popen/管道引用、未spawn原因区分和真实8子进程历史回归；其余产品及旧测试不变。",
+    "此前功能C完整通过只适用4a8d665，不能用于当前源码。各失败、未完成与通过运行均独立保留，禁止拼接结果。"
+  ],
+  "validation": [
+    "collection-final5/verified.json核对全部旧节点、旧阶段、两组无交叠/遗漏/重复，614验证文件及17锁定依赖一致；map SHA 83ccb6a39a68a763a785062faf02aad3be2209b04bb26d078255d546da5fc475。",
+    "all/F/T collect均正常session_finish/unconfigure且空trace；D/source-before同源同HEAD，原n10/loadgroup、case180秒、父1800秒运行，无超时或断言放宽。",
+    "Temp/og/v020-frozen-candidate-b99c3a1-20261113.bundle完整历史8refs verify通过，SHA a98aeef2c685f9a0073da598c5e5d49197fb18cbd362c8d156661d74c1be562b；对应checkpoint.json记录真实收集、D目录和owned session34626。"
+  ],
+  "remaining": [
+    "保持代码/测试/tools/HEAD冻结，续owned session34626或读result.json确认D实际完成；不得并行运行其他Qt/pytest/build。当前不是D通过或发行结论。",
+    "D完整通过后同HEAD完成串行304，再严格联合审计；之后干净归档、纯审计、full+lite/原生/GUI/冻结/辅助协议和本地交付，才算0.20完成。",
+    "文档及外部checkpoint允许记录但运行中不commit。后续0.21–0.30继续；当前无真实账号/平台/数据/安装变化，代理额度未恢复。"
+  ]
+}

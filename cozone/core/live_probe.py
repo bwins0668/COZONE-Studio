@@ -1,0 +1,776 @@
+"""Bounded, non-decoding availability probes for public HTTP live channels."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+import re
+import threading
+import time
+from types import SimpleNamespace
+from urllib.parse import urljoin, urlsplit
+
+from .aggregation_http import fetch_document
+from .live_catalog import LiveChannel
+from .live_health import LiveHealth, LiveHealthStatus, classify_live_failure
+from .media_transport import _payload_mime
+
+_DEFAULT_FETCH_DOCUMENT = fetch_document
+_PROBE_TLS = threading.local()
+_FAST_MEDIA_PREFIX_BYTES = 8192
+
+MAX_PROBE_CHANNELS = 80
+_PLAYLIST_BYTES = 1024 * 1024
+_PREFIX_BYTES = 64 * 1024
+_ATTRIBUTE = re.compile(r'([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^,\s]+))')
+_HLS_TYPES = ("mpegurl", "m3u8", "hls")
+_FAILURE_STATUSES = {
+    LiveHealthStatus.FAILED,
+    LiveHealthStatus.UNSTABLE,
+    LiveHealthStatus.RESTRICTED,
+    LiveHealthStatus.AUTH_REQUIRED,
+}
+_TTL = {
+    LiveHealthStatus.REACHABLE: 15 * 60,
+    LiveHealthStatus.FAILED: 30 * 60,
+    LiveHealthStatus.UNSTABLE: 30 * 60,
+    LiveHealthStatus.RESTRICTED: 12 * 60 * 60,
+    LiveHealthStatus.AUTH_REQUIRED: 12 * 60 * 60,
+    LiveHealthStatus.VERIFIED: 10 * 60,
+}
+
+
+@dataclass(frozen=True)
+class LiveProbeResult:
+    key: str
+    status: LiveHealthStatus
+    latency_ms: int = 0
+    message: str = ""
+    resolution: str = ""
+    codec: str = ""
+    bitrate: int = 0
+    checked_at: float = field(default_factory=time.time)
+
+    def to_health(self, previous: LiveHealth | None = None) -> LiveHealth:
+        try:
+            checked_at = float(self.checked_at)
+        except (TypeError, ValueError, OverflowError):
+            checked_at = time.time()
+        previous_failures = max(0, previous.fail_count) if previous is not None else 0
+        fail_count = previous_failures + 1 if self.status in _FAILURE_STATUSES else 0
+        verified_at = previous.verified_at if previous is not None else 0
+        if self.status == LiveHealthStatus.VERIFIED:
+            verified_at = checked_at
+        return LiveHealth(
+            key=self.key,
+            status=self.status,
+            checked_at=checked_at,
+            expires_at=checked_at + _TTL.get(self.status, 0),
+            latency_ms=max(0, int(self.latency_ms or 0)),
+            fail_count=fail_count,
+            last_error=self.message[:256] if self.status in _FAILURE_STATUSES else "",
+            resolution=self.resolution[:64],
+            codec=self.codec[:128],
+            bitrate=max(0, int(self.bitrate or 0)),
+            verified_at=verified_at,
+        )
+
+
+def _cancelled(cancel) -> bool:
+    if cancel is None:
+        return False
+    try:
+        return bool(cancel())
+    except Exception:
+        return True
+
+
+def _http_url(value) -> bool:
+    try:
+        parsed = urlsplit(str(value or ""))
+        return (
+            parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+            and not parsed.username and not parsed.password
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_hls_url(url) -> bool:
+    try:
+        return urlsplit(url).path.lower().endswith(".m3u8")
+    except (TypeError, ValueError):
+        return False
+
+
+def _looks_like_html(body: bytes, content_type="") -> bool:
+    mime = str(content_type or "").split(";", 1)[0].strip().casefold()
+    if mime in {"text/html", "application/xhtml+xml"}:
+        return True
+    prefix = body[:512].lstrip(b"\xef\xbb\xbf\x00\t\r\n ").lower()
+    return prefix.startswith((b"<!doctype html", b"<html", b"<head", b"<body"))
+
+
+def _probe_session(proxy: str | None = None):
+    sess = getattr(_PROBE_TLS, "session", None)
+    if sess is None or getattr(_PROBE_TLS, "proxy", None) != (proxy or None):
+        from requests.adapters import HTTPAdapter
+
+        from .cinema_proxy import _PublicHTTPAdapter, _PublicProxiedSession, _PublicSession
+
+        if proxy:
+            sess = _PublicProxiedSession(proxy)
+            adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
+        else:
+            sess = _PublicSession()
+            adapter = _PublicHTTPAdapter(pool_connections=20, pool_maxsize=20)
+        sess.trust_env = False
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        _PROBE_TLS.session = sess
+        _PROBE_TLS.proxy = proxy or None
+    return sess
+
+
+def _fast_public_probe_fetch(
+    url, *, referer="", user_agent="", cancel=None, timeout=3.0, max_bytes=65536, proxy=None, deadline=None,
+):
+    if _cancelled(cancel):
+        raise _ProbeCancelled
+    sess = _probe_session(proxy)
+    hdrs = {"User-Agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) COZONE/0.81"}
+    if referer:
+        hdrs["Referer"] = referer
+    # v0.81 fast-fail budget: connect <=1.8s, read <=2.5s, plus a hard per-channel wall-clock
+    # deadline so multi-hop redirect chains and slow-drip bodies can never drag the batch.
+    if deadline is None:
+        deadline = time.monotonic() + max(2.5, float(timeout) + 1.5)
+    conn_to = max(0.8, min(1.8, float(timeout) * 0.6))
+    read_to = max(1.2, min(2.5, float(timeout)))
+    from .cinema_proxy import _EGRESS_DEADLINE
+
+    _EGRESS_DEADLINE.value = deadline
+    current = url
+    resp = None
+    try:
+        for _hop in range(5):
+            remaining = deadline - time.monotonic()
+            if remaining < 0.4:
+                if resp is not None:
+                    resp.close()
+                raise TimeoutError("探活预算耗尽")
+            resp = sess.get(
+                current, headers=hdrs,
+                timeout=(min(conn_to, remaining), min(read_to, remaining)),
+                stream=True, allow_redirects=False,
+            )
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location") or ""
+                resp.close()
+                resp = None
+                if not location:
+                    raise TimeoutError("重定向缺少 Location")
+                current = urljoin(current, location)
+                if _cancelled(cancel):
+                    raise _ProbeCancelled
+                continue
+            break
+        if resp is None:
+            raise TimeoutError("重定向次数过多")
+        try:
+            ctype = str(resp.headers.get("Content-Type") or "")
+            final_url = str(resp.url or current)
+            is_binary = _payload_mime(ctype) and not (_is_hls_url(final_url) or _is_hls_url(current))
+            limit = min(max_bytes, _FAST_MEDIA_PREFIX_BYTES if is_binary else _PLAYLIST_BYTES)
+            buf = bytearray()
+            truncated = False
+            for chunk in resp.iter_content(chunk_size=4096):
+                if _cancelled(cancel):
+                    raise _ProbeCancelled
+                if time.monotonic() > deadline:
+                    raise TimeoutError("探活预算耗尽")
+                if not chunk:
+                    continue
+                need = limit - len(buf)
+                if len(chunk) >= need:
+                    buf.extend(chunk[:need])
+                    truncated = is_binary or len(chunk) > need
+                    break
+                buf.extend(chunk)
+            return SimpleNamespace(
+                status=int(resp.status_code),
+                url=final_url,
+                content_type=ctype,
+                body=bytes(buf),
+                body_truncated=truncated or is_binary,
+            )
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+    finally:
+        _EGRESS_DEADLINE.value = None
+
+
+def _request(url, channel, *, timeout, cancel, max_bytes, proxy=None, deadline=None):
+    if fetch_document is _DEFAULT_FETCH_DOCUMENT:
+        return _fast_public_probe_fetch(
+            url,
+            referer=getattr(channel, "referrer", ""),
+            user_agent=getattr(channel, "user_agent", ""),
+            cancel=cancel,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            proxy=proxy,
+            deadline=deadline,
+        )
+    try:
+        return fetch_document(
+            url,
+            referer=getattr(channel, "referrer", ""),
+            user_agent=getattr(channel, "user_agent", ""),
+            cancel=cancel,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            io_timeout=max(0.1, min(20.0, timeout)),
+            binary_prefix=True,
+        )
+    except TypeError:
+        return fetch_document(
+            url,
+            referer=getattr(channel, "referrer", ""),
+            user_agent=getattr(channel, "user_agent", ""),
+            cancel=cancel,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            io_timeout=max(0.1, min(20.0, timeout)),
+        )
+
+
+def _response_status(response) -> int:
+    try:
+        return int(getattr(response, "status", 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _response_body(response) -> bytes:
+    body = getattr(response, "body", b"") or b""
+    return body if isinstance(body, bytes) else bytes(body)
+
+
+def _media_content_type(value) -> bool:
+    return _payload_mime(value)
+
+
+def _looks_like_text(body: bytes) -> bool:
+    sample = body[:4096]
+    if not sample:
+        return False
+    try:
+        if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
+            text = sample.decode("utf-16")
+        else:
+            text = sample.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return False
+    return all(char.isprintable() or char.isspace() for char in text)
+
+
+def _valid_ts_packet(packet: bytes) -> bool:
+    if len(packet) != 188 or packet[0] != 0x47:
+        return False
+    # Reject transport errors, scrambled payloads and the reserved adaptation mode.
+    if packet[1] & 0x80 or packet[3] & 0xC0:
+        return False
+    adaptation = (packet[3] >> 4) & 0x03
+    if adaptation == 0:
+        return False
+    offset = 4
+    if adaptation & 0x02:
+        length = packet[offset]
+        offset += length + 1
+        if length > 183 or offset > 188:
+            return False
+    return not (adaptation & 0x01) or offset < 188
+
+
+def _looks_like_mpeg_ts(sample: bytes) -> bool:
+    if not sample or _looks_like_text(sample):
+        return False
+    # Standard 188-byte TS, 192-byte M2TS (4-byte timestamp + 188-byte TS), and 204-byte FEC TS.
+    for offset, packet_size in ((0, 188), (4, 192), (0, 204)):
+        if len(sample) < offset + packet_size + 188:
+            continue
+        count = 1 + (len(sample) - offset - 188) // packet_size
+        if all(_valid_ts_packet(sample[start:start + 188])
+               for start in range(offset, offset + count * packet_size, packet_size)):
+            return True
+    return False
+
+
+def _looks_like_mp4(sample: bytes) -> bool:
+    if len(sample) < 8:
+        return False
+    size = int.from_bytes(sample[:4], "big")
+    header = 8
+    if size == 1:
+        if len(sample) < 16:
+            return False
+        size = int.from_bytes(sample[8:16], "big")
+        header = 16
+    elif size == 0:
+        size = len(sample)
+    kind = sample[4:8]
+    if kind not in {b"ftyp", b"styp", b"moov", b"moof", b"sidx", b"emsg", b"mdat", b"free", b"skip", b"wide"}:
+        return False
+    if size < header:
+        return False
+    if kind in {b"ftyp", b"styp"}:
+        if size < header + 8 or size > len(sample) or (size - header - 8) % 4:
+            return False
+        return all(32 <= byte <= 126 for byte in sample[header:header + 4])
+    # Media data may legitimately extend beyond the bounded prefix. Structural
+    # container/index boxes must be complete within it.
+    return kind == b"mdat" or size <= len(sample)
+
+
+def _ebml_size(sample: bytes, offset: int):
+    if offset >= len(sample):
+        return None
+    first = sample[offset]
+    for width in range(1, 9):
+        marker = 1 << (8 - width)
+        if first & marker:
+            if offset + width > len(sample):
+                return None
+            value = first & (marker - 1)
+            for byte in sample[offset + 1:offset + width]:
+                value = (value << 8) | byte
+            if value == (1 << (7 * width)) - 1:  # unknown-sized EBML header
+                return None
+            return value, offset + width
+    return None
+
+
+def _looks_like_ebml(sample: bytes) -> bool:
+    if not sample.startswith(b"\x1aE\xdf\xa3"):
+        return False
+    sized = _ebml_size(sample, 4)
+    if sized is None:
+        return False
+    size, offset = sized
+    end = offset + size
+    if size < 8 or end > len(sample):
+        return False
+    header = sample[offset:end]
+    return b"webm" in header or b"matroska" in header
+
+
+def _looks_like_ogg(sample: bytes) -> bool:
+    if len(sample) < 27 or not sample.startswith(b"OggS"):
+        return False
+    flags, segments = sample[5], sample[26]
+    if sample[4] != 0 or flags & ~0x07 or not flags & 0x02 or not segments:
+        return False
+    if int.from_bytes(sample[6:14], "big") != 0 or len(sample) < 27 + segments:
+        return False
+    page_size = 27 + segments + sum(sample[27:27 + segments])
+    return page_size <= len(sample) or (len(sample) >= 4096 and page_size <= 65307)
+
+
+def _looks_like_flac(sample: bytes) -> bool:
+    if len(sample) < 42 or not sample.startswith(b"fLaC"):
+        return False
+    # The first metadata block must be STREAMINFO and its fixed payload is 34 bytes.
+    return sample[4] & 0x7F == 0 and int.from_bytes(sample[5:8], "big") == 34
+
+
+def _looks_like_adts(sample: bytes) -> bool:
+    if len(sample) < 7 or sample[0] != 0xFF or sample[1] & 0xF6 != 0xF0:
+        return False
+    if (sample[2] >> 2) & 0x0F >= 13:
+        return False
+    length = ((sample[3] & 0x03) << 11) | (sample[4] << 3) | (sample[5] >> 5)
+    channels = ((sample[2] & 0x01) << 2) | (sample[3] >> 6)
+    return 7 <= length <= len(sample) and channels != 0
+
+
+def _mpeg_frame_length(sample: bytes) -> int:
+    if len(sample) < 4 or sample[0] != 0xFF or sample[1] & 0xE0 != 0xE0:
+        return 0
+    version, layer_code = (sample[1] >> 3) & 0x03, (sample[1] >> 1) & 0x03
+    bitrate_index, rate_index = sample[2] >> 4, (sample[2] >> 2) & 0x03
+    if version == 1 or layer_code == 0 or bitrate_index in {0, 15} or rate_index == 3:
+        return 0
+    layer = 4 - layer_code
+    if version == 3:
+        bitrates = {
+            1: (32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448),
+            2: (32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384),
+            3: (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320),
+        }[layer]
+        rate = (44100, 48000, 32000)[rate_index]
+    else:
+        bitrates = ((32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256)
+                    if layer == 1 else
+                    (8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160))
+        rate = (22050, 24000, 16000)[rate_index] // (2 if version == 0 else 1)
+    bitrate = bitrates[bitrate_index - 1] * 1000
+    padding = (sample[2] >> 1) & 0x01
+    if layer == 1:
+        return (12 * bitrate // rate + padding) * 4
+    return ((72 if layer == 3 and version != 3 else 144) * bitrate // rate) + padding
+
+
+def _looks_like_audio(sample: bytes) -> bool:
+    if sample.startswith(b"ID3"):
+        if len(sample) < 10 or sample[3] not in {2, 3, 4} or any(byte & 0x80 for byte in sample[6:10]):
+            return False
+        return True  # the tag may legitimately extend beyond the bounded prefix
+    if _looks_like_adts(sample):
+        return True
+    frame_length = _mpeg_frame_length(sample)
+    if frame_length:
+        return True
+    if len(sample) < 12 or not sample.startswith(b"RIFF") or sample[8:12] != b"WAVE":
+        return False
+    declared = int.from_bytes(sample[4:8], "little")
+    if declared < 4:
+        return False
+    limit, offset = min(len(sample), declared + 8), 12
+    while offset + 8 <= limit:
+        size = int.from_bytes(sample[offset + 4:offset + 8], "little")
+        start = offset + 8
+        if sample[offset:offset + 4] == b"fmt ":
+            if size < 16 or start + size > limit:
+                return False
+            audio_format = int.from_bytes(sample[start:start + 2], "little")
+            channels = int.from_bytes(sample[start + 2:start + 4], "little")
+            rate = int.from_bytes(sample[start + 4:start + 8], "little")
+            alignment = int.from_bytes(sample[start + 12:start + 14], "little")
+            bits = int.from_bytes(sample[start + 14:start + 16], "little")
+            return audio_format in {1, 3, 6} and bool(channels and rate and alignment and bits)
+        offset = start + size + (size & 1)
+    return False
+
+
+def _looks_like_flv(sample: bytes) -> bool:
+    if len(sample) < 13 or sample[:4] != b"FLV\x01":
+        return False
+    return (sample[4] & 0xFA) == 0 and int.from_bytes(sample[5:9], "big") == 9
+
+
+def _looks_like_media(body: bytes) -> bool:
+    sample = body[:4096]
+    if not sample or _looks_like_text(sample):
+        return False
+    return (
+        _looks_like_mpeg_ts(sample)
+        or _looks_like_flv(sample)
+        or _looks_like_mp4(sample)
+        or _looks_like_ebml(sample)
+        or _looks_like_ogg(sample)
+        or _looks_like_flac(sample)
+        or _looks_like_audio(sample)
+    )
+
+
+def _valid_payload(response) -> tuple[bool, str]:
+    body = _response_body(response)
+    content_type = str(getattr(response, "content_type", "") or "")
+    truncated = bool(getattr(response, "body_truncated", False))
+    if _looks_like_html(body, content_type):
+        return False, "返回了 HTML 页面而非直播流"
+    if not body:
+        return False, "直播流媒体前缀为空" if truncated else "直播流媒体响应为空"
+    if _looks_like_media(body):
+        return True, ""
+    if _media_content_type(content_type):
+        return False, "直播流媒体前缀结构无效"
+    return False, "返回内容不是可识别的媒体数据"
+
+
+def _decode_playlist(response) -> str:
+    body = _response_body(response)
+    try:
+        return body.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return body.decode("gb18030", errors="replace")
+
+
+def _attributes(line: str) -> dict[str, str]:
+    return {
+        match.group(1).upper(): match.group(2) if match.group(2) is not None else match.group(3)
+        for match in _ATTRIBUTE.finditer(line)
+    }
+
+
+def _parse_bps(value: str | None) -> int:
+    if not value:
+        return 0
+    text = str(value).strip().rstrip(",")
+    if not text:
+        return 0
+    try:
+        return max(0, int(float(text)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _master_media_uri(text: str) -> tuple[str, str, str, int]:
+    """Pick the highest advertised variant, preserving source order for ties.
+
+    Reliably extracts RESOLUTION, CODECS, and BANDWIDTH / AVERAGE-BANDWIDTH (int bps).
+    """
+    candidates = []
+    pending = None
+    fallback = ""
+    has_master = False
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            upper = line.upper()
+            if upper.startswith("#EXT-X-STREAM-INF:"):
+                has_master = True
+                attr_body = line.split(":", 1)[1] if ":" in line else ""
+                attrs = _attributes(attr_body)
+                raw_res = attrs.get("RESOLUTION", "").strip()[:64]
+                match = re.fullmatch(r"(\d+)\s*[xX]\s*(\d+)", raw_res)
+                if match:
+                    width, height = int(match.group(1)), int(match.group(2))
+                    resolution = f"{width}x{height}"
+                else:
+                    height = 0
+                    resolution = raw_res
+                bitrate = _parse_bps(attrs.get("BANDWIDTH")) or _parse_bps(attrs.get("AVERAGE-BANDWIDTH"))
+                codecs = attrs.get("CODECS", "").strip()[:128]
+                pending = (height, resolution, codecs, bitrate)
+            elif upper.startswith("#EXT-X-MEDIA:"):
+                has_master = True
+            continue
+        if pending is not None:
+            candidates.append((line, *pending))
+            pending = None
+        elif not fallback:
+            fallback = line
+    if not candidates:
+        return (fallback, "", "", 0) if has_master and fallback else ("", "", "", 0)
+    selected = max(candidates, key=lambda item: (item[1], item[4]))
+    return selected[0], selected[2], selected[3], selected[4]
+
+
+def _media_segment_uri(text: str) -> str:
+    pending = False
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        if line.upper().startswith("#EXTINF:"):
+            pending = True
+            continue
+        if line.startswith("#"):
+            continue
+        if pending:
+            return line
+    return ""
+
+
+def _hls_probe(channel, url, response, *, timeout, cancel, proxy=None, deadline=None):
+    text = _decode_playlist(response)
+    if not text.lstrip().startswith("#EXTM3U"):
+        return LiveHealthStatus.FAILED, "HLS 清单无效", "", "", 0
+    base = getattr(response, "url", "") or url
+    media_uri, resolution, codec, bitrate = _master_media_uri(text)
+    if media_uri:
+        media_url = urljoin(base, media_uri)
+        if not _http_url(media_url):
+            return LiveHealthStatus.FAILED, "HLS 子清单地址无效", "", "", 0
+        media_response = _request(media_url, channel, timeout=timeout, cancel=cancel, max_bytes=_PLAYLIST_BYTES, proxy=proxy, deadline=deadline)
+        if _response_status(media_response) != 200:
+            status, message = classify_live_failure(_response_status(media_response))
+            return status, message, "", "", 0
+        if _looks_like_html(_response_body(media_response), getattr(media_response, "content_type", "")):
+            return LiveHealthStatus.FAILED, "HLS 子清单返回了 HTML 页面", "", "", 0
+        text = _decode_playlist(media_response)
+        if not text.lstrip().startswith("#EXTM3U"):
+            return LiveHealthStatus.FAILED, "HLS 子清单无效", "", "", 0
+        base = getattr(media_response, "url", "") or media_url
+    segment_uri = _media_segment_uri(text)
+    if not segment_uri:
+        return LiveHealthStatus.FAILED, "HLS 清单中没有分片", "", "", 0
+    segment_url = urljoin(base, segment_uri)
+    if not _http_url(segment_url):
+        return LiveHealthStatus.FAILED, "HLS 分片地址无效", "", "", 0
+    segment_response = _request(segment_url, channel, timeout=timeout, cancel=cancel, max_bytes=_PREFIX_BYTES, proxy=proxy, deadline=deadline)
+    if _response_status(segment_response) != 200:
+        status, message = classify_live_failure(_response_status(segment_response))
+        return status, message, resolution, codec, bitrate
+    valid, message = _valid_payload(segment_response)
+    if not valid:
+        return LiveHealthStatus.FAILED, message, resolution, codec, bitrate
+    return LiveHealthStatus.REACHABLE, "", resolution, codec, bitrate
+
+
+def _probe_channel(channel: LiveChannel, *, timeout: float, cancel, proxy=None) -> LiveProbeResult:
+    started = time.monotonic()
+    # One hard wall-clock budget shared by the whole master -> variant -> segment chain.
+    deadline = started + max(2.5, float(timeout) + 1.5)
+    key = str(getattr(channel, "key", "") or "")
+
+    def result(status, message="", resolution="", codec="", bitrate=0):
+        return LiveProbeResult(
+            key=key,
+            status=status,
+            latency_ms=max(1, int((time.monotonic() - started) * 1000)),
+            message=message,
+            resolution=resolution,
+            codec=codec,
+            bitrate=bitrate,
+        )
+
+    if _cancelled(cancel):
+        return result(LiveHealthStatus.FAILED, "已取消检测")
+    source_type = str(getattr(channel, "source_type", "") or "").casefold()
+    availability = str(getattr(channel, "availability", "") or "").casefold()
+    if (
+        getattr(channel, "auth_required", False) or source_type in {"auth_required", "needs_auth"}
+        or availability in {"needs_auth", "auth_required"}
+    ):
+        return result(LiveHealthStatus.AUTH_REQUIRED, "需要登录或鉴权")
+    if (
+        getattr(channel, "premium", False) or source_type in {"protected", "premium"}
+        or availability in {"protected", "premium"}
+    ):
+        return result(LiveHealthStatus.RESTRICTED, "内容受会员或权限限制")
+    url = str(getattr(channel, "url", "") or "")
+    if not _http_url(url):
+        return result(LiveHealthStatus.FAILED, "仅支持 HTTP(S) 直播地址")
+    response = _request(url, channel, timeout=timeout, cancel=cancel, max_bytes=_PLAYLIST_BYTES, proxy=proxy, deadline=deadline)
+    if _cancelled(cancel):
+        return result(LiveHealthStatus.FAILED, "已取消检测")
+    status = _response_status(response)
+    if status != 200:
+        failure, message = classify_live_failure(status)
+        return result(failure, message)
+    content_type = str(getattr(response, "content_type", "") or "").casefold()
+    body = _response_body(response)
+    final_url = str(getattr(response, "url", "") or url)
+    hls = (
+        str(getattr(channel, "source_type", "") or "").casefold() == "hls"
+        or _is_hls_url(url)
+        or _is_hls_url(final_url)
+        or any(item in content_type for item in _HLS_TYPES)
+        or body.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"#EXTM3U")
+    )
+    if hls:
+        return result(*_hls_probe(channel, url, response, timeout=timeout, cancel=cancel, proxy=proxy, deadline=deadline))
+    valid, message = _valid_payload(response)
+    if not valid:
+        return result(LiveHealthStatus.FAILED, message)
+    return result(LiveHealthStatus.REACHABLE)
+
+
+def probe_channel(channel: LiveChannel, *, timeout: float = 3.0, cancel=None, proxy=None) -> LiveProbeResult:
+    """Probe headers and a bounded prefix; success never claims media decoding."""
+    started = time.monotonic()
+    key = str(getattr(channel, "key", "") or "")
+    try:
+        timeout = float(timeout)
+        if not 0.1 <= timeout <= 120:
+            timeout = 3.0
+        if _cancelled(cancel):
+            raise _ProbeCancelled
+        return _probe_channel(channel, timeout=timeout, cancel=cancel, proxy=proxy)
+    except _ProbeCancelled:
+        status, message = LiveHealthStatus.FAILED, "已取消检测"
+    except Exception as error:
+        status, message = classify_live_failure(error=error)
+        if _cancelled(cancel):
+            message = "已取消检测"
+    return LiveProbeResult(
+        key=key,
+        status=status,
+        latency_ms=max(1, int((time.monotonic() - started) * 1000)),
+        message=message,
+    )
+
+
+class _ProbeCancelled(Exception):
+    pass
+
+
+def probe_channels(
+    channels,
+    *,
+    concurrency: int = 16,
+    timeout: float = 3.0,
+    cancel=None,
+    on_result=None,
+    proxy=None,
+) -> tuple[LiveProbeResult, ...]:
+    """Probe in input order, with one in-flight request chain per hostname.
+
+    v0.81: 16~20 parallel workers with a ~3s fast-fail budget so the first usable
+    channels surface within 1~2 seconds instead of waiting for the whole batch.
+    """
+    values = tuple(channels)
+    if not values:
+        return ()
+    max_workers = 24 if fetch_document is _DEFAULT_FETCH_DOCUMENT else 3
+    try:
+        workers = max(1, min(max_workers, int(concurrency)))
+    except (TypeError, ValueError, OverflowError):
+        workers = max_workers
+    domain_locks: dict[str, threading.Semaphore] = {}
+    locks_guard = threading.Lock()
+    # Fast path allows a few parallel probes per host; the legacy fetch_document path
+    # keeps its strict one-chain-per-host contract.
+    host_permits = 3 if fetch_document is _DEFAULT_FETCH_DOCUMENT else 1
+
+    def domain_lock(url):
+        try:
+            host = (urlsplit(str(getattr(url, "url", ""))).hostname or "").casefold()
+        except (TypeError, ValueError):
+            host = ""
+        with locks_guard:
+            return domain_locks.setdefault(host, threading.Semaphore(host_permits))
+
+    def run(channel):
+        lock = domain_lock(channel)
+        while not lock.acquire(timeout=0.05):
+            if _cancelled(cancel):
+                break
+        else:
+            try:
+                return probe_channel(channel, timeout=timeout, cancel=cancel, proxy=proxy)
+            finally:
+                lock.release()
+        return LiveProbeResult(
+            key=str(getattr(channel, "key", "") or ""),
+            status=LiveHealthStatus.FAILED,
+            message="已取消检测",
+        )
+
+    def notify(result):
+        if on_result is None:
+            return
+        try:
+            on_result(result)
+        except Exception:
+            # A UI callback must not break batch bookkeeping or worker cleanup.
+            pass
+
+    def task(channel):
+        try:
+            result = run(channel)
+        except Exception as error:
+            status, message = classify_live_failure(error=error)
+            result = LiveProbeResult(str(getattr(channel, "key", "") or ""), status, message=message)
+        notify(result)
+        return result
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="live-probe") as executor:
+        return tuple(executor.map(task, values))

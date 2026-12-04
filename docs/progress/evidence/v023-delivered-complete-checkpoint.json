@@ -1,0 +1,1080 @@
+{
+  "schema": 2,
+  "status": "delivered_complete_git_checkpoint_verified",
+  "created_at": "2026-11-13T11:11:28.575328+00:00",
+  "version": "0.23.0",
+  "next_version": "0.24.0",
+  "repo": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab",
+  "head": "f95fde5168be8f23d34108221125541c63871104",
+  "source_commit": "5fd0b8a6916ee61e8a58d923a34921230755051a",
+  "source_tag": "v0.23.0",
+  "tag_object": "038c783555ec6e234158647139e8d20ab4ad0889",
+  "validated_head": "578b02cc7310d5973372d844fd5f588dd16c0f6b",
+  "validation_files": 674,
+  "dependencies": {
+    "gallery_dl": {
+      "required": "1.32.18",
+      "installed": "1.32.18"
+    },
+    "yt-dlp": {
+      "required": "2026.10.26",
+      "installed": "2026.10.26"
+    },
+    "requests": {
+      "required": "2.34.2",
+      "installed": "2.34.2"
+    },
+    "urllib3": {
+      "required": "2.8.0",
+      "installed": "2.8.0"
+    },
+    "certifi": {
+      "required": "2026.10.23",
+      "installed": "2026.10.23"
+    },
+    "charset-normalizer": {
+      "required": "3.5.2",
+      "installed": "3.5.2"
+    },
+    "idna": {
+      "required": "3.20",
+      "installed": "3.20"
+    },
+    "PySide6": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "PySide6_Essentials": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "PySide6_Addons": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "shiboken6": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "imageio-ffmpeg": {
+      "required": "0.7.0",
+      "installed": "0.7.0"
+    },
+    "pyinstaller": {
+      "required": "6.22.3",
+      "installed": "6.22.3"
+    },
+    "pyinstaller-hooks-contrib": {
+      "required": "2026.9",
+      "installed": "2026.9"
+    },
+    "deno": {
+      "required": "2.9.8",
+      "installed": "2.9.8"
+    },
+    "yt-dlp-ejs": {
+      "required": "0.8.0",
+      "installed": "0.8.0"
+    },
+    "libtorrent": {
+      "required": "2.0.15",
+      "installed": "2.0.15"
+    }
+  },
+  "source_map_sha256": "6dfbb7a53d90eb6a9850d6bd80441688bb27de22a2013de74b6bc1a51190dc51",
+  "source_suite": {
+    "total": 7268,
+    "passed": 7203,
+    "skipped": 63,
+    "known_xfailed": 2
+  },
+  "doc_only_differences": {
+    "validated_to_source": [
+      "README.md",
+      "docs/notes/v0.23-变更笔记.md",
+      "docs/progress/events/0111-v023-full-suite-and-independent-verification.json",
+      "docs/progress/evidence/v023-collection-independent.json",
+      "docs/progress/evidence/v023-complete-source-gates.json",
+      "docs/progress/evidence/v023-functional-independent.json",
+      "docs/progress/evidence/v023-joint-independent.json",
+      "docs/progress/v019-v030-roadmap.md",
+      "docs/progress/v023-integration.md",
+      "交接文件.md"
+    ],
+    "source_to_checkpoint": [
+      "README.md",
+      "docs/notes/v0.23-变更笔记.md",
+      "docs/progress/events/0112-v023-delivery-tag-and-packaging-verified.json",
+      "docs/progress/events/0113-v023-user-requested-desktop-shortcut.json",
+      "docs/progress/evidence/v023-clean-source-independent.json",
+      "docs/progress/evidence/v023-delivery-independent.json",
+      "docs/progress/evidence/v023-delivery-receipt.json",
+      "docs/progress/evidence/v023-desktop-shortcut.json",
+      "docs/progress/evidence/v023-packaging-build-independent.json",
+      "docs/progress/evidence/v023-release-manifest.json",
+      "docs/progress/evidence/v023-release-preflight.json",
+      "docs/progress/evidence/v023-release-tool-guard-checks.json",
+      "docs/progress/evidence/v023-versioned-installation.json",
+      "docs/progress/v019-v030-roadmap.md",
+      "docs/progress/v023-integration.md",
+      "docs/progress/v024-v030-parallel-work.md",
+      "交接文件.md"
+    ]
+  },
+  "bundle": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\repository.bundle",
+    "bytes": 44053378,
+    "sha256": "98edb9a537e143e4cb64149b4ea041a0b3fd07e78b3b58b4e41b03b9e32c73a0",
+    "verified": true,
+    "prerequisites": [],
+    "refs": {
+      "refs/codex/turn-diffs/captures/1794567657423/b6a571cb-f793-4107-ac10-66725b7856ef/base": "ef9b1842f1662b66c679641a2396ae4ca22e633e",
+      "refs/codex/turn-diffs/checkpoints/45361b8c654f3be6654fb4238865ef5e/7a4a7de496e8afbd508fc9e30ed56270/1794567637770/959300d2-1dc0-42d7-9e33-a31bf57b4740": "ef9b1842f1662b66c679641a2396ae4ca22e633e",
+      "refs/heads/codex/v018-through-v030": "f95fde5168be8f23d34108221125541c63871104",
+      "refs/heads/main": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+      "refs/tags/v0.18.0": "7233d3bf4584c538422f39d693d9dbf2e1797471",
+      "refs/tags/v0.19.0": "f5a3a1d391b77e1dc55720b5248cb29140c18f74",
+      "refs/tags/v0.20.0": "3ee0bfc5197b7aa9876d3b0240c53bc95e4f3c7e",
+      "refs/tags/v0.21.0": "9b0f0e7cca3129be4c18b68fbe5f366971a752c9",
+      "refs/tags/v0.22.0": "d2bbd64158415facc0afe2942223391a4b7b94c9",
+      "refs/tags/v0.23.0": "038c783555ec6e234158647139e8d20ab4ad0889",
+      "HEAD": "f95fde5168be8f23d34108221125541c63871104",
+      "worktrees/audit017_wt/HEAD": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd"
+    },
+    "normal_refs": {
+      "HEAD": "f95fde5168be8f23d34108221125541c63871104",
+      "refs/codex/turn-diffs/captures/1794567657423/b6a571cb-f793-4107-ac10-66725b7856ef/base": "ef9b1842f1662b66c679641a2396ae4ca22e633e",
+      "refs/codex/turn-diffs/checkpoints/45361b8c654f3be6654fb4238865ef5e/7a4a7de496e8afbd508fc9e30ed56270/1794567637770/959300d2-1dc0-42d7-9e33-a31bf57b4740": "ef9b1842f1662b66c679641a2396ae4ca22e633e",
+      "refs/heads/codex/v018-through-v030": "f95fde5168be8f23d34108221125541c63871104",
+      "refs/heads/main": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+      "refs/tags/v0.18.0": "7233d3bf4584c538422f39d693d9dbf2e1797471",
+      "refs/tags/v0.19.0": "f5a3a1d391b77e1dc55720b5248cb29140c18f74",
+      "refs/tags/v0.20.0": "3ee0bfc5197b7aa9876d3b0240c53bc95e4f3c7e",
+      "refs/tags/v0.21.0": "9b0f0e7cca3129be4c18b68fbe5f366971a752c9",
+      "refs/tags/v0.22.0": "d2bbd64158415facc0afe2942223391a4b7b94c9",
+      "refs/tags/v0.23.0": "038c783555ec6e234158647139e8d20ab4ad0889"
+    },
+    "complete_show_ref_plus_managed_worktree_HEADs_equal": true,
+    "worktrees_before": {
+      "common_git_directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\.git",
+      "current_head": "f95fde5168be8f23d34108221125541c63871104",
+      "porcelain_sha256": "1c7144b41e079a1818fd5f5a840a7e62328be336c4572ee764f7a8f9b5d5b201",
+      "inventory": [
+        {
+          "worktree": "C:/Users/lvgua/OneDrive/Desktop/视频全平台/OmniGrab",
+          "HEAD": "f95fde5168be8f23d34108221125541c63871104",
+          "branch": "refs/heads/codex/v018-through-v030"
+        },
+        {
+          "worktree": "C:/Users/lvgua/AppData/Local/Temp/og/audit017_wt",
+          "HEAD": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+          "detached": ""
+        }
+      ],
+      "refs": {
+        "worktrees/audit017_wt/HEAD": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd"
+      },
+      "metadata": {
+        "worktrees/audit017_wt/HEAD": {
+          "worktree": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\audit017_wt",
+          "head": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+          "files": {
+            "HEAD": {
+              "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\.git\\worktrees\\audit017_wt\\HEAD",
+              "bytes": 41,
+              "sha256": "f3b1895e63e45b0b6847a6427d27a87ff35a4b87e8a8bd027f9146e40d29535c"
+            },
+            "gitdir": {
+              "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\.git\\worktrees\\audit017_wt\\gitdir",
+              "bytes": 54,
+              "sha256": "7aec864b46900b4f46831ec9cddfc08ce3faef70962503acc839bc3e4838668f"
+            },
+            "commondir": {
+              "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\.git\\worktrees\\audit017_wt\\commondir",
+              "bytes": 6,
+              "sha256": "340ddcb67a6204f742cd1e28e5b462622dde7daaa8ee36001897196aacdc6d47"
+            },
+            "reciprocal_git_file": {
+              "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\audit017_wt\\.git",
+              "bytes": 92,
+              "sha256": "031fa4c641c108b1431110947c51574507126a3a00113b406dbcc2c0d200b6f7"
+            }
+          }
+        }
+      }
+    },
+    "worktrees_after": {
+      "common_git_directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\.git",
+      "current_head": "f95fde5168be8f23d34108221125541c63871104",
+      "porcelain_sha256": "1c7144b41e079a1818fd5f5a840a7e62328be336c4572ee764f7a8f9b5d5b201",
+      "inventory": [
+        {
+          "worktree": "C:/Users/lvgua/OneDrive/Desktop/视频全平台/OmniGrab",
+          "HEAD": "f95fde5168be8f23d34108221125541c63871104",
+          "branch": "refs/heads/codex/v018-through-v030"
+        },
+        {
+          "worktree": "C:/Users/lvgua/AppData/Local/Temp/og/audit017_wt",
+          "HEAD": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+          "detached": ""
+        }
+      ],
+      "refs": {
+        "worktrees/audit017_wt/HEAD": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd"
+      },
+      "metadata": {
+        "worktrees/audit017_wt/HEAD": {
+          "worktree": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\audit017_wt",
+          "head": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+          "files": {
+            "HEAD": {
+              "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\.git\\worktrees\\audit017_wt\\HEAD",
+              "bytes": 41,
+              "sha256": "f3b1895e63e45b0b6847a6427d27a87ff35a4b87e8a8bd027f9146e40d29535c"
+            },
+            "gitdir": {
+              "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\.git\\worktrees\\audit017_wt\\gitdir",
+              "bytes": 54,
+              "sha256": "7aec864b46900b4f46831ec9cddfc08ce3faef70962503acc839bc3e4838668f"
+            },
+            "commondir": {
+              "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\.git\\worktrees\\audit017_wt\\commondir",
+              "bytes": 6,
+              "sha256": "340ddcb67a6204f742cd1e28e5b462622dde7daaa8ee36001897196aacdc6d47"
+            },
+            "reciprocal_git_file": {
+              "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\audit017_wt\\.git",
+              "bytes": 92,
+              "sha256": "031fa4c641c108b1431110947c51574507126a3a00113b406dbcc2c0d200b6f7"
+            }
+          }
+        }
+      }
+    }
+  },
+  "delivery": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.23.0-delivery-20261113",
+    "files": {
+      "delivery-receipt.json": {
+        "bytes": 3232,
+        "sha256": "9c3acbe22326cb044cebc8f1a02afa049c80863c3b61a480ba23efa62df9704c"
+      },
+      "OmniGrab-source-v0.23.0.zip": {
+        "bytes": 30936501,
+        "sha256": "03d9d2963806ed8d6731f5f946b7a5462fa5dec143a1cb5dd736e9edbe69f89a"
+      },
+      "OmniGrab-win64-lite-v0.23.0.zip": {
+        "bytes": 130123182,
+        "sha256": "7926697c0af33dadeac1fa41c1330ee9e5317801b222e8aab5264de6de6d31a0"
+      },
+      "OmniGrab-win64-v0.23.0.zip": {
+        "bytes": 239876498,
+        "sha256": "0a78893bff8cd44033a9e4acc6ab29e334c32392f8e11f3627b3a87e3ab7aa8f"
+      },
+      "release-manifest.json": {
+        "bytes": 8042,
+        "sha256": "41f30fbb0c631a4256f8d2c72033dcdb58176b91583d862484107aae54d981cb"
+      },
+      "SHA256SUMS.txt": {
+        "bytes": 554,
+        "sha256": "98093d78ac6b700ed9fe96063f9468ccd2cfd8f669d98777ea7e7ba480f8b107"
+      },
+      "source-manifest.json": {
+        "bytes": 902725,
+        "sha256": "f26861a4e07e6fc50375699881e19635cecccad9dde9974d851d86055f82a629"
+      }
+    }
+  },
+  "evidence_pins": {
+    "joint": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-complete-frozen-578b02c.json",
+      "bytes": 49580,
+      "sha256": "5309d1d9d73de1665bad372eac0e43c1a377742410153c51abadad794e8cc737"
+    },
+    "preflight": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-release-preflight-5fd0b8a.json",
+      "bytes": 5540,
+      "sha256": "6ab668e306bb48b3ad0e3e5c49e24572a58e5d062a95ec5b3f60630ecffd6fcc"
+    },
+    "delivery-audit": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivery-independent-5fd0b8a.json",
+      "bytes": 1928,
+      "sha256": "5f108fac93b93b6975d8f53ae5a01084a2cd11efee8ce778ce79d8a5eb77bb82"
+    }
+  },
+  "preflight_evidence_rehashed": {
+    "source_gates": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-complete-frozen-578b02c.json",
+      "bytes": 49580,
+      "sha256": "5309d1d9d73de1665bad372eac0e43c1a377742410153c51abadad794e8cc737"
+    },
+    "source_archive": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-clean-source-independent-5fd0b8a-a.json",
+      "bytes": 12603,
+      "sha256": "0a66634ebc52fb9e308dd6ee605f5856580e4c3ae8bc19750eca2ab25ab5b569"
+    },
+    "build": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-build-5fd0b8a-a\\launcher-evidence\\result.json",
+      "bytes": 64128,
+      "sha256": "2c9184a5b58cff5276aec6123fcc8da6572b4879ffd0b6fbcbc95c8a5f889266"
+    },
+    "native_gui": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-native-gui-5fd0b8a-a\\result.json",
+      "bytes": 27192,
+      "sha256": "d17f7d8753b1fc5bd60ad3748734459149b279fb976c79a87ac41cb6f8bb771e"
+    },
+    "frozen_smoke": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-frozen-smoke-5fd0b8a-a\\result.json",
+      "bytes": 7392,
+      "sha256": "908339b908c1619bb4bc5058910711bb8158bb67512f802d56a93b3626e15b00"
+    },
+    "helper": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-frozen-helper-5fd0b8a-a\\result.json",
+      "bytes": 31780,
+      "sha256": "22ba3b9fc2017726afa151c2a1f8de5438c5319b625a4d10852987f523ecbfca"
+    },
+    "metadata_helper": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-frozen-result-helper-5fd0b8a-a\\result.json",
+      "bytes": 88623,
+      "sha256": "dd3671cbcff6a413f87d507a917331f150b000ffcd3eb55c3503669223fd9b19"
+    },
+    "reveal_helper": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-frozen-reveal-helper-5fd0b8a-a\\result.json",
+      "bytes": 133650,
+      "sha256": "ce80f2155d05d3206fe41b30a62ad6d33aeb1a628209a9d412f3e330a93cf217"
+    }
+  },
+  "delivery_audit_zip_members": {
+    "source": {
+      "files": 1279,
+      "uncompressed_bytes": 56976399
+    },
+    "full": {
+      "files": 171,
+      "uncompressed_bytes": 570306038
+    },
+    "lite": {
+      "files": 137,
+      "uncompressed_bytes": 306387874
+    }
+  },
+  "delivery_audit_preflight_sha256": "6ab668e306bb48b3ad0e3e5c49e24572a58e5d062a95ec5b3f60630ecffd6fcc",
+  "independent_joint_EOL_provenance": {
+    "original_CRLF": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-joint-independent-578b02c.json",
+      "bytes": 20136,
+      "sha256": "7995088cfb096f8451bd4352db674b5fc878b107b505b47c0eeb54e0da9a080d"
+    },
+    "archived_LF": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-clean-5fd0b8a-a\\src\\docs\\progress\\evidence\\v023-joint-independent.json",
+      "bytes": 19831,
+      "sha256": "2dcc65dd10337205ec742d58e5eb360a3a99f7193abf2d28da2c31f185d754b4"
+    },
+    "JSON_semantics_equal": true,
+    "CRLF_to_LF_only": true
+  },
+  "processes": [
+    {
+      "command": [
+        "git",
+        "status",
+        "--porcelain=v1"
+      ],
+      "pid": 16632,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-000.stdout",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-000.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "HEAD"
+      ],
+      "pid": 12908,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-001.stdout",
+        "bytes": 41,
+        "sha256": "47ed9bbc08d36a48edd0cd289ca277b72fe81ffb7eb752df12cae9ebab70b2a5"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-001.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "check-ref-format",
+        "refs/tags/v0.23.0"
+      ],
+      "pid": 59796,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-002.stdout",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-002.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "cat-file",
+        "-t",
+        "refs/tags/v0.23.0"
+      ],
+      "pid": 52400,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-003.stdout",
+        "bytes": 4,
+        "sha256": "ccda8f9a2cb0295182b9a99e4c8270badcc89525850e1e737a294fb426363ac9"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-003.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "refs/tags/v0.23.0^{commit}"
+      ],
+      "pid": 43608,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-004.stdout",
+        "bytes": 41,
+        "sha256": "8518484614743078ebb429a02e6ab6de8cda7b43e46e82c3e56c676e37fe8c5f"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-004.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "refs/tags/v0.23.0"
+      ],
+      "pid": 5736,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-005.stdout",
+        "bytes": 41,
+        "sha256": "e5b39f4be446e722fdfa96686857a107d3c1b55e7bea7d2c5b12bba77d4e0443"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-005.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "merge-base",
+        "--is-ancestor",
+        "578b02cc7310d5973372d844fd5f588dd16c0f6b",
+        "5fd0b8a6916ee61e8a58d923a34921230755051a"
+      ],
+      "pid": 57820,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-006.stdout",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-006.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "merge-base",
+        "--is-ancestor",
+        "5fd0b8a6916ee61e8a58d923a34921230755051a",
+        "f95fde5168be8f23d34108221125541c63871104"
+      ],
+      "pid": 66556,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-007.stdout",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-007.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "--is-shallow-repository"
+      ],
+      "pid": 54964,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-008.stdout",
+        "bytes": 6,
+        "sha256": "2ed27c1421e6928dbe13dbfdb5c59e1045b30341fe7ebe05700006bc5ac572c0"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-008.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "diff",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        "578b02cc7310d5973372d844fd5f588dd16c0f6b",
+        "5fd0b8a6916ee61e8a58d923a34921230755051a"
+      ],
+      "pid": 59656,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-009.stdout",
+        "bytes": 422,
+        "sha256": "91e4d34435f0382a7be099a0400a32abb57d8f850a4abd3bef80967a3222ba49"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-009.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "diff",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        "5fd0b8a6916ee61e8a58d923a34921230755051a",
+        "f95fde5168be8f23d34108221125541c63871104"
+      ],
+      "pid": 40612,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-010.stdout",
+        "bytes": 798,
+        "sha256": "8da32e2027c19eec1712cea43dd74e92f29c91ba89651be9e5dcb5716a0db709"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-010.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "show",
+        "5fd0b8a6916ee61e8a58d923a34921230755051a:docs/progress/evidence/v023-joint-independent.json"
+      ],
+      "pid": 38216,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-011.stdout",
+        "bytes": 19831,
+        "sha256": "2dcc65dd10337205ec742d58e5eb360a3a99f7193abf2d28da2c31f185d754b4"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-011.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "show-ref",
+        "--head"
+      ],
+      "pid": 21924,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-012.stdout",
+        "bytes": 853,
+        "sha256": "8e40bd9c72337fbbef634186f65d29309df011a66728862b3adae1c9850038bb"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-012.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir"
+      ],
+      "pid": 45864,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-013.stdout",
+        "bytes": 62,
+        "sha256": "c86a0487594ae7745d509823af1a0fa23e45c1316bf8e8da1d9d5fbc19c68223"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-013.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir"
+      ],
+      "pid": 1508,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-014.stdout",
+        "bytes": 62,
+        "sha256": "c86a0487594ae7745d509823af1a0fa23e45c1316bf8e8da1d9d5fbc19c68223"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-014.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "worktree",
+        "list",
+        "--porcelain",
+        "-z"
+      ],
+      "pid": 31804,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-015.stdout",
+        "bytes": 269,
+        "sha256": "1c7144b41e079a1818fd5f5a840a7e62328be336c4572ee764f7a8f9b5d5b201"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-015.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "--verify",
+        "worktrees/audit017_wt/HEAD"
+      ],
+      "pid": 63916,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-016.stdout",
+        "bytes": 41,
+        "sha256": "f3b1895e63e45b0b6847a6427d27a87ff35a4b87e8a8bd027f9146e40d29535c"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-016.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "-C",
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\audit017_wt",
+        "rev-parse",
+        "--verify",
+        "HEAD"
+      ],
+      "pid": 59516,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-017.stdout",
+        "bytes": 41,
+        "sha256": "f3b1895e63e45b0b6847a6427d27a87ff35a4b87e8a8bd027f9146e40d29535c"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-017.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "--git-dir",
+        "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\.git\\worktrees\\audit017_wt",
+        "rev-parse",
+        "--verify",
+        "HEAD"
+      ],
+      "pid": 50252,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-018.stdout",
+        "bytes": 41,
+        "sha256": "f3b1895e63e45b0b6847a6427d27a87ff35a4b87e8a8bd027f9146e40d29535c"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-018.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "bundle",
+        "create",
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\repository.bundle",
+        "--all"
+      ],
+      "pid": 53960,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-019.stdout",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-019.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "bundle",
+        "verify",
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\repository.bundle"
+      ],
+      "pid": 27660,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-020.stdout",
+        "bytes": 1037,
+        "sha256": "32c93327abaf9624a38f107919a0e07c719de9c133852d38dc3dcf1dd35110c2"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-020.stderr",
+        "bytes": 105,
+        "sha256": "c2593089575bc95c39b498965f7aa99a410a489aa1a54f866bf7aea7321467d2"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "bundle",
+        "list-heads",
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\repository.bundle"
+      ],
+      "pid": 51632,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-021.stdout",
+        "bytes": 921,
+        "sha256": "4a6e219e285cc259dba4d01e3f5abbe051fa0e359675a147fb47324374960d43"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-021.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "show-ref",
+        "--head"
+      ],
+      "pid": 59928,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-022.stdout",
+        "bytes": 853,
+        "sha256": "8e40bd9c72337fbbef634186f65d29309df011a66728862b3adae1c9850038bb"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-022.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "HEAD"
+      ],
+      "pid": 40688,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-023.stdout",
+        "bytes": 41,
+        "sha256": "47ed9bbc08d36a48edd0cd289ca277b72fe81ffb7eb752df12cae9ebab70b2a5"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-023.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "status",
+        "--porcelain=v1"
+      ],
+      "pid": 44888,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-024.stdout",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-024.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir"
+      ],
+      "pid": 54956,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-025.stdout",
+        "bytes": 62,
+        "sha256": "c86a0487594ae7745d509823af1a0fa23e45c1316bf8e8da1d9d5fbc19c68223"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-025.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir"
+      ],
+      "pid": 35552,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-026.stdout",
+        "bytes": 62,
+        "sha256": "c86a0487594ae7745d509823af1a0fa23e45c1316bf8e8da1d9d5fbc19c68223"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-026.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "worktree",
+        "list",
+        "--porcelain",
+        "-z"
+      ],
+      "pid": 49544,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-027.stdout",
+        "bytes": 269,
+        "sha256": "1c7144b41e079a1818fd5f5a840a7e62328be336c4572ee764f7a8f9b5d5b201"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-027.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "rev-parse",
+        "--verify",
+        "worktrees/audit017_wt/HEAD"
+      ],
+      "pid": 45064,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-028.stdout",
+        "bytes": 41,
+        "sha256": "f3b1895e63e45b0b6847a6427d27a87ff35a4b87e8a8bd027f9146e40d29535c"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-028.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "-C",
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\audit017_wt",
+        "rev-parse",
+        "--verify",
+        "HEAD"
+      ],
+      "pid": 59876,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-029.stdout",
+        "bytes": 41,
+        "sha256": "f3b1895e63e45b0b6847a6427d27a87ff35a4b87e8a8bd027f9146e40d29535c"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-029.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "--git-dir",
+        "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\.git\\worktrees\\audit017_wt",
+        "rev-parse",
+        "--verify",
+        "HEAD"
+      ],
+      "pid": 57356,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-030.stdout",
+        "bytes": 41,
+        "sha256": "f3b1895e63e45b0b6847a6427d27a87ff35a4b87e8a8bd027f9146e40d29535c"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b\\git-030.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  ],
+  "installed": false,
+  "pushed": false,
+  "installed_field_scope": "Original delivered manifest snapshot and this tool's actions only; later installation/shortcut events remain separate facts.",
+  "limits": [
+    "Checkpoint creates a full local Git bundle; it does not install, publish, push or run the product.",
+    "Archive/ZIP per-entry CRC/SHA acceptance remains the pinned verified preflight/delivery authority.",
+    "Seven delivered files, every normal ref and all Git-managed linked-worktree HEAD aliases were independently rehashed/recompared here.",
+    "No old worktree is changed, pruned, checked out or deleted; main-checkout invocation is required.",
+    "installed=False describes the original delivery snapshot and no installation by this checkpoint; later explicit installation is not negated.",
+    "Original v0.22 T-a T7 root cause remains unknown; no retrospective attribution.",
+    "v0.24 drafts are not implemented or accepted by this checkpoint."
+  ]
+}

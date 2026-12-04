@@ -1,0 +1,1027 @@
+"""Command Palette overlay widget with multi-token fuzzy/alias search, MRU boost & OS shortcut badges."""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+import inspect
+import re
+import sys
+
+from PySide6.QtCore import QEasingCurve, QEvent, QRect, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .motion import animate_property, animate_spring, motion_enabled, spring_curve
+from .theme import mono_font, studio_theme
+
+CommandCallback = Callable[[], object]
+CommandEntry = tuple[str, str, CommandCallback]
+
+_FOOTER_TEMPLATE = "> 命令  @ 任务  # 作品  ! 设置  ? 平台   ·   ↑↓ 选择  Enter 执行  Ctrl+K 面板"
+_MAX_VISIBLE_ENTRIES = 64
+_MAX_RECENT_COMMANDS = 16
+
+_SHORTCUT_BADGE_RE = re.compile(
+    r"^\s*(?:(?:Ctrl|Cmd|Command|Alt|Option|Shift|F(?:1[0-2]|[1-9])|Esc|Enter|Return)(?![A-Za-z])|[⌘⌥⇧])",
+    re.IGNORECASE,
+)
+_WORD_SEP_CHARS = frozenset(" ·/+-_()[]|:·，、")
+
+# Pure-stdlib lightweight keyword & pinyin/acronym alias table for core Chinese terms.
+KEYWORD_ALIASES: Mapping[str, tuple[str, ...]] = {
+    # Core workspace & power-action aliases
+    "yy": ("影院",),
+    "yingyuan": ("影院",),
+    "cinema": ("影院",),
+    "vod": ("影院",),
+    "zb": ("直播",),
+    "zhibo": ("直播",),
+    "live": ("直播",),
+    "iptv": ("直播",),
+    "yyg": ("音乐",),
+    "yinyue": ("音乐",),
+    "music": ("音乐",),
+    "cj": ("采集",),
+    "caiji": ("采集",),
+    "grab": ("采集",),
+    "capture": ("采集",),
+    "sz": ("控制中心", "设置"),
+    "shezhi": ("控制中心", "设置"),
+    "kzzx": ("控制中心",),
+    "kz": ("控制中心",),
+    "settings": ("控制中心", "设置"),
+    "control": ("控制中心",),
+    "zt": ("主题",),
+    "zhuti": ("主题",),
+    "qhzt": ("切换主题", "主题"),
+    "theme": ("主题",),
+    "bf": ("备份", "配置备份", "备份包"),
+    "beifen": ("备份", "配置备份", "备份包"),
+    "pzbf": ("配置备份", "备份"),
+    "backup": ("备份", "配置备份", "备份包"),
+    "zd": ("诊断", "健康检测", "探测"),
+    "zhenduan": ("诊断", "健康检测"),
+    "diag": ("诊断", "健康检测", "探测"),
+    "diagnostics": ("诊断", "健康检测"),
+    # Theme presets
+    "ss": ("深色",),
+    "shense": ("深色",),
+    "dark": ("深色", "obsidian"),
+    "obsidian": ("深色", "obsidian"),
+    "wylh": ("午夜冷灰",),
+    "wuye": ("午夜冷灰",),
+    "lenghui": ("午夜冷灰",),
+    "midnight": ("午夜冷灰", "midnight"),
+    "qs": ("浅色",),
+    "qianse": ("浅色",),
+    "light": ("浅色", "alabaster"),
+    "alabaster": ("浅色", "alabaster"),
+    "nz": ("暖纸",),
+    "nuanzhi": ("暖纸",),
+    "paper": ("暖纸", "paper"),
+    "warm": ("暖纸", "warm"),
+    # Secondary pages & actions
+    "hf": ("恢复",),
+    "huifu": ("恢复",),
+    "restore": ("恢复",),
+    "import": ("恢复", "导入"),
+    "dc": ("导出",),
+    "daochu": ("导出",),
+    "export": ("导出",),
+    "jk": ("健康检测", "探测", "健康"),
+    "jiankang": ("健康检测", "健康"),
+    "health": ("健康检测", "探测", "健康"),
+    "probe": ("探测", "健康检测"),
+    "zh": ("账号",),
+    "zhanghao": ("账号",),
+    "account": ("账号",),
+    "accounts": ("账号",),
+    "login": ("账号", "登录"),
+    "qwss": ("全网搜源",),
+    "souyuan": ("搜源",),
+    "discover": ("搜源",),
+    "wyxt": ("网页嗅探",),
+    "xiutan": ("嗅探",),
+    "sniff": ("嗅探",),
+    "cs": ("传输",),
+    "chuanshu": ("传输",),
+    "transfers": ("传输",),
+    "dy": ("订阅",),
+    "dyzg": ("订阅追更",),
+    "dingyue": ("订阅",),
+    "subscriptions": ("订阅",),
+    "zpk": ("作品库",),
+    "zuopinku": ("作品库",),
+    "library": ("作品库",),
+    "ql": ("清理",),
+    "qingli": ("清理",),
+    "clean": ("清理",),
+    "dl": ("代理",),
+    "daili": ("代理",),
+    "proxy": ("代理",),
+    "kjj": ("快捷键",),
+    "shortcut": ("快捷键",),
+    "tz": ("通知",),
+    "tongzhi": ("通知",),
+    "gx": ("更新",),
+    "gengxin": ("更新",),
+    "update": ("更新",),
+    "ygl": ("源管理", "源"),
+    "yuanguanli": ("源管理",),
+    "source": ("源", "片源"),
+    "sources": ("源", "片源"),
+}
+
+# Short aliases whose meaning is explicitly disambiguated in KEYWORD_ALIASES (e.g. yy=影院 vs yyg=音乐).
+_DISAMBIGUATED_SHORT_KEYS = frozenset({"yy", "yyg"})
+
+# Compact pure-stdlib CJK initial consonant map for general Chinese command labels.
+_CJK_INITIAL_MAP: Mapping[str, str] = {
+    "影": "y", "院": "y", "直": "z", "播": "b", "音": "y", "乐": "y", "采": "c", "集": "j",
+    "控": "k", "制": "z", "中": "z", "心": "x", "设": "s", "置": "z", "主": "z", "题": "t",
+    "深": "s", "浅": "q", "色": "s", "午": "w", "夜": "y", "冷": "l", "灰": "h", "暖": "n",
+    "纸": "z", "备": "b", "份": "f", "恢": "h", "复": "f", "导": "d", "出": "c", "入": "r",
+    "配": "p", "包": "b", "诊": "z", "断": "d", "健": "j", "康": "k", "检": "j", "测": "c",
+    "探": "t", "连": "l", "通": "t", "账": "z", "号": "h", "会": "h", "员": "y", "登": "d",
+    "录": "l", "全": "q", "网": "w", "搜": "s", "源": "y", "管": "g", "理": "l", "免": "m",
+    "片": "p", "页": "y", "嗅": "x", "传": "c", "输": "s", "订": "d", "阅": "y", "追": "z",
+    "更": "g", "新": "x", "作": "z", "品": "p", "库": "k", "清": "q", "查": "c", "重": "c",
+    "暂": "z", "停": "t", "继": "j", "续": "x", "下": "x", "载": "z", "浮": "f", "条": "t",
+    "快": "k", "捷": "j", "键": "j", "切": "q", "换": "h", "打": "d", "开": "k", "关": "g",
+    "闭": "b", "络": "l", "代": "d", "脱": "t", "敏": "m", "生": "s", "成": "c", "平": "p",
+    "台": "t", "工": "g", "区": "q", "列": "l", "表": "b", "频": "p", "道": "d", "视": "s",
+    "聚": "j", "合": "h", "迁": "q", "移": "y", "知": "z", "当": "d", "前": "q",
+    "版": "b", "本": "b", "目": "m",
+}
+
+
+def format_shortcut_hint(hint: str, *, platform: str | None = None) -> str:
+    """Format shortcut modifiers for display (⌘ / ⌥ / ⇧ on darwin; keep Ctrl / Alt / Shift on Windows)."""
+    text = str(hint or "")
+    if not text:
+        return ""
+    plat = sys.platform if platform is None else str(platform)
+    if plat != "darwin":
+        return text
+    out = re.sub(r"(?<![A-Za-z])(?:Ctrl|Cmd|Command)\s*\+\s*", "⌘", text, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z])(?:Alt|Option)\s*\+\s*", "⌥", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z])Shift\s*\+\s*", "⇧", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z])(?:Ctrl|Cmd|Command)(?![A-Za-z])", "⌘", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z])(?:Alt|Option)(?![A-Za-z])", "⌥", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z])Shift(?![A-Za-z])", "⇧", out, flags=re.IGNORECASE)
+    return out
+
+
+def _is_shortcut_badge(hint: str) -> bool:
+    return bool(hint and _SHORTCUT_BADGE_RE.search(hint))
+
+
+def _cjk_initials(text: str) -> str:
+    out: list[str] = []
+    for ch in text:
+        mapped = _CJK_INITIAL_MAP.get(ch)
+        if mapped:
+            out.append(mapped)
+        elif ch.isascii() and ch.isalnum():
+            out.append(ch.lower())
+    return "".join(out)
+
+
+def _tightest_subsequence_gap(needle: str, hay: str) -> tuple[int, int] | None:
+    """Return (start_index, skipped_chars) for the most compact subsequence match of needle in hay."""
+    if len(needle) > len(hay) or not needle:
+        return None
+    first = needle[0]
+    best: tuple[int, int] | None = None
+    start = hay.find(first)
+    while start != -1:
+        pos = start
+        matched = True
+        for ch in needle[1:]:
+            nxt = hay.find(ch, pos + 1)
+            if nxt == -1:
+                matched = False
+                break
+            pos = nxt
+        if matched:
+            gap = (pos - start + 1) - len(needle)
+            if best is None or gap < best[1]:
+                best = (start, gap)
+                if gap == 0:
+                    break
+        start = hay.find(first, start + 1)
+    return best
+
+
+def _text_match_score(needle: str, hay: str, *, scale: float = 1.0, allow_subseq: bool = True) -> int:
+    if not needle or not hay:
+        return 0
+    if needle == hay:
+        return int(150 * scale)
+    if hay.startswith(needle):
+        return int(132 * scale)
+    pos = hay.find(needle)
+    if pos >= 0:
+        if pos > 0 and hay[pos - 1] in _WORD_SEP_CHARS:
+            return int(120 * scale)
+        return int(max(86, 108 - min(20, pos)) * scale)
+    if not allow_subseq or len(needle) < 2:
+        return 0
+    sub = _tightest_subsequence_gap(needle, hay)
+    if sub is None:
+        return 0
+    start_idx, gap = sub
+    has_cjk = any(ord(c) >= 0x4E00 for c in needle)
+    max_gap = max(8, len(needle) * 4) if has_cjk else max(4, len(needle) * 2)
+    if gap > max_gap:
+        return 0
+    raw = max(32, 74 - gap * 4 - min(14, start_idx * 2))
+    return int(raw * scale)
+
+
+def _score_token(
+    token: str,
+    label_low: str,
+    hint_low: str,
+    disp_hint_low: str,
+    label_init: str,
+    hint_init: str,
+) -> int:
+    best = max(
+        _text_match_score(token, label_low, scale=1.0, allow_subseq=True),
+        _text_match_score(token, hint_low, scale=0.82, allow_subseq=True),
+        _text_match_score(token, disp_hint_low, scale=0.82, allow_subseq=True),
+    )
+
+    # Exact alias expansion (e.g. yy -> 影院, zb -> 直播, yyg -> 音乐, sz -> 控制中心, zt -> 主题, bf -> 备份, zd -> 诊断)
+    direct_targets = KEYWORD_ALIASES.get(token)
+    if direct_targets:
+        for target in direct_targets:
+            t_low = target.lower()
+            best = max(
+                best,
+                _text_match_score(t_low, label_low, scale=0.96, allow_subseq=False),
+                _text_match_score(t_low, hint_low, scale=0.78, allow_subseq=False),
+            )
+
+    # Prefix alias expansion for partially typed romanized pinyin/English terms (len >= 3)
+    if len(token) >= 3 and token.isascii() and token.isalpha():
+        for alias_key, targets in KEYWORD_ALIASES.items():
+            if alias_key != token and alias_key.startswith(token):
+                for target in targets:
+                    t_low = target.lower()
+                    best = max(
+                        best,
+                        _text_match_score(t_low, label_low, scale=0.84, allow_subseq=False),
+                        _text_match_score(t_low, hint_low, scale=0.68, allow_subseq=False),
+                    )
+
+    # General CJK character initial acronym matching
+    if len(token) >= 2 and token.isascii() and token.isalnum() and token not in _DISAMBIGUATED_SHORT_KEYS:
+        if label_init:
+            if token == label_init:
+                best = max(best, 118)
+            elif label_init.startswith(token):
+                best = max(best, 102)
+            elif token in label_init:
+                best = max(best, 90)
+        if hint_init and token in hint_init:
+            best = max(best, 72)
+
+    return best
+
+
+def score_command_match(
+    query: str,
+    label: str,
+    hint: str = "",
+    *,
+    platform: str | None = None,
+) -> int:
+    """Compute relevance score (>0 matches, 0 rejects) supporting multi-token, subsequence & CJK aliases."""
+    q_norm = (query or "").strip().lower()
+    if not q_norm:
+        return 1
+    tokens = [tok for tok in q_norm.split() if tok]
+    if not tokens:
+        return 1
+
+    label_low = (label or "").lower()
+    hint_low = (hint or "").lower()
+    disp_hint_low = format_shortcut_hint(hint, platform=platform).lower()
+    label_init = _cjk_initials(label or "")
+    hint_init = _cjk_initials(hint or "")
+
+    total = 0
+    for tok in tokens:
+        sc = _score_token(tok, label_low, hint_low, disp_hint_low, label_init, hint_init)
+        if sc <= 0:
+            return 0
+        total += sc
+
+    if len(tokens) > 1:
+        joined = " ".join(tokens)
+        if joined in label_low:
+            total += 25
+        elif joined in hint_low:
+            total += 14
+    return total
+
+
+def _has_static_attr(obj: object, name: str) -> bool:
+    if obj is None:
+        return False
+    try:
+        return inspect.getattr_static(obj, name) is not None
+    except Exception:
+        return False
+
+
+def _call_switch_workspace(win: object, ws_id: str, *, target_page: str | None = None) -> None:
+    fn = getattr(win, "switch_workspace", None)
+    if not callable(fn):
+        return
+    if target_page is not None:
+        try:
+            fn(ws_id, target_page=target_page)
+            return
+        except TypeError:
+            pass
+    fn(ws_id)
+
+
+def _jump_workspace_page(win: object, ws_id: str, page_key: str) -> None:
+    sw_ws = getattr(win, "switch_workspace", None)
+    if callable(sw_ws):
+        try:
+            sw_ws(ws_id, target_page=page_key)
+            return
+        except TypeError:
+            sw_ws(ws_id)
+    sw_pg = getattr(win, "switch_page", None)
+    if callable(sw_pg):
+        sw_pg(page_key)
+
+
+def _invoke_health_check(win: object) -> None:
+    for direct in ("run_health_check", "trigger_health_check", "health_check"):
+        fn = getattr(win, direct, None)
+        if callable(fn):
+            fn()
+            return
+    sw_pg = getattr(win, "switch_page", None)
+    if callable(sw_pg):
+        sw_pg("control")
+    pc = getattr(win, "page_control", None)
+    if pc is not None:
+        sel = getattr(pc, "select_tab", None)
+        if callable(sel):
+            sel("health")
+        for p_attr in ("_run_health_probe", "run_health_probe", "refresh_health_and_updates"):
+            p_fn = getattr(pc, p_attr, None)
+            if callable(p_fn):
+                p_fn()
+                return
+    host_obj = getattr(win, "host", None)
+    probe_fn = getattr(host_obj, "start_health_probe", None)
+    if callable(probe_fn):
+        probe_fn()
+
+
+def _invoke_diagnostics(win: object) -> None:
+    for direct in ("build_diagnostics", "trigger_diagnostics"):
+        fn = getattr(win, direct, None)
+        if callable(fn):
+            fn()
+            return
+    sw_pg = getattr(win, "switch_page", None)
+    if callable(sw_pg):
+        sw_pg("control")
+    pc = getattr(win, "page_control", None)
+    if pc is not None:
+        sel = getattr(pc, "select_tab", None)
+        if callable(sel):
+            sel("health")
+        for d_attr in ("_build_diagnostics", "build_diagnostics"):
+            d_fn = getattr(pc, d_attr, None)
+            if callable(d_fn):
+                d_fn()
+                return
+
+
+def _invoke_config_backup(win: object) -> None:
+    for direct in ("export_config_capsule", "export_config_backup", "backup_config"):
+        fn = getattr(win, direct, None)
+        if callable(fn):
+            fn()
+            return
+    sw_pg = getattr(win, "switch_page", None)
+    if callable(sw_pg):
+        sw_pg("control")
+    pc = getattr(win, "page_control", None)
+    if pc is not None:
+        sel = getattr(pc, "select_tab", None)
+        if callable(sel):
+            sel("health")
+        for b_attr in ("export_config_capsule", "_export_config_backup", "export_config_backup"):
+            b_fn = getattr(pc, b_attr, None)
+            if callable(b_fn):
+                b_fn()
+                return
+
+
+def _invoke_config_restore(win: object) -> None:
+    for direct in ("import_config_capsule", "import_config_backup", "restore_config"):
+        fn = getattr(win, direct, None)
+        if callable(fn):
+            fn()
+            return
+    sw_pg = getattr(win, "switch_page", None)
+    if callable(sw_pg):
+        sw_pg("control")
+    pc = getattr(win, "page_control", None)
+    if pc is not None:
+        sel = getattr(pc, "select_tab", None)
+        if callable(sel):
+            sel("health")
+        for r_attr in ("import_config_capsule", "_import_config_backup", "import_config_backup"):
+            r_fn = getattr(pc, r_attr, None)
+            if callable(r_fn):
+                r_fn()
+                return
+
+
+def build_default_window_commands(win: object) -> list[tuple[str, str, Callable[[], None]]]:
+    """Discover quick-jump commands on a host window using safe non-hydrating attribute checks."""
+    if win is None:
+        return []
+    cmds: list[tuple[str, str, Callable[[], None]]] = []
+
+    has_ws = callable(getattr(win, "switch_workspace", None))
+    has_pg = callable(getattr(win, "switch_page", None))
+
+    # 1. All 4 primary workspaces (影院 / 直播 / 音乐 / 采集)
+    if has_ws:
+        cmds.extend([
+            ("影院", "Ctrl+Shift+1", lambda w=win: _call_switch_workspace(w, "cinema")),
+            ("直播", "Ctrl+Shift+2", lambda w=win: _call_switch_workspace(w, "live")),
+            ("音乐", "Ctrl+Shift+3", lambda w=win: _call_switch_workspace(w, "music", target_page="music_discover")),
+            ("采集", "Ctrl+Shift+4", lambda w=win: _call_switch_workspace(w, "grab")),
+        ])
+
+    if has_ws or has_pg:
+        cmds.extend([
+            ("直播 · 源管理", "直播频道与源列表", lambda w=win: _jump_workspace_page(w, "live", "live_sources")),
+            ("影院 · 免登片源", "影视聚合源管理", lambda w=win: _jump_workspace_page(w, "cinema", "cinema_sources")),
+        ])
+
+    if has_pg:
+        cmds.append(("控制中心", "Ctrl+7", lambda w=win: w.switch_page("control")))
+
+    # 2. All 4 appearance themes (深色 / 午夜冷灰 / 浅色 / 暖纸)
+    theme_fn = (
+        getattr(win, "_apply_theme_pref", None)
+        or getattr(win, "apply_theme", None)
+        or getattr(win, "set_theme", None)
+    )
+    if callable(theme_fn):
+        cmds.extend([
+            ("主题 · 深色", "Obsidian", lambda fn=theme_fn: fn("obsidian")),
+            ("主题 · 午夜冷灰", "Midnight", lambda fn=theme_fn: fn("midnight")),
+            ("主题 · 浅色", "Alabaster", lambda fn=theme_fn: fn("alabaster")),
+            ("主题 · 暖纸", "Warm Paper", lambda fn=theme_fn: fn("paper")),
+        ])
+
+    # 3. Accounts & membership dialog
+    open_acc = getattr(win, "open_accounts", None)
+    if callable(open_acc):
+        cmds.append(("账号与会员", "登录和管理会员凭据", lambda fn=open_acc: fn()))
+
+    # 4. Health check & diagnostics (checked via getattr_static so lazy page_control is not hydrated eagerly)
+    has_health = any(
+        _has_static_attr(win, attr)
+        for attr in ("run_health_check", "trigger_health_check", "health_check", "page_control", "host")
+    )
+    if has_health:
+        cmds.append(("健康检测 · 探测平台连通", "控制中心 · 诊断与可用性", lambda w=win: _invoke_health_check(w)))
+
+    has_diag = any(
+        _has_static_attr(win, attr)
+        for attr in ("build_diagnostics", "trigger_diagnostics", "page_control")
+    )
+    if has_diag:
+        cmds.append(("诊断 · 生成脱敏诊断包", "控制中心 · 清理与健康", lambda w=win: _invoke_diagnostics(w)))
+
+    # 5. Config backup & restore
+    has_backup = any(
+        _has_static_attr(win, attr)
+        for attr in ("export_config_capsule", "export_config_backup", "backup_config", "page_control")
+    )
+    if has_backup:
+        cmds.append(("配置备份 · 导出备份包", "脱敏配置迁移与备份", lambda w=win: _invoke_config_backup(w)))
+
+    has_restore = any(
+        _has_static_attr(win, attr)
+        for attr in ("import_config_capsule", "import_config_backup", "restore_config", "page_control")
+    )
+    if has_restore:
+        cmds.append(("配置备份 · 恢复备份包", "从备份包导入恢复设置", lambda w=win: _invoke_config_restore(w)))
+
+    return cmds
+
+
+def _looks_like_action_window(obj: object) -> bool:
+    if obj is None:
+        return False
+    return any(
+        _has_static_attr(obj, attr)
+        for attr in (
+            "switch_workspace",
+            "_apply_theme_pref",
+            "apply_theme",
+            "set_theme",
+            "open_accounts",
+            "page_control",
+            "run_health_check",
+            "export_config_capsule",
+            "export_config_backup",
+            "import_config_capsule",
+            "import_config_backup",
+        )
+    )
+
+
+def _coerce_commands_provider(
+    commands: Callable[[], Sequence[CommandEntry]] | Sequence[CommandEntry] | None,
+) -> Callable[[], list[CommandEntry]]:
+    if commands is None:
+        return lambda: []
+    if callable(commands):
+        return lambda fn=commands: list(fn() or ())
+    snapshot = list(commands)
+    return lambda items=snapshot: list(items)
+
+
+class _CommandListHost(QWidget):
+    """Paints a Raycast-style smooth gliding highlight capsule behind the active command row."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._hi_rect = QRectF()
+
+    def set_highlight_target(self, target: QRectF, *, animate: bool = True) -> None:
+        if target.isEmpty():
+            self._hi_rect = QRectF()
+            self.update()
+            return
+        if not animate or self._hi_rect.isEmpty() or not motion_enabled(self):
+            self._hi_rect = QRectF(target)
+            self.update()
+            return
+        start = QRectF(self._hi_rect)
+
+        def _tick(v) -> None:
+            self._hi_rect = QRectF(v)
+            self.update()
+
+        animate_spring(self, "cmd_hi", start, QRectF(target), _tick, stiffness=460.0, damping=36.0)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if self._hi_rect.isEmpty():
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        sel = QColor(studio_theme.token("sel"))
+        p.setBrush(sel)
+        p.setPen(Qt.NoPen)
+        p.drawRoundedRect(self._hi_rect, 8.0, 8.0)
+        p.end()
+
+
+class GlobalCommandPalette(QFrame):
+    """Keyboard-first Ctrl/⌘+K command & semantic jump palette with fuzzy/alias search and MRU boost."""
+
+    def __init__(
+        self,
+        host: QWidget,
+        commands: Callable[[], Sequence[CommandEntry]] | Sequence[CommandEntry] | None = None,
+        *,
+        semantic_provider: Callable[[str], Sequence[CommandEntry]] | None = None,
+        platform: str | None = None,
+        enrich_from_window: bool | None = None,
+    ):
+        super().__init__(host)
+        self._raw_commands_arg = commands
+        self._commands_omitted = commands is None
+        self._commands_fn = _coerce_commands_provider(commands)
+        self._extra_commands: list[CommandEntry] = []
+        self._semantic_fn = semantic_provider
+        self._platform = platform
+        self._enrich_from_window = enrich_from_window
+        self._recent_labels: list[str] = []
+
+        from .widgets import _BackdropScrim, attach_elevation
+
+        self._scrim = _BackdropScrim(host)
+        self._scrim.clicked.connect(self.dismiss)
+        self.setObjectName("studioModalCard")
+        attach_elevation(self, blur=32, y_offset=10, alpha=125)
+
+        self._entries: list[tuple[str, str, Callable[[], None]]] = []
+        self._row_btns: list[QPushButton] = []
+        self._hint_labels: list[QLabel] = []
+        self._selected_idx: int = 0
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 12)
+        root.setSpacing(8)
+
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
+        self._input = QLineEdit(self)
+        self._input.setPlaceholderText("")
+        self._input.setAccessibleName("搜索命令")
+        self._input.addAction(studio_theme.icon("search", "muted", 14), QLineEdit.LeadingPosition)
+        self._input.textChanged.connect(self._rebuild)
+        self._input.installEventFilter(self)
+        close_btn = QPushButton("Esc", self)
+        close_btn.setProperty("tier", "ghost")
+        close_btn.clicked.connect(self.dismiss)
+        search_row.addWidget(self._input, 1)
+        search_row.addWidget(close_btn)
+        root.addLayout(search_row)
+
+        self._list_scroll = QScrollArea(self)
+        self._list_scroll.setWidgetResizable(True)
+        self._list_scroll.setFrameShape(QFrame.NoFrame)
+        self._list_scroll.setMaximumHeight(340)
+        self._list_wrap = _CommandListHost(self._list_scroll)
+        self._list_lay = QVBoxLayout(self._list_wrap)
+        self._list_lay.setContentsMargins(0, 0, 4, 0)
+        self._list_lay.setSpacing(3)
+        self._list_scroll.setWidget(self._list_wrap)
+        root.addWidget(self._list_scroll, 1)
+
+        foot_div = QFrame(self)
+        foot_div.setObjectName("studioDialogDivider")
+        foot_div.setFixedHeight(1)
+        root.addWidget(foot_div)
+
+        self._footer_lbl = QLabel(self._build_footer_text(), self)
+        self._footer_lbl.setProperty("role", "subtle")
+        self._footer_lbl.setContentsMargins(4, 2, 4, 0)
+        root.addWidget(self._footer_lbl)
+        self.hide()
+
+    def _effective_platform(self) -> str:
+        return sys.platform if self._platform is None else str(self._platform)
+
+    def _build_footer_text(self) -> str:
+        return format_shortcut_hint(_FOOTER_TEMPLATE, platform=self._effective_platform())
+
+    def _resolve_host_window(self) -> object | None:
+        parent = self.parentWidget()
+        candidates: list[object | None] = []
+        if parent is not None:
+            candidates.extend([parent, parent.parentWidget(), parent.window()])
+        for cand in candidates:
+            if _looks_like_action_window(cand):
+                return cand
+        return None
+
+    def _should_enrich_window(self, win: object | None) -> bool:
+        if win is None:
+            return False
+        if self._enrich_from_window is not None:
+            return bool(self._enrich_from_window)
+        if self._commands_omitted:
+            return True
+        bound_owner = getattr(self._raw_commands_arg, "__self__", None)
+        return bound_owner is not None and bound_owner is win
+
+    def set_commands(
+        self,
+        commands: Callable[[], Sequence[CommandEntry]] | Sequence[CommandEntry] | None,
+        *,
+        enrich_from_window: bool | None = False,
+    ) -> None:
+        """Replace registered command provider while maintaining live list refresh."""
+        self._raw_commands_arg = commands
+        self._commands_omitted = commands is None
+        self._commands_fn = _coerce_commands_provider(commands)
+        self._extra_commands.clear()
+        self._enrich_from_window = True if commands is None and enrich_from_window is False else enrich_from_window
+        if self.isVisible() or self._entries:
+            self._rebuild(self._input.text())
+
+    def register(
+        self,
+        label: str,
+        hint: str | CommandCallback = "",
+        callback: CommandCallback | None = None,
+        *,
+        shortcut: str = "",
+    ) -> None:
+        """Register or update a single command entry (supports `(label, hint, cb)` or `(label, cb)`)."""
+        if callable(hint) and callback is None:
+            cb = hint
+            hint_text = str(shortcut or "")
+        else:
+            cb = callback
+            hint_text = str(hint or shortcut or "")
+        if not callable(cb):
+            raise TypeError("Command callback must be callable")
+        norm_label = str(label or "").strip()
+        if not norm_label:
+            raise ValueError("Command label must not be empty")
+        entry: CommandEntry = (norm_label, hint_text, cb)
+        for idx, (existing_lbl, _h, _fn) in enumerate(self._extra_commands):
+            if existing_lbl == norm_label:
+                self._extra_commands[idx] = entry
+                break
+        else:
+            self._extra_commands.append(entry)
+        if self.isVisible() or self._entries:
+            self._rebuild(self._input.text())
+
+    @property
+    def recent_commands(self) -> tuple[str, ...]:
+        return tuple(self._recent_labels)
+
+    def record_recent(self, label: str) -> None:
+        norm = str(label or "").strip()
+        if not norm or norm.startswith(("@ ", "# ")):
+            return
+        if norm in self._recent_labels:
+            self._recent_labels.remove(norm)
+        self._recent_labels.insert(0, norm)
+        if len(self._recent_labels) > _MAX_RECENT_COMMANDS:
+            del self._recent_labels[_MAX_RECENT_COMMANDS:]
+
+    def clear_recent(self) -> None:
+        self._recent_labels.clear()
+
+    def _iter_all_commands(self) -> list[CommandEntry]:
+        merged: list[CommandEntry] = []
+        seen_labels: set[str] = set()
+        for label, hint, fn in self._commands_fn():
+            lbl = str(label or "")
+            merged.append((lbl, str(hint or ""), fn))
+            seen_labels.add(lbl)
+        for label, hint, fn in self._extra_commands:
+            lbl = str(label or "")
+            if lbl in seen_labels:
+                for i, (elbl, _eh, _efn) in enumerate(merged):
+                    if elbl == lbl:
+                        merged[i] = (lbl, str(hint or ""), fn)
+                        break
+            else:
+                merged.append((lbl, str(hint or ""), fn))
+                seen_labels.add(lbl)
+        win = self._resolve_host_window()
+        if self._should_enrich_window(win):
+            for label, hint, fn in build_default_window_commands(win):
+                if label not in seen_labels:
+                    merged.append((label, hint, fn))
+                    seen_labels.add(label)
+        return merged
+
+    def popup(self) -> None:
+        self._input.clear()
+        self._rebuild("")
+        self.place()
+        self._scrim.fade_in()
+        if motion_enabled(self.parentWidget()):
+            end_r = self.geometry()
+            start_r = QRect(end_r.x(), max(20, end_r.y() - 14), end_r.width(), end_r.height())
+            self.setGeometry(start_r)
+            self.show()
+            self.raise_()
+            animate_property(self, b"geometry", start_r, end_r, duration=190, curve=spring_curve(0.65))
+        else:
+            self.show()
+            self.raise_()
+        QTimer.singleShot(0, self, lambda: self._apply_selection_style(animate=False))
+        self._input.setFocus(Qt.ShortcutFocusReason)
+
+    def dismiss(self) -> None:
+        self._scrim.fade_out()
+        if motion_enabled(self) and self.isVisible():
+            cur = self.geometry()
+            end_r = QRect(cur.x(), max(16, cur.y() - 10), cur.width(), cur.height())
+            animate_property(
+                self,
+                b"geometry",
+                cur,
+                end_r,
+                duration=110,
+                curve=QEasingCurve.InCubic,
+                on_finished=self.hide,
+            )
+        else:
+            self.hide()
+
+    def place(self) -> None:
+        p = self.parentWidget()
+        if p is None:
+            return
+        self._scrim.setGeometry(0, 0, p.width(), p.height())
+        w = min(560, max(380, p.width() - 80))
+        self.adjustSize()
+        h = max(250, min(460, self.sizeHint().height()))
+        self.setGeometry((p.width() - w) // 2, 68, w, h)
+
+    def eventFilter(self, obj, ev) -> bool:  # noqa: N802
+        if ev.type() == QEvent.Enter and isinstance(obj, QPushButton):
+            ridx = obj.property("_cmd_idx")
+            if ridx is not None:
+                self._hover_row(int(ridx))
+        if obj is self._input and ev.type() == QEvent.KeyPress:
+            if self._handle_nav_key(ev.key()):
+                ev.accept()
+                return True
+        return super().eventFilter(obj, ev)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._handle_nav_key(event.key()):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _handle_nav_key(self, key: int) -> bool:
+        if key == Qt.Key_Down:
+            self._move_selection(1)
+            return True
+        if key == Qt.Key_Up:
+            self._move_selection(-1)
+            return True
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            self.activate_selected()
+            return True
+        if key == Qt.Key_Escape:
+            self.dismiss()
+            return True
+        return False
+
+    def _move_selection(self, delta: int) -> None:
+        if not self._entries:
+            return
+        self._selected_idx = (self._selected_idx + delta) % len(self._entries)
+        self._apply_selection_style()
+
+    def _activate_entry(self, label: str, fn: CommandCallback) -> None:
+        self.record_recent(label)
+        self.dismiss()
+        fn()
+
+    def activate_selected(self) -> bool:
+        if not self._entries or not (0 <= self._selected_idx < len(self._entries)):
+            return False
+        lbl, _hint, fn = self._entries[self._selected_idx]
+        self._activate_entry(lbl, fn)
+        return True
+
+    def _apply_selection_style(self, *, animate: bool = True) -> None:
+        try:
+            if 0 <= self._selected_idx < len(self._row_btns):
+                btn = self._row_btns[self._selected_idx]
+                if hasattr(self, "_list_scroll"):
+                    self._list_scroll.ensureWidgetVisible(btn, 0, 12)
+                geo = QRectF(btn.geometry())
+                if geo.width() > 2 and geo.height() > 2:
+                    self._list_wrap.set_highlight_target(geo, animate=animate)
+            else:
+                self._list_wrap.set_highlight_target(QRectF(), animate=False)
+        except RuntimeError:
+            return
+
+    def _hover_row(self, idx: int) -> None:
+        if 0 <= idx < len(self._row_btns) and idx != self._selected_idx:
+            self._selected_idx = idx
+            self._apply_selection_style(animate=True)
+
+    def _recency_boost(self, label: str) -> tuple[int, int]:
+        """Return (score_bonus, mru_rank) where lower mru_rank means more recently used."""
+        try:
+            rank = self._recent_labels.index(label)
+        except ValueError:
+            return (0, _MAX_RECENT_COMMANDS + 1)
+        return (max(8, 30 - rank * 3), rank)
+
+    def _collect_entries(self, raw_query: str) -> list[tuple[str, str, Callable[[], None]]]:
+        plat = self._effective_platform()
+        raw = (raw_query or "").strip()
+        prefix = raw[0] if raw[:1] in (">", "@", "#", "!", "?") else ""
+
+        if prefix in ("@", "#", "!", "?") and callable(self._semantic_fn):
+            direct_sem = list(self._semantic_fn(raw) or ())
+            if not direct_sem and len(raw) > 1:
+                sub_term = raw[1:].strip()
+                pool = list(self._semantic_fn(prefix) or ())
+                scored_sem: list[tuple[int, int, CommandEntry]] = []
+                for idx, (lbl, hint, fn) in enumerate(pool):
+                    sc = score_command_match(sub_term, lbl, hint, platform=plat)
+                    if sc > 0:
+                        scored_sem.append((sc, idx, (lbl, hint, fn)))
+                scored_sem.sort(key=lambda item: (-item[0], item[1]))
+                direct_sem = [item[2] for item in scored_sem]
+            return [
+                (str(lbl), format_shortcut_hint(str(hint or ""), platform=plat), fn)
+                for lbl, hint, fn in direct_sem[:_MAX_VISIBLE_ENTRIES]
+            ]
+
+        cmd_term = (raw[1:] if prefix == ">" else raw).strip()
+        all_cmds = self._iter_all_commands()
+        items: list[tuple[str, str, Callable[[], None]]] = []
+
+        if not cmd_term:
+            # Empty query: promote recently executed commands to top in MRU order, preserving base order after.
+            ordered = sorted(
+                enumerate(all_cmds),
+                key=lambda pair: (self._recency_boost(pair[1][0])[1], pair[0]),
+            )
+            for _idx, (label, hint, fn) in ordered:
+                items.append((label, format_shortcut_hint(hint, platform=plat), fn))  # type: ignore[arg-type]
+        else:
+            scored: list[tuple[int, int, int, CommandEntry]] = []
+            for idx, (label, hint, fn) in enumerate(all_cmds):
+                base_sc = score_command_match(cmd_term, label, hint, platform=plat)
+                if base_sc <= 0:
+                    continue
+                bonus, mru_rank = self._recency_boost(label)
+                scored.append((base_sc + bonus, mru_rank, idx, (label, hint, fn)))
+            scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+            for _sc, _rank, _idx, (label, hint, fn) in scored:
+                items.append((label, format_shortcut_hint(hint, platform=plat), fn))  # type: ignore[arg-type]
+
+        if not prefix and raw and callable(self._semantic_fn):
+            sem_matches = list(self._semantic_fn(raw) or ())
+            for lbl, hint, fn in sem_matches:
+                items.append((str(lbl), format_shortcut_hint(str(hint or ""), platform=plat), fn))  # type: ignore[arg-type]
+
+        return items[:_MAX_VISIBLE_ENTRIES]
+
+    def _style_shortcut_pill(self, pill_lbl: QLabel) -> None:
+        pill_lbl.setObjectName("studioShortcutPill")
+        pill_lbl.setFont(mono_font(8.5))
+        bg = studio_theme.token("card2")
+        bd = studio_theme.token("qss_border")
+        fg = studio_theme.token("muted")
+        pill_lbl.setStyleSheet(
+            f"QLabel#studioShortcutPill {{ background: {bg}; border: 1px solid {bd}; "
+            f"color: {fg}; border-radius: 6px; padding: 1px 6px; }}"
+        )
+
+    def _rebuild(self, query: str) -> None:
+        self._footer_lbl.setText(self._build_footer_text())
+        while self._list_lay.count():
+            it = self._list_lay.takeAt(0)
+            if it.widget() is not None:
+                it.widget().deleteLater()
+        self._entries.clear()
+        self._row_btns.clear()
+        self._hint_labels.clear()
+        matched = self._collect_entries(query)
+        for row_idx, (label, hint, fn) in enumerate(matched):
+            self._entries.append((label, hint, fn))
+            btn = QPushButton(self._list_wrap)
+            btn.setProperty("tier", "ghost")
+            btn.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 8px; }")
+            btn.setCursor(Qt.PointingHandCursor)
+            lay = QHBoxLayout(btn)
+            lay.setContentsMargins(10, 6, 10, 6)
+            lbl = QLabel(label, btn)
+            ht = QLabel(hint, btn)
+            ht.setProperty("role", "muted")
+            if _is_shortcut_badge(hint):
+                self._style_shortcut_pill(ht)
+            lay.addWidget(lbl)
+            lay.addStretch(1)
+            lay.addWidget(ht)
+            btn.setMinimumHeight(34)
+            btn.clicked.connect(lambda _c=False, lb=label, cb=fn: self._activate_entry(lb, cb))
+            btn.installEventFilter(self)
+            btn.setProperty("_cmd_idx", row_idx)
+            btn.setProperty("_cmd_hint", hint)
+            self._list_lay.addWidget(btn)
+            self._row_btns.append(btn)
+            self._hint_labels.append(ht)
+        self._list_lay.addStretch(1)
+        self._selected_idx = 0
+        if not self._entries:
+            empty = QLabel("没有匹配的命令或检索项", self._list_wrap)
+            empty.setProperty("role", "muted")
+            empty.setContentsMargins(10, 10, 10, 10)
+            self._list_lay.insertWidget(0, empty)
+            self._list_wrap.set_highlight_target(QRectF(), animate=False)
+        else:
+            QTimer.singleShot(0, self, lambda: self._apply_selection_style(animate=False))
+        self.place()

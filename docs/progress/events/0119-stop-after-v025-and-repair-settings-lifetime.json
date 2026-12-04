@@ -1,0 +1,28 @@
+{
+  "id": "0119-stop-after-v025-and-repair-settings-lifetime",
+  "title": "目标收束至 v0.25；v0.24 完整源码通过后定位并修复设置窗口保留",
+  "at": "2026-11-13T13:02:43.208366+00:00",
+  "status": "v024_lifetime_repaired_second_full_candidate_next_stop_after_v025",
+  "summary": "最新用户指令为“跑完0.25收尾停止”，v0.26–v0.30不再自动执行。v0.24 冻结 2202f62 的完整源码为7359P/67skip/2原TAIL；过程中观察到主题重应用性能回归，正常Qt对照证实临时设置窗口被新增闭包保留。一行连接修复及新增回归已集成，当前修后定向583P/4编译专用源码skip；将重新冻结完整门禁。",
+  "changes": [
+    "长期偏好继续为最多64项独立结果、使用可用并行席位；每版都有桌面便携测试ZIP、校验说明和最新版快捷方式读回。当前执行上限改为v0.25。current-user-scope.json成为交接生成的明确目标输入，旧路线保留为历史。",
+    "SettingsDialog.finished原lambda强引用self。5轮show/close/drop+GC/DeferredDelete仍保留5个窗口和5115个自有控件，主题切换逐步上升。一行改为bound method，原_close_platform_support行为保留，同一正常Qt原oracle5轮全回收、5个weakref全dead。真实主窗口原已有exec后deleteLater，未把parentless探针扩大为用户主路径已泄漏的声明。",
+    "新增原生对象与关闭清理回归先在8e35426真实1F：finished/binding/controller清理已完成但owner仍存活。唯一产品修复提交202199a在主树cherry为d49799a，所有原回归断言保留。",
+    "通用桌面放置工具的真实中文快捷方式测试两次失败。诊断证实ASCII JSON正确恢复UTF16，WScript接口在Save前把中文FullName改成问号，系统ACP为932。v3采用IShellLinkW/IPersistFile，原ZIP/复用/新目录/句柄守卫保留，原27项Temp隔离检查全过；没有因此声称真实桌面放置已执行。",
+    "v0.25独立7513076已含限流债务与TAIL修复：不新增真实请求、不绕过限流/账号保护，保原strict标记到实际XPASS证据产生。总限速、同优先级平台公平和长等让位正在另一独立树开发，当前不将草案称为可交付。"
+  ],
+  "validation": [
+    "原2202f62完整7428=6824F+604T，F6760P/62skip/2TAIL/343.78s，T599P/5skip/1711.86s；180秒case与1800秒阶段、restart0均未放宽。源码707文件、17当装锁定依赖、12个实际pytest进程/逐节点所有阶段及空trace由独立审计42368957重算。",
+    "完整联合记录原SHA1ba8605b；原63skip身份和两个strictTAIL不变，仅增加四个预声明编译专用source setup skip。原7268节点与分区全部保留，新增160；这份完整通过仍只绑定2202，不作为之后修后源的完整通过。",
+    "control-a子Qt真实5个oracle失败，但启动器把venv launcher和实际Qt PID强制相等而自拒，原件保留。v2只补实际parent_pid元数据及正确lineage校验，全部oracle/guard/正常Qt流程不变。control-b为Qt25868/launcher24968正常exit1、5次失败；bound-c为Qt54640/launcher63036正常exit0、全部回收，原Popen句柄只指launcher。",
+    "control/bound两物理树raw唯一Settings一行差；独立报告a92e6e98核对所有原件、22个进程回执、707/17及42个control/main仅EOL差。未声称OS完整沙箱、活跃support/controller、冻结程序或完整性能阈值已验收。",
+    "修后d497定向23模块实际583P/4skip/1既有弃用警告，105.61s（outer106.39），source/HEAD/deps稳定，包含新增原1F回归。原始stdout、master与辅助进程/图片SHA索引已保存。",
+    "v0.25实际6个新TAIL runner全部P/2.09s；两原strict例真实XPASS(strict)按原策略2F/exit1/0.88s。旧125函数展开200节点全部P/50.79s、空trace、709/17稳定；未迁移strict或改原断言。限速四新+六旧此前实际10P。",
+    "复制到仓库的本轮JSON只做明确CRLF→LF行尾转换或逐字复制，每个原始SHA与归档SHA均记录在v024-full-gates-lifetime-and-scope.json，不把二者混同。"
+  ],
+  "remaining": [
+    "将当前707文件重新收集、独立核对并执行完整F/T；观察原主题重应用成本，同时保原预算和旧skip/TAIL身份。通过后归档、full/lite构建、原17+80与新4真实冻结内核验收、ZIP独立核对和桌面交付/完整断点。",
+    "v0.25独立集成树d5f0dfe前移了Settings修复及回归，后端与GUI按真实DTO集成总带宽/公平/让位；须真实红绿、混合引擎与异常进程回收、完整源码/编译/桌面便携测试包验收，再保存最终恢复点。",
+    "v0.25完成后停止，v0.26–v0.30延后。历史小数带宽、吞吐、RSS及未知旧T7原因按实际证据披露，不因本轮新增功能改称已达标。"
+  ]
+}

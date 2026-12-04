@@ -1,0 +1,25 @@
+{
+  "id": "0134-v026-second-repair-round-frozen-components",
+  "title": "全部原失败复测通过，补实质长目录修复并准备第二轮冻结",
+  "at": "2026-11-14T13:53:10.174076+09:00",
+  "status": "组件修复完成，尚未执行新根源码完整F/T",
+  "summary": "12个原失败由v3深artifact根诱发（旧legacy1+更新器4+引擎7），v4不改6个隔离profile而恢复专用短Temp根，原测试均通过。其余mixin/可见场景/通知也各自复测通过；真实长用户目录错位置问题独立完成产品修复。33个新模块实际按6F/27T声明，所有writer已停，下一步锁定新实际HEAD跑完整回归。",
+  "changes": [
+    "mixin11重复包装合回原owner、批次恢复支持无scheduler合法consumer且保所有modal后owner检查；新增4个真实owner变更边界。",
+    "4项旧UI测试仅局部进入Downloads保原可见场景，原所有断言与14/13/8行数目标均通过，默认Capture/隐藏表不动画及快捷键隔离新合同也通过。",
+    "YtdlRunner固定目录移到paths.home，动态Bili/通用站点只求metadata目录组件，文件名120限额不再截真实保存根；保constructor字节pin、已删记录与字幕合同。",
+    "补Windows %%/$/单引号字面路径，真实初6失败及审计3失败后最终101项全部通过；新T模块8项。",
+    "首轮失败F及两collect等128文件已逐Gitblob/raw核对入库；第二轮5份主报告原字节另附round2-summary，不将外部paths伪装成已重定位。"
+  ],
+  "validation": [
+    "Updater4P、旧engine7P、旧longfolder1P均在未改产品对应冻结源的v4下通过，不声称产品SyntaxError被修复。",
+    "Mixin47P、workspace16P、bulk58P、新长根组101P均0skip/0xf；源/17METADATA与owned原进程清理证据前后不变，属于组件不是root全量。",
+    "最终长根组SHA8da59848809a2a89bb2303613a6db8f9d5275da1447e951397af18597e03e32d，主报告388e1c6a62584992e80c01bab3e813941071467cf005afe37a05a08fb2a8af36；独立最终review无明确P1/P2。",
+    "主协调对86个本轮非vendor Python变更文件AST/ruff均通过；完整旧conftest AST除新V026声明与union外不变，33module missing/stale/overlap为空。"
+  ],
+  "remaining": [
+    "取此轮所有提交后的实际cleanHEAD，重新同immutable v4 all/F/T收集，再F10→T0；不能拼接不同组件HEAD冒称完整通过。",
+    "实际source/joint通过后用新acceptedHEAD重新准备源码归档/绑定native13blob，随后build/旧17/80/4+新18编译验收。",
+    "最终8件发行、桌面4件及快捷方式readback、12件恢复断点与停止于v0.26尚待实际完成。"
+  ]
+}

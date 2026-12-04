@@ -1,0 +1,19 @@
+{
+  "id": "0017-functional-d-green-serial-b-started",
+  "title": "功能D完整成功并逐项对账，串行B开始",
+  "at": "2026-11-12T15:58:51Z",
+  "status": "新源码首个功能阶段通过，timing-B运行中",
+  "summary": "功能D实际6128 passed、62 skipped、6 xfailed、6 warnings／294.02秒，外层exit0。产品/测试/工具及17项依赖前后不变，继续保持冻结。",
+  "changes": [
+    "没有新产品或测试修改；session43736已根据D成功结果自动启动串行B，后续E功能/C串行仍须前步成功才启动。"
+  ],
+  "validation": [
+    "10worker collection完全一致且等于最新选择证明的6196项；每项都有teardown，failed0；所有worker和master均session_finish0及unconfigure。",
+    "所有trace实际读取为空；外层294.469秒，无超时、无source/dependency变化。结构化汇总evidence/v018-functional-d-summary.json。",
+    "原始日志与native输出保留Temp/og/v018-release-functional-d，timing-B已实际启动于新目录v018-release-timing-b。"
+  ],
+  "remaining": [
+    "等待串行B完成，随后E功能/C串行完整重复；当前还不能称两轮通过。",
+    "发布构建/原生与GUI烟测、性能/容量/带宽、100批浸泡、正式文档与提交仍未完成。0.19保持仅规划。"
+  ]
+}

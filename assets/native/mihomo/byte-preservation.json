@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "source": "Pre-normalization raw WIP snapshot; baseline fb560c351cb631658dd481609081a1b88369aeb2",
+  "purpose": "Restore hash-pinned source and license bytes. Narrow -text attributes preserve upstream EOL and whitespace; normalization is not a source edit.",
+  "files": [
+    {
+      "path": "cozone/_vendor/__init__.py",
+      "raw_original_sha256": "f9c33a46179902e04897a50a44a3faf3b8bb28954abddd1276c923384b37dd86",
+      "baseline_normalized_sha256": "0b1b047ebbd78d489387cf87b4e1b62fbb22740eeeb20be564b2d444e64464c9",
+      "canonical_crlf_to_lf_equal": true,
+      "raw_crlf_count": 1,
+      "baseline_crlf_count": 0
+    },
+    {
+      "path": "cozone/_vendor/Nayuki-LICENSE",
+      "raw_original_sha256": "14fa8f193d149dfa87959613c178b097c83e410088ed92b1e8ab54358fc6c53f",
+      "baseline_normalized_sha256": "80bf150318bd449e23e1308ca3aef0910ced55a2523779f92d709da16023cee6",
+      "canonical_crlf_to_lf_equal": true,
+      "raw_crlf_count": 23,
+      "baseline_crlf_count": 0
+    },
+    {
+      "path": "cozone/_vendor/SOURCES.json",
+      "raw_original_sha256": "e9350a61611108da225cb981beec9e04dc91ae21c970b1962349e4a96aee7502",
+      "baseline_normalized_sha256": "d49ab46addb2d9d3f8437cdf598c843f0255438b92906721c1fb50bff125faad",
+      "canonical_crlf_to_lf_equal": true,
+      "raw_crlf_count": 48,
+      "baseline_crlf_count": 0
+    },
+    {
+      "path": "assets/native/mihomo/dependency-lock.json",
+      "raw_original_sha256": "af3c4dc0b7bfcf8e41cee0704039e71f1219afef65983834112124557d233479",
+      "baseline_normalized_sha256": "d913d9907a3b9dedbe97cddc63259b8ef21172acd6d8701f887fd5c977b46367",
+      "canonical_crlf_to_lf_equal": true,
+      "raw_crlf_count": 2498,
+      "baseline_crlf_count": 0
+    }
+  ]
+}

@@ -1,0 +1,604 @@
+{
+  "scope": "Source integration and offscreen GUI; positive Shell calls use FakeAPI/observers. Actual DLL bindings only; no Explorer action.",
+  "rounds": [
+    {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-stale-folder-dispatch-red-01",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_result_reveal_ui.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-stale-folder-dispatch-red-01\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 15664,
+        "exit_code": 1,
+        "seconds": 1.6559999999881256,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "nodes": 2,
+      "outcomes": {
+        "failed": 2
+      },
+      "all_stages_complete": true,
+      "empty_native_trace": true,
+      "worker_sha256": "bec0cb7082c1a26d3f8e65b3fc36f6ac91e9a23f65ac2ce05224029bbcc1bd14",
+      "log_sha256": "6fc700f027a1da76c2c4b38f6276bbb915e99b1b67ccf8131a1eac82ab30c998"
+    },
+    {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-safe-reveal-initial-01",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_result_reveal.py",
+          "tests/test_v021_result_reveal_process.py",
+          "tests/test_v021_result_reveal_controller.py",
+          "tests/test_v021_result_reveal_ui.py",
+          "tests/test_v021_result_ui.py",
+          "tests/test_v021_result_e2e.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-safe-reveal-initial-01\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 30652,
+        "exit_code": 0,
+        "seconds": 19.735000000000582,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "nodes": 122,
+      "outcomes": {
+        "passed": 122
+      },
+      "all_stages_complete": true,
+      "empty_native_trace": true,
+      "worker_sha256": "193012db7dd750a613208c62ecd8db8fc1be61a9896913b5ec5420a96683b4fd",
+      "log_sha256": "a9a86e02c4fc5898cb53d1761ecd157c605aaaa9f4332866eb55e19d46dab99d"
+    },
+    {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-safe-reveal-integration-02",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_result_reveal.py",
+          "tests/test_v021_result_reveal_process.py",
+          "tests/test_v021_result_reveal_controller.py",
+          "tests/test_v021_result_reveal_ui.py",
+          "tests/test_v021_result_ui.py",
+          "tests/test_v021_result_e2e.py",
+          "tests/test_v021_result_probe.py",
+          "tests/test_v021_result_probe_process.py",
+          "tests/test_v021_result_probe_controller.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-safe-reveal-integration-02\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 23000,
+        "exit_code": 0,
+        "seconds": 24.093999999997322,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "nodes": 172,
+      "outcomes": {
+        "passed": 172
+      },
+      "all_stages_complete": true,
+      "empty_native_trace": true,
+      "worker_sha256": "4746fb4e045148a7b901ff56351203ecdd0fe34268cdf2601498e9623cc064b7",
+      "log_sha256": "f954c96629a79c802752e2d2eb11e72443523e5860c5b7bea27246514c442641"
+    },
+    {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_result_visual.py",
+          "tests/test_v021_result_ui.py",
+          "tests/test_v021_result_reveal_ui.py",
+          "tests/test_v016_g1_layout.py::test_visible_task_rows",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 46468,
+        "exit_code": 0,
+        "seconds": 7.421999999991385,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "nodes": 23,
+      "outcomes": {
+        "passed": 23
+      },
+      "all_stages_complete": true,
+      "empty_native_trace": true,
+      "worker_sha256": "f91b3200b25664a3c5f031dc4810ed2fbc46c3750320cfd6fe6455184df9365b",
+      "log_sha256": "abdf7575e21838f2983a83e22ebf62c2f90193b826cd5a39cc39d1844c91ae0b"
+    },
+    {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_result_visual.py",
+          "tests/test_v021_result_ui.py",
+          "tests/test_v021_result_reveal_ui.py",
+          "tests/test_v016_g1_layout.py::test_visible_task_rows",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 51544,
+        "exit_code": 0,
+        "seconds": 7.687999999994645,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "nodes": 23,
+      "outcomes": {
+        "passed": 23
+      },
+      "all_stages_complete": true,
+      "empty_native_trace": true,
+      "worker_sha256": "5ac7587a6bf5bc14986ad4966a94634fd72d68fe23ca06c232075ab0851ae3b0",
+      "log_sha256": "1c57cf8fe4e8a567e2eaf2deae517e7d1999b15697fae01a643259489a480a58"
+    }
+  ],
+  "images": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-dark-dpr1-empty.png",
+      "sha256": "aa6971bcf2810b653c7d74cccf179e1cfdf6ad9d3527a7c7d6ce163025867c88",
+      "physical": [
+        720,
+        480
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-dark-dpr1-main.png",
+      "sha256": "f882296fd39c0cc9639a769baf802f0a5d48127c4f5b87573cdf5f6d940bcd67",
+      "physical": [
+        1000,
+        480
+      ],
+      "logical": [
+        1000,
+        480
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-dark-dpr1-narrow-stale.png",
+      "sha256": "a31e8e2db75fb4457b9fc1e74d29edc8f66a869e5cda3d49642c88cefecf0302",
+      "physical": [
+        420,
+        480
+      ],
+      "logical": [
+        420,
+        480
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-dark-dpr1-native-pending.png",
+      "sha256": "e7cca9e0b5377815e3e5dcb3edb5dc64955bb788ec80694bec3b55ff7bc49896",
+      "physical": [
+        720,
+        480
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-dark-dpr1-native-timeout.png",
+      "sha256": "ab045a355dafe00f75521914ab6a88604ebae4667a8af748590ef2d1649ada3d",
+      "physical": [
+        720,
+        480
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-dark-dpr1-operations.png",
+      "sha256": "8f1b40d4b227f1df03a119ebcf6115c02aa993386a79dff5e0e437bdb0f0a921",
+      "physical": [
+        820,
+        260
+      ],
+      "logical": [
+        820,
+        260
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-dark-dpr1-results.png",
+      "sha256": "b03fbf46204fbfdba9dea88dd6a145f16a0fc8e7c34cc76e14f1f0b06760bded",
+      "physical": [
+        720,
+        480
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-light-dpr1-empty.png",
+      "sha256": "55b597d087539aeeea7cc75d32ed2ef7f9f3def2868ade42614f1881c3c24370",
+      "physical": [
+        720,
+        480
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-light-dpr1-main.png",
+      "sha256": "c0fb2af695bdf3fbae20ebc52c295e1ddb24abd8e19de9027660d57ee855114c",
+      "physical": [
+        1000,
+        480
+      ],
+      "logical": [
+        1000,
+        480
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-light-dpr1-narrow-stale.png",
+      "sha256": "5e708e77fa3a81ee5ec8bb5bf400f2fa6353b4827723b8877b4222955ec67e6f",
+      "physical": [
+        420,
+        480
+      ],
+      "logical": [
+        420,
+        480
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-light-dpr1-native-pending.png",
+      "sha256": "d6d40ea00e0828032c575f95bc41c8251563f0e9d2bc3ae429860e0af6695165",
+      "physical": [
+        720,
+        480
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-light-dpr1-native-timeout.png",
+      "sha256": "33dcfa07e3a066720d289d7a0f4cf54460b4007c85d6ddb78a2b224fc1871fa0",
+      "physical": [
+        720,
+        480
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-light-dpr1-operations.png",
+      "sha256": "491749d6e1cc54fa5279ffacceac197c425cc01803e83544a5e4bd9f59a0d258",
+      "physical": [
+        820,
+        260
+      ],
+      "logical": [
+        820,
+        260
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr1-01\\runtime\\v021-light-dpr1-results.png",
+      "sha256": "c3298607958945745a0692b03f1b5bb650b804ed8215d23d54965454564aa2b9",
+      "physical": [
+        720,
+        480
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-dark-dpr1.5-empty.png",
+      "sha256": "3b015d4ebff00a2228c2c23c3ca48d517711140d86cbfb16c7dfdfd5e69d2eab",
+      "physical": [
+        1080,
+        720
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-dark-dpr1.5-main.png",
+      "sha256": "9b83f66bda60ed9150eb49247a69a6f6235a150aba3569c8674715ec5bbad926",
+      "physical": [
+        1500,
+        720
+      ],
+      "logical": [
+        1000,
+        480
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-dark-dpr1.5-narrow-stale.png",
+      "sha256": "1abedc40f3c9b1758899a6c2bf8004234488160d79b5f7018c94afd21388369a",
+      "physical": [
+        630,
+        720
+      ],
+      "logical": [
+        420,
+        480
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-dark-dpr1.5-native-pending.png",
+      "sha256": "936d27f74ed608cf3fca37a6d6f91fed3ba520de4ca9f5652f3dbb4a0deca917",
+      "physical": [
+        1080,
+        720
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-dark-dpr1.5-native-timeout.png",
+      "sha256": "20e24570261eead79beefcf58a04cd45c14a6b679f063d7329da7c11d1780ad8",
+      "physical": [
+        1080,
+        720
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-dark-dpr1.5-operations.png",
+      "sha256": "22f5db1bba70342530f0e88dba707238ce24be8a6cea5c7aa78efeeb798ee832",
+      "physical": [
+        1230,
+        390
+      ],
+      "logical": [
+        820,
+        260
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-dark-dpr1.5-results.png",
+      "sha256": "4164c21bc3e7aa95ad5eeca1f196ec309bde78f35acb50eef989c98818ab5777",
+      "physical": [
+        1080,
+        720
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-light-dpr1.5-empty.png",
+      "sha256": "218c2a7821647cd5f0c63216d3865bd1910b33bc7baa5880ef5204e7a2ebe49a",
+      "physical": [
+        1080,
+        720
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-light-dpr1.5-main.png",
+      "sha256": "743c425a1790ad49e977653ee7e1747552ec8bdee7a76654705d77dba2ba75d7",
+      "physical": [
+        1500,
+        720
+      ],
+      "logical": [
+        1000,
+        480
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-light-dpr1.5-narrow-stale.png",
+      "sha256": "0cb83c47d8e201ac683a6360100a67863897de87549ed3b999ef65843981c0ef",
+      "physical": [
+        630,
+        720
+      ],
+      "logical": [
+        420,
+        480
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-light-dpr1.5-native-pending.png",
+      "sha256": "598a2e88112a8b095b43cf003d73133fd3fcab4c4b9a416801e8f325a10e58e8",
+      "physical": [
+        1080,
+        720
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-light-dpr1.5-native-timeout.png",
+      "sha256": "7ee9763ed476a97c202ffcb37df35cbd4385421bc192b26e78448fc0acbabb31",
+      "physical": [
+        1080,
+        720
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-light-dpr1.5-operations.png",
+      "sha256": "a07d35fc1aa73f743dd0e7054e873dfe9f56b0db17fd6c5d79753052bd862fd3",
+      "physical": [
+        1230,
+        390
+      ],
+      "logical": [
+        820,
+        260
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-reveal-visual-dpr15-01\\runtime\\v021-light-dpr1.5-results.png",
+      "sha256": "8ef4f2cd4ad4de8795e755d91cf7cb1a8c99252e294852d93d6f5f0bd2f7d5b8",
+      "physical": [
+        1080,
+        720
+      ],
+      "logical": [
+        720,
+        480
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    }
+  ],
+  "official_sources": [
+    "https://doc.qt.io/qt-6/qdesktopservices.html",
+    "https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shopenfolderandselectitems",
+    "https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shparsedisplayname",
+    "https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex"
+  ]
+}

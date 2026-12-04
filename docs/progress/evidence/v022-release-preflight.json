@@ -1,0 +1,124 @@
+{
+  "status": "all_release_inputs_verified_not_installed",
+  "source_commit": "98443c948217ff8b99e15c41c70a9de012b603c4",
+  "source_gates_head": "d965d6c3c1b5cb5415676f696818f56d912bcaec",
+  "source_map_sha256": "8c51d1653d481581ba8b4a3e024a40c4f7819af157dcbaaa05f448a7d33db63d",
+  "zip_checks": {
+    "full": {
+      "status": "all_zip_files_match_built_and_current_tree",
+      "crc32_checked": true,
+      "files": 170,
+      "uncompressed_bytes": 570261284,
+      "archive": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\release\\OmniGrab-win64-v0.22.0.zip",
+        "bytes": 239835442,
+        "sha256": "1e4a3a7869b6536401b588d3f47250fa5d025d7bb0a6e842f8dd28e018c3d1f3"
+      }
+    },
+    "lite": {
+      "status": "all_zip_files_match_built_and_current_tree",
+      "crc32_checked": true,
+      "files": 136,
+      "uncompressed_bytes": 306343120,
+      "archive": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\release\\OmniGrab-win64-lite-v0.22.0.zip",
+        "bytes": 130076744,
+        "sha256": "7b29c0cc04b951188da3ffc1c1a3bff5bf61c18dcefc14b48b29426d81266b8f"
+      }
+    }
+  },
+  "evidence": {
+    "source_gates": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-complete-frozen-d965d6c.json",
+      "bytes": 44263,
+      "sha256": "8051dfb3746dff6ab9a5422d9c3b4c0b6aee3f5d368beb71c7d234628be74032"
+    },
+    "source_archive": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-clean-source-independent-98443c9-b.json",
+      "bytes": 12306,
+      "sha256": "97afd9bff5d2b120eea83f92b41fb504f00f64b137db3f07f358bad9dda084e4"
+    },
+    "build": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\launcher-evidence\\result.json",
+      "bytes": 63782,
+      "sha256": "6a855a6b7d2fe119a099a6dadbe5ab759eb13a9bf4981eae44d2465fb697ec86"
+    },
+    "native_gui": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-native-gui-98443c9-a\\result.json",
+      "bytes": 27205,
+      "sha256": "2e323386041e8b5e1f4e05309f2937fbcfdf6631879d31e812262b8595ff36b5"
+    },
+    "frozen_smoke": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-frozen-smoke-98443c9-a\\result.json",
+      "bytes": 7392,
+      "sha256": "3b18f62fc2e2a2ce2e560176b7df276ceddfafbc72b08eb73a87d7a920f154f7"
+    },
+    "helper": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-frozen-helper-98443c9-a\\result.json",
+      "bytes": 31785,
+      "sha256": "e3eb68b0f94053e6e1d649476f0896c075f90a930c3783dc971a306c5e0a9486"
+    },
+    "metadata_helper": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-frozen-result-helper-98443c9-a\\result.json",
+      "bytes": 88621,
+      "sha256": "ea7532c1a0aa6d37f807d175818cb4829758870ad45283c036f94d9818655ae5"
+    },
+    "reveal_helper": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-frozen-reveal-helper-98443c9-a\\result.json",
+      "bytes": 133655,
+      "sha256": "f0927f6fc7c8a0d77c244c7292394ee130a7c94edb2b9198e76b0a8c9feb703b"
+    }
+  },
+  "source_zip": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-clean-98443c9-a\\src.zip",
+    "bytes": 30734452,
+    "sha256": "e43f51173b12336981cb89e9dad51c47b8a25e9150a118207923af8115af0ef8"
+  },
+  "source_manifest": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-clean-98443c9-a\\manifest.json",
+    "bytes": 869147,
+    "sha256": "dcdac83625c041aa782409b1b66e0dc04430584b15a7ca7320cc78b87b002235"
+  },
+  "scope": "Offline temporary profiles and loopback; GUI uses offscreen QPA. Volume and metadata helper checks preserve scope; reveal checks are rejection/unchecked and bindings-only, not real Explorer success.",
+  "source_suite": {
+    "total": 7173,
+    "passed": 7108,
+    "skipped": 63,
+    "known_xfailed": 2
+  },
+  "doc_only_diff": {
+    "from_commit": "d965d6c3c1b5cb5415676f696818f56d912bcaec",
+    "to_commit": "98443c948217ff8b99e15c41c70a9de012b603c4",
+    "files": [
+      "README.md",
+      "docs/notes/v0.22-变更笔记.md",
+      "docs/progress/events/0102-v022-final3-exact-refreeze-and-full-rerun.json",
+      "docs/progress/events/0103-v022-complete-source-gates-verified.json",
+      "docs/progress/evidence/v022-bt-diagnostics-summary.json",
+      "docs/progress/evidence/v022-collection-summary.json",
+      "docs/progress/evidence/v022-complete-source-gates.json",
+      "docs/progress/v019-v030-roadmap.md",
+      "docs/progress/v022-integration.md",
+      "交接文件.md"
+    ],
+    "count": 10,
+    "name_list_sha256": "4ceef78acfae32b25c1fd691a73f72f3069be04b00198165e7ff3d014cd7da85",
+    "method": "actual git diff --no-renames --name-only; validated paths excluded; README/docs/root handoff allowlist"
+  },
+  "readme_provenance": {
+    "commit": "98443c948217ff8b99e15c41c70a9de012b603c4",
+    "git_blob": "141969b14702e01a217c3cf418e722529f5e9af3",
+    "git_raw_sha256": "4dc2f6e97dbc967489c99d95335a36c1649cbf9a4b8bee4da21a941061a44dfe",
+    "validation_raw_sha256": "73a0a6f82ef0f5a03274bb96dc97a6172174e49f70e3779a0c55f2f68397d950",
+    "archived_sha256": "4dc2f6e97dbc967489c99d95335a36c1649cbf9a4b8bee4da21a941061a44dfe",
+    "changed": true,
+    "archive_content_matches_git_except_crlf": true
+  },
+  "helper_cases": {
+    "volume": 10,
+    "metadata": 28,
+    "reveal": 42
+  },
+  "actual_explorer_success_tested": false,
+  "new_soak_tested": false
+}

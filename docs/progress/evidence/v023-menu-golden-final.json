@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "status": "three_additive_menu_expectations_only_entire_legacy_module_AST_preserved_otherwise",
+  "baseline": "13309bf",
+  "current_raw": {
+    "path": "tests\\test_library_dialog.py",
+    "bytes": 46445,
+    "sha256": "fcb5cac850b5607493459f0e323bb9de404c3c26e9554b1c8a6630e146026348"
+  },
+  "changes": {
+    "test_grid_view_lazy_thumbnails_menu_and_persistence": {
+      "label": "整理所选范围与核对文件…",
+      "additions": 2
+    },
+    "test_delete_confirmation_says_updates_will_not_download_them": {
+      "label": "整理范围与核对文件…",
+      "additions": 1
+    }
+  },
+  "old_assert_count": 249,
+  "new_assert_count": 249,
+  "node_migration": false,
+  "real_menu_and_legacy_complete_function_run": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-legacy-menu-and-actions-green-03\\result.json",
+    "bytes": 833,
+    "sha256": "e99cc419f3a6d9124dfdd4513e521a3054d86590921120779516fbebce83e8b5"
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "id": "0097-v022-exact-collection-frozen-gates-start",
+  "title": "0.22正式三分区收集7167节点全保留旧7085与原分区，开始940a同源完整门禁",
+  "at": "2026-11-13T07:50:12.587352+00:00",
+  "status": "v022_collection_verified_not_execution_complete_gates_running_next",
+  "summary": "正式collect-only三进程确认7167=6676 functional+491 timing；新增82=14+68，旧7085及各自分区原样保留，无重叠/缺失/重复/迁移。654文件/17依赖冻结于940a8a2；这只是清单，不代表7167测试已执行通过。",
+  "changes": [
+    "collector沿v020 generic schema3并锁定.21final6真实SHA，完整阶段verifier复用七个原helper AST和固定.21已过基线，只有原两TAIL可xfail；工具准备不算门禁执行。",
+    "collector首次静态准备曾误升schema5，与verifier接口不符；Root在执行前查出，作者恢复schema3并保留旧SHA，未放宽verifier、未执行不兼容工具。",
+    "正式冻结HEAD940a8a2ea727f1071e4fe811569c19e7d1dfe035，validation map 02e33dc4163ca26b2ebc21619019c624dde892c7a87a5e52da7494f3b35d4279；当前后续文档可追加，但完整门禁期间不改源码/测试/工具/HEAD。"
+  ],
+  "validation": [
+    "collection C:/Users/lvgua/AppData/Local/Temp/og/v022-collection-final1/verified.json，SHAa775b0e9bc47f8da9f05199776cc359d8e331ca9983e01d09a429bc677a3c4b1，实际三次all/functional/timing collect-only均exit0，空trace，无case执行事件，源/HEAD/依赖一致。",
+    "producer SHAcb777562a24e1cb228ba3bc744e6973e2ed70496ea33ec0e7e45f04b7210f4a8；collector SHA8acf13d11cf7345111fcfa116241199b05f8e366333f94e69e1f8f2df92ee9dd；verifier SHA145532e2f90219b93587b40488be5b12dda24f0ca14bcf05d5b00b372b9fae4a。",
+    "新增82实际ID与预声明14 functional/68 timing完全一致，Module归属未根据失败重分类；原.21 7085节点/分区全部保留。",
+    "独立静态oracle核查：旧test只conftest新增串行模块、v021E2E实际版本metadata变化；旧9节点对应8函数/签名/decorators/90assert AST均原样。marker/disk模型raw SHA与.21冻结快照相同，strict TAIL未动。",
+    "596 tracked Python/spec AST与18改动Python Ruff通过；执行子集的221P/23P/真实loopback2P仍仅子集，下一完整同源两阶段单独留原始证据。"
+  ],
+  "remaining": [
+    "functional 10 worker与timing串行依次执行，保留原180秒逐例/1800秒整阶段边界；实际通过后才生成strict完整报告。",
+    "若失败先记录实际反例并修复、重新冻结/收集/完整复跑，不挪旧节点或减断言。",
+    "完整通过后归档、双构建、冻结程序/辅助协议/ZIP逐文件校验、本地tag和bundle，再继续.23至.30。保持所有原隐私/无安装推送/既有开放项约束。"
+  ]
+}

@@ -1,0 +1,463 @@
+{
+  "schema": 1,
+  "status": "independent_checkpoint_v4_minimal_workflow_fix_static_and_real_blob_guards_verified_not_main",
+  "at_utc": "2026-11-13T16:17:48.398202+00:00",
+  "tool": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-save-complete-checkpoint-draft-v4.py",
+    "bytes": 57841,
+    "sha256": "b294029be97ee4fda041dbaa7f6869a7293740d39bb6cecd74585fcd817a6318"
+  },
+  "preparation": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-checkpoint-v4.static-preparation.json",
+    "bytes": 18286,
+    "sha256": "15b52c8cbfce4ee5aedbf63f9da2f0d3d5c500258975994a2d843751fae37419"
+  },
+  "minimal_diff": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-checkpoint-v4.minimal.diff",
+    "bytes": 2025,
+    "sha256": "33600285b9c12d22f26e031861c90f2515aa61dcdf485ec0f8c5b8c219e50dc1"
+  },
+  "original_v3": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-save-complete-checkpoint-draft-v3.py",
+    "bytes": 57605,
+    "sha256": "2d782e7e4dd55c36db602a58be603a7b28cf7213ffb733ea885b18aef99a42fc"
+  },
+  "original_actual_v3_failure": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v3-actual-failure-independent-library.json",
+    "bytes": 10572,
+    "sha256": "ebd980bc647275d68b1cc8d63e638066a0a73421dc84e9faaba5e2325a11379d"
+  },
+  "all22_nonmain_defs_AST_identical": [
+    "require",
+    "sha",
+    "read",
+    "map_sha",
+    "file_record",
+    "pinned",
+    "doc_only",
+    "Git",
+    "refs",
+    "worktree_snapshot",
+    "source_snapshot",
+    "checked_local",
+    "actual_desktop",
+    "verify_tail_outcome_policy",
+    "verify_actual_tail_passes",
+    "verify_tail_model_source",
+    "verify_durable_inventory",
+    "accepted_source_evidence",
+    "verify_delivery",
+    "ps_quote",
+    "recovery_readme",
+    "copy_new"
+  ],
+  "entire_v3_AST_restored_after_only_guard_target_receipt_scope_doclabel_reversal": true,
+  "real_Gitblob_guard_checks": [
+    {
+      "name": "real_checkpoint_HEAD_exact_joint_blob",
+      "passed": true
+    },
+    {
+      "name": "wrong_release_source_as_blob_commit",
+      "rejected": true,
+      "error": "ValueError",
+      "message": "git_command_failed"
+    },
+    {
+      "name": "different_existing_doc_blob",
+      "rejected": true,
+      "error": "ValueError",
+      "message": "archived_joint_not_real_checkpoint_HEAD_blob"
+    },
+    {
+      "name": "one_byte_archived_payload_changed",
+      "rejected": true,
+      "error": "ValueError",
+      "message": "archived_joint_not_real_checkpoint_HEAD_blob"
+    },
+    {
+      "name": "single_byte_nonsemantic_blob_corruption",
+      "rejected": true,
+      "error": "ValueError",
+      "message": "archived_joint_not_real_checkpoint_HEAD_blob"
+    }
+  ],
+  "actual_receipt_provenance_dict": {
+    "original": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-joint-independent-ca1562-final5.json",
+      "bytes": 40026,
+      "sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23"
+    },
+    "archived": {
+      "path": "docs\\progress\\evidence\\v024-joint-independent-ca1562-final5.json",
+      "bytes": 40026,
+      "sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23"
+    },
+    "source_blob": "docs/progress/evidence/v024-joint-independent-ca1562-final5.json",
+    "archived_git_blob_commit": "1d4d9f41729beaba12caea39140fe8fd3d9f6453",
+    "source_blob_scope": "Legacy relative-path key; this blob is verified at checkpoint HEAD, not claimed present in the released source commit.",
+    "JSON_semantics_equal": true,
+    "CRLF_to_LF_only": true
+  },
+  "G2_raw_pins_recomputed": {
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-save-complete-checkpoint-draft-v4.py": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-save-complete-checkpoint-draft-v4.py",
+      "bytes": 57841,
+      "sha256": "b294029be97ee4fda041dbaa7f6869a7293740d39bb6cecd74585fcd817a6318"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-save-complete-checkpoint-draft-v3.py": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-save-complete-checkpoint-draft-v3.py",
+      "bytes": 57605,
+      "sha256": "2d782e7e4dd55c36db602a58be603a7b28cf7213ffb733ea885b18aef99a42fc"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-joint-independent-ca1562-final5.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-joint-independent-ca1562-final5.json",
+      "bytes": 40026,
+      "sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23"
+    },
+    "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\progress\\evidence\\v024-joint-independent-ca1562-final5.json": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\progress\\evidence\\v024-joint-independent-ca1562-final5.json",
+      "bytes": 40026,
+      "sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-000.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-000.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-000.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-000.stdout",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-001.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-001.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-001.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-001.stdout",
+      "bytes": 41,
+      "sha256": "f3fc9b9ceba950c0bd0d4a5a23cd733a6300f7dcff712dea5faee676a89efccb"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-002.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-002.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-002.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-002.stdout",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-003.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-003.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-003.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-003.stdout",
+      "bytes": 4,
+      "sha256": "ccda8f9a2cb0295182b9a99e4c8270badcc89525850e1e737a294fb426363ac9"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-004.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-004.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-004.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-004.stdout",
+      "bytes": 41,
+      "sha256": "dfe23003669209028e685a8c76ec12c62fcd733c3f8bfb738c067b9c03807eda"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-005.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-005.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-005.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-005.stdout",
+      "bytes": 41,
+      "sha256": "0ad225498b1ad4322fdc4506db5a7d69a86687bebe58647af0171267118fcf42"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-006.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-006.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-006.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-006.stdout",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-007.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-007.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-007.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-007.stdout",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-008.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-008.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-008.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-008.stdout",
+      "bytes": 6,
+      "sha256": "2ed27c1421e6928dbe13dbfdb5c59e1045b30341fe7ebe05700006bc5ac572c0"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-009.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-009.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-009.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-009.stdout",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-010.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-010.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-010.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-010.stdout",
+      "bytes": 1601,
+      "sha256": "edd640fbcfb4218dbbe6c43b0cd00814a1ba1613413242b6676ed21ab7870e60"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-011.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-011.stderr",
+      "bytes": 149,
+      "sha256": "1400f79332ea7e8154de068110d874f8d95d309c294ace35d81a791201e7128e"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-011.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-a\\git-011.stdout",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-000.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-000.stdout",
+      "bytes": 41,
+      "sha256": "f3fc9b9ceba950c0bd0d4a5a23cd733a6300f7dcff712dea5faee676a89efccb"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-000.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-000.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-001.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-001.stdout",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-001.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-001.stderr",
+      "bytes": 149,
+      "sha256": "1400f79332ea7e8154de068110d874f8d95d309c294ace35d81a791201e7128e"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-002.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-002.stdout",
+      "bytes": 40026,
+      "sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-002.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-002.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-003.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-003.stdout",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-003.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-003.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-004.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-004.stdout",
+      "bytes": 1601,
+      "sha256": "edd640fbcfb4218dbbe6c43b0cd00814a1ba1613413242b6676ed21ab7870e60"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-004.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-004.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-005.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-005.stdout",
+      "bytes": 40026,
+      "sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-005.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-005.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-006.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-006.stdout",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-006.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-006.stderr",
+      "bytes": 149,
+      "sha256": "1400f79332ea7e8154de068110d874f8d95d309c294ace35d81a791201e7128e"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-007.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-007.stdout",
+      "bytes": 19831,
+      "sha256": "2dcc65dd10337205ec742d58e5eb360a3a99f7193abf2d28da2c31f185d754b4"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-007.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-007.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-008.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-008.stdout",
+      "bytes": 40026,
+      "sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-008.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-008.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-009.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-009.stdout",
+      "bytes": 41,
+      "sha256": "f3fc9b9ceba950c0bd0d4a5a23cd733a6300f7dcff712dea5faee676a89efccb"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-009.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-readonly-guardchecks\\git-009.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "own_readonly_Git_processes": [
+    {
+      "command": [
+        "git",
+        "show",
+        "1d4d9f41729beaba12caea39140fe8fd3d9f6453:docs/progress/evidence/v024-joint-independent-ca1562-final5.json"
+      ],
+      "pid": 27500,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-independent-guard-library-a\\git-000.stdout",
+        "bytes": 40026,
+        "sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-independent-guard-library-a\\git-000.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "show",
+        "ca1562d3f629009c298a6d272659932d83149ed5:docs/progress/evidence/v024-joint-independent-ca1562-final5.json"
+      ],
+      "pid": 43084,
+      "exit_code": 128,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-independent-guard-library-a\\git-001.stdout",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-independent-guard-library-a\\git-001.stderr",
+        "bytes": 149,
+        "sha256": "1400f79332ea7e8154de068110d874f8d95d309c294ace35d81a791201e7128e"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "show",
+        "1d4d9f41729beaba12caea39140fe8fd3d9f6453:docs/progress/evidence/v023-joint-independent.json"
+      ],
+      "pid": 28088,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-independent-guard-library-a\\git-002.stdout",
+        "bytes": 19831,
+        "sha256": "2dcc65dd10337205ec742d58e5eb360a3a99f7193abf2d28da2c31f185d754b4"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-independent-guard-library-a\\git-002.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "show",
+        "1d4d9f41729beaba12caea39140fe8fd3d9f6453:docs/progress/evidence/v024-joint-independent-ca1562-final5.json"
+      ],
+      "pid": 62308,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-independent-guard-library-a\\git-003.stdout",
+        "bytes": 40026,
+        "sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-independent-guard-library-a\\git-003.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "command": [
+        "git",
+        "show",
+        "1d4d9f41729beaba12caea39140fe8fd3d9f6453:docs/progress/evidence/v024-joint-independent-ca1562-final5.json"
+      ],
+      "pid": 13332,
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_reaped": true,
+      "stdout": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-independent-guard-library-a\\git-004.stdout",
+        "bytes": 40026,
+        "sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23"
+      },
+      "stderr": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-independent-guard-library-a\\git-004.stderr",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  ],
+  "preserved_guards": [
+    "Exact gates/source707/deps17, actual phase lifecycle/12processes/skip67/Tail751 transition still enforced.",
+    "Clean expectedHEAD/sourceancestor, source_to_checkpoint onlydocs and final tag/source/delivery original identity unchanged.",
+    "Whole refs+HEAD+managedworktrees and memoryheld9originals+README+SUMS11files reverseAST unchanged.",
+    "Sameparent no-replace rename/actual filehash/source rechecks/delivery checksum and no installpush unchanged."
+  ],
+  "scope": [
+    "Ran exact new guard statement with original Git wrapper, real immutable1d checkpoint joint blob and explicit real bad-source/mismatching-byte operands; no fake completegate inputs.",
+    "Only actual provenance Dict expression evaluated, no checkpoint main, bundle create, restore, tag/ref/source/Desktop/Programs/633 mutation.",
+    "V3 failedout retained; newv4 actual wholecheckpoint has not been executed by this independent review.",
+    "Root can run freshout using actual1d expectedHEAD/ca source/tag and existing accepted pins; oldsource ZIP need not be rebuilt just to include postdelivery joint docs."
+  ]
+}

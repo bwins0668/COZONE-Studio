@@ -1,0 +1,536 @@
+OmniGrab v0.18 - BINDING HANDOFF FROM THE CONTRACT STEP TO THE FOUR GROUPS
+==========================================================================
+Repo: C:\Users\lvgua\OneDrive\Desktop\视频全平台\OmniGrab (HEAD a1f8978 = v0.17.0; the contract work is UNCOMMITTED in
+the working tree - never commit / stash / reset / checkout).  Plan: C:\Users\lvgua\AppData\Local\Temp\og\v018_plan_dump.txt
+(your group's section is binding as CORRECTED here: the plan's last section, CRITIQUE, is applied below - where this file
+and the draft differ, this file wins).  Full contract report: C:\Users\lvgua\AppData\Local\Temp\og\v018_contracts_result.txt.
+Contract agents' handoffs (read-only): og\v018_k1\NOTES.md, og\v018_k2\NOTES.md, og\v018_k3\NOTES.md, og\v018_k4\NOTES.md.
+
+HOW THIS ROUND RUNS (the user, 2026-11-12: 「先完成实现任务，先写，复查门禁马克好以后再做」): implementation first.  Write the
+code and its own tests, keep the tree green.  DEFERRED - do NOT do: the behaviour-diff gate (reference move, diff_categories,
+full runs: never run tests/tools/behaviour_diff.py), new pins and pin probes (tests/test_v018_pins.py, v018_pin_probe.py),
+mutation checks (do not plant mutants), new screenshot-gate checks, the harness agent's job, benchmarks, and every
+gate / pin / pixel-gate line of your verification list.  What stays: your own tests, the existing tests that import what
+you change, ruff, LF line endings, one look at your scenes.  The user is not asked anything: an open choice takes the
+plan's safe default.  This is the LAST implementation round (after it: full audit, fixes, wrap-up) and 「时间很宝贵」:
+work fast, no waiting loops, no sleep-polling.
+
+The groups run IN PARALLEL in the SAME working tree.  Edit only your own files (section 2).  Do not run the whole suite
+(others are mid-edit); run your files and the old tests that import what you changed, serially (-n 0) or with -n 4.
+
+Commands (repo root; Python = C:\Users\lvgua\AppData\Local\Temp\og\venv-test\Scripts\python.exe, always -X utf8, PYTHONPATH=<repo>):
+  tests: <Python> -X utf8 -m pytest <files> -q -p no:cacheprovider -n 0
+  lint:  <Python> -m ruff check --isolated --select E,F,W,B --line-length 120 <your files>   (new / changed lines clean)
+         <Python> -m ruff check --config ruff.toml omnigrab tests run_omnigrab.py                (must stay clean)
+  look:  <Python> -X utf8 tests/gui_scripts/screenshots.py --out C:\Users\lvgua\AppData\Local\Temp\og\v018_<you>\shots
+         --themes dark --no-readme --only <scene> --scale 1.5      (then LOOK at the PNG with the Read tool; style A)
+
+
+0. CHANGES AGAINST THE DRAFT PLAN (binding; from the critique and the contract step)
+------------------------------------------------------------------------------------
+Dropped (do NOT do; they are on the wrap-up list in docs/复查待办.md):
+  * G1 IN18-09 (the clipboard watch takes only visible platforms): new platforms are hidden until used, so the watch would
+    never pick up a niconico / Pinterest link, and it silently narrows v0.17's watch.  The watch keeps v0.17's rule.
+  * G2 P1 Bluesky fallback: Bluesky is built in at a1f8978 (BLUESKY_BUILTIN on).  Do not touch bluesky_engine.py.
+  * G4 P1 fallbacks that landed in a1f8978: tray single click and menu (mw_tray._tray_activated), table keys (QShortcut,
+    mw_layout.table_shortcuts), the ⋯ glyph + red dot on the overflow button, the empty-list hint (mw_layout.empty_hint).
+    Grep before doing any other "v0.17 没落地时" item (150 % thumbnails, spin boxes by content): do only what is missing.
+  * G4 P1 CV18-15 (toolbar 「状态」 -> 「平台」 rename): churn, pinned texts.
+  * G4 test_v018_matrix item (5) (the naming text vs G2's dry-run paths): cross-group, moved to the final e2e list.
+Landed by the contract merge (do not redo):
+  * STB-09's switch: Scheduler._may_auto_update returns False for every platform whose descriptor has auto_update False
+    (Bluesky and the four of v0.18; the ten old platforms unchanged).  G3 still writes tests/test_v018_kernel_update.py
+    (3 failures of a since>=17 platform -> 「平台多次失败」 told, apply_updates never called; old platform unchanged).
+  * gui/task_model.ETA_PLATFORMS = ("youtube", "bilibili") + the other keys(eta=True) (niconico, Twitch while built in).
+  * updater.recorded_versions() (no kernel import) for G4's 平台 page.
+  * mw_tray's two exit timer lists stop self._selfcheck_timer (G3's heartbeat timer) before sched.shutdown.
+  * The site gate text: scheduler.SITE_COOL_TEXT = '平台限流，等待 {secs} 秒（{site}）' starts with COOL_TEXT_PREFIX, which
+    mw_tasks.GATE_PREFIXES already holds ('平台限流，等待 ') - one shared gate-text contract (K4; tested).  The draft's
+    「其他网站·example.com 限流，等待 N 秒」 is replaced by it; the window's display text comes from G4 via site_states().
+As delivered, all four V018_ON switches are True and the four engines are stubs: in this tree a niconico / Pinterest /
+  Twitch / Tumblr link ends PERMANENT 「开发中」 (IN_DEVELOPMENT) - in v0.17.0 it downloaded as 「其他网站」.  So the tree is
+  not shippable until the final merge sets the switch of every engine that did not land to False.  G1 / G3 / G4: never
+  rely on a stub's behaviour; branch on PF.builtin(key).
+Assigned by the contract merge (the critic's "missing items"):
+  * G1 P0: unwrap weibo.cn/sinaurl?u=<external> in resolve_short offline (no request), then apply the cross-platform rule
+    (today it classifies as a bogus Weibo PROFILE 'sinaurl').
+  * G1 P1: preview debounce - a 150 ms single-shot QTimer in mw_input before _preview_links runs.
+  * G3 P0 (last of G3's P0 list): minimal bulk-queue damage recovery - detect 'malformed' / 'not a database', close all
+    connections, set the db aside with its -wal / -shm as bulk_queue.damaged-<time>.db, start an empty queue, persistent
+    notice.  The source manifest and 「重新导入 N 批」 stay P1.
+  * Final merge: docs/加平台.md; rollback checks against v0.16.0 / v0.15.0 (review list).
+
+
+1. FROZEN FILES (nobody edits them this round; ask through integration_notes, see section 5)
+--------------------------------------------------------------------------------------------
+Shared infrastructure
+  tests/conftest.py, tests/qt_helpers.py, pytest.ini, ruff.toml, check.ps1, build*.ps1, ship.ps1, *.spec, requirements*.txt
+  tests/gui_scripts/screenshots.py, tests/gui_scripts/shots_v014.py, tests/gui_scripts/scenes/__init__.py
+  tests/tools/ (all: behaviour_diff.py, diff_categories/, v014_pin_probe.py, v016_pin_probe.py, fault_inject.py,
+    colour_delta.py, router_v017_ref.py, the benches)
+  docs/, README.md, 交接文件.md (the final merge writes them)
+Contract modules (frozen whole)
+  omnigrab/core/platforms.py   (K1; only the final merge changes it, e.g. a V018_ON line)
+  omnigrab/core/models.py      (K1)
+  omnigrab/core/durable.py, omnigrab/core/updater.py, omnigrab/engines/__init__.py (REGISTRY from the descriptors),
+  omnigrab/engines/accounts.py (K1's _NEW_IDS branch; nothing else of it is any group's either),
+  omnigrab/engines/gdl_compat.py (except its SITES_NAMES table: G1's), omnigrab/engines/bluesky_engine.py, the two
+  exit timer tuples of omnigrab/gui/mw_tray.py (G4 owns the rest of mw_tray.py)
+Frozen PARTS inside a group's file (the rest of the file belongs to the named group)
+  omnigrab/core/router.py      (G1's file) frozen: classify, Route (fields, key, legacy_key), ROUTES, _route_instagram /
+                               _route_x / _route_threads / _route_weibo / _route_bilibili / _route_douyin / _route_tiktok /
+                               _route_xiaohongshu, _youtube, _owner, _CLAIMS, _CASE_KEYS, _RULED, _HOST_RX / _host_rx,
+                               _by_rules, _host, _is, the signatures of safe_classify / unsupported_tab, and the line
+                               X_RESERVED = {"i", "home", ... (pin anchor: keep it verbatim, in this file).
+  omnigrab/core/sites.py       (G1's) frozen: SiteMatch fields (extractor last), VERDICTS, RATE_KEY_PREFIX,
+                               SITES_NO_SUBSCRIBE, rate_key (complete, pure), the signatures of subscribable / match /
+                               match_cached / route / child_reason / ytdl_allowed / ytdl_match_filter / registrable_domain.
+  omnigrab/core/scheduler.py   (G3's) frozen: SITE_COOLDOWN_KEY, SITE_STATES, SITE_COOL_TEXT, COOL_TEXT_PREFIX, the
+                               signatures import_waits(d, *, source='main') and site_states(now=None), _may_auto_update's
+                               auto_update test, and two pin anchor lines (section 6).
+  omnigrab/core/bulk_queue.py  (G3's) frozen: V018_COLUMNS, V018_INDEX, ensure_v018_schema (columns / index shape),
+                               SOURCES_MANIFEST_KEYS, SOURCES_MANIFEST_VERSION, BulkQueue.sources_manifest, accepts_sites
+                               (G3 flips SITES_IMPORT = True itself when its P1 lands), and the v0.16 / v0.17 schema parts.
+  omnigrab/core/subscriptions.py (G3's) frozen: the PROFILE_SHORT_PLATFORMS line (derived from short_profiles).
+  omnigrab/gui/mw_tasks.py     (G4's) frozen: _load_waits and _save_waits (the C7 seam, exactly as delivered).
+  omnigrab/gui/theme.py        (G4's) frozen: SEMANTIC_COLORS (= the platform:<key> tokens) and the platform tokens.
+  omnigrab/gui/task_model.py   (G4's) frozen: the ETA_PLATFORMS line.
+  omnigrab/engines/gdl_runner.py (G2's) frozen: run_gallery_dl's signature (guard: bool = False last), the report keys
+                               not_found / challenge / auth, and the RATE_HINTS pin anchor line.
+  omnigrab/engines/ytdl_runner.py (G2's) frozen: YtdlRunner(..., *, refuse_live=False, guard=False) and the attributes
+                               .refuse_live / .guard; the line "trim_file_name": 120, (pin anchor).
+  omnigrab/engines/site_gdl.py, site_ytdl.py (G2's) frozen: class names, class attributes and hook names (section 3).
+  omnigrab/core/worker.py      (G1's, one place) frozen: the line with 识别为 {PLATFORM_LABELS[route.platform]} (anchor).
+  omnigrab/core/task_state.py  (G3's) frozen: SHARE_MAX = 0.999 (anchor), _url_key, prune_logs_async signatures.
+  omnigrab/core/library.py     (G4 P1) frozen: return parts[0], parts[1] or stem (anchor).
+Pins and contract tests
+  tests/test_v014_pins.py, tests/test_v016_pins.py: frozen EXCEPT that G1 may extend routes_problems / worker_links /
+    worker_problems with its declared categories (link_ends_declared_v018, bare hosts, the short guard) next to K2's
+    is_v018_host lines.  Never touch MUTANTS; never loosen or delete a pin.
+  tests/test_v017_paste.py: the standing pin - never edited, must stay green (everyone).
+  tests/test_v018_route_corpus.py, tests/test_contracts_v0*.py (all of them, v0.12 ... v0.18): frozen, EXCEPT these tests,
+  which the named group rewrites when it fills the stub in (narrowly; say so in the report):
+    tests/test_contracts_v018_seams.py::test_stub_subscribable_refuses_every_link              -> G1 (P1 whitelist)
+    tests/test_contracts_v018_seams.py::test_stub_import_waits_takes_every_source_as_before    -> G3
+    tests/test_contracts_v018_seams.py::test_stub_site_states_is_empty                         -> G3
+    tests/test_contracts_v018_seams.py::test_stub_waits_unread_only_logs                       -> G3
+    tests/test_contracts_v018_seams.py::test_accepts_sites_is_off_as_delivered                 -> G3 (when SITES_IMPORT=True)
+    tests/test_contracts_v018_seams.py::test_the_window_starts_with_a_held_state_file_and_leaves_it_alone -> G3 (only its
+      cooldown / notice expectations, when the conservative rule lands; the file must still be left alone)
+    tests/test_contracts_v018_engines.py::test_stub_engines and ::test_a_stub_platform_task_ends_permanent_in_the_worker
+      -> G2: drop from the parametrization exactly the engines you implemented; the others stay stubs and keep the test
+    tests/test_contracts_v018_engines.py tests of the BODIES of GdlSiteEngine / YtdlSiteEngine (not the shape tests
+      test_run_gallery_dl_takes_guard_last_and_off, test_ytdl_runner_takes_two_keyword_flags,
+      test_base_classes_are_configured_by_class_attributes, test_module_docs_state_the_rules,
+      test_new_engine_modules_patch_no_kernel, nor the site_server tests) -> G2 may narrow-edit an assertion its planned
+      change breaks, naming each edit in its report.
+  The helpers are frozen; import them: tests/test_contracts_v017_platforms.py (declared_append(old, new, added=ADDED),
+  unknown_link_v017, is_v017_host, V017_LINK_NAMES, link_ends_declared, ref_links...), tests/test_contracts_v018_platforms.py
+  (is_v018_host), tests/test_contracts_v018_formats.py (waits_problems_v018, bulk_schema_v018_problems, manifest_problems,
+  manifest_of), tests/test_contracts_v017_formats.py (UI_STATE_KEYS_V018, waits_problems, bulk_schema_problems, ...),
+  tests/site_server.py (interface frozen: G2 may only ADD helpers; G1 may import), tests/tools/colour_delta.py
+  (lab, delta_e, contrast, MIN_DELTA_E = 14.0, MIN_CONTRAST = 4.5).
+Anything not listed under a group in section 2 is frozen too (e.g. the other engines, maintenance_dialog.py for G3).
+
+
+2. OWNERSHIP (every file each group may edit; new files only inside your own names)
+-----------------------------------------------------------------------------------
+G1 「链接贴得准：输入、短链接与「其他网站」的判定」
+  product: omnigrab/core/router.py (ONLY extract_urls, resolve_short, _follow_until, _trim_link, _trim_magnet, the _GLUE_RE
+    family, and NEW functions / constants of your own - e.g. the one deny-list predicate of IN18-05; the frozen parts in
+    section 1 stay byte-identical), omnigrab/core/sites.py (the
+    implementation: rejection rules, IMPERSONATE_IES, GDL_LOGIN additions, SiteMatch.extractor filled in _judge, P1
+    subscribable whitelist), omnigrab/engines/sites_engine.py, omnigrab/gui/mw_input.py, omnigrab/gui/bulk_input.py,
+    omnigrab/core/worker.py (ONLY the cross-platform short-link guard, one place), omnigrab/engines/x_engine.py (ONLY the
+    deny-list refusal before gallery-dl, one place), omnigrab/engines/gdl_compat.py (ONLY the SITES_NAMES table the
+    matcher's new rules read; never TABLES / PLATFORM_MODULES), tests/fixtures/sites/ (urls.json),
+    tests/gui_scripts/scenes/input.py
+  new tests: tests/test_v018_short_links.py, test_v018_link_ends.py (defines link_ends_declared_v018(old, new)),
+    test_v018_unknown_pages.py, test_v018_sites_engine_flags.py, test_v018_big_box.py, test_v018_paste_shapes.py (critic),
+    P1 test_v018_repaste.py, test_v018_html_paste.py, any tests/test_v018_g1_*.py
+  old tests (narrow edits of assertions your change breaks): test_router.py, test_router_hosts.py, test_route_table_v013.py,
+    test_route_table_v014.py, test_xhs_parse.py, test_sites_match.py, test_sites_engine.py, test_sites_children.py,
+    test_v017_platform_wiring.py, test_v017_input.py, test_gui_v014_input.py, test_bulk_input_integration.py,
+    test_engine_parsers.py (only X / TikTok link cases), test_v012_e2e_sites.py, test_v014_e2e_youtube_sites.py, the
+    routes / worker parts of test_v014_pins.py and test_v016_pins.py (section 1), the G1 stub test (section 1).
+    NOT tests/test_worker_watchdog.py (G3's): put new worker cases into test_v018_short_links.py; a needed narrow edit
+    of an old watchdog short-link case goes in as an integration note.
+G2 「平台随手加：niconico、Pinterest（P1：Twitch、Tumblr）」
+  product: omnigrab/engines/niconico_engine.py, pinterest_engine.py, twitch_engine.py (P1), tumblr_engine.py (P1),
+    omnigrab/engines/site_gdl.py, omnigrab/engines/site_ytdl.py (bodies; the frozen names stay), omnigrab/engines/gdl_runner.py
+    (guard implementation, P1 child release; frozen parts in section 1), omnigrab/engines/ytdl_runner.py (refuse_live /
+    guard implementation, the dry-run fix; frozen parts in section 1), omnigrab/engines/youtube_engine.py (P1, ONLY the
+    empty .ogtmp removal at the end of a task), tests/fixtures/niconico/, tests/fixtures/pinterest/, tests/fixtures/twitch/,
+    tests/fixtures/tumblr/ (new), tests/site_server.py (ADD helpers only)
+  new tests: tests/test_niconico_engine.py, test_pinterest_engine.py, test_v018_runaway_guard.py, test_v018_live_refusal.py,
+    P1 test_twitch_engine.py, test_tumblr_engine.py, test_v018_child_release.py, any tests/test_v018_g2_*.py
+  old tests: test_gdl_compat.py, test_gdl_incremental.py, test_gdl_media.py, test_gdl_visitor.py, test_v017_gdl_bytes.py,
+    test_dry_run.py, test_youtube_engine.py, test_youtube_errors.py, test_youtube_listing.py, test_youtube_pace.py,
+    test_youtube_change.py, test_quality_caps.py, test_integ_engines.py, test_bili_opus.py, test_bili_visitor.py,
+    test_v013_bili_e2e.py, test_v014_e2e_youtube.py, test_v014_review_youtube.py; the G2 parts of
+    test_contracts_v018_engines.py named in section 1.  Expected edits: 0-2 (guard / refuse_live are off by default).
+G3 「网站各管各、出错不卡死：按站点冷却与写盘稳定」
+  product: omnigrab/core/scheduler.py, omnigrab/core/task_state.py (wait-line parsing), omnigrab/core/subscriptions.py,
+    omnigrab/gui/mw_subscriptions.py (read/write notices, sites subscriptions' skip and promotion only),
+    omnigrab/gui/mw_selfcheck.py (heartbeat timer self._selfcheck_timer, _waits_unread, subscription / bulk-db notices),
+    omnigrab/core/bulk_queue.py, omnigrab/core/bulk_dispatch.py, omnigrab/gui/mw_bulk.py, omnigrab/gui/bulk_dialog.py,
+    omnigrab/core/settings.py (expected untouched), P1: omnigrab/core/relocate.py, omnigrab/core/trash.py,
+    omnigrab/engines/bt_storage.py, omnigrab/core/torrent_meta.py, omnigrab/core/cleanup.py, omnigrab/engines/th_api.py,
+    tests/gui_scripts/scenes/bulk.py (frozen parts in section 1)
+  new tests: tests/test_v018_site_cooldown.py, test_v018_finish_guard.py, test_v018_wait_lines.py,
+    test_v018_kernel_update.py, test_v018_subs_durable.py, test_v018_waits_read.py, test_v018_bulk_damage.py (the new P0),
+    P1 test_v018_bulk_sites.py, test_v018_bulk_recovery.py, test_v018_sites_subs.py, test_v018_sites_rename.py,
+    test_v018_fsync_points.py, any tests/test_v018_g3_*.py
+  old tests: test_scheduler.py, test_scheduler_bulk_index.py, test_scheduler_cancel.py, test_scheduler_policy.py,
+    test_scheduler_reliability.py, test_worker_watchdog.py, test_throttle.py, test_net_wait.py, test_bulk_dialog.py,
+    test_bulk_dispatch.py, test_bulk_dispatch_workers.py, test_bulk_queue.py, test_bulk_run_kills.py, test_bulk_run_mixed.py,
+    test_subscriptions.py (only subscription-file read / write cases), test_v016_g2_scheduler.py, test_v016_g3_dispatch.py,
+    test_v016_g3_gui.py, test_v016_g3_queue.py, test_v016_g3_rollback.py (not its reference copy), test_v017_g3_bulk.py,
+    test_v017_g3_core.py, test_v017_g3_gui.py, test_v017_damage.py, test_audit2_core.py, test_selfcheck.py,
+    test_maintenance.py (G4 writes its platform-cell checks in its own new file), P1 test_relocate*.py,
+    test_library_relocate.py, test_trash.py, test_bt_storage.py; the G3 stub tests (section 1).
+    Must stay green without edits: test_login_guard.py.
+G4 「多了也看得清：平台页、芯片与迁移」
+  product: omnigrab/gui/facets.py, omnigrab/gui/theme.py (paint_mark / mark_icon and the rest; SEMANTIC_COLORS frozen),
+    new omnigrab/core/platform_matrix.py, new omnigrab/gui/platform_matrix.py, omnigrab/gui/settings_dialog.py,
+    omnigrab/gui/platform_rows.py, omnigrab/gui/mw_tasks.py (not _load_waits / _save_waits), omnigrab/gui/mw_layout.py,
+    omnigrab/gui/status_strip.py, omnigrab/gui/mw_tray.py (not the two exit timer tuples), omnigrab/gui/main_window.py
+    (its class body must define no name a mixin owns), omnigrab/gui/mw_safety.py, omnigrab/gui/mw_dialogs.py,
+    omnigrab/gui/mw_health.py, omnigrab/gui/health_dialog.py, omnigrab/gui/task_model.py (not the ETA_PLATFORMS line),
+    omnigrab/core/task_display.py, P1: omnigrab/gui/cookie_dialog.py, omnigrab/gui/maintenance_dialog.py,
+    omnigrab/gui/task_archive.py, omnigrab/core/library.py (anchor line frozen), omnigrab/gui/library_dialog.py,
+    omnigrab/gui/subscriptions_dialog.py, tests/gui_scripts/scenes/main.py, tests/gui_scripts/scenes/dialogs.py,
+    tests/gui_scripts/scenes/safety.py
+  new tests: tests/test_v018_facets.py, test_v018_platform_marks.py, test_v018_matrix.py, test_v018_sites_display.py,
+    test_v018_promote.py, test_v018_window_migration.py, test_v018_settings_platform_rows.py, test_v018_statusbar_paused.py,
+    P1 test_v018_platform_cells.py, test_v018_library_sites.py, test_v018_dialog_sizes.py, test_v018_new_platforms_notice.py,
+    any tests/test_v018_g4_*.py
+  old tests: test_v016_g1_filters.py, test_v016_g1_layout.py, test_v016_g1_delete.py, test_v016_g1_integ.py,
+    test_gui_tray_filter.py, test_tray_restore.py, test_v017_statusbar.py, test_v017_settings_rows.py, test_v017_notices.py,
+    test_gui_v014_settings.py, test_gui_v014_tasks.py, test_gui_v014_exit.py, test_settings_dialog_validation.py,
+    test_quality_settings.py, test_health.py, test_task_archive.py, test_theme.py, test_v016_g4_dialogs.py,
+    test_v016_g4_safety.py, test_v016_e2e_safety.py (only its settings / 显示全部平台 parts), P1 test_cookie_status.py,
+    test_library.py, test_library_dialog.py, test_library_new.py, test_library_tags.py, test_library_export.py.
+    Must stay green without edits: test_v017_run_summary.py, test_contracts_v016_gui.py / test_contracts_v017_gui.py.
+Every other old test file belongs to nobody: if your change breaks it, the exact narrow diff goes in integration_notes.
+
+
+3. WHAT THE CONTRACT LANDED (exact APIs)
+---------------------------------------
+Platforms (core/platforms.py, K1, frozen)
+  LinkRule(pattern, kind, ident_group=1, url_template='', tab='', lower=True, host='', ident_template='', section='');
+    kind in profile | single | collection | short | unknown.  host: a regex fullmatched on router._host(url) (only then is
+    the rule tried); its named groups merge with the path's (the path wins; a group that took no part is '').
+    url_template / ident_template: str.format(path, *groups, **named) ({0} = the path, as in v0.17); ident_template wins
+    over ident_group; lower applies to the ident.  The reference reader is tests/test_contracts_v018_platforms._rule_route.
+  PlatformInfo gains, after failure_notice: short_profiles=False, ascii_links=True, case_keys=False, account_id='',
+    eta=False, auto_update=False, naming='', links='', engine_text=''.  The 12 v0.17 entries write each out with v0.17's
+    behaviour (auto_update True for the ten of v0.16, False for bluesky / sites; ascii_links False for weibo / youtube / bt
+    / sites; case_keys youtube; eta youtube, bilibili; short_profiles douyin, tiktok, xiaohongshu, bilibili, weibo).
+  Registry order: the ten old (0-9), bluesky (10, while BLUESKY_BUILTIN), niconico, pinterest, twitch, tumblr (while
+    switched on), sites (always last).  New entries: login / probe / auto_probe / anon_risky False, limit 1, library and
+    web True, since 18, auto_update False, failure_notice True; engine '<key>_engine:<Name>Engine'; badges NC / PI / TW /
+    TB; Pinterest ascii_links False (critic: a Japanese board slug must not be cut to a profile), short_profiles True;
+    Twitch case_keys True; niconico account_id r'\d+', folders 'account'; eta niconico / Twitch; net_host www.nicovideo.jp
+    / www.pinterest.com / www.twitch.tv / www.tumblr.com.  Bluesky colours now (#019bc2, #016883): a declared visible
+    change of the shipped v0.17.0 (BLUESKY_V017_COLORS = ('#d18ef6', '#872eb8') kept; v018-bluesky-colour).
+  Switches: V018_KEYS = ('niconico', 'pinterest', 'twitch', 'tumblr'); V018_ON: dict[str, bool] (the final merge sets False
+    where an engine did not land); V018_OFF_ENV = 'OG_V018_OFF' (tests only: 'twitch,tumblr' or 'all', any case).  A
+    switched-off platform is gone from the registry, the enum, the rules, the tokens, the owner tables and the engine
+    table; its links are 「其他网站」's as in v0.17.
+  builtin(key) -> bool (use Platform(key) only after it); NEW_IN_V017 (unchanged), NEW_IN_V018, ADDED (since >= 17, registry
+    order, sites last), new_in(minor) -> tuple; keys(*, web, login, long, library, probe, short_profiles, ascii_links,
+    case_keys, eta, auto_update) -> tuple (None = either).  NICONICO_RULES / PINTEREST_RULES / TWITCH_RULES / TUMBLR_RULES,
+    PINTEREST_DOMAINS, NICO_URL / PIN_URL / TWITCH_URL / TUMBLR_URL.
+  RULE: no code names Platform.NICONICO / PINTEREST / TWITCH / TUMBLR / BLUESKY unconditionally (a contract test scans
+    omnigrab/); use registry keys, or Platform(key) after builtin(key).
+Enum (core/models.py, K1, frozen)
+  Platform = Enum('Platform', [(KEY, key) for the registry] + [('UNKNOWN', 'unknown')], type=str, module=
+    'omnigrab.core.models', qualname='Platform'); equal to a hand-written class in every respect (tested); the v0.18
+    members stand before SITES; a switched-off platform has no member.
+Accounts (engines/accounts.py, K1, frozen): subscription_keys('niconico', 'profile', '<digits>') == ('niconico:<digits>', '');
+  id_named('niconico', '<digits>') is True (ASCII digits only).  The old platforms' code is untouched.
+Router (core/router.py, K2; classify side frozen)
+  ROUTES: dict[str, Callable[[url, host, parts, q], Route]] for instagram, x, threads, weibo, bilibili, douyin, tiktok,
+    xiaohongshu (_route_<key>, v0.17's branches word for word) and youtube (_youtube).  classify(url): strip, magnet first,
+    add https://, urlparse, host = _host(u), _owner(host) = the first registry platform whose hosts / short_hosts name the
+    host exactly or whose domains contain it or a parent domain (never platforms.host_owner), then ROUTES[owner] or
+    _by_rules, else UNKNOWN.  _by_rules reads LinkRule.host / ident_template / section / kind 'short' / named groups.
+    Route.legacy_key keeps the ident's case for youtube and every case_keys platform (Twitch).  0 differences on the old
+    platforms over a 25,074-link corpus (tests/test_v018_route_corpus.py).
+  Not taken (on the wrap-up list): routing TikTok share/video|photo links as SINGLE.
+Engine kit (K3; bodies G2's)
+  gdl_runner.run_gallery_dl(spec, em, url=None, extractor_opts=None, directory=None, filename=None, caption=None,
+    date_field=None, pinned_expr='', post_key_fields=DEFAULT_POST_KEYS, incremental_folder=None, native_download=True,
+    carried=None, instagram=False, report=None, child_guard=None, ytdl_opts=None, guard=False) -> int.  guard: accepted,
+    documented, NOT implemented (G2).  report gains not_found / challenge / auth (bool), set from gallery-dl's exception
+    classes (NotFoundError / ChallengeError / AuthenticationError, AuthorizationError, AuthRequired) for the link's job and
+    every child job - never from the status bits (NotFoundError has bit 4 in 1.32.18).  Without report the event stream is
+    byte-identical (tested).
+  ytdl_runner.YtdlRunner(spec, em, outtmpl, extra_opts=None, playlistend=None, info_hook=None, caption_hook=None,
+    date_filter=False, warning_hook=None, *, refuse_live=False, guard=False): stored as .refuse_live / .guard, documented,
+    NOT implemented (G2).
+  site_gdl: gdl_id(field='id') -> '{<field>!s:R_/-/}'; FILENAME = GDL_DAY + '_{id!s:R_/-/}_{num}.{extension}'; TEXTS
+    (not_found, login, rate, challenge, nothing, unknown_page, failed; '{label}').  GdlSiteEngine(Engine): name, category,
+    directory (list | callable(route, spec) | None), filename, caption, date_field='date', post_keys=('id',),
+    kinds=('single','profile','collection'), texts; label, text(key), normalize(route) -> str, opts(spec) -> dict,
+    incremental_folder(spec, route) -> Path | None, child_reason(url) -> str (default: another built-in platform's or a
+    Meta link is never followed), judge(report, err=None, status=0) -> EngineError | None, run(spec, em).  An unknown kind
+    or a tab page is refused before any request; run_gallery_dl(..., report=, child_guard=, guard=True); judged by the
+    report booleans: not_found -> PERMANENT, challenge -> RATE_LIMITED, auth -> NeedLogin (a login=False platform ends
+    PERMANENT through the worker's no_login rule), then rate limit -> RATE_LIMITED, a failed run -> TRANSIENT, nothing
+    found -> a warning.
+  site_ytdl: OUTTMPL = '%(og_date,upload_date)s_%(og_id,id)s_%(title).60B.%(ext)s', TEMP_DIR = '.ogtmp', LIST_CAP = 2000,
+    LOOP_AT = 3, FFMPEG_MISSING = '缺少 FFmpeg，无法下载 {label} 的加密视频', LIVE_TEXT = '正在直播：直播结束、有回放后再下载',
+    LIST_CAP_TEXT = '列表超过 2,000 条，只下载了最新的 2,000 条', LOOP_TEXT, TEXTS, _sleep (tests replace it), file_id(id)
+    ('_' -> '-'), SiteLedger(folder, dry_run=False, conds=None, now=None) (yt_listing.Ledger API).  YtdlSiteEngine(Engine):
+    name, outtmpl, gap=(10.0, 20.0), needs_ffmpeg=False, errors=() of (regex, error class, text), kinds,
+    streak_kinds=('profile',), name_fields, id_fields, texts; label, text(key, **values), normalize(route), opts(spec),
+    folder_of(info) -> Path (uploader folder; account id into .og_account via engines.accounts, checked against the
+    descriptor's account_id), list_folder(info, route), entry_url(entry), caption(info), error_for(text), run(spec, em).
+    Always YtdlRunner(..., refuse_live=True, guard=True).  Dry run works (simulate + a pre_process report postprocessor:
+    the bundled yt-dlp's skip_download runs no after_move postprocessor).  AES-128 HLS goes to FFmpeg: the engine sets
+    yt-dlp's FFmpegPostProcessor._ffmpeg_location for its run (FFmpegFD.available() ignores ffmpeg_location via the API).
+  Stubs: niconico_engine.NiconicoEngine, twitch_engine.TwitchEngine (YtdlSiteEngine), pinterest_engine.PinterestEngine,
+    tumblr_engine.TumblrEngine (GdlSiteEngine, category set): run() raises PermanentError(IN_DEVELOPMENT); engines.REGISTRY
+    picks them from the descriptors.
+  tests/site_server.py: SiteServer(fixtures_root=None) (one 127.0.0.1 port per host; fixtures by (host, path, query
+    subset, method) from routes.json, <host>/<path> files or add / add_json / add_files; most query items wins, then the
+    later; times=; '@@<host>@@' tokens; Range / 206; hits / count / misses / problems; a playlist linking off 127.0.0.1
+    gets 500), origin(host), url(host, path), local(url), public(url), fill(text), close(), context manager;
+    rewrite_transport(monkeypatch, server, hosts) (requests' HTTPAdapter.send with a copy of the request: cookies,
+    redirects and response.url keep the public host; hosts exact or '*.<domain>'); install_ies(monkeypatch, *ie_classes);
+    local_only(*servers) (refuses DNS, connects and child-process link arguments off 127.0.0.1 - the FFmpeg hole - and
+    fails the block at its end; .attempts / .handed / .count); media: ffmpeg_exe(), mp4_bytes(seconds=1.0),
+    hls_files(seconds=2.0, *, encrypted=False, segment=1.0), add_hls(server, host, base='/hls/', *, encrypted=False,
+    seconds=2.0) -> playlist URL on 127.0.0.1, AES_KEY, AES_IV.
+  Rule: a new platform's engine only configures run_gallery_dl / YtdlRunner - no patch of gallery-dl / yt-dlp, no new
+    gdl_compat table (a contract test scans the modules for setattr / gdl_compat); ids spell '_' as '-'.
+其他网站 and input seams (core/sites.py, K4; bodies G1's)
+  SiteMatch(url, verdict, site='', kernel='', kind='single', owner='', reason='', extractor='') - extractor is
+    'gdl:<category>:<subcategory>', 'ytdl:<ie_key>' or '' (G1 fills it in _judge).
+  SITES_NO_SUBSCRIBE = '其他网站的这个链接暂不支持订阅'; RATE_KEY_PREFIX = 'sites:'.
+  subscribable(url) -> str  STUB: always SITES_NO_SUBSCRIBE.  G1 P1: '' for gallery-dl user / blog / posts-like
+    subcategories and yt-dlp *User / *Channel / *Playlist IEs.  G3's P1 sites subscriptions are dead until it lands -
+    do not report them done otherwise.
+  rate_key(platform, url) -> str  COMPLETE, pure: the platform key; for 'sites' 'sites:' + registrable domain (tumblr
+    sub-domains -> 'sites:tumblr.com', co.jp takes three labels, an IP stays whole, 'sites:' without a host); takes
+    Platform members too.  Never loads an extractor or asks the network.
+  bulk_queue.SITES_IMPORT = False; bulk_queue.accepts_sites() -> bool.  G1's big-box split hands 其他网站 links to the bulk
+    import only while it is True (G3 sets it when its P1 lands).
+Scheduler and bulk seams (K4; bodies G3's)
+  scheduler.SITE_COOLDOWN_KEY = 'site_cooldown' (a top-level key of scheduler_state.json: {registrable domain: wall-clock
+    end}, only cooldowns still running, written only when non-empty; never a 'sites:' key in cooldown_until - v0.16 /
+    v0.17 import every key there).  SITE_STATES = ('cooldown', 'running', '').  SITE_COOL_TEXT (above).
+  Scheduler.import_waits(d, *, source='main') -> None  STUB part: every source is taken as before ('main' / 'bak' as in
+    v0.17).  G3: 'locked' / 'none' without a usable .bak -> Instagram cools for 30 min (SOFT_BLOCK_WAITS[0]); 'missing'
+    -> nothing.  Critic: re-read the file in the background (e.g. 3 times over ~10 s) BEFORE the conservative cooldown,
+    and replace it if a later read succeeds - early, because the next _save_waits (keep_bak=0) copies the old file to
+    .bak and the save after that overwrites the .bak too; the notice says the 暂停队列 of the last run is unknown.
+  Scheduler.site_states(now=None) -> dict[str, dict]  STUB: {}.  G3: {domain: {'state': 'cooldown'|'running'|'',
+    'until': wall clock, 'queued': N}}.
+  BulkQueue.ensure_v018_schema() -> tuple[str, ...]: ALTER TABLE bulk_items ADD COLUMN site TEXT (NULL), partial index
+    bulk_items_site (batch_id, platform, site, status) WHERE site IS NOT NULL (critic); returns ('bulk_items.site',
+    'bulk_items_site') the first time, then ().  NOTHING CALLS IT: G3 wires it on the bulk thread.  A query uses the index
+    only when it says site=? or site IS NOT NULL.
+  bulk_queue.V018_COLUMNS = ('bulk_items.site',), V018_INDEX = 'bulk_items_site', SOURCES_MANIFEST_KEYS = ('v', 'name',
+    'kind', 'source_path', 'size', 'mtime_ns', 'encoding', 'template', 'created'), SOURCES_MANIFEST_VERSION = 1,
+    BulkQueue.sources_manifest(batch_id) -> <sources_dir>/<id>.json (ValueError for an id that is no plain file name;
+    written through durable.atomic_write_text; remove it with its batch).  No new status value.
+  subscriptions.PROFILE_SHORT_PLATFORMS = tuple(Platform(p.key) for p in REGISTRY if p.short_profiles) (v0.17's five +
+    pinterest; registry order; only ever read with `in` - an AST test).
+  scheduler._may_auto_update(now, platform): False unless the descriptor says auto_update (contract merge).
+GUI seams (K4 + merge)
+  SelfCheckMixin._waits_unread(self, source: str) -> None  STUB: only logs.  WAITS_UNREAD_SOURCES = ('locked', 'none').
+    The hook belongs to SelfCheckMixin only (the hook-owner tables in test_contracts_v016_gui / v017_gui list it).  G3
+    fills it: the notice 「调度状态文件暂时读不了：Instagram 先冷却 30 分钟，免得在不知道上次冷却的情况下连着请求」 with
+    [立即继续] (clears that cooldown), plus the background re-read above.
+  TasksMixin._load_waits() -> dict: rr = durable.read_json(scheduler_state_file(), expect=dict); unlinks the file only
+    for source 'main'; always self.sched.import_waits(rr.data or {}, source=rr.source); calls self._waits_unread(source)
+    for 'locked' / 'none' (an exception there is logged, never stops the start).  _save_waits writes with keep_bak=0
+    (the replaced version is kept as .bak every time).  FROZEN.
+  theme.SEMANTIC_COLORS[key] == (TOKENS['light']['platform:'+key], TOKENS['dark']['platform:'+key]) for every registry
+    platform (declared v018-semantic-colors); the ten status keys first, unchanged.
+  mw_tray: both exit timer tuples include '_selfcheck_timer' (stopped before sched.shutdown).  G3: create the heartbeat
+    as self._selfcheck_timer = QTimer(self, interval=1000, ...) in _selfcheck_startup; no other exit wiring is needed.
+  gui/task_model.ETA_PLATFORMS (frozen line): ('youtube', 'bilibili') + every other keys(eta=True).
+  updater.recorded_versions() -> dict[str, tuple[str, str]]: {pkg: (version, '内置' | '已更新')} for 'gallery_dl' and
+    'yt_dlp' as new tasks will use them: an updated package's version from current.json, else the bundled copy's version
+    module read alone (no package import), else '?'.  G4's 平台 page uses it (never active_versions / bundled_version on
+    the GUI thread - their last resort imports the kernel), with importlib.metadata only as a further fallback.
+File formats (C8; checkers in tests/test_contracts_v018_formats.py)
+  settings.json gains NO key (new platforms' keys in the per-platform tables are the declared difference).
+  ui_state.ini gains only subs/geometry, subs/header, platform/geometry (G4); the window migration keeps
+    window/migrated_v017.  scheduler_state.json: + site_cooldown (waits_problems_v018 - v0.17's waits_problems calls it an
+    unknown key).  subscriptions.json: format unchanged, every save keeps subscriptions.json.bak, a damaged file is set
+    aside as .bad / .bad-<time> (G3).  bulk_queue.db: + bulk_items.site.  bulk_queue_sources\<batch>.json manifest
+    (manifest_problems).  tasks.json: unchanged (new platforms are only new values).
+Contract tests landed (all green): tests/test_contracts_v018_platforms.py (K1), test_contracts_v018_router.py and
+  test_v018_route_corpus.py (K2), test_contracts_v018_engines.py (K3), test_contracts_v018_formats.py and
+  test_contracts_v018_seams.py (K4), test_contracts_v018_merge.py (merge: ETA, auto_update switch, recorded_versions,
+  the exit timer, the pin anchors).
+
+
+4. PER-GROUP RULES AND THE CRITIC'S FIXES THAT CONCERN YOU (binding)
+-------------------------------------------------------------------
+G1
+  * IN18-05 (pages that cannot be downloaded): refuse ONLY an explicit per-platform deny-list - X: the root, home, explore,
+    search, hashtag, notifications, messages, settings, compose, i/bookmarks; TikTok foryou / discover; login / passport
+    pages; explore/tags - with ONE predicate used by the preview label, _add_tasks and x_engine.  Keep the gallery-dl
+    fallback for x.com/i/user/<id>, twitter.com/intent/user?user_id=<id> and x.com/i/communities/<id>; TikTok
+    share/video|photo stays downloadable (TikTokEngine._normalize, test_engine_parsers.py:1409).  Regression test for each
+    of these shapes; the preview must not call them 「不能下载」.  X lists / communities go to gallery-dl as before.
+  * Rule (d) (cut a trailing non-ASCII word): only for ascii_links platforms - Pinterest is ascii_links False now.  Add the
+    negative test: 'https://www.pinterest.jp/hanako/お気に入り' with and without the trailing slash keeps its slug and
+    routes as a COLLECTION.
+  * Rule (e) (bare hosts): only when a non-empty path follows ('/' plus at least one character) and the host is not
+    preceded by '@', a word character, '.', '/' or '='; never inside a span that already belongs to an http(s) link
+    (e.g. google /url?q=x.com/a).  Negative tests: 「我在 x.com 上看到的」, abc@x.com, a bare domain alone, a bare host in
+    another link's query; and a LinkInput test that such a paste stays Qt's own (text unchanged, no PasteResult).
+    Bare-host positives that name a switchable platform (nicovideo.jp, nico.ms, pin.it, clips.twitch.tv, staff.tumblr.com,
+    bsky.app) branch on PF.builtin(key): a switched-off platform's bare host is no descriptor host.
+  * tests/test_v018_paste_shapes.py (the user's top theme is the auto new line after a pasted link): real clipboard,
+    Ctrl+V, in the style of test_v017_paste.py - the glued igsh== pair, a Markdown [link](link), a link glued to CJK text,
+    bare nicovideo.jp/watch/sm9 and bare pin.it/abc; P1: setHtml-only mime data, a .url drop on the viewport and on the
+    window.  Assert: links alone, one per line, the cursor at the start of a fresh line, exactly one undo step; route the
+    HTML and .url paths through place_links / paste_at_end.
+  * Big-box split (>=200 links, IN18-03 input half): entirely in mw_input - filter, call _bulk_add_text(rest, force=True)
+    (G3's file: call it, do not change it), put the kept 其他网站 links back into the box only when the import was accepted
+    (the box was cleared).  Only for texts <= 64 KB; above that leave them to the bulk import's invalid count.
+  * resolve_short: hop by hop (allow_redirects=False, <= 8 hops, stream and close after the headers), only the two kinds of
+    address in the plan; the sinaurl unwrap (section 0); xhslink keeps _follow_until.  Instagram's own /share/ is still
+    requested once by the download process (wrap-up item).
+  * SitesEngine: run_gallery_dl(..., guard=True) and YtdlRunner(..., refuse_live=True, guard=True); 'TLS fingerprint /
+    impersonat' errors -> the curl_cffi sentence, PERMANENT.  Optional: K3's _tell_ffmpeg idea for sites' yt-dlp path is
+    not required.
+  * worker.py: the short-link guard only; keep the 识别为 ... anchor line verbatim.  Its text: 「这个短链接指向 {平台} 的内容，
+    请直接粘贴展开后的链接：{链接}」.
+  * link_ends_declared_v018(old, new) lives in tests/test_v018_link_ends.py; the old pins' routes may allow only it,
+    is_v018_host and the bare-host category.
+G2
+  * Runaway guard (critic, wins over the draft's 「第 3 次」): count a repeat only for a 2xx response that yielded no item
+    unseen in this run, and stop from the 5th such repeat of the same URL (with parameters); progress = a post id or file
+    URL not seen earlier in this run (skips of distinct existing files ARE progress); 50 requests in a row without
+    progress; 5,000 requests per task; handler.errors keeps the last 200 lines while guard is on; wrap job.extractor.request
+    per task (quality_patches style) - when it does not exist, no guard and one log line, and never a gdl_compat.TABLES
+    entry.  Stop = StopExtraction + 「已停止：这个网站的列表在原地打转（第 N 个请求没有新内容）」, task incomplete.  guard=False
+    (Instagram and the old platforms) stays byte-identical (test_v016_pins gdl_* / ig_429 must stay green).
+    Tests: wait-then-retry of the same URL passes; 60 pages of distinct existing posts pass; the cap message.
+  * yt-dlp side: refuse_live skips is_live / is_upcoming / is_live=True entries with LIVE_TEXT (a skip, not a failure; the
+    list goes on; never wait_for_video); guard: the same video id the 3rd time stops; without 「最多 N 条」 playlistend
+    defaults to 2,000 and hitting it ends INCOMPLETE with LIST_CAP_TEXT.  refuse_live=False / guard=False unchanged
+    (YouTube / B站).
+  * The dry-run bug of the bundled yt-dlp (YtdlRunner reports every dry-run video as 下载失败, og\v018_k3\dryrun_repro.py):
+    the new platforms are covered by YtdlSiteEngine's workaround.  Fixing it inside YtdlRunner changes B站 / 其他网站 dry
+    runs - do it only with a test and name it in your report as a declared change; otherwise leave it on the wrap-up list.
+  * niconico P0 / Pinterest P0; Twitch / Tumblr P1 - an engine that does not land stays a stub and the final merge sets its
+    V018_ON entry False (its links then go to 其他网站 as in v0.17).  Never leave a half engine that turns a link that
+    downloads today into 「开发中」.
+  * Each engine test module < 10 s; only 127.0.0.1 (SiteServer + rewrite_transport + local_only); fixtures hand-written
+    from the extractor code, never recorded.
+  * RateLimitedError carries no duration.  A specific cooldown (Tumblr's hourly limit = 1 h, the daily one = until its
+    reset) is told through the existing wait-line protocol the scheduler already reads (a log line that
+    task_state.parse_rate_limit_wait understands, in gallery-dl's own format), then the task ends RATE_LIMITED; any
+    scheduler change for it is G3's - send the need as an integration note.
+G3
+  * Site cooldown: persist site_cooldown under the bare domain (strip sites.RATE_KEY_PREFIX; never 'sites:' or ''), check
+    files with waits_problems_v018; rows of a cooling site get SITE_COOL_TEXT; cool_restored treats any 「平台限流」 message
+    as its row's platform being rate-limited, so for 'sites' rows it must cool the row's SITE.  limits['sites'] stays the
+    合计 limit; one task per site at a time; at most 500 sites remembered; platform_states()['sites'] no longer turns
+    'cooldown' for one site.  The yield (>= 5 min wait in a sites process): keep the progress like pause/resume.
+  * _finish guard, sweep and heartbeat (STB-04): the heartbeat is self._selfcheck_timer in _selfcheck_startup (section 3);
+    the notice 「下载队列调度没有响应，可能已经停止（详情见 logs\scheduler.log）」 while last_pass_at is > 60 s old.
+  * Wait lines (STB-03): keep the pinned 「1.5 hours」 form (test_audit2_core.py:280); 「(429 Too Many Requests)」 only for
+    platforms other than Instagram (ig_429 pin).
+  * subscriptions.json (STB-07): 'locked' = read-only this run (no empty list in its place, no 「重新开始」, never written);
+    damaged = set aside (.bad / .bad-<time>) then restore from .bak with a notice; writes through
+    durable.atomic_write_text(keep_bak=0).
+  * The minimal bulk-db recovery is G3 P0 (section 0).  P1 「订阅其他网站的用户页」 needs G1's subscribable whitelist.
+  * New notices / hooks live in mw_selfcheck (SelfCheckMixin owns its hooks; the hook-owner tables in
+    test_contracts_v016_gui.py / test_contracts_v017_gui.py are frozen - a NEW hook name needs an integration note with
+    the table diff; prefer plain methods of SelfCheckMixin that no other mixin defines).
+G4
+  * 平台 page: kernel versions from updater.recorded_versions() (current.json first, no import), importlib.metadata only
+    as a further fallback, then '?'; test with a fake current.json.  rows(...) reads only descriptors, settings,
+    health.json, platform_states() / site_states() and login-file sizes (never opens a cookie file, never imports a kernel,
+    no network).  TABS['platforms'] = 7 (TABS only grows at the end).
+  * Site rows: the 「其他网站」 wait text comes from site_states(); _refresh_waits already treats SITE_COOL_TEXT rows as gate
+    texts (K4's test).  site_states() is {} until G3 lands: test with a fake.
+  * Promotion of old 'sites' tasks (_restore_tasks): only when PF.builtin(key) - with OG_V018_OFF=all nothing changes;
+    never move a file.
+  * Counts and chip numbers in tests are derived from the registry (len(PF.REGISTRY), PF.ADDED, PF.builtin(...)), never
+    16 / 12 / 17 literals: the final merge may switch Twitch / Tumblr off.
+  * FacetBar is shared with 批量管理: guard both with tests.  QMenu in tests: a grab-only subclass, never exec on the desktop.
+  * Scenes (P1): write main_platforms / settings_platforms / settings_platforms_wide in scenes/main.py and dialogs.py;
+    the checks.json additions (visible_keys / hidden_keys / more_chip label) and check (j) are gate work - deferred
+    (scenes/__init__.py and screenshots.py are frozen).
+
+
+5. RULES FOR EVERYONE
+---------------------
+* Edit only your files.  Need a change in a frozen file or another group's file?  Do NOT edit it: put the exact diff
+  (file, old text, new text, why) under integration_notes in your final report; the final merge applies it.  A one-line
+  call into a frozen API from your own file is always fine.
+* Old tests: only those listed for your group, only the assertions your change breaks, the narrowest possible edit
+  (narrow Edit calls, never rewrite a file); never delete or loosen a pin.  A broken old test outside your list ->
+  integration_notes with the diff.
+* Count rule (C10, critic): tests derive platform counts from the registry and branch or skip on platforms.builtin(key),
+  the same rule as for product code.  Run your v018 files and the count-sensitive old files you touch also with
+  OG_V018_OFF=twitch,tumblr (and once with OG_V018_OFF=all where it matters): they must pass under both.
+* New tests: only 127.0.0.1 fakes and hand-written fixtures; count requests and events, never assert wall-clock budgets;
+  an engine test module < 10 s.  A test that starts real download processes belongs in the timing_proc / bulk_procs
+  xdist groups: conftest.py is frozen, so send the one-line XDIST_GROUPS diff as an integration note.
+* The GUI thread never imports gallery_dl / yt_dlp.  Only InputMixin may override MainWindow.keyPressEvent; table keys use
+  QShortcut.  main_window's class body defines no name a mixin owns.
+* Pin anchors (section 6) stay verbatim, once each, in their files (tests/test_contracts_v018_merge.py checks them).
+* Hard rules of the round: no network (127.0.0.1 only; BT only with OG_BT_LOOPBACK=1), never Instagram for real, no login,
+  no account, no real browser cookies, no package installs or downloads, no GPL code copied (gallery-dl / yt-dlp only
+  called / subclassed / wrapped at runtime; never PyQt-Fluent-Widgets), system fonts only, scripts outside pytest set temp
+  APPDATA / LOCALAPPDATA / USERPROFILE / OG_TEST_HOME before importing omnigrab, never start the installed exe, Recycle
+  Bin only, never move or rename user media, Chinese user strings, short plain comments without finding ids, keep each
+  file's line endings (all .py are LF: count b'\r\n' after editing; the Edit tool may write CRLF and turns backslash-u
+  escapes into the characters themselves - re-check zero-width characters), scratch only under
+  C:\Users\lvgua\AppData\Local\Temp\og\v018_<your label>\ with a current NOTES.md (done / left / open questions), paths
+  under 260 characters, no commit / stash / reset / checkout / package build, benchmarks deferred.
+* Lint: ruff --config ruff.toml omnigrab tests run_omnigrab.py clean; ruff --isolated --select E,F,W,B --line-length 120
+  clean on new / changed lines (the verbatim X_RESERVED line is the one known E501 - leave it).
+* GUI work: render your scene once at --scale 1.5 dark and LOOK at it (direction A: docs/audit3/style_preview/A).
+* Your final report: summary, done, not_done, files_changed, integration_notes (exact diffs), test_results (what ran,
+  serial or -n 4, how loaded the machine was), doubts.
+
+
+6. PIN ANCHORS (keep each line verbatim; the old pins plant their mutants on exactly this text, once per file)
+-------------------------------------------------------------------------------------------------------------
+  omnigrab/core/platforms.py      _p(3, "weibo", "微博", "微",                                           (test_v016_pins registry)
+  omnigrab/core/router.py         X_RESERVED = {"i", "home",                                            (v014 / v016 routes)
+  omnigrab/core/task_state.py     SHARE_MAX = 0.999                                                     (G3; v016 progress)
+  omnigrab/core/scheduler.py      return sorted(queued, key=lambda t: (t.priority, t.order or 0,        (G3; v016 priority_order)
+  omnigrab/core/scheduler.py      平台限流：下载进程等待                                                  (G3; test_behaviour_diff)
+  omnigrab/engines/gdl_runner.py  RATE_HINTS = re.compile(r"(?<![\w/])429(?![\w/])|                      (G2; v016 gdl_hints)
+  omnigrab/engines/ytdl_runner.py "trim_file_name": 120,                                                (G2; v014 ytdl)
+  omnigrab/core/library.py        return parts[0], parts[1] or stem                                     (G4 P1; v014 ids)
+  omnigrab/core/worker.py         识别为 {PLATFORM_LABELS[route.platform]}                               (G1; v014 worker)
+
+
+7. KNOWN FLAKES AND TRAPS
+-------------------------
+* tests/test_contracts_v017_core.py::test_keep_bak_none_zero_and_n - a durable.py timing test, flaky under heavy load;
+  re-run alone.
+* tests/test_v016_g3_queue.py::test_hold_arguments_are_checked - platform_holds sorts by `since`; two holds in one clock
+  tick tie (same code at a1f8978); re-run alone.
+* Wall-clock tests that failed under load during the contract merge (another workflow ran whole suites on this machine)
+  and passed alone: test_scale.py (3 ms budgets), test_v016_e2e_bulk.py::test_m1_..., test_chunked_download.py::
+  test_parallel_chunks_identical_file, test_bulk_run_mixed.py::test_a_stuck_instagram_never_holds_up_the_other_platforms,
+  test_viewer.py::test_only_one_full_size_picture_is_held_and_released_on_the_next_post.  Re-run alone before you
+  call one of them yours.
+* From v0.17 (still open): test_library_relocate's rename ellipsis, test_health's probe-thread cancel wait,
+  test_v014_e2e_bt_stop::t3, a SettingsDialog save racing a running scheduler (limit boxes have minimum 1), and
+  qt_helpers.silence_message_boxes leaking into later modules of the same xdist worker.
+* The corpus / pin tests harvest every link-like string under tests/: a fixture link on a v0.18 host is fine
+  (is_v018_host covers it); a new odd spelling of an OLD platform's host in a fixture changes the old pins' corpus.
+* Many GUI modules in one serial process are slow (each theme switch re-polishes every live window): use -n 4.
+* test_sites_match / test_v017_platform_wiring / test_sites_engine now use DeviantArt as the sample 其他网站 (Tumblr is
+  built in); the urls.json rows of the four new platforms keep v0.17's verdict, and test_sites_match expects the owned
+  verdict for them while built in (is_v018_host).
+* The repo root has an untracked Microsoft\Windows\PowerShell\ModuleAnalysisCache (a PowerShell run whose LOCALAPPDATA
+  pointed at the repo): not ours, do not add files there, do not set LOCALAPPDATA to the repo.

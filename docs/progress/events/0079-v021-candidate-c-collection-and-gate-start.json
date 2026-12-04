@@ -1,0 +1,22 @@
+{
+  "id": "0079-v021-candidate-c-collection-and-gate-start",
+  "title": "0.21候选C精确收集6932项，冻结功能门禁与后续包验收准备",
+  "at": "2026-11-13T04:57:02.110288+00:00",
+  "status": "v021_functional_c_running_no_pass_claim",
+  "summary": "干净候选ea238af完整三次collect6932=6566功能+366串行，新122=60功能+62串行；旧6810仅四精确KNOWN迁移，阶段/旧skip契约保持。632文件/17依赖已固定，功能C以原10worker/180秒case运行；没有通过前不混用旧A/B或定向绿色。",
+  "changes": [
+    "v021-collection-final3与evidence/v021-final-collection-summary.json绑定完整节点、四迁移、原始SHA、三个正常只收集进程与清楚新增分组。",
+    "冻结期间不改源码/测试/工具/HEAD；仅准备Temp冻结验收和追加未提交文档。下一版订阅链只读分析分配给独立架构代理，无测试/Qt/源码写入，与功能门禁并行。"
+  ],
+  "validation": [
+    "候选ea238af7bc4497797143d4218a3bf8bb024a8e47，632验证文件map SHA6034d0e2ba4008ffb7ef540d33391b56bab982f664d1c43ccc943269a87ddae1，17依赖required==installed；all/function/timing无交集/缺选/重复，旧节点经精确映射与预声明新节点集合相等。",
+    "新模块单独预收集13个、122项，60功能62串行；正式collect不执行case，正常finish/unconfigure和空trace、源/依赖/HEAD稳定。收集/checker工具未改，沿用已负向验证的精确迁移checker。",
+    "冻结新结果helper准备稿SHA2cb56b7da179acd000bca6a61fb1b55830fb1dfc41a9beec8dda7764e719fc6c；仅自己创建的长路径/emoji/短夹具布局已验证，原件Temp/v021-frozen-helper-fixture-prep-01/receipt.json；未运行助手/冻结EXE，仍待真实构建。",
+    "功能C目录Temp/v021-functional-c，原case180/整体1800秒，不与其他Qt/测试/构建并跑。当前仍在执行，无完整C门禁结果。"
+  ],
+  "remaining": [
+    "继续观察功能C到正常结束，成功后同源串行366和联合原始证据审计；失败则保完整原件并修复重新冻结。",
+    "两阶段通过后独立归档/干净源审计/双构建/原生与旧冻结17节点/卷根助手及新结果助手28例/ZIP验收才交付0.21，再推进0.22–0.30。",
+    "保舍入/2TAIL/已披露性能开放项；不碰真实账号/用户数据/平台/旧安装，不安装依赖或推送。"
+  ]
+}

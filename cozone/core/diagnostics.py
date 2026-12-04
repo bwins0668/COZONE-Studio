@@ -1,0 +1,965 @@
+"""诊断包: one zip the user can attach to a bug report without leaking anything private.
+
+:func:`build_bundle` writes ``%APPDATA%\\COZONE\\diagnostics\\COZONE-诊断-YYYYMMDD-HHMMSS.zip`` with
+
+    info.json                  version / variant / Qt / ffmpeg / extractor versions / Python / Windows / DPI
+    settings.json              the settings REDACTED by :func:`redact_settings` (see below)
+    health.json                the platform-probe history as is
+    env.txt                    OG_* / QT_* / PYTHON* variables only (paths inside them shortened)
+    logs/app.log*              program log (rotations included)
+    logs/scheduler.log*        scheduler log
+    logs/dy_service.log*       the shared 抖音 signing service (v0.12: the last starts, ``.1`` = the one before)
+    logs/<date>/<task>.log     per-task logs of the last :data:`LOG_DAYS` days, newest first, until
+                               :data:`LOG_CAP` bytes are used
+    tasks_summary.json         counts by status / platform + the last 50 finished tasks
+    subscriptions_summary.json count, platforms, fail streaks (names only; v0.12: paused / interval / notify)
+    library_stats.json         ``lib.stats()`` and ``lib.usage("platform")`` when available
+    login_guard.json           platforms held for a human verification (v0.11; reason / since, URL cut)
+    notify_state.json          v0.12: per notice key (login:<platform>, local:disk ...) when its balloon was last
+                               told (core.notify_policy); platform-level keys only
+    captures/<platform>/*.json structure-only samples of logged-in API answers (engines/capture.py, v0.11):
+                               keys, types and list lengths, never a value; newest first up to CAPTURE_CAP
+
+v0.11: the account nicknames the login window saved (``cookies/<platform>.meta.json``) are replaced by
+``<昵称>`` in every text file, and every 「登录账号：…」 log line loses its name.  :func:`scrub_text` applies the
+same redaction to any text (the task table's 「复制日志（已脱敏）」).
+
+What is deliberately NOT in the bundle: cookie *values* (cookie files are never copied; their paths are
+reduced to the file name), proxy credentials (``user:pass@`` is dropped from the global ``proxy`` and
+from every ``proxy_custom.<platform>`` URL, only scheme + host + port stay; the credentials are also
+scrubbed out of every text file), the full download directory (``C:\\…\\COZONE``) and the Windows
+user name (``%USERPROFILE%`` and the download root are replaced inside every text file, the user name
+only as a path component; the environment dump skips PATH / USERPROFILE / USERNAME altogether).  Task
+URLs are cut after the id (no query string) -- in ``tasks_summary.json`` and in the ``链接:`` line of
+every task log.
+
+v0.13: the home dir, the download root and the proxy are also found where JSON and Python reprs write them (doubled
+backslashes, ``\\uXXXX``): a download directory outside the user folder (``D:\\下载``) never shows in a JSON file or an
+exception text of the bundle.
+
+v0.14 (BT / YouTube): a magnet link keeps only the first 8 hex digits of its hash (``magnet:?xt=urn:btih:1a2b3c4d…``,
+no name, no tracker), and so does every torrent ident in the text (40 hex, ``m`` + 64 hex, a ``.incomplete`` folder's
+16); the names of the torrents this app knows (its state files, stored .torrent files, BT tasks, magnet ``dn``) become
+``<种子名>``, their files' names ``<文件名>``, and a path below a BT folder ends at ``<BT 目录>\\<种子文件>``; YouTube's
+share parameter ``si=`` goes like the other share tokens.  Nothing of bt\\ itself is put into the bundle.
+
+v0.17 (contract C8): never in the bundle, wherever such a file turns up - ``notices.json`` (the notice history: its
+texts name authors) and the copies ``core.durable`` keeps of whole files: ``*.bak`` (the last good settings.json /
+tasks.json / login_guard.json) and the damaged files it set aside (``*.bad``, ``*.bad-<time>``).  See
+:func:`never_bundled`.
+
+v0.66 (robustness): a program log (``logs/app.log*`` / ``scheduler.log*`` / ``dy_service.log*`` / ``crash.log*``)
+contributes at most :data:`PROGRAM_LOG_CAP` bytes, always its tail, with a 「…truncated…」 line naming the original
+size - a multi-GB log cannot blow up the bundle's memory peak or its size.  Each build writes a unique temporary
+file, claims the final zip name atomically (two builds in the same second never overwrite each other) and removes
+the temporary file even when the build fails.
+
+Pure standard library; Qt is only consulted (optionally) for the screen DPI when a QApplication exists.
+Nothing here starts a child process or touches the network.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import platform as _platform
+import re
+import sys
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+from typing import Any, Iterable, Optional
+from urllib.parse import unquote, urlsplit
+
+from . import settings as _settings
+
+LOG_DAYS = 3                          # per-task log folders included (today counts as day 1)
+# logs/<name>* that go in whole (scrubbed); v0.12: the 抖音 signing service's too
+PROGRAM_LOGS = ("app.log", "scheduler.log", "dy_service.log", "crash.log")
+LOG_CAP = 20 * 1024 * 1024            # total bytes of per-task logs in the bundle
+PROGRAM_LOG_CAP = 8 * 1024 * 1024     # per-file bytes of logs/app.log* etc.: the tail is kept, see _read_text_tail
+CAPTURE_CAP = 2 * 1024 * 1024         # total bytes of structure samples (captures/) in the bundle
+RECENT_TASKS = 50                     # finished tasks listed in tasks_summary.json
+NOTIFY_KEYS = 500                     # notice keys listed in notify_state.json (the app keeps at most 500)
+ENV_PREFIXES = ("OG_", "QT_", "PYTHON")
+ENV_NEVER = {"PATH", "USERPROFILE", "USERNAME", "HOMEPATH", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"}
+HOME_TOKEN = "%USERPROFILE%"
+OUT_DIR_TOKEN = "<下载目录>"
+PROXY_TOKEN = "<代理>"
+NICK_TOKEN = "<昵称>"
+# v0.14: BT names and paths (bt_patterns)
+TORRENT_TOKEN = "<种子名>"
+FILE_TOKEN = "<文件名>"
+BT_DIR_TOKEN = "<BT 目录>"
+BT_FILES_TOKEN = "<种子文件>"
+BT_NAMES_MAX = 300                    # names replaced literally (longest first); plain file names: any number
+# v0.17: files that never go into the bundle, whatever folder they are in (never_bundled)
+NEVER_NAMES = ("notices.json", "password_vault.json", "cnhifi_account.bin", "zlib_account.bin", "javdb_credentials.bin",
+               "db_bookmarks.json", "cinema_state.db")
+NEVER_SUFFIXES = (".bak", ".bad")
+_NEVER_BAD_RE = re.compile(r"\.bad-\d{8}-\d{6}(-\d+)?$")      # durable.set_aside's second name
+# 「登录账号：小号」 (xiaohongshu / douyin engines, login checks): the name goes whatever it is.  The engines put it
+# at the end of a line, so the rest of the line goes (a name may hold spaces or commas); a quote or backslash stops
+# it so a JSON string in the bundle stays valid
+_ACCOUNT_LINE_RE = re.compile(r"(登录账号[:：][ \t]*)[^\r\n\"\\]+")
+
+_SECRET_KEY_RE = re.compile(r"(cookie|token|password|passwd|secret|api_?key|session)", re.I)
+_PATH_KEY_RE = re.compile(r"(dir|path|folder|file)$", re.I)
+_PROXY_KEY_RE = re.compile(r"prox(y|ies)", re.I)
+
+
+def diagnostics_dir() -> Path:
+    p = _settings.app_dir() / "diagnostics"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+# ====================================================================== redaction primitives
+def redact_proxy(value: Any) -> Any:
+    """``http://user:pw@host:7890/x`` -> ``http://host:7890``; ``host:7890`` -> ``host:7890``.
+    Anything that is not a string (or is empty) is returned unchanged."""
+    if not isinstance(value, str) or not value.strip():
+        return value
+    s = value.strip()
+    had_scheme = "://" in s
+    parts = urlsplit(s if had_scheme else "//" + s)
+    host = parts.hostname or ""
+    if not host:                                   # unparsable: keep nothing but the scheme
+        return (parts.scheme + "://") if parts.scheme else ""
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    out = host + (f":{port}" if port else "")
+    return f"{parts.scheme}://{out}" if had_scheme and parts.scheme else out
+
+
+def redact_path(value: Any) -> Any:
+    """``C:\\Users\\me\\Downloads\\COZONE`` -> ``C:\\…\\COZONE``; ``\\\\nas\\share\\dl`` -> ``…\\dl``.
+    A bare name (no separator) is returned unchanged; non-strings are returned unchanged."""
+    if not isinstance(value, str) or not value.strip():
+        return value
+    s = value.strip()
+    norm = s.replace("/", "\\").rstrip("\\")
+    if "\\" not in norm:
+        return s
+    drive, rest = os.path.splitdrive(norm)
+    last = rest.rstrip("\\").split("\\")[-1] if rest.strip("\\") else ""
+    if drive and ":" in drive:
+        return f"{drive}\\…\\{last}" if last else f"{drive}\\…"
+    return f"…\\{last}" if last else "…"
+
+
+def redact_basename(value: Any) -> Any:
+    if not isinstance(value, str) or not value.strip():
+        return value
+    return value.strip().replace("/", "\\").rstrip("\\").split("\\")[-1]
+
+
+def redact_settings(data: dict) -> dict:
+    """A deep copy of a settings dict with everything private removed:
+
+    * ``proxy`` (and any key containing *proxy*) -> scheme + host + port, credentials dropped
+    * ``cookies.<platform>.file`` (and any ``file`` key inside ``cookies``) -> file name only
+    * ``out_dir`` (and any key ending in dir / path / folder) -> drive + ``…`` + last folder
+    * any key that looks like a secret (cookie / token / password / key / session) -> ``"<已隐去>"``
+    * everything else is kept as is (numbers, flags, limits, window, theme ...)
+    """
+    def walk(key: str, v: Any, in_cookies: bool, in_proxy: bool = False) -> Any:
+        # a key containing "proxy" taints everything below it: ``proxy_custom`` is {platform: url}, so the
+        # recursion would otherwise see the platform name as the key and keep ``user:pass@`` (audit D1)
+        in_proxy = in_proxy or bool(_PROXY_KEY_RE.search(key))
+        if isinstance(v, dict):
+            return {str(k): walk(str(k), x, in_cookies or key == "cookies", in_proxy) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(key, x, in_cookies, in_proxy) for x in v]
+        if not isinstance(v, str):
+            return v
+        if in_proxy:
+            return redact_proxy(v)
+        if in_cookies:
+            if key == "file":
+                return redact_basename(v)
+            return v if key in ("mode", "browser") else "<已隐去>"
+        if _SECRET_KEY_RE.search(key) and key != "cookies":
+            return "<已隐去>" if v else v
+        if _PATH_KEY_RE.search(key):
+            return redact_path(v)
+        return v
+
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): walk(str(k), v, False) for k, v in data.items()}
+
+
+def truncate_url(url: str) -> str:
+    """Keep ``scheme://host/<path up to and including the id>``; the query string and fragment go.
+    Falls back to scheme + host + first path segment when the id cannot be located.  v0.14: a magnet link keeps its
+    first 8 hex digits only (:func:`short_magnet`)."""
+    if not isinstance(url, str) or not url.strip():
+        return ""
+    s = url.strip()
+    if s[:8].lower() == "magnet:?":
+        return short_magnet(s)
+    try:
+        parts = urlsplit(s if "://" in s else "https://" + s)
+    except ValueError:
+        return s.split("?", 1)[0][:120]
+    base = f"{parts.scheme}://{parts.netloc}"
+    path = parts.path or "/"
+    ident = ""
+    try:
+        from .router import classify
+
+        ident = str(classify(s).ident or "")
+    except Exception:  # noqa: BLE001 - the router is best effort here
+        ident = ""
+    if ident:
+        low, want = path.lower(), ident.lower()
+        i = low.find(want)
+        if i >= 0:
+            return base + path[: i + len(ident)]
+    segs = [p for p in path.split("/") if p]
+    return base + ("/" + "/".join(segs[:2]) if segs else "")
+
+
+# task logs start with ``链接: <url>``; the query string (Instagram ``?igsh=`` sharer id, X ``?s=20&t=``) goes; v0.14: a
+# magnet link is no URL with a query (bt_patterns shortens it)
+_LOG_URL_QUERY_RE = re.compile(r"(链接[:：]\s*(?!magnet:)\S+?)[?#]\S*", re.I)
+# v0.9: share links keep their query elsewhere in the logs too (e.g. the worker's 「→ <resolved short link>」 line):
+# 小红书's xsec_token is a personal share token and appuid / shareRedId identify the person who shared it; v0.14:
+# YouTube's si (who shared the link)
+_LOG_SHARE_PARAM_RE = re.compile(r"\b(xsec_token|appuid|shareRedId|share_red_id|share_id|apptime|author_share|si)"
+                                 r"=[^&\s\"'<>]*", re.I)
+
+# v0.14 BT: a magnet link (up to white space, a quote or a bracket; never ending on a backslash, so a JSON escape
+# after it stays whole), its first hash; a torrent ident in the text
+_MAGNET_RE = re.compile(r"magnet:\?[^\s\"'<>（）【】「」]*(?<!\\)", re.I)
+_MAGNET_HASH_RE = re.compile(r"xt(?:\.\d+)?=urn:(btih|btmh):(?:1220)?([0-9A-Za-z]{8})", re.I)
+_IDENT_TEXT = ((re.compile(r"(?<![0-9A-Za-z])([0-9a-f]{8})[0-9a-f]{32}(?![0-9A-Za-z])"), r"\1…"),
+               (re.compile(r"(?<![0-9A-Za-z])m([0-9a-f]{8})[0-9a-f]{56}(?![0-9A-Za-z])"), r"m\1…"),
+               (re.compile(r"(\.incomplete(?:\\+|/+))(m?[0-9a-f]{8})[0-9a-f]{7,8}(?![0-9A-Za-z])", re.I), r"\1\2…"))
+# a token that looks like a file name (an extension), for the torrents' file names
+_FILE_TOKEN_RE = re.compile(r"[^\s\\/:*?\"<>|（）【】「」，。；、]+\.[0-9A-Za-z]{1,10}")
+
+
+def short_magnet(uri: str) -> str:
+    """A magnet link as the bundle shows it: its first hash's first 8 hex digits only, no name, no tracker
+    (``magnet:?xt=urn:btih:1a2b3c4d…``; a base32 hash converted first); ``magnet:?`` when it names no hash."""
+    from .torrent_meta import parse_magnet
+
+    try:
+        mg = parse_magnet(str(uri or ""))
+        if mg.btih:
+            return f"magnet:?xt=urn:btih:{mg.btih[:8]}…"
+        if mg.btmh:
+            return f"magnet:?xt=urn:btmh:1220{mg.btmh[4:12]}…"
+    except ValueError:
+        pass
+    m = _MAGNET_HASH_RE.search(str(uri or ""))
+    if not m:
+        return "magnet:?"
+    kind = m.group(1).lower()
+    return f"magnet:?xt=urn:{kind}:{'1220' if kind == 'btmh' else ''}{m.group(2).lower()}…"
+
+
+# the names of each stored .torrent, by its path and (mtime, size): 复制日志（已脱敏） runs on the GUI thread, so a
+# big torrent is parsed once, not on every copy
+_TORRENT_NAMES: dict = {}
+_TORRENT_NAMES_MAX = 256
+
+
+def _spellings(name, clean_name, visible) -> set:
+    """Every spelling of a torrent / folder / file name the app writes: as the torrent spells it, as the safe layout
+    does, as the rename notes of the log do, and (v0.14 review bt-1) as the task row, the notices and the engine's log
+    show it - its hidden characters as 「�」 or left out (``bt_safety.shown`` / ``stripped``)."""
+    from ..engines.bt_safety import shown, stripped
+
+    s = str(name)
+    return {s, clean_name(s), visible(s), shown(s), stripped(s)}
+
+
+def _torrent_names(p: Path, clean_name, visible) -> Optional[tuple[frozenset, frozenset]]:
+    """(folder / torrent names, file names) of the stored .torrent ``p``: each in every spelling the app writes
+    (``_spellings``); None when it cannot be read."""
+    from . import torrent_meta as TM
+
+    try:
+        stt = p.stat()
+    except OSError:
+        return None
+    key, stamp = str(p), (stt.st_mtime_ns, stt.st_size)
+    hit = _TORRENT_NAMES.get(key)
+    if hit is not None and hit[0] == stamp:
+        return hit[1], hit[2]
+    try:
+        info = TM.read_torrent(p)
+    except (TM.TorrentError, ValueError, OSError):
+        return None
+    names = _spellings(info.name, clean_name, visible)
+    files: set = set()
+    for f in info.files:
+        if not f.pad:
+            files.update(_spellings(f.path[-1], clean_name, visible))
+            for c in f.path[:-1]:
+                names.update(_spellings(c, clean_name, visible))
+    entry = (stamp, frozenset(names), frozenset(files))
+    if len(_TORRENT_NAMES) >= _TORRENT_NAMES_MAX:
+        _TORRENT_NAMES.clear()
+    _TORRENT_NAMES[key] = entry                 # (the diagnostics bundle may clear it from another thread meanwhile)
+    return entry[1], entry[2]
+
+
+def _bt_names(root: Path, tasks: Optional[list] = None) -> tuple[set, set, list]:
+    """(torrent and folder names, file names, BT folders) this app knows: the state files (name, final, root), the
+    stored .torrent files (name, every file and folder name, also as the safe layout spells them), the BT tasks (their
+    snapshot's name, their magnet's dn).  Read only."""
+    from ..engines.bt_safety import clean_name, visible
+    from . import torrent_meta as TM
+
+    names: set = set()
+    files: set = set()
+    roots: list = []
+    bt = root / TM.BT_APP_DIR
+    for p in sorted((bt / TM.STATE_DIR).glob("*.json")) if (bt / TM.STATE_DIR).is_dir() else []:
+        d = _load_json(p, {})
+        if isinstance(d, dict):
+            for k in ("name", "final"):
+                if isinstance(d.get(k), str):
+                    names.update(_spellings(d[k], clean_name, visible))
+            if isinstance(d.get("root"), str) and d["root"].strip():
+                roots.append(d["root"])
+    for p in sorted((bt / TM.TORRENTS_DIR).glob("*.torrent")) if (bt / TM.TORRENTS_DIR).is_dir() else []:
+        got = _torrent_names(p, clean_name, visible)
+        if got is not None:
+            names.update(got[0])
+            files.update(got[1])
+    for t in tasks if isinstance(tasks, list) else []:
+        spec = t.get("spec") if isinstance(t, dict) and isinstance(t.get("spec"), dict) else {}
+        if spec.get("platform") != "bt":
+            continue
+        x = t.get("xfer") if isinstance(t.get("xfer"), dict) else {}
+        if isinstance(x.get("name"), str):
+            names.update(_spellings(x["name"], clean_name, visible))
+        try:
+            names.update(_spellings(TM.parse_magnet(str(spec.get("url") or "")).name, clean_name, visible))
+        except ValueError:
+            pass
+        if isinstance(spec.get("out_dir"), str) and spec["out_dir"].strip():
+            roots.append(spec["out_dir"])
+    return {n.strip() for n in names if n and len(n.strip()) >= 2}, \
+        {f.strip() for f in files if f and len(f.strip()) >= 3}, roots
+
+
+_SHORT_ASCII = re.compile(r"[0-9A-Za-z]{2,3}")
+
+
+def _name_pattern(name: str) -> str:
+    """The pattern of a torrent / folder / file name: the name anywhere, except a short ASCII one (「en」, 「SP」,
+    「CD1」) - that one only as a word of its own (no ASCII letter or digit next to it; a JSON escape such as ``\\n``
+    before it counts as a break), so 「token」 / 「speed」 stay readable."""
+    pat = re.escape(name)
+    if _SHORT_ASCII.fullmatch(name):
+        pat = rf"(?:(?<=\\[nrtbf])|(?<![0-9A-Za-z])){pat}(?![0-9A-Za-z])"
+    return pat
+
+
+def bt_patterns(root: Path, raw_settings: Optional[dict] = None, tasks: Optional[list] = None) -> tuple[list, list]:
+    """(needles, patterns) of the v0.14 BT redaction for :class:`_Scrubber` (module docstring): the BT folders as
+    ``<BT 目录>`` needles; magnet links, torrent idents, a path below a BT folder, the torrents' names and their files'
+    names as patterns."""
+    s = raw_settings if isinstance(raw_settings, dict) else {}
+    names, files, roots = _bt_names(root, tasks)
+    if isinstance(s.get("bt_dir"), str) and s["bt_dir"].strip():
+        roots.append(s["bt_dir"])
+    needles = [(r, BT_DIR_TOKEN) for r in dict.fromkeys(roots)]
+    tokens = re.escape(BT_DIR_TOKEN) + "|" + re.escape(OUT_DIR_TOKEN) + r"(?:\\+|/+)bt"
+    patterns: list = [(_MAGNET_RE, lambda m: short_magnet(m.group(0))), *_IDENT_TEXT,
+                      # (a path below a BT folder: the rest of it, up to the end of the line or a quote, never
+                      # ending on a backslash; the separator kept as it is spelled, so a JSON string stays valid)
+                      (re.compile(rf"({tokens})((?:\\+|/+))[^\r\n\"']+(?<!\\)"), rf"\1\2{BT_FILES_TOKEN}")]
+    plain = {f.lower() for f in files if _FILE_TOKEN_RE.fullmatch(f)}
+    odd = [(f, FILE_TOKEN) for f in files if not _FILE_TOKEN_RE.fullmatch(f)]          # (spaces, brackets ...)
+    literal = [(n, TORRENT_TOKEN) for n in names] + odd
+    for n, token in sorted(literal, key=lambda x: -len(x[0]))[:BT_NAMES_MAX]:
+        patterns.append((re.compile(_name_pattern(n), re.I), token))
+    if plain:
+        patterns.append((_FILE_TOKEN_RE, lambda m: FILE_TOKEN if m.group(0).lower() in plain else m.group(0)))
+    return needles, patterns
+
+
+def proxy_credentials(settings_dict: dict) -> list[str]:
+    """Every proxy URL carrying ``user:pass@`` anywhere under a key containing *proxy* (``proxy``,
+    ``proxy_custom.<platform>``, nested lists ...), in the order found; duplicates removed."""
+    out: list[str] = []
+
+    def walk(key: str, v: Any, in_proxy: bool) -> None:
+        in_proxy = in_proxy or bool(_PROXY_KEY_RE.search(key))
+        if isinstance(v, dict):
+            for k, x in v.items():
+                walk(str(k), x, in_proxy)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(key, x, in_proxy)
+        elif in_proxy and isinstance(v, str) and "@" in v and v.strip() and v.strip() not in out:
+            out.append(v.strip())
+
+    if isinstance(settings_dict, dict):
+        walk("", settings_dict, False)
+    return out
+
+
+def _userinfo(url: str) -> str:
+    """``user:pass`` of a proxy URL ('' when it has none)."""
+    s = url.strip()
+    parts = urlsplit(s if "://" in s else "//" + s)
+    if parts.username is None:
+        return ""
+    return parts.username + (f":{parts.password}" if parts.password is not None else "")
+
+
+class _Scrubber:
+    """Replace the private strings (home dir, download root, proxy with credentials) inside free text.
+
+    ``pairs`` are literal needles (matched case-insensitively, both slash flavours) -> token; ``patterns``
+    are ready regexes -> replacement, applied after the literals.  URL query strings after ``链接:`` in
+    task logs are always dropped."""
+
+    def __init__(self, pairs: Iterable[tuple[str, str]], patterns: Iterable[tuple[re.Pattern[str], str]] = ()):
+        self._pairs: list[tuple[re.Pattern[str], str]] = []
+        for needle, token in pairs:
+            n = (needle or "").strip().rstrip("\\/")
+            if len(n) < 3:
+                continue
+            # v0.13: a separator is any run of backslashes or slashes - also as JSON and a Python repr write it
+            # (doubled; a repr inside JSON: four) - and JSON with ensure_ascii spells the rest as \uXXXX
+            parts = [p for p in re.split(r"[\\/]+", n) if p]
+            sep = r"(?:\\+|/+)"
+            forms = [sep.join(re.escape(p) for p in parts)]
+            asc = sep.join(re.escape(json.dumps(p)[1:-1]) for p in parts)
+            if asc != forms[0]:
+                forms.append(asc)
+            self._pairs.append((re.compile("|".join(forms), re.I), token))
+        # longest needles first so "<home>\Downloads\COZONE" wins over "<home>"
+        self._pairs.sort(key=lambda p: -len(p[0].pattern))
+        self._patterns: list[tuple[re.Pattern[str], str]] = [(_LOG_URL_QUERY_RE, r"\1"),
+                                                              (_LOG_SHARE_PARAM_RE, r"\1=<已隐去>"), *patterns]
+
+    def __call__(self, text: str) -> str:
+        for pat, token in self._pairs:
+            text = pat.sub(token, text)
+        for pat, repl in self._patterns:
+            text = pat.sub(repl, text)
+        return text
+
+
+def username_pattern(name: str) -> Optional[re.Pattern[str]]:
+    """The Windows user name as a *path component* only: ``C:\\Users\\<name>\\…`` / ``/home/<name>/``.
+    A bare word match would turn ``max_tasks`` / ``sleep`` into ``<用户>…`` for a user called max / lee
+    (audit D3); with the separator context even a 1–2 character name is safe to replace."""
+    n = (name or "").strip()
+    if not n or n in (".", ".."):
+        return None
+    return re.compile(r"(?<=[\\/])" + re.escape(n) + r"(?=[\\/]|$|[\s\"'`,;:)\]>])", re.I | re.M)
+
+
+# ====================================================================== info.json
+def _variant() -> str:
+    try:
+        from ..__main__ import _bundle_variant
+
+        return _bundle_variant()
+    except Exception:  # noqa: BLE001
+        return "source" if not getattr(sys, "frozen", False) else "unknown"
+
+
+def _qt_version() -> Optional[str]:
+    try:
+        from PySide6.QtCore import qVersion
+
+        return qVersion()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _ffmpeg_present() -> bool:
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        return bool(exe) and os.path.exists(exe)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _extractor_versions() -> dict:
+    out: dict = {}
+    try:
+        from . import updater
+
+        for pkg, (ver, kind) in updater.active_versions().items():
+            out[pkg] = {"version": ver, "source": kind}
+    except Exception as e:  # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {e}"[:200]
+    return out
+
+
+def _screens() -> list[dict]:
+    try:
+        from PySide6.QtGui import QGuiApplication
+
+        app = QGuiApplication.instance()
+        if app is None:
+            return []
+        out = []
+        for s in app.screens():
+            g = s.geometry()
+            out.append({"name": s.name(), "size": [g.width(), g.height()], "dpi": round(s.logicalDotsPerInch(), 1),
+                        "scale": round(s.devicePixelRatio(), 2)})
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def collect_info() -> dict:
+    """The ``info.json`` content (no paths, no user name)."""
+    try:
+        from .. import __version__
+    except Exception:  # noqa: BLE001
+        __version__ = "?"
+    we_loaded = "PySide6.QtWebEngineWidgets" in sys.modules
+    try:
+        we_importable = we_loaded or importlib.util.find_spec("PySide6.QtWebEngineWidgets") is not None
+    except Exception:  # noqa: BLE001
+        we_importable = False
+    try:
+        win = _platform.platform()
+    except Exception:  # noqa: BLE001
+        win = sys.platform
+    return {
+        "version": __version__,
+        "variant": _variant(),
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "webengine": {"importable": we_importable, "loaded": we_loaded},
+        "qt": _qt_version(),
+        "ffmpeg": _ffmpeg_present(),
+        "extractors": _extractor_versions(),
+        "python": _platform.python_version(),
+        "os": win,
+        "screens": _screens(),
+        "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+# ====================================================================== summaries
+def _load_json(path: Path, default):
+    try:
+        if path.exists():
+            return json.loads(path.read_text("utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        pass
+    return default
+
+
+def tasks_summary(tasks: Optional[Iterable[dict]], recent: int = RECENT_TASKS) -> dict:
+    """``{"total", "by_status", "by_platform", "recent": [...]}`` from ``TaskState.to_dict()`` dicts.
+    Only platform / kind / status / message / error_kind / ended / counters / a truncated URL are kept."""
+    rows = [t for t in (tasks or []) if isinstance(t, dict)]
+    by_status: dict[str, int] = {}
+    by_platform: dict[str, int] = {}
+    finished = []
+    for t in rows:
+        spec = t.get("spec") if isinstance(t.get("spec"), dict) else {}
+        status = str(t.get("status") or "?")
+        platform = str(spec.get("platform") or "?")
+        by_status[status] = by_status.get(status, 0) + 1
+        by_platform[platform] = by_platform.get(platform, 0) + 1
+        if status in ("queued", "running"):
+            continue
+        finished.append({
+            "platform": platform, "kind": str(spec.get("kind") or ""), "status": status,
+            "message": str(t.get("message") or "")[:300], "error_kind": str(t.get("error_kind") or ""),
+            "url": truncate_url(str(spec.get("url") or "")),
+            "ok": int(t.get("ok") or 0), "skip": int(t.get("skip") or 0), "fail": int(t.get("fail") or 0),
+            "ended": _fmt_ts(t.get("ended")), "incomplete": bool(t.get("incomplete", False)),
+        })
+    finished.sort(key=lambda d: d["ended"], reverse=True)
+    return {"total": len(rows), "by_status": by_status, "by_platform": by_platform, "recent": finished[:recent]}
+
+
+def _fmt_ts(v) -> str:
+    try:
+        f = float(v or 0)
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(f)) if f > 0 else ""
+    except (TypeError, ValueError, OverflowError, OSError):      # (a hand-edited 1e300 must not stop the bundle)
+        return ""
+
+
+def _int(v) -> int:
+    """A count from a saved value; junk -> 0 (never an error)."""
+    try:
+        return int(float(v or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def subscriptions_summary(items: Optional[Iterable[dict]]) -> dict:
+    rows = [s for s in (items or []) if isinstance(s, dict)]
+    by_platform: dict[str, int] = {}
+    out = []
+    for s in rows:
+        p = str(s.get("platform") or "?")
+        by_platform[p] = by_platform.get(p, 0) + 1
+        out.append({"name": str(s.get("name") or s.get("ident") or "")[:80], "platform": p,
+                    "kind": str(s.get("kind") or ""), "fail_streak": _int(s.get("fail_streak")),
+                    "last_ok": bool(s.get("last_ok", True)), "last_error_kind": str(s.get("last_error_kind") or ""),
+                    "last_run": _fmt_ts(s.get("last_run")),
+                    # v0.12: what decides whether / when it runs and pops a balloon, and this machine's last problem
+                    "paused": s.get("paused") is True, "interval_hours": _int(s.get("interval_hours")),
+                    "notify": s.get("notify") is not False, "local_at": _fmt_ts(s.get("local_at"))})
+    failing = sum(1 for s in out if s["fail_streak"] > 0)
+    return {"count": len(rows), "by_platform": by_platform, "failing": failing, "items": out}
+
+
+def library_stats(lib) -> dict:
+    if lib is None:
+        return {"available": False}
+    out: dict = {"available": True}
+    try:
+        out["stats"] = lib.stats()
+    except Exception as e:  # noqa: BLE001
+        out["stats_error"] = f"{type(e).__name__}: {e}"[:200]
+    usage = getattr(lib, "usage", None)
+    if callable(usage):
+        try:
+            out["usage"] = usage(group_by="platform")
+        except Exception as e:  # noqa: BLE001
+            out["usage_error"] = f"{type(e).__name__}: {e}"[:200]
+    return out
+
+
+def env_dump(environ: Optional[dict] = None) -> str:
+    env = dict(os.environ if environ is None else environ)
+    lines = []
+    for k in sorted(env):
+        if k.upper() in ENV_NEVER or not k.upper().startswith(ENV_PREFIXES):
+            continue
+        v = env[k]
+        vals = [redact_path(x) if ("\\" in x or "/" in x) else x for x in v.split(os.pathsep)] if v else [""]
+        lines.append(f"{k}={os.pathsep.join(str(x) for x in vals)}")
+    return "\n".join(lines) + "\n"
+
+
+# ====================================================================== logs
+def _log_folders(logs: Path, days: int, now: float) -> list[Path]:
+    """Per-task day folders of the last ``days`` days (by folder name, mtime as fallback), newest first."""
+    out = []
+    cutoff = now - days * 86400
+    for d in sorted(logs.iterdir(), reverse=True) if logs.is_dir() else []:
+        if not d.is_dir():
+            continue
+        try:
+            stamp = time.mktime(time.strptime(d.name, "%Y-%m-%d")) + 86400     # end of that day
+        except ValueError:
+            try:
+                stamp = d.stat().st_mtime
+            except OSError:
+                continue
+        if stamp >= cutoff:
+            out.append(d)
+    return out
+
+
+def _read_text(p: Path) -> str:
+    try:
+        return p.read_text("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _read_text_tail(p: Path, cap: int) -> str:
+    """``_read_text`` for a file that may be huge: at most ``cap`` bytes from its end (started at a line boundary),
+    preceded by a 「…truncated…」 line naming the original size - the newest lines of a log are the ones a diagnosis
+    needs.  A file within ``cap`` is read whole, exactly as before."""
+    try:
+        size = p.stat().st_size
+    except OSError:
+        return ""
+    if size <= cap:
+        return _read_text(p)
+    try:
+        with p.open("rb") as fh:
+            fh.seek(size - cap)
+            data = fh.read(cap)
+    except OSError:
+        return ""
+    cut = data.find(b"\n")                       # drop the partial first line (unless the chunk is one long line)
+    if 0 <= cut < len(data) - 1:
+        data = data[cut + 1:]
+    return f"…truncated…（原文件 {size} 字节，仅保留最后 {cap} 字节）\n" + data.decode("utf-8", errors="replace")
+
+
+# ====================================================================== nicknames (v0.11)
+def nickname_patterns(nicknames: Iterable[str]) -> list[tuple[re.Pattern[str], str]]:
+    """Replacement patterns for the saved account nicknames (2+ characters; a 1-character name would eat ordinary
+    text -- the 「登录账号：」 pattern still covers it), then the 「登录账号：…」 line pattern (last, so a saved name
+    with a space is replaced whole first)."""
+    pats: list[tuple[re.Pattern[str], str]] = []
+    seen = set()
+    for n in sorted({str(x).strip() for x in nicknames or () if str(x).strip()}, key=lambda s: -len(s)):
+        if len(n) >= 2 and n not in seen:
+            seen.add(n)
+            pats.append((re.compile(re.escape(n), re.I), NICK_TOKEN))
+    pats.append((_ACCOUNT_LINE_RE, r"\1" + NICK_TOKEN))
+    return pats
+
+
+def _nicknames(root: Path) -> list[str]:
+    """Nicknames from ``<root>/cookies/*.meta.json`` (the login window's meta, core/cookies.py)."""
+    out = []
+    folder = root / "cookies"
+    try:
+        files = sorted(folder.glob("*.meta.json")) if folder.is_dir() else []
+    except OSError:
+        files = []
+    for f in files:
+        d = _load_json(f, {})
+        if not isinstance(d, dict):
+            continue
+        check = d.get("check") if isinstance(d.get("check"), dict) else {}
+        for v in (d.get("nickname"), check.get("nickname")):
+            if isinstance(v, str) and v.strip():
+                out.append(v.strip())
+    return out
+
+
+def make_scrubber(raw_settings: Optional[dict] = None, nicknames: Optional[Iterable[str]] = None,
+                  root: Optional[Path] = None, tasks: Optional[list] = None) -> "_Scrubber":
+    """The redaction of the bundle's text files (home dir, download root, proxy credentials, user name, account
+    nicknames, share tokens, task-log URL queries; v0.14: magnets, torrent idents, names and paths of torrents).
+    ``nicknames`` default: the saved meta under ``root``; ``tasks`` (TaskState dicts) default: its tasks.json."""
+    raw_settings = raw_settings if isinstance(raw_settings, dict) else {}
+    out_dir = str(raw_settings.get("out_dir") or "")
+    base = Path(root) if root is not None else _settings.app_dir()
+    try:
+        bt_needles, bt_pats = bt_patterns(base, raw_settings,
+                                          tasks if tasks is not None else _load_json(base / "tasks.json", []))
+    except Exception:  # noqa: BLE001 - the magnet and ident rules need nothing read
+        bt_needles, bt_pats = [], [(_MAGNET_RE, lambda m: short_magnet(m.group(0))), *_IDENT_TEXT]
+    pairs = [(str(Path.home()), HOME_TOKEN)]
+    if out_dir:
+        pairs.append((out_dir, OUT_DIR_TOKEN))
+    pairs += bt_needles
+    for url in proxy_credentials(raw_settings):
+        pairs.append((url, PROXY_TOKEN))
+        info = _userinfo(url)
+        if info:
+            pairs.append((info + "@", "<代理凭据>@"))
+            if ":" in info:
+                pw = info.split(":", 1)[1]
+                pairs.append((pw, "<已隐去>"))
+                pairs.append((unquote(pw), "<已隐去>"))
+    patterns: list = list(bt_pats)
+    v = os.environ.get("USERPROFILE", "")
+    if len(v) >= 3:
+        pairs.append((v, HOME_TOKEN))
+    user_re = username_pattern(os.environ.get("USERNAME", ""))
+    if user_re is not None:
+        patterns.append((user_re, "<用户>"))
+    if nicknames is None:
+        nicknames = _nicknames(base)
+    patterns.extend(nickname_patterns(nicknames))
+    return _Scrubber(pairs, patterns)
+
+
+def scrub_text(text: str, settings_dict: Optional[dict] = None, nicknames: Optional[Iterable[str]] = None,
+               app_dir: Optional[os.PathLike | str] = None) -> str:
+    """``text`` with the bundle's redaction applied (「复制日志（已脱敏）」); never raises."""
+    try:
+        root = Path(app_dir) if app_dir is not None else _settings.app_dir()
+        raw = settings_dict if settings_dict is not None else _load_json(root / "settings.json", {})
+        return make_scrubber(raw, nicknames, root)(str(text or ""))
+    except Exception:  # noqa: BLE001 - the copy must still work; fall back to the share-token rule alone
+        return _LOG_SHARE_PARAM_RE.sub(r"\1=<已隐去>", str(text or ""))
+
+
+def _guard_summary(root: Path) -> Optional[dict]:
+    d = _load_json(root / "login_guard.json", None)
+    if not isinstance(d, dict):
+        return None
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out[str(k)] = {"since": _fmt_ts(v.get("since")), "reason": str(v.get("reason") or "")[:300],
+                           "url": truncate_url(str(v.get("url") or ""))}
+    return out
+
+
+def _notify_summary(root: Path) -> Optional[dict]:
+    """notify_state.json (v0.12, core.notify_policy): per notice key when its balloon was last told, its sig and the
+    day's count.  The keys are platform-level (login:<platform>, local:disk, auto:quiet ...), no account ids."""
+    d = _load_json(root / "notify_state.json", None)
+    if not isinstance(d, dict):
+        return None
+    out = {}
+    for k, v in list(d.items())[:NOTIFY_KEYS]:
+        if isinstance(v, dict):
+            out[str(k)[:80]] = {"day": str(v.get("day") or "")[:10], "at": _fmt_ts(v.get("at")),
+                                "sig": str(v.get("sig") or "")[:80], "n": _int(v.get("n"))}
+    return out
+
+
+def never_bundled(name) -> bool:
+    """v0.17: a file of this name never goes into the bundle (the last path component decides, any case): the notice
+    history ``notices.json`` and durable's copies of whole files - ``*.bak``, ``*.bad``, ``*.bad-YYYYmmdd-HHMMSS``."""
+    base = str(name or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+    return base in NEVER_NAMES or base.endswith(NEVER_SUFFIXES) or bool(_NEVER_BAD_RE.search(base))
+
+
+def _capture_files(root: Path) -> list[Path]:
+    folder = root / "captures"
+    try:
+        files = [p for p in folder.rglob("*.json") if p.is_file() and not never_bundled(p.name)] \
+            if folder.is_dir() else []
+    except OSError:
+        return []
+    files.sort(key=lambda p: p.name, reverse=True)          # YYYYMMDD-HHMMSS prefix: newest first
+    return files
+
+
+# ====================================================================== bundle
+def build_bundle(dest_dir: Optional[os.PathLike | str] = None, lib=None, sched_summary=None, *,
+                 app_dir: Optional[os.PathLike | str] = None, settings_dict: Optional[dict] = None,
+                 log_cap: int = LOG_CAP, log_days: int = LOG_DAYS, now: Optional[float] = None) -> Path:
+    """Write the diagnostics zip and return its path.
+
+    ``sched_summary`` is the scheduler's ``snapshot()`` (a list of task dicts) or an object with a
+    ``snapshot()`` method; when omitted, ``tasks.json`` is read.  ``lib`` is the :class:`Library`
+    (optional).  The keyword-only arguments exist for tests (``app_dir`` / ``settings_dict`` default to
+    the real ones under %APPDATA%; ``log_cap`` / ``log_days`` are the per-task log budget)."""
+    now = time.time() if now is None else now
+    root = Path(app_dir) if app_dir is not None else _settings.app_dir()
+    dest = Path(dest_dir) if dest_dir is not None else diagnostics_dir()
+    dest.mkdir(parents=True, exist_ok=True)
+
+    raw_settings = settings_dict if settings_dict is not None else _load_json(root / "settings.json", {})
+    if not isinstance(raw_settings, dict):
+        raw_settings = {}
+    if sched_summary is None:
+        tasks = _load_json(root / "tasks.json", [])
+    elif hasattr(sched_summary, "snapshot"):
+        try:
+            tasks = sched_summary.snapshot()
+        except Exception:  # noqa: BLE001
+            tasks = []
+    else:
+        tasks = sched_summary
+    # every proxy URL with credentials (global ``proxy`` AND ``proxy_custom.<platform>``): the whole URL, the
+    # ``user:pass@`` part on its own (a ProxyError may quote it with another scheme) and the bare password; the
+    # saved account nicknames (v0.11); v0.14: the BT names of these tasks -- see make_scrubber
+    scrub = make_scrubber(raw_settings, None, root, tasks=tasks if isinstance(tasks, list) else [])
+    subs = _load_json(root / "subscriptions.json", [])
+
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    path = dest / f"COZONE-诊断-{stamp}.zip"
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".tmp", dir=str(dest))
+    os.close(fd)                              # a private temp file per build: concurrent builds never share one
+    tmp = Path(tmp_name)
+    try:
+        os.chmod(tmp, 0o644)                  # mkstemp is 0600; the bundle is meant to be attached to a report
+    except OSError:
+        pass
+    claimed: Optional[Path] = None            # the final name reserved with O_EXCL once the zip is complete
+    replaced = False
+    try:
+        manifest: list[str] = []
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            def put(name: str, text: str) -> None:
+                if never_bundled(name):             # v0.17: whoever asks
+                    return
+                z.writestr(name, scrub(text))
+                manifest.append(name)
+
+            def put_json(name: str, obj) -> None:
+                put(name, json.dumps(obj, ensure_ascii=False, indent=1, default=str))
+
+            put_json("info.json", collect_info())
+            put_json("settings.json", redact_settings(raw_settings))
+            health = _load_json(root / "health.json", None)
+            if health is not None:
+                put_json("health.json", health)
+            put("env.txt", env_dump())
+            put_json("tasks_summary.json", tasks_summary(tasks if isinstance(tasks, list) else []))
+            put_json("subscriptions_summary.json", subscriptions_summary(subs if isinstance(subs, list) else []))
+            put_json("library_stats.json", library_stats(lib))
+            guard = _guard_summary(root)
+            if guard is not None:
+                put_json("login_guard.json", guard)
+            reminders = _notify_summary(root)
+            if reminders is not None:
+                put_json("notify_state.json", reminders)
+            budget = int(CAPTURE_CAP)
+            for f in _capture_files(root):            # already values-free; scrubbed like every text anyway
+                text = _read_text(f)
+                if not text or len(text.encode("utf-8")) > budget:
+                    continue
+                budget -= len(text.encode("utf-8"))
+                try:
+                    rel = f.relative_to(root).as_posix()
+                except ValueError:
+                    rel = f"captures/{f.name}"
+                put(rel, text)
+
+            logs = root / "logs"
+            if logs.is_dir():
+                for f in sorted(logs.iterdir()):
+                    if f.is_file() and f.name.startswith(PROGRAM_LOGS):
+                        put(f"logs/{f.name}", _read_text_tail(f, PROGRAM_LOG_CAP))    # bounded: tail + marker
+                budget = int(log_cap)
+                skipped = 0
+                for day in _log_folders(logs, log_days, now):
+                    files = [f for f in day.iterdir() if f.is_file() and not never_bundled(f.name)]
+                    files.sort(key=lambda f: f.name, reverse=True)       # HHMMSS_ prefix: newest first
+                    for f in files:
+                        text = scrub(_read_text(f))
+                        size = len(text.encode("utf-8"))
+                        if size > budget:
+                            skipped += 1
+                            continue
+                        budget -= size
+                        z.writestr(f"logs/{day.name}/{f.name}", text)
+                        manifest.append(f"logs/{day.name}/{f.name}")
+                if skipped:
+                    put("logs/README.txt", f"{skipped} 个任务日志因超出 {log_cap // 1048576} MB 上限未包含。\n")
+            put("MANIFEST.txt", "\n".join(manifest) + "\n")
+        n = 1
+        while True:                           # claim the final name atomically: two builds never overwrite each other
+            try:
+                os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            except FileExistsError:
+                n += 1
+                path = dest / f"COZONE-诊断-{stamp}-{n}.zip"
+                continue
+            claimed = path
+            break
+        os.replace(tmp, path)
+        replaced = True
+        return path
+    finally:
+        try:
+            tmp.unlink()                      # (after os.replace the temp name is gone already)
+        except OSError:
+            pass
+        if claimed is not None and not replaced:
+            try:
+                claimed.unlink()              # a reserved, still empty final name of a failed build
+            except OSError:
+                pass
+
+
+__all__ = ["build_bundle", "redact_settings", "redact_proxy", "redact_path", "truncate_url", "collect_info",
+           "proxy_credentials", "username_pattern", "nickname_patterns", "make_scrubber", "scrub_text",
+           "tasks_summary", "subscriptions_summary", "library_stats", "env_dump", "diagnostics_dir",
+           "LOG_CAP", "LOG_DAYS", "PROGRAM_LOG_CAP", "RECENT_TASKS", "CAPTURE_CAP", "NICK_TOKEN", "never_bundled",
+           "short_magnet", "bt_patterns", "TORRENT_TOKEN", "FILE_TOKEN", "BT_DIR_TOKEN", "BT_FILES_TOKEN"]

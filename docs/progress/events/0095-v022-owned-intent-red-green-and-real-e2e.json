@@ -1,0 +1,25 @@
+{
+  "id": "0095-v022-owned-intent-red-green-and-real-e2e",
+  "title": "0.22成员归属/只读/保存与刷新边界红转绿，真实本机下载至保存重试和重启恢复通过",
+  "at": "2026-11-13T07:41:15.254700+00:00",
+  "status": "v022_candidate_subsets_passed_full_gates_pending",
+  "summary": "主流程集成与独立复审实际反例修复后121例通过；混合提交故障另先2失败再41边界通过。新增真实gallery-dl子进程/本机HTTP/文件字节/Win32拒绝replace/保存重试/新窗口恢复两条完整链路通过。源码已0.22.0开发版，尚未完整门禁或交付。",
+  "changes": [
+    "完整实现与断点详见docs/progress/v022-integration.md；原tuple返回/各入口策略保留，Subscription JSON不新增运行字段，成员/Store/token/终态与保存serial共同约束迟到动作。",
+    "UI详情和表格相同scope只更新变化，保留原文选区/焦点/当前列/双向滚动；41次预览只保留有界历史，旧预览封口，关闭立即重开不接管待删窗口。",
+    "混合提交异常清掉所属未受理行pending，done拒绝error等终态；try_add成功先记queued/task_id，再处理可失败的展示，保留实际已创建任务。",
+    "__version__升0.22.0并在README标开发中，便携包表仍是已交付0.21；旧v021 E2E仅current_version产物元数据改为读取真实__version__，原节点/断言不变。"
+  ],
+  "validation": [
+    "首次MW集成84例82P2F33.69s；第二轮边界35call24P11F另2teardownERROR22.22s，原始失败日志完整保留。",
+    "v022-owned-intent-all-components-green-01：121P43.03s（外层43.563），源/HEAD/依赖稳定。",
+    "v022-mixed-terminal-row-red-03：2F1.15s；green-02：41P8.07s。安全组逐节点starts/reports、configure/finish/unconfigure及空trace独立核验；红转绿只controller变，两个原测试字节不变。",
+    "v022-real-subscription-loopback-e2e-01：2P3.34s（外层3.812），源/HEAD/依赖稳定；实际下载图片hash/运行次数1/请求数/替代成员未写入记录于runtime子目录。",
+    "151个源码/新增模块AST和改动模块Ruff通过（后续新增E2E模块Ruff也通过）；不是最终全项目通过声明。"
+  ],
+  "remaining": [
+    "先扩展既有订阅/小号gate/站点/生命周期回归，独立审查最终源码；完整保留.21的7085节点/既有两TAIL及分区，冻结同源完整两阶段。",
+    "之后归档、full/lite构建、冻结GUI/辅助协议/ZIP和标签本地交付；交付完成后保存bundle断点，继续.23至.30。",
+    "保持原约束：不真实用户数据/账号/平台/Explorer/注册表，不装包/安装/推送；性能与既有开放项不无证据转绿。"
+  ]
+}

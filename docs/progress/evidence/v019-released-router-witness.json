@@ -1,0 +1,50 @@
+{
+  "reference": "15e686db364319b1b6383dc3fe6941a7288007e0",
+  "command": [
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+    "-B",
+    "-I",
+    "-X",
+    "utf8",
+    "-c",
+    "import json,sys;sys.path.insert(0,sys.argv[1]);from omnigrab.core.router import extract_urls;print(json.dumps(extract_urls(sys.argv[2]),ensure_ascii=False))",
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_home_4nsfdqd2\\AppData\\Local\\Temp\\og\\diff_trees\\15e686db364319b1b6383dc3fe6941a7288007e0",
+    "www.flickr.com/photos/someone/\nmagnet:?dn=no-hash，https://files.example/photo.jpg\n  www.flickr.com/photos/someone/  "
+  ],
+  "exit_code": 0,
+  "stdout": "[\"https://www.flickr.com/photos/someone/\", \"https://files.example/photo.jpg\"]\r\n",
+  "stderr": "",
+  "source_hashes": {
+    "extract_link_occurrences": "27cc0bc669e175cde081d00de6080be0c40c281081e6d78dbbaa438b1c190b68",
+    "extract_urls": "ae3d8c3951fb2388fcc0c75e9a31194d381127abb325b5f4aad8dcf547e94136"
+  },
+  "frozen_v017": [
+    "https://www.flickr.com/photos/someone/"
+  ],
+  "released": [
+    "https://www.flickr.com/photos/someone/",
+    "https://files.example/photo.jpg"
+  ],
+  "candidate": [
+    "https://www.flickr.com/photos/someone/",
+    "https://files.example/photo.jpg"
+  ],
+  "original_declaration": false,
+  "old_pin": {
+    "reference": "a1f8978",
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-B",
+      "-I",
+      "-X",
+      "utf8",
+      "-c",
+      "import json,sys;sys.path.insert(0,sys.argv[1]);from omnigrab.core.router import extract_urls;print(json.dumps(extract_urls(sys.argv[2]),ensure_ascii=False))",
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_home_4nsfdqd2\\AppData\\Local\\Temp\\og\\diff_trees\\a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+      "www.flickr.com/photos/someone/\nmagnet:?dn=no-hash，https://files.example/photo.jpg\n  www.flickr.com/photos/someone/  "
+    ],
+    "exit_code": 0,
+    "stdout": "[\"https://www.flickr.com/photos/someone/\"]\r\n",
+    "stderr": ""
+  }
+}

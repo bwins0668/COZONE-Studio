@@ -1,0 +1,24 @@
+{
+  "id": "0071-v021-result-visual-and-default-row-budget",
+  "title": "0.21两主题两缩放20张最终结果图实际查看，窄屏/键盘及原14/13/8行通过",
+  "at": "2026-11-13T04:10:32.572462+00:00",
+  "status": "v021_visual_targeted_passed_real_engine_rename_models_and_full_gates_pending",
+  "summary": "结果界面两主题、DPR1/1.5已通过几何与实际键盘检查；最终20张PNG全部实际打开查看。主窗1000×480、面板820×260、结果/空态720×480、任务变化窄窗420×480，按钮完整可见、长字面路径可读复制。原默认14/13/8任务行断言两缩放均原样通过。当前仍非0.21整体或原生桌面验收。",
+  "changes": [
+    "新增结果视觉模块首个全候选收集前明确串行，保主窗默认布局，检查默认不启动helper。每主题捕获main/operations/results/narrow-stale/empty，DPR1/1.5各10图。",
+    "人工查看初始DPR1十图发现空态标签被纵向分散，已将说明顶部对齐并只把弹性空间给空态区域；保持底部操作固定。非功能失败，不虚构红测试；初始几何6P+6P原样保留，修改后扩大到全15项结果UI+原3行断言+2视觉。",
+    "新UI键盘测试的CtrlEnd生产者在live windowHandle上finally释放Control，防跨case修饰键残留；键盘断言不减、旧测试不动。两主题验证CtrlEnd到全文尾部且光标可见，再CtrlHome返回。"
+  ],
+  "validation": [
+    "v021-result-visual.json核验四个完整运行逐节点三阶段、正常finish/unconfigure、空trace、源/依赖/HEAD稳定及20个最终PNG原始SHA、IHDR物理尺寸/逻辑尺寸与DPR相符。",
+    "初始DPR1 6P/2.50秒、DPR1.5 6P/2.52秒；最终DPR1 20P/5.52秒（外层5.937），DPR1.5 20P/5.45秒（外层5.890）。每最终组含新结果UI15项、视觉2项与旧行断言3项。",
+    "最终图目录Temp/og/v021-result-visual-dpr1-02/runtime和v021-result-visual-dpr15-02/runtime全部20图已实际查看；主窗无横向滚动，footer操作rect均在视窗且有accessibleName，空记录解释未知，过期范围禁刷新，默认helper启动数0。",
+    "当前新增视觉2项，累计75项的新阶段归属待最终完整收集实际确认；旧节点/断言/阶段及全部六strict xfail未改。",
+    "这是离屏Qt和合成数据/键盘，不是native桌面、读屏器、实际长路径落盘、真实平台或账号验证。"
+  ],
+  "remaining": [
+    "保存此节点后接实际引擎+本机HTTP下载→多目录记录→当前位置检查/设置变更/重启与缺失链，再接已提交改名、实际删除记忆/跳过解释与真实长路径。",
+    "三STALE和LOWER原strict模型仍未修；实际修复后保原轨迹并精确迁移。两个TAIL和既有吞吐/冷表格/百轮趋势开放项仍保留。",
+    "完成同源完整双阶段及归档/双构建/原生/旧新helper冻结/ZIP交付才完成0.21，继续至0.30；无安装、推送、新依赖、真实用户数据/账号或平台请求，代理仍不可用。"
+  ]
+}

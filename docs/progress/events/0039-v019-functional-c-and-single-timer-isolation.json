@@ -1,0 +1,21 @@
+{
+  "id": "0039-v019-functional-c-and-single-timer-isolation",
+  "title": "0.19完整C结果与单一Qt墙钟节点隔离",
+  "at": "2026-11-12T20:54:43Z",
+  "status": "完整C仍有一失败，最终D与串行待执行，未发布",
+  "summary": "9e5081f同源完整功能轮6326P1F62skip6xf，唯一原220ms预览定时器节点在独立原样运行通过。保留有限结论，不声称确定调度根因；仅此完整ID纳入串行，全部6599节点不变，其余六项repaste语义仍并发，随后重新完整D与serial。",
+  "changes": [
+    "只新增SERIAL_VALIDATION_NODEIDS精确一项与同一互补选择条件，不改生产150ms/原220ms断言，不动产品或旧oracle。",
+    "新的全量/功能/串行清单另存collection2，不覆盖上一份；仅tests/conftest.py发生验证文件差异。"
+  ],
+  "validation": [
+    "functional-C实际runner exit1/339.25秒；pytest6326passed、1failed、62skipped、6xfailed、21warnings/338.73秒，source_changed=[]、17依赖不变。",
+    "同原定时器节点fresh 1P0.96秒；不能把该重跑说成C通过或确定根因修复。",
+    "全6599=6394functional+205timing，交集/遗漏/重复0，全量节点完全不变；单ID恰移动，其余repaste6项仍functional、38像素完整仍serial；591文件收集前后同源。"
+  ],
+  "remaining": [
+    "提交下一候选并冻结产品/测试/tools/HEAD，完整执行functional-D及205项serial，逐节点、实际退出、teardown/trace、源码与依赖对账。",
+    "若原220ms串行仍失败，继续实际Timer交付观测而不加时限；真实frozen helper、双变体源码/构建/本地发布仍待完成。",
+    "总目标仍至0.30，0.20只读计划不算实施。"
+  ]
+}

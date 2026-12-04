@@ -1,0 +1,100 @@
+{
+ "_meta": {
+  "source": "api.bilibili.com/x/series/recArchivesByKeywords?mid=528182630&ps=5",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "archives": [
+   {
+    "aid": 117533508108475,
+    "title": "【会员专享】第111期：中国的顶级鼓手能在国外生存吗？国外顶级鼓手在国内一定好用吗？",
+    "pubdate": 1793419461,
+    "ctime": 1793419461,
+    "state": 0,
+    "pic": "http://i0.hdslb.com/bfs/archive/c6b92192aab03be34c107c356ebc45128452b32f.jpg",
+    "duration": 1368,
+    "bvid": "BV1Abxr6REEs",
+    "ugc_pay": 0,
+    "interactive_video": false,
+    "enable_vt": 0,
+    "vt_display": "",
+    "playback_position": 0,
+    "upMid": 528182630
+   },
+   {
+    "aid": 117278326656167,
+    "title": "中国卷？美国躺？中美早教课到底有多大区别？应该怎么选？",
+    "pubdate": 1789531200,
+    "ctime": 1789525555,
+    "state": 0,
+    "pic": "http://i2.hdslb.com/bfs/archive/fcb5cb4744a8fb1b86370d53a4c68ca21d1fdf63.jpg",
+    "duration": 1149,
+    "bvid": "BV1cbes6FEHp",
+    "ugc_pay": 0,
+    "interactive_video": false,
+    "enable_vt": 0,
+    "vt_display": "",
+    "playback_position": 0,
+    "desc": "B站叨叨冯架子鼓必修课：\nhttps://www.bilibili.com/cheese/play/ss27551?bsource=link_copy\n\nB站叨叨冯节奏训练营：\nhttps://www.bilibili.com/cheese/play/ss924?UGCcomments_mid528182630\n\nB站叨叨冯零基础乐理课程：\nhttps://www.bilibili.com/cheese/play/ss360?UGCcomments_mid528182630\n\n会员频道简介及加入方式，请戳",
+    "upMid": 528182630
+   },
+   {
+    "aid": 117187696134308,
+    "title": "【会员专享】第109期：中美交响乐团如何选指挥？洛杉矶爱乐新指挥为何能胜出？",
+    "pubdate": 1788148800,
+    "ctime": 1788142623,
+    "state": 0,
+    "pic": "http://i1.hdslb.com/bfs/archive/2a4635421f4c1c165dfd9a8019b4c4326fbec974.jpg",
+    "duration": 1465,
+    "bvid": "BV1Qct46eEA7",
+    "ugc_pay": 0,
+    "interactive_video": false,
+    "enable_vt": 0,
+    "vt_display": "",
+    "playback_position": 0,
+    "desc": "B站叨叨冯架子鼓必修课：\nhttps://www.bilibili.com/cheese/play/ss27551?bsource=link_copy\n\nB站叨叨冯节奏训练营：\nhttps://www.bilibili.com/cheese/play/ss924?UGCcomments_mid528182630\n\nB站叨叨冯零基础乐理课程：\nhttps://www.bilibili.com/cheese/play/ss360?UGCcomments_mid528182630",
+    "upMid": 528182630
+   },
+   {
+    "aid": 116972612225738,
+    "title": "我为啥不爱看音乐综艺？我对音综里的乐评人怎么看？",
+    "pubdate": 1784865600,
+    "ctime": 1784860704,
+    "state": 0,
+    "pic": "http://i0.hdslb.com/bfs/archive/f2d3011ad0fe985397c8cb35170f954df58cc53f.jpg",
+    "duration": 727,
+    "bvid": "BV19Wga6GERL",
+    "ugc_pay": 0,
+    "interactive_video": false,
+    "enable_vt": 0,
+    "vt_display": "",
+    "playback_position": 0,
+    "desc": "B站叨叨冯架子鼓必修课：\nhttps://www.bilibili.com/cheese/play/ss27551?bsource=link_copy\n\nB站叨叨冯节奏训练营：\nhttps://www.bilibili.com/cheese/play/ss924?UGCcomments_mid528182630\n\nB站叨叨冯零基础乐理课程：\nhttps://www.bilibili.com/cheese/play/ss360?UGCcomments_mid528182630\n\n会员频道简介及加入方式，请戳",
+    "upMid": 528182630
+   },
+   {
+    "aid": 116837773740295,
+    "title": "【会员专享】第107期：资源优势与年龄红利——由歌手2026想到",
+    "pubdate": 1782803140,
+    "ctime": 1782803140,
+    "state": 0,
+    "pic": "http://i0.hdslb.com/bfs/archive/5f9836894d077b201e78a982854440743bb26a20.jpg",
+    "duration": 1526,
+    "bvid": "BV1NeKZ6oEmn",
+    "ugc_pay": 0,
+    "interactive_video": false,
+    "enable_vt": 0,
+    "vt_display": "",
+    "playback_position": 0,
+    "desc": "B站叨叨冯架子鼓必修课：\nhttps://www.bilibili.com/cheese/play/ss27551?bsource=link_copy\n\nB站叨叨冯节奏训练营：\nhttps://www.bilibili.com/cheese/play/ss924?UGCcomments_mid528182630\n\nB站叨叨冯零基础乐理课程：\nhttps://www.bilibili.com/cheese/play/ss360?UGCcomments_mid528182630",
+    "upMid": 528182630
+   }
+  ],
+  "page": {
+   "num": 1,
+   "size": 5,
+   "total": 355
+  }
+ }
+}

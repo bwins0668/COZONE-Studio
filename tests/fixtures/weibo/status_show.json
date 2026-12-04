@@ -1,0 +1,551 @@
+{
+ "_meta": {
+  "source": "weibo.com/ajax/statuses/show?id=5360458519284686",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "visible": {
+   "type": 0,
+   "list_id": 0
+  },
+  "created_at": "Sun Nov 01 14:59:26 +0800 2026",
+  "id": 5360458519284686,
+  "idstr": "5360458519284686",
+  "mid": "5360458519284686",
+  "mblogid": "RpmNJCXn0",
+  "user": {
+   "id": 2803301701,
+   "idstr": "2803301701",
+   "pc_new": 7,
+   "screen_name": "人民日报",
+   "profile_url": "/u/2803301701",
+   "verified": true,
+   "verified_type": 3,
+   "domain": "rmrb",
+   "weihao": "",
+   "verified_type_ext": 53,
+   "mbrank": 4,
+   "mbtype": 12,
+   "v_plus": 0,
+   "user_ability": -2135620852,
+   "planet_video": false
+  },
+  "can_edit": false,
+  "textLength": 265,
+  "source": "微博视频号",
+  "cardid": "star_1624",
+  "pic_ids": [],
+  "pic_num": 0,
+  "is_paid": false,
+  "pic_bg_new": "http://vip.storage.weibo.com/feed_cover/star_1624_mobile_new.png?version=2026090701",
+  "mblog_vip_type": 0,
+  "number_display_strategy": {
+   "apply_scenario_flag": 51,
+   "display_text_min_number": 1000000,
+   "display_text": "100万+"
+  },
+  "attitudes_status": 0,
+  "isLongText": false,
+  "mlevel": 0,
+  "content_auth": 0,
+  "is_show_bulletin": 2,
+  "comment_manage_info": {
+   "comment_permission_type": -1,
+   "approval_comment_type": 0,
+   "comment_sort_type": 0,
+   "comment_anon_type": 0
+  },
+  "share_repost_type": 0,
+  "topic_struct": [
+   {
+    "title": "",
+    "topic_url": "sinaweibo://searchall?containerid=231522&q=%23%E5%A4%B1%E5%BF%86%E4%BA%86%E6%B2%A1%E5%BF%98%E8%87%AA%E5%B7%B1%E6%98%AF%E4%B8%AA%E5%85%B5%23&extparam=%23%E5%A4%B1%E5%BF%86%E4%BA%86%E6%B2%A1%E5%BF%98%E8%87%AA%E5%B7%B1%E6%98%AF%E4%B8%AA%E5%85%B5%23",
+    "topic_title": "失忆了没忘自己是个兵",
+    "actionlog": {
+     "act_type": 1,
+     "act_code": 300,
+     "oid": "1022:2315229acd3755155f640b625212175957ab17",
+     "uuid": 5360458525048841,
+     "cardid": "",
+     "lcardid": "",
+     "uicode": "",
+     "luicode": "",
+     "fid": "",
+     "lfid": "",
+     "ext": "mid:5360458519284686|rid:0_0_0_2022787415827624367_0_0_0|short_url:|long_url:|comment_id:|miduid:2803301701|rootmid:5360458519284686|rootuid:2803301701|authorid:|uuid:5360458525048841|is_ad_weibo:0|oid:1022:2315229acd3755155f640b625212175957ab17"
+    }
+   },
+   {
+    "title": "",
+    "topic_url": "sinaweibo://searchall?containerid=231522&q=%23%E8%80%81%E9%83%A8%E9%98%9F%E8%AF%B7%E5%A4%B1%E5%BF%86%E8%80%81%E5%85%B5%E5%9B%9E%E8%90%A5%E5%8C%BA%23&extparam=%23%E8%80%81%E9%83%A8%E9%98%9F%E8%AF%B7%E5%A4%B1%E5%BF%86%E8%80%81%E5%85%B5%E5%9B%9E%E8%90%A5%E5%8C%BA%23",
+    "topic_title": "老部队请失忆老兵回营区",
+    "actionlog": {
+     "act_type": 1,
+     "act_code": 300,
+     "oid": "1022:2315224e0a92704fc0611a37c2852c7f7be3cc",
+     "uuid": 5360458524786760,
+     "cardid": "",
+     "lcardid": "",
+     "uicode": "",
+     "luicode": "",
+     "fid": "",
+     "lfid": "",
+     "ext": "mid:5360458519284686|rid:0_0_0_2022787415827624367_0_0_0|short_url:|long_url:|comment_id:|miduid:2803301701|rootmid:5360458519284686|rootuid:2803301701|authorid:|uuid:5360458524786760|is_ad_weibo:0|oid:1022:2315224e0a92704fc0611a37c2852c7f7be3cc"
+    }
+   }
+  ],
+  "url_struct": [
+   {
+    "url_title": "人民日报的微博视频",
+    "url_type_pic": "https://h5.sinaimg.cn/upload/2015/09/25/3/timeline_card_small_video.png",
+    "ori_url": "sinaweibo://video/vvs?mid=5360458519284686&object_id=1034:5360443313815616&url_type=39&object_type=video&pos=1",
+    "page_id": "2304445360443313815616",
+    "short_url": "http://t.cn/AXjrAU0W",
+    "long_url": "https://video.weibo.com/show?fid=1034%3A5360443313815616",
+    "url_type": 39,
+    "result": false,
+    "actionlog": {
+     "act_type": 1,
+     "act_code": 300,
+     "oid": "1034:5360443313815616",
+     "uuid": 5360443559510214,
+     "cardid": "",
+     "lcardid": "",
+     "uicode": "",
+     "luicode": "",
+     "fid": "",
+     "lfid": "",
+     "ext": "mid:5360458519284686|rid:0_0_0_2022787415827624367_0_0_0|short_url:http://t.cn/AXjrAU0W|long_url:https://video.weibo.com/show?fid=1034:5360443313815616|comment_id:|miduid:2803301701|rootmid:5360458519284686|rootuid:2803301701|authorid:2803301701|uuid:5360443559510214|is_ad_weibo:0|oid:1034:5360443313815616|analysis_card:url_struct"
+    },
+    "storage_type": "oss",
+    "hide": 0,
+    "object_type": "",
+    "ttl": 3600,
+    "h5_target_url": "https://video.weibo.com/show?fid=1034%3A5360443313815616&from=1FFFF96039&weiboauthoruid=2803301701",
+    "need_save_obj": 0
+   }
+  ],
+  "title": {
+   "text": "公开",
+   "base_color": 1,
+   "icon_url": "http://h5.sinaimg.cn/upload/2015/07/14/34/timeline_title_public.png"
+  },
+  "mblogtype": 0,
+  "showFeedRepost": false,
+  "showFeedComment": false,
+  "pictureViewerSign": false,
+  "showPictureViewer": false,
+  "rcList": [],
+  "analysis_extra": "live_id:1022:2321325360368586457224|login_uid:1024152873305|cooperate_uid_type:0",
+  "readtimetype": "mblog",
+  "mixed_count": 0,
+  "is_show_mixed": false,
+  "mblog_feed_back_menus_format": [],
+  "isAd": false,
+  "isSinglePayAudio": false,
+  "md_render_mark": null,
+  "text": "【<a href=\"//s.weibo.com/weibo?q=%23%E5%A4%B1%E5%BF%86%E4%BA%86%E6%B2%A1%E5%BF%98%E8%87%AA%E5%B7%B1%E6%98%AF%E4%B8%AA%E5%85%B5%23\" target=\"_blank\">#失忆了没忘自己是个兵#</a>】遭遇车祸后，他失去记忆，智力退回四五岁，却仍常常独自前往学校门口站岗，嘴里嘟囔着“退伍也不能忘了站岗”。他叫周其兵，2000年12月参军入伍。近日，老部队跨越千里发出邀请：老兵，回家看看。<a href=\"//s.weibo.com/weibo?q=%23%E8%80%81%E9%83%A8%E9%98%9F%E8%AF%B7%E5%A4%B1%E5%BF%86%E8%80%81%E5%85%B5%E5%9B%9E%E8%90%A5%E5%8C%BA%23\" target=\"_blank\">#老部队请失忆老兵回营区#</a>（人民武警） <a target=\"_blank\" href=\"https://video.weibo.com/show?fid=1034:5360443313815616\"><img class=\"icon-link\" title=\"http://t.cn/AXjrAU0W\" src=\"https://h5.sinaimg.cn/upload/2015/09/25/3/timeline_card_small_video_default.png\"/>人民日报的微博视频</a> ​​​",
+  "text_raw": "【#失忆了没忘自己是个兵#】遭遇车祸后，他失去记忆，智力退回四五岁，却仍常常独自前往学校门口站岗，嘴里嘟囔着“退伍也不能忘了站岗”。他叫周其兵，2000年12月参军入伍。近日，老部队跨越千里发出邀请：老兵，回家看看。#老部队请失忆老兵回营区#（人民武警） http://t.cn/AXjrAU0W ​​​",
+  "page_info": {
+   "type": "11",
+   "page_id": "2304445360443313815616",
+   "object_type": "video",
+   "object_id": "1034:5360443313815616",
+   "content1": "人民日报的微博视频",
+   "content2": "【#失忆了没忘自己是个兵#】遭遇车祸后，他失去记忆，智力退回四五岁，却仍常常独自前往学校门口站岗，嘴里嘟囔着“退伍也不能忘了站岗”。他叫周其兵，2000年12月参军入伍。近日，老部队跨越千里发出邀请：老兵，回家看看。#老部队请失忆老兵回营区#（人民武警）",
+   "act_status": 1,
+   "media_info": {
+    "name": "人民日报的微博视频",
+    "stream_url": "http://f.video.weibocdn.com/o0/4FI3Myvylx08C1EKLjWw01041200sUs80E010.mp4?label=mp4_720p&template=720x1184.24.0&ori=0&ps=1CwnkDw1GXwCQx&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+    "stream_url_hd": "http://f.video.weibocdn.com/o0/4FI3Myvylx08C1EKLjWw01041200sUs80E010.mp4?label=mp4_720p&template=720x1184.24.0&ori=0&ps=1CwnkDw1GXwCQx&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+    "format": "mp4",
+    "h5_url": "https://video.weibo.com/show?fid=1034%3A5360443313815616",
+    "mp4_sd_url": "http://f.video.weibocdn.com/o0/4FI3Myvylx08C1EKLjWw01041200sUs80E010.mp4?label=mp4_720p&template=720x1184.24.0&ori=0&ps=1CwnkDw1GXwCQx&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+    "mp4_hd_url": "http://f.video.weibocdn.com/o0/4FI3Myvylx08C1EKLjWw01041200sUs80E010.mp4?label=mp4_720p&template=720x1184.24.0&ori=0&ps=1CwnkDw1GXwCQx&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+    "h265_mp4_hd": "http://f.video.weibocdn.com/o0/4FI3Myvylx08C1EKLjWw01041200sUs80E010.mp4?label=mp4_720p&template=720x1184.24.0&ori=0&ps=1CwnkDw1GXwCQx&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+    "h265_mp4_ld": "http://f.video.weibocdn.com/o0/4FI3Myvylx08C1EKLjWw01041200sUs80E010.mp4?label=mp4_720p&template=720x1184.24.0&ori=0&ps=1CwnkDw1GXwCQx&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+    "inch_4_mp4_hd": "http://f.video.weibocdn.com/o0/4FI3Myvylx08C1EKLjWw01041200sUs80E010.mp4?label=mp4_720p&template=720x1184.24.0&ori=0&ps=1CwnkDw1GXwCQx&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+    "inch_5_mp4_hd": "http://f.video.weibocdn.com/o0/4FI3Myvylx08C1EKLjWw01041200sUs80E010.mp4?label=mp4_720p&template=720x1184.24.0&ori=0&ps=1CwnkDw1GXwCQx&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+    "inch_5_5_mp4_hd": "http://f.video.weibocdn.com/o0/4FI3Myvylx08C1EKLjWw01041200sUs80E010.mp4?label=mp4_720p&template=720x1184.24.0&ori=0&ps=1CwnkDw1GXwCQx&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+    "mp4_720p_mp4": "http://f.video.weibocdn.com/o0/4FI3Myvylx08C1EKLjWw01041200sUs80E010.mp4?label=mp4_720p&template=720x1184.24.0&ori=0&ps=1CwnkDw1GXwCQx&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+    "hevc_mp4_720p": "",
+    "prefetch_type": 1,
+    "prefetch_size": 262144,
+    "act_status": 1,
+    "protocol": "general,dash",
+    "media_id": "5360443313815616",
+    "origin_total_bitrate": 0,
+    "video_orientation": "vertical",
+    "duration": 66,
+    "forward_strategy": -1,
+    "search_scheme": "sinaweibo://svssearch?containerid=232080",
+    "is_short_video": 0,
+    "vote_is_show": 0,
+    "belong_collection": 0,
+    "titles_display_time": "3",
+    "show_progress_bar": 1,
+    "show_mute_button": true,
+    "ext_info": {
+     "video_orientation": "vertical"
+    },
+    "next_title": "【#失忆了没忘自己是个兵#】遭遇车祸后，他失去记忆，智力退回四五岁，却仍常常独自前往学校门口站岗，嘴里嘟囔着“退伍也不能忘了站岗”。他叫周其兵，2000年12月参军入伍。近日，老部队跨越千里发出邀请：老兵，回家看看。#老部队请失忆老兵回营区#（人民武警）",
+    "kol_title": "",
+    "play_completion_actions": [
+     {
+      "type": "1",
+      "icon": "https://h5.sinaimg.cn/upload/100/1413/2021/12/22/feed_video_icon_replay.png",
+      "text": "重播",
+      "link": "",
+      "btn_code": 1000,
+      "show_position": 1,
+      "actionlog": {
+       "oid": "2304445360443313815616",
+       "act_code": 1221,
+       "act_type": 0,
+       "source": "video"
+      }
+     },
+     {
+      "type": 6,
+      "icon": "https://tvax4.sinaimg.cn/crop.0.0.1018.1018.180/0033ImPzly8h8vgemh8kxj60sa0sadgw02.jpg?KID=imgbed%2Ctva&Expires=REDACTED&ssig=REDACTED",
+      "text": "",
+      "display_mode": 2,
+      "display_starttime": 5,
+      "display_endtime": 99999,
+      "countdown_time": 5,
+      "show_position": 48,
+      "scheme": "",
+      "link": "",
+      "btn_code": 1009,
+      "actionlog": {
+       "oid": "2304445360443313815616",
+       "act_code": 91,
+       "act_type": 0,
+       "source": "video",
+       "ext": "mid:5360458519284686|oid:1034:5360443313815616|muid:2803301701|authorid:2803301701"
+      },
+      "ext": {
+       "uid": "2803301701",
+       "user_name": "人民日报",
+       "followers_count": 158130817,
+       "verified": true,
+       "verified_type": 3,
+       "verified_type_ext": 53,
+       "verified_reason": "《人民日报》法人微博",
+       "level": 3
+      },
+      "display_type": 0
+     }
+    ],
+    "video_publish_time": 1793512799,
+    "play_loop_type": 0,
+    "titles": [
+     {
+      "default": true,
+      "title": ""
+     }
+    ],
+    "author_mid": "5360458519284686",
+    "author_name": "人民日报",
+    "extra_info": {
+     "sceneid": "feed"
+    },
+    "video_download_strategy": {
+     "abandon_download": 0
+    },
+    "jump_to": 6,
+    "media_type": "video",
+    "big_pic_info": {
+     "pic_big": {
+      "height": 1776,
+      "url": "https://wx4.sinaimg.cn/orj1080/0033ImPzly1iimnj07lvsj60ty1dcwjs02.jpg",
+      "width": 1078
+     },
+     "pic_small": {
+      "height": 296,
+      "url": "https://wx4.sinaimg.cn/or180/0033ImPzly1iimnj07lvsj60ty1dcwjs02.jpg",
+      "width": 180
+     },
+     "pic_middle": {
+      "height": 593,
+      "url": "https://wx4.sinaimg.cn/or360/0033ImPzly1iimnj07lvsj60ty1dcwjs02.jpg",
+      "width": 360
+     }
+    },
+    "statement": {
+     "required": {
+      "id": "no_annotation",
+      "title": "no_annotation",
+      "title_us": "no_annotation",
+      "title_uk": "no_annotation"
+     }
+    },
+    "online_users": "3.4万次观看",
+    "online_users_number": 34246,
+    "ttl": 3600,
+    "storage_type": "oss",
+    "is_keep_current_mblog": 0,
+    "has_recommend_video": 1,
+    "author_info": {
+     "id": 2803301701,
+     "idstr": "2803301701",
+     "pc_new": 7,
+     "screen_name": "人民日报",
+     "profile_url": "/u/2803301701",
+     "verified": true,
+     "verified_type": 3,
+     "domain": "rmrb",
+     "weihao": "",
+     "verified_type_ext": 53,
+     "mbrank": 4,
+     "mbtype": 12,
+     "v_plus": 0,
+     "user_ability": -2135620852,
+     "planet_video": false,
+     "verified_reason": "《人民日报》法人微博",
+     "gender": "m",
+     "followers_count": 158130916,
+     "followers_count_str": "1.58亿",
+     "friends_count": 3096,
+     "statuses_count": 154834,
+     "url": "",
+     "svip": 1,
+     "vvip": 1,
+     "cover_image_phone": "https://wx1.sinaimg.cn/crop.0.0.640.640.640/0033ImPzly1gs64jwa7uyj60v90v9n1r02.jpg"
+    },
+    "playback_list": [
+     {
+      "meta": {
+       "label": "mp4_1080p",
+       "quality_index": 1080,
+       "quality_desc": "高清",
+       "quality_label": "1080p",
+       "quality_class": "HD",
+       "type": 1,
+       "quality_group": 1080,
+       "is_hidden": false
+      },
+      "play_info": {
+       "type": 1,
+       "mime": "video/mp4",
+       "protocol": "general",
+       "label": "mp4_1080p",
+       "url": "https://f.video.weibocdn.com/o0/DYloO2lllx08C1EMoy1q01041200NzFB0E010.mp4?label=mp4_1080p&template=1078x1776.24.0&media_id=5360443313815616&tp=8x8A3El%3AYTkl0eM8&us=0&ori=1&bf=4&ot=v&lp=00002K4USs&ps=mZ6WB&uid=i1Ul5gJ&ab=17399-g0%2C15568-g4%2C8013-g0%2C3601-g38&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+       "bitrate": 1428810,
+       "prefetch_range": "0-756451",
+       "video_codecs": "avc1.640032",
+       "fps": 25,
+       "width": 1078,
+       "height": 1776,
+       "size": 11815191,
+       "duration": 66.153,
+       "sar": "0.0",
+       "audio_codecs": "mp4a.40.5",
+       "audio_sample_rate": 44100,
+       "quality_label": "1080p",
+       "quality_class": "HD",
+       "quality_desc": "高清",
+       "audio_channels": 2,
+       "audio_sample_fmt": "fltp",
+       "audio_bits_per_sample": 0,
+       "watermark": "none",
+       "extension": {
+        "transcode_info": {
+         "pcdn_rule_id": 0,
+         "pcdn_jank": 0,
+         "origin_video_dr": "SDR",
+         "ab_strategies": "17399-g0,15568-g4,8013-g0,3601-g38"
+        }
+       },
+       "video_decoder": "hard",
+       "prefetch_enabled": true,
+       "tcp_receive_buffer": 262144,
+       "dolby_atmos": false,
+       "color_transfer": "bt709",
+       "stereo_video": 0,
+       "first_pkt_end_pos": 136014
+      }
+     },
+     {
+      "meta": {
+       "label": "mp4_720p",
+       "quality_index": 720,
+       "quality_desc": "高清",
+       "quality_label": "720p",
+       "quality_class": "HD",
+       "type": 1,
+       "quality_group": 720,
+       "is_hidden": false
+      },
+      "play_info": {
+       "type": 1,
+       "mime": "video/mp4",
+       "protocol": "general",
+       "label": "mp4_720p",
+       "url": "https://f.video.weibocdn.com/o0/4FI3Myvylx08C1EKLjWw01041200sUs80E010.mp4?label=mp4_720p&template=720x1184.24.0&media_id=5360443313815616&tp=8x8A3El%3AYTkl0eM8&us=0&ori=1&bf=4&ot=v&lp=00002K4USs&ps=mZ6WB&uid=i1Ul5gJ&ab=17399-g0%2C15568-g4%2C8013-g0%2C3601-g38&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+       "bitrate": 833230,
+       "prefetch_range": "0-445683",
+       "video_codecs": "avc1.64001f",
+       "fps": 25,
+       "width": 720,
+       "height": 1184,
+       "size": 6890192,
+       "duration": 66.153,
+       "sar": "0.0",
+       "audio_codecs": "mp4a.40.5",
+       "audio_sample_rate": 44100,
+       "quality_label": "720p",
+       "quality_class": "HD",
+       "quality_desc": "高清",
+       "audio_channels": 2,
+       "audio_sample_fmt": "fltp",
+       "audio_bits_per_sample": 0,
+       "watermark": "none",
+       "extension": {
+        "transcode_info": {
+         "pcdn_rule_id": 0,
+         "pcdn_jank": 0,
+         "origin_video_dr": "SDR",
+         "ab_strategies": "17399-g0,15568-g4,8013-g0,3601-g38"
+        }
+       },
+       "video_decoder": "hard",
+       "prefetch_enabled": true,
+       "tcp_receive_buffer": 262144,
+       "dolby_atmos": false,
+       "color_transfer": "bt709",
+       "stereo_video": 0,
+       "first_pkt_end_pos": 101946
+      }
+     },
+     {
+      "meta": {
+       "label": "mp4_hd",
+       "quality_index": 480,
+       "quality_desc": "标清",
+       "quality_label": "480p",
+       "quality_class": "SD",
+       "type": 1,
+       "quality_group": 480,
+       "is_hidden": false
+      },
+      "play_info": {
+       "type": 1,
+       "mime": "video/mp4",
+       "protocol": "general",
+       "label": "mp4_hd",
+       "url": "https://f.video.weibocdn.com/o0/3zTAnsBhlx08C1EJ0RAQ01041200iFQq0E010.mp4?label=mp4_hd&template=540x888.24.0&media_id=5360443313815616&tp=8x8A3El%3AYTkl0eM8&us=0&ori=1&bf=4&ot=v&lp=00002K4USs&ps=mZ6WB&uid=i1Ul5gJ&ab=17399-g0%2C15568-g4%2C8013-g0%2C3601-g38&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+       "bitrate": 538230,
+       "prefetch_range": "0-307648",
+       "video_codecs": "avc1.64001f",
+       "fps": 25,
+       "width": 540,
+       "height": 888,
+       "size": 4450758,
+       "duration": 66.153,
+       "sar": "0.0",
+       "audio_codecs": "mp4a.40.5",
+       "audio_sample_rate": 44100,
+       "quality_label": "480p",
+       "quality_class": "SD",
+       "quality_desc": "标清",
+       "audio_channels": 2,
+       "audio_sample_fmt": "fltp",
+       "audio_bits_per_sample": 0,
+       "watermark": "none",
+       "extension": {
+        "transcode_info": {
+         "pcdn_rule_id": 0,
+         "pcdn_jank": 0,
+         "origin_video_dr": "SDR",
+         "ab_strategies": "17399-g0,15568-g4,8013-g0,3601-g38"
+        }
+       },
+       "video_decoder": "hard",
+       "prefetch_enabled": true,
+       "tcp_receive_buffer": 262144,
+       "dolby_atmos": false,
+       "color_transfer": "bt709",
+       "stereo_video": 0,
+       "first_pkt_end_pos": 87000
+      }
+     },
+     {
+      "meta": {
+       "label": "scrubber_hd",
+       "type": 3
+      },
+      "play_info": {
+       "type": 3,
+       "mime": "image/jpeg",
+       "protocol": "general",
+       "label": "scrubber_hd",
+       "url": "https://wx1.sinaimg.cn/large/0033ImPzly1iimodommtoj60f07eo7fy02.jpg?media_id=5360443313815616&tp=8x8A3El%3AYTkl0eM8&us=0&ori=1&bf=4&ot=v&lp=00002K4USs&ps=mZ6WB&uid=i1Ul5gJ&ab=17399-g0%2C15568-g4%2C8013-g0%2C3601-g38&Expires=REDACTED&ssig=REDACTED&KID=unistore%2Cvideo",
+       "prefetch_range": "0-512000",
+       "width": 180,
+       "height": 320,
+       "extension": {
+        "transcode_info": {
+         "pcdn_rule_id": 0,
+         "pcdn_jank": 0,
+         "origin_video_dr": "SDR",
+         "ab_strategies": "17399-g0,15568-g4,8013-g0,3601-g38"
+        }
+       },
+       "video_decoder": "hard",
+       "prefetch_enabled": true,
+       "tcp_receive_buffer": 262144,
+       "col": 3,
+       "row": 30,
+       "interval": 1,
+       "offset": 0.5,
+       "urls": [
+        "http://wx4.sinaimg.cn/large/0033ImPzly1iimodommtoj60f07eo7fy02.jpg"
+       ]
+      }
+     }
+    ]
+   },
+   "page_pic": "https://wx4.sinaimg.cn/orj480/0033ImPzly1iimnj07lvsj60ty1dcwjs02.jpg",
+   "page_title": "人民日报的微博视频",
+   "page_url": "sinaweibo://infopage?containerid=2304445360443313815616&containerid=2304445360443313815616&url_type=39&object_type=video&pos=2",
+   "pic_info": {
+    "pic_big": {
+     "height": "888",
+     "url": "https://wx4.sinaimg.cn/orj480/0033ImPzly1iimnj07lvsj60ty1dcwjs02.jpg",
+     "width": "540"
+    },
+    "pic_small": {
+     "height": "888",
+     "url": "https://wx4.sinaimg.cn/orj480/0033ImPzly1iimnj07lvsj60ty1dcwjs02.jpg",
+     "width": "540"
+    },
+    "pic_middle": {
+     "url": "https://wx4.sinaimg.cn/orj480/0033ImPzly1iimnj07lvsj60ty1dcwjs02.jpg",
+     "height": "888",
+     "width": "540"
+    }
+   },
+   "oid": "2803301701",
+   "type_icon": "",
+   "author_id": "2803301701",
+   "authorid": "2803301701",
+   "warn": "",
+   "actionlog": {
+    "act_type": 1,
+    "act_code": 799,
+    "lcardid": "",
+    "fid": "",
+    "mid": "5360458519284686",
+    "oid": "1034:5360443313815616",
+    "uuid": 5360443559510214,
+    "source": "video",
+    "ext": "uid:1024152873305|mid:5360458519284686|objectid:1034%3A5360443313815616|from:1|object_duration:66.153|miduid:2803301701|rootuid:2803301701|rootmid:5360458519284686|authorid:2803301701|video_orientation:vertical|third_vid:|is_album:0|is_contribution:0|video_tags:|isfan:0|ua:Mozilla/5.0 (Windows NT 10.0%3B Win64%3B x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 WeiboPro/1.0.0|sceneid:feed|uuid:5360443559510214|detail:native|contribution:0|short_video:0|st_video:1|author_mid:5360458519284686|cluster_type_status:|is_ad_weibo:0|analysis_card:page_info"
+   },
+   "short_url": "http://t.cn/AXjrAU0W"
+  },
+  "ok": 1,
+  "_status": 200
+ }
+}

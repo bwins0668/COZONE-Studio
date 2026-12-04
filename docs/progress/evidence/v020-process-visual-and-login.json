@@ -1,0 +1,895 @@
+{
+  "status": "v020_pre_freeze_targeted_passed_not_full_release",
+  "rounds": {
+    "v020-control-process-edges-red-01": {
+      "passed": 0,
+      "failed": 2,
+      "seconds": 1.2339999999967404,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-control-process-edges-red-01",
+      "nodes": [
+        "tests/test_v020_control_process_edges.py::test_controlled_stop_confirms_real_exit_even_when_startup_or_output_fails[popen_return]",
+        "tests/test_v020_control_process_edges.py::test_controlled_stop_confirms_real_exit_even_when_startup_or_output_fails[output_error]"
+      ],
+      "log_sha256": "51ceab84e3f2f84dbe57bb2f7ffa138ecd2034773537b902befbe7d6159c1583",
+      "events_sha256": "c5b65f4961d5268a6a730c6557f7de5fd2bbc0fc3ec87eaed54c95e44a1d86aa",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-control-process-edges-green-01": {
+      "passed": 48,
+      "failed": 0,
+      "seconds": 6.032000000006519,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-control-process-edges-green-01",
+      "nodes": [
+        "tests/test_v020_control_process_edges.py::test_controlled_stop_confirms_real_exit_even_when_startup_or_output_fails[popen_return]",
+        "tests/test_v020_control_process_edges.py::test_controlled_stop_confirms_real_exit_even_when_startup_or_output_fails[output_error]",
+        "tests/test_v020_control_audit.py::test_control_does_not_requeue_a_history_row_over_another_active_owner[failed-retry]",
+        "tests/test_v020_control_audit.py::test_control_does_not_requeue_a_history_row_over_another_active_owner[done-retry]",
+        "tests/test_v020_control_audit.py::test_control_does_not_requeue_a_history_row_over_another_active_owner[paused-resume]",
+        "tests/test_v020_control_audit.py::test_control_retry_waits_for_a_previous_native_worker_thread_to_finish",
+        "tests/test_v020_control_audit.py::test_a_new_input_winning_during_retry_preparation_keeps_the_old_history_unchanged",
+        "tests/test_v020_control_audit.py::test_broken_worker_output_is_not_settled_until_its_process_exit_is_confirmed",
+        "tests/test_v020_scheduler_control.py::test_capture_is_pure_frozen_and_deduplicates_without_expanding_missing_ids",
+        "tests/test_v020_scheduler_control.py::test_changed_capture_never_controls_a_new_identity[replacement]",
+        "tests/test_v020_scheduler_control.py::test_changed_capture_never_controls_a_new_identity[spec]",
+        "tests/test_v020_scheduler_control.py::test_changed_capture_never_controls_a_new_identity[membership]",
+        "tests/test_v020_scheduler_control.py::test_changed_capture_never_controls_a_new_identity[epoch]",
+        "tests/test_v020_scheduler_control.py::test_changed_capture_never_controls_a_new_identity[intent]",
+        "tests/test_v020_scheduler_control.py::test_changed_capture_never_controls_a_new_identity[url]",
+        "tests/test_v020_scheduler_control.py::test_selected_retry_retains_all_six_old_qualifications[failed]",
+        "tests/test_v020_scheduler_control.py::test_selected_retry_retains_all_six_old_qualifications[need_login]",
+        "tests/test_v020_scheduler_control.py::test_selected_retry_retains_all_six_old_qualifications[need_verify]",
+        "tests/test_v020_scheduler_control.py::test_selected_retry_retains_all_six_old_qualifications[canceled]",
+        "tests/test_v020_scheduler_control.py::test_selected_retry_retains_all_six_old_qualifications[paused]",
+        "tests/test_v020_scheduler_control.py::test_selected_retry_retains_all_six_old_qualifications[done]",
+        "tests/test_v020_scheduler_control.py::test_running_without_process_is_requested_and_never_reported_settled",
+        "tests/test_v020_scheduler_control.py::test_refresh_keeps_terminal_state_and_revalidates_before_commit",
+        "tests/test_v020_scheduler_control.py::test_callback_failure_after_commit_does_not_rewrite_applied_fact",
+        "tests/test_v020_scheduler_control.py::test_stop_remaining_preserves_first_acceptance_and_skips_only_uncommitted",
+        "tests/test_v020_scheduler_control_progress.py::test_identity_pure_reads_distinguish_copy_replacement_and_membership",
+        "tests/test_v020_scheduler_control_progress.py::test_empty_fixed_scope_never_becomes_all_tasks[pause]",
+        "tests/test_v020_scheduler_control_progress.py::test_empty_fixed_scope_never_becomes_all_tasks[resume]",
+        "tests/test_v020_scheduler_control_progress.py::test_empty_fixed_scope_never_becomes_all_tasks[retry]",
+        "tests/test_v020_scheduler_control_progress.py::test_policy_is_detached_lock_free_and_per_item_hold_is_atomic",
+        "tests/test_v020_scheduler_control_progress.py::test_policy_skip_never_refreshes_or_requeues",
+        "tests/test_v020_scheduler_control_progress.py::test_failed_command_does_not_gain_selected_only_qualifications[done]",
+        "tests/test_v020_scheduler_control_progress.py::test_failed_command_does_not_gain_selected_only_qualifications[paused]",
+        "tests/test_v020_scheduler_control_progress.py::test_failed_command_does_not_gain_selected_only_qualifications[canceled]",
+        "tests/test_v020_scheduler_control_progress.py::test_stop_during_detached_refresh_preserves_old_state_and_result",
+        "tests/test_v020_scheduler_control_progress.py::test_preparation_exception_is_failed_without_live_mutation",
+        "tests/test_v020_scheduler_control_progress.py::test_partial_poll_and_duplicate_apply_never_repeat_first_transition",
+        "tests/test_v020_scheduler_control_progress.py::test_registry_is_bounded_and_shutdown_clears_memory_only_controls",
+        "tests/test_v020_scheduler_control_progress.py::test_concurrent_plans_revalidate_after_refresh_and_cannot_double_requeue",
+        "tests/test_v020_scheduler_control_progress.py::test_aftercommit_wake_error_preserves_recorded_acceptance",
+        "tests/test_v020_scheduler_control_progress.py::test_invalid_detached_identity_is_failed_before_any_live_commit[id]",
+        "tests/test_v020_scheduler_control_progress.py::test_invalid_detached_identity_is_failed_before_any_live_commit[url]",
+        "tests/test_v020_scheduler_control_progress.py::test_old_control_progress_cannot_borrow_new_attempt_ack_or_final_state",
+        "tests/test_v020_scheduler_control_progress.py::test_real_event_and_wait_paths_separate_attempt_ack_exit_and_settlement[True]",
+        "tests/test_v020_scheduler_control_progress.py::test_real_event_and_wait_paths_separate_attempt_ack_exit_and_settlement[False]",
+        "tests/test_v020_control_e2e.py::test_real_long_worker_waits_for_save_then_exits_before_pause_is_confirmed_and_resumes",
+        "tests/test_v020_control_e2e.py::test_real_save_failure_is_not_reported_as_a_successfully_paused_task",
+        "tests/test_v020_control_e2e.py::test_real_gallery_download_keeps_partial_bytes_on_scoped_pause_and_finishes_after_resume"
+      ],
+      "log_sha256": "269ef65d2cf4593f0b489109adf2c77c68a684ab29d19109634b744dfebee77e",
+      "events_sha256": "77c43c17a3670f2a1151d584f671e5052d0271cde3ec40aeb9c8a83a5415dc1d",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-dpr1-01": {
+      "passed": 0,
+      "failed": 2,
+      "seconds": 1.7029999999940628,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-dpr1-01",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]"
+      ],
+      "log_sha256": "534659d10a10e5f8f468d5f88ea7ecfa10efbf732422cb12536660219fe5656e",
+      "events_sha256": "b15a90694f950438ed654a175c7eb3e8dd065f146cba1e650bc1ad6cd221e14d",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-dpr1-02": {
+      "passed": 0,
+      "failed": 2,
+      "seconds": 1.6570000000065193,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-dpr1-02",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]"
+      ],
+      "log_sha256": "98897ede579fcf068ab0107b59a0cabffc8224b96eb2c8ae0be723331785de3d",
+      "events_sha256": "3e73864ed1c4887106339cb2efaedebe8bf749816300e1829c6fe400291b4e35",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-dpr1-03": {
+      "passed": 0,
+      "failed": 2,
+      "seconds": 1.639999999999418,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-dpr1-03",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]"
+      ],
+      "log_sha256": "f33fba3ad43d7f95009a6f4e0dfeab1642bb472081f020692436a4c3a5081f31",
+      "events_sha256": "76365f13c7080ae47d4a42969874ff9a4214cf39c1b8b59c577870b9232e9dbd",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-dpr1-04": {
+      "passed": 0,
+      "failed": 2,
+      "seconds": 1.6560000000026776,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-dpr1-04",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]"
+      ],
+      "log_sha256": "643ea6c976d64d5d053cefef06098ad10ab80c761938981610c773e06a8704c9",
+      "events_sha256": "4b8697b40c921b3763f5a50f27411ec754a1168e087e28484e4d081f2a676c48",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-dpr1-05": {
+      "passed": 0,
+      "failed": 2,
+      "seconds": 1.6880000000091968,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-dpr1-05",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]"
+      ],
+      "log_sha256": "c9c18be67e2dbe56fe5bc966e258dfd0f19f558cc2ebb6093ebe7653219cdc95",
+      "events_sha256": "aed1e2d9797b29e7ba86ee206ee77f8c1380e7756333b4efeeacc168470e4dfb",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-dpr1-06": {
+      "passed": 5,
+      "failed": 2,
+      "seconds": 1.9210000000020955,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-dpr1-06",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]",
+        "tests/test_v020_notice_details.py::test_elided_notice_has_a_visible_expansion_and_preserves_literal_full_text",
+        "tests/test_v020_notice_details.py::test_open_details_keeps_old_actions_when_a_new_notice_arrives",
+        "tests/test_v020_notice_details.py::test_oversize_actions_collapse_into_reachable_details_without_widening_window",
+        "tests/test_v020_notice_details.py::test_large_text_is_bounded_for_rendering_but_copy_keeps_the_complete_snapshot",
+        "tests/test_v020_notice_details.py::test_tab_reaches_all_snapshot_actions_and_escape_never_executes_them"
+      ],
+      "log_sha256": "8cdb884722881b04a08988d5825acf1fe9719381ab0edd82d1089498443a2394",
+      "events_sha256": "e9986fcaf70e1ed870813bcb1d3afd2869fbf917b856ba5118b7fddd1949fc6d",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-dpr15-01": {
+      "passed": 5,
+      "failed": 2,
+      "seconds": 1.9529999999940628,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-dpr15-01",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]",
+        "tests/test_v020_notice_details.py::test_elided_notice_has_a_visible_expansion_and_preserves_literal_full_text",
+        "tests/test_v020_notice_details.py::test_open_details_keeps_old_actions_when_a_new_notice_arrives",
+        "tests/test_v020_notice_details.py::test_oversize_actions_collapse_into_reachable_details_without_widening_window",
+        "tests/test_v020_notice_details.py::test_large_text_is_bounded_for_rendering_but_copy_keeps_the_complete_snapshot",
+        "tests/test_v020_notice_details.py::test_tab_reaches_all_snapshot_actions_and_escape_never_executes_them"
+      ],
+      "log_sha256": "9bdb7d7c6da1e79ed459ab4e67fdae6aadc8e6f98d273b1778a8752ecc5388cd",
+      "events_sha256": "08b0d320eb4b8cf50ce81a732899a29148b2b968817d864275dad9811b238645",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-dpr1-07": {
+      "passed": 7,
+      "failed": 0,
+      "seconds": 1.875,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-dpr1-07",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]",
+        "tests/test_v020_notice_details.py::test_elided_notice_has_a_visible_expansion_and_preserves_literal_full_text",
+        "tests/test_v020_notice_details.py::test_open_details_keeps_old_actions_when_a_new_notice_arrives",
+        "tests/test_v020_notice_details.py::test_oversize_actions_collapse_into_reachable_details_without_widening_window",
+        "tests/test_v020_notice_details.py::test_large_text_is_bounded_for_rendering_but_copy_keeps_the_complete_snapshot",
+        "tests/test_v020_notice_details.py::test_tab_reaches_all_snapshot_actions_and_escape_never_executes_them"
+      ],
+      "log_sha256": "5e320196762ded6dd00efca97423202a413e41f2f7e4aec17d4d5bfb978b5118",
+      "events_sha256": "6c867b21dd26e083e1b0070a04c06bf3735a81cb6a2947b1df02eeca530f3bbc",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-dpr15-02": {
+      "passed": 7,
+      "failed": 0,
+      "seconds": 1.9060000000026776,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-dpr15-02",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]",
+        "tests/test_v020_notice_details.py::test_elided_notice_has_a_visible_expansion_and_preserves_literal_full_text",
+        "tests/test_v020_notice_details.py::test_open_details_keeps_old_actions_when_a_new_notice_arrives",
+        "tests/test_v020_notice_details.py::test_oversize_actions_collapse_into_reachable_details_without_widening_window",
+        "tests/test_v020_notice_details.py::test_large_text_is_bounded_for_rendering_but_copy_keeps_the_complete_snapshot",
+        "tests/test_v020_notice_details.py::test_tab_reaches_all_snapshot_actions_and_escape_never_executes_them"
+      ],
+      "log_sha256": "e88ea96af95c92c89a33e4dc98e22199e3642ff67bf25ccbb65c189b75cb945e",
+      "events_sha256": "4fa2e411e915c8f8347df467919b7ea6791d601ad1bb8a0c8a71c9c24f8ceb7d",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-dpr1-08": {
+      "passed": 7,
+      "failed": 0,
+      "seconds": 1.889999999999418,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-dpr1-08",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]",
+        "tests/test_v020_notice_details.py::test_elided_notice_has_a_visible_expansion_and_preserves_literal_full_text",
+        "tests/test_v020_notice_details.py::test_open_details_keeps_old_actions_when_a_new_notice_arrives",
+        "tests/test_v020_notice_details.py::test_oversize_actions_collapse_into_reachable_details_without_widening_window",
+        "tests/test_v020_notice_details.py::test_large_text_is_bounded_for_rendering_but_copy_keeps_the_complete_snapshot",
+        "tests/test_v020_notice_details.py::test_tab_reaches_all_snapshot_actions_and_escape_never_executes_them"
+      ],
+      "log_sha256": "7bf90df0751811afe036f6216993658c844b5010428c071d7f5dfe721a5213b2",
+      "events_sha256": "784b744c565f69ebc491fc6a6f11c7ee5ef6d04d89dfb0c4e2c224876dcde65c",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-dpr15-03": {
+      "passed": 7,
+      "failed": 0,
+      "seconds": 1.9210000000020955,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-dpr15-03",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]",
+        "tests/test_v020_notice_details.py::test_elided_notice_has_a_visible_expansion_and_preserves_literal_full_text",
+        "tests/test_v020_notice_details.py::test_open_details_keeps_old_actions_when_a_new_notice_arrives",
+        "tests/test_v020_notice_details.py::test_oversize_actions_collapse_into_reachable_details_without_widening_window",
+        "tests/test_v020_notice_details.py::test_large_text_is_bounded_for_rendering_but_copy_keeps_the_complete_snapshot",
+        "tests/test_v020_notice_details.py::test_tab_reaches_all_snapshot_actions_and_escape_never_executes_them"
+      ],
+      "log_sha256": "e88ea96af95c92c89a33e4dc98e22199e3642ff67bf25ccbb65c189b75cb945e",
+      "events_sha256": "000b6ec744018aad83e39afc6cb9b93972e24e15816b94f212b4ecf91a73a6f5",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-bulk-visual-dpr1-01": {
+      "passed": 2,
+      "failed": 0,
+      "seconds": 3.7340000000112923,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-bulk-visual-dpr1-01",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_bulk_window_exposes_platform_controls_and_stop_retry_card[light]",
+        "tests/test_v020_visual.py::test_short_bulk_window_exposes_platform_controls_and_stop_retry_card[dark]"
+      ],
+      "log_sha256": "3c4d2c9234d6a7037ce095e5d9a66d37ae4aafab9361f97372e06a82f73440d6",
+      "events_sha256": "425522aef093b8f1a8d3a22bacae7efa9a9acace7c63aa237bbcc4fef94574fd",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-bulk-visual-dpr15-01": {
+      "passed": 2,
+      "failed": 0,
+      "seconds": 3.75,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-bulk-visual-dpr15-01",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_bulk_window_exposes_platform_controls_and_stop_retry_card[light]",
+        "tests/test_v020_visual.py::test_short_bulk_window_exposes_platform_controls_and_stop_retry_card[dark]"
+      ],
+      "log_sha256": "0b0dfecc58de68b4f0201fe3ccf449bf2dbc3b15b40ab1d5e698b960761e4303",
+      "events_sha256": "c6db2b98ec4a807126e627f2f468be399f68ed2ebab0d274639bab728471d26a",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-first-login-red-01": {
+      "passed": 0,
+      "failed": 1,
+      "seconds": 1.312000000005355,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-first-login-red-01",
+      "nodes": [
+        "tests/test_v020_queue_ui.py::test_first_login_choice_keeps_a_retry_paused_and_in_its_actual_notice"
+      ],
+      "log_sha256": "2a3cbd954578a16f68075006c1a906eb2d4f6307ab6ddd0f913b39c2a00f871c",
+      "events_sha256": "ffa2d3a13692488e8e5ea3706fd7193ca4afb6149e07a951bef33f694a840c93",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-first-login-green-01": {
+      "passed": 25,
+      "failed": 0,
+      "seconds": 11.0,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-first-login-green-01",
+      "nodes": [
+        "tests/test_v020_queue_ui.py::test_empty_selection_does_not_fall_back_to_all_tasks",
+        "tests/test_v020_queue_ui.py::test_current_list_control_keeps_its_captured_rows_after_the_filter_changes",
+        "tests/test_v020_queue_ui.py::test_main_list_scope_includes_hidden_and_bulk_resident_rows_without_changing_global_gate",
+        "tests/test_v020_queue_ui.py::test_retry_preparation_stays_off_gui_and_filter_changes_cannot_redirect_a_late_result",
+        "tests/test_v020_queue_ui.py::test_control_waits_never_borrow_a_replacement_owners_destination",
+        "tests/test_v020_queue_ui.py::test_first_login_choice_keeps_a_retry_paused_and_in_its_actual_notice",
+        "tests/test_v020_queue_ui.py::test_background_start_failure_releases_its_slot_and_does_not_exhaust_the_plan_registry[construct]",
+        "tests/test_v020_queue_ui.py::test_background_start_failure_releases_its_slot_and_does_not_exhaust_the_plan_registry[start]",
+        "tests/test_v020_queue_ui.py::test_run_result_opens_only_its_problem_and_can_return_to_the_complete_list",
+        "tests/test_v020_queue_ui.py::test_old_summary_cannot_adopt_another_owner_or_resurrect_a_removed_task[removed]",
+        "tests/test_v020_queue_ui.py::test_old_summary_cannot_adopt_another_owner_or_resurrect_a_removed_task[replacement]",
+        "tests/test_v020_queue_ui.py::test_old_summary_cannot_adopt_another_owner_or_resurrect_a_removed_task[new_attempt]",
+        "tests/test_v020_bulk_controls_ui.py::test_platform_button_covers_all_pages_without_touching_other_domains_or_running_task",
+        "tests/test_v020_bulk_controls_ui.py::test_switching_batches_keeps_old_retry_card_and_stop_token_bound_to_its_batch",
+        "tests/test_v020_bulk_controls_ui.py::test_media_change_while_retry_approval_is_reading_cancels_that_old_request",
+        "tests/test_v020_bulk_controls_ui.py::test_retry_approval_rechecks_after_nested_dialog_events[media]",
+        "tests/test_v020_bulk_controls_ui.py::test_retry_approval_rechecks_after_nested_dialog_events[later_hold]",
+        "tests/test_v020_notice_details.py::test_elided_notice_has_a_visible_expansion_and_preserves_literal_full_text",
+        "tests/test_v020_notice_details.py::test_open_details_keeps_old_actions_when_a_new_notice_arrives",
+        "tests/test_v020_notice_details.py::test_oversize_actions_collapse_into_reachable_details_without_widening_window",
+        "tests/test_v020_notice_details.py::test_large_text_is_bounded_for_rendering_but_copy_keeps_the_complete_snapshot",
+        "tests/test_v020_notice_details.py::test_tab_reaches_all_snapshot_actions_and_escape_never_executes_them",
+        "tests/test_v020_control_e2e.py::test_real_long_worker_waits_for_save_then_exits_before_pause_is_confirmed_and_resumes",
+        "tests/test_v020_control_e2e.py::test_real_save_failure_is_not_reported_as_a_successfully_paused_task",
+        "tests/test_v020_control_e2e.py::test_real_gallery_download_keeps_partial_bytes_on_scoped_pause_and_finishes_after_resume"
+      ],
+      "log_sha256": "3efdc9509af7571a41e707fdb5b54bd62410cbe2df70b047e2ae3d565b465ea6",
+      "events_sha256": "faa17f8cc256c37e740413f53749ec0c57560e029ea56ddec2fb89f9df01e43d",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-bulk-stale-red-01": {
+      "passed": 0,
+      "failed": 2,
+      "seconds": 1.0159999999887077,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-bulk-stale-red-01",
+      "nodes": [
+        "tests/test_v020_bulk_controls_core.py::test_a_superseded_retry_finishes_its_old_card_without_touching_new_database_ownership[generation]",
+        "tests/test_v020_bulk_controls_core.py::test_a_superseded_retry_finishes_its_old_card_without_touching_new_database_ownership[mark]"
+      ],
+      "log_sha256": "d532c95c624d16ef5750563cf2f3e6e7ebcbcaf2f7616d2c02c5ccfb472ed227",
+      "events_sha256": "d13a769bfaf0f912c98ae74a0c2a89b67a5e0f120c62e1a7cd13afba401603db",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-bulk-stale-green-01": {
+      "passed": 84,
+      "failed": 0,
+      "seconds": 30.60899999999674,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-bulk-stale-green-01",
+      "nodes": [
+        "tests/test_v020_bulk_controls_core.py::test_user_continue_preserves_breaker_and_removed_rows",
+        "tests/test_v020_bulk_controls_core.py::test_stop_retry_pauses_only_after_commit_and_preserves_partial_work[None]",
+        "tests/test_v020_bulk_controls_core.py::test_stop_retry_pauses_only_after_commit_and_preserves_partial_work[x]",
+        "tests/test_v020_bulk_controls_core.py::test_old_token_and_store_generation_cannot_stop_a_later_retry",
+        "tests/test_v020_bulk_controls_core.py::test_stop_write_failure_rolls_back_batch_and_mark_and_is_retryable[None]",
+        "tests/test_v020_bulk_controls_core.py::test_stop_write_failure_rolls_back_batch_and_mark_and_is_retryable[x]",
+        "tests/test_v020_bulk_controls_core.py::test_chunk_commit_failure_does_not_advance_runtime_cursor",
+        "tests/test_v020_bulk_controls_core.py::test_natural_finish_wins_and_old_stop_does_not_pause_an_already_finished_batch",
+        "tests/test_v020_bulk_controls_core.py::test_control_is_fixed_and_pending_stop_is_merged",
+        "tests/test_v020_bulk_controls_core.py::test_invalid_user_platform_cannot_release_any_hold[]",
+        "tests/test_v020_bulk_controls_core.py::test_invalid_user_platform_cannot_release_any_hold[invented]",
+        "tests/test_v020_bulk_controls_core.py::test_invalid_user_platform_cannot_release_any_hold[None]",
+        "tests/test_v020_bulk_controls_core.py::test_legacy_operation_takeover_invalidates_only_old_stop_token",
+        "tests/test_v020_bulk_controls_core.py::test_schema_is_unchanged_by_controls",
+        "tests/test_v020_bulk_controls_core.py::test_a_failed_ui_notification_cannot_rewrite_committed_control_history[hold_user]",
+        "tests/test_v020_bulk_controls_core.py::test_a_failed_ui_notification_cannot_rewrite_committed_control_history[retry]",
+        "tests/test_v020_bulk_controls_core.py::test_a_failed_ui_notification_cannot_rewrite_committed_control_history[stop]",
+        "tests/test_v020_bulk_controls_core.py::test_hold_readback_failure_preserves_committed_fact_and_blocks_dispatch",
+        "tests/test_v020_bulk_controls_core.py::test_identical_chunk_failure_is_not_notified_on_every_dispatch_tick",
+        "tests/test_v020_bulk_controls_core.py::test_legacy_progress_notification_failure_cannot_poison_controlled_retry",
+        "tests/test_v020_bulk_controls_core.py::test_continue_readback_retries_without_losing_other_platform_protection[False]",
+        "tests/test_v020_bulk_controls_core.py::test_continue_readback_retries_without_losing_other_platform_protection[True]",
+        "tests/test_v020_bulk_controls_core.py::test_a_superseded_retry_finishes_its_old_card_without_touching_new_database_ownership[generation]",
+        "tests/test_v020_bulk_controls_core.py::test_a_superseded_retry_finishes_its_old_card_without_touching_new_database_ownership[mark]",
+        "tests/test_v020_bulk_controls_ui.py::test_platform_button_covers_all_pages_without_touching_other_domains_or_running_task",
+        "tests/test_v020_bulk_controls_ui.py::test_switching_batches_keeps_old_retry_card_and_stop_token_bound_to_its_batch",
+        "tests/test_v020_bulk_controls_ui.py::test_media_change_while_retry_approval_is_reading_cancels_that_old_request",
+        "tests/test_v020_bulk_controls_ui.py::test_retry_approval_rechecks_after_nested_dialog_events[media]",
+        "tests/test_v020_bulk_controls_ui.py::test_retry_approval_rechecks_after_nested_dialog_events[later_hold]",
+        "tests/test_bulk_dialog.py::test_a_million_stored_tasks_only_load_one_hundred_rows_and_queries_run_off_thread",
+        "tests/test_bulk_dialog.py::test_filtering_resets_the_page_and_keeps_login_failure_reasons_visible",
+        "tests/test_bulk_dialog.py::test_batch_controls_only_request_the_owner_to_update_the_shared_queue",
+        "tests/test_bulk_dialog.py::test_completed_import_passes_a_settings_snapshot_and_notifies_the_dispatcher[ready]",
+        "tests/test_bulk_dialog.py::test_completed_import_passes_a_settings_snapshot_and_notifies_the_dispatcher[paused]",
+        "tests/test_bulk_dialog.py::test_file_import_uses_the_file_backend_and_displays_its_name[.txt]",
+        "tests/test_bulk_dialog.py::test_file_import_uses_the_file_backend_and_displays_its_name[.csv]",
+        "tests/test_bulk_dialog.py::test_import_is_cancelable_without_freezing_the_ui_or_dispatching_partial_results",
+        "tests/test_bulk_dialog.py::test_import_failure_does_not_dispatch_and_preserves_the_reason[False]",
+        "tests/test_bulk_dialog.py::test_import_failure_does_not_dispatch_and_preserves_the_reason[True]",
+        "tests/test_bulk_dialog.py::test_esc_only_hides_the_window_and_an_import_goes_on",
+        "tests/test_bulk_dialog.py::test_shutdown_while_a_query_is_busy_detaches_the_worker_without_a_qthread_lifetime_error",
+        "tests/test_bulk_dialog.py::test_a_selection_changed_during_a_slow_query_cannot_show_the_old_batch",
+        "tests/test_bulk_dialog.py::test_the_batch_list_is_paged_and_does_not_offer_an_empty_page_at_an_exact_boundary",
+        "tests/test_bulk_dialog.py::test_the_real_queue_imports_a_small_batch_with_approval_pause_and_bounded_pages[text]",
+        "tests/test_bulk_dialog.py::test_the_real_queue_imports_a_small_batch_with_approval_pause_and_bounded_pages[csv]",
+        "tests/test_bulk_dialog.py::test_crashed_import_resumes_its_source_and_original_settings",
+        "tests/test_bulk_dialog.py::test_resumed_preparation_cancels_without_dispatch_and_uses_only_resume_arguments",
+        "tests/test_bulk_dialog.py::test_removing_an_ended_batch_requires_no_claimed_tasks_and_an_explicit_confirmation",
+        "tests/test_bulk_dialog.py::test_a_result_that_arrives_after_the_window_was_deleted_is_dropped",
+        "tests/test_v017_g3_gui.py::test_a_settings_save_that_fails_is_told_once_per_run_of_failures",
+        "tests/test_v017_g3_gui.py::test_the_task_list_notice_stays_from_the_third_failure_and_goes_when_a_save_works",
+        "tests/test_v017_g3_gui.py::test_the_self_check_tells_a_settings_backup_with_its_time",
+        "tests/test_v017_g3_gui.py::test_the_loop_notice_comes_and_goes",
+        "tests/test_v017_g3_gui.py::test_the_bulk_manager_shows_an_operation_in_progress",
+        "tests/test_v013_fix_gate.py::test_tasks_the_update_parks_wait_for_the_notice",
+        "tests/test_v013_fix_gate.py::test_tasks_the_update_parks_wait_with_their_paused_subscriptions",
+        "tests/test_v013_fix_gate.py::test_a_task_parked_at_the_exit_waits_with_its_paused_subscription_after_the_restart",
+        "tests/test_v013_fix_gate.py::test_a_parked_task_that_ran_with_the_login_is_not_held",
+        "tests/test_v013_fix_gate.py::test_update_all_in_the_subscriptions_window_waits_for_the_choice",
+        "tests/test_v013_fix_gate.py::test_update_all_then_pause_these_subscriptions_leaves_no_douyin_task",
+        "tests/test_v013_fix_gate.py::test_pause_these_subscriptions_covers_what_was_queued_for_them_meanwhile",
+        "tests/test_v013_fix_gate.py::test_a_gate_whose_login_is_gone_at_the_start_ends",
+        "tests/test_v013_fix_gate.py::test_the_notices_estimate_scans_the_platform_folder_once",
+        "tests/test_v013_fix_gate.py::test_an_unattended_start_names_the_tasks_the_gate_holds_again",
+        "tests/test_v013_fix_gate.py::test_pause_these_subscriptions_after_pausing_them_by_hand_names_no_missing_button",
+        "tests/test_v013_fix_gate.py::test_the_paused_tasks_come_before_the_estimate",
+        "tests/test_v013_fix_gate.py::test_the_tasks_of_a_notice_without_subscriptions_name_its_only_button",
+        "tests/test_v013_fix_gate.py::test_a_notice_that_counts_subscriptions_names_both_buttons",
+        "tests/test_v013_fix_gate.py::test_retry_failed_while_the_notice_waits_holds_what_ran_without_the_login",
+        "tests/test_v013_fix_gate.py::test_retry_failed_after_pause_these_subscriptions_keeps_them_with_their_subscriptions",
+        "tests/test_v013_fix_gate.py::test_retry_failed_of_xiaohongshu_tasks_that_needed_a_login",
+        "tests/test_v013_fix_gate.py::test_retry_failed_of_a_task_that_ran_with_the_login_is_not_held",
+        "tests/test_v013_fix_gate.py::test_a_parked_task_the_gate_holds_is_an_ordinary_task_again",
+        "tests/test_v013_fix_gate.py::test_a_parked_task_the_gate_held_at_the_exit_comes_back_as_an_ordinary_one",
+        "tests/test_v013_fix_gate.py::test_update_all_for_a_gate_with_nothing_left_to_choose_queues_them",
+        "tests/test_v013_fix_gate.py::test_the_timer_for_a_gate_with_nothing_left_to_choose_queues_them",
+        "tests/test_v013_fix_gate.py::test_an_unattended_start_names_the_tasks_held_with_their_paused_subscriptions",
+        "tests/test_v013_fix_gate.py::test_an_unattended_start_whose_restored_tasks_all_wait_says_so",
+        "tests/test_v013_fix_gate.py::test_a_visible_start_whose_gate_ends_keeps_the_queue_paused",
+        "tests/test_v013_fix_gate.py::test_a_notice_whose_counted_subscriptions_were_deleted_changes_its_form",
+        "tests/test_v013_fix_gate.py::test_a_visible_start_whose_gate_ends_counts_its_tasks_next_to_other_unfinished_ones",
+        "tests/test_v013_fix_gate.py::test_a_takeover_whose_restored_tasks_all_wait_with_their_paused_subscriptions_says_so",
+        "tests/test_v013_fix_gate.py::test_a_takeover_whose_restored_tasks_all_wait_for_the_notice_says_so",
+        "tests/test_v013_fix_gate.py::test_a_takeover_whose_restored_tasks_wait_for_both_says_so"
+      ],
+      "log_sha256": "7f81c8d2af3a8fff86bb3a97ec6aa4091559414c873028e0a5aaac18b039040f",
+      "events_sha256": "817d36a33f2c18d2f52a4337b89bcdda78e4ecb61f27002ecc6d18ca2fca805b",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-ui-stop-close-01": {
+      "passed": 12,
+      "failed": 2,
+      "seconds": 7.39100000000326,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-ui-stop-close-01",
+      "nodes": [
+        "tests/test_v020_queue_ui.py::test_empty_selection_does_not_fall_back_to_all_tasks",
+        "tests/test_v020_queue_ui.py::test_current_list_control_keeps_its_captured_rows_after_the_filter_changes",
+        "tests/test_v020_queue_ui.py::test_main_list_scope_includes_hidden_and_bulk_resident_rows_without_changing_global_gate",
+        "tests/test_v020_queue_ui.py::test_retry_preparation_stays_off_gui_and_filter_changes_cannot_redirect_a_late_result",
+        "tests/test_v020_queue_ui.py::test_control_waits_never_borrow_a_replacement_owners_destination",
+        "tests/test_v020_queue_ui.py::test_first_login_choice_keeps_a_retry_paused_and_in_its_actual_notice",
+        "tests/test_v020_queue_ui.py::test_stop_remaining_keeps_the_first_committed_retry_and_skips_unaccepted_work",
+        "tests/test_v020_queue_ui.py::test_closing_a_controller_keeps_its_background_slot_until_work_really_returns",
+        "tests/test_v020_queue_ui.py::test_background_start_failure_releases_its_slot_and_does_not_exhaust_the_plan_registry[construct]",
+        "tests/test_v020_queue_ui.py::test_background_start_failure_releases_its_slot_and_does_not_exhaust_the_plan_registry[start]",
+        "tests/test_v020_queue_ui.py::test_run_result_opens_only_its_problem_and_can_return_to_the_complete_list",
+        "tests/test_v020_queue_ui.py::test_old_summary_cannot_adopt_another_owner_or_resurrect_a_removed_task[removed]",
+        "tests/test_v020_queue_ui.py::test_old_summary_cannot_adopt_another_owner_or_resurrect_a_removed_task[replacement]",
+        "tests/test_v020_queue_ui.py::test_old_summary_cannot_adopt_another_owner_or_resurrect_a_removed_task[new_attempt]"
+      ],
+      "log_sha256": "820a63c3b7c7a46ab75b096b71d9e8f259ba6c2a54bba89b0d648a9ca378b910",
+      "events_sha256": "cd26eb891e0d956746352706de1cf7d39d855d45ef356135f2f77678d4e5ba72",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-ui-stop-close-02": {
+      "passed": 0,
+      "failed": 2,
+      "seconds": 5.531999999991967,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-ui-stop-close-02",
+      "nodes": [
+        "tests/test_v020_queue_ui.py::test_stop_remaining_keeps_the_first_committed_retry_and_skips_unaccepted_work",
+        "tests/test_v020_queue_ui.py::test_closing_a_controller_keeps_its_background_slot_until_work_really_returns"
+      ],
+      "log_sha256": "5208366ef5ed2fdf6179344eb6acc690ff2321f9d39378a2d91e305cf2707a0d",
+      "events_sha256": "9920b8947e13065d92e5e35d2562a7bee4cdb7ffb6405d0fe5f73b5038d6b94e",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-ui-stop-close-03": {
+      "passed": 0,
+      "failed": 2,
+      "seconds": 5.594000000011874,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-ui-stop-close-03",
+      "nodes": [
+        "tests/test_v020_queue_ui.py::test_stop_remaining_keeps_the_first_committed_retry_and_skips_unaccepted_work",
+        "tests/test_v020_queue_ui.py::test_closing_a_controller_keeps_its_background_slot_until_work_really_returns"
+      ],
+      "log_sha256": "bcdaf8935e4d4e2e57a7536f5b20f5abe2df2060750706f37402557daf05cbc1",
+      "events_sha256": "cce13729e65625178ad13c55d3356fef43e7467b710e13fd1e79168db97280c9",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-ui-stop-close-04": {
+      "passed": 14,
+      "failed": 0,
+      "seconds": 3.311999999990803,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-ui-stop-close-04",
+      "nodes": [
+        "tests/test_v020_queue_ui.py::test_empty_selection_does_not_fall_back_to_all_tasks",
+        "tests/test_v020_queue_ui.py::test_current_list_control_keeps_its_captured_rows_after_the_filter_changes",
+        "tests/test_v020_queue_ui.py::test_main_list_scope_includes_hidden_and_bulk_resident_rows_without_changing_global_gate",
+        "tests/test_v020_queue_ui.py::test_retry_preparation_stays_off_gui_and_filter_changes_cannot_redirect_a_late_result",
+        "tests/test_v020_queue_ui.py::test_control_waits_never_borrow_a_replacement_owners_destination",
+        "tests/test_v020_queue_ui.py::test_first_login_choice_keeps_a_retry_paused_and_in_its_actual_notice",
+        "tests/test_v020_queue_ui.py::test_stop_remaining_keeps_the_first_committed_retry_and_skips_unaccepted_work",
+        "tests/test_v020_queue_ui.py::test_closing_a_controller_keeps_its_background_slot_until_work_really_returns",
+        "tests/test_v020_queue_ui.py::test_background_start_failure_releases_its_slot_and_does_not_exhaust_the_plan_registry[construct]",
+        "tests/test_v020_queue_ui.py::test_background_start_failure_releases_its_slot_and_does_not_exhaust_the_plan_registry[start]",
+        "tests/test_v020_queue_ui.py::test_run_result_opens_only_its_problem_and_can_return_to_the_complete_list",
+        "tests/test_v020_queue_ui.py::test_old_summary_cannot_adopt_another_owner_or_resurrect_a_removed_task[removed]",
+        "tests/test_v020_queue_ui.py::test_old_summary_cannot_adopt_another_owner_or_resurrect_a_removed_task[replacement]",
+        "tests/test_v020_queue_ui.py::test_old_summary_cannot_adopt_another_owner_or_resurrect_a_removed_task[new_attempt]"
+      ],
+      "log_sha256": "2f9ed5b8f4da7d4c84585db72a928b51effe1d2d94d9b1f922f805470ce77272",
+      "events_sha256": "0755014e6328d341446a3f0cf0e881476e400c4cf9fa080e35aff2d92bfaf44a",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-pre-freeze-targeted-01": {
+      "passed": 109,
+      "failed": 0,
+      "seconds": 17.53200000000652,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-pre-freeze-targeted-01",
+      "nodes": [
+        "tests/test_v020_queue_ui.py::test_empty_selection_does_not_fall_back_to_all_tasks",
+        "tests/test_v020_queue_ui.py::test_current_list_control_keeps_its_captured_rows_after_the_filter_changes",
+        "tests/test_v020_queue_ui.py::test_main_list_scope_includes_hidden_and_bulk_resident_rows_without_changing_global_gate",
+        "tests/test_v020_queue_ui.py::test_retry_preparation_stays_off_gui_and_filter_changes_cannot_redirect_a_late_result",
+        "tests/test_v020_queue_ui.py::test_control_waits_never_borrow_a_replacement_owners_destination",
+        "tests/test_v020_queue_ui.py::test_first_login_choice_keeps_a_retry_paused_and_in_its_actual_notice",
+        "tests/test_v020_queue_ui.py::test_stop_remaining_keeps_the_first_committed_retry_and_skips_unaccepted_work",
+        "tests/test_v020_queue_ui.py::test_paused_retry_keeps_the_exact_subscription_restore_instruction",
+        "tests/test_v020_queue_ui.py::test_closing_a_controller_keeps_its_background_slot_until_work_really_returns",
+        "tests/test_v020_queue_ui.py::test_background_start_failure_releases_its_slot_and_does_not_exhaust_the_plan_registry[construct]",
+        "tests/test_v020_queue_ui.py::test_background_start_failure_releases_its_slot_and_does_not_exhaust_the_plan_registry[start]",
+        "tests/test_v020_queue_ui.py::test_run_result_opens_only_its_problem_and_can_return_to_the_complete_list",
+        "tests/test_v020_queue_ui.py::test_old_summary_cannot_adopt_another_owner_or_resurrect_a_removed_task[removed]",
+        "tests/test_v020_queue_ui.py::test_old_summary_cannot_adopt_another_owner_or_resurrect_a_removed_task[replacement]",
+        "tests/test_v020_queue_ui.py::test_old_summary_cannot_adopt_another_owner_or_resurrect_a_removed_task[new_attempt]",
+        "tests/test_v020_bulk_controls_core.py::test_user_continue_preserves_breaker_and_removed_rows",
+        "tests/test_v020_bulk_controls_core.py::test_stop_retry_pauses_only_after_commit_and_preserves_partial_work[None]",
+        "tests/test_v020_bulk_controls_core.py::test_stop_retry_pauses_only_after_commit_and_preserves_partial_work[x]",
+        "tests/test_v020_bulk_controls_core.py::test_old_token_and_store_generation_cannot_stop_a_later_retry",
+        "tests/test_v020_bulk_controls_core.py::test_stop_write_failure_rolls_back_batch_and_mark_and_is_retryable[None]",
+        "tests/test_v020_bulk_controls_core.py::test_stop_write_failure_rolls_back_batch_and_mark_and_is_retryable[x]",
+        "tests/test_v020_bulk_controls_core.py::test_chunk_commit_failure_does_not_advance_runtime_cursor",
+        "tests/test_v020_bulk_controls_core.py::test_natural_finish_wins_and_old_stop_does_not_pause_an_already_finished_batch",
+        "tests/test_v020_bulk_controls_core.py::test_control_is_fixed_and_pending_stop_is_merged",
+        "tests/test_v020_bulk_controls_core.py::test_invalid_user_platform_cannot_release_any_hold[]",
+        "tests/test_v020_bulk_controls_core.py::test_invalid_user_platform_cannot_release_any_hold[invented]",
+        "tests/test_v020_bulk_controls_core.py::test_invalid_user_platform_cannot_release_any_hold[None]",
+        "tests/test_v020_bulk_controls_core.py::test_legacy_operation_takeover_invalidates_only_old_stop_token",
+        "tests/test_v020_bulk_controls_core.py::test_schema_is_unchanged_by_controls",
+        "tests/test_v020_bulk_controls_core.py::test_a_failed_ui_notification_cannot_rewrite_committed_control_history[hold_user]",
+        "tests/test_v020_bulk_controls_core.py::test_a_failed_ui_notification_cannot_rewrite_committed_control_history[retry]",
+        "tests/test_v020_bulk_controls_core.py::test_a_failed_ui_notification_cannot_rewrite_committed_control_history[stop]",
+        "tests/test_v020_bulk_controls_core.py::test_hold_readback_failure_preserves_committed_fact_and_blocks_dispatch",
+        "tests/test_v020_bulk_controls_core.py::test_identical_chunk_failure_is_not_notified_on_every_dispatch_tick",
+        "tests/test_v020_bulk_controls_core.py::test_legacy_progress_notification_failure_cannot_poison_controlled_retry",
+        "tests/test_v020_bulk_controls_core.py::test_continue_readback_retries_without_losing_other_platform_protection[False]",
+        "tests/test_v020_bulk_controls_core.py::test_continue_readback_retries_without_losing_other_platform_protection[True]",
+        "tests/test_v020_bulk_controls_core.py::test_a_superseded_retry_finishes_its_old_card_without_touching_new_database_ownership[generation]",
+        "tests/test_v020_bulk_controls_core.py::test_a_superseded_retry_finishes_its_old_card_without_touching_new_database_ownership[mark]",
+        "tests/test_v020_bulk_controls_ui.py::test_platform_button_covers_all_pages_without_touching_other_domains_or_running_task",
+        "tests/test_v020_bulk_controls_ui.py::test_switching_batches_keeps_old_retry_card_and_stop_token_bound_to_its_batch",
+        "tests/test_v020_bulk_controls_ui.py::test_media_change_while_retry_approval_is_reading_cancels_that_old_request",
+        "tests/test_v020_bulk_controls_ui.py::test_retry_approval_rechecks_after_nested_dialog_events[media]",
+        "tests/test_v020_bulk_controls_ui.py::test_retry_approval_rechecks_after_nested_dialog_events[later_hold]",
+        "tests/test_v020_scheduler_control.py::test_capture_is_pure_frozen_and_deduplicates_without_expanding_missing_ids",
+        "tests/test_v020_scheduler_control.py::test_changed_capture_never_controls_a_new_identity[replacement]",
+        "tests/test_v020_scheduler_control.py::test_changed_capture_never_controls_a_new_identity[spec]",
+        "tests/test_v020_scheduler_control.py::test_changed_capture_never_controls_a_new_identity[membership]",
+        "tests/test_v020_scheduler_control.py::test_changed_capture_never_controls_a_new_identity[epoch]",
+        "tests/test_v020_scheduler_control.py::test_changed_capture_never_controls_a_new_identity[intent]",
+        "tests/test_v020_scheduler_control.py::test_changed_capture_never_controls_a_new_identity[url]",
+        "tests/test_v020_scheduler_control.py::test_selected_retry_retains_all_six_old_qualifications[failed]",
+        "tests/test_v020_scheduler_control.py::test_selected_retry_retains_all_six_old_qualifications[need_login]",
+        "tests/test_v020_scheduler_control.py::test_selected_retry_retains_all_six_old_qualifications[need_verify]",
+        "tests/test_v020_scheduler_control.py::test_selected_retry_retains_all_six_old_qualifications[canceled]",
+        "tests/test_v020_scheduler_control.py::test_selected_retry_retains_all_six_old_qualifications[paused]",
+        "tests/test_v020_scheduler_control.py::test_selected_retry_retains_all_six_old_qualifications[done]",
+        "tests/test_v020_scheduler_control.py::test_running_without_process_is_requested_and_never_reported_settled",
+        "tests/test_v020_scheduler_control.py::test_refresh_keeps_terminal_state_and_revalidates_before_commit",
+        "tests/test_v020_scheduler_control.py::test_callback_failure_after_commit_does_not_rewrite_applied_fact",
+        "tests/test_v020_scheduler_control.py::test_stop_remaining_preserves_first_acceptance_and_skips_only_uncommitted",
+        "tests/test_v020_scheduler_control_progress.py::test_identity_pure_reads_distinguish_copy_replacement_and_membership",
+        "tests/test_v020_scheduler_control_progress.py::test_empty_fixed_scope_never_becomes_all_tasks[pause]",
+        "tests/test_v020_scheduler_control_progress.py::test_empty_fixed_scope_never_becomes_all_tasks[resume]",
+        "tests/test_v020_scheduler_control_progress.py::test_empty_fixed_scope_never_becomes_all_tasks[retry]",
+        "tests/test_v020_scheduler_control_progress.py::test_policy_is_detached_lock_free_and_per_item_hold_is_atomic",
+        "tests/test_v020_scheduler_control_progress.py::test_policy_skip_never_refreshes_or_requeues",
+        "tests/test_v020_scheduler_control_progress.py::test_failed_command_does_not_gain_selected_only_qualifications[done]",
+        "tests/test_v020_scheduler_control_progress.py::test_failed_command_does_not_gain_selected_only_qualifications[paused]",
+        "tests/test_v020_scheduler_control_progress.py::test_failed_command_does_not_gain_selected_only_qualifications[canceled]",
+        "tests/test_v020_scheduler_control_progress.py::test_stop_during_detached_refresh_preserves_old_state_and_result",
+        "tests/test_v020_scheduler_control_progress.py::test_preparation_exception_is_failed_without_live_mutation",
+        "tests/test_v020_scheduler_control_progress.py::test_partial_poll_and_duplicate_apply_never_repeat_first_transition",
+        "tests/test_v020_scheduler_control_progress.py::test_registry_is_bounded_and_shutdown_clears_memory_only_controls",
+        "tests/test_v020_scheduler_control_progress.py::test_concurrent_plans_revalidate_after_refresh_and_cannot_double_requeue",
+        "tests/test_v020_scheduler_control_progress.py::test_aftercommit_wake_error_preserves_recorded_acceptance",
+        "tests/test_v020_scheduler_control_progress.py::test_invalid_detached_identity_is_failed_before_any_live_commit[id]",
+        "tests/test_v020_scheduler_control_progress.py::test_invalid_detached_identity_is_failed_before_any_live_commit[url]",
+        "tests/test_v020_scheduler_control_progress.py::test_old_control_progress_cannot_borrow_new_attempt_ack_or_final_state",
+        "tests/test_v020_scheduler_control_progress.py::test_real_event_and_wait_paths_separate_attempt_ack_exit_and_settlement[True]",
+        "tests/test_v020_scheduler_control_progress.py::test_real_event_and_wait_paths_separate_attempt_ack_exit_and_settlement[False]",
+        "tests/test_v020_control_audit.py::test_control_does_not_requeue_a_history_row_over_another_active_owner[failed-retry]",
+        "tests/test_v020_control_audit.py::test_control_does_not_requeue_a_history_row_over_another_active_owner[done-retry]",
+        "tests/test_v020_control_audit.py::test_control_does_not_requeue_a_history_row_over_another_active_owner[paused-resume]",
+        "tests/test_v020_control_audit.py::test_control_retry_waits_for_a_previous_native_worker_thread_to_finish",
+        "tests/test_v020_control_audit.py::test_a_new_input_winning_during_retry_preparation_keeps_the_old_history_unchanged",
+        "tests/test_v020_control_audit.py::test_broken_worker_output_is_not_settled_until_its_process_exit_is_confirmed",
+        "tests/test_v020_run_scope.py::test_scope_contains_this_run_only_and_does_not_change_legacy_summary_counts",
+        "tests/test_v020_run_scope.py::test_removed_task_result_remains_historical_without_reinserting_a_row",
+        "tests/test_v020_run_scope.py::test_historical_ref_does_not_match_a_new_owner_membership_or_attempt[replace]",
+        "tests/test_v020_run_scope.py::test_historical_ref_does_not_match_a_new_owner_membership_or_attempt[remove_restore]",
+        "tests/test_v020_run_scope.py::test_historical_ref_does_not_match_a_new_owner_membership_or_attempt[retry]",
+        "tests/test_v020_run_scope.py::test_scoped_wait_text_excludes_older_queued_rows_and_does_not_invent_an_eta",
+        "tests/test_v020_run_scope.py::test_unowned_external_states_never_produce_a_wildcard_scope",
+        "tests/test_v020_run_scope.py::test_later_summary_does_not_rebind_an_already_captured_scope",
+        "tests/test_v020_notice_details.py::test_elided_notice_has_a_visible_expansion_and_preserves_literal_full_text",
+        "tests/test_v020_notice_details.py::test_open_details_keeps_old_actions_when_a_new_notice_arrives",
+        "tests/test_v020_notice_details.py::test_oversize_actions_collapse_into_reachable_details_without_widening_window",
+        "tests/test_v020_notice_details.py::test_large_text_is_bounded_for_rendering_but_copy_keeps_the_complete_snapshot",
+        "tests/test_v020_notice_details.py::test_tab_reaches_all_snapshot_actions_and_escape_never_executes_them",
+        "tests/test_v020_control_process_edges.py::test_controlled_stop_confirms_real_exit_even_when_startup_or_output_fails[popen_return]",
+        "tests/test_v020_control_process_edges.py::test_controlled_stop_confirms_real_exit_even_when_startup_or_output_fails[output_error]",
+        "tests/test_v020_control_e2e.py::test_real_long_worker_waits_for_save_then_exits_before_pause_is_confirmed_and_resumes",
+        "tests/test_v020_control_e2e.py::test_real_save_failure_is_not_reported_as_a_successfully_paused_task",
+        "tests/test_v020_control_e2e.py::test_real_gallery_download_keeps_partial_bytes_on_scoped_pause_and_finishes_after_resume",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]",
+        "tests/test_v020_visual.py::test_short_bulk_window_exposes_platform_controls_and_stop_retry_card[light]",
+        "tests/test_v020_visual.py::test_short_bulk_window_exposes_platform_controls_and_stop_retry_card[dark]"
+      ],
+      "log_sha256": "09cc4e4e50c466425579fafe6098d8c0e5453b6931f17e88381649efcdd507ad",
+      "events_sha256": "38706f8b0b13110b448c93e8cd6dfed164019956acb01b96024a0a005e43b5f3",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-current-dpr1": {
+      "passed": 9,
+      "failed": 0,
+      "seconds": 4.547000000005937,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-current-dpr1",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]",
+        "tests/test_v020_visual.py::test_short_bulk_window_exposes_platform_controls_and_stop_retry_card[light]",
+        "tests/test_v020_visual.py::test_short_bulk_window_exposes_platform_controls_and_stop_retry_card[dark]",
+        "tests/test_v020_notice_details.py::test_elided_notice_has_a_visible_expansion_and_preserves_literal_full_text",
+        "tests/test_v020_notice_details.py::test_open_details_keeps_old_actions_when_a_new_notice_arrives",
+        "tests/test_v020_notice_details.py::test_oversize_actions_collapse_into_reachable_details_without_widening_window",
+        "tests/test_v020_notice_details.py::test_large_text_is_bounded_for_rendering_but_copy_keeps_the_complete_snapshot",
+        "tests/test_v020_notice_details.py::test_tab_reaches_all_snapshot_actions_and_escape_never_executes_them"
+      ],
+      "log_sha256": "cecc3487cd454281763cd53e5ca592c9fa7008ee4ec9b85520c7685129630fa6",
+      "events_sha256": "cc9d90d576648d19fd3435dac19a1d87e8398ee0c5f74c9fb52969b3575d28ea",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    },
+    "v020-visual-current-dpr15": {
+      "passed": 9,
+      "failed": 0,
+      "seconds": 4.6560000000026776,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-visual-current-dpr15",
+      "nodes": [
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[light]",
+        "tests/test_v020_visual.py::test_short_window_controls_and_notice_tail_remain_readable_by_keyboard[dark]",
+        "tests/test_v020_visual.py::test_short_bulk_window_exposes_platform_controls_and_stop_retry_card[light]",
+        "tests/test_v020_visual.py::test_short_bulk_window_exposes_platform_controls_and_stop_retry_card[dark]",
+        "tests/test_v020_notice_details.py::test_elided_notice_has_a_visible_expansion_and_preserves_literal_full_text",
+        "tests/test_v020_notice_details.py::test_open_details_keeps_old_actions_when_a_new_notice_arrives",
+        "tests/test_v020_notice_details.py::test_oversize_actions_collapse_into_reachable_details_without_widening_window",
+        "tests/test_v020_notice_details.py::test_large_text_is_bounded_for_rendering_but_copy_keeps_the_complete_snapshot",
+        "tests/test_v020_notice_details.py::test_tab_reaches_all_snapshot_actions_and_escape_never_executes_them"
+      ],
+      "log_sha256": "537890c2763b57ca0d891e16c78f509cc22314a397396ac63ff1c3c130cb273a",
+      "events_sha256": "1634d933eb71546fa5d5fb3a578999a349daf0c82db021992940a888d4ec65c9",
+      "source_unchanged": true,
+      "deps_unchanged": true,
+      "head_unchanged": true
+    }
+  },
+  "visual_matrix": {
+    "v020-visual-current-dpr1": {
+      "reports": {
+        "v020-dark-dpr1-bulk.json": {
+          "logical": [
+            1000,
+            480
+          ],
+          "dpr": 1.0,
+          "minimum": [
+            981,
+            428
+          ]
+        },
+        "v020-dark-dpr1.json": {
+          "main": {
+            "logical": [
+              1000,
+              480
+            ],
+            "dpr": 1.0,
+            "minimum": [
+              210,
+              181
+            ]
+          },
+          "details": {
+            "logical": [
+              720,
+              420
+            ],
+            "dpr": 1.0,
+            "minimum": [
+              184,
+              274
+            ]
+          }
+        },
+        "v020-light-dpr1-bulk.json": {
+          "logical": [
+            1000,
+            480
+          ],
+          "dpr": 1.0,
+          "minimum": [
+            981,
+            428
+          ]
+        },
+        "v020-light-dpr1.json": {
+          "main": {
+            "logical": [
+              1000,
+              480
+            ],
+            "dpr": 1.0,
+            "minimum": [
+              210,
+              181
+            ]
+          },
+          "details": {
+            "logical": [
+              720,
+              420
+            ],
+            "dpr": 1.0,
+            "minimum": [
+              184,
+              274
+            ]
+          }
+        }
+      },
+      "pngs": {
+        "v020-dark-dpr1-bulk.png": "df7cc6727913c5540e89a0ceaaf8775b0dd23362f58096dd0e7bd606b4e81157",
+        "v020-dark-dpr1-main.png": "d1b4ec5ee2f3371485f2a400e147af8992f4259eeb140febb3d3d23eb029fc2f",
+        "v020-dark-dpr1-notice-tail.png": "2d307060ab532a739f10e2fcd2229785976b4e7a0dfeb6e28bdedc349819bd67",
+        "v020-light-dpr1-bulk.png": "5d25c448e7ac7c2b4b7b987f05eaca2a7e1825e06c75f790b9b7ea38b765b4e1",
+        "v020-light-dpr1-main.png": "ded31357128b608f1b76acfb0a1f03297fa6ae9fbb261b1a0b0e3b64b41d86cd",
+        "v020-light-dpr1-notice-tail.png": "d6519630c9923e727504bdd99d926a6ee28840c9e9eea8a3e425cee52a173b94"
+      },
+      "root_visual_review": "All six original PNGs were opened with view_image in this turn."
+    },
+    "v020-visual-current-dpr15": {
+      "reports": {
+        "v020-dark-dpr1.5-bulk.json": {
+          "logical": [
+            1000,
+            480
+          ],
+          "dpr": 1.5,
+          "minimum": [
+            981,
+            428
+          ]
+        },
+        "v020-dark-dpr1.5.json": {
+          "main": {
+            "logical": [
+              1000,
+              480
+            ],
+            "dpr": 1.5,
+            "minimum": [
+              210,
+              181
+            ]
+          },
+          "details": {
+            "logical": [
+              720,
+              420
+            ],
+            "dpr": 1.5,
+            "minimum": [
+              184,
+              274
+            ]
+          }
+        },
+        "v020-light-dpr1.5-bulk.json": {
+          "logical": [
+            1000,
+            480
+          ],
+          "dpr": 1.5,
+          "minimum": [
+            981,
+            428
+          ]
+        },
+        "v020-light-dpr1.5.json": {
+          "main": {
+            "logical": [
+              1000,
+              480
+            ],
+            "dpr": 1.5,
+            "minimum": [
+              210,
+              181
+            ]
+          },
+          "details": {
+            "logical": [
+              720,
+              420
+            ],
+            "dpr": 1.5,
+            "minimum": [
+              184,
+              274
+            ]
+          }
+        }
+      },
+      "pngs": {
+        "v020-dark-dpr1.5-bulk.png": "17f7331ad9dfb5e5c21a13c13dcbc08fb5470e329da359c5786ba3d9f2c3a140",
+        "v020-dark-dpr1.5-main.png": "e34d454625869ab1acaf2069ce4790058bb5a330cb24dc46c0c631eb2198e690",
+        "v020-dark-dpr1.5-notice-tail.png": "943a46594570439058204c1fa837414bd2b7aecce1e033b8c5dd36d3961ba526",
+        "v020-light-dpr1.5-bulk.png": "2b4be65294f7d09af6c6ff6150d87a1afc7375d9e585c939b38a3f27d445e874",
+        "v020-light-dpr1.5-main.png": "c1d58559b4c7e78abaca0b5bd61ffb07da92808ccb62aa42f7e1003d56451074",
+        "v020-light-dpr1.5-notice-tail.png": "ffe9012c07982354472ad66bffd091d6638cac952ccb89193f3bd1608e350ffd"
+      },
+      "root_visual_review": "All six original PNGs were opened with view_image in this turn."
+    }
+  },
+  "limits": [
+    "109 new tests passed together; this does not execute the 6690 old release nodes.",
+    "Qt offscreen renders and synthetic keyboard events do not prove native Windows accessibility or real screen-reader behavior.",
+    "Visual Ctrl+End oracle checks the actual document-end cursor and its visible rectangle; the Qt scroll range includes unused bottom padding.",
+    "Several failed rounds diagnosed new harness assumptions; all raw failures remain, no original oracle or deadline was weakened.",
+    "Only the nine new real-process / pixel nodes are newly classified serial; old phase membership is preserved."
+  ]
+}

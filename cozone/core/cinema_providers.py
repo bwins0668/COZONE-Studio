@@ -1,0 +1,1808 @@
+"""Reusable Cinema Site Adapter framework + Hard Playability Gate (rrdynb.com primary + MacCMS v10 resolver pool)."""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
+import html
+import json
+import re
+import threading
+import time
+from typing import Iterable, Type
+from urllib.parse import quote, urljoin, urlsplit
+
+import requests
+from requests.adapters import HTTPAdapter
+
+from .cinema_models import (
+    CinemaCategory,
+    CinemaItem,
+    CinemaSource,
+    PlayEpisode,
+    PlayRoute,
+    clean_cinema_summary,
+    clean_cinema_title,
+    detect_quality_badge,
+    extract_search_queries,
+    extract_year,
+    is_direct_stream_url,
+    make_item_key,
+    merge_cinema_items,
+    parse_maccms_play_urls,
+    title_match_score,
+)
+from .cinema_sources import (
+    default_cinema_sources,
+    validate_cinema_endpoint,
+)
+from .netdisk_search_adapters import decode_html_bytes
+
+_ADULT_CATEGORY_WORDS: tuple[str, ...] = (
+    "福利",
+    "伦理",
+    "成人",
+    "写真",
+    "三级",
+    "里番",
+    "情色",
+    "热舞",
+    "无码",
+    "有码",
+)
+_SEARCH_DISABLED_HINTS: tuple[str, ...] = (
+    "暂不支持搜索",
+    "禁止搜索",
+    "关闭搜索",
+    "不支持搜索",
+)
+
+_DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+)
+_MAX_RESP_BYTES = 2 * 1024 * 1024
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_PAN_LINK_RE = re.compile(
+    r"https?://(?:pan\.baidu\.com|pan\.quark\.cn|www\.alipan\.com|www\.aliyundrive\.com|"
+    r"drive\.uc\.cn|fast\.uc\.cn|cloud\.189\.cn|pan\.xunlei\.com|www\.123pan\.com|"
+    r"www\.123684\.com|www\.123865\.com)[^\s\"'<>]+",
+    re.I,
+)
+
+# Short-lived in-memory + disk cache so revisiting rrdynb pages / switching categories is instant
+_RESOLVE_CACHE_LOCK = threading.Lock()
+_RESOLVE_CACHE: dict[str, tuple[float, tuple[PlayRoute, ...]]] = {}
+_RESOLVE_CACHE_TTL = 1800.0  # 30 min
+_RESOLVE_CACHE_LOADED = False
+
+# Shared connection-pooled sessions per proxy string (dramatically cuts TLS handshake overhead)
+_HTTP_POOL_LOCK = threading.Lock()
+_HTTP_POOLS: dict[str, requests.Session] = {}
+
+# Dynamic per-source health & EWMA latency tracker with automatic circuit-breaker cooldown & disk persistence
+_HEALTH_LOCK = threading.Lock()
+_SOURCE_HEALTH: dict[str, dict[str, float]] = {}
+_SEARCH_UNSUPPORTED: dict[str, float] = {}
+_SEARCH_UNSUPPORTED_TTL = 3600.0
+_HEALTH_LOADED = False
+_HEALTH_LAST_SAVE = 0.0
+_CIRCUIT_FAIL_THRESHOLD = 3
+_CIRCUIT_COOLDOWN_SEC = 600.0
+
+
+def builtin_vod_sources(*, enabled_only: bool = True) -> tuple[CinemaSource, ...]:
+    """Return built-in MacCMS / direct VOD providers ordered by measured TTFB latency & reliability."""
+    return tuple(
+        s
+        for s in default_cinema_sources()
+        if s.kind in ("maccms_json", "m3u_playlist") and (s.enabled if enabled_only else True)
+    )
+
+
+def mark_search_unsupported(source_id: str) -> None:
+    """Mark a VOD source as catalog-only for keyword search without penalizing its browse health."""
+    sid = str(source_id or "").strip()
+    if not sid:
+        return
+    with _HEALTH_LOCK:
+        _SEARCH_UNSUPPORTED[sid] = time.monotonic() + _SEARCH_UNSUPPORTED_TTL
+
+
+def is_search_supported(source_id: str) -> bool:
+    sid = str(source_id or "").strip()
+    if not sid:
+        return False
+    now = time.monotonic()
+    with _HEALTH_LOCK:
+        exp = _SEARCH_UNSUPPORTED.get(sid, 0.0)
+        if exp > now:
+            return False
+        if exp > 0.0:
+            _SEARCH_UNSUPPORTED.pop(sid, None)
+        return True
+
+
+def _health_file_path():
+    from .settings import app_dir
+
+    return app_dir() / "cinema_health.json"
+
+
+def _load_disk_source_health() -> None:
+    global _HEALTH_LOADED
+    with _HEALTH_LOCK:
+        if _HEALTH_LOADED:
+            return
+        _HEALTH_LOADED = True
+        try:
+            fp = _health_file_path()
+            if not fp.is_file():
+                return
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            now_wall = time.time()
+            for sid, entry in data.items():
+                if not isinstance(entry, dict):
+                    continue
+                if now_wall - float(entry.get("updated_at") or 0) > 172_800.0:
+                    continue
+                _SOURCE_HEALTH[str(sid)] = {
+                    "ewma_ms": max(30.0, min(15_000.0, float(entry.get("ewma_ms") or 600.0))),
+                    "ok_cnt": max(0.0, float(entry.get("ok_cnt") or 0.0)),
+                    "fail_cnt": max(0.0, float(entry.get("fail_cnt") or 0.0)),
+                    "consec_fail": 0.0,  # Always give sources a fresh chance after app restart
+                    "cooldown_until": 0.0,
+                }
+        except Exception:
+            pass
+
+
+def _save_disk_source_health(*, force: bool = False) -> None:
+    global _HEALTH_LAST_SAVE
+    now_m = time.monotonic()
+    if not force and (now_m - _HEALTH_LAST_SAVE) < 8.0:
+        return
+    try:
+        with _HEALTH_LOCK:
+            _HEALTH_LAST_SAVE = now_m
+            now_wall = time.time()
+            dump = {
+                sid: {
+                    "ewma_ms": round(st.get("ewma_ms", 600.0), 1),
+                    "ok_cnt": int(st.get("ok_cnt", 0.0)),
+                    "fail_cnt": int(st.get("fail_cnt", 0.0)),
+                    "updated_at": now_wall,
+                }
+                for sid, st in _SOURCE_HEALTH.items()
+            }
+        fp = _health_file_path()
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = fp.with_suffix(".tmp")
+        tmp.write_text(json.dumps(dump, ensure_ascii=False), encoding="utf-8")
+        import os as _os
+
+        _os.replace(tmp, fp)
+    except Exception:
+        pass
+
+
+def record_source_health(source_id: str, *, ok: bool, latency_ms: int = 0) -> None:
+    """Update EWMA latency & circuit-breaker state for a cinema source node."""
+    _load_disk_source_health()
+    sid = str(source_id or "").strip()
+    if not sid:
+        return
+    now = time.monotonic()
+    with _HEALTH_LOCK:
+        st = _SOURCE_HEALTH.setdefault(
+            sid,
+            {"ewma_ms": 600.0, "ok_cnt": 0.0, "fail_cnt": 0.0, "consec_fail": 0.0, "cooldown_until": 0.0},
+        )
+        if ok:
+            ms = max(20.0, min(15_000.0, float(latency_ms or 500)))
+            st["ewma_ms"] = ms if st["ok_cnt"] == 0 else (st["ewma_ms"] * 0.65 + ms * 0.35)
+            st["ok_cnt"] += 1.0
+            st["consec_fail"] = 0.0
+            st["cooldown_until"] = 0.0
+        else:
+            st["fail_cnt"] += 1.0
+            st["consec_fail"] += 1.0
+            st["ewma_ms"] = min(15_000.0, st["ewma_ms"] * 1.35 + 400.0)
+            if st["consec_fail"] >= _CIRCUIT_FAIL_THRESHOLD:
+                st["cooldown_until"] = now + _CIRCUIT_COOLDOWN_SEC
+    _save_disk_source_health()
+
+
+def get_source_health(source_id: str) -> dict[str, float]:
+    _load_disk_source_health()
+    with _HEALTH_LOCK:
+        st = _SOURCE_HEALTH.get(str(source_id or "").strip())
+        return dict(st) if st is not None else {}
+
+
+def get_source_latency_ms(source_id: str) -> int:
+    st = get_source_health(source_id)
+    if not st or st.get("ok_cnt", 0) <= 0:
+        return 0
+    return int(round(st["ewma_ms"]))
+
+
+def rank_sources_by_health(sources: Iterable[CinemaSource]) -> list[CinemaSource]:
+    """Sort resolver nodes: healthy & lowest EWMA latency first; failing/circuit-broken nodes demoted."""
+    _load_disk_source_health()
+    now = time.monotonic()
+    src_list = list(sources)
+    with _HEALTH_LOCK:
+        snap = {k: dict(v) for k, v in _SOURCE_HEALTH.items()}
+
+    def _key(pair: tuple[int, CinemaSource]) -> tuple[int, float, int]:
+        orig_idx, s = pair
+        st = snap.get(s.id)
+        if not st:
+            return (1, 700.0 + orig_idx * 15.0, orig_idx)
+        ok_cnt = st.get("ok_cnt", 0.0)
+        fail_cnt = st.get("fail_cnt", 0.0)
+        if st.get("cooldown_until", 0.0) > now:
+            bucket = 3
+        elif ok_cnt <= 0.0 and fail_cnt > 0.0:
+            # Fast failover: a node that failed without any proven success yields to healthy built-in peers
+            bucket = 2
+        else:
+            bucket = 0
+        total = ok_cnt + fail_cnt
+        fail_ratio = (fail_cnt / total) if total > 0 else 0.0
+        score_ms = st.get("ewma_ms", 700.0) + fail_ratio * 2500.0
+        return (bucket, score_ms, orig_idx)
+
+    return [s for _i, s in sorted(enumerate(src_list), key=_key)]
+
+
+def reset_source_health() -> None:
+    global _HEALTH_LOADED
+    with _HEALTH_LOCK:
+        _SOURCE_HEALTH.clear()
+        _SEARCH_UNSUPPORTED.clear()
+        _HEALTH_LOADED = True
+
+
+def _get_pooled_session(proxy: str | None = None) -> requests.Session:
+    key = str(proxy or "")
+    with _HTTP_POOL_LOCK:
+        sess = _HTTP_POOLS.get(key)
+        if sess is None:
+            sess = requests.Session()
+            sess.trust_env = False
+            sess.headers["User-Agent"] = _DEFAULT_UA
+            adapter = HTTPAdapter(pool_connections=24, pool_maxsize=48)
+            sess.mount("http://", adapter)
+            sess.mount("https://", adapter)
+            if proxy:
+                sess.proxies = {"http": proxy, "https": proxy}
+            _HTTP_POOLS[key] = sess
+        return sess
+
+
+def _cache_file_path():
+    from .settings import app_dir
+
+    return app_dir() / "cinema_resolve_cache.json"
+
+
+def _load_disk_resolve_cache() -> None:
+    global _RESOLVE_CACHE_LOADED
+    with _RESOLVE_CACHE_LOCK:
+        if _RESOLVE_CACHE_LOADED:
+            return
+        _RESOLVE_CACHE_LOADED = True
+        try:
+            fp = _cache_file_path()
+            if not fp.is_file():
+                return
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            now = time.time()
+            mono_now = time.monotonic()
+            for k, entry in data.items():
+                if not isinstance(entry, dict):
+                    continue
+                saved_at = float(entry.get("ts") or 0)
+                age = now - saved_at
+                if age < 0 or age > _RESOLVE_CACHE_TTL:
+                    continue
+                routes: list[PlayRoute] = []
+                for rd in entry.get("routes") or ():
+                    eps = tuple(
+                        PlayEpisode(name=str(e[0]), url=str(e[1]), index=idx)
+                        for idx, e in enumerate(rd.get("eps") or ())
+                        if isinstance(e, list) and len(e) == 2
+                    )
+                    if eps:
+                        routes.append(
+                            PlayRoute(
+                                name=str(rd.get("name") or ""),
+                                source_id=str(rd.get("sid") or ""),
+                                source_name=str(rd.get("sname") or ""),
+                                episodes=eps,
+                                is_direct_stream=True,
+                            )
+                        )
+                _RESOLVE_CACHE[k] = (mono_now - age, tuple(routes))
+        except Exception:
+            pass
+
+
+def _save_disk_resolve_cache() -> None:
+    try:
+        fp = _cache_file_path()
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        mono_now = time.monotonic()
+        dump: dict[str, dict] = {}
+        with _RESOLVE_CACHE_LOCK:
+            for k, (ts_mono, routes) in list(_RESOLVE_CACHE.items())[-250:]:
+                age = max(0.0, mono_now - ts_mono)
+                if age > _RESOLVE_CACHE_TTL:
+                    continue
+                dump[k] = {
+                    "ts": now - age,
+                    "routes": [
+                        {
+                            "name": r.name,
+                            "sid": r.source_id,
+                            "sname": r.source_name,
+                            "eps": [[e.name, e.url] for e in r.episodes],
+                        }
+                        for r in routes
+                    ],
+                }
+        tmp = fp.with_suffix(".tmp")
+        tmp.write_text(json.dumps(dump, ensure_ascii=False), encoding="utf-8")
+        import os as _os
+
+        _os.replace(tmp, fp)
+    except Exception:
+        pass
+
+
+def _strip_html(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _HTML_TAG_RE.sub(" ", str(text))
+    cleaned = html.unescape(cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _make_session(source: CinemaSource, *, proxy: str | None = None) -> tuple[requests.Session, dict[str, str], bool]:
+    """Return ``(session, extra_headers, should_close)`` reusing pooled TCP/TLS connections."""
+    eff_proxy = proxy if (proxy and (source.needs_proxy or bool(proxy))) else None
+    hdrs = {"User-Agent": _DEFAULT_UA}
+    for k, v in source.headers:
+        hdrs[k] = v
+    return _get_pooled_session(eff_proxy), hdrs, False
+
+
+def _read_bounded(resp: requests.Response, limit: int = _MAX_RESP_BYTES) -> bytes:
+    buf = bytearray()
+    for chunk in resp.iter_content(chunk_size=32768):
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) >= limit:
+            break
+    return bytes(buf[:limit])
+
+
+def _check_stop(stop) -> None:
+    if stop is not None and (stop() if callable(stop) else stop.is_set()):
+        raise RuntimeError("已取消请求")
+
+
+# --------------------------------------------------------------------------- Reusable Site Adapter Base & Registry
+class CinemaSiteAdapter(ABC):
+    """Extensible site adapter contract. Register new sites via ``register_site_adapter``."""
+
+    kind: str = ""
+
+    def __init__(self, source: CinemaSource):
+        self.source = source
+
+    @abstractmethod
+    def fetch_catalog(
+        self,
+        *,
+        category: str = "",
+        page: int = 1,
+        keyword: str = "",
+        proxy: str | None = None,
+        timeout: float = 12.0,
+        stop=None,
+    ) -> tuple[list[CinemaItem], list[CinemaCategory]]:
+        raise NotImplementedError
+
+    def fetch_detail(
+        self,
+        item: CinemaItem,
+        *,
+        proxy: str | None = None,
+        timeout: float = 12.0,
+        stop=None,
+    ) -> CinemaItem:
+        return item
+
+
+SITE_ADAPTER_REGISTRY: dict[str, Type[CinemaSiteAdapter]] = {}
+
+
+def register_site_adapter(kind: str, cls: Type[CinemaSiteAdapter]) -> None:
+    """Register a pluggable CinemaSiteAdapter class under ``kind``."""
+    SITE_ADAPTER_REGISTRY[str(kind).strip()] = cls
+
+
+def get_site_adapter(source: CinemaSource) -> CinemaSiteAdapter:
+    cls = SITE_ADAPTER_REGISTRY.get(source.kind)
+    if cls is None:
+        raise ValueError(f"暂不支持的片源协议：{source.kind}")
+    return cls(source)
+
+
+# --------------------------------------------------------------------------- Adapter 1: rrdynb.com (Primary Site)
+_RRDYNB_CATEGORIES: tuple[CinemaCategory, ...] = (
+    CinemaCategory("all", "首页推荐", "rrdynb_catalog"),
+    CinemaCategory("movie", "电影", "rrdynb_catalog"),
+    CinemaCategory("dianshiju", "电视剧", "rrdynb_catalog"),
+    CinemaCategory("dongman", "动漫", "rrdynb_catalog"),
+    CinemaCategory("zongyi", "综艺", "rrdynb_catalog"),
+)
+_RRDYNB_HOME_THUMB_RE = re.compile(
+    r'<a\b[^>]*class="[^"]*stui-vodlist__thumb[^"]*"[^>]*>',
+    re.I | re.S,
+)
+_RRDYNB_PURE_LI_RE = re.compile(
+    r'<li\b[^>]*class="[^"]*pure-g[^"]*"[^>]*>(.*?)</li>',
+    re.I | re.S,
+)
+_ATTR_HREF_RE = re.compile(r'href=["\']([^"\']+)["\']', re.I)
+_ATTR_TITLE_RE = re.compile(r'title=["\']([^"\']{1,160})["\']', re.I)
+_ATTR_ALT_RE = re.compile(r'alt=["\']([^"\']{1,160})["\']', re.I)
+_ATTR_ORIG_RE = re.compile(r'(?:data-original|data-src)=["\']([^"\']+)["\']', re.I)
+_ATTR_SRC_RE = re.compile(r'src=["\']([^"\']+)["\']', re.I)
+_RRDYNB_LIST_PAGE_RE = re.compile(r"href=['\"]([^'\"]*list_(\d+)_\d+\.html)['\"]", re.I)
+
+
+def _clean_poster_url(raw: str, base_url: str) -> str:
+    u = html.unescape(str(raw or "").strip())
+    if not u or "grey.gif" in u.lower() or "logo.png" in u.lower() or u.lower().endswith(".gif"):
+        return ""
+    if u.startswith("//"):
+        u = "https:" + u
+    return urljoin(base_url, u)
+
+
+def _cat_from_path(href: str, default_cat: str) -> str:
+    if default_cat:
+        return default_cat
+    low = href.lower()
+    if "/movie/" in low:
+        return "电影"
+    if "/dianshiju/" in low:
+        return "电视剧"
+    if "/dongman/" in low:
+        return "动漫"
+    if "/zongyi/" in low:
+        return "综艺"
+    return "影视"
+
+
+def _parse_rrdynb_list_html(html_text: str, base_url: str, source: CinemaSource, cat_label: str) -> list[CinemaItem]:
+    """Parse both rrdynb.com homepage (`stui-vodlist__thumb`) and list/search pages (`pure-g shadow`)."""
+    items: list[CinemaItem] = []
+    seen_urls: set[str] = set()
+
+    # 1. Category & Search pages: <li class="pure-g shadow">
+    for m in _RRDYNB_PURE_LI_RE.finditer(html_text):
+        block = m.group(1)
+        hm = _ATTR_HREF_RE.search(block)
+        if not hm:
+            continue
+        rel = html.unescape(hm.group(1).strip())
+        if not rel or rel.startswith("#"):
+            continue
+        full_url = urljoin(base_url, rel)
+        if full_url in seen_urls:
+            continue
+
+        # Poster from data-original first, else non-grey src
+        poster = ""
+        om = _ATTR_ORIG_RE.search(block)
+        if om:
+            poster = _clean_poster_url(om.group(1), base_url)
+        if not poster:
+            for sm in _ATTR_SRC_RE.finditer(block):
+                poster = _clean_poster_url(sm.group(1), base_url)
+                if poster:
+                    break
+
+        # Title from <h2>...title="..." or alt="..."
+        raw_title = ""
+        h2_m = re.search(r"<h2[^>]*>(.*?)</h2>", block, re.I | re.S)
+        if h2_m:
+            tm = _ATTR_TITLE_RE.search(h2_m.group(1))
+            raw_title = _strip_html(tm.group(1)) if tm else _strip_html(h2_m.group(1))
+        if not raw_title:
+            am = _ATTR_ALT_RE.search(block) or _ATTR_TITLE_RE.search(block)
+            if am:
+                raw_title = _strip_html(am.group(1))
+        if not raw_title or len(raw_title) < 2:
+            continue
+
+        # Optional brief / tags
+        brief = ""
+        bm = re.search(r'<p[^>]*class="[^"]*brief[^"]*"[^>]*>(.*?)</p>', block, re.I | re.S)
+        if bm:
+            brief = _strip_html(bm.group(1))[:360]
+
+        seen_urls.add(full_url)
+        display_title = clean_cinema_title(raw_title) or raw_title
+        year = extract_year(raw_title) or extract_year(brief)
+        aid_m = re.search(r"(?:aid=|/)(\d+)(?:\.html)?$", rel)
+        vod_id = aid_m.group(1) if aid_m else rel
+        items.append(
+            CinemaItem(
+                key=make_item_key(raw_title, year, vod_id),
+                title=display_title,
+                source_id=source.id,
+                source_name=source.name,
+                vod_id=vod_id,
+                poster_url=poster,
+                year=year,
+                category=_cat_from_path(rel, cat_label),
+                remarks="人人片单",
+                summary=brief,
+                detail_url=full_url,
+            )
+        )
+
+    # 2. Homepage `/index.html`: <a class="stui-vodlist__thumb lazyload" href="..." title="..." data-original="...">
+    if not items:
+        for m in _RRDYNB_HOME_THUMB_RE.finditer(html_text):
+            tag = m.group(0)
+            hm = _ATTR_HREF_RE.search(tag)
+            tm = _ATTR_TITLE_RE.search(tag)
+            if not hm or not tm:
+                continue
+            rel = html.unescape(hm.group(1).strip())
+            full_url = urljoin(base_url, rel)
+            if full_url in seen_urls:
+                continue
+            raw_title = _strip_html(tm.group(1))
+            if not raw_title or len(raw_title) < 2:
+                continue
+            poster = ""
+            om = _ATTR_ORIG_RE.search(tag)
+            if om:
+                poster = _clean_poster_url(om.group(1), base_url)
+            if not poster:
+                bg_m = re.search(r'url\(["\']?\s*(https?://[^"\')\s]+)', tag, re.I)
+                if bg_m:
+                    poster = _clean_poster_url(bg_m.group(1), base_url)
+
+            seen_urls.add(full_url)
+            display_title = clean_cinema_title(raw_title) or raw_title
+            year = extract_year(raw_title)
+            aid_m = re.search(r"(?:aid=|/)(\d+)(?:\.html)?$", rel)
+            vod_id = aid_m.group(1) if aid_m else rel
+            items.append(
+                CinemaItem(
+                    key=make_item_key(raw_title, year, vod_id),
+                    title=display_title,
+                    source_id=source.id,
+                    source_name=source.name,
+                    vod_id=vod_id,
+                    poster_url=poster,
+                    year=year,
+                    category=_cat_from_path(rel, cat_label),
+                    remarks="人人片单",
+                    detail_url=full_url,
+                )
+            )
+    return items[:48]
+
+
+class RrdynbSiteAdapter(CinemaSiteAdapter):
+    """Adapter for https://www.rrdynb.com (movies, TV, anime, classic films & search)."""
+
+    kind = "rrdynb_catalog"
+    _CAT_TYPE_IDS: dict[str, int] = {
+        "movie": 2,
+        "dianshiju": 6,
+        "zongyi": 10,
+        "dongman": 13,
+    }
+    _CAT_LABELS: dict[str, str] = {
+        "movie": "电影",
+        "dianshiju": "电视剧",
+        "zongyi": "综艺",
+        "dongman": "动漫",
+    }
+
+    def fetch_catalog(
+        self,
+        *,
+        category: str = "",
+        page: int = 1,
+        keyword: str = "",
+        proxy: str | None = None,
+        timeout: float = 12.0,
+        stop=None,
+    ) -> tuple[list[CinemaItem], list[CinemaCategory]]:
+        _check_stop(stop)
+        ok_ep, why_ep = validate_cinema_endpoint(self.source.endpoint)
+        if not ok_ep:
+            raise ValueError(why_ep)
+        base = self.source.endpoint.rstrip("/") + "/"
+        sess, hdrs, _close = _make_session(self.source, proxy=proxy)
+        cat = str(category or "all").strip()
+        pg = max(1, int(page))
+        if keyword.strip():
+            url = urljoin(base, f"/plus/search.php?q={quote(keyword.strip())}&pagesize=20")
+            cat_label = ""
+        elif cat in self._CAT_LABELS:
+            tid = self._CAT_TYPE_IDS[cat]
+            url = urljoin(base, f"/{cat}/list_{tid}_{pg}.html" if pg > 1 else f"/{cat}/")
+            cat_label = self._CAT_LABELS[cat]
+        else:
+            url = urljoin(base, "/index.html")
+            cat_label = ""
+        r = sess.get(url, headers=hdrs, timeout=timeout, stream=True)
+        try:
+            raw = _read_bounded(r)
+            text = decode_html_bytes(raw, r.headers.get("Content-Type", ""), r.encoding)
+        finally:
+            r.close()
+        if cat in self._CAT_TYPE_IDS and pg == 1:
+            pm = _RRDYNB_LIST_PAGE_RE.search(text)
+            if pm:
+                try:
+                    self._CAT_TYPE_IDS[cat] = int(pm.group(2))
+                except ValueError:
+                    pass
+        items = _parse_rrdynb_list_html(text, base, self.source, cat_label)
+        return items, list(_RRDYNB_CATEGORIES)
+
+    def fetch_detail(
+        self,
+        item: CinemaItem,
+        *,
+        proxy: str | None = None,
+        timeout: float = 12.0,
+        stop=None,
+    ) -> CinemaItem:
+        if not item.detail_url:
+            return item
+        _check_stop(stop)
+        sess, hdrs, _close = _make_session(self.source, proxy=proxy)
+        r = sess.get(item.detail_url, headers=hdrs, timeout=timeout, stream=True)
+        try:
+            raw = _read_bounded(r)
+            text = decode_html_bytes(raw, r.headers.get("Content-Type", ""), r.encoding)
+        finally:
+            r.close()
+        pan_links: list[str] = []
+        for u in _PAN_LINK_RE.findall(text):
+            u_clean = html.unescape(u.strip().rstrip(".,;"))
+            if "pan.baidu.com/download" in u_clean:
+                continue
+            if u_clean not in pan_links:
+                pan_links.append(u_clean)
+        poster = item.poster_url
+        if not poster:
+            for sm in _ATTR_ORIG_RE.finditer(text):
+                poster = _clean_poster_url(sm.group(1), item.detail_url)
+                if poster:
+                    break
+        if not poster:
+            for sm in _ATTR_SRC_RE.finditer(text):
+                cand = _clean_poster_url(sm.group(1), item.detail_url)
+                if cand and cand.startswith(("http://", "https://")) and "pipi.cn" in cand:
+                    poster = cand
+                    break
+        desc = item.summary
+        dm = re.search(r'<meta[^>]+name="description"[^>]+content="([^"]+)"', text, re.I)
+        if dm and not desc:
+            desc = clean_cinema_summary(_strip_html(dm.group(1)))
+        return replace(item, poster_url=poster, summary=desc, download_links=tuple(pan_links[:12]))
+
+
+# --------------------------------------------------------------------------- Adapter 2: Standard MacCMS v10 JSON
+def _maccms_url(endpoint: str, params: dict[str, str]) -> str:
+    base = str(endpoint or "").strip()
+    sep = "&" if "?" in base else "?"
+    qs = "&".join(f"{quote(str(k))}={quote(str(v))}" for k, v in params.items() if str(v) != "")
+    return f"{base}{sep}{qs}" if qs else base
+
+
+def _maccms_item_from_dict(row: dict, source: CinemaSource) -> CinemaItem | None:
+    if not isinstance(row, dict):
+        return None
+    title = _strip_html(str(row.get("vod_name") or ""))
+    if not title:
+        return None
+    cat_name = _strip_html(str(row.get("type_name") or ""))
+    if any(bad in cat_name for bad in _ADULT_CATEGORY_WORDS):
+        return None
+    vod_id = str(row.get("vod_id") or "").strip()
+    year = extract_year(str(row.get("vod_year") or "")) or extract_year(title)
+    poster = str(row.get("vod_pic") or "").strip()
+    if poster.startswith("//"):
+        poster = "https:" + poster
+    if poster and not validate_cinema_endpoint(poster)[0]:
+        poster = ""
+    remarks = _strip_html(str(row.get("vod_remarks") or ""))
+    raw_routes = parse_maccms_play_urls(
+        str(row.get("vod_play_from") or ""),
+        str(row.get("vod_play_url") or ""),
+        source_id=source.id,
+        source_name=source.name,
+        remarks=remarks,
+    )
+    routes: list[PlayRoute] = []
+    for rt in raw_routes:
+        safe_eps = tuple(ep for ep in rt.episodes if validate_cinema_endpoint(ep.url)[0])
+        if safe_eps:
+            routes.append(replace(rt, episodes=safe_eps) if len(safe_eps) != len(rt.episodes) else rt)
+    lat = get_source_latency_ms(source.id)
+    if lat > 0 and routes:
+        routes = [replace(r, latency_ms=lat) for r in routes]
+    return CinemaItem(
+        key=make_item_key(title, year, vod_id),
+        title=title,
+        source_id=source.id,
+        source_name=source.name,
+        vod_id=vod_id,
+        poster_url=poster,
+        year=year,
+        area=_strip_html(str(row.get("vod_area") or "")),
+        category=cat_name,
+        remarks=remarks,
+        actor=_strip_html(str(row.get("vod_actor") or "")),
+        director=_strip_html(str(row.get("vod_director") or "")),
+        summary=clean_cinema_summary(_strip_html(str(row.get("vod_content") or row.get("vod_blurb") or ""))),
+        detail_url=_maccms_url(source.endpoint, {"ac": "detail", "ids": vod_id}) if vod_id else "",
+        routes=tuple(routes),
+    )
+
+
+class MacCmsSiteAdapter(CinemaSiteAdapter):
+    """Standard AppleCMS / MacCMS v10 JSON VOD adapter (direct login-free m3u8/mp4)."""
+
+    kind = "maccms_json"
+
+    def fetch_catalog(
+        self,
+        *,
+        category: str = "",
+        page: int = 1,
+        keyword: str = "",
+        proxy: str | None = None,
+        timeout: float = 10.0,
+        stop=None,
+    ) -> tuple[list[CinemaItem], list[CinemaCategory]]:
+        _check_stop(stop)
+        ok_ep, why_ep = validate_cinema_endpoint(self.source.endpoint)
+        if not ok_ep:
+            raise ValueError(why_ep)
+        if keyword.strip() and not is_search_supported(self.source.id):
+            return [], []
+        sess, hdrs, _close = _make_session(self.source, proxy=proxy)
+        cats: list[CinemaCategory] = []
+        if not keyword and page == 1 and not category:
+            try:
+                r_cat = sess.get(_maccms_url(self.source.endpoint, {"ac": "list", "pg": "1"}), headers=hdrs, timeout=timeout, stream=True)
+                try:
+                    raw_cat = _read_bounded(r_cat)
+                    j_cat = json.loads(decode_html_bytes(raw_cat, r_cat.headers.get("Content-Type", ""), r_cat.encoding))
+                finally:
+                    r_cat.close()
+                cats.append(CinemaCategory("all", "全部最新", self.source.id))
+                for c in j_cat.get("class") or ():
+                    if isinstance(c, dict) and c.get("type_id") is not None and c.get("type_name"):
+                        cname = _strip_html(str(c["type_name"]))
+                        if cname and not any(bad in cname for bad in _ADULT_CATEGORY_WORDS):
+                            cats.append(CinemaCategory(str(c["type_id"]), cname, self.source.id))
+            except Exception:
+                cats = []
+
+        params: dict[str, str] = {"ac": "detail", "pg": str(max(1, int(page)))}
+        kw_clean = keyword.strip()
+        if kw_clean:
+            params["wd"] = kw_clean
+        elif category and category != "all":
+            params["t"] = category
+        t0 = time.monotonic()
+        try:
+            r = sess.get(_maccms_url(self.source.endpoint, params), headers=hdrs, timeout=timeout, stream=True)
+            try:
+                if r.status_code in (403, 429, 503):
+                    if kw_clean and r.status_code == 403 and get_source_health(self.source.id).get("ok_cnt", 0.0) > 0:
+                        mark_search_unsupported(self.source.id)
+                        return [], cats
+                    raise RuntimeError(f"片源返回 HTTP {r.status_code}")
+                raw = _read_bounded(r)
+                txt = decode_html_bytes(raw, r.headers.get("Content-Type", ""), r.encoding)
+            finally:
+                r.close()
+            if kw_clean and any(hint in txt[:120] for hint in _SEARCH_DISABLED_HINTS):
+                mark_search_unsupported(self.source.id)
+                return [], cats
+            try:
+                data = json.loads(txt)
+            except ValueError as exc:
+                raise RuntimeError("片源未返回标准 JSON") from exc
+            record_source_health(self.source.id, ok=True, latency_ms=int((time.monotonic() - t0) * 1000))
+        except Exception:
+            record_source_health(self.source.id, ok=False, latency_ms=int((time.monotonic() - t0) * 1000))
+            raise
+        items: list[CinemaItem] = []
+        for row in data.get("list") or ():
+            it = _maccms_item_from_dict(row, self.source)
+            if it is not None and it.playable:
+                items.append(it)
+        return items, cats
+
+    def fetch_detail(
+        self,
+        item: CinemaItem,
+        *,
+        proxy: str | None = None,
+        timeout: float = 10.0,
+        stop=None,
+    ) -> CinemaItem:
+        if item.playable or not item.vod_id:
+            return item
+        _check_stop(stop)
+        sess, hdrs, _close = _make_session(self.source, proxy=proxy)
+        r = sess.get(_maccms_url(self.source.endpoint, {"ac": "detail", "ids": item.vod_id}), headers=hdrs, timeout=timeout, stream=True)
+        try:
+            raw = _read_bounded(r)
+            data = json.loads(decode_html_bytes(raw, r.headers.get("Content-Type", ""), r.encoding))
+        finally:
+            r.close()
+        rows = data.get("list") or ()
+        if rows:
+            parsed = _maccms_item_from_dict(rows[0], self.source)
+            if parsed is not None:
+                return parsed
+        return item
+
+
+# --------------------------------------------------------------------------- Adapter 3: M3U Playlist
+_M3U_ATTR_RE = re.compile(r'([a-zA-Z0-9_-]+)="([^"]*)"')
+
+
+def parse_m3u_playlist(
+    text: str,
+    source: CinemaSource,
+    *,
+    keyword: str = "",
+    category: str = "",
+) -> tuple[list[CinemaItem], list[CinemaCategory]]:
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    items: list[CinemaItem] = []
+    cats_map: dict[str, CinemaCategory] = {}
+    kw_low = keyword.strip().lower()
+    cat_want = category.strip()
+
+    cur_title = ""
+    cur_logo = ""
+    cur_group = "默认播单"
+    for ln in lines:
+        if ln.startswith("#EXTINF"):
+            attrs = dict(_M3U_ATTR_RE.findall(ln))
+            cur_logo = attrs.get("tvg-logo", "").strip()
+            cur_group = attrs.get("group-title", "").strip() or "默认播单"
+            cur_title = ln.rsplit(",", 1)[-1].strip() if "," in ln else attrs.get("tvg-name", "").strip()
+        elif not ln.startswith("#") and is_direct_stream_url(ln) and validate_cinema_endpoint(ln)[0]:
+            title = cur_title or ln.rsplit("/", 1)[-1]
+            grp = cur_group or "默认播单"
+            if any(bad in grp or bad in title for bad in _ADULT_CATEGORY_WORDS):
+                cur_title = ""
+                cur_logo = ""
+                continue
+            cats_map.setdefault(grp, CinemaCategory(grp, grp, source.id))
+            if (not kw_low or kw_low in title.lower() or kw_low in grp.lower()) and (
+                not cat_want or cat_want in ("all", grp)
+            ):
+                ep = PlayEpisode(name="播放", url=ln, index=0)
+                rt = PlayRoute(name=f"{source.name} · 直链", source_id=source.id, source_name=source.name, episodes=(ep,))
+                items.append(
+                    CinemaItem(
+                        key=make_item_key(title, "", f"{source.id}_{len(items)}"),
+                        title=title,
+                        source_id=source.id,
+                        source_name=source.name,
+                        vod_id=str(len(items)),
+                        poster_url=cur_logo,
+                        category=grp,
+                        remarks="M3U 免登直链",
+                        routes=(rt,),
+                    )
+                )
+            cur_title = ""
+            cur_logo = ""
+    return items[:120], list(cats_map.values())
+
+
+class M3uSiteAdapter(CinemaSiteAdapter):
+    kind = "m3u_playlist"
+
+    def fetch_catalog(
+        self,
+        *,
+        category: str = "",
+        page: int = 1,
+        keyword: str = "",
+        proxy: str | None = None,
+        timeout: float = 12.0,
+        stop=None,
+    ) -> tuple[list[CinemaItem], list[CinemaCategory]]:
+        _check_stop(stop)
+        ok_ep, why_ep = validate_cinema_endpoint(self.source.endpoint)
+        if not ok_ep:
+            raise ValueError(why_ep)
+        sess, hdrs, _close = _make_session(self.source, proxy=proxy)
+        r = sess.get(self.source.endpoint, headers=hdrs, timeout=timeout, stream=True)
+        try:
+            raw = _read_bounded(r)
+            text = decode_html_bytes(raw, r.headers.get("Content-Type", ""), r.encoding)
+        finally:
+            r.close()
+        return parse_m3u_playlist(text, self.source, keyword=keyword, category=category)
+
+
+# --------------------------------------------------------------------------- Adapter 4: Internet Archive Open Cinema
+_ARCHIVE_CATEGORIES: tuple[CinemaCategory, ...] = (
+    CinemaCategory("all", "热门经典", "archive_public_cinema"),
+    CinemaCategory("feature_films", "经典电影", "archive_public_cinema"),
+    CinemaCategory("sci_fi_horror", "科幻 / 悬疑", "archive_public_cinema"),
+    CinemaCategory("animationandcartoons", "经典动画", "archive_public_cinema"),
+    CinemaCategory("classic_tv", "经典剧集", "archive_public_cinema"),
+    CinemaCategory("documentaries", "纪录片", "archive_public_cinema"),
+)
+
+
+class ArchiveOpenSiteAdapter(CinemaSiteAdapter):
+    kind = "archive_open"
+
+    def fetch_catalog(
+        self,
+        *,
+        category: str = "",
+        page: int = 1,
+        keyword: str = "",
+        proxy: str | None = None,
+        timeout: float = 12.0,
+        stop=None,
+    ) -> tuple[list[CinemaItem], list[CinemaCategory]]:
+        _check_stop(stop)
+        ok_ep, why_ep = validate_cinema_endpoint(self.source.endpoint)
+        if not ok_ep:
+            raise ValueError(why_ep)
+        sess, hdrs, _close = _make_session(self.source, proxy=proxy)
+        q_parts = ["mediatype:movies", "format:(MPEG4 OR h.264)"]
+        cat = str(category or "").strip()
+        if cat and cat != "all":
+            q_parts.append(f"collection:{cat}")
+        else:
+            q_parts.append("collection:(feature_films OR sci_fi_horror OR animationandcartoons OR classic_tv)")
+        if keyword.strip():
+            safe_kw = re.sub(r'["():]', " ", keyword.strip())
+            q_parts.append(f'(title:("{safe_kw}") OR description:("{safe_kw}"))')
+        params = [
+            ("q", " AND ".join(q_parts)),
+            ("fl[]", "identifier"),
+            ("fl[]", "title"),
+            ("fl[]", "year"),
+            ("fl[]", "description"),
+            ("fl[]", "creator"),
+            ("fl[]", "downloads"),
+            ("sort[]", "downloads desc"),
+            ("rows", "24"),
+            ("page", str(max(1, int(page)))),
+            ("output", "json"),
+        ]
+        r = sess.get(self.source.endpoint, headers=hdrs, params=params, timeout=timeout, stream=True)
+        try:
+            raw = _read_bounded(r)
+        finally:
+            r.close()
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        docs = (data.get("response") or {}).get("docs") or ()
+        out: list[CinemaItem] = []
+        for doc in docs:
+            ident = str(doc.get("identifier") or "").strip()
+            if not ident:
+                continue
+            title_val = doc.get("title")
+            title = str(title_val[0] if isinstance(title_val, list) and title_val else title_val or ident).strip()
+            desc_val = doc.get("description")
+            desc = _strip_html(str(desc_val[0] if isinstance(desc_val, list) and desc_val else desc_val or ""))[:500]
+            year = extract_year(str(doc.get("year") or "")) or extract_year(title)
+            creator_val = doc.get("creator")
+            director = str(creator_val[0] if isinstance(creator_val, list) and creator_val else creator_val or "").strip()
+            out.append(
+                CinemaItem(
+                    key=make_item_key(title, year, ident),
+                    title=title,
+                    source_id=self.source.id,
+                    source_name=self.source.name,
+                    vod_id=ident,
+                    poster_url=f"https://archive.org/services/img/{quote(ident)}",
+                    year=year,
+                    category="公版影视",
+                    remarks="公版免费 MP4",
+                    director=director,
+                    summary=desc,
+                    detail_url=f"https://archive.org/details/{quote(ident)}",
+                )
+            )
+        return out, list(_ARCHIVE_CATEGORIES)
+
+    def fetch_detail(
+        self,
+        item: CinemaItem,
+        *,
+        proxy: str | None = None,
+        timeout: float = 12.0,
+        stop=None,
+    ) -> CinemaItem:
+        if item.playable or not item.vod_id:
+            return item
+        _check_stop(stop)
+        sess, hdrs, _close = _make_session(self.source, proxy=proxy)
+        r = sess.get(f"https://archive.org/metadata/{quote(item.vod_id)}", headers=hdrs, timeout=timeout, stream=True)
+        try:
+            raw = _read_bounded(r)
+        finally:
+            r.close()
+        meta = json.loads(raw.decode("utf-8", errors="replace"))
+        files = meta.get("files") or ()
+        mp4s: list[tuple[int, str, str]] = []
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            name = str(f.get("name") or "").strip()
+            low = name.lower()
+            if not low.endswith((".mp4", ".m4v", ".webm")):
+                continue
+            prio = 0 if low.endswith(".mp4") and "512kb" not in low else 1
+            url = f"https://archive.org/download/{quote(item.vod_id)}/{quote(name, safe='/')}"
+            mp4s.append((prio, name, url))
+        mp4s.sort(key=lambda x: (x[0], x[1]))
+        episodes = tuple(
+            PlayEpisode(name=f"正片 {i + 1}" if len(mp4s) > 1 else "高清正片", url=u, index=i)
+            for i, (_p, _n, u) in enumerate(mp4s[:24])
+        )
+        routes = (
+            PlayRoute(
+                name="Internet Archive 公版直链",
+                source_id=self.source.id,
+                source_name=self.source.name,
+                episodes=episodes,
+                is_direct_stream=True,
+            ),
+        ) if episodes else ()
+        return replace(item, routes=routes)
+
+
+# --------------------------------------------------------------------------- Adapter 5: Instant Hot Aggregator
+_HOT_AGG_CATEGORIES: tuple[CinemaCategory, ...] = (
+    CinemaCategory("all", "全网热播", "hot_aggregator"),
+    CinemaCategory("movie", "热门电影", "hot_aggregator"),
+    CinemaCategory("tv", "热播剧集", "hot_aggregator"),
+    CinemaCategory("anime", "新番动漫", "hot_aggregator"),
+    CinemaCategory("variety", "热门综艺", "hot_aggregator"),
+)
+_HOT_CAT_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "movie": ("电影", "动作", "喜剧", "爱情", "科幻", "恐怖", "剧情", "战争", "犯罪", "悬疑", "动画片"),
+    "tv": ("剧", "国产", "港台", "日韩", "欧美", "连续剧", "短剧"),
+    "anime": ("动漫", "番剧", "日漫", "国漫", "动画"),
+    "variety": ("综艺", "真人秀", "晚会", "脱口秀"),
+}
+
+
+class HotAggregatorSiteAdapter(CinemaSiteAdapter):
+    """Sub-second multi-source aggregator that streams directly playable 1080P cards from top healthy VODs."""
+
+    kind = "hot_aggregator"
+
+    def fetch_catalog(
+        self,
+        *,
+        category: str = "",
+        page: int = 1,
+        keyword: str = "",
+        proxy: str | None = None,
+        timeout: float = 8.0,
+        stop=None,
+    ) -> tuple[list[CinemaItem], list[CinemaCategory]]:
+        # Single-source fallback when called directly; full multi-source mode runs in fetch_playable_catalog_page
+        fallback = replace(self.source, kind="maccms_json")
+        items, _c = MacCmsSiteAdapter(fallback).fetch_catalog(
+            category="",
+            page=page,
+            keyword=keyword,
+            proxy=proxy,
+            timeout=timeout,
+            stop=stop,
+        )
+        return _filter_hot_category(items, category), list(_HOT_AGG_CATEGORIES)
+
+
+def _filter_hot_category(items: list[CinemaItem], category: str) -> list[CinemaItem]:
+    cat = str(category or "all").strip()
+    if not cat or cat == "all" or cat not in _HOT_CAT_KEYWORDS:
+        return items
+    kws = _HOT_CAT_KEYWORDS[cat]
+    matched = [it for it in items if any(k in (it.category or "") for k in kws)]
+    return matched
+
+
+# Register built-in site adapters
+register_site_adapter(RrdynbSiteAdapter.kind, RrdynbSiteAdapter)
+register_site_adapter(HotAggregatorSiteAdapter.kind, HotAggregatorSiteAdapter)
+register_site_adapter(MacCmsSiteAdapter.kind, MacCmsSiteAdapter)
+register_site_adapter(M3uSiteAdapter.kind, M3uSiteAdapter)
+register_site_adapter(ArchiveOpenSiteAdapter.kind, ArchiveOpenSiteAdapter)
+
+
+# --------------------------------------------------------------------------- Playability Engine & Hard Gate
+def verify_stream_url(url: str, *, headers: dict[str, str] | None = None, proxy: str | None = None, timeout: float = 4.5) -> bool:
+    """Live pooled 3-hop pre-flight check ensuring HLS master -> media playlist -> first TS segment respond cleanly."""
+    if not is_direct_stream_url(url) or not validate_cinema_endpoint(url)[0]:
+        return False
+    sess = _get_pooled_session(proxy)
+    base_hdrs = {"User-Agent": _DEFAULT_UA}
+    if headers:
+        base_hdrs.update(headers)
+    try:
+        is_m3u8_hint = ".m3u8" in urlsplit(url).path.lower() or "m3u8" in urlsplit(url).query.lower()
+        req_hdrs = dict(base_hdrs) if is_m3u8_hint else {**base_hdrs, "Range": "bytes=0-2047"}
+        r = sess.get(url, headers=req_hdrs, timeout=timeout, stream=True, allow_redirects=True)
+        try:
+            if r.status_code not in (200, 206):
+                return False
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            chunk = next(r.iter_content(chunk_size=12288), b"")
+            final_url = r.url or url
+        finally:
+            r.close()
+        if is_m3u8_hint or ".m3u8" in urlsplit(final_url).path.lower() or "mpegurl" in ctype:
+            head = chunk.decode("utf-8", errors="ignore")
+            if "#EXTM3U" not in head:
+                return False
+            low_h = head.lower()
+            if "com.apple.streamingkeydelivery" in low_h or "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed" in low_h:
+                return False
+            media_text = head
+            media_base = final_url
+            # Hop 2: If master playlist, follow first child playlist
+            if "#EXT-X-STREAM-INF" in head:
+                child_rel = next((ln.strip() for ln in head.splitlines() if ln.strip() and not ln.strip().startswith("#")), "")
+                if child_rel:
+                    child_url = urljoin(final_url, child_rel)
+                    rc = sess.get(child_url, headers=base_hdrs, timeout=timeout, stream=True, allow_redirects=True)
+                    try:
+                        if rc.status_code not in (200, 206):
+                            return False
+                        c_chunk = next(rc.iter_content(chunk_size=12288), b"")
+                        media_base = rc.url or child_url
+                    finally:
+                        rc.close()
+                    media_text = c_chunk.decode("utf-8", errors="ignore")
+                    if "#EXTM3U" not in media_text:
+                        return False
+            # Hop 3: Probe first media segment so dead-CDN nodes (playlist 200, seg1 404) are rejected upfront!
+            first_seg = next(
+                (ln.strip() for ln in media_text.splitlines() if ln.strip() and not ln.strip().startswith("#")),
+                "",
+            )
+            if first_seg:
+                seg_url = urljoin(media_base, first_seg)
+                rs = sess.get(seg_url, headers={**base_hdrs, "Range": "bytes=0-511"}, timeout=min(timeout, 3.0), stream=True, allow_redirects=True)
+                try:
+                    if rs.status_code not in (200, 206):
+                        return False
+                    s_bytes = next(rs.iter_content(chunk_size=512), b"")
+                    if not s_bytes:
+                        return False
+                finally:
+                    rs.close()
+            return True
+        if ctype.startswith("text/html"):
+            return False
+        return len(chunk) > 0
+    except Exception:
+        return False
+
+
+def fetch_cinema_catalog(
+    source: CinemaSource,
+    *,
+    category: str = "",
+    page: int = 1,
+    keyword: str = "",
+    proxy: str | None = None,
+    timeout: float = 12.0,
+    stop=None,
+) -> tuple[list[CinemaItem], list[CinemaCategory]]:
+    return get_site_adapter(source).fetch_catalog(
+        category=category,
+        page=page,
+        keyword=keyword,
+        proxy=proxy,
+        timeout=timeout,
+        stop=stop,
+    )
+
+
+def fetch_cinema_detail(
+    source: CinemaSource,
+    item: CinemaItem,
+    *,
+    proxy: str | None = None,
+    timeout: float = 12.0,
+    stop=None,
+) -> CinemaItem:
+    return get_site_adapter(source).fetch_detail(item, proxy=proxy, timeout=timeout, stop=stop)
+
+
+def resolver_sources_from(sources: Iterable[CinemaSource], *, for_search: bool = False) -> list[CinemaSource]:
+    enabled = [
+        s for s in sources
+        if s.enabled
+        and s.kind in ("maccms_json", "m3u_playlist")
+        and s.role in ("resolver", "both")
+        and validate_cinema_endpoint(s.endpoint)[0]
+    ]
+    ranked = rank_sources_by_health(enabled)
+    if for_search:
+        supported = [s for s in ranked if is_search_supported(s.id)]
+        if supported:
+            return supported
+    return ranked
+
+
+def _route_quality_sort_key(rt: PlayRoute) -> tuple[int, int, int]:
+    qrank, _ = detect_quality_badge(f"{rt.quality} {rt.name} {rt.episodes[0].name if rt.episodes else ''}")
+    lat = rt.latency_ms if rt.latency_ms > 0 else 800
+    return (qrank, len(rt.episodes), -lat)
+
+
+_SEASON_ARC_SUFFIX_RE = re.compile(
+    r"(?:"
+    r"[\s·:：\-—]*第\s*[一二三四五六七八九十百\d]{1,3}\s*[季部期篇卷弹辑]"
+    r"|[\s·:：\-—]+(?:season|part|cour|vol\.?)\s*\d{1,2}"
+    r"|[\s·:：\-—]+S0?\d{1,2}"
+    r"|[\s·:：\-—]+(?:II|III|IV|V|VI|VII|VIII|IX|X)"
+    r"|[\s·:：\-—]+[^\s·:：\-—]{1,12}[篇季期部卷章]"
+    r"|[\s·:：\-—]+(?:完结篇|最终季|特别篇|剧场版|总集篇|前篇|后篇|上篇|下篇)"
+    r")+$",
+    re.I,
+)
+
+
+def _strip_season_arc_suffix(title: str) -> str:
+    """Strip trailing season/arc/subtitle suffixes (e.g. '鬼灭之刃 柱训练篇' -> '鬼灭之刃', 'xxx 第四季' -> 'xxx')."""
+    cleaned = clean_cinema_title(title)
+    if not cleaned:
+        return ""
+    stripped = _SEASON_ARC_SUFFIX_RE.sub("", cleaned).strip(" ·:：-—/\\")
+    if len(stripped) >= 2 and stripped != cleaned:
+        return stripped
+    return ""
+
+
+def match_playable_routes(
+    sources: Iterable[CinemaSource],
+    title: str,
+    *,
+    year: str = "",
+    proxy: str | None = None,
+    timeout: float = 4.0,
+    fast_mode: bool = False,
+    stop=None,
+) -> tuple[PlayRoute, ...]:
+    """Match a catalog title against enabled login-free VOD resolvers ranked dynamically by health & quality."""
+    _load_disk_resolve_cache()
+    resolvers = resolver_sources_from(sources, for_search=True)
+    queries = extract_search_queries(title)
+    if not resolvers or not queries:
+        return ()
+
+    active_resolvers = resolvers[:4] if fast_mode else resolvers
+    full_cache_key = f"{make_item_key(title, year)}|{','.join(sorted(s.id for s in resolvers))}"
+    fast_cache_key = f"{make_item_key(title, year)}|{','.join(sorted(s.id for s in active_resolvers))}"
+    now = time.monotonic()
+    with _RESOLVE_CACHE_LOCK:
+        for ck in (full_cache_key, fast_cache_key):
+            cached = _RESOLVE_CACHE.get(ck)
+            if cached is not None and now - cached[0] < _RESOLVE_CACHE_TTL:
+                if cached[1] or ck == full_cache_key or fast_mode:
+                    return cached[1]
+
+    max_q = 2 if fast_mode else 3
+    scored_routes: list[tuple[int, PlayRoute, str]] = []
+    seen_candidates: list[CinemaItem] = []
+
+    def _query_one(src: CinemaSource) -> tuple[list[tuple[int, PlayRoute, str]], list[CinemaItem]]:
+        out_r: list[tuple[int, PlayRoute, str]] = []
+        cands: list[CinemaItem] = []
+        for q in queries[:max_q]:
+            _check_stop(stop)
+            try:
+                items, _c = fetch_cinema_catalog(src, keyword=q, page=1, proxy=proxy, timeout=timeout, stop=stop)
+            except Exception:
+                continue
+            for it in items:
+                if not it.playable:
+                    continue
+                cands.append(it)
+                sc = title_match_score(title, it.title, target_year=year, cand_year=it.year)
+                if sc >= 60:
+                    for rt in it.routes:
+                        out_r.append((sc, rt, it.summary))
+            if out_r:
+                break
+        return out_r, cands
+
+    pool_cap = min(len(active_resolvers), 6 if fast_mode else 16)
+    with ThreadPoolExecutor(max_workers=max(1, pool_cap)) as pool:
+        futs = [pool.submit(_query_one, s) for s in active_resolvers]
+        for fut in as_completed(futs):
+            try:
+                r_part, c_part = fut.result()
+                scored_routes.extend(r_part)
+                seen_candidates.extend(c_part)
+            except Exception:
+                continue
+
+    # Automatic fast-mode failover: if top-4 resolvers yielded 0 routes, cascade immediately to backup slice
+    if fast_mode and not scored_routes and len(resolvers) > 4:
+        backup_slice = resolvers[4:8]
+        with ThreadPoolExecutor(max_workers=min(len(backup_slice), 4)) as pool:
+            futs = [pool.submit(_query_one, s) for s in backup_slice]
+            for fut in as_completed(futs):
+                try:
+                    r_part, c_part = fut.result()
+                    scored_routes.extend(r_part)
+                    seen_candidates.extend(c_part)
+                except Exception:
+                    continue
+
+    # Fuzzy season/arc fallback: if strict matching yields 0 routes on a seasoned anime/variety
+    # title (e.g. "鬼灭之刃 柱训练篇" or "xxx 第四季"), strip the arc/season suffix and retry
+    # base-title matching so curated cards play reliably.
+    if not scored_routes:
+        base_title = _strip_season_arc_suffix(title)
+        if base_title:
+            for it in seen_candidates:
+                sc = title_match_score(base_title, it.title)
+                if sc >= 60:
+                    for rt in it.routes:
+                        scored_routes.append((sc, rt, it.summary))
+            if not scored_routes and base_title not in queries[:max_q]:
+                def _query_base(src: CinemaSource) -> list[tuple[int, PlayRoute, str]]:
+                    _check_stop(stop)
+                    out_b: list[tuple[int, PlayRoute, str]] = []
+                    try:
+                        items, _c = fetch_cinema_catalog(
+                            src, keyword=base_title, page=1, proxy=proxy, timeout=timeout, stop=stop
+                        )
+                    except Exception:
+                        return out_b
+                    for it in items:
+                        if not it.playable:
+                            continue
+                        sc = title_match_score(base_title, it.title)
+                        if sc >= 60:
+                            for rt in it.routes:
+                                out_b.append((sc, rt, it.summary))
+                    return out_b
+
+                with ThreadPoolExecutor(max_workers=max(1, pool_cap)) as pool:
+                    futs = [pool.submit(_query_base, s) for s in active_resolvers]
+                    for fut in as_completed(futs):
+                        try:
+                            scored_routes.extend(fut.result())
+                        except Exception:
+                            continue
+
+    scored_routes.sort(key=lambda pair: (pair[0], _route_quality_sort_key(pair[1])), reverse=True)
+    seen_ep0: set[str] = set()
+    final: list[PlayRoute] = []
+    for _sc, rt, _sum in scored_routes:
+        if not rt.episodes:
+            continue
+        sig = rt.episodes[0].url
+        if sig in seen_ep0:
+            continue
+        seen_ep0.add(sig)
+        final.append(rt)
+
+    result = tuple(final)
+    with _RESOLVE_CACHE_LOCK:
+        if len(_RESOLVE_CACHE) >= 400:
+            _RESOLVE_CACHE.clear()
+        _RESOLVE_CACHE[fast_cache_key if fast_mode else full_cache_key] = (now, result)
+    return result
+
+
+def fetch_playable_catalog_page(
+    site_source: CinemaSource,
+    all_sources: Iterable[CinemaSource],
+    *,
+    category: str = "",
+    page: int = 1,
+    proxy: str | None = None,
+    timeout: float = 8.0,
+    on_categories=None,
+    on_item_resolved=None,
+    stop=None,
+) -> tuple[list[CinemaItem], list[CinemaCategory], int]:
+    """Fetch a catalog page from ``site_source`` and enforce the Hard Playability Gate with streaming callbacks."""
+    # Instant multi-source aggregator: sub-second directly playable poster wall!
+    if site_source.kind == "hot_aggregator":
+        cats = list(_HOT_AGG_CATEGORIES)
+        if callable(on_categories):
+            try:
+                on_categories(cats)
+            except Exception:
+                pass
+        vod_pool = [s for s in resolver_sources_from(all_sources) if s.kind == "maccms_json"][:4]
+        if not vod_pool:
+            return [], cats, 0
+        collected: list[CinemaItem] = []
+        emitted_keys: set[str] = set()
+        done_n = 0
+        total_src = len(vod_pool)
+
+        def _fetch_one(src: CinemaSource) -> list[CinemaItem]:
+            _check_stop(stop)
+            its, _cs = fetch_cinema_catalog(src, category="", page=page, proxy=proxy, timeout=min(timeout, 6.0), stop=stop)
+            return _filter_hot_category([x for x in its if x.playable], category)
+
+        with ThreadPoolExecutor(max_workers=len(vod_pool)) as pool:
+            futs = [pool.submit(_fetch_one, s) for s in vod_pool]
+            for fut in as_completed(futs):
+                done_n += 1
+                try:
+                    batch_its = fut.result()
+                except Exception:
+                    batch_its = []
+                collected.extend(batch_its)
+                if callable(on_item_resolved):
+                    for it in batch_its:
+                        k = it.key or make_item_key(it.title, it.year, it.vod_id)
+                        if k not in emitted_keys:
+                            emitted_keys.add(k)
+                            on_item_resolved(it, done_n, total_src)
+        merged = [it for it in merge_cinema_items(collected) if it.playable]
+        merged.sort(
+            key=lambda it: (
+                len(it.routes),
+                1 if it.poster_url else 0,
+                detect_quality_badge(f"{it.remarks} {it.routes[0].quality if it.routes else ''}")[0],
+            ),
+            reverse=True,
+        )
+        return merged[:36], cats, 0
+
+    raw_items, cats = fetch_cinema_catalog(
+        site_source,
+        category=category,
+        page=page,
+        proxy=proxy,
+        timeout=timeout,
+        stop=stop,
+    )
+    if callable(on_categories) and cats:
+        try:
+            on_categories(cats)
+        except Exception:
+            pass
+
+    if site_source.kind in ("maccms_json", "m3u_playlist"):
+        playable = [it for it in raw_items if it.playable]
+        if callable(on_item_resolved):
+            tot = len(playable)
+            for idx, it in enumerate(playable, 1):
+                on_item_resolved(it, idx, tot)
+        return playable, cats, max(0, len(raw_items) - len(playable))
+
+    if site_source.kind == "archive_open":
+        target_slice = raw_items[:16]
+        resolved_a: list[CinemaItem] = []
+        done_n = 0
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(fetch_cinema_detail, site_source, it, proxy=proxy, timeout=6.0, stop=stop) for it in target_slice]
+            for fut in as_completed(futs):
+                done_n += 1
+                try:
+                    det = fut.result()
+                    if det.playable:
+                        resolved_a.append(det)
+                        if callable(on_item_resolved):
+                            on_item_resolved(det, done_n, len(target_slice))
+                    elif callable(on_item_resolved):
+                        on_item_resolved(None, done_n, len(target_slice))
+                except Exception:
+                    if callable(on_item_resolved):
+                        on_item_resolved(None, done_n, len(target_slice))
+        return resolved_a, cats, max(0, len(target_slice) - len(resolved_a))
+
+    # Catalog-only site (e.g., rrdynb.com): stream playable matches fast using dynamically ranked top resolvers
+    resolvers = resolver_sources_from(all_sources, for_search=True)
+    if not resolvers:
+        return [], cats, len(raw_items)
+
+    # Cap per-page batch to 24 items for snappy loading
+    batch = raw_items[:24]
+    total_n = len(batch)
+    resolved_map: dict[int, CinemaItem] = {}
+
+    def _resolve_idx(idx: int, it: CinemaItem) -> tuple[int, CinemaItem | None]:
+        _check_stop(stop)
+        routes = match_playable_routes(resolvers, it.title, year=it.year, proxy=proxy, timeout=3.2, fast_mode=True, stop=stop)
+        if not routes and len(resolvers) > 4:
+            routes = match_playable_routes(resolvers[4:8], it.title, year=it.year, proxy=proxy, timeout=3.2, fast_mode=True, stop=stop)
+        if not routes:
+            return idx, None
+        ep_cnt = len(routes[0].episodes)
+        qtag = f"{routes[0].quality} · " if routes[0].quality else ""
+        ep_tag = f"{qtag}{len(routes)} 线" if ep_cnt <= 1 else f"{qtag}{ep_cnt} 集 / {len(routes)} 线"
+        return idx, replace(it, routes=routes, remarks=ep_tag)
+
+    done_n = 0
+    with ThreadPoolExecutor(max_workers=min(6, max(1, total_n))) as pool:
+        futs = [pool.submit(_resolve_idx, i, it) for i, it in enumerate(batch)]
+        for fut in as_completed(futs):
+            done_n += 1
+            try:
+                idx, res_it = fut.result()
+                if res_it is not None:
+                    resolved_map[idx] = res_it
+                if callable(on_item_resolved):
+                    on_item_resolved(res_it, done_n, total_n)
+            except Exception:
+                if callable(on_item_resolved):
+                    on_item_resolved(None, done_n, total_n)
+
+    _save_disk_resolve_cache()
+    ordered_playable = [resolved_map[i] for i in sorted(resolved_map)]
+    filtered = max(0, total_n - len(ordered_playable))
+    return ordered_playable, cats, filtered
+
+
+def search_cinema_sources(
+    sources: Iterable[CinemaSource],
+    keyword: str,
+    *,
+    selected_site: CinemaSource | None = None,
+    proxy: str | None = None,
+    timeout: float = 6.0,
+    on_batch=None,
+    stop=None,
+) -> tuple[list[CinemaItem], dict[str, str], int]:
+    """Streaming search across selected catalog site + all enabled VOD resolvers with strict Playability Gate."""
+    all_srcs = list(sources)
+    resolvers = resolver_sources_from(all_srcs, for_search=True)
+    kw = str(keyword or "").strip()
+    if not kw:
+        return [], {}, 0
+
+    targets: list[CinemaSource] = []
+    if selected_site is not None and selected_site.enabled and selected_site.kind != "hot_aggregator":
+        targets.append(selected_site)
+    for r in resolvers:
+        if all(t.id != r.id for t in targets):
+            targets.append(r)
+    if not targets:
+        return [], {}, 0
+
+    vod_items: list[CinemaItem] = []
+    catalog_only_items: list[CinemaItem] = []
+    statuses: dict[str, str] = {}
+
+    def _run(src: CinemaSource) -> tuple[CinemaSource, list[CinemaItem], str]:
+        t0 = time.monotonic()
+        try:
+            items, _cats = fetch_cinema_catalog(src, keyword=kw, page=1, proxy=proxy, timeout=timeout, stop=stop)
+            ms = int((time.monotonic() - t0) * 1000)
+            return src, items, f"命中 {len(items)} 条 ({ms}ms)"
+        except Exception as exc:
+            return src, [], f"失败：{str(exc)[:50]}"
+
+    def _sort_playable(items_in: list[CinemaItem]) -> list[CinemaItem]:
+        out = [it for it in merge_cinema_items(items_in) if it.playable]
+        out.sort(
+            key=lambda it: (
+                title_match_score(kw, it.title),
+                len(it.routes),
+                1 if it.poster_url else 0,
+            ),
+            reverse=True,
+        )
+        return out
+
+    done_n = 0
+    total_t = len(targets)
+    with ThreadPoolExecutor(max_workers=min(24, total_t)) as pool:
+        futs = [pool.submit(_run, s) for s in targets]
+        for fut in as_completed(futs):
+            done_n += 1
+            src, items, st = fut.result()
+            statuses[src.id] = st
+            added_playable = False
+            for it in items:
+                if it.playable:
+                    vod_items.append(it)
+                    added_playable = True
+                else:
+                    catalog_only_items.append(it)
+            if callable(on_batch) and (added_playable or done_n == total_t):
+                try:
+                    on_batch(_sort_playable(vod_items), done_n, total_t)
+                except Exception:
+                    pass
+
+    merged = merge_cinema_items(vod_items)
+    filtered_out = 0
+    unmatched_cat: list[CinemaItem] = []
+    # First: enrich already-matched vod_items in-place (prevents duplicate search cards!)
+    for cat_it in catalog_only_items:
+        best_idx = -1
+        best_sc = 0
+        for idx, v_it in enumerate(merged):
+            sc = title_match_score(cat_it.title, v_it.title, target_year=cat_it.year, cand_year=v_it.year)
+            if sc >= 60 and sc > best_sc:
+                best_sc = sc
+                best_idx = idx
+        if best_idx >= 0:
+            v_it = merged[best_idx]
+            merged[best_idx] = replace(
+                v_it,
+                poster_url=v_it.poster_url or cat_it.poster_url,
+                detail_url=cat_it.detail_url or v_it.detail_url,
+                summary=v_it.summary if len(v_it.summary) >= len(cat_it.summary) else cat_it.summary,
+                download_links=tuple(dict.fromkeys((*v_it.download_links, *cat_it.download_links))),
+            )
+        else:
+            unmatched_cat.append(cat_it)
+
+    # Second: concurrently resolve up to 4 unmatched catalog items in fast_mode
+    if unmatched_cat and resolvers:
+        to_probe = unmatched_cat[:4]
+        filtered_out += max(0, len(unmatched_cat) - len(to_probe))
+        with ThreadPoolExecutor(max_workers=min(4, len(to_probe))) as pool:
+            futs = [
+                (ci, pool.submit(match_playable_routes, resolvers, ci.title, year=ci.year, proxy=proxy, timeout=3.5, fast_mode=True, stop=stop))
+                for ci in to_probe
+            ]
+            for ci, fut in futs:
+                try:
+                    mr = fut.result()
+                except Exception:
+                    mr = ()
+                if mr:
+                    merged.append(replace(ci, routes=mr, remarks=f"可播 · {len(mr)} 线"))
+                else:
+                    filtered_out += 1
+    else:
+        filtered_out += len(unmatched_cat)
+
+    final = _sort_playable(merged)
+    return final, statuses, filtered_out
+
+
+def probe_cinema_source(
+    source: CinemaSource,
+    *,
+    proxy: str | None = None,
+    timeout: float = 8.0,
+    deep_play_check: bool = True,
+) -> tuple[bool, int, str]:
+    """Run a live latency & deep playable-stream health check against one cinema source."""
+    t0 = time.monotonic()
+    try:
+        items, cats = fetch_cinema_catalog(source, page=1, proxy=proxy, timeout=timeout)
+        api_ms = int((time.monotonic() - t0) * 1000)
+        if deep_play_check and source.kind in ("maccms_json", "m3u_playlist"):
+            sample_ep = next((it.routes[0].episodes[0] for it in items if it.playable and it.routes[0].episodes), None)
+            if sample_ep is not None:
+                hdrs = dict(source.headers) if source.headers else None
+                ok_stream = verify_stream_url(sample_ep.url, headers=hdrs, proxy=proxy, timeout=min(timeout, 4.5))
+                if not ok_stream:
+                    record_source_health(source.id, ok=False, latency_ms=api_ms + 2000)
+                    return False, api_ms, f"接口通但实播不可用 ({api_ms}ms)"
+                record_source_health(source.id, ok=True, latency_ms=api_ms)
+                return True, api_ms, f"可用 · 实播通过 · {len(items)} 条 ({api_ms}ms)"
+        record_source_health(source.id, ok=True, latency_ms=api_ms)
+        return True, api_ms, f"可用 · 返回 {len(items)} 条 / {len(cats)} 分类 ({api_ms}ms)"
+    except Exception as exc:
+        ms = int((time.monotonic() - t0) * 1000)
+        record_source_health(source.id, ok=False, latency_ms=ms)
+        return False, ms, f"不可用：{str(exc)[:80]}"
+
+
+def collect_cinema_diagnostics(sources: Iterable[CinemaSource], base_dir, proxy_stats: dict | None = None) -> dict[str, object]:
+    """Collect local Cinema runtime health, cache disk usage, and top ranked resolver latencies."""
+    from pathlib import Path
+
+    bd = Path(base_dir)
+    poster_dir = bd / "cinema_posters"
+    poster_bytes = 0
+    poster_files = 0
+    if poster_dir.is_dir():
+        for p in poster_dir.iterdir():
+            if p.is_file():
+                try:
+                    poster_bytes += p.stat().st_size
+                    poster_files += 1
+                except OSError:
+                    pass
+    resolve_file = bd / "cinema_resolve_cache.json"
+    resolve_bytes = resolve_file.stat().st_size if resolve_file.is_file() else 0
+    db_file = bd / "cinema_state.db"
+    db_bytes = db_file.stat().st_size if db_file.is_file() else 0
+
+    src_list = list(sources)
+    enabled_vods = [s for s in rank_sources_by_health(src_list) if s.enabled and s.kind == "maccms_json"]
+    top_nodes = [
+        {"id": s.id, "name": s.name, "latency_ms": get_source_latency_ms(s.id)}
+        for s in enabled_vods[:6]
+    ]
+    return {
+        "enabled_sources": sum(1 for s in src_list if s.enabled),
+        "total_sources": len(src_list),
+        "poster_files": poster_files,
+        "poster_mb": round(poster_bytes / (1024 * 1024), 2),
+        "resolve_kb": round(resolve_bytes / 1024, 1),
+        "db_kb": round(db_bytes / 1024, 1),
+        "top_nodes": top_nodes,
+        "proxy_stats": dict(proxy_stats or {}),
+    }
+
+
+def clear_cinema_caches(base_dir) -> tuple[int, float]:
+    """Clear poster disk cache & title-resolve cache; returns (removed_files, freed_mb)."""
+    from pathlib import Path
+
+    bd = Path(base_dir)
+    removed = 0
+    freed = 0
+    poster_dir = bd / "cinema_posters"
+    if poster_dir.is_dir():
+        for p in list(poster_dir.iterdir()):
+            if p.is_file():
+                try:
+                    freed += p.stat().st_size
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+    for fname in ("cinema_resolve_cache.json", "cinema_health.json"):
+        fp = bd / fname
+        if fp.is_file():
+            try:
+                freed += fp.stat().st_size
+                fp.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    with _RESOLVE_CACHE_LOCK:
+        _RESOLVE_CACHE.clear()
+    reset_source_health()
+    return removed, round(freed / (1024 * 1024), 2)

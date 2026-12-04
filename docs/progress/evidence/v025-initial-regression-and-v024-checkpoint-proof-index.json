@@ -1,0 +1,113 @@
+{
+  "status": "actual_v024_checkpoint_and_v025_initial_regression_history_not_v025_release_acceptance",
+  "files": {
+    "v024-complete-checkpoint-final5.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-b\\checkpoint.json",
+      "original_sha256": "4ad858a81c32ade0fbf71d6cd3fa206d92c2d27d78add2cbd957fa57f6f7a2b0",
+      "archived_sha256": "4ad858a81c32ade0fbf71d6cd3fa206d92c2d27d78add2cbd957fa57f6f7a2b0",
+      "mapping": "exact"
+    },
+    "v024-complete-checkpoint-desktop-copy-final5.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-checkpoint-final5-b\\desktop-copy.json",
+      "original_sha256": "1e01b8497895753c9ff43b2cef8968aeb4e303b4fb452c34765a50bdfa3e470c",
+      "archived_sha256": "1e01b8497895753c9ff43b2cef8968aeb4e303b4fb452c34765a50bdfa3e470c",
+      "mapping": "exact"
+    },
+    "v024-checkpoint-final5-b-independent-library.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-final5-b-independent-library.json",
+      "original_sha256": "5e98e9e8c0ba0b32f16ecc799b1a7afeee0d0d571ae090fe5938bd670100c0f8",
+      "archived_sha256": "5e98e9e8c0ba0b32f16ecc799b1a7afeee0d0d571ae090fe5938bd670100c0f8",
+      "mapping": "exact"
+    },
+    "v024-checkpoint-final5-b-initial-refs-independent-library.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-final5-b-initial-refs-independent-library.json",
+      "original_sha256": "85bef9c7cd32648fc9bff8279711abbfeade7c1f701c67f1f596ccdb3b2240e5",
+      "archived_sha256": "85bef9c7cd32648fc9bff8279711abbfeade7c1f701c67f1f596ccdb3b2240e5",
+      "mapping": "exact"
+    },
+    "v024-checkpoint-v3-actual-failure-independent-library.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v3-actual-failure-independent-library.json",
+      "original_sha256": "ebd980bc647275d68b1cc8d63e638066a0a73421dc84e9faaba5e2325a11379d",
+      "archived_sha256": "ebd980bc647275d68b1cc8d63e638066a0a73421dc84e9faaba5e2325a11379d",
+      "mapping": "exact"
+    },
+    "v024-checkpoint-v4-independent-library.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-independent-library.json",
+      "original_sha256": "02efe745c0b2bfe335d0f3f1e1900b1f9d30ac30afdb817e0d2d0a8eaba8fa92",
+      "archived_sha256": "02efe745c0b2bfe335d0f3f1e1900b1f9d30ac30afdb817e0d2d0a8eaba8fa92",
+      "mapping": "exact"
+    },
+    "v024-checkpoint-v4-independent-root-exact-delta.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-v4-independent-root-exact-delta.json",
+      "original_sha256": "7a27001f19d02363c26a21b1acdc454d04b10588e820e4c64d1ca36962b3c89f",
+      "archived_sha256": "7a27001f19d02363c26a21b1acdc454d04b10588e820e4c64d1ca36962b3c89f",
+      "mapping": "exact"
+    },
+    "v025-final-candidate-independent-library-6335204.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-independent-library-6335204.json",
+      "original_sha256": "c5e76fa4652d2671250b89a56e09a3d022f6624b206ec9fc744c414b1209e48f",
+      "archived_sha256": "c5e76fa4652d2671250b89a56e09a3d022f6624b206ec9fc744c414b1209e48f",
+      "mapping": "exact"
+    },
+    "v025-final-candidate-targeted-6335204-report.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-6335204-report.json",
+      "original_sha256": "3aa74c9939272976e4df9e10976f196678716079436ec468c1a585e2c028aef6",
+      "archived_sha256": "3aa74c9939272976e4df9e10976f196678716079436ec468c1a585e2c028aef6",
+      "mapping": "exact"
+    },
+    "v025-adapter-v3-and-collection-independent-6335204.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-adapter-v3-and-collection-independent-6335204.json",
+      "original_sha256": "9cf8aaa57ef61aec8d273951a9ec33d9a66ff2caa2134806016a59116ff4cb16",
+      "archived_sha256": "9cf8aaa57ef61aec8d273951a9ec33d9a66ff2caa2134806016a59116ff4cb16",
+      "mapping": "exact"
+    },
+    "v025-collection-first-6335204.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-collection-6335204-b\\verified.json",
+      "original_sha256": "0684ecd3568a343453ae85966fd73aa63e2d076369584b72e4c44970a5ecac2d",
+      "archived_sha256": "0684ecd3568a343453ae85966fd73aa63e2d076369584b72e4c44970a5ecac2d",
+      "mapping": "exact"
+    },
+    "v025-release-tools-v3-independent-library.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-release-tools-v3-independent-library.json",
+      "original_sha256": "ee82ffb3340ec2278471f28df42a76c1738be07b8a503b5b1b9af5fd3c69dc22",
+      "archived_sha256": "ee82ffb3340ec2278471f28df42a76c1738be07b8a503b5b1b9af5fd3c69dc22",
+      "mapping": "exact"
+    },
+    "v025-legacy-settings-projection-9d907c5-report.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-9d907c5-report.json",
+      "original_sha256": "045858ee5d36441852bd9ad1e51706308e6a954ab0b6eff8c4e34df420260e82",
+      "archived_sha256": "045858ee5d36441852bd9ad1e51706308e6a954ab0b6eff8c4e34df420260e82",
+      "mapping": "exact"
+    },
+    "v025-legacy-settings-projection-independent-library-9d907c5.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-independent-library-9d907c5.json",
+      "original_sha256": "4a438c59cd68abb7e9686ce7144a76838823ad3251ff7e431662d16a0ac0b4e8",
+      "archived_sha256": "4a438c59cd68abb7e9686ce7144a76838823ad3251ff7e431662d16a0ac0b4e8",
+      "mapping": "exact"
+    },
+    "v025-route-depth-fixed-30d28d3-report.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-route-depth-fixed-30d28d3-report.json",
+      "original_sha256": "09a8fccd2db264fdbb100e5b3836be9493a0825e39eed42b57747acff514b088",
+      "archived_sha256": "09a8fccd2db264fdbb100e5b3836be9493a0825e39eed42b57747acff514b088",
+      "mapping": "exact"
+    },
+    "v025-route-depth-independent-30d28d3.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-route-depth-independent-30d28d3.json",
+      "original_sha256": "4c79a7bb9692d8230b36e0c80a51910b95ba8286806fc1448accac8de6c3e693",
+      "archived_sha256": "4c79a7bb9692d8230b36e0c80a51910b95ba8286806fc1448accac8de6c3e693",
+      "mapping": "exact"
+    },
+    "v025-main-merge-explicit-EOL-index-renormalization-proof.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-main-merge-explicit-EOL-index-renormalization-proof.json",
+      "original_sha256": "d1a88cb34451924578c5018ff829d51947c560a4dcfa829e0b11c10e8f5634b5",
+      "archived_sha256": "d1a88cb34451924578c5018ff829d51947c560a4dcfa829e0b11c10e8f5634b5",
+      "mapping": "exact"
+    },
+    "v025-exact-tail-outcome-policy-v1.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-exact-tail-outcome-policy-v1.json",
+      "original_sha256": "cc34d6148dd1708587c9d2c1a8b810d101728627bf3752fc57398884c85d8d6c",
+      "archived_sha256": "cc34d6148dd1708587c9d2c1a8b810d101728627bf3752fc57398884c85d8d6c",
+      "mapping": "exact"
+    }
+  }
+}

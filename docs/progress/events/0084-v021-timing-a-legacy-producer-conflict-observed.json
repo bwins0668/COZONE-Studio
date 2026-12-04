@@ -1,0 +1,24 @@
+{
+  "id": "0084-v021-timing-a-legacy-producer-conflict-observed",
+  "title": "0.21串行A观察到两条历史回退producer混入新字段，保整轮继续及原断言",
+  "at": "2026-11-13T05:56:00+00:00",
+  "status": "v021_timing_a_running_with_two_observed_failures_no_source_edits",
+  "summary": "串行A运行中已记录两个真实失败：历史v014→真v013及v016→真v015的完整普通任务相等断言因当前源码新增result_history不等。两个历史Flow新版端实际上运行当前MainWindow/worker，旧版则从真实Git版本提取，白名单reader重写会丢未知可选字段。不是随机失败，整轮继续；源码/HEAD仍冻结，不能宣布0.21整体通过。",
+  "changes": [
+    "独立架构只读确认当前Flow使用当前World、SITES.ROOT及真实退出tasks.json，旧reader白名单只保已知字段；不修改旧reader，不取消生产结果历史持久化，不削弱原o==t及archive断言。",
+    "后续候选方案是仅该历史Flow的每个Scheduler实例snapshot生产边界作严格、声明式旧格式投影：只剥离经精确校验的result_history，所有其他字段原样，保raw/投影证据；不得全局改变共享World或生产持久化。当前未集成此方案。",
+    "另需独立实际v021→真v013→v021链，核对任务核心字段与文件保留、新历史被旧reader丢弃、回到新版显示无历史而非没有下载文件；明确披露回退保存可能丢可选历史。不能将历史fixture投影冒充真实新版本回退兼容通过。"
+  ],
+  "validation": [
+    "tests/test_v014_e2e_upgrade.py::test_u2_rollback_to_v013_keeps_the_old_data_and_pins_what_it_does_with_v014s，line1080普通B站任务BV1b30433001的o==t；19字段相同，右侧多result_history。raw call失败24.683秒，完整失败原文在timing-a worker JSONL。",
+    "tests/test_v016_e2e_upgrade.py旧v015回退line982 t==want，Instagram og_wait普通任务19字段相同，右侧多result_history。同一原因，原error_reason丢失规则未改变。",
+    "现有v019_settings_rules只声明精确新增onboarding_state并保其他旧比较，提供类似版本适配先例；当前尚无历史任务producer适配。根线程与独立架构均只读查证，未在运行中改源码/测试/HEAD。",
+    "功能D仍为完整6558P62skip2xf；这不能抵销当前串行失败，也不能作为本版完整双阶段通过。"
+  ],
+  "remaining": [
+    "先等待串行A完整结束并严格审计所有节点/阶段/失败/skip/trace和源稳定；原始失败轮完整保留。",
+    "架构代理仅外部Temp准备严格投影helper/反例草稿，AST-only不跑测试不改repo。根线程待整轮后审阅集成，另写真实降级E2E并实测；如有其他失败亦逐项处理。",
+    "任何源码/测试/工具变更后必须重新实际收集新增节点和阶段、保存干净新HEAD，再完整功能E及同源串行B，不能复用功能D作为改变后的最终门禁。",
+    "冻结生成器尚未运行，新7044/640硬条件若有增量须按实际收集更新；根交接文件allowlist遗漏已指派仅修外部Temp，不能视为产品或发布成功。归档/构建/冻结/交付及0.22-0.30均待完成。"
+  ]
+}

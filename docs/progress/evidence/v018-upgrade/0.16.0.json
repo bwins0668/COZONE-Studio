@@ -1,0 +1,426 @@
+{
+ "previous": {
+  "error": "",
+  "runs": [
+   {
+    "op": "settings",
+    "errors": [
+     "bulk_pacing.bluesky（未知平台，已忽略）",
+     "bulk_pacing.niconico（未知平台，已忽略）",
+     "bulk_pacing.pinterest（未知平台，已忽略）",
+     "bulk_pacing.twitch（未知平台，已忽略）",
+     "bulk_pacing.tumblr（未知平台，已忽略）",
+     "bulk_pacing.sites（未知平台，已忽略）"
+    ],
+    "values": {
+     "out_dir": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_66zdo6y0\\downloads",
+     "check_updates": false
+    }
+   }
+  ],
+  "states": [
+   {
+    "subs": [
+     {
+      "url": "https://www.instagram.com/og_roundtrip/",
+      "platform": "instagram",
+      "ident": "og_roundtrip",
+      "name": "旧平台收藏作者",
+      "kind": "profile",
+      "added": 0.0,
+      "last_run": 0.0,
+      "last_new": 0,
+      "last_ok": true,
+      "fail_streak": 0,
+      "last_error_kind": "",
+      "last_error": "",
+      "images": null,
+      "videos": null,
+      "max_height": null,
+      "max_items": null,
+      "captions": null,
+      "last_outcome": "",
+      "name_auto": false,
+      "paused": true,
+      "interval_hours": 0,
+      "last_check": 0.0,
+      "notify": true,
+      "alert_kind": "",
+      "alert_at": 0.0,
+      "local_at": 0.0,
+      "local_error": "",
+      "key_version": 2,
+      "login_paused": 0.0,
+      "key": "instagram:profile:og_roundtrip"
+     },
+     {
+      "url": "https://www.pinterest.com/og_roundtrip/",
+      "platform": "pinterest",
+      "ident": "og_roundtrip",
+      "name": "新平台收藏作者",
+      "kind": "profile",
+      "added": 0.0,
+      "last_run": 0.0,
+      "last_new": 0,
+      "last_ok": true,
+      "fail_streak": 0,
+      "last_error_kind": "",
+      "last_error": "",
+      "images": null,
+      "videos": null,
+      "max_height": null,
+      "max_items": null,
+      "captions": null,
+      "last_outcome": "",
+      "name_auto": false,
+      "paused": true,
+      "interval_hours": 0,
+      "last_check": 0.0,
+      "notify": true,
+      "alert_kind": "",
+      "alert_at": 0.0,
+      "local_at": 0.0,
+      "local_error": "",
+      "key_version": 2,
+      "login_paused": 0.0,
+      "key": "https://www.pinterest.com/og_roundtrip"
+     }
+    ],
+    "posts": [
+     {
+      "work_id": "A",
+      "platform": "sites",
+      "author": "alice",
+      "folder": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_66zdo6y0\\downloads\\sites\\public.example\\alice",
+      "favorite": true,
+      "is_new": false,
+      "added_at": 1794491016.8670247,
+      "tags": [
+       "往返保留"
+      ],
+      "files": [
+       "20260101_A_1.jpg"
+      ]
+     }
+    ],
+    "batches": [
+     {
+      "id": "a95dad7db6d042f2924baf5f2fb042d5",
+      "name": "粘贴链接",
+      "status": "paused",
+      "source_kind": "text",
+      "source_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_66zdo6y0\\appdata\\OmniGrab\\bulk_queue_sources\\a95dad7db6d042f2924baf5f2fb042d5.txt",
+      "source_size": 66,
+      "source_mtime_ns": 1794491016934640100,
+      "encoding": "utf-8",
+      "template": {
+       "platforms": {}
+      },
+      "platforms": {
+       "pinterest": 1,
+       "sites": 1
+      },
+      "cursor": 2,
+      "scanned": 2,
+      "accepted": 2,
+      "duplicates": 0,
+      "invalid": 0,
+      "pending": 2,
+      "claimed": 0,
+      "done": 0,
+      "failed": 0,
+      "canceled": 0,
+      "error": "",
+      "created_at": 1794491016.977923,
+      "updated_at": 1794491017.1092439,
+      "invalid_reasons": "{}",
+      "undecided": 1,
+      "hold": "",
+      "hold_at": 0.0,
+      "total": 2,
+      "counts": {
+       "pending": 2,
+       "claimed": 0,
+       "done": 0,
+       "failed": 0,
+       "canceled": 0,
+       "leased": 0
+      }
+     }
+    ],
+    "tasks": [
+     {
+      "id": "b7167824aa",
+      "url": "https://www.instagram.com/og_roundtrip/",
+      "platform": "instagram",
+      "status": "paused",
+      "message": "用户暂停，往返测试",
+      "kind": "profile",
+      "priority": 0,
+      "incomplete": false,
+      "ok": 0,
+      "skip": 0,
+      "folder": "",
+      "bulk": false
+     },
+     {
+      "id": "65871329e8",
+      "url": "https://www.pinterest.com/pin/123456789/",
+      "platform": "sites",
+      "status": "paused",
+      "message": "用户暂停，往返测试",
+      "kind": "single",
+      "priority": 0,
+      "incomplete": false,
+      "ok": 0,
+      "skip": 0,
+      "folder": "",
+      "bulk": false
+     },
+     {
+      "id": "47d631cecb",
+      "url": "https://www.nicovideo.jp/watch/sm9",
+      "platform": "niconico",
+      "status": "paused",
+      "message": "用户暂停，往返测试",
+      "kind": "single",
+      "priority": 0,
+      "incomplete": false,
+      "ok": 0,
+      "skip": 0,
+      "folder": "",
+      "bulk": false
+     }
+    ],
+    "cooldown_until": {
+     "instagram": 1794494617.1615117
+    },
+    "queue_paused": false
+   }
+  ],
+  "notices": [
+   "Instagram 暂时限流，冷却到 23:43；在这之前不会开始新的 Instagram 任务",
+   "以下设置无效，已恢复默认：bulk_pacing.bluesky（未知平台，已忽略）；bulk_pacing.niconico（未知平台，已忽略）；bulk_pacing.pinterest（未知平台，已忽略）；bulk_pacing.twitch（未知平台，已忽略） 等 6 项"
+  ],
+  "balloons": [
+   [
+    "设置文件有误",
+    "以下设置无效，已恢复默认：bulk_pacing.bluesky（未知平台，已忽略）；bulk_pacing.niconico（未知平台，已忽略）；bulk_pacing.pinterest（未知平台，已忽略）；bulk_pacing.twitch（未知平台，已忽略） 等 6 项"
+   ]
+  ],
+  "boxes": [],
+  "registry": [],
+  "version": "0.16.0",
+  "load_errors": [
+   "bulk_pacing.bluesky（未知平台，已忽略）",
+   "bulk_pacing.niconico（未知平台，已忽略）",
+   "bulk_pacing.pinterest（未知平台，已忽略）",
+   "bulk_pacing.twitch（未知平台，已忽略）",
+   "bulk_pacing.tumblr（未知平台，已忽略）",
+   "bulk_pacing.sites（未知平台，已忽略）"
+  ],
+  "done_steps": 2
+ },
+ "current": {
+  "error": "",
+  "runs": [
+   {
+    "op": "settings",
+    "errors": [],
+    "values": {
+     "out_dir": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_66zdo6y0\\downloads",
+     "check_updates": false
+    }
+   }
+  ],
+  "states": [
+   {
+    "subs": [
+     {
+      "url": "https://www.instagram.com/og_roundtrip/",
+      "platform": "instagram",
+      "ident": "og_roundtrip",
+      "name": "旧平台收藏作者",
+      "kind": "profile",
+      "added": 0.0,
+      "last_run": 0.0,
+      "last_new": 0,
+      "last_ok": true,
+      "fail_streak": 0,
+      "last_error_kind": "",
+      "last_error": "",
+      "images": null,
+      "videos": null,
+      "max_height": null,
+      "max_items": null,
+      "captions": null,
+      "last_outcome": "",
+      "name_auto": false,
+      "paused": true,
+      "interval_hours": 0,
+      "last_check": 0.0,
+      "notify": true,
+      "alert_kind": "",
+      "alert_at": 0.0,
+      "local_at": 0.0,
+      "local_error": "",
+      "key_version": 2,
+      "login_paused": 0.0,
+      "key": "instagram:profile:og_roundtrip"
+     },
+     {
+      "url": "https://www.pinterest.com/og_roundtrip/",
+      "platform": "pinterest",
+      "ident": "og_roundtrip",
+      "name": "新平台收藏作者",
+      "kind": "profile",
+      "added": 0.0,
+      "last_run": 0.0,
+      "last_new": 0,
+      "last_ok": true,
+      "fail_streak": 0,
+      "last_error_kind": "",
+      "last_error": "",
+      "images": null,
+      "videos": null,
+      "max_height": null,
+      "max_items": null,
+      "captions": null,
+      "last_outcome": "",
+      "name_auto": false,
+      "paused": true,
+      "interval_hours": 0,
+      "last_check": 0.0,
+      "notify": true,
+      "alert_kind": "",
+      "alert_at": 0.0,
+      "local_at": 0.0,
+      "local_error": "",
+      "key_version": 2,
+      "login_paused": 0.0,
+      "key": "pinterest:profile:og_roundtrip"
+     }
+    ],
+    "posts": [
+     {
+      "work_id": "A",
+      "platform": "sites",
+      "author": "alice",
+      "folder": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_66zdo6y0\\downloads\\sites\\public.example\\alice",
+      "favorite": true,
+      "is_new": false,
+      "added_at": 1794491016.8670247,
+      "tags": [
+       "往返保留"
+      ],
+      "files": [
+       "20260101_A_1.jpg"
+      ]
+     }
+    ],
+    "batches": [
+     {
+      "id": "a95dad7db6d042f2924baf5f2fb042d5",
+      "name": "粘贴链接",
+      "status": "paused",
+      "source_kind": "text",
+      "source_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_66zdo6y0\\appdata\\OmniGrab\\bulk_queue_sources\\a95dad7db6d042f2924baf5f2fb042d5.txt",
+      "source_size": 66,
+      "source_mtime_ns": 1794491016934640100,
+      "encoding": "utf-8",
+      "template": {
+       "platforms": {}
+      },
+      "platforms": {
+       "pinterest": 1,
+       "sites": 1
+      },
+      "cursor": 2,
+      "scanned": 2,
+      "accepted": 2,
+      "duplicates": 0,
+      "invalid": 0,
+      "pending": 2,
+      "claimed": 0,
+      "done": 0,
+      "failed": 0,
+      "canceled": 0,
+      "error": "",
+      "created_at": 1794491016.977923,
+      "updated_at": 1794491017.1092439,
+      "invalid_reasons": {},
+      "undecided": 1,
+      "hold": "",
+      "hold_at": 0.0,
+      "total": 2,
+      "counts": {
+       "pending": 2,
+       "claimed": 0,
+       "done": 0,
+       "failed": 0,
+       "canceled": 0,
+       "leased": 0
+      }
+     }
+    ],
+    "tasks": [
+     {
+      "id": "b7167824aa",
+      "url": "https://www.instagram.com/og_roundtrip/",
+      "platform": "instagram",
+      "status": "paused",
+      "message": "用户暂停，往返测试",
+      "kind": "profile",
+      "priority": 0,
+      "incomplete": false,
+      "ok": 0,
+      "skip": 0,
+      "folder": "",
+      "bulk": false
+     },
+     {
+      "id": "65871329e8",
+      "url": "https://www.pinterest.com/pin/123456789/",
+      "platform": "pinterest",
+      "status": "paused",
+      "message": "用户暂停，往返测试",
+      "kind": "single",
+      "priority": 0,
+      "incomplete": false,
+      "ok": 0,
+      "skip": 0,
+      "folder": "",
+      "bulk": false
+     },
+     {
+      "id": "47d631cecb",
+      "url": "https://www.nicovideo.jp/watch/sm9",
+      "platform": "niconico",
+      "status": "paused",
+      "message": "用户暂停，往返测试",
+      "kind": "single",
+      "priority": 0,
+      "incomplete": false,
+      "ok": 0,
+      "skip": 0,
+      "folder": "",
+      "bulk": false
+     }
+    ],
+    "cooldown_until": {
+     "instagram": 1794494617.1615117
+    },
+    "queue_paused": false
+   }
+  ],
+  "notices": [
+   "Instagram 暂时限流，冷却到 23:43；在这之前不会开始新的 Instagram 任务"
+  ],
+  "balloons": [],
+  "boxes": [],
+  "registry": [],
+  "version": "0.17.0",
+  "load_errors": [],
+  "done_steps": 2
+ }
+}

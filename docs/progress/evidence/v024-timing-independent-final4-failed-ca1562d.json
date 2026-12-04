@@ -1,0 +1,2324 @@
+{
+  "schema": 1,
+  "status": "independently_verified_completed_failed_timing_phase_no_joint_green",
+  "head": "ca1562d3f629009c298a6d272659932d83149ed5",
+  "source_map_sha256": "648fc88bb2a2fbb4890343a89be4d146eda8c7186abd8da8940398a481d41ba5",
+  "source_files": 707,
+  "dependencies": 17,
+  "collection": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final4\\verified.json",
+    "sha256": "956dc2db456c714c1e0b343a07e2b4cd533c0398dc462c90418c1facfd57cec0",
+    "counts": {
+      "all": 7439,
+      "functional": 6824,
+      "timing": 615
+    }
+  },
+  "phase_summary": {
+    "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4",
+    "selected": 615,
+    "raw_summary": "1 failed, 609 passed, 5 skipped, 6824 deselected, 4 warnings in 1264.66s (0:21:04)",
+    "raw_counts": {
+      "failed": 1,
+      "passed": 609,
+      "skipped": 5,
+      "deselected": 6824,
+      "warning": 4
+    },
+    "expected_deselected": 6824,
+    "status": "baseline_failed",
+    "setup_skip_ids": [
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-full]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-lite]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-full]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-lite]",
+      "tests/test_youtube_speed.py::test_throughput_on_an_emulated_1_gbps_line"
+    ],
+    "call_skip_ids": [],
+    "known_xfailed_ids": [],
+    "seconds": 1265.25,
+    "exit_code": 1,
+    "processes": [
+      {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\workers\\master-51128.jsonl",
+        "sha256": "3f24dee56f7e17337974504a5cc7735ff4083d50f0001aa3a568e8ebd0457f9f",
+        "pid": 51128,
+        "worker": "master",
+        "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\workers\\master-51128.trace.log",
+        "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "trace_bytes": 0,
+        "reports": 1840,
+        "session_exitstatus": 1,
+        "unconfigured": true
+      }
+    ],
+    "source_files": 707,
+    "dependencies": 17,
+    "head": "ca1562d3f629009c298a6d272659932d83149ed5",
+    "map_sha256": "648fc88bb2a2fbb4890343a89be4d146eda8c7186abd8da8940398a481d41ba5",
+    "raw_files": {
+      "result.json": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\result.json",
+        "sha256": "f9d621f731cb66655f4295102d65bc9a4c115d6dcffd12568c9be8ecdad7855d"
+      },
+      "source-before.json": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\source-before.json",
+        "sha256": "8ade595d9fbd72c8f5878f2a55574f46c186a992ef54f09661ac32f13c96b6f6"
+      },
+      "source-after.json": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\source-after.json",
+        "sha256": "2be905193d40a51fced65d491425adc4a9fe250ae9c08e7a7838a9ee1871eef0"
+      },
+      "pytest.log": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\pytest.log",
+        "sha256": "049288ef86027b8bbc4b5b51ee95685f5d10390b2a3a84a519862d6add27cc05"
+      }
+    }
+  },
+  "raw_summary": "1 failed,609 passed,5 skipped,6824 deselected,4 warnings in1264.66s",
+  "original_runner": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-validation-phase=timing",
+      "-n",
+      "0",
+      "--max-worker-restart=0",
+      "--durations=20",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\workers",
+      "--og-case-timeout=180"
+    ],
+    "pid": 25424,
+    "deadline_seconds": 1800.0,
+    "seconds": 1265.25,
+    "exit_code": 1,
+    "timed_out": false,
+    "pytest_environment": {
+      "PYTHONPATH": "C:\\Users\\lvgua\\OneDrive\\Desktop\\\u89c6\u9891\u5168\u5e73\u53f0\\OmniGrab"
+    },
+    "changed_files": [],
+    "dependencies_changed": false
+  },
+  "all615_nodes_exact_start_report_order": true,
+  "stage_counts": {
+    "setup:passed": 610,
+    "call:passed": 609,
+    "teardown:passed": 615,
+    "call:failed": 1,
+    "setup:skipped": 5
+  },
+  "actual_config_pid": 51128,
+  "launcher_pid": 25424,
+  "PID_equality_assumed": false,
+  "normal_failed_exit1_session_finish_unconfigure_empty_trace": true,
+  "stage_projection_sha256": "3dcdf44fe5552f25f051e7d11accc8a57b5c9e0269b85accbe929d210cacaa39",
+  "source707_current_bytes_match_before_after_collection_and_F4": true,
+  "original_case180_whole1800_n0_restart0_unique_flags": true,
+  "all_original_setup_skip_ids_plus_only4_frozen_skips_exact": true,
+  "setup_skip_ids": [
+    "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-full]",
+    "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-lite]",
+    "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-full]",
+    "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-lite]",
+    "tests/test_youtube_speed.py::test_throughput_on_an_emulated_1_gbps_line"
+  ],
+  "source_skip_policy": {
+    "status": "predeclared_source_only_frozen_skip_exception_not_release_acceptance",
+    "exact_additional_setup_skip_ids": [
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-full]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-lite]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-full]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-lite]"
+    ],
+    "original_setup_skip_ids_unchanged": true,
+    "original_skip_count": 63,
+    "new_call_skips_allowed": false,
+    "original_strict_TAIL_ids": 2,
+    "original_frozen_smoke_cases": 17,
+    "original_helper_cases": 80,
+    "new_frozen_release_cases_required_separately": 4
+  },
+  "actual_dependency_METADATA": {
+    "gallery_dl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\gallery_dl-1.32.18.dist-info\\METADATA",
+      "bytes": 16899,
+      "sha256": "976fd4957340416a1d8aca13966809b83da67e799ee8f7210e5d701d8591af7e"
+    },
+    "yt-dlp": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\yt_dlp-2026.10.26.dist-info\\METADATA",
+      "bytes": 183431,
+      "sha256": "5523c4803f68a48ee82608e830db576080b0dff69247f0ffbc314ceb6fef4936"
+    },
+    "requests": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\requests-2.34.2.dist-info\\METADATA",
+      "bytes": 4806,
+      "sha256": "8c384ba3e979480faae2859d3c5e6c1276dd2c3616e322e124d52c8cfc556f27"
+    },
+    "urllib3": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\urllib3-2.8.0.dist-info\\METADATA",
+      "bytes": 7389,
+      "sha256": "10898c620e8007c030e07fa5622b68358a43010025dfbd78a1cb797699de2bb4"
+    },
+    "certifi": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\certifi-2026.10.23.dist-info\\METADATA",
+      "bytes": 2526,
+      "sha256": "e463e38f7fe7da36a11e6d3fecc5dfa5b97be8c8022620400750d79ae7d842bc"
+    },
+    "charset-normalizer": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\charset_normalizer-3.5.2.dist-info\\METADATA",
+      "bytes": 47287,
+      "sha256": "49e955a09e1a159e0846872798006e8db7d518d8d70c637066fefdb08d3d9f7b"
+    },
+    "idna": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\idna-3.20.dist-info\\METADATA",
+      "bytes": 7207,
+      "sha256": "dbd8c14c1e4ca1e0c9824a6dbc7cbbf78884f38eb52d91148cd3025f671e4b85"
+    },
+    "PySide6": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\pyside6-6.12.0.dist-info\\METADATA",
+      "bytes": 5661,
+      "sha256": "8deea00d1df56b7d6b944cc05c226e56d3f408280217516f9444c60ab74dfd76"
+    },
+    "PySide6_Essentials": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\pyside6_essentials-6.12.0.dist-info\\METADATA",
+      "bytes": 3889,
+      "sha256": "c5eacdfdda84b8d0e026020a630e6a732bd403c00fc17e3efb9e2e92df0b98a7"
+    },
+    "PySide6_Addons": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\pyside6_addons-6.12.0.dist-info\\METADATA",
+      "bytes": 4378,
+      "sha256": "07e5881696922ebc849f5f6b60c6d184ae7724e86b28bac5f707cac5e40ef518"
+    },
+    "shiboken6": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\shiboken6-6.12.0.dist-info\\METADATA",
+      "bytes": 2594,
+      "sha256": "2e443fc68a670b00b5ee6f2d67fa3005613de00a8294a8f257c6c1263032009a"
+    },
+    "imageio-ffmpeg": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\imageio_ffmpeg-0.7.0.dist-info\\METADATA",
+      "bytes": 1530,
+      "sha256": "4075fdc8d801fd272685fc779a3881a01c343e48db371b79c061a8c4062df096"
+    },
+    "pyinstaller": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\pyinstaller-6.22.3.dist-info\\METADATA",
+      "bytes": 8517,
+      "sha256": "2991d3dcd53fe9966b8c16586322a7f9bbc564dd4752c190bd4fe8d6747f7046"
+    },
+    "pyinstaller-hooks-contrib": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\pyinstaller_hooks_contrib-2026.9.dist-info\\METADATA",
+      "bytes": 16042,
+      "sha256": "1820f1a8a554ce1b6ae528c7fe502f4676c844eb1151f7f040adc8010052b0ba"
+    },
+    "deno": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\deno-2.9.8.dist-info\\METADATA",
+      "bytes": 5544,
+      "sha256": "6bbb664ce002c3d92c1039ca30fbe6e231e9342840148450baecbfdb8285f47b"
+    },
+    "yt-dlp-ejs": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\yt_dlp_ejs-0.8.0.dist-info\\METADATA",
+      "bytes": 3471,
+      "sha256": "2d6df8d1b8d23d7c0b8499207e183e3a34a7dfa4c8cd5525a8cbb782ce80b2c7"
+    },
+    "libtorrent": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\libtorrent-2.0.15.dist-info\\METADATA",
+      "bytes": 378,
+      "sha256": "1aecd1f74159b046d241ce5cd11877c06117c04e15ff6dc2dc35e1f64a85cfb9"
+    }
+  },
+  "sole_failure": {
+    "nodeid": "tests/test_v014_e2e_bt.py::test_t7_a_started_torrent_keeps_its_folder_a_queued_one_follows_the_new_one",
+    "actual_stage_times": {
+      "setup_start": 1794582713.330086,
+      "teardown_report_at": 1794582841.6168804,
+      "stages": {
+        "setup": {
+          "at": 1794582713.337611,
+          "duration": 0.007162499998230487,
+          "outcome": "passed"
+        },
+        "call": {
+          "at": 1794582838.9551644,
+          "duration": 125.4351297999965,
+          "outcome": "failed"
+        },
+        "teardown": {
+          "at": 1794582841.6168804,
+          "duration": 2.6613063999975566,
+          "outcome": "passed"
+        }
+      }
+    },
+    "call_start_epoch": 1794582713.337611,
+    "call_report_epoch": 1794582838.9551644,
+    "call_start_UTC": "2026-11-13T15:11:53.337611+00:00",
+    "call_report_UTC": "2026-11-13T15:13:58.955164+00:00",
+    "actual_call_report": {
+      "at": 1794582838.9551644,
+      "event": "report",
+      "nodeid": "tests/test_v014_e2e_bt.py::test_t7_a_started_torrent_keeps_its_folder_a_queued_one_follows_the_new_one",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 125.4351297999965,
+      "failure": "world = <test_v014_e2e_bt.BtWorld object at 0x000001FC12C88F50>\nmonkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001FC12C73950>\n\n    def test_t7_a_started_torrent_keeps_its_folder_a_queued_one_follows_the_new_one(world, monkeypatch):\n        wd = world\n        first, second = wd.tmp / \"btA\", wd.tmp / \"btB\"\n        data_x, src_x = wd.swarm.torrent({\"xx/x.bin\": 8 * MB}, \"xx\", up_kb=1024, seed=3)\n        data_y, src_y = wd.swarm.torrent({\"yy/y.bin\": 2 * MB}, \"yy\", up_kb=4096, seed=4)\n        ix, iy = TM.read_torrent(data_x).ident, TM.read_torrent(data_y).ident\n        w = wd.start(bt_dir=str(first), bt_limit=1)\n        assert w.s.bt_root() == str(first)\n        x, y = wd.add(wd.swarm.magnet(data_x) + \"\\n\" + wd.swarm.magnet(data_y))\n        assert {x.spec.out_dir, y.spec.out_dir} == {str(first)}\n        assert pump(lambda: x.status == RUNNING and x.xfer_done >= 2 * MB, 60), (x.status, x.message)\n        assert y.status == QUEUED, \"\u540c\u65f6\u4e0b\u8f7d\u7684\u79cd\u5b50\u6570 1\"\n        assert TM.load_state(ix)[\"root\"] == str(first) and not TM.load_state(iy).get(\"root\")\n        # \u8bbe\u7f6e \u2192 BT \u4e0b\u8f7d \u2192 \u4fdd\u5b58\u4f4d\u7f6e while X downloads (the real dialog; its exec types the folder and saves)\n    \n        def settings_exec(dlg):\n            dlg.bt_dir.setText(str(second))\n            dlg._save()\n            return dlg.result()\n    \n        monkeypatch.setattr(SD.SettingsDialog, \"exec\", settings_exec)\n        w._open_settings_tab(\"bt\")\n        assert w.s.bt_dir == str(second) and Settings.load().bt_dir == str(second)\n        assert y.status == QUEUED and y.spec.out_dir == str(second), \"a torrent that never started follows the new folder\"\n        assert x.status == RUNNING and x.spec.out_dir == str(first)\n        # X stops (its slot goes to Y, which starts in the new folder) and goes on later in its own\n        w._pause_tasks([x])\n        assert pump(lambda: x.status == PAUSED, 15), (x.status, x.message)\n>       wait_done(y)\n\ntests\\test_v014_e2e_bt.py:503: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _\n\nst = TaskState(spec=TaskSpec(url='magnet:?xt=urn:btih:e44711b776104a13faf005aab53f9fe0be5c816b&dn=yy&tr=http%3A%2F%2F127.0....e': 'metadata', 'done': 0, 'total': 0, 'uploaded': 0, 'files': 0}, stopping='', error_reason='', listing_settled=False)\ntimeout = 120.0\n\n    def wait_done(st, timeout: float = 120.0) -> None:\n>       assert pump(lambda: st.status == DONE, timeout), (st.status, st.message, logs(st)[-2500:])\nE       AssertionError: ('running', '\u6b63\u5728\u83b7\u53d6\u79cd\u5b50\u4fe1\u606f\u2026\uff08yy\uff09', '\u8bc6\u522b\u4e3a BT / \u78c1\u529b \u00b7 \u5355\u4e2a \u00b7 e44711b776104a13faf005aab53f9fe0be5c816b\nE         \u6b63\u5728\u83b7\u53d6\u79cd\u5b50\u4fe1\u606f\u2026\uff08yy\uff09')\nE       assert False\nE        +  where False = pump(<function wait_done.<locals>.<lambda> at 0x000001FC1607D800>, 120.0)\n\ntests\\test_v014_e2e_bt.py:330: AssertionError"
+    },
+    "observed_assertion": "test_v014_e2e_bt.py:503 wait_done(y), then helper:330 pump status DONE for120s fails. Y running metadata for yy with zero transferred bytes. Earlier X running>=2MiB, setting folder/queued Y remap, X pause assertions had already passed.",
+    "different_from_historical_failure": "The old v0.22 failure was X first-start running>=2MiB within60s at line485. This is later Y completion wait120s at line503."
+  },
+  "BT_probe_temporal_comparison": {
+    "records": [
+      {
+        "group": "native-gui",
+        "variant": "full",
+        "pid": 23048,
+        "process_seconds": 2.0469999999913853,
+        "receipt": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-native-gui-final4-a\\full\\native-bt.raw.process.json",
+          "bytes": 571,
+          "sha256": "f49b450b79f766d608bc8383a197d7d77837ba5321773ed9d514cb1771150cf8"
+        },
+        "receipt_write_epoch_after_observed_exit": 1794582627.2913647,
+        "raw_log_birth_epoch": 1794582625.2340093,
+        "raw_log_last_write_epoch": 1794582627.243078,
+        "seconds_receipt_precedes_T7_call": 86.04624629020691,
+        "exact_process_start_wall_timestamp_recorded": false,
+        "overlaps_T7_call_under_recorded_same_host_wall_clock": false
+      },
+      {
+        "group": "native-gui",
+        "variant": "lite",
+        "pid": 25732,
+        "process_seconds": 2.5,
+        "receipt": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-native-gui-final4-a\\lite\\native-bt.raw.process.json",
+          "bytes": 556,
+          "sha256": "0f2046823b186a8d6794e4f476c57da8607f3c5467c697b46ea0de6b87f2887c"
+        },
+        "receipt_write_epoch_after_observed_exit": 1794582632.8434072,
+        "raw_log_birth_epoch": 1794582630.3315587,
+        "raw_log_last_write_epoch": 1794582632.7993722,
+        "seconds_receipt_precedes_T7_call": 80.49420380592346,
+        "exact_process_start_wall_timestamp_recorded": false,
+        "overlaps_T7_call_under_recorded_same_host_wall_clock": false
+      },
+      {
+        "group": "frozen-smoke17",
+        "variant": "full",
+        "source_event_file": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-smoke-final4-a\\workers\\master-31496.jsonl",
+          "bytes": 17858,
+          "sha256": "ddee13263305181aed45c63de3f10a608be03db3099eaf7ae8085808c9a28293"
+        },
+        "call_start_epoch": 1794582630.3981194,
+        "call_report_epoch": 1794582632.8535705,
+        "seconds_call_report_precedes_T7_call": 80.48404049873352,
+        "overlaps_T7_call_under_recorded_same_host_wall_clock": false
+      },
+      {
+        "group": "frozen-smoke17",
+        "variant": "lite",
+        "source_event_file": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-smoke-final4-a\\workers\\master-31496.jsonl",
+          "bytes": 17858,
+          "sha256": "ddee13263305181aed45c63de3f10a608be03db3099eaf7ae8085808c9a28293"
+        },
+        "call_start_epoch": 1794582632.85557,
+        "call_report_epoch": 1794582635.005582,
+        "seconds_call_report_precedes_T7_call": 78.33202886581421,
+        "overlaps_T7_call_under_recorded_same_host_wall_clock": false
+      }
+    ],
+    "same_clock_scope": "Worker event.at uses wall-clock; native process JSON filesystem write times are post-observed-exit bounds, not exact process starts. No evidence of a clock adjustment in these records; this comparison does not measure latent resource effects.",
+    "latest_recorded_probe_end_epoch": 1794582635.005582,
+    "gap_to_T7_call_seconds": 78.33202886581421,
+    "all_original_BT_module_setup_starts_after_latest_known_probe_end": true,
+    "BT_module_stage_intervals": {
+      "tests/test_v014_e2e_bt.py::test_t1_a_pasted_magnet_from_the_notice_to_its_folder": {
+        "setup_start": 1794582697.2586048,
+        "teardown_report_at": 1794582707.8338215,
+        "stages": {
+          "setup": {
+            "at": 1794582697.2685702,
+            "duration": 0.009761099994648248,
+            "outcome": "passed"
+          },
+          "call": {
+            "at": 1794582706.7190154,
+            "duration": 9.450267400010489,
+            "outcome": "passed"
+          },
+          "teardown": {
+            "at": 1794582707.8338215,
+            "duration": 1.1149349999905098,
+            "outcome": "passed"
+          }
+        }
+      },
+      "tests/test_v014_e2e_bt.py::test_t2_a_dropped_hybrid_torrent_asks_for_its_files_first": {
+        "setup_start": 1794582707.8348248,
+        "teardown_report_at": 1794582713.3295863,
+        "stages": {
+          "setup": {
+            "at": 1794582707.8383286,
+            "duration": 0.003953799983719364,
+            "outcome": "passed"
+          },
+          "call": {
+            "at": 1794582712.2082913,
+            "duration": 4.369621799996821,
+            "outcome": "passed"
+          },
+          "teardown": {
+            "at": 1794582713.3295863,
+            "duration": 1.1212390000000596,
+            "outcome": "passed"
+          }
+        }
+      },
+      "tests/test_v014_e2e_bt.py::test_t7_a_started_torrent_keeps_its_folder_a_queued_one_follows_the_new_one": {
+        "setup_start": 1794582713.330086,
+        "teardown_report_at": 1794582841.6168804,
+        "stages": {
+          "setup": {
+            "at": 1794582713.337611,
+            "duration": 0.007162499998230487,
+            "outcome": "passed"
+          },
+          "call": {
+            "at": 1794582838.9551644,
+            "duration": 125.4351297999965,
+            "outcome": "failed"
+          },
+          "teardown": {
+            "at": 1794582841.6168804,
+            "duration": 2.6613063999975566,
+            "outcome": "passed"
+          }
+        }
+      }
+    },
+    "build_completed_receipt": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-final4-a\\launcher-evidence\\result.json",
+      "bytes": 64840,
+      "sha256": "d4109d7c4442a8be0e5f74fa9d93b8654c59d6509e918576fb94c8fde7537235"
+    },
+    "build_completed_receipt_mtime_epoch": 1794582271.212834,
+    "known_native_BT_probe_overlap_with_T7_call_supported": false,
+    "causal_conclusion": "Recorded windows do not support the contemporaneous native-gui/frozen17/build BT probes overlapping this failed T7 call. This neither establishes the metadata-stall cause nor excludes unmeasured preceding/environment/fixture effects."
+  },
+  "comparison_to_passing_final3": {
+    "changed_validated_source_files": [
+      "omnigrab/core/local_kernel_check_worker.py",
+      "tests/test_v024_local_kernel_check.py"
+    ],
+    "BT_original_test_source_bytes_unchanged": true,
+    "causal_inference_from_unchanged_code": false
+  },
+  "raw_files": {
+    "pytest.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\pytest.log",
+      "bytes": 8148,
+      "sha256": "049288ef86027b8bbc4b5b51ee95685f5d10390b2a3a84a519862d6add27cc05"
+    },
+    "result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\result.json",
+      "bytes": 785,
+      "sha256": "f9d621f731cb66655f4295102d65bc9a4c115d6dcffd12568c9be8ecdad7855d"
+    },
+    "source-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\source-after.json",
+      "bytes": 77843,
+      "sha256": "2be905193d40a51fced65d491425adc4a9fe250ae9c08e7a7838a9ee1871eef0"
+    },
+    "source-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\source-before.json",
+      "bytes": 77843,
+      "sha256": "8ade595d9fbd72c8f5878f2a55574f46c186a992ef54f09661ac32f13c96b6f6"
+    },
+    "runtime-v020/gallery-pause-resume.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\gallery-pause-resume.json",
+      "bytes": 913,
+      "sha256": "166948fa61968890879d5fc7926cb30fd337e700645d6e4c0ebad6cd43c64238"
+    },
+    "runtime-v020/long-save-failure.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\long-save-failure.json",
+      "bytes": 821,
+      "sha256": "b3b366628039bb0ccc0deb47f66d87f223631b9f24736daf53812d2f8c8cb474"
+    },
+    "runtime-v020/long-save-resume.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\long-save-resume.json",
+      "bytes": 1546,
+      "sha256": "10508e4d09d06f1aec7e112e77e7d28b6be95455aac5a1b46f6c50d821c23fac"
+    },
+    "runtime-v020/v020-dark-dpr1-bulk.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-dark-dpr1-bulk.json",
+      "bytes": 59,
+      "sha256": "58f28544d2be18c69e7d400101fbaf56b8ca50f39ad78730cc8a3bdb542a3816"
+    },
+    "runtime-v020/v020-dark-dpr1-bulk.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-dark-dpr1-bulk.png",
+      "bytes": 85680,
+      "sha256": "df7cc6727913c5540e89a0ceaaf8775b0dd23362f58096dd0e7bd606b4e81157"
+    },
+    "runtime-v020/v020-dark-dpr1-controls.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-dark-dpr1-controls.png",
+      "bytes": 26798,
+      "sha256": "648f379ed6c34a014e19e2c57453e0bd25d2d8b5cfbe538f88608bdbfa56254f"
+    },
+    "runtime-v020/v020-dark-dpr1-keyboard-debug.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-dark-dpr1-keyboard-debug.json",
+      "bytes": 58,
+      "sha256": "5f9ac64ba0ffdb268f64e90b0fa544f68f0dbc16b97379be4932db2995db4e7e"
+    },
+    "runtime-v020/v020-dark-dpr1-main.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-dark-dpr1-main.png",
+      "bytes": 76740,
+      "sha256": "8335343d82f4c54f3fad7a3a2299baa6b7d91baa206531e140b84934e5351ed9"
+    },
+    "runtime-v020/v020-dark-dpr1-notice-tail.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-dark-dpr1-notice-tail.png",
+      "bytes": 62569,
+      "sha256": "2d307060ab532a739f10e2fcd2229785976b4e7a0dfeb6e28bdedc349819bd67"
+    },
+    "runtime-v020/v020-dark-dpr1.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-dark-dpr1.json",
+      "bytes": 412,
+      "sha256": "463d27ee5a2f228035ac3db570b4360269b725c9efe42423c0d259ee7d95e504"
+    },
+    "runtime-v020/v020-light-dpr1-bulk.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-light-dpr1-bulk.json",
+      "bytes": 59,
+      "sha256": "58f28544d2be18c69e7d400101fbaf56b8ca50f39ad78730cc8a3bdb542a3816"
+    },
+    "runtime-v020/v020-light-dpr1-bulk.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-light-dpr1-bulk.png",
+      "bytes": 85676,
+      "sha256": "5d25c448e7ac7c2b4b7b987f05eaca2a7e1825e06c75f790b9b7ea38b765b4e1"
+    },
+    "runtime-v020/v020-light-dpr1-controls.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-light-dpr1-controls.png",
+      "bytes": 26670,
+      "sha256": "89b26c858bdbb742fc7cd7df03a65927805db9a0cc2ed00de6a93f35da6b4174"
+    },
+    "runtime-v020/v020-light-dpr1-keyboard-debug.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-light-dpr1-keyboard-debug.json",
+      "bytes": 58,
+      "sha256": "5f9ac64ba0ffdb268f64e90b0fa544f68f0dbc16b97379be4932db2995db4e7e"
+    },
+    "runtime-v020/v020-light-dpr1-main.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-light-dpr1-main.png",
+      "bytes": 76869,
+      "sha256": "baa03790817a698b246c7c53ee836bf5a3d92d97121db88521425fcbdd4339c6"
+    },
+    "runtime-v020/v020-light-dpr1-notice-tail.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-light-dpr1-notice-tail.png",
+      "bytes": 62639,
+      "sha256": "d6519630c9923e727504bdd99d926a6ee28840c9e9eea8a3e425cee52a173b94"
+    },
+    "runtime-v020/v020-light-dpr1.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v020-light-dpr1.json",
+      "bytes": 412,
+      "sha256": "463d27ee5a2f228035ac3db570b4360269b725c9efe42423c0d259ee7d95e504"
+    },
+    "runtime-v020/v021-dark-dpr1-empty.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-dark-dpr1-empty.png",
+      "bytes": 52396,
+      "sha256": "aa6971bcf2810b653c7d74cccf179e1cfdf6ad9d3527a7c7d6ce163025867c88"
+    },
+    "runtime-v020/v021-dark-dpr1-main.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-dark-dpr1-main.png",
+      "bytes": 77995,
+      "sha256": "f882296fd39c0cc9639a769baf802f0a5d48127c4f5b87573cdf5f6d940bcd67"
+    },
+    "runtime-v020/v021-dark-dpr1-narrow-stale.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-dark-dpr1-narrow-stale.png",
+      "bytes": 52336,
+      "sha256": "a0520ae135d49523527a5816c43873474da6fb733b1a195f441d7a27dcca4c58"
+    },
+    "runtime-v020/v021-dark-dpr1-native-pending.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-dark-dpr1-native-pending.png",
+      "bytes": 47789,
+      "sha256": "fce0aba8c451af83177d37f199f7c93202fc0fcdd46806c0003079d39c703144"
+    },
+    "runtime-v020/v021-dark-dpr1-native-timeout.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-dark-dpr1-native-timeout.png",
+      "bytes": 50307,
+      "sha256": "7dd367172d3d22dd91676d899322829dccd3df5e94901d82d32edb65f8dd43d1"
+    },
+    "runtime-v020/v021-dark-dpr1-operations.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-dark-dpr1-operations.png",
+      "bytes": 25842,
+      "sha256": "8f1b40d4b227f1df03a119ebcf6115c02aa993386a79dff5e0e437bdb0f0a921"
+    },
+    "runtime-v020/v021-dark-dpr1-results.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-dark-dpr1-results.png",
+      "bytes": 49062,
+      "sha256": "a9fb1ab4a263842e44f8b7bae9333e9cd2201ea2e1fc2686da336199a6868f0b"
+    },
+    "runtime-v020/v021-dark-dpr1.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-dark-dpr1.json",
+      "bytes": 1010,
+      "sha256": "f5b88090cc958c3b24d6f386db478cc3773c6b870aab64a18cc3f17041844ff3"
+    },
+    "runtime-v020/v021-light-dpr1-empty.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-light-dpr1-empty.png",
+      "bytes": 52261,
+      "sha256": "55b597d087539aeeea7cc75d32ed2ef7f9f3def2868ade42614f1881c3c24370"
+    },
+    "runtime-v020/v021-light-dpr1-main.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-light-dpr1-main.png",
+      "bytes": 78081,
+      "sha256": "c0fb2af695bdf3fbae20ebc52c295e1ddb24abd8e19de9027660d57ee855114c"
+    },
+    "runtime-v020/v021-light-dpr1-narrow-stale.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-light-dpr1-narrow-stale.png",
+      "bytes": 52215,
+      "sha256": "24de3b5ce39f5e810f97589a768e58e6de1d6d54fc9e2517a65430efd49a27e9"
+    },
+    "runtime-v020/v021-light-dpr1-native-pending.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-light-dpr1-native-pending.png",
+      "bytes": 47624,
+      "sha256": "d4d9f3e6935855af3f3cbce96a66ad8805653a4c407d302cfc16414faa35fe14"
+    },
+    "runtime-v020/v021-light-dpr1-native-timeout.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-light-dpr1-native-timeout.png",
+      "bytes": 50133,
+      "sha256": "b78d6b2dd9249c0b23a4cee51f5218ce020c3ca17b9fc652e798b553669cd721"
+    },
+    "runtime-v020/v021-light-dpr1-operations.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-light-dpr1-operations.png",
+      "bytes": 25796,
+      "sha256": "491749d6e1cc54fa5279ffacceac197c425cc01803e83544a5e4bd9f59a0d258"
+    },
+    "runtime-v020/v021-light-dpr1-results.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-light-dpr1-results.png",
+      "bytes": 48989,
+      "sha256": "5e84f5af847ab59fcc87f70bffffc6866c9766ee44389cc3bd4a4b7959cdf6fd"
+    },
+    "runtime-v020/v021-light-dpr1.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-light-dpr1.json",
+      "bytes": 1010,
+      "sha256": "f5b88090cc958c3b24d6f386db478cc3773c6b870aab64a18cc3f17041844ff3"
+    },
+    "runtime-v022/v022-dark-420-dpr1.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v022\\v022-dark-420-dpr1.png",
+      "bytes": 48083,
+      "sha256": "67e572d762046cfe1cd4438aadf92dd683a940c1471dd7478900939408fa17ec"
+    },
+    "runtime-v022/v022-dark-720-dpr1.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v022\\v022-dark-720-dpr1.png",
+      "bytes": 64938,
+      "sha256": "3c2df8262a5999d5ba9339287fa8f3cdc6a7dc195c3ab7069a9941b7bc89d0c4"
+    },
+    "runtime-v022/v022-light-420-dpr1.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v022\\v022-light-420-dpr1.png",
+      "bytes": 47757,
+      "sha256": "a090c4e5a5cc35c13f69a18491c3dbe798592eca738bee8b51b745ff1ac03d4b"
+    },
+    "runtime-v022/v022-light-720-dpr1.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v022\\v022-light-720-dpr1.png",
+      "bytes": 64495,
+      "sha256": "e8e94d60a9d67d39f23abde5229e49f1c4795bccd32eb682a240d2dc8b05e265"
+    },
+    "workers/master-51128.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\workers\\master-51128.jsonl",
+      "bytes": 814454,
+      "sha256": "3f24dee56f7e17337974504a5cc7735ff4083d50f0001aa3a568e8ebd0457f9f"
+    },
+    "workers/master-51128.trace.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\workers\\master-51128.trace.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "helper-records/pytest_0e_dj_jl/qt-lifecycle.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_0e_dj_jl\\qt-lifecycle.jsonl",
+      "bytes": 844,
+      "sha256": "0a72706e2607efc00ef2d31caef9558c12a2582586135201045f5a6b75399d61"
+    },
+    "helper-records/pytest_34ligdzf/qt-lifecycle.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_34ligdzf\\qt-lifecycle.jsonl",
+      "bytes": 847,
+      "sha256": "b4ee16dbbe2a22c57247f7618661d02bf2f183da5a1272828a0cae46d4d4c8b3"
+    },
+    "helper-records/pytest_4dblkp7n/qt-lifecycle.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_4dblkp7n\\qt-lifecycle.jsonl",
+      "bytes": 844,
+      "sha256": "f377ee95939adbb9b2ca2d813cecf30e6e2681244ebb23099417185843bbbf0b"
+    },
+    "helper-records/pytest_63uifgj_/qt-lifecycle.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_63uifgj_\\qt-lifecycle.jsonl",
+      "bytes": 845,
+      "sha256": "6125ff051409531f2d1efccdb97039c59fc3196745190818bb78545ebdbb711b"
+    },
+    "helper-records/pytest_6w1cb68k/qt-lifecycle.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_6w1cb68k\\qt-lifecycle.jsonl",
+      "bytes": 844,
+      "sha256": "48775bbc6e2d0518d3183c17319a8f820ceb7e05dcf500990587fd8dcbc18355"
+    },
+    "helper-records/pytest_9fnzkyzg/qt-lifecycle.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_9fnzkyzg\\qt-lifecycle.jsonl",
+      "bytes": 1358,
+      "sha256": "dc52939a08900ab04e03329f7533872c3e816bab8ba05deff0b398e3ce3fc913"
+    },
+    "helper-records/pytest_ct150g8x/qt-lifecycle.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_ct150g8x\\qt-lifecycle.jsonl",
+      "bytes": 844,
+      "sha256": "6ef2f50b7d405b5421288564b2900e2f636feb417249c07ded59a6270ed04f08"
+    },
+    "helper-records/pytest_1v967pwa/minimal-support-only/child-report.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_1v967pwa\\minimal-support-only\\child-report.json",
+      "bytes": 2067,
+      "sha256": "ed1ba10d5666d21bbc622db37daa5aae39a461a5c9c9d22273e81af482055596"
+    },
+    "helper-records/pytest_1v967pwa/minimal-support-only/lifecycle.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_1v967pwa\\minimal-support-only\\lifecycle.jsonl",
+      "bytes": 1375,
+      "sha256": "1f7996e52f631aad45126c6ce058b59d162d74159ace9a06ec2e8fb8e2631a4b"
+    },
+    "helper-records/pytest_1v967pwa/minimal-support-only/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_1v967pwa\\minimal-support-only\\process.json",
+      "bytes": 959,
+      "sha256": "afcbf38cd3d924aa9137e319e5bfed556a61364724d2239205f72976b330ef79"
+    },
+    "helper-records/pytest_1v967pwa/minimal-support-only/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_1v967pwa\\minimal-support-only\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "helper-records/pytest_1v967pwa/minimal-support-only/stdout.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_1v967pwa\\minimal-support-only\\stdout.log",
+      "bytes": 1554,
+      "sha256": "7d6c8dbe552e9bb2c015129f29f2f787dd66f82d4449ca6c61efb7c8813555e2"
+    },
+    "helper-records/pytest_45d29wj1/check/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_45d29wj1\\check\\process.json",
+      "bytes": 1266,
+      "sha256": "906522523b4fc8b629ec93ebcfdc1b61970d99020b7f1a9b5c9d1e0515e04275"
+    },
+    "helper-records/pytest_45d29wj1/check/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_45d29wj1\\check\\request.json",
+      "bytes": 909,
+      "sha256": "83ddb03d66e04dab5174b5465cf73c059aa3626d0ede9b7c1983929940a4a505"
+    },
+    "helper-records/pytest_45d29wj1/check/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_45d29wj1\\check\\response.json",
+      "bytes": 1435,
+      "sha256": "53fbc6e437a65a6aebaf02fbbc67e1f5341ad1e66c87db7670594806fe315223"
+    },
+    "helper-records/pytest_45d29wj1/check/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_45d29wj1\\check\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "helper-records/pytest_45d29wj1/check/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_45d29wj1\\check\\stdout.bin",
+      "bytes": 1121,
+      "sha256": "4feec22fcf96a0ab92990f6f0754b96b576baf170215fe34ceb67ff58c0ca990"
+    },
+    "helper-records/pytest_45d29wj1/snapshot/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_45d29wj1\\snapshot\\process.json",
+      "bytes": 1266,
+      "sha256": "1a054ac7f361d6694358dab7c7a5c1a24bec6329a7e5cfcc65a2ad667712c4e2"
+    },
+    "helper-records/pytest_45d29wj1/snapshot/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_45d29wj1\\snapshot\\request.json",
+      "bytes": 629,
+      "sha256": "354dd37277ee7d3880a67b8f931481783fc23dc95a7f4483aa0c1248c752ebb8"
+    },
+    "helper-records/pytest_45d29wj1/snapshot/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_45d29wj1\\snapshot\\response.json",
+      "bytes": 1163,
+      "sha256": "b33ef43ae96ad87a3b863e8542d8707c060208d25787d1d960fc39a417a3272f"
+    },
+    "helper-records/pytest_45d29wj1/snapshot/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_45d29wj1\\snapshot\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "helper-records/pytest_45d29wj1/snapshot/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_45d29wj1\\snapshot\\stdout.bin",
+      "bytes": 967,
+      "sha256": "fe960a61a50e0ce3e3e373efaeba0772c3605cd553af2b8aec4243b3579dd6ec"
+    },
+    "helper-records/pytest_9wfmyclk/minimal-active-without-binding/child-report.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_9wfmyclk\\minimal-active-without-binding\\child-report.json",
+      "bytes": 2673,
+      "sha256": "34a4757224f68f1ee3e553b5890c8b3288980e402c9f76e72ab23b1ecd9ab9cf"
+    },
+    "helper-records/pytest_9wfmyclk/minimal-active-without-binding/lifecycle.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_9wfmyclk\\minimal-active-without-binding\\lifecycle.jsonl",
+      "bytes": 1769,
+      "sha256": "812753325324eba9d819732781c647b98a7fd4cf092e2a1124ea1dc54c048710"
+    },
+    "helper-records/pytest_9wfmyclk/minimal-active-without-binding/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_9wfmyclk\\minimal-active-without-binding\\process.json",
+      "bytes": 989,
+      "sha256": "fa9acd29e2739d96dfa47ebdaebd264b99165e62019a425c41d639d759cd097c"
+    },
+    "helper-records/pytest_9wfmyclk/minimal-active-without-binding/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_9wfmyclk\\minimal-active-without-binding\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "helper-records/pytest_9wfmyclk/minimal-active-without-binding/stdout.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_9wfmyclk\\minimal-active-without-binding\\stdout.log",
+      "bytes": 1961,
+      "sha256": "ffb8553a38654c921a870e269c78e9d7857429d3f6ebb35005231679cf64d3a7"
+    },
+    "helper-records/pytest_eixwuz8o/check/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_eixwuz8o\\check\\process.json",
+      "bytes": 1502,
+      "sha256": "c6e71157ef2acf8c7d23ea5d1dc236c7946896f99d90a1e8beed513e8c02c6fe"
+    },
+    "helper-records/pytest_eixwuz8o/check/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_eixwuz8o\\check\\request.json",
+      "bytes": 908,
+      "sha256": "ff4f77a641d5a6f16759dbe30e59df9d430dadc6c9310c7485bf74169dce6142"
+    },
+    "helper-records/pytest_eixwuz8o/check/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_eixwuz8o\\check\\response.json",
+      "bytes": 1434,
+      "sha256": "34334e4e76e369ba8fa4022cb46b86f7ffe6ad690e07c6a2fc3bf28bfeeaa5f1"
+    },
+    "helper-records/pytest_eixwuz8o/check/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_eixwuz8o\\check\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "helper-records/pytest_eixwuz8o/check/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_eixwuz8o\\check\\stdout.bin",
+      "bytes": 1120,
+      "sha256": "8fb29efe3fea44f5660a6b1f3d20b3986898abe7f71b9bde19f3d08b3ad8a19b"
+    },
+    "helper-records/pytest_eixwuz8o/snapshot/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_eixwuz8o\\snapshot\\process.json",
+      "bytes": 1504,
+      "sha256": "01cb466b42ea693fcb884024893ae9048df6eee6de1dd024dd106b02f2d4aa82"
+    },
+    "helper-records/pytest_eixwuz8o/snapshot/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_eixwuz8o\\snapshot\\request.json",
+      "bytes": 629,
+      "sha256": "d114bc02644086342d5a376a7196dfc64b51af2248fae2886b58ea6fda42290d"
+    },
+    "helper-records/pytest_eixwuz8o/snapshot/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_eixwuz8o\\snapshot\\response.json",
+      "bytes": 1162,
+      "sha256": "da297a8222ec2d62c175a07f336a8591b599465f854fa71d8fd2c7aafec874dc"
+    },
+    "helper-records/pytest_eixwuz8o/snapshot/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_eixwuz8o\\snapshot\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "helper-records/pytest_eixwuz8o/snapshot/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_eixwuz8o\\snapshot\\stdout.bin",
+      "bytes": 966,
+      "sha256": "6a25effa1ea07f01d22161825a2ff0d1d9a68af36dc2f1e3265dcad344f540c2"
+    },
+    "helper-records/pytest_ew8a83sr/check/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_ew8a83sr\\check\\process.json",
+      "bytes": 1267,
+      "sha256": "4edc36f3c76e1b210312ede1590b02831c6f1c1f7396468159aa196c9582bb4c"
+    },
+    "helper-records/pytest_ew8a83sr/check/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_ew8a83sr\\check\\request.json",
+      "bytes": 921,
+      "sha256": "f25eeb0f66756427cbcbb9b9f581ea4ead618bb3cf0b3452ec536a55acb48218"
+    },
+    "helper-records/pytest_ew8a83sr/check/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_ew8a83sr\\check\\response.json",
+      "bytes": 1678,
+      "sha256": "1e299700ff5edd1ed77246f7c6cde5463d3a69094c54b20b82ea6d4de419aba4"
+    },
+    "helper-records/pytest_ew8a83sr/check/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_ew8a83sr\\check\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "helper-records/pytest_ew8a83sr/check/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_ew8a83sr\\check\\stdout.bin",
+      "bytes": 1246,
+      "sha256": "9bf2460b4d5c19d67360b00b8701cdee8b914580e45ac5b9d817c68e3527404c"
+    },
+    "helper-records/pytest_ew8a83sr/snapshot/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_ew8a83sr\\snapshot\\process.json",
+      "bytes": 1265,
+      "sha256": "1aceb4ba24455908f73a486ca1c5cfb3c86949d655768ad317873aeb9060e35a"
+    },
+    "helper-records/pytest_ew8a83sr/snapshot/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_ew8a83sr\\snapshot\\request.json",
+      "bytes": 633,
+      "sha256": "6fc3d0f551cbef239b82915ac9f179dc174fbbbeef152176cf5b82a13393932d"
+    },
+    "helper-records/pytest_ew8a83sr/snapshot/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_ew8a83sr\\snapshot\\response.json",
+      "bytes": 1171,
+      "sha256": "c2fdbe335bca11938358772efe0f25ac1348583dc7d7181574587dc05a4ab9ee"
+    },
+    "helper-records/pytest_ew8a83sr/snapshot/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_ew8a83sr\\snapshot\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "helper-records/pytest_ew8a83sr/snapshot/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_ew8a83sr\\snapshot\\stdout.bin",
+      "bytes": 975,
+      "sha256": "7d16be1b629564350083059c6e2b1187a76272dec222144bb493ca7da67646d7"
+    },
+    "helper-records/pytest_lifglrts/minimal-active-binding/child-report.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_lifglrts\\minimal-active-binding\\child-report.json",
+      "bytes": 2665,
+      "sha256": "dd2ef0819f134c70aa1219f0540c0e28ff9942c0d16ac6f04abaf6786ab9f85f"
+    },
+    "helper-records/pytest_lifglrts/minimal-active-binding/lifecycle.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_lifglrts\\minimal-active-binding\\lifecycle.jsonl",
+      "bytes": 1676,
+      "sha256": "db3908ebe171685bde2561349fde59f99b96ccde8d9509c671d92e85c15fb88a"
+    },
+    "helper-records/pytest_lifglrts/minimal-active-binding/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_lifglrts\\minimal-active-binding\\process.json",
+      "bytes": 965,
+      "sha256": "7e5c247574c1e1017ab2f879f6ce7f3991b6d757aa0f870c47114c2edc11ece5"
+    },
+    "helper-records/pytest_lifglrts/minimal-active-binding/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_lifglrts\\minimal-active-binding\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "helper-records/pytest_lifglrts/minimal-active-binding/stdout.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest_lifglrts\\minimal-active-binding\\stdout.log",
+      "bytes": 1868,
+      "sha256": "49d87f9c6eb8a851be4568340c2ce5b42564ca35a232768ed1fb36c698db8f39"
+    },
+    "helper-records/pytest__lsei3vn/minimal-binding-idle/child-report.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest__lsei3vn\\minimal-binding-idle\\child-report.json",
+      "bytes": 2269,
+      "sha256": "9a1da1deb537bc9fe98be2d22ccdcb80aa786f3248d8718ed284cba4156502b9"
+    },
+    "helper-records/pytest__lsei3vn/minimal-binding-idle/lifecycle.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest__lsei3vn\\minimal-binding-idle\\lifecycle.jsonl",
+      "bytes": 1376,
+      "sha256": "d235ac14065977c872f6f6219541044fe2cc62cd27712d0855c2f3e654f8345c"
+    },
+    "helper-records/pytest__lsei3vn/minimal-binding-idle/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest__lsei3vn\\minimal-binding-idle\\process.json",
+      "bytes": 959,
+      "sha256": "56b2674862a5ea89c73f2d78e97455ba053648d66a6318b6e1af578bbf4c3143"
+    },
+    "helper-records/pytest__lsei3vn/minimal-binding-idle/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest__lsei3vn\\minimal-binding-idle\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "helper-records/pytest__lsei3vn/minimal-binding-idle/stdout.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\helper-records\\pytest__lsei3vn\\minimal-binding-idle\\stdout.log",
+      "bytes": 1555,
+      "sha256": "29fad65c9761eb687f5191b201bd36fa1d91bc4c01acca0b022ecfe968f138ab"
+    },
+    "runtime-images/v024-support-dark-dpr1/420x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\420x480.png",
+      "bytes": 62724,
+      "sha256": "365c15ec8af898ac27c37f482c5f57342c9ab14433a8686382c085cd13eee0b5"
+    },
+    "runtime-images/v024-support-dark-dpr1/720x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\720x480.png",
+      "bytes": 87775,
+      "sha256": "9b30c1583860fe760a1ef3dc60c8da39868efe1403f753ef97bb0c3eeb7661d8"
+    },
+    "runtime-images/v024-support-dark-dpr1/child-report.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\child-report.json",
+      "bytes": 12362,
+      "sha256": "1b7ccecbe3f4cf00725be2376e0960aa8358f7aac5c6244d024e2073a680f8db"
+    },
+    "runtime-images/v024-support-dark-dpr1/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\process.json",
+      "bytes": 1853,
+      "sha256": "942a9844901137a3194fe58c780a2e661a3a6a636247f892654b0b88bc42ee32"
+    },
+    "runtime-images/v024-support-dark-dpr1/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-dark-dpr1/stdout.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\stdout.log",
+      "bytes": 33,
+      "sha256": "ddfd2d496cdac47a296e728b9974a1b6ee63389cf56425b78224503c6be22d5f"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/420x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\420x480.png",
+      "bytes": 116801,
+      "sha256": "42b3e169d0b3ba9325c91d56d9f4d58c2aa8e3e5c06b437f0575d2d1ee55a56e"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/720x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\720x480.png",
+      "bytes": 156295,
+      "sha256": "7111f83de8a729e8b40d36d22c95fc99548459bee5e266160e05f14da5c91ac9"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/child-report.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\child-report.json",
+      "bytes": 12371,
+      "sha256": "f6483742570d21f5b7fefc5c14f174c6620349aaccd55b9a5ddd3a0338187a34"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\process.json",
+      "bytes": 1861,
+      "sha256": "9a49f24d1384aa5f51f093ca1e67a6744e1cd8680265f2c0fd8add41e16fd462"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/stdout.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\stdout.log",
+      "bytes": 33,
+      "sha256": "ddfd2d496cdac47a296e728b9974a1b6ee63389cf56425b78224503c6be22d5f"
+    },
+    "runtime-images/v024-support-light-dpr1/420x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\420x480.png",
+      "bytes": 62326,
+      "sha256": "8d0e3b35fe327e46111e23f5a8aa8942ae78fc376540af6d976d40fd31dcdf72"
+    },
+    "runtime-images/v024-support-light-dpr1/720x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\720x480.png",
+      "bytes": 87023,
+      "sha256": "719547060cb9ed6117863c8a07930fae665a11a4b3b79a197936d2fe7f181793"
+    },
+    "runtime-images/v024-support-light-dpr1/child-report.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\child-report.json",
+      "bytes": 12509,
+      "sha256": "189dc698462a05108aae022716edf275d5317070898232d6386ab471411e4064"
+    },
+    "runtime-images/v024-support-light-dpr1/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\process.json",
+      "bytes": 1856,
+      "sha256": "c5991961e18ee697e9a6e17b116ee103635a0b802dceaa7def1837d8a2efe9f1"
+    },
+    "runtime-images/v024-support-light-dpr1/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1/stdout.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\stdout.log",
+      "bytes": 33,
+      "sha256": "ddfd2d496cdac47a296e728b9974a1b6ee63389cf56425b78224503c6be22d5f"
+    },
+    "runtime-images/v024-support-light-dpr1.5/420x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\420x480.png",
+      "bytes": 116279,
+      "sha256": "20ea6ef7a2e5b462042ed0af77ee7e642fff726a68c519a12cd6039488ff8975"
+    },
+    "runtime-images/v024-support-light-dpr1.5/720x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\720x480.png",
+      "bytes": 155385,
+      "sha256": "bd4854630d1cbe6e9e5845abc2a2aedcb346925689ca62b45fa97a094da0fa8c"
+    },
+    "runtime-images/v024-support-light-dpr1.5/child-report.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\child-report.json",
+      "bytes": 12517,
+      "sha256": "c69c3210fa74893a576bba57dc9555f20b584d1f9719b4c9adc92cd1a53e46da"
+    },
+    "runtime-images/v024-support-light-dpr1.5/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\process.json",
+      "bytes": 1864,
+      "sha256": "77cc3afa8ac3ecdebfb4eb2c730e3636c171b87f0be6a819203a6cfaeb3afaf7"
+    },
+    "runtime-images/v024-support-light-dpr1.5/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1.5/stdout.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\stdout.log",
+      "bytes": 33,
+      "sha256": "ddfd2d496cdac47a296e728b9974a1b6ee63389cf56425b78224503c6be22d5f"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-01/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-01\\io.jsonl",
+      "bytes": 1274,
+      "sha256": "40d315e3e73a08abc3fb16657ad4853865afaf96d5a56877b7bd2f647a5f1abd"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-01/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-01\\process.json",
+      "bytes": 1250,
+      "sha256": "0a30f8c4f06efb01a4a08985906ef576b08e92b3b084ce9f56dc9d50e73b7096"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-01/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-01\\request.json",
+      "bytes": 861,
+      "sha256": "d75251eeecc00da7224db67d297d1eb149dfe703b77dfbedeafbdf31ac556054"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-01/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-01\\response.json",
+      "bytes": 1186,
+      "sha256": "f173d8ecba531c74c680dba6546d1a1892ba9e2ad0258c24e95d42b9ea667b6b"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-01/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-01\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-01/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-01\\stdin.bin",
+      "bytes": 705,
+      "sha256": "11f7212976316b7e0f45a52ef2f0699cb9aa93f0f01458afbd56b0f5b13240d7"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-01/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-01\\stdout.bin",
+      "bytes": 973,
+      "sha256": "db9bf336971ba917992d582e4710fea4ae74be1733c79510ab7a62d2e17d590e"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-02/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-02\\io.jsonl",
+      "bytes": 1272,
+      "sha256": "08e1db3ff00399758619acac12762725a7c2fbec4b873d0484a018eee67c65de"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-02/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-02\\process.json",
+      "bytes": 1251,
+      "sha256": "b9adac4e093d1b7280a5488aff02f52cc862b8e2a13f77b9ee1463e5ff427fce"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-02/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-02\\request.json",
+      "bytes": 1211,
+      "sha256": "879cd71ba207e81cdc88b85c197a9e4faa187d7ef6c9fe4c0de31bbaf569c6f2"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-02/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-02\\response.json",
+      "bytes": 1462,
+      "sha256": "df184800d60f9891da632417d190e4cfcb24a3f06c777a1654b76883e86f9f7f"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-02/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-02\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-02/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-02\\stdin.bin",
+      "bytes": 989,
+      "sha256": "e3a1e22a24b0cdbd26232ff7b77668e96b6d0db1e5e1b34694825c6f56f35708"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-02/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-02\\stdout.bin",
+      "bytes": 1131,
+      "sha256": "08af312dba8d1d63c78d5bbeba06656c0feaa45bf559b28fb741717475defd88"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-03/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-03\\io.jsonl",
+      "bytes": 1030,
+      "sha256": "1ca3052cc49b10f52dc22bd6725ff650d618a69b6bba0b35ee849a1618de297d"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-03/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-03\\process.json",
+      "bytes": 1122,
+      "sha256": "81ac0d94f266be675c025dbfdd2401bd910314e403a5e69e03f1d445b7dcb70c"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-03/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-03\\request.json",
+      "bytes": 861,
+      "sha256": "88f9a9d4ae99fc691af10f29ef28a859278eee6540e7b13105ccf836960d02a1"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-03/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-03\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-03/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-03\\stdin.bin",
+      "bytes": 705,
+      "sha256": "7b6a265defc5f60bad4152580728bda31790ea8e342439e84381fd3f2c0ee6c8"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-04/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-04\\io.jsonl",
+      "bytes": 1273,
+      "sha256": "f6cebc7a683c3e5dc803d7d0029db3ed289f9355a38616e7dd8abd3c69171f93"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-04/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-04\\process.json",
+      "bytes": 1248,
+      "sha256": "25104d9e88677668c577cb28f2b74020f573112dce4403045f8daeb772a3c04d"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-04/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-04\\request.json",
+      "bytes": 861,
+      "sha256": "16ec10d3712ea1469f88d28709dcc698d547f9f23dcb5c0cd3faa5c40067001a"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-04/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-04\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-04/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-04\\stdin.bin",
+      "bytes": 705,
+      "sha256": "66f1939ad285ec88d7ce66f00ac1cffb85fec1a1bb5c447680055206089e839d"
+    },
+    "runtime-images/v024-support-dark-dpr1/helper-04/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1\\helper-04\\stdout.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-01/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-01\\io.jsonl",
+      "bytes": 1272,
+      "sha256": "8e9fbf6dcfccc8d1f262730b808fadf55c6ee637d79bfeccd8ffa25911eebae2"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-01/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-01\\process.json",
+      "bytes": 1251,
+      "sha256": "66de2315186768d41a54f6cace1a96a37c25290a8fa5d7c32098aee318559f04"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-01/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-01\\request.json",
+      "bytes": 861,
+      "sha256": "9a250b947e3273723c847533e4b332573f03e32021eb6249507bd31a0f2408c7"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-01/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-01\\response.json",
+      "bytes": 1186,
+      "sha256": "fbbdbc65bb1d644d6f07eb2bcf7927bfd546d20b0b734be3cadd366600bd422e"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-01/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-01\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-01/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-01\\stdin.bin",
+      "bytes": 705,
+      "sha256": "59bd7f25a27114ba30b866453a2d99530f8c54fe2f3ee0b519f0fb035cfb3082"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-01/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-01\\stdout.bin",
+      "bytes": 973,
+      "sha256": "8b32c48cd1b64bdb5840e02d2faf64475940b5c44a6ceabb32e5f1dd1bf5d672"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-02/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-02\\io.jsonl",
+      "bytes": 1275,
+      "sha256": "e55fb544e8c92c9c44175931534fcb1cb7929d943e0564fef3b14ebeb7b7cbf0"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-02/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-02\\process.json",
+      "bytes": 1252,
+      "sha256": "5ef4ea9b82a5df0f0dfa565f73d07342b0de15e6d4b41e60af0f99b41e4fba5e"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-02/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-02\\request.json",
+      "bytes": 1211,
+      "sha256": "4491cbdc2cb95515b3e79861fb0d1bd82f29fa4c27637ac2719df836744b6d96"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-02/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-02\\response.json",
+      "bytes": 1462,
+      "sha256": "868499e95ab4b7fa6c97f0191a798d3ffd3c2883e92adae0fd26767964da602e"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-02/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-02\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-02/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-02\\stdin.bin",
+      "bytes": 989,
+      "sha256": "3a6bd8535b75f4401dbe401e4378d985618a23bc03b5ca92ce536a970bf0293b"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-02/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-02\\stdout.bin",
+      "bytes": 1131,
+      "sha256": "c153cbd52c30e11c63741c52319336424efd386fc9daa1e18e2376048b3e5ef5"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-03/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-03\\io.jsonl",
+      "bytes": 1273,
+      "sha256": "0dfdb5d0d17aeef9fd56edbda2954a81a2e1f756ac4e09579ad830073ff5f7cf"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-03/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-03\\process.json",
+      "bytes": 1250,
+      "sha256": "db366eeba5431ebdf36e31c68326d9a2d92613e7dcdeecc1563cc7c47452b654"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-03/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-03\\request.json",
+      "bytes": 861,
+      "sha256": "4f42eb9364fcc7c72aae2ff2ba2c08b07bc01067f0a56aa9f42897a79b19f4f5"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-03/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-03\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-03/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-03\\stdin.bin",
+      "bytes": 705,
+      "sha256": "2d8e245aebed1d79784603d3876a116eeaec84ec7faeac8a534c4699cb436ee1"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-03/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-03\\stdout.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-04/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-04\\io.jsonl",
+      "bytes": 1030,
+      "sha256": "f623ad62ae3b9256363a19c70fd1c4de25ce6490807322c94fe661fd676d617a"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-04/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-04\\process.json",
+      "bytes": 1126,
+      "sha256": "e4a31dcf868504515439919e2bde7c41a4ae1956725014f617ad783610538dd3"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-04/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-04\\request.json",
+      "bytes": 861,
+      "sha256": "b664e9463fabbe056bd8ba2c7f84b92b9dec18501437d85ef4517e7ab886988c"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-04/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-04\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-dark-dpr1.5/helper-04/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-dark-dpr1.5\\helper-04\\stdin.bin",
+      "bytes": 705,
+      "sha256": "b4601e42eaeee24dd975a00e529ca0098918c97c6123448ef37c4757fd13d123"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-01/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-01\\io.jsonl",
+      "bytes": 1272,
+      "sha256": "f294f6d50e2568201b072027dc17ef42caabd6170e4706681491db5c3708a892"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-01/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-01\\process.json",
+      "bytes": 1251,
+      "sha256": "3deb045667436fb13a2147e4146a93e0f25088039b4dfdcfb554cc4e4d6ec87c"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-01/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-01\\request.json",
+      "bytes": 861,
+      "sha256": "1db00e5662e713f3e300bd16261102c5fc1d11543f79150eee9752f57e27a221"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-01/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-01\\response.json",
+      "bytes": 1186,
+      "sha256": "aaf23622e6fea260a32300549f5f0e40f8a1aa5ba547cd0e56a1fb0df2d6f106"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-01/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-01\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-01/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-01\\stdin.bin",
+      "bytes": 705,
+      "sha256": "634ef5dac78418a9f83abfa61c821705fb72c0c0c4ba07b3b11cd64654963be3"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-01/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-01\\stdout.bin",
+      "bytes": 973,
+      "sha256": "9a0675b47411e4f96141f2a3b38e5a4a37467e8d8607514ac9caac3d9106f0e5"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-02/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-02\\io.jsonl",
+      "bytes": 1276,
+      "sha256": "554b9b1ed95d968a1d2873132ab4065c30884c68460f7c30bfcea28e2eb339b3"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-02/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-02\\process.json",
+      "bytes": 1252,
+      "sha256": "676d4b875a75a5fd3c27ee6b6b1661e067daf0eaeeb9f9d0f4b99081ef0bf514"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-02/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-02\\request.json",
+      "bytes": 1211,
+      "sha256": "470571768389cbd1fc3c6b8e1700a59eef8dc37d7a67a8bec5ee07569b546d29"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-02/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-02\\response.json",
+      "bytes": 1462,
+      "sha256": "dae42684cad5b73586ba583ac1ca93c43a0b0acb4b3b3be108719ffba21e33c7"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-02/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-02\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-02/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-02\\stdin.bin",
+      "bytes": 989,
+      "sha256": "7e192ea0e3c04d3a8121486b23cb690585ea7c7c24f15e3ca2ea19f6cc19bf11"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-02/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-02\\stdout.bin",
+      "bytes": 1131,
+      "sha256": "e74ff4faeaac2f4a4cbebae9d4edc87b14f8639eda341d077f59a6b2e3076c05"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-03/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-03\\io.jsonl",
+      "bytes": 1273,
+      "sha256": "eae6d77c28a310eaf2c5ac33438ab716707cb8a52d91dc89017c46810eeb435e"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-03/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-03\\process.json",
+      "bytes": 1249,
+      "sha256": "6bfbb5950c5b7be0fde2d31e62553fb5739c3b701d05dffe40e7a90e1ddd2dbc"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-03/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-03\\request.json",
+      "bytes": 861,
+      "sha256": "9caddd2f649e36721addd1ce55441dfe774f54baa54a9ad27e7b2c23982991ad"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-03/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-03\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-03/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-03\\stdin.bin",
+      "bytes": 705,
+      "sha256": "76e881b2b31b1d1b25de74b802e928e6e987d00fafc7c0506146d2e7ea15b2e0"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-03/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-03\\stdout.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-04/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-04\\io.jsonl",
+      "bytes": 1270,
+      "sha256": "8ffd77421be145c5557797adc0dc5bb8dd58779fcc1bfdd67e6b55e93840f0b0"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-04/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-04\\process.json",
+      "bytes": 1249,
+      "sha256": "5e0304d2abd3ad32da77eff75ca29668e4662d3b8e9879ffd97564ed9a976a26"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-04/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-04\\request.json",
+      "bytes": 861,
+      "sha256": "58096185b599406932fae319d040e2b3cd52add29bca7cae4b7b12a4a1bfda4f"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-04/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-04\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-04/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-04\\stdin.bin",
+      "bytes": 705,
+      "sha256": "9d598667307b032c4f4387f06c79b39bdb59246be373e35ea516708647ea4512"
+    },
+    "runtime-images/v024-support-light-dpr1/helper-04/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1\\helper-04\\stdout.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-01/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-01\\io.jsonl",
+      "bytes": 1271,
+      "sha256": "59004b48f3f3fd19c5aec91e6a9010bd6511a3136bb4fbee85014e3bc24d69cd"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-01/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-01\\process.json",
+      "bytes": 1253,
+      "sha256": "6b45fd9cc0fb5c3be2e80174976b404ef9851a0fd340e2968cfe86436a4c5214"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-01/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-01\\request.json",
+      "bytes": 861,
+      "sha256": "0b0d8a161d511267fa3b481d221286547459ed5b2f0e51b32302e5691c721261"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-01/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-01\\response.json",
+      "bytes": 1186,
+      "sha256": "b6c512a2b2043ab3e9d79306c96f9fcb0bd8af466ba8ce293b961d7e63bff916"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-01/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-01\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-01/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-01\\stdin.bin",
+      "bytes": 705,
+      "sha256": "774e79b3777afd673aef10992bd077865543b1c918a466ef071628c1a9ba70c6"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-01/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-01\\stdout.bin",
+      "bytes": 973,
+      "sha256": "a6fa5790adf6570d2f232942c1c2719d85a847701aa5cd03540281c8907ab23c"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-02/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-02\\io.jsonl",
+      "bytes": 1276,
+      "sha256": "284cebe27a9c2dfb43be2e16f3fd376846b7ae957a4a6d527beddcb1e22690c1"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-02/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-02\\process.json",
+      "bytes": 1254,
+      "sha256": "ded6e2d89e85f1ac10fde1f80bb7f3bc07c8f1bddd0ff61cd2a5b8e2fa0361d5"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-02/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-02\\request.json",
+      "bytes": 1211,
+      "sha256": "7b1fc5dcffa1dc1e255c8d710e61121e338351f991a2126fe10def14e24bf8a8"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-02/response.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-02\\response.json",
+      "bytes": 1462,
+      "sha256": "f678a0b8d2c7057c29c68de59a229ab49e7143261653c86dcb24d8b195cab1f8"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-02/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-02\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-02/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-02\\stdin.bin",
+      "bytes": 989,
+      "sha256": "f24020a5c91815347e7d60afef44a6b7d4100a335e1a368dc6634c910360bbfd"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-02/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-02\\stdout.bin",
+      "bytes": 1131,
+      "sha256": "445d7775be072fe0b487d594b00a3bf0a145e2b51a8c73238fb1cf1b9eea43fd"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-03/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-03\\io.jsonl",
+      "bytes": 1272,
+      "sha256": "26acf35899897ee3a1bebad0704a0d468bbea271b9058788c633411648de7ffb"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-03/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-03\\process.json",
+      "bytes": 1251,
+      "sha256": "14718f4c38ed5fb43b71490f23d7d07b111b4e400d5164a4910018cfeaf325ee"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-03/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-03\\request.json",
+      "bytes": 861,
+      "sha256": "88dbcbb8974ab333f053ae7e656deaa21a103422b2fcefdd80edda2b1a089c66"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-03/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-03\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-03/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-03\\stdin.bin",
+      "bytes": 705,
+      "sha256": "73640e79e5e4349f9f85684c5605f104d50f094c0f72ca0d1eac99cc99cef0a4"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-03/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-03\\stdout.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-04/io.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-04\\io.jsonl",
+      "bytes": 1271,
+      "sha256": "08c8bf85ba8d33f6a024bf62c66552b5850aa49b8b10ad5d26fcb3bbf5a52006"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-04/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-04\\process.json",
+      "bytes": 1250,
+      "sha256": "64de11186ebc8f43b8c8f53ef6965a07e35b5ed6aa675a99c4b9288d977b9918"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-04/request.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-04\\request.json",
+      "bytes": 861,
+      "sha256": "c7fea3b51b5499af40e7a477ba5b3c2c9176f925321e8040cff29a0a9c617fa8"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-04/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-04\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-04/stdin.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-04\\stdin.bin",
+      "bytes": 705,
+      "sha256": "e3c5b8bb45e666a780c08ff7f91804203430d4dd6fc0126d950ea28be8eb1034"
+    },
+    "runtime-images/v024-support-light-dpr1.5/helper-04/stdout.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-images\\v024-support-light-dpr1.5\\helper-04\\stdout.bin",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-v020/v021-actual-v013-rollback/current-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-actual-v013-rollback\\current-before.json",
+      "bytes": 1576,
+      "sha256": "dd0a970c0e6d3cdb499fdae749a199e91dd54f2cfffe2c7916ece862ef41773c"
+    },
+    "runtime-v020/v021-actual-v013-rollback/file-checks.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-actual-v013-rollback\\file-checks.json",
+      "bytes": 1083,
+      "sha256": "4b2cabce77b7e3d98d7daf4e1575c3aaeca944527d00cd54930997135163048e"
+    },
+    "runtime-v020/v021-actual-v013-rollback/old-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-actual-v013-rollback\\old-after.json",
+      "bytes": 1014,
+      "sha256": "d33c950d4f635640dcec4a9d27e28ec733d4ba491a09bb06dffd4a34adb306dd"
+    },
+    "runtime-v020/v021-actual-v013-rollback/old-gui-result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v021-actual-v013-rollback\\old-gui-result.json",
+      "bytes": 1708,
+      "sha256": "e9c9c1efd6a206bc50ead41b4154621787c7b79f230a6e01ead6f68c759eef23"
+    },
+    "runtime-v020/v022-running-original-member-removed/result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v022-running-original-member-removed\\result.json",
+      "bytes": 327,
+      "sha256": "b836161fd3f59aaf12ce40d0a169eed8457afd538d3379c2d79a97f87083763a"
+    },
+    "runtime-v020/v022-subscription-save-retry-restart/result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v022-subscription-save-retry-restart\\result.json",
+      "bytes": 741,
+      "sha256": "258d03121456c36571c59dfe3e7dca0191fcba10e70222d97969543c8807cfd1"
+    },
+    "runtime-v020/v014-task-producer/001/snapshot-000001.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\001\\snapshot-000001.legacy.json",
+      "bytes": 10722,
+      "sha256": "7964b2926dee8abc9e4efa89a8bafcfe7e39f98eef9bfb80cd57ae4fd3c34ef3"
+    },
+    "runtime-v020/v014-task-producer/001/snapshot-000001.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\001\\snapshot-000001.manifest.json",
+      "bytes": 936,
+      "sha256": "f14f24ba2034f731d5c5f90c06e05ac5bcc50a947e11bf4b6d2754a16543b274"
+    },
+    "runtime-v020/v014-task-producer/001/snapshot-000001.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\001\\snapshot-000001.raw.json",
+      "bytes": 10722,
+      "sha256": "7964b2926dee8abc9e4efa89a8bafcfe7e39f98eef9bfb80cd57ae4fd3c34ef3"
+    },
+    "runtime-v020/v014-task-producer/001/snapshot-000002.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\001\\snapshot-000002.legacy.json",
+      "bytes": 15886,
+      "sha256": "48c16481f2fb756f734eaae7ff7cc6cd0f9d511dc258a97ddc82880f72b04b3f"
+    },
+    "runtime-v020/v014-task-producer/001/snapshot-000002.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\001\\snapshot-000002.manifest.json",
+      "bytes": 953,
+      "sha256": "7ef0355e92841fabecf0fdb1dac6c5fe3c7feb56f9dd0988e0c8f88e0e7ce536"
+    },
+    "runtime-v020/v014-task-producer/001/snapshot-000002.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\001\\snapshot-000002.raw.json",
+      "bytes": 17693,
+      "sha256": "f3be4962adb6e9225f6482c9eeb98b2e9c7b211ef3f262f5e48c3b7a66fd3551"
+    },
+    "runtime-v020/v014-task-producer/001/snapshot-000003.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\001\\snapshot-000003.legacy.json",
+      "bytes": 16633,
+      "sha256": "bb6ec09731e2b53df617f2798616ef4214faf212036296ce56fd996bcef7af1c"
+    },
+    "runtime-v020/v014-task-producer/001/snapshot-000003.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\001\\snapshot-000003.manifest.json",
+      "bytes": 983,
+      "sha256": "38432a4f2b18f0449ab7c4a60e761bf6573f37062d285be5463dd0574b07be60"
+    },
+    "runtime-v020/v014-task-producer/001/snapshot-000003.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\001\\snapshot-000003.raw.json",
+      "bytes": 24005,
+      "sha256": "e3cf57b541ad0700f8caa398b338b0660ac783b4dcd7c4f7e90ce6686574b1dd"
+    },
+    "runtime-v020/v014-task-producer/001/snapshot-000004.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\001\\snapshot-000004.legacy.json",
+      "bytes": 16633,
+      "sha256": "bb6ec09731e2b53df617f2798616ef4214faf212036296ce56fd996bcef7af1c"
+    },
+    "runtime-v020/v014-task-producer/001/snapshot-000004.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\001\\snapshot-000004.manifest.json",
+      "bytes": 983,
+      "sha256": "5cdf47eec6fb5ccc20adc3e8b9f6b3c2b2f863f1a6444a38e2b1ed95ba635328"
+    },
+    "runtime-v020/v014-task-producer/001/snapshot-000004.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\001\\snapshot-000004.raw.json",
+      "bytes": 24005,
+      "sha256": "e3cf57b541ad0700f8caa398b338b0660ac783b4dcd7c4f7e90ce6686574b1dd"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000001.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000001.legacy.json",
+      "bytes": 19127,
+      "sha256": "772369083ccdae6bea98785336d52930852352bea01fd7161ef3a096f85edb59"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000001.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000001.manifest.json",
+      "bytes": 937,
+      "sha256": "c794e1575e303eaee394a4006ddba8078ca6a69c539105d8ccbab18e9d12067b"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000001.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000001.raw.json",
+      "bytes": 19127,
+      "sha256": "772369083ccdae6bea98785336d52930852352bea01fd7161ef3a096f85edb59"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000002.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000002.legacy.json",
+      "bytes": 19404,
+      "sha256": "819b053cccee62a11bfadd655effd1adcbbacd24cfb2123b73b7e4238037aeb4"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000002.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000002.manifest.json",
+      "bytes": 947,
+      "sha256": "a141c595eb1696b9e299d6e6689e3efe99b7d5f609176b5036fa351321b227fe"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000002.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000002.raw.json",
+      "bytes": 21409,
+      "sha256": "73cb82e2dd4b84dd920c8a2126580b5042d4ba6d0023d21564aa6f342aab1766"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000003.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000003.legacy.json",
+      "bytes": 19609,
+      "sha256": "6f2ad5f75737e60eb098f60669fb85123043f292641e6167caa369ade654f824"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000003.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000003.manifest.json",
+      "bytes": 955,
+      "sha256": "91a667445a14ae2eee4bb2f183f5b3f0484bc034a74248869a830fee90e82a36"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000003.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000003.raw.json",
+      "bytes": 22515,
+      "sha256": "5892f5f3f77d249e595366c16f23589c3ca2d99f32a154dd9a869660738ed6d7"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000004.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000004.legacy.json",
+      "bytes": 20891,
+      "sha256": "af251a37d34f8ab0b3e64754b1758eb0b0f16b7ea43cc33306d74844bba2bca2"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000004.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000004.manifest.json",
+      "bytes": 955,
+      "sha256": "0c9a7b7082978168871b80bf77d1357aeaa822bb40683a87349a71c80db0044d"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000004.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000004.raw.json",
+      "bytes": 23797,
+      "sha256": "88e165c9374b9c1eb3cb8d4d2eb0164df92904fa9922dba08fd6b276cae0db70"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000005.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000005.legacy.json",
+      "bytes": 22732,
+      "sha256": "6a0c6df2e319643f45ee5610265e5354e6a8d5403130beb91064f06c742d238b"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000005.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000005.manifest.json",
+      "bytes": 963,
+      "sha256": "2f2e6269a1e401aa60de2a0a3ff689fe4afa4aa0fb0351c2244f3bb8346be121"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000005.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000005.raw.json",
+      "bytes": 26117,
+      "sha256": "6ec9728d858a2a9a01f451abea2413fb2e84ed38da39ac5b7f11bac0a43c4210"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000006.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000006.legacy.json",
+      "bytes": 25001,
+      "sha256": "813944ef6a20d47092ccb57d1cca2f16214b3d982a87cc475bd2d79c5d42ab99"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000006.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000006.manifest.json",
+      "bytes": 971,
+      "sha256": "6406912cab05f848c1c71c0c737b628e19c5a6c5fad1ff822915f0a251eafbcd"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000006.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000006.raw.json",
+      "bytes": 30630,
+      "sha256": "c33b66588ebac2d2a9a04b5373e7898d27e95394f1f47df1ec35af89af5fc851"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000007.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000007.legacy.json",
+      "bytes": 25382,
+      "sha256": "36bd9b8bc9beeaba00155e81eb6af476ce2bfc07bd6f9a72b688a9137a89c431"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000007.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000007.manifest.json",
+      "bytes": 979,
+      "sha256": "4c93cc4ba74140316476387dedc7ad538cb85b35cea2123dd543e3089c4db955"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000007.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000007.raw.json",
+      "bytes": 31474,
+      "sha256": "bfee876f59e3454970a28d4281d942f070d9d4fa102f3b306f7122bbe3e4997e"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000008.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000008.legacy.json",
+      "bytes": 27060,
+      "sha256": "affebb0cbcb9e080bfec02ae8af238057ce6f7ca96042eadb991999a695151ac"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000008.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000008.manifest.json",
+      "bytes": 979,
+      "sha256": "75f3c9acf809413789c2ae4e9d8f8f6ce148849f5008348ebcb8be077813bc8e"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000008.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000008.raw.json",
+      "bytes": 33152,
+      "sha256": "d44872759a57f1224327744a891a8873df1ab7c7196f44d6d275eab7b0b79f6e"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000009.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000009.legacy.json",
+      "bytes": 27457,
+      "sha256": "f745dcd0b1747a396626b15528a86654f7dbcec0b247dc928f72cace34c03aae"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000009.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000009.manifest.json",
+      "bytes": 987,
+      "sha256": "aaf7983d51b355ad98faf601b26eab3e67f28b82934fa08b74903afac9be0a8e"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000009.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000009.raw.json",
+      "bytes": 34018,
+      "sha256": "21eca546a76f0878aee994585a0793ff1e8dcf7d6d48aca160ff16bf80fdf2ab"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000010.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000010.legacy.json",
+      "bytes": 30284,
+      "sha256": "1a53fed1149fa419f23df34e44ee22adf7a9a9a81f6ae4780ad8b54be722516f"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000010.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000010.manifest.json",
+      "bytes": 988,
+      "sha256": "cd15a8d4f0f6aa545c35460bd278320d7c8a15df8cee12c3c28e4c538f7e3d0c"
+    },
+    "runtime-v020/v014-task-producer/002/snapshot-000010.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\002\\snapshot-000010.raw.json",
+      "bytes": 36845,
+      "sha256": "24a20298d5651bc580d919cb70b8c7635a77b0a3afce2eba82c838b09623a093"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000001.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000001.legacy.json",
+      "bytes": 31815,
+      "sha256": "b8e228123eb5a22729afca1c78908532ed6c65332775166b75d78611dbd25ed9"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000001.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000001.manifest.json",
+      "bytes": 937,
+      "sha256": "1acc802be13bbc41b8982cdcc55fb4c9001d738ea777d31fe4269403a22119a2"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000001.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000001.raw.json",
+      "bytes": 31815,
+      "sha256": "b8e228123eb5a22729afca1c78908532ed6c65332775166b75d78611dbd25ed9"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000002.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000002.legacy.json",
+      "bytes": 32587,
+      "sha256": "e363014125ad3f2a4208203ead9a681376cc9e23efc6b1754bcb3b83b461a667"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000002.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000002.manifest.json",
+      "bytes": 947,
+      "sha256": "7dc999a4b8e364b7e50786090522a2834fd9516ba072b4ceb8e08497a225ceea"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000002.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000002.raw.json",
+      "bytes": 34492,
+      "sha256": "353acefbdbe6168710aa77aef49e0249617580e8c143400b3a606d5f0f1420da"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000003.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000003.legacy.json",
+      "bytes": 33016,
+      "sha256": "4cb3ea9121780f9c2c32932f189a045218e795781f654c7ebcc9ff06686f877a"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000003.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000003.manifest.json",
+      "bytes": 955,
+      "sha256": "bf8cdc51edc2bce65711dd173c1d97b2ece43beb9f4be79a2eb9dbebe611fbf7"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000003.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000003.raw.json",
+      "bytes": 36431,
+      "sha256": "8aca57b12bcc69b0eb13d6043347170dcbd57a837fc932578f5ac734ca6c091d"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000004.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000004.legacy.json",
+      "bytes": 33303,
+      "sha256": "a52d38eef59e568d3e3b200522a5b7b1da1b3e9e32f04331592b7a3893df323b"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000004.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000004.manifest.json",
+      "bytes": 963,
+      "sha256": "a92a73635ced9b7d727b69618a28149f4efc35426973fa9f861c2a16a4a5254d"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000004.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000004.raw.json",
+      "bytes": 37181,
+      "sha256": "835d663f49dcc99304fd2b73998cfaa01d7efc38499aec51070d44a1db697ef7"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000005.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000005.legacy.json",
+      "bytes": 33242,
+      "sha256": "07bc155946cccc5be92d6d08defa92f07f185aa08f94f75c5d25e6d3af340b7e"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000005.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000005.manifest.json",
+      "bytes": 963,
+      "sha256": "cb001f6a6a90bba8eaccf4a0a5cef343d970209c8e27cf83e0e8a6a697b5dcf1"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000005.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000005.raw.json",
+      "bytes": 38141,
+      "sha256": "c957dde785ebf708bf67b4e75a6a5cf8a749625924e8a0759a94c6392daa32a1"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000006.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000006.legacy.json",
+      "bytes": 40764,
+      "sha256": "97b967712db010991fc7a067e95af2584d80b8991407ef12240107ff43f2ff8d"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000006.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000006.manifest.json",
+      "bytes": 971,
+      "sha256": "805ac2973ca42c78b05a2e2cf454066313ea9510f7233df6ce26ca75e4a4dcb4"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000006.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000006.raw.json",
+      "bytes": 46141,
+      "sha256": "7890abe97e30cbb5fb14d215f2569de407e06134bdabb52816a565461f927a88"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000007.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000007.legacy.json",
+      "bytes": 38903,
+      "sha256": "cfcc576db2d66e4db3fbadce6fc76e9605aae9ac0b948c1d3fe3b135dcf89a76"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000007.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000007.manifest.json",
+      "bytes": 1011,
+      "sha256": "15cb83ea323daa9780ec47015d8c8fcc0c7d1ed6a3b96e599b3f4d268dfa8d23"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000007.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000007.raw.json",
+      "bytes": 53488,
+      "sha256": "7a7793fbf6fe9b4409f7232b6dffda4655c5aeb71672650d265d193a887a3051"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000008.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000008.legacy.json",
+      "bytes": 39011,
+      "sha256": "bccb95599ed7c68e8ccb74dcd4ba66c06b6fd5e5b1d0b333e5534e7d86f516f1"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000008.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000008.manifest.json",
+      "bytes": 1011,
+      "sha256": "8bf4a3125bce4ff4b00b33a449babb06faef4a220aaf8834c2a4c446e1fd9832"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000008.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000008.raw.json",
+      "bytes": 53596,
+      "sha256": "63443f805e9f3d7c9ac0ace32dd96c217571dc8364f6608200a3ce46ea5de3f7"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000009.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000009.legacy.json",
+      "bytes": 39210,
+      "sha256": "4b908a8b3b27100e3737c34f44613fde35cbe3c235856ef3568fb48946ba89b1"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000009.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000009.manifest.json",
+      "bytes": 1019,
+      "sha256": "d6b72c2028c7969c49dfb9e71c50c757f326a9de91e5bff4eeb9adde2ddeed8e"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000009.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000009.raw.json",
+      "bytes": 54720,
+      "sha256": "ad491687f94f1a2719cf58a5b283f49dc6912e2d2eaca217dfbec51c624cdec0"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000010.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000010.legacy.json",
+      "bytes": 39210,
+      "sha256": "4b908a8b3b27100e3737c34f44613fde35cbe3c235856ef3568fb48946ba89b1"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000010.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000010.manifest.json",
+      "bytes": 1020,
+      "sha256": "0309e7f51e414b89fa23a588c5726c71f371b9228a6a2424959a6d4530727b00"
+    },
+    "runtime-v020/v014-task-producer/003/snapshot-000010.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v014-task-producer\\003\\snapshot-000010.raw.json",
+      "bytes": 54720,
+      "sha256": "ad491687f94f1a2719cf58a5b283f49dc6912e2d2eaca217dfbec51c624cdec0"
+    },
+    "runtime-v020/v016-task-producer/001/snapshot-000001.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\001\\snapshot-000001.legacy.json",
+      "bytes": 9363,
+      "sha256": "5b8d4272976827d9c7f35078f897968eb6b81a01f4cc23929fc9fa1fe1b7a010"
+    },
+    "runtime-v020/v016-task-producer/001/snapshot-000001.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\001\\snapshot-000001.manifest.json",
+      "bytes": 934,
+      "sha256": "096a2aa33987dbd6046bc2f3beb19500cfac063a7b0a97223396e3aec6a27e9e"
+    },
+    "runtime-v020/v016-task-producer/001/snapshot-000001.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\001\\snapshot-000001.raw.json",
+      "bytes": 9363,
+      "sha256": "5b8d4272976827d9c7f35078f897968eb6b81a01f4cc23929fc9fa1fe1b7a010"
+    },
+    "runtime-v020/v016-task-producer/001/snapshot-000002.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\001\\snapshot-000002.legacy.json",
+      "bytes": 9363,
+      "sha256": "5b8d4272976827d9c7f35078f897968eb6b81a01f4cc23929fc9fa1fe1b7a010"
+    },
+    "runtime-v020/v016-task-producer/001/snapshot-000002.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\001\\snapshot-000002.manifest.json",
+      "bytes": 934,
+      "sha256": "2e3bd89888ddca023c1c216c8e8c96c43c3c12f7faea1a1dc78fbb979cd9830e"
+    },
+    "runtime-v020/v016-task-producer/001/snapshot-000002.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\001\\snapshot-000002.raw.json",
+      "bytes": 9363,
+      "sha256": "5b8d4272976827d9c7f35078f897968eb6b81a01f4cc23929fc9fa1fe1b7a010"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000001.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000001.legacy.json",
+      "bytes": 9363,
+      "sha256": "5b8d4272976827d9c7f35078f897968eb6b81a01f4cc23929fc9fa1fe1b7a010"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000001.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000001.manifest.json",
+      "bytes": 934,
+      "sha256": "74b749bcad95df8c5858aad4535dda5c76ad0dfe99091964ae0a3cfa5b1c7da0"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000001.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000001.raw.json",
+      "bytes": 9363,
+      "sha256": "5b8d4272976827d9c7f35078f897968eb6b81a01f4cc23929fc9fa1fe1b7a010"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000002.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000002.legacy.json",
+      "bytes": 10806,
+      "sha256": "4cfb0a2110a6fa5e90f64168e7f8fe9905ebdecb4b90742e46af6732965c3e42"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000002.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000002.manifest.json",
+      "bytes": 945,
+      "sha256": "54037799413607e8ddbe5a6a38073d3f39bbc5aca9481cc2f114ae0676f60a62"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000002.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000002.raw.json",
+      "bytes": 12004,
+      "sha256": "3818d502d9648e5622c89f4922021e08d36ef55ec27a94f34c51d8ac8e6ea4b4"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000003.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000003.legacy.json",
+      "bytes": 13571,
+      "sha256": "f3e6f029e2336aee2bf51f5f4db96a6c0ad53fdb607fa8fa96d27d429b374f12"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000003.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000003.manifest.json",
+      "bytes": 960,
+      "sha256": "bf2d8cb424eca6ffb56ec3f3ceed2b8e1806853abf37fe7531e903b6484b6e2e"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000003.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000003.raw.json",
+      "bytes": 18792,
+      "sha256": "da4b5f8bbf7a5b431a2cdff1ba09debe91d4ab46817792a4d3296dc95106c4bf"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000004.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000004.legacy.json",
+      "bytes": 14928,
+      "sha256": "8bdb5ee32c48851c2f0f6db87afe01587a41f0b46270b21d187305fbf8d9fa76"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000004.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000004.manifest.json",
+      "bytes": 967,
+      "sha256": "0c0b041758d2eb1c9b8bfc88aa1eb013e2a17697c14dca54824a418f55a60cb0"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000004.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000004.raw.json",
+      "bytes": 23224,
+      "sha256": "ed5999fd8d5b4fbe71914a1ec48ecb85fb7b09562c9018d41083580165a57587"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000005.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000005.legacy.json",
+      "bytes": 16342,
+      "sha256": "48041339a6e59202222e5a176a02221b61d8fca2fb2519527c45118857057aed"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000005.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000005.manifest.json",
+      "bytes": 967,
+      "sha256": "3f504c616baaeeb4c7db0332f3544298cb2fd48016b95d4cc39a1f544b9697dc"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000005.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000005.raw.json",
+      "bytes": 24638,
+      "sha256": "8bfcf39b08e02f7873c37cda4fc590512f3a5d343fe0a872b2271bdf65969370"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000006.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000006.legacy.json",
+      "bytes": 16342,
+      "sha256": "48041339a6e59202222e5a176a02221b61d8fca2fb2519527c45118857057aed"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000006.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000006.manifest.json",
+      "bytes": 967,
+      "sha256": "51dd84d6e44e617af473128d7d7d7292cc28a1ac06c342bfab9d75782c58a868"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000006.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000006.raw.json",
+      "bytes": 24638,
+      "sha256": "8bfcf39b08e02f7873c37cda4fc590512f3a5d343fe0a872b2271bdf65969370"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000007.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000007.legacy.json",
+      "bytes": 16342,
+      "sha256": "48041339a6e59202222e5a176a02221b61d8fca2fb2519527c45118857057aed"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000007.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000007.manifest.json",
+      "bytes": 967,
+      "sha256": "43cbd2bd4689457113bd83cc835b255e213aa81bfe65007afe9a46db4685e3db"
+    },
+    "runtime-v020/v016-task-producer/002/snapshot-000007.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\002\\snapshot-000007.raw.json",
+      "bytes": 24638,
+      "sha256": "8bfcf39b08e02f7873c37cda4fc590512f3a5d343fe0a872b2271bdf65969370"
+    },
+    "runtime-v020/v016-task-producer/003/snapshot-000001.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\003\\snapshot-000001.legacy.json",
+      "bytes": 16342,
+      "sha256": "48041339a6e59202222e5a176a02221b61d8fca2fb2519527c45118857057aed"
+    },
+    "runtime-v020/v016-task-producer/003/snapshot-000001.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\003\\snapshot-000001.manifest.json",
+      "bytes": 937,
+      "sha256": "8cff1e97661db199ac7a9ed79ba3d6635208a618d5c5e9b9d9de62360782c743"
+    },
+    "runtime-v020/v016-task-producer/003/snapshot-000001.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\003\\snapshot-000001.raw.json",
+      "bytes": 16342,
+      "sha256": "48041339a6e59202222e5a176a02221b61d8fca2fb2519527c45118857057aed"
+    },
+    "runtime-v020/v016-task-producer/003/snapshot-000002.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\003\\snapshot-000002.legacy.json",
+      "bytes": 16342,
+      "sha256": "48041339a6e59202222e5a176a02221b61d8fca2fb2519527c45118857057aed"
+    },
+    "runtime-v020/v016-task-producer/003/snapshot-000002.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\003\\snapshot-000002.manifest.json",
+      "bytes": 937,
+      "sha256": "7aeae939cf6cb5febb84ebafa9f427a812f0a80972b57d149239a9e90c57b5b8"
+    },
+    "runtime-v020/v016-task-producer/003/snapshot-000002.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\003\\snapshot-000002.raw.json",
+      "bytes": 16342,
+      "sha256": "48041339a6e59202222e5a176a02221b61d8fca2fb2519527c45118857057aed"
+    },
+    "runtime-v020/v016-task-producer/004/snapshot-000001.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\004\\snapshot-000001.legacy.json",
+      "bytes": 20681,
+      "sha256": "36aba6af1d7f9b2fae5a9c83b5ad243d99d869c3780f59d8217db9fe66e73a56"
+    },
+    "runtime-v020/v016-task-producer/004/snapshot-000001.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\004\\snapshot-000001.manifest.json",
+      "bytes": 937,
+      "sha256": "1d1d56d27e77f8d849043a1795e475ef2d1d5c3a8e67ab5dde8a06eb8fe34fbe"
+    },
+    "runtime-v020/v016-task-producer/004/snapshot-000001.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\004\\snapshot-000001.raw.json",
+      "bytes": 20681,
+      "sha256": "36aba6af1d7f9b2fae5a9c83b5ad243d99d869c3780f59d8217db9fe66e73a56"
+    },
+    "runtime-v020/v016-task-producer/004/snapshot-000002.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\004\\snapshot-000002.legacy.json",
+      "bytes": 24726,
+      "sha256": "6a6a9f35c97be3419c7f3e0a283a77ba9c7501427c46ae83da7347d958d40a8c"
+    },
+    "runtime-v020/v016-task-producer/004/snapshot-000002.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\004\\snapshot-000002.manifest.json",
+      "bytes": 955,
+      "sha256": "12c6891d2b814c96ebd78c22b23f219cd0f52bd3a832d5d07ba27e1b9887d4f1"
+    },
+    "runtime-v020/v016-task-producer/004/snapshot-000002.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\004\\snapshot-000002.raw.json",
+      "bytes": 28775,
+      "sha256": "fe9102c5ab0e55b6dd9ae4ca9c118467a7c45a0b300b9e2684e866315bdf7ed7"
+    },
+    "runtime-v020/v016-task-producer/004/snapshot-000003.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\004\\snapshot-000003.legacy.json",
+      "bytes": 20682,
+      "sha256": "db1122b7b89a69a63ffb7e99dd119dee22a5ac94b99e0e42a719c51420bcd340"
+    },
+    "runtime-v020/v016-task-producer/004/snapshot-000003.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\004\\snapshot-000003.manifest.json",
+      "bytes": 963,
+      "sha256": "e7b72c0a6796c3a5a6acff8b33422572cfd451dd949ece73e4056f3087606c39"
+    },
+    "runtime-v020/v016-task-producer/004/snapshot-000003.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\004\\snapshot-000003.raw.json",
+      "bytes": 27851,
+      "sha256": "a4a1223fd566e0cf37986c85ac9f436315f5f53ebb05bec5bc417ffa5878aee1"
+    },
+    "runtime-v020/v016-task-producer/004/snapshot-000004.legacy.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\004\\snapshot-000004.legacy.json",
+      "bytes": 20682,
+      "sha256": "db1122b7b89a69a63ffb7e99dd119dee22a5ac94b99e0e42a719c51420bcd340"
+    },
+    "runtime-v020/v016-task-producer/004/snapshot-000004.manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\004\\snapshot-000004.manifest.json",
+      "bytes": 963,
+      "sha256": "00b68b41c4d3e55f4c7bd17190ad844c0c7196aa625bf2cdc20627030d516afd"
+    },
+    "runtime-v020/v016-task-producer/004/snapshot-000004.raw.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v020\\v016-task-producer\\004\\snapshot-000004.raw.json",
+      "bytes": 27851,
+      "sha256": "a4a1223fd566e0cf37986c85ac9f436315f5f53ebb05bec5bc417ffa5878aee1"
+    },
+    "runtime-v023/v023-library-dark-dpr1/420x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1\\420x480.png",
+      "bytes": 73203,
+      "sha256": "488c41e7cb70f719f0ea21ab343f10378f9184253ea5aa4653a3d4d29a92c140"
+    },
+    "runtime-v023/v023-library-dark-dpr1/720x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1\\720x480.png",
+      "bytes": 89253,
+      "sha256": "2e24fd8ca033801db2bf534a28036fc92e0d99a66c99ffb89c35d7020348e2bc"
+    },
+    "runtime-v023/v023-library-dark-dpr1/child-report.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1\\child-report.json",
+      "bytes": 23664,
+      "sha256": "26da9e899ff2f9c6983fbc399843b6a2683626b161b04d03cca73405f1a36a3b"
+    },
+    "runtime-v023/v023-library-dark-dpr1/keyboard-debug.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1\\keyboard-debug.json",
+      "bytes": 15499,
+      "sha256": "6c7fa253f08b8657697140392c4d2131d22d1962407c5290e0432a7198c428c7"
+    },
+    "runtime-v023/v023-library-dark-dpr1/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1\\process.json",
+      "bytes": 1852,
+      "sha256": "5b2ca43a91e531a32781c1eeeecdc7c970c4e1421d469d8dfae341f07c88454c"
+    },
+    "runtime-v023/v023-library-dark-dpr1/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-v023/v023-library-dark-dpr1/stdout.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1\\stdout.log",
+      "bytes": 33,
+      "sha256": "1ea9b90473e900363aaa5af3a8f302767e3236d1e526a60fa6ff5e0095c14f71"
+    },
+    "runtime-v023/v023-library-dark-dpr1.5/420x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1.5\\420x480.png",
+      "bytes": 144071,
+      "sha256": "e038caf94fe08e2a02b5b8eb16c38bb75a8b66b23f681e17c39f0eaf523aae01"
+    },
+    "runtime-v023/v023-library-dark-dpr1.5/720x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1.5\\720x480.png",
+      "bytes": 161754,
+      "sha256": "bb7fe16612d32cc5bad402fc23a65b5262008909fde87efc8943021807b82d95"
+    },
+    "runtime-v023/v023-library-dark-dpr1.5/child-report.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1.5\\child-report.json",
+      "bytes": 23665,
+      "sha256": "93d9a9b8b9455bbdde92288f016ef75aa3088ab824d23e1ec32edfd51be882b2"
+    },
+    "runtime-v023/v023-library-dark-dpr1.5/keyboard-debug.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1.5\\keyboard-debug.json",
+      "bytes": 15499,
+      "sha256": "47e51168d219a03c8c64163f3beeff9ea16f14de15643d4066a645dd078772b2"
+    },
+    "runtime-v023/v023-library-dark-dpr1.5/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1.5\\process.json",
+      "bytes": 1860,
+      "sha256": "a61748a9ca8413026cee1292e1a294a6914ceba8b4921a2f12191a6a4d6c1e06"
+    },
+    "runtime-v023/v023-library-dark-dpr1.5/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1.5\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-v023/v023-library-dark-dpr1.5/stdout.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-dark-dpr1.5\\stdout.log",
+      "bytes": 33,
+      "sha256": "1ea9b90473e900363aaa5af3a8f302767e3236d1e526a60fa6ff5e0095c14f71"
+    },
+    "runtime-v023/v023-library-light-dpr1/420x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1\\420x480.png",
+      "bytes": 73396,
+      "sha256": "967002e527da22bd2004bf16703c29d75dd78f8082aa557bc184330029714228"
+    },
+    "runtime-v023/v023-library-light-dpr1/720x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1\\720x480.png",
+      "bytes": 88575,
+      "sha256": "5706bc15670d42e16f8809ee77105549aac606e1ed307b8197b5193d18eeb5e8"
+    },
+    "runtime-v023/v023-library-light-dpr1/child-report.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1\\child-report.json",
+      "bytes": 23665,
+      "sha256": "d07877edfe625ff4a0a19d93b6eb65c34e25ed498ba78e592a573b385a16c564"
+    },
+    "runtime-v023/v023-library-light-dpr1/keyboard-debug.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1\\keyboard-debug.json",
+      "bytes": 15499,
+      "sha256": "1f4ca23c9c25fd34cec38ea17fed8b237653d1aa855098895bdba8e4c2de18ff"
+    },
+    "runtime-v023/v023-library-light-dpr1/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1\\process.json",
+      "bytes": 1855,
+      "sha256": "e28a22aaba74102e38a7459c1001f671b0897cb8cad614535cb42f955d9f386b"
+    },
+    "runtime-v023/v023-library-light-dpr1/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-v023/v023-library-light-dpr1/stdout.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1\\stdout.log",
+      "bytes": 33,
+      "sha256": "1ea9b90473e900363aaa5af3a8f302767e3236d1e526a60fa6ff5e0095c14f71"
+    },
+    "runtime-v023/v023-library-light-dpr1.5/420x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1.5\\420x480.png",
+      "bytes": 141757,
+      "sha256": "7159eae57f3356a0f28aa72e9c75f764ee6530383f0969cc107c3023cfa492d2"
+    },
+    "runtime-v023/v023-library-light-dpr1.5/720x480.png": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1.5\\720x480.png",
+      "bytes": 158457,
+      "sha256": "4416a498a0a41b16f5e1b4bc989bff5b5278d9e3eeddc5109b209eb3ee869d1b"
+    },
+    "runtime-v023/v023-library-light-dpr1.5/child-report.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1.5\\child-report.json",
+      "bytes": 23666,
+      "sha256": "8e45744777b6d4806e116f198d182756e7232c8054680dc404a797d5f2bc925f"
+    },
+    "runtime-v023/v023-library-light-dpr1.5/keyboard-debug.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1.5\\keyboard-debug.json",
+      "bytes": 15499,
+      "sha256": "8d724fd55f6248f07328dae296ba3df539198fe2f9e2d4c23a8edca1dd73cd40"
+    },
+    "runtime-v023/v023-library-light-dpr1.5/process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1.5\\process.json",
+      "bytes": 1862,
+      "sha256": "9534e2978cd012177a38ace6e402d5f93f9bf87ae2d261d17bcf26abbb08709d"
+    },
+    "runtime-v023/v023-library-light-dpr1.5/stderr.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1.5\\stderr.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "runtime-v023/v023-library-light-dpr1.5/stdout.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\runtime-v023\\v023-library-light-dpr1.5\\stdout.log",
+      "bytes": 33,
+      "sha256": "1ea9b90473e900363aaa5af3a8f302767e3236d1e526a60fa6ff5e0095c14f71"
+    }
+  },
+  "reader_origin": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-verify-complete-phases.py",
+    "bytes": 29929,
+    "sha256": "ac27f17b396fecd8bfe472cf73e61c1b1630c9e81bc838f33d40c04ca8a59d07"
+  },
+  "only_original8_readonly_helpers_used_no_main": true,
+  "separate_compiled_gate": "New compiled4 all passed in separate immutable runtime evidence; this failed source T4 is not reclassified or combined with another T to manufacture a joint pass.",
+  "limits": [
+    "Only completed failed source timing phase inspected. No combined green report generated; final4F pass cannot make this T pass.",
+    "No retry, testcase timeout change, phase migration, weakened assertion, user-profile/platform access, product/Qt/SDK execution, or source/ref/dist mutation by independent auditor.",
+    "Per-task peer/announce/session diagnostics were not captured in this original failure. A separate fresh diagnostic run is needed; later success cannot retroactively determine this cause."
+  ],
+  "scope_stop_after_version": "0.25.0"
+}

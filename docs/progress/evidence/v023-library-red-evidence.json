@@ -1,0 +1,98 @@
+{
+  "schema": 1,
+  "status": "ten_real_library_contract_failures_recorded_before_product_changes",
+  "runs": {
+    "v023-library-boundaries-red-01": {
+      "result": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-boundaries-red-01\\result.json",
+        "bytes": 667,
+        "sha256": "4d8717f737f0c6ef1061edcc36d67c769b513690576e4b30a7638a3fc0458617"
+      },
+      "raw_log": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-boundaries-red-01\\pytest.log",
+        "bytes": 29051,
+        "sha256": "699fb367ae578167315a07cda2540d3649b710f43995aa072adb30d3074586b5"
+      },
+      "master": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-boundaries-red-01\\workers\\master-41276.jsonl",
+        "bytes": 38059,
+        "sha256": "003018daea356c81f7fb45026e201832c755c48c2ae49d74ca259b86a7ed5445"
+      },
+      "trace": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-boundaries-red-01\\workers\\master-41276.trace.log",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "head": "aede4228a5f20ef5994fd5c9f326ce4d75b29d82",
+      "validation_files": 659,
+      "source_map_sha256": "864839c4d05e0733f445a14d1687e0bf42db97f15221b3c2b099cff0020a6d0e",
+      "dependencies": 17,
+      "call_failures": [
+        "tests/test_v023_library_scope.py::test_edit_tags_delete_failure_rolls_back_the_whole_edit[fts]",
+        "tests/test_v023_library_scope.py::test_edit_tags_delete_failure_rolls_back_the_whole_edit[like]",
+        "tests/test_v023_library_query.py::test_real_write_after_search_cannot_label_old_rows_with_the_new_revision_or_suppress_poll",
+        "tests/test_v023_library_query.py::test_refresh_burst_starts_one_real_query_and_only_the_latest_pending_search",
+        "tests/test_v023_library_preview.py::test_refresh_replaces_memory_thumbnail_when_real_png_changes[reset]",
+        "tests/test_v023_library_preview.py::test_refresh_replaces_memory_thumbnail_when_real_png_changes[quiet]",
+        "tests/test_v023_library_preview.py::test_refresh_recovers_after_broken_png_is_repaired[reset]",
+        "tests/test_v023_library_preview.py::test_refresh_recovers_after_broken_png_is_repaired[quiet]",
+        "tests/test_v023_library_preview.py::test_cancelled_old_decode_cannot_take_over_replaced_source"
+      ],
+      "setup_passed": 9,
+      "call_failed": 9,
+      "teardown_passed": 9,
+      "seconds": 1.7650000000139698,
+      "source_unchanged": true,
+      "dependencies_unchanged": true,
+      "normal_failure_exit": true,
+      "test_file_sha256": {
+        "tests/test_v023_library_scope.py": "6154e15343e2d45f4ad2e0c4e38bbf4f1a1dcf28799521150d8d0d685b7c0635",
+        "tests/test_v023_library_query.py": "db1f1c5b1618d4b7fe2e61cc350dbf622ba2ebd00d49de2849145c1b7657b6e4",
+        "tests/test_v023_library_preview.py": "c6b490ba956f2be87b11bec6148351f9ad2020d137d8e3dc80db40d06d6c8ef1"
+      }
+    },
+    "v023-library-close-red-02": {
+      "result": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-close-red-02\\result.json",
+        "bytes": 584,
+        "sha256": "298963dcbf63c17933a0a8cde17dc9afa71dcdb04ef088caa678bf59f8ec22a5"
+      },
+      "raw_log": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-close-red-02\\pytest.log",
+        "bytes": 2996,
+        "sha256": "360b590b5e1da59ef0b6c4919379f5b37206dcdd0cd85b0f49170a484baa45d4"
+      },
+      "master": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-close-red-02\\workers\\master-59056.jsonl",
+        "bytes": 3213,
+        "sha256": "236e6c2e37b1d6992d3140cd2031964118a76d770d59bee3d5410cc87b91a973"
+      },
+      "trace": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-close-red-02\\workers\\master-59056.trace.log",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "head": "6d88446f5b0fcf0311ef0631e7045bf8917a1771",
+      "validation_files": 660,
+      "source_map_sha256": "36c5f2788426e4ffa1668f726e8a8b6d56fd885fe2740aaff04ba2c2eb71aa34",
+      "dependencies": 17,
+      "call_failures": [
+        "tests/test_v023_library_lifecycle.py::test_queued_autofetch_after_original_window_deletion_is_harmless"
+      ],
+      "setup_passed": 1,
+      "call_failed": 1,
+      "teardown_passed": 1,
+      "seconds": 1.1400000000139698,
+      "source_unchanged": true,
+      "dependencies_unchanged": true,
+      "normal_failure_exit": true,
+      "test_file_sha256": {
+        "tests/test_v023_library_lifecycle.py": "742e3b19c2264b0c4c2fd5ed7b2d80adc1f1173ec64e36eb1eb6474c3b0eb1b9"
+      }
+    }
+  },
+  "limits": [
+    "The first run also logged a real Qt callback RuntimeError after a deleted window; the separate lifecycle run reproduced it. Empty faulthandler trace does not mean stderr was exception-free.",
+    "These are deliberately failing targeted tests, not release gates or implementation completion."
+  ]
+}

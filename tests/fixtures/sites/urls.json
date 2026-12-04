@@ -1,0 +1,1652 @@
+{
+ "about": "v0.18 G1：手写链接与已安装 gallery-dl / yt-dlp 的离线判定。直播拒绝；可选浏览器指纹不等同于必须依赖，Vimeo等维持正常判定。",
+ "links": [
+  {
+   "url": "https://www.instagram.com/p/AbCdEfGhIjK/",
+   "verdict": "owned",
+   "site": "instagram.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "instagram",
+   "reason": "内置平台「Instagram」的链接"
+  },
+  {
+   "url": "https://www.instagram.com/someone/",
+   "verdict": "owned",
+   "site": "instagram.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "instagram",
+   "reason": "内置平台「Instagram」的链接"
+  },
+  {
+   "url": "https://x.com/someone/status/1234567890123456789",
+   "verdict": "owned",
+   "site": "x.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "x",
+   "reason": "内置平台「X / Twitter」的链接"
+  },
+  {
+   "url": "https://x.com/someone",
+   "verdict": "owned",
+   "site": "x.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "x",
+   "reason": "内置平台「X / Twitter」的链接"
+  },
+  {
+   "url": "https://www.threads.com/@someone/post/AbCdEfGhIjK",
+   "verdict": "owned",
+   "site": "threads.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "threads",
+   "reason": "内置平台「Threads」的链接"
+  },
+  {
+   "url": "https://www.threads.com/@someone",
+   "verdict": "owned",
+   "site": "threads.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "threads",
+   "reason": "内置平台「Threads」的链接"
+  },
+  {
+   "url": "https://weibo.com/1234567890/AbCdEfGhI",
+   "verdict": "owned",
+   "site": "weibo.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "weibo",
+   "reason": "内置平台「微博」的链接"
+  },
+  {
+   "url": "https://weibo.com/u/1234567890",
+   "verdict": "owned",
+   "site": "weibo.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "weibo",
+   "reason": "内置平台「微博」的链接"
+  },
+  {
+   "url": "https://www.bilibili.com/video/BV1xx411c7mD",
+   "verdict": "owned",
+   "site": "bilibili.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "bilibili",
+   "reason": "内置平台「哔哩哔哩」的链接"
+  },
+  {
+   "url": "https://space.bilibili.com/123456",
+   "verdict": "owned",
+   "site": "bilibili.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "bilibili",
+   "reason": "内置平台「哔哩哔哩」的链接"
+  },
+  {
+   "url": "https://www.douyin.com/video/7000000000000000000",
+   "verdict": "owned",
+   "site": "douyin.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "douyin",
+   "reason": "内置平台「抖音」的链接"
+  },
+  {
+   "url": "https://www.douyin.com/user/MS4wLjABAAAAabc",
+   "verdict": "owned",
+   "site": "douyin.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "douyin",
+   "reason": "内置平台「抖音」的链接"
+  },
+  {
+   "url": "https://www.tiktok.com/@someone/video/7000000000000000000",
+   "verdict": "owned",
+   "site": "tiktok.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "tiktok",
+   "reason": "内置平台「TikTok」的链接"
+  },
+  {
+   "url": "https://www.tiktok.com/@someone",
+   "verdict": "owned",
+   "site": "tiktok.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "tiktok",
+   "reason": "内置平台「TikTok」的链接"
+  },
+  {
+   "url": "https://www.xiaohongshu.com/explore/0123456789abcdef01234567",
+   "verdict": "owned",
+   "site": "xiaohongshu.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "xiaohongshu",
+   "reason": "内置平台「小红书」的链接"
+  },
+  {
+   "url": "https://www.xiaohongshu.com/user/profile/0123456789abcdef01234567",
+   "verdict": "owned",
+   "site": "xiaohongshu.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "xiaohongshu",
+   "reason": "内置平台「小红书」的链接"
+  },
+  {
+   "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+   "verdict": "owned",
+   "site": "youtube.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "youtube",
+   "reason": "内置平台「YouTube」的链接"
+  },
+  {
+   "url": "https://www.youtube.com/@someone",
+   "verdict": "owned",
+   "site": "youtube.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "youtube",
+   "reason": "内置平台「YouTube」的链接"
+  },
+  {
+   "url": "https://www.pixiv.net/artworks/12345678",
+   "verdict": "login",
+   "site": "pixiv.net",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": "pixiv.net 需要登录才能下载；其他网站目前只下载不用登录的公开内容"
+  },
+  {
+   "url": "https://www.pixiv.net/users/123456",
+   "verdict": "login",
+   "site": "pixiv.net",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": "pixiv.net 需要登录才能下载；其他网站目前只下载不用登录的公开内容"
+  },
+  {
+   "url": "https://www.pixiv.net/en/artworks/12345678",
+   "verdict": "login",
+   "site": "pixiv.net",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": "pixiv.net 需要登录才能下载；其他网站目前只下载不用登录的公开内容"
+  },
+  {
+   "url": "https://www.reddit.com/r/pics/comments/abc123/some_title/",
+   "verdict": "ok",
+   "site": "reddit.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.reddit.com/user/someone/",
+   "verdict": "ok",
+   "site": "reddit.com",
+   "kernel": "gallery-dl",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.reddit.com/r/pics/",
+   "verdict": "ok",
+   "site": "reddit.com",
+   "kernel": "gallery-dl",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://v.redd.it/abc123def",
+   "verdict": "unsupported",
+   "site": "redd.it",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：v.redd.it（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://redd.it/abc123",
+   "verdict": "ok",
+   "site": "redd.it",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://bsky.app/profile/someone.bsky.social",
+   "verdict": "owned",
+   "site": "bsky.app",
+   "kernel": "",
+   "kind": "single",
+   "owner": "bluesky",
+   "reason": "内置平台「Bluesky」的链接"
+  },
+  {
+   "url": "https://bsky.app/profile/someone.bsky.social/post/3kabcdefghi2x",
+   "verdict": "owned",
+   "site": "bsky.app",
+   "kernel": "",
+   "kind": "single",
+   "owner": "bluesky",
+   "reason": "内置平台「Bluesky」的链接"
+  },
+  {
+   "url": "https://someone.tumblr.com/",
+   "verdict": "ok",
+   "site": "tumblr.com",
+   "kernel": "gallery-dl",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://someone.tumblr.com/post/123456789/title",
+   "verdict": "ok",
+   "site": "tumblr.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.tumblr.com/someone/123456789",
+   "verdict": "ok",
+   "site": "tumblr.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.pinterest.com/pin/123456789012345678/",
+   "verdict": "ok",
+   "site": "pinterest.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.pinterest.com/someone/myboard/",
+   "verdict": "ok",
+   "site": "pinterest.com",
+   "kernel": "gallery-dl",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://pin.it/AbCdEf",
+   "verdict": "ok",
+   "site": "pin.it",
+   "kernel": "gallery-dl",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://vimeo.com/123456789",
+   "verdict": "ok",
+   "site": "vimeo.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://player.vimeo.com/video/123456789",
+   "verdict": "ok",
+   "site": "vimeo.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.nicovideo.jp/watch/sm9",
+   "verdict": "ok",
+   "site": "nicovideo.jp",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://nico.ms/sm9",
+   "verdict": "unsupported",
+   "site": "nico.ms",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：nico.ms（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://www.nicovideo.jp/user/123456/video",
+   "verdict": "ok",
+   "site": "nicovideo.jp",
+   "kernel": "yt-dlp",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://clips.twitch.tv/SomeClipSlug-AbCdEf",
+   "verdict": "ok",
+   "site": "twitch.tv",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.twitch.tv/someone/clip/SomeClip-AbC",
+   "verdict": "ok",
+   "site": "twitch.tv",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.twitch.tv/videos/1234567890",
+   "verdict": "ok",
+   "site": "twitch.tv",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.twitch.tv/someone",
+   "verdict": "unsupported",
+   "site": "twitch.tv",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": "暂不支持下载直播（直播结束、有回放后再下载）"
+  },
+  {
+   "url": "https://soundcloud.com/someone/some-track",
+   "verdict": "ok",
+   "site": "soundcloud.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://soundcloud.com/someone",
+   "verdict": "ok",
+   "site": "soundcloud.com",
+   "kernel": "yt-dlp",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://soundcloud.com/someone/sets/some-set",
+   "verdict": "ok",
+   "site": "soundcloud.com",
+   "kernel": "yt-dlp",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.facebook.com/watch/?v=1234567890",
+   "verdict": "owned",
+   "site": "facebook.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持 Facebook 等 Meta 旗下网站的链接"
+  },
+  {
+   "url": "https://www.facebook.com/someone/videos/1234567890/",
+   "verdict": "owned",
+   "site": "facebook.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持 Facebook 等 Meta 旗下网站的链接"
+  },
+  {
+   "url": "https://fb.watch/AbCdEf/",
+   "verdict": "owned",
+   "site": "fb.watch",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持 Facebook 等 Meta 旗下网站的链接"
+  },
+  {
+   "url": "https://www.facebook.com/someone/photos/a.123/456/",
+   "verdict": "owned",
+   "site": "facebook.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持 Facebook 等 Meta 旗下网站的链接"
+  },
+  {
+   "url": "https://imgur.com/a/AbCdEfG",
+   "verdict": "ok",
+   "site": "imgur.com",
+   "kernel": "gallery-dl",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://i.imgur.com/AbCdEfG.jpg",
+   "verdict": "ok",
+   "site": "imgur.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.deviantart.com/someone/art/Some-Title-123456789",
+   "verdict": "ok",
+   "site": "deviantart.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.deviantart.com/someone",
+   "verdict": "ok",
+   "site": "deviantart.com",
+   "kernel": "gallery-dl",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.artstation.com/artwork/AbCdEf",
+   "verdict": "ok",
+   "site": "artstation.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.artstation.com/someone",
+   "verdict": "ok",
+   "site": "artstation.com",
+   "kernel": "gallery-dl",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.flickr.com/photos/someone/1234567890/",
+   "verdict": "ok",
+   "site": "flickr.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.flickr.com/photos/someone/",
+   "verdict": "ok",
+   "site": "flickr.com",
+   "kernel": "gallery-dl",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.dailymotion.com/video/x7tgad0",
+   "verdict": "ok",
+   "site": "dailymotion.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.kuaishou.com/short-video/3xabcdefghijklm",
+   "verdict": "unsupported",
+   "site": "kuaishou.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：kuaishou.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://v.kuaishou.com/AbCdEf",
+   "verdict": "unsupported",
+   "site": "kuaishou.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：v.kuaishou.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://www.zhihu.com/zvideo/1234567890123456789",
+   "verdict": "ok",
+   "site": "zhihu.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.acfun.cn/v/ac12345678",
+   "verdict": "ok",
+   "site": "acfun.cn",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.ixigua.com/7000000000000000000",
+   "verdict": "ok",
+   "site": "ixigua.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://mp.weixin.qq.com/s/AbCdEfGhIjKlMnOp",
+   "verdict": "unsupported",
+   "site": "qq.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：mp.weixin.qq.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://mastodon.social/@someone/112233445566778899",
+   "verdict": "ok",
+   "site": "mastodon.social",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://t.me/somechannel/123",
+   "verdict": "ok",
+   "site": "t.me",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://someone.fanbox.cc/posts/1234567",
+   "verdict": "login",
+   "site": "fanbox.cc",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": "fanbox.cc 需要登录才能下载；其他网站目前只下载不用登录的公开内容"
+  },
+  {
+   "url": "https://fantia.jp/posts/1234567",
+   "verdict": "login",
+   "site": "fantia.jp",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": "fantia.jp 需要登录才能下载；其他网站目前只下载不用登录的公开内容"
+  },
+  {
+   "url": "https://skeb.jp/@someone/works/1",
+   "verdict": "ok",
+   "site": "skeb.jp",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://tver.jp/episodes/epabcdefgh",
+   "verdict": "ok",
+   "site": "tver.jp",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://abema.tv/video/episode/123-45_s1_p1",
+   "verdict": "ok",
+   "site": "abema.tv",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://someone.lofter.com/post/1a2b3c_4d5e6f7",
+   "verdict": "ok",
+   "site": "lofter.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://weverse.io/someone/artist/1-123456789",
+   "verdict": "unsupported",
+   "site": "weverse.io",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：weverse.io（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://kick.com/someone/clips/clip_01ABCDEF",
+   "verdict": "ok",
+   "site": "kick.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://rumble.com/v4abcde-some-title.html",
+   "verdict": "ok",
+   "site": "rumble.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://streamable.com/abcde",
+   "verdict": "ok",
+   "site": "streamable.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://9gag.com/gag/aAbBcCd",
+   "verdict": "ok",
+   "site": "9gag.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://vk.com/video-12345_67890",
+   "verdict": "ok",
+   "site": "vk.com",
+   "kernel": "gallery-dl",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://example.com/page",
+   "verdict": "unsupported",
+   "site": "example.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：example.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://www.google.com/search?q=x",
+   "verdict": "unsupported",
+   "site": "google.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：google.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://example.com/a.jpg",
+   "verdict": "ok",
+   "site": "example.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://example.com/v.mp4",
+   "verdict": "ok",
+   "site": "example.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://yewtu.be/watch?v=jNQXAC9IVRw",
+   "verdict": "owned",
+   "site": "yewtu.be",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "youtube",
+   "reason": "这是 YouTube 的链接（镜像或其他域名），请改用 youtube.com 的链接"
+  },
+  {
+   "url": "https://piped.video/watch?v=jNQXAC9IVRw",
+   "verdict": "owned",
+   "site": "piped.video",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "youtube",
+   "reason": "这是 YouTube 的链接（镜像或其他域名），请改用 youtube.com 的链接"
+  },
+  {
+   "url": "https://inv.nadeko.net/watch?v=jNQXAC9IVRw",
+   "verdict": "unsupported",
+   "site": "nadeko.net",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：inv.nadeko.net（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://nitter.poast.org/someone/status/1234567890123456789",
+   "verdict": "owned",
+   "site": "poast.org",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "x",
+   "reason": "这是 X / Twitter 的链接（镜像或其他域名），请改用 x.com 的链接"
+  },
+  {
+   "url": "https://xcancel.com/someone/status/1",
+   "verdict": "owned",
+   "site": "xcancel.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "x",
+   "reason": "这是 X / Twitter 的链接（镜像或其他域名），请改用 x.com 的链接"
+  },
+  {
+   "url": "https://twitter.com/i/broadcasts/1abcdEFGhij",
+   "verdict": "owned",
+   "site": "twitter.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "x",
+   "reason": "内置平台「X / Twitter」的链接"
+  },
+  {
+   "url": "https://imginn.com/someone/",
+   "verdict": "unsupported",
+   "site": "imginn.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：imginn.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://picuki.com/profile/someone",
+   "verdict": "unsupported",
+   "site": "picuki.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：picuki.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://www.ddinstagram.com/p/AbCdEfGhIjK/",
+   "verdict": "unsupported",
+   "site": "ddinstagram.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：ddinstagram.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://kkinstagram.com/p/AbCdEfGhIjK/",
+   "verdict": "unsupported",
+   "site": "kkinstagram.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：kkinstagram.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://www.bilibili.tv/en/video/2004579123",
+   "verdict": "owned",
+   "site": "bilibili.tv",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "bilibili",
+   "reason": "这是 哔哩哔哩 的链接（镜像或其他域名），请改用 bilibili.com 的链接"
+  },
+  {
+   "url": "https://player.bilibili.com/player.html?bvid=BV1xx411c7mD",
+   "verdict": "owned",
+   "site": "bilibili.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "bilibili",
+   "reason": "内置平台「哔哩哔哩」的链接"
+  },
+  {
+   "url": "https://m.weibo.cn/detail/4567890123456789",
+   "verdict": "owned",
+   "site": "weibo.cn",
+   "kernel": "",
+   "kind": "single",
+   "owner": "weibo",
+   "reason": "内置平台「微博」的链接"
+  },
+  {
+   "url": "https://video.weibo.com/show?fid=1034:4567",
+   "verdict": "owned",
+   "site": "weibo.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "weibo",
+   "reason": "内置平台「微博」的链接"
+  },
+  {
+   "url": "https://www.iesdouyin.com/share/video/7000000000000000000/",
+   "verdict": "owned",
+   "site": "iesdouyin.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "douyin",
+   "reason": "内置平台「抖音」的链接"
+  },
+  {
+   "url": "https://www.tiktok.com/embed/v2/7000000000000000000",
+   "verdict": "owned",
+   "site": "tiktok.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "tiktok",
+   "reason": "内置平台「TikTok」的链接"
+  },
+  {
+   "url": "https://www.xiaohongshu.com/discovery/item/0123456789abcdef01234567",
+   "verdict": "owned",
+   "site": "xiaohongshu.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "xiaohongshu",
+   "reason": "内置平台「小红书」的链接"
+  },
+  {
+   "url": "https://www.threads.net/@someone/post/AbCdEfGhIjK",
+   "verdict": "owned",
+   "site": "threads.net",
+   "kernel": "",
+   "kind": "single",
+   "owner": "threads",
+   "reason": "内置平台「Threads」的链接"
+  },
+  {
+   "url": "https://music.youtube.com/watch?v=jNQXAC9IVRw",
+   "verdict": "owned",
+   "site": "youtube.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "youtube",
+   "reason": "内置平台「YouTube」的链接"
+  },
+  {
+   "url": "https://www.youtube-nocookie.com/embed/jNQXAC9IVRw",
+   "verdict": "owned",
+   "site": "youtube-nocookie.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "youtube",
+   "reason": "内置平台「YouTube」的链接"
+  },
+  {
+   "url": "https://vxtwitter.com/someone/status/1",
+   "verdict": "owned",
+   "site": "vxtwitter.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "x",
+   "reason": "内置平台「X / Twitter」的链接"
+  },
+  {
+   "url": "https://fixvx.com/someone/status/1",
+   "verdict": "owned",
+   "site": "fixvx.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "x",
+   "reason": "这是 X / Twitter 的链接（镜像或其他域名），请改用 x.com 的链接"
+  },
+  {
+   "url": "https://www.douyin.com/note/7082989087535172896",
+   "verdict": "owned",
+   "site": "douyin.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "douyin",
+   "reason": "内置平台「抖音」的链接"
+  },
+  {
+   "url": "https://danbooru.donmai.us/posts/1234567",
+   "verdict": "ok",
+   "site": "donmai.us",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://gelbooru.com/index.php?page=post&s=view&id=1234567",
+   "verdict": "ok",
+   "site": "gelbooru.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://kemono.cr/patreon/user/12345/post/67890",
+   "verdict": "ok",
+   "site": "kemono.cr",
+   "kernel": "gallery-dl",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://imgur.com/gallery/AbCdEfG",
+   "verdict": "ok",
+   "site": "imgur.com",
+   "kernel": "gallery-dl",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.flickr.com/photos/someone/albums/72157600000000000",
+   "verdict": "ok",
+   "site": "flickr.com",
+   "kernel": "gallery-dl",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.newgrounds.com/art/view/someone/title",
+   "verdict": "ok",
+   "site": "newgrounds.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://someone.newgrounds.com/art",
+   "verdict": "ok",
+   "site": "newgrounds.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.furaffinity.net/view/12345678/",
+   "verdict": "ok",
+   "site": "furaffinity.net",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://bunkr.si/a/AbCdEfGh",
+   "verdict": "ok",
+   "site": "bunkr.si",
+   "kernel": "gallery-dl",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.zerochan.net/1234567",
+   "verdict": "ok",
+   "site": "zerochan.net",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://catbox.moe/c/abcdef",
+   "verdict": "ok",
+   "site": "catbox.moe",
+   "kernel": "gallery-dl",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://files.catbox.moe/abcdef.png",
+   "verdict": "ok",
+   "site": "catbox.moe",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.wikiart.org/en/claude-monet",
+   "verdict": "ok",
+   "site": "wikiart.org",
+   "kernel": "gallery-dl",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://misskey.io/notes/9abcdefghi",
+   "verdict": "ok",
+   "site": "misskey.io",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://pawoo.net/@someone",
+   "verdict": "ok",
+   "site": "pawoo.net",
+   "kernel": "gallery-dl",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.behance.net/gallery/123456789/Some-Project",
+   "verdict": "ok",
+   "site": "behance.net",
+   "kernel": "gallery-dl",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://someone.blogspot.com/2024/01/post.html",
+   "verdict": "ok",
+   "site": "blogspot.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.webtoons.com/en/fantasy/tower-of-god/list?title_no=95",
+   "verdict": "ok",
+   "site": "webtoons.com",
+   "kernel": "gallery-dl",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://imgbox.com/g/AbCdEfGhIj",
+   "verdict": "ok",
+   "site": "imgbox.com",
+   "kernel": "gallery-dl",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.pixiv.net/novel/show.php?id=12345678",
+   "verdict": "login",
+   "site": "pixiv.net",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": "pixiv.net 需要登录才能下载；其他网站目前只下载不用登录的公开内容"
+  },
+  {
+   "url": "https://www.patreon.com/someone/posts",
+   "verdict": "login",
+   "site": "patreon.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": "patreon.com 需要登录才能下载；其他网站目前只下载不用登录的公开内容"
+  },
+  {
+   "url": "https://fansly.com/someone/posts",
+   "verdict": "login",
+   "site": "fansly.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": "fansly.com 需要登录才能下载；其他网站目前只下载不用登录的公开内容"
+  },
+  {
+   "url": "https://subscribestar.adult/someone",
+   "verdict": "login",
+   "site": "subscribestar.adult",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": "subscribestar.adult 需要登录才能下载；其他网站目前只下载不用登录的公开内容"
+  },
+  {
+   "url": "https://archive.org/details/some-item",
+   "verdict": "ok",
+   "site": "archive.org",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.ted.com/talks/some_speaker_some_talk",
+   "verdict": "ok",
+   "site": "ted.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://someone.bandcamp.com/album/some-album",
+   "verdict": "ok",
+   "site": "bandcamp.com",
+   "kernel": "yt-dlp",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.bitchute.com/video/AbCdEfGhIjK/",
+   "verdict": "ok",
+   "site": "bitchute.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://odysee.com/@someone:1/some-video:2",
+   "verdict": "ok",
+   "site": "odysee.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.mixcloud.com/someone/some-mix/",
+   "verdict": "ok",
+   "site": "mixcloud.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.youku.com/v_show/id_XNDAwMDAwMDAwMA==.html",
+   "verdict": "unsupported",
+   "site": "youku.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：youku.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://www.iqiyi.com/v_19rrok4nt0.html",
+   "verdict": "ok",
+   "site": "iqiyi.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://v.qq.com/x/cover/abcdefghijklmno/a0000000000.html",
+   "verdict": "ok",
+   "site": "qq.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.huya.com/123456",
+   "verdict": "unsupported",
+   "site": "huya.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": "暂不支持下载直播（直播结束、有回放后再下载）"
+  },
+  {
+   "url": "https://www.douyu.com/123456",
+   "verdict": "ok",
+   "site": "douyu.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://live.bilibili.com/123456",
+   "verdict": "owned",
+   "site": "bilibili.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "bilibili",
+   "reason": "内置平台「哔哩哔哩」的链接"
+  },
+  {
+   "url": "https://www.nicovideo.jp/mylist/123456",
+   "verdict": "ok",
+   "site": "nicovideo.jp",
+   "kernel": "yt-dlp",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://ok.ru/video/1234567890",
+   "verdict": "ok",
+   "site": "ok.ru",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.bbc.co.uk/iplayer/episode/b0000000/some-show",
+   "verdict": "ok",
+   "site": "bbc.co.uk",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.cbssports.com/nfl/video/some-video-id/",
+   "verdict": "broken",
+   "site": "cbssports.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": "yt-dlp 标记该站点的提取器暂时失效，等内核更新后再试"
+  },
+  {
+   "url": "https://www.dw.com/en/some-title/av-12345678",
+   "verdict": "broken",
+   "site": "dw.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": "yt-dlp 标记该站点的提取器暂时失效，等内核更新后再试"
+  },
+  {
+   "url": "https://cdn.example.org/pics/photo.png",
+   "verdict": "ok",
+   "site": "example.org",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://example.net/clip.webm",
+   "verdict": "ok",
+   "site": "example.net",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://example.org/anim.gif",
+   "verdict": "ok",
+   "site": "example.org",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://pbs.twimg.com/media/AbCdEfGhIjK.jpg",
+   "verdict": "owned",
+   "site": "twimg.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "x",
+   "reason": "这是 X / Twitter 的链接（镜像或其他域名），请改用 x.com 的链接"
+  },
+  {
+   "url": "https://nitter.net/someone/status/1",
+   "verdict": "owned",
+   "site": "nitter.net",
+   "kernel": "",
+   "kind": "single",
+   "owner": "x",
+   "reason": "内置平台「X / Twitter」的链接"
+  },
+  {
+   "url": "https://twstalker.com/someone",
+   "verdict": "unsupported",
+   "site": "twstalker.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：twstalker.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://www.threads.net/@someone",
+   "verdict": "owned",
+   "site": "threads.net",
+   "kernel": "",
+   "kind": "single",
+   "owner": "threads",
+   "reason": "内置平台「Threads」的链接"
+  },
+  {
+   "url": "https://invidious.nerdvpn.de/watch?v=jNQXAC9IVRw",
+   "verdict": "owned",
+   "site": "nerdvpn.de",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "youtube",
+   "reason": "这是 YouTube 的链接（镜像或其他域名），请改用 youtube.com 的链接"
+  },
+  {
+   "url": "https://www.youtube.com.evil.net/watch?v=dQw4w9WgXcQ",
+   "verdict": "unsupported",
+   "site": "evil.net",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：youtube.com.evil.net（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://studio.youtube.com/channel/UCXuqSBlHAE6Xw-yeJA0Tunw/videos",
+   "verdict": "owned",
+   "site": "youtube.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "youtube",
+   "reason": "这是 YouTube 的链接（镜像或其他域名），请改用 youtube.com 的链接"
+  },
+  {
+   "url": "https://www.tiktok.com/@someone/photo/7",
+   "verdict": "owned",
+   "site": "tiktok.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "tiktok",
+   "reason": "内置平台「TikTok」的链接"
+  },
+  {
+   "url": "https://www.bilibili.tv/en/play/12345",
+   "verdict": "owned",
+   "site": "bilibili.tv",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "bilibili",
+   "reason": "这是 哔哩哔哩 的链接（镜像或其他域名），请改用 bilibili.com 的链接"
+  },
+  {
+   "url": "https://b23.tv/AbCdEfG",
+   "verdict": "owned",
+   "site": "b23.tv",
+   "kernel": "",
+   "kind": "single",
+   "owner": "bilibili",
+   "reason": "内置平台「哔哩哔哩」的链接"
+  },
+  {
+   "url": "https://t.co/abc",
+   "verdict": "owned",
+   "site": "t.co",
+   "kernel": "",
+   "kind": "single",
+   "owner": "x",
+   "reason": "内置平台「X / Twitter」的链接"
+  },
+  {
+   "url": "https://youtu.be/jNQXAC9IVRw",
+   "verdict": "owned",
+   "site": "youtu.be",
+   "kernel": "",
+   "kind": "single",
+   "owner": "youtube",
+   "reason": "内置平台「YouTube」的链接"
+  },
+  {
+   "url": "https://xhslink.com/a/AbCd",
+   "verdict": "owned",
+   "site": "xhslink.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "xiaohongshu",
+   "reason": "内置平台「小红书」的链接"
+  },
+  {
+   "url": "https://bsky.app/profile/someone.bsky.social/likes",
+   "verdict": "owned",
+   "site": "bsky.app",
+   "kernel": "",
+   "kind": "single",
+   "owner": "bluesky",
+   "reason": "内置平台「Bluesky」的链接"
+  },
+  {
+   "url": "https://fxbsky.app/profile/someone.bsky.social",
+   "verdict": "owned",
+   "site": "fxbsky.app",
+   "kernel": "",
+   "kind": "single",
+   "owner": "bluesky",
+   "reason": "内置平台「Bluesky」的链接"
+  },
+  {
+   "url": "https://instagr.am/p/AbC/",
+   "verdict": "owned",
+   "site": "instagr.am",
+   "kernel": "",
+   "kind": "single",
+   "owner": "instagram",
+   "reason": "这是 Instagram 的链接（镜像或其他域名），请改用 instagram.com 的链接"
+  },
+  {
+   "url": "https://scontent-nrt1-1.cdninstagram.com/v/t51/1.jpg",
+   "verdict": "owned",
+   "site": "cdninstagram.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "instagram",
+   "reason": "这是 Instagram 的链接（镜像或其他域名），请改用 instagram.com 的链接"
+  },
+  {
+   "url": "https://video.xx.fbcdn.net/v/1.mp4",
+   "verdict": "owned",
+   "site": "fbcdn.net",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持 Facebook 等 Meta 旗下网站的链接"
+  },
+  {
+   "url": "https://m.facebook.com/someone",
+   "verdict": "owned",
+   "site": "facebook.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持 Facebook 等 Meta 旗下网站的链接"
+  },
+  {
+   "url": "https://mbasic.facebook.com/someone",
+   "verdict": "owned",
+   "site": "facebook.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持 Facebook 等 Meta 旗下网站的链接"
+  },
+  {
+   "url": "https://fb.com/someone",
+   "verdict": "owned",
+   "site": "fb.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持 Facebook 等 Meta 旗下网站的链接"
+  },
+  {
+   "url": "https://www.instagram.com/reel/AbCdEfGhIjK/",
+   "verdict": "owned",
+   "site": "instagram.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "instagram",
+   "reason": "内置平台「Instagram」的链接"
+  },
+  {
+   "url": "https://example.com/",
+   "verdict": "unsupported",
+   "site": "example.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：example.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://www.wikipedia.org/",
+   "verdict": "ok",
+   "site": "wikipedia.org",
+   "kernel": "gallery-dl",
+   "kind": "collection",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://github.com/someone/project",
+   "verdict": "unsupported",
+   "site": "github.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：github.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://news.ycombinator.com/item?id=1",
+   "verdict": "unsupported",
+   "site": "ycombinator.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：news.ycombinator.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  },
+  {
+   "url": "https://www.amazon.co.jp/dp/B000000000",
+   "verdict": "ok",
+   "site": "amazon.co.jp",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "www.tumblr.com/someone/123456789",
+   "verdict": "ok",
+   "site": "tumblr.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "HTTPS://WWW.TUMBLR.COM/someone/123456789",
+   "verdict": "ok",
+   "site": "tumblr.com",
+   "kernel": "gallery-dl",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://VIMEO.com/123456789",
+   "verdict": "ok",
+   "site": "vimeo.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://vimeo.com/123456789?share=copy",
+   "verdict": "ok",
+   "site": "vimeo.com",
+   "kernel": "yt-dlp",
+   "kind": "single",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "https://www.deviantart.com/someone/gallery",
+   "verdict": "ok",
+   "site": "deviantart.com",
+   "kernel": "gallery-dl",
+   "kind": "profile",
+   "owner": "",
+   "reason": ""
+  },
+  {
+   "url": "http://[x",
+   "verdict": "unsupported",
+   "site": "",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "无法解析的链接"
+  },
+  {
+   "url": "ftp://example.com/file.zip",
+   "verdict": "unsupported",
+   "site": "example.com",
+   "kernel": "",
+   "kind": "single",
+   "owner": "",
+   "reason": "不支持的网站：example.com（如果这是分享短链接，请在浏览器打开后复制完整链接）"
+  }
+ ]
+}

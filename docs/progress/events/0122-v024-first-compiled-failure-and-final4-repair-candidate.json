@@ -1,0 +1,27 @@
+{
+  "id": "0122-v024-first-compiled-failure-and-final4-repair-candidate",
+  "title": "首轮编译内核检查真实2F；禁插件与无源码IO诊断修复后重新冻结",
+  "at": "2026-11-13T14:59:38.629426+00:00",
+  "status": "compiled_release_held_original_failures_preserved_final4_full_revalidation_and_rebuild_required",
+  "summary": "2644ade首轮双构建、原native与17项smoke及80项helper实际通过；新增4个真实编译内核检查为2P2F，原发行包因此保持未交付。SDK默认插件发现触发隔离审计保护，旧EXE单因素对照通过。两项受控源回归2F后修复，相关33P，已合入主树；将完整重验新源并重构建，所有候选产物在完整通过前保持held。",
+  "changes": [
+    "产品仅_isolate增加YTDLP_NO_PLUGINS=1，及_diagnostic_error使用最多8个帧的文件名/行号/函数名和原异常，不读取源码行。原audit、source_digest、三项真实YTDLP接口调用、wire与期限均不变。",
+    "两个新增回归追加原test_v024_local_kernel_check模块；d97首次测试producer的linecache patch作用域过宽而干扰pytest格式化，原件保留，不称其2个有效红。d4修正作用域后正常red-b2F；7879ac8修后green-a33P，所有原断言与测试函数AST保留。",
+    "v0.25独立fdb461a预算/字幕组合24P，733源文件/17依赖稳定。原MP4补128KiB VTT按同一个32KiB/s钱包实际计费4秒；取消后无最终/临时字幕、下一语言或重复视频请求。四张source offscreen图主代理逐张查看，720×480与DPR1/1.5入口完整可点击。",
+    "后续完整源码与候选构建可针对同一个冻结候选并行准备；清洁archive来自真实Git blob/precommit manifest。正式archive独立验证、发行、桌面放置与断点仍须等待新完整F/T和全部编译门禁实际通过。"
+  ],
+  "validation": [
+    "首轮full/lite原build进程退出0，原SkipDependencies、17锁定metadata、1372源码/175明确行尾映射核对通过。ZIP全173/lite139文件路径/CRC/尺寸/SHA逐项与实际产品一致；full SHA74b27cd5、lite225bd565。这些ZIP保持原件，不以新代码重新标记。",
+    "原17 smoke为16P与精确1network setup skip，真实master正常退出和空trace；原10+28+42=80全部通过。旧helper原件证明原Popen正常回收退出，不伪造其没有记录的显式Close字段。新增4 gate真实2P2F、12阶段、master正常exit1；8个helper句柄exit0/reap/Close且profile不变，进程正常退出不能代替YT功能通过。",
+    "两YT响应的actual_source_pin和existing_compat_names为P，仅本机extract/process/prepare为RuntimeError。SDK插件发现链与platform环境探测相符；gethostname为堆栈/静态链定位，不据此宣称发生外网连接或实际启动子进程。stderr为空的唯一现场原因未插桩确认；受控红例证明源码行格式化可被audit阻断，修复避免这一额外IO。",
+    "旧实际EXE因果对照：full/lite各control failed与仅YTDLP_NO_PLUGINS=1 passed，保持真实snapshot/pin/三接口、20秒、严格audit，8个原phase句柄退出回收且EXE不变。此为旧EXE环境对照，不作为新默认编译产物通过。",
+    "源green-a实际33P/26.05秒（outer26.75），原正常red-b2F/7.23秒；707源、17依赖、HEAD前后稳定，完整master收尾/空trace。Ruff E9/F与AST/diff检查通过；七个原E501长行未改，不声称全规则零告警。",
+    "独立组合报告4756d0fa重算128原件/13轮、预算17及Qt2个新原句柄；4秒为真实monotonic而非virtual。取消例512是throttle前记录的请求收费参数，不能称实际已写出字节。所有验证仍为自有Temp/手写目录/loopback，无真实账号、Cookie或平台。",
+    "归档JSON原SHA与CRLF→LF后的归档SHA见v024-first-compiled-failure-proof-index.json；不覆盖先前失败及其已构建产品。"
+  ],
+  "remaining": [
+    "实际收集修复候选final4、执行同源完整F10/T0，原180秒case/1800秒phase/restart0不变，原setup/TAIL身份不改；独立重算后才生成新完整gate结论。",
+    "实际重构建full/lite，重新执行native/原17+80与新增4全部功能验证；通过后再做真实编译界面观察、ZIP预检/独审、本地标签与七文件交付、桌面测试ZIP/校验说明/快捷方式读回及完整断点。",
+    "v0.25组合实现已就绪；待本版完成后实际合并、精确移除原两TAIL strict标记而保原节点与oracle，完整门禁和新的分发便携包验收后停止。"
+  ]
+}

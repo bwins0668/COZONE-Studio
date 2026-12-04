@@ -1,0 +1,22 @@
+{
+  "id": "0129-v026-environment-repaired-and-component-integration",
+  "title": "按原校验恢复测试环境并集成首批实质修复",
+  "at": "2026-11-14T12:48:22.026040+09:00",
+  "status": "进行中，尚未发行",
+  "summary": "共享测试环境多包缺文件导致pytest收集前失败，已从官方同版本wheel按现有RECORD恢复缺失payload，没有pip安装、依赖升级或覆盖现存文件；恢复后真实组件测试开始通过。",
+  "changes": [
+    "用户三项长期协作偏好写入根AGENTS.md，后续AI可随源码恢复。",
+    "解析有界/线性闭合与恶意HTML子进程反例、日期排序修复已汇入主分支；原错误和环境失败证据保留。",
+    "发现公开规则同步重启会被内置旧规则覆盖，追加独立metadata来源与原子保存修复；新compiled resource白名单诊断和独立joint验证器并行准备。"
+  ],
+  "validation": [
+    "34现存distribution的8386个payload文件与原RECORD逐项一致，版本/METADATA未变；官方wheel来源/全SHA见environment-integrity.json。",
+    "恢复后质量runner真实3P自验；解析最终冻结29P/0skip/0xf，日期+原regex/results22P；代理最终冻结58P/18subtests含自建8a核心本机测试，均不等于root完整源码通过。",
+    "旧Settings类AST及四个legacy helpers与v0.25一致，7正向+16严格拒绝诊断通过，无需增加v026投影掩盖差异。"
+  ],
+  "remaining": [
+    "完成UI来源持久化/guardian containment与资产readiness，根源码最终同源定向和完整F/T仍未跑。",
+    "full/lite编译、原17/80/4及新增resource/字幕真实编译验收、八文件交付与桌面四文件尚待完成。",
+    "完成最新快捷方式目标/工作目录读回、12文件全refs断点与恢复验核后停止于v0.26。"
+  ]
+}

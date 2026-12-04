@@ -1,0 +1,27 @@
+{
+  "id": "0057-v020-first-full-gate-regressions-and-fixes",
+  "title": "0.20首轮完整功能发现5项失败，恢复行数并修复暂停竞态后重冻",
+  "at": "2026-11-13T02:08:41.113878+00:00",
+  "status": "v020_first_full_gate_failed_fixes_targeted_passed_refreeze_pending",
+  "summary": "7cf5909完整功能A最终6423P/5F/62skip/6既有xfail/20warnings，385.03秒（外层385.485秒），6496项全部执行、612验证源/17依赖/HEAD稳定、11进程正常收尾且trace为空。失败均保留。修复后117新增节点合组117P/17.68秒、旧新关键回归46P；尚需新同源完整功能/串行门禁，未发行。",
+  "changes": [
+    "原visible_task_rows三项实际只有12/11/7行，低于原14/13/8。移除永久占高控制条，将任务操作按钮放入既有平台行；打开独立非模态面板，默认表格不损失空间。面板首次打开才创建，收起后不取消已受理工作，再开保原结果。39项及最终46项含原布局原断言通过。",
+    "原statusbar观测排队1而期望2，有fake worker启动日志；隔离复核该项实际通过，原F没有精确同步打点。另以屏障复现生产_tick在refresh期间全局pause仍提交RUNNING的1F；提交前重查paused，set_paused用同RLock与启动提交互斥。该修复与原表象一致，但不称已证明原F唯一原因。",
+    "原A5实际调用weibo/youtube/douyin，成员正确且无Instagram，只是并行顺序不同；当前候选隔离仍失败。已验证归档v019原测试1P/2.62秒、1048源文件不漂移，未声称旧版同样失败。生产health/probe逻辑不改。",
+    "明确的旧夹具例外：World的探测观察记录改为锁内保留每次调用并按注册顺序排列，原A5精确断言不变；新增正反例验证乱序同域可接受，而意外Instagram、重复、遗漏仍拒绝。新helper缺失的5F仅为新增红轮，原真实失败仍为完整A及隔离轮。AST反向撤销仅1处producer替换与新增helper/lock后，整个旧模块AST与0.19完全相同，所有旧断言、deadline、平台计数和其他夹具不改。",
+    "新增晚到首次登录选择反例1F：后台refresh期间新gate出现仍直接排队。现在有refresh的retry在I/O后、提交前对原匿名attempt的detached快照再查策略；保持PAUSED并加入原gate通知。默认无refresh的后端policy原调用时机不变。",
+    "新真实下载E2E通过实际任务操作按钮打开面板再操作；视觉矩阵增加独立面板，主窗/批量1000×480、面板820×260、通知720×420，两主题两DPR共16PNG。八张新主窗/面板已实际打开，其余八张SHA与此前已查看的bulk/notice原图相同。",
+    "一个定向命令误写不存在test_scheduler_order.py，exit4/0测试，单独保存为选择错误；修正文件名后33P/2原skip，不算产品失败或成功全套。新增测试总数由109增至117，待独立collect实际核对新总数。"
+  ],
+  "validation": [
+    "evidence/v020-functional-a-complete-failed.json用既有严格阶段审计器逐节点复核全部三阶段、master/10workers报告一致、known6xfail、62skip、正常退出与源/依赖稳定，保存5个失败及各worker有序前缀。",
+    "evidence/v020-first-gate-fixes.json保存12轮定向原始SHA与逐节点状态、选择错误、16张图和范围；evidence/v020-probe-observation-oracle.json保存旧producer例外及AST完整性证明。",
+    "probe-observation-green-01 100P/24.06秒；lazy-layout-regression-01 46P/23.22秒；refreeze-targeted-02 117P/17.68秒。最终视觉两轮各9P（4.15/4.25秒），Ruff与diff --check通过。",
+    "首候选git内容身份记录v020-legacy-oracle-identity仍只适用于7cf5909，不能将它用于现已改producer的新候选；下一冻结要重新给出精确差异与全部旧节点包含。"
+  ],
+  "remaining": [
+    "保存本轮提交并重新收集all/functional/timing，确认117新增及原6690节点；重新完整双阶段且相同源/HEAD/依赖后才视为0.20源回归通过。",
+    "完整通过后才更新发行声明、归档/full+lite/冻结和本地交付；0.21–0.30继续自动推进，总目标active。",
+    "旧六模型问题及HTTP/BT吞吐、冷表格取数限制仍保留；无真实账号、平台请求、用户数据或安装改动，代理额度仍不可用。"
+  ]
+}

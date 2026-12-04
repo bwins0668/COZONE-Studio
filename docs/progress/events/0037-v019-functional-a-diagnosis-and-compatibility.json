@@ -1,0 +1,25 @@
+{
+  "id": "0037-v019-functional-a-diagnosis-and-compatibility",
+  "title": "0.19完整诊断轮中断证据与严格兼容修复",
+  "at": "2026-11-12T20:05:58Z",
+  "status": "诊断未通过，定向修复中，尚未发布",
+  "summary": "functional-A遇36报告失败与Qt主题切换180秒退出悬挂，保留缺失节点/teardown并在核实进程归属后中止诊断轮。没有冒称全套通过；格式新键用独立固定15e pin和精确投影组合旧规则，旧行为遗漏与后台回执迁移分组修复。",
+  "changes": [
+    "路径上下文改用现有scheduler不可变内存快照，移除membership/getitem竞态；正式后台withdraw反证修后通过。",
+    "新帮助键独立严格声明与旧16/18规则组合；未知键、旧值、bool/int类型、运行字段漂移仍失败，旧golden/reference/规则与原字段字面量不改，真实旧mutant仍执行。",
+    "旧v14通知bridge与scheduler线程触发、library成功设置hook、retry新增kw-only身份参数精确迁移；没有给产品加假对象特判。",
+    "空闲无输入/回执/准备/帮助时收起preflight，更多菜单可显式重开帮助；保留旧14/13行门槛及新480键盘流程。",
+    "G1恢复旧订阅提示/短链来源/DONE标记并修大文本Sites拒绝保留；G3按获批7参接缝只在真实complete/current原文一致时消费，旧错误/hold计数保护保留。"
+  ],
+  "validation": [
+    "functional-A实际exit1/499.094秒，timed_out=False；6417selected且10worker collection相同，派生call6278P36F6skip，34未开始/36未teardown。原始日志与owned过程证据保留，不能作为完整通过。",
+    "源码前后仅tests/test_v019_experience_review.py新增反证变化，冻结违例已如实记录且未回滚；17依赖版本未变。",
+    "root兼容相关9模块363P58.12秒exit0；路径竞态反证1P0.76秒；旧行数+视觉+输入20P3.22秒；手动菜单帮助1P0.84秒；tray恢复整模块17P3.02秒。",
+    "G3指定5模块63P14.05秒exit0/4既有QDrag警告，同scope13文件前后SHA一致；G1最后输入组、G2生命周期根因/BT补图尚待结束。"
+  ],
+  "remaining": [
+    "根因区分累积隐藏Qt窗口重排与真正阻塞，不删除主题切换、不放宽预算；修必要旧fixture完整生命周期后复验。",
+    "各组冻结后重新同源collection/functional-B/串行门禁，完整节点与退出/teardown对账，再做实物frozen helper及双变体构建。",
+    "0.18性能限制与main12总结尾部未验边界继续保留；0.19后仍按用户目标推进0.30。"
+  ]
+}

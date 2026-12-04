@@ -1,0 +1,399 @@
+{
+  "rounds": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-legacy-producer-and-real-rollback-01",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_legacy_task_producer.py",
+          "tests/test_v021_result_e2e.py::test_real_v021_results_become_unknown_after_old_v013_rewrites_tasks_but_files_and_core_fields_survive",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-legacy-producer-and-real-rollback-01\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 23384,
+        "exit_code": 0,
+        "seconds": 3.938000000009197,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "nodes": 29,
+      "validation_files": 642,
+      "worker_sha256": "e0265864be4e7efdc8eddc7f12cecc4b08db3f385aaa1c1681c84635b9c45438",
+      "log_sha256": "68cc16cdaca094e01a61d72546af138d8bd11255ec4d52ee3d278b4ebbe860a1",
+      "complete_stages": true,
+      "empty_native_trace": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v014_e2e_upgrade.py",
+          "tests/test_v016_e2e_upgrade.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 600.0,
+        "pid": 23728,
+        "exit_code": 0,
+        "seconds": 90.53100000000268,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "nodes": 9,
+      "validation_files": 642,
+      "worker_sha256": "adf2a5bc4ca72d52ba869d705d663809ae26a8bf094615701bc47a2f6b539645",
+      "log_sha256": "f33e0e4ef545f6a599c7fd8e4f4cc160ed28f3c075e1378a83b7b4f3c7d73e73",
+      "complete_stages": true,
+      "empty_native_trace": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-legacy-producer-and-real-rollback-02",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_legacy_task_producer.py",
+          "tests/test_v021_result_e2e.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-legacy-producer-and-real-rollback-02\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 33748,
+        "exit_code": 0,
+        "seconds": 14.562000000005355,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "nodes": 37,
+      "validation_files": 642,
+      "worker_sha256": "c736866306d1a4c719987ce35ebf5034be2b6d824cc7e5baeef9fa8ac205fc9b",
+      "log_sha256": "7757a527fb33eafa138b43c8ff2d20a458a8100b1de217685b93f04e1e702ef7",
+      "complete_stages": true,
+      "empty_native_trace": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-actual-rollback-json-types-01",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_result_e2e.py::test_real_v021_results_become_unknown_after_old_v013_rewrites_tasks_but_files_and_core_fields_survive",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-actual-rollback-json-types-01\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 25836,
+        "exit_code": 0,
+        "seconds": 3.702999999994063,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "nodes": 1,
+      "validation_files": 642,
+      "worker_sha256": "f1921dd7761c9bc67d09319d4a7e0a18204661de471e33ba7eb72f81ac74bcf8",
+      "log_sha256": "aa61d080f28acbdd0c1ce55b764072720898f9a361ba5e5693748a34baf3b4c6",
+      "complete_stages": true,
+      "empty_native_trace": true
+    }
+  ],
+  "oracles": [
+    {
+      "file": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v014_e2e_upgrade.py",
+      "old_sha256": "6791149569f3047951ad31f7b68265d8ec17b9e490bd7c87d68972d3b183ce73",
+      "new_sha256": "d38bffae78fc7ed680c1d1f2f4f5d0bc8489124bf13909c2e1f842bb0b50890a",
+      "test_functions": 4,
+      "asserts": 185,
+      "test_functions_and_all_assert_ast_identical": true
+    },
+    {
+      "file": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v016_e2e_upgrade.py",
+      "old_sha256": "97b3681f448bd8579cea436aedff6b51fc95224b7a2749435977838911bcfc61",
+      "new_sha256": "d04276e66da143c03fe2c44a67edae0e5d0051264addf626a90b314facafc5ed",
+      "test_functions": 5,
+      "asserts": 155,
+      "test_functions_and_all_assert_ast_identical": true
+    }
+  ],
+  "producer_captures": [
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\001\\snapshot-000001.manifest.json",
+      "sha256": "0da792c63d57ffa621743f7e9631c80f692ff30fab3d1a156204924ccc517376",
+      "rows": 8,
+      "removed_rows": 2
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\001\\snapshot-000002.manifest.json",
+      "sha256": "577ec24fdd41c00c050e10a1ee86d02a64a6bd2a26b5bad466ddd7d2ca710c99",
+      "rows": 12,
+      "removed_rows": 2
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\001\\snapshot-000003.manifest.json",
+      "sha256": "682e7f46226d0081f031d2d5a6216b57b07bea329feb52e1eeae18547bea8ad5",
+      "rows": 12,
+      "removed_rows": 6
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\001\\snapshot-000004.manifest.json",
+      "sha256": "be17297cbb1319370c2f9a85bd39875ae18e2b4dcb49e21baaddfc78acbcf191",
+      "rows": 12,
+      "removed_rows": 6
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\002\\snapshot-000001.manifest.json",
+      "sha256": "8bc9a85b83c950ffcce1a2c9e1964d4eb977fd28234014e4a259a3fc4ae63fa3",
+      "rows": 14,
+      "removed_rows": 0
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\002\\snapshot-000002.manifest.json",
+      "sha256": "faa3b7356e3213de4095e68a49f2f80b6ced8ac181aff32b7093c83f7d64285a",
+      "rows": 14,
+      "removed_rows": 1
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\002\\snapshot-000003.manifest.json",
+      "sha256": "9423006b125aa76b4b5746c082f6d76ad8ad561f5702428d882cb52d3b448455",
+      "rows": 15,
+      "removed_rows": 2
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\002\\snapshot-000004.manifest.json",
+      "sha256": "ece2f1facd7d4744cacf7b195b7ff18679edd1eb5caf47e5592eba66f17388e0",
+      "rows": 16,
+      "removed_rows": 4
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\002\\snapshot-000005.manifest.json",
+      "sha256": "dfeac120ef4b31c0154ac856ccace79d40bf944ff8276aafcddf10b6ba8f6849",
+      "rows": 17,
+      "removed_rows": 5
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\002\\snapshot-000006.manifest.json",
+      "sha256": "82ccc7d628a88923b6fafd87cbc417d7eb8c7508cfa1d233b9a0cbf82dccc3a6",
+      "rows": 17,
+      "removed_rows": 5
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\002\\snapshot-000007.manifest.json",
+      "sha256": "667f2537157e4d14541e05627e47c2d53225d242c6ca55246b087e0565e66bc0",
+      "rows": 18,
+      "removed_rows": 5
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\002\\snapshot-000008.manifest.json",
+      "sha256": "9905f726cd03f9b8cc6212d2824288ff8d2c6537cd56b0e9f61abd70489e1b9b",
+      "rows": 18,
+      "removed_rows": 6
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\002\\snapshot-000009.manifest.json",
+      "sha256": "a23bb22ab2db75c5f8aae7f882734832392f23f81b3a816d16f9e7808a8586ce",
+      "rows": 20,
+      "removed_rows": 6
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\003\\snapshot-000001.manifest.json",
+      "sha256": "4fefa481b44fbcf291cb674b09600d2daa039dd010d1ec0a17c10c01705551d6",
+      "rows": 22,
+      "removed_rows": 1
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\003\\snapshot-000002.manifest.json",
+      "sha256": "771e3370eecf923af933425e2dc264388956d279f1e0896536e6c6a14ad3bee8",
+      "rows": 22,
+      "removed_rows": 2
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\003\\snapshot-000003.manifest.json",
+      "sha256": "257eaa62af084b4863fc212919232897269e349651a2e6571fdc91cdc840be24",
+      "rows": 22,
+      "removed_rows": 3
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\003\\snapshot-000004.manifest.json",
+      "sha256": "4286c24cbe1d35d850ee26141d58d702ba7f016423d0eb5dd3ddacbe361ce02f",
+      "rows": 22,
+      "removed_rows": 3
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\003\\snapshot-000005.manifest.json",
+      "sha256": "328ce09dabbbbf34920d48c440005f9210ce15c2473b16a398c11bbed9a34cf7",
+      "rows": 28,
+      "removed_rows": 4
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\003\\snapshot-000006.manifest.json",
+      "sha256": "31946fd8601066c114624fc2f90a24c4bc8f34f0b67c7ce694cd4d2f29bf3764",
+      "rows": 26,
+      "removed_rows": 9
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\003\\snapshot-000007.manifest.json",
+      "sha256": "8f101408e908203e61b3130540f058f947090332ca51ef2cf0f129f0954aca20",
+      "rows": 26,
+      "removed_rows": 10
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v014-task-producer\\003\\snapshot-000008.manifest.json",
+      "sha256": "a8111ce9f9f075163bcd6e76b00a0b633bbd60ffb85c2922ee11c77f9342ce01",
+      "rows": 26,
+      "removed_rows": 10
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\001\\snapshot-000001.manifest.json",
+      "sha256": "d0fdb9f5d2d93a433fd337ae00b0a54b0db1e0b15546f5be88ade22d8a19f96e",
+      "rows": 7,
+      "removed_rows": 0
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\001\\snapshot-000002.manifest.json",
+      "sha256": "ebddf3f2e8fd03f11c76634c0cd0a308362613f94f333fc579f8db99756090b2",
+      "rows": 7,
+      "removed_rows": 0
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\002\\snapshot-000001.manifest.json",
+      "sha256": "78383a0d9ed060a79bf32569a6030c68a790a73a397984318bdddc9bfde97760",
+      "rows": 7,
+      "removed_rows": 0
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\002\\snapshot-000002.manifest.json",
+      "sha256": "e73867ab76dcca66813c415e24005a3dbfc659a77932f58f32ed596eefaa32c8",
+      "rows": 7,
+      "removed_rows": 1
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\002\\snapshot-000003.manifest.json",
+      "sha256": "53a87561ef630d81dedcdb6396b396d5752b423e62da0797ac50b23e41d4bfb3",
+      "rows": 10,
+      "removed_rows": 4
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\002\\snapshot-000004.manifest.json",
+      "sha256": "a02bc7052f5a9a0eaf017b4fad44f089b941a352783916ac662ac991549e0e36",
+      "rows": 11,
+      "removed_rows": 4
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\002\\snapshot-000005.manifest.json",
+      "sha256": "4694e1a1ad9c2310093ef016130ee070239d091aa540c8aa0c32e3f90f0e151e",
+      "rows": 12,
+      "removed_rows": 4
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\002\\snapshot-000006.manifest.json",
+      "sha256": "3ff9ac5155635b077596f9cacb558a51933d7f76fc53d9c5b4b5b890d3ba2bd6",
+      "rows": 13,
+      "removed_rows": 4
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\002\\snapshot-000007.manifest.json",
+      "sha256": "c2dc75e59737cf84d8dfad723c527a30d426500e7daa30edcddadafedf6a19d6",
+      "rows": 12,
+      "removed_rows": 4
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\003\\snapshot-000001.manifest.json",
+      "sha256": "a3ccc302b6286d1035c32f5114802c40d67d5831bd476b5228b8b4c8e65df0ad",
+      "rows": 12,
+      "removed_rows": 0
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\003\\snapshot-000002.manifest.json",
+      "sha256": "629b1b30d12d6789f233e1c4639767b1409009d59d91d46562ec27484aa820a8",
+      "rows": 12,
+      "removed_rows": 0
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\004\\snapshot-000001.manifest.json",
+      "sha256": "1f0d126f7492d8a98dee758589c79155e51c75cd734108cd670350a1ab8e24b1",
+      "rows": 15,
+      "removed_rows": 0
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\004\\snapshot-000002.manifest.json",
+      "sha256": "5a7c5a09996a4628ae7d274e9c7d3af9c039983f17dc024c91e46c6adfb984a0",
+      "rows": 18,
+      "removed_rows": 3
+    },
+    {
+      "manifest": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-historical-flow-producer-regression-01\\runtime\\v016-task-producer\\004\\snapshot-000003.manifest.json",
+      "sha256": "12190fd79f15f4579eb63cbc1cd91d9305504281289e1bc1c2c184b34d8f53d7",
+      "rows": 15,
+      "removed_rows": 3
+    }
+  ],
+  "producer_capture_count": 35,
+  "removed_history_rows": 119,
+  "real_rollback": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-actual-rollback-json-types-01\\runtime\\v021-actual-v013-rollback",
+    "files": {
+      "current-before.json": {
+        "bytes": 1579,
+        "sha256": "b05ee4c1f52f2a43f2a9220baa168fe916f5151b4f6b461d516c870a2227b69d"
+      },
+      "file-checks.json": {
+        "bytes": 1083,
+        "sha256": "a7d3a56029fc08f7784b19d0bfa7a54fef5a61be880c567db2938a74722545fb"
+      },
+      "old-after.json": {
+        "bytes": 1015,
+        "sha256": "23b43fe4d0d28d9615111a31c74d540773ddce9412a46acaf2abbb705ea5881d"
+      },
+      "old-gui-result.json": {
+        "bytes": 1709,
+        "sha256": "6b3ac729ad87973db8a806093ff65487c690b34f6a243db598611dbf080f790a"
+      }
+    },
+    "scope": "one completed current task/two actual loopback-downloaded files, true v013 GUI save, current GUI restore; not all task states/versions",
+    "json_core_types_preserved": true
+  },
+  "independent_review": "security agent read/AST only, confirmed instance-only producer and old test/oracle AST, real separate rollback and isolation; root ran all tests"
+}

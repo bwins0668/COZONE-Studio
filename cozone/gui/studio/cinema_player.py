@@ -1,0 +1,3869 @@
+"""Embedded login-free Cinema video player built on QtMultimedia (FFmpeg backend) + LocalCinemaProxy.
+
+Fullscreen & Stability architecture (v2.0):
+- NEVER reparents QVideoWidget (reparenting destroys Windows D3D11/RHI swapchain causing black screen).
+- Hover-safe fullscreen chrome + fullscreen episode/route drawer toggle + translucent floating OSD.
+- Mid-playback stall auto-recovery watchdog (retries once at exact timestamp, then fails over seamlessly).
+- Click-to-jump seek slider with buffered progress track & hover timestamp preview.
+- Skip-intro / skip-outro, prev/next episode, aspect ratio modes, audio/subtitle tracks, mouse-wheel volume,
+  and hold-Right temporary 3x fast-forward.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+
+from collections import OrderedDict
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from PySide6.QtCore import SIGNAL, QEvent, QPoint, QRectF, QSize, QTimer, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QCursor, QKeySequence, QPainter, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QSizePolicy,
+    QSlider,
+    QStackedWidget,
+    QStyle,
+    QStyleOptionSlider,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core.cinema_models import CinemaItem, PlayEpisode, PlayRoute
+from ...core.cinema_proxy import LocalCinemaProxy
+from ...core.cinema_subtitles import (
+    OnlineSubtitleHit,
+    SubtitleTrack,
+    download_online_subtitle,
+    load_subtitle_file,
+    search_online_subtitles,
+)
+from ...core.settings import app_dir
+from ..qthreads import FnWorker, disconnect_all, release
+from . import media_focus as _media_focus_mod
+from .theme import mono_font, studio_theme
+from .widgets import polish_studio_dialog, style_dialog_buttons
+
+
+def _fmt_ms(ms: int) -> str:
+    sec = max(0, int(ms or 0) // 1000)
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _fmt_scrub_ms(ms: int, dur_ms: int = 0) -> str:
+    sec = max(0, int(ms or 0) // 1000)
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    if h > 0 or int(dur_ms or 0) >= 3_600_000:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+class _ClickJumpSlider(QSlider):
+    """Horizontal QSlider with direct click-jump, smooth drag, hover tracking & buffered progress bar."""
+
+    jump_committed = Signal(int)
+    hover_moved = Signal(float)
+    hover_left = Signal()
+
+    def __init__(self, orientation: Qt.Orientation, parent: QWidget | None = None, *, tooltip_fmt=None):
+        super().__init__(orientation, parent)
+        self._tooltip_fmt = tooltip_fmt
+        self._press_dragging = False
+        self._buffer_ratio = 0.0
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_buffer_progress(self, ratio: float) -> None:
+        clamped = max(0.0, min(1.0, float(ratio or 0.0)))
+        if abs(clamped - self._buffer_ratio) >= 0.005:
+            self._buffer_ratio = clamped
+            self.update()
+
+    def _value_for_x(self, x: float) -> int:
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        handle = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+        span_min = groove.x() + handle.width() // 2
+        span_len = max(1, groove.width() - handle.width())
+        pos = max(0, min(span_len, int(round(x)) - span_min))
+        return QStyle.sliderValueFromPosition(self.minimum(), self.maximum(), pos, span_len, opt.upsideDown)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._buffer_ratio > 0.01 and self.maximum() > self.minimum():
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+            if groove.width() > 4:
+                played_ratio = (self.value() - self.minimum()) / max(1, self.maximum() - self.minimum())
+                if self._buffer_ratio > played_ratio:
+                    p = QPainter(self)
+                    p.setRenderHint(QPainter.Antialiasing, True)
+                    x0 = groove.x() + groove.width() * played_ratio
+                    x1 = groove.x() + groove.width() * self._buffer_ratio
+                    bar_h = max(3.0, min(5.0, float(groove.height())))
+                    y0 = groove.center().y() - bar_h / 2.0 + 0.5
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(255, 255, 255, 68))
+                    p.drawRoundedRect(QRectF(x0, y0, max(2.0, x1 - x0), bar_h), 2.0, 2.0)
+                    p.end()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self.maximum() > self.minimum():
+            x = event.position().x() if hasattr(event, "position") else float(event.x())
+            val = self._value_for_x(x)
+            self._press_dragging = True
+            self.setValue(val)
+            self.sliderPressed.emit()
+            self.sliderMoved.emit(val)
+            self.hover_moved.emit(float(x))
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        x = event.position().x() if hasattr(event, "position") else float(event.x())
+        self.hover_moved.emit(float(x))
+        if self.maximum() > self.minimum():
+            val = self._value_for_x(x)
+            if self._press_dragging:
+                self.setValue(val)
+                self.sliderMoved.emit(val)
+            if callable(self._tooltip_fmt):
+                gpos = self.mapToGlobal(QPoint(int(round(x)), -28))
+                QToolTip.showText(gpos, str(self._tooltip_fmt(val)), self)
+        if self._press_dragging:
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self._press_dragging:
+            self._press_dragging = False
+            x = event.position().x() if hasattr(event, "position") else float(event.x())
+            val = self._value_for_x(x)
+            self.setValue(val)
+            self.sliderReleased.emit()
+            self.jump_committed.emit(val)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        QToolTip.hideText()
+        self.hover_left.emit()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        QToolTip.hideText()
+        self.hover_left.emit()
+        super().hideEvent(event)
+
+
+class _FloatingOSD(QLabel):
+    """Click-through translucent OSD pill that floats reliably above native D3D11 QVideoWidget."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowDoesNotAcceptFocus
+            | Qt.WindowTransparentForInput
+            | Qt.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAlignment(Qt.AlignCenter)
+        self.setTextFormat(Qt.PlainText)
+        self.setStyleSheet(
+            "QLabel {"
+            "  background: rgba(8, 8, 10, 232);"
+            "  color: #f5f5f7;"
+            "  border: 1px solid rgba(255, 255, 255, 42);"
+            "  border-radius: 10px;"
+            "  padding: 7px 16px;"
+            "  font-size: 13px;"
+            "  font-weight: 600;"
+            "}"
+        )
+        self.hide()
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setInterval(1200)
+        self._hide_timer.timeout.connect(self.hide)
+
+    def flash(self, anchor_widget: QWidget, text: str, *, duration_ms: int = 1200) -> None:
+        if not text or not anchor_widget.isVisible():
+            return
+        self.setText(str(text))
+        self.adjustSize()
+        # Avoid spawning floating top-level tool windows under offscreen headless QPA tests
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            self._hide_timer.start(duration_ms)
+            return
+        win = anchor_widget.window()
+        if win is not None and not win.isActiveWindow():
+            return
+        top_center = anchor_widget.mapToGlobal(QPoint(anchor_widget.width() // 2, 26))
+        self.move(top_center.x() - self.width() // 2, top_center.y())
+        self.show()
+        self.raise_()
+        self._hide_timer.start(duration_ms)
+
+
+class _SubtitleOverlay(QLabel):
+    """Crisp monochrome subtitle overlay floating at bottom-center of the video stage."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowDoesNotAcceptFocus
+            | Qt.WindowTransparentForInput
+            | Qt.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAlignment(Qt.AlignHCenter | Qt.AlignBottom)
+        self.setWordWrap(True)
+        self.setTextFormat(Qt.PlainText)
+        self.setStyleSheet(
+            "QLabel {"
+            "  background: rgba(0, 0, 0, 185);"
+            "  color: #ffffff;"
+            "  border: 1px solid rgba(255, 255, 255, 28);"
+            "  border-radius: 6px;"
+            "  padding: 5px 14px;"
+            "  font-size: 16px;"
+            "  font-weight: 700;"
+            "}"
+        )
+        self.hide()
+
+    def set_cue(self, anchor_widget: QWidget, text: str) -> None:
+        clean = str(text or "").strip()
+        if not clean:
+            if self.text():
+                self.setText("")
+            self.hide()
+            return
+        if clean != self.text():
+            self.setText(clean)
+        max_w = max(240, int(anchor_widget.width() * 0.86))
+        self.setMaximumWidth(max_w)
+        self.adjustSize()
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            return
+        if not anchor_widget.isVisible():
+            self.hide()
+            return
+        win = anchor_widget.window()
+        if win is not None and not win.isActiveWindow():
+            self.hide()
+            return
+        bottom_center = anchor_widget.mapToGlobal(
+            QPoint(anchor_widget.width() // 2, max(16, anchor_widget.height() - 28))
+        )
+        self.move(bottom_center.x() - self.width() // 2, bottom_center.y() - self.height())
+        self.show()
+        self.raise_()
+
+
+def find_external_video_player() -> tuple[str, str]:
+    """Detect an installed desktop player (PotPlayer / MPV / VLC) on Windows/macOS/Linux."""
+    candidates: list[tuple[str, list[str]]] = [
+        ("PotPlayer", [
+            r"C:\Program Files\DAUM\PotPlayer\PotPlayerMini64.exe",
+            r"C:\Program Files (x86)\DAUM\PotPlayer\PotPlayerMini.exe",
+            "PotPlayerMini64.exe",
+            "PotPlayerMini.exe",
+        ]),
+        ("MPV", [
+            "mpv.exe" if sys.platform == "win32" else "mpv",
+            r"C:\Program Files\mpv\mpv.exe",
+        ]),
+        ("VLC", [
+            r"C:\Program Files\VideoLAN\VLC\vlc.exe",
+            r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe",
+            "vlc.exe" if sys.platform == "win32" else "vlc",
+        ]),
+    ]
+    for label, paths in candidates:
+        for p in paths:
+            if os.path.isabs(p):
+                if Path(p).is_file():
+                    return label, p
+            else:
+                found = shutil.which(p)
+                if found:
+                    return label, found
+    return "", ""
+
+
+_AUTO_SEEK_TOLERANCE_MS = 3000
+_AUTO_SEEK_SETTLE_S = 0.4
+_AUTO_SEEK_RETRY_S = 2.5
+_AUTO_SEEK_RETRIES = 2
+
+
+class CinemaPlayerWidget(QFrame):
+    """Embedded theater player with HLS proxy 2.0, zero-reparent fullscreen, OSD, stall recovery & pro controls."""
+
+    # (item, route_name, ep_index, ep_name, ep_url, pos_ms, dur_ms)
+    progress_snapshot = Signal(object, str, int, str, str, int, int)
+    episode_finished = Signal()
+    prewarm_next_requested = Signal()
+    prev_episode_requested = Signal()
+    next_episode_requested = Signal()
+    playback_failed = Signal(str)
+    route_failover_requested = Signal(str, int)
+    fullscreen_toggled = Signal(bool)
+    fullscreen_drawer_requested = Signal()
+    widescreen_toggled = Signal(bool)
+    prefs_changed = Signal(dict)
+    download_episode_requested = Signal(str, str)  # (stream_url, suggested_title)
+    retry_other_source_requested = Signal()
+    search_alt_keyword_requested = Signal()
+    search_4k_requested = Signal()
+    auto_next_changed = Signal(bool)
+    back_to_discover_requested = Signal()
+    status_message = Signal(str)
+    playback_started = Signal()
+    media_info_changed = Signal(str)
+    playback_generation_changed = Signal(int)
+    live_playback_started = Signal(int)
+    live_playback_failed = Signal(int, str)
+    live_media_info_changed = Signal(int, str)
+    previous_channel_requested = Signal()
+    next_channel_requested = Signal()
+    channel_list_requested = Signal()
+    pip_requested = Signal()
+    record_toggled = Signal(bool)
+    live_line_selected = Signal(str)
+
+    _RATES: tuple[float, ...] = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0)
+    _ASPECTS: tuple[tuple[str, str], ...] = (
+        ("fit", "适应窗口"),
+        ("fill", "满屏填充"),
+        ("16:9", "拉伸铺满"),
+    )
+
+    def __init__(self, host_obj, parent: QWidget | None = None, *, live_mode: bool = False):
+        super().__init__(parent)
+        self.setObjectName("studioSurfaceCard")
+        self.setMouseTracking(True)
+        self._host = host_obj
+        self._proxy = LocalCinemaProxy()
+        self._live_mode = bool(live_mode)
+        self._live_channel_title = "直播频道"
+        self._live_channel_status = "LIVE"
+        self._playback_started = False
+        self._playback_started_at = 0.0
+        self._playback_generation = 0
+        self._accept_live_callbacks = False
+        self._last_live_pos = -1
+        self._last_live_pos_at = 0.0
+        self._live_pos_advances = 0
+        self._mp = None
+        self._audio_out = None
+        self._video_widget = None
+        self._dur_ms = 0
+        self._dragging = False
+        self._seek_hold_until = 0.0
+        self._rate_idx = 2  # 1.0x
+        self._aspect_idx = 0
+        self._pending_seek_ms = 0
+        # Automatic seek (resume / intro skip): armed once the duration is known, issued after real
+        # playback progress.  The ffmpeg backend drops an HLS seek issued before the first position.
+        self._auto_seek_target = 0
+        self._auto_seek_kind = ""          # "" | "resume" | "intro"
+        self._auto_seek_tries = 0
+        self._auto_seek_issued_at = 0.0
+        # Host customisation; the defaults change nothing (see set_hidden_actions).
+        self.hidden_actions: set[str] = set()
+        self.screenshot_name_for: Callable[[], str] | None = None
+        self.screenshot_confirm: Callable[[str], bool] | None = None
+        self._prefs_dir: Path | None = None
+        self._auto_next = True
+        self._filter_ads = True
+        if not self._live_mode:
+            self._load_toggle_prefs()
+        self._show_tech_hud = False
+        self._is_fullscreen = False
+        self._widescreen = False
+        self._skip_intro_sec = 0
+        self._skip_outro_sec = 0
+        self._outro_triggered = False
+        self._intro_applied = False
+        self._prewarm_next_emitted = False
+        self._prewarm_lock = threading.Lock()
+        self._prewarm_inflight: set[tuple[str, str]] = set()
+        self._prewarmed_next: tuple[str, str] = ("", "")  # (episode_url, prewarmed_proxy_url)
+        self._prewarmed_pool: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
+        self._shut = False
+        self._user_paused_or_stopped = False
+        self._last_hud_refresh = 0.0
+        self._last_stall_pos = -1
+        self._stall_since = 0.0
+        self._mid_retries = 0
+        self._temp_boost_active = False
+        self._pre_boost_rate = 1.0
+        self._right_key_down = False
+        self._last_click_ts: float = 0.0
+        self._pre_click_playing: bool | None = None
+        self._pre_click_paused_flag: bool = False
+        self._pre_click_load_wd_rem: int = -1
+        self._pre_click_stall_active: bool = False
+        self._pre_click_stall_interval: int = 3000
+        self._ignore_next_left_release = False
+        self._dblclick_ts: float = 0.0
+        self._ext_sub_path = ""
+        self._sub_track: SubtitleTrack | None = None
+        self._sub_offset_ms: int = 0
+        self._ext_sub_tracks: list[tuple[str, str, str]] = []
+        self._ext_sub_cache: dict[int, SubtitleTrack] = {}
+        self._active_ext_sub_idx: int = -1
+        self._ext_sub_worker: FnWorker | None = None
+        self._ext_sub_gen: int = 0
+        self._ext_sub_fetcher: Callable[..., SubtitleTrack] | None = None
+        self._ext_sub_proxy: str | None = None
+        self._ad_strip_notified_gen: int = -1
+        self._timeshift_offset_sec: int = 0
+        self._base_live_proxy_url: str = ""
+        self._last_osd_text = ""
+        self._cur_item: CinemaItem | None = None
+        self._cur_route: PlayRoute | None = None
+        self._cur_episode: PlayEpisode | None = None
+        self._cur_headers: dict[str, str] | None = None
+        self._cur_proxy_url: str = ""
+        self._live_proxy: str | None = None
+        self._video_res_hint: str = ""
+        self._video_raw_res: str = ""
+        self._video_codec_hint: str = ""
+        self._video_bitrate_bps: int = 0
+        self._remux_retried = False
+        self._last_valid_pos_ms: int = 0
+        self._failover_pending: bool = False
+        self._chapters: list[tuple[int, str]] = []
+        self._focus_owner_override: str = ""
+        self._claimed_focus_owner: str = ""
+        self._recorder = None
+        self._record_timer = QTimer(self)
+        self._record_timer.setInterval(1000)
+        self._record_timer.timeout.connect(self._tick_recording_label)
+
+        self._root_lay = QVBoxLayout(self)
+        self._root_lay.setContentsMargins(10, 10, 10, 10)
+        self._root_lay.setSpacing(4)
+
+        # Ultra-clean Top Bar: Back + Title + optional tech HUD (I key) + compact status + fullscreen drawer button
+        self._top_bar = QWidget(self)
+        self._top_bar.setObjectName("cinemaTopBar")
+        self._top_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self._top_bar.setMouseTracking(True)
+        top = QHBoxLayout(self._top_bar)
+        top.setContentsMargins(2, 0, 2, 0)
+        top.setSpacing(8)
+        self.top_back_btn = QPushButton("‹ 返回", self._top_bar)
+        self.top_back_btn.setObjectName("cinemaTopBackBtn")
+        self.top_back_btn.setProperty("chrome", "tool")
+        self.top_back_btn.setProperty("tier", "ghost")
+        self.top_back_btn.setFixedHeight(26)
+        self.top_back_btn.setFocusPolicy(Qt.NoFocus)
+        self.top_back_btn.setCursor(Qt.PointingHandCursor)
+        self.top_back_btn.setToolTip("停止并返回")
+        self.top_back_btn.clicked.connect(self._on_top_back_clicked)
+        top.addWidget(self.top_back_btn)
+        self.now_lbl = QLabel("未选择影片", self._top_bar)
+        self.now_lbl.setProperty("role", "section")
+        self.now_lbl.setTextFormat(Qt.PlainText)
+        self.now_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        top.addWidget(self.now_lbl, 1)
+
+        self._live_lines_wrap = QWidget(self._top_bar)
+        self._live_lines_lay = QHBoxLayout(self._live_lines_wrap)
+        self._live_lines_lay.setContentsMargins(0, 0, 0, 0)
+        self._live_lines_lay.setSpacing(4)
+        self._live_lines_wrap.hide()
+        top.addWidget(self._live_lines_wrap)
+
+        self.media_info_lbl = QLabel("", self._top_bar)
+        self.media_info_lbl.setFont(mono_font(8.2))
+        self.media_info_lbl.setProperty("role", "subtle")
+        self.media_info_lbl.setTextFormat(Qt.PlainText)
+        self.media_info_lbl.hide()
+        top.addWidget(self.media_info_lbl)
+
+        self.state_badge = QLabel("就绪", self._top_bar)
+        self.state_badge.setProperty("role", "subtle")
+        self.state_badge.setTextFormat(Qt.PlainText)
+        top.addWidget(self.state_badge)
+
+        self.fs_drawer_btn = QPushButton("选集与线路", self._top_bar)
+        self.fs_drawer_btn.setProperty("tier", "primary")
+        self.fs_drawer_btn.setFixedHeight(26)
+        self.fs_drawer_btn.setCursor(Qt.PointingHandCursor)
+        self.fs_drawer_btn.setToolTip("展开或收起选集与线路")
+        self.fs_drawer_btn.clicked.connect(self.fullscreen_drawer_requested.emit)
+        self.fs_drawer_btn.hide()
+        top.addWidget(self.fs_drawer_btn)
+        self._root_lay.addWidget(self._top_bar)
+
+        # Stage stack (placeholder vs friendly error card vs QVideoWidget — NEVER reparented!)
+        self._stage_stack = QStackedWidget(self)
+        self._stage_stack.setMinimumHeight(340)
+        self._stage_stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._stage_stack.setStyleSheet("background: #060608; border-radius: 10px;")
+        self._stage_stack.setMouseTracking(True)
+
+        self._placeholder = QLabel(
+            "从「影视发现」选择影片",
+            self._stage_stack,
+        )
+        self._placeholder.setAlignment(Qt.AlignCenter)
+        self._placeholder.setWordWrap(True)
+        self._placeholder.setTextFormat(Qt.PlainText)
+        self._placeholder.setProperty("role", "muted")
+        self._stage_stack.addWidget(self._placeholder)
+
+        # Friendly recovery card when all routes fail (no raw scary stack traces!)
+        self._error_card = QWidget(self._stage_stack)
+        ec_lay = QVBoxLayout(self._error_card)
+        ec_lay.setAlignment(Qt.AlignCenter)
+        ec_lay.setSpacing(12)
+        self._error_title_lbl = QLabel("当前线路暂时无法连接", self._error_card)
+        self._error_title_lbl.setProperty("role", "title")
+        self._error_title_lbl.setAlignment(Qt.AlignCenter)
+        self._error_title_lbl.setTextFormat(Qt.PlainText)
+        ec_lay.addWidget(self._error_title_lbl)
+
+        self._error_desc_lbl = QLabel("已尝试换源，可重搜或用外置播放器", self._error_card)
+        self._error_desc_lbl.setProperty("role", "muted")
+        self._error_desc_lbl.setAlignment(Qt.AlignCenter)
+        self._error_desc_lbl.setWordWrap(True)
+        self._error_desc_lbl.setTextFormat(Qt.PlainText)
+        ec_lay.addWidget(self._error_desc_lbl)
+
+        ec_btns = QHBoxLayout()
+        ec_btns.setSpacing(8)
+        ec_btns.setAlignment(Qt.AlignCenter)
+        self._error_retry_btn = QPushButton("换源重搜", self._error_card)
+        self._error_retry_btn.setProperty("tier", "primary")
+        self._error_retry_btn.setCursor(Qt.PointingHandCursor)
+        self._error_retry_btn.clicked.connect(self._on_error_retry_requested)
+        self._error_search_alt_btn = QPushButton("全源换词检索", self._error_card)
+        self._error_search_alt_btn.setProperty("tier", "primary")
+        self._error_search_alt_btn.setCursor(Qt.PointingHandCursor)
+        self._error_search_alt_btn.clicked.connect(self.search_alt_keyword_requested.emit)
+        self._error_search_alt_btn.hide()
+        self._error_search_4k_btn = QPushButton("搜 4K 网盘原盘", self._error_card)
+        self._error_search_4k_btn.setProperty("pill", True)
+        self._error_search_4k_btn.setCursor(Qt.PointingHandCursor)
+        self._error_search_4k_btn.clicked.connect(self.search_4k_requested.emit)
+        self._error_search_4k_btn.hide()
+        self._error_ext_btn = QPushButton("外置播放器打开", self._error_card)
+        self._error_ext_btn.setProperty("pill", True)
+        self._error_ext_btn.setCursor(Qt.PointingHandCursor)
+        self._error_ext_btn.clicked.connect(self._open_in_external_player)
+        self._error_list_btn = QPushButton("返回海报墙", self._error_card)
+        self._error_list_btn.setProperty("tier", "ghost")
+        self._error_list_btn.setCursor(Qt.PointingHandCursor)
+        self._error_list_btn.clicked.connect(self._on_error_list_requested)
+        ec_btns.addWidget(self._error_retry_btn)
+        ec_btns.addWidget(self._error_search_alt_btn)
+        ec_btns.addWidget(self._error_search_4k_btn)
+        ec_btns.addWidget(self._error_ext_btn)
+        ec_btns.addWidget(self._error_list_btn)
+        ec_lay.addLayout(ec_btns)
+        self._stage_stack.addWidget(self._error_card)
+        self._root_lay.addWidget(self._stage_stack, 1)
+
+        # Gentle actionable banner shown in final 45s before autoplay next episode
+        self._next_banner = QFrame(self)
+        self._next_banner.setObjectName("studioNextBanner")
+        nb_lay = QHBoxLayout(self._next_banner)
+        nb_lay.setContentsMargins(12, 5, 12, 5)
+        nb_lay.setSpacing(8)
+        self._next_banner_lbl = QLabel("片尾将连播下一集", self._next_banner)
+        self._next_banner_lbl.setProperty("role", "muted")
+        self._next_banner_lbl.setTextFormat(Qt.PlainText)
+        nb_lay.addWidget(self._next_banner_lbl, 1)
+        nb_go = QPushButton("立即播下一集", self._next_banner)
+        nb_go.setProperty("tier", "primary")
+        nb_go.setFixedHeight(24)
+        nb_go.setCursor(Qt.PointingHandCursor)
+        nb_go.clicked.connect(lambda: (self._next_banner.hide(), self.next_episode_requested.emit()))
+        nb_dismiss = QPushButton("暂不连播", self._next_banner)
+        nb_dismiss.setProperty("tier", "ghost")
+        nb_dismiss.setFixedHeight(24)
+        nb_dismiss.setCursor(Qt.PointingHandCursor)
+        nb_dismiss.clicked.connect(lambda: (self._on_auto_next_toggled(False), self._next_banner.hide()))
+        nb_lay.addWidget(nb_go)
+        nb_lay.addWidget(nb_dismiss)
+        self._next_banner.hide()
+        self._root_lay.addWidget(self._next_banner)
+
+        # Streamlined Theater Bottom Control Bar (Infuse / Bilibili cleanliness)
+        self._ctrl_bar = QWidget(self)
+        self._ctrl_bar.setObjectName("cinemaCtrlBar")
+        self._ctrl_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self._ctrl_bar.setMouseTracking(True)
+        ctrl = QHBoxLayout(self._ctrl_bar)
+        ctrl.setContentsMargins(2, 2, 2, 2)
+        ctrl.setSpacing(4)
+
+        self.play_btn = QPushButton("", self._ctrl_bar)
+        self.play_btn.setProperty("tier", "primary")
+        self.play_btn.setFixedSize(36, 30)
+        self.play_btn.setCursor(Qt.PointingHandCursor)
+        self.play_btn.setToolTip("播放 / 暂停 (空格)")
+        self.play_btn.setAccessibleName("播放或暂停")
+        self.play_btn.clicked.connect(self.toggle_play)
+        ctrl.addWidget(self.play_btn)
+
+        self.next_ep_btn = QPushButton("", self._ctrl_bar)
+        self.next_ep_btn.setProperty("chrome", "tool")
+        self.next_ep_btn.setProperty("tier", "ghost")
+        self.next_ep_btn.setProperty("iconOnly", True)
+        self.next_ep_btn.setIconSize(QSize(15, 15))
+        self.next_ep_btn.setFixedSize(30, 30)
+        self.next_ep_btn.setCursor(Qt.PointingHandCursor)
+        self.next_ep_btn.setToolTip("下一集 (N) · 上一集 (P)")
+        self.next_ep_btn.setAccessibleName("下一集")
+        self.next_ep_btn.clicked.connect(self.next_episode_requested.emit)
+        ctrl.addWidget(self.next_ep_btn)
+
+        self.prev_channel_btn = QPushButton("上一频道", self._ctrl_bar)
+        self.prev_channel_btn.setProperty("pill", True)
+        self.prev_channel_btn.setFixedHeight(28)
+        self.prev_channel_btn.setCursor(Qt.PointingHandCursor)
+        self.prev_channel_btn.setToolTip("上一个频道 (P)")
+        self.prev_channel_btn.clicked.connect(self.previous_channel_requested.emit)
+        ctrl.addWidget(self.prev_channel_btn)
+
+        self.channel_list_btn = QPushButton("频道列表", self._ctrl_bar)
+        self.channel_list_btn.setProperty("pill", True)
+        self.channel_list_btn.setFixedHeight(28)
+        self.channel_list_btn.setCursor(Qt.PointingHandCursor)
+        self.channel_list_btn.setToolTip("打开频道列表")
+        self.channel_list_btn.clicked.connect(self.channel_list_requested.emit)
+        ctrl.addWidget(self.channel_list_btn)
+
+        self.next_channel_btn = QPushButton("下一频道", self._ctrl_bar)
+        self.next_channel_btn.setProperty("pill", True)
+        self.next_channel_btn.setFixedHeight(28)
+        self.next_channel_btn.setCursor(Qt.PointingHandCursor)
+        self.next_channel_btn.setToolTip("下一个频道 (N)")
+        self.next_channel_btn.clicked.connect(self.next_channel_requested.emit)
+        ctrl.addWidget(self.next_channel_btn)
+
+        self.timeshift_btn = QPushButton("时移回看 -00:15 · 回到实时", self._ctrl_bar)
+        self.timeshift_btn.setProperty("pill", True)
+        self.timeshift_btn.setProperty("tier", "primary")
+        self.timeshift_btn.setFixedHeight(28)
+        self.timeshift_btn.setCursor(Qt.PointingHandCursor)
+        self.timeshift_btn.setToolTip("回到实时（←/→ 15 秒）")
+        self.timeshift_btn.clicked.connect(lambda: self.set_live_timeshift(0))
+        self.timeshift_btn.hide()
+        ctrl.addWidget(self.timeshift_btn)
+
+        self._live_spacer = QWidget(self._ctrl_bar)
+        self._live_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        ctrl.addWidget(self._live_spacer, 1)
+
+        self.seek_slider = _ClickJumpSlider(Qt.Horizontal, self._ctrl_bar, tooltip_fmt=None)
+        self._pos_slider = self.seek_slider
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.setSingleStep(5_000)
+        self.seek_slider.setPageStep(10_000)
+        self.seek_slider.sliderPressed.connect(lambda: setattr(self, "_dragging", True))
+        self.seek_slider.sliderMoved.connect(self._preview_seek)
+        self.seek_slider.sliderReleased.connect(self._commit_seek)
+        self.seek_slider.jump_committed.connect(self._jump_to_ms)
+        self.seek_slider.hover_moved.connect(self._on_seek_hover_moved)
+        self.seek_slider.hover_left.connect(self._hide_scrub_bubble)
+        ctrl.addWidget(self.seek_slider, 1)
+
+        self.time_lbl = QLabel("00:00 / 00:00", self._ctrl_bar)
+        self.time_lbl.setFont(mono_font(9.2))
+        self.time_lbl.setProperty("role", "muted")
+        ctrl.addWidget(self.time_lbl)
+
+        self.rate_btn = QPushButton("1x", self._ctrl_bar)
+        self.rate_btn.setProperty("chrome", "tool")
+        self.rate_btn.setProperty("tier", "ghost")
+        self.rate_btn.setFont(mono_font(9.0, bold=True))
+        self.rate_btn.setFixedHeight(28)
+        self.rate_btn.setCursor(Qt.PointingHandCursor)
+        self.rate_btn.setToolTip("倍速（C 切换，长按三倍速）")
+        self.rate_btn.setAccessibleName("播放倍速")
+        self.rate_btn.clicked.connect(self._cycle_rate)
+        ctrl.addWidget(self.rate_btn)
+
+        self.mute_btn = QPushButton("", self._ctrl_bar)
+        self.mute_btn.setProperty("chrome", "tool")
+        self.mute_btn.setProperty("tier", "ghost")
+        self.mute_btn.setProperty("iconOnly", True)
+        self.mute_btn.setCheckable(True)
+        self.mute_btn.setIconSize(QSize(15, 15))
+        self.mute_btn.setFixedSize(30, 30)
+        self.mute_btn.setCursor(Qt.PointingHandCursor)
+        self.mute_btn.setToolTip("静音 / 取消静音 (M)")
+        self.mute_btn.setAccessibleName("静音切换")
+        self.mute_btn.toggled.connect(self._on_mute_toggled)
+        ctrl.addWidget(self.mute_btn)
+
+        self.vol_slider = _ClickJumpSlider(Qt.Horizontal, self._ctrl_bar, tooltip_fmt=lambda v: f"音量 {int(v)}%")
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(85)
+        self.vol_slider.setFixedWidth(68)
+        self.vol_slider.valueChanged.connect(self._on_volume_changed)
+        ctrl.addWidget(self.vol_slider)
+
+        self.settings_btn = QPushButton("", self._ctrl_bar)
+        self.settings_btn.setProperty("chrome", "tool")
+        self.settings_btn.setProperty("tier", "ghost")
+        self.settings_btn.setProperty("iconOnly", True)
+        self.settings_btn.setIconSize(QSize(15, 15))
+        self.settings_btn.setFixedSize(30, 30)
+        self.settings_btn.setCursor(Qt.PointingHandCursor)
+        self.settings_btn.setToolTip("播放设置与工具")
+        self.settings_btn.setAccessibleName("播放设置与工具")
+        self.settings_btn.clicked.connect(self._open_player_settings_menu)
+        ctrl.addWidget(self.settings_btn)
+
+        self.widescreen_btn = QPushButton("宽屏", self._ctrl_bar)
+        self.widescreen_btn.setProperty("chrome", "tool")
+        self.widescreen_btn.setProperty("tier", "ghost")
+        self.widescreen_btn.setCheckable(True)
+        self.widescreen_btn.setFixedHeight(28)
+        self.widescreen_btn.setCursor(Qt.PointingHandCursor)
+        self.widescreen_btn.setToolTip("展开或收起选集栏")
+        self.widescreen_btn.toggled.connect(self._on_widescreen_toggled)
+        ctrl.addWidget(self.widescreen_btn)
+
+        self.record_btn = QPushButton("录制", self._ctrl_bar)
+        self.record_btn.setProperty("chrome", "tool")
+        self.record_btn.setProperty("tier", "ghost")
+        self.record_btn.setFixedHeight(28)
+        self.record_btn.setCursor(Qt.PointingHandCursor)
+        self.record_btn.setToolTip("录制 MP4 并保存到作品库")
+        self.record_btn.clicked.connect(self.toggle_recording)
+        ctrl.addWidget(self.record_btn)
+
+        self.pip_btn = QPushButton("", self._ctrl_bar)
+        self.pip_btn.setProperty("chrome", "tool")
+        self.pip_btn.setProperty("tier", "ghost")
+        self.pip_btn.setProperty("iconOnly", True)
+        self.pip_btn.setIconSize(QSize(15, 15))
+        self.pip_btn.setFixedSize(30, 30)
+        self.pip_btn.setCursor(Qt.PointingHandCursor)
+        self.pip_btn.setToolTip("小窗（Alt+P）")
+        self.pip_btn.setAccessibleName("小窗播放")
+        self.pip_btn.clicked.connect(self.pip_requested.emit)
+        ctrl.addWidget(self.pip_btn)
+
+        self.fs_btn = QPushButton("全屏", self._ctrl_bar)
+        self.fs_btn.setProperty("chrome", "tool")
+        self.fs_btn.setProperty("tier", "ghost")
+        self.fs_btn.setIconSize(QSize(14, 14))
+        self.fs_btn.setFixedHeight(28)
+        self.fs_btn.setCursor(Qt.PointingHandCursor)
+        self.fs_btn.setToolTip("全屏（F／双击，Esc 退出）")
+        self.fs_btn.setAccessibleName("全屏切换")
+        self.fs_btn.clicked.connect(self.toggle_fullscreen)
+        ctrl.addWidget(self.fs_btn)
+
+        self._root_lay.addWidget(self._ctrl_bar)
+
+        # Debounce volume persistence timer
+        self._vol_save_timer = QTimer(self)
+        self._vol_save_timer.setSingleShot(True)
+        self._vol_save_timer.setInterval(450)
+        self._vol_save_timer.timeout.connect(self._emit_prefs)
+
+        # Floating click-through OSD, scrub timecode pill & monochrome subtitle overlays
+        self._osd = _FloatingOSD(self)
+        self._subtitle_overlay = _SubtitleOverlay(self)
+        self._scrub_bubble = QLabel("", self)
+        self._scrub_bubble.setObjectName("cinemaScrubBubble")
+        self._scrub_bubble.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._scrub_bubble.setAttribute(Qt.WA_StyledBackground, True)
+        self._scrub_bubble.setFocusPolicy(Qt.NoFocus)
+        self._scrub_bubble.setAlignment(Qt.AlignCenter)
+        self._scrub_bubble.setTextFormat(Qt.PlainText)
+        self._scrub_bubble.setFont(mono_font(8.8, bold=True))
+        self._scrub_bubble.hide()
+
+        # Timers
+        self._save_timer = QTimer(self)
+        self._save_timer.setInterval(5000)
+        self._save_timer.timeout.connect(self._emit_progress)
+
+        self._load_watchdog = QTimer(self)
+        self._load_watchdog.setSingleShot(True)
+        self._load_watchdog.setInterval(12_000)
+        self._load_watchdog.timeout.connect(self._on_load_timeout)
+
+        # Mid-playback stall recovery watchdog (polls every 3s while playing)
+        self._stall_timer = QTimer(self)
+        self._stall_timer.setInterval(3000)
+        self._stall_timer.timeout.connect(self._check_mid_playback_stall)
+
+        # Auto-hide chrome timer in fullscreen mode (hover-safe)
+        self._fs_hide_timer = QTimer(self)
+        self._fs_hide_timer.setSingleShot(True)
+        self._fs_hide_timer.setInterval(4200)
+        self._fs_hide_timer.timeout.connect(self._hide_fullscreen_chrome)
+
+        # Hold-Right temporary fast-forward timer
+        self._boost_hold_timer = QTimer(self)
+        self._boost_hold_timer.setSingleShot(True)
+        self._boost_hold_timer.setInterval(320)
+        self._boost_hold_timer.timeout.connect(self._begin_temp_boost)
+
+        self._setup_shortcuts()
+        self._theme_bound = True
+        studio_theme.theme_changed.connect(self._refresh_icons)
+        self._refresh_icons()
+        self.set_live_mode(self._live_mode)
+
+    def _setup_shortcuts(self) -> None:
+        def _guard(fn):
+            def _run():
+                if not self.isVisible():
+                    return
+                fw = QApplication.focusWidget()
+                if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+                    return
+                fn()
+            return _run
+
+        for seq, fn in (
+            (Qt.Key_Space, self.toggle_play),
+            (Qt.Key_Left, self._on_left_hotkey),
+            (Qt.Key_Right, self._on_right_hotkey),
+            ("Shift+Left", lambda: self.seek_relative(-3_000)),
+            ("Shift+Right", lambda: self.seek_relative(3_000)),
+            (Qt.Key_Up, lambda: self._step_volume(5)),
+            (Qt.Key_Down, lambda: self._step_volume(-5)),
+            (Qt.Key_F, self.toggle_fullscreen),
+            ("Alt+P", self.pip_requested.emit),
+            (Qt.Key_PageUp, self._request_previous_channel),
+            (Qt.Key_PageDown, self._request_next_channel),
+            (Qt.Key_M, lambda: self.mute_btn.toggle()),
+            (Qt.Key_N, self._request_next_channel),
+            (Qt.Key_P, self._request_previous_channel),
+            (Qt.Key_S, self.capture_screenshot),
+            (Qt.Key_I, self._toggle_tech_hud),
+            (Qt.Key_C, self._cycle_rate),
+            (Qt.Key_BracketLeft, lambda: self.adjust_subtitle_offset(-500)),
+            (Qt.Key_BracketRight, lambda: self.adjust_subtitle_offset(500)),
+        ):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sc.activated.connect(_guard(fn))
+
+    def set_hidden_actions(self, actions: set[str]) -> None:
+        """Hide host-inapplicable actions everywhere (menus, buttons, error card, shortcuts).
+
+        Keys: online_subtitle, copy_url, download, retry_sources, episodes, record, widescreen.
+        """
+        self.hidden_actions = set(actions or ())
+        self._apply_hidden_actions()
+
+    def _hides(self, key: str) -> bool:
+        return key in self.hidden_actions
+
+    def _apply_hidden_actions(self) -> None:
+        vod = not self._live_mode
+        self.next_ep_btn.setVisible(vod and not self._hides("episodes"))
+        self.widescreen_btn.setVisible(vod and not self._is_fullscreen and not self._hides("widescreen"))
+        self.record_btn.setVisible(not vod and not self._hides("record"))
+        self.fs_drawer_btn.setVisible(self._is_fullscreen and not self._hides("episodes"))
+        self._hide_error_actions()
+
+    def _hide_error_actions(self) -> None:
+        if not self._hides("retry_sources"):
+            return
+        for btn in (
+            self._error_retry_btn,
+            self._error_search_alt_btn,
+            self._error_search_4k_btn,
+            self._error_list_btn,
+        ):
+            btn.hide()
+
+    def set_live_mode(self, enabled: bool) -> None:
+        self._live_mode = bool(enabled)
+        self._last_valid_pos_ms = 0
+        self._failover_pending = False
+        self._hide_scrub_bubble()
+        self._playback_started = False
+        self._playback_started_at = 0.0
+        self._last_live_pos = -1
+        self._last_live_pos_at = 0.0
+        self._live_pos_advances = 0
+        for widget in (self.seek_slider, self.time_lbl, self.rate_btn, self.next_ep_btn, self.widescreen_btn):
+            widget.setVisible(not self._live_mode)
+        for widget in (self.prev_channel_btn, self.channel_list_btn, self.next_channel_btn, self._live_spacer, self.record_btn):
+            widget.setVisible(self._live_mode)
+        if not self._live_mode:
+            self._live_lines_wrap.hide()
+            self._timeshift_offset_sec = 0
+            self.timeshift_btn.hide()
+        elif self._timeshift_offset_sec <= 0:
+            self.timeshift_btn.hide()
+        min_h = 220 if self._live_mode else 340
+        self._stage_stack.setMinimumHeight(min_h)
+        if self._video_widget is not None:
+            self._video_widget.setMinimumHeight(min_h)
+        if self._live_mode:
+            self._next_banner.hide()
+            self.fs_drawer_btn.setText("频道列表")
+            self.fs_drawer_btn.setToolTip("展开或收起频道列表")
+            self.settings_btn.setToolTip("播放设置与工具")
+            self.now_lbl.setText(self._live_channel_title)
+            if not self.is_playing():
+                self.state_badge.setText(self._live_channel_status or "LIVE")
+            self._placeholder.setText("选择频道开始播放")
+        else:
+            self.fs_drawer_btn.setText("选集与线路")
+            self.fs_drawer_btn.setToolTip("展开或收起选集与线路")
+            self.settings_btn.setToolTip("播放设置与工具")
+            self.now_lbl.setText("未选择影片")
+            self.state_badge.setText("就绪")
+            self._placeholder.setText("从「影视发现」选择影片")
+        self._refresh_error_card_text()
+        if self.hidden_actions:
+            self._apply_hidden_actions()
+
+    def is_live_mode(self) -> bool:
+        return self._live_mode
+
+    @property
+    def timeshift_offset_sec(self) -> int:
+        return self._timeshift_offset_sec
+
+    def _on_left_hotkey(self) -> None:
+        if self._live_mode:
+            self.step_live_timeshift(15)
+        else:
+            self.seek_relative(-10_000)
+
+    def _on_right_hotkey(self) -> None:
+        if self._live_mode:
+            self.step_live_timeshift(-15)
+        else:
+            self.seek_relative(10_000)
+
+    def _build_timeshift_url(self, base_url: str, offset_sec: int) -> str:
+        sp = urlsplit(str(base_url or ""))
+        pairs = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True) if k != "timeshift"]
+        if offset_sec > 0:
+            pairs.append(("timeshift", str(int(offset_sec))))
+        return urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(pairs), sp.fragment))
+
+    def step_live_timeshift(self, delta_back_sec: int) -> int:
+        """Step live timeshift backwards (+15s) or forward toward live (-15s), clamped to 0..180s."""
+        if not self._live_mode or not (self._base_live_proxy_url or self._cur_proxy_url):
+            return 0
+        target = self._timeshift_offset_sec + int(delta_back_sec)
+        if target < 15:
+            target = 0
+        else:
+            target = min(180, target)
+        return self.set_live_timeshift(target)
+
+    def set_live_timeshift(self, offset_sec: int) -> int:
+        """Switch live playback between real-time edge (0s) and RAM ring-buffer timeshift (15..180s)."""
+        if not self._live_mode:
+            self._timeshift_offset_sec = 0
+            self.timeshift_btn.hide()
+            return 0
+        clamped = 0 if int(offset_sec) < 15 else max(15, min(180, int(offset_sec)))
+        base_u = self._base_live_proxy_url or self._cur_proxy_url
+        if not base_u:
+            self._timeshift_offset_sec = 0
+            self.timeshift_btn.hide()
+            return 0
+        if clamped == self._timeshift_offset_sec:
+            return clamped
+        self._timeshift_offset_sec = clamped
+        if clamped > 0:
+            m, s = divmod(clamped, 60)
+            self.timeshift_btn.setText(f"时移回看 -{m:02d}:{s:02d} · 回到实时")
+            self.timeshift_btn.show()
+            self.show_osd(f"时移回看 -{m:02d}:{s:02d}")
+        else:
+            self.timeshift_btn.hide()
+            self.show_osd("已回到实时直播")
+        target_u = self._build_timeshift_url(base_u, clamped)
+        self._cur_proxy_url = target_u
+        if self._mp is not None:
+            abort_fn = getattr(self._proxy, "abort_stream_sockets", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn(base_u)
+                except Exception:
+                    pass
+            try:
+                self._mp.stop()
+                self._mp.setSource(QUrl(target_u))
+                self._mp.play()
+            except Exception:
+                pass
+        return clamped
+
+    def set_live_proxy(self, proxy_url: str | None) -> None:
+        """Opt-in egress proxy for live channels (from user settings, never channel data).
+
+        Public-target SSRF validation stays on: the proxy session re-checks every hop.
+        """
+        self._live_proxy = str(proxy_url).strip() or None if proxy_url else None
+
+    def set_live_channel(self, title: str, status: str = "LIVE") -> None:
+        self._live_channel_title = str(title or "").strip() or "直播频道"
+        self._live_channel_status = str(status or "").strip() or "LIVE"
+        if self._live_mode:
+            self.now_lbl.setText(self._live_channel_title)
+            self.state_badge.setText(self._live_channel_status)
+
+    def set_live_lines(self, lines: list[tuple[str, str]], active_key: str = "") -> None:
+        """Display compact multi-line pills (e.g. 线路1 / 线路2 / 线路3) in the top bar."""
+        while self._live_lines_lay.count():
+            it = self._live_lines_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        if not self._live_mode or len(lines) < 2:
+            self._live_lines_wrap.hide()
+            return
+        for key, label in lines[:5]:
+            btn = QPushButton(label, self._live_lines_wrap)
+            btn.setProperty("pill", True)
+            btn.setProperty("tier", "primary" if key == active_key else "ghost")
+            btn.setFixedHeight(22)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setStyleSheet("padding: 0px 8px; font-size: 11px;")
+            btn.clicked.connect(lambda _c=False, k=key: self.live_line_selected.emit(k))
+            self._live_lines_lay.addWidget(btn)
+        self._live_lines_wrap.show()
+
+    def video_sink(self):
+        if self._mp is not None and hasattr(self._mp, "videoSink"):
+            try:
+                return self._mp.videoSink()
+            except Exception:
+                return None
+        return None
+
+    def is_recording(self) -> bool:
+        return self._recorder is not None and self._recorder.active
+
+    def _tick_recording_label(self) -> None:
+        if not self.is_recording():
+            self._record_timer.stop()
+            self.record_btn.setText("录制")
+            return
+        secs = int(self._recorder.elapsed_seconds)
+        self.record_btn.setText(f"■ {secs // 60:02d}:{secs % 60:02d}")
+
+    def toggle_recording(self) -> bool:
+        if self.is_recording():
+            self.stop_recording()
+            return False
+        if not self._cur_proxy_url or self._cur_item is None:
+            self.show_osd("播放频道后才能录制")
+            return False
+        from ...core.live_ffmpeg_bridge import LiveMP4Recorder, make_live_recording_path
+
+        out_dir = ""
+        if self._host is not None and hasattr(self._host, "s"):
+            out_dir = str(getattr(self._host.s, "out_dir", "") or "")
+        out_path = make_live_recording_path(out_dir, self._cur_item.title)
+        try:
+            rec = LiveMP4Recorder(self._cur_proxy_url, out_path)
+            rec.start()
+        except Exception as exc:
+            self.show_osd(f"无法启动录制：{exc}")
+            self.status_message.emit(f"直播录制启动失败：{exc}")
+            return False
+        self._recorder = rec
+        self._record_timer.start()
+        self.record_btn.setText("■ 00:00")
+        self.show_osd(f"开始录制「{self._cur_item.title}」")
+        self.status_message.emit(f"正在录制「{self._cur_item.title}」→ {out_path.name}")
+        self.record_toggled.emit(True)
+        return True
+
+    def stop_recording(self) -> str:
+        rec = self._recorder
+        self._recorder = None
+        self._record_timer.stop()
+        self.record_btn.setText("录制")
+        if rec is None:
+            return ""
+        path, size, dur = rec.stop()
+        self.record_toggled.emit(False)
+        if size > 0:
+            mb = size / (1024 * 1024)
+            msg = f"录制已保存：{path.name}（{mb:.1f} MB · {int(dur)}s）"
+            self.show_osd(f"已保存：{path.name}", duration_ms=2200)
+            self.status_message.emit(msg)
+            return str(path)
+        self.status_message.emit("录制已停止（时长过短，未生成文件）")
+        return ""
+
+    def _request_previous_channel(self) -> None:
+        if self._live_mode:
+            self.previous_channel_requested.emit()
+        elif not self._hides("episodes"):
+            self.prev_episode_requested.emit()
+
+    def _request_next_channel(self) -> None:
+        if self._live_mode:
+            self.next_channel_requested.emit()
+        elif not self._hides("episodes"):
+            self.next_episode_requested.emit()
+
+    def _mark_live_playback_started(self) -> None:
+        if not self._live_mode or not self._accept_live_callbacks or not self.is_playing():
+            return
+        if self._playback_started:
+            self.state_badge.setText("播放中")
+            return
+        self._playback_started = True
+        self._playback_started_at = time.monotonic()
+        self._stall_since = self._playback_started_at
+        self._last_stall_pos = self.current_position_ms()
+        self._load_watchdog.stop()
+        self.state_badge.setText("播放中")
+        self._refresh_media_info()
+        self._sync_player_media_focus()
+        self.playback_started.emit()
+        self.live_playback_started.emit(self._playback_generation)
+
+    def _refresh_error_card_text(self) -> None:
+        if self._live_mode:
+            self._error_title_lbl.setText("当前频道暂时无法连接")
+            self._error_desc_lbl.setText("可重试、换频道或用外置播放器")
+            self._error_retry_btn.setText("重试")
+            self._error_retry_btn.setVisible(True)
+            self._error_search_alt_btn.setVisible(False)
+            self._error_search_4k_btn.setVisible(False)
+            self._error_ext_btn.setVisible(True)
+            self._error_list_btn.setText("频道列表")
+        else:
+            self._error_title_lbl.setText("当前线路暂时无法连接")
+            self._error_desc_lbl.setText("已尝试换源，可重搜或用外置播放器")
+            self._error_retry_btn.setText("换源重搜")
+            self._error_retry_btn.setVisible(True)
+            self._error_search_alt_btn.setVisible(False)
+            self._error_search_4k_btn.setVisible(True)
+            self._error_ext_btn.setVisible(True)
+            self._error_list_btn.setText("返回海报墙")
+
+    def _on_error_retry_requested(self) -> None:
+        if self._live_mode and self._cur_item and self._cur_route and self._cur_episode:
+            self._mid_retries = 0
+            self.play_episode(
+                self._cur_item,
+                self._cur_route,
+                self._cur_episode,
+                headers=self._cur_headers,
+                _is_retry=True,
+            )
+        else:
+            self.retry_other_source_requested.emit()
+
+    def _on_top_back_clicked(self) -> None:
+        if self._is_fullscreen:
+            self.exit_fullscreen()
+        self.back_to_discover_requested.emit()
+
+    def _cancel_proxy_stream(self, proxy_url: str = "") -> None:
+        if self._proxy is None:
+            return
+        url = str(proxy_url or "").strip()
+        cancel_fn = getattr(self._proxy, "cancel_stream", None)
+        if callable(cancel_fn):
+            try:
+                cancel_fn(url)
+            except Exception:
+                pass
+
+    def _disarm_playback_watchdogs(self) -> None:
+        self._load_watchdog.stop()
+        self._stall_timer.stop()
+        cancel_cd = getattr(self, "_cancel_next_countdown", None)
+        if callable(cancel_cd):
+            cancel_cd()
+        cd_timer = getattr(self, "_next_countdown_timer", None)
+        if cd_timer is not None and hasattr(cd_timer, "stop"):
+            cd_timer.stop()
+
+    def _arm_playback_watchdogs_on_resume(self) -> None:
+        if not self._cur_proxy_url and self._cur_episode is None:
+            return
+        self._stall_since = time.monotonic()
+        self._last_stall_pos = self.current_position_ms()
+        self._stall_timer.start(1000 if self._live_mode else 3000)
+
+    def _on_error_list_requested(self) -> None:
+        if self._live_mode:
+            self.channel_list_requested.emit()
+        else:
+            self.back_to_discover_requested.emit()
+
+    def _toggle_tech_hud(self) -> None:
+        self._show_tech_hud = not self._show_tech_hud
+        if self._show_tech_hud:
+            self._refresh_media_info()
+            self.show_osd("已显示播放统计信息 (再按 I 隐藏)")
+        else:
+            self.media_info_lbl.hide()
+            self.show_osd("已隐藏播放统计信息")
+
+    def show_osd(self, text: str, *, duration_ms: int = 1200) -> None:
+        self._last_osd_text = str(text or "")
+        self._osd.flash(self._stage_stack, self._last_osd_text, duration_ms=duration_ms)
+
+    def _prefs_file_path(self) -> Path:
+        base = self._prefs_dir if self._prefs_dir is not None else app_dir()
+        return Path(base) / "cinema_player_prefs.json"
+
+    def set_prefs_dir(self, base_dir: Path | str | None) -> None:
+        self._prefs_dir = Path(base_dir) if base_dir is not None else None
+        if not self._live_mode:
+            self._load_toggle_prefs()
+
+    def _load_toggle_prefs(self) -> None:
+        try:
+            fp = self._prefs_file_path()
+            if not fp.is_file():
+                return
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if "auto_next" in data:
+                    self._auto_next = bool(data["auto_next"])
+                if "filter_ads" in data:
+                    self._filter_ads = bool(data["filter_ads"])
+        except Exception:
+            pass
+
+    def _save_toggle_prefs(self) -> None:
+        try:
+            fp = self._prefs_file_path()
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "auto_next": bool(self._auto_next),
+                "filter_ads": bool(self._filter_ads),
+            }
+            fp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    def set_auto_next(self, enabled: bool, *, announce: bool = True) -> None:
+        val = bool(enabled)
+        if val == self._auto_next:
+            return
+        self._auto_next = val
+        if not val:
+            self._next_banner.hide()
+        self._save_toggle_prefs()
+        self._emit_prefs()
+        self.auto_next_changed.emit(val)
+        if announce:
+            self.show_osd("自动连播下一集：开" if val else "自动连播下一集：关")
+
+    def apply_series_prefs(self, prefs: dict[str, object]) -> None:
+        self._skip_intro_sec = max(0, int(prefs.get("skip_intro_sec") or 0))
+        self._skip_outro_sec = max(0, int(prefs.get("skip_outro_sec") or 0))
+        if "auto_next" in prefs:
+            self._auto_next = bool(prefs.get("auto_next"))
+            self.auto_next_changed.emit(self._auto_next)
+        if "filter_ads" in prefs:
+            self._filter_ads = bool(prefs.get("filter_ads"))
+        want_rate = float(prefs.get("playback_rate") or 1.0)
+        best_idx = min(range(len(self._RATES)), key=lambda i: abs(self._RATES[i] - want_rate))
+        self._rate_idx = best_idx
+        self.rate_btn.setText(f"{self._RATES[best_idx]:g}x")
+        if not self._live_mode and self._mp is not None and hasattr(self._mp, "setPlaybackRate"):
+            try:
+                self._mp.setPlaybackRate(self._RATES[best_idx])
+            except Exception:
+                pass
+        want_aspect = str(prefs.get("aspect_mode") or "fit")
+        for idx, (mode, _lbl) in enumerate(self._ASPECTS):
+            if mode == want_aspect:
+                self._aspect_idx = idx
+                self._apply_aspect_mode()
+                break
+        if "volume" in prefs:
+            vol = max(0, min(100, int(prefs.get("volume") or 85)))
+            self.vol_slider.blockSignals(True)
+            self.vol_slider.setValue(vol)
+            self.vol_slider.blockSignals(False)
+            if self._audio_out is not None:
+                try:
+                    self._audio_out.setVolume(vol / 100.0)
+                except Exception:
+                    pass
+        if "muted" in prefs:
+            is_m = bool(prefs.get("muted"))
+            self.mute_btn.blockSignals(True)
+            self.mute_btn.setChecked(is_m)
+            self.mute_btn.blockSignals(False)
+            if self._audio_out is not None:
+                try:
+                    self._audio_out.setMuted(is_m)
+                except Exception:
+                    pass
+            self._refresh_icons()
+
+    def _emit_prefs(self) -> None:
+        self.prefs_changed.emit({
+            "skip_intro_sec": self._skip_intro_sec,
+            "skip_outro_sec": self._skip_outro_sec,
+            "playback_rate": self._RATES[self._rate_idx],
+            "aspect_mode": self._ASPECTS[self._aspect_idx][0],
+            "volume": int(self.vol_slider.value()),
+            "muted": bool(self.mute_btn.isChecked()),
+            "auto_next": bool(self._auto_next),
+            "filter_ads": bool(self._filter_ads),
+        })
+
+    def _populate_skip_submenu(self, menu: QMenu) -> None:
+        intro_menu = menu.addMenu(f"跳过片头（当前 {self._skip_intro_sec}s）")
+        for sec in (0, 60, 90, 120, 150, 180):
+            lbl = "关闭" if sec == 0 else f"跳过前 {sec} 秒"
+            act = intro_menu.addAction(lbl)
+            act.setCheckable(True)
+            act.setChecked(self._skip_intro_sec == sec)
+            act.triggered.connect(lambda _c=False, v=sec: self._set_skip_intro(v))
+        if self.current_position_ms() >= 5000:
+            cur_s = self.current_position_ms() // 1000
+            intro_menu.addSeparator()
+            intro_menu.addAction(f"设为当前位置（{_fmt_ms(cur_s * 1000)}）").triggered.connect(
+                lambda _c=False, v=cur_s: self._set_skip_intro(v)
+            )
+
+        outro_menu = menu.addMenu(f"跳过片尾（当前 {self._skip_outro_sec}s）")
+        for sec in (0, 60, 90, 120, 150):
+            lbl = "关闭" if sec == 0 else f"提前 {sec} 秒切下集"
+            act = outro_menu.addAction(lbl)
+            act.setCheckable(True)
+            act.setChecked(self._skip_outro_sec == sec)
+            act.triggered.connect(lambda _c=False, v=sec: self._set_skip_outro(v))
+        if self._dur_ms > 60_000 and self.current_position_ms() > 30_000:
+            rem_s = max(0, (self._dur_ms - self.current_position_ms()) // 1000)
+            if 5 <= rem_s <= 360:
+                outro_menu.addSeparator()
+                outro_menu.addAction(f"设为当前剩余时长（{rem_s}s）").triggered.connect(
+                    lambda _c=False, v=rem_s: self._set_skip_outro(v)
+                )
+
+        menu.addAction("片头和片尾各跳过 90 秒").triggered.connect(
+            lambda _c=False: (self._set_skip_intro(90), self._set_skip_outro(90))
+        )
+
+    def _populate_tracks_submenu(self, menu: QMenu) -> None:
+        if self._mp is not None:
+            try:
+                audio_tracks = list(self._mp.audioTracks()) if hasattr(self._mp, "audioTracks") else []
+                cur_a = self._mp.activeAudioTrack() if hasattr(self._mp, "activeAudioTrack") else -1
+                if audio_tracks:
+                    am = menu.addMenu(f"音轨 ({len(audio_tracks)})")
+                    for idx, md in enumerate(audio_tracks):
+                        t_lbl = f"音轨 {idx + 1}"
+                        try:
+                            lang = md.stringValue(md.Key.Language) if hasattr(md, "Key") else ""
+                            title = md.stringValue(md.Key.Title) if hasattr(md, "Key") else ""
+                            t_lbl = " · ".join(x for x in (title, lang) if x) or t_lbl
+                        except Exception:
+                            pass
+                        act = am.addAction(t_lbl)
+                        act.setCheckable(True)
+                        act.setChecked(idx == cur_a)
+                        act.triggered.connect(lambda _c=False, i=idx, name=t_lbl: self._select_audio_track(i, name))
+            except Exception:
+                pass
+            try:
+                sub_tracks = list(self._mp.subtitleTracks()) if hasattr(self._mp, "subtitleTracks") else []
+                cur_s = self._mp.activeSubtitleTrack() if hasattr(self._mp, "activeSubtitleTrack") else -1
+                if sub_tracks:
+                    sm = menu.addMenu(f"内嵌字幕 ({len(sub_tracks)})")
+                    off_act = sm.addAction("关闭字幕")
+                    off_act.setCheckable(True)
+                    off_act.setChecked(cur_s < 0)
+                    off_act.triggered.connect(lambda _c=False: self._select_subtitle_track(-1, "关闭"))
+                    for idx, md in enumerate(sub_tracks):
+                        s_lbl = f"字幕 {idx + 1}"
+                        try:
+                            lang = md.stringValue(md.Key.Language) if hasattr(md, "Key") else ""
+                            title = md.stringValue(md.Key.Title) if hasattr(md, "Key") else ""
+                            s_lbl = " · ".join(x for x in (title, lang) if x) or s_lbl
+                        except Exception:
+                            pass
+                        act = sm.addAction(s_lbl)
+                        act.setCheckable(True)
+                        act.setChecked(idx == cur_s)
+                        act.triggered.connect(lambda _c=False, i=idx, name=s_lbl: self._select_subtitle_track(i, name))
+            except Exception:
+                pass
+        if self._ext_sub_tracks:
+            em = menu.addMenu(f"外挂字幕 ({len(self._ext_sub_tracks)})")
+            off_ext = em.addAction("关闭外挂字幕")
+            off_ext.setCheckable(True)
+            off_ext.setChecked(self._active_ext_sub_idx < 0 and self._sub_track is None)
+            off_ext.triggered.connect(lambda _c=False: self.select_external_subtitle(-1))
+            for idx, (lang, label, _url) in enumerate(self._ext_sub_tracks):
+                disp = label or lang or f"字幕 {idx + 1}"
+                if lang and label and lang.lower() not in label.lower():
+                    disp = f"{label} ({lang})"
+                act = em.addAction(disp)
+                act.setCheckable(True)
+                act.setChecked(idx == self._active_ext_sub_idx)
+                act.triggered.connect(lambda _c=False, i=idx: self.select_external_subtitle(i))
+        if not self._hides("online_subtitle"):
+            menu.addAction("加载/搜索字幕…").triggered.connect(self._open_subtitle_dialog)
+        menu.addAction("载入本地字幕文件（.srt / .ass / .vtt）…").triggered.connect(self._pick_external_subtitle)
+        off_s = self._sub_offset_ms / 1000.0
+        menu.addAction(f"字幕提前 -0.5s ([)（当前 {off_s:+.1f}s）").triggered.connect(
+            lambda _c=False: self.adjust_subtitle_offset(-500)
+        )
+        menu.addAction(f"字幕延后 +0.5s (])（当前 {off_s:+.1f}s）").triggered.connect(
+            lambda _c=False: self.adjust_subtitle_offset(500)
+        )
+        if self._ext_sub_path or self._sub_track is not None:
+            sub_name = (
+                Path(self._ext_sub_path).name
+                if self._ext_sub_path
+                else (self._sub_track.source_name if self._sub_track else "外挂字幕")
+            )
+            menu.addAction(f"清除外挂字幕：{sub_name}").triggered.connect(self._clear_ext_sub)
+
+    def _open_player_settings_menu(self) -> None:
+        """Unified clean settings popover housing all secondary player controls without toolbar clutter."""
+        menu = QMenu(self)
+
+        # Group 1: Binge-watch toggles
+        if not self._live_mode:
+            act_next = menu.addAction("自动连播下一集")
+            act_next.setCheckable(True)
+            act_next.setChecked(self._auto_next)
+            act_next.triggered.connect(self._on_auto_next_toggled)
+
+            skip_sub = menu.addMenu(
+                f"跳过片头 / 片尾（{self._skip_intro_sec}s / {self._skip_outro_sec}s）"
+                if (self._skip_intro_sec or self._skip_outro_sec)
+                else "跳过片头 / 片尾（未开启）"
+            )
+            self._populate_skip_submenu(skip_sub)
+            menu.addSeparator()
+
+        act_ad = menu.addAction("去广告")
+        act_ad.setCheckable(True)
+        act_ad.setChecked(self._filter_ads)
+        act_ad.triggered.connect(self._on_ad_filter_toggled)
+
+        menu.addSeparator()
+
+        # Group 2: Picture & Tracks
+        aspect_sub = menu.addMenu(f"画面比例（{self._ASPECTS[self._aspect_idx][1]}）")
+        for idx, (_mode, lbl) in enumerate(self._ASPECTS):
+            a = aspect_sub.addAction(lbl)
+            a.setCheckable(True)
+            a.setChecked(idx == self._aspect_idx)
+            a.triggered.connect(lambda _c=False, i=idx: self._set_aspect_idx(i))
+
+        tracks_sub = menu.addMenu("字幕与音轨")
+        self._populate_tracks_submenu(tracks_sub)
+
+        menu.addSeparator()
+
+        # Group 3: Quick actions
+        if self._live_mode:
+            ctrl_visible = not self._ctrl_bar.isHidden()
+            if not (ctrl_visible and not self.prev_channel_btn.isHidden()):
+                menu.addAction("上一个频道 (P)").triggered.connect(self.previous_channel_requested.emit)
+            if not (ctrl_visible and not self.next_channel_btn.isHidden()):
+                menu.addAction("下一个频道 (N)").triggered.connect(self.next_channel_requested.emit)
+            if not (ctrl_visible and not self.channel_list_btn.isHidden()):
+                menu.addAction("频道列表").triggered.connect(self.channel_list_requested.emit)
+            cache_label = "将当前频道加入下载"
+        else:
+            if not self._hides("episodes"):
+                menu.addAction("上一集 (P)").triggered.connect(self.prev_episode_requested.emit)
+            cache_label = "将本集加入下载"
+        menu.addAction("截取当前画面 (S)").triggered.connect(self.capture_screenshot)
+        if not self._hides("download"):
+            menu.addAction(cache_label).triggered.connect(self._emit_download_current)
+        menu.addAction("用外置播放器打开（PotPlayer / MPV / VLC）").triggered.connect(self._open_in_external_player)
+        menu.addSeparator()
+
+        act_hud = menu.addAction("显示播放技术统计 (I)")
+        act_hud.setCheckable(True)
+        act_hud.setChecked(self._show_tech_hud)
+        act_hud.triggered.connect(lambda _c=False: self._toggle_tech_hud())
+
+        menu.exec(self.settings_btn.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+
+    def _set_skip_intro(self, sec: int) -> None:
+        self._skip_intro_sec = max(0, min(600, int(sec)))
+        self._emit_prefs()
+        self.show_osd(f"跳过片头：{'关闭' if self._skip_intro_sec == 0 else f'{self._skip_intro_sec} 秒'}")
+
+    def _set_skip_outro(self, sec: int) -> None:
+        self._skip_outro_sec = max(0, min(600, int(sec)))
+        self._outro_triggered = False
+        self._emit_prefs()
+        self.show_osd(f"跳过片尾：{'关闭' if self._skip_outro_sec == 0 else f'提前 {self._skip_outro_sec} 秒'}")
+
+    def _set_aspect_idx(self, idx: int) -> None:
+        self._aspect_idx = max(0, min(len(self._ASPECTS) - 1, int(idx)))
+        self._apply_aspect_mode()
+        self._emit_prefs()
+        self.show_osd(f"画面：{self._ASPECTS[self._aspect_idx][1]}")
+
+    def _cycle_aspect(self) -> None:
+        self._set_aspect_idx((self._aspect_idx + 1) % len(self._ASPECTS))
+
+    def _apply_aspect_mode(self) -> None:
+        mode, _label = self._ASPECTS[self._aspect_idx]
+        if self._video_widget is None:
+            return
+        try:
+            if mode == "fill":
+                self._video_widget.setAspectRatioMode(Qt.KeepAspectRatioByExpanding)
+            elif mode == "16:9":
+                self._video_widget.setAspectRatioMode(Qt.IgnoreAspectRatio)
+            else:
+                self._video_widget.setAspectRatioMode(Qt.KeepAspectRatio)
+        except Exception:
+            pass
+
+    def _select_audio_track(self, idx: int, name: str) -> None:
+        if self._mp is not None and hasattr(self._mp, "setActiveAudioTrack"):
+            try:
+                self._mp.setActiveAudioTrack(idx)
+                self.show_osd(f"音轨：{name}")
+            except Exception:
+                pass
+
+    def _select_subtitle_track(self, idx: int, name: str) -> None:
+        if self._mp is not None and hasattr(self._mp, "setActiveSubtitleTrack"):
+            try:
+                self._mp.setActiveSubtitleTrack(idx)
+                self.show_osd(f"字幕：{name}")
+            except Exception:
+                pass
+
+    @property
+    def external_subtitles(self) -> list[tuple[str, str, str]]:
+        """Read-only copy of registered external subtitle tracks ``(lang, label, url_or_path)``."""
+        return list(self._ext_sub_tracks)
+
+    @property
+    def active_external_subtitle_index(self) -> int:
+        return self._active_ext_sub_idx
+
+    def _cancel_ext_sub_worker(self) -> None:
+        self._ext_sub_gen += 1
+        worker = self._ext_sub_worker
+        self._ext_sub_worker = None
+        if worker is not None:
+            worker.cancel()
+            disconnect_all(worker.done)
+            release(worker)
+
+    def _sites_proxy_addr(self) -> str | None:
+        if self._host is not None and hasattr(self._host, "s"):
+            try:
+                return self._host.s.proxy_for("sites") or None
+            except Exception:
+                return None
+        return None
+
+    def set_external_subtitles(
+        self,
+        tracks: Sequence[tuple[str, str, str] | object],
+        *,
+        auto_select_index: int = -1,
+        fetcher: Callable[..., SubtitleTrack] | None = None,
+        proxy: str | None = None,
+    ) -> None:
+        """Register multi-language external subtitle tracks into 「字幕与音轨」 and optionally auto-select one."""
+        self._cancel_ext_sub_worker()
+        self._ext_sub_cache.clear()
+        self._active_ext_sub_idx = -1
+        self._ext_sub_fetcher = fetcher
+        self._ext_sub_proxy = proxy
+
+        normalized: list[tuple[str, str, str]] = []
+        seen_urls: set[str] = set()
+        mapped_auto = -1
+        for orig_idx, entry in enumerate(tracks or ()):
+            if isinstance(entry, (tuple, list)):
+                if len(entry) >= 3:
+                    lang = str(entry[0] or "").strip()
+                    label = str(entry[1] or "").strip()
+                    url = str(entry[2] or "").strip()
+                elif len(entry) == 2:
+                    lang = ""
+                    label = str(entry[0] or "").strip()
+                    url = str(entry[1] or "").strip()
+                else:
+                    continue
+            else:
+                lang = str(getattr(entry, "lang", "") or "").strip()
+                label = str(getattr(entry, "label", "") or "").strip()
+                url = str(getattr(entry, "url", "") or "").strip()
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            if orig_idx == auto_select_index:
+                mapped_auto = len(normalized)
+            normalized.append((lang, label, url))
+
+        self._ext_sub_tracks = normalized
+        if not normalized:
+            self._ext_sub_path = ""
+            self.set_subtitle_track(None)
+            return
+        if 0 <= mapped_auto < len(normalized):
+            self.select_external_subtitle(mapped_auto)
+
+    def select_external_subtitle(self, index: int) -> bool:
+        """Select a registered external subtitle track by index, or ``-1`` to turn off the overlay."""
+        self._cancel_ext_sub_worker()
+        idx = int(index)
+        if idx < 0:
+            self._active_ext_sub_idx = -1
+            self._ext_sub_path = ""
+            self.set_subtitle_track(None)
+            self.show_osd("已关闭外挂字幕")
+            return True
+        if idx >= len(self._ext_sub_tracks):
+            return False
+
+        lang, label, url = self._ext_sub_tracks[idx]
+        disp = label or lang or f"字幕 {idx + 1}"
+        cached = self._ext_sub_cache.get(idx)
+        if cached is not None:
+            self._active_ext_sub_idx = idx
+            self.set_subtitle_track(cached, disp)
+            return True
+
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        if scheme in ("", "file") or (len(scheme) == 1 and ":" in url):
+            local_path = QUrl(url).toLocalFile() if scheme == "file" else url
+            if not local_path or not Path(local_path).is_file():
+                self.status_message.emit(f"字幕文件不存在：{disp}")
+                return False
+            try:
+                track = load_subtitle_file(local_path)
+            except Exception as exc:
+                self.show_osd(f"字幕加载失败：{exc}")
+                self.status_message.emit(f"字幕加载失败：{exc}")
+                return False
+            self._ext_sub_path = str(local_path)
+            self._active_ext_sub_idx = idx
+            self._ext_sub_cache[idx] = track
+            self.set_subtitle_track(track, disp)
+            return True
+
+        if scheme != "https":
+            return False
+
+        fetcher = self._ext_sub_fetcher or download_online_subtitle
+        proxy_addr = self._ext_sub_proxy if self._ext_sub_proxy is not None else self._sites_proxy_addr()
+        sub_gen = self._ext_sub_gen
+        play_gen = self._playback_generation
+
+        def _fetch(_stop, u: str = url, n: str = disp, p: str | None = proxy_addr, fn=fetcher) -> SubtitleTrack:
+            return fn(u, source_name=n, proxy=p)
+
+        worker = FnWorker(_fetch, abandon=True)
+        worker.done.connect(
+            lambda track, err, i=idx, name=disp, g=sub_gen, pg=play_gen, w=worker: self._on_ext_sub_loaded(
+                track, err, idx=i, name=name, sub_gen=g, play_gen=pg, worker=w
+            )
+        )
+        self._ext_sub_worker = worker
+        worker.start()
+        return True
+
+    def _on_ext_sub_loaded(
+        self,
+        track: SubtitleTrack | None,
+        err: object,
+        *,
+        idx: int,
+        name: str,
+        sub_gen: int,
+        play_gen: int,
+        worker: FnWorker,
+    ) -> None:
+        if self._ext_sub_worker is worker:
+            self._ext_sub_worker = None
+        disconnect_all(worker.done)
+        release(worker)
+        if sub_gen != self._ext_sub_gen or play_gen != self._playback_generation:
+            return
+        if err or track is None:
+            self.status_message.emit(f"字幕加载失败：{err or '无有效字幕内容'}")
+            return
+        self._ext_sub_path = ""
+        self._active_ext_sub_idx = idx
+        self._ext_sub_cache[idx] = track
+        self.set_subtitle_track(track, name)
+
+    def load_subtitle_file(self, path: str) -> bool:
+        """Load and mount a local .srt / .ass / .vtt subtitle track onto the video stage."""
+        try:
+            track = load_subtitle_file(path)
+        except Exception as exc:
+            self.show_osd(f"字幕加载失败：{exc}")
+            self.status_message.emit(f"字幕加载失败：{exc}")
+            return False
+        self._ext_sub_path = str(path)
+        self.set_subtitle_track(track, Path(path).name)
+        return True
+
+    def set_subtitle_track(self, track: SubtitleTrack | None, name: str = "") -> None:
+        self._sub_track = track
+        self._sub_offset_ms = 0
+        if track is None:
+            self._active_ext_sub_idx = -1
+            self._subtitle_overlay.set_cue(self._stage_stack, "")
+            return
+        track.offset_ms = 0
+        label = name or track.source_name or "外挂字幕"
+        if self._active_ext_sub_idx < 0 and self._ext_sub_tracks and label:
+            for idx, (lang, lbl, _u) in enumerate(self._ext_sub_tracks):
+                if label in (lbl, lang) or (lbl and lbl == label):
+                    self._active_ext_sub_idx = idx
+                    self._ext_sub_cache[idx] = track
+                    break
+        self._update_subtitle_overlay(self.current_position_ms())
+        self.show_osd(f"已挂载字幕：{label}（{len(track)} 条）")
+        self.status_message.emit(f"已挂载字幕：{label}（共 {len(track)} 条，[ / ] 可调 ±0.5s 偏移）")
+
+    def adjust_subtitle_offset(self, delta_ms: int) -> int:
+        self._sub_offset_ms = max(-60_000, min(60_000, self._sub_offset_ms + int(delta_ms)))
+        if self._sub_track is not None:
+            self._sub_track.offset_ms = self._sub_offset_ms
+            self._update_subtitle_overlay(self.current_position_ms())
+        self.show_osd(f"字幕偏移：{self._sub_offset_ms / 1000.0:+.1f}s")
+        return self._sub_offset_ms
+
+    def _update_subtitle_overlay(self, pos_ms: int) -> None:
+        if self._sub_track is None:
+            self._subtitle_overlay.set_cue(self._stage_stack, "")
+            return
+        cue = self._sub_track.cue_at(int(pos_ms), offset_ms=self._sub_offset_ms)
+        self._subtitle_overlay.set_cue(self._stage_stack, cue)
+
+    def _open_subtitle_dialog(self) -> None:
+        if self._hides("online_subtitle"):  # no online lookup here: local files only
+            self._pick_external_subtitle()
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("加载 / 搜索字幕")
+        dlg.resize(500, 380)
+        lay = QVBoxLayout(dlg)
+
+        row_local = QHBoxLayout()
+        row_local.setSpacing(8)
+        local_btn = QPushButton("选择本地字幕 (.srt / .ass / .vtt)…", dlg)
+        local_btn.setProperty("tier", "subtle")
+        local_btn.setIcon(studio_theme.icon("subtitles", "text", 14))
+        local_btn.setCursor(Qt.PointingHandCursor)
+        local_btn.clicked.connect(lambda: (dlg.accept(), self._pick_external_subtitle()))
+        row_local.addWidget(local_btn)
+        clr_btn: QPushButton | None = None
+        if self._sub_track is not None or self._ext_sub_path:
+            clr_btn = QPushButton("清除当前字幕", dlg)
+            clr_btn.clicked.connect(lambda: (self._clear_ext_sub(), dlg.accept()))
+            row_local.addWidget(clr_btn)
+        row_local.addStretch(1)
+        lay.addLayout(row_local)
+
+        row_search = QHBoxLayout()
+        row_search.setSpacing(8)
+        q_edit = QLineEdit(dlg)
+        q_edit.setPlaceholderText("")
+        q_edit.setAccessibleName("搜索公开在线字幕")
+        q_edit.addAction(studio_theme.icon("search", "subtle", 15), QLineEdit.LeadingPosition)
+        if self._cur_item is not None and self._cur_item.title:
+            q_edit.setText(self._cur_item.title)
+        search_btn = QPushButton("搜索在线字幕", dlg)
+        search_btn.setProperty("tier", "subtle")
+        search_btn.setCursor(Qt.PointingHandCursor)
+        row_search.addWidget(q_edit, 1)
+        row_search.addWidget(search_btn)
+        lay.addLayout(row_search)
+
+        status_lbl = QLabel("仅搜索公开字幕（HTTPS）", dlg)
+        status_lbl.setProperty("role", "muted")
+        lay.addWidget(status_lbl)
+
+        hit_list = QListWidget(dlg)
+        lay.addWidget(hit_list, 1)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        foot.addStretch(1)
+        close_btn = QPushButton("关闭", dlg)
+        close_btn.clicked.connect(dlg.reject)
+        mount_btn = QPushButton("挂载选中字幕", dlg)
+        foot.addWidget(close_btn)
+        foot.addWidget(mount_btn)
+        lay.addLayout(foot)
+
+        polish_studio_dialog(dlg, lay, "加载 / 搜索字幕", "选择本地字幕文件或检索公开在线字幕")
+        style_dialog_buttons(
+            primary=(mount_btn,),
+            ghost=(close_btn, clr_btn) if clr_btn is not None else (close_btn,),
+        )
+
+        hits_ref: list[OnlineSubtitleHit] = []
+        search_slot: list[FnWorker | None] = [None]
+        dl_slot: list[FnWorker | None] = [None]
+        closed_flag = [False]
+
+        def _release_slot(slot: list[FnWorker | None]) -> None:
+            w = slot[0]
+            slot[0] = None
+            if w is not None:
+                w.cancel()
+                disconnect_all(w.done)
+                release(w)
+
+        def _cleanup_workers(*_args) -> None:
+            closed_flag[0] = True
+            _release_slot(search_slot)
+            _release_slot(dl_slot)
+
+        def _on_search_done(found: object, err: object, worker: FnWorker) -> None:
+            if search_slot[0] is worker:
+                search_slot[0] = None
+            disconnect_all(worker.done)
+            release(worker)
+            if closed_flag[0]:
+                return
+            search_btn.setEnabled(True)
+            if err:
+                status_lbl.setText(f"搜索失败：{err}")
+                return
+            found_list = list(found or []) if isinstance(found, (list, tuple)) else []
+            hits_ref.clear()
+            hits_ref.extend(found_list)
+            hit_list.clear()
+            for h in found_list:
+                item = QListWidgetItem(f"[{h.language} · {h.format.upper()}] {h.title}")
+                hit_list.addItem(item)
+            status_lbl.setText(
+                f"找到 {len(found_list)} 条字幕，双击挂载" if found_list else "未找到匹配字幕，可换关键词或选择本地文件。"
+            )
+
+        def _do_search() -> None:
+            if closed_flag[0] or not search_btn.isEnabled():
+                return
+            q = q_edit.text().strip()
+            if not q:
+                return
+            _release_slot(search_slot)
+            search_btn.setEnabled(False)
+            status_lbl.setText("正在搜索在线字幕…")
+            proxy_addr = self._sites_proxy_addr()
+            worker = FnWorker(
+                lambda _stop, query=q, pxy=proxy_addr: search_online_subtitles(query, proxy=pxy),
+                abandon=True,
+            )
+            search_slot[0] = worker
+            worker.done.connect(lambda res, err, w=worker: _on_search_done(res, err, w))
+            worker.start()
+
+        def _on_download_done(track: object, err: object, hit: OnlineSubtitleHit, worker: FnWorker) -> None:
+            if dl_slot[0] is worker:
+                dl_slot[0] = None
+            disconnect_all(worker.done)
+            release(worker)
+            if closed_flag[0]:
+                return
+            mount_btn.setEnabled(True)
+            hit_list.setEnabled(True)
+            if err or track is None:
+                status_lbl.setText(f"下载失败：{err or '空字幕内容'}")
+                return
+            self._ext_sub_path = ""
+            self._active_ext_sub_idx = -1
+            self.set_subtitle_track(track, hit.title)
+            dlg.accept()
+
+        def _mount_selected() -> None:
+            if closed_flag[0] or dl_slot[0] is not None:
+                return
+            row = hit_list.currentRow()
+            if row < 0 or row >= len(hits_ref):
+                return
+            hit = hits_ref[row]
+            mount_btn.setEnabled(False)
+            hit_list.setEnabled(False)
+            status_lbl.setText(f"正在下载字幕：{hit.title}…")
+            proxy_addr = self._sites_proxy_addr()
+            worker = FnWorker(
+                lambda _stop, h=hit, pxy=proxy_addr: download_online_subtitle(
+                    h.download_url, fmt=h.format, source_name=h.title, proxy=pxy
+                ),
+                abandon=True,
+            )
+            dl_slot[0] = worker
+            worker.done.connect(lambda res, err, h=hit, w=worker: _on_download_done(res, err, h, w))
+            worker.start()
+
+        search_btn.clicked.connect(_do_search)
+        q_edit.returnPressed.connect(_do_search)
+        hit_list.itemDoubleClicked.connect(lambda _it: _mount_selected())
+        mount_btn.clicked.connect(_mount_selected)
+        dlg.finished.connect(_cleanup_workers)
+
+        try:
+            dlg.exec()
+        finally:
+            _cleanup_workers()
+
+    def _pick_external_subtitle(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择本地外挂字幕文件",
+            "",
+            "字幕文件 (*.srt *.ass *.ssa *.vtt);;所有文件 (*)",
+        )
+        if not path:
+            return
+        self.load_subtitle_file(path)
+
+    def _clear_ext_sub(self) -> None:
+        self._cancel_ext_sub_worker()
+        self._active_ext_sub_idx = -1
+        self._ext_sub_path = ""
+        self._sub_track = None
+        self._sub_offset_ms = 0
+        self._subtitle_overlay.set_cue(self._stage_stack, "")
+        self.show_osd("已清除外挂字幕")
+
+    def _on_widescreen_toggled(self, checked: bool) -> None:
+        self._widescreen = bool(checked)
+        self.widescreen_btn.setText("退出宽屏" if self._widescreen else "宽屏")
+        self.widescreen_toggled.emit(self._widescreen)
+
+    def _refresh_icons(self, *_args) -> None:
+        if self._shut:
+            return
+        try:
+            playing = self.is_playing()
+            play_fg = "#09090b" if studio_theme.is_dark else "#ffffff"
+            self.play_btn.setIcon(
+                studio_theme.icon("pause" if playing else "play", "accent_fg", 14, color_override=play_fg)
+            )
+            self.next_ep_btn.setIcon(studio_theme.icon("skip_forward", "text", 15))
+            self.mute_btn.setIcon(studio_theme.icon("volume_mute" if self.mute_btn.isChecked() else "volume", "text", 15))
+            self.settings_btn.setIcon(studio_theme.icon("sliders", "text", 15))
+            self.pip_btn.setIcon(studio_theme.icon("pip", "text", 15))
+            self.fs_btn.setIcon(studio_theme.icon("minimize" if self._is_fullscreen else "maximize", "text", 14))
+            t = studio_theme.token
+            self._top_bar.setStyleSheet(f"QWidget#cinemaTopBar {{ background: {t('bg')}; }}")
+            self._ctrl_bar.setStyleSheet(
+                f"QWidget#cinemaCtrlBar {{ background: {t('bg')}; }}"
+                f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"] {{'
+                f"  background: transparent; color: {t('muted')}; border: none; border-radius: 6px; padding: 0 7px;"
+                f"}}"
+                f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"][iconOnly="true"] {{ padding: 0px; }}'
+                f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:hover {{ background: {t('hover')}; color: {t('text')}; }}'
+                f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:pressed {{ background: {t('pressed')}; }}'
+                f'QWidget#cinemaCtrlBar QPushButton[chrome="tool"]:checked {{'
+                f"  background: {t('accent_bg')}; color: {t('accent')}; font-weight: 600;"
+                f"}}"
+            )
+            self._next_banner.setStyleSheet(
+                f"QFrame#studioNextBanner {{ background: {t('card2')}; border: 1px solid {t('qss_border')}; border-radius: 8px; }}"
+            )
+            if hasattr(self, "_scrub_bubble"):
+                self._scrub_bubble.setFont(mono_font(8.8, bold=True))
+                self._scrub_bubble.setStyleSheet(
+                    f"QLabel#cinemaScrubBubble {{"
+                    f"  background: {t('surface3')};"
+                    f"  color: {t('text')};"
+                    f"  border: 1px solid {t('border_strong')};"
+                    f"  border-radius: 9px;"
+                    f"  padding: 3px 8px;"
+                    f"}}"
+                )
+        except RuntimeError:
+            pass
+
+    def _effective_duration_ms(self) -> int:
+        if self._live_mode:
+            return 0
+        dur = int(self._dur_ms or 0)
+        if dur <= 0:
+            dur = max(0, int(self.seek_slider.maximum()) - int(self.seek_slider.minimum()))
+        return max(0, dur)
+
+    def _hover_ms_at_x(self, x: float | int) -> int:
+        dur = self._effective_duration_ms()
+        if dur <= 0:
+            return 0
+        slider = self.seek_slider
+        opt = QStyleOptionSlider()
+        slider.initStyleOption(opt)
+        groove = slider.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, slider)
+        handle = slider.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, slider)
+        if groove.width() > handle.width() and groove.width() > 4:
+            span_min = groove.x() + handle.width() // 2
+            span_len = max(1, groove.width() - handle.width())
+        else:
+            span_min = 0
+            span_len = max(1, slider.width())
+        pos = max(0, min(span_len, int(round(float(x))) - span_min))
+        if slider.maximum() > slider.minimum():
+            raw = QStyle.sliderValueFromPosition(
+                slider.minimum(), slider.maximum(), pos, span_len, opt.upsideDown
+            )
+        else:
+            raw = QStyle.sliderValueFromPosition(0, dur, pos, span_len, opt.upsideDown)
+        return max(0, min(dur, int(raw)))
+
+    def set_chapters(self, chapters: Sequence[tuple[int, str]] | None) -> None:
+        cleaned: list[tuple[int, str]] = []
+        for start_ms, title in chapters or ():
+            lbl = str(title or "").strip()
+            if lbl:
+                cleaned.append((max(0, int(start_ms)), lbl))
+        cleaned.sort(key=lambda item: item[0])
+        self._chapters = cleaned
+
+    def _scrub_hint_for_ms(self, ms: int, dur: int) -> str:
+        if self._chapters:
+            matched = ""
+            for start_ms, title in self._chapters:
+                if ms >= start_ms:
+                    matched = title
+                else:
+                    break
+            if matched:
+                return matched
+        if self._skip_intro_sec > 0 and dur > self._skip_intro_sec * 1000 and ms < self._skip_intro_sec * 1000:
+            return "片头"
+        if (
+            self._skip_outro_sec > 0
+            and dur > self._skip_outro_sec * 1000
+            and ms >= dur - self._skip_outro_sec * 1000
+        ):
+            return "片尾"
+        return ""
+
+    def scrub_preview_text_at(self, x: int) -> str:
+        dur = self._effective_duration_ms()
+        if dur <= 0:
+            return ""
+        ms = self._hover_ms_at_x(x)
+        tc = _fmt_scrub_ms(ms, dur)
+        hint = self._scrub_hint_for_ms(ms, dur)
+        return f"{tc} · {hint}" if hint else tc
+
+    def _position_scrub_bubble_for_x(self, x: float | int) -> None:
+        bw = max(1, self._scrub_bubble.width())
+        bh = max(1, self._scrub_bubble.height())
+        slider_w = max(1, self.seek_slider.width())
+        clamped_x = max(0, min(slider_w, int(round(float(x)))))
+        anchor = self.seek_slider.mapTo(self, QPoint(clamped_x, 0))
+        pad_x = 4 if self.width() >= bw + 8 else 0
+        pad_y = 4 if self.height() >= bh + 8 else 0
+        max_bx = max(pad_x, self.width() - bw - pad_x)
+        max_by = max(pad_y, self.height() - bh - pad_y)
+        bx = max(pad_x, min(max_bx, anchor.x() - bw // 2))
+        by = max(pad_y, min(max_by, anchor.y() - bh - 6))
+        self._scrub_bubble.move(bx, by)
+
+    def _on_seek_hover_moved(self, x: float) -> None:
+        if self._shut or self._live_mode:
+            self._hide_scrub_bubble()
+            return
+        text = self.scrub_preview_text_at(int(round(x)))
+        if not text:
+            self._hide_scrub_bubble()
+            return
+        if self._scrub_bubble.text() != text:
+            self._scrub_bubble.setText(text)
+        self._scrub_bubble.adjustSize()
+        self._position_scrub_bubble_for_x(x)
+        if self._scrub_bubble.isHidden():
+            self._scrub_bubble.show()
+        self._scrub_bubble.raise_()
+        if self._is_fullscreen:
+            self._reveal_fullscreen_chrome()
+
+    def _hide_scrub_bubble(self) -> None:
+        if hasattr(self, "_scrub_bubble") and not self._scrub_bubble.isHidden():
+            self._scrub_bubble.hide()
+
+    def set_media_focus_owner(self, owner_key: str) -> None:
+        self._focus_owner_override = str(owner_key or "").strip()
+
+    def _media_focus_owner_key(self) -> str:
+        if self._focus_owner_override:
+            return self._focus_owner_override
+        if self._live_mode:
+            return "live"
+        if getattr(self, "_standalone", False):
+            return "portal"
+        return "cinema"
+
+    def _has_host_focus_manager(self) -> bool:
+        p = self.parentWidget()
+        while p is not None:
+            if (
+                hasattr(p, "_claim_cinema_focus")
+                or hasattr(p, "_register_cinema_media_actions")
+                or hasattr(p, "_claim_portal_media_focus")
+                or hasattr(p, "_register_portal_media_actions")
+                or hasattr(p, "_play_channel")
+                or p.objectName() == "dbPlayerWindow"
+            ):
+                return True
+            p = p.parentWidget()
+        return False
+
+    def toggle_mute(self) -> bool:
+        self.mute_btn.toggle()
+        return bool(self.mute_btn.isChecked())
+
+    def _media_action_play(self) -> None:
+        if self._mp is not None and not self.is_playing():
+            self.toggle_play()
+
+    def _media_action_stop(self) -> None:
+        if self._live_mode and self.receivers(SIGNAL("back_to_discover_requested()")) > 0:
+            self.back_to_discover_requested.emit()
+            if not self._user_paused_or_stopped:
+                self.stop_playback()
+            return
+        self.stop_playback()
+
+    def media_action_callbacks(self) -> dict[str, Callable[[], object]]:
+        return {
+            "toggle_play": self.toggle_play,
+            "play": self._media_action_play,
+            "pause": self.pause_if_playing,
+            "next": self._request_next_channel,
+            "previous": self._request_previous_channel,
+            "toggle_mute": self.toggle_mute,
+            "stop": self._media_action_stop,
+        }
+
+    def register_player_media_actions(self, owner_key: str | None = None) -> str:
+        if self._shut:
+            return ""
+        key = str(owner_key or "").strip() or self._media_focus_owner_key()
+        if not key:
+            return ""
+        reg_fn = getattr(_media_focus_mod, "register_media_actions", None)
+        if callable(reg_fn):
+            reg_fn(key, self.media_action_callbacks())
+        return key
+
+    def claim_player_media_focus(self, owner_key: str | None = None) -> str:
+        if self._shut:
+            return ""
+        key = str(owner_key or "").strip() or self._media_focus_owner_key()
+        if not key:
+            return ""
+        claim_fn = getattr(_media_focus_mod, "claim_media_focus", None)
+        if callable(claim_fn):
+            claim_fn(key, self.pause_if_playing)
+            self._claimed_focus_owner = key
+        self.register_player_media_actions(key)
+        return key
+
+    def _sync_player_media_focus(self, *, register_on_start: bool = False) -> None:
+        del register_on_start
+        if self._shut:
+            return
+        key = self._media_focus_owner_key()
+        if not key:
+            return
+        if not self._has_host_focus_manager():
+            self.claim_player_media_focus(key)
+            return
+        if key == "live":
+            self.register_player_media_actions("live")
+
+    def _release_player_media_focus(self) -> None:
+        owner = self._claimed_focus_owner
+        self._claimed_focus_owner = ""
+        if owner and not self._has_host_focus_manager():
+            rel_fn = getattr(_media_focus_mod, "release_media_focus", None)
+            if callable(rel_fn):
+                rel_fn(owner)
+
+    def _ensure_player(self):
+        if self._mp is not None:
+            return self._mp
+        from ..audio_routing import follow_default_audio_output
+        from ..music_player import multimedia
+
+        mm = multimedia()
+        if mm is None:
+            return None
+        QMediaPlayer, QAudioOutput = mm
+        try:
+            mp = QMediaPlayer(self)
+            ao = QAudioOutput(self)
+            ao.setVolume(self.vol_slider.value() / 100.0)
+            mp.setAudioOutput(ao)
+            follow_default_audio_output(ao, player=mp)
+            mp.positionChanged.connect(self._on_pos)
+            mp.durationChanged.connect(self._on_dur)
+            mp.playbackStateChanged.connect(self._on_state)
+            mp.mediaStatusChanged.connect(self._on_media_status)
+            mp.errorOccurred.connect(self._on_error)
+            if hasattr(mp, "bufferProgressChanged"):
+                mp.bufferProgressChanged.connect(self._on_buffer_progress)
+            if hasattr(mp, "metaDataChanged"):
+                mp.metaDataChanged.connect(self._refresh_media_info)
+            self._mp = mp
+            self._audio_out = ao
+            try:
+                from PySide6.QtMultimediaWidgets import QVideoWidget
+
+                vw = QVideoWidget(self._stage_stack)
+                vw.setMinimumHeight(220 if self._live_mode else 340)
+                vw.setMouseTracking(True)
+                vw.setFocusPolicy(Qt.ClickFocus)
+                vw.setAspectRatioMode(Qt.KeepAspectRatio)
+                vw.installEventFilter(self)
+                self._stage_stack.addWidget(vw)
+                self._video_widget = vw
+                mp.setVideoOutput(vw)
+                self._apply_aspect_mode()
+            except Exception:
+                self._video_widget = None
+            return mp
+        except Exception:
+            self._mp = None
+            self._audio_out = None
+            return None
+
+    def _begin_temp_boost(self) -> None:
+        if self._mp is None or not self.is_playing():
+            return
+        self._temp_boost_active = True
+        self._pre_boost_rate = self._RATES[self._rate_idx]
+        boost_rate = 2.5 if self._pre_boost_rate < 2.5 else 3.0
+        if hasattr(self._mp, "setPlaybackRate"):
+            try:
+                self._mp.setPlaybackRate(boost_rate)
+            except Exception:
+                pass
+        self.show_osd(f"{boost_rate:g}x 临时快进中（松开恢复）", duration_ms=3000)
+
+    def _end_temp_boost(self) -> None:
+        self._boost_hold_timer.stop()
+        self._right_key_down = False
+        if not self._temp_boost_active:
+            return
+        self._temp_boost_active = False
+        if self._mp is not None and hasattr(self._mp, "setPlaybackRate"):
+            try:
+                self._mp.setPlaybackRate(self._pre_boost_rate)
+            except Exception:
+                pass
+        self.show_osd(f"恢复 {self._pre_boost_rate:g}x")
+
+    def eventFilter(self, obj, ev) -> bool:  # noqa: N802
+        if obj is self._video_widget:
+            etype = ev.type()
+            if etype == QEvent.MouseMove and self._is_fullscreen:
+                self._reveal_fullscreen_chrome()
+            elif etype == QEvent.Wheel:
+                dy = ev.angleDelta().y() if hasattr(ev, "angleDelta") else 0
+                if dy == 0 and hasattr(ev, "pixelDelta"):
+                    dy = ev.pixelDelta().y()
+                if dy != 0:
+                    notches = int(dy / 120) if abs(dy) >= 120 else (1 if dy > 0 else -1)
+                    self._step_volume(notches * 5)
+                    ev.accept()
+                    return True
+            elif etype == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
+                self._ignore_next_left_release = False
+            elif etype == QEvent.MouseButtonDblClick and ev.button() == Qt.LeftButton:
+                now = time.monotonic()
+                self._ignore_next_left_release = True
+                self._dblclick_ts = now
+                dbl_window_s = max(0.35, QApplication.doubleClickInterval() / 1000.0)
+                if self._pre_click_playing is not None and (now - self._last_click_ts) <= dbl_window_s:
+                    want_playing = self._pre_click_playing
+                    prev_paused_flag = self._pre_click_paused_flag
+                    prev_wd_rem = self._pre_click_load_wd_rem
+                    prev_stall_active = self._pre_click_stall_active
+                    prev_stall_interval = self._pre_click_stall_interval
+                    self._pre_click_playing = None
+                    self._last_click_ts = 0.0
+                    self._osd.hide()
+                    self._user_paused_or_stopped = prev_paused_flag
+                    if self._mp is not None and self.is_playing() != want_playing:
+                        try:
+                            if want_playing:
+                                self._mp.play()
+                            else:
+                                self._mp.pause()
+                        except Exception:
+                            pass
+                        self._refresh_icons()
+                    if want_playing and not prev_paused_flag:
+                        if prev_wd_rem > 0:
+                            self._load_watchdog.start(prev_wd_rem)
+                        if prev_stall_active:
+                            self._stall_since = now
+                            self._last_stall_pos = self.current_position_ms()
+                            self._stall_timer.start(prev_stall_interval or (1000 if self._live_mode else 3000))
+                    else:
+                        self._disarm_playback_watchdogs()
+                else:
+                    self._pre_click_playing = None
+                    self._last_click_ts = 0.0
+                self.toggle_fullscreen()
+                return True
+            elif etype == QEvent.MouseButtonRelease and ev.button() == Qt.RightButton:
+                gpos = ev.globalPosition().toPoint() if hasattr(ev, "globalPosition") else QCursor.pos()
+                self._open_video_context_menu(gpos)
+                return True
+            elif etype == QEvent.MouseButtonRelease and ev.button() == Qt.LeftButton:
+                now = time.monotonic()
+                if self._ignore_next_left_release:
+                    self._ignore_next_left_release = False
+                    if (now - self._dblclick_ts) <= 0.5:
+                        return True
+                self._pre_click_playing = self.is_playing()
+                self._pre_click_paused_flag = self._user_paused_or_stopped
+                self._pre_click_load_wd_rem = (
+                    self._load_watchdog.remainingTime() if self._load_watchdog.isActive() else -1
+                )
+                self._pre_click_stall_active = self._stall_timer.isActive()
+                self._pre_click_stall_interval = self._stall_timer.interval()
+                self._last_click_ts = now
+                self.toggle_play()
+                if self._is_fullscreen:
+                    self._reveal_fullscreen_chrome()
+                return True
+            elif etype == QEvent.ShortcutOverride:
+                if ev.key() == Qt.Key_Right and ev.modifiers() == Qt.NoModifier:
+                    ev.accept()
+                    return True
+            elif etype == QEvent.KeyPress:
+                if ev.key() == Qt.Key_Right and ev.modifiers() == Qt.NoModifier:
+                    if self._live_mode:
+                        if not ev.isAutoRepeat():
+                            self.step_live_timeshift(-15)
+                        return True
+                    if ev.isAutoRepeat():
+                        if not self._temp_boost_active:
+                            self._boost_hold_timer.stop()
+                            self._begin_temp_boost()
+                        return True
+                    self._right_key_down = True
+                    self._boost_hold_timer.start()
+                    return True
+                if ev.key() == Qt.Key_Escape and self._is_fullscreen:
+                    self.exit_fullscreen()
+                    return True
+                if self._handle_media_key_event(ev):
+                    return True
+            elif etype == QEvent.KeyRelease and ev.key() == Qt.Key_Right and not ev.isAutoRepeat():
+                if self._live_mode:
+                    self._right_key_down = False
+                    return True
+                if self._temp_boost_active:
+                    self._end_temp_boost()
+                elif self._right_key_down:
+                    self._boost_hold_timer.stop()
+                    self.seek_relative(10_000)
+                self._right_key_down = False
+                return True
+            elif etype == QEvent.FocusOut:
+                if self._temp_boost_active or self._right_key_down:
+                    self._end_temp_boost()
+        return super().eventFilter(obj, ev)
+
+    _MEDIA_KEY_ACTIONS: dict[object, str] = {
+        Qt.Key_MediaTogglePlayPause: "toggle_play",
+        Qt.Key_MediaPlay: "play",
+        Qt.Key_MediaPause: "pause",
+        Qt.Key_MediaNext: "next",
+        Qt.Key_MediaPrevious: "previous",
+        Qt.Key_MediaStop: "stop",
+        Qt.Key_VolumeMute: "toggle_mute",
+    }
+
+    def _handle_media_key_event(self, event) -> bool:
+        action = self._MEDIA_KEY_ACTIONS.get(event.key())
+        if not action:
+            return False
+        owner_fn = getattr(_media_focus_mod, "active_media_owner", None)
+        dispatch_fn = getattr(_media_focus_mod, "dispatch_media_action", None)
+        cur_owner = owner_fn() if callable(owner_fn) else None
+        my_owner = self._media_focus_owner_key()
+        if cur_owner is not None:
+            if cur_owner != my_owner or self._has_host_focus_manager():
+                if callable(dispatch_fn) and dispatch_fn(action):
+                    event.accept()
+                    return True
+                if cur_owner != my_owner:
+                    event.accept()
+                    return True
+        if action == "toggle_play":
+            self.toggle_play()
+        elif action == "play":
+            self._media_action_play()
+        elif action == "pause":
+            self.pause_if_playing()
+        elif action == "next":
+            self._request_next_channel()
+        elif action == "previous":
+            self._request_previous_channel()
+        elif action == "stop":
+            self._media_action_stop()
+        elif action == "toggle_mute":
+            self.toggle_mute()
+        event.accept()
+        return True
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._handle_media_key_event(event):
+            return
+        super().keyPressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._is_fullscreen:
+            self._reveal_fullscreen_chrome()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hide_scrub_bubble()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._hide_scrub_bubble()
+        self._subtitle_overlay.hide()
+        super().hideEvent(event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if not self._scrub_bubble.isHidden():
+            bw = max(1, self._scrub_bubble.width())
+            bh = max(1, self._scrub_bubble.height())
+            pad_x = 4 if self.width() >= bw + 8 else 0
+            pad_y = 4 if self.height() >= bh + 8 else 0
+            bx = max(pad_x, min(max(pad_x, self.width() - bw - pad_x), self._scrub_bubble.x()))
+            by = max(pad_y, min(max(pad_y, self.height() - bh - pad_y), self._scrub_bubble.y()))
+            self._scrub_bubble.move(bx, by)
+        if self._sub_track is not None:
+            self._update_subtitle_overlay(self.current_position_ms())
+
+    def moveEvent(self, event) -> None:  # noqa: N802
+        super().moveEvent(event)
+        if self._sub_track is not None:
+            self._update_subtitle_overlay(self.current_position_ms())
+
+    @property
+    def is_fullscreen(self) -> bool:
+        return self._is_fullscreen
+
+    def set_fullscreen_state(self, active: bool) -> None:
+        """Apply visual fullscreen layout state WITHOUT touching QVideoWidget's parent/HWND."""
+        self._is_fullscreen = bool(active)
+        self.fs_btn.setText("退出全屏" if self._is_fullscreen else "全屏")
+        self.fs_btn.setIcon(studio_theme.icon("minimize" if self._is_fullscreen else "maximize", "text", 14))
+        self.top_back_btn.setToolTip("退出全屏并返回" if self._is_fullscreen else "停止并返回")
+        self.fs_drawer_btn.setVisible(self._is_fullscreen and not self._hides("episodes"))
+        self.widescreen_btn.setVisible(
+            not self._is_fullscreen and not self._live_mode and not self._hides("widescreen")
+        )
+        if self._is_fullscreen:
+            self._root_lay.setContentsMargins(0, 0, 0, 0)
+            self._root_lay.setSpacing(4)
+            self._stage_stack.setStyleSheet("background: #000000; border-radius: 0px;")
+            self._reveal_fullscreen_chrome()
+        else:
+            self._fs_hide_timer.stop()
+            if self._video_widget is not None:
+                self._video_widget.unsetCursor()
+            self._top_bar.show()
+            self._ctrl_bar.show()
+            self._root_lay.setContentsMargins(10, 10, 10, 10)
+            self._root_lay.setSpacing(4)
+            self._stage_stack.setStyleSheet("background: #060608; border-radius: 10px;")
+
+    def _cursor_over_chrome(self) -> bool:
+        try:
+            gpos = QCursor.pos()
+            for bar in (self._top_bar, self._ctrl_bar):
+                if bar.isVisible() and bar.rect().contains(bar.mapFromGlobal(gpos)):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _reveal_fullscreen_chrome(self) -> None:
+        if not self._is_fullscreen:
+            return
+        if self._video_widget is not None:
+            self._video_widget.unsetCursor()
+        self._top_bar.show()
+        self._ctrl_bar.show()
+        if self.is_playing():
+            self._fs_hide_timer.start()
+        else:
+            self._fs_hide_timer.stop()
+
+    def _hide_fullscreen_chrome(self) -> None:
+        if not self._is_fullscreen or not self.is_playing() or self._dragging:
+            return
+        if self._cursor_over_chrome():
+            self._fs_hide_timer.start(2000)
+            return
+        self._hide_scrub_bubble()
+        self._top_bar.hide()
+        self._ctrl_bar.hide()
+        if self._video_widget is not None:
+            self._video_widget.setCursor(Qt.BlankCursor)
+
+    def toggle_fullscreen(self) -> None:
+        target = not self._is_fullscreen
+        self.set_fullscreen_state(target)
+        self.fullscreen_toggled.emit(target)
+
+    def exit_fullscreen(self) -> None:
+        if not self._is_fullscreen:
+            return
+        self.set_fullscreen_state(False)
+        self.fullscreen_toggled.emit(False)
+
+    def last_valid_position_ms(self) -> int:
+        return 0 if self._live_mode else max(0, int(self._last_valid_pos_ms or 0))
+
+    def _raw_mp_position_ms(self) -> int:
+        if self._mp is None:
+            return 0
+        try:
+            return max(0, int(self._mp.position()))
+        except Exception:
+            return 0
+
+    def current_position_ms(self) -> int:
+        raw = self._raw_mp_position_ms()
+        if raw > 0:
+            return raw
+        if not self._live_mode and self._failover_pending and self._last_valid_pos_ms > 0:
+            return int(self._last_valid_pos_ms)
+        return 0
+
+    def _vod_failover_pos_ms(self, resume_ms: int = 0) -> int:
+        if self._live_mode:
+            return 0
+        raw_pos = self._raw_mp_position_ms()
+        mp_cand = self._pending_seek_ms if self._resume_unfinished() else raw_pos
+        pending_cand = (
+            int(self._pending_seek_ms or 0)
+            if (self._dur_ms <= 0 or self._resume_unfinished())
+            else 0
+        )
+        return max(
+            0,
+            int(resume_ms or 0),
+            int(self._last_valid_pos_ms or 0),
+            pending_cand,
+            int(mp_cand or 0),
+        )
+
+    def is_playing(self) -> bool:
+        if self._mp is None:
+            return False
+        from ..music_player import multimedia
+
+        mm = multimedia()
+        if mm is None:
+            return False
+        QMediaPlayer, _ = mm
+        try:
+            return self._mp.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        except Exception:
+            return False
+
+    def _open_video_context_menu(self, global_pos: QPoint) -> None:
+        menu = QMenu(self)
+        menu.addAction("暂停" if self.is_playing() else "播放").triggered.connect(self.toggle_play)
+        menu.addAction("截取当前画面 (S)").triggered.connect(self.capture_screenshot)
+        menu.addAction(f"切换画面比例（当前：{self._ASPECTS[self._aspect_idx][1]}）").triggered.connect(self._cycle_aspect)
+        menu.addSeparator()
+        if self._live_mode:
+            menu.addAction("上一个频道 (P)").triggered.connect(self.previous_channel_requested.emit)
+            menu.addAction("下一个频道 (N)").triggered.connect(self.next_channel_requested.emit)
+            menu.addAction("频道列表").triggered.connect(self.channel_list_requested.emit)
+        elif not self._hides("episodes"):
+            menu.addAction("上一集 (P)").triggered.connect(self.prev_episode_requested.emit)
+            menu.addAction("下一集 (N)").triggered.connect(self.next_episode_requested.emit)
+        menu.addSeparator()
+        if self._cur_episode is not None:
+            if not self._hides("copy_url"):
+                menu.addAction("复制源流地址").triggered.connect(self._copy_stream_url)
+            if not self._hides("download"):
+                menu.addAction("离线缓存当前频道" if self._live_mode else "离线缓存本集").triggered.connect(
+                    self._emit_download_current
+                )
+        menu.addAction("外置播放器打开").triggered.connect(self._open_in_external_player)
+        menu.addAction("退出全屏 (Esc)" if self._is_fullscreen else "全屏播放 (F)").triggered.connect(self.toggle_fullscreen)
+        menu.exec(global_pos)
+
+    def _copy_stream_url(self) -> None:
+        if self._cur_episode is None or self._hides("copy_url"):
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._cur_episode.url)
+            self.show_osd("已复制视频流地址")
+            self.status_message.emit("已复制当前视频流地址到剪贴板")
+
+    def capture_screenshot(self) -> str:
+        """Capture current video frame cleanly (prefers QVideoSink frame, falls back to widget grab)."""
+        if self._cur_item is None or self._video_widget is None:
+            self.show_osd("当前没有可截图的视频画面")
+            return ""
+        img = None
+        try:
+            if self._mp is not None and hasattr(self._mp, "videoSink") and self._mp.videoSink() is not None:
+                vf = self._mp.videoSink().videoFrame()
+                if vf is not None and vf.isValid():
+                    cand = vf.toImage()
+                    if not cand.isNull():
+                        img = cand
+        except Exception:
+            img = None
+        if img is None:
+            try:
+                pix = self._video_widget.grab()
+                if not pix.isNull():
+                    img = pix.toImage()
+            except Exception:
+                img = None
+        if img is None or img.isNull():
+            self.show_osd("截图失败：画面尚未就绪")
+            return ""
+        base_out = None
+        if self._host is not None and hasattr(self._host, "s") and getattr(self._host.s, "out_dir", ""):
+            base_out = Path(str(self._host.s.out_dir)) / "CinemaScreenshots"
+        if base_out is None:
+            base_out = Path.home() / "Pictures" / "COZONE"
+        try:
+            if self.screenshot_confirm is None:
+                base_out.mkdir(parents=True, exist_ok=True)
+            safe_title = (
+                "".join(c if c.isalnum() or "\u4e00" <= c <= "\u9fff" else "_" for c in self._cur_item.title)[:32]
+                .strip("_")
+                or "cinema"
+            )
+            ts_str = _fmt_ms(self.current_position_ms()).replace(":", "-")
+            if self.screenshot_name_for is not None:
+                raw_name = str(self.screenshot_name_for() or "")
+                safe_title = "".join(c if c.isalnum() or c in "-_" else "_" for c in raw_name)[:64].strip("_") or "shot"
+            fp = base_out / f"{safe_title}_{ts_str}_{int(time.time()) % 10000}.png"
+            if self.screenshot_confirm is not None and not self.screenshot_confirm(str(fp)):
+                return ""
+            base_out.mkdir(parents=True, exist_ok=True)
+            if img.save(str(fp), "PNG"):
+                self.show_osd(f"已保存截图：{fp.name}", duration_ms=1800)
+                self.status_message.emit(f"截图已保存：{fp}")
+                return str(fp)
+        except Exception as exc:
+            self.status_message.emit(f"保存截图失败：{exc}")
+        return ""
+
+    def prewarm_next_episode(self, ep_url: str, *, headers: dict[str, str] | None = None) -> str:
+        """Background-prewarm the next episode's manifest + first 2 TS segments for 0s autoplay transition."""
+        u = str(ep_url or "").strip()
+        if not u or self._shut:
+            return ""
+        with self._prewarm_lock:
+            if self._prewarmed_next[0] == u and self._prewarmed_next[1]:
+                return self._prewarmed_next[1]
+        proxy_addr = None
+        trusted_proxy = None
+        if self._live_mode:
+            trusted_proxy = self._live_proxy
+        elif self._host is not None and hasattr(self._host, "s"):
+            try:
+                proxy_addr = self._host.s.proxy_for("sites") or None
+            except Exception:
+                proxy_addr = None
+        purl = self._proxy.prewarm_next_stream(
+            u, headers=headers, proxy=proxy_addr, filter_ads=self._filter_ads, ad_strip=self._filter_ads,
+            public_only=self._live_mode, trusted_proxy=trusted_proxy,
+        )
+        with self._prewarm_lock:
+            self._prewarmed_next = (u, purl)
+        return purl
+
+    def prewarm_live_channel(self, url: str, *, headers: dict[str, str] | None = None) -> str:
+        """Background-prewarm a live channel's manifest + edge segments off the GUI thread (TTL 18s)."""
+        u = str(url or "").strip()
+        if not u or self._shut:
+            return ""
+        trusted_proxy = self._live_proxy
+        pool_key = (u, str(trusted_proxy or ""))
+        now = time.monotonic()
+        with self._prewarm_lock:
+            cached = self._prewarmed_pool.get(pool_key)
+            if cached is not None and (now - cached[1]) < 18.0:
+                self._prewarmed_pool.move_to_end(pool_key)
+                return cached[0]
+            if pool_key in self._prewarm_inflight:
+                return ""
+            self._prewarm_inflight.add(pool_key)
+
+        hdrs_copy = dict(headers) if headers else None
+        filter_ads = self._filter_ads
+        result_box: list[str] = [""]
+
+        def _bg_prewarm() -> None:
+            try:
+                if self._shut:
+                    return
+                purl = self._proxy.prewarm_next_stream(
+                    u,
+                    headers=hdrs_copy,
+                    proxy=None,
+                    filter_ads=filter_ads,
+                    public_only=True,
+                    trusted_proxy=trusted_proxy,
+                )
+                if not purl or self._shut:
+                    return
+                ts = time.monotonic()
+                with self._prewarm_lock:
+                    self._prewarmed_pool[pool_key] = (purl, ts)
+                    self._prewarmed_pool.move_to_end(pool_key)
+                    while len(self._prewarmed_pool) > 4:
+                        self._prewarmed_pool.popitem(last=False)
+                    self._prewarmed_next = (u, purl)
+                result_box[0] = purl
+            except Exception:
+                pass
+            finally:
+                with self._prewarm_lock:
+                    self._prewarm_inflight.discard(pool_key)
+
+        pool = getattr(self._proxy, "_prefetch_pool", None)
+        if pool is not None:
+            try:
+                pool.submit(_bg_prewarm)
+            except RuntimeError:
+                with self._prewarm_lock:
+                    self._prewarm_inflight.discard(pool_key)
+        else:
+            th = threading.Thread(target=_bg_prewarm, name="og-live-prewarm", daemon=True)
+            th.start()
+        return result_box[0]
+
+    def _effective_load_timeout_ms(self, *, _is_retry: bool = False) -> int:
+        if self._live_mode:
+            return 4000 if _is_retry else (12_000 if self._live_proxy else 8_000)
+        return 12_000
+
+    def _effective_stall_threshold_sec(self) -> float:
+        if not self._live_mode:
+            return 15.0
+        hint = self._proxy.stream_health_hint(self._cur_proxy_url) if hasattr(self._proxy, "stream_health_hint") else {}
+        td = float(hint.get("target_duration") or 0.0)
+        seg_errs = int(hint.get("consecutive_seg_errors") or 0)
+        if seg_errs >= 2:
+            return max(3.0, min(5.5, td * 1.5 if td > 0 else 4.0))
+        if td > 0:
+            return max(6.5, min(22.0, td * 2.4))
+        return 15.0
+
+    def release_idle_memory(self) -> None:
+        """Trim proxy TS prefetch cache when Cinema is paused or backgrounded."""
+        self._proxy.trim_caches()
+
+    def proxy_stats(self) -> dict[str, int]:
+        return self._proxy.stats()
+
+    def current_stream_metrics(self) -> dict[str, object]:
+        """Return structured resolution, codec, and bitrate (bps) for the active stream."""
+        hint = (
+            self._proxy.stream_health_hint(self._cur_proxy_url)
+            if self._cur_proxy_url and hasattr(self._proxy, "stream_health_hint")
+            else {}
+        )
+        bitrate_bps = (
+            int(self._video_bitrate_bps or 0)
+            or int(hint.get("selected_bandwidth_bps") or 0)
+            or int(hint.get("measured_bitrate_bps") or 0)
+        )
+        return {
+            "resolution": self._video_raw_res or self._video_res_hint,
+            "resolution_label": self._video_res_hint,
+            "codec": self._video_codec_hint,
+            "bitrate_bps": bitrate_bps,
+            "selected_bandwidth_bps": int(hint.get("selected_bandwidth_bps") or 0),
+            "measured_bitrate_bps": int(hint.get("measured_bitrate_bps") or 0),
+            "manifest_http_status": int(hint.get("manifest_http_status") or 0),
+            "last_manifest_error": str(hint.get("last_manifest_error") or ""),
+        }
+
+    def play_episode(
+        self,
+        item: CinemaItem,
+        route: PlayRoute,
+        episode: PlayEpisode,
+        *,
+        resume_ms: int = 0,
+        headers: dict[str, str] | None = None,
+        _is_retry: bool = False,
+    ) -> bool:
+        same_vod_episode = (
+            not self._live_mode
+            and self._cur_item is not None
+            and item is not None
+            and self._cur_item.key == item.key
+            and self._cur_episode is not None
+            and episode is not None
+            and (
+                self._cur_episode.index == episode.index
+                or (bool(self._cur_episode.name) and self._cur_episode.name == episode.name)
+            )
+        )
+        preserve_failover_pos = not self._live_mode and (_is_retry or (self._failover_pending and same_vod_episode))
+        if preserve_failover_pos:
+            resume_ms = self._vod_failover_pos_ms(resume_ms)
+        if not _is_retry:
+            if not preserve_failover_pos:
+                self._emit_progress()
+            self._mid_retries = 0
+            self._remux_retried = False
+            self._cancel_ext_sub_worker()
+            if self._ext_sub_tracks:
+                self._ext_sub_tracks.clear()
+                self._ext_sub_cache.clear()
+                self._ext_sub_fetcher = None
+                self._ext_sub_proxy = None
+                if self._active_ext_sub_idx >= 0:
+                    self._active_ext_sub_idx = -1
+                    self._sub_track = None
+                    self._subtitle_overlay.set_cue(self._stage_stack, "")
+        self.stop_recording()
+        self._hide_scrub_bubble()
+        self._failover_pending = False
+        prev_proxy_url = self._cur_proxy_url
+        prev_base_url = self._base_live_proxy_url
+        self._user_paused_or_stopped = False
+        self._accept_live_callbacks = False
+        self._playback_generation += 1
+        self.playback_generation_changed.emit(self._playback_generation)
+        self._cur_item = item
+        self._cur_route = route
+        self._cur_episode = episode
+        self._cur_headers = dict(headers) if headers else None
+        self._dur_ms = 0
+        self._cancel_auto_seek()
+        self._pending_seek_ms = 0 if self._live_mode else max(0, int(resume_ms or 0))
+        self._last_valid_pos_ms = self._pending_seek_ms
+        self._outro_triggered = False
+        self._intro_applied = False
+        self._prewarm_next_emitted = False
+        self._last_stall_pos = -1
+        self._stall_since = 0.0
+        self._video_res_hint = ""
+        self._video_raw_res = ""
+        self._video_codec_hint = ""
+        self._video_bitrate_bps = 0
+        self._playback_started = False
+        self._playback_started_at = 0.0
+        self._last_live_pos = -1
+        self._last_live_pos_at = 0.0
+        self._live_pos_advances = 0
+        self._timeshift_offset_sec = 0
+        self._base_live_proxy_url = ""
+        self.timeshift_btn.hide()
+        self._next_banner.hide()
+        self.media_info_lbl.hide()
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.set_buffer_progress(0.0)
+        self.time_lbl.setText("LIVE" if self._live_mode else "缓冲中…")
+        self.state_badge.setText("缓冲中…")
+        if self._live_mode:
+            self.now_lbl.setText(self._live_channel_title or item.title)
+        else:
+            qtag = f" · {route.quality}" if route.quality else ""
+            self.now_lbl.setText(f"{item.title} · {episode.name}（{route.name}{qtag}）")
+
+        proxy_addr = None
+        trusted_proxy = None
+        if self._live_mode:
+            trusted_proxy = self._live_proxy
+        elif self._host is not None and hasattr(self._host, "s"):
+            try:
+                proxy_addr = self._host.s.proxy_for("sites") or None
+            except Exception:
+                proxy_addr = None
+
+        # Local cached MP4 fast-path: bypass HTTP proxy completely for 0ms local playback
+        pool_reused = False
+        if not self._live_mode and str(episode.url or "").lower().startswith("file:"):
+            with self._prewarm_lock:
+                self._prewarmed_next = ("", "")
+            self._cur_proxy_url = episode.url
+        else:
+            with self._prewarm_lock:
+                if not _is_retry and self._live_mode:
+                    pool_key = (episode.url, str(trusted_proxy or ""))
+                    pooled = self._prewarmed_pool.pop(pool_key, None)
+                    if pooled is not None:
+                        if (time.monotonic() - pooled[1]) < 18.0 and pooled[0]:
+                            self._cur_proxy_url = pooled[0]
+                            if self._prewarmed_next[0] == episode.url:
+                                self._prewarmed_next = ("", "")
+                            pool_reused = True
+                        elif self._prewarmed_next[0] == episode.url:
+                            self._prewarmed_next = ("", "")
+                if not pool_reused:
+                    # Reuse prewarmed proxy stream if this episode was pre-fetched in background!
+                    if not _is_retry and self._prewarmed_next[0] == episode.url and self._prewarmed_next[1]:
+                        self._cur_proxy_url = self._prewarmed_next[1]
+                        self._prewarmed_next = ("", "")
+                        pool_reused = True
+                    else:
+                        self._prewarmed_next = ("", "")
+            if not pool_reused:
+                try:
+                    self._cur_proxy_url = self._proxy.register_stream(
+                        episode.url,
+                        headers=headers,
+                        proxy=proxy_addr,
+                        filter_ads=self._filter_ads,
+                        ad_strip=self._filter_ads,
+                        public_only=self._live_mode,
+                        trusted_proxy=trusted_proxy,
+                    )
+                except Exception as exc:
+                    if prev_proxy_url:
+                        self._cancel_proxy_stream(prev_proxy_url)
+                    if prev_base_url and prev_base_url != prev_proxy_url:
+                        self._cancel_proxy_stream(prev_base_url)
+                    if not self._live_mode:
+                        raise
+                    self._cur_proxy_url = ""
+                    self.state_badge.setText("失败")
+                    self._placeholder.setText(
+                        f"当前频道地址无法播放：{exc}\n\n请确认频道为可访问的公开 HTTP(S) 直播地址。"
+                    )
+                    self._stage_stack.setCurrentWidget(self._placeholder)
+                    self.status_message.emit(f"当前频道地址不受支持：{exc}")
+                    return False
+
+        if self._live_mode:
+            self._base_live_proxy_url = self._cur_proxy_url
+
+        if prev_proxy_url and prev_proxy_url != self._cur_proxy_url:
+            self._cancel_proxy_stream(prev_proxy_url)
+        if prev_base_url and prev_base_url not in (prev_proxy_url, self._cur_proxy_url):
+            self._cancel_proxy_stream(prev_base_url)
+
+        mp = self._ensure_player()
+        if mp is None:
+            if self._live_mode:
+                self._placeholder.setText(
+                    "当前环境无法初始化内嵌视频解码器\n\n可点击「外置播放器」直接播放当前频道。"
+                )
+            else:
+                self._placeholder.setText(
+                    f"当前环境无法初始化内嵌视频解码器\n\n可点击右上角「外置播放器」直接播放：\n{item.title} · {episode.name}"
+                )
+            self._stage_stack.setCurrentWidget(self._placeholder)
+            return False
+
+        if self._video_widget is not None:
+            self._stage_stack.setCurrentWidget(self._video_widget)
+        mp.stop()
+        if prev_proxy_url:
+            mp.setSource(QUrl())
+        mp.setSource(QUrl(self._cur_proxy_url))
+        if hasattr(mp, "setPlaybackRate"):
+            try:
+                mp.setPlaybackRate(1.0 if self._live_mode else self._RATES[self._rate_idx])
+            except Exception:
+                pass
+        self._accept_live_callbacks = self._live_mode
+        mp.play()
+        self._sync_player_media_focus(register_on_start=True)
+        self._save_timer.start()
+        self._load_watchdog.start(self._effective_load_timeout_ms(_is_retry=_is_retry))
+        self._stall_timer.start(1000 if self._live_mode else 3000)
+        return True
+
+    def stop_playback(self, *, keep_fullscreen: bool = False) -> None:
+        self.stop_recording()
+        self._hide_scrub_bubble()
+        self._user_paused_or_stopped = True
+        self._accept_live_callbacks = False
+        self._playback_generation += 1
+        self.playback_generation_changed.emit(self._playback_generation)
+        if self._vol_save_timer.isActive():
+            self._vol_save_timer.stop()
+            self._emit_prefs()
+        self._emit_progress()
+        self._last_valid_pos_ms = 0
+        self._failover_pending = False
+        self._cancel_auto_seek()
+        self._save_timer.stop()
+        self._disarm_playback_watchdogs()
+        self._fs_hide_timer.stop()
+        self._end_temp_boost()
+        self._cancel_ext_sub_worker()
+        self._ext_sub_tracks.clear()
+        self._ext_sub_cache.clear()
+        self._active_ext_sub_idx = -1
+        self._ext_sub_fetcher = None
+        self._ext_sub_proxy = None
+        self._pre_click_playing = None
+        self._last_click_ts = 0.0
+        self._ignore_next_left_release = False
+        self._osd._hide_timer.stop()
+        self._osd.hide()
+        self._subtitle_overlay.hide()
+        prev_base_url = self._base_live_proxy_url
+        self._timeshift_offset_sec = 0
+        self._base_live_proxy_url = ""
+        self.timeshift_btn.hide()
+        if self._is_fullscreen and not keep_fullscreen:
+            self.exit_fullscreen()
+        prev_proxy_url = self._cur_proxy_url
+        self._cur_proxy_url = ""
+        if prev_proxy_url:
+            self._cancel_proxy_stream(prev_proxy_url)
+        if prev_base_url and prev_base_url != prev_proxy_url:
+            self._cancel_proxy_stream(prev_base_url)
+        if self._mp is not None:
+            try:
+                self._mp.stop()
+                self._mp.setSource(QUrl())
+            except Exception:
+                pass
+        self._release_player_media_focus()
+        self._dur_ms = 0
+        self._video_res_hint = ""
+        self._video_raw_res = ""
+        self._video_codec_hint = ""
+        self._video_bitrate_bps = 0
+        self._cur_route = None
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.set_buffer_progress(0.0)
+        self.time_lbl.setText("00:00 / 00:00")
+        self.state_badge.setText("已停止")
+        self.media_info_lbl.hide()
+        self._stage_stack.setCurrentWidget(self._placeholder)
+        self._refresh_icons()
+
+    def pause_if_playing(self) -> None:
+        """Pause active playback and immediately disarm load/stall/countdown watchdogs."""
+        self._user_paused_or_stopped = True
+        self._disarm_playback_watchdogs()
+        self._fs_hide_timer.stop()
+        if self._mp is None:
+            return
+        try:
+            if self.is_playing():
+                self._mp.pause()
+                self._emit_progress()
+                self._refresh_icons()
+                if self._dur_ms > 0 or self._live_mode:
+                    self.state_badge.setText("已暂停")
+            elif not hasattr(self._mp, "playbackState") and hasattr(self._mp, "pause"):
+                if not getattr(self._mp, "paused", False):
+                    self._mp.pause()
+        except Exception:
+            pass
+
+    def toggle_play(self) -> None:
+        if self._mp is None:
+            return
+        if self.is_playing():
+            self._user_paused_or_stopped = True
+            self._disarm_playback_watchdogs()
+            self._mp.pause()
+            self._emit_progress()
+            self.show_osd("已暂停")
+            if self._is_fullscreen:
+                self._reveal_fullscreen_chrome()
+        else:
+            self._user_paused_or_stopped = False
+            self._mp.play()
+            self._sync_player_media_focus()
+            self._arm_playback_watchdogs_on_resume()
+            self.show_osd("继续播放")
+            if self._is_fullscreen:
+                self._fs_hide_timer.start()
+
+    def seek_relative(self, delta_ms: int) -> None:
+        if self._live_mode or self._mp is None or self._dur_ms <= 0:
+            return
+        target = max(0, min(self._dur_ms, self.current_position_ms() + int(delta_ms)))
+        self._jump_to_ms(target)
+        sec = abs(int(delta_ms)) // 1000
+        self.show_osd(f"{'+' if delta_ms >= 0 else '-'}{sec}s · {_fmt_ms(target)}")
+
+    def _preview_seek(self, val: int) -> None:
+        self.time_lbl.setText(f"{_fmt_ms(val)} / {_fmt_ms(self._dur_ms)}")
+
+    def _resume_unfinished(self) -> bool:
+        """A wanted resume position has not been reached yet (so the current position is not progress)."""
+        return (
+            not self._live_mode
+            and self._pending_seek_ms > 2000
+            and (self._dur_ms <= 0 or self._dur_ms > self._pending_seek_ms + 3000)
+            and self.current_position_ms() < self._pending_seek_ms - _AUTO_SEEK_TOLERANCE_MS
+        )
+
+    def _cancel_auto_seek(self) -> None:
+        self._pending_seek_ms = 0
+        self._auto_seek_target = 0
+        self._auto_seek_kind = ""
+        self._auto_seek_tries = 0
+        self._auto_seek_issued_at = 0.0
+
+    def _arm_auto_seek(self, kind: str, target: int) -> None:
+        if self._auto_seek_kind == kind and self._auto_seek_target == target:
+            return
+        self._auto_seek_kind = kind
+        self._auto_seek_target = int(target)
+        self._auto_seek_tries = 0
+        self._auto_seek_issued_at = 0.0
+        self._drive_auto_seek(self.current_position_ms())
+
+    def _drive_auto_seek(self, pos: int) -> None:
+        """Issue / verify / retry the armed automatic seek; runs on every position update."""
+        target, kind = self._auto_seek_target, self._auto_seek_kind
+        if not kind or pos <= 0 or self._live_mode or self._mp is None:
+            return
+        now = time.monotonic()
+        elapsed = now - self._auto_seek_issued_at
+        if pos >= target - _AUTO_SEEK_TOLERANCE_MS and (
+            self._auto_seek_tries == 0 or elapsed >= _AUTO_SEEK_SETTLE_S
+        ):
+            # the backend may echo the requested position before dropping the seek: settle first
+            landed = self._auto_seek_tries > 0
+            self._cancel_auto_seek()
+            if not landed:
+                return
+            if kind == "resume":
+                self.status_message.emit(f"已自动续播至 {_fmt_ms(target)}")
+                self.show_osd(f"已续播至 {_fmt_ms(target)}")
+            else:
+                self.show_osd(f"已跳过片头 {_fmt_ms(target)}")
+            return
+        if self._auto_seek_tries and elapsed < _AUTO_SEEK_RETRY_S:
+            return
+        if self._auto_seek_tries > _AUTO_SEEK_RETRIES:
+            self._cancel_auto_seek()
+            what = "续播" if kind == "resume" else "跳过片头"
+            self.status_message.emit(f"自动{what}至 {_fmt_ms(target)} 未成功，可手动拖动进度条")
+            return
+        self._auto_seek_tries += 1
+        self._auto_seek_issued_at = now
+        self._last_stall_pos = pos
+        self._stall_since = now
+        try:
+            self._mp.setPosition(target)
+        except Exception:
+            pass
+
+    def _jump_to_ms(self, target_ms: int) -> None:
+        self._cancel_auto_seek()  # the user's own seek wins over a pending resume
+        self._failover_pending = False
+        self._dragging = False
+        clamped = max(0, min(self._dur_ms, int(target_ms))) if self._dur_ms > 0 else max(0, int(target_ms))
+        if not self._live_mode:
+            self._last_valid_pos_ms = clamped
+        self._seek_hold_until = time.monotonic() + 0.65
+        self._last_stall_pos = clamped
+        self._stall_since = time.monotonic()
+        self.seek_slider.blockSignals(True)
+        self.seek_slider.setValue(clamped)
+        self.seek_slider.blockSignals(False)
+        self.time_lbl.setText(f"{_fmt_ms(clamped)} / {_fmt_ms(self._dur_ms)}")
+        if self._mp is not None:
+            try:
+                self._mp.setPosition(clamped)
+            except Exception:
+                pass
+        self.show_osd(f"跳转至 {_fmt_ms(clamped)}", duration_ms=900)
+        if self._is_fullscreen:
+            self._reveal_fullscreen_chrome()
+
+    def _commit_seek(self) -> None:
+        self._jump_to_ms(int(self.seek_slider.value()))
+
+    def _on_buffer_progress(self, progress: float) -> None:
+        self.seek_slider.set_buffer_progress(float(progress or 0.0))
+
+    def _refresh_media_info(self) -> None:
+        if self._mp is None or (self._live_mode and not self._accept_live_callbacks):
+            return
+        bits: list[str] = []
+        try:
+            md = self._mp.metaData()
+            if hasattr(md, "Key"):
+                res = md.value(md.Key.Resolution)
+                if res is not None and hasattr(res, "height") and int(res.height()) > 0:
+                    w = int(res.width()) if hasattr(res, "width") else 0
+                    h = int(res.height())
+                    self._video_res_hint = "4K" if h >= 2000 else f"{h}P"
+                    self._video_raw_res = f"{w}x{h}" if w > 0 else self._video_res_hint
+                if hasattr(md.Key, "VideoCodec"):
+                    raw_codec = str(md.stringValue(md.Key.VideoCodec) or md.value(md.Key.VideoCodec) or "").strip()
+                    low_c = raw_codec.lower()
+                    if "h264" in low_c or "h.264" in low_c or "avc" in low_c:
+                        self._video_codec_hint = "H.264"
+                    elif "h265" in low_c or "h.265" in low_c or "hevc" in low_c or "hvc" in low_c:
+                        self._video_codec_hint = "H.265"
+                    elif "vp9" in low_c:
+                        self._video_codec_hint = "VP9"
+                    elif "av1" in low_c or "av01" in low_c:
+                        self._video_codec_hint = "AV1"
+                    elif raw_codec and not raw_codec.isdigit():
+                        self._video_codec_hint = raw_codec[:12]
+                if hasattr(md.Key, "VideoBitRate"):
+                    raw_br = md.value(md.Key.VideoBitRate)
+                    try:
+                        br_val = int(raw_br or 0)
+                        if br_val > 0:
+                            self._video_bitrate_bps = br_val
+                    except (TypeError, ValueError):
+                        pass
+        except Exception:
+            pass
+        if self._video_res_hint:
+            bits.append(self._video_res_hint)
+        elif self._cur_route and self._cur_route.quality:
+            bits.append(self._cur_route.quality)
+        st = self._proxy.stats()
+        tot_seg = st["seg_hits"] + st["seg_misses"]
+        if tot_seg >= 1:
+            pct = int(round(st["seg_hits"] * 100 / tot_seg))
+            bits.append(f"预取 {pct}%")
+        bps = int(st.get("speed_bps") or 0)
+        if bps >= 1024 * 1024:
+            bits.append(f"{bps / (1024 * 1024):.1f} MB/s")
+        elif bps >= 8 * 1024:
+            bits.append(f"{bps // 1024} KB/s")
+        if not self._live_mode and self._cur_proxy_url and hasattr(self._proxy, "stream_health_hint"):
+            hint = self._proxy.stream_health_hint(self._cur_proxy_url) or {}
+            stripped_segs = int(hint.get("ads_stripped_segments") or 0)
+            if stripped_segs > 0 and self._ad_strip_notified_gen != self._playback_generation:
+                self._ad_strip_notified_gen = self._playback_generation
+                self.status_message.emit("已跳过插播广告")
+                self.show_osd("已跳过插播广告", duration_ms=1800)
+        if bits:
+            text = " · ".join(bits)
+            self.media_info_lbl.setText(text)
+            self.media_info_lbl.setVisible(self._show_tech_hud)
+            self.media_info_changed.emit(text)
+            if self._live_mode and self._accept_live_callbacks:
+                self.live_media_info_changed.emit(self._playback_generation, text)
+
+    def show_next_episode_banner(self, next_ep_name: str) -> None:
+        if self._live_mode:
+            return
+        if self._auto_next and next_ep_name:
+            self._next_banner_lbl.setText(f"片尾将连播「{next_ep_name}」")
+            self._next_banner.show()
+
+    def show_friendly_error(self, title: str, detail: str = "", *, no_routes: bool = False) -> None:
+        self._next_banner.hide()
+        if self._live_mode:
+            self.state_badge.setText("失败")
+            self._error_title_lbl.setText(title or "当前频道暂时无法连接")
+            self._error_desc_lbl.setText(detail or "可重试、换频道或用外置播放器")
+            self._error_retry_btn.setVisible(True)
+            self._error_search_alt_btn.setVisible(False)
+            self._error_search_4k_btn.setVisible(False)
+            self._error_ext_btn.setVisible(True)
+        elif no_routes:
+            self.state_badge.setText("暂无直连")
+            self._error_title_lbl.setText(title or "暂未匹配到免登直连线路")
+            self._error_desc_lbl.setText(detail or "可全源换词检索或搜索 4K 网盘原盘")
+            self._error_retry_btn.setVisible(False)
+            self._error_search_alt_btn.setVisible(True)
+            self._error_search_4k_btn.setVisible(True)
+            self._error_ext_btn.setVisible(False)
+        else:
+            self._error_title_lbl.setText(title or "当前影片所有线路暂时无法连接")
+            self._error_desc_lbl.setText(detail or "可换源重搜或用外置播放器")
+            self._error_retry_btn.setVisible(True)
+            self._error_search_alt_btn.setVisible(False)
+            self._error_search_4k_btn.setVisible(True)
+            self._error_ext_btn.setVisible(True)
+        self._hide_error_actions()
+        self._stage_stack.setCurrentWidget(self._error_card)
+
+    def _on_pos(self, pos: int) -> None:
+        if self._live_mode and not self._accept_live_callbacks:
+            return
+        now = time.monotonic()
+        pos_i = int(pos)
+        if not self._live_mode and not self._user_paused_or_stopped and pos_i > 0:
+            if self._resume_unfinished():
+                self._last_valid_pos_ms = max(self._last_valid_pos_ms, self._pending_seek_ms)
+            else:
+                self._last_valid_pos_ms = pos_i
+                self._failover_pending = False
+        if self._sub_track is not None:
+            self._update_subtitle_overlay(pos_i)
+        if self._auto_seek_kind:
+            self._drive_auto_seek(pos_i)
+        if pos_i != self._last_stall_pos:
+            self._last_stall_pos = pos_i
+            self._stall_since = now
+        if self._live_mode and not self._playback_started:
+            if self._last_live_pos < 0:
+                self._live_pos_advances = 0
+            elif pos_i > self._last_live_pos and now - self._last_live_pos_at <= 5.0:
+                self._live_pos_advances += 1
+            else:
+                self._live_pos_advances = 0
+            self._last_live_pos = pos_i
+            self._last_live_pos_at = now
+            if self._live_pos_advances >= 2:
+                self._mark_live_playback_started()
+        if not self._live_mode and not self._dragging and now >= self._seek_hold_until:
+            self.seek_slider.blockSignals(True)
+            self.seek_slider.setValue(pos_i)
+            self.seek_slider.blockSignals(False)
+            self.time_lbl.setText(f"{_fmt_ms(pos_i)} / {_fmt_ms(self._dur_ms)}")
+        # Throttled live HUD refresh every 2s so prefetch hit % & throughput stay accurate
+        if now - self._last_hud_refresh >= 2.0 and (self._live_mode or self._dur_ms > 0):
+            self._last_hud_refresh = now
+            self._refresh_media_info()
+        # Seamless autoplay prewarm: 45s before episode end, prewarm next episode's manifest + first 2 TS chunks!
+        if (
+            not self._live_mode
+            and self._auto_next
+            and not self._prewarm_next_emitted
+            and self._dur_ms > 120_000
+            and pos_i >= self._dur_ms - 45_000
+        ):
+            self._prewarm_next_emitted = True
+            self.prewarm_next_requested.emit()
+        # Skip outro automation
+        if (
+            not self._live_mode
+            and self._auto_next
+            and not self._outro_triggered
+            and self._skip_outro_sec > 0
+            and self._dur_ms > 180_000
+            and pos_i >= self._dur_ms - self._skip_outro_sec * 1000
+            and pos_i > 60_000
+        ):
+            self._outro_triggered = True
+            self._emit_progress()
+            self.show_osd("已跳过片尾，连播下一集")
+            self.episode_finished.emit()
+
+    def _on_dur(self, dur: int) -> None:
+        if self._live_mode and not self._accept_live_callbacks:
+            return
+        self._dur_ms = max(0, int(dur))
+        if self._live_mode:
+            if self._dur_ms > 0:
+                self._refresh_media_info()
+            return
+        if self._dur_ms > 0:
+            self._load_watchdog.stop()
+            self.state_badge.setText("播放中")
+            if self._video_widget is not None:
+                self._stage_stack.setCurrentWidget(self._video_widget)
+            self._refresh_media_info()
+        self.seek_slider.setRange(0, self._dur_ms)
+        if self._pending_seek_ms > 2000 and self._dur_ms > self._pending_seek_ms + 3000 and self._mp is not None:
+            self._intro_applied = True
+            self._arm_auto_seek("resume", self._pending_seek_ms)
+        elif (
+            not self._intro_applied
+            and self._pending_seek_ms == 0
+            and self._skip_intro_sec > 0
+            and self._dur_ms > self._skip_intro_sec * 1000 + 15_000
+            and self._mp is not None
+        ):
+            self._intro_applied = True
+            self._arm_auto_seek("intro", self._skip_intro_sec * 1000)
+
+    def _on_state(self, _state) -> None:
+        if self._live_mode and not self._accept_live_callbacks:
+            return
+        self._refresh_icons()
+        if self.is_playing():
+            self._stall_since = time.monotonic()
+            self._sync_player_media_focus()
+            if self._live_mode:
+                self.state_badge.setText("播放中" if self._playback_started else "缓冲中…")
+            else:
+                self.state_badge.setText("播放中")
+            if self._is_fullscreen:
+                self._fs_hide_timer.start()
+        elif self._dur_ms > 0 or self._live_mode:
+            self.state_badge.setText("已暂停")
+
+    def _on_media_status(self, status) -> None:
+        from ..music_player import multimedia
+
+        if self._live_mode and not self._accept_live_callbacks:
+            return
+        mm = multimedia()
+        if mm is None:
+            return
+        QMediaPlayer, _ = mm
+        if status == QMediaPlayer.MediaStatus.BufferingMedia:
+            if not self._user_paused_or_stopped:
+                self.state_badge.setText("缓冲中…")
+        elif status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            if self._user_paused_or_stopped:
+                if self._mp is not None and self.is_playing():
+                    try:
+                        self._mp.pause()
+                    except Exception:
+                        pass
+                return
+            has_video = self._mp is not None and self._mp.hasVideo()
+            if self._live_mode:
+                if has_video:
+                    self._mark_live_playback_started()
+                    if self._video_widget is not None:
+                        self._stage_stack.setCurrentWidget(self._video_widget)
+            elif self._mp is not None and (has_video or self._dur_ms > 0):
+                self._load_watchdog.stop()
+                self.state_badge.setText("播放中")
+                self._refresh_media_info()
+                if self._video_widget is not None:
+                    self._stage_stack.setCurrentWidget(self._video_widget)
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            if self._user_paused_or_stopped:
+                return
+            if self._live_mode:
+                if self._mid_retries < 1 and self._cur_item and self._cur_route and self._cur_episode:
+                    self._mid_retries += 1
+                    self.show_osd("直播流中断，正在同线重连…", duration_ms=1800)
+                    self.status_message.emit("直播中断，正在重连…")
+                    self.play_episode(
+                        self._cur_item,
+                        self._cur_route,
+                        self._cur_episode,
+                        resume_ms=0,
+                        headers=self._cur_headers,
+                        _is_retry=True,
+                    )
+                    return
+                self._on_error(None, "直播流已结束")
+                return
+            self._emit_progress()
+            self._failover_pending = False
+            if self._auto_next:
+                self.episode_finished.emit()
+
+    def _check_mid_playback_stall(self) -> None:
+        """Detect dead initial live manifests (<=2s fast-fail) and silent mid-stream freezes."""
+        if self._mp is None or self._dragging or self._user_paused_or_stopped:
+            return
+        if self._live_mode and not self._accept_live_callbacks:
+            return
+        now = time.monotonic()
+        if self._live_mode and not self._playback_started:
+            if self._cur_proxy_url and hasattr(self._proxy, "stream_health_hint"):
+                hint = self._proxy.stream_health_hint(self._cur_proxy_url) or {}
+                m_status = int(hint.get("manifest_http_status") or 0)
+                m_err = str(hint.get("last_manifest_error") or "").strip()
+                if m_status in (403, 404, 410, 500, 502, 503, 504) or m_err:
+                    self._on_error(None, m_err or f"HTTP {m_status}")
+            return
+        if not self.is_playing():
+            return
+        if self._live_mode:
+            if now - self._playback_started_at < 5.0:
+                return
+        elif self._dur_ms <= 0:
+            return
+        self._refresh_media_info()
+        if self._stall_since <= 0.0:
+            self._stall_since = now
+            return
+        stalled_sec = now - self._stall_since
+        threshold = self._effective_stall_threshold_sec()
+        if stalled_sec < threshold:
+            return
+        cur_pos = self.current_position_ms()
+        if self._live_mode:
+            if cur_pos != self._last_stall_pos:
+                self._last_stall_pos = cur_pos
+                self._stall_since = now
+                return
+        elif cur_pos >= self._dur_ms - 2500:
+            return
+        vod_resume_ms = 0 if self._live_mode else self._vod_failover_pos_ms(cur_pos)
+        if not self._live_mode:
+            self._last_valid_pos_ms = vod_resume_ms
+        if self._mid_retries < 1 and self._cur_item and self._cur_route and self._cur_episode:
+            self._mid_retries += 1
+            self._stall_since = now
+            self.show_osd("节点卡顿，正在同线重连…", duration_ms=1800)
+            self.status_message.emit("播放卡顿，正在重连…")
+            self.play_episode(
+                self._cur_item,
+                self._cur_route,
+                self._cur_episode,
+                resume_ms=0 if self._live_mode else vod_resume_ms,
+                headers=self._cur_headers,
+                _is_retry=True,
+            )
+        else:
+            self._stall_since = now
+            self._on_error(None, "播中节点缓冲超时")
+
+    def _on_load_timeout(self) -> None:
+        if self._mp is None or self._user_paused_or_stopped or (self._live_mode and not self._accept_live_callbacks):
+            return
+        try:
+            from ..music_player import multimedia
+
+            mm = multimedia()
+            if mm is not None and hasattr(self._mp, "playbackState"):
+                QMediaPlayer, _ = mm
+                if self._mp.playbackState() == QMediaPlayer.PlaybackState.PausedState:
+                    return
+        except Exception:
+            pass
+        if self._live_mode:
+            if self._playback_started:
+                return
+            self._on_error(None, "线路缓冲超时")
+            return
+        try:
+            if self._mp.hasVideo() and (self._dur_ms > 0 or self._mp.position() > 0):
+                return
+        except Exception:
+            pass
+        self._last_valid_pos_ms = self._vod_failover_pos_ms()
+        self._on_error(None, "线路缓冲超时")
+
+    def _on_error(self, _err, err_str: str = "") -> None:
+        if self._user_paused_or_stopped:
+            return
+        if self._live_mode and not self._accept_live_callbacks:
+            return
+        saved_pos = 0 if self._live_mode else self._vod_failover_pos_ms()
+        if not self._live_mode:
+            self._last_valid_pos_ms = saved_pos
+        if (
+            not self._live_mode
+            and self._mid_retries < 1
+            and saved_pos > 0
+            and self._cur_item is not None
+            and self._cur_route is not None
+            and self._cur_episode is not None
+        ):
+            self._mid_retries += 1
+            self.show_osd("连接异常，正在原位重连…", duration_ms=1800)
+            self.status_message.emit("连接中断，正在重连…")
+            self.play_episode(
+                self._cur_item,
+                self._cur_route,
+                self._cur_episode,
+                resume_ms=saved_pos,
+                headers=self._cur_headers,
+                _is_retry=True,
+            )
+            return
+        ep_url = str(self._cur_episode.url or "") if self._cur_episode is not None else ""
+        if (
+            not self._remux_retried
+            and self._cur_episode is not None
+            and ep_url
+            and not ep_url.lower().startswith("file:")
+            and self._mp is not None
+            and (_err is not None or self._mid_retries >= 1)
+        ):
+            from ...core.live_ffmpeg_bridge import resolve_ffmpeg_exe
+
+            if resolve_ffmpeg_exe():
+                try:
+                    trusted_proxy = self._live_proxy if self._live_mode else None
+                    if not self._live_mode and self._host is not None and hasattr(self._host, "s"):
+                        try:
+                            trusted_proxy = self._host.s.proxy_for("sites") or None
+                        except Exception:
+                            trusted_proxy = None
+                    if not self._live_mode:
+                        self._dur_ms = 0
+                        self._intro_applied = False
+                        self._cancel_auto_seek()
+                        self._last_valid_pos_ms = saved_pos
+                        if saved_pos > 0:
+                            self._pending_seek_ms = saved_pos
+                    prev_proxy_url = self._cur_proxy_url
+                    remux_url = self._proxy.register_remux_stream(
+                        ep_url,
+                        headers=self._cur_headers,
+                        public_only=self._live_mode,
+                        trusted_proxy=trusted_proxy,
+                    )
+                    self._remux_retried = True
+                    self._cur_proxy_url = remux_url
+                    if prev_proxy_url and prev_proxy_url != remux_url:
+                        self._cancel_proxy_stream(prev_proxy_url)
+                    self._mp.stop()
+                    self._mp.setSource(QUrl(remux_url))
+                    self._mp.play()
+                    self._load_watchdog.start(4000 if self._live_mode else 8000)
+                    self.state_badge.setText("兼容解码中…")
+                    self.show_osd("正在切换兼容解码…", duration_ms=1800)
+                    self.status_message.emit("解码失败，正在切换兼容模式…")
+                    return
+                except Exception:
+                    self._remux_retried = True
+        gen = self._playback_generation
+        self._load_watchdog.stop()
+        if self._live_mode:
+            self._accept_live_callbacks = False
+            self._stall_timer.stop()
+            self._save_timer.stop()
+            prev_proxy_url = self._cur_proxy_url
+            self._cur_proxy_url = ""
+            if prev_proxy_url:
+                self._cancel_proxy_stream(prev_proxy_url)
+            if self._mp is not None:
+                try:
+                    self._mp.stop()
+                    self._mp.setSource(QUrl())
+                except Exception:
+                    pass
+        else:
+            self._failover_pending = True
+            self._last_valid_pos_ms = saved_pos
+        self.time_lbl.setText("00:00 / 00:00")
+        self.state_badge.setText("失败" if self._live_mode else "切线中…")
+        msg = str(err_str or "线路连接失败或编码不受支持")
+        if self._live_mode:
+            self._placeholder.setText(
+                f"当前频道播放失败：{msg}\n\n可重试、换频道或用外置播放器"
+            )
+        else:
+            self._placeholder.setText(
+                f"当前线路播放失败：{msg}\n\n正在换源，仍无法播放时可用外置播放器"
+            )
+        self._stage_stack.setCurrentWidget(self._placeholder)
+        if not self._live_mode:
+            self.route_failover_requested.emit(msg, saved_pos)
+        self.playback_failed.emit(msg)
+        if self._live_mode:
+            self.live_playback_failed.emit(gen, msg)
+
+    def _step_rate(self, delta: int) -> None:
+        if self._live_mode:
+            return
+        nxt = max(0, min(len(self._RATES) - 1, self._rate_idx + delta))
+        if nxt == self._rate_idx:
+            return
+        self._rate_idx = nxt
+        self._apply_current_rate()
+
+    def _cycle_rate(self) -> None:
+        if self._live_mode:
+            return
+        self._rate_idx = (self._rate_idx + 1) % len(self._RATES)
+        self._apply_current_rate()
+
+    def _apply_current_rate(self) -> None:
+        rate = self._RATES[self._rate_idx]
+        self.rate_btn.setText(f"{rate:g}x")
+        if self._mp is not None and hasattr(self._mp, "setPlaybackRate"):
+            try:
+                self._mp.setPlaybackRate(rate)
+            except Exception:
+                pass
+        self._emit_prefs()
+        self.show_osd(f"倍速：{rate:g}x")
+
+    def _step_volume(self, delta: int) -> None:
+        nxt = max(0, min(100, self.vol_slider.value() + int(delta)))
+        self.vol_slider.setValue(nxt)
+        if delta > 0 and nxt > 0 and self.mute_btn.isChecked():
+            self.mute_btn.blockSignals(True)
+            self.mute_btn.setChecked(False)
+            self.mute_btn.blockSignals(False)
+            if self._audio_out is not None:
+                try:
+                    self._audio_out.setMuted(False)
+                except Exception:
+                    pass
+            self._refresh_icons()
+            self._emit_prefs()
+        self.show_osd(f"音量 {nxt}%")
+
+    def _on_mute_toggled(self, muted: bool) -> None:
+        self._refresh_icons()
+        if self._audio_out is not None:
+            try:
+                self._audio_out.setMuted(bool(muted))
+            except Exception:
+                pass
+        self._emit_prefs()
+        self.show_osd("已静音" if muted else f"音量 {self.vol_slider.value()}%")
+
+    def _on_volume_changed(self, val: int) -> None:
+        if self._audio_out is not None:
+            try:
+                self._audio_out.setVolume(max(0.0, min(1.0, val / 100.0)))
+            except Exception:
+                pass
+        self._vol_save_timer.start()
+
+    def _on_ad_filter_toggled(self, checked: bool) -> None:
+        self._filter_ads = bool(checked)
+        self._save_toggle_prefs()
+        self._emit_prefs()
+        self.show_osd("去广告：开" if checked else "去广告：关")
+
+    def _on_auto_next_toggled(self, checked: bool) -> None:
+        self._auto_next = bool(checked)
+        if not checked:
+            self._next_banner.hide()
+        self._save_toggle_prefs()
+        self._emit_prefs()
+        self.auto_next_changed.emit(self._auto_next)
+        self.show_osd("自动连播下一集：开" if checked else "自动连播下一集：关")
+
+    def _emit_progress(self) -> None:
+        if self._cur_item is None or self._cur_route is None or self._cur_episode is None:
+            return
+        pos = self.current_position_ms()
+        if not self._live_mode and pos <= 0 and self._last_valid_pos_ms > 0 and not self._resume_unfinished():
+            pos = int(self._last_valid_pos_ms)
+        if pos <= 0 and self._dur_ms <= 0:
+            return
+        if self._resume_unfinished():
+            return  # still near the start: saving this would erase the real progress
+        self.progress_snapshot.emit(
+            self._cur_item,
+            self._cur_route.name,
+            self._cur_episode.index,
+            self._cur_episode.name,
+            self._cur_episode.url,
+            pos,
+            self._dur_ms,
+        )
+
+    def _emit_download_current(self) -> None:
+        if self._hides("download"):
+            return
+        if self._cur_episode is None:
+            self.status_message.emit("当前没有正在播放的视频流")
+            return
+        title = f"{self._cur_item.title} {self._cur_episode.name}" if self._cur_item else self._cur_episode.name
+        self.download_episode_requested.emit(self._cur_episode.url, title)
+
+    def _open_in_external_player(self) -> None:
+        if not self._cur_proxy_url:
+            self.status_message.emit(
+                "播放频道后可用外置播放器打开"
+                if self._live_mode
+                else "播放剧集后可用外置播放器打开"
+            )
+            return
+        label, exe = find_external_video_player()
+        if not exe:
+            self.status_message.emit("找不到外置播放器，安装 PotPlayer、MPV 或 VLC 后重试")
+            return
+        try:
+            cmd = [exe, self._cur_proxy_url]
+            if self._ext_sub_path and Path(self._ext_sub_path).is_file():
+                if label == "MPV":
+                    cmd.append(f"--sub-file={self._ext_sub_path}")
+                elif label == "VLC":
+                    cmd.append(f"--sub-file={self._ext_sub_path}")
+                elif label == "PotPlayer":
+                    cmd.extend(["/sub", self._ext_sub_path])
+            subprocess.Popen(cmd)
+            if self.is_playing() and self._mp is not None:
+                self.pause_if_playing()
+            self.status_message.emit(f"已通过 {label} 打开本地代理流")
+        except Exception as exc:
+            self.status_message.emit(f"启动外部播放器失败：{exc}")
+
+    def shutdown(self) -> None:
+        self._shut = True
+        self._hide_scrub_bubble()
+        if getattr(self, "_theme_bound", False):
+            self._theme_bound = False
+            try:
+                studio_theme.theme_changed.disconnect(self._refresh_icons)
+            except (RuntimeError, TypeError):
+                pass
+        try:
+            self._vol_save_timer.stop()
+            self._osd._hide_timer.stop()
+        except RuntimeError:
+            pass
+        with self._prewarm_lock:
+            self._prewarmed_pool.clear()
+            self._prewarm_inflight.clear()
+            self._prewarmed_next = ("", "")
+        self.stop_playback()
+        if self._audio_out is not None:
+            from ..audio_routing import unfollow_default_audio_output
+
+            unfollow_default_audio_output(self._audio_out)
+        self._release_player_media_focus()
+        self._cancel_proxy_stream()
+        self._proxy.stop()

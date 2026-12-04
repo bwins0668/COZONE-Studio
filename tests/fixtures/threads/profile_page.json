@@ -1,0 +1,837 @@
+{
+ "_meta": {
+  "source": "https://www.threads.com/@nasa (embedded preloader + mediaData)",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "final_url": "https://www.threads.com/@nasa",
+  "preloader": {
+   "actorID": "0",
+   "preloaderID": "adp_BarcelonaProfileThreadsTabDirectQueryRelayPreloader_6ae6e8f6699594f45222877",
+   "queryID": "39634282946217079",
+   "variables": {
+    "allow_page_info_for_lox_user": true,
+    "first": 4,
+    "userID": "28829152388",
+    "__relay_internal__pv__BarcelonaIsLoggedInrelayprovider": false,
+    "__relay_internal__pv__BarcelonaShouldFetchPostAuthorFullNamerelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasProfileSelfReplyContextrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasDearAlgoConsumptionrelayprovider": true,
+    "__relay_internal__pv__BarcelonaHasMetaAiContentAttachmentsrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasMWRLocationConsumptionrelayprovider": false,
+    "__relay_internal__pv__BarcelonaMessagesHasLiveChatMessagingrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasEventBadgerelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasBestOfThreadsrelayprovider": true,
+    "__relay_internal__pv__BarcelonaMessagingHasMetaAIBotrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasMembersOnlyReplyConsumptionrelayprovider": false,
+    "__relay_internal__pv__BarcelonaGenAIRepliesEnabledrelayprovider": false,
+    "__relay_internal__pv__BarcelonaIsSearchDiscoveryEnabledrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasCommunitiesrelayprovider": true,
+    "__relay_internal__pv__BarcelonaHasGameScoreSharerelayprovider": true,
+    "__relay_internal__pv__BarcelonaHasPublicViewCountCardrelayprovider": true,
+    "__relay_internal__pv__BarcelonaHasCommunityEmojiUpdateCardrelayprovider": true,
+    "__relay_internal__pv__BarcelonaHasCommunityEntityCardrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasCommunityIntroCardrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasCommunityChampionCardrelayprovider": true,
+    "__relay_internal__pv__BarcelonaHasScorecardCommunityrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasSportTeamAllegianceCardrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasStitchedAttachmentrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasNewspaperLinkStylerelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasMessagingrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasProfileUpdatePostrelayprovider": false,
+    "__relay_internal__pv__BarcelonaOptionalCookiesEnabledrelayprovider": true,
+    "__relay_internal__pv__BarcelonaPostMediaReuseEnabledrelayprovider": false,
+    "__relay_internal__pv__BarcelonaShouldFulfillLightboxQueryrelayprovider": true,
+    "__relay_internal__pv__BarcelonaCanSeeSponsoredContentrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasUnseenRepliesrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasWebFaviconsrelayprovider": true,
+    "__relay_internal__pv__BarcelonaIsCrawlerrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasDearAlgoWebProductionrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasCommunityTopContributorsrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasTopLevelSaveButtonrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasCustomLikesConsumptionrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasViewerRepliedrelayprovider": true,
+    "__relay_internal__pv__BarcelonaHasPrivateRepliesDeprecationrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasGhostPostEmojiActivationrelayprovider": true,
+    "__relay_internal__pv__BarcelonaHasGhostPostProductionrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasKeyboardShortcutsrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasNewsletterLinkPreviewrelayprovider": true,
+    "__relay_internal__pv__BarcelonaIsLoggedOutShareTestEnabledrelayprovider": false,
+    "__relay_internal__pv__BarcelonaHasPodcastTranscriptConsumptionrelayprovider": true,
+    "__relay_internal__pv__BarcelonaHasPodcastV2Consumptionrelayprovider": true,
+    "__relay_internal__pv__BarcelonaHasPublicViewCountShareCardrelayprovider": false,
+    "__relay_internal__pv__BarcelonaShouldShowFediverseM075Featuresrelayprovider": false,
+    "__relay_internal__pv__BarcelonaIsInternalUserrelayprovider": false
+   },
+   "queryName": "BarcelonaProfileThreadsTabDirectQuery",
+   "preloadOnQueryAstLoad": true
+  },
+  "mediaData": {
+   "edges": [
+    {
+     "node": {
+      "thread_items": [
+       {
+        "parent_post_unavailable_reason": null,
+        "post": {
+         "strong_id__": "4020479172170716456_28829152388",
+         "context__": null,
+         "user": {
+          "pk": "28829152388",
+          "username": "nasa",
+          "id": "28829152388",
+          "is_meta_ai_bot": false,
+          "full_name": "NASA",
+          "transparency_label": null,
+          "transparency_product": null,
+          "transparency_product_enabled": false,
+          "is_verified": true,
+          "has_onboarded_to_text_post_app": true,
+          "text_post_app_is_private": false
+         },
+         "audio": null,
+         "carousel_media": null,
+         "image_versions2": {
+          "candidates": []
+         },
+         "original_height": 612,
+         "original_width": 612,
+         "is_dash_eligible": null,
+         "number_of_qualities": null,
+         "video_dash_manifest": null,
+         "video_versions": null,
+         "has_audio": null,
+         "text_app_music_info": null,
+         "text_post_app_info": {
+          "ghost_post_reply_type": null,
+          "custom_feed_preview_info": null,
+          "platform_podcast_episode_info": null,
+          "platform_podcast_info": null,
+          "link_preview_response": null,
+          "linked_inline_media": {
+           "user": {
+            "id": "50101577629",
+            "pk": "50101577629",
+            "username": "astro_anil"
+           },
+           "audio": null,
+           "carousel_media": null,
+           "image_versions2": {
+            "candidates": [
+             {
+              "height": 1136,
+              "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.71878-15/882312744_1072452479131273_8189393604889225952_n.jpg?stp=dst-jpg_e15_tt6&_nc_cat=REDACTED&ig_cache_key=NDAyMDMxODc1ODQ0NzIxNTM3NDE4MDk3ODcwMTgxNjY1NjMw.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjY0MC5zZHIudmlkZW9fZmlyc3RfZnJhbWVfdGh1bWJuYWlsLkMzIn0%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_ad=z-m&_nc_cid=0&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=7f20f&oh=REDACTED&oe=REDACTED",
+              "width": 640
+             },
+             {
+              "height": 852,
+              "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.71878-15/882312744_1072452479131273_8189393604889225952_n.jpg?stp=dst-jpg_e15_p480x480_tt6&_nc_cat=REDACTED&ig_cache_key=NDAyMDMxODc1ODQ0NzIxNTM3NDE4MDk3ODcwMTgxNjY1NjMw.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjY0MC5zZHIudmlkZW9fZmlyc3RfZnJhbWVfdGh1bWJuYWlsLkMzIn0%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_ad=z-m&_nc_cid=0&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=7f20f&oh=REDACTED&oe=REDACTED",
+              "width": 480
+             },
+             {
+              "height": 568,
+              "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.71878-15/882312744_1072452479131273_8189393604889225952_n.jpg?stp=dst-jpg_e15_p320x320_tt6&_nc_cat=REDACTED&ig_cache_key=NDAyMDMxODc1ODQ0NzIxNTM3NDE4MDk3ODcwMTgxNjY1NjMw.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjY0MC5zZHIudmlkZW9fZmlyc3RfZnJhbWVfdGh1bWJuYWlsLkMzIn0%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_ad=z-m&_nc_cid=0&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=7f20f&oh=REDACTED&oe=REDACTED",
+              "width": 320
+             },
+             {
+              "height": 426,
+              "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.71878-15/882312744_1072452479131273_8189393604889225952_n.jpg?stp=dst-jpg_e15_p240x240_tt6&_nc_cat=REDACTED&ig_cache_key=NDAyMDMxODc1ODQ0NzIxNTM3NDE4MDk3ODcwMTgxNjY1NjMw.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjY0MC5zZHIudmlkZW9fZmlyc3RfZnJhbWVfdGh1bWJuYWlsLkMzIn0%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_ad=z-m&_nc_cid=0&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=7f20f&oh=REDACTED&oe=REDACTED",
+              "width": 240
+             }
+            ]
+           },
+           "original_height": 1920,
+           "original_width": 1080,
+           "is_dash_eligible": 1,
+           "number_of_qualities": null,
+           "video_dash_manifest": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"urn:mpeg:dash:schema:mpd:2011 DASH-MPD.xsd\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\" minBufferTime=\"PT2S\" type=\"static\" mediaPresentationDuration=\"PT15.6S\" FBManifestTimestamp=\"1793517814\" FBManifestIdentifier=\"Fuyjt64NGBJyMmV2ZXZwOS1yMWdlbjJ2cDkZlrzvwuvX+qVAvLTzte/6pUC8z+G47/qlQLzqz7vv+qVAvIW+vu/6pUC8oKzB7/qlQLy7msTv+qVAvNaIx+/6pUC88fbJ7/qlQCIYGGRhc2hfbG5faGVhYWNfdmJyM19hdWRpbyI2ABQAEhQCAA==\"><Period id=\"0\" duration=\"PT15.6S\"><AdaptationSet id=\"0\" contentType=\"video\" subsegmentAlignment=\"true\" par=\"9:16\" FBUnifiedUploadResolutionMos=\"360:75.9\"><Representation id=\"18097873271665630v\" bandwidth=\"191999\" codecs=\"vp09.00.31.08.00.01.01.01.00\" mimeType=\"video/mp4\" sar=\"1:1\" FBEncodingTag=\"dash_r2evevp9-r1gen2vp9_q20\" FBContentLength=\"374399\" FBPlaybackResolutionMos=\"0:100,360:72,480:69,720:66.9,1080:68\" FBPlaybackResolutionMosConfidenceLevel=\"high\" FBPlaybackResolutionCsvqm=\"0:100,360:90.6,480:87.5,720:81.7,1080:74.8\" width=\"720\" height=\"1280\" frameRate=\"15360/512\" FBQualityClass=\"hd\" FBQualityLabel=\"240p\"><BaseURL>https://scontent-nrt1-2.cdninstagram.com/o1/v/t2/f2/m367/AQPjK57mW4TeqqaRXMI0hIcTE2XUw5ol2gTvc60xC6_oKMBQ9QvdXG2ympNgXmoq5qQk-9oxRquq4mpagNtjCdFnt_z7byR60ZO6-K0.mp4?_nc_cat=107&amp;_nc_sid=9ca052&amp;_nc_ht=scontent-nrt1-2.cdninstagram.com&amp;_nc_ohc=nFX1ILz9tocQ7kNvwFkd843&amp;efg=eyJ2ZW5jb2RlX3RhZyI6ImlnLXhwdmRzLmNsaXBzLmMyLUMzLmRhc2hfcjJldmV2cDktcjFnZW4ydnA5X3EyMCIsInZpZGVvX2lkIjpudWxsLCJvaWxfdXJsZ2VuX2FwcF9pZCI6MjM4MjYwMTE4Njk3MzY3LCJjbGllbnRfbmFtZSI6ImlnIiwieHB2X2Fzc2V0X2lkIjoxODA5Nzg3MDA0OTY2NTYzMCwiYXNzZXRfYWdlX2RheXMiOjAsInZpX3VzZWNhc2VfaWQiOjEwMDk5LCJkdXJhdGlvbl9zIjoxNSwiYml0cmF0ZSI6MTkxOTk5LCJ1cmxnZW5fc291cmNlIjoid3d3In0%3D&amp;ccb=17-1&amp;_nc_gid=TNZq7WhsTtrHKACdPP0q6w&amp;_nc_ss=7f20f&amp;_nc_zt=28&amp;oh=00_AQTsJAXy5Y71JLcfQlMtfDodp2NL7zdK638HcnGSG0xB6Q&amp;oe=6AECC508</BaseURL><SegmentBase indexRange=\"818-897\" timescale=\"15360\" FBMinimumPrefetchRange=\"898-16603\" FBPartialPrefetchDuration=\"2500\" FBPartialPrefetchRange=\"898-45328\" FBFirstSegmentRange=\"898-78452\" FBFirstSegmentDuration=\"5000\" FBSecondSegmentRange=\"78453-215269\" FBPrefetchSegmentRange=\"898-78452\" FBPrefetchSegmentDuration=\"5000\"><Initialization range=\"0-817\"/></SegmentBase></Representation><Representation id=\"18097873283665630v\" bandwidth=\"254463\" codecs=\"vp09.00.31.08.00.01.01.01.00\" mimeType=\"video/mp4\" sar=\"1:1\" FBEncodingTag=\"dash_r2evevp9-r1gen2vp9_q30\" FBContentLength=\"496203\" FBPlaybackResolutionMos=\"0:100,360:76.2,480:73.3,720:70.8,1080:71.2\" FBPlaybackResolutionMosConfidenceLevel=\"high\" FBPlaybackResolutionCsvqm=\"0:100,360:93,480:90.7,720:85.9,1080:80.2\" width=\"720\" height=\"1280\" frameRate=\"15360/512\" FBQualityClass=\"hd\" FBQualityLabel=\"270p\"><BaseURL>https://scontent-nrt6-1.cdninstagram.com/o1/v/t2/f2/m367/AQPoD3fE-ipyLU7Dk0V0PQAsNrmAy_SMgelPsqEbts031vZkjmheaprPPpCfG1MF7z2tXRfKBwDOQo7PBEKL_7tphvza_F9KSl0jFSI.mp4?_nc_cat=100&amp;_nc_sid=9ca052&amp;_nc_ht=scontent-nrt6-1.cdninstagram.com&amp;_nc_ohc=It1guuKog64Q7kNvwHNbZac&amp;efg=eyJ2ZW5jb2RlX3RhZyI6ImlnLXhwdmRzLmNsaXBzLmMyLUMzLmRhc2hfcjJldmV2cDktcjFnZW4ydnA5X3EzMCIsInZpZGVvX2lkIjpudWxsLCJvaWxfdXJsZ2VuX2FwcF9pZCI6MjM4MjYwMTE4Njk3MzY3LCJjbGllbnRfbmFtZSI6ImlnIiwieHB2X2Fzc2V0X2lkIjoxODA5Nzg3MDA0OTY2NTYzMCwiYXNzZXRfYWdlX2RheXMiOjAsInZpX3VzZWNhc2VfaWQiOjEwMDk5LCJkdXJhdGlvbl9zIjoxNSwiYml0cmF0ZSI6MjU0NDYzLCJ1cmxnZW5fc291cmNlIjoid3d3In0%3D&amp;ccb=17-1&amp;_nc_gid=TNZq7WhsTtrHKACdPP0q6w&amp;_nc_ss=7f20f&amp;_nc_zt=28&amp;oh=00_AQTk0BwjBfcL__uns6Pv37YvpBAuLg3A6y2cQGjsaxRWMA&amp;oe=6AECA17D</BaseURL><SegmentBase indexRange=\"818-897\" timescale=\"15360\" FBMinimumPrefetchRange=\"898-20566\" FBPartialPrefetchDuration=\"2500\" FBPartialPrefetchRange=\"898-60550\" FBFirstSegmentRange=\"898-106284\" FBFirstSegmentDuration=\"5000\" FBSecondSegmentRange=\"106285-289881\" FBPrefetchSegmentRange=\"898-106284\" FBPrefetchSegmentDuration=\"5000\"><Initiali…",
+           "video_versions": [
+            {
+             "type": 101,
+             "url": "https://scontent-nrt6-1.cdninstagram.com/o1/v/t2/f2/m86/AQMKYp2gvOxeFJ3keKOoe6TucWJYXFJqTPCq9WzHpdfTDHTGKed78hRPyyC0iuVVnC_xzwRKFToao38eCXRfQiJu-4CeVBW48H8-HXE.mp4?_nc_cat=REDACTED&_nc_sid=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_ohc=REDACTED&efg=REDACTED&ccb=REDACTED&vs=5652aaead19a5740&_nc_vs=REDACTED&_nc_gid=REDACTED&_nc_ss=7f20f&_nc_zt=REDACTED&oh=REDACTED&oe=REDACTED"
+            },
+            {
+             "type": 102,
+             "url": "https://scontent-nrt6-1.cdninstagram.com/o1/v/t2/f2/m86/AQMKYp2gvOxeFJ3keKOoe6TucWJYXFJqTPCq9WzHpdfTDHTGKed78hRPyyC0iuVVnC_xzwRKFToao38eCXRfQiJu-4CeVBW48H8-HXE.mp4?_nc_cat=REDACTED&_nc_sid=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_ohc=REDACTED&efg=REDACTED&ccb=REDACTED&vs=5652aaead19a5740&_nc_vs=REDACTED&_nc_gid=REDACTED&_nc_ss=7f20f&_nc_zt=REDACTED&oh=REDACTED&oe=REDACTED"
+            },
+            {
+             "type": 103,
+             "url": "https://scontent-nrt6-1.cdninstagram.com/o1/v/t2/f2/m86/AQMKYp2gvOxeFJ3keKOoe6TucWJYXFJqTPCq9WzHpdfTDHTGKed78hRPyyC0iuVVnC_xzwRKFToao38eCXRfQiJu-4CeVBW48H8-HXE.mp4?_nc_cat=REDACTED&_nc_sid=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_ohc=REDACTED&efg=REDACTED&ccb=REDACTED&vs=5652aaead19a5740&_nc_vs=REDACTED&_nc_gid=REDACTED&_nc_ss=7f20f&_nc_zt=REDACTED&oh=REDACTED&oe=REDACTED"
+            }
+           ],
+           "has_audio": true,
+           "media_type": 2,
+           "is_paid_partnership": false,
+           "text_post_app_info": null,
+           "caption": {
+            "text": "Happy Halloween!"
+           },
+           "caption_is_edited": false,
+           "pk": "4020318758447215374",
+           "transcription_data": null,
+           "code": "DfLCpw5FfMO",
+           "id": "4020318758447215374_50101577629"
+          },
+          "community_emoji_update_attachment_info": null,
+          "community_champion_card_attachment_info": null,
+          "text_fragments": {
+           "fragments": [
+            {
+             "fragment_type": "plaintext",
+             "link_fragment": null,
+             "mention_fragment": null,
+             "plaintext": "Happy Halloween, from the crew aboard the space station! 🎃🚀\n\nShow us your out-of-this-world costumes in the comments!",
+             "looking_for_recs_fragment": null,
+             "cashtag_fragment": null,
+             "inline_sticker_fragment": null,
+             "linkified_web_url": null,
+             "linkified_in_app_url": null,
+             "styling_info": null
+            }
+           ]
+          },
+          "gen_ai_reply_bot_on_media_deny_reason": "UNAVAILABLE",
+          "tag_header": {
+           "display_name": "Space Threads",
+           "is_community": false,
+           "tag_cluster_name": "Space Threads",
+           "id": "18401017042011621",
+           "community_favicon_url": null,
+           "community_emoji": null
+          },
+          "share_info": {
+           "quoted_attachment_author_attribution_allowed": true,
+           "quoted_attachment_post_unavailable": false,
+           "quoted_attachment_post": null,
+           "quoted_post": null,
+           "reposted_post": null
+          },
+          "reply_to_author": null,
+          "reply_approval_info": {
+           "pending_reply_status": null,
+           "pending_reply_count": null,
+           "ignored_reply_count": null
+          },
+          "root_post_author": null,
+          "private_reply_partner": null,
+          "related_trends_info": null,
+          "show_header_follow": false,
+          "is_reply": false,
+          "id": "XDTTextPostAppMediaInfo:18200975299388251",
+          "best_of_threads_attachment_info": null,
+          "is_ghost_post": false,
+          "self_thread_info": null,
+          "is_spoiler_media": false,
+          "tappable_elements": [],
+          "is_markup": false,
+          "attachment_tombstone_info": null,
+          "is_pinched": false,
+          "ghost_post_exp_time_ms": null,
+          "ghost_post_approximate_like_count_str": null,
+          "ghost_post_approximate_reply_count_str": null,
+          "direct_reply_count": 131,
+          "profile_update_attachment_info": null,
+          "link_preview_attachment": null,
+          "snippet_attachment_info": null,
+          "game_score_share_info": null,
+          "public_view_count_card_attachment_info": null,
+          "special_effects_enabled_str": "",
+          "algo_tweaks_info": null,
+          "can_reply": false,
+          "reply_control": "everyone",
+          "hush_info": null,
+          "system_status_message": null,
+          "self_thread_count": 0,
+          "author_context_pill": null,
+          "is_liked_by_root_author": false,
+          "pinned_post_info": {
+           "is_pinned_to_parent_post": false,
+           "is_pinned_to_profile": false
+          },
+          "is_post_unavailable": false,
+          "post_unavailable_reason": null,
+          "post_tombstone_info": null,
+          "best_of_threads_info": null
+         },
+         "giphy_media_info": null,
+         "text_app_glimmer_post_info": null,
+         "original_lang_for_translations": null,
+         "media_overlay_info": null,
+         "metaPlace": null,
+         "meta_place": null,
+         "id": "4020479172170716456_28829152388",
+         "pk": "4020479172170716456",
+         "is_paid_partnership": false,
+         "caption": {
+          "text": "Happy Halloween, from the crew aboard the space station! 🎃🚀\n\nShow us your out-of-this-world costumes in the comments!",
+          "can_translate": null,
+          "has_translation": null,
+          "pk": "18200975302388251",
+          "text_translation": null
+         },
+         "caption_is_edited": false,
+         "transcription_data": null,
+         "code": "DfLnIF0F5Uo",
+         "media_type": 19,
+         "caption_add_on": null,
+         "fbid": "18200975299388251",
+         "audience": null,
+         "detected_language": "en",
+         "source_type": null,
+         "gen_ai_detection_method": {
+          "detection_method": "NONE"
+         },
+         "taken_at": 1793498487,
+         "triage_comments": {
+          "count_up_to": 0
+         },
+         "canonical_url": null
+        },
+        "__typename": "XDTThreadItem"
+       }
+      ],
+      "id": "4020479172170716456",
+      "__typename": "XDTThread"
+     },
+     "__typename": "XDTUserTextPostsResponseEdge"
+    },
+    {
+     "node": {
+      "thread_items": [
+       {
+        "parent_post_unavailable_reason": null,
+        "post": {
+         "strong_id__": "4020161299711364059_28829152388",
+         "context__": null,
+         "user": {
+          "pk": "28829152388",
+          "username": "nasa",
+          "id": "28829152388",
+          "is_meta_ai_bot": false,
+          "full_name": "NASA",
+          "transparency_label": null,
+          "transparency_product": null,
+          "transparency_product_enabled": false,
+          "is_verified": true,
+          "has_onboarded_to_text_post_app": true,
+          "text_post_app_is_private": false
+         },
+         "audio": null,
+         "carousel_media": null,
+         "image_versions2": {
+          "candidates": []
+         },
+         "original_height": 612,
+         "original_width": 612,
+         "is_dash_eligible": null,
+         "number_of_qualities": null,
+         "video_dash_manifest": null,
+         "video_versions": null,
+         "has_audio": null,
+         "text_app_music_info": null,
+         "text_post_app_info": {
+          "ghost_post_reply_type": null,
+          "custom_feed_preview_info": null,
+          "platform_podcast_episode_info": null,
+          "platform_podcast_info": null,
+          "link_preview_response": null,
+          "linked_inline_media": null,
+          "community_emoji_update_attachment_info": null,
+          "community_champion_card_attachment_info": null,
+          "text_fragments": {
+           "fragments": [
+            {
+             "fragment_type": "plaintext",
+             "link_fragment": null,
+             "mention_fragment": null,
+             "plaintext": "Watch live as four volunteers exit their simulated Mars habitat after one year. The information gathered from this simulation will help us better prepare for future long-duration space missions. \n\nTune in today, Oct. 31, at 3 p.m. EDT (1900 UTC).",
+             "looking_for_recs_fragment": null,
+             "cashtag_fragment": null,
+             "inline_sticker_fragment": null,
+             "linkified_web_url": null,
+             "linkified_in_app_url": null,
+             "styling_info": null
+            }
+           ]
+          },
+          "gen_ai_reply_bot_on_media_deny_reason": "UNAVAILABLE",
+          "tag_header": {
+           "display_name": "Space Threads",
+           "is_community": false,
+           "tag_cluster_name": "Space Threads",
+           "id": "18401017042011621",
+           "community_favicon_url": null,
+           "community_emoji": null
+          },
+          "share_info": {
+           "quoted_attachment_author_attribution_allowed": true,
+           "quoted_attachment_post_unavailable": false,
+           "quoted_attachment_post": null,
+           "quoted_post": null,
+           "reposted_post": null
+          },
+          "reply_to_author": null,
+          "reply_approval_info": {
+           "pending_reply_status": null,
+           "pending_reply_count": null,
+           "ignored_reply_count": null
+          },
+          "root_post_author": null,
+          "private_reply_partner": null,
+          "related_trends_info": null,
+          "show_header_follow": false,
+          "is_reply": false,
+          "id": "XDTTextPostAppMediaInfo:18161343136501650",
+          "best_of_threads_attachment_info": null,
+          "is_ghost_post": false,
+          "self_thread_info": null,
+          "is_spoiler_media": false,
+          "tappable_elements": [],
+          "is_markup": false,
+          "attachment_tombstone_info": null,
+          "is_pinched": false,
+          "ghost_post_exp_time_ms": null,
+          "ghost_post_approximate_like_count_str": null,
+          "ghost_post_approximate_reply_count_str": null,
+          "direct_reply_count": 10,
+          "profile_update_attachment_info": null,
+          "link_preview_attachment": null,
+          "snippet_attachment_info": null,
+          "game_score_share_info": null,
+          "public_view_count_card_attachment_info": null,
+          "special_effects_enabled_str": "",
+          "algo_tweaks_info": null,
+          "can_reply": false,
+          "reply_control": "everyone",
+          "hush_info": null,
+          "system_status_message": null,
+          "self_thread_count": 0,
+          "author_context_pill": null,
+          "is_liked_by_root_author": false,
+          "pinned_post_info": {
+           "is_pinned_to_parent_post": false,
+           "is_pinned_to_profile": false
+          },
+          "is_post_unavailable": false,
+          "post_unavailable_reason": null,
+          "post_tombstone_info": null,
+          "best_of_threads_info": null
+         },
+         "giphy_media_info": null,
+         "text_app_glimmer_post_info": null,
+         "original_lang_for_translations": null,
+         "media_overlay_info": null,
+         "metaPlace": null,
+         "meta_place": null,
+         "id": "4020161299711364059_28829152388",
+         "pk": "4020161299711364059",
+         "is_paid_partnership": false,
+         "caption": {
+          "text": "Watch live as four volunteers exit their simulated Mars habitat after one year. The information gathered from this simulation will help us better prepare for future long-duration space missions. \n\nTune in today, Oct. 31, at 3 p.m. EDT (1900 UTC).",
+          "can_translate": null,
+          "has_translation": null,
+          "pk": "18161343205501650",
+          "text_translation": null
+         },
+         "caption_is_edited": true,
+         "transcription_data": null,
+         "code": "DfKe2cBEYvb",
+         "media_type": 19,
+         "caption_add_on": null,
+         "fbid": "18161343136501650",
+         "audience": null,
+         "detected_language": "en",
+         "source_type": null,
+         "gen_ai_detection_method": {
+          "detection_method": "NONE"
+         },
+         "taken_at": 1793460594,
+         "triage_comments": {
+          "count_up_to": 0
+         },
+         "canonical_url": null
+        },
+        "__typename": "XDTThreadItem"
+       }
+      ],
+      "id": "4020161299711364059",
+      "__typename": "XDTThread"
+     },
+     "__typename": "XDTUserTextPostsResponseEdge"
+    },
+    {
+     "node": {
+      "thread_items": [
+       {
+        "parent_post_unavailable_reason": null,
+        "post": {
+         "strong_id__": "4019596933928971851_28829152388",
+         "context__": null,
+         "user": {
+          "pk": "28829152388",
+          "username": "nasa",
+          "id": "28829152388",
+          "is_meta_ai_bot": false,
+          "full_name": "NASA",
+          "transparency_label": null,
+          "transparency_product": null,
+          "transparency_product_enabled": false,
+          "is_verified": true,
+          "has_onboarded_to_text_post_app": true,
+          "text_post_app_is_private": false
+         },
+         "audio": null,
+         "carousel_media": null,
+         "image_versions2": {
+          "candidates": [
+           {
+            "height": 712,
+            "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.82787-15/877550965_18126905692960389_1157323600639814080_n.jpg?stp=dst-jpg_e35_tt6&_nc_cat=REDACTED&ig_cache_key=NDAxOTU5NjkzMzkyODk3MTg1MQ%3D%3D.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkZFRUQueHBpZHMuMTI2Ni5zZHIucmVndWxhcl9waG90by5DMyJ9&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_ad=z-m&_nc_cid=0&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=7320f&oh=REDACTED&oe=REDACTED",
+            "width": 1266
+           },
+           {
+            "height": 607,
+            "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.82787-15/877550965_18126905692960389_1157323600639814080_n.jpg?stp=dst-jpg_e35_s1080x1080_tt6&_nc_cat=REDACTED&ig_cache_key=NDAxOTU5NjkzMzkyODk3MTg1MQ%3D%3D.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkZFRUQueHBpZHMuMTI2Ni5zZHIucmVndWxhcl9waG90by5DMyJ9&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_ad=z-m&_nc_cid=0&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=7320f&oh=REDACTED&oe=REDACTED",
+            "width": 1080
+           },
+           {
+            "height": 405,
+            "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.82787-15/877550965_18126905692960389_1157323600639814080_n.jpg?stp=dst-jpg_e35_s720x720_tt6&_nc_cat=REDACTED&ig_cache_key=NDAxOTU5NjkzMzkyODk3MTg1MQ%3D%3D.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkZFRUQueHBpZHMuMTI2Ni5zZHIucmVndWxhcl9waG90by5DMyJ9&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_ad=z-m&_nc_cid=0&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=7320f&oh=REDACTED&oe=REDACTED",
+            "width": 720
+           },
+           {
+            "height": 360,
+            "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.82787-15/877550965_18126905692960389_1157323600639814080_n.jpg?stp=dst-jpg_e35_s640x640_sh2.08_tt6&_nc_cat=REDACTED&ig_cache_key=NDAxOTU5NjkzMzkyODk3MTg1MQ%3D%3D.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkZFRUQueHBpZHMuMTI2Ni5zZHIucmVndWxhcl9waG90by5DMyJ9&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_ad=z-m&_nc_cid=0&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=7320f&oh=REDACTED&oe=REDACTED",
+            "width": 640
+           }
+          ]
+         },
+         "original_height": 712,
+         "original_width": 1266,
+         "is_dash_eligible": null,
+         "number_of_qualities": null,
+         "video_dash_manifest": null,
+         "video_versions": null,
+         "has_audio": null,
+         "text_app_music_info": null,
+         "text_post_app_info": {
+          "ghost_post_reply_type": null,
+          "custom_feed_preview_info": null,
+          "platform_podcast_episode_info": null,
+          "platform_podcast_info": null,
+          "link_preview_response": null,
+          "linked_inline_media": null,
+          "community_emoji_update_attachment_info": null,
+          "community_champion_card_attachment_info": null,
+          "text_fragments": {
+           "fragments": [
+            {
+             "fragment_type": "plaintext",
+             "link_fragment": null,
+             "mention_fragment": null,
+             "plaintext": "Your name could fly on Saturn’s largest moon.\n\nNASA’s Dragonfly mission will launch in 2028 to explore the dunes, lakes, and rivers of Saturn’s moon, Titan, and your name can come along! \n\nJoin the voyage and claim your boarding pass: ",
+             "looking_for_recs_fragment": null,
+             "cashtag_fragment": null,
+             "inline_sticker_fragment": null,
+             "linkified_web_url": null,
+             "linkified_in_app_url": null,
+             "styling_info": null
+            },
+            {
+             "fragment_type": "link",
+             "link_fragment": {
+              "display_text": "go.nasa.gov/drago…",
+              "uri": "http://go.nasa.gov/dragonfly-names"
+             },
+             "mention_fragment": null,
+             "plaintext": "go.nasa.gov/dragonfly-names",
+             "looking_for_recs_fragment": null,
+             "cashtag_fragment": null,
+             "inline_sticker_fragment": null,
+             "linkified_web_url": null,
+             "linkified_in_app_url": null,
+             "styling_info": null
+            }
+           ]
+          },
+          "gen_ai_reply_bot_on_media_deny_reason": "UNAVAILABLE",
+          "tag_header": {
+           "display_name": "Space Threads",
+           "is_community": false,
+           "tag_cluster_name": "Space Threads",
+           "id": "18401017042011621",
+           "community_favicon_url": null,
+           "community_emoji": null
+          },
+          "share_info": {
+           "quoted_attachment_author_attribution_allowed": true,
+           "quoted_attachment_post_unavailable": false,
+           "quoted_attachment_post": null,
+           "quoted_post": null,
+           "reposted_post": null
+          },
+          "reply_to_author": null,
+          "reply_approval_info": {
+           "pending_reply_status": null,
+           "pending_reply_count": null,
+           "ignored_reply_count": null
+          },
+          "root_post_author": null,
+          "private_reply_partner": null,
+          "related_trends_info": null,
+          "show_header_follow": false,
+          "is_reply": false,
+          "id": "XDTTextPostAppMediaInfo:18125940031926554",
+          "best_of_threads_attachment_info": null,
+          "is_ghost_post": false,
+          "self_thread_info": null,
+          "is_spoiler_media": false,
+          "tappable_elements": [],
+          "is_markup": false,
+          "attachment_tombstone_info": null,
+          "is_pinched": false,
+          "ghost_post_exp_time_ms": null,
+          "ghost_post_approximate_like_count_str": null,
+          "ghost_post_approximate_reply_count_str": null,
+          "direct_reply_count": 22,
+          "profile_update_attachment_info": null,
+          "link_preview_attachment": null,
+          "snippet_attachment_info": null,
+          "game_score_share_info": null,
+          "public_view_count_card_attachment_info": null,
+          "special_effects_enabled_str": "",
+          "algo_tweaks_info": null,
+          "can_reply": false,
+          "reply_control": "everyone",
+          "hush_info": null,
+          "system_status_message": null,
+          "self_thread_count": 0,
+          "author_context_pill": null,
+          "is_liked_by_root_author": false,
+          "pinned_post_info": {
+           "is_pinned_to_parent_post": false,
+           "is_pinned_to_profile": false
+          },
+          "is_post_unavailable": false,
+          "post_unavailable_reason": null,
+          "post_tombstone_info": null,
+          "best_of_threads_info": null
+         },
+         "giphy_media_info": null,
+         "text_app_glimmer_post_info": null,
+         "original_lang_for_translations": null,
+         "media_overlay_info": null,
+         "metaPlace": null,
+         "meta_place": null,
+         "id": "4019596933928971851_28829152388",
+         "pk": "4019596933928971851",
+         "is_paid_partnership": false,
+         "caption": {
+          "text": "Your name could fly on Saturn’s largest moon.\n\nNASA’s Dragonfly mission will launch in 2028 to explore the dunes, lakes, and rivers of Saturn’s moon, Titan, and your name can come along! \n\nJoin the voyage and claim your boarding pass: go.nasa.gov/dragonfly-names",
+          "can_translate": null,
+          "has_translation": null,
+          "pk": "18125940034926554",
+          "text_translation": null
+         },
+         "caption_is_edited": false,
+         "transcription_data": null,
+         "code": "DfIeh1bFe5L",
+         "media_type": 1,
+         "caption_add_on": null,
+         "fbid": "18125940031926554",
+         "audience": null,
+         "detected_language": "en",
+         "source_type": null,
+         "gen_ai_detection_method": {
+          "detection_method": "NONE"
+         },
+         "taken_at": 1793393316,
+         "triage_comments": {
+          "count_up_to": 0
+         },
+         "canonical_url": null
+        },
+        "__typename": "XDTThreadItem"
+       }
+      ],
+      "id": "4019596933928971851",
+      "__typename": "XDTThread"
+     },
+     "__typename": "XDTUserTextPostsResponseEdge"
+    },
+    {
+     "node": {
+      "thread_items": [
+       {
+        "parent_post_unavailable_reason": null,
+        "post": {
+         "strong_id__": "4018688105578053208_28829152388",
+         "context__": null,
+         "user": {
+          "pk": "28829152388",
+          "username": "nasa",
+          "id": "28829152388",
+          "is_meta_ai_bot": false,
+          "full_name": "NASA",
+          "transparency_label": null,
+          "transparency_product": null,
+          "transparency_product_enabled": false,
+          "is_verified": true,
+          "has_onboarded_to_text_post_app": true,
+          "text_post_app_is_private": false
+         },
+         "audio": null,
+         "carousel_media": null,
+         "image_versions2": {
+          "candidates": []
+         },
+         "original_height": 612,
+         "original_width": 612,
+         "is_dash_eligible": null,
+         "number_of_qualities": null,
+         "video_dash_manifest": null,
+         "video_versions": null,
+         "has_audio": null,
+         "text_app_music_info": null,
+         "text_post_app_info": {
+          "ghost_post_reply_type": null,
+          "custom_feed_preview_info": null,
+          "platform_podcast_episode_info": null,
+          "platform_podcast_info": null,
+          "link_preview_response": null,
+          "linked_inline_media": null,
+          "community_emoji_update_attachment_info": null,
+          "community_champion_card_attachment_info": null,
+          "text_fragments": {
+           "fragments": [
+            {
+             "fragment_type": "plaintext",
+             "link_fragment": null,
+             "mention_fragment": null,
+             "plaintext": "Space out and tune in! 🚀 \n\nOur spacewalk coverage is live NOW as NASA astronaut Anil Menon and CSA (Canadian Space Agency) astronaut Joshua Kutryk work outside the International Space Station.",
+             "looking_for_recs_fragment": null,
+             "cashtag_fragment": null,
+             "inline_sticker_fragment": null,
+             "linkified_web_url": null,
+             "linkified_in_app_url": null,
+             "styling_info": null
+            }
+           ]
+          },
+          "gen_ai_reply_bot_on_media_deny_reason": "UNAVAILABLE",
+          "tag_header": {
+           "display_name": "Space Threads",
+           "is_community": false,
+           "tag_cluster_name": "Space Threads",
+           "id": "18401017042011621",
+           "community_favicon_url": null,
+           "community_emoji": null
+          },
+          "share_info": {
+           "quoted_attachment_author_attribution_allowed": true,
+           "quoted_attachment_post_unavailable": false,
+           "quoted_attachment_post": null,
+           "quoted_post": null,
+           "reposted_post": null
+          },
+          "reply_to_author": null,
+          "reply_approval_info": {
+           "pending_reply_status": null,
+           "pending_reply_count": null,
+           "ignored_reply_count": null
+          },
+          "root_post_author": null,
+          "private_reply_partner": null,
+          "related_trends_info": null,
+          "show_header_follow": false,
+          "is_reply": false,
+          "id": "XDTTextPostAppMediaInfo:18032496539913583",
+          "best_of_threads_attachment_info": null,
+          "is_ghost_post": false,
+          "self_thread_info": null,
+          "is_spoiler_media": false,
+          "tappable_elements": [],
+          "is_markup": false,
+          "attachment_tombstone_info": null,
+          "is_pinched": false,
+          "ghost_post_exp_time_ms": null,
+          "ghost_post_approximate_like_count_str": null,
+          "ghost_post_approximate_reply_count_str": null,
+          "direct_reply_count": 17,
+          "profile_update_attachment_info": null,
+          "link_preview_attachment": null,
+          "snippet_attachment_info": null,
+          "game_score_share_info": null,
+          "public_view_count_card_attachment_info": null,
+          "special_effects_enabled_str": "",
+          "algo_tweaks_info": null,
+          "can_reply": false,
+          "reply_control": "everyone",
+          "hush_info": null,
+          "system_status_message": null,
+          "self_thread_count": 0,
+          "author_context_pill": null,
+          "is_liked_by_root_author": false,
+          "pinned_post_info": {
+           "is_pinned_to_parent_post": false,
+           "is_pinned_to_profile": false
+          },
+          "is_post_unavailable": false,
+          "post_unavailable_reason": null,
+          "post_tombstone_info": null,
+          "best_of_threads_info": null
+         },
+         "giphy_media_info": null,
+         "text_app_glimmer_post_info": null,
+         "original_lang_for_translations": null,
+         "media_overlay_info": null,
+         "metaPlace": null,
+         "meta_place": null,
+         "id": "4018688105578053208_28829152388",
+         "pk": "4018688105578053208",
+         "is_paid_partnership": false,
+         "caption": {
+          "text": "Space out and tune in! 🚀 \n\nOur spacewalk coverage is live NOW as NASA astronaut Anil Menon and CSA (Canadian Space Agency) astronaut Joshua Kutryk work outside the International Space Station.",
+          "can_translate": null,
+          "has_translation": null,
+          "pk": "18032496542913583",
+          "text_translation": null
+         },
+         "caption_is_edited": false,
+         "transcription_data": null,
+         "code": "DfFP4pEET5Y",
+         "media_type": 19,
+         "caption_add_on": null,
+         "fbid": "18032496539913583",
+         "audience": null,
+         "detected_language": "en",
+         "source_type": null,
+         "gen_ai_detection_method": {
+          "detection_method": "NONE"
+         },
+         "taken_at": 1793284975,
+         "triage_comments": {
+          "count_up_to": 0
+         },
+         "canonical_url": null
+        },
+        "__typename": "XDTThreadItem"
+       }
+      ],
+      "id": "4018688105578053208",
+      "__typename": "XDTThread"
+     },
+     "__typename": "XDTUserTextPostsResponseEdge"
+    }
+   ],
+   "page_info": {
+    "has_next_page": true,
+    "has_previous_page": false,
+    "start_cursor": null
+   }
+  },
+  "is_private": false,
+  "tokens_present": true
+ }
+}

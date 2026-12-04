@@ -1,0 +1,20 @@
+{
+  "id": "0142-v0261-canonical-recovery-archive",
+  "title": "修正规范源码归档字节并保留首次恢复失败",
+  "at": "2026-11-14T19:59:57.544247+09:00",
+  "status": "v2源码ZIP writer实测通过；完整恢复等待本后置提交实际执行",
+  "summary": "Git archive会按.ps1属性转换换行，原工具严格校验正确拦截。改为读取canonical Git对象字节写源码ZIP，不放宽恢复门槛。产品程序和已验收便携包保持原字节。",
+  "changes": [
+    "旧438工具与失败候选保留；最终ff3f54c7工具及writer/失败元数据逐字节封存于post-delivery-tools。",
+    "单cat-file批量读取并校验对象类型/长度/OID，不把约672MB对象payload写日志，原恢复/fsck/refs/blob/11件gate保持。",
+    "新evidence ZIP包含原891材料及恢复修正证据；均CRC与成员SHA读回，仍无profile/SDK/下载载荷/发行二进制。"
+  ],
+  "validation": [
+    "b0全部4449成员canonical Gitblob+CRC通过，build.ps1=19647B/0CRLF/原SHAe502746b…，单进程exit0/reap/handleclose。",
+    "v2最终writer报告SHA6f9237ef516bf9051eec99ebb71b0b59c2b9f23f33e955cecf21f33ea3cc9c63；独审原其它gate AST未变。"
+  ],
+  "remaining": [
+    "对本后置提交实际运行最终v2 apply，生成并复读11件持久断点/fresh mirror/work clone/fsck/refs/blob。",
+    "将完成回执逐字节持久复制到桌面开发断点同级v0.26.1-完成回执.json，核验后停止。"
+  ]
+}

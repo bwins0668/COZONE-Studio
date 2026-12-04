@@ -1,0 +1,24 @@
+{
+  "id": "0034-v018-delivered-with-known-performance-limits",
+  "title": "0.18已交付为明确附性能限制的功能修复版",
+  "at": "2026-11-12T19:02:18Z",
+  "status": "0.18里程碑完成；总目标继续0.19–0.30",
+  "summary": "正式两个ZIP逐成员与已验dist大小/SHA/CRC完全一致；全新Programs/OmniGrab-v0.18.0已解压并核对171文件，桌面新OmniGrab v0.18.0.lnk原子放置后真实COM读回目标/工作目录/图标正确。没有启动真实profile或覆盖旧文件。full/lite/source/manifest/checksums七文件交付目录已生成；原三个性能目标仍公开未达。",
+  "changes": [
+    "正式构建源commit15e686db364319b1b6383dc3fe6941a7288007e0，新增本地annotated tag v0.18.0精确指向该commit，不推送。交付证据后续另作文档commit，不冒充二进制源码commit。",
+    "交付目录C:/Users/lvgua/AppData/Local/Temp/og/OmniGrab-v0.18.0-delivery-20261113，含full239585480字节、lite129828446字节、source29046784字节三ZIP，source-manifest/delivery-receipt/release-manifest/SHA256SUMS共七文件。release-manifest SHAeb9b5d47497f5ff5a730cc9b8149a85b6bd2684eae0113053e684dbeed1dc619。",
+    "验证器A在安装前误把Windows zipfile的orig_filename反斜杠归一当NUL而停；root仅修正常分隔符比较，2合法/7恶意向量核对。B完整验证两个ZIP并创建全新安装后，因PowerShell CLIXML混入日志而JSON读取停止，尚未放桌面lnk。原A/B失败结果保留。",
+    "C仅恢复root自建B的已验目录/暂存lnk，不重装不覆盖：再次核对源/阶段/ZIP封印和171安装文件，精确取唯一JSON对象、验证COM0、用Windows不替换的rename原子放新lnk，最终桌面再次COM只读核对及整树SHA通过。C真实exit0，程序未启动，Run未触碰。"
+  ],
+  "validation": [
+    "full171/lite137正式ZIP逐成员文件集合、路径、大小、SHA256及CRC与各自物理dist完全一致；Zip安全检查保留NUL/越界/设备名/重复别名拒绝。B证据Temp/og/v018-deliver-15e686d-b含两份完整成员清单，整体B仍保留failed，不篡改成成功。",
+    "恢复C实际exit0/result passed，安装171文件569999140字节与sealed full ZIP全同；最终快捷目标C:/Users/lvgua/AppData/Local/Programs/OmniGrab-v0.18.0/OmniGrab/OmniGrab.exe，working/icon对应同目录/EXE，真实COM读回exit0。没有递归删除、已有文件覆盖、账号/真实APPDATA配置/Run改动或自动启动。",
+    "copy后的full/lite/source ZIP实际SHA重新读验与封印一致；SHA256SUMS包含其余六文件。repo evidence/v018-release-manifest.json与外部清单相同，原两个吞吐和七列first/max明确failed，all_original_performance_gates_passed=False。",
+    "发布保留产品两轮6299P63skip6xf/每轮6368、百轮原资源规则、构建PS5模块13P、候选及正式frozen各16P1网络skip、952源码映射及声明行尾/EOF范围。没有拼成不存在的新全套总数，真实平台/账号仍未验证。"
+  ],
+  "remaining": [
+    "提交仅交付证据文档，更新0.18交付决定/交接；总goal保持active，不在0.18完成时结束。",
+    "立即按0.19四个完整流程推进：共享本地识别与显式短链意图、文件来源问题回执/修正重导、保存位置与真实等待、首次使用/键盘可达；每轮继续独立审计修复与验证。",
+    "78账仍34闭环/30实现已验/3未复现/1部分/10 low待验证；不作全部审计关闭。HTTP/BT目标归0.25，首次绘制归0.26，0.30再次汇总实测与限制。"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "0075-v021-original-disk-wait-model-fixes",
+  "title": "0.21原四磁盘反例实修并精确迁移，扩大审计保留舍入边界",
+  "at": "2026-11-13T04:32:47.837014+00:00",
+  "status": "v021_original_four_disk_cases_fixed_full_collection_and_release_pending",
+  "summary": "旧盘episode无任务等待时清退其disk_waited/disk_hit，保留别盘等待；降低保留空间后，原保留空间检查拒绝的已知大小文件按新余量逐项检查，不继续挡在小时等待。原三STALE/一LOWER实际4F后两次原样strict XPASS，逐字迁移原配置/动作到硬回归。扩大审计发现并明确保留已有舍入边界，最终相关186P及1000条mix2完整通过。",
+  "changes": [
+    "新增_retire_disk_shortage共用清理逻辑；_shortage_over仍只表示空间恢复/实际写入后结束，idle退场不调用它，不把撤销等待说成磁盘恢复。",
+    "所有big保留空间拒绝保存可读的文件大小；仅reserve降低、已知全部待查大小、盘可读的原big/blind等待转逐文件判断，释放放得下的，保留其他文件/盘/根离线/未知和真实ENOSPC保护。",
+    "test_disk_model原四元组AST完全一致，旧REGRESSIONS字面量不变、原KNOWN strict函数/随机生成器/断言不变。回归入口临时硬化其名称，保原断言；空KNOWN不制造额外skip节点，两个TAIL未改。"
+  ],
+  "validation": [
+    "原4case --runxfail：4F；初修保原strict：4个XPASS(strict)；迁移后扩大组185P/1F，暴露复用_shortage_over被旧模型恢复语义观察器视为back。按语义分开idle清理，原观察器/断言不动→186P。",
+    "候选最终产品再次临时使用原fdb34a7完整test_disk_model字节，原四case4个XPASS(strict)；finally恢复完整迁移候选并校验字节一致。随后最终相关186P/17.43秒（外层17.907），全三阶段/正常退出/空trace及源/依赖/HEAD稳定。",
+    "六项新增直接生产调度器验证另一盘仍等待、已知文件逐项释放，以及未知大小/未知余量/真实写满/根离线保护；新设置不清平台冷却、平台暂停或队列暂停。旧disk_guard/contract_local/local_wait及原模型组保留。",
+    "首次mix2 1000请求实际遇到两处原LOWER舍入边界后按原测试逻辑提前停止（1F），不能称1000已跑完。原LOWER soft本就包含该边界，恢复其全局既有分类，同时所有固定case始终临时硬化LOWER；STALE_RK在随机探索保持hard。第二次mix2种子1019000–1019999实际完整1000条通过（1P/15.07秒，外层15.516）。",
+    "v021-disk-node-migration.json逐条保存旧→新节点和tuple AST SHA，原模型模块/函数/旧断言身份核验；v021-disk-wait-repair.json保存8轮全部原件SHA及精确结果。Ruff/diff通过；0.21仍待整版门禁。"
+  ],
+  "remaining": [
+    "累计111新增，预期56功能/55串行；原6810个节点仅声明4个known→regression精确映射，待完整collect确认。原6xf现在应仅保留2TAIL，不可简单取消旧xfail集合检查。",
+    "需升级候选收集/联合审计器只接受上述4迁移、完整同源双阶段、归档/双构建/原生/旧新helper冻结/ZIP交付。",
+    "接近四舍五入余量阈值仍可能等待，原LOWER随机soft与BAND_HOURLY保持，不宣称全部LOWER语义解决；README开发段明确。未触真实账号/用户数据/旧安装/真实平台，代理额度不可用，继续至0.30。"
+  ]
+}

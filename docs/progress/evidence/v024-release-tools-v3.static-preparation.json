@@ -1,0 +1,128 @@
+{
+  "schema": 1,
+  "status": "static_v3_actual_final3_candidate_binding_prepared_not_executed",
+  "tools": {
+    "generator": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-prepare-release-helper-v3.py",
+      "sha256": "0f414d57b4451fb7b7f68fb9c407d6d64e96a32f1f013c64a1dbe540502dc2f0",
+      "bytes": 60808
+    },
+    "delivered_auditor": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-delivered-audit-v3.py",
+      "sha256": "8c6b5b1552d6d21c4511cdcee9ce8e517c2272c5d610f2549e6365ca3fecda5e",
+      "bytes": 32253
+    }
+  },
+  "old_v2_preserved": {
+    "v024-prepare-release-helper-v2.py": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-prepare-release-helper-v2.py",
+      "sha256": "960dc11f23c8f412870bd8e90363e4575ab47b0207c148433eac9f2ab94bde20",
+      "bytes": 60808
+    },
+    "v024-delivered-audit-v2.py": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-delivered-audit-v2.py",
+      "sha256": "c54838a46a7d4c2284b9c85c6637182f4a8f004840fde368a364b2225f84cc34",
+      "bytes": 32253
+    }
+  },
+  "minimal_changes": {
+    "v024-prepare-release-helper-v2.py": {
+      "literal_occurrences": {
+        "dbcddb6ae0ce2fd54b3687151aa1b995e35e44526e19b022cbf7f2e5f71f5e58": 1,
+        "5ad122c56e6f702ddd54eb17ba10c0e48fc3ca74": 1,
+        "407ae9ef23da4a4890a0dd9ab50a79f2295e679c3d1e5e3e37ff9d45a0f3cb45": 1,
+        "7429": 2,
+        "605": 1
+      },
+      "changed_functions": [
+        "_release_inputs"
+      ],
+      "all_other_functions_AST_identical": true,
+      "whole_AST_restored_by_only_candidate_literals_and_final_label_mapping": true,
+      "diagnostic_final2_to_final3_only": false
+    },
+    "v024-delivered-audit-v2.py": {
+      "literal_occurrences": {
+        "dbcddb6ae0ce2fd54b3687151aa1b995e35e44526e19b022cbf7f2e5f71f5e58": 1,
+        "5ad122c56e6f702ddd54eb17ba10c0e48fc3ca74": 1,
+        "407ae9ef23da4a4890a0dd9ab50a79f2295e679c3d1e5e3e37ff9d45a0f3cb45": 1,
+        "7429": 2,
+        "605": 1
+      },
+      "changed_functions": [
+        "_verify_actual_candidate_collection"
+      ],
+      "all_other_functions_AST_identical": true,
+      "whole_AST_restored_by_only_candidate_literals_and_final_label_mapping": true,
+      "diagnostic_final2_to_final3_only": true
+    }
+  },
+  "candidate_literal_mapping": {
+    "dbcddb6ae0ce2fd54b3687151aa1b995e35e44526e19b022cbf7f2e5f71f5e58": "8e7f814f2a513f9d5891c1ca8fd8fff9830dc7768f2f6a24f65ca6170f005086",
+    "5ad122c56e6f702ddd54eb17ba10c0e48fc3ca74": "f088fbd58b81c9dacd013772059482224b4166da",
+    "407ae9ef23da4a4890a0dd9ab50a79f2295e679c3d1e5e3e37ff9d45a0f3cb45": "a3958f911872220efedb5b46168914231dc2d7b39c3cbff3f5d0189935d76d3c",
+    "7429": "7437",
+    "605": "613"
+  },
+  "render_or_main_or_checker_or_pytest_or_qt_or_product_executed": false,
+  "new_checker_generated": false,
+  "future_green_claimed": false,
+  "repo_modified": false,
+  "actual_final3_collection": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\verified.json",
+    "sha256": "8e7f814f2a513f9d5891c1ca8fd8fff9830dc7768f2f6a24f65ca6170f005086",
+    "bytes": 1624846,
+    "head": "f088fbd58b81c9dacd013772059482224b4166da",
+    "counts": {
+      "all": 7437,
+      "functional": 6824,
+      "timing": 613
+    },
+    "validation_files": 707,
+    "validation_file_map_sha256": "a3958f911872220efedb5b46168914231dc2d7b39c3cbff3f5d0189935d76d3c"
+  },
+  "collection_independent_report": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-independent-final3.json",
+    "sha256": "1c958b87de092522db99f40f2e0c069848c67942c64e12c132fc9a0ae181badc",
+    "bytes": 10854
+  },
+  "functional_independent_report": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-functional-independent-final3-f088fbd.json",
+    "sha256": "11be3119ab750e4dabad03a1b375885bd7090f542aa0ff391e67ca8b515d7d03",
+    "bytes": 40295
+  },
+  "true_template_preserved": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-release-checkpoint.py",
+    "sha256": "ed8f1b1f79f765808470a1c85367fb9ba7c383a1669ff4314b1d6bb61b251715",
+    "bytes": 9919
+  },
+  "preserved_guards": [
+    "original source63 setup skip IDs plus only four exact source frozen setup skips",
+    "two strict TAIL IDs and original assertions",
+    "12 source execution process/node/normal exit/empty trace validation",
+    "17 smoke =16 passed+1 network skip",
+    "80 helpers =10 actual+28 metadata+42 reveal",
+    "mandatory separate actual frozen4 report with original launcher/observer/native handles/wire/profile/source/products/maps pins",
+    "annotated tag required and verify/deliver separation",
+    "seven delivery files and manifest/receipt hashes",
+    "all ZIP members Windows safe paths, duplicates, symlinks, full CRC/SHA/size including source Git/CRLF provenance",
+    "original -O refusal",
+    "future actual gates/archive/frozen report hashes are required inputs and must pass full original checks"
+  ],
+  "future_inputs_not_guessed": [
+    "complete actual final3 joint gates path/SHA",
+    "doc-only release source commit",
+    "independent archive proof path/SHA",
+    "build/native/smoke/helper/frozen4 proofs",
+    "products map/hash",
+    "annotated tag object",
+    "seven delivery file hashes"
+  ],
+  "cli_generator": "python -B -X utf8 v024-prepare-release-helper-v3.py --repo ABS --commit ACTUAL_RELEASE_SOURCE --gates-path ACTUAL_COMPLETED_FINAL3_JOINT --gates-sha256 TRUSTED_SHA --archive-path ACTUAL_INDEPENDENT_ARCHIVE --archive-sha256 TRUSTED_SHA --output FRESH_CHECKER",
+  "cli_delivered_auditor": "unchanged v2 CLI; original required flags preserved in main AST",
+  "minimal_diff": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-release-tools-v3.minimal.diff",
+    "sha256": "32b3c7dabebd9262c5bee135bd1a491b9023178330f5175db1a556b93be48ca1",
+    "bytes": 4328
+  }
+}

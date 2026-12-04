@@ -1,0 +1,20 @@
+{
+  "id": "0060-v020-third-frozen-candidate-functional-c",
+  "title": "0.20第三候选4a8d665精确收集6809项并启动完整功能C",
+  "at": "2026-11-13T02:32:46.125752+00:00",
+  "status": "v020_third_candidate_functional_c_running_not_passed",
+  "summary": "代码、测试及此前完整红证据已提交4a8d665ae98e7569e626afae791db338fcb2dae4。collection-final4三次独立收集核实6809=6506功能+303串行，原6690项及其阶段归属全部保留，新增119（110功能/9串行）。功能C原n10/loadgroup、case180秒、父1800秒正在执行，没有完整通过或发行结论。",
+  "changes": [
+    "第三候选包括保直接_tick旧默认、生产_loop显式respect_queue_pause=True、隐藏窗口输入键过滤生命周期，以及既有0.20功能与审计修复；未修改主题测试断言或其原阶段归属来规避超时。",
+    "上轮B的缺失节点、超时trace和原始报告完整保留，单进程290项重放只算诊断。当前C是新的完整运行，不拼接B或定向结果。"
+  ],
+  "validation": [
+    "614验证文件与17锁定依赖和collection映射相同，SHA 03882d4feca58101ffdbb16a3a7a71234b0c6bc792e3a0c94499e005d1157b58；C/source-before对应同一HEAD和文件map。",
+    "collect all/F/T均正常session_finish/unconfigure、空trace；无交叠、遗漏或重复，旧节点保留。实际执行结果待后续完整事件审计，不以收集代替通过。"
+  ],
+  "remaining": [
+    "继续观察Temp/og/v020-functional-c，当前exec session27165；若会话仍活着应续同一owned session，不能重启或同时跑其他Qt测试。代码/测试/tools/HEAD冻结，文档证据可追加但不提交。",
+    "功能C完整通过后在同一源码运行完整串行303项，再严格联合核对三阶段、skip/xfail、源/依赖/HEAD及所有进程收尾；有失败则保红证据后再修。",
+    "双阶段、归档、纯审计、full+lite、原生/GUI/冻结/辅助协议验收及本地交付完成后才发布0.20，再继续0.21–0.30；目标active，无用户数据/账号/实际平台/安装变更。"
+  ]
+}

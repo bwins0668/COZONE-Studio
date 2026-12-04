@@ -1,0 +1,2008 @@
+"""Capture Studio page: full-width 2-column Bento workbench uniting capture, pre-flight, live queue, and recent dock."""
+from __future__ import annotations
+
+import inspect
+import os
+
+from PySide6.QtCore import QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QFontMetrics, QGuiApplication, QImage, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core import platforms as PF
+from ...core.bt_policy import bt_enabled
+from ...core.path_preview import describe_path
+from ...core.platform_groups import (
+    ALL_NETDISK_SET,
+    ANONYMOUS_DIRECT_NETDISK_KEYS,
+    CORE_LOGIN_NETDISK_KEYS,
+    LOGIN_FREE_PLATFORMS,
+    LOGIN_PROMPT_NETDISK_KEYS,
+)
+from ...core.qr_decode import IMAGE_EXTENSIONS, decode_qr_image, extract_qr_payloads_from_files, is_image_file
+from ...core.scheduler import CANCELED, DONE, FAILED, NEED_LOGIN, NEED_VERIFY, PAUSED, QUEUED, RUNNING
+from ...core import settings as _settings
+from ...core.settings import QUALITY_HEIGHTS, quality_label
+from ...core.task_display import label as status_label
+from ...engines.netdisk import text_pwd
+from ..task_model import fmt_bytes
+from .motion import CollapsibleSection, FadeSlideStack
+from .theme import mono_font, studio_theme
+from .transfers_model import _STATUS_ROLE_MAP, _human_task_title
+from .widgets import FlowLayout, PillSegment, StatusBadge, StudioCard
+
+
+_QUEUE_STATUS_ORDER = {
+    RUNNING: 0,
+    QUEUED: 1,
+    PAUSED: 2,
+    NEED_LOGIN: 3,
+    NEED_VERIFY: 4,
+    FAILED: 5,
+    DONE: 6,
+    CANCELED: 7,
+}
+
+_MAGNET_CODE_KEYS = frozenset({"bt", "github", "huggingface", "sites"})
+
+
+class _DropTextEdit(QPlainTextEdit):
+    """Drag-and-drop & paste box forwarding local files and clipboard/dropped images (QR decode)."""
+
+    files_dropped = Signal(object)
+    image_dropped = Signal(object)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        md = event.mimeData()
+        if md is not None and (md.hasUrls() or md.hasImage() or md.hasText() or md.hasHtml()):
+            self.setStyleSheet(
+                f"border: 1.5px dashed {studio_theme.token('accent')}; background: {studio_theme.token('accent_bg')};"
+            )
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self.setStyleSheet("")
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        self.setStyleSheet("")
+        md = event.mimeData()
+        files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md is not None and md.hasUrls() else []
+        if files:
+            event.acceptProposedAction()
+            self.files_dropped.emit(files)
+            return
+        if md is not None and md.hasImage():
+            img = md.imageData()
+            if isinstance(img, QImage) and not img.isNull():
+                event.acceptProposedAction()
+                self.image_dropped.emit(img)
+                return
+        super().dropEvent(event)
+
+    def canInsertFromMimeData(self, source) -> bool:  # noqa: N802
+        if source is not None and (source.hasImage() or source.hasUrls()):
+            return True
+        return super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source) -> None:  # noqa: N802
+        if source is not None and source.hasUrls():
+            files = [u.toLocalFile() for u in source.urls() if u.isLocalFile()]
+            if files and any(is_image_file(f) or str(f).lower().endswith((".torrent", ".txt", ".csv")) for f in files):
+                self.files_dropped.emit(files)
+                return
+        if source is not None and source.hasImage():
+            img = source.imageData()
+            if isinstance(img, QImage) and not img.isNull():
+                self.image_dropped.emit(img)
+                return
+        super().insertFromMimeData(source)
+
+
+class CapturePage(QWidget):
+    """Full-width 2-column Bento Capture Studio uniting link capture, pre-flight inspection, live queue, and recent dock."""
+
+    submitted = Signal()
+    open_accounts_requested = Signal(str)
+    open_bulk_batches_requested = Signal()
+    open_bt_settings = Signal()
+    scrape_web_requested = Signal(str)
+
+    def __init__(self, host_obj, parent: QWidget | None = None, *, probe_fn=None):
+        super().__init__(parent)
+        self._host = host_obj
+        self._probe_fn = probe_fn
+        self._probe_gen: int = 0
+        self._probe_worker = None
+        self._probe_target: str = ""
+        self._shut: bool = False
+        self._dock_dirty: bool = True
+        self._probe_timer = QTimer(self, singleShot=True, interval=420, timeout=self._start_intent_probe)
+        self._queue_refresh_timer = QTimer(self, singleShot=True, interval=120, timeout=self._refresh_right_dock)
+        self._last_clip = ""
+        self._yt_sub_choice = None
+        self._yt_sub_url = ""
+        self._auto_pwd = ""
+        self._queue_bars: list[QProgressBar] = []
+        self._queue_row_slots: list[dict] = []
+        self._queue_idle_card: QFrame | None = None
+        self._queue_idle_icon: QLabel | None = None
+        self._last_live_header_sig: tuple | None = None
+        self._last_live_queue_sig: tuple | None = None
+        self._recent_row_slots: list[dict] = []
+        self._recent_empty_lbl: QLabel | None = None
+        self._last_recent_done_sig: tuple | None = None
+
+        outer = QScrollArea(self)
+        outer.setWidgetResizable(True)
+        outer.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        outer.setWidget(body)
+
+        page_lay = QVBoxLayout(self)
+        page_lay.setContentsMargins(0, 0, 0, 0)
+        page_lay.addWidget(outer)
+
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(22, 16, 22, 18)
+        lay.setSpacing(14)
+
+        # Full-width responsive container (up to 1680px)
+        wrap_row = QHBoxLayout()
+        wrap_row.setContentsMargins(0, 0, 0, 0)
+        wrap_row.setSpacing(0)
+
+        wrap = QWidget(body)
+        wrap.setMaximumWidth(1680)
+        wrap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        bento = QHBoxLayout(wrap)
+        bento.setContentsMargins(0, 0, 0, 0)
+        bento.setSpacing(16)
+        wrap_row.addWidget(wrap, 1)
+        lay.addLayout(wrap_row, 1)
+
+        # ------------------------------------------------------------------
+        # LEFT COLUMN (60%) — Smart Capture & Pre-Flight Console
+        # ------------------------------------------------------------------
+        left_col = QWidget(wrap)
+        left_col.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        left_lay = QVBoxLayout(left_col)
+        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setSpacing(14)
+
+        # Compact single-row header
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        title = QLabel("采集", left_col)
+        title.setProperty("role", "title")
+        head.addWidget(title)
+        head.addStretch(1)
+
+        self.mode_seg = PillSegment([("links", "链接 / 网盘"), ("bulk", "批量导入"), ("torrent", "种子文件")], left_col)
+        self.mode_seg.changed.connect(self._on_mode)
+        head.addWidget(self.mode_seg, 0, Qt.AlignVCenter)
+        left_lay.addLayout(head)
+
+        # Elevated Hero Capture Card
+        card = StudioCard(left_col, padding=(20, 16, 20, 16), spacing=12)
+        card.setObjectName("studioHeroCard")
+        cl = card.body_layout()
+        self.sub_stack = FadeSlideStack(card)
+
+        # Mode 0: Links & Netdisk
+        links_w = QWidget()
+        ll = QVBoxLayout(links_w)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(10)
+
+        # Input caption row with live multi-link line counter badge
+        input_meta = QHBoxLayout()
+        input_meta.setSpacing(8)
+        input_hint = QLabel("粘贴链接或拖入文件", links_w)
+        input_hint.setProperty("role", "muted")
+        self.line_count_badge = StatusBadge("0 行", "muted", links_w)
+        input_meta.addWidget(input_hint, 1)
+        input_meta.addWidget(self.line_count_badge)
+        ll.addLayout(input_meta)
+
+        self.link_edit = _DropTextEdit(links_w)
+        self.link_edit.setMinimumHeight(148)
+        self.link_edit.setAccessibleName("粘贴下载链接")
+        self.link_edit.setAccessibleDescription("可粘贴多行链接和网盘提取码，按 Ctrl+Enter 提交")
+        self.link_edit.files_dropped.connect(self.handle_dropped_files)
+        self.link_edit.image_dropped.connect(self.handle_dropped_image)
+        self._preview_timer = QTimer(self, singleShot=True, interval=180, timeout=self._refresh_analysis)
+        self.link_edit.textChanged.connect(self._on_link_text_changed)
+        QShortcut(QKeySequence("Ctrl+Return"), self.link_edit, self.submit_capture, context=Qt.WidgetShortcut)
+        ll.addWidget(self.link_edit)
+
+        # Enhanced Live Link Pre-Flight Inspector (flat hairline section, zero nested box border)
+        self.recog_frame = QFrame(links_w)
+        self.recog_frame.setFrameShape(QFrame.NoFrame)
+        rf_outer = QVBoxLayout(self.recog_frame)
+        rf_outer.setContentsMargins(0, 0, 0, 0)
+        rf_outer.setSpacing(7)
+        rf_div = QFrame(self.recog_frame)
+        rf_div.setObjectName("studioDialogDivider")
+        rf_div.setFixedHeight(1)
+        rf_outer.addWidget(rf_div)
+
+        rf_top = QHBoxLayout()
+        rf_top.setContentsMargins(2, 4, 2, 0)
+        rf_top.setSpacing(8)
+        self.recog_badge = StatusBadge("就绪", "accent", self.recog_frame)
+        self.preadmit_badge = StatusBadge("", "warn", self.recog_frame)
+        self.preadmit_badge.hide()
+        self.recog_lbl = QLabel("", self.recog_frame)
+        self.recog_lbl.setWordWrap(True)
+        self.probe_detail_lbl = QLabel("", self.recog_frame)
+        self.probe_detail_lbl.setWordWrap(True)
+        self.probe_detail_lbl.setProperty("role", "muted")
+        self.probe_detail_lbl.hide()
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(2)
+        text_col.addWidget(self.recog_lbl)
+        text_col.addWidget(self.probe_detail_lbl)
+        rf_top.addWidget(self.recog_badge, 0, Qt.AlignTop)
+        rf_top.addWidget(self.preadmit_badge, 0, Qt.AlignTop)
+        rf_top.addLayout(text_col, 1)
+        rf_outer.addLayout(rf_top)
+
+        rf_actions = QHBoxLayout()
+        rf_actions.setContentsMargins(2, 0, 2, 2)
+        rf_actions.setSpacing(6)
+        self.pwd_edit = QLineEdit(self.recog_frame)
+        self.pwd_edit.setAccessibleName("网盘提取码")
+        self.pwd_edit.setPlaceholderText("网盘提取码")
+        self.pwd_edit.setFixedWidth(128)
+        self.pwd_edit.hide()
+        self.login_btn = QPushButton("去登录", self.recog_frame)
+        self.login_btn.setProperty("tier", "ghost")
+        self.login_btn.setProperty("chrome", "tool")
+        self.login_btn.setFixedHeight(28)
+        self.login_btn.setCursor(Qt.PointingHandCursor)
+        self.login_btn.hide()
+        self._login_plat = ""
+        self.login_btn.clicked.connect(lambda: self.open_accounts_requested.emit(self._login_plat))
+        self.yt_sub_btn = QPushButton("YouTube 字幕…", self.recog_frame)
+        self.yt_sub_btn.setProperty("tier", "ghost")
+        self.yt_sub_btn.setProperty("chrome", "tool")
+        self.yt_sub_btn.setFixedHeight(28)
+        self.yt_sub_btn.setCursor(Qt.PointingHandCursor)
+        self.yt_sub_btn.hide()
+        self.yt_sub_btn.clicked.connect(self._choose_yt_subtitles)
+        self.pick_files_btn = QPushButton("目录选文件…", self.recog_frame)
+        self.pick_files_btn.setProperty("tier", "subtle")
+        self.pick_files_btn.setFixedHeight(28)
+        self.pick_files_btn.setCursor(Qt.PointingHandCursor)
+        self.pick_files_btn.setToolTip("无需登录，勾选分享目录中的文件下载")
+        self.pick_files_btn.hide()
+        self.pick_files_btn.clicked.connect(self._pick_netdisk_files)
+        self._pick_share_url = ""
+        self._picked_fids: list[str] = []
+
+        self.keep_free_btn = QPushButton("仅保留免登直下", self.recog_frame)
+        self.keep_free_btn.setProperty("tier", "subtle")
+        self.keep_free_btn.setFixedHeight(28)
+        self.keep_free_btn.setCursor(Qt.PointingHandCursor)
+        self.keep_free_btn.setToolTip("只保留蓝奏和城通的免登录链接")
+        self.keep_free_btn.hide()
+        self.keep_free_btn.clicked.connect(self._keep_only_login_free_links)
+
+        self.scrape_web_btn = QPushButton("提取网页分享…", self.recog_frame)
+        self.scrape_web_btn.setProperty("tier", "subtle")
+        self.scrape_web_btn.setFixedHeight(28)
+        self.scrape_web_btn.setCursor(Qt.PointingHandCursor)
+        self.scrape_web_btn.setToolTip("提取网盘、磁力及密码，过滤失效分享")
+        self._scrape_target = ""
+        self.scrape_web_btn.hide()
+        self.scrape_web_btn.clicked.connect(
+            lambda: self.scrape_web_requested.emit(self._scrape_target) if self._scrape_target else None
+        )
+
+        rf_actions.addWidget(self.pwd_edit)
+        rf_actions.addWidget(self.scrape_web_btn)
+        rf_actions.addWidget(self.keep_free_btn)
+        rf_actions.addWidget(self.pick_files_btn)
+        rf_actions.addWidget(self.login_btn)
+        rf_actions.addWidget(self.yt_sub_btn)
+        rf_actions.addStretch(1)
+        rf_outer.addLayout(rf_actions)
+
+        self.recog_collapsible = CollapsibleSection(self.recog_frame, links_w, expanded=False)
+        self.recog_frame.hide()
+        ll.addWidget(self.recog_collapsible)
+
+        # Consolidated Single Utility & Preset Tool Row (28px borderless tool buttons)
+        self._recent_inputs: list[str] = self._load_recent_inputs()
+        util_row = QHBoxLayout()
+        util_row.setContentsMargins(0, 0, 0, 0)
+        util_row.setSpacing(4)
+        paste_btn = QPushButton("粘贴", links_w)
+        paste_btn.setIcon(studio_theme.icon("paste", "muted", 14))
+        paste_btn.setProperty("chrome", "tool")
+        paste_btn.setProperty("tier", "ghost")
+        paste_btn.setFixedHeight(28)
+        paste_btn.setCursor(Qt.PointingHandCursor)
+        paste_btn.setToolTip("从剪贴板粘贴链接")
+        paste_btn.clicked.connect(self.paste_clipboard)
+        self._paste_btn = paste_btn
+
+        qr_btn = QPushButton("二维码", links_w)
+        qr_btn.setIcon(studio_theme.icon("qr", "muted", 14))
+        qr_btn.setProperty("chrome", "tool")
+        qr_btn.setProperty("tier", "ghost")
+        qr_btn.setFixedHeight(28)
+        qr_btn.setCursor(Qt.PointingHandCursor)
+        qr_btn.setToolTip("离线识别二维码图片，不上传")
+        qr_btn.clicked.connect(self.pick_qr_images)
+        self._qr_btn = qr_btn
+
+        clear_btn = QPushButton("清空", links_w)
+        clear_btn.setProperty("chrome", "tool")
+        clear_btn.setProperty("tier", "ghost")
+        clear_btn.setFixedHeight(28)
+        clear_btn.setCursor(Qt.PointingHandCursor)
+        clear_btn.setToolTip("清空输入框")
+        clear_btn.clicked.connect(self.link_edit.clear)
+
+        self.clip_watch_cb = QPushButton("监听剪贴板", links_w)
+        self.clip_watch_cb.setIcon(studio_theme.icon("link", "muted", 13))
+        self.clip_watch_cb.setProperty("chrome", "tool")
+        self.clip_watch_cb.setProperty("tier", "ghost")
+        self.clip_watch_cb.setCheckable(True)
+        self.clip_watch_cb.setFixedHeight(28)
+        self.clip_watch_cb.setCursor(Qt.PointingHandCursor)
+        self.clip_watch_cb.setToolTip("自动监听剪贴板链接")
+        self.clip_watch_cb.setChecked(bool(getattr(self._host.s, "watch_clipboard", False)))
+        self.clip_watch_cb.toggled.connect(self._toggle_clipboard_watch)
+
+        self.preset_btn = QPushButton("预设", links_w)
+        self.preset_btn.setIcon(studio_theme.icon("sliders", "muted", 13))
+        self.preset_btn.setProperty("chrome", "tool")
+        self.preset_btn.setProperty("tier", "ghost")
+        self.preset_btn.setFixedHeight(28)
+        self.preset_btn.setCursor(Qt.PointingHandCursor)
+        self.preset_btn.setToolTip("应用常用下载预设")
+        preset_menu = QMenu(self.preset_btn)
+        preset_menu.addAction("最高画质视频", lambda: self._apply_preset("hd"))
+        preset_menu.addAction("仅提取无损音频", lambda: self._apply_preset("audio"))
+        preset_menu.addAction("文档与字幕", lambda: self._apply_preset("docs"))
+        self.preset_btn.setMenu(preset_menu)
+
+        self.recent_toggle_btn = QPushButton("最近 (0)", links_w)
+        self.recent_toggle_btn.setProperty("chrome", "tool")
+        self.recent_toggle_btn.setProperty("tier", "ghost")
+        self.recent_toggle_btn.setFixedHeight(28)
+        self.recent_toggle_btn.setIcon(studio_theme.icon("list", "muted", 13))
+        self.recent_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.recent_toggle_btn.setToolTip("展开最近提交的链接")
+        self.recent_toggle_btn.clicked.connect(self._toggle_recent_drawer)
+
+        util_row.addWidget(paste_btn)
+        util_row.addWidget(qr_btn)
+        util_row.addWidget(clear_btn)
+        util_row.addWidget(self.clip_watch_cb)
+        util_row.addStretch(1)
+        util_row.addWidget(self.preset_btn)
+        util_row.addWidget(self.recent_toggle_btn)
+        ll.addLayout(util_row)
+
+        self.recent_panel = QFrame(links_w)
+        self.recent_panel.setFrameShape(QFrame.NoFrame)
+        rpl = QVBoxLayout(self.recent_panel)
+        rpl.setContentsMargins(0, 0, 0, 0)
+        rpl.setSpacing(6)
+        rp_div = QFrame(self.recent_panel)
+        rp_div.setObjectName("studioDialogDivider")
+        rp_div.setFixedHeight(1)
+        rpl.addWidget(rp_div)
+        r_head = QHBoxLayout()
+        r_head.setContentsMargins(2, 4, 2, 0)
+        r_title = QLabel("点击链接填回输入框", self.recent_panel)
+        r_title.setProperty("role", "muted")
+        r_clr = QPushButton("清空历史", self.recent_panel)
+        r_clr.setProperty("chrome", "tool")
+        r_clr.setProperty("tier", "ghost")
+        r_clr.setFixedHeight(26)
+        r_clr.setCursor(Qt.PointingHandCursor)
+        r_clr.clicked.connect(self._clear_recent_inputs)
+        r_head.addWidget(r_title, 1)
+        r_head.addWidget(r_clr)
+        rpl.addLayout(r_head)
+        recent_flow_host = QWidget(self.recent_panel)
+        self._recent_flow = FlowLayout(recent_flow_host, margin=0, spacing=6)
+        rpl.addWidget(recent_flow_host)
+        self.recent_collapsible = CollapsibleSection(self.recent_panel, links_w, expanded=False)
+        ll.addWidget(self.recent_collapsible)
+
+        # Action Row 2: Media Option Pills + Quality + Primary Pearl-White CTA
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(8)
+        pills_wrap = QWidget(links_w)
+        pills_flow = FlowLayout(pills_wrap, margin=0, spacing=5)
+        self.pill_vid = self._opt_pill("视频", bool(getattr(self._host.s, "videos", True)), pills_wrap)
+        self.pill_img = self._opt_pill("图片 / 图文", bool(getattr(self._host.s, "images", True)), pills_wrap)
+        self.pill_aud = self._opt_pill("音频", bool(getattr(self._host.s, "audios", True)), pills_wrap)
+        self.pill_doc = self._opt_pill("文档", bool(getattr(self._host.s, "documents", True)), pills_wrap)
+        self.pill_cap = self._opt_pill("保存文案", bool(getattr(self._host.s, "captions", False)), pills_wrap)
+        self.pill_incr = self._opt_pill("仅补新内容", bool(getattr(self._host.s, "incremental", True)), pills_wrap)
+        for pb in (self.pill_vid, self.pill_img, self.pill_aud, self.pill_doc, self.pill_cap, self.pill_incr):
+            pills_flow.addWidget(pb)
+        opt_row.addWidget(pills_wrap, 1)
+
+        self.quality_combo = QComboBox(links_w)
+        self.quality_combo.addItem("跟随全局画质", -1)
+        for qh in QUALITY_HEIGHTS:
+            self.quality_combo.addItem(quality_label(qh), qh)
+        opt_row.addWidget(self.quality_combo)
+
+        self.start_btn = QPushButton("开始下载", links_w)
+        self.start_btn.setProperty("tier", "primary")
+        self.start_btn.setMinimumWidth(128)
+        self.start_btn.setMinimumHeight(36)
+        self.start_btn.setCursor(Qt.PointingHandCursor)
+        self.start_btn.clicked.connect(self.submit_capture)
+        opt_row.addWidget(self.start_btn)
+        ll.addLayout(opt_row)
+        self.sub_stack.addWidget(links_w)
+
+        # Mode 1: Bulk Import
+        bulk_w = QWidget()
+        bl = QVBoxLayout(bulk_w)
+        bl.setContentsMargins(16, 28, 16, 28)
+        bl.setSpacing(12)
+        bl.setAlignment(Qt.AlignCenter)
+        bt = QLabel("批量导入链接", bulk_w)
+        bt.setProperty("role", "section")
+        bt.setAlignment(Qt.AlignCenter)
+        bd = QLabel("TXT / CSV 最多 100 万行", bulk_w)
+        bd.setProperty("role", "muted")
+        bd.setAlignment(Qt.AlignCenter)
+        b_row = QHBoxLayout()
+        pick_bulk = QPushButton("选择 TXT / CSV 文件…", bulk_w)
+        pick_bulk.setProperty("tier", "primary")
+        pick_bulk.setCursor(Qt.PointingHandCursor)
+        pick_bulk.clicked.connect(self.pick_bulk_file)
+        view_bulk = QPushButton("查看批次", bulk_w)
+        view_bulk.setCursor(Qt.PointingHandCursor)
+        view_bulk.clicked.connect(self.open_bulk_batches_requested)
+        b_row.addStretch(1)
+        b_row.addWidget(pick_bulk)
+        b_row.addWidget(view_bulk)
+        b_row.addStretch(1)
+        bl.addWidget(bt)
+        bl.addWidget(bd)
+        bl.addLayout(b_row)
+        self.sub_stack.addWidget(bulk_w)
+
+        # Mode 2: Torrent Files
+        tor_w = QWidget()
+        tl = QVBoxLayout(tor_w)
+        tl.setContentsMargins(16, 28, 16, 28)
+        tl.setSpacing(12)
+        tl.setAlignment(Qt.AlignCenter)
+        tt = QLabel("导入种子", tor_w)
+        tt.setProperty("role", "section")
+        tt.setAlignment(Qt.AlignCenter)
+        td = QLabel("", tor_w)
+        td.setProperty("role", "muted")
+        td.setAlignment(Qt.AlignCenter)
+        self._bt_desc_lbl = td
+        pick_tor = QPushButton("选择 .torrent 种子文件…", tor_w)
+        pick_tor.setProperty("tier", "primary")
+        pick_tor.setCursor(Qt.PointingHandCursor)
+        pick_tor.clicked.connect(self.pick_torrent_files)
+        self._pick_tor_btn = pick_tor
+        self.refresh_bt_state()
+        tl.addWidget(tt)
+        tl.addWidget(td)
+        tl.addWidget(pick_tor, 0, Qt.AlignCenter)
+        self.sub_stack.addWidget(tor_w)
+
+        cl.addWidget(self.sub_stack)
+        left_lay.addWidget(card)
+
+        # Compact Grouped Supported Platforms & Login-Free Channels Card
+        plat_card = StudioCard(left_col, padding=(18, 14, 18, 14), spacing=10)
+        pcl = plat_card.body_layout()
+        p_head = QHBoxLayout()
+        p_head.setSpacing(8)
+        p_lbl = QLabel("支持平台", plat_card)
+        p_lbl.setProperty("role", "section")
+        p_sub = QLabel(f"共 {len(PF.REGISTRY)} 个", plat_card)
+        p_sub.setProperty("role", "subtle")
+        p_head.addWidget(p_lbl)
+        p_head.addWidget(p_sub)
+        p_head.addStretch(1)
+        self.toggle_plats_btn = QPushButton("展开全部", plat_card)
+        self.toggle_plats_btn.setIcon(studio_theme.icon("chevron_down", "muted", 14))
+        self.toggle_plats_btn.setProperty("chrome", "tool")
+        self.toggle_plats_btn.setProperty("tier", "ghost")
+        self.toggle_plats_btn.setFixedHeight(28)
+        self.toggle_plats_btn.setCursor(Qt.PointingHandCursor)
+        self.toggle_plats_btn.clicked.connect(self._toggle_platforms_panel)
+        p_head.addWidget(self.toggle_plats_btn)
+        pcl.addLayout(p_head)
+
+        # Flat hairline-divided platform overview rows (zero nested card borders)
+        grouped = self._classify_platforms()
+        overview_list = QVBoxLayout()
+        overview_list.setContentsMargins(0, 0, 0, 0)
+        overview_list.setSpacing(0)
+        group_specs = [
+            ("免登直下网盘", grouped["login_free"], "无需登录"),
+            ("视频与社交", grouped["video_social"], "支持部分主页批量下载"),
+            ("网盘", grouped["netdisk_matrix"], "支持部分分享直接选文件"),
+            ("磁力与代码仓库", grouped["magnet_code"], "BT 种子 · GitHub / 直链"),
+        ]
+        for idx, (g_title, g_items, g_hint) in enumerate(group_specs):
+            if idx > 0:
+                div = QFrame(plat_card)
+                div.setObjectName("studioDialogDivider")
+                div.setFixedHeight(1)
+                overview_list.addWidget(div)
+            row_w = QWidget(plat_card)
+            tl_box = QVBoxLayout(row_w)
+            tl_box.setContentsMargins(2, 8, 2, 8)
+            tl_box.setSpacing(3)
+            th = QHBoxLayout()
+            th.setContentsMargins(0, 0, 0, 0)
+            th.setSpacing(8)
+            t_name = QLabel(g_title, row_w)
+            t_name.setProperty("role", "strong")
+            t_meta = QLabel(g_hint, row_w)
+            t_meta.setProperty("role", "subtle")
+            t_cnt = QLabel(f"{len(g_items)}", row_w)
+            t_cnt.setFont(mono_font(8.5, bold=True))
+            t_cnt.setProperty("role", "muted")
+            th.addWidget(t_name)
+            th.addWidget(t_meta)
+            th.addStretch(1)
+            th.addWidget(t_cnt)
+            tl_box.addLayout(th)
+            preview_names = " · ".join(p.label for p in g_items[:6])
+            if len(g_items) > 6:
+                preview_names += f" 等 {len(g_items)} 项"
+            t_list = QLabel(preview_names or g_hint, row_w)
+            t_list.setProperty("role", "muted")
+            t_list.setWordWrap(True)
+            tl_box.addWidget(t_list)
+            overview_list.addWidget(row_w)
+        pcl.addLayout(overview_list)
+
+        # Collapsible full registry chips (preserves all len(PF.REGISTRY) chips, collapsed by default)
+        flow_host = QWidget(plat_card)
+        flow_outer = QVBoxLayout(flow_host)
+        flow_outer.setContentsMargins(0, 4, 0, 0)
+        flow_outer.setSpacing(8)
+        self._plat_chips: list[QLabel] = []
+        self._plat_chip_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for g_title, g_items, _g_hint in group_specs:
+            uniq = [p for p in g_items if p.key not in seen_keys]
+            if not uniq:
+                continue
+            gh_lbl = QLabel(g_title, flow_host)
+            gh_lbl.setProperty("role", "subtle")
+            flow_outer.addWidget(gh_lbl)
+            sub_host = QWidget(flow_host)
+            sub_flow = FlowLayout(sub_host, margin=0, spacing=6)
+            for p in uniq:
+                seen_keys.add(p.key)
+                chip = QLabel(p.label, sub_host)
+                chip.setObjectName("studioPlatformChip")
+                chip.setToolTip(p.links)
+                sub_flow.addWidget(chip)
+                self._plat_chips.append(chip)
+                self._plat_chip_keys.append(p.key)
+            flow_outer.addWidget(sub_host)
+        # Ensure any remaining registry platform not matched above is still included
+        remaining = [p for p in PF.REGISTRY if p.key not in seen_keys]
+        if remaining:
+            rem_host = QWidget(flow_host)
+            rem_flow = FlowLayout(rem_host, margin=0, spacing=6)
+            for p in remaining:
+                chip = QLabel(p.label, rem_host)
+                chip.setObjectName("studioPlatformChip")
+                chip.setToolTip(p.links)
+                rem_flow.addWidget(chip)
+                self._plat_chips.append(chip)
+                self._plat_chip_keys.append(p.key)
+            flow_outer.addWidget(rem_host)
+
+        self.plats_collapsible = CollapsibleSection(flow_host, plat_card, expanded=False)
+        pcl.addWidget(self.plats_collapsible)
+        left_lay.addWidget(plat_card)
+        left_lay.addStretch(1)
+
+        # ------------------------------------------------------------------
+        # RIGHT COLUMN (40%) — Live Transfer Queue & Recent Completions Dock
+        # ------------------------------------------------------------------
+        right_col = QWidget(wrap)
+        right_col.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        right_lay = QVBoxLayout(right_col)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.setSpacing(14)
+
+        # Top Card: Live Transfer Queue
+        self.live_queue_card = StudioCard(right_col, padding=(18, 14, 18, 14), spacing=10)
+        ql = self.live_queue_card.body_layout()
+
+        q_head = QHBoxLayout()
+        q_head.setSpacing(8)
+        q_title = QLabel("下载队列", self.live_queue_card)
+        q_title.setProperty("role", "section")
+        self.queue_count_badge = StatusBadge("空闲", "muted", self.live_queue_card)
+        self.open_transfers_btn = QPushButton("打开传输", self.live_queue_card)
+        self.open_transfers_btn.setProperty("chrome", "tool")
+        self.open_transfers_btn.setProperty("tier", "ghost")
+        self.open_transfers_btn.setFixedHeight(28)
+        self.open_transfers_btn.setCursor(Qt.PointingHandCursor)
+        self.open_transfers_btn.clicked.connect(self.submitted.emit)
+        q_head.addWidget(q_title)
+        q_head.addWidget(self.queue_count_badge)
+        q_head.addStretch(1)
+        q_head.addWidget(self.open_transfers_btn)
+        ql.addLayout(q_head)
+
+        q_ctrl = QHBoxLayout()
+        q_ctrl.setSpacing(4)
+        self.queue_pause_btn = QPushButton("全部暂停", self.live_queue_card)
+        self.queue_pause_btn.setProperty("chrome", "tool")
+        self.queue_pause_btn.setProperty("tier", "ghost")
+        self.queue_pause_btn.setFixedHeight(28)
+        self.queue_pause_btn.setIcon(studio_theme.icon("pause", "muted", 13))
+        self.queue_pause_btn.setCursor(Qt.PointingHandCursor)
+        self.queue_pause_btn.clicked.connect(self._toggle_global_pause)
+
+        self.queue_retry_btn = QPushButton("重试失败", self.live_queue_card)
+        self.queue_retry_btn.setProperty("chrome", "tool")
+        self.queue_retry_btn.setProperty("tier", "ghost")
+        self.queue_retry_btn.setFixedHeight(28)
+        self.queue_retry_btn.setIcon(studio_theme.icon("sync", "muted", 13))
+        self.queue_retry_btn.setCursor(Qt.PointingHandCursor)
+        self.queue_retry_btn.clicked.connect(self._retry_failed_tasks)
+
+        self.queue_speed_lbl = QLabel("0 B/s", self.live_queue_card)
+        self.queue_speed_lbl.setFont(mono_font(8.8, bold=True))
+        self.queue_speed_lbl.setProperty("role", "muted")
+        q_ctrl.addWidget(self.queue_pause_btn)
+        q_ctrl.addWidget(self.queue_retry_btn)
+        q_ctrl.addStretch(1)
+        q_ctrl.addWidget(self.queue_speed_lbl)
+        ql.addLayout(q_ctrl)
+
+        self._queue_rows_host = QWidget(self.live_queue_card)
+        self._queue_rows_lay = QVBoxLayout(self._queue_rows_host)
+        self._queue_rows_lay.setContentsMargins(0, 0, 0, 0)
+        self._queue_rows_lay.setSpacing(0)
+        ql.addWidget(self._queue_rows_host)
+        right_lay.addWidget(self.live_queue_card)
+
+        # Bottom Card: Recent Completions & Capture Submissions
+        self.recent_done_card = StudioCard(right_col, padding=(18, 14, 18, 14), spacing=10)
+        rdl = self.recent_done_card.body_layout()
+
+        rd_head = QHBoxLayout()
+        rd_head.setSpacing(8)
+        rd_title = QLabel("最近下载与链接", self.recent_done_card)
+        rd_title.setProperty("role", "section")
+        self.recent_done_badge = StatusBadge("0 条", "muted", self.recent_done_card)
+        self.open_out_dir_btn = QPushButton("打开目录", self.recent_done_card)
+        self.open_out_dir_btn.setProperty("chrome", "tool")
+        self.open_out_dir_btn.setProperty("tier", "ghost")
+        self.open_out_dir_btn.setFixedHeight(28)
+        self.open_out_dir_btn.setIcon(studio_theme.icon("folder", "muted", 13))
+        self.open_out_dir_btn.setCursor(Qt.PointingHandCursor)
+        self.open_out_dir_btn.clicked.connect(lambda: self._open_folder(str(getattr(self._host.s, "out_dir", "") or "")))
+        rd_head.addWidget(rd_title)
+        rd_head.addWidget(self.recent_done_badge)
+        rd_head.addStretch(1)
+        rd_head.addWidget(self.open_out_dir_btn)
+        rdl.addLayout(rd_head)
+
+        self._recent_done_host = QWidget(self.recent_done_card)
+        self._recent_done_lay = QVBoxLayout(self._recent_done_host)
+        self._recent_done_lay.setContentsMargins(0, 0, 0, 0)
+        self._recent_done_lay.setSpacing(0)
+        rdl.addWidget(self._recent_done_host)
+        right_lay.addWidget(self.recent_done_card)
+        right_lay.addStretch(1)
+
+        # 6 : 4 Bento split
+        bento.addWidget(left_col, 6)
+        bento.addWidget(right_col, 4)
+
+        # Initial data hydration & signal wiring
+        self._rebuild_recent_strip()
+        self._refresh_chip_styles()
+        self._refresh_right_dock()
+
+        studio_theme.theme_changed.connect(self._refresh_chip_styles)
+        if hasattr(self._host, "tasks_updated"):
+            self._host.tasks_updated.connect(self._schedule_right_dock_refresh)
+        if hasattr(self._host, "status_changed"):
+            self._host.status_changed.connect(self._schedule_right_dock_refresh)
+        QGuiApplication.clipboard().dataChanged.connect(self._on_clipboard_changed)
+
+    # ------------------------------------------------------------------ Platform Grouping
+    def _classify_platforms(self) -> dict[str, list]:
+        login_free: list = []
+        netdisk_matrix: list = []
+        magnet_code: list = []
+        video_social: list = []
+        for p in PF.REGISTRY:
+            if p.key in LOGIN_FREE_PLATFORMS or p.key in ANONYMOUS_DIRECT_NETDISK_KEYS:
+                login_free.append(p)
+            if p.key in ALL_NETDISK_SET:
+                netdisk_matrix.append(p)
+            elif p.key in _MAGNET_CODE_KEYS:
+                magnet_code.append(p)
+            else:
+                video_social.append(p)
+        return {
+            "login_free": login_free,
+            "video_social": video_social,
+            "netdisk_matrix": netdisk_matrix,
+            "magnet_code": magnet_code,
+        }
+
+    def _toggle_platforms_panel(self) -> None:
+        exp = not self.plats_collapsible.is_expanded
+        self.plats_collapsible.set_expanded(exp, animate=True)
+        self.toggle_plats_btn.setText("收起列表" if exp else "展开全部")
+        self.toggle_plats_btn.setIcon(studio_theme.icon("chevron_up" if exp else "chevron_down", "muted", 14))
+
+    def _progress_bar_qss(self) -> str:
+        track = studio_theme.token("track")
+        accent = studio_theme.token("accent")
+        return (
+            f"QProgressBar {{ background: {track}; border: none; border-radius: 2px; max-height: 4px; min-height: 4px; }}"
+            f"QProgressBar::chunk {{ background: {accent}; border-radius: 2px; }}"
+        )
+
+    def _refresh_chip_styles(self, _name: str = "") -> None:
+        if hasattr(self, "_paste_btn"):
+            self._paste_btn.setIcon(studio_theme.icon("paste", "muted", 14))
+        if hasattr(self, "_qr_btn"):
+            self._qr_btn.setIcon(studio_theme.icon("qr", "muted", 14))
+        if hasattr(self, "clip_watch_cb"):
+            self.clip_watch_cb.setIcon(studio_theme.icon("link", "muted", 13))
+        if hasattr(self, "preset_btn"):
+            self.preset_btn.setIcon(studio_theme.icon("sliders", "muted", 13))
+        if hasattr(self, "recent_toggle_btn"):
+            self.recent_toggle_btn.setIcon(studio_theme.icon("list", "muted", 13))
+        if hasattr(self, "toggle_plats_btn") and hasattr(self, "plats_collapsible"):
+            exp = self.plats_collapsible.is_expanded
+            self.toggle_plats_btn.setIcon(studio_theme.icon("chevron_up" if exp else "chevron_down", "muted", 14))
+        if hasattr(self, "queue_retry_btn"):
+            self.queue_retry_btn.setIcon(studio_theme.icon("sync", "muted", 13))
+        if hasattr(self, "open_out_dir_btn"):
+            self.open_out_dir_btn.setIcon(studio_theme.icon("folder", "muted", 13))
+        pb_qss = self._progress_bar_qss()
+        for bar in list(self._queue_bars):
+            try:
+                bar.setStyleSheet(pb_qss)
+            except RuntimeError:
+                pass
+        if getattr(self, "_queue_idle_icon", None) is not None:
+            try:
+                self._queue_idle_icon.setPixmap(studio_theme.pixmap("inbox", "muted", 18))
+            except RuntimeError:
+                pass
+        self._sync_pause_btn_icon()
+
+    def _sync_pause_btn_icon(self) -> None:
+        if not hasattr(self, "queue_pause_btn"):
+            return
+        sched = getattr(self._host, "sched", None)
+        paused = bool(getattr(sched, "paused", False)) if sched is not None else False
+        self.queue_pause_btn.setText("全部继续" if paused else "全部暂停")
+        self.queue_pause_btn.setIcon(studio_theme.icon("play" if paused else "pause", "muted", 13))
+
+    def _opt_pill(self, text: str, checked: bool, parent: QWidget) -> QPushButton:
+        btn = QPushButton(text, parent)
+        btn.setProperty("tier", "subtle")
+        btn.setFixedHeight(28)
+        btn.setCheckable(True)
+        btn.setChecked(checked)
+        btn.setCursor(Qt.PointingHandCursor)
+        return btn
+
+    def refresh_bt_state(self) -> None:
+        on = bool(bt_enabled())
+        if hasattr(self, "_bt_desc_lbl"):
+            self._bt_desc_lbl.setText(
+                "已启用 BT，导入种子后加入下载。"
+                if on else "BT 未开启，可在控制中心开启，或复制磁力给外部客户端。"
+            )
+        if hasattr(self, "_pick_tor_btn"):
+            self._pick_tor_btn.setEnabled(on)
+
+    # ------------------------------------------------------------------ Right Column Live Queue & Recent Dock
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._dock_dirty and not self._shut:
+            self._refresh_right_dock()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if self._queue_refresh_timer.isActive():
+            self._queue_refresh_timer.stop()
+            self._dock_dirty = True
+        super().hideEvent(event)
+
+    def _schedule_right_dock_refresh(self) -> None:
+        if self._shut:
+            return
+        if not self.isVisible():
+            self._dock_dirty = True
+            if self._queue_refresh_timer.isActive():
+                self._queue_refresh_timer.stop()
+            return
+        if not self._queue_refresh_timer.isActive():
+            self._queue_refresh_timer.start()
+
+    def _clear_layout(self, lay: QVBoxLayout) -> None:
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _toggle_global_pause(self) -> None:
+        if hasattr(self._host, "toggle_paused"):
+            paused = self._host.toggle_paused()
+            self._host.toast_requested.emit("已暂停全部下载" if paused else "已恢复下载")
+        self._refresh_right_dock()
+
+    def _retry_failed_tasks(self) -> None:
+        if hasattr(self._host, "retry_all_failed"):
+            n = int(self._host.retry_all_failed() or 0)
+            if n:
+                self._host.toast_requested.emit(f"已重试 {n} 个任务")
+            else:
+                self._host.toast_requested.emit("没有待重试的任务")
+        self._refresh_right_dock()
+
+    def _open_folder(self, folder: str) -> None:
+        target = str(folder or "").strip()
+        if not target:
+            target = str(getattr(self._host.s, "out_dir", "") or "").strip()
+        if not target:
+            return
+        if os.path.isfile(target):
+            target = os.path.dirname(target)
+        if not os.path.exists(target):
+            try:
+                os.makedirs(target, exist_ok=True)
+            except OSError:
+                pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+
+    def _refresh_right_dock(self) -> None:
+        if self._shut or not hasattr(self, "_queue_rows_lay"):
+            return
+        if not self.isVisible():
+            self._dock_dirty = True
+            return
+        self._dock_dirty = False
+        self._refresh_live_queue_card()
+        self._refresh_recent_done_card()
+
+    def _create_queue_row_slot(self) -> dict:
+        row = QFrame(self._queue_rows_host)
+        row.setFrameShape(QFrame.NoFrame)
+        outer = QVBoxLayout(row)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        div = QFrame(row)
+        div.setObjectName("studioDialogDivider")
+        div.setFixedHeight(1)
+        outer.addWidget(div)
+
+        rl = QVBoxLayout()
+        rl.setContentsMargins(2, 9, 2, 9)
+        rl.setSpacing(5)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        t_lbl = QLabel(row)
+        t_lbl.setTextFormat(Qt.PlainText)
+        st_badge = StatusBadge("", "muted", row)
+        top.addWidget(t_lbl, 1)
+        top.addWidget(st_badge)
+        rl.addLayout(top)
+
+        bar = QProgressBar(row)
+        bar.setRange(0, 100)
+        bar.setValue(0)
+        bar.setTextVisible(False)
+        bar.setStyleSheet(self._progress_bar_qss())
+        self._queue_bars.append(bar)
+        rl.addWidget(bar)
+
+        bot = QHBoxLayout()
+        bot.setSpacing(8)
+        l_lbl = QLabel("", row)
+        l_lbl.setTextFormat(Qt.PlainText)
+        l_lbl.setProperty("role", "muted")
+        r_lbl = QLabel("", row)
+        r_lbl.setTextFormat(Qt.PlainText)
+        r_lbl.setFont(mono_font(8.5, bold=True))
+        r_lbl.setProperty("role", "muted")
+        bot.addWidget(l_lbl, 1)
+        bot.addWidget(r_lbl)
+        rl.addLayout(bot)
+        outer.addLayout(rl)
+
+        self._queue_rows_lay.addWidget(row)
+        return {
+            "frame": row,
+            "divider": div,
+            "title_lbl": t_lbl,
+            "badge": st_badge,
+            "bar": bar,
+            "left_lbl": l_lbl,
+            "right_lbl": r_lbl,
+            "last_sig": None,
+            "last_role": "muted",
+            "last_title": None,
+            "last_tip": None,
+            "last_badge": None,
+            "last_pct": -1,
+            "last_left": None,
+            "last_right": None,
+        }
+
+    def _refresh_live_queue_card(self) -> None:
+        sched = getattr(self._host, "sched", None)
+        paused = bool(getattr(sched, "paused", False)) if sched is not None else False
+        tasks = list(getattr(sched, "tasks", {}).values()) if sched is not None else []
+        running_n = sum(1 for t in tasks if getattr(t, "status", "") == RUNNING)
+        queued_n = sum(1 for t in tasks if getattr(t, "status", "") == QUEUED)
+        failed_n = sum(
+            1 for t in tasks
+            if getattr(t, "status", "") in (FAILED, NEED_LOGIN, NEED_VERIFY)
+        )
+        total_speed = sum(float(getattr(t, "speed", 0) or 0) for t in tasks if getattr(t, "status", "") == RUNNING)
+        header_sig = (paused, running_n, queued_n, failed_n, len(tasks), int(total_speed))
+
+        # Prioritize active/queued/paused/failed, then recent done; cap at 8 rows
+        ranked = sorted(
+            tasks,
+            key=lambda t: (
+                _QUEUE_STATUS_ORDER.get(getattr(t, "status", ""), 9),
+                -float(getattr(t, "updated_at", 0) or getattr(t, "created_at", 0) or 0),
+            ),
+        )
+        visible_tasks = ranked[:8]
+
+        row_entries: list[tuple] = []
+        for st in visible_tasks:
+            st_code = getattr(st, "status", QUEUED)
+            st_role = _STATUS_ROLE_MAP.get(st_code, "muted")
+            st_badge_txt = status_label(st) or str(st_code)
+            title_raw = _human_task_title(st)
+            url_tip = str(getattr(getattr(st, "spec", None), "url", "") or "")
+
+            cur_done = int(getattr(st, "cur_done", 0) or 0)
+            cur_total = int(getattr(st, "cur_total", 0) or 0)
+            items_done = int(getattr(st, "done", 0) or 0)
+            items_total = int(getattr(st, "total", 0) or 0)
+            pct = 0
+            if st_code == DONE:
+                pct = 100
+            elif cur_total > 0:
+                pct = max(0, min(100, int(cur_done * 100 / cur_total)))
+            elif items_total > 0:
+                pct = max(0, min(100, int(items_done * 100 / items_total)))
+
+            spd = float(getattr(st, "speed", 0) or 0)
+            msg = str(getattr(st, "message", "") or "").strip()
+            if st_code == RUNNING:
+                detail_parts = []
+                if cur_total > 0:
+                    detail_parts.append(f"{fmt_bytes(cur_done)} / {fmt_bytes(cur_total)}")
+                elif items_total > 0:
+                    detail_parts.append(f"{items_done}/{items_total} 项")
+                if spd > 0:
+                    detail_parts.append(f"{fmt_bytes(int(spd))}/s")
+                left_raw = " · ".join(detail_parts) or "下载中"
+                right_txt = f"{pct}%"
+                elide_left = False
+            elif st_code == DONE:
+                left_raw = msg or "已完成"
+                right_txt = "100%"
+                elide_left = False
+            elif st_code in (FAILED, NEED_LOGIN, NEED_VERIFY):
+                left_raw = msg or "下载失败，可重试或在传输中查看原因"
+                right_txt = ""
+                elide_left = True
+            else:
+                left_raw = msg or ("排队中" if st_code == QUEUED else "已暂停")
+                right_txt = f"{pct}%" if pct > 0 else ""
+                elide_left = False
+
+            left_role = "err_strong" if st_code in (FAILED, NEED_LOGIN) else "muted"
+            row_entries.append((
+                getattr(st, "id", ""),
+                title_raw,
+                url_tip,
+                st_badge_txt,
+                st_role,
+                pct,
+                left_raw,
+                elide_left,
+                right_txt,
+                left_role,
+            ))
+
+        live_sig = (header_sig, tuple(row_entries))
+        if live_sig == self._last_live_queue_sig:
+            return
+        self._last_live_queue_sig = live_sig
+
+        if header_sig != self._last_live_header_sig:
+            self._last_live_header_sig = header_sig
+            self._sync_pause_btn_icon()
+            if running_n or queued_n:
+                parts = []
+                if running_n:
+                    parts.append(f"{running_n} 进行中")
+                if queued_n:
+                    parts.append(f"{queued_n} 排队")
+                self.queue_count_badge.set_badge(" · ".join(parts), "accent")
+            elif failed_n:
+                self.queue_count_badge.set_badge(f"{failed_n} 项待处理", "err")
+            elif tasks:
+                self.queue_count_badge.set_badge(f"{len(tasks)} 项记录", "ok")
+            else:
+                self.queue_count_badge.set_badge("空闲", "muted")
+
+            self.queue_retry_btn.setText(f"重试失败 ({failed_n})" if failed_n else "重试失败")
+            self.queue_retry_btn.setEnabled(failed_n > 0)
+            self.queue_speed_lbl.setText(f"{fmt_bytes(int(total_speed))}/s" if total_speed > 0 else "0 B/s")
+
+        if not row_entries:
+            for slot in self._queue_row_slots:
+                slot["frame"].hide()
+            self._build_queue_idle_state()
+            return
+
+        if self._queue_idle_card is not None:
+            self._queue_idle_card.hide()
+
+        fm = QFontMetrics(self.font())
+        while len(self._queue_row_slots) < len(row_entries):
+            self._queue_row_slots.append(self._create_queue_row_slot())
+
+        for idx, entry in enumerate(row_entries):
+            slot = self._queue_row_slots[idx]
+            slot["divider"].setVisible(idx > 0)
+            slot["frame"].show()
+            if slot["last_sig"] == entry:
+                continue
+            slot["last_sig"] = entry
+            _tid, title_raw, url_tip, st_badge_txt, st_role, pct, left_raw, elide_left, right_txt, left_role = entry
+            if slot["last_title"] != title_raw:
+                slot["last_title"] = title_raw
+                slot["title_lbl"].setText(fm.elidedText(title_raw, Qt.ElideRight, 240))
+            if slot["last_tip"] != url_tip:
+                slot["last_tip"] = url_tip
+                slot["title_lbl"].setToolTip(url_tip)
+            badge_key = (st_badge_txt, st_role)
+            if slot["last_badge"] != badge_key:
+                slot["last_badge"] = badge_key
+                slot["badge"].set_badge(st_badge_txt, st_role)
+            if slot["last_pct"] != pct:
+                slot["last_pct"] = pct
+                slot["bar"].setValue(pct)
+            left_txt = fm.elidedText(left_raw, Qt.ElideRight, 240) if elide_left else left_raw
+            if slot["last_left"] != left_txt:
+                slot["last_left"] = left_txt
+                slot["left_lbl"].setText(left_txt)
+            if slot["last_role"] != left_role:
+                slot["last_role"] = left_role
+                slot["left_lbl"].setProperty("role", left_role)
+                slot["left_lbl"].style().unpolish(slot["left_lbl"])
+                slot["left_lbl"].style().polish(slot["left_lbl"])
+            if slot["last_right"] != right_txt:
+                slot["last_right"] = right_txt
+                slot["right_lbl"].setText(right_txt)
+                slot["right_lbl"].setVisible(bool(right_txt))
+
+        for idx in range(len(row_entries), len(self._queue_row_slots)):
+            self._queue_row_slots[idx]["frame"].hide()
+
+    def _build_queue_idle_state(self) -> None:
+        if self._queue_idle_card is not None:
+            self._queue_idle_card.show()
+            return
+        idle = QFrame(self._queue_rows_host)
+        idle.setFrameShape(QFrame.NoFrame)
+        il = QHBoxLayout(idle)
+        il.setContentsMargins(4, 18, 4, 18)
+        il.setSpacing(8)
+        il.setAlignment(Qt.AlignCenter)
+
+        icon_lbl = QLabel(idle)
+        icon_lbl.setPixmap(studio_theme.pixmap("inbox", "muted", 18))
+        self._queue_idle_icon = icon_lbl
+        h_t = QLabel("暂无运行中的任务", idle)
+        h_t.setProperty("role", "muted")
+        il.addWidget(icon_lbl)
+        il.addWidget(h_t)
+
+        self._queue_idle_card = idle
+        self._queue_rows_lay.addWidget(idle)
+
+    def _create_recent_row_slot(self) -> dict:
+        row = QFrame(self._recent_done_host)
+        row.setFrameShape(QFrame.NoFrame)
+        outer = QVBoxLayout(row)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        div = QFrame(row)
+        div.setObjectName("studioDialogDivider")
+        div.setFixedHeight(1)
+        outer.addWidget(div)
+
+        rl = QHBoxLayout()
+        rl.setContentsMargins(2, 8, 2, 8)
+        rl.setSpacing(6)
+
+        info_col = QVBoxLayout()
+        info_col.setContentsMargins(0, 0, 0, 0)
+        info_col.setSpacing(1)
+        t_lbl = QLabel("", row)
+        t_lbl.setTextFormat(Qt.PlainText)
+        sub_lbl = QLabel("", row)
+        sub_lbl.setTextFormat(Qt.PlainText)
+        sub_lbl.setProperty("role", "subtle")
+        info_col.addWidget(t_lbl)
+        info_col.addWidget(sub_lbl)
+        rl.addLayout(info_col, 1)
+
+        act_btn = QPushButton("填回链接", row)
+        act_btn.setProperty("chrome", "tool")
+        act_btn.setProperty("tier", "ghost")
+        act_btn.setFixedHeight(26)
+        act_btn.setCursor(Qt.PointingHandCursor)
+        rl.addWidget(act_btn)
+        outer.addLayout(rl)
+
+        slot = {
+            "frame": row,
+            "divider": div,
+            "title_lbl": t_lbl,
+            "sub_lbl": sub_lbl,
+            "act_btn": act_btn,
+            "action_kind": "refill",
+            "action_payload": "",
+            "last_entry": None,
+            "title_role": "",
+        }
+
+        def _on_action(_checked=False, s=slot) -> None:
+            if s["action_kind"] == "refill" and s["action_payload"]:
+                self._refill_recent(s["action_payload"])
+            elif s["action_kind"] == "folder" and s["action_payload"]:
+                self._open_folder(s["action_payload"])
+
+        act_btn.clicked.connect(_on_action)
+        self._recent_done_lay.addWidget(row)
+        return slot
+
+    def _refresh_recent_done_card(self) -> None:
+        if not hasattr(self, "_recent_done_lay"):
+            return
+
+        sched = getattr(self._host, "sched", None)
+        tasks = list(getattr(sched, "tasks", {}).values()) if sched is not None else []
+        done_tasks = sorted(
+            [t for t in tasks if getattr(t, "status", "") == DONE],
+            key=lambda t: -float(getattr(t, "updated_at", 0) or getattr(t, "created_at", 0) or 0),
+        )[:4]
+
+        total_items = len(done_tasks) + len(self._recent_inputs)
+        entries: list[tuple] = []
+        shown_urls: set[str] = set()
+        for st in done_tasks:
+            url = str(getattr(getattr(st, "spec", None), "url", "") or "").strip()
+            if url:
+                shown_urls.add(url)
+            folder = str(getattr(st, "folder", "") or getattr(getattr(st, "spec", None), "out_dir", "") or "")
+            plat_key = str(getattr(getattr(st, "spec", None), "platform", "") or "")
+            plat_lbl = PF.label(plat_key) if PF.is_known(plat_key) else (plat_key or "已完成")
+            entries.append(("done", _human_task_title(st), url, folder, plat_lbl))
+
+        slots_left = max(0, 6 - len(done_tasks))
+        for item in self._recent_inputs:
+            if slots_left <= 0:
+                break
+            if item in shown_urls:
+                continue
+            slots_left -= 1
+            entries.append(("input", item))
+
+        recent_sig = (len(done_tasks), total_items, tuple(entries))
+        if recent_sig == self._last_recent_done_sig:
+            return
+        self._last_recent_done_sig = recent_sig
+
+        self.recent_done_badge.set_badge(f"{total_items} 条", "ok" if done_tasks else "muted")
+
+        if total_items == 0:
+            for slot in self._recent_row_slots:
+                slot["frame"].hide()
+            if self._recent_empty_lbl is None:
+                empty_lbl = QLabel("暂无下载或链接记录", self._recent_done_host)
+                empty_lbl.setProperty("role", "subtle")
+                empty_lbl.setWordWrap(True)
+                self._recent_empty_lbl = empty_lbl
+                self._recent_done_lay.addWidget(empty_lbl)
+            self._recent_empty_lbl.show()
+            return
+
+        if self._recent_empty_lbl is not None:
+            self._recent_empty_lbl.hide()
+
+        fm = QFontMetrics(self.font())
+        while len(self._recent_row_slots) < len(entries):
+            self._recent_row_slots.append(self._create_recent_row_slot())
+
+        for idx, entry in enumerate(entries):
+            slot = self._recent_row_slots[idx]
+            slot["divider"].setVisible(idx > 0)
+            slot["frame"].show()
+            if slot["last_entry"] == entry:
+                continue
+            slot["last_entry"] = entry
+            t_lbl = slot["title_lbl"]
+            sub_lbl = slot["sub_lbl"]
+            act_btn = slot["act_btn"]
+            if entry[0] == "done":
+                _kind, title_raw, url, folder, plat_lbl = entry
+                t_lbl.setText(fm.elidedText(title_raw, Qt.ElideRight, 230))
+                t_lbl.setToolTip(url or folder)
+                if slot["title_role"] != "":
+                    slot["title_role"] = ""
+                    t_lbl.setProperty("role", "")
+                    t_lbl.style().unpolish(t_lbl)
+                    t_lbl.style().polish(t_lbl)
+                sub_lbl.setText(f"{plat_lbl} · 已完成")
+                sub_lbl.show()
+                if url:
+                    slot["action_kind"] = "refill"
+                    slot["action_payload"] = url
+                    act_btn.setText("填回链接")
+                    act_btn.show()
+                elif folder:
+                    slot["action_kind"] = "folder"
+                    slot["action_payload"] = folder
+                    act_btn.setText("定位位置")
+                    act_btn.show()
+                else:
+                    slot["action_kind"] = ""
+                    slot["action_payload"] = ""
+                    act_btn.hide()
+            else:
+                _kind, item = entry
+                t_lbl.setText(fm.elidedText(item, Qt.ElideRight, 230))
+                t_lbl.setToolTip(item)
+                if slot["title_role"] != "muted":
+                    slot["title_role"] = "muted"
+                    t_lbl.setProperty("role", "muted")
+                    t_lbl.style().unpolish(t_lbl)
+                    t_lbl.style().polish(t_lbl)
+                sub_lbl.hide()
+                slot["action_kind"] = "refill"
+                slot["action_payload"] = item
+                act_btn.setText("填回链接")
+                act_btn.show()
+
+        for idx in range(len(entries), len(self._recent_row_slots)):
+            self._recent_row_slots[idx]["frame"].hide()
+
+    # ------------------------------------------------------------------ Live Link Input & Intent Probe
+    def _on_link_text_changed(self) -> None:
+        self._update_line_count_badge()
+        self._preview_timer.start()
+
+    def _update_line_count_badge(self, link_count: int | None = None) -> None:
+        raw = self.link_edit.toPlainText()
+        non_empty = [ln for ln in raw.splitlines() if ln.strip()]
+        n_lines = len(non_empty)
+        if n_lines == 0:
+            self.line_count_badge.set_badge("0 行", "muted")
+        elif link_count is not None and link_count > 0:
+            self.line_count_badge.set_badge(f"{n_lines} 行 · {link_count} 链接", "ok")
+        else:
+            self.line_count_badge.set_badge(f"{n_lines} 行", "accent")
+
+    def _cancel_intent_probe(self) -> None:
+        self._probe_timer.stop()
+        self._probe_gen += 1
+        self._probe_target = ""
+        worker = self._probe_worker
+        self._probe_worker = None
+        if worker is not None:
+            from ..qthreads import disconnect_all, release
+
+            worker.cancel()
+            disconnect_all(worker.done)
+            release(worker)
+
+    def _reset_probe_detail(self) -> None:
+        self.probe_detail_lbl.clear()
+        self.probe_detail_lbl.setProperty("role", "muted")
+        self.probe_detail_lbl.style().unpolish(self.probe_detail_lbl)
+        self.probe_detail_lbl.style().polish(self.probe_detail_lbl)
+        self.probe_detail_lbl.hide()
+
+    def _start_intent_probe(self) -> None:
+        if self._shut:
+            return
+        target = self._probe_target
+        if not target or target != self.link_edit.toPlainText().strip():
+            return
+        from ..qthreads import FnWorker
+
+        self._probe_gen += 1
+        gen = self._probe_gen
+        settings_obj = getattr(self._host, "s", None)
+        custom_fn = self._probe_fn
+
+        def _run(stop):
+            if custom_fn is not None:
+                try:
+                    sig = inspect.signature(custom_fn)
+                    kwargs = {}
+                    if "settings" in sig.parameters:
+                        kwargs["settings"] = settings_obj
+                    if "stop" in sig.parameters:
+                        kwargs["stop"] = stop
+                    return custom_fn(target, **kwargs)
+                except (TypeError, ValueError):
+                    return custom_fn(target)
+            from ...core.intent_probe import probe_input_intent
+
+            return probe_input_intent(target, settings=settings_obj, stop=stop)
+
+        worker = FnWorker(_run, abandon=True)
+        self._probe_worker = worker
+        worker.done.connect(lambda res, err, g=gen, t=target, w=worker: self._on_intent_probe_done(g, t, res, err, w))
+        worker.start()
+
+    def _on_intent_probe_done(self, gen: int, target: str, res: object, err: object, worker) -> None:
+        from ..qthreads import release
+
+        if self._probe_worker is worker:
+            self._probe_worker = None
+        release(worker)
+        if self._shut or gen != self._probe_gen or target != self.link_edit.toPlainText().strip():
+            return
+        if err or res is None:
+            self._reset_probe_detail()
+            return
+        badge_text = str(getattr(res, "badge_text", "") or "")
+        badge_tone = str(getattr(res, "badge_tone", "") or "ok")
+        if badge_text:
+            self.recog_badge.set_badge(badge_text, badge_tone)
+
+        dead_alert = bool(getattr(res, "dead_alert", False))
+        quota_warning = str(getattr(res, "quota_warning", "") or "")
+        detail = str(getattr(res, "detail_line", "") or "")
+        if dead_alert and not detail:
+            detail = "该分享已被取消或失效"
+        elif quota_warning and not detail:
+            detail = f"{quota_warning}"
+        role = "danger" if dead_alert else ("warn" if quota_warning else "muted")
+        self.probe_detail_lbl.setProperty("role", role)
+        self.probe_detail_lbl.style().unpolish(self.probe_detail_lbl)
+        self.probe_detail_lbl.style().polish(self.probe_detail_lbl)
+        if detail:
+            self.probe_detail_lbl.setText(detail)
+            self.probe_detail_lbl.show()
+        else:
+            self.probe_detail_lbl.hide()
+
+        if getattr(res, "is_netdisk", False):
+            plat = str(getattr(res, "platform", "") or "")
+            resolved_url = str(getattr(res, "resolved_url", "") or "")
+            code = str(getattr(res, "access_code", "") or "").strip()
+            if plat in ALL_NETDISK_SET:
+                self.pwd_edit.show()
+                if resolved_url and not self._pick_share_url:
+                    self._pick_share_url = resolved_url
+                    self.pick_files_btn.setText("预览选文件…")
+                    self.pick_files_btn.show()
+                if plat in CORE_LOGIN_NETDISK_KEYS or (plat in LOGIN_PROMPT_NETDISK_KEYS and PF.is_known(plat) and PF.info(plat).login):
+                    self._login_plat = plat
+                    has_ck = bool(self._host.s.cookie_spec(plat))
+                    lbl = PF.label(plat) if PF.is_known(plat) else plat
+                    self.login_btn.setText("已登录" if has_ck else f"登录 {lbl}")
+                    self.login_btn.show()
+            if code and (not self.pwd_edit.text().strip() or self.pwd_edit.text().strip() == self._auto_pwd):
+                self._auto_pwd = code
+                self.pwd_edit.setText(code)
+
+    def shutdown(self) -> None:
+        self._shut = True
+        self._cancel_intent_probe()
+        self._queue_refresh_timer.stop()
+        try:
+            studio_theme.theme_changed.disconnect(self._refresh_chip_styles)
+        except Exception:
+            pass
+        try:
+            if hasattr(self._host, "tasks_updated"):
+                self._host.tasks_updated.disconnect(self._schedule_right_dock_refresh)
+            if hasattr(self._host, "status_changed"):
+                self._host.status_changed.disconnect(self._schedule_right_dock_refresh)
+        except Exception:
+            pass
+        try:
+            cb = QGuiApplication.clipboard()
+            if cb is not None:
+                cb.dataChanged.disconnect(self._on_clipboard_changed)
+        except Exception:
+            pass
+
+    def _choose_yt_subtitles(self) -> None:
+        if not self._yt_sub_url:
+            return
+        from ...core.youtube_subtitles import video_id
+        from ..youtube_subtitles_dialog import YouTubeSubtitlesDialog
+
+        vid = video_id(self._yt_sub_url)
+        dlg = YouTubeSubtitlesDialog(
+            self._yt_sub_url,
+            self,
+            selected=self._yt_sub_choice,
+            current_video=lambda: vid,
+            proxy=self._host.s.proxy_for("youtube"),
+        )
+        if dlg.exec():
+            self._yt_sub_choice = dlg.choice
+            n = len(dlg.choice["tracks"]) if dlg.choice else 0
+            self.yt_sub_btn.setText(f"YouTube 字幕：{n} 项" if n else "YouTube 字幕：不下载")
+        dlg.shutdown()
+        dlg.deleteLater()
+
+    def _on_mode(self, key: str) -> None:
+        self.sub_stack.setCurrentIndex({"links": 0, "bulk": 1, "torrent": 2}.get(key, 0))
+
+    def _toggle_clipboard_watch(self, on: bool) -> None:
+        self._host.s.watch_clipboard = bool(on)
+        try:
+            self._host.s.save()
+        except Exception:
+            pass
+
+    def _on_clipboard_changed(self) -> None:
+        if not self.clip_watch_cb.isChecked():
+            return
+        text = (QGuiApplication.clipboard().text() or "").strip()
+        if not text or text == self._last_clip:
+            return
+        self._last_clip = text
+        info = self._host.analyse_text(text)
+        if info["count"] > 0:
+            cur = self.link_edit.toPlainText().strip()
+            if text not in cur:
+                self.link_edit.setPlainText((cur + "\n" + text).strip() if cur else text)
+                self._host.toast_requested.emit(f"已粘贴 {info['count']} 个链接")
+
+    def paste_clipboard(self) -> None:
+        cb = QGuiApplication.clipboard()
+        md = cb.mimeData()
+        files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md is not None and md.hasUrls() else []
+        if files:
+            self.handle_dropped_files(files)
+            return
+        if md is not None and md.hasImage():
+            img = md.imageData()
+            if isinstance(img, QImage) and not img.isNull():
+                self.handle_dropped_image(img)
+                return
+        txt = (cb.text() or "").strip()
+        if not txt:
+            self._host.toast_requested.emit("剪贴板没有可用的文本、链接或二维码")
+            return
+        cur = self.link_edit.toPlainText().strip()
+        self.link_edit.setPlainText((cur + "\n" + txt).strip() if cur else txt)
+
+    def handle_dropped_image(self, image) -> int:
+        if isinstance(image, QImage) and not image.isNull():
+            payloads = decode_qr_image(image)
+        elif isinstance(image, (bytes, bytearray, str)):
+            payloads = decode_qr_image(image)
+        else:
+            payloads = ()
+        if not payloads:
+            self._host.toast_requested.emit("图片中没有可识别的二维码")
+            return 0
+        block = "\n".join(payloads)
+        cur = self.link_edit.toPlainText().strip()
+        self.link_edit.setPlainText((cur + "\n" + block).strip() if cur else block)
+        self._host.toast_requested.emit(f"离线识别到 {len(payloads)} 条二维码链接")
+        return len(payloads)
+
+    def handle_dropped_files(self, paths: list[str]) -> None:
+        torrents = [p for p in paths if str(p).lower().endswith(".torrent")]
+        lists = [p for p in paths if str(p).lower().endswith((".txt", ".csv"))]
+        images = [p for p in paths if is_image_file(p)]
+        if torrents:
+            a, d, errs = self._host.import_torrents(torrents)
+            self._host.toast_requested.emit(f"种子导入：新增 {a}，重复 {d}" + (f"（{errs[0]}）" if errs else ""))
+            if a:
+                self.submitted.emit()
+        if lists:
+            n = self._host.import_bulk_files(lists)
+            if n:
+                self.open_bulk_batches_requested.emit()
+        if images:
+            payloads = extract_qr_payloads_from_files(images)
+            if payloads:
+                block = "\n".join(payloads)
+                cur = self.link_edit.toPlainText().strip()
+                self.link_edit.setPlainText((cur + "\n" + block).strip() if cur else block)
+                self._host.toast_requested.emit(f"已从 {len(images)} 张图片中离线识别 {len(payloads)} 条链接")
+            else:
+                self._host.toast_requested.emit("图片中未识别出有效二维码")
+
+    def pick_qr_images(self) -> None:
+        ext_pat = " ".join(f"*{ext}" for ext in sorted(IMAGE_EXTENSIONS))
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择包含分享二维码的图片", "", f"图片文件 ({ext_pat})")
+        if paths:
+            self.handle_dropped_files(paths)
+
+    def pick_bulk_file(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择链接列表文件", "", "链接文件 (*.txt *.csv)")
+        if paths:
+            self.handle_dropped_files(paths)
+
+    def pick_torrent_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择种子文件", "", "种子文件 (*.torrent)")
+        if paths:
+            self.handle_dropped_files(paths)
+
+    def _refresh_analysis(self) -> None:
+        self._cancel_intent_probe()
+        self._reset_probe_detail()
+        text = self.link_edit.toPlainText().strip()
+        if not text:
+            self._update_line_count_badge(0)
+            self.preadmit_badge.hide()
+            self.recog_collapsible.set_expanded(False)
+            if not self.recog_collapsible.isVisible():
+                self.recog_frame.hide()
+            self._yt_sub_url = ""
+            self._yt_sub_choice = None
+            self.yt_sub_btn.hide()
+            return
+        info = self._host.analyse_text(text)
+        count = int(info.get("count", 0))
+        self._update_line_count_badge(count)
+        plats = list(info.get("platforms") or ())
+        cands = list(info.get("candidates") or ())
+        if count == 0:
+            self.preadmit_badge.hide()
+            self.recog_badge.set_badge("待确认", "warn")
+            self.recog_lbl.setText("未识别到平台，仍可尝试下载")
+            self.pwd_edit.hide()
+            self.login_btn.hide()
+            self.pick_files_btn.hide()
+            self.keep_free_btn.hide()
+            self.scrape_web_btn.hide()
+            self._scrape_target = ""
+            self._pick_share_url = ""
+            self._picked_fids = []
+            self._yt_sub_url = ""
+            self._yt_sub_choice = None
+            self.yt_sub_btn.hide()
+        else:
+            p0 = plats[0]
+            label = PF.label(p0) if PF.is_known(p0) else p0
+            plat_labels = [PF.label(p) if PF.is_known(p) else p for p in plats[:4]]
+            plat_summary = " / ".join(plat_labels) + (f" 等 {len(plats)} 平台" if len(plats) > 4 else "")
+            self.recog_badge.set_badge(f"{count} 个链接", "ok")
+            rule = PF.info(p0).naming if PF.is_known(p0) else ""
+            desc = describe_path(str(self._host.s.out_dir or ""), rule)
+            upwds = tuple(info.get("unpack_passwords") or ())
+            up_hint = f" · 解压码: {', '.join(upwds[:2])}" if upwds else ""
+            sem_s = str(info.get("semantic_summary") or "")
+            sem_hint = f" · {sem_s}" if sem_s else ""
+            self.recog_lbl.setText(f"识别平台：{plat_summary} · 保存模板：{desc.platform_rule or desc.raw}{up_hint}{sem_hint}")
+            scrape_url = next((c.url for c in cands if c.platform == "sites"), "")
+            self._scrape_target = scrape_url
+            self.scrape_web_btn.setVisible(bool(scrape_url))
+            netdisk_cands = [c for c in cands if c.platform in ALL_NETDISK_SET]
+            free_cands = [c for c in netdisk_cands if c.platform in LOGIN_FREE_PLATFORMS]
+            login_cands = [c for c in netdisk_cands if c.platform not in LOGIN_FREE_PLATFORMS]
+            self.keep_free_btn.setVisible(bool(free_cands and login_cands))
+            if info.get("needs_netdisk_code"):
+                self.pwd_edit.show()
+                if len(netdisk_cands) == 1:
+                    self.pwd_edit.setPlaceholderText("网盘提取码")
+                    from ...engines.netdisk import pwd_from_query
+                    pwd = pwd_from_query(netdisk_cands[0].raw_url) or pwd_from_query(text) or text_pwd(text)
+                    cur_pwd = self.pwd_edit.text().strip()
+                    if pwd and (not cur_pwd or cur_pwd == self._auto_pwd):
+                        self._auto_pwd = pwd
+                        self.pwd_edit.setText(pwd)
+                    if netdisk_cands[0].url != self._pick_share_url:
+                        self._pick_share_url = netdisk_cands[0].url
+                        self._picked_fids = []
+                        self.pick_files_btn.setText("预览选文件…")
+                    self.pick_files_btn.show()
+                else:
+                    self.pwd_edit.setPlaceholderText("默认提取码（选填）")
+                    if self._auto_pwd and self.pwd_edit.text().strip() == self._auto_pwd:
+                        self.pwd_edit.clear()
+                    self._auto_pwd = ""
+                    self._pick_share_url = ""
+                    self._picked_fids = []
+                    self.pick_files_btn.hide()
+                if p0 in CORE_LOGIN_NETDISK_KEYS or (p0 in LOGIN_PROMPT_NETDISK_KEYS and PF.is_known(p0) and PF.info(p0).login):
+                    self._login_plat = p0
+                    has_ck = bool(self._host.s.cookie_spec(p0))
+                    self.login_btn.setText("已登录" if has_ck else f"登录 {label}")
+                    self.login_btn.show()
+                else:
+                    self.login_btn.hide()
+            else:
+                self.pwd_edit.hide()
+                self.login_btn.hide()
+                self.pick_files_btn.hide()
+                self.keep_free_btn.hide()
+                self._pick_share_url = ""
+                self._picked_fids = []
+                self._auto_pwd = ""
+
+            if count == 1 and len(cands) == 1 and cands[0].platform == "youtube" and cands[0].kind == "single":
+                from ...core.youtube_subtitles import video_id
+                target_u = cands[0].url
+                if video_id(target_u) != (self._yt_sub_choice or {}).get("video_id"):
+                    self._yt_sub_choice = None
+                    self.yt_sub_btn.setText("YouTube 字幕…")
+                self._yt_sub_url = target_u
+                self.yt_sub_btn.show()
+            else:
+                self._yt_sub_url = ""
+                self._yt_sub_choice = None
+                self.yt_sub_btn.hide()
+            if count == 1 and len(cands) == 1 and not self._shut:
+                from ...core import router as _router
+                from ...core.share_extract import _NETDISK_PLATFORMS
+
+                c0 = cands[0]
+                eligible = (c0.platform in _NETDISK_PLATFORMS) or _router.is_short_url(c0.url)
+                auto_ok = (
+                    (self._probe_fn is not None)
+                    or (os.environ.get("OG_INTENT_PROBE", "") == "1")
+                    or (not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("OG_INTENT_PROBE", "1") != "0")
+                )
+                if eligible and auto_ok:
+                    self._probe_target = text
+                    self.probe_detail_lbl.setText("正在检查链接和剩余空间")
+                    self.probe_detail_lbl.show()
+                    self._probe_timer.start()
+            self._refresh_preadmit_health(cands)
+        self.recog_frame.show()
+        self.recog_collapsible.set_expanded(True)
+
+    def _refresh_preadmit_health(self, cands: list) -> None:
+        """Offline zero-latency pre-admission health/dedup check against active queue, paused platforms & local dir."""
+        if not cands:
+            self.preadmit_badge.hide()
+            return
+        sched = getattr(self._host, "sched", None)
+        active_urls: set[str] = set()
+        paused_plats: set[str] = set()
+        if sched is not None:
+            for st in list(getattr(sched, "tasks", {}).values()):
+                if getattr(st, "status", "") in ("queued", "running", "paused"):
+                    u = str(getattr(getattr(st, "spec", None), "url", "") or "").strip().rstrip("/")
+                    if u:
+                        active_urls.add(u)
+            try:
+                paused_plats = set((sched.paused_platforms() or {}).keys())
+            except Exception:
+                paused_plats = set()
+
+        in_queue = sum(1 for c in cands if str(getattr(c, "url", "") or "").strip().rstrip("/") in active_urls)
+        paused_hits = [PF.label(c.platform) if PF.is_known(c.platform) else c.platform for c in cands if getattr(c, "platform", "") in paused_plats]
+        dup_n = 0
+        try:
+            from urllib.parse import unquote as _unquote, urlsplit as _urlsplit
+            from ...core.archive_extract import find_local_duplicates
+
+            fnames = [
+                os.path.basename(_unquote(_urlsplit(c.url).path))
+                for c in cands
+                if "." in os.path.basename(_urlsplit(c.url).path)
+            ]
+            if fnames and self._host.s.out_dir:
+                dup_n = len(find_local_duplicates(str(self._host.s.out_dir), fnames))
+        except Exception:
+            dup_n = 0
+
+        if paused_hits:
+            self.preadmit_badge.set_badge("平台已暂停", "warn")
+            self.preadmit_badge.setToolTip(f"{paused_hits[0]} 已暂停，可在入队后恢复")
+            self.preadmit_badge.show()
+        elif in_queue:
+            self.preadmit_badge.set_badge(f"队列已有 ×{in_queue}", "accent")
+            self.preadmit_badge.setToolTip("提交时跳过相同链接")
+            self.preadmit_badge.show()
+        elif dup_n:
+            self.preadmit_badge.set_badge(f"目录同名 ×{dup_n}", "warn")
+            self.preadmit_badge.setToolTip("下载目录内已存在同名文件")
+            self.preadmit_badge.show()
+        else:
+            self.preadmit_badge.setToolTip("")
+            self.preadmit_badge.hide()
+
+    def _keep_only_login_free_links(self) -> None:
+        """Keep only login-free netdisk lines (Lanzou/CtFile) with their access codes from multi-mirror text."""
+        raw = self.link_edit.toPlainText().strip()
+        if not raw:
+            return
+        info = self._host.analyse_text(raw)
+        cands = list(info.get("candidates") or ())
+        raw_free_urls = [c.raw_url for c in cands if c.platform in ("lanzou", "ctfile")]
+        norm_free_urls = [c.url for c in cands if c.platform in ("lanzou", "ctfile")]
+        if not norm_free_urls:
+            return
+        kept_lines: list[str] = []
+        for line in raw.splitlines():
+            if any(u in line for u in raw_free_urls) or any(u in line for u in norm_free_urls):
+                kept_lines.append(line.strip())
+        if not kept_lines:
+            kept_lines = norm_free_urls
+        self.link_edit.setPlainText("\n".join(kept_lines))
+        self._host.toast_requested.emit(f"保留 {len(norm_free_urls)} 条免登录链接（蓝奏、城通）")
+
+    def submit_capture(self) -> None:
+        raw = self.link_edit.toPlainText().strip()
+        if not raw:
+            self._host.toast_requested.emit("粘贴至少一个链接")
+            return
+        info = self._host.analyse_text(raw)
+        # Lightweight local duplicate check for direct filename URLs
+        try:
+            import os as _os
+            from urllib.parse import unquote as _unquote, urlsplit as _urlsplit
+            from ...core.archive_extract import find_local_duplicates
+
+            cands = list(info.get("candidates") or ())
+            fnames = [
+                _os.path.basename(_unquote(_urlsplit(c.url).path))
+                for c in cands
+                if "." in _os.path.basename(_urlsplit(c.url).path)
+            ]
+            dups = find_local_duplicates(str(self._host.s.out_dir or ""), fnames) if fnames else []
+            if dups:
+                self._host.toast_requested.emit(f"下载目录已有同名文件「{dups[0].name}」，任务仍已加入")
+        except Exception:
+            pass
+        if info.get("has_bt") and bt_enabled():
+            from .. import bt_notice
+            if bt_notice.need_notice(self._host.s):
+                choice = bt_notice.ask_notice(self, self._host.s)
+                if choice == bt_notice.SETTINGS:
+                    self.open_bt_settings.emit()
+                    return
+                if choice != bt_notice.GO:
+                    return
+        qh = int(self.quality_combo.currentData())
+        a, d, errs = self._host.admit_text(
+            raw,
+            images=self.pill_img.isChecked(),
+            videos=self.pill_vid.isChecked(),
+            audios=self.pill_aud.isChecked(),
+            documents=self.pill_doc.isChecked(),
+            captions=self.pill_cap.isChecked(),
+            stop_on_existing=max(1, int(getattr(self._host.s, "stop_on_existing", 10) or 10)) if self.pill_incr.isChecked() else 0,
+            max_items=int(getattr(self._host.s, "default_max_items", 0) or 0),
+            max_height=None if qh < 0 else qh,
+            access_code=self.pwd_edit.text().strip() if not self.pwd_edit.isHidden() else "",
+            youtube_subtitles=self._yt_sub_choice,
+            selected_fids=self._picked_fids or None,
+        )
+        if a:
+            self._host.s.videos = bool(self.pill_vid.isChecked())
+            self._host.s.images = bool(self.pill_img.isChecked())
+            self._host.s.audios = bool(self.pill_aud.isChecked())
+            self._host.s.documents = bool(self.pill_doc.isChecked())
+            self._host.s.captions = bool(self.pill_cap.isChecked())
+            self._host.s.incremental = bool(self.pill_incr.isChecked())
+            try:
+                self._host.s.save()
+            except Exception:
+                pass
+            self._record_recent_input(raw)
+            self.link_edit.clear()
+            self.pwd_edit.clear()
+            self._auto_pwd = ""
+            self._pick_share_url = ""
+            self._picked_fids = []
+            self.pick_files_btn.setText("预览选文件…")
+            self.pick_files_btn.hide()
+            self._yt_sub_choice = None
+            self._yt_sub_url = ""
+            self.yt_sub_btn.hide()
+            self._cancel_intent_probe()
+            self._reset_probe_detail()
+            self.recog_frame.hide()
+            self._refresh_right_dock()
+            self._host.toast_requested.emit(f"已加入下载：{a} 个任务" + (f"（跳过 {d} 个重复）" if d else ""))
+            self.submitted.emit()
+        elif d:
+            self._record_recent_input(raw)
+            self._host.toast_requested.emit(f"{d} 个链接均已在队列中")
+        elif errs:
+            self._host.toast_requested.emit(errs[0])
+
+    def _recent_settings(self) -> QSettings | None:
+        try:
+            return QSettings(str(_settings.app_dir() / "ui_state.ini"), QSettings.IniFormat)
+        except Exception:
+            return None
+
+    def _load_recent_inputs(self) -> list[str]:
+        st = self._recent_settings()
+        if st is None:
+            return []
+        try:
+            raw = st.value("studio_capture/recent_inputs", [])
+            if isinstance(raw, str):
+                items = [raw] if raw.strip() else []
+            elif isinstance(raw, (list, tuple)):
+                items = [str(x).strip() for x in raw if str(x).strip()]
+            else:
+                items = []
+            return items[:10]
+        except Exception:
+            return []
+
+    def _save_recent_inputs(self) -> None:
+        st = self._recent_settings()
+        if st is not None:
+            try:
+                st.setValue("studio_capture/recent_inputs", self._recent_inputs[:10])
+                st.sync()
+            except Exception:
+                pass
+
+    def _record_recent_input(self, raw: str) -> None:
+        entry = " ".join(str(raw or "").split())[:512]
+        if not entry:
+            return
+        self._recent_inputs = [entry] + [x for x in self._recent_inputs if x != entry]
+        self._recent_inputs = self._recent_inputs[:10]
+        self._save_recent_inputs()
+        self._rebuild_recent_strip()
+        self._refresh_recent_done_card()
+
+    def _clear_recent_inputs(self) -> None:
+        self._recent_inputs = []
+        self._save_recent_inputs()
+        self._rebuild_recent_strip()
+        self._refresh_recent_done_card()
+        self.recent_collapsible.set_expanded(False)
+
+    def _toggle_recent_drawer(self) -> None:
+        if not self._recent_inputs:
+            self._host.toast_requested.emit("暂无提交记录")
+            return
+        self.recent_collapsible.set_expanded(not self.recent_collapsible.is_expanded)
+
+    def _apply_preset(self, kind: str) -> None:
+        if kind == "hd":
+            self.pill_vid.setChecked(True)
+            self.pill_img.setChecked(False)
+            self.pill_aud.setChecked(False)
+            self.pill_doc.setChecked(False)
+            if QUALITY_HEIGHTS:
+                idx = self.quality_combo.findData(max(QUALITY_HEIGHTS))
+                if idx >= 0:
+                    self.quality_combo.setCurrentIndex(idx)
+            self._host.toast_requested.emit("已选最高画质视频")
+        elif kind == "audio":
+            self.pill_vid.setChecked(False)
+            self.pill_img.setChecked(False)
+            self.pill_aud.setChecked(True)
+            self.pill_doc.setChecked(False)
+            self._host.toast_requested.emit("已选无损音频")
+        elif kind == "docs":
+            self.pill_vid.setChecked(False)
+            self.pill_img.setChecked(False)
+            self.pill_aud.setChecked(False)
+            self.pill_doc.setChecked(True)
+            self.pill_cap.setChecked(True)
+            self._host.toast_requested.emit("已选文档与字幕")
+
+    def _rebuild_recent_strip(self) -> None:
+        if not hasattr(self, "_recent_flow"):
+            return
+        while self._recent_flow.count():
+            it = self._recent_flow.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        n = len(self._recent_inputs)
+        self.recent_toggle_btn.setText(f"最近 ({n})")
+        self.recent_toggle_btn.setEnabled(n > 0)
+        fm = QFontMetrics(self.recent_toggle_btn.font())
+        for item in self._recent_inputs:
+            short = fm.elidedText(item, Qt.ElideRight, 240)
+            btn = QPushButton(short, self.recent_panel)
+            btn.setProperty("tier", "subtle")
+            btn.setFixedHeight(26)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(f"填回输入框\n{item}")
+            btn.clicked.connect(lambda _c=False, txt=item: self._refill_recent(txt))
+            self._recent_flow.addWidget(btn)
+            btn.show()
+        if n == 0 and hasattr(self, "recent_collapsible") and self.recent_collapsible.is_expanded:
+            self.recent_collapsible.set_expanded(False, animate=False)
+
+    def _refill_recent(self, text: str) -> None:
+        self.link_edit.setPlainText(text)
+        self.link_edit.setFocus()
+        self._refresh_analysis()
+
+    def _pick_netdisk_files(self) -> None:
+        if not self._pick_share_url:
+            return
+        from PySide6.QtWidgets import QDialog
+        from .share_picker_dialog import ShareFilePickerDialog
+
+        cands = list((self._host.analyse_text(self.link_edit.toPlainText()).get("candidates")) or ())
+        plat_entry = next((c.platform for c in cands if c.url == self._pick_share_url), "")
+        cookie_spec = self._host.s.cookie_spec(plat_entry) if plat_entry else None
+        pwd = self.pwd_edit.text().strip() if not self.pwd_edit.isHidden() else ""
+        dlg = ShareFilePickerDialog(
+            self._pick_share_url,
+            pwd,
+            proxy=self._host.s.proxy_for("sites"),
+            cookie_spec=cookie_spec,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.Accepted:
+            fids = dlg.selected_fids()
+            self._picked_fids = fids
+            self.pick_files_btn.setText(f"已选 {len(fids)} 个文件" if fids else "预览选文件…")
+        dlg.deleteLater()

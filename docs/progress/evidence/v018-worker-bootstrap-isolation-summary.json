@@ -1,0 +1,117 @@
+{
+  "schema": 1,
+  "diagnosis": "file-script test-worker bootstrap depended on ambient PYTHONPATH; import failed before worker/router execution",
+  "original_timing_d": {
+    "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-d",
+    "full_console": "5 failed,132 passed,1 skipped,513.83s",
+    "selected_original_modules": 13,
+    "selected_call_failed": 5,
+    "selected_call_passed": 8,
+    "selected_teardown_passed": 13,
+    "failed_nodeids": [
+      "tests/test_v018_e2e.py::test_e1_preview_targets_instagram_safely_but_wrong_identity_worker_is_refused",
+      "tests/test_v018_e2e.py::test_e2_preview_to_real_niconico_and_pinterest_downloads",
+      "tests/test_v018_e2e.py::test_e3_one_site_waits_yields_its_slot_and_keeps_cooldown_after_restart",
+      "tests/test_v018_e2e.py::test_e4_old_sites_task_promotes_and_downloads_without_moving_old_files",
+      "tests/test_v018_e2e.py::test_e7_finish_exception_marks_failure_and_next_same_platform_task_runs"
+    ],
+    "evidence_file_sha256": "9fcbd8d2e696f998331baa5034fb9d93c979645190a572bf6e2ada2f3d3a605f",
+    "original_full_trace_limit": "pytest assertion repr truncated task.logs; og_tmp teardown removed tasks.json and per-task logs; only locked library DB remnants found, no original final exception line claimed"
+  },
+  "minimal_red": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-X",
+      "utf8",
+      "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\v018_e2e_worker.py"
+    ],
+    "cwd": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab",
+    "pid": 50032,
+    "exit": 1,
+    "elapsed": 0.40599999998812564,
+    "timed_out": false,
+    "PYTHONPATH_present": false,
+    "three_profiles": {
+      "APPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-worker-bootstrap-import-red\\profile\\AppData\\Roaming",
+      "LOCALAPPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-worker-bootstrap-import-red\\profile\\AppData\\Local",
+      "USERPROFILE": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-worker-bootstrap-import-red\\profile"
+    },
+    "fontdir": "C:\\WINDOWS\\Fonts",
+    "source_unchanged": true,
+    "stderr_sha256": "2e8cf6dac675e7d1192d4785f3660ba861325ba3b0c6840d34920eb5407126b1",
+    "stderr_last_line": "ModuleNotFoundError: No module named 'omnigrab'"
+  },
+  "minimal_red_raw_trace": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-worker-bootstrap-import-red\\stderr.log",
+    "bytes": 415,
+    "sha256": "2e8cf6dac675e7d1192d4785f3660ba861325ba3b0c6840d34920eb5407126b1",
+    "complete_last_line": "ModuleNotFoundError: No module named 'omnigrab'"
+  },
+  "changes": {
+    "tests/test_v018_e2e.py": {
+      "before": "c517598a7442a7df1bd7c4c5d0922c1f88c2f0b1aea26664fe127c748e6d2dab",
+      "after": "de4c85f1af156ee6a3987a723d2b022ba063fee3418cb6f779488a880fc56236"
+    },
+    "tests/v018_e2e_worker.py": {
+      "before": "8401f098baa009e1b277dad4274304fa4d433fc9b9f248d9616523c5cc443909",
+      "after": "353059032e816504afb108683179ce145fff7afb732ecbd2a91610bd777a4233"
+    }
+  },
+  "targeted_green": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests/test_v018_e2e.py",
+      "tests/test_v018_integration_lifecycle.py",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "-n",
+      "0",
+      "--capture=sys",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-worker-bootstrap-targeted\\workers",
+      "--og-case-timeout=180",
+      "--durations=13"
+    ],
+    "pid": 66268,
+    "exit": 0,
+    "elapsed": 19.437999999994645,
+    "timed_out": false,
+    "launcher_PYTHONPATH": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab",
+    "world_clears_PYTHONPATH_and_worker_uses_I": true,
+    "launcher_profiles": {
+      "APPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-worker-bootstrap-targeted\\launcher-profile\\AppData\\Roaming",
+      "LOCALAPPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-worker-bootstrap-targeted\\launcher-profile\\AppData\\Local",
+      "USERPROFILE": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-worker-bootstrap-targeted\\launcher-profile"
+    },
+    "fontdir": "C:\\WINDOWS\\Fonts",
+    "source_unchanged": true,
+    "changed_files": [],
+    "dependencies_unchanged": true,
+    "head_unchanged": true,
+    "source_map_compact_sha256": "2013ebf9170bd7eedb38ebb528badec4eb6dc78c5d7cd722c679aa9b4939f5b3",
+    "raw_log_sha256": "1e0ab7758aeff75e24b8c296f018bf707413cafa6c6123a23566834bbf80cc57"
+  },
+  "selected": 13,
+  "all_setup_call_teardown_passed": true,
+  "session_exitstatus": 0,
+  "unconfigure": true,
+  "trace_directly_empty": true,
+  "source_files": 559,
+  "locked_dependencies": 17,
+  "head": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+  "source_before_after_identical": true,
+  "products_unchanged_relative_to_timing_d": true,
+  "raw_hashes": {
+    "pytest.log": "1e0ab7758aeff75e24b8c296f018bf707413cafa6c6123a23566834bbf80cc57",
+    "result.json": "ff5da11e04134cc036a9caa2812ed34ae07730bf551a450d6e48a3c356ec08e6",
+    "source-before.json": "700827e62d6eb5f09a37ec9c82f03c104af7132d0e8bbe2d522c5dd943c8477d",
+    "source-after.json": "0d01032b3abe8fae1a6ab17930b8420185945996f3cb4a44c40850994f941ab5",
+    "master-65076.jsonl": "949d178f33296efee32812916b56fb2687b6128b162f88a953aae9b699d266c8",
+    "master-65076.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "scope": "test bootstrap/fixture only; root will separately change validation runner after this run and restart whole release rounds; do not inherit this exact source map for the future runner change"
+}

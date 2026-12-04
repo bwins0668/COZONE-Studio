@@ -1,0 +1,25 @@
+{
+  "id": "0052-v019-offline-release-delivered",
+  "title": "0.19双变体与真实helper通过，本地标签和七文件交付完成",
+  "at": "2026-11-12T23:14:16.310704+00:00",
+  "status": "delivered_offline_functional_release_with_disclosed_limits",
+  "summary": "0.19源码标签v0.19.0指向2eed80a；full/lite从同一已审计干净归档构建，分别55.421/42.797秒exit0。实际native自检/BT64MiB/JS探针、离屏GUI启停正常，原17 frozen smoke为16P/1原联网skip（12.02秒），两实际EXE helper十种协议检查全部通过。发行ZIP与构建/current目录逐文件对应，七文件交付目录和SHA256SUMS核验完成；未安装或推送。",
+  "changes": [
+    "G2独立纯解析6690节点F/C确认11+1进程正常finish/unconfigure、12空trace、63skip与6xf原规则、596源码/17依赖/HEAD/Map一致。F仍20warnings、C4warnings，不宣称无告警。",
+    "G3独立读取ZIP与逐case证据，full172/lite138所有member SHA对应各自构建manifest；各变体EXE分别8c962a3df67df38b6695526b25b0798de2da9d5d1750fc9a7687bb41ad30b968和6bc69548ac58c13e59ed64521d9da4d07d9c544bccefcaf570e147751c7dd7fc，在nativeGUI/smoke/helper均一致，未误称两变体彼此同SHA。",
+    "构建前后及后续各阶段1048源码map相同；三阶段366项非缓存产品map前后及跨阶段相同。ZIP内部无重复/额外文件，逐项大小/流式SHA/CRC均核，不只看外层ZIP名或版本字符串。",
+    "GUI明确offscreen QPA，真实--tray→--quit及DB quick_check正常，不代表真实Windows视觉/屏幕阅读器验收。helper每变体unchecked/UNC/volume exit0、bool_generation/oversized exit2空stdout，15秒继承pipes、原句柄退出、profile文件未变且未建OmniGrab appdata；仅协议/隔离/本地卷metadata，不是原生网络无请求观测。",
+    "源码和可移植包仅新增Temp交付目录，不碰旧0.18及更早安装/快捷方式，不自动运行日常profile。原吞吐、1ms首次绘制、6known模型和0.19未重跑100轮长期浸泡等限制逐项记录。"
+  ],
+  "validation": [
+    "完整门禁F6328P62skip6xf、C293P1skip，6690精确互补；source gates206055a与release source2eed80a只文档证据差异。",
+    "Temp/og/v019-build-2eed80a-a、v019-native-gui-2eed80a-a、v019-frozen-smoke-2eed80a-a、v019-frozen-helper-2eed80a-a，原始process/pipe/JSONL/log/前后map保留。repo evidence/v019-packaging-verified-summary.json为派生摘要。",
+    "交付目录 C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.19.0-delivery-20261113；full ZIP239724330字节 SHA7d9e16c82f7cd4fb3104c2aa9b9638dd05815d048080320f11b0353a1dedbd49，lite129968174字节 SHA0e547edfa6016871f0bea13598ae3fdaebc9b20f79f7159a559f19a727643240。",
+    "源ZIP SHA1a2e0c70f8eeddbdc51d6803572d4658e27a2499aa94f1c0b7f2a6141d36bd2b；release-manifest SHAce8ca224ff1b0cc201bcde7a09cc0da4ae48063fc1424ab35897b798424c0f1e。七文件含两包、源ZIP、source-manifest、release-manifest、delivery-receipt及SHA256SUMS；原始规范在Temp，repo JSON为语义相同派生。"
+  ],
+  "remaining": [
+    "将本次交付记录commit后创建并verify本地git bundle，另存checkpoint绑定bundle/head/tag/manifest，下一事件记录实际bundle值。",
+    "启动0.20固定范围队列控制、受理与停稳分离、批次平台和可停止长重试、真实本次总结与长尾可达；接口和唯一文件owner先明确，不把0.19已有功能重复计入。",
+    "最终0.30目标继续active；0.21/22/25具体只读计划已存，但尚未实施。每轮实质流程、审计修复、测试和交接后再推进。"
+  ]
+}

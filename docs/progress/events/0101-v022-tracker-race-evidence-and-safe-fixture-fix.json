@@ -1,0 +1,28 @@
+{
+  "id": "0101-v022-tracker-race-evidence-and-safe-fixture-fix",
+  "title": "0.22真实HTTP并发缺陷两反例先红后修，旧BT观察/标准回归通过，历史超时原因不追认",
+  "at": "2026-11-13T08:50:16.216086+00:00",
+  "status": "v022_tracker_fixture_fixed_final3_complete_rerun_required",
+  "summary": "被动观察原T7和原BT模块均通过，记录实际正确seed端口；独立HTTP屏障两支证实MiniTracker活dict迭代异常，永久2例真红后只用小锁和tuple快照修fixture。标准无observer新2+原BT3共5通过。原T-a metadata超时因果仍未知，保持失败证据并重新冻结完整验收。",
+  "changes": [
+    "新增永久tests/test_v022_tracker_integrity.py两真实HTTP并发回归，原B暂停→C200→B释放顺序、普通response oracle保留；不要求B必须反映C后发注册。",
+    "只改tests/bt_local.py MiniTracker小锁内counter/registry/tuple快照，编码/bencode/socket在锁外。没有修改BT生产源码、原T7、payload大小、60秒时限、优先级/目录或旧断言。",
+    "外部observer20ab499...和launcher2ea9f56...只读记录原T7实际请求/响应与seed状态，原测试返回保持；原始pytest outcome与观察有效性分开，不插peer、不催announce、不额外popalerts。",
+    "producer/collector只预声明第10新模块归timing，原9政策、旧7085pin、schema3和全部守卫保持；需新收集额外保留final2原7171及原分区。"
+  ],
+  "validation": [
+    "v022-tracker-race-red-01：同脚本8753c7...两vector ordinary oracle均F、真实server RuntimeError dictionary changed size during iteration+B RemoteDisconnected空body；guards/runner_error/cleanup均无异常，源655/HEAD/17deps稳定，无native BT。",
+    "v022-bt-t7-observed-baseline-01：原T7 call15.011s通过，outer18.562，26events/10HTTP响应均200，X/Y拿正确seed端口，8MB+2MB完成；原测试SHA与.21完全同。",
+    "v022-bt-module-observed-baseline-02：原BT模块3P，T7call14.343s，outer34.375；observation完整有效且无错误/active请求，源656/HEAD/17deps/两脚本稳定。",
+    "v022-tracker-regression-red-02：新2普通回归2F1.42s，实际B缺response，原precondition/cleanup正常；修后新测试字节SHA136bcbdc7530afaecf2513829d0d325bcf1bfa5df943e00aaadbaac3cd4b313a未改。",
+    "v022-tracker-race-green-03：同外部脚本两vector全P且无server异常；独立核rawbody/hash/有效compact/ownthreads均已结束，oracle未变。完整source map红绿共3路径变更，不说只有单路径；HTTP执行链只有fixture改变。",
+    "v022-tracker-integrity-original-bt-green-04：无observer标准pytest5P33.74s（外层34.25s），source/head/deps稳定；Ruff通过。",
+    "clock细耗时0为GetTickCount64 15.625ms粒度，不是零扰动；Root及架构组独立读取系统clock元数据，未修改测试clock。"
+  ],
+  "remaining": [
+    "当前656文件新候选需提交/正式final3三收集；旧.21全部7085、final1全部7167、final2全部7171及原分区均必须保留，新仅2 tracker timing。",
+    "完整functional/timing从同新HEAD/map重跑，普通最终阶段不插observer；旧F-b/T-a/观察对子集不拼接当最终门禁。",
+    "原T-a metadata失败具体原因仍未证明；保留为已披露调查项，在实际后续完整BT/生命周期和.29soak继续核验，不写成已定位生产修复。",
+    "完整门禁真过后再归档/双构建/冻结协议/ZIP本地交付及bundle，继续.23至.30，不改变原隐私、安装、账号、平台或性能开放项约束。"
+  ]
+}

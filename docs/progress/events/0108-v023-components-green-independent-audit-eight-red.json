@@ -1,0 +1,23 @@
+{
+  "id": "0108-v023-components-green-independent-audit-eight-red",
+  "title": "0.23原10红与组件共69P，独立审计再复现8处数据库/缓存边界",
+  "at": "2026-11-13T09:57:10.190867+00:00",
+  "status": "v023_component_passed_audit_red_fix_and_full_ui_next",
+  "summary": "f648186组件69P3.27秒，原7个失败test函数（10参数化节点）AST未变。独立交叉审计补原范围库被替换/缺失与旧缓存、idle尾部用例，1eb9cea下8F2.75秒真实复现。尚未完成本轮整窗/完整源码/便携包验收，继续自动修复。",
+  "changes": [
+    "固定全匹配范围、原库/作品身份、事务内tag/fav/seen、query active1+latest pending、文件版本+generation预览与非破坏核对助手已整合；新范围窗口进入整理菜单。",
+    "组件覆盖69项（纯core47、原10红、query新6、preview新6），真实触发器/commit失败/取消/锁/重用ID/不同库、线程/图片案例通过。",
+    "独立G3发现身份验证晚于_conn：原库缺失后三API创建新库，rawSQLite DELETE替代库后三API头01/01变02/02且字节漂移；原表内容比对测试遗漏该副作用。",
+    "独立G1发现旧JPEG没有完整SourceVersion时仍按size/mtime命中，新真实来源绑定旧红像素；默认每32处理维护时仅1次生成后的idle尾部永不收敛。两例实际红，未用fake结果。"
+  ],
+  "validation": [
+    "69P与8F都正常完整结束、每节点setup/call/teardown各一次、session退出0/1对应、unconfigure和空trace；源/HEAD/17依赖前后不变。原件路径、完整节点、原testSHA/map/SHA在evidence/v023-component-and-audit-evidence.json。",
+    "首次内联AST命令因shell引号转义失败未执行，随后改用外部独立v023-check-original-oracles.py实际校验157文件AST及7原失败函数AST一致，再运行69项测试。没有把工具调用失败算成产品失败或静态通过。",
+    "新audit8失败断言保原候选；只授权G1修core pre-_conn身份检查、G3修不完整缓存与idle尾部维护，Root继续整窗流程和start实际执行后故障所有权回归。"
+  ],
+  "remaining": [
+    "G1/G3最小修后冻结重跑8原红及组件回归；数据库前置检查保事务内最终核验，不声称原子防止任意跨进程文件替换竞态。",
+    "完成超过页固定范围、真实SQL失败/取消/commit后取消、关闭迟回、缺失核对/修复预览/重启metadata的整窗流程；G2准备真实worker.start启动后故障候选。",
+    "之后独立审计、两主题100%/150%短窗、完整同源门禁与归档双构建/冻结/ZIP交付；原所有TAIL/舍入/性能/历史T7及真实平台/账号/Explorer限制不变。"
+  ]
+}

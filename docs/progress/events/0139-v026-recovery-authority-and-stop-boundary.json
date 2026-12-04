@@ -1,0 +1,20 @@
+{
+  "id": "0139-v026-recovery-authority-and-stop-boundary",
+  "title": "归档最终证据与交接，明确十二件恢复断点和停止边界",
+  "at": "2026-11-14T18:10:24.995192+09:00",
+  "status": "文档后置提交；断点是否验证完成以持久checkpoint.json为准",
+  "summary": "本交接提交冻结所有最终原件和稳定独立joint副本。随后checkpoint工具将绑定本提交、全部refs及managed worktree HEAD aliases，创建并读回桌面12件断点。为避免自引用，本提交不编造未来bundle SHA或声称尚未运行的restore成功。",
+  "changes": [
+    "最终源码tag仍2460f75，后置提交仅文档/原始证据，产品及原验收字节不变。",
+    "完整最终验证代码和metadata-only request/reply/marker/原process/raw日志按SHA随Git保存；原绝对路径不改写，存档index提供恢复映射。",
+    "断点包括repository.bundle、checkpoint.json、delivery下8件、README-恢复说明.txt和SHA256SUMS.txt，共12文件；不会包含完整SDK/venv或日常用户配置。",
+    "当前范围在v0.26结束，历史v0.30/v0.38目标不再自动执行；v0.25整轮回归仍按旧用户明确排除，不将其改为通过。"
+  ],
+  "validation": [
+    "稳定archived joint路径 docs/handoff/2026-11-14-v026-final/reports/independent-joint-final.json，原SHA 90fe0ec0af05791b35142ec67fa7c2b454fb6bb48398c318a9c465ee1afcd6fd；checkpoint将与本提交实际Gitblob逐字节绑定。",
+    "恢复断点目标 C:/Users/lvgua/OneDrive/Desktop/OmniGrab 开发断点/v0.26.0；权威为该目录实际checkpoint.json及SHA256SUMS.txt。"
+  ],
+  "remaining": [
+    "执行已准备且选定12704469的checkpoint-v2 create，要求fresh clone/fsck/refs/rawfiles/12file副本验证真实通过；完成后停止，不开始下一版本。"
+  ]
+}

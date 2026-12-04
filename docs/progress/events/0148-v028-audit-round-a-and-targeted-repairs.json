@@ -1,0 +1,25 @@
+{
+  "id": "0148-v028-audit-round-a-and-targeted-repairs",
+  "title": "0.28首轮3190项通过后独审发现边界，保留原证据并修复",
+  "at": "2026-11-15T02:16:14.9590744+09:00",
+  "status": "A候选已阻断；两个生产修复已合入，等待B实际验收和成品重建",
+  "summary": "A冻结源ebde0336的源码1177P及保留回归2013P集合交集0，共3190唯一parent，未宣称全历史测试。随后独立审计实际发现取消覆盖cleanup异常P1，视觉实际发现电子书默认viewport页脚belowfold；A不发布、不重标为B，现已合入经实测和独审的两个最小修复。桌面仍保持已交付0.27。",
+  "changes": [
+    "MediaDirect before_publish取消不再覆盖cleanup_uncertain原异常，保其owner/精确stage/cause，普通取消仍清理自身temp；only media_direct和新priority tests。",
+    "电子书4个长标签改为单行明确省略的PlainText，全文保text/tooltip/a11y及内部滚动详情；解决ScrollArea height-for-width撑长，不减字号、不强滚、不删格式行、不改授权或确认保护。",
+    "稳定ID格式核验器旧预期仍含title导致A冻结资源音乐项严格拒；另版本仅按固定kind/provider/item/option独推basename，旧reader/失败raw保持原样。",
+    "来源两个配置仅6符号映射needs_config，Zlib登录样本needs_auth，实际只PDF/EPUB及严格FLAC/PCM完整无损验证范围不扩大；不触真实账号/用户数据/系统代理/依赖。"
+  ],
+  "validation": [
+    "RootA源码1177P0skip/Job0，result SHA6a1c6bbc0308e5f33a501df13bf86e6d74cd92b612ef58522fec9236ed75e499；保留2013P0skip/Job0，SHA43d63f14689b58c975dc1c496c7829d237971895338ececdb85d91ae32374d13。原HEADebde保持。",
+    "A实际full/lite构建成功，SHA001386605f34bd6d424ee595354d574c84008a84b0a5822c4a1eb08b4277f18a；冻结启动18P+原公网1skip。资源前13case通过、第14因reader旧命名预期失败，未称30通过。无Desktopapply。",
+    "P1原冻结安全报告d7218ceab9628bd814d8174ab4ec13d7ce6fe9b233e86e61746d5b421da352e1保留；owner实际RED1复现后GREEN136P0skip/335process→0，报告SHA813abf33fc7b8492edda1032353ea6ee50100b83682068322e7636c33065ff35。独立闭合f36966b863284d9a242a1218a7f8368b1ce70d0cba88c46b5fe77e010df687d4，Root文件rawSHA与已审cfd36517...一致。",
+    "首次15图+1scroll实拍全部保留原failed；09/14页脚默认被外scroll裁出，1280实际scrollmax74可恢复，不冒default通过。修复组件真实完整Main明暗1280/720及DPR1/1.5共8图，44P+4重复DPR case；外scroll0/0、原字号10pt、footer全visible、两表各可选行。独审29ae851043d95bc79502dacd88f1e2acce3ab6eab978e6a6e12b32e1a38854d5。",
+    "修复相对A仅2个生产file和2个tests；源码/成品将在B实际新HEAD验证，不用A EXE发布，不因标签重跑无关NativeC。"
+  ],
+  "remaining": [
+    "新B冻结后实际source v2、必要受影响legacy/GUI全链、电子书受影响页面after及合成motion真证据，最终安全Root byte绑定。",
+    "新目录full/lite B构建、19启动和30资源/聚合真实EXE逐case/新进程physical verify全部通过，再生成6角色actualacceptance与preflight。",
+    "review后本地程序、双COM links、便携ZIP/SHA/说明/native附件、全部元数据raw与详细交接、实际完整Gitblob恢复回执；有效后停0.28。"
+  ]
+}

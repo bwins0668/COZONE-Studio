@@ -1,0 +1,25 @@
+{
+  "id": "0100-v022-complete-functional-pass-timing-bt-failure",
+  "title": "0.22新同源功能完整通过，时序正常收尾493通过1旧BT失败，保留阻断并做观察诊断",
+  "at": "2026-11-13T08:29:09.151156+00:00",
+  "status": "v022_functional_passed_timing_failed_bt_metadata_diagnosis_required",
+  "summary": "d0f18bd功能F-b 6612P62skip2TAIL通过；T-a495节点正常收尾493P1F1skip，唯一旧BT T7在60秒未取得metadata进度。新86用例在各自分区通过，但完整门禁不能称通过、不能联合交付。原断言/路线/时限不改，先补真实tracker/peer证据。",
+  "changes": [
+    "当前源码/测试/工具/HEAD保持d0f18bd、655map不变；只准备Temp外部被动observer和诊断launcher，准备不是实际诊断通过。",
+    "两路审查确认T7经真实本地HTTP tracker，不是direct-peer连接，seeder准备仅证明port/is_seeding和announce计数，不证明worker拿到peer/metadata握手。不能把未知定性偶发或环境问题。",
+    "BT test/fixture/engine/session/storage/meta/scheduler/settings/main等11关键文件与.21冻结原始SHA完全相同；没有已证实.22直接影响链，仍不能排除间接状态污染。",
+    "MiniTracker未发现明确infohash/compact字节错误；无锁dict多handler迭代和announces提前计数是独立静态候选，原raw无证据，不能当作T7根因。"
+  ],
+  "validation": [
+    "v022-functional-b：6612P62skip2TAIL20warnings235.99s，外层236.5s，11进程逐节点/正常终结/空trace/source/deps/旧skipID独立核对通过。",
+    "v022-timing-a：493P1F1skip6676deselected4warnings1051.94s，外层1052.422s，exit1但未超时，源HEAD依赖稳定。495全阶段完整、normal configure/finish/unconfigure/emptytrace已只读核；报告SHA160cb7d80c4baf3f770afe093a040c2bab9275e81d8c7dd03244448a1b6acbe2。",
+    "唯一call F：tests/test_v014_e2e_bt.py::test_t7_a_started_torrent_keeps_its_folder_a_queued_one_follows_the_new_one；60.381s时x仍running/正在获取种子信息xx，test485行2MB门槛未到，后续改目录断言尚未执行；teardown正常2.446s。",
+    "同阶段T1磁力metadata9.109s、T2及其余BT停止/恢复/退出/删除分支通过；.21同T7曾13.856s通过。这些只支持缩小诊断范围，不能证明根因或免除失败。",
+    "本轮新增14F+72T各自case通过，T最后也正常收尾；仍有原BT真实失败，因此没有运行未来联合main宣称绿，也未开始归档/构建/交付。"
+  ],
+  "remaining": [
+    "原T7与整BT模块有计划观察性诊断：实际HTTP announce/响应compact bytes及write成功、seed port/metadata/peer状态、TaskState logs；不加direct peer、不force announce、不改60s/8MB/2MB原oracle。",
+    "若查明生产或fixture缺陷先保红证据再修，不以无解释重试当修复；任何源码变更须重新冻结/收集/同源完整复跑。",
+    "只有完整两阶段真正正常通过后才严格联合报告、归档、双构建、冻结协议和ZIP本地交付；之后bundle断点继续.23至.30，保持全部原约束与开放项。"
+  ]
+}

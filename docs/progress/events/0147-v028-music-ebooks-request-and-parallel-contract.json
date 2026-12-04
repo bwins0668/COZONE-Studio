@@ -1,0 +1,24 @@
+{
+  "id": "0147-v028-music-ebooks-request-and-parallel-contract",
+  "title": "按新请求启动0.28音乐聚合与电子书大模块",
+  "at": "2026-11-15T01:08:47.2522092+09:00",
+  "status": "研究与接口冻结完成，独立模块并行实现/验收中",
+  "summary": "0.27已完成全部本地交付与实际完整恢复，用户新请求授权下一版音乐与电子书模块，明确先接可验证公开源并导入来源配置。0.28只做本次新需求与交付，不恢复历史路线；所有真实账号和日常资料边界不变。",
+  "changes": [
+    "新codex/v028-music-ebooks-20261115分支与版本0.28.0，原v0.27.0源tag427/交接1eb/完整回执55e9全部保持。",
+    "独立工作区惰性追加music/ebooks，保旧capture/resources/downloads和Alt1-3；共享有界冻结DTO、质量模型、来源registry/预览/确认/持久化、并发有界controller、provider与原sites/单Scheduler匿名传输管线。",
+    "用户音源主/备URL实际HTTP200但均只有相同6来源和callback符号，没有服务endpoint；只识别为needs_config，不eval第三方脚本、不伪接通。",
+    "青听官方v1.4.0 APK通过发布SHA静态REA核验，未运行或安装；桥接接口/质量标签不代表搜索服务实现或实际无损。",
+    "Z-Lib用户mx域名实跨id，匿名HTTPS canonical搜索可读书目，但样本详情下载按钮是login；adapter保needs_auth、身份未独立确认，不登录或拿页面URL当文件。"
+  ],
+  "validation": [
+    "AudioQuality独立78P、四DTO65P，原profile/16锁/进程Job保护保留；版本源码0.28，部分工具名原v027前缀仅组件运行标识，未冒成品通过。",
+    "Commons官方匿名FLAC元数据原件已实证，IA TLS失败保留不禁校验；SE公共最新15与Patron OPDS401分开，PG客户端contact及逐页要求如实建模。",
+    "各owner在BASE独立sparse worktree提交自己文件；ROOT只接原始owned commits，相关独审和源码报告逐个保留。未构建或交付0.28，不假报通过。"
+  ],
+  "remaining": [
+    "完成并集成所有providers、controller、两页面、导航/MainWindow、来源导入、稳定调度去重、实际下载前无损/EPUB校验。",
+    "真实GUI→provider→明确确认→Scheduler/CLI/匿名传输→自制FLAC24与EPUB/PDF字节及完整解码证据；负例与取消/旧结果/权限保持。",
+    "实际full/lite构建与30个冻结资源/聚合case、独立审计修复、本地links/便携四件、详尽后置交接/元数据原始归档及真实恢复断点。"
+  ]
+}

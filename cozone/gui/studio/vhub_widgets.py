@@ -1,0 +1,2610 @@
+"""Reusable UI primitives for the 聚合视频 (vhub) portal section (v0.95).
+
+Components:
+* :class:`VhubSourceBar` — single-row horizontal scrollable active source bar
+  with spring-driven active capsule, smooth wheel horizontal scroll, subtle
+  overflow edge fades, latency badges, and pinned 「源管理」 trigger.
+* :class:`VhubSourceDrawer` — source management dialog (enable/disable toggles,
+  concurrent off-thread latency probe, collapsible archived legacy section with
+  revival binding, and custom MacCMS VOD JSON / public web URL form).
+* :class:`VhubCardModel`, :class:`VhubCardDelegate`, :class:`VhubCardView` —
+  responsive 16:9 HiDPI supersampled anti-burr video card wall with 150ms cover
+  fade-in, hover micro-lift + hairline glow, bottom scrim/duration/badge pills,
+  QTextLayout 2-line titles, and in-place cancellable stream resolving state.
+* :class:`VhubGridSkeleton` — 16:9 loading grid skeleton bound to FrameClock
+  strictly while visible (0% idle CPU when hidden or settled).
+
+Zero top-level QtWebEngine imports — 100% Lite-safe.
+"""
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+import math
+import os
+import time
+from typing import Any
+import weakref
+
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QEvent,
+    QModelIndex,
+    QObject,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QFontMetricsF,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QTextLayout,
+    QTextOption,
+    QWheelEvent,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListView,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..qthreads import FnWorker, disconnect_all, release
+from .motion import (
+    PhysicsSpring,
+    bind_frame_clock,
+    lerp_color,
+    motion_enabled,
+    scaled_duration,
+)
+from .theme import mono_font, studio_theme
+from .section_kit import ElidedLabel
+from .widgets import StudioCard, apply_studio_chrome
+
+# --------------------------------------------------------------------------- shared grid metrics
+
+_CARD_MIN_W = 260
+_CARD_MAX_W = 340
+_CARD_IDEAL_W = 296
+_CELL_PAD_X = 6   # 12px horizontal gutter between cards
+_CELL_PAD_TOP = 6  # includes room for -2px hover micro-lift without clipping
+_CELL_PAD_BOT = 8
+_COVER_RADIUS = 10.0
+
+#: Dwell time before muted in-place hover preview activates on a video card.
+HOVER_PREVIEW_DELAY_MS = 450
+
+_UNSET = object()
+
+
+def compute_vhub_grid_metrics(
+    viewport_width: int,
+    font_metrics: QFontMetricsF | QFontMetrics | None = None,
+) -> tuple[int, int, int, int, int, int]:
+    """Return ``(cols, card_w, cover_h, footer_h, cell_w, cell_h)`` for a 16:9 responsive grid.
+
+    Columns span the viewport evenly without ragged right gaps; ``cover_h`` is
+    strictly 16:9 and ``footer_h`` always fits 2 lines of CJK+Latin text plus
+    descent padding at 100%..200% DPI.
+    """
+    avail = max(240, int(viewport_width) - 8)
+    min_cell = _CARD_MIN_W + _CELL_PAD_X * 2
+    max_cell = _CARD_MAX_W + _CELL_PAD_X * 2
+    ideal_cell = _CARD_IDEAL_W + _CELL_PAD_X * 2
+
+    cols = max(1, int(round(avail / float(ideal_cell))))
+    while cols > 1 and (avail // cols) < min_cell:
+        cols -= 1
+    while (avail // cols) > max_cell and (avail // (cols + 1)) >= min_cell:
+        cols += 1
+
+    cell_w = max(216, avail // cols)
+    card_w = max(204, cell_w - _CELL_PAD_X * 2)
+    cover_h = max(114, int(round(card_w * 9.0 / 16.0)))
+
+    if font_metrics is not None:
+        line_h = float(font_metrics.lineSpacing())
+        descent = float(font_metrics.descent())
+        footer_h = max(56, int(math.ceil(line_h * 2.0 + descent + 18.0)))
+    else:
+        footer_h = 58
+
+    card_h = cover_h + footer_h
+    cell_h = card_h + _CELL_PAD_TOP + _CELL_PAD_BOT
+    return cols, card_w, cover_h, footer_h, cell_w, cell_h
+
+
+def _is_archived_entry(entry: Any) -> bool:
+    kind = str(getattr(entry, "kind", "") or "").strip().lower()
+    return kind in ("archived", "archived_legacy", "legacy", "off")
+
+
+def _is_custom_entry(entry: Any) -> bool:
+    kind = str(getattr(entry, "kind", "") or "").strip().lower()
+    key = str(getattr(entry, "key", "") or "").strip().lower()
+    return kind.startswith("custom") or key.startswith("custom_")
+
+
+def _kind_badge_label(entry: Any) -> str:
+    kind = str(getattr(entry, "kind", "") or "").strip().lower()
+    if _is_custom_entry(entry):
+        return "自定义 JSON" if ("maccms" in kind or "json" in kind or "vod" in kind) else "自定义网页"
+    if "maccms" in kind or "json" in kind or "vod" in kind:
+        return "直连 JSON"
+    if getattr(entry, "requires_webengine", False) or "webengine" in kind:
+        return "动态页"
+    if _is_archived_entry(entry):
+        return "归档"
+    return "直连网页"
+
+
+def _latency_color(ok: bool, ms: int | None) -> QColor:
+    if not ok or ms is None or ms < 0:
+        return studio_theme.color("err")
+    if ms < 400:
+        return studio_theme.color("subtle")
+    if ms < 2500:
+        return QColor("#d9a24c" if studio_theme.is_dark else "#b45309")
+    return studio_theme.color("muted")
+
+
+def _latency_role(ok: bool, ms: int | None) -> str:
+    if not ok or ms is None or ms < 0:
+        return "err"
+    if ms < 400:
+        return "ok"
+    if ms < 2500:
+        return "warn"
+    return "muted"
+
+
+# --------------------------------------------------------------------------- VhubSourceBar
+
+
+class _SourcePillButton(QPushButton):
+    """Uniform 32px pill button painted cleanly over VhubSourceBar's gliding active capsule."""
+
+    PILL_HEIGHT = 32
+    PAD_X = 13
+
+    def __init__(self, key: str, title: str, parent: QWidget | None = None):
+        super().__init__(title, parent)
+        self.source_key = key
+        self._latency_ok: bool | None = None
+        self._latency_ms: int | None = None
+        self._hovered = False
+        self.setObjectName(f"vhubSrc_{key}")
+        self.setCheckable(True)
+        self.setAutoDefault(False)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(self.PILL_HEIGHT)
+        self.setAccessibleName(title)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setStyleSheet("QPushButton { background: transparent; border: none; padding: 0px; }")
+
+    def set_latency(self, ok: bool, ms: int | None) -> None:
+        self._latency_ok = bool(ok)
+        self._latency_ms = int(ms) if (ok and ms is not None and ms >= 0) else None
+        self.updateGeometry()
+        self.update()
+
+    def _latency_text(self) -> str:
+        if self._latency_ok is None:
+            return ""
+        if self._latency_ok and self._latency_ms is not None:
+            return f"{self._latency_ms}ms"
+        return "超时"
+
+    def preferred_width(self) -> int:
+        f = QFont(self.font())
+        f.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetricsF(f)
+        tw = math.ceil(fm.horizontalAdvance(self.text()))
+        extra = 0
+        lat = self._latency_text()
+        if lat:
+            mf = mono_font(7.8, bold=True)
+            mfm = QFontMetricsF(mf)
+            extra = 6 + 6 + 4 + math.ceil(mfm.horizontalAdvance(lat))
+        return max(58, tw + self.PAD_X * 2 + extra)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(self.preferred_width(), self.PILL_HEIGHT)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing, True)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        checked = self.isChecked()
+
+        if not checked and self._hovered:
+            hov = studio_theme.color("hover")
+            hov.setAlpha(175 if studio_theme.is_dark else 200)
+            p.setPen(Qt.NoPen)
+            p.setBrush(hov)
+            p.drawRoundedRect(r, 8.0, 8.0)
+
+        f = QFont(self.font())
+        f.setWeight(QFont.Weight.DemiBold if checked else QFont.Weight.Medium)
+        p.setFont(f)
+        fg = studio_theme.color("text" if (checked or self._hovered) else "muted")
+        p.setPen(fg)
+
+        lat = self._latency_text()
+        if not lat:
+            p.drawText(r, Qt.AlignCenter | Qt.TextSingleLine, self.text())
+            p.end()
+            return
+
+        fm = QFontMetricsF(f)
+        mf = mono_font(7.8, bold=True)
+        mfm = QFontMetricsF(mf)
+        tw = fm.horizontalAdvance(self.text())
+        lw = mfm.horizontalAdvance(lat)
+        dot_d = 5.5
+        total_w = tw + 6.0 + dot_d + 4.0 + lw
+        x = r.left() + max(float(self.PAD_X), (r.width() - total_w) * 0.5)
+        cy = r.center().y()
+
+        title_rect = QRectF(x, r.top(), tw + 2.0, r.height())
+        p.drawText(title_rect, Qt.AlignVCenter | Qt.AlignLeft | Qt.TextSingleLine, self.text())
+
+        dot_x = x + tw + 6.0
+        dot_col = _latency_color(bool(self._latency_ok), self._latency_ms)
+        p.setPen(Qt.NoPen)
+        p.setBrush(dot_col)
+        p.drawEllipse(QRectF(dot_x, cy - dot_d * 0.5, dot_d, dot_d))
+
+        p.setFont(mf)
+        p.setPen(dot_col if not self._latency_ok else studio_theme.color("subtle"))
+        lat_rect = QRectF(dot_x + dot_d + 4.0, r.top(), lw + 4.0, r.height())
+        p.drawText(lat_rect, Qt.AlignVCenter | Qt.AlignLeft | Qt.TextSingleLine, lat)
+        p.end()
+
+
+class _EdgeFadeOverlay(QWidget):
+    """Transparent overlay painting soft horizontal edge fade masks when the source strip overflows."""
+
+    FADE_W = 28.0
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self._left_alpha = 0.0
+        self._right_alpha = 0.0
+
+    def set_fades(self, left_alpha: float, right_alpha: float) -> None:
+        la = max(0.0, min(1.0, float(left_alpha)))
+        ra = max(0.0, min(1.0, float(right_alpha)))
+        if abs(la - self._left_alpha) > 0.01 or abs(ra - self._right_alpha) > 0.01:
+            self._left_alpha = la
+            self._right_alpha = ra
+            self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        if self._left_alpha <= 0.01 and self._right_alpha <= 0.01:
+            return
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 12.0 or h <= 4.0:
+            return
+        p = QPainter(self)
+        bg = studio_theme.color("input")
+        fw = min(self.FADE_W, w * 0.25)
+
+        if self._left_alpha > 0.01:
+            g = QLinearGradient(0.0, 0.0, fw, 0.0)
+            c0 = QColor(bg)
+            c0.setAlpha(int(round(240 * self._left_alpha)))
+            c1 = QColor(bg)
+            c1.setAlpha(0)
+            g.setColorAt(0.0, c0)
+            g.setColorAt(1.0, c1)
+            p.fillRect(QRectF(1.0, 1.0, fw, max(1.0, h - 2.0)), g)
+
+        if self._right_alpha > 0.01:
+            g = QLinearGradient(w - fw, 0.0, w, 0.0)
+            c0 = QColor(bg)
+            c0.setAlpha(0)
+            c1 = QColor(bg)
+            c1.setAlpha(int(round(240 * self._right_alpha)))
+            g.setColorAt(0.0, c0)
+            g.setColorAt(1.0, c1)
+            p.fillRect(QRectF(w - fw - 1.0, 1.0, fw, max(1.0, h - 2.0)), g)
+
+        p.end()
+
+
+class _SourceStripViewport(QWidget):
+    """Scrollable single-row source pill track with PhysicsSpring active capsule and wheel scroll."""
+
+    PAD = 4
+    GAP = 4
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setFixedHeight(_SourcePillButton.PILL_HEIGHT + self.PAD * 2)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._buttons: dict[str, _SourcePillButton] = {}
+        self._order: list[str] = []
+        self._base_geoms: dict[str, tuple[int, int]] = {}  # key -> (x, w) in content coords
+        self._content_w: int = 0
+        self._current_key: str = ""
+        self._on_click_cb: Callable[[str], None] | None = None
+
+        self._cap_x = PhysicsSpring(0.0, 0.0, stiffness=420.0, damping=36.0, epsilon=0.2, vel_epsilon=1.2)
+        self._cap_w = PhysicsSpring(0.0, 0.0, stiffness=420.0, damping=36.0, epsilon=0.2, vel_epsilon=1.2)
+        self._scroll = PhysicsSpring(0.0, 0.0, stiffness=320.0, damping=34.0, epsilon=0.25, vel_epsilon=1.5)
+        self._has_capsule = False
+        self._last_ts: float | None = None
+        self._clock = bind_frame_clock(self, self._on_frame_tick)
+
+        self._fade = _EdgeFadeOverlay(self)
+        self._fade.setGeometry(self.rect())
+
+    def set_click_handler(self, cb: Callable[[str], None]) -> None:
+        self._on_click_cb = cb
+
+    def is_animating(self) -> bool:
+        return bool(self._clock._active)
+
+    def max_scroll(self) -> float:
+        return max(0.0, float(self._content_w - self.width()))
+
+    def set_items(self, items: Sequence[tuple[str, str, int | None]], current_key: str = "") -> None:
+        for btn in self._buttons.values():
+            btn.hide()
+            btn.setParent(None)
+            btn.deleteLater()
+        self._buttons.clear()
+        self._order.clear()
+        self._base_geoms.clear()
+
+        for key, title, lat_ms in items:
+            btn = _SourcePillButton(key, title, self)
+            if lat_ms is not None:
+                btn.set_latency(lat_ms >= 0, lat_ms if lat_ms >= 0 else None)
+            btn.clicked.connect(lambda _c=False, k=key: self._handle_click(k))
+            btn.show()
+            self._buttons[key] = btn
+            self._order.append(key)
+
+        self._fade.raise_()
+        self._relayout_content()
+
+        if current_key and current_key in self._buttons:
+            self._current_key = current_key
+        elif self._order:
+            self._current_key = self._order[0]
+        else:
+            self._current_key = ""
+
+        for k, btn in self._buttons.items():
+            btn.setChecked(k == self._current_key)
+
+        self._snap_capsule_to_current()
+        self._clamp_scroll(animate=False)
+        self._reposition_buttons()
+        self.update()
+
+    def _handle_click(self, key: str) -> None:
+        if callable(self._on_click_cb):
+            self._on_click_cb(key)
+
+    def _relayout_content(self) -> None:
+        x = self.PAD
+        for key in self._order:
+            btn = self._buttons[key]
+            w = btn.preferred_width()
+            self._base_geoms[key] = (x, w)
+            x += w + self.GAP
+        self._content_w = (x - self.GAP + self.PAD) if self._order else 0
+
+    def _reposition_buttons(self) -> None:
+        sx = int(round(self._scroll.position))
+        y = self.PAD
+        h = _SourcePillButton.PILL_HEIGHT
+        for key in self._order:
+            bx, bw = self._base_geoms.get(key, (self.PAD, 64))
+            self._buttons[key].setGeometry(bx - sx, y, bw, h)
+        ms = self.max_scroll()
+        if ms <= 1.0:
+            self._fade.set_fades(0.0, 0.0)
+        else:
+            left_a = min(1.0, max(0.0, self._scroll.position / 18.0))
+            right_a = min(1.0, max(0.0, (ms - self._scroll.position) / 18.0))
+            self._fade.set_fades(left_a, right_a)
+
+    def _snap_capsule_to_current(self) -> None:
+        geom = self._base_geoms.get(self._current_key)
+        if geom is None:
+            self._has_capsule = False
+            return
+        x, w = float(geom[0]), float(geom[1])
+        self._cap_x.position = self._cap_x.target = x
+        self._cap_x.velocity = 0.0
+        self._cap_x.settled = True
+        self._cap_w.position = self._cap_w.target = w
+        self._cap_w.velocity = 0.0
+        self._cap_w.settled = True
+        self._has_capsule = True
+
+    def _clamp_scroll(self, *, animate: bool = False) -> None:
+        ms = self.max_scroll()
+        target = max(0.0, min(ms, self._scroll.target))
+        if not animate or not motion_enabled(self):
+            self._scroll.position = self._scroll.target = target
+            self._scroll.velocity = 0.0
+            self._scroll.settled = True
+        else:
+            self._scroll.retarget(target)
+            self._sync_clock()
+
+    def _ensure_key_visible(self, key: str, *, animate: bool = True) -> None:
+        geom = self._base_geoms.get(key)
+        if geom is None:
+            return
+        bx, bw = float(geom[0]), float(geom[1])
+        vw = float(self.width())
+        ms = self.max_scroll()
+        if ms <= 0.5 or vw <= 40.0:
+            self._set_scroll_target(0.0, animate=animate)
+            return
+        cur = self._scroll.target
+        margin = 18.0
+        if bx - margin < cur:
+            target = max(0.0, bx - margin)
+        elif bx + bw + margin > cur + vw:
+            target = min(ms, bx + bw + margin - vw)
+        else:
+            return
+        self._set_scroll_target(target, animate=animate)
+
+    def _set_scroll_target(self, target: float, *, animate: bool = True) -> None:
+        clamped = max(0.0, min(self.max_scroll(), float(target)))
+        if not animate or not motion_enabled(self):
+            self._scroll.position = self._scroll.target = clamped
+            self._scroll.velocity = 0.0
+            self._scroll.settled = True
+            self._reposition_buttons()
+            self.update()
+            self._sync_clock()
+            return
+        self._scroll.retarget(clamped)
+        self._last_ts = None
+        self._sync_clock()
+
+    def select(self, key: str, *, animate: bool = True) -> bool:
+        if key not in self._buttons:
+            return False
+        self._current_key = key
+        for k, btn in self._buttons.items():
+            btn.setChecked(k == key)
+        geom = self._base_geoms.get(key)
+        if geom is not None:
+            tx, tw = float(geom[0]), float(geom[1])
+            if not self._has_capsule or not animate or not motion_enabled(self):
+                self._snap_capsule_to_current()
+            else:
+                feel = str(getattr(studio_theme, "motion_feel", "fluid") or "fluid").lower()
+                k_val, c_val = (420.0 * 1.45, 36.0 * 1.24) if feel == "snappy" else (420.0, 36.0)
+                self._cap_x.retarget(tx, stiffness=k_val, damping=c_val)
+                self._cap_w.retarget(tw, stiffness=k_val, damping=c_val)
+                self._last_ts = None
+        self._ensure_key_visible(key, animate=animate)
+        self._reposition_buttons()
+        self._sync_clock()
+        self.update()
+        return True
+
+    def set_latency(self, key: str, ok: bool, ms: int | None) -> None:
+        btn = self._buttons.get(key)
+        if btn is None:
+            return
+        btn.set_latency(ok, ms)
+        self._relayout_content()
+        self._snap_capsule_to_current()
+        self._clamp_scroll(animate=False)
+        self._reposition_buttons()
+        self.update()
+
+    def button_for(self, key: str) -> QPushButton | None:
+        return self._buttons.get(key)
+
+    def rect_for(self, key: str) -> QRect:
+        btn = self._buttons.get(key)
+        return btn.geometry() if btn is not None else QRect()
+
+    def _all_settled(self) -> bool:
+        return self._cap_x.settled and self._cap_w.settled and self._scroll.settled
+
+    def _sync_clock(self) -> None:
+        if self._all_settled() or not self.isVisible() or not motion_enabled(self):
+            self._clock.set_active(False)
+        else:
+            self._clock.set_active(True)
+
+    def _on_frame_tick(self, now: float) -> None:
+        if not self.isVisible():
+            self._clock.set_active(False)
+            return
+        dt = (1.0 / 60.0) if self._last_ts is None else max(1.0 / 240.0, min(0.05, now - self._last_ts))
+        self._last_ts = now
+        self._cap_x.step(dt)
+        self._cap_w.step(dt)
+        self._scroll.step(dt)
+        self._reposition_buttons()
+        self.update()
+        if self._all_settled():
+            self._last_ts = None
+            self._clock.set_active(False)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        ms = self.max_scroll()
+        if ms <= 0.5:
+            event.ignore()
+            return
+        delta = event.angleDelta()
+        dy = delta.x() if abs(delta.x()) > abs(delta.y()) else delta.y()
+        if dy == 0:
+            event.ignore()
+            return
+        step = -float(dy) * 0.75
+        self._set_scroll_target(self._scroll.target + step, animate=True)
+        event.accept()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._fade.setGeometry(self.rect())
+        self._clamp_scroll(animate=False)
+        self._reposition_buttons()
+        self.update()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._snap_capsule_to_current()
+        self._clamp_scroll(animate=False)
+        self._clock.set_active(False)
+        super().hideEvent(event)
+
+    def shutdown(self) -> None:
+        self._clock.close()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform, True)
+        track_r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        track_edge = QColor(255, 255, 255, 18) if studio_theme.is_dark else QColor(9, 9, 11, 18)
+        p.setBrush(studio_theme.color("input"))
+        p.setPen(QPen(track_edge, 1.0))
+        p.drawRoundedRect(track_r, 10.0, 10.0)
+
+        if self._has_capsule and self._cap_w.position > 4.0:
+            clip = QPainterPath()
+            clip.addRoundedRect(track_r.adjusted(1.0, 1.0, -1.0, -1.0), 9.0, 9.0)
+            p.setClipPath(clip)
+            cap_x = self._cap_x.position - self._scroll.position
+            cap_r = QRectF(cap_x, float(self.PAD), self._cap_w.position, float(_SourcePillButton.PILL_HEIGHT)).adjusted(
+                0.5, 0.5, -0.5, -0.5
+            )
+            fill = studio_theme.color("card2" if studio_theme.is_dark else "card")
+            edge = QColor(244, 244, 246, 24) if studio_theme.is_dark else QColor(24, 24, 27, 16)
+            p.setBrush(fill)
+            p.setPen(QPen(edge, 1.0))
+            p.drawRoundedRect(cap_r, 8.0, 8.0)
+
+        p.end()
+
+
+class VhubSourceBar(QWidget):
+    """Single-row active source selector strip with smooth scroll, gliding capsule & 「源管理」 trigger."""
+
+    source_selected = Signal(str)
+    manage_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("vhubSourceBar")
+        self.setFixedHeight(42)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 1, 0, 1)
+        lay.setSpacing(8)
+
+        self._strip = _SourceStripViewport(self)
+        self._strip.set_click_handler(self._on_pill_clicked)
+        lay.addWidget(self._strip, 1)
+
+        self.manage_button = QPushButton("源管理", self)
+        self.manage_button.setObjectName("vhubSourceManageBtn")
+        self.manage_button.setProperty("tier", "subtle")
+        self.manage_button.setCursor(Qt.PointingHandCursor)
+        self.manage_button.setAutoDefault(False)
+        self.manage_button.setFixedHeight(32)
+        self.manage_button.setIconSize(QSize(14, 14))
+        self.manage_button.setToolTip("管理视频源与测速")
+        self.manage_button.setAccessibleName("视频源管理")
+        self.manage_button.clicked.connect(self.manage_requested)
+        lay.addWidget(self.manage_button, 0, Qt.AlignVCenter)
+
+        self._bind_theme()
+        self._restyle()
+
+    def _bind_theme(self) -> None:
+        ref = weakref.ref(self)
+        bound = [True]
+
+        def _unbind(*_args) -> None:
+            if not bound[0]:
+                return
+            bound[0] = False
+            try:
+                studio_theme.theme_changed.disconnect(_on_theme)
+            except (RuntimeError, TypeError):
+                pass
+
+        def _on_theme(_name: str = "") -> None:
+            w = ref()
+            if w is None:
+                _unbind()
+                return
+            try:
+                _ = w.objectName()
+                w._restyle()
+            except RuntimeError:
+                _unbind()
+
+        studio_theme.theme_changed.connect(_on_theme)
+        try:
+            self.destroyed.connect(_unbind)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+    def _restyle(self) -> None:
+        self.manage_button.setIcon(studio_theme.icon("sliders", "muted", 14))
+        self._strip.update()
+
+    def _on_pill_clicked(self, key: str) -> None:
+        self.select(key, emit=True, animate=True)
+
+    def set_sources(self, sources: Sequence[Any], current_key: str = "") -> None:
+        """Populate strictly with active enabled sources (zero dead/archived chips)."""
+        items: list[tuple[str, str, int | None]] = []
+        for entry in sources or ():
+            if _is_archived_entry(entry) or not getattr(entry, "enabled", True):
+                continue
+            key = str(getattr(entry, "key", "") or "").strip()
+            title = str(getattr(entry, "title", "") or key).strip()
+            if not key:
+                continue
+            lat = getattr(entry, "latency_ms", None)
+            items.append((key, title, int(lat) if isinstance(lat, (int, float)) else None))
+        self._strip.set_items(items, current_key=current_key)
+
+    def source_keys(self) -> list[str]:
+        return list(self._strip._order)
+
+    def current_key(self) -> str:
+        return self._strip._current_key
+
+    def select(self, key: str, *, emit: bool = False, animate: bool = True) -> bool:
+        prev = self._strip._current_key
+        ok = self._strip.select(key, animate=animate)
+        if ok and emit and key != prev:
+            self.source_selected.emit(key)
+        return ok
+
+    def button_for(self, key: str) -> QPushButton | None:
+        return self._strip.button_for(key)
+
+    def rect_for(self, key: str) -> QRect:
+        r = self._strip.rect_for(key)
+        if r.isEmpty():
+            return QRect()
+        tl = self._strip.mapTo(self, r.topLeft())
+        return QRect(tl, r.size())
+
+    def set_latency(
+        self,
+        key: str,
+        ok: bool | int | float | None,
+        ms: int | float | None | object = _UNSET,
+    ) -> None:
+        if ms is _UNSET:
+            if isinstance(ok, bool):
+                self._strip.set_latency(key, ok, None)
+            elif isinstance(ok, (int, float)):
+                val = int(round(ok))
+                self._strip.set_latency(key, val >= 0, val if val >= 0 else None)
+            else:
+                self._strip.set_latency(key, False, None)
+            return
+        self._strip.set_latency(key, bool(ok), int(round(ms)) if isinstance(ms, (int, float)) else None)
+
+    def is_animating(self) -> bool:
+        return self._strip.is_animating()
+
+    def shutdown(self) -> None:
+        self._strip.shutdown()
+
+
+# --------------------------------------------------------------------------- VhubSourceDrawer
+
+
+def _default_registry_ops() -> tuple[Callable, Callable, Callable, Callable, Callable]:
+    from ...core import vhub_registry as reg
+
+    return (
+        reg.all_manageable_sources,
+        reg.set_source_enabled,
+        reg.add_custom_source,
+        reg.remove_custom_source,
+        reg.probe_source_latency,
+    )
+
+
+class VhubSourceDrawer(QDialog):
+    """Manage active/archived video sources, run concurrent latency tests, and add custom endpoints."""
+
+    sources_changed = Signal()
+    latency_updated = Signal(str, bool, object)  # key, ok, ms_or_none
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        list_sources_fn: Callable[[], list[Any]] | None = None,
+        set_enabled_fn: Callable[[str, bool], Any] | None = None,
+        add_custom_fn: Callable[..., Any] | None = None,
+        remove_custom_fn: Callable[[str], Any] | None = None,
+        probe_fn: Callable[[str], tuple[bool, int, str]] | None = None,
+        webengine_ok: bool | None = None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("vhubSourceDrawer")
+        self.setWindowTitle("视频源管理")
+        self.setMinimumSize(640, 500)
+        self.resize(700, 560)
+        apply_studio_chrome(self, animate=True)
+
+        if any(fn is None for fn in (list_sources_fn, set_enabled_fn, add_custom_fn, remove_custom_fn, probe_fn)):
+            d_list, d_set, d_add, d_rem, d_probe = _default_registry_ops()
+            self._list_sources = list_sources_fn or d_list
+            self._set_enabled = set_enabled_fn or d_set
+            self._add_custom = add_custom_fn or d_add
+            self._remove_custom = remove_custom_fn or d_rem
+            self._probe_source = probe_fn or d_probe
+        else:
+            self._list_sources = list_sources_fn
+            self._set_enabled = set_enabled_fn
+            self._add_custom = add_custom_fn
+            self._remove_custom = remove_custom_fn
+            self._probe_source = probe_fn
+
+        if webengine_ok is None:
+            from .vhub_browser import webengine_available
+
+            self._webengine_ok = bool(webengine_available())
+        else:
+            self._webengine_ok = bool(webengine_ok)
+
+        self._workers: dict[str, FnWorker] = {}
+        self._latency_labels: dict[str, QLabel] = {}
+        self._probe_results: dict[str, tuple[bool, int, str]] = {}
+        self._archived_toggle_btn: QPushButton | None = None
+        self._archived_expanded = False
+        self._revive_key: str | None = None
+        self._shut = False
+        self._unbind_theme: Callable[[], None] | None = None
+
+        self._build_ui()
+        self._bind_theme()
+        self._apply_drawer_styles()
+        self.reload()
+
+    def _bind_theme(self) -> None:
+        ref = weakref.ref(self)
+        bound = [True]
+
+        def _unbind(*_args) -> None:
+            if not bound[0]:
+                return
+            bound[0] = False
+            try:
+                studio_theme.theme_changed.disconnect(_on_theme)
+            except (RuntimeError, TypeError):
+                pass
+
+        def _on_theme(_name: str = "") -> None:
+            w = ref()
+            if w is None or w._shut:
+                _unbind()
+                return
+            try:
+                _ = w.objectName()
+                w._apply_drawer_styles()
+            except RuntimeError:
+                _unbind()
+
+        self._unbind_theme = _unbind
+        studio_theme.theme_changed.connect(_on_theme)
+        try:
+            self.destroyed.connect(_unbind)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+    def _apply_drawer_styles(self) -> None:
+        t = studio_theme.token
+        self.setStyleSheet(
+            f"QFrame#vhubSourceGroup, QFrame#vhubArchivedGroup {{"
+            f" background: {t('card')}; border: 1px solid {t('qss_border')}; border-radius: 10px; }}"
+            f"QFrame[vhubSourceRow=\"true\"] {{"
+            f" background: transparent; border: none; border-bottom: 1px solid {t('divider')}; border-radius: 0px; }}"
+            f"QFrame[vhubSourceRow=\"true\"][lastRow=\"true\"] {{ border-bottom: none; }}"
+            f"QPushButton#vhubArchivedToggleBtn {{ text-align: left; padding: 0px 6px; }}"
+            f"QLabel[role=\"ok\"] {{ color: {t('ok')}; }}"
+            f"QLabel[role=\"warn\"] {{ color: {t('warn')}; }}"
+            f"QLabel[role=\"err\"] {{ color: {t('err')}; }}"
+            f"QLabel[role=\"muted\"] {{ color: {t('muted')}; }}"
+            f"QLabel[role=\"subtle\"] {{ color: {t('subtle')}; }}"
+        )
+        self.probe_all_btn.setIcon(studio_theme.icon("gauge", "accent_fg", 14))
+        if self._archived_toggle_btn is not None:
+            try:
+                icon_name = "chevron_down" if self._archived_expanded else "chevron_right"
+                self._archived_toggle_btn.setIcon(studio_theme.icon(icon_name, "muted", 14))
+            except RuntimeError:
+                self._archived_toggle_btn = None
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        # Header
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        title_box = QVBoxLayout()
+        title_box.setContentsMargins(0, 0, 0, 0)
+        title_box.setSpacing(2)
+        title_lbl = QLabel("视频源管理", self)
+        title_lbl.setProperty("role", "title")
+        self.summary_lbl = QLabel("", self)
+        self.summary_lbl.setProperty("role", "muted")
+        title_box.addWidget(title_lbl)
+        title_box.addWidget(self.summary_lbl)
+        hdr.addLayout(title_box, 1)
+
+        self.probe_all_btn = QPushButton("全部测速", self)
+        self.probe_all_btn.setObjectName("vhubProbeAllBtn")
+        self.probe_all_btn.setProperty("tier", "primary")
+        self.probe_all_btn.setCursor(Qt.PointingHandCursor)
+        self.probe_all_btn.setIcon(studio_theme.icon("gauge", "accent_fg", 14))
+        self.probe_all_btn.setToolTip("并发测试所有源延迟")
+        self.probe_all_btn.clicked.connect(self.probe_all)
+        hdr.addWidget(self.probe_all_btn)
+        root.addLayout(hdr)
+
+        # Scrollable source list (never scroll horizontally; long URLs elide cleanly)
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._list_host = QWidget(self._scroll)
+        self._list_lay = QVBoxLayout(self._list_host)
+        self._list_lay.setContentsMargins(0, 0, 6, 4)
+        self._list_lay.setSpacing(8)
+        self._scroll.setWidget(self._list_host)
+        root.addWidget(self._scroll, 1)
+
+        # Add custom source card
+        add_card = StudioCard(self, padding=(12, 10, 12, 10), spacing=6)
+        al = add_card.body_layout()
+        self._add_title_lbl = QLabel("添加自定义源", add_card)
+        self._add_title_lbl.setProperty("role", "section")
+        add_hint = QLabel("支持 MacCMS VOD JSON (api.php/provide/vod/) 或公开网页地址", add_card)
+        add_hint.setProperty("role", "muted")
+        add_hint.setWordWrap(True)
+        al.addWidget(self._add_title_lbl)
+        al.addWidget(add_hint)
+
+        form_row = QHBoxLayout()
+        form_row.setSpacing(8)
+        self.name_edit = QLineEdit(add_card)
+        self.name_edit.setObjectName("vhubCustomNameEdit")
+        self.name_edit.setAccessibleName("自定义源名称")
+        self.name_edit.setPlaceholderText("源名称（可选）")
+        self.name_edit.setMaximumWidth(160)
+
+        self.url_edit = QLineEdit(add_card)
+        self.url_edit.setObjectName("vhubCustomUrlEdit")
+        self.url_edit.setAccessibleName("自定义源地址")
+        self.url_edit.setPlaceholderText("https://…/api.php/provide/vod/ 或公开网址")
+        self.url_edit.returnPressed.connect(self._on_add_custom)
+
+        self.add_btn = QPushButton("添加", add_card)
+        self.add_btn.setObjectName("vhubAddSourceBtn")
+        self.add_btn.setProperty("tier", "primary")
+        self.add_btn.setCursor(Qt.PointingHandCursor)
+        self.add_btn.setToolTip("校验并添加视频源")
+        self.add_btn.clicked.connect(self._on_add_custom)
+
+        form_row.addWidget(self.name_edit)
+        form_row.addWidget(self.url_edit, 1)
+        form_row.addWidget(self.add_btn)
+        al.addLayout(form_row)
+
+        self.error_lbl = QLabel("", add_card)
+        self.error_lbl.setObjectName("vhubSourceErrorLabel")
+        self.error_lbl.setTextFormat(Qt.PlainText)
+        self.error_lbl.setWordWrap(True)
+        self.error_lbl.setProperty("role", "err_strong")
+        self.error_lbl.hide()
+        al.addWidget(self.error_lbl)
+        root.addWidget(add_card)
+
+        # Footer
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        self.close_btn = QPushButton("完成", self)
+        self.close_btn.setCursor(Qt.PointingHandCursor)
+        self.close_btn.clicked.connect(self.accept)
+        foot.addWidget(self.close_btn)
+        root.addLayout(foot)
+
+    def _clear_list_layout(self) -> None:
+        self._latency_labels.clear()
+        self._archived_toggle_btn = None
+        while self._list_lay.count():
+            item = self._list_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    @staticmethod
+    def _set_label_role(lbl: QLabel, role: str) -> None:
+        if lbl.property("role") != role:
+            lbl.setProperty("role", role)
+            st = lbl.style()
+            if st is not None:
+                st.unpolish(lbl)
+                st.polish(lbl)
+
+    def reload(self) -> None:
+        self._clear_list_layout()
+        try:
+            entries = list(self._list_sources() or [])
+        except Exception as exc:  # noqa: BLE001
+            self._show_error(str(exc))
+            entries = []
+
+        active_entries = [e for e in entries if not _is_archived_entry(e)]
+        archived_entries = [e for e in entries if _is_archived_entry(e)]
+        enabled_count = sum(1 for e in active_entries if getattr(e, "enabled", False))
+        self.summary_lbl.setText(
+            f"活跃源 {len(active_entries)} 个 · 已启用 {enabled_count} 个"
+            + (f" · 归档旧模块 {len(archived_entries)} 个" if archived_entries else "")
+        )
+
+        if active_entries:
+            group = QFrame(self._list_host)
+            group.setObjectName("vhubSourceGroup")
+            glay = QVBoxLayout(group)
+            glay.setContentsMargins(0, 0, 0, 0)
+            glay.setSpacing(0)
+            last_idx = len(active_entries) - 1
+            for idx, entry in enumerate(active_entries):
+                glay.addWidget(self._build_active_row(entry, parent=group, is_last=(idx == last_idx)))
+            self._list_lay.addWidget(group)
+
+        if archived_entries:
+            toggle_btn = QPushButton(
+                f"归档旧模块（{len(archived_entries)} 个无公开入口）",
+                self._list_host,
+            )
+            toggle_btn.setObjectName("vhubArchivedToggleBtn")
+            toggle_btn.setProperty("tier", "ghost")
+            toggle_btn.setFixedHeight(32)
+            toggle_btn.setIconSize(QSize(14, 14))
+            toggle_btn.setIcon(
+                studio_theme.icon("chevron_down" if self._archived_expanded else "chevron_right", "muted", 14)
+            )
+            toggle_btn.setCursor(Qt.PointingHandCursor)
+            toggle_btn.clicked.connect(self._toggle_archived)
+            self._archived_toggle_btn = toggle_btn
+            self._list_lay.addWidget(toggle_btn)
+
+            if self._archived_expanded:
+                arch_group = QFrame(self._list_host)
+                arch_group.setObjectName("vhubArchivedGroup")
+                alay = QVBoxLayout(arch_group)
+                alay.setContentsMargins(0, 0, 0, 0)
+                alay.setSpacing(0)
+                last_arch = len(archived_entries) - 1
+                for idx, entry in enumerate(archived_entries):
+                    alay.addWidget(self._build_archived_row(entry, parent=arch_group, is_last=(idx == last_arch)))
+                self._list_lay.addWidget(arch_group)
+
+        self._list_lay.addStretch(1)
+
+    def _build_active_row(self, entry: Any, *, parent: QWidget | None = None, is_last: bool = False) -> QFrame:
+        key = str(getattr(entry, "key", ""))
+        title = str(getattr(entry, "title", "") or key)
+        url = str(getattr(entry, "entry_url", "") or "")
+        enabled = bool(getattr(entry, "enabled", True))
+        req_we = bool(getattr(entry, "requires_webengine", False))
+
+        row = QFrame(parent or self._list_host)
+        row.setObjectName(f"vhubSourceRow_{key}")
+        row.setProperty("vhubSourceRow", True)
+        row.setProperty("lastRow", bool(is_last))
+        row.setFixedHeight(40)
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(12, 4, 10, 4)
+        lay.setSpacing(8)
+
+        chk = QCheckBox(row)
+        chk.setObjectName(f"vhubToggle_{key}")
+        chk.setAccessibleName(f"启用 {title}")
+        chk.setChecked(enabled)
+        chk.toggled.connect(lambda checked, k=key: self._on_toggle(k, checked))
+        lay.addWidget(chk)
+
+        name_lbl = QLabel(title, row)
+        f_bold = QFont(name_lbl.font())
+        f_bold.setWeight(QFont.Weight.DemiBold)
+        name_lbl.setFont(f_bold)
+        lay.addWidget(name_lbl)
+
+        kind_lbl = QLabel(_kind_badge_label(entry), row)
+        kind_lbl.setObjectName("studioPlatformChip")
+        lay.addWidget(kind_lbl)
+
+        if req_we and not self._webengine_ok:
+            lite_lbl = QLabel("需完整版", row)
+            lite_lbl.setObjectName("studioPlatformChip")
+            lay.addWidget(lite_lbl)
+
+        sub_text = url or str(getattr(entry, "reason", "") or "")
+        sub_lbl = ElidedLabel(row)
+        sub_lbl.setProperty("role", "muted")
+        sub_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        sub_lbl.set_full(sub_text)
+        lay.addWidget(sub_lbl, 1)
+
+        lat_lbl = QLabel("--", row)
+        lat_lbl.setObjectName(f"vhubLatency_{key}")
+        lat_lbl.setFont(mono_font(8.5, bold=True))
+        lat_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lat_lbl.setMinimumWidth(64)
+        self._latency_labels[key] = lat_lbl
+        self._refresh_latency_label(key, getattr(entry, "latency_ms", None))
+        lay.addWidget(lat_lbl)
+
+        probe_btn = QPushButton("测速", row)
+        probe_btn.setObjectName(f"vhubProbeBtn_{key}")
+        probe_btn.setProperty("tier", "ghost")
+        probe_btn.setFixedHeight(26)
+        probe_btn.setCursor(Qt.PointingHandCursor)
+        probe_btn.setToolTip("测试该源延迟")
+        probe_btn.clicked.connect(lambda _c=False, k=key: self.probe_one(k))
+        lay.addWidget(probe_btn)
+
+        if _is_custom_entry(entry):
+            del_btn = QPushButton(row)
+            del_btn.setObjectName(f"vhubDeleteBtn_{key}")
+            del_btn.setProperty("tier", "ghost")
+            del_btn.setFixedSize(26, 26)
+            del_btn.setCursor(Qt.PointingHandCursor)
+            del_btn.setIcon(studio_theme.icon("trash", "err", 14))
+            del_btn.setToolTip("删除自定义源")
+            del_btn.setAccessibleName(f"删除 {title}")
+            del_btn.clicked.connect(lambda _c=False, k=key: self._on_remove_custom(k))
+            lay.addWidget(del_btn)
+
+        return row
+
+    def _build_archived_row(self, entry: Any, *, parent: QWidget | None = None, is_last: bool = False) -> QFrame:
+        key = str(getattr(entry, "key", ""))
+        title = str(getattr(entry, "title", "") or key)
+        reason = str(getattr(entry, "reason", "") or "无公开网页入口")
+
+        row = QFrame(parent or self._list_host)
+        row.setObjectName(f"vhubArchivedRow_{key}")
+        row.setProperty("vhubSourceRow", True)
+        row.setProperty("lastRow", bool(is_last))
+        row.setFixedHeight(40)
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(12, 4, 10, 4)
+        lay.setSpacing(10)
+
+        name_lbl = QLabel(title, row)
+        name_lbl.setProperty("role", "muted")
+        lay.addWidget(name_lbl)
+
+        reason_lbl = ElidedLabel(row)
+        reason_lbl.setProperty("role", "subtle")
+        reason_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        reason_lbl.set_full(reason)
+        lay.addWidget(reason_lbl, 1)
+
+        revive_btn = QPushButton("绑定入口", row)
+        revive_btn.setObjectName(f"vhubReviveBtn_{key}")
+        revive_btn.setProperty("tier", "ghost")
+        revive_btn.setFixedHeight(26)
+        revive_btn.setCursor(Qt.PointingHandCursor)
+        revive_btn.setToolTip("绑定公开地址以启用")
+        revive_btn.clicked.connect(lambda _c=False, k=key, t=title: self._prepare_revive(k, t))
+        lay.addWidget(revive_btn)
+        return row
+
+    def _toggle_archived(self) -> None:
+        self._archived_expanded = not self._archived_expanded
+        self.reload()
+
+    def _prepare_revive(self, key: str, title: str) -> None:
+        self._revive_key = key
+        self.name_edit.setText(title)
+        self.url_edit.setFocus()
+        self.url_edit.selectAll()
+        self._add_title_lbl.setText(f"为「{title}」绑定公开地址")
+        self._clear_error()
+
+    def _refresh_latency_label(self, key: str, default_ms: int | None = None) -> None:
+        lbl = self._latency_labels.get(key)
+        if lbl is None:
+            return
+        res = self._probe_results.get(key)
+        if res is not None:
+            ok, ms, msg = res
+            lbl.setText(f"{ms} ms" if ok else (msg[:8] or "不可达"))
+            self._set_label_role(lbl, _latency_role(ok, ms))
+            return
+        if default_ms is not None and default_ms >= 0:
+            lbl.setText(f"{int(default_ms)} ms")
+            self._set_label_role(lbl, _latency_role(True, int(default_ms)))
+        else:
+            lbl.setText("--")
+            self._set_label_role(lbl, "subtle")
+
+    def _show_error(self, text: str) -> None:
+        clean = str(text or "").strip()
+        self.error_lbl.setText(clean)
+        self.error_lbl.setVisible(bool(clean))
+
+    def _clear_error(self) -> None:
+        self.error_lbl.setText("")
+        self.error_lbl.hide()
+
+    def _on_toggle(self, key: str, checked: bool) -> None:
+        self._clear_error()
+        try:
+            self._set_enabled(key, bool(checked))
+        except Exception as exc:  # noqa: BLE001
+            self._show_error(str(exc))
+            self.reload()
+            return
+        self.sources_changed.emit()
+        self.reload()
+
+    def _on_remove_custom(self, key: str) -> None:
+        self._clear_error()
+        try:
+            self._remove_custom(key)
+        except Exception as exc:  # noqa: BLE001
+            self._show_error(str(exc))
+            return
+        self._probe_results.pop(key, None)
+        self.sources_changed.emit()
+        self.reload()
+
+    def _on_add_custom(self) -> None:
+        self._clear_error()
+        url = self.url_edit.text().strip()
+        title = self.name_edit.text().strip()
+        if not url:
+            self._show_error("请输入公开 HTTP(S) 源地址")
+            return
+        target_key = self._revive_key
+        try:
+            self._add_custom(title or url.split("//", 1)[-1].split("/", 1)[0], url, kind="auto", key=target_key)
+        except Exception as exc:  # noqa: BLE001
+            self._show_error(str(exc))
+            return
+        self._revive_key = None
+        self._add_title_lbl.setText("添加自定义源")
+        self.name_edit.clear()
+        self.url_edit.clear()
+        self.sources_changed.emit()
+        self.reload()
+
+    def probe_all(self) -> None:
+        for key in list(self._latency_labels.keys()):
+            self.probe_one(key)
+
+    def probe_one(self, key: str) -> None:
+        if self._shut or not key:
+            return
+        prev = self._workers.pop(key, None)
+        if prev is not None:
+            prev.cancel()
+            disconnect_all(prev.done)
+            release(prev)
+        lbl = self._latency_labels.get(key)
+        if lbl is not None:
+            lbl.setText("测速中…")
+            self._set_label_role(lbl, "muted")
+
+        def _work(_stop) -> tuple[bool, int, str]:
+            return self._probe_source(key)
+
+        wk = FnWorker(_work)
+        self._workers[key] = wk
+
+        def _done(result, error, k=key, worker=wk) -> None:
+            if self._shut or self._workers.get(k) is not worker:
+                return
+            self._workers.pop(k, None)
+            release(worker)
+            if error is not None or not isinstance(result, tuple) or len(result) < 2:
+                ok, ms, msg = False, -1, "不可达"
+            else:
+                ok = bool(result[0])
+                ms = int(result[1]) if result[1] is not None else -1
+                msg = str(result[2] if len(result) > 2 else "")
+            self._probe_results[k] = (ok, ms, msg)
+            self._refresh_latency_label(k)
+            self.latency_updated.emit(k, ok, ms if ok else None)
+
+        wk.done.connect(_done, Qt.QueuedConnection)
+        wk.start()
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        if self._unbind_theme is not None:
+            self._unbind_theme()
+            self._unbind_theme = None
+        for key in list(self._workers.keys()):
+            wk = self._workers.pop(key)
+            wk.cancel()
+            disconnect_all(wk.done)
+            release(wk)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        for key in list(self._workers.keys()):
+            wk = self._workers.pop(key)
+            wk.cancel()
+            disconnect_all(wk.done)
+            release(wk)
+        super().closeEvent(event)
+
+
+# --------------------------------------------------------------------------- VhubCardModel & Delegate & View
+
+
+def _center_crop_scale(image: QImage, phys_w: int, phys_h: int) -> QImage:
+    if image.isNull() or phys_w <= 0 or phys_h <= 0:
+        return image
+    scaled = image.scaled(phys_w, phys_h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    sx = max(0, (scaled.width() - phys_w) // 2)
+    sy = max(0, (scaled.height() - phys_h) // 2)
+    return scaled.copy(sx, sy, min(phys_w, scaled.width()), min(phys_h, scaled.height()))
+
+
+def _layout_two_line_title(text: str, width: float, font: QFont) -> tuple[str, ...]:
+    """Compute word/CJK-aware 2-line wrapped text strings with clean line-2 ellipsis."""
+    clean = " ".join(str(text or "").split())
+    if not clean or width <= 8.0:
+        return ()
+
+    layout = QTextLayout(clean, font)
+    opt = QTextOption()
+    opt.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+    layout.setTextOption(opt)
+    layout.beginLayout()
+    line1 = layout.createLine()
+    lines: list[str] = []
+    if line1.isValid():
+        line1.setLineWidth(width)
+        s1 = line1.textStart()
+        n1 = line1.textLength()
+        lines.append(clean[s1 : s1 + n1].rstrip())
+        rem = clean[s1 + n1 :].lstrip()
+        if rem:
+            fm = QFontMetricsF(font)
+            lines.append(fm.elidedText(rem, Qt.ElideRight, width))
+    layout.endLayout()
+    return tuple(lines[:2])
+
+
+def _paint_two_line_title(
+    painter: QPainter,
+    rect: QRectF,
+    text: str,
+    font: QFont,
+    color: QColor,
+    *,
+    cached_lines: tuple[str, ...] | None = None,
+) -> None:
+    """Draw word/CJK-aware 2-line title inside ``rect`` with clean line-2 ellipsis."""
+    if rect.width() <= 8.0 or rect.height() <= 8.0:
+        return
+    lines = cached_lines if cached_lines is not None else _layout_two_line_title(text, rect.width(), font)
+    if not lines:
+        return
+
+    fm = QFontMetricsF(font)
+    line_h = fm.lineSpacing()
+    painter.save()
+    painter.setFont(font)
+    painter.setPen(color)
+    for i, line_txt in enumerate(lines[:2]):
+        y = rect.top() + i * line_h
+        if y + fm.ascent() > rect.bottom() + 1.0:
+            break
+        painter.drawText(
+            QRectF(rect.left(), y, rect.width(), line_h + fm.descent()),
+            Qt.AlignLeft | Qt.AlignTop | Qt.TextSingleLine,
+            line_txt,
+        )
+    painter.restore()
+
+
+class VhubCardModel(QAbstractListModel):
+    """Virtualized model backing the 16:9 video card grid (covers, 150ms fade alpha, resolving state)."""
+
+    ITEM_ROLE = Qt.UserRole + 1
+    COVER_IMAGE_ROLE = Qt.UserRole + 2
+    COVER_ALPHA_ROLE = Qt.UserRole + 3
+    RESOLVING_ROLE = Qt.UserRole + 4
+    _MAX_COVERS = 256
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._items: list[Any] = []
+        self._covers: OrderedDict[str, QImage] = OrderedDict()
+        self._fade_alpha: dict[str, float] = {}
+        self._fade_start: dict[str, float] = {}
+        self._url_rows: dict[str, list[int]] = {}
+        self._resolving_url: str = ""
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
+        return 0 if parent.isValid() else len(self._items)
+
+    def data(self, index: QModelIndex, role: int = Qt.DisplayRole):  # noqa: N802
+        if not index.isValid() or not (0 <= index.row() < len(self._items)):
+            return None
+        item = self._items[index.row()]
+        if role == Qt.DisplayRole:
+            return str(getattr(item, "title", "") or getattr(item, "video_id", ""))
+        if role == Qt.ToolTipRole:
+            return str(getattr(item, "title", "") or "")
+        if role == self.ITEM_ROLE:
+            return item
+        if role == self.COVER_IMAGE_ROLE:
+            return self._covers.get(str(getattr(item, "cover_url", "") or ""))
+        if role == self.COVER_ALPHA_ROLE:
+            curl = str(getattr(item, "cover_url", "") or "")
+            return self._fade_alpha.get(curl, 1.0 if curl in self._covers else 0.0)
+        if role == self.RESOLVING_ROLE:
+            url = str(getattr(item, "url", "") or "")
+            return bool(self._resolving_url and url == self._resolving_url)
+        return None
+
+    def set_items(self, items: Sequence[Any]) -> None:
+        self.beginResetModel()
+        self._items = list(items or ())
+        self._url_rows.clear()
+        for row, it in enumerate(self._items):
+            curl = str(getattr(it, "cover_url", "") or "")
+            if curl:
+                self._url_rows.setdefault(curl, []).append(row)
+        self.endResetModel()
+
+    def append_items(self, items: Sequence[Any]) -> None:
+        new_items = list(items or ())
+        if not new_items:
+            return
+        start = len(self._items)
+        end = start + len(new_items) - 1
+        self.beginInsertRows(QModelIndex(), start, end)
+        for offset, it in enumerate(new_items):
+            row = start + offset
+            self._items.append(it)
+            curl = str(getattr(it, "cover_url", "") or "")
+            if curl:
+                self._url_rows.setdefault(curl, []).append(row)
+        self.endInsertRows()
+
+    def items(self) -> list[Any]:
+        return list(self._items)
+
+    def item_at(self, row: int) -> Any | None:
+        if 0 <= row < len(self._items):
+            return self._items[row]
+        return None
+
+    def row_for_url(self, url: str) -> int:
+        if not url:
+            return -1
+        for row, it in enumerate(self._items):
+            if str(getattr(it, "url", "") or "") == url:
+                return row
+        return -1
+
+    def cover_image(self, cover_url: str) -> QImage | None:
+        img = self._covers.get(cover_url)
+        if img is not None:
+            self._covers.move_to_end(cover_url)
+        return img
+
+    def cover_alpha(self, cover_url: str) -> float:
+        return self._fade_alpha.get(cover_url, 1.0 if cover_url in self._covers else 0.0)
+
+    def set_cover_image(self, cover_url: str, image: QImage, *, animate: bool = True) -> list[int]:
+        if not cover_url or image is None or image.isNull():
+            return []
+        already = cover_url in self._covers
+        self._covers[cover_url] = image
+        self._covers.move_to_end(cover_url)
+        while len(self._covers) > self._MAX_COVERS:
+            old_url, _old_img = self._covers.popitem(last=False)
+            self._fade_alpha.pop(old_url, None)
+            self._fade_start.pop(old_url, None)
+        if animate and not already:
+            self._fade_alpha[cover_url] = 0.0
+            self._fade_start[cover_url] = time.perf_counter()
+        else:
+            self._fade_alpha[cover_url] = 1.0
+            self._fade_start.pop(cover_url, None)
+        rows = self._url_rows.get(cover_url, [])
+        for r in rows:
+            idx = self.index(r, 0)
+            self.dataChanged.emit(idx, idx, [self.COVER_IMAGE_ROLE, self.COVER_ALPHA_ROLE])
+        return list(rows)
+
+    def clear_covers(self) -> None:
+        self._covers.clear()
+        self._fade_alpha.clear()
+        self._fade_start.clear()
+
+    def has_active_fades(self) -> bool:
+        return bool(self._fade_start)
+
+    def step_fades(self, now: float, duration_ms: int) -> bool:
+        if not self._fade_start:
+            return False
+        dur_s = max(0.0, float(duration_ms) / 1000.0)
+        done_urls: list[str] = []
+        changed_rows: set[int] = set()
+        for curl, t0 in list(self._fade_start.items()):
+            if dur_s <= 1e-4:
+                alpha = 1.0
+            else:
+                raw = max(0.0, min(1.0, (now - t0) / dur_s))
+                # Ease-out cubic for gentle arrival
+                alpha = 1.0 - (1.0 - raw) ** 3
+            self._fade_alpha[curl] = alpha
+            changed_rows.update(self._url_rows.get(curl, ()))
+            if alpha >= 0.995:
+                self._fade_alpha[curl] = 1.0
+                done_urls.append(curl)
+        for curl in done_urls:
+            self._fade_start.pop(curl, None)
+        for r in changed_rows:
+            if 0 <= r < len(self._items):
+                idx = self.index(r, 0)
+                self.dataChanged.emit(idx, idx, [self.COVER_ALPHA_ROLE])
+        return bool(self._fade_start)
+
+    def resolving_url(self) -> str:
+        return self._resolving_url
+
+    def is_resolving(self, row: int) -> bool:
+        it = self.item_at(row)
+        return bool(it is not None and self._resolving_url and str(getattr(it, "url", "")) == self._resolving_url)
+
+    def set_resolving_url(self, url: str) -> None:
+        clean = str(url or "")
+        if clean == self._resolving_url:
+            return
+        old = self._resolving_url
+        self._resolving_url = clean
+        for target in (old, clean):
+            if target:
+                r = self.row_for_url(target)
+                if r >= 0:
+                    idx = self.index(r, 0)
+                    self.dataChanged.emit(idx, idx, [self.RESOLVING_ROLE])
+
+
+class VhubCardDelegate(QStyledItemDelegate):
+    """HiDPI supersampled anti-burr 16:9 card painter with fade-in, hover lift, scrim & resolving overlay."""
+
+    _MAX_PIXMAP_CACHE = 256
+    _MAX_TITLE_CACHE = 512
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._card_w = 296
+        self._cover_h = 167
+        self._footer_h = 58
+        self._cell_w = self._card_w + _CELL_PAD_X * 2
+        self._cell_h = self._cover_h + self._footer_h + _CELL_PAD_TOP + _CELL_PAD_BOT
+        self._pixmap_cache: OrderedDict[tuple[str, int, int], QPixmap] = OrderedDict()
+        self._title_cache: OrderedDict[tuple[str, int, str, float, int], tuple[str, ...]] = OrderedDict()
+        self._hover_provider: Callable[[int], float] | None = None
+        self._resolve_phase_provider: Callable[[], float] | None = None
+        self._preview_row_provider: Callable[[], int] | None = None
+        self._site_label_provider: Callable[[Any], str] | None = None
+        self._preview_enabled: bool = False
+
+    def set_providers(
+        self,
+        *,
+        hover_provider: Callable[[int], float] | None = None,
+        resolve_phase_provider: Callable[[], float] | None = None,
+        preview_row_provider: Callable[[], int] | None = None,
+        site_label_provider: Callable[[Any], str] | None = None,
+    ) -> None:
+        if hover_provider is not None:
+            self._hover_provider = hover_provider
+        if resolve_phase_provider is not None:
+            self._resolve_phase_provider = resolve_phase_provider
+        if preview_row_provider is not None:
+            self._preview_row_provider = preview_row_provider
+        if site_label_provider is not None:
+            self._site_label_provider = site_label_provider
+
+    def set_preview_enabled(self, enabled: bool) -> None:
+        self._preview_enabled = bool(enabled)
+
+    def set_card_metrics(self, card_w: int, cover_h: int, footer_h: int, cell_w: int, cell_h: int) -> None:
+        self._card_w = int(card_w)
+        self._cover_h = int(cover_h)
+        self._footer_h = int(footer_h)
+        self._cell_w = int(cell_w)
+        self._cell_h = int(cell_h)
+
+    def clear_cache(self) -> None:
+        self._pixmap_cache.clear()
+        self._title_cache.clear()
+
+    def sizeHint(self, _option, _index) -> QSize:  # noqa: N802
+        return QSize(self._cell_w, self._cell_h)
+
+    def _cached_two_line_title(self, text: str, width: float, font: QFont) -> tuple[str, ...]:
+        width_px = int(round(width))
+        if width_px <= 8:
+            return ()
+        key = (text, width_px, font.family(), round(float(font.pointSizeF()), 1), int(font.weight()))
+        cached = self._title_cache.get(key)
+        if cached is not None:
+            self._title_cache.move_to_end(key)
+            return cached
+        lines = _layout_two_line_title(text, float(width_px), font)
+        self._title_cache[key] = lines
+        self._title_cache.move_to_end(key)
+        while len(self._title_cache) > self._MAX_TITLE_CACHE:
+            self._title_cache.popitem(last=False)
+        return lines
+
+    def _supersampled_pixmap(self, cover_url: str, image: QImage, cover_w: int, cover_h: int, dpr: float) -> QPixmap:
+        dpr_key = round(max(1.0, min(3.0, dpr)), 2)
+        phys_w = max(1, math.ceil(cover_w * dpr_key))
+        phys_h = max(1, math.ceil(cover_h * dpr_key))
+        key = (cover_url, phys_w, phys_h)
+        pm = self._pixmap_cache.get(key)
+        if pm is not None and not pm.isNull():
+            if abs(pm.devicePixelRatio() - dpr_key) > 0.005:
+                pm.setDevicePixelRatio(dpr_key)
+            self._pixmap_cache.move_to_end(key)
+            return pm
+        cropped = _center_crop_scale(image, phys_w, phys_h)
+        pm = QPixmap.fromImage(cropped)
+        pm.setDevicePixelRatio(dpr_key)
+        self._pixmap_cache[key] = pm
+        self._pixmap_cache.move_to_end(key)
+        while len(self._pixmap_cache) > self._MAX_PIXMAP_CACHE:
+            self._pixmap_cache.popitem(last=False)
+        return pm
+
+    @staticmethod
+    def _badge_palette(badge_text: str) -> tuple[QColor, QColor, QColor]:
+        """Return (bg, border, fg) using borderless dark scrim tokens (strictly zero cyan)."""
+        low = badge_text.lower()
+        scrim = QColor(10, 10, 14, 172)
+        clear = QColor(0, 0, 0, 0)
+        if any(tok in low for tok in ("字幕", "4k", "uhd", "中文")):
+            return (scrim, clear, QColor("#E7D8B9"))
+        if any(tok in low for tok in ("无码", "破解")):
+            return (scrim, clear, QColor("#F0D9B5"))
+        return (scrim, clear, QColor("#F4F4F6"))
+
+    def paint(self, painter: QPainter, option, index: QModelIndex) -> None:  # noqa: N802
+        item = index.data(VhubCardModel.ITEM_ROLE)
+        if item is None:
+            return
+
+        painter.save()
+        painter.setRenderHints(
+            QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing,
+            True,
+        )
+
+        # Compute real DPR for HiDPI anti-burr supersampling
+        dev = painter.device()
+        dpr = float(dev.devicePixelRatioF()) if (dev is not None and hasattr(dev, "devicePixelRatioF")) else 0.0
+        if dpr <= 0.0 and option.widget is not None:
+            dpr = float(option.widget.devicePixelRatioF() or 1.0)
+        dpr = max(1.0, min(3.0, dpr or 1.0))
+
+        row = index.row()
+        hover_t = float(self._hover_provider(row)) if callable(self._hover_provider) else (
+            1.0 if bool(option.state & QStyle.State_MouseOver) else 0.0
+        )
+        hover_t = max(0.0, min(1.0, hover_t))
+        resolving = bool(index.data(VhubCardModel.RESOLVING_ROLE))
+
+        cell = option.rect
+        card_left = cell.left() + _CELL_PAD_X
+        card_w = max(120, cell.width() - _CELL_PAD_X * 2)
+        cover_h = self._cover_h
+        lift_y = -2.0 * hover_t
+        cover_top = float(cell.top() + _CELL_PAD_TOP) + lift_y
+
+        cover_rect = QRectF(float(card_left), cover_top, float(card_w), float(cover_h))
+        aligned_cover = cover_rect.adjusted(0.5, 0.5, -0.5, -0.5)
+        cover_path = QPainterPath()
+        cover_path.addRoundedRect(aligned_cover, _COVER_RADIUS, _COVER_RADIUS)
+
+        # 1. Cover surface backdrop (visible before image arrives or during 150ms fade-in)
+        bg_grad = QLinearGradient(aligned_cover.topLeft(), aligned_cover.bottomRight())
+        bg_grad.setColorAt(0.0, studio_theme.color("card2"))
+        bg_grad.setColorAt(1.0, studio_theme.color("surface"))
+        painter.fillPath(cover_path, bg_grad)
+
+        # 2. Clipped cover pixmap + bottom scrim + duration + badge + hover/resolving overlays
+        painter.save()
+        painter.setClipPath(cover_path)
+
+        cover_url = str(getattr(item, "cover_url", "") or "")
+        cover_img = index.data(VhubCardModel.COVER_IMAGE_ROLE)
+        fade_alpha = float(index.data(VhubCardModel.COVER_ALPHA_ROLE) or 0.0)
+
+        if isinstance(cover_img, QImage) and not cover_img.isNull() and fade_alpha > 0.01:
+            pm = self._supersampled_pixmap(cover_url, cover_img, int(round(card_w)), int(round(cover_h)), dpr)
+            painter.save()
+            painter.setOpacity(max(0.0, min(1.0, fade_alpha)))
+            painter.drawPixmap(aligned_cover, pm, QRectF(0.0, 0.0, float(pm.width()), float(pm.height())))
+            painter.restore()
+        else:
+            # Subtle centered film icon placeholder while cover decodes
+            ph_pm = studio_theme.pixmap("film", "subtle", 24, dpr=dpr)
+            px = aligned_cover.center().x() - 12.0
+            py = aligned_cover.center().y() - 12.0
+            painter.save()
+            painter.setOpacity(0.45)
+            painter.drawPixmap(QPointF(px, py), ph_pm)
+            painter.restore()
+
+        # Bottom gradient scrim over lower 36% of cover
+        scrim_h = aligned_cover.height() * 0.36
+        scrim_r = QRectF(aligned_cover.left(), aligned_cover.bottom() - scrim_h, aligned_cover.width(), scrim_h + 1.0)
+        scrim_g = QLinearGradient(scrim_r.topLeft(), scrim_r.bottomLeft())
+        scrim_g.setColorAt(0.0, QColor(0, 0, 0, 0))
+        scrim_g.setColorAt(1.0, QColor(0, 0, 0, 175))
+        painter.fillRect(scrim_r, scrim_g)
+
+        # Bottom-right duration scrim (mono_font 8.5pt bold, borderless dark scrim)
+        duration = str(getattr(item, "duration", "") or "").strip()
+        dur_w = 0.0
+        if duration:
+            mf = mono_font(8.5, bold=True)
+            mfm = QFontMetricsF(mf)
+            dw = math.ceil(mfm.horizontalAdvance(duration)) + 12.0
+            dh = max(20.0, math.ceil(mfm.height()) + 5.0)
+            dur_r = QRectF(aligned_cover.right() - dw - 8.0, aligned_cover.bottom() - dh - 7.0, dw, dh)
+            dur_path = QPainterPath()
+            dur_path.addRoundedRect(dur_r, 5.0, 5.0)
+            painter.fillPath(dur_path, QColor(10, 10, 14, 172))
+            painter.setFont(mf)
+            painter.setPen(QColor("#f5f5f7"))
+            painter.drawText(dur_r, Qt.AlignCenter | Qt.TextSingleLine, duration)
+            dur_w = dw
+
+        # Bottom-left badge scrim ("中文字幕" / "4K" / "HD" / "无码", borderless dark scrim)
+        badge = str(getattr(item, "badge", "") or "").strip()
+        if badge:
+            bf = QFont(option.font)
+            bf.setPointSizeF(7.8)
+            bf.setWeight(QFont.Weight.DemiBold)
+            bfm = QFontMetricsF(bf)
+            max_bw = max(36.0, aligned_cover.width() - dur_w - 28.0)
+            raw_bw = math.ceil(bfm.horizontalAdvance(badge)) + 14.0
+            bw = min(max_bw, max(34.0, raw_bw))
+            bh = max(20.0, math.ceil(bfm.height()) + 5.0)
+            shown_badge = badge if raw_bw <= max_bw else bfm.elidedText(badge, Qt.ElideRight, max(12.0, bw - 12.0))
+            br = QRectF(aligned_cover.left() + 8.0, aligned_cover.bottom() - bh - 7.0, bw, bh)
+            bp = QPainterPath()
+            bp.addRoundedRect(br, 5.0, 5.0)
+            b_bg, _b_edge, b_fg = self._badge_palette(badge)
+            painter.fillPath(bp, b_bg)
+            painter.setFont(bf)
+            painter.setPen(b_fg)
+            painter.drawText(br, Qt.AlignCenter | Qt.TextSingleLine, shown_badge)
+
+        # Top-right site short-title badge (shown in federated all-site search or cross-site cards)
+        site_label = (
+            str(self._site_label_provider(item) or "").strip()
+            if callable(self._site_label_provider)
+            else ""
+        )
+        if site_label:
+            sf = QFont(option.font)
+            sf.setPointSizeF(7.6)
+            sf.setWeight(QFont.Weight.DemiBold)
+            sfm = QFontMetricsF(sf)
+            max_sw = max(36.0, aligned_cover.width() * 0.45)
+            raw_sw = math.ceil(sfm.horizontalAdvance(site_label)) + 14.0
+            sw = min(max_sw, max(32.0, raw_sw))
+            sh = max(20.0, math.ceil(sfm.height()) + 5.0)
+            shown_site = (
+                site_label
+                if raw_sw <= max_sw
+                else sfm.elidedText(site_label, Qt.ElideRight, max(12.0, sw - 12.0))
+            )
+            sr = QRectF(aligned_cover.right() - sw - 8.0, aligned_cover.top() + 8.0, sw, sh)
+            sp_path = QPainterPath()
+            sp_path.addRoundedRect(sr, 5.0, 5.0)
+            painter.fillPath(sp_path, QColor(10, 10, 14, 172))
+            painter.setFont(sf)
+            painter.setPen(QColor("#F4F4F6"))
+            painter.drawText(sr, Qt.AlignCenter | Qt.TextSingleLine, shown_site)
+
+        active_preview_row = (
+            int(self._preview_row_provider())
+            if callable(self._preview_row_provider)
+            else -1
+        )
+        preview_running = active_preview_row == row and not resolving
+
+        # Hover micro-play cue (hidden while live hover preview occupies the cover)
+        if hover_t > 0.02 and not resolving and not preview_running:
+            painter.fillRect(aligned_cover, QColor(6, 6, 10, int(round(38 * hover_t))))
+            painter.save()
+            painter.setOpacity(hover_t)
+            cx = aligned_cover.center().x()
+            cy = aligned_cover.center().y()
+            rad = 19.0
+            painter.setBrush(QColor(10, 10, 14, 198))
+            painter.setPen(QPen(QColor(244, 244, 246, 175), 1.4))
+            painter.drawEllipse(QPointF(cx, cy), rad, rad)
+            tri = QPolygonF([
+                QPointF(cx - 4.8, cy - 7.4),
+                QPointF(cx - 4.8, cy + 7.4),
+                QPointF(cx + 8.0, cy),
+            ])
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawPolygon(tri)
+            painter.restore()
+
+        # Compact subtle badge ONLY while muted hover preview is actively running on this row
+        if preview_running:
+            pf = QFont(option.font)
+            pf.setPointSizeF(7.6)
+            pf.setWeight(QFont.Weight.DemiBold)
+            pfm = QFontMetricsF(pf)
+            ptxt = "静音预览"
+            pw = math.ceil(pfm.horizontalAdvance(ptxt)) + 14.0
+            ph = max(20.0, math.ceil(pfm.height()) + 5.0)
+            pr = QRectF(aligned_cover.left() + 8.0, aligned_cover.top() + 8.0, pw, ph)
+            pp = QPainterPath()
+            pp.addRoundedRect(pr, 5.0, 5.0)
+            painter.fillPath(pp, QColor(10, 10, 14, 172))
+            painter.setFont(pf)
+            painter.setPen(QColor("#E7D8B9"))
+            painter.drawText(pr, Qt.AlignCenter | Qt.TextSingleLine, ptxt)
+
+        # In-place stream resolving overlay
+        if resolving:
+            painter.fillRect(aligned_cover, QColor(6, 6, 10, 194))
+            cx = aligned_cover.center().x()
+            cy = aligned_cover.center().y() - 10.0
+            sp_r = QRectF(cx - 13.0, cy - 13.0, 26.0, 26.0)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(255, 255, 255, 42), 2.2))
+            painter.drawEllipse(sp_r)
+            phase = float(self._resolve_phase_provider()) if callable(self._resolve_phase_provider) else 0.0
+            start_angle = int(round((phase * 360.0) * 16.0))
+            span_angle = -110 * 16
+            painter.setPen(QPen(QColor("#f5f5f7"), 2.4, Qt.SolidLine, Qt.RoundCap))
+            painter.drawArc(sp_r, start_angle, span_angle)
+
+            rf = QFont(option.font)
+            rf.setPointSizeF(8.6)
+            rf.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(rf)
+            painter.setPen(QColor("#f5f5f7"))
+            label_r = QRectF(aligned_cover.left() + 8.0, cy + 20.0, aligned_cover.width() - 16.0, 22.0)
+            painter.drawText(label_r, Qt.AlignCenter | Qt.TextSingleLine, "解析媒体流… · 点击取消")
+
+        painter.restore()  # end cover_path clip
+
+        # 3. Crisp 1px hairline border at 0.5px offset (anti-burr outer rim + hover luminous glow)
+        if resolving:
+            border_col = studio_theme.color("accent")
+            border_w = 1.4
+        else:
+            rest_col = QColor(255, 255, 255, 26) if studio_theme.is_dark else QColor(9, 9, 11, 24)
+            glow_col = QColor(244, 244, 246, 128) if studio_theme.is_dark else QColor(24, 24, 27, 108)
+            border_col = lerp_color(rest_col, glow_col, hover_t)
+            border_w = 1.0
+            if hover_t > 0.02:
+                halo = QColor(244, 244, 246, int(round(26 * hover_t))) if studio_theme.is_dark else QColor(
+                    24, 24, 27, int(round(20 * hover_t))
+                )
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(halo, 2.6))
+                painter.drawPath(cover_path)
+
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(border_col, border_w))
+        painter.drawPath(cover_path)
+
+        # 4. 2-Line aligned title footer (never lifted out of place; stays cleanly anchored below cover)
+        title_font = QFont(option.font)
+        title_font.setWeight(QFont.Weight.Medium)
+        title_top = float(cell.top() + _CELL_PAD_TOP + cover_h + 7)
+        title_h = max(36.0, float(self._footer_h - 8))
+        title_rect = QRectF(float(card_left + 2), title_top, float(card_w - 4), title_h)
+        title_text = str(getattr(item, "title", "") or getattr(item, "code", "") or getattr(item, "video_id", ""))
+        title_col = studio_theme.color("text")
+        cached_lines = self._cached_two_line_title(title_text, title_rect.width(), title_font)
+        _paint_two_line_title(painter, title_rect, title_text, title_font, title_col, cached_lines=cached_lines)
+
+        painter.restore()
+
+
+class VhubCardView(QListView):
+    """Responsive 16:9 card list view with hover spring tracking, 150ms cover fade & 0% idle CPU."""
+
+    metrics_changed = Signal(int, int, int, int)  # cols, card_w, cover_h, footer_h
+    hovered_row_changed = Signal(int)             # row index, or -1 when pointer leaves cards
+
+    def __init__(self, model: VhubCardModel, delegate: VhubCardDelegate, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("vhubCardView")
+        self._card_model = model
+        self._card_delegate = delegate
+        self.setModel(model)
+        self.setItemDelegate(delegate)
+
+        self.setViewMode(QListView.IconMode)
+        self.setResizeMode(QListView.Adjust)
+        self.setMovement(QListView.Static)
+        self.setUniformItemSizes(True)
+        self.setSpacing(0)
+        self.setWrapping(True)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setSelectionMode(QAbstractItemView.NoSelection)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.verticalScrollBar().setSingleStep(36)
+        self.setStyleSheet("QListView#vhubCardView { background: transparent; border: none; }")
+        self.setAccessibleName("视频列表")
+
+        self._hovered_row: int = -1
+        self._hover_vals: dict[int, float] = {}
+        self._resolve_phase: float = 0.0
+        self._last_ts: float | None = None
+        self._cols: int = 3
+        self._card_w: int = 296
+        self._cover_h: int = 167
+        self._footer_h: int = 58
+        self._clock = bind_frame_clock(self, self._on_frame_tick)
+
+        delegate.set_providers(
+            hover_provider=self._hover_value_for,
+            resolve_phase_provider=lambda: self._resolve_phase,
+        )
+        self.viewport().installEventFilter(self)
+        self._sync_grid_metrics()
+
+    def _hover_value_for(self, row: int) -> float:
+        return self._hover_vals.get(row, 0.0)
+
+    def current_columns(self) -> int:
+        return self._cols
+
+    def card_size(self) -> QSize:
+        return QSize(self._card_w, self._cover_h + self._footer_h)
+
+    def hovered_row(self) -> int:
+        return self._hovered_row
+
+    def cover_rect_for_row(self, row: int) -> QRect:
+        """Return viewport-relative 16:9 cover rect for ``row`` (inset 1px inside card border)."""
+        if not (0 <= row < self._card_model.rowCount()):
+            return QRect()
+        cell = self.visualRect(self._card_model.index(row, 0))
+        if cell.isEmpty():
+            return QRect()
+        hover_t = self._hover_vals.get(row, 1.0 if row == self._hovered_row else 0.0)
+        card_left = cell.left() + _CELL_PAD_X
+        card_w = max(120, cell.width() - _CELL_PAD_X * 2)
+        cover_top = cell.top() + _CELL_PAD_TOP - int(round(2.0 * hover_t))
+        return QRect(card_left + 1, cover_top + 1, max(1, card_w - 2), max(1, self._cover_h - 2))
+
+    def is_animating(self) -> bool:
+        return bool(self._clock._active)
+
+    def set_preview_enabled(self, enabled: bool) -> None:
+        self._card_delegate.set_preview_enabled(enabled)
+        self.viewport().update()
+
+    def visible_rows(self) -> list[int]:
+        count = self._card_model.rowCount()
+        if count <= 0:
+            return []
+        area = self.viewport().rect().adjusted(0, -240, 0, 480)
+        rows: list[int] = []
+        for r in range(count):
+            idx = self._card_model.index(r, 0)
+            if self.visualRect(idx).intersects(area):
+                rows.append(r)
+        return rows
+
+    def notify_cover_arrived(self) -> None:
+        self.sync_animation_state()
+
+    def sync_animation_state(self) -> None:
+        need = self._needs_tick()
+        if need and self.isVisible() and motion_enabled(self):
+            if not self._clock._active:
+                self._last_ts = None
+            self._clock.set_active(True)
+        else:
+            if not motion_enabled(self):
+                # Snap pending fades/hovers immediately when motion is disabled
+                if self._card_model.has_active_fades():
+                    self._card_model.step_fades(time.perf_counter(), 0)
+                for r in list(self._hover_vals.keys()):
+                    if r == self._hovered_row:
+                        self._hover_vals[r] = 1.0
+                    else:
+                        self._hover_vals.pop(r, None)
+            self._last_ts = None
+            self._clock.set_active(False)
+
+    def _needs_tick(self) -> bool:
+        if self._card_model.has_active_fades():
+            return True
+        if self._card_model.resolving_url():
+            return True
+        for r, val in self._hover_vals.items():
+            target = 1.0 if r == self._hovered_row else 0.0
+            if abs(target - val) > 0.01:
+                return True
+        return False
+
+    def _on_frame_tick(self, now: float) -> None:
+        if not self.isVisible():
+            self._clock.set_active(False)
+            return
+        dt = (1.0 / 60.0) if self._last_ts is None else max(1.0 / 240.0, min(0.05, now - self._last_ts))
+        self._last_ts = now
+
+        # 1. Step 150ms cover arrival fades
+        fade_ms = scaled_duration(150)
+        self._card_model.step_fades(now, fade_ms)
+
+        # 2. Step hover micro-lift values smoothly
+        rate = min(1.0, dt * 15.0)
+        dirty_rows: set[int] = set()
+        if self._hovered_row >= 0 and self._hovered_row not in self._hover_vals:
+            self._hover_vals[self._hovered_row] = 0.0
+        for r in list(self._hover_vals.keys()):
+            cur = self._hover_vals[r]
+            target = 1.0 if r == self._hovered_row else 0.0
+            nxt = cur + (target - cur) * rate
+            if abs(target - nxt) <= 0.015:
+                nxt = target
+            if nxt != cur:
+                dirty_rows.add(r)
+            if nxt <= 0.001 and target == 0.0:
+                self._hover_vals.pop(r, None)
+            else:
+                self._hover_vals[r] = nxt
+
+        # 3. Step resolving spinner phase
+        res_url = self._card_model.resolving_url()
+        if res_url:
+            self._resolve_phase = (now * 1.15) % 1.0
+            rr = self._card_model.row_for_url(res_url)
+            if rr >= 0:
+                dirty_rows.add(rr)
+
+        for r in dirty_rows:
+            if 0 <= r < self._card_model.rowCount():
+                self.update(self._card_model.index(r, 0))
+
+        if not self._needs_tick():
+            self._last_ts = None
+            self._clock.set_active(False)
+
+    def _set_hovered_row(self, row: int) -> None:
+        if row == self._hovered_row:
+            return
+        prev = self._hovered_row
+        self._hovered_row = row
+        self.viewport().setCursor(Qt.PointingHandCursor if row >= 0 else Qt.ArrowCursor)
+        if not motion_enabled(self):
+            self._hover_vals.clear()
+            if row >= 0:
+                self._hover_vals[row] = 1.0
+            for r in (prev, row):
+                if 0 <= r < self._card_model.rowCount():
+                    self.update(self._card_model.index(r, 0))
+        else:
+            if row >= 0 and row not in self._hover_vals:
+                self._hover_vals[row] = 0.0
+            if prev >= 0 and prev not in self._hover_vals:
+                self._hover_vals[prev] = 1.0
+            self.sync_animation_state()
+        self.hovered_row_changed.emit(row)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self.viewport():
+            etype = event.type()
+            if etype == QEvent.Resize:
+                self._sync_grid_metrics()
+            elif etype == QEvent.MouseMove:
+                pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+                idx = self.indexAt(pos)
+                self._set_hovered_row(idx.row() if idx.isValid() else -1)
+            elif etype in (QEvent.Leave, QEvent.HoverLeave):
+                self._set_hovered_row(-1)
+        return super().eventFilter(watched, event)
+
+    def _sync_grid_metrics(self) -> None:
+        vw = self.viewport().width()
+        if vw < 120:
+            vw = max(240, self.width() - 16)
+        cols, card_w, cover_h, footer_h, cell_w, cell_h = compute_vhub_grid_metrics(
+            vw, QFontMetricsF(self.font())
+        )
+        changed = (
+            cols != self._cols
+            or card_w != self._card_w
+            or cover_h != self._cover_h
+            or footer_h != self._footer_h
+        )
+        self._cols = cols
+        self._card_w = card_w
+        self._cover_h = cover_h
+        self._footer_h = footer_h
+        self._card_delegate.set_card_metrics(card_w, cover_h, footer_h, cell_w, cell_h)
+        if self.gridSize() != QSize(cell_w, cell_h):
+            self.setGridSize(QSize(cell_w, cell_h))
+        if changed:
+            self.scheduleDelayedItemsLayout()
+            self.metrics_changed.emit(cols, card_w, cover_h, footer_h)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_grid_metrics()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            idx = self.currentIndex()
+            if idx.isValid():
+                self.clicked.emit(idx)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_grid_metrics()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        had_hover = self._hovered_row != -1
+        self._hovered_row = -1
+        self._hover_vals.clear()
+        self._clock.set_active(False)
+        if had_hover:
+            self.hovered_row_changed.emit(-1)
+        super().hideEvent(event)
+
+    def shutdown(self) -> None:
+        self._clock.close()
+        self._card_delegate.clear_cache()
+
+
+# --------------------------------------------------------------------------- _VhubHoverPreviewOverlay
+
+
+def _is_offscreen_qpa() -> bool:
+    if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
+        return True
+    try:
+        from PySide6.QtGui import QGuiApplication
+
+        return QGuiApplication.platformName().strip().lower() == "offscreen"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class _VhubHoverPreviewOverlay(QObject):
+    """Single shared, zero-leak muted hover video preview controller for VhubCardView.
+
+    Activates only after ``HOVER_PREVIEW_DELAY_MS`` (450 ms) dwell when preview is
+    enabled and the host section is visible; tears down in 0 ms on leave, scroll,
+    click, toggle-off, or hide. Strictly muted and never claims global media focus.
+    """
+
+    DELAY_MS = HOVER_PREVIEW_DELAY_MS
+
+    def __init__(
+        self,
+        card_view: VhubCardView,
+        owner: QWidget,
+        *,
+        is_enabled_fn: Callable[[], bool],
+        headers_fn: Callable[[Any], tuple[dict[str, str], bool]],
+        upstream_proxy_fn: Callable[[], str | None] | None = None,
+    ) -> None:
+        super().__init__(owner)
+        self._view = card_view
+        self._owner = owner
+        self._is_enabled = is_enabled_fn
+        self._headers_fn = headers_fn
+        self._upstream_proxy_fn = upstream_proxy_fn
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(self.DELAY_MS)
+        self._timer.timeout.connect(self._on_delay_elapsed)
+
+        self._pending_row: int = -1
+        self._pending_url: str = ""
+        self._active: bool = False
+        self._active_row: int = -1
+        self._active_url: str = ""
+        self._active_proxied_url: str = ""
+
+        self._proxy: Any = None
+        self._player: Any = None
+        self._audio_output: Any = None
+        self._video_widget: Any = None
+        self._has_native_loops: bool = False
+        self._shut: bool = False
+
+        card_view._card_delegate.set_providers(
+            preview_row_provider=lambda: self._active_row if self._active else -1,
+        )
+
+    @property
+    def is_preview_active(self) -> bool:
+        return bool(self._active)
+
+    @property
+    def active_preview_row(self) -> int:
+        return self._active_row if self._active else -1
+
+    @property
+    def active_preview_url(self) -> str:
+        return self._active_url if self._active else ""
+
+    @property
+    def active_proxied_url(self) -> str:
+        return self._active_proxied_url if self._active else ""
+
+    @property
+    def is_pending(self) -> bool:
+        return bool(self._timer.isActive())
+
+    def on_hover_changed(self, row: int) -> None:
+        """Handle pointer hover entering ``row`` (or ``-1`` on leave)."""
+        if self._active and row == self._active_row and row >= 0:
+            return
+        self.stop()
+        if self._shut or row < 0:
+            return
+        if not self._is_enabled() or not self._owner.isVisible() or not self._view.isVisible():
+            return
+        item = self._view._card_model.item_at(row)
+        if item is None or self._view._card_model.is_resolving(row):
+            return
+        preview_url = str(getattr(item, "preview_url", "") or "").strip()
+        if not preview_url.lower().startswith(("http://", "https://")):
+            return
+        self._pending_row = row
+        self._pending_url = preview_url
+        self._timer.start(self.DELAY_MS)
+
+    def _on_delay_elapsed(self) -> None:
+        row = self._pending_row
+        self._pending_row = -1
+        self._pending_url = ""
+        if self._shut or row < 0:
+            return
+        if not self._is_enabled() or not self._owner.isVisible() or not self._view.isVisible():
+            return
+        if self._view.hovered_row() != row:
+            return
+        item = self._view._card_model.item_at(row)
+        if item is None or self._view._card_model.is_resolving(row):
+            return
+        raw_url = str(getattr(item, "preview_url", "") or "").strip()
+        if not raw_url.lower().startswith(("http://", "https://")):
+            return
+
+        from ...core.vhub_models import validate_vhub_url
+        from ...core.vhub_resolver import is_blocked_ad_url
+
+        if is_blocked_ad_url(raw_url):
+            return
+        try:
+            headers, allow_lb = self._headers_fn(item)
+        except Exception:  # noqa: BLE001
+            headers, allow_lb = {}, False
+        try:
+            safe_url = validate_vhub_url(raw_url, allow_loopback_for_tests=allow_lb)
+        except ValueError:
+            return
+
+        proxied_url = self._register_proxy_stream(safe_url, headers)
+        if not proxied_url:
+            return
+
+        self._active = True
+        self._active_row = row
+        self._active_url = safe_url
+        self._active_proxied_url = proxied_url
+        self._repaint_row(row)
+
+        if not _is_offscreen_qpa():
+            self._start_native_playback(row, proxied_url)
+
+    def _register_proxy_stream(self, url: str, headers: dict[str, str]) -> str:
+        try:
+            if self._proxy is None:
+                from ...core.cinema_proxy import LocalCinemaProxy
+
+                self._proxy = LocalCinemaProxy()
+            upstream = self._upstream_proxy_fn() if callable(self._upstream_proxy_fn) else None
+            return str(
+                self._proxy.register_stream(
+                    url,
+                    headers=headers,
+                    proxy=upstream,
+                    filter_ads=False,
+                    clear_seg_cache=False,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _ensure_native_player(self) -> bool:
+        if self._player is not None and self._video_widget is not None:
+            return True
+        from ..music_player import multimedia
+
+        mm = multimedia()
+        if mm is None:
+            return False
+        QMediaPlayer, QAudioOutput = mm
+        try:
+            from PySide6.QtMultimediaWidgets import QVideoWidget
+        except Exception:  # noqa: BLE001
+            return False
+
+        try:
+            mp = QMediaPlayer(self)
+            ao = QAudioOutput(self)
+            ao.setMuted(True)
+            ao.setVolume(0.0)
+            mp.setAudioOutput(ao)
+            from ..audio_routing import follow_default_audio_output
+
+            follow_default_audio_output(ao, player=mp)
+            if hasattr(mp, "setLoops"):
+                loops_enum = getattr(QMediaPlayer, "Loops", QMediaPlayer)
+                infinite_val = getattr(loops_enum, "Infinite", getattr(QMediaPlayer, "Infinite", None))
+                if infinite_val is not None:
+                    mp.setLoops(infinite_val)
+                    self._has_native_loops = True
+            mp.errorOccurred.connect(self._on_media_error)
+            mp.mediaStatusChanged.connect(self._on_media_status)
+
+            vw = QVideoWidget(self._view.viewport())
+            vw.setObjectName("vhubHoverPreviewVideo")
+            vw.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            vw.setFocusPolicy(Qt.NoFocus)
+            vw.setAspectRatioMode(Qt.KeepAspectRatioByExpanding)
+            vw.hide()
+            mp.setVideoOutput(vw)
+
+            self._player = mp
+            self._audio_output = ao
+            self._video_widget = vw
+            return True
+        except Exception:  # noqa: BLE001
+            self._teardown_native_player()
+            return False
+
+    def _start_native_playback(self, row: int, proxied_url: str) -> None:
+        if not self._ensure_native_player():
+            return
+        rect = self._view.cover_rect_for_row(row)
+        if rect.isEmpty():
+            return
+        try:
+            if self._audio_output is not None:
+                self._audio_output.setMuted(True)
+                self._audio_output.setVolume(0.0)
+            self._video_widget.setGeometry(rect)
+            self._video_widget.raise_()
+            self._video_widget.show()
+            self._player.setSource(QUrl(proxied_url))
+            self._player.play()
+        except Exception:  # noqa: BLE001
+            self.stop()
+
+    def _on_media_error(self, *_args) -> None:
+        self.stop()
+
+    def _on_media_status(self, status: Any) -> None:
+        if not self._active or self._has_native_loops or self._player is None:
+            return
+        from ..music_player import multimedia
+
+        mm = multimedia()
+        if mm is None:
+            return
+        QMediaPlayer, _ = mm
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            try:
+                self._player.setPosition(0)
+                self._player.play()
+            except Exception:  # noqa: BLE001
+                self.stop()
+
+    def _repaint_row(self, row: int) -> None:
+        if 0 <= row < self._view._card_model.rowCount():
+            self._view.update(self._view._card_model.index(row, 0))
+
+    def stop(self) -> None:
+        """Immediate 0ms teardown of timer, player source, video surface, and state."""
+        self._timer.stop()
+        self._pending_row = -1
+        self._pending_url = ""
+        prev_row = self._active_row
+        was_active = self._active
+        prev_proxied_url = self._active_proxied_url
+        self._active = False
+        self._active_row = -1
+        self._active_url = ""
+        self._active_proxied_url = ""
+
+        if self._proxy is not None and hasattr(self._proxy, "cancel_stream"):
+            try:
+                self._proxy.cancel_stream(prev_proxied_url or "")
+            except Exception:  # noqa: BLE001
+                pass
+        if self._player is not None:
+            try:
+                self._player.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._player.setSource(QUrl())
+            except Exception:  # noqa: BLE001
+                pass
+        if self._video_widget is not None:
+            try:
+                self._video_widget.hide()
+            except Exception:  # noqa: BLE001
+                pass
+        if self._proxy is not None:
+            try:
+                self._proxy.trim_caches()
+            except Exception:  # noqa: BLE001
+                pass
+        if was_active and prev_row >= 0:
+            self._repaint_row(prev_row)
+
+    def _teardown_native_player(self) -> None:
+        mp = self._player
+        ao = self._audio_output
+        vw = self._video_widget
+        self._player = None
+        self._audio_output = None
+        self._video_widget = None
+        if mp is not None:
+            try:
+                mp.errorOccurred.disconnect(self._on_media_error)
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                mp.mediaStatusChanged.disconnect(self._on_media_status)
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                mp.stop()
+                mp.setSource(QUrl())
+                mp.setVideoOutput(None)
+                mp.setAudioOutput(None)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                mp.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+        if ao is not None:
+            try:
+                from ..audio_routing import unfollow_default_audio_output
+
+                unfollow_default_audio_output(ao)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                ao.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+        if vw is not None:
+            try:
+                vw.hide()
+                vw.setParent(None)
+                vw.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def shutdown(self) -> None:
+        if self._shut and self._proxy is None and self._player is None:
+            return
+        self._shut = True
+        self.stop()
+        self._teardown_native_player()
+        proxy = self._proxy
+        self._proxy = None
+        if proxy is not None:
+            try:
+                proxy.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+# --------------------------------------------------------------------------- VhubGridSkeleton
+
+
+class VhubGridSkeleton(QWidget):
+    """16:9 card grid loading skeleton bound to FrameClock strictly while visible (0% idle CPU on hide)."""
+
+    def __init__(self, parent: QWidget | None = None, *, rows: int = 3):
+        super().__init__(parent)
+        self.setObjectName("vhubGridSkeleton")
+        self._rows = max(1, int(rows))
+        self._phase: float = -0.35
+        self._clock = bind_frame_clock(self, self._on_frame_tick)
+
+    def is_animating(self) -> bool:
+        return bool(self._clock._active)
+
+    def _on_frame_tick(self, now: float) -> None:
+        if not self.isVisible() or not motion_enabled(self):
+            self._clock.set_active(False)
+            return
+        self._phase = -0.35 + ((now / 1.35) % 1.0) * 1.70
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if motion_enabled(self):
+            self._clock.set_active(True)
+        else:
+            self._clock.set_active(False)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._clock.set_active(False)
+        super().hideEvent(event)
+
+    def shutdown(self) -> None:
+        self._clock.close()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w = self.width()
+        h = self.height()
+        if w < 120 or h < 80:
+            return
+        cols, card_w, cover_h, footer_h, cell_w, cell_h = compute_vhub_grid_metrics(
+            w, QFontMetricsF(self.font())
+        )
+        vis_rows = max(1, min(self._rows, int(math.ceil(h / float(max(1, cell_h))))))
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        cover_col = studio_theme.color("card2")
+        bar_col = studio_theme.color("card2")
+        border_col = studio_theme.color("border")
+        hi_col = QColor(255, 255, 255, 22 if studio_theme.is_dark else 115)
+        animate_shimmer = motion_enabled(self)
+
+        for r in range(vis_rows):
+            top_y = float(r * cell_h + _CELL_PAD_TOP)
+            if top_y > h:
+                break
+            for c in range(cols):
+                left_x = float(c * cell_w + _CELL_PAD_X)
+                cov_r = QRectF(left_x, top_y, float(card_w), float(cover_h)).adjusted(0.5, 0.5, -0.5, -0.5)
+                t1_r = QRectF(left_x + 2.0, cov_r.bottom() + 9.0, card_w * (0.82 - ((r + c) % 3) * 0.08), 12.0)
+                t2_r = QRectF(left_x + 2.0, t1_r.bottom() + 7.0, card_w * (0.50 + ((r + c) % 2) * 0.14), 10.0)
+
+                p.setBrush(cover_col)
+                p.setPen(QPen(border_col, 1.0))
+                p.drawRoundedRect(cov_r, _COVER_RADIUS, _COVER_RADIUS)
+
+                p.setPen(Qt.NoPen)
+                p.setBrush(bar_col)
+                p.drawRoundedRect(t1_r, 4.5, 4.5)
+                p.drawRoundedRect(t2_r, 4.5, 4.5)
+
+                if animate_shimmer:
+                    cx = cov_r.left() + self._phase * cov_r.width()
+                    span = max(72.0, cov_r.width() * 0.34)
+                    grad = QLinearGradient(cx - span, 0.0, cx + span, 0.0)
+                    trans = QColor(hi_col)
+                    trans.setAlpha(0)
+                    grad.setColorAt(0.0, trans)
+                    grad.setColorAt(0.5, hi_col)
+                    grad.setColorAt(1.0, trans)
+                    p.setBrush(grad)
+                    p.drawRoundedRect(cov_r, _COVER_RADIUS, _COVER_RADIUS)
+                    p.drawRoundedRect(t1_r, 4.5, 4.5)
+                    p.drawRoundedRect(t2_r, 4.5, 4.5)
+
+        p.end()

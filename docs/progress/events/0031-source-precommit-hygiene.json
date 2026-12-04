@@ -1,0 +1,21 @@
+{
+  "id": "0031-source-precommit-hygiene",
+  "title": "提交前补齐新增测试空白检查与等义证明",
+  "at": "2026-11-12T18:46:53Z",
+  "status": "9字节末尾空白清理完成；提交归档即将执行",
+  "summary": "首次git add后的cached diff-check覆盖新增文件并发现9个测试各1个末尾空行，exit2中止且未执行commit。root只删除9个LF、保全旧文件，逐个AST等义核对后双diff-check通过；产品未变。",
+  "changes": [
+    "9个原始测试完整保留Temp/og/v018-test-eof-cleanup，evidence/v018-test-eof-cleanup.json记录逐文件前后SHA、仅末尾删除、AST相同。没有正文或断言改动，不制造新运行测试结果。",
+    "作废但保留v018-precommit-a.json，最终文档与EOF清理后重新保存新清单，再提交与逐Git blob归档映射。候选B的原始947文件记录不覆盖。",
+    "已将G2独立候选摘要收录evidence/v018-candidate-b-summary.json，明确NoZip/非正式发布批准及存档来源范围。"
+  ],
+  "validation": [
+    "9文件共删9字节，旧bytes以新bytes为完整前缀，原行尾保留一个；ast.dump(include_attributes=False)逐文件严格相同。",
+    "清理后git diff --check及git diff --cached --check实际exit0；首次git commit未运行，HEAD仍a1f。",
+    "候选B独立复核确认三阶段passed、17冻结项准确16P1网络skip、全部teardown/exit0/unconfigure/空trace；六存档source947对象相同，四product362对象相同，17依赖metadata相同。"
+  ],
+  "remaining": [
+    "渲染最终提交前交接并新建precommit manifest，不再写源；git add/commit后立即严格核对clean archive、BOM与CRLF映射。",
+    "正式双ZIP构建与原生/GUI/冻结检查、ZIP映射、新目录交付待执行。0.19尚未实施。"
+  ]
+}

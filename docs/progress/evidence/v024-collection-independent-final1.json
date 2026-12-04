@@ -1,0 +1,321 @@
+{
+  "schema": 1,
+  "status": "independent_actual_collection_verified_not_execution",
+  "head": "2202f62bc626e110f522f2b20ea7cc2817381540",
+  "validation_files": 707,
+  "validation_file_map_sha256": "3c5984575799c48542b60c52e8317452f0a3834efb0d4132048967b0323e6a51",
+  "dependencies17_recorded_and_current_installed_match": true,
+  "producer": {
+    "verified": {
+      "bytes": 66736,
+      "sha256": "00b86eb87d7b19cc4df105855c0a14678b43f6564e12e4ae077351b40159be96"
+    },
+    "counts": {
+      "all": 160,
+      "functional": 95,
+      "timing": 65
+    }
+  },
+  "collector": {
+    "verified": {
+      "bytes": 1620622,
+      "sha256": "8f7e5bcdb3af7ee8efcee9a6d2b51a56d1cfe67109f024441fddf8a0885e409a"
+    },
+    "counts": {
+      "all": 7428,
+      "functional": 6824,
+      "timing": 604
+    }
+  },
+  "baseline": {
+    "collection": {
+      "bytes": 1562521,
+      "sha256": "eb6a54f02927d7d1ae1eb13372234d7a5fb59109812e8160d795c60cddaf6f09"
+    },
+    "gates": {
+      "bytes": 49580,
+      "sha256": "5309d1d9d73de1665bad372eac0e43c1a377742410153c51abadad794e8cc737"
+    },
+    "original_counts": {
+      "all": 7268,
+      "functional": 6729,
+      "timing": 539
+    },
+    "old7268_preserved_each_phase": true,
+    "original63_setup_skip_ids": [
+      "tests/test_behaviour_diff.py::test_the_working_tree_against_the_reference",
+      "tests/test_contracts_v018_engines.py::test_a_stub_platform_task_ends_permanent_in_the_worker[NOTSET]",
+      "tests/test_contracts_v018_engines.py::test_stub_engines[NOTSET]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[bilibili_short]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[bilibili_video]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[douyin_note]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[douyin_user]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[instagram_post]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[instagram_profile]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[threads_post]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[threads_profile]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[tiktok_photo]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[tiktok_video]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[weibo_post]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[weibo_user]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[x_profile]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[x_status]",
+      "tests/test_e2e_network.py::test_cli_downloads_one_item[xiaohongshu_note]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[bilibili_profile]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[bilibili_single]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[douyin_single]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[instagram_profile]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[instagram_single]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[threads_profile]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[threads_single]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[tiktok_profile]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[tiktok_single]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[weibo_profile]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[weibo_single]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[x_profile]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[x_single]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[xiaohongshu_single]",
+      "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[youtube_single]",
+      "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[full]",
+      "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[lite]",
+      "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[full]",
+      "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[lite]",
+      "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[full]",
+      "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[lite]",
+      "tests/test_frozen_smoke.py::test_full_bundle_has_webengine_dlls",
+      "tests/test_frozen_smoke.py::test_full_exe_cli_dry_run_writes_nothing",
+      "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[full]",
+      "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[lite]",
+      "tests/test_frozen_smoke.py::test_lite_bundle_has_no_webengine_files",
+      "tests/test_frozen_smoke.py::test_native_probe_bt[full]",
+      "tests/test_frozen_smoke.py::test_native_probe_bt[lite]",
+      "tests/test_frozen_smoke.py::test_native_probe_js[full]",
+      "tests/test_frozen_smoke.py::test_native_probe_js[lite]",
+      "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[full]",
+      "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[lite]",
+      "tests/test_network_guard.py::test_network_tests_are_not_guarded",
+      "tests/test_scheduler.py::test_net_nonexistent_instagram_user_fails_permanently",
+      "tests/test_scheduler.py::test_net_small_threads_download_tracks_bytes",
+      "tests/test_screenshots.py::test_screenshot_checks_have_zero_violations",
+      "tests/test_screenshots.py::test_v014_screenshots_have_zero_violations",
+      "tests/test_trash.py::test_real_recycle_bin_one_tiny_file",
+      "tests/test_updater.py::test_net_apply_real_gallery_dl_then_fresh_process_uses_it",
+      "tests/test_updater.py::test_net_background_check_stamp_and_cache",
+      "tests/test_updater.py::test_net_check_and_mirror_fallback",
+      "tests/test_updater.py::test_net_update_dialog_apply_and_restore",
+      "tests/test_updater.py::test_net_update_dialog_check",
+      "tests/test_v013_library.py::test_v013_screenshots_have_zero_violations",
+      "tests/test_youtube_speed.py::test_throughput_on_an_emulated_1_gbps_line"
+    ],
+    "original2_TAIL_ids": [
+      "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+      "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]"
+    ],
+    "original_marker_source_sha256": "43ab52c797205551a566eb2a75aaae3ec9af0fdad07f46e20b9a145c92f8fd6c",
+    "marker_source_raw_unchanged": true
+  },
+  "processes": [
+    {
+      "role": "producer",
+      "phase": "all",
+      "recorded_master_pid": 66184,
+      "events": 4,
+      "case_events": 0,
+      "normal_reported_exit": 0,
+      "trace_empty": true,
+      "collected": 160,
+      "raw_summary": "160 tests collected in 1.91s"
+    },
+    {
+      "role": "collector",
+      "phase": "all",
+      "recorded_master_pid": 62780,
+      "events": 4,
+      "case_events": 0,
+      "normal_reported_exit": 0,
+      "trace_empty": true,
+      "collected": 7428,
+      "raw_summary": "7428 tests collected in 2.64s"
+    },
+    {
+      "role": "collector",
+      "phase": "functional",
+      "recorded_master_pid": 26404,
+      "events": 4,
+      "case_events": 0,
+      "normal_reported_exit": 0,
+      "trace_empty": true,
+      "collected": 6824,
+      "raw_summary": "6824/7428 tests collected (604 deselected) in 2.55s"
+    },
+    {
+      "role": "collector",
+      "phase": "timing",
+      "recorded_master_pid": 57484,
+      "events": 4,
+      "case_events": 0,
+      "normal_reported_exit": 0,
+      "trace_empty": true,
+      "collected": 604,
+      "raw_summary": "604/7428 tests collected (6824 deselected) in 2.59s"
+    }
+  ],
+  "no_case_execution_events_all_four_processes": true,
+  "partition": {
+    "functional_modules": [
+      "tests/test_v024_matcher_audit.py",
+      "tests/test_v024_matcher_faults.py",
+      "tests/test_v024_public_engine_kit.py",
+      "tests/test_v024_support_cases.py",
+      "tests/test_v024_support_details.py",
+      "tests/test_v024_support_distribution.py",
+      "tests/test_v024_support_engine_boundaries.py"
+    ],
+    "timing_modules": [
+      "tests/test_v024_disabled_task.py",
+      "tests/test_v024_disabled_task_ui.py",
+      "tests/test_v024_kernel_audit.py",
+      "tests/test_v024_local_kernel_check.py",
+      "tests/test_v024_local_kernel_controller.py",
+      "tests/test_v024_local_kernel_frozen.py",
+      "tests/test_v024_platform_support_ui.py",
+      "tests/test_v024_support_provider.py",
+      "tests/test_v024_support_visual.py"
+    ],
+    "actual_added_counts": {
+      "all": 160,
+      "functional": 95,
+      "timing": 65
+    },
+    "all160_actual_nodes_match_real_AST_declarations": true
+  },
+  "source_skip_policy": {
+    "status": "predeclared_source_only_frozen_skip_exception_not_release_acceptance",
+    "exact_additional_setup_skip_ids": [
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-full]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-lite]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-full]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-lite]"
+    ],
+    "original_setup_skip_ids_unchanged": true,
+    "original_skip_count": 63,
+    "new_call_skips_allowed": false,
+    "original_strict_TAIL_ids": 2,
+    "original_frozen_smoke_cases": 17,
+    "original_helper_cases": 80,
+    "new_frozen_release_cases_required_separately": 4
+  },
+  "policy": {
+    "old_serial_module_declarations_preserved": true,
+    "old_serial_node_declarations_AST_unchanged": true,
+    "pytest_ini_raw_unchanged": true,
+    "eventual_execution_policy": "Inherited inspect_phase still requires10Fworkers+master and1Tmaster=12 processes, rawcounts, every node stage, exact oldskip+4newsetup and2TAIL; no execution evidence has been accepted here."
+  },
+  "source_before_after_producer_collector_current707_equal": true,
+  "producer_collector_tools_and_raw_trust_chain_rehashed": true,
+  "raw_files": {
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-additions-final1\\verified.json": {
+      "bytes": 66736,
+      "sha256": "00b86eb87d7b19cc4df105855c0a14678b43f6564e12e4ae077351b40159be96"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-final-gate-tools-a\\v024-prepare-additions.py": {
+      "bytes": 15636,
+      "sha256": "47c1d29d3b4ff864517b0e22188707ffbbd171a4f4ec9b1ecac6018795817ba3"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\verified.json": {
+      "bytes": 1620622,
+      "sha256": "8f7e5bcdb3af7ee8efcee9a6d2b51a56d1cfe67109f024441fddf8a0885e409a"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-final-gate-tools-a\\v024-collect-candidate.py": {
+      "bytes": 23056,
+      "sha256": "4857556bdba34473c62aa75d15b7e4459a434577c342e66aaa5e36a60dc96b41"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-additions-final1\\partition.json": {
+      "bytes": 19506,
+      "sha256": "00d528410817f75bb15473712881fa8b4f9fd12a3198a75da41a47a7f0d65069"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-additions-final1\\source-before.json": {
+      "bytes": 77058,
+      "sha256": "ea5f9848df010469ecae06f8e6ff73f738cee0937a0baee0f8f0b5bb5a881ad3"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-additions-final1\\source-after.json": {
+      "bytes": 77058,
+      "sha256": "6615dce5ca24f4e323768030e1a38646bf0eadad5b55c3573a4cf1a92cf4f92b"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-additions-final1\\all\\workers\\master-66184.jsonl": {
+      "bytes": 19113,
+      "sha256": "37eed8d366ec6fddbb69b52c1f57c380b33ec73c104b14fd06b7031cbfe42005"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-additions-final1\\all\\pytest.log": {
+      "bytes": 18492,
+      "sha256": "7470b15a2a3d22c28b413e3fb73b5dad53a083368cba07469a1504f310d51bf2"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-additions-final1\\all\\workers\\master-66184.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-additions-final1\\policy.json": {
+      "bytes": 4404,
+      "sha256": "af4a89dc4e02965af866b5f6ed41aefb2864dc9baefec41fbb5b2c7309ea20f2"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-additions-final1\\ast-inventory.json": {
+      "bytes": 13147,
+      "sha256": "a667fc1b453ac0157b84c23adbd5422f442b5e477e70fc6d6ae2227293101a6c"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\ast-inventory.json": {
+      "bytes": 13147,
+      "sha256": "a667fc1b453ac0157b84c23adbd5422f442b5e477e70fc6d6ae2227293101a6c"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\source-before.json": {
+      "bytes": 77058,
+      "sha256": "7d5bc20a1f0eb1043a550d4f84ed3634987efdd05d2ef8bd1fb202e7d84d6579"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\source-after.json": {
+      "bytes": 77058,
+      "sha256": "afb6426e2e3de23147d88cddacfb124bd021d5c06a382df15724a805d6e8bae5"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\all\\workers\\master-62780.jsonl": {
+      "bytes": 741682,
+      "sha256": "257c12f17a1404a4341ee4282be82edf3b7370a5b93d96450b8ea4455ed1173b"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\all\\workers\\master-62780.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\all\\pytest.log": {
+      "bytes": 723669,
+      "sha256": "f4c45ba9e4402961018e5d73fe146f03a423d0a8c6722719fd2832da723ca6b3"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\functional\\workers\\master-26404.jsonl": {
+      "bytes": 675585,
+      "sha256": "e6f4fe93399823a0d5dfd9f75568e45aa7afde5f14a5f19123943a6177d93377"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\functional\\workers\\master-26404.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\functional\\pytest.log": {
+      "bytes": 658843,
+      "sha256": "33c829044606d6404b4a8548ae827400a935a4386b8c119c9b156d7ce73ef85e"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\timing\\workers\\master-57484.jsonl": {
+      "bytes": 66391,
+      "sha256": "a43432b6ae357ea9dfaac531bce8e374f086d699e7b2928c3fea61129c7a9974"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\timing\\workers\\master-57484.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final1\\timing\\pytest.log": {
+      "bytes": 64903,
+      "sha256": "05e2dd0ced7ceb5c893f6527d263861fcbab3df0458a555f7f0ff29dbedd3df1"
+    }
+  },
+  "limitations": [
+    "These four commands were collect-only.7428 nodes and declared skip/TAIL policy are not passed tests or executed skip outcomes.",
+    "Future full functional/timing, actual frozen4 plus original17/80, archive/build/native/delivery remain separate gates.",
+    "No growing functional/timing execution records were read and no product/test/collect was run by this audit."
+  ],
+  "repo_modified": false,
+  "findings": []
+}

@@ -1,0 +1,10 @@
+# v0.14 native dependencies of the release builds, exact versions with their sha256 (PyPI).  build.ps1 installs them
+# with `pip install --require-hashes --no-deps -r requirements.native.lock.txt`, from a local wheel folder when one is
+# given (-NativeWheels; by default %LOCALAPPDATA%\Temp\og\dl014\* when it exists), else from PyPI.
+#   deno        the JS runtime yt-dlp solves YouTube's n / sig challenges with (bundled as _internal\deno\deno.exe)
+#   yt-dlp-ejs  the challenge solver scripts; must be the version yt-dlp's METADATA pins (yt-dlp 2026.10.26: 0.8.0)
+#   libtorrent  v0.44: the built-in BT engine's native binding (full variant only; lite excludes it, the policy
+#               gate then reports the install hint).  cp312 win_amd64 wheel.
+deno==2.9.8 --hash=sha256:60dd97e612b8bab67c8080712646a821071e3809909489f853763cea19617700
+yt-dlp-ejs==0.8.0 --hash=sha256:79300e5fca7f937a1eeede11f0456862c1b41107ce1d726871e0207424f4bdb4
+libtorrent==2.0.15 --hash=sha256:948c0f5ecd49582c7c9e807f71535e895bb19c648310fa65c8fce1e527a4e514

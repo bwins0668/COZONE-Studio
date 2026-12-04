@@ -1,0 +1,24 @@
+{
+  "id": "0044-v019-targeted-closure-and-frozen-candidate",
+  "title": "0.19定向166项完整通过，原规则组合精确收口，准备冻结候选完整门禁",
+  "at": "2026-11-12T21:47:33.486525+00:00",
+  "status": "targeted_complete_ready_for_frozen_full_validation_not_released",
+  "summary": "修复与独立审查收口，最终真实166 passed/50.93秒、exit0，14范围源码前后相同，setup/call/teardown各166P、finish0/unconfigure、trace空。原140轻量矩阵、helper24与旧v14/v16 route2同轮通过，覆盖最新53f scheduler。全部组停止写入与Qt/pytest，root将commit后独立重收集与完整serial/functional。0.19仍未发布。",
+  "changes": [
+    "更正事件0043中据截断repr误记的实际旧输出：同TEXT在a1f8978实际只返回[FLICKR]（无效magnet吞PHOTO），15e与current均[FLICKR,PHOTO]；[PHOTO,FLICKR]只属参数化合成边界，不能当真实旧记录。旧事件原文保留，实际见证JSON已入仓。",
+    "新v019_legacy_links只对invalid恢复+严格整行refURL/old已证generic bare组合提供精确列表适配；原项未解释、嵌套/粘连/额外合法magnet、丢增重排改全部拒绝。三个旧pin调用点只在原规则拒绝后使用此严格外层组合，原引用/规则/探针/MUTANTS不改。",
+    "独立G3只读审核该helper及三个调用点通过；root核8个原oracle/ref/probe文件raw SHA与3e串行baseline完全一致，MUTANTS与old_tree AST锚点同；产品router提取函数及registry与15e静态同，实际归档版本见证已取得。",
+    "G1首次新组合24P1F的F为新见证夹具误以参考子函数为完整旧入口，后改为直接归档a1/15e extractor；随后24P1.03与最终166P分开保留，未删除原失败。",
+    "root13个修改Python文件Ruff全部通过。当前新增节点期望87：flow12、admission17、done34、legacy helper24；预期6686=6481functional+205serial。63个常规新增由AST对账，24helper从实际166 collection与源码7函数参数数目交叉核对，尚不等同执行完整6686。"
+  ],
+  "validation": [
+    "原始日志Temp/og/v019-input-composition-final.log；事件master-24272 SHA27e2332c7f77a83146c66f7809a9c4312c49af3f94d5f3e43d62b4b02884824d；完整汇总SHAde59f7f079c6470260ac175494ac8c82ce9ba06f98faa9f454432e2400b3a908，repo副本docs/progress/evidence/v019-targeted-final-g1.json。",
+    "真实旧/新见证repo副本v019-released-router-witness.json；原参考a1f8978未换，发布参考15e仅作已发布提取行为见证。",
+    "G2最后123P/.98s为独立纯API轮，不能与166拼成所谓289项同轮；G3早前6P+5P也各有独立记录。此前完整C功能和A串行失败永久保留failed。"
+  ],
+  "remaining": [
+    "commit并冻结全部产品/测试/tools/HEAD；三进程独立collect all/functional/timing核对旧6599全保留与87新增、无漏无重、源码依赖同。",
+    "先完整serial B，再完整functional D；root独占执行，无额外Qt/pytest/构建，验证器按raw事件/允许skip与6个既有xfail/进程身份对账。",
+    "完整门禁实际通过后再文档发布冻结、clean archive/full+lite/native+GUI/frozen smoke/真实path helper，0.19发布断点后再启动0.20。0.18已公开性能限制不因功能通过而消失；最终0.30目标active。"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "0047-v019-functional-e-and-exact-prefix-reproduction",
+  "title": "0.19功能E完整1F，精确226项回放确认键盘测试残留Shift",
+  "at": "2026-11-12T22:40:27.603567+00:00",
+  "status": "complete_functional_failed_producer_cleanup_pending",
+  "summary": "00ba候选功能E正常完整结束：6326P、1F、62skip、6既有xfail，6395项，pytest367.56秒、runner367.984秒、exit1。唯一失败为旧订阅测试更新所选行未新增任务。E没有记录修饰键；随后一次226项精确前序回放在原代码上再现同一失败，并直接观测到收据键盘测试从0留下Shift且跨模块持续到目标。",
+  "changes": [
+    "E为完整失败，10worker各收集6395相同节点并正常生命周期，595源/17依赖/HEAD/Map前后一致；没有把此前串行B或独立小轮拼作当前完整通过。",
+    "226回放collection与call顺序均精确等于E失败worker前序；221P、1F、4xf，210.17秒、exit1，226项setup/teardown完整、trace空、5个订阅与scheduler相关源码前后同。",
+    "真实observer非键盘注入：receipt键盘node call前modifiers0、后33554432(Shift)；目标cancel后两任务均CANCELED且无active/bulk owner，selectRow前后空selection/空keys、按钮False，行可见、signals未blocked、非read_only。仅all_=True的一次_update，没有所选更新回调。",
+    "受控CtrlShift反例及无修饰键对照分别保存，前者只能证明机制；原E未记录modifiers，不能声称拥有E时刻的直接观测。精确同序回放才提供producer与consumer完整链。",
+    "产品与旧订阅测试保持原字节；授权G1只修receipt测试的finally按键释放，保原8Tab+8ShiftBacktab/焦点/原文/零提交断言，不延等待、不改consumer flags、不把语义测试搬串行。永久review保真实取消后新增ID与manual/not-new语义，故意红仅留Temp证据。"
+  ],
+  "validation": [
+    "E原始Temp/og/v019-functional-e，严格派生verified-complete-failed.json；Map a4310ea09aac51237d56616592e5ad31f6be7d1511b0bac8176d95aaa89e9f7c，完整失败保留。",
+    "回放Temp/og/v019-sub-prefix-once/raw.log、observation.jsonl、evidence/master-51940.jsonl及verified-reproduction.json；proof SHA256 3971f62fffedc627f007f7a3bb292be755c34e9a977bc16f732461017e84576d。",
+    "G1独占Qt/pytest取证，G2独立纯解析核对；此事件只记录修复前事实，不预先宣告清理修复已通过。"
+  ],
+  "remaining": [
+    "producer清理后一次6项顺序验证并观察modifier归零；原subscription test和产品维持原字节，独立静态审查。",
+    "新候选commit冻结后重collect全节点与唯一新增review，完整功能F及完整串行C同源执行；通过后才clean archive、full/lite构建、native/GUI/frozen smoke与真实helper协议。",
+    "0.19尚未发布；0.18已披露性能限制仍在，0.20仅规划，用户要求最终自动推进0.30的目标active。"
+  ]
+}

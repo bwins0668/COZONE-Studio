@@ -1,0 +1,49 @@
+{
+  "status": "historical_failure_and_separate_fixture_red_green_preserved",
+  "historical_T7_cause_verified": false,
+  "source_BT_production_or_original_T7_changed": false,
+  "files": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-timing-a\\result.json",
+      "sha256": "d877e9a415cc10e88e1968bc98671a6fdf5c3913dec1a4fd40c8fc01e98a2359"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-timing-a-failed-independent.json",
+      "sha256": "160cb7d80c4baf3f770afe093a040c2bab9275e81d8c7dd03244448a1b6acbe2"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-tracker-race-red-01\\result.json",
+      "sha256": "9107d62cfa03b4fb2b6a0512207aa9d3183db0f55f02c9a0cccf834fca2d9c76"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-tracker-race-green-03\\result.json",
+      "sha256": "afc42b7c4721b4d336b435fa6687e524eb0aaca99ce6fac8adbb4180135920ae"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-bt-t7-observed-baseline-01\\result.json",
+      "sha256": "c13149f262d5cc4b26a58cbf444d3748f0d956eeb634cd0d500a72ea29fff1b5"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-bt-module-observed-baseline-02\\result.json",
+      "sha256": "29f70f043a22d22af82960a860b00835a19b792ebbd2f1a805ee4ae109874d11"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-tracker-regression-red-02\\result.json",
+      "sha256": "2a61e4bbb1b9da6436725d24c2e861b89de3d84d4ec1254a9c0c81fca374b7a8"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-tracker-integrity-original-bt-green-04\\result.json",
+      "sha256": "f24b58ee701c313be93eab316c72bce33e76e5a0eced4f69579f70090ba6bf1e"
+    }
+  ],
+  "clock": {
+    "monotonic": "GetTickCount64()",
+    "resolution_seconds": 0.015625,
+    "zero_observed_duration_is_not_zero_overhead": true
+  },
+  "limits": [
+    "The original T-a metadata timeout cause remains unconfirmed.",
+    "The independently reproduced MiniTracker dictionary race and its fix are proven separately.",
+    "Final standard F-c/T-b use no external observer and preserve original test oracles."
+  ]
+}

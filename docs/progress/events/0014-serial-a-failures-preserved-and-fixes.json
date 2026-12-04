@@ -1,0 +1,24 @@
+{
+  "id": "0014-serial-a-failures-preserved-and-fixes",
+  "title": "串行A完整结束，保留六项失败并修复两处真实回归",
+  "at": "2026-11-12T15:31:37Z",
+  "status": "修复及定向验证中，未启动下一完整轮，尚未发布",
+  "summary": "timing-A为6 failed、131 passed、1 skipped／432.55秒，138项全有teardown，外层exit1且源/依赖无变。执行链93434已停止，functional-C没有越过失败运行。",
+  "changes": [
+    "G1仅迁移v014 BT T1/T2模拟setPlainText后的明确预览求值，保留原精确任务/Tracker/下载断言；Upgrade U3改为itemData身份和真实BT作品数量严格核对带计数下拉文字，保留原升级/重建/文件断言。两文件lint/diffcheck通过，重型E2E待产品冻结。",
+    "G3确认M5为已声明的稳定无数字熔断文案，真实(5,595,595,5)状态断言保持。U1是真双源启动快照重复通知，准备按实际held快照幂等，变化/恢复仍更新动作。",
+    "U2是真数据备份语义回归：此前本组引入durable keep_bak=0，将普通save覆盖了专门的last-removal .bak。恢复原约定：主文件保留durable fsync/replace/retry但不轮转此专用备份，只有显式remove更新它，不新增文件格式或路径。",
+    "此前本组新subs_durable测试也固化了错误rolling假设，已授权通过真实remove→undo准备专用备份，并严守普通save后备份字节不变、损坏/只读/原件保全原断言；不是改需求去迎合现状。"
+  ],
+  "validation": [
+    "evidence/v018-timing-a-summary.json：收集与选择证明完全相同，138项均完成teardown，外层433.031秒，无超时、无源码/依赖变化。",
+    "唯一skip是YouTube 1Gbps实测的既有opt-in OG_YT_BENCH，后续独立bandwidth gates会启用；不是未执行项冒充pass。",
+    "G3新正式反证先9 failed0.80秒，最小修后9 passed0.77秒；正在补历史重读、同总数不同批次和旧unit/Qt矩阵，尚未称所有回归完成。",
+    "功能B在旧快照上的6116P完整成功仍保留，但新产品修复后的同源完整两轮将重新执行，不能把旧B直接算成新代码被完整检验。"
+  ],
+  "remaining": [
+    "G3完成产品冻结与小矩阵；随后G1 v014两完整模块、G3 v016两完整模块按顺序运行，不争用性能/时限资源。",
+    "冻结新快照后重新执行完整功能+timing两个轮次；任一步失败停止后续，继续保留证据。",
+    "双变体/原生和GUI烟测、性能/容量/浸泡、正式文档/提交仍未完成，0.19只是规划。"
+  ]
+}

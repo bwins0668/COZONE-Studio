@@ -1,0 +1,20 @@
+{
+  "id": "0113-v023-user-requested-desktop-shortcut",
+  "title": "按用户要求补齐 v0.23 完整版桌面快捷方式",
+  "at": "2026-11-13T11:09:09.162383+00:00",
+  "status": "v023_versioned_installation_and_desktop_shortcut_verified_checkpoint_retry_pending",
+  "summary": "用户指出最新版桌面快捷方式遗漏。已把已交付完整版复制到固定的按版本命名目录，逐文件核对后创建 OmniGrab v0.23.0 快捷方式并重新读取目标。",
+  "changes": [
+    "安装目录 C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.23.0。快捷方式 C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab v0.23.0.lnk，目标 C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.23.0\\OmniGrab\\OmniGrab.exe。",
+    "用户此次明确要求安装入口。后续每次本地交付须核对最新版桌面入口。版本交付清单中的 installed=False 是原交付时点的记录，本次用户要求的随后安装另存独立事件。"
+  ],
+  "validation": [
+    "安装的 171 个文件逐个与已验证构建清单核对大小和 SHA-256，交付 full ZIP SHA 0a78893bff8cd44033a9e4acc6ab29e334c32392f8e11f3627b3a87e3ab7aa8f。",
+    "快捷方式经 WScript.Shell 保存后重新读取，目标与工作目录对应，参数为空，文件 SHA 2a2041e647437fd899bb57b36592a9332cca73842cc21ee3e8d63aa7ede13e2a。本次操作未启动程序。",
+    "完整断点首次工具实际拒绝 unexpected_ref，失败目录 v023-delivered-checkpoint-20261113-2007-a 与 bundle/Git 原始输出保留。Git bundle --all 额外含既有 linked worktree 的 HEAD，当前正在补齐与 Git 工作树元数据的精确对账。"
+  ],
+  "remaining": [
+    "修正恢复工具的 linked-worktree HEAD 对账后，在新的输出目录保存完整恢复断点。",
+    "断点完成后继续 v0.24 实测、集成与独立审计，持续推进至 v0.30。"
+  ]
+}

@@ -1,0 +1,324 @@
+{
+  "status": "targeted_diagnostic_and_regression_complete_not_fullgate",
+  "original_hang": {
+    "trace": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-a\\workers\\gw6-60364.trace.log",
+    "trace_sha256": "17ef297e68e7ba5dc8e49413d29443828c9f03c7d5b9088be0562f33365ab364",
+    "classification": "180s interruption in QApplication.setStyleSheet; no proof of infinite deadlock"
+  },
+  "synthetic": [
+    {
+      "name": "v019-theme-probe-hide-1-1c7b7890",
+      "execution": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe-hide-1-1c7b7890-execution.json",
+      "execution_sha256": "e59809bad8ce945ad84f4089b940586fd1b9d8d4d643f694bce131f1c98635d4",
+      "events_sha256": "953416208c5b3d93b6f62902d261c4c4dc955e1fbb8775c71790387d47ed8565",
+      "before_switch": {
+        "stage": "before_switch",
+        "at": 88211.3000187,
+        "widgets": 230,
+        "tops": 9,
+        "main_windows": 1
+      },
+      "applies": [
+        {
+          "stage": "applied",
+          "at": 88211.3074347,
+          "theme": "light",
+          "seconds": 0.007368499995209277
+        },
+        {
+          "stage": "applied",
+          "at": 88211.3769785,
+          "theme": "dark",
+          "seconds": 0.06950179999694228
+        },
+        {
+          "stage": "applied",
+          "at": 88211.4471763,
+          "theme": "light",
+          "seconds": 0.06958159999339841
+        }
+      ],
+      "outcome": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-I",
+          "-B",
+          "-X",
+          "utf8",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe.py",
+          "--source",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab",
+          "--out",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe-hide-1-1c7b7890",
+          "--count",
+          "1",
+          "--lifecycle",
+          "hide",
+          "--show"
+        ],
+        "pid": 44940,
+        "owned_handle": 208,
+        "out": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe-hide-1-1c7b7890",
+        "budget_seconds": 30,
+        "timeout": false,
+        "exit": 0,
+        "seconds": 0.7982296999980463,
+        "owned_exit_verified": true
+      }
+    },
+    {
+      "name": "v019-theme-probe-hide-10-a42daebb",
+      "execution": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe-hide-10-a42daebb-execution.json",
+      "execution_sha256": "8ba278c725f29b11f8647d81cc8072e4dedf3f2c319a4aa9ae7b224d3300f3f7",
+      "events_sha256": "1f986acf9465706565ede50a6f781bf705a60281bd7feb23b26fb499f56a4fa8",
+      "before_switch": {
+        "stage": "before_switch",
+        "at": 88223.5216208,
+        "widgets": 2291,
+        "tops": 90,
+        "main_windows": 10
+      },
+      "applies": [
+        {
+          "stage": "applied",
+          "at": 88223.5256222,
+          "theme": "light",
+          "seconds": 0.003960800007916987
+        },
+        {
+          "stage": "applied",
+          "at": 88225.4004742,
+          "theme": "dark",
+          "seconds": 1.8748253000085242
+        },
+        {
+          "stage": "applied",
+          "at": 88227.2038487,
+          "theme": "light",
+          "seconds": 1.803319400001783
+        }
+      ],
+      "outcome": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-I",
+          "-B",
+          "-X",
+          "utf8",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe.py",
+          "--source",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab",
+          "--out",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe-hide-10-a42daebb",
+          "--count",
+          "10",
+          "--lifecycle",
+          "hide",
+          "--show"
+        ],
+        "pid": 65508,
+        "owned_handle": 464,
+        "out": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe-hide-10-a42daebb",
+        "budget_seconds": 30,
+        "timeout": false,
+        "exit": 0,
+        "seconds": 6.056988500000443,
+        "owned_exit_verified": true
+      }
+    },
+    {
+      "name": "v019-theme-probe-hide-15-4687f710",
+      "execution": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe-hide-15-4687f710-execution.json",
+      "execution_sha256": "e63a35845befd21680258444feeb7d24d99c08c92f533703b54ca3dde3226c5e",
+      "events_sha256": "a1f5759cb507e2a1b9e09ff8271ce6a6fff8bea757e29e5c069a6bcb44a31463",
+      "before_switch": {
+        "stage": "before_switch",
+        "at": 88266.9996931,
+        "widgets": 3436,
+        "tops": 135,
+        "main_windows": 15
+      },
+      "applies": [
+        {
+          "stage": "applied",
+          "at": 88267.0035294,
+          "theme": "light",
+          "seconds": 0.003800899998168461
+        },
+        {
+          "stage": "applied",
+          "at": 88270.6840611,
+          "theme": "dark",
+          "seconds": 3.6805061000050046
+        },
+        {
+          "stage": "applied",
+          "at": 88274.2250445,
+          "theme": "light",
+          "seconds": 3.54092290000699
+        }
+      ],
+      "outcome": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-I",
+          "-B",
+          "-X",
+          "utf8",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe.py",
+          "--source",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab",
+          "--out",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe-hide-15-4687f710",
+          "--count",
+          "15",
+          "--lifecycle",
+          "hide",
+          "--show"
+        ],
+        "pid": 46040,
+        "owned_handle": 428,
+        "out": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe-hide-15-4687f710",
+        "budget_seconds": 30,
+        "timeout": false,
+        "exit": 0,
+        "seconds": 11.331018199998653,
+        "owned_exit_verified": true
+      }
+    },
+    {
+      "name": "v019-theme-probe-delete-15-a0c9fb3c",
+      "execution": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe-delete-15-a0c9fb3c-execution.json",
+      "execution_sha256": "48ee38cf20d240c5416d976b91608f8f6dfe96b17c2bbb4a0c00f40075c3640a",
+      "events_sha256": "bb6e50181bf0528d031a72adf81f43516f579946d23442df214fff1bfaf8a551",
+      "before_switch": {
+        "stage": "before_switch",
+        "at": 88276.6807298,
+        "widgets": 0,
+        "tops": 0,
+        "main_windows": 0
+      },
+      "applies": [
+        {
+          "stage": "applied",
+          "at": 88276.6851953,
+          "theme": "light",
+          "seconds": 0.004448699997738004
+        },
+        {
+          "stage": "applied",
+          "at": 88276.6874807,
+          "theme": "dark",
+          "seconds": 0.002252800011774525
+        },
+        {
+          "stage": "applied",
+          "at": 88276.6884768,
+          "theme": "light",
+          "seconds": 0.0009664999961387366
+        }
+      ],
+      "outcome": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-I",
+          "-B",
+          "-X",
+          "utf8",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe.py",
+          "--source",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab",
+          "--out",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe-delete-15-a0c9fb3c",
+          "--count",
+          "15",
+          "--lifecycle",
+          "delete",
+          "--show"
+        ],
+        "pid": 62288,
+        "owned_handle": 456,
+        "out": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-theme-probe-delete-15-a0c9fb3c",
+        "budget_seconds": 30,
+        "timeout": false,
+        "exit": 0,
+        "seconds": 2.369229300005827,
+        "owned_exit_verified": true
+      }
+    }
+  ],
+  "prefixes": [
+    {
+      "name": "v019-qt-prefix-91b84c9b10",
+      "mode": "Temp legacy-close counterfactual",
+      "execution": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-qt-prefix-91b84c9b10-execution.json",
+      "execution_sha256": "d1bed026da12a5bbd8794a6e6f29c427d4b6f718282df79f5b3089cd6684511b",
+      "native_log_sha256": "4ba69cb693016313142f4bce9ce9244f9eadef75a255f8a69508899354cfee49",
+      "inventory_sha256": "01a81abe7676635eb4c18c381893544eb120e2adae9fdc96f95a2025e0565808",
+      "before_theme": [
+        {
+          "stage": "setup",
+          "node": "tests/test_v016_errata.py::test_applying_the_shown_theme_again_repolishes_nothing_a_switch_still_does",
+          "at": 88512.2055069,
+          "widgets": 4149,
+          "tops": 192,
+          "main_windows": 9
+        }
+      ],
+      "theme_call": [
+        {
+          "stage": "report",
+          "node": "tests/test_v016_errata.py::test_applying_the_shown_theme_again_repolishes_nothing_a_switch_still_does",
+          "when": "call",
+          "outcome": "passed",
+          "seconds": 7.761985099990852
+        }
+      ],
+      "passed": 12
+    },
+    {
+      "name": "v019-qt-prefix-cf9b8145ac",
+      "mode": "fixed fixture",
+      "execution": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-qt-prefix-cf9b8145ac-execution.json",
+      "execution_sha256": "32e6eb14d2d76d6d925699a0bb5cbfa3f9c00af309a7512e36ac54c5a701641e",
+      "native_log_sha256": "575f9efe5b95e24a291824ea312f2236b482a7a1a254800b7d6b8ee98e36bc43",
+      "inventory_sha256": "9ef5dcbf8cf3674f4868da2d4bac2595597cc2416351eefe9babcb142225e1e8",
+      "before_theme": [
+        {
+          "stage": "setup",
+          "node": "tests/test_v016_errata.py::test_applying_the_shown_theme_again_repolishes_nothing_a_switch_still_does",
+          "at": 88534.8810575,
+          "widgets": 7,
+          "tops": 2,
+          "main_windows": 0
+        }
+      ],
+      "theme_call": [
+        {
+          "stage": "report",
+          "node": "tests/test_v016_errata.py::test_applying_the_shown_theme_again_repolishes_nothing_a_switch_still_does",
+          "when": "call",
+          "outcome": "passed",
+          "seconds": 0.02006260000052862
+        }
+      ],
+      "passed": 12
+    }
+  ],
+  "rows_and_keyboard": {
+    "out": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-qt-prefix-a4e4690417",
+    "passed": 6,
+    "seconds": 2.23,
+    "thresholds_unchanged": {
+      "1280x800": 14,
+      "1180x760": 13
+    },
+    "execution_sha256": "18b0df4ceefb6379fcd7d87923f8082ea486f17c0964b48947bbc221bacba897"
+  },
+  "fixture_file_sha256": "ef44ffbfd07081f20329b82e03826977dab568265dcb2f9527d7751aef3920db",
+  "limits": [
+    "No whole first_login_gate/prefix/full suite was rerun by this agent.",
+    "Synthetic widget retention proves scaling mechanism, not all 180s timing of original run.",
+    "Owned direct process handles exit0; no blanket assertion about arbitrary descendant trees."
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "0154-v0281-distinguish-query-selected-source-files",
+  "title": "修复同路径不同查询文件被误去重，C候选重新验收",
+  "at": "2026-11-15T06:42:29.812456+09:00",
+  "status": "query_identity_source_repaired_C_build_and_delivery_pending",
+  "summary": "真实Main验证确认同一来源页的两个下载链接仅查询参数不同，旧账号来源身份只取path导致第二文件误判已有而跳过。最小修将完整选中GET定位符与format仅在RAM计算opaqueSHA，不持久原始文件URL；不猜签名参数。A／B未分发，最终C必须新构建／源码与成品验收后再交付，终点仍0.38。",
+  "changes": [
+    "Manager仅一行身份计算及解释注释，从path+format改完整明确选中URL+format的SHA。查询可能选择不同文件，不能盲目剥离token或猜stable ID；未知签名变化可形成不同option，如实不同定位符。",
+    "新增组件与真实Main双query回归，保相同精确URL去重及无原始payload URL泄漏；不改变授权允许域、Cookie边界、文件校验或既有ACK修。",
+    "没有覆盖第一个文件；真实旧第二任务误用旧目标并skip，现两独立文件各自保存，原始RED与中间测试路径oracle纠正都保留。"
+  ],
+  "validation": [
+    "旧exactdb922 BaseMain query A真实1F：两个标准CLI都code0/DONE，但B ok0／skip1、目标与A相同、读出A hash，报告42479B／SHA a076f983de61cd3a78083b5a79fd8a5b67e65378a901ac85780eaac92d5e8ace。",
+    "仅新增最小身份修后同test字节的真实B1P／0skip：两CLI各ok1／skip0、不同opaque identity／目标、两个原创410B PDF hash均正确，A stat／SHA未变、stage／retained为空、finalprofile／Job／线程回收。报告24266B／SHA 4fc08825e23f50e5bb567128f73a21228926fddbbc84d79ff4d54e1b5ba0b863。",
+    "B轮db922构建成功；fresh full／lite32P及独立物理复核、frozen19=18P与原公网1skip全部保留，不改标C。Root db922受影响源码84P／0skip，typed累计3883跨四个实际HEAD精确去重，非全部同HEAD执行。",
+    "C最小修已组件65P与双query原生链通过；最终Root实际运行、独审、C EXE与实体核验仍须分别记录。"
+  ],
+  "remaining": [
+    "冻结新clean C Source HEAD，实际运行query／Manager／Main／ACK与resource helper；更新typed累计与各角色透明binding，不重下未改变匿名路径的两公开文件。",
+    "fresh C构建full／lite与19／32／新进程实体复核；8角色正式接受、noapply预检后才Programs、桌面双COM快捷方式与便携四件。",
+    "证据归档、详尽交接与实际完整恢复后继续0.29起已并行的直接下载／预览／UI／清理等候选；0.38全现行测试及正式发布尚未完成。"
+  ]
+}

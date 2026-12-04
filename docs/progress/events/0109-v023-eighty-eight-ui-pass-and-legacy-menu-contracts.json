@@ -1,0 +1,22 @@
+{
+  "id": "0109-v023-eighty-eight-ui-pass-and-legacy-menu-contracts",
+  "title": "0.23真实整窗88P与启动故障红转绿已独立审计，旧菜单契约仅增新入口",
+  "at": "2026-11-13T10:07:08.469849+00:00",
+  "status": "v023_ui_targeted_verified_visual_and_full_gates_pending",
+  "summary": "ab0649f的86P2F→13309bf的88P，跨轮仅组织窗口5行修复，原fault模块字节不变；独立三路核原始阶段/快照/提交结果通过。旧资料库11模块203P2F1skip，仅两个完整菜单列表需要反映新增入口；保全旧模块其余AST，仅增加两个预期字符串，另补3个真实菜单动作，尚待重跑。",
+  "changes": [
+    "组织worker在start包装器抛错前已实际运行或完成时，不清原slot或丢done；继续等真实原handle finished后按SQL实际commit结果报告，阻止再次启动。未启动控制分支继续明确失败且可重试。",
+    "G1/G3审计补出的8原红（缺失/替代DB、旧JPEG、idle尾部）已在88P中全部通过；范围/缓存原模块字节与红轮相同。",
+    "旧菜单两个golden各只增加新范围入口，旧项顺序和完整比较不变；对整个test_library_dialog模块做AST归一比较，移除这两新增常量后与13309bf完全相同，无其他测试改动或node迁移。"
+  ],
+  "validation": [
+    "88节点两轮各setup/call/teardown264report完整，session_finish与unconfigure/emptytrace正常，各轮672文件/17依赖/HEAD稳定；green5.77秒、red6.11秒，原fault真实receipt对象/标签/revision/状态及单worker oracle保持。",
+    "三路只读重构original master/raw/source maps、六ownership header/sidecar断言、cache强版本/idle尾部、SQL触发回滚及commit后取消真实成功。未伪称额外导出了绿轮每条DB header快照或自然Qt.start错误。",
+    "旧回归70.14秒正常结束、源码/HEAD/依赖稳定；203真实通过、1原skip，2失败止于精确菜单列表差异。原件和逐节点在evidence/v023-ui-verification.json，限定AST改动在v023-menu-golden-additions.json。"
+  ],
+  "remaining": [
+    "视觉组准备4独立child用例（两主题×DPR1/1.5）、420/720×480八PNG、真实inspection长详情/键盘/几何/原线程和正常退出隔离证据；仍未执行，不预报通过。",
+    "重新运行旧菜单golden后半段及3真实action、新视觉和既有Library/Thumbs兼容；之后版本0.23、完整收集/双阶段同源/独立验收/归档双构建和交付。",
+    "联合collector/verifier仅在Temp准备模板，最终实际count/map/HEAD/deps以后续真实收集为准，无新markers豁免或节点迁移。全部用户数据/账号/平台/Explorer及历史TAIL/性能限制继续。"
+  ]
+}

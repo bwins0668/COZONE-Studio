@@ -1,0 +1,42 @@
+{
+  "selected": 6184,
+  "completed_teardown": 6184,
+  "worker_count": 10,
+  "all_worker_collections_identical": true,
+  "matches_selected_proof": true,
+  "complete": true,
+  "failed": 0,
+  "master_exit": 0,
+  "traces_empty": true,
+  "result": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-validation-phase=functional",
+      "-n",
+      "10",
+      "--max-worker-restart=0",
+      "--durations=20",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-b\\workers",
+      "--og-case-timeout=180",
+      "--dist",
+      "loadgroup"
+    ],
+    "pid": 59588,
+    "deadline_seconds": 1800.0,
+    "seconds": 885.4840000000113,
+    "exit_code": 0,
+    "timed_out": false,
+    "changed_files": [],
+    "dependencies_changed": false
+  },
+  "console_summary": "6116 passed, 62 skipped, 6 xfailed, 6 warnings in 884.86s"
+}

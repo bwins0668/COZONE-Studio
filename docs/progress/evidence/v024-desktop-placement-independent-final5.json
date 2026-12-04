@@ -1,0 +1,948 @@
+{
+  "schema": 1,
+  "status": "independent_actual_v024_placement_files_package_and_COM_readback_verified_not_launched",
+  "at_utc": "2026-11-13T16:05:57.714475+00:00",
+  "version": "0.24.0",
+  "source_commit": "ca1562d3f629009c298a6d272659932d83149ed5",
+  "source_tag": "v0.24.0",
+  "tag_object": "f3ee9df4d36eee4c0051dd2cab6354e63a778727",
+  "original_placement_report": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\result.json",
+    "bytes": 31747,
+    "sha256": "c3b86a93e7d953e58869c82b39b04574a841d65d1b44d3e6adb50211ea096529"
+  },
+  "accepted_delivery_audit": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-delivery-independent-ca1562-final5.json",
+    "bytes": 14677,
+    "sha256": "5a5e32aa68ff2c0f663c89b516bb294e613326a75009c20da828327569896a7c"
+  },
+  "accepted_build4_proof": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-final4-independent-ca1562d-v2.json",
+    "bytes": 92841,
+    "sha256": "ebd5ff2b95a8b97ab57355de92ddc11f3bd7b196eda1fc28dba9f7fab429e584"
+  },
+  "original_seven_delivery_files_rehashed_unchanged": {
+    "delivery-receipt.json": {
+      "bytes": 17398,
+      "sha256": "cb4653f7ae4c68ed33ee2ae6bae3c1287a7379b6ed452e379710852933e1d876"
+    },
+    "OmniGrab-source-v0.24.0.zip": {
+      "bytes": 31759469,
+      "sha256": "7b116d2f226542edd443a9803f2b2354a7be853997670b19119faa6c71aa8a91"
+    },
+    "OmniGrab-win64-lite-v0.24.0.zip": {
+      "bytes": 130215097,
+      "sha256": "6b206ee304219ba034339e5f8093f1a9b3612cc31439683f57ec42e740316995"
+    },
+    "OmniGrab-win64-v0.24.0.zip": {
+      "bytes": 239970616,
+      "sha256": "53390383f2dde0b83dccc1f585da1ae1db6bf731651b1dc1037002a073e564a2"
+    },
+    "release-manifest.json": {
+      "bytes": 21946,
+      "sha256": "e8c5d3185f3c3ef4c52ea8ecde7299378cfc74c10b953bbe153ad17c5fdf3559"
+    },
+    "SHA256SUMS.txt": {
+      "bytes": 554,
+      "sha256": "0c21ee997430569a3a47c32d40b4fda5f5fd239bf18dc92130bdcbc1b1f2a957"
+    },
+    "source-manifest.json": {
+      "bytes": 976183,
+      "sha256": "50c757c4cd5c54b1a2fab248506cc4720c7da93471fe03876835fe0a2c7ddb8c"
+    }
+  },
+  "installed_directory": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.24.0",
+  "installed_files_all173_rehashed": {
+    "OmniGrab/LICENSE": {
+      "bytes": 18340,
+      "sha256": "a208138cbd4635d7f9a455bbec77fe0512801bbd7c93f92049f13278af0068a9"
+    },
+    "OmniGrab/OmniGrab.exe": {
+      "bytes": 15498734,
+      "sha256": "36f95e64c0bc705e30511b253595a202de08bf825f47f7ff88124f974fc3f4c6"
+    },
+    "OmniGrab/README.md": {
+      "bytes": 236059,
+      "sha256": "5c4059babd4894c1028e948cd5a177177ac0623cd8a3a5e0ed7d47007a92f7a2"
+    },
+    "OmniGrab/THIRD_PARTY_NOTICES.md": {
+      "bytes": 16256,
+      "sha256": "473128b42e99ec8a0ef8ef13a2994902749db40dfe425533d5f9a015267044a0"
+    },
+    "OmniGrab/docs/bulk-capacity-v0.15.0.md": {
+      "bytes": 2131,
+      "sha256": "b42cfacb6bb4fed39da3cd2ec810cc7cf80f96b64dcce79431626662de29de2e"
+    },
+    "OmniGrab/docs/notes/v0.16-变更笔记.md": {
+      "bytes": 57465,
+      "sha256": "ece88aebf94b1eff210253ba1c1f765c7a1dbb32b2497ed500293504ecbcec94"
+    },
+    "OmniGrab/docs/notes/v0.17-变更笔记.md": {
+      "bytes": 30693,
+      "sha256": "58fb1f6f217f41dbc068c00dc7a0b2bcb5bb2afe0cf8401bbdc3647b529fea1b"
+    },
+    "OmniGrab/docs/notes/v0.18-变更笔记.md": {
+      "bytes": 7281,
+      "sha256": "5bba533efa22ed7010991e621e15ab93d0a764181aeae6ea406939d00bed0b62"
+    },
+    "OmniGrab/docs/notes/v0.19-变更笔记.md": {
+      "bytes": 2553,
+      "sha256": "854f52e57a8e94d0242d7873129c97b44b7e9431eead1f666573996c4de66552"
+    },
+    "OmniGrab/docs/notes/v0.20-变更笔记.md": {
+      "bytes": 4686,
+      "sha256": "a9a1aeb6a22c1433c3b28f99bbfa2870d51dc54af1ac8c65dcddc2a7b8b1aaa9"
+    },
+    "OmniGrab/docs/notes/v0.21-变更笔记.md": {
+      "bytes": 5201,
+      "sha256": "a2a335e2e9ab84d44e55ff004819032f56e4af9583f42b2a8195defa2d89f11c"
+    },
+    "OmniGrab/docs/notes/v0.22-变更笔记.md": {
+      "bytes": 3073,
+      "sha256": "a6e626090cd09408329f195f6deff04d87a74b089c6c55d86bb4d3be0327719b"
+    },
+    "OmniGrab/docs/notes/v0.23-变更笔记.md": {
+      "bytes": 2616,
+      "sha256": "b5925dcc1fc9e08141ba661195f756cae30363688e7474399c3b0697b3be1e13"
+    },
+    "OmniGrab/docs/notes/v0.24-变更笔记.md": {
+      "bytes": 3542,
+      "sha256": "a8abefdb9630ab8b639e271112369f34b8536b8a7e41229ee519f8b0b8521d93"
+    },
+    "OmniGrab/_internal/base_library.zip": {
+      "bytes": 1333717,
+      "sha256": "21bf155b654d2f7292921142310fb5c4ec617c1efa8d80b0abce8c5501607419"
+    },
+    "OmniGrab/_internal/libcrypto-3.dll": {
+      "bytes": 5231472,
+      "sha256": "ccfffddcd3defb8d899026298af9af43bc186130f8483d77e97c93233d5f27d7"
+    },
+    "OmniGrab/_internal/libffi-8.dll": {
+      "bytes": 39696,
+      "sha256": "eff52743773eb550fcc6ce3efc37c85724502233b6b002a35496d828bd7b280a"
+    },
+    "OmniGrab/_internal/libssl-3.dll": {
+      "bytes": 794992,
+      "sha256": "007142039f04d04e0ed607bda53de095e5bc6a8a10d26ecedde94ea7d2d7eefe"
+    },
+    "OmniGrab/_internal/omnigrab_variant.txt": {
+      "bytes": 4,
+      "sha256": "a18b869b2e81c0c529552a3c4fa5c92ed08b98a4e146aed778d71d27517f83ac"
+    },
+    "OmniGrab/_internal/pyexpat.pyd": {
+      "bytes": 205304,
+      "sha256": "d615e193d1affcdbfe504e90d3621cbdcff94bf72b79d899126534507fd6d27a"
+    },
+    "OmniGrab/_internal/python3.dll": {
+      "bytes": 70376,
+      "sha256": "fb975a606e7fbf74f64260e3f60c3490b4f74a183c0926fd6ed1ac4c52ac7b1c"
+    },
+    "OmniGrab/_internal/python312.dll": {
+      "bytes": 6945272,
+      "sha256": "9a0e3435aaa680d868150f87ab3e388ad2eebc22f87e036155c7b4eda8cd2120"
+    },
+    "OmniGrab/_internal/select.pyd": {
+      "bytes": 33136,
+      "sha256": "d4d7181b11db0bd22a6cd5cda6f8583d1f5c77615fd0a6ca33350619d6e0438a"
+    },
+    "OmniGrab/_internal/sqlite3.dll": {
+      "bytes": 1583608,
+      "sha256": "8daa45684bf6688fca28d956b2e8942f2fa98f656675ce68e6d61dd869848a7a"
+    },
+    "OmniGrab/_internal/unicodedata.pyd": {
+      "bytes": 1140592,
+      "sha256": "208ee1cd3cbad0828433ca7246b05be2b1ff5569983d27d296c0b38888585488"
+    },
+    "OmniGrab/_internal/VCRUNTIME140.dll": {
+      "bytes": 120400,
+      "sha256": "052ad6a20d375957e82aa6a3c441ea548d89be0981516ca7eb306e063d5027f4"
+    },
+    "OmniGrab/_internal/VCRUNTIME140_1.dll": {
+      "bytes": 49776,
+      "sha256": "6a99bc0128e0c7d6cbbf615fcc26909565e17d4ca3451b97f8987f9c6acbc6c8"
+    },
+    "OmniGrab/_internal/_asyncio.pyd": {
+      "bytes": 74096,
+      "sha256": "c77de90cad749087a0c5dc5e19d78d24f6ef44e7e5ac19b8420cfc0cea62395d"
+    },
+    "OmniGrab/_internal/_bz2.pyd": {
+      "bytes": 86896,
+      "sha256": "65f610646d10d5babea080e060d244b546ec52c54012e5e937dc72dcc2e2e7bc"
+    },
+    "OmniGrab/_internal/_ctypes.pyd": {
+      "bytes": 127480,
+      "sha256": "0e56107a891100535f2da79d85a5ae65ff1227b4765bd108f8593ac1a1110d81"
+    },
+    "OmniGrab/_internal/_decimal.pyd": {
+      "bytes": 262000,
+      "sha256": "aeacfead2befcc0768063a037bb64bd32109ae09cb144e5f571b04dd7965db9d"
+    },
+    "OmniGrab/_internal/_elementtree.pyd": {
+      "bytes": 135160,
+      "sha256": "5009a9a53c03ef8387443b5cf6ce08e5c3a79727466a0b931c5bbca915bf89ca"
+    },
+    "OmniGrab/_internal/_hashlib.pyd": {
+      "bytes": 68976,
+      "sha256": "03d233dbace599168eaffec823de6ed7beec8c2a4ebfe9b8a3d8e042a59af3ba"
+    },
+    "OmniGrab/_internal/_lzma.pyd": {
+      "bytes": 161136,
+      "sha256": "e3deecc1f59a3b811c608861decd84de1e8df8bafd5e2b39188861318c5a38cf"
+    },
+    "OmniGrab/_internal/_multiprocessing.pyd": {
+      "bytes": 37368,
+      "sha256": "2c636df7059cb0dd7e978dd735c7c5c8ddb09cf94754cf9e232296b96c5c545a"
+    },
+    "OmniGrab/_internal/_overlapped.pyd": {
+      "bytes": 57336,
+      "sha256": "662126ff80c3a1b4cedf74074029c12ae4743e6d3b37376e39ac70aacb7d4d3c"
+    },
+    "OmniGrab/_internal/_queue.pyd": {
+      "bytes": 33784,
+      "sha256": "48e76e0ad63f6932b4a77b5819f41c1e7595636ca8d9e824f0943a14b8bb5035"
+    },
+    "OmniGrab/_internal/_socket.pyd": {
+      "bytes": 85496,
+      "sha256": "3efa4636cf9e350856f6927d67a4c2564bf9bd2758a00bbf17d3aece5b60016d"
+    },
+    "OmniGrab/_internal/_sqlite3.pyd": {
+      "bytes": 126184,
+      "sha256": "64b51df2805c58b023a875e8ae3be7ac7f61ef664f32ca6c90f6315da47ef0bc"
+    },
+    "OmniGrab/_internal/_ssl.pyd": {
+      "bytes": 179432,
+      "sha256": "0bc527d2dbc50009f43b2ed5d5982c4f63f4b647647ffa9eda612dcda80f6040"
+    },
+    "OmniGrab/_internal/_uuid.pyd": {
+      "bytes": 27128,
+      "sha256": "acce4f281d7ffb2dec0997527faf25b1df62ad7bd3032c568ddcf65c90edc867"
+    },
+    "OmniGrab/_internal/_wmi.pyd": {
+      "bytes": 40304,
+      "sha256": "a980f1e7a29842bd946863fc2693fbeb555a9dc0f9e1630dfed9a2fcdef3ece2"
+    },
+    "OmniGrab/_internal/_zoneinfo.pyd": {
+      "bytes": 49656,
+      "sha256": "76f1439cda82ab6976df6ba505c4079444703f6d44d8b0259ce59c0ff4279fb4"
+    },
+    "OmniGrab/_internal/assets/omnigrab.png": {
+      "bytes": 9372,
+      "sha256": "e1b8ccaa68d79e8454941c858e871aa83ea0acdfbdecd7a21338d0ca250fa0cf"
+    },
+    "OmniGrab/_internal/certifi/cacert.pem": {
+      "bytes": 235863,
+      "sha256": "2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b"
+    },
+    "OmniGrab/_internal/charset_normalizer/cd.cp312-win_amd64.pyd": {
+      "bytes": 115712,
+      "sha256": "2bdbc0805f85565d76f8d6166e451bfafa6d5490b06b36c9f423cd0102b4f149"
+    },
+    "OmniGrab/_internal/charset_normalizer/md.cp312-win_amd64.pyd": {
+      "bytes": 208384,
+      "sha256": "b08be5d29125f39a92e22d0abe4b9160753f7a790fffd07258319a8e16394afa"
+    },
+    "OmniGrab/_internal/deno/deno.exe": {
+      "bytes": 98081568,
+      "sha256": "924397800533d3eb0ed0c889b20ad70e18b970d93acd8135bc043f425e528266"
+    },
+    "OmniGrab/_internal/deno/VERSION": {
+      "bytes": 5,
+      "sha256": "a3783ec74a1c468455ac962dfb7090101d1a231124c8f7829faf60613706b04b"
+    },
+    "OmniGrab/_internal/deno-2.9.8.dist-info/direct_url.json": {
+      "bytes": 291,
+      "sha256": "1ef40286acb55bca2fe5f876023fe118344e81040ebd266994dc4386cf201730"
+    },
+    "OmniGrab/_internal/deno-2.9.8.dist-info/INSTALLER": {
+      "bytes": 4,
+      "sha256": "ceebae7b8927a3227e5303cf5e0f1f7b34bb542ad7250ac03fbcde36ec2f1508"
+    },
+    "OmniGrab/_internal/deno-2.9.8.dist-info/METADATA": {
+      "bytes": 5544,
+      "sha256": "6bbb664ce002c3d92c1039ca30fbe6e231e9342840148450baecbfdb8285f47b"
+    },
+    "OmniGrab/_internal/deno-2.9.8.dist-info/RECORD": {
+      "bytes": 1001,
+      "sha256": "d9328928e244fb31110c53e6d7d335fe032af91b0666410486edb7de00dbe5f5"
+    },
+    "OmniGrab/_internal/deno-2.9.8.dist-info/WHEEL": {
+      "bytes": 93,
+      "sha256": "6355287042f5a1c6f6e9b955eb985dda16b7c2b983c38ec12364f272856ad909"
+    },
+    "OmniGrab/_internal/deno-2.9.8.dist-info/licenses/LICENSE": {
+      "bytes": 1210,
+      "sha256": "330b2ce4819b8a7b8e7db913d36bea02771f9c81630331a54acbae8aff660f8a"
+    },
+    "OmniGrab/_internal/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe": {
+      "bytes": 87638016,
+      "sha256": "2ce797a0f88d7f067180338fb227f7b1928ea727bd9a4d7a1d022f7c52af71a3"
+    },
+    "OmniGrab/_internal/imageio_ffmpeg/binaries/README.md": {
+      "bytes": 45,
+      "sha256": "b0d36dfb1ba1ea5ca873a6f6dbcc2295b7a7944aea875071d91a6aad1870e77d"
+    },
+    "OmniGrab/_internal/libtorrent/MSVCP140.dll": {
+      "bytes": 549176,
+      "sha256": "f6f1d55bfd64027820ddce48f9cd8cf46d53bfa34047e6acf4ef348d492a05cb"
+    },
+    "OmniGrab/_internal/libtorrent/VCRUNTIME140.dll": {
+      "bytes": 120400,
+      "sha256": "052ad6a20d375957e82aa6a3c441ea548d89be0981516ca7eb306e063d5027f4"
+    },
+    "OmniGrab/_internal/libtorrent/VCRUNTIME140_1.dll": {
+      "bytes": 49776,
+      "sha256": "6a99bc0128e0c7d6cbbf615fcc26909565e17d4ca3451b97f8987f9c6acbc6c8"
+    },
+    "OmniGrab/_internal/libtorrent/__init__.cp312-win_amd64.pyd": {
+      "bytes": 10726912,
+      "sha256": "99567d0e26b786a596c84dcaf2993b6b1421a62ee5dde6c4d954528778c22afa"
+    },
+    "OmniGrab/_internal/libtorrent-2.0.15.dist-info/direct_url.json": {
+      "bytes": 307,
+      "sha256": "e9fdf87b46a8138ebde12e971a5430578d86732e18b49c457287440ef68d5711"
+    },
+    "OmniGrab/_internal/libtorrent-2.0.15.dist-info/INSTALLER": {
+      "bytes": 4,
+      "sha256": "ceebae7b8927a3227e5303cf5e0f1f7b34bb542ad7250ac03fbcde36ec2f1508"
+    },
+    "OmniGrab/_internal/libtorrent-2.0.15.dist-info/METADATA": {
+      "bytes": 378,
+      "sha256": "1aecd1f74159b046d241ce5cd11877c06117c04e15ff6dc2dc35e1f64a85cfb9"
+    },
+    "OmniGrab/_internal/libtorrent-2.0.15.dist-info/RECORD": {
+      "bytes": 860,
+      "sha256": "05454cb0e46c264224a7a580bb93b03a0bee16c81771f4dab4a6650021fb1521"
+    },
+    "OmniGrab/_internal/libtorrent-2.0.15.dist-info/top_level.txt": {
+      "bytes": 11,
+      "sha256": "55add2f237cc38afa124c0dd312ac2eccaea95e9645d2537d07e44e10a690377"
+    },
+    "OmniGrab/_internal/libtorrent-2.0.15.dist-info/WHEEL": {
+      "bytes": 101,
+      "sha256": "547199cfb31450578b25778938b82f94e190e69e750e6c850e3b6d657fa1a30f"
+    },
+    "OmniGrab/_internal/omnigrab/resources/support-summary.json": {
+      "bytes": 25188,
+      "sha256": "8b65194043fec6ca10843135f1e0afdc02a2d548c43d9b7c658b81a7d665e5a6"
+    },
+    "OmniGrab/_internal/PySide6/avcodec-63.dll": {
+      "bytes": 14123832,
+      "sha256": "fd6b08a07310d34a6be4349172557f5a234bd66420e28934b625b669a763ba2f"
+    },
+    "OmniGrab/_internal/PySide6/avformat-63.dll": {
+      "bytes": 2856248,
+      "sha256": "8a38846c7420f94aa85b4d87dae7d97d5c54a5cdb9eb6c5eb1c7b40a86e2ab8b"
+    },
+    "OmniGrab/_internal/PySide6/avutil-61.dll": {
+      "bytes": 1166136,
+      "sha256": "2538cdbed7a6d2c8d1219bf1a79412e6bf657d16ce5759b62df3182813f4e4dc"
+    },
+    "OmniGrab/_internal/PySide6/MSVCP140.dll": {
+      "bytes": 549176,
+      "sha256": "f6f1d55bfd64027820ddce48f9cd8cf46d53bfa34047e6acf4ef348d492a05cb"
+    },
+    "OmniGrab/_internal/PySide6/MSVCP140_1.dll": {
+      "bytes": 27448,
+      "sha256": "2be87527c41e1ba8aff48e326e0adcd4743516e0bbcc9304986c726e27de6aca"
+    },
+    "OmniGrab/_internal/PySide6/MSVCP140_2.dll": {
+      "bytes": 271672,
+      "sha256": "6a72ed8a87eae1671640bd1ca98eccb989f1772ae46ab84594e385bf6d4ac4fb"
+    },
+    "OmniGrab/_internal/PySide6/opengl32sw.dll": {
+      "bytes": 20639544,
+      "sha256": "18aedc7a4b610f53bcc7b7a5c5ed9293c7e86f030e3273ad54ed3bb1ebd36702"
+    },
+    "OmniGrab/_internal/PySide6/pyside6.abi3.dll": {
+      "bytes": 262968,
+      "sha256": "d5b87ccb0a7c305854bd120242b0a75002d0b50a35532d0f6171e4ed0f3cc82a"
+    },
+    "OmniGrab/_internal/PySide6/qt.conf": {
+      "bytes": 21,
+      "sha256": "7712b1f9e1ccfab81569eeb9551791b96ff8b3db7df89086cddc2336c8527bd6"
+    },
+    "OmniGrab/_internal/PySide6/Qt6Core.dll": {
+      "bytes": 10472760,
+      "sha256": "f57ed38afd95d0306cca9d88d997f639f70c7628a4f1f064eae291d579487121"
+    },
+    "OmniGrab/_internal/PySide6/Qt6Gui.dll": {
+      "bytes": 9683256,
+      "sha256": "abd20026e190e8cc69667d1bea042db05cd353cc05e7da74b063c20b7da3f6cd"
+    },
+    "OmniGrab/_internal/PySide6/Qt6Multimedia.dll": {
+      "bytes": 1399096,
+      "sha256": "7629a499b204fcc71a96e12c7180b0a8a920d05ee2f2b20bbec1a819610a69b0"
+    },
+    "OmniGrab/_internal/PySide6/Qt6MultimediaWidgets.dll": {
+      "bytes": 62264,
+      "sha256": "b43e76d5d6b99e0134a8bd6bd581a7935a8b9bae45b1c39cd93d0ca7a46cce85"
+    },
+    "OmniGrab/_internal/PySide6/Qt6Network.dll": {
+      "bytes": 1780536,
+      "sha256": "1c7c393b264ae78f4dee211656377a086c4be714bf768d3135f94f11c1d0be61"
+    },
+    "OmniGrab/_internal/PySide6/Qt6OpenGL.dll": {
+      "bytes": 1989944,
+      "sha256": "788b743bfaca141ca83e28c161646d51de92a71adf7a86c653c36fdea5a9bf5b"
+    },
+    "OmniGrab/_internal/PySide6/Qt6Positioning.dll": {
+      "bytes": 522040,
+      "sha256": "79adbb23c793b10fd78c2db838a63c0cedbcf272ba3f2bd6f6230d160b0589f3"
+    },
+    "OmniGrab/_internal/PySide6/Qt6PrintSupport.dll": {
+      "bytes": 406840,
+      "sha256": "990d93790aff279a2bb94bb569c5adfce2e0d0bff9baa80b6017bc48b9bac6e0"
+    },
+    "OmniGrab/_internal/PySide6/Qt6Qml.dll": {
+      "bytes": 5390136,
+      "sha256": "0be9fc8ad3b7d2d19d0ed49a9026f02b78c4498ab2f53ca574d34a0740d7888a"
+    },
+    "OmniGrab/_internal/PySide6/Qt6QmlMeta.dll": {
+      "bytes": 158520,
+      "sha256": "6edac38b27868e69c8ae15b08145688b02358426d5d652a0d2865ca4476fde0a"
+    },
+    "OmniGrab/_internal/PySide6/Qt6QmlModels.dll": {
+      "bytes": 1021752,
+      "sha256": "78e79eee241326da0754e29f4b372dee9ff7b75f3484099504c4750ac1f519e6"
+    },
+    "OmniGrab/_internal/PySide6/Qt6QmlWorkerScript.dll": {
+      "bytes": 80184,
+      "sha256": "475456ab8f1e9570f5f5f496b0941445a34fca4bbac0dd07ea84ee5ea15e7194"
+    },
+    "OmniGrab/_internal/PySide6/Qt6Quick.dll": {
+      "bytes": 6752568,
+      "sha256": "3c93688f36ad4e5c5c2fd73587f50ee94e1dfa4891805bbe5d6d0c031450faa2"
+    },
+    "OmniGrab/_internal/PySide6/Qt6QuickWidgets.dll": {
+      "bytes": 133944,
+      "sha256": "cfa7207b667c7bb74da6ac28b1f437f90b6cad6bbb76ab35d13f11278168c1b4"
+    },
+    "OmniGrab/_internal/PySide6/Qt6Svg.dll": {
+      "bytes": 608056,
+      "sha256": "8f1de5b28aab1eedb415c751c81f9cfaa2804242868c0ceea5f3fdb4b2babca4"
+    },
+    "OmniGrab/_internal/PySide6/Qt6WebChannel.dll": {
+      "bytes": 254264,
+      "sha256": "2392c5e0cd524f7242919c4126f57658d47cfa6cc5ae8a464490d1abc86aaf3c"
+    },
+    "OmniGrab/_internal/PySide6/Qt6WebEngineCore.dll": {
+      "bytes": 203489592,
+      "sha256": "54488cfc8fea4057377302cec5a1fb1100fb4bc4231cd7e60f43e4fcff28e89e"
+    },
+    "OmniGrab/_internal/PySide6/Qt6WebEngineWidgets.dll": {
+      "bytes": 186680,
+      "sha256": "de1e152e5b8891b065cd94a85c3f9ecf99404ba10edd13a3dcf52bbbce05c132"
+    },
+    "OmniGrab/_internal/PySide6/Qt6Widgets.dll": {
+      "bytes": 6520120,
+      "sha256": "2f62cbe2869fff4e20df7369c2786e1ec7ec290d5a63d1371b7f70cf06909c3f"
+    },
+    "OmniGrab/_internal/PySide6/QtCore.pyd": {
+      "bytes": 3521336,
+      "sha256": "6486f6f0a2fec42fc8c652c0b76bb3ad0d44eaccad9c72e577116a075681eebb"
+    },
+    "OmniGrab/_internal/PySide6/QtGui.pyd": {
+      "bytes": 3936056,
+      "sha256": "9ac544d1bcf8a26c408c63090d05506f8382d5378ee3a204e29a3ac5449c5b2b"
+    },
+    "OmniGrab/_internal/PySide6/QtMultimedia.pyd": {
+      "bytes": 579384,
+      "sha256": "5bfe26ab9df1d13c70d8421f6a81816b44f0587b1980f8eca7451bfc27f98c8c"
+    },
+    "OmniGrab/_internal/PySide6/QtMultimediaWidgets.pyd": {
+      "bytes": 144184,
+      "sha256": "5488b5a10b83b47d2a3ed5285ff38499e834c09758e68d504e1eb3d9b336dac7"
+    },
+    "OmniGrab/_internal/PySide6/QtNetwork.pyd": {
+      "bytes": 1039672,
+      "sha256": "22bffdb2a431b5a986de255f7eb0fcd1fd7d9e85c53967978e2ab479b33a13c5"
+    },
+    "OmniGrab/_internal/PySide6/QtPrintSupport.pyd": {
+      "bytes": 281912,
+      "sha256": "d2d9804cb0c479f5f620610b596476bc3901c7bf6fb3756c122b795734a8503f"
+    },
+    "OmniGrab/_internal/PySide6/QtWebChannel.pyd": {
+      "bytes": 93496,
+      "sha256": "91d2f07ed120037ebf2ea35a259d6e97742f70b9ad8542c2d098145c387429ae"
+    },
+    "OmniGrab/_internal/PySide6/QtWebEngineCore.pyd": {
+      "bytes": 530232,
+      "sha256": "ccaf0e0e363ced8b337fc72f2f2be8420b7ad492c59a7829c07ab2de826c7e21"
+    },
+    "OmniGrab/_internal/PySide6/QtWebEngineProcess.exe": {
+      "bytes": 802104,
+      "sha256": "91560b137a26e89df4a148479aa830a915870a5b1b3c46715b2c13a7ba21388b"
+    },
+    "OmniGrab/_internal/PySide6/QtWebEngineWidgets.pyd": {
+      "bytes": 132920,
+      "sha256": "287f6a0d5f57606f3e4780d3466c1b17e9bc336045910a37ba91e6da4cd85f23"
+    },
+    "OmniGrab/_internal/PySide6/QtWidgets.pyd": {
+      "bytes": 4911416,
+      "sha256": "a8e323e56a93c1a8a70981c36a409c0a2546e7a08da5be8ca4e03dfd27febc2a"
+    },
+    "OmniGrab/_internal/PySide6/swresample-7.dll": {
+      "bytes": 242488,
+      "sha256": "a7c667837f334c9d2820ec95c89e7cdf0205698e45341537b3ae6c761d9be1dc"
+    },
+    "OmniGrab/_internal/PySide6/swscale-10.dll": {
+      "bytes": 1265976,
+      "sha256": "a6142d95cb96f8397fcc6b99142a674a5f0417206de40091b43a64024b734658"
+    },
+    "OmniGrab/_internal/PySide6/VCRUNTIME140.dll": {
+      "bytes": 116024,
+      "sha256": "a36e0cb185eb89533ed96d4568138f86a1315756a8b2644c5963a8ce23e32101"
+    },
+    "OmniGrab/_internal/PySide6/VCRUNTIME140_1.dll": {
+      "bytes": 41272,
+      "sha256": "302b1e160e858602490a55e32ae2e29ddfc0bec2a188e19550cb655cdaa58f9c"
+    },
+    "OmniGrab/_internal/PySide6/plugins/generic/qtuiotouchplugin.dll": {
+      "bytes": 102712,
+      "sha256": "8565656807db29cfb6170e6803181f24e0bed3aa1b14684d29694e375cc5ee96"
+    },
+    "OmniGrab/_internal/PySide6/plugins/iconengines/qsvgicon.dll": {
+      "bytes": 72504,
+      "sha256": "f9e21af351bd5d5629bc00e8e3796b552eca92d1a9645438c865b9c53af1714f"
+    },
+    "OmniGrab/_internal/PySide6/plugins/imageformats/qgif.dll": {
+      "bytes": 48440,
+      "sha256": "77782de4aa4f7b75a7cc4d3f24aee49da935c312ea13d25f4cda3a98d180145c"
+    },
+    "OmniGrab/_internal/PySide6/plugins/imageformats/qicns.dll": {
+      "bytes": 56632,
+      "sha256": "93e2e588cd1036af3c6300b539d648b3825625788e59a3f0f1863d9901c9759f"
+    },
+    "OmniGrab/_internal/PySide6/plugins/imageformats/qico.dll": {
+      "bytes": 47416,
+      "sha256": "a0e4d0d0319e075f6cc5f774084bf390f7af83600f38685c6bc9c407681cc22c"
+    },
+    "OmniGrab/_internal/PySide6/plugins/imageformats/qjpeg.dll": {
+      "bytes": 592696,
+      "sha256": "dd42bdcd229744a9515db82ba9a802c74b6589cc508c3e85fb30f06ba24b9da6"
+    },
+    "OmniGrab/_internal/PySide6/plugins/imageformats/qpdf.dll": {
+      "bytes": 42296,
+      "sha256": "0625e11f7ed136d4556cdc248527f26ac23eca93fa77764e9b64535557613efc"
+    },
+    "OmniGrab/_internal/PySide6/plugins/imageformats/qsvg.dll": {
+      "bytes": 40248,
+      "sha256": "b63f97ed0ae60aa5bc332c37e429c1f31154e1eee358352b2c49598c5269843b"
+    },
+    "OmniGrab/_internal/PySide6/plugins/imageformats/qtga.dll": {
+      "bytes": 39224,
+      "sha256": "ce95aa019d940533341b4f08a10ddd3b0393162678c47904251da77aeadfd34e"
+    },
+    "OmniGrab/_internal/PySide6/plugins/imageformats/qtiff.dll": {
+      "bytes": 991032,
+      "sha256": "ce696a2dd2e57b8852f7d01834725f54a4d0be66c3d2c491df60fd907fece907"
+    },
+    "OmniGrab/_internal/PySide6/plugins/imageformats/qwbmp.dll": {
+      "bytes": 36664,
+      "sha256": "e118243bd3528aa5fe6378a8839abe0efc200e891af06ee369b97b2ff239b89c"
+    },
+    "OmniGrab/_internal/PySide6/plugins/imageformats/qwebp.dll": {
+      "bytes": 566072,
+      "sha256": "02ae5555b688f78aade5cedcd66c646b73d519460c008c23e75ad408bd152668"
+    },
+    "OmniGrab/_internal/PySide6/plugins/multimedia/ffmpegmediaplugin.dll": {
+      "bytes": 758584,
+      "sha256": "a29ceb3a6ce93b85e02e19133eb5f34d9588d29eb46d3e80458bd7c693bc492e"
+    },
+    "OmniGrab/_internal/PySide6/plugins/platforms/qdirect2d.dll": {
+      "bytes": 1082168,
+      "sha256": "18213464be5a5a1d39af6a2c876ce21a6bb6a634c814651d09f0ef7e4719edc2"
+    },
+    "OmniGrab/_internal/PySide6/plugins/platforms/qminimal.dll": {
+      "bytes": 62264,
+      "sha256": "c9025bc5f4653c5aadac87f06ab391763e82adf792f6759c6027a78a5efcaf5c"
+    },
+    "OmniGrab/_internal/PySide6/plugins/platforms/qoffscreen.dll": {
+      "bytes": 111928,
+      "sha256": "d24ef380ab0882d39f21539dcf57ab4213875a6fc658a53012f2d2fd275c6f69"
+    },
+    "OmniGrab/_internal/PySide6/plugins/platforms/qwindows.dll": {
+      "bytes": 1001784,
+      "sha256": "ddd5cf6a96f058cfafcbc901ddeb5df010d755f0716beacfb557f8b27b733afe"
+    },
+    "OmniGrab/_internal/PySide6/plugins/styles/qmodernwindowsstyle.dll": {
+      "bytes": 241464,
+      "sha256": "74d4c47b56a942afb3723bb105900501bb8f91a46a8b592fa722cc4fdb2ce9bf"
+    },
+    "OmniGrab/_internal/PySide6/plugins/tls/qcertonlybackend.dll": {
+      "bytes": 105784,
+      "sha256": "87574d467b6f9640a15e37bf4183179c6a7cefc4dc84346b8f4cffb989cf1e12"
+    },
+    "OmniGrab/_internal/PySide6/plugins/tls/qopensslbackend.dll": {
+      "bytes": 317752,
+      "sha256": "94b3492bc4087da2818e2749a5a03f7d810611b2e3648bd8d580ad087363046f"
+    },
+    "OmniGrab/_internal/PySide6/plugins/tls/qschannelbackend.dll": {
+      "bytes": 249144,
+      "sha256": "2915a86a2531e65fd4905f0cc1c8dc353772a4f52aeda5100725dd9249db54d1"
+    },
+    "OmniGrab/_internal/PySide6/resources/icudtl.dat": {
+      "bytes": 10467680,
+      "sha256": "5070de99fbd8a48378543511fb7a072f85bf36f94b4f4e1d420d54be1435d6f1"
+    },
+    "OmniGrab/_internal/PySide6/resources/qtwebengine_resources.debug.pak": {
+      "bytes": 2266784,
+      "sha256": "527de510a7ad5e613f02e396f14d57ebf9d36971ca53752a1a16ff9a40ce9f8d"
+    },
+    "OmniGrab/_internal/PySide6/resources/qtwebengine_resources.pak": {
+      "bytes": 2268289,
+      "sha256": "d0485e0692e8bad9b882993686e14408e9c4cd1a49bdcc84c51bf67cfddf9ec6"
+    },
+    "OmniGrab/_internal/PySide6/resources/qtwebengine_resources_100p.debug.pak": {
+      "bytes": 151066,
+      "sha256": "bcb53a053fe3c3f9e00d80f7da01e2eb77777e993271425a79e5115735da1cdb"
+    },
+    "OmniGrab/_internal/PySide6/resources/qtwebengine_resources_100p.pak": {
+      "bytes": 151066,
+      "sha256": "bcb53a053fe3c3f9e00d80f7da01e2eb77777e993271425a79e5115735da1cdb"
+    },
+    "OmniGrab/_internal/PySide6/resources/qtwebengine_resources_200p.debug.pak": {
+      "bytes": 195754,
+      "sha256": "aaef9ae44bf93ed1c7537cfba76b9a1a738a33e9f25ff5f466f23722ba971aa3"
+    },
+    "OmniGrab/_internal/PySide6/resources/qtwebengine_resources_200p.pak": {
+      "bytes": 195754,
+      "sha256": "aaef9ae44bf93ed1c7537cfba76b9a1a738a33e9f25ff5f466f23722ba971aa3"
+    },
+    "OmniGrab/_internal/PySide6/resources/v8_context_snapshot.bin": {
+      "bytes": 693957,
+      "sha256": "7f189677ab8fb05cd9da39bd250e1d37cc0c837961346cb1e0a170b14a3746e0"
+    },
+    "OmniGrab/_internal/PySide6/resources/v8_context_snapshot.debug.bin": {
+      "bytes": 2450939,
+      "sha256": "27f4a512caf6a38b692cabe225a7cbf878dcb1b9c5feb401be2621af00a11d4e"
+    },
+    "OmniGrab/_internal/PySide6/translations/qtbase_en.qm": {
+      "bytes": 33,
+      "sha256": "494ac9a2b2cb2fdeced353f4a9f898ed8dcf616e9bc667438c62681e3f7f79cf"
+    },
+    "OmniGrab/_internal/PySide6/translations/qtbase_zh_CN.qm": {
+      "bytes": 147222,
+      "sha256": "0481a9b92a6f0578400e960a7d5ee70217a6a450eaf7f98b7d32b8dbd0d58616"
+    },
+    "OmniGrab/_internal/PySide6/translations/qtbase_zh_TW.qm": {
+      "bytes": 126185,
+      "sha256": "21012b2b427f8d09d31ce9cae582ca27955b478ca3dc2ec18a3068d808638c6a"
+    },
+    "OmniGrab/_internal/PySide6/translations/qtwebengine_en.qm": {
+      "bytes": 33,
+      "sha256": "494ac9a2b2cb2fdeced353f4a9f898ed8dcf616e9bc667438c62681e3f7f79cf"
+    },
+    "OmniGrab/_internal/PySide6/translations/qtwebengine_zh_CN.qm": {
+      "bytes": 9733,
+      "sha256": "7bb6a9681ac9a2937cf65eb909ac9fdeed79cd06ead6903f4a00cf7403c8856c"
+    },
+    "OmniGrab/_internal/PySide6/translations/qt_en.qm": {
+      "bytes": 33,
+      "sha256": "494ac9a2b2cb2fdeced353f4a9f898ed8dcf616e9bc667438c62681e3f7f79cf"
+    },
+    "OmniGrab/_internal/PySide6/translations/qt_zh_CN.qm": {
+      "bytes": 99,
+      "sha256": "c0e29d32c9540a7e78643b74214e633c56f6ab11f018e516629f2c11b1fb09fc"
+    },
+    "OmniGrab/_internal/PySide6/translations/qt_zh_TW.qm": {
+      "bytes": 99,
+      "sha256": "24e226954491689549a1a1990db3b8cb78888008d8163b2fd2442b772b6d1b5f"
+    },
+    "OmniGrab/_internal/PySide6/translations/qtwebengine_locales/en-GB.pak": {
+      "bytes": 544711,
+      "sha256": "c18704eaf8f1df17da3dc48ca7f22e11aa148bdeea0ae204fe074830310f4533"
+    },
+    "OmniGrab/_internal/PySide6/translations/qtwebengine_locales/en-US.pak": {
+      "bytes": 550316,
+      "sha256": "3d3967a20a78e66e73bd5293f431e8cd2f08a3275594d9e8aaa998e4b42e6e13"
+    },
+    "OmniGrab/_internal/PySide6/translations/qtwebengine_locales/zh-CN.pak": {
+      "bytes": 556099,
+      "sha256": "10263179b8a0a6730945120098b48c817aae66e40d1973eec1f4d85c069efcc6"
+    },
+    "OmniGrab/_internal/PySide6/translations/qtwebengine_locales/zh-TW.pak": {
+      "bytes": 549290,
+      "sha256": "3b9d21dd8324c4fcc123974cb9c821d9e0b20e6ce694c2d1a3505679b36ebaee"
+    },
+    "OmniGrab/_internal/setuptools/_vendor/importlib_metadata-8.7.1.dist-info/INSTALLER": {
+      "bytes": 2,
+      "sha256": "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"
+    },
+    "OmniGrab/_internal/setuptools/_vendor/importlib_metadata-8.7.1.dist-info/METADATA": {
+      "bytes": 4670,
+      "sha256": "a3e38b9ee4326289d4864704f30e299ee769e2309ce9f4a75f0de1a50ad0a356"
+    },
+    "OmniGrab/_internal/setuptools/_vendor/importlib_metadata-8.7.1.dist-info/RECORD": {
+      "bytes": 1868,
+      "sha256": "52a6b8ee0de15cf7fd99625f43b97cd2e3942ac86f16054ea90de48e66f29355"
+    },
+    "OmniGrab/_internal/setuptools/_vendor/importlib_metadata-8.7.1.dist-info/top_level.txt": {
+      "bytes": 19,
+      "sha256": "08eddf0fdcb29403625e4acca38a872d5fe6a972f6b02e4914a82dd725804fe0"
+    },
+    "OmniGrab/_internal/setuptools/_vendor/importlib_metadata-8.7.1.dist-info/WHEEL": {
+      "bytes": 91,
+      "sha256": "ff309ddcdd65ebd02bc724dbf2bcc4a0ff53a5b61792a44548d383e4ebb19d3b"
+    },
+    "OmniGrab/_internal/setuptools/_vendor/importlib_metadata-8.7.1.dist-info/licenses/LICENSE": {
+      "bytes": 10278,
+      "sha256": "458502e12d97bbf64438606a20044aa85eb05fb0a8a807bb35dbec253fd1fc04"
+    },
+    "OmniGrab/_internal/setuptools/_vendor/jaraco/text/Lorem ipsum.txt": {
+      "bytes": 1335,
+      "sha256": "37fedcffbf73c4eb9f058f47677cb33203a436ff9390e4d38a8e01c9dad28e0b"
+    },
+    "OmniGrab/_internal/shiboken6/MSVCP140.dll": {
+      "bytes": 549176,
+      "sha256": "1ba4d7c0a95d375da138a057a57593b33510ad5bda6c5e2686afd68faa5b4231"
+    },
+    "OmniGrab/_internal/shiboken6/Shiboken.pyd": {
+      "bytes": 33080,
+      "sha256": "8ccf415b2cefb5b6462504581ab1993fb41afe04e415931d8a72049f1c79b267"
+    },
+    "OmniGrab/_internal/shiboken6/shiboken6.abi3.dll": {
+      "bytes": 399672,
+      "sha256": "07c318c02be5a3a9f1475f5a2d0cd438f4d4ea3288c28e2e10bc5ebbbec8de86"
+    },
+    "OmniGrab/_internal/shiboken6/VCRUNTIME140.dll": {
+      "bytes": 116024,
+      "sha256": "e7be9112ee9a5b9f44b44bff24cb761cca9b1ed7550b612f77b70edfcf5fdabf"
+    },
+    "OmniGrab/_internal/shiboken6/VCRUNTIME140_1.dll": {
+      "bytes": 41272,
+      "sha256": "f02cd4a862b85a9a3153d27e15e5a213f5df8e3d77004ed2e87b8a7e8873d97c"
+    },
+    "OmniGrab/_internal/yt_dlp_ejs/yt/solver/core.min.js": {
+      "bytes": 6945,
+      "sha256": "18da6ce0758b416e7ae645084f4f8801f9f9d59d6c477c05eaa0ff94ebd8cc00"
+    },
+    "OmniGrab/_internal/yt_dlp_ejs/yt/solver/lib.min.js": {
+      "bytes": 151561,
+      "sha256": "c55987fe697e5b9ee18830163f7af85327e9bb5c3e674b969d38c8d205eaa577"
+    },
+    "OmniGrab/_internal/yt_dlp_ejs-0.8.0.dist-info/direct_url.json": {
+      "bytes": 297,
+      "sha256": "e88ae9972bf7c903e9916e59fcb872470da95d56b8272b5acf0d1d68cde33287"
+    },
+    "OmniGrab/_internal/yt_dlp_ejs-0.8.0.dist-info/INSTALLER": {
+      "bytes": 4,
+      "sha256": "ceebae7b8927a3227e5303cf5e0f1f7b34bb542ad7250ac03fbcde36ec2f1508"
+    },
+    "OmniGrab/_internal/yt_dlp_ejs-0.8.0.dist-info/METADATA": {
+      "bytes": 3471,
+      "sha256": "2d6df8d1b8d23d7c0b8499207e183e3a34a7dfa4c8cd5525a8cbb782ce80b2c7"
+    },
+    "OmniGrab/_internal/yt_dlp_ejs-0.8.0.dist-info/RECORD": {
+      "bytes": 1324,
+      "sha256": "a3c3c4244dc06424f933ac9dff77e0f0e1a15db578745aa7b5525c6b2efc1845"
+    },
+    "OmniGrab/_internal/yt_dlp_ejs-0.8.0.dist-info/WHEEL": {
+      "bytes": 87,
+      "sha256": "41c708c5adba6e097513ab8ccb9f1d7865a2fb469e22491a9e01dcc64da459fc"
+    },
+    "OmniGrab/_internal/yt_dlp_ejs-0.8.0.dist-info/licenses/LICENSE": {
+      "bytes": 1212,
+      "sha256": "b5065838cbac452dfc855ba6e6e031481ad2c68406f70d21ead9321374653e6c"
+    }
+  },
+  "installed_EXE": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.24.0\\OmniGrab\\OmniGrab.exe",
+    "bytes": 15498734,
+    "sha256": "36f95e64c0bc705e30511b253595a202de08bf825f47f7ff88124f974fc3f4c6"
+  },
+  "installed_PE_version": [
+    0,
+    24,
+    0,
+    0
+  ],
+  "portable_directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 便携测试包\\v0.24.0",
+  "portable_exact_three_files": {
+    "OmniGrab-win64-v0.24.0.zip": {
+      "bytes": 239970616,
+      "sha256": "53390383f2dde0b83dccc1f585da1ae1db6bf731651b1dc1037002a073e564a2"
+    },
+    "SHA256SUMS.txt": {
+      "bytes": 93,
+      "sha256": "91ac65fa4fe01ebf220a6fabe9e7b30790b988bb3332c76912fd0271a71fb1f0"
+    },
+    "测试说明.txt": {
+      "bytes": 2539,
+      "sha256": "9fecd3bb17afddc493697da674924aa774736947f7bf278838535a102f6271c6"
+    }
+  },
+  "testing_notes_original_v3": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.24.0-testing-notes-v3.txt",
+    "bytes": 1966,
+    "sha256": "10ae0dfd03e5d6ac2c54afda05eabd422cfa7923bd65074d0e7270541532a913"
+  },
+  "testing_notes_exact_original_instructions_wrapper_plus_v3": true,
+  "SUMS_exact_single_fullZIP_line": true,
+  "shortcut": {
+    "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab v0.24.0.lnk",
+    "bytes": 1516,
+    "sha256": "e65b4d16df4ef088bd20c403dc81af2f0813eccd113c01ee8f40ca780f28f0bb"
+  },
+  "original_two_COM_create_and_read": [
+    {
+      "action": "create",
+      "pid": 22456,
+      "original_handle": 804,
+      "normal_exit": 0,
+      "reaped_closed_no_kill": true,
+      "stderr_only_module_preparation_progress": true,
+      "request": {
+        "action": "create",
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\.OmniGrab v0.24.0.staging-1ca0ff07b5b14b36853c415c48952e52.lnk",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.24.0\\OmniGrab\\OmniGrab.exe",
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.24.0\\OmniGrab",
+        "description": "OmniGrab v0.24.0"
+      },
+      "readback": {
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.24.0\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.24.0\\OmniGrab\\OmniGrab.exe"
+      }
+    },
+    {
+      "action": "read",
+      "pid": 53044,
+      "original_handle": 808,
+      "normal_exit": 0,
+      "reaped_closed_no_kill": true,
+      "stderr_only_module_preparation_progress": true,
+      "request": {
+        "action": "read",
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab v0.24.0.lnk",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.24.0\\OmniGrab\\OmniGrab.exe",
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.24.0\\OmniGrab",
+        "description": "OmniGrab v0.24.0"
+      },
+      "readback": {
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.24.0\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.24.0\\OmniGrab\\OmniGrab.exe"
+      }
+    }
+  ],
+  "independent_original_tool_COM_read": [
+    {
+      "receipt": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-independent-final5-a\\COM-d179039f301f4e4e9e4b13e7b9c2dd28.json",
+        "bytes": 520,
+        "sha256": "7234f50b0aa616d7536a46036cfef606bc398c98c92511525a70794953d843b6"
+      },
+      "pid": 40712,
+      "original_handle": 652,
+      "exit_code": 0,
+      "reaped_closed_no_kill": true
+    }
+  ],
+  "shortcut_final_readback": {
+    "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.24.0\\OmniGrab",
+    "arguments": "",
+    "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.24.0\\OmniGrab\\OmniGrab.exe"
+  },
+  "raw_pins": {
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\result.json",
+      "bytes": 31747,
+      "sha256": "c3b86a93e7d953e58869c82b39b04574a841d65d1b44d3e6adb50211ea096529"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\plan.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\plan.json",
+      "bytes": 1331,
+      "sha256": "1521dbc902565cb730b6a6002c967a1dacebae8e4358424dc9fff3f57b29da56"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-delivery-independent-ca1562-final5.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-delivery-independent-ca1562-final5.json",
+      "bytes": 14677,
+      "sha256": "5a5e32aa68ff2c0f663c89b516bb294e613326a75009c20da828327569896a7c"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-final4-independent-ca1562d-v2.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-final4-independent-ca1562d-v2.json",
+      "bytes": 92841,
+      "sha256": "ebd5ff2b95a8b97ab57355de92ddc11f3bd7b196eda1fc28dba9f7fab429e584"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.24.0-delivery-20261114\\release-manifest.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.24.0-delivery-20261114\\release-manifest.json",
+      "bytes": 21946,
+      "sha256": "e8c5d3185f3c3ef4c52ea8ecde7299378cfc74c10b953bbe153ad17c5fdf3559"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.24.0-delivery-20261114\\delivery-receipt.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.24.0-delivery-20261114\\delivery-receipt.json",
+      "bytes": 17398,
+      "sha256": "cb4653f7ae4c68ed33ee2ae6bae3c1287a7379b6ed452e379710852933e1d876"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.24.0-testing-notes-v3.txt": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.24.0-testing-notes-v3.txt",
+      "bytes": 1966,
+      "sha256": "10ae0dfd03e5d6ac2c54afda05eabd422cfa7923bd65074d0e7270541532a913"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-5486ed15cc454881adb20be2bfc8cbaf.stdin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-5486ed15cc454881adb20be2bfc8cbaf.stdin",
+      "bytes": 349,
+      "sha256": "dc1ce7f26985ba67838b32cbb43bc5125d922c98acbbe09cca9ba4722ff10cce"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-5486ed15cc454881adb20be2bfc8cbaf.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-5486ed15cc454881adb20be2bfc8cbaf.stdout",
+      "bytes": 195,
+      "sha256": "3a46adff5dc99684127da93007c9a4f8dd939be05c768310d1b2e98c3e79b718"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-5486ed15cc454881adb20be2bfc8cbaf.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-5486ed15cc454881adb20be2bfc8cbaf.stderr",
+      "bytes": 616,
+      "sha256": "2ce70d6c8c9ad6726c794690c8b14a2b83673648cac88edf4ff1acc50ec46348"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-5486ed15cc454881adb20be2bfc8cbaf.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-5486ed15cc454881adb20be2bfc8cbaf.json",
+      "bytes": 522,
+      "sha256": "739808654bccebf25d6b831b052477344362607157768906d0eadbe98c288ebf"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-7f0f4400a6b74337ac71516e81a9fe75.stdin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-7f0f4400a6b74337ac71516e81a9fe75.stdin",
+      "bytes": 305,
+      "sha256": "c665365b60a442eb4cc3e1455ce0bb9407ff5a357e903969cfa97d08d0791567"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-7f0f4400a6b74337ac71516e81a9fe75.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-7f0f4400a6b74337ac71516e81a9fe75.stdout",
+      "bytes": 195,
+      "sha256": "3a46adff5dc99684127da93007c9a4f8dd939be05c768310d1b2e98c3e79b718"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-7f0f4400a6b74337ac71516e81a9fe75.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-7f0f4400a6b74337ac71516e81a9fe75.stderr",
+      "bytes": 616,
+      "sha256": "2ce70d6c8c9ad6726c794690c8b14a2b83673648cac88edf4ff1acc50ec46348"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-7f0f4400a6b74337ac71516e81a9fe75.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\COM-7f0f4400a6b74337ac71516e81a9fe75.json",
+      "bytes": 520,
+      "sha256": "0b362e638e1e1fce0c35977af1aefb7d893a105cb1b94c076a949d80bc009144"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-independent-final5-a\\COM-d179039f301f4e4e9e4b13e7b9c2dd28.stdin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-independent-final5-a\\COM-d179039f301f4e4e9e4b13e7b9c2dd28.stdin",
+      "bytes": 305,
+      "sha256": "c665365b60a442eb4cc3e1455ce0bb9407ff5a357e903969cfa97d08d0791567"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-independent-final5-a\\COM-d179039f301f4e4e9e4b13e7b9c2dd28.stdout": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-independent-final5-a\\COM-d179039f301f4e4e9e4b13e7b9c2dd28.stdout",
+      "bytes": 195,
+      "sha256": "3a46adff5dc99684127da93007c9a4f8dd939be05c768310d1b2e98c3e79b718"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-independent-final5-a\\COM-d179039f301f4e4e9e4b13e7b9c2dd28.stderr": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-independent-final5-a\\COM-d179039f301f4e4e9e4b13e7b9c2dd28.stderr",
+      "bytes": 616,
+      "sha256": "2ce70d6c8c9ad6726c794690c8b14a2b83673648cac88edf4ff1acc50ec46348"
+    }
+  },
+  "scope": [
+    "Only installed version-specific173 files, fixedDesktopv0243 files and specified shortcut read. No existing OmniGrab application profile/settings/accounts/task data read or written.",
+    "Independent COM uses actionread only; fixed IShellLinkW/IPersistFile Load/GetPath/GetWorkingDirectory/GetArguments; no Save/Resolve/target launch, all original handles normal0/reaped/Close/no kill.",
+    "Read COM receipt outputs written only new ownedTemp directory; actual shortcut bytehash unchanged.",
+    "Same delivered ZIP SHA and previously independently audited full173 CRC/SHA/member map establish copied package identity; ZIP member decompression not unnecessarily repeated here.",
+    "Existing real placement succeeded; this review did not invoke apply or make Programs/Desktop files, launch EXE/CUA, or mutate repo/source/candidate633/refs.",
+    "Original delivered installed=False remains its delivery-time fact; this later explicit placement is separately recorded and does not rewrite manifest.",
+    "Known T4 BT cause remains unexplained and compiledSettingssupport reader/UI interaction incomplete; placement success does not extend feature/performance acceptance."
+  ]
+}

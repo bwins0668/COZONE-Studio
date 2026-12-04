@@ -1,0 +1,1542 @@
+"""Self-update backend for the COZONE desktop application (Windows & macOS).
+
+Fetches the latest GitHub Release for ``bwins0668/COZONE-Studio`` (with an HTML
+fallback when the GitHub REST API is rate-limited), selects the matching
+platform/architecture/variant asset:
+- Windows x64: ``COZONE-win64-v*.zip`` / ``COZONE-win64-lite-v*.zip``
+- macOS Apple Silicon: ``COZONE-macos-arm64-v*.dmg`` / ``COZONE-macos-arm64-lite-v*.dmg``
+- macOS Intel: ``COZONE-macos-x86_64-v*.dmg`` / ``COZONE-macos-x86_64-lite-v*.dmg``
+
+Streams and verifies the archive against ``SHA256SUMS*.txt`` with strict GitHub
+HTTPS host allowlisting, stages it safely (ZipSlip-hardened ZIP extraction on
+Windows; read-only ``hdiutil`` mount + ``ditto`` bundle copy or Finder handoff
+on macOS), runs ``--selfcheck`` on the staged binary, and generates an update
+helper script to complete the swap/relaunch after the running process exits.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import logging
+import os
+import platform
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Callable, Iterable
+
+from .. import __version__ as _APP_VERSION
+
+log = logging.getLogger("cozone.app_updater")
+
+GITHUB_REPO = "bwins0668/COZONE-Studio"
+RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_WEB_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
+ALLOWED_HOSTS = frozenset(
+    {
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "codeload.github.com",
+    }
+)
+
+_MAX_REDIRECTS = 10
+_CHUNK_BYTES = 64 * 1024
+_SELFCHECK_TIMEOUT_S = 45
+_SAFE_VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z._+\-]{0,63}$")
+_SAFE_FILENAME_RE = re.compile(r"^[0-9A-Za-z._+\-]{1,180}$")
+_SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+_TAG_URL_RE = re.compile(r"/releases/tag/([^\"/?#\s]+)")
+_ASSET_HREF_RE = re.compile(r'href="(/[^"]*/releases/download/[^"]+)"')
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+_DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+_CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+
+
+class AppUpdateError(RuntimeError):
+    """Raised when checking, downloading, verifying, staging, or applying an app update fails."""
+
+
+@dataclass(frozen=True)
+class AppReleaseInfo:
+    version: str
+    tag_name: str
+    html_url: str
+    body: str
+    published_at: str
+    full_asset_url: str
+    full_asset_name: str
+    full_asset_size: int
+    lite_asset_url: str
+    lite_asset_name: str
+    lite_asset_size: int
+    sha256_url: str
+    update_available: bool
+    current_version: str
+    current_variant: str
+
+
+# ====================================================================== version, variant & platform helpers
+
+
+def parse_version_tuple(ver: str) -> tuple[int, ...]:
+    """Parse a semantic-like version string (e.g. ``'v0.83.0'``) into an integer tuple."""
+    raw = str(ver or "").strip()
+    if raw.startswith(("v", "V")):
+        raw = raw[1:].strip()
+    if not raw:
+        return (0,)
+    core = re.split(r"[-+]", raw, maxsplit=1)[0]
+    nums = [int(m) for m in re.findall(r"\d+", core)]
+    return tuple(nums) if nums else (0,)
+
+
+def is_newer_version(latest: str, current: str) -> bool:
+    """Return True when ``latest`` is strictly newer than ``current``."""
+    a = parse_version_tuple(latest)
+    b = parse_version_tuple(current)
+    width = max(len(a), len(b))
+    a_pad = a + (0,) * (width - len(a))
+    b_pad = b + (0,) * (width - len(b))
+    return a_pad > b_pad
+
+
+def detect_running_variant() -> str:
+    """Return ``'full'`` when ``PySide6.QtWebEngineWidgets`` is available, else ``'lite'``."""
+    mod_name = "PySide6.QtWebEngineWidgets"
+    if mod_name in sys.modules:
+        return "full" if sys.modules[mod_name] is not None else "lite"
+    try:
+        return "full" if importlib.util.find_spec(mod_name) is not None else "lite"
+    except Exception:  # noqa: BLE001
+        return "lite"
+
+
+def normalize_macos_arch(machine: str | None = None) -> str:
+    """Normalize CPU machine architecture for macOS release assets (``'arm64'`` or ``'x86_64'``)."""
+    raw = str(machine if machine is not None else platform.machine()).strip().lower()
+    if raw in ("arm64", "aarch64"):
+        return "arm64"
+    if raw in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    return raw or "arm64"
+
+
+# ====================================================================== URL & HTTP helpers
+
+
+def _validate_url(url: str) -> str:
+    """Ensure ``url`` is HTTPS and targets one of :data:`ALLOWED_HOSTS`."""
+    raw = str(url or "").strip()
+    if not raw:
+        raise AppUpdateError("更新链接为空")
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() != "https":
+        raise AppUpdateError(f"拒绝非 HTTPS 更新链接: {raw}")
+    if parsed.username or parsed.password:
+        raise AppUpdateError("拒绝包含凭据的更新链接")
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_HOSTS:
+        raise AppUpdateError(f"拒绝不受信任的更新主机: {host or '<empty>'}")
+    return raw
+
+
+def _build_proxies(proxy: str | None) -> dict[str, str] | None:
+    p = str(proxy or "").strip()
+    if not p:
+        return None
+    return {"http": p, "https": p}
+
+
+def _http_get_validated(
+    url: str,
+    *,
+    proxy: str | None = None,
+    timeout: float = 10.0,
+    headers: dict[str, str] | None = None,
+    stream: bool = False,
+):
+    """Perform an HTTPS GET validating every redirect hop against :data:`ALLOWED_HOSTS`."""
+    import requests
+
+    req_headers = {
+        "User-Agent": f"COZONE/{_APP_VERSION} (COZONE AppUpdater)",
+        **(headers or {}),
+    }
+    proxies = _build_proxies(proxy)
+    current = _validate_url(url)
+
+    session = requests.Session()
+    try:
+        for _ in range(_MAX_REDIRECTS + 1):
+            resp = session.get(
+                current,
+                headers=req_headers,
+                timeout=timeout,
+                verify=True,
+                allow_redirects=False,
+                stream=stream,
+                proxies=proxies,
+            )
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("Location") or ""
+                resp.close()
+                if not loc:
+                    raise AppUpdateError(f"重定向响应缺少 Location: {current}")
+                current = _validate_url(urllib.parse.urljoin(current, loc))
+                continue
+            return resp
+        raise AppUpdateError("更新请求重定向次数过多")
+    except AppUpdateError:
+        session.close()
+        raise
+    except Exception as exc:  # noqa: BLE001
+        session.close()
+        raise AppUpdateError(f"网络请求失败: {exc}") from exc
+
+
+def _call_custom_fetcher(
+    fetcher: Callable[..., Any],
+    url: str,
+    *,
+    proxy: str | None = None,
+    timeout: float = 10.0,
+    headers: dict[str, str] | None = None,
+    stream: bool = False,
+) -> Any:
+    _validate_url(url)
+    try:
+        return fetcher(url, proxy=proxy, timeout=timeout, headers=headers, stream=stream)
+    except TypeError:
+        try:
+            return fetcher(url, headers=headers)
+        except TypeError:
+            return fetcher(url)
+
+
+def _extract_response_parts(resp: Any, fallback_url: str) -> tuple[int, str, bytes, str, dict[str, str]]:
+    """Normalize a requests.Response, dict, tuple, str, or bytes into (status, final_url, raw_bytes, text, headers)."""
+    if isinstance(resp, dict):
+        raw = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+        return 200, fallback_url, raw, raw.decode("utf-8"), {}
+    if isinstance(resp, tuple) and len(resp) >= 2:
+        status = int(resp[0])
+        body = resp[1]
+        final_url = str(resp[2]) if len(resp) >= 3 else fallback_url
+        if isinstance(body, dict):
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            return status, final_url, raw, raw.decode("utf-8"), {}
+        if isinstance(body, bytes):
+            return status, final_url, body, body.decode("utf-8", errors="replace"), {}
+        text = str(body)
+        return status, final_url, text.encode("utf-8"), text, {}
+    if isinstance(resp, bytes):
+        return 200, fallback_url, resp, resp.decode("utf-8", errors="replace"), {}
+    if isinstance(resp, str):
+        return 200, fallback_url, resp.encode("utf-8"), resp, {}
+
+    status = int(getattr(resp, "status_code", 200))
+    final_url = str(getattr(resp, "url", fallback_url) or fallback_url)
+    headers = dict(getattr(resp, "headers", {}) or {})
+    content = getattr(resp, "content", None)
+    if content is None:
+        text = str(getattr(resp, "text", "") or "")
+        raw = text.encode("utf-8")
+    elif isinstance(content, bytes):
+        raw = content
+        text = getattr(resp, "text", None)
+        if not isinstance(text, str):
+            text = raw.decode("utf-8", errors="replace")
+    else:
+        raw = bytes(content)
+        text = raw.decode("utf-8", errors="replace")
+    return status, final_url, raw, text, headers
+
+
+# ====================================================================== asset selection & release checking
+
+
+def _is_lite_asset_name(low_name: str) -> bool:
+    return "-lite-" in low_name or low_name.endswith("-lite.zip") or low_name.endswith("-lite.dmg") or "lite" in low_name
+
+
+def _matches_macos_arch(low_name: str, arch: str) -> bool:
+    if "win64" in low_name or "win32" in low_name or "windows" in low_name:
+        return False
+    if arch == "arm64":
+        if "x86_64" in low_name or "amd64" in low_name:
+            return False
+        return "arm64" in low_name or "aarch64" in low_name
+    if arch == "x86_64":
+        if "arm64" in low_name or "aarch64" in low_name:
+            return False
+        return "x86_64" in low_name or "amd64" in low_name or "intel" in low_name
+    return arch in low_name
+
+
+def select_release_asset(
+    assets_or_info: AppReleaseInfo | Iterable[dict[str, Any]],
+    variant: str | None = None,
+    *,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+) -> dict[str, Any] | None:
+    """Select the release asset matching ``sys_platform``, ``machine``, and ``variant`` ('full' or 'lite').
+
+    - On ``darwin`` + ``arm64``: selects ``COZONE-macos-arm64-*.dmg`` (or ``-lite-``).
+    - On ``darwin`` + ``x86_64``: selects ``COZONE-macos-x86_64-*.dmg`` (or ``-lite-``).
+    - On ``win32``: selects ``COZONE-win64-*.zip`` (or ``-lite-``).
+
+    Enforces :func:`_validate_url` on the chosen asset URL.
+    """
+    plat = str(sys_platform if sys_platform is not None else sys.platform).strip().lower()
+    want_lite = str(variant or "").strip().lower() == "lite"
+    if variant is None:
+        if isinstance(assets_or_info, AppReleaseInfo):
+            want_lite = str(assets_or_info.current_variant or "").strip().lower() == "lite"
+        else:
+            want_lite = detect_running_variant() == "lite"
+    chosen_variant = "lite" if want_lite else "full"
+
+    if isinstance(assets_or_info, AppReleaseInfo):
+        url = assets_or_info.lite_asset_url if want_lite else assets_or_info.full_asset_url
+        name = assets_or_info.lite_asset_name if want_lite else assets_or_info.full_asset_name
+        size = int((assets_or_info.lite_asset_size if want_lite else assets_or_info.full_asset_size) or 0)
+        if not url:
+            return None
+        _validate_url(url)
+        return {
+            "name": name,
+            "browser_download_url": url,
+            "url": url,
+            "size": size,
+            "variant": chosen_variant,
+            "platform": plat,
+        }
+
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    arch = normalize_macos_arch(machine) if plat == "darwin" else "x86_64"
+
+    for item in assets_or_info:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        url = str(item.get("browser_download_url") or item.get("url") or "").strip()
+        size = int(item.get("size") or 0)
+        if not name or not url:
+            continue
+        low = name.lower()
+        is_lite = _is_lite_asset_name(low)
+        if is_lite != want_lite:
+            continue
+
+        if plat == "darwin":
+            if not low.endswith(".dmg"):
+                continue
+            if not _matches_macos_arch(low, arch):
+                continue
+            prio = 0 if low.startswith(f"cozone-macos-{arch}-") else 1
+            candidates.append(
+                (
+                    prio,
+                    {
+                        "name": name,
+                        "browser_download_url": url,
+                        "url": url,
+                        "size": size,
+                        "variant": chosen_variant,
+                        "platform": "darwin",
+                        "arch": arch,
+                    },
+                )
+            )
+        else:
+            if not low.endswith(".zip"):
+                continue
+            if "macos" in low or "darwin" in low:
+                continue
+            prio = 0 if "win64" in low else (1 if "win" in low else 2)
+            candidates.append(
+                (
+                    prio,
+                    {
+                        "name": name,
+                        "browser_download_url": url,
+                        "url": url,
+                        "size": size,
+                        "variant": chosen_variant,
+                        "platform": plat,
+                        "arch": "win64",
+                    },
+                )
+            )
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0])
+    best = candidates[0][1]
+    _validate_url(best["browser_download_url"])
+    return best
+
+
+def _select_sha256_url(
+    assets: Iterable[dict[str, Any]],
+    *,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+) -> str:
+    plat = str(sys_platform if sys_platform is not None else sys.platform).strip().lower()
+    arch = normalize_macos_arch(machine) if plat == "darwin" else "win64"
+
+    sums: list[tuple[int, str]] = []
+    for item in assets:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        url = str(item.get("browser_download_url") or item.get("url") or "").strip()
+        if not name or not url:
+            continue
+        low = name.lower()
+        if not (low == "sha256sums.txt" or ("sha256" in low and low.endswith(".txt"))):
+            continue
+        if plat == "darwin":
+            if low == f"sha256sums-macos-{arch}.txt":
+                sums.append((0, url))
+            elif "macos" in low and arch in low:
+                sums.append((1, url))
+            elif low == "sha256sums-macos.txt":
+                sums.append((2, url))
+            elif low == "sha256sums.txt":
+                sums.append((3, url))
+            elif "win" not in low:
+                sums.append((4, url))
+        else:
+            if low == "sha256sums.txt":
+                sums.append((0, url))
+            elif "win64" in low or "win" in low:
+                sums.append((1, url))
+            elif "macos" not in low and "darwin" not in low:
+                sums.append((2, url))
+
+    if not sums:
+        return ""
+    sums.sort(key=lambda pair: pair[0])
+    return sums[0][1]
+
+
+def _classify_assets(
+    assets: list[dict[str, Any]],
+    *,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+) -> tuple[str, str, int, str, str, int, str]:
+    full_sel = select_release_asset(assets, "full", sys_platform=sys_platform, machine=machine)
+    lite_sel = select_release_asset(assets, "lite", sys_platform=sys_platform, machine=machine)
+    sha256_url = _select_sha256_url(assets, sys_platform=sys_platform, machine=machine)
+
+    full_url = full_sel["browser_download_url"] if full_sel else ""
+    full_name = full_sel["name"] if full_sel else ""
+    full_size = int(full_sel["size"]) if full_sel else 0
+
+    lite_url = lite_sel["browser_download_url"] if lite_sel else ""
+    lite_name = lite_sel["name"] if lite_sel else ""
+    lite_size = int(lite_sel["size"]) if lite_sel else 0
+
+    return full_url, full_name, full_size, lite_url, lite_name, lite_size, sha256_url
+
+
+def _build_release_info(
+    *,
+    tag_name: str,
+    html_url: str,
+    body: str,
+    published_at: str,
+    assets: list[dict[str, Any]],
+    current_version: str,
+    current_variant: str,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+) -> AppReleaseInfo:
+    clean_tag = str(tag_name or "").strip()
+    version = clean_tag.lstrip("vV").strip()
+    if not version or not _SAFE_VERSION_RE.fullmatch(version):
+        raise AppUpdateError(f"发布版本号非法或缺失: {clean_tag!r}")
+
+    full_url, full_name, full_size, lite_url, lite_name, lite_size, sha256_url = _classify_assets(
+        assets,
+        sys_platform=sys_platform,
+        machine=machine,
+    )
+    for asset_url in (full_url, lite_url, sha256_url):
+        if asset_url:
+            _validate_url(asset_url)
+
+    final_html_url = str(html_url or f"https://github.com/{GITHUB_REPO}/releases/tag/{clean_tag}").strip()
+    _validate_url(final_html_url)
+
+    return AppReleaseInfo(
+        version=version,
+        tag_name=clean_tag,
+        html_url=final_html_url,
+        body=str(body or ""),
+        published_at=str(published_at or "").strip(),
+        full_asset_url=full_url,
+        full_asset_name=full_name,
+        full_asset_size=full_size,
+        lite_asset_url=lite_url,
+        lite_asset_name=lite_name,
+        lite_asset_size=lite_size,
+        sha256_url=sha256_url,
+        update_available=is_newer_version(version, current_version),
+        current_version=current_version,
+        current_variant=current_variant,
+    )
+
+
+def _check_via_web_fallback(
+    *,
+    current_version: str,
+    current_variant: str,
+    proxy: str | None,
+    timeout: float,
+    fetcher: Callable[..., Any] | None,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+) -> AppReleaseInfo:
+    headers = {"Accept": "text/html,application/xhtml+xml"}
+    if fetcher is not None:
+        resp = _call_custom_fetcher(fetcher, RELEASES_WEB_URL, proxy=proxy, timeout=timeout, headers=headers)
+    else:
+        resp = _http_get_validated(RELEASES_WEB_URL, proxy=proxy, timeout=timeout, headers=headers)
+
+    try:
+        status, final_url, _raw, html_text, _hdrs = _extract_response_parts(resp, RELEASES_WEB_URL)
+    finally:
+        close_fn = getattr(resp, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    if status >= 400:
+        raise AppUpdateError(f"GitHub 发布页请求失败 (HTTP {status})")
+
+    tag_name = ""
+    m_url = _TAG_URL_RE.search(final_url)
+    if m_url:
+        tag_name = urllib.parse.unquote(m_url.group(1))
+    else:
+        m_html = _TAG_URL_RE.search(html_text)
+        if m_html:
+            tag_name = urllib.parse.unquote(m_html.group(1))
+    if not tag_name:
+        raise AppUpdateError("无法从 GitHub 发布页解析最新版本号")
+
+    expanded_url = f"https://github.com/{GITHUB_REPO}/releases/expanded_assets/{urllib.parse.quote(tag_name, safe='')}"
+    if fetcher is not None:
+        exp_resp = _call_custom_fetcher(fetcher, expanded_url, proxy=proxy, timeout=timeout, headers=headers)
+    else:
+        exp_resp = _http_get_validated(expanded_url, proxy=proxy, timeout=timeout, headers=headers)
+
+    try:
+        exp_status, _exp_final, _exp_raw, exp_html, _exp_hdrs = _extract_response_parts(exp_resp, expanded_url)
+    finally:
+        close_fn = getattr(exp_resp, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    if exp_status >= 400:
+        raise AppUpdateError(f"GitHub 资源列表请求失败 (HTTP {exp_status})")
+
+    assets: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for rel_href in _ASSET_HREF_RE.findall(exp_html):
+        full_dl_url = urllib.parse.urljoin("https://github.com", rel_href)
+        if full_dl_url in seen:
+            continue
+        seen.add(full_dl_url)
+        name = urllib.parse.unquote(PurePosixPath(urllib.parse.urlsplit(full_dl_url).path).name)
+        assets.append({"name": name, "browser_download_url": full_dl_url, "size": 0})
+
+    return _build_release_info(
+        tag_name=tag_name,
+        html_url=f"https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}",
+        body="",
+        published_at="",
+        assets=assets,
+        current_version=current_version,
+        current_variant=current_variant,
+        sys_platform=sys_platform,
+        machine=machine,
+    )
+
+
+def check_latest_release(
+    *,
+    current_version: str | None = None,
+    proxy: str | None = None,
+    timeout: float = 10.0,
+    fetcher: Callable[..., Any] | None = None,
+    allow_in_tests: bool = False,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+) -> AppReleaseInfo:
+    """Query GitHub Releases for the latest COZONE release.
+
+    Validates HTTPS and every redirect hop against :data:`ALLOWED_HOSTS`.
+    Falls back to parsing the GitHub Releases web page + ``expanded_assets``
+    when the REST API returns HTTP 403 or 429 (rate-limit).
+    """
+    if (
+        (os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("OG_SKIP_UPDATE_CHECK") == "1")
+        and fetcher is None
+        and not allow_in_tests
+    ):
+        raise AppUpdateError("测试环境已禁用自动联网检查")
+
+    cur_ver = str(current_version if current_version is not None else _APP_VERSION).strip().lstrip("vV")
+    cur_variant = detect_running_variant()
+    api_headers = {"Accept": "application/vnd.github+json"}
+
+    if fetcher is not None:
+        resp = _call_custom_fetcher(fetcher, RELEASES_API_URL, proxy=proxy, timeout=timeout, headers=api_headers)
+    else:
+        resp = _http_get_validated(RELEASES_API_URL, proxy=proxy, timeout=timeout, headers=api_headers)
+
+    try:
+        status, _final_url, _raw, text, _hdrs = _extract_response_parts(resp, RELEASES_API_URL)
+    finally:
+        close_fn = getattr(resp, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    if status in (403, 429):
+        log.info("GitHub API rate-limited (HTTP %s); falling back to releases web page", status)
+        return _check_via_web_fallback(
+            current_version=cur_ver,
+            current_variant=cur_variant,
+            proxy=proxy,
+            timeout=timeout,
+            fetcher=fetcher,
+            sys_platform=sys_platform,
+            machine=machine,
+        )
+
+    if status >= 400:
+        raise AppUpdateError(f"检查更新失败 (HTTP {status})")
+
+    try:
+        payload = json.loads(text)
+    except Exception as exc:  # noqa: BLE001
+        raise AppUpdateError(f"解析 GitHub Release JSON 失败: {exc}") from exc
+
+    if not isinstance(payload, dict):
+        raise AppUpdateError("GitHub Release 响应格式无效")
+
+    return _build_release_info(
+        tag_name=str(payload.get("tag_name") or ""),
+        html_url=str(payload.get("html_url") or ""),
+        body=str(payload.get("body") or ""),
+        published_at=str(payload.get("published_at") or ""),
+        assets=list(payload.get("assets") or []),
+        current_version=cur_ver,
+        current_variant=cur_variant,
+        sys_platform=sys_platform,
+        machine=machine,
+    )
+
+
+# ====================================================================== download, verify & stage
+
+
+def _default_staging_root() -> Path:
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        return Path(local_appdata) / "Temp" / "og" / "app_update"
+    return Path(tempfile.gettempdir()) / "og" / "app_update"
+
+
+def _parse_sha256sums(text: str) -> dict[str, str]:
+    table: dict[str, str] = {}
+    for line in str(text or "").splitlines():
+        m = _SHA256_LINE_RE.match(line)
+        if not m:
+            continue
+        digest, raw_name = m.group(1).lower(), m.group(2).strip()
+        base = os.path.basename(raw_name.replace("\\", "/"))
+        if base:
+            table[base] = digest
+            table[base.lower()] = digest
+    return table
+
+
+def _download_to_file(
+    url: str,
+    dest: Path,
+    *,
+    proxy: str | None = None,
+    timeout: float = 30.0,
+    expected_size: int = 0,
+    fetcher: Callable[..., Any] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    on_chunk: Callable[[int, int], None] | None = None,
+) -> str:
+    """Stream ``url`` to ``dest`` atomically and return its hex SHA-256 digest."""
+    _validate_url(url)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    hasher = hashlib.sha256()
+
+    if fetcher is not None:
+        resp = _call_custom_fetcher(fetcher, url, proxy=proxy, timeout=timeout, stream=True)
+    else:
+        resp = _http_get_validated(url, proxy=proxy, timeout=timeout, stream=True)
+
+    try:
+        if isinstance(resp, (bytes, bytearray)):
+            data = bytes(resp)
+            if callable(cancel_check) and cancel_check():
+                raise AppUpdateError("已取消更新")
+            hasher.update(data)
+            part.write_bytes(data)
+            if on_chunk:
+                on_chunk(len(data), len(data) or expected_size)
+        elif isinstance(resp, str):
+            data = resp.encode("utf-8")
+            if callable(cancel_check) and cancel_check():
+                raise AppUpdateError("已取消更新")
+            hasher.update(data)
+            part.write_bytes(data)
+            if on_chunk:
+                on_chunk(len(data), len(data) or expected_size)
+        else:
+            status = int(getattr(resp, "status_code", 200))
+            if status >= 400:
+                raise AppUpdateError(f"下载失败 (HTTP {status}): {url}")
+            hdrs = getattr(resp, "headers", None) or {}
+            total = expected_size
+            try:
+                cl = int(hdrs.get("Content-Length") or hdrs.get("content-length") or 0)
+                if cl > 0:
+                    total = cl
+            except (TypeError, ValueError):
+                pass
+
+            done = 0
+            iter_content = getattr(resp, "iter_content", None)
+            with part.open("wb") as fh:
+                if callable(iter_content):
+                    for chunk in iter_content(chunk_size=_CHUNK_BYTES):
+                        if callable(cancel_check) and cancel_check():
+                            raise AppUpdateError("已取消更新")
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        hasher.update(chunk)
+                        done += len(chunk)
+                        if on_chunk:
+                            on_chunk(done, total)
+                elif hasattr(resp, "read"):
+                    while True:
+                        if callable(cancel_check) and cancel_check():
+                            raise AppUpdateError("已取消更新")
+                        chunk = resp.read(_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        hasher.update(chunk)
+                        done += len(chunk)
+                        if on_chunk:
+                            on_chunk(done, total)
+                else:
+                    raw = getattr(resp, "content", b"")
+                    if isinstance(raw, str):
+                        raw = raw.encode("utf-8")
+                    if callable(cancel_check) and cancel_check():
+                        raise AppUpdateError("已取消更新")
+                    fh.write(raw)
+                    hasher.update(raw)
+                    done = len(raw)
+                    if on_chunk:
+                        on_chunk(done, total or done)
+        os.replace(part, dest)
+        return hasher.hexdigest()
+    except Exception:
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
+        raise
+    finally:
+        close_fn = getattr(resp, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path, *, cancel_check: Callable[[], bool] | None = None) -> None:
+    """Extract ``zip_path`` into ``dest_dir`` rejecting ZipSlip, absolute/drive paths, and symlinks."""
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    base_real = os.path.normcase(os.path.realpath(str(dest_dir)))
+
+    try:
+        zf_ctx = zipfile.ZipFile(zip_path, "r")
+    except zipfile.BadZipFile as exc:
+        raise AppUpdateError(f"安装包不是有效的 ZIP 文件: {exc}") from exc
+
+    with zf_ctx as zf:
+        for info in zf.infolist():
+            if callable(cancel_check) and cancel_check():
+                raise AppUpdateError("已取消更新")
+            raw_name = info.filename
+            if not raw_name:
+                continue
+            norm_posix = raw_name.replace("\\", "/")
+            if norm_posix.startswith("/") or norm_posix.startswith("//"):
+                raise AppUpdateError(f"检测到非法绝对路径 (ZipSlip): {raw_name}")
+            win_path = PureWindowsPath(raw_name)
+            posix_path = PurePosixPath(norm_posix)
+            if win_path.drive or win_path.is_absolute() or posix_path.is_absolute():
+                raise AppUpdateError(f"检测到非法盘符或绝对路径 (ZipSlip): {raw_name}")
+            if any(part == ".." for part in posix_path.parts):
+                raise AppUpdateError(f"检测到路径穿越 (ZipSlip): {raw_name}")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise AppUpdateError(f"拒绝包含符号链接的安装包条目: {raw_name}")
+
+            target = dest_dir.joinpath(*posix_path.parts)
+            target_real = os.path.normcase(os.path.realpath(str(target)))
+            try:
+                common = os.path.commonpath([base_real, target_real])
+            except ValueError as exc:
+                raise AppUpdateError(f"检测到越界解压路径 (ZipSlip): {raw_name}") from exc
+            if common != base_real:
+                raise AppUpdateError(f"检测到越界解压路径 (ZipSlip): {raw_name}")
+
+            if info.is_dir() or norm_posix.endswith("/"):
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=_CHUNK_BYTES)
+
+
+def _run_staged_selfcheck(exe_path: Path, expected_version: str) -> dict[str, Any]:
+    try:
+        proc = subprocess.run(
+            [str(exe_path), "--selfcheck"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_SELFCHECK_TIMEOUT_S,
+            creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AppUpdateError(f"新版本自检超时 ({_SELFCHECK_TIMEOUT_S}s)") from exc
+    except OSError as exc:
+        raise AppUpdateError(f"无法启动新版本自检: {exc}") from exc
+
+    if proc.returncode != 0:
+        err_detail = (proc.stderr or proc.stdout or "").strip()[:300]
+        raise AppUpdateError(f"新版本自检失败 (exit={proc.returncode}): {err_detail}")
+
+    out_text = (proc.stdout or "").strip()
+    payload: Any = None
+    try:
+        payload = json.loads(out_text)
+    except Exception:
+        for line in reversed(out_text.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    payload = json.loads(line)
+                    break
+                except Exception:
+                    continue
+    if not isinstance(payload, dict):
+        raise AppUpdateError(f"新版本自检未返回有效 JSON: {out_text[:200]}")
+
+    got_ver = str(payload.get("version") or "").strip().lstrip("vV")
+    want_ver = str(expected_version or "").strip().lstrip("vV")
+    if got_ver != want_ver:
+        raise AppUpdateError(f"新版本自检版本号不匹配: 期望 {want_ver}，实际 {got_ver or '<empty>'}")
+    return payload
+
+
+def _stage_macos_dmg(
+    dmg_path: Path,
+    stage_dir: Path,
+    *,
+    ver: str,
+    run_selfcheck: bool,
+    cancel_check: Callable[[], bool] | None = None,
+    emit: Callable[[int, str], None] | None = None,
+) -> Path:
+    """Safely mount a verified ``.dmg`` read-only, copy ``COZONE.app``, and detach.
+
+    When ``hdiutil`` is unavailable on the host (e.g. simulated cross-OS environment) and
+    ``run_selfcheck`` is False, returns ``dmg_path`` directly for ``.dmg`` handoff mode.
+    """
+    if callable(cancel_check) and cancel_check():
+        raise AppUpdateError("已取消更新")
+
+    mount_dir = stage_dir / "dmg_mount"
+    extract_dir = stage_dir / "extracted"
+    if extract_dir.exists():
+        shutil.rmtree(extract_dir)
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    if mount_dir.exists():
+        shutil.rmtree(mount_dir, ignore_errors=True)
+    mount_dir.mkdir(parents=True, exist_ok=True)
+
+    hdiutil_bin = shutil.which("hdiutil") or "/usr/bin/hdiutil"
+    mounted = False
+    try:
+        try:
+            proc = subprocess.run(
+                [
+                    hdiutil_bin,
+                    "attach",
+                    "-nobrowse",
+                    "-readonly",
+                    "-noidme",
+                    "-mountpoint",
+                    str(mount_dir),
+                    str(dmg_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+        except FileNotFoundError as exc:
+            if not run_selfcheck:
+                log.info("hdiutil unavailable; staging verified .dmg directly for handoff: %s", dmg_path)
+                return dmg_path
+            raise AppUpdateError(f"当前环境缺少 hdiutil，无法挂载 DMG 自检: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise AppUpdateError("挂载 DMG 安装镜像超时 (60s)") from exc
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[:300]
+            raise AppUpdateError(f"挂载 DMG 安装镜像失败 (exit={proc.returncode}): {detail}")
+        mounted = True
+
+        mount_app: Path | None = None
+        for candidate_name in ("COZONE.app", "COZONE-Lite.app"):
+            cand = mount_dir / candidate_name
+            if not cand.is_symlink() and cand.is_dir():
+                mount_app = cand
+                break
+        if mount_app is None:
+            raise AppUpdateError("DMG 镜像中缺少有效的 COZONE.app / COZONE-Lite.app 应用包")
+
+        staged_app = extract_dir / mount_app.name
+        ditto_bin = shutil.which("ditto") or "/usr/bin/ditto"
+        copied = False
+        try:
+            cp_proc = subprocess.run(
+                [ditto_bin, str(mount_app), str(staged_app)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+            if cp_proc.returncode == 0 and staged_app.is_dir():
+                copied = True
+        except (FileNotFoundError, OSError):
+            copied = False
+
+        if not copied:
+            if staged_app.exists():
+                shutil.rmtree(staged_app)
+            shutil.copytree(mount_app, staged_app, symlinks=True)
+    finally:
+        if mounted:
+            try:
+                subprocess.run(
+                    [hdiutil_bin, "detach", str(mount_dir), "-force"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        shutil.rmtree(mount_dir, ignore_errors=True)
+
+    macos_exe = staged_app / "Contents" / "MacOS" / "COZONE"
+    if macos_exe.is_symlink() or not macos_exe.is_file():
+        raise AppUpdateError(f"{staged_app.name} 缺少主程序 Contents/MacOS/COZONE")
+
+    app_real = os.path.realpath(str(staged_app))
+    exe_real = os.path.realpath(str(macos_exe))
+    if os.path.commonpath([app_real, exe_real]) != app_real:
+        raise AppUpdateError("检测到越界应用包路径")
+
+    xattr_bin = shutil.which("xattr") or "/usr/bin/xattr"
+    try:
+        subprocess.run(
+            [xattr_bin, "-cr", str(staged_app)],
+            capture_output=True,
+            timeout=15,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+    if run_selfcheck:
+        if callable(cancel_check) and cancel_check():
+            raise AppUpdateError("已取消更新")
+        if callable(emit):
+            emit(93, "正在运行新版本自检 (--selfcheck)…")
+        _run_staged_selfcheck(macos_exe, ver)
+
+    return staged_app
+
+
+def download_and_stage_release(
+    info: AppReleaseInfo,
+    *,
+    variant: str | None = None,
+    proxy: str | None = None,
+    progress_cb: Callable[[int, str, int, int], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    staging_root: Path | None = None,
+    fetcher: Callable[..., Any] | None = None,
+    run_selfcheck: bool = True,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+) -> Path:
+    """Download, verify SHA-256, safely stage, and self-check a COZONE release archive.
+
+    Returns the staged ``COZONE`` directory (Windows) or ``COZONE.app`` / verified ``.dmg`` (macOS).
+    """
+    ver = str(info.version or "").strip().lstrip("vV")
+    if not ver or not _SAFE_VERSION_RE.fullmatch(ver):
+        raise AppUpdateError(f"无效的目标版本号: {info.version!r}")
+
+    plat = str(sys_platform if sys_platform is not None else sys.platform).strip().lower()
+    is_darwin = plat == "darwin"
+    arch = normalize_macos_arch(machine) if is_darwin else "win64"
+
+    chosen = str(variant or info.current_variant or detect_running_variant()).strip().lower()
+    if chosen == "lite":
+        asset_url = info.lite_asset_url
+        default_name = (
+            f"COZONE-macos-{arch}-lite-v{ver}.dmg" if is_darwin else f"COZONE-win64-lite-v{ver}.zip"
+        )
+        asset_name = info.lite_asset_name or default_name
+        asset_size = int(info.lite_asset_size or 0)
+    else:
+        chosen = "full"
+        asset_url = info.full_asset_url
+        default_name = (
+            f"COZONE-macos-{arch}-v{ver}.dmg" if is_darwin else f"COZONE-win64-v{ver}.zip"
+        )
+        asset_name = info.full_asset_name or default_name
+        asset_size = int(info.full_asset_size or 0)
+
+    if not asset_url:
+        raise AppUpdateError(f"当前发布缺少 {chosen} 版本安装包")
+
+    safe_name = os.path.basename(asset_name.replace("\\", "/"))
+    expected_ext = ".dmg" if is_darwin else ".zip"
+    if not _SAFE_FILENAME_RE.fullmatch(safe_name) or not safe_name.lower().endswith(expected_ext):
+        raise AppUpdateError(f"安装包文件名非法: {asset_name!r}")
+
+    def _emit(pct: int, msg: str, done_b: int = 0, total_b: int = 0) -> None:
+        if callable(progress_cb):
+            progress_cb(max(0, min(100, int(pct))), msg, int(done_b), int(total_b))
+
+    def _check_cancel() -> None:
+        if callable(cancel_check) and cancel_check():
+            raise AppUpdateError("已取消更新")
+
+    root = Path(staging_root) if staging_root is not None else _default_staging_root()
+    stage_dir = root / f"v{ver}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    _check_cancel()
+    expected_sha256: str | None = None
+    if info.sha256_url:
+        _emit(2, "正在下载 SHA256SUMS 校验清单…", 0, 0)
+        sha_path = stage_dir / "SHA256SUMS.txt"
+        _download_to_file(
+            info.sha256_url,
+            sha_path,
+            proxy=proxy,
+            timeout=20.0,
+            fetcher=fetcher,
+            cancel_check=cancel_check,
+        )
+        sums = _parse_sha256sums(sha_path.read_text(encoding="utf-8", errors="replace"))
+        expected_sha256 = sums.get(safe_name) or sums.get(safe_name.lower())
+        if not expected_sha256:
+            raise AppUpdateError(f"SHA256SUMS.txt 中未找到 {safe_name} 的校验值")
+
+    _check_cancel()
+    archive_path = stage_dir / safe_name
+    _emit(5, f"正在下载 {safe_name}…", 0, asset_size)
+
+    def _on_chunk(done_b: int, total_b: int) -> None:
+        pct = 5 + int(75 * done_b / total_b) if total_b > 0 else 40
+        _emit(min(80, pct), f"正在下载 {safe_name}…", done_b, total_b)
+
+    actual_sha256 = _download_to_file(
+        asset_url,
+        archive_path,
+        proxy=proxy,
+        timeout=60.0,
+        expected_size=asset_size,
+        fetcher=fetcher,
+        cancel_check=cancel_check,
+        on_chunk=_on_chunk,
+    )
+
+    if expected_sha256 is not None:
+        _emit(82, "正在校验 SHA-256…", asset_size, asset_size)
+        if actual_sha256.lower() != expected_sha256.lower():
+            try:
+                archive_path.unlink()
+            except OSError:
+                pass
+            raise AppUpdateError(
+                f"SHA-256 校验失败: 期望 {expected_sha256[:16]}…，实际 {actual_sha256[:16]}…"
+            )
+
+    _check_cancel()
+    if is_darwin:
+        _emit(86, "正在挂载并校验 DMG 应用包…", 0, 0)
+        staged_target = _stage_macos_dmg(
+            archive_path,
+            stage_dir,
+            ver=ver,
+            run_selfcheck=run_selfcheck,
+            cancel_check=cancel_check,
+            emit=lambda p, m: _emit(p, m, 0, 0),
+        )
+        _emit(100, f"v{ver} 已就绪，准备应用更新", 0, 0)
+        return staged_target
+
+    _emit(86, "正在安全解压安装包…", 0, 0)
+    extract_dir = stage_dir / "extracted"
+    _safe_extract_zip(archive_path, extract_dir, cancel_check=cancel_check)
+
+    staged_cozone = extract_dir / "COZONE"
+    cozone_exe = staged_cozone / "COZONE.exe"
+    if not cozone_exe.is_file():
+        raise AppUpdateError("安装包解压后缺少主程序，请重新下载安装包")
+
+    if run_selfcheck:
+        _check_cancel()
+        _emit(93, "正在运行新版本自检 (--selfcheck)…", 0, 0)
+        _run_staged_selfcheck(cozone_exe, ver)
+
+    _emit(100, f"v{ver} 已就绪，准备应用更新", 0, 0)
+    return staged_cozone
+
+
+# ====================================================================== apply staged update & macOS DMG handoff
+
+
+def handoff_macos_dmg(dmg_path: Path, *, dry_run: bool = False) -> dict[str, Any]:
+    """Safely hand off a verified ``.dmg`` disk image to macOS Finder (``/usr/bin/open``)."""
+    dmg = Path(dmg_path)
+    if dmg.is_symlink() or not dmg.is_file() or not dmg.name.lower().endswith(".dmg"):
+        raise AppUpdateError(f"无效的 DMG 安装镜像路径：{dmg}")
+    opened = False
+    if not dry_run:
+        try:
+            subprocess.Popen(
+                ["/usr/bin/open", str(dmg)],
+                close_fds=True,
+                start_new_session=True,
+            )
+            opened = True
+        except OSError as exc:
+            raise AppUpdateError(f"无法打开 DMG 安装镜像: {exc}") from exc
+    return {
+        "mode": "dmg_handoff",
+        "dmg_path": str(dmg),
+        "opened": opened,
+    }
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _is_standard_install(current_exe: Path | None) -> bool:
+    if current_exe is None:
+        return True
+    try:
+        resolved = current_exe.resolve()
+    except OSError:
+        resolved = current_exe
+    if resolved.name.lower() != "cozone.exe":
+        return True
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        programs_dir = os.path.normcase(os.path.realpath(str(Path(local_appdata) / "Programs")))
+        parent = resolved.parent
+        grand = parent.parent
+        great = grand.parent
+        if (
+            parent.name.lower() == "cozone"
+            and grand.name.lower().startswith("cozone-v")
+            and os.path.normcase(os.path.realpath(str(great))) == programs_dir
+        ):
+            return True
+    return False
+
+
+def _resolve_macos_target_app(
+    current_exe: Path | str | None,
+    *,
+    default_bundle: str = "COZONE.app",
+) -> str:
+    if current_exe is not None:
+        raw = str(current_exe).replace("\\", "/").strip()
+        if raw:
+            p = PurePosixPath(raw)
+            if p.name.lower().endswith(".app"):
+                return str(p)
+            for parent in p.parents:
+                if parent.name.lower().endswith(".app"):
+                    return str(parent)
+    return f"/Applications/{default_bundle}"
+
+
+def _build_macos_sh(
+    *,
+    wait_pid: int,
+    source_path: str,
+    is_dmg: bool,
+    target_app: str,
+) -> str:
+    backup_app = f"{target_app}._bak"
+    q_src = shlex.quote(source_path)
+    q_target = shlex.quote(target_app)
+    q_backup = shlex.quote(backup_app)
+    target_parent = str(PurePosixPath(target_app).parent)
+    q_parent = shlex.quote(target_parent)
+
+    lines = [
+        "#!/bin/bash",
+        "set -euo pipefail",
+        f"TARGET_PID={int(wait_pid)}",
+        f"SOURCE_PATH={q_src}",
+        f"TARGET_APP={q_target}",
+        f"BACKUP_APP={q_backup}",
+        f"TARGET_PARENT={q_parent}",
+        "for _ in $(seq 1 80); do",
+        '    if ! kill -0 "$TARGET_PID" 2>/dev/null; then break; fi',
+        "    sleep 0.3",
+        "done",
+        'if [ ! -w "$TARGET_PARENT" ]; then',
+    ]
+    if is_dmg:
+        lines.append('    /usr/bin/open "$SOURCE_PATH"')
+    else:
+        lines.append('    /usr/bin/open -R "$SOURCE_PATH"')
+    lines.extend(
+        [
+            "    exit 0",
+            "fi",
+        ]
+    )
+
+    if is_dmg:
+        lines.extend(
+            [
+                'MNT_DIR=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/cozone_dmg.XXXXXX")',
+                'cleanup() { /usr/bin/hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true; rm -rf "$MNT_DIR" || true; }',
+                "trap cleanup EXIT",
+                '/usr/bin/hdiutil attach -nobrowse -readonly -noidme -mountpoint "$MNT_DIR" "$SOURCE_PATH" >/dev/null',
+                'if [ -d "$MNT_DIR/COZONE.app" ]; then',
+                '    APP_SRC="$MNT_DIR/COZONE.app"',
+                'elif [ -d "$MNT_DIR/COZONE-Lite.app" ]; then',
+                '    APP_SRC="$MNT_DIR/COZONE-Lite.app"',
+                "else",
+                "    exit 1",
+                "fi",
+            ]
+        )
+    else:
+        lines.append('APP_SRC="$SOURCE_PATH"')
+
+    lines.extend(
+        [
+            'rm -rf "$BACKUP_APP" 2>/dev/null || true',
+            "MOVED_OLD=0",
+            'if [ -d "$TARGET_APP" ]; then',
+            '    mv "$TARGET_APP" "$BACKUP_APP"',
+            "    MOVED_OLD=1",
+            "fi",
+            'if ! /usr/bin/ditto "$APP_SRC" "$TARGET_APP"; then',
+            '    if [ "$MOVED_OLD" -eq 1 ] && [ ! -d "$TARGET_APP" ] && [ -d "$BACKUP_APP" ]; then',
+            '        mv "$BACKUP_APP" "$TARGET_APP"',
+            "    fi",
+            "    exit 1",
+            "fi",
+            'rm -rf "$BACKUP_APP" 2>/dev/null || true',
+            '/usr/bin/xattr -cr "$TARGET_APP" >/dev/null 2>&1 || true',
+            '/usr/bin/open "$TARGET_APP"',
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _build_standard_ps1(*, wait_pid: int, target_dir: Path, target_exe: Path, version: str) -> str:
+    q_dir = _ps_quote(str(target_dir))
+    q_exe = _ps_quote(str(target_exe))
+    q_ver = _ps_quote(version)
+    return (
+        "$ErrorActionPreference = 'Stop'\r\n"
+        f"$TargetPid = {int(wait_pid)}\r\n"
+        f"$TargetDir = {q_dir}\r\n"
+        f"$TargetExe = {q_exe}\r\n"
+        f"$Version = {q_ver}\r\n"
+        "$deadline = (Get-Date).AddSeconds(25)\r\n"
+        "while ((Get-Date) -lt $deadline) {\r\n"
+        "    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }\r\n"
+        "    Start-Sleep -Milliseconds 300\r\n"
+        "}\r\n"
+        "try {\r\n"
+        "    $desktop = [Environment]::GetFolderPath('Desktop')\r\n"
+        "    if ($desktop -and (Test-Path -LiteralPath $desktop)) {\r\n"
+        "        $wsh = New-Object -ComObject WScript.Shell\r\n"
+        "        $names = @('COZONE.lnk', \"COZONE v$Version.lnk\", 'COZONE 最新版.lnk')\r\n"
+        "        foreach ($lnkName in $names) {\r\n"
+        "            $lnkPath = Join-Path $desktop $lnkName\r\n"
+        "            $sc = $wsh.CreateShortcut($lnkPath)\r\n"
+        "            $sc.TargetPath = $TargetExe\r\n"
+        "            $sc.WorkingDirectory = $TargetDir\r\n"
+        "            $sc.IconLocation = \"$TargetExe,0\"\r\n"
+        "            $sc.Description = \"COZONE v$Version\"\r\n"
+        "            $sc.Save()\r\n"
+        "        }\r\n"
+        "    }\r\n"
+        "} catch {}\r\n"
+        "try {\r\n"
+        "    Push-Location -LiteralPath $TargetDir\r\n"
+        "    try {\r\n"
+        "        & compact.exe /c /s /exe:LZX | Out-Null\r\n"
+        "    } finally {\r\n"
+        "        Pop-Location\r\n"
+        "    }\r\n"
+        "} catch {}\r\n"
+        "Start-Process -FilePath $TargetExe -WorkingDirectory $TargetDir\r\n"
+    )
+
+
+def _build_portable_ps1(*, wait_pid: int, staged_dir: Path, target_dir: Path, target_exe: Path) -> str:
+    backup_dir = target_dir.parent / f"{target_dir.name}._bak"
+    q_staged = _ps_quote(str(staged_dir))
+    q_target = _ps_quote(str(target_dir))
+    q_backup = _ps_quote(str(backup_dir))
+    q_exe = _ps_quote(str(target_exe))
+    return (
+        "$ErrorActionPreference = 'Stop'\r\n"
+        f"$TargetPid = {int(wait_pid)}\r\n"
+        f"$StagedDir = {q_staged}\r\n"
+        f"$TargetDir = {q_target}\r\n"
+        f"$BackupDir = {q_backup}\r\n"
+        f"$TargetExe = {q_exe}\r\n"
+        "$deadline = (Get-Date).AddSeconds(25)\r\n"
+        "while ((Get-Date) -lt $deadline) {\r\n"
+        "    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }\r\n"
+        "    Start-Sleep -Milliseconds 300\r\n"
+        "}\r\n"
+        "if (Test-Path -LiteralPath $BackupDir) {\r\n"
+        "    Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+        "}\r\n"
+        "$movedOld = $false\r\n"
+        "try {\r\n"
+        "    if (Test-Path -LiteralPath $TargetDir) {\r\n"
+        "        Move-Item -LiteralPath $TargetDir -Destination $BackupDir -Force\r\n"
+        "        $movedOld = $true\r\n"
+        "    }\r\n"
+        "    Move-Item -LiteralPath $StagedDir -Destination $TargetDir -Force\r\n"
+        "} catch {\r\n"
+        "    if ($movedOld -and (-not (Test-Path -LiteralPath $TargetDir)) -and (Test-Path -LiteralPath $BackupDir)) {\r\n"
+        "        Move-Item -LiteralPath $BackupDir -Destination $TargetDir -Force\r\n"
+        "    }\r\n"
+        "    throw\r\n"
+        "}\r\n"
+        "if (Test-Path -LiteralPath $BackupDir) {\r\n"
+        "    Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+        "}\r\n"
+        "Start-Process -FilePath $TargetExe -WorkingDirectory $TargetDir\r\n"
+    )
+
+
+def apply_staged_update(
+    staged_cozone_dir: Path,
+    *,
+    version: str,
+    current_exe: Path | None = None,
+    pid: int | None = None,
+    dry_run: bool = False,
+    sys_platform: str | None = None,
+) -> dict[str, Any]:
+    """Install or swap ``staged_cozone_dir`` and launch the platform update helper script.
+
+    Returns ``{"mode", "target_dir", "target_exe", "script_path", "launched"}``.
+    """
+    ver = str(version or "").strip().lstrip("vV")
+    if not ver or not _SAFE_VERSION_RE.fullmatch(ver):
+        raise AppUpdateError(f"无效版本号: {version!r}")
+
+    wait_pid = int(pid) if pid is not None else os.getpid()
+    plat = str(sys_platform if sys_platform is not None else sys.platform).strip().lower()
+    staged = Path(staged_cozone_dir).resolve()
+
+    if plat == "darwin":
+        is_dmg = staged.is_file() and not staged.is_symlink() and staged.name.lower().endswith(".dmg")
+        is_app = (
+            staged.is_dir()
+            and not staged.is_symlink()
+            and staged.name.lower().endswith(".app")
+            and (staged / "Contents" / "MacOS" / "COZONE").is_file()
+        )
+        if not (is_dmg or is_app):
+            raise AppUpdateError(f"更新暂存目录无效或缺少 COZONE.app / DMG：{staged}，请重新下载更新")
+
+        cur_exe_ref: Path | str | None
+        if current_exe is not None:
+            cur_exe_ref = current_exe
+        elif getattr(sys, "frozen", False):
+            cur_exe_ref = sys.executable
+        else:
+            cur_exe_ref = None
+
+        default_bundle = (
+            "COZONE-Lite.app"
+            if (is_app and staged.name.lower() == "cozone-lite.app")
+            or (is_dmg and "-lite-" in staged.name.lower())
+            else "COZONE.app"
+        )
+        target_app = _resolve_macos_target_app(cur_exe_ref, default_bundle=default_bundle)
+        target_exe_str = str(PurePosixPath(target_app) / "Contents" / "MacOS" / "COZONE")
+        script_path = staged.parent / f"apply_update_v{ver}.sh"
+        script_text = _build_macos_sh(
+            wait_pid=wait_pid,
+            source_path=str(staged),
+            is_dmg=is_dmg,
+            target_app=target_app,
+        )
+        script_path.write_bytes(script_text.encode("utf-8"))
+        try:
+            os.chmod(script_path, 0o700)
+        except OSError:
+            pass
+
+        launched = False
+        if not dry_run:
+            try:
+                subprocess.Popen(
+                    ["/bin/bash", str(script_path)],
+                    close_fds=True,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise AppUpdateError(f"启动 macOS 更新助手失败: {exc}") from exc
+            launched = True
+
+        return {
+            "mode": "macos_dmg" if is_dmg else "macos_app",
+            "target_dir": target_app,
+            "target_exe": target_exe_str,
+            "script_path": str(script_path),
+            "launched": launched,
+        }
+
+    if not staged.is_dir() or not (staged / "COZONE.exe").is_file():
+        raise AppUpdateError(f"更新暂存目录无效或缺少主程序：{staged}，请重新下载更新")
+
+    cur_exe: Path | None
+    if current_exe is not None:
+        cur_exe = Path(current_exe).resolve()
+    elif getattr(sys, "frozen", False):
+        cur_exe = Path(sys.executable).resolve()
+    else:
+        cur_exe = None
+
+    script_path = staged.parent / f"apply_update_v{ver}.ps1"
+    launched = False
+
+    if _is_standard_install(cur_exe):
+        mode = "standard"
+        local_appdata = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
+        target_dir = local_appdata / "Programs" / f"COZONE-v{ver}" / "COZONE"
+        target_exe = target_dir / "COZONE.exe"
+
+        if not dry_run:
+            target_dir.parent.mkdir(parents=True, exist_ok=True)
+            if target_dir.exists():
+                shutil.rmtree(target_dir)
+            shutil.copytree(staged, target_dir)
+
+        script_text = _build_standard_ps1(
+            wait_pid=wait_pid,
+            target_dir=target_dir,
+            target_exe=target_exe,
+            version=ver,
+        )
+    else:
+        assert cur_exe is not None
+        mode = "portable"
+        target_dir = cur_exe.parent
+        target_exe = target_dir / "COZONE.exe"
+        script_text = _build_portable_ps1(
+            wait_pid=wait_pid,
+            staged_dir=staged,
+            target_dir=target_dir,
+            target_exe=target_exe,
+        )
+
+    script_path.write_text(script_text, encoding="utf-8-sig")
+
+    if not dry_run:
+        cmd = [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(script_path),
+        ]
+        creationflags = (
+            (_CREATE_NO_WINDOW | _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP)
+            if os.name == "nt"
+            else 0
+        )
+        try:
+            subprocess.Popen(cmd, creationflags=creationflags, close_fds=True)
+        except OSError as exc:
+            raise AppUpdateError(f"启动更新助手失败: {exc}") from exc
+        launched = True
+
+    return {
+        "mode": mode,
+        "target_dir": str(target_dir),
+        "target_exe": str(target_exe),
+        "script_path": str(script_path),
+        "launched": launched,
+    }

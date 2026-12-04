@@ -1,0 +1,23 @@
+{
+  "id": "0138-v026-final-source-compiled-and-local-delivery-verified",
+  "title": "最终源码与正式EXE全部通过，八件发行及桌面交付完成",
+  "at": "2026-11-14T18:10:24.995192+09:00",
+  "status": "本地交付已验证；恢复断点最终收据在后置提交后生成",
+  "summary": "最终源码2460f75完整8326节点：8259通过、67个原setupskip，45个typed子测试通过；双独立读验和原TAIL/进程/17META通过。正式full/lite构建、资源18、原17/80/4/native及v4独审全部通过，八件发行独立审计及桌面四件测试包/两个快捷方式读回完成。",
+  "changes": [
+    "正式单次原ownedJob构建101.672秒，SkipDependencies，source整树2735/17META/完整产品前后稳定，退出0且全部原句柄和Job闭合。",
+    "正式资源18=full9/lite9，实际输出与原进程逐项核对，full真实WebEngine loopback成功，lite明确拒绝动态浏览器。",
+    "原编译smoke17=16P+1明确network setupskip、helper80=80P、kernel4=4P/8phase，full/lite native正常启动退出；v4按variant/PID/固定日志来源复核798pins，允许不同origin拥有相同内容SHA。",
+    "本地annotated v0.26.0指向2460f75，未push；发行严格8件。独立auditor重新展开四ZIP并核Gitblob、CRC/SHA、runtime13与native companion648成员。",
+    "placer-v2仅metadata字段取值不兼容，任何桌面写入前失败；fresh-v3单expr修正到已验证delivery路径，保持旧receipt/所有守卫原样。正式v3成功放置Programs和桌面测试4件。",
+    "桌面OmniGrab v0.26.0.lnk和OmniGrab 最新版.lnk均读回到Programs/OmniGrab-v0.26.0/OmniGrab/OmniGrab.exe及同目录workdir，未启动日常应用，旧版本快捷方式保留。"
+  ],
+  "validation": [
+    "源码gates e81cd0626fea0efb9bc418a96c489a29d1de7879de6bd35170b28d7298c55081；joint 90fe0ec0af05791b35142ec67fa7c2b454fb6bb48398c318a9c465ee1afcd6fd；compiled 39d126d24d7e8240973d591b7e6ee51716140b300ad2d6cd8f63dcf92c091e1c；resource18 a1d2624bd8b773a0c1923ab2a000fef7dbe6da50ae06af097039520f7d9a0000。",
+    "发行manifest c904ed8f58d164f3f40d20fa43fe69814c2956fb4e9a88a3a471df2e6966048d；audit bac1ee78a67ae72e70c07bfc30961bffc2adaa74210f50937f5852db50c053c6；placement b569d554b70017e71ec76d5f4cd947734c50d9ed59866ed5c0409fc667010949；latest 36080ad237b362be332a6171e334030866be04e0b113728f8eba03e4e713a5d9。",
+    "最终raw归档806files/131182544B，index 7408cae090c805af6b3fbd1885c1c898b69db8fa2398b4c727f15e4727111abc，全副本SHA验证通过；原路径与多origin身份保持，未复制profile/DB/SDK/大binary。"
+  ],
+  "remaining": [
+    "最后创建桌面12件恢复断点并真实fresh mirror/worktree恢复、fsck/ref union/原字节核验；以checkpoint.json与SUMS实际结果为准，完成后停止。"
+  ]
+}

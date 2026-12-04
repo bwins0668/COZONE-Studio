@@ -1,0 +1,14 @@
+{
+  "status": "desktop_portable_testing_package_verified",
+  "version": "0.23.0",
+  "directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 便携测试包\\v0.23.0",
+  "archive": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 便携测试包\\v0.23.0\\OmniGrab-win64-v0.23.0.zip",
+  "bytes": 239876498,
+  "sha256": "0a78893bff8cd44033a9e4acc6ab29e334c32392f8e11f3627b3a87e3ab7aa8f",
+  "files": [
+    "测试说明.txt",
+    "OmniGrab-win64-v0.23.0.zip",
+    "SHA256SUMS.txt"
+  ],
+  "sent_externally": false
+}

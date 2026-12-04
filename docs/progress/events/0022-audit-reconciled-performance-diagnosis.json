@@ -1,0 +1,26 @@
+{
+  "id": "0022-audit-reconciled-performance-diagnosis",
+  "title": "78项账收证，性能归因与归档验收准备",
+  "at": "2026-11-12T16:49:42Z",
+  "status": "带宽仍在运行；产品与正式测试继续冻结，未发布",
+  "summary": "独立复核四阶段原始日志/八份快照后更新78项账，不因整体绿关闭精确证据缺口。真实profile解释预览热点与首次整行成本；新严格GUI失败仍保留，拟做窄空白fastpath，尚未改源或执行候选。",
+  "changes": [
+    "78项状态为闭环34、实现已验30、未复现3、部分闭环1、待验证10；78ID/顺序和severity4H22M52L、verified1H18M59L逐值不变。gates1仅受控failfast策略已验，原重派/上游未修。审计Markdown列数问题也已修正。",
+    "README/0.18笔记补当前候选能力和实测限制，旧0.15包大小不冒充0.18；仍无0.19实现。",
+    "Temp准备双变体SkipDependencies构建/native/GUI隔离启动器及完整Gitblob/归档映射校验器，仅AST/静态审查，未执行构建/归档/提交/安装。手算blob显式只支持已验证sha1，保留BOM、仅声明text的CRLF归一可接受。",
+    "soak静态审查发现原evaluate允许缺指标为None仍PASS、quit强制退出不必降级；正式接收将外层要求全部数值/双snapshot/GUI实际exit及辅助进程生命周期证据，不靠原脚本文字和exit0。当前soak尚未执行。"
+  ],
+  "validation": [
+    "profile三child全部诊断exit0/null预算：200提取热点为_split_glued/re.search前缀扫描，199每候选11次classify；首queued7列无GC重叠，200仅首trial gen0约0.0474ms，不能据此解释旧02长尾。",
+    "历史三cell3000行均摊×5的当前方法median146.290微秒，仅另项比较，不替换7列cold/max失败。首7列profile指向标准paint/角色取数/文字路径，没有整模型扫描或IO证据。",
+    "独立静态证明前一字符isspace时旧分支必bare搜索失败、active=pos且continue；候选只省等义无效扫描。全Unicode/固定种子12000随机/真实旧源码差分准备在Temp，尚未执行，不声称候选速度收益。",
+    "当前bandwidth已实际记录：HTTP chunks4三次87.4/84.9/94.8 median87.4<90；4MiB子请求边界正确、limit5=5.0；YouTube三次96.4/93.8/87.0 median93.8>=90。BT仍在采集，S2三次67.3/109.0/104.6低于114且均有磁盘提示；不能提前全门禁结论。",
+    "base.py及bandwidth_bench.py与HEAD和v0.14逐字节相同，90是既有median门槛；单复制相同base不能鉴别瓶颈。G2准备仅两阶段供给/消费插桩诊断，尚未运行。"
+  ],
+  "remaining": [
+    "等待session16839完整结束与558源/依赖比对；不运行并发重负载。",
+    "完成fastpath真实差分、源窄修/反证、原方法四GUI矩阵一次，再依据修改范围重新收集与完整回归；7列首次成本原结果保留并准确追踪0.26。",
+    "HTTP/BT吞吐未达标需要诊断，不能换阈值或挑最好run；100批soak需额外生命周期与缺数据拒绝验收。",
+    "最后执行双变体候选/正式归档/native/GUI/冻结smoke、提交和交付，0.18仍未发布，目标保持自动推进至0.30。"
+  ]
+}

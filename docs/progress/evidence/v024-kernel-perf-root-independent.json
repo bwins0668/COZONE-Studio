@@ -1,0 +1,86 @@
+{
+  "status": "independently_recomputed_source_ast_and_actual_targeted_evidence",
+  "head": "3b436a7e4575671a8dcc63daeb09da43cff82d07",
+  "ast_checks": {
+    "omnigrab/core/local_kernel_check_worker.py": {
+      "original_functions_preserved": 12,
+      "changed": [
+        "source_digest"
+      ],
+      "added": [
+        "_source_file_hash"
+      ]
+    },
+    "tests/test_v024_local_kernel_check.py": {
+      "original_functions_preserved": 14,
+      "changed": [],
+      "added": [
+        "_digest_fixture",
+        "_expected_digest",
+        "test_source_digest_four_real_readers_are_bounded_ordered_and_joined",
+        "test_source_digest_frozen_executable_hash_is_still_appended",
+        "test_source_digest_growth_after_admission_is_refused_before_open",
+        "test_source_digest_matches_original_order_and_reopens_raw_pyc_resources_with_same_stat",
+        "test_source_digest_reader_failure_propagates_and_joins_its_scope",
+        "test_source_digest_real_outside_junction_is_never_opened",
+        "test_source_digest_refuses_over_budget_file_before_it_is_opened"
+      ]
+    }
+  },
+  "original_reds_retained": [
+    "v024-timing-final2",
+    "v024-visual-deadline-isolated-a"
+  ],
+  "rounds": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-perf-single-a",
+      "result_sha256": "ad0154f789ec6ef1660173d2f4dee64dc9edfc14396b9bd2d578da14bf83b3e7",
+      "nodes": 1,
+      "master": 32952,
+      "original_launcher": 31436,
+      "visuals": [
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-perf-single-a\\runtime-images\\v024-support-light-dpr1\\child-report.json",
+          "sha256": "05ebf8e670792e023ea67ecfd75e4f0c211a87ddf852c376a0d7da4b2708c0cf",
+          "seconds": 6.853273099986836,
+          "helpers": 4
+        }
+      ]
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-perf-components-a",
+      "result_sha256": "f580290e35572b12f2e2581d59c3c09fa7df4e0bd2f70d824aa2c8e14ebfd361",
+      "nodes": 42,
+      "master": 23924,
+      "original_launcher": 54952,
+      "visuals": [
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-perf-components-a\\runtime-images\\v024-support-dark-dpr1\\child-report.json",
+          "sha256": "f9a2b5f1ae22c306c3cb0fb9f120212f2057a36bb3f7271f51a8b163b9cd4ec0",
+          "seconds": 6.652528699982213,
+          "helpers": 4
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-perf-components-a\\runtime-images\\v024-support-dark-dpr1.5\\child-report.json",
+          "sha256": "ba316176e98e7b910d5b6761c9982ebab86a43de712f40d12db0600953b27e78",
+          "seconds": 6.067892599996412,
+          "helpers": 4
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-perf-components-a\\runtime-images\\v024-support-light-dpr1\\child-report.json",
+          "sha256": "62ba40a3a3ef7ce049204082d64185238b84dd800617ccd3e4ac8d5143886ac1",
+          "seconds": 6.570576199999778,
+          "helpers": 4
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-perf-components-a\\runtime-images\\v024-support-light-dpr1.5\\child-report.json",
+          "sha256": "c8ddee6d1f85d974e88248b8251bff8750b07b11cebd1b59a6b35534585ce8aa",
+          "seconds": 6.295343399979174,
+          "helpers": 4
+        }
+      ]
+    }
+  ],
+  "scope": "source targeted acceptance only; full main F/T and compiled delivery remain pending",
+  "budget_and_coverage": "unchanged GUI10/case180/whole600; all three complete raw source passes; no file cache or excluded pyc/resources"
+}

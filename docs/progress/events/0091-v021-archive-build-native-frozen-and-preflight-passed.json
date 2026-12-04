@@ -1,0 +1,24 @@
+{
+  "id": "0091-v021-archive-build-native-frozen-and-preflight-passed",
+  "title": "0.21独立归档、双构建/原生/17冻结/80helper及ZIP预检实际通过",
+  "at": "2026-11-13T06:54:50.983454+00:00",
+  "status": "v021_all_release_inputs_verified_tag_and_delivery_pending",
+  "summary": "发布源码f13284e独立归档1195文件/643验证映射通过，full/lite构建与组件/隔离GUI、原17冻结(16P1网络skip)、10卷根+28元数据+42安全定位helper全部实际通过。ZIP每entry CRC/SHA/大小与当前树一致，正式预检通过；尚未创建tag或7文件交付。",
+  "changes": [
+    "发布提交仅11个文档/证据文件相对已验证500c367；生成器用实际gates及独立归档报告生成checker并固定其SHA，核源码映射、README Git blob/归档字节及doc-only允许范围。",
+    "仅使用现有venv且SkipDependencies，build来源独立干净archive src，source maps前后不变。full169文件570221787字节，lite135文件306303623字节；full/lite80.547/60.188秒。",
+    "与v020 full文件名集合比仅移除certifi py.typed及4个REQUESTED开发/安装标记，新增本版变更笔记；未因较少文件数泛称功能丢失。冻结组件与依赖版本另实际验收。"
+  ],
+  "validation": [
+    "独立归档1195文件55692237字节、584Python+1spec AST，6显式EOL转换，其余Git blob精确；643验证raw map与冻结证据逐项一致，6纯EOL/BOM反例及8边界向量通过。sourceZIP30601906字节SHAfd2e23d2f78222542b48a7359b3a0d6e0e2d114d336f6d9a8966a3c8325263cb，manifest842539字节SHAea17afb93216befe5631398d0a17587ed2bb4c6537d7b09fea68372061374933。",
+    "full/lite selfcheck版本0.21.0、WebEngine区分及FFmpeg/BT/JS正确；BT各实际64MiB本机自测、JS各deno/ejs探针exit0。两GUI --tray/--quit原handle观测exit0、无force cleanup、DB quick_check=ok。Qt为6.12.0，本轮GUI为offscreen，不冒充原生桌面/读屏器。",
+    "原17冻结用例实际16P/1网络skip、阶段/空trace/依赖/源/产物稳定；卷根10、元数据28、安全定位42各新profile/原handle退出/stdout身份/拒绝分支/无AppData写入通过，所有source/products maps跨阶段相同。安全定位仅bindings-only/no-action/refusal，未真实请求Explorer显示。",
+    "checker verify实际通过full169/lite135 ZIP逐entryCRC/SHA/大小/路径及源码ZIP/manifest来源；full239798500字节SHAf413ee9dd4b85406c4443e1439c287baa08d1bab8d798bd17f5ad99c53df6885；lite130041147字节SHA298b0a32611058ab40582e563ca18038122e8ce6b9a94f92647de67ad1469d87。原件路径/SHA见evidence/v021-packaging-verification.json及v021-release-preflight.json。",
+    "首次调用生成器时root误留archive-sha占位符，被64位SHA守卫拒绝，未生成checker；补实际报告SHA7a4286c4e61c55798dd48ed0bf11a9195df0e4fded561603138afd3fbeab10a5后成功生成，checker SHA9f84b4678910c4837d529bde13b6f0d875ec58f7558226652e82af0d79fbbe2f。此为调用参数错误，不是产品/门禁失败。"
+  ],
+  "remaining": [
+    "独立只读复核交付输入及范围，之后创建本地v0.21.0 tag并执行deliver；当前不提前说已交付。",
+    "交付后核7文件/SHA256SUMS/sourceTag/manifest，保存文档/完整断点bundle，再进入0.22实证及实施。",
+    "真实平台/账号/Explorer正向/原生读屏及新吞吐/百轮仍未验证，两TAIL/细小舍入/性能开放项不变；不安装、推送或动旧程序/真实用户配置。"
+  ]
+}

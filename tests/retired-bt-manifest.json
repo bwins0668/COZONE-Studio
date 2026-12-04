@@ -1,0 +1,403 @@
+{
+  "schema": "omnigrab.test-retirement.v1",
+  "effective_version": "0.26.2",
+  "source_baseline": "47b2592a4368de8574d3e7da9ec5a05ee219c182",
+  "reason": "User explicitly removed built-in BT downloading and native torrent metadata actions; resources are search/link sharing only.",
+  "collection_policy": "Exact collect_ignore before import, not setup skip and not reported passing. Historical source remains available in Git.",
+  "count_semantics": "132 static test definitions; parametrized runtime case counts are not inferred.",
+  "retired_files": [
+    {
+      "file": "tests/test_bt_engine.py",
+      "sha256": "eae74164d6def78e19a0cd4f5f944737eaba79a061335ce778a495c4068f03ee",
+      "test_definitions": 30,
+      "test_names": [
+        "test_resume_discovery_flags_follow_current_options",
+        "test_metadata_discovery_diagnostics_are_observed_private_and_rate_limited",
+        "test_metadata_without_initial_discovery_source_explains_next_step",
+        "test_a_magnet_fetches_its_metadata_from_the_peers_and_keeps_it",
+        "test_a_torrent_file_task_and_its_events",
+        "test_a_file_choice_then_a_restart_with_more_files",
+        "test_bad_pieces_are_fetched_again_from_a_good_peer",
+        "test_stop_then_resume_fetches_at_most_one_piece_again",
+        "test_a_magnet_libtorrent_would_refuse_or_misread_gets_its_torrent",
+        "test_a_changed_single_file_is_fetched_again_beside_it",
+        "test_torrents_that_cannot_be_saved_are_refused_before_any_session",
+        "test_a_finished_torrent_runs_again_without_a_session_and_fills_a_gap",
+        "test_a_name_that_is_taken_gets_2_and_never_merges",
+        "test_unsafe_names_are_cleaned_on_disk",
+        "test_chinese_names_in_a_chinese_bt_folder",
+        "test_a_symlink_entry_is_never_created",
+        "test_dry_runs_write_nothing_and_a_magnet_never_joins_a_swarm",
+        "test_no_metadata_and_no_progress_end_permanent",
+        "test_the_upload_cap_holds_while_it_downloads_and_ends_at_completion",
+        "test_a_magnet_finds_its_peers_through_a_local_tracker",
+        "test_a_private_magnet_keeps_its_trackers_after_a_restart",
+        "test_a_synced_bt_folder_gets_a_warning",
+        "test_a_folder_synced_by_an_unnamed_service_has_its_own_wording",
+        "test_the_check_reports_its_own_progress",
+        "test_a_magnet_whose_metadata_is_too_big_says_so",
+        "test_a_dropped_metadata_alert_is_made_up_for_by_the_status_loop",
+        "test_bt_selftest",
+        "test_bt_selftest_waits_for_real_native_listener",
+        "test_bt_selftest_never_ready_spends_one_total_deadline",
+        "test_keep_awake_asks_windows_and_lets_go"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_bt_local.py",
+      "sha256": "b5f0e33f505b0abf5d9f6f02979cdcd242ba790fc5b6f8217f0bf9ba66dfa402",
+      "test_definitions": 3,
+      "test_names": [
+        "test_seeder_waits_for_both_listener_and_metadata",
+        "test_a_seeder_start_error_is_reported_and_the_session_closed",
+        "test_a_seeder_start_timeout_is_bounded_and_closes_the_session"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_bt_loopback_guard.py",
+      "sha256": "d513b229e596b2e4dbd72ba61440c647c62e6e8a2658484fd85c4b646d068b43",
+      "test_definitions": 15,
+      "test_names": [
+        "test_a_child_without_the_switch_gets_no_session_from_the_factory",
+        "test_a_real_worker_without_the_switch_ends_refused",
+        "test_with_the_switch_every_far_reaching_feature_is_refused",
+        "test_with_the_switch_every_far_address_is_refused",
+        "test_an_at_sign_after_the_path_is_no_user_info",
+        "test_torrent_meta_finds_every_endpoint_libtorrents_parser_finds",
+        "test_what_libtorrent_reads_from_a_torrent_is_checked_when_it_is_added",
+        "test_resume_data_of_another_session_is_checked_too",
+        "test_tasks_that_would_reach_out_are_refused_not_fixed",
+        "test_a_loopback_session_filters_and_audits_every_address",
+        "test_every_libtorrent_session_comes_from_the_factory",
+        "test_the_app_adds_every_torrent_through_the_factory_session",
+        "test_what_a_normal_session_gets",
+        "test_dht_nodes_only_never_the_node_id",
+        "test_the_bottleneck_hints"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_bt_metadata_selection.py",
+      "sha256": "dfecc62ef8fb38d5b2ccf088f51cbfa16e0f90ad33ea1c469f17ef65ce564dd0",
+      "test_definitions": 2,
+      "test_names": [
+        "test_selected_magnet_waits_for_safe_metadata_before_any_payload",
+        "test_selected_magnet_rejected_for_space_never_releases_payload"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_bt_safety.py",
+      "sha256": "492d565fe4143c7c7d928d080dbe10cff14441f68024529b6195a4085e72668c",
+      "test_definitions": 11,
+      "test_names": [
+        "test_traversal_drive_letters_and_absolute_paths_stay_inside",
+        "test_reserved_names_control_and_bidi_characters",
+        "test_case_only_duplicates_and_names_that_clean_alike",
+        "test_300_character_names_fit_the_longer_incomplete_path",
+        "test_a_save_folder_too_long_for_any_name_refuses_the_torrent",
+        "test_symlinks_and_pad_files_are_never_created",
+        "test_more_than_20000_files_or_a_10_mb_torrent_are_refused",
+        "test_a_torrent_whose_piece_hashes_do_not_fit_its_size_is_refused",
+        "test_many_identical_names_stay_linear",
+        "test_the_frozen_stub_shapes_still_hold",
+        "test_zone_identifier_is_written_and_read_back"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_bt_storage.py",
+      "sha256": "e1e3e21e52f8e5f0363868f128cffb4ef0c8cb419a27224778b4baa9e432afc8",
+      "test_definitions": 19,
+      "test_names": [
+        "test_an_unfinished_file_is_sparse",
+        "test_the_move_its_2_rule_and_the_parts_file",
+        "test_a_single_file_whose_name_was_taken_meanwhile_goes_beside_it",
+        "test_a_file_whose_name_is_taken_in_the_final_folder_gets_2",
+        "test_the_parts_file_goes_also_below_a_long_bt_root",
+        "test_what_a_file_takes_is_read_past_260_characters",
+        "test_a_torrent_named_like_the_download_dir_held_by_the_bt_folder",
+        "test_a_move_that_stopped_halfway_goes_on_and_leftovers_stay",
+        "test_the_reserve_refusal_is_the_downloaders_text",
+        "test_a_reserve_refusal_waits_at_the_disk_gate_and_goes_on",
+        "test_the_engine_checks_the_reserve_at_its_three_points",
+        "test_file_errors_map_to_this_machines_problems",
+        "test_a_drive_that_is_gone_is_a_root_problem_whatever_the_code",
+        "test_an_injected_file_error_alert_stops_the_engine_as_a_local_problem",
+        "test_the_library_and_cleanup_never_see_unfinished_data",
+        "test_task_paths_list_the_finished_folder_too",
+        "test_synced_folders",
+        "test_what_a_finished_torrent_leaves_in_incomplete",
+        "test_resume_and_metadata_files_are_written_atomically"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_bt_swarm_local.py",
+      "sha256": "77c6fe9b8aecfe2bb93656e39cf9e01cc9334394e02c4589d50139144dade6a0",
+      "test_definitions": 4,
+      "test_names": [
+        "test_the_real_worker_event_flow",
+        "test_a_stop_line_then_the_next_worker_fetches_at_most_one_piece_again",
+        "test_taskkill_then_the_next_worker_fetches_at_most_the_last_30_seconds",
+        "test_the_real_scheduler_pauses_resumes_and_finishes_a_torrent"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_prefix_dlg_bt.py",
+      "sha256": "d5212030274458775a2061f2ae6e3e666783829b381dacedc2b040f87b275575",
+      "test_definitions": 2,
+      "test_names": [
+        "test_esc_empties_the_filter_first_and_closes_only_from_an_empty_box",
+        "test_esc_in_the_file_list_still_closes_the_window"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_gui_v014_exit.py",
+      "sha256": "6c54c3343248545317aef78ddb75f7dd087c7c8f075c011060bf2b613a51a6ee",
+      "test_definitions": 5,
+      "test_names": [
+        "test_the_question_names_the_torrents_and_no_changes_nothing",
+        "test_the_exit_waits_for_the_workers_then_shuts_down",
+        "test_the_exit_gives_up_after_the_grace",
+        "test_quit_force_waits_without_asking_and_a_second_close_is_ignored",
+        "test_no_torrent_no_wait"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_v014_e2e_bt.py",
+      "sha256": "fea895b98f35953e120a1848170fcdd30ce77f9a051d1bba022237de7420c7f8",
+      "test_definitions": 3,
+      "test_names": [
+        "test_t1_a_pasted_magnet_from_the_notice_to_its_folder",
+        "test_t2_a_dropped_hybrid_torrent_asks_for_its_files_first",
+        "test_t7_a_started_torrent_keeps_its_folder_a_queued_one_follows_the_new_one"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_v014_e2e_bt_gate.py",
+      "sha256": "b972cd10a823302e8b6ede2c56326e31f906b477e0b067860fe5382f267bcf67",
+      "test_definitions": 2,
+      "test_names": [
+        "test_t5_the_reserve_check_waits_at_the_disk_gate_until_the_space_is_back",
+        "test_t6_two_torrents_beside_the_web_tasks_and_their_failures_stay_local"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_v014_e2e_bt_stop.py",
+      "sha256": "aa9d0aca43b7af721c6c695521b5f7487d46cee762e3b78693362a1ae8dc8d8f",
+      "test_definitions": 5,
+      "test_names": [
+        "test_t3_pause_and_resume_fetch_at_most_one_piece_again",
+        "test_t3_the_exit_saves_the_resume_point_and_the_next_start_goes_on",
+        "test_t3_a_killed_worker_is_retried_and_goes_on",
+        "test_t4_delete_with_data_stops_the_worker_first_then_trashes_every_file",
+        "test_t4_remove_keeping_the_files_then_maintenance_trashes_the_orphan"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_v014_review_bt.py",
+      "sha256": "4002bfb3fffe2ace497f713584376cbf371bce8f0a72f7b14fa9f8f7e5693c54",
+      "test_definitions": 11,
+      "test_names": [
+        "test_shown_marks_hidden_characters_and_keeps_zwj",
+        "test_a_torrent_named_with_a_direction_override_keeps_the_mark_in_the_row",
+        "test_the_scrubber_knows_the_marked_and_the_stripped_spelling_with_only_the_torrent_left",
+        "test_a_bundle_s_app_log_has_no_marked_torrent_name",
+        "test_a_final_that_is_no_plain_name_counts_as_none",
+        "test_plain_finals_stay",
+        "test_a_hand_edited_final_moves_nothing_outside_the_root",
+        "test_the_pinned_root_is_kept_while_the_torrent_has_data_there",
+        "test_a_torrent_added_again_after_its_data_went_downloads_into_the_bt_folder_set_now",
+        "test_repin_then_crash_never_trusts_the_old_roots_pieces",
+        "test_a_magnet_refused_as_too_long_takes_the_bt_folder_set_now_on_retry"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_v022_tracker_integrity.py",
+      "sha256": "136bcbdc7530afaecf2513829d0d325bcf1bfa5df943e00aaadbaac3cd4b313a",
+      "test_definitions": 1,
+      "test_names": [
+        "test_concurrent_announces_return_valid_compact_responses_without_self_peers"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_v025_bandwidth_bt.py",
+      "sha256": "9a76c3a6fcb3ec9e6c0f14b1e1b26d9b94198c21403424b968c857e258f9c130",
+      "test_definitions": 1,
+      "test_names": [
+        "test_actual_bt_session_and_payload_obey_the_finite_worker_share"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_v026_resource_admission.py",
+      "sha256": "2f541ae30011a77b5f6384ad4e790b0d64795c6c58ac3448a86116fb19f28159",
+      "test_definitions": 11,
+      "test_names": [
+        "test_resource_cap_survives_refresh_and_preserves_stricter_bt_cap",
+        "test_invalid_known_resource_cap_fails_closed_not_unlimited",
+        "test_no_resource_intent_keeps_original_bt_format",
+        "test_worker_rejects_bad_cap_even_without_settings_refresh",
+        "test_worker_honors_cap_without_gui_refresh_and_does_not_mutate_intent",
+        "test_right_click_slow_receipt_uses_atomic_existing_queue_without_input_mutation",
+        "test_bad_or_cancelled_resources_do_not_create_tasks",
+        "test_resource_duplicate_selection_is_admitted_once",
+        "test_resource_duplicate_selection_preserves_later_connection_endpoints",
+        "test_shared_admission_preserves_explicit_capture_editor_identity",
+        "test_bulk_resource_template_is_frozen_and_does_not_borrow_editor"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_v026_resource_bt.py",
+      "sha256": "4d03fa8c09f2a5ac5aeb8be3dd12d8b2ab82ddab71f70ddb914feb253636e680",
+      "test_definitions": 5,
+      "test_names": [
+        "test_cache_authentication_and_create_only_export",
+        "test_v2_hybrid_complete_layers_and_missing_layers",
+        "test_validation_deadline_cancel_and_loopback_guard",
+        "test_owned_worker_timeout_and_slow_spawn_cancel_reap",
+        "test_actual_loopback_metadata_zero_payload_and_export_integrity"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    },
+    {
+      "file": "tests/test_v026_resource_workflow.py",
+      "sha256": "a247588fa9fdef1728dfc20e5a1195dd627205a7726fa2b63e565671b2a0c019",
+      "test_definitions": 2,
+      "test_names": [
+        "test_resource_detail_right_click_to_real_capped_bt_completion",
+        "test_same_hash_sources_retain_tracker_to_real_capped_bt_completion"
+      ],
+      "reason": "Removed built-in BT transfer/native torrent feature or its dedicated fixture/UI.",
+      "replacement_tests": [
+        "tests/test_v0262_bt_retired.py",
+        "tests/test_v0262_search_only_workflow.py",
+        "tests/test_v0262_no_bt_packaging.py"
+      ]
+    }
+  ],
+  "mixed_files_must_not_ignore": [
+    "tests/test_v026_resource_ui.py",
+    "tests/test_v0261_resource_enrichment.py",
+    "tests/test_selfcheck.py",
+    "tests/test_native_probe.py",
+    "tests/test_frozen_smoke.py",
+    "tests/test_contracts_v014.py",
+    "tests/test_gui_v014_input.py",
+    "tests/test_gui_v014_tasks.py",
+    "tests/test_gui_v014_settings.py",
+    "tests/test_v026_catalog_matrix.py",
+    "tests/test_v026_resource_store.py"
+  ],
+  "known_generic_contracts": "Capture/editor identity and ordinary no-BT exit remain covered by ordinary web/input/control tests; old BT admission success is not a replacement for web acceptance.",
+  "new_qt_contract": "Keep the original automatic-GC retirement regression, four original theme/scale cases, 60s child budget and non-BT UI coverage; obsolete download assertions are mapped to explicit search-only assertions.",
+  "generic_contract_replacements": [
+    {
+      "retired": "tests/test_gui_v014_exit.py::test_no_torrent_no_wait",
+      "active": "tests/test_v0262_retired_generic_contracts.py::test_ordinary_web_exit_has_no_bt_wait_and_shuts_down",
+      "contract": "Ordinary web task confirms exit and shuts down under the original 2 second bound with no BT wait."
+    },
+    {
+      "retired": "tests/test_v026_resource_admission.py::test_shared_admission_preserves_explicit_capture_editor_identity",
+      "active": "tests/test_v0262_retired_generic_contracts.py::test_ordinary_capture_admission_preserves_explicit_editor_identity",
+      "contract": "Explicit capture/editor identity and DONE readmission use a real ordinary web Scheduler task, not BT."
+    }
+  ]
+}

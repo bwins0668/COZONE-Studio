@@ -1,0 +1,701 @@
+{
+  "schema": 2,
+  "status": "both_complete_frozen_phases_verified",
+  "head": "206055a7d8646e027528e40185af1aa00752cc9d",
+  "source_file_map_sha256": "857d9d7f19432686e7cad24dfd80b304942cab52c3b3ba0603740aed90b4f71a",
+  "selected_total": 6690,
+  "collection": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-collection-final6\\verified.json",
+    "sha256": "90b78a2d8a00e234628b135af69b09f25c0606a4a54cdd8d08df59ebfea00440"
+  },
+  "baseline_collection": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-collection-final2\\verified.json",
+    "sha256": "6cd63740b5a25429c67e78898e55db5ac47e08e3bc4b459fb2fc49730df19911"
+  },
+  "overlap": [],
+  "missing": [],
+  "phases": {
+    "functional": {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f",
+      "selected": 6396,
+      "raw_summary": "6328 passed, 62 skipped, 6 xfailed, 20 warnings in 456.50s (0:07:36)",
+      "raw_counts": {
+        "passed": 6328,
+        "skipped": 62,
+        "xfailed": 6,
+        "warning": 20
+      },
+      "expected_deselected": 0,
+      "status": "complete_passed",
+      "setup_skip_ids": [
+        "tests/test_behaviour_diff.py::test_the_working_tree_against_the_reference",
+        "tests/test_contracts_v018_engines.py::test_a_stub_platform_task_ends_permanent_in_the_worker[NOTSET]",
+        "tests/test_contracts_v018_engines.py::test_stub_engines[NOTSET]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[bilibili_short]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[bilibili_video]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[douyin_note]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[douyin_user]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[instagram_post]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[instagram_profile]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[threads_post]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[threads_profile]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[tiktok_photo]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[tiktok_video]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[weibo_post]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[weibo_user]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[x_profile]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[x_status]",
+        "tests/test_e2e_network.py::test_cli_downloads_one_item[xiaohongshu_note]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[bilibili_profile]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[bilibili_single]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[douyin_single]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[instagram_profile]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[instagram_single]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[threads_profile]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[threads_single]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[tiktok_profile]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[tiktok_single]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[weibo_profile]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[weibo_single]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[x_profile]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[x_single]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[xiaohongshu_single]",
+        "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[youtube_single]",
+        "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[full]",
+        "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[lite]",
+        "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[full]",
+        "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[lite]",
+        "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[full]",
+        "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[lite]",
+        "tests/test_frozen_smoke.py::test_full_bundle_has_webengine_dlls",
+        "tests/test_frozen_smoke.py::test_full_exe_cli_dry_run_writes_nothing",
+        "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[full]",
+        "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[lite]",
+        "tests/test_frozen_smoke.py::test_lite_bundle_has_no_webengine_files",
+        "tests/test_frozen_smoke.py::test_native_probe_bt[full]",
+        "tests/test_frozen_smoke.py::test_native_probe_bt[lite]",
+        "tests/test_frozen_smoke.py::test_native_probe_js[full]",
+        "tests/test_frozen_smoke.py::test_native_probe_js[lite]",
+        "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[full]",
+        "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[lite]",
+        "tests/test_network_guard.py::test_network_tests_are_not_guarded",
+        "tests/test_scheduler.py::test_net_nonexistent_instagram_user_fails_permanently",
+        "tests/test_scheduler.py::test_net_small_threads_download_tracks_bytes",
+        "tests/test_screenshots.py::test_screenshot_checks_have_zero_violations",
+        "tests/test_screenshots.py::test_v014_screenshots_have_zero_violations",
+        "tests/test_trash.py::test_real_recycle_bin_one_tiny_file",
+        "tests/test_updater.py::test_net_apply_real_gallery_dl_then_fresh_process_uses_it",
+        "tests/test_updater.py::test_net_background_check_stamp_and_cache",
+        "tests/test_updater.py::test_net_check_and_mirror_fallback",
+        "tests/test_updater.py::test_net_update_dialog_apply_and_restore",
+        "tests/test_updater.py::test_net_update_dialog_check",
+        "tests/test_v013_library.py::test_v013_screenshots_have_zero_violations"
+      ],
+      "call_skip_ids": [
+        "tests/test_disk_model.py::test_known_limits[LOWER-reserve-off-during-an-hourly-wait]",
+        "tests/test_disk_model.py::test_known_limits[STALE_FLAG-disk-waited-kept-after-a-pause-and-back-mix2]",
+        "tests/test_disk_model.py::test_known_limits[STALE_FLAG-disk-waited-kept-after-an-idle-drop]",
+        "tests/test_disk_model.py::test_known_limits[STALE_RK-disk-waited-kept-after-an-idle-drop]",
+        "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+        "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]"
+      ],
+      "known_xfailed_ids": [
+        "tests/test_disk_model.py::test_known_limits[LOWER-reserve-off-during-an-hourly-wait]",
+        "tests/test_disk_model.py::test_known_limits[STALE_FLAG-disk-waited-kept-after-a-pause-and-back-mix2]",
+        "tests/test_disk_model.py::test_known_limits[STALE_FLAG-disk-waited-kept-after-an-idle-drop]",
+        "tests/test_disk_model.py::test_known_limits[STALE_RK-disk-waited-kept-after-an-idle-drop]",
+        "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+        "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]"
+      ],
+      "seconds": 456.9840000000113,
+      "exit_code": 0,
+      "processes": [
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw0-42180.jsonl",
+          "sha256": "35b0beb751d8534cd137a029bd877bc6d37b906495af167fca3c988aea5ab1aa",
+          "pid": 42180,
+          "worker": "gw0",
+          "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw0-42180.trace.log",
+          "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "trace_bytes": 0,
+          "reports": 2392,
+          "session_exitstatus": 0,
+          "unconfigured": true,
+          "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw0-42180.native.log",
+          "native_sha256": "684a50531b7c16b4594465a8f3001baa56361323e345f40be8a4001876b152ff",
+          "native_bytes": 3535
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw1-59156.jsonl",
+          "sha256": "896aa01ba9b7c9a5e7fb8e406176d0fb291007469591690b03f40f36978582c6",
+          "pid": 59156,
+          "worker": "gw1",
+          "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw1-59156.trace.log",
+          "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "trace_bytes": 0,
+          "reports": 1079,
+          "session_exitstatus": 0,
+          "unconfigured": true,
+          "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw1-59156.native.log",
+          "native_sha256": "2fa89757041b324de3011c1eabd6591caba585f4d12d448996f5f969df651630",
+          "native_bytes": 2636
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw2-49540.jsonl",
+          "sha256": "bc7c36512aaf66692a0fa05a6869775836551f9e8174d0ea3d67facadba1768b",
+          "pid": 49540,
+          "worker": "gw2",
+          "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw2-49540.trace.log",
+          "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "trace_bytes": 0,
+          "reports": 2208,
+          "session_exitstatus": 0,
+          "unconfigured": true,
+          "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw2-49540.native.log",
+          "native_sha256": "8e4b3a3cbc42c762f869545bedb6f2527983c91d48fdce373787090f53ed5eda",
+          "native_bytes": 8678
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw3-48148.jsonl",
+          "sha256": "19601f55628748e21f053e5a281e5f0de221d1ccd9b92f54aa441244f5feb445",
+          "pid": 48148,
+          "worker": "gw3",
+          "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw3-48148.trace.log",
+          "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "trace_bytes": 0,
+          "reports": 2563,
+          "session_exitstatus": 0,
+          "unconfigured": true,
+          "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw3-48148.native.log",
+          "native_sha256": "7476acbfcc30a0c03cd4c97a9f2e269be802b964fd30c53d454d156faaf3d476",
+          "native_bytes": 3337
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw4-32048.jsonl",
+          "sha256": "a9ceeb08471d15ca7a0b7788ef1c06c47a031d005a4fd8476efd2505424af390",
+          "pid": 32048,
+          "worker": "gw4",
+          "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw4-32048.trace.log",
+          "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "trace_bytes": 0,
+          "reports": 2404,
+          "session_exitstatus": 0,
+          "unconfigured": true,
+          "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw4-32048.native.log",
+          "native_sha256": "8d82066d90e7cca93a7d46ce6c1196f6125ff0fb65b9bcb219f75db66a108552",
+          "native_bytes": 3756
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw5-59648.jsonl",
+          "sha256": "8d4aa5dd879257ebd43d4ae982e808d9ac6ec2516c17cabc84f59b51be7020cc",
+          "pid": 59648,
+          "worker": "gw5",
+          "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw5-59648.trace.log",
+          "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "trace_bytes": 0,
+          "reports": 2343,
+          "session_exitstatus": 0,
+          "unconfigured": true,
+          "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw5-59648.native.log",
+          "native_sha256": "0a818f87a2c66e7ed27a88523243400cf6a75604b21ddcafff495834ca80c3d0",
+          "native_bytes": 3420
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw6-23544.jsonl",
+          "sha256": "d1f108c78396e6fa0274fe0a79bb534f2583a74311f5c19387dda76f54ba61e4",
+          "pid": 23544,
+          "worker": "gw6",
+          "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw6-23544.trace.log",
+          "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "trace_bytes": 0,
+          "reports": 1395,
+          "session_exitstatus": 0,
+          "unconfigured": true,
+          "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw6-23544.native.log",
+          "native_sha256": "cfdef3294da6daaba1892cc98dc59102e9caef62fbc706744fe7c15424041518",
+          "native_bytes": 4844
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw7-46684.jsonl",
+          "sha256": "47d7c4386af1a67fea9873be07f416dc0cb451558658ad1063fb20a5f3d24b1d",
+          "pid": 46684,
+          "worker": "gw7",
+          "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw7-46684.trace.log",
+          "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "trace_bytes": 0,
+          "reports": 1100,
+          "session_exitstatus": 0,
+          "unconfigured": true,
+          "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw7-46684.native.log",
+          "native_sha256": "aa85150d7bc96c92a40184c6a135149a61da6bb78c2b47033121c1e4a2514379",
+          "native_bytes": 3988
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw8-54844.jsonl",
+          "sha256": "d59b76b57c7077102dad94e87989504e368f68baaeec69051d77b4bfdf153e0d",
+          "pid": 54844,
+          "worker": "gw8",
+          "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw8-54844.trace.log",
+          "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "trace_bytes": 0,
+          "reports": 1878,
+          "session_exitstatus": 0,
+          "unconfigured": true,
+          "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw8-54844.native.log",
+          "native_sha256": "d5af6d7357993e01a318aa24503a585552211277f4566b0133a140812d4d34d3",
+          "native_bytes": 9910
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw9-52676.jsonl",
+          "sha256": "0e920cd8568fbac108a69187ac68102e9e9ddb146b35e33e8bafb4b656be3f9e",
+          "pid": 52676,
+          "worker": "gw9",
+          "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw9-52676.trace.log",
+          "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "trace_bytes": 0,
+          "reports": 1764,
+          "session_exitstatus": 0,
+          "unconfigured": true,
+          "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\gw9-52676.native.log",
+          "native_sha256": "20b3d9e5b2d87327356b6fd7be62941ce91d50061c99cc9518f6676473e44776",
+          "native_bytes": 2929
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\master-23652.jsonl",
+          "sha256": "df0005a3c3ef5af3c1fd74404d417e66416d20a7748e5320f4fe0fb840be90c2",
+          "pid": 23652,
+          "worker": "master",
+          "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\workers\\master-23652.trace.log",
+          "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "trace_bytes": 0,
+          "reports": 19126,
+          "session_exitstatus": 0,
+          "unconfigured": true
+        }
+      ],
+      "source_files": 596,
+      "dependencies": 17,
+      "head": "206055a7d8646e027528e40185af1aa00752cc9d",
+      "map_sha256": "857d9d7f19432686e7cad24dfd80b304942cab52c3b3ba0603740aed90b4f71a",
+      "raw_files": {
+        "result.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\result.json",
+          "sha256": "b1e6a38be7283d670f9599d1318534b19608bd0a3eae7e4ae39018b8717f9812"
+        },
+        "source-before.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\source-before.json",
+          "sha256": "d5c3a0161c4804526132649701d5db314a6e4458da477c8a9ab2fe47c3f8f792"
+        },
+        "source-after.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\source-after.json",
+          "sha256": "5e9499a40e864f26d0929ce583573b2fed5a135e996f1dd3e5e48992b84fd1db"
+        },
+        "pytest.log": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-f\\pytest.log",
+          "sha256": "d394eac88fea516d9eb0280d6a4cb515a11e759a610b3cbe1d4c7012f8369c2d"
+        }
+      },
+      "baseline": {
+        "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c",
+        "selected": 6395,
+        "raw_summary": "1 failed, 6326 passed, 62 skipped, 6 xfailed, 21 warnings in 338.73s (0:05:38)",
+        "raw_counts": {
+          "failed": 1,
+          "passed": 6326,
+          "skipped": 62,
+          "xfailed": 6,
+          "warning": 21
+        },
+        "expected_deselected": 0,
+        "status": "baseline_failed",
+        "setup_skip_ids": [
+          "tests/test_behaviour_diff.py::test_the_working_tree_against_the_reference",
+          "tests/test_contracts_v018_engines.py::test_a_stub_platform_task_ends_permanent_in_the_worker[NOTSET]",
+          "tests/test_contracts_v018_engines.py::test_stub_engines[NOTSET]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[bilibili_short]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[bilibili_video]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[douyin_note]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[douyin_user]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[instagram_post]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[instagram_profile]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[threads_post]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[threads_profile]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[tiktok_photo]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[tiktok_video]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[weibo_post]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[weibo_user]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[x_profile]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[x_status]",
+          "tests/test_e2e_network.py::test_cli_downloads_one_item[xiaohongshu_note]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[bilibili_profile]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[bilibili_single]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[douyin_single]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[instagram_profile]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[instagram_single]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[threads_profile]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[threads_single]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[tiktok_profile]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[tiktok_single]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[weibo_profile]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[weibo_single]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[x_profile]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[x_single]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[xiaohongshu_single]",
+          "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[youtube_single]",
+          "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[full]",
+          "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[lite]",
+          "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[full]",
+          "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[lite]",
+          "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[full]",
+          "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[lite]",
+          "tests/test_frozen_smoke.py::test_full_bundle_has_webengine_dlls",
+          "tests/test_frozen_smoke.py::test_full_exe_cli_dry_run_writes_nothing",
+          "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[full]",
+          "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[lite]",
+          "tests/test_frozen_smoke.py::test_lite_bundle_has_no_webengine_files",
+          "tests/test_frozen_smoke.py::test_native_probe_bt[full]",
+          "tests/test_frozen_smoke.py::test_native_probe_bt[lite]",
+          "tests/test_frozen_smoke.py::test_native_probe_js[full]",
+          "tests/test_frozen_smoke.py::test_native_probe_js[lite]",
+          "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[full]",
+          "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[lite]",
+          "tests/test_network_guard.py::test_network_tests_are_not_guarded",
+          "tests/test_scheduler.py::test_net_nonexistent_instagram_user_fails_permanently",
+          "tests/test_scheduler.py::test_net_small_threads_download_tracks_bytes",
+          "tests/test_screenshots.py::test_screenshot_checks_have_zero_violations",
+          "tests/test_screenshots.py::test_v014_screenshots_have_zero_violations",
+          "tests/test_trash.py::test_real_recycle_bin_one_tiny_file",
+          "tests/test_updater.py::test_net_apply_real_gallery_dl_then_fresh_process_uses_it",
+          "tests/test_updater.py::test_net_background_check_stamp_and_cache",
+          "tests/test_updater.py::test_net_check_and_mirror_fallback",
+          "tests/test_updater.py::test_net_update_dialog_apply_and_restore",
+          "tests/test_updater.py::test_net_update_dialog_check",
+          "tests/test_v013_library.py::test_v013_screenshots_have_zero_violations"
+        ],
+        "call_skip_ids": [
+          "tests/test_disk_model.py::test_known_limits[LOWER-reserve-off-during-an-hourly-wait]",
+          "tests/test_disk_model.py::test_known_limits[STALE_FLAG-disk-waited-kept-after-a-pause-and-back-mix2]",
+          "tests/test_disk_model.py::test_known_limits[STALE_FLAG-disk-waited-kept-after-an-idle-drop]",
+          "tests/test_disk_model.py::test_known_limits[STALE_RK-disk-waited-kept-after-an-idle-drop]",
+          "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+          "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]"
+        ],
+        "known_xfailed_ids": [
+          "tests/test_disk_model.py::test_known_limits[LOWER-reserve-off-during-an-hourly-wait]",
+          "tests/test_disk_model.py::test_known_limits[STALE_FLAG-disk-waited-kept-after-a-pause-and-back-mix2]",
+          "tests/test_disk_model.py::test_known_limits[STALE_FLAG-disk-waited-kept-after-an-idle-drop]",
+          "tests/test_disk_model.py::test_known_limits[STALE_RK-disk-waited-kept-after-an-idle-drop]",
+          "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+          "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]"
+        ],
+        "seconds": 339.25,
+        "exit_code": 1,
+        "processes": [
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw0-23056.jsonl",
+            "sha256": "bc84d83b45c2335ed499fa4d4e85ad9c7a92c071390b5e82e7cd760e864863ea",
+            "pid": 23056,
+            "worker": "gw0",
+            "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw0-23056.trace.log",
+            "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "trace_bytes": 0,
+            "reports": 1628,
+            "session_exitstatus": 0,
+            "unconfigured": true,
+            "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw0-23056.native.log",
+            "native_sha256": "dfcda1595e693a572e23ab063662d04e3ecbc9d7d84e7584bf1d2f34656e6f32",
+            "native_bytes": 2930
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw1-35800.jsonl",
+            "sha256": "294e47100d9f6f57b81a1b929c973218d81fc1cddf205c5f1a3e472940e5b12e",
+            "pid": 35800,
+            "worker": "gw1",
+            "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw1-35800.trace.log",
+            "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "trace_bytes": 0,
+            "reports": 3450,
+            "session_exitstatus": 0,
+            "unconfigured": true,
+            "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw1-35800.native.log",
+            "native_sha256": "c30df9b47d74a8a2910f7c9ea7ee9397cb2e782e8af63e8ee75f881534534409",
+            "native_bytes": 5831
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw2-56816.jsonl",
+            "sha256": "969b671405107c2f6196df19f60063dec225a6a49171d624d4c24195697d653d",
+            "pid": 56816,
+            "worker": "gw2",
+            "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw2-56816.trace.log",
+            "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "trace_bytes": 0,
+            "reports": 1435,
+            "session_exitstatus": 0,
+            "unconfigured": true,
+            "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw2-56816.native.log",
+            "native_sha256": "5967a5bb50cc91e5037ef86ba2697a9cf790f15f8ddc6983c9d17182c3e12e03",
+            "native_bytes": 3190
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw3-59932.jsonl",
+            "sha256": "63542e0d6f53a6b35938a68d288f461c53b74a4fbfb66fc36fc2a9af9af14d33",
+            "pid": 59932,
+            "worker": "gw3",
+            "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw3-59932.trace.log",
+            "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "trace_bytes": 0,
+            "reports": 840,
+            "session_exitstatus": 0,
+            "unconfigured": true,
+            "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw3-59932.native.log",
+            "native_sha256": "5bc5a4d5a04bc21ea7763e34f41604121c855488d8c8adc992ab307880ec5e35",
+            "native_bytes": 4216
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw4-58140.jsonl",
+            "sha256": "111982a2ff89991e1d65de9e614f804a72955df92e885ecf7ada2b66a9377f3f",
+            "pid": 58140,
+            "worker": "gw4",
+            "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw4-58140.trace.log",
+            "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "trace_bytes": 0,
+            "reports": 1407,
+            "session_exitstatus": 0,
+            "unconfigured": true,
+            "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw4-58140.native.log",
+            "native_sha256": "30c8f9b30740603179aca83791daf44d02bcb1a4ce80a3660cd59689dabbfffc",
+            "native_bytes": 9566
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw5-21716.jsonl",
+            "sha256": "bc00f9b22c9aeebce1857ba76e5de1c3bbf81b16d5f8d11aafda512ec7c03cc5",
+            "pid": 21716,
+            "worker": "gw5",
+            "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw5-21716.trace.log",
+            "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "trace_bytes": 0,
+            "reports": 2029,
+            "session_exitstatus": 1,
+            "unconfigured": true,
+            "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw5-21716.native.log",
+            "native_sha256": "b46a3b41414d162889c8ae34981e590fcffd47f2ccb082e266ba8263abd05746",
+            "native_bytes": 6506
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw6-50856.jsonl",
+            "sha256": "7213e7d3c717ae6ead88796fa567bdc013e1b6d840c03dfdcec77b06b9624b6a",
+            "pid": 50856,
+            "worker": "gw6",
+            "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw6-50856.trace.log",
+            "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "trace_bytes": 0,
+            "reports": 1311,
+            "session_exitstatus": 0,
+            "unconfigured": true,
+            "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw6-50856.native.log",
+            "native_sha256": "d015894cea96ae86031b65395b983e0b5dfca7417c1e6ee5561602f07124690d",
+            "native_bytes": 3056
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw7-62868.jsonl",
+            "sha256": "839a1c06c41dc4d28c8c7584e7fb80bf56c6377dce7240c02a52a150d81cf9ea",
+            "pid": 62868,
+            "worker": "gw7",
+            "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw7-62868.trace.log",
+            "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "trace_bytes": 0,
+            "reports": 2143,
+            "session_exitstatus": 0,
+            "unconfigured": true,
+            "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw7-62868.native.log",
+            "native_sha256": "8cd87862874cd6a18023eb54c301e363504647f520543d126054ce30378d4c2a",
+            "native_bytes": 4584
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw8-30276.jsonl",
+            "sha256": "84a035d31ab406cc9ecb16f6fc72c7e15148bcd7cd6f543aa6c118a09cc2dfcf",
+            "pid": 30276,
+            "worker": "gw8",
+            "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw8-30276.trace.log",
+            "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "trace_bytes": 0,
+            "reports": 1191,
+            "session_exitstatus": 0,
+            "unconfigured": true,
+            "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw8-30276.native.log",
+            "native_sha256": "cce370a91d20e6e97599254f3cbc6d39f14059f347ffdab23c8c3a5d9a604ab5",
+            "native_bytes": 4269
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw9-57368.jsonl",
+            "sha256": "bc2eb345a3152068096a963faabfad0d5d424bfc54e3c3b80f4fe5728c1866b5",
+            "pid": 57368,
+            "worker": "gw9",
+            "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw9-57368.trace.log",
+            "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "trace_bytes": 0,
+            "reports": 3689,
+            "session_exitstatus": 0,
+            "unconfigured": true,
+            "native_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\gw9-57368.native.log",
+            "native_sha256": "feb260b5e2d3d56d1dc46c2734679b8341f3bcc8e0ea7601f4c7f70363c8251d",
+            "native_bytes": 4319
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\master-10620.jsonl",
+            "sha256": "bb42193ed7f08544e7b0f377a9a9d78d52eea8eb74d8f98706970026a846649a",
+            "pid": 10620,
+            "worker": "master",
+            "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\workers\\master-10620.trace.log",
+            "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "trace_bytes": 0,
+            "reports": 19123,
+            "session_exitstatus": 1,
+            "unconfigured": true
+          }
+        ],
+        "source_files": 591,
+        "dependencies": 17,
+        "head": "9e5081f7a338e2becb2f9c811ae7a9382ddbab4e",
+        "map_sha256": "cbfaeb40ce3541560cdeb6f612b48751767126e922f6a2c5a9e99cc423cc346b",
+        "raw_files": {
+          "result.json": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\result.json",
+            "sha256": "6af859df0cae44177bcd5891bb1437b499552449c8ae28f1d532befcc7a98610"
+          },
+          "source-before.json": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\source-before.json",
+            "sha256": "39356760dd76c0ce6d80d2bfc59b40723974eeed06ed1fca11953f5dc3c90ae0"
+          },
+          "source-after.json": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\source-after.json",
+            "sha256": "c52170f60b59115bd3c897c4132d1e886d5d578bafb59efe92b7598d25b1a85f"
+          },
+          "pytest.log": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-c\\pytest.log",
+            "sha256": "dc3d9b6a66fcacbfed4c896c459fce61ad5b2bbbbd2dfade7666f2b507d482d2"
+          }
+        }
+      }
+    },
+    "timing": {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-c",
+      "selected": 294,
+      "raw_summary": "293 passed, 1 skipped, 6396 deselected, 4 warnings in 824.75s (0:13:44)",
+      "raw_counts": {
+        "passed": 293,
+        "skipped": 1,
+        "deselected": 6396,
+        "warning": 4
+      },
+      "expected_deselected": 6396,
+      "status": "complete_passed",
+      "setup_skip_ids": [
+        "tests/test_youtube_speed.py::test_throughput_on_an_emulated_1_gbps_line"
+      ],
+      "call_skip_ids": [],
+      "known_xfailed_ids": [],
+      "seconds": 825.2039999999979,
+      "exit_code": 0,
+      "processes": [
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-c\\workers\\master-37608.jsonl",
+          "sha256": "f3eba2a359a9a0b18810844f5af0828f1d324c881a291d6f464fb4add5ec0fb8",
+          "pid": 37608,
+          "worker": "master",
+          "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-c\\workers\\master-37608.trace.log",
+          "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "trace_bytes": 0,
+          "reports": 881,
+          "session_exitstatus": 0,
+          "unconfigured": true
+        }
+      ],
+      "source_files": 596,
+      "dependencies": 17,
+      "head": "206055a7d8646e027528e40185af1aa00752cc9d",
+      "map_sha256": "857d9d7f19432686e7cad24dfd80b304942cab52c3b3ba0603740aed90b4f71a",
+      "raw_files": {
+        "result.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-c\\result.json",
+          "sha256": "1e87caafd3a4e9a46d3bfdfb28057eee79aa44034b0fbe7971d663dffde582ce"
+        },
+        "source-before.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-c\\source-before.json",
+          "sha256": "5c246878c5578c000fda6b3dc050cb8aacafc0440e54e0191bacfcc0bc6c1e4e"
+        },
+        "source-after.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-c\\source-after.json",
+          "sha256": "eda0b986452a70aebe94eb241a2453152767145f22d17d66dfeeacc2e9c399b9"
+        },
+        "pytest.log": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-c\\pytest.log",
+          "sha256": "bcb157275c386cbfd36d475da0e486780f881e6498512bea356e7230ad17f026"
+        }
+      },
+      "baseline": {
+        "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-a",
+        "selected": 205,
+        "raw_summary": "11 failed, 193 passed, 1 skipped, 6394 deselected, 4 warnings in 634.83s (0:10:34)",
+        "raw_counts": {
+          "failed": 11,
+          "passed": 193,
+          "skipped": 1,
+          "deselected": 6394,
+          "warning": 4
+        },
+        "expected_deselected": 6394,
+        "status": "baseline_failed",
+        "setup_skip_ids": [
+          "tests/test_youtube_speed.py::test_throughput_on_an_emulated_1_gbps_line"
+        ],
+        "call_skip_ids": [],
+        "known_xfailed_ids": [],
+        "seconds": 635.2960000000021,
+        "exit_code": 1,
+        "processes": [
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-a\\workers\\master-52564.jsonl",
+            "sha256": "407d1c486c1f0f6779bf48bbe51c37e5af377594eea014f6736b818b8a800879",
+            "pid": 52564,
+            "worker": "master",
+            "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-a\\workers\\master-52564.trace.log",
+            "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "trace_bytes": 0,
+            "reports": 614,
+            "session_exitstatus": 1,
+            "unconfigured": true
+          }
+        ],
+        "source_files": 591,
+        "dependencies": 17,
+        "head": "3e16934af51cece07e9d6d71301c52e068de73e2",
+        "map_sha256": "58196d0fac5e70e626756acccd3ee4e4b7a8fb1a4d96c32c314cdcaeaaaf66c8",
+        "raw_files": {
+          "result.json": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-a\\result.json",
+            "sha256": "abb07401cb305d9ea678c2b5ad2972e1519794e0071e5b84661623ab3c01fd98"
+          },
+          "source-before.json": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-a\\source-before.json",
+            "sha256": "9f35c665a1d2c14c818ea685a118ef9aeafb73214d1ae604176196fc8a44a71a"
+          },
+          "source-after.json": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-a\\source-after.json",
+            "sha256": "60897232fdc577e3a3a672f968a0f577960ba2daed7361f6e74e99b8b9e2a4a8"
+          },
+          "pytest.log": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-a\\pytest.log",
+            "sha256": "d6c72dc2fed0c59cdb968cf333d3ae44b4d3c7d78df5477263635b34f02aab1c"
+          }
+        }
+      }
+    }
+  },
+  "limits": [
+    "Archived evidence only; no project import or execution by this verifier.",
+    "Known xfails use exact predeclared IDs plus raw pytest summary; original event schema lacks wasxfail.",
+    "Baselines may contain diagnostic failures; only unchanged exact skip classifications are carried forward.",
+    "Offline profiles and loopback do not establish real-platform availability or resolve disclosed performance limits."
+  ]
+}

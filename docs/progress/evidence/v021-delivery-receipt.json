@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "version": "0.21.0",
+  "status": "delivered_offline_functional_release_with_disclosed_limits",
+  "source_commit": "f13284ed947c65c3df9f68436db9e21552e0cf65",
+  "source_tag": "v0.21.0",
+  "delivery": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.21.0-delivery-20261113",
+  "release_manifest_sha256": "05d01e1e8bb40b9e402c020643628fb7d353fd8d3b62971737eb68bc0413bdbc",
+  "source_suite": {
+    "total": 7085,
+    "passed": 7020,
+    "skipped": 63,
+    "known_xfailed": 2
+  },
+  "frozen_smoke": {
+    "collected": 17,
+    "passed": 16,
+    "network_skipped": 1
+  },
+  "helper_cases": 10,
+  "metadata_helper_cases": 28,
+  "reveal_helper_cases": 42,
+  "total_helper_cases": 80,
+  "artifacts": {
+    "OmniGrab-win64-v0.21.0.zip": {
+      "bytes": 239798500,
+      "sha256": "f413ee9dd4b85406c4443e1439c287baa08d1bab8d798bd17f5ad99c53df6885"
+    },
+    "OmniGrab-win64-lite-v0.21.0.zip": {
+      "bytes": 130041147,
+      "sha256": "298b0a32611058ab40582e563ca18038122e8ce6b9a94f92647de67ad1469d87"
+    },
+    "OmniGrab-source-v0.21.0.zip": {
+      "bytes": 30601906,
+      "sha256": "fd2e23d2f78222542b48a7359b3a0d6e0e2d114d336f6d9a8966a3c8325263cb"
+    },
+    "source-manifest.json": {
+      "bytes": 842539,
+      "sha256": "ea17afb93216befe5631398d0a17587ed2bb4c6537d7b09fea68372061374933"
+    }
+  },
+  "installed": false,
+  "pushed": false,
+  "next": "Continue substantive v0.22 work, then proceed through v0.30.",
+  "limits": [
+    "Offline fixtures and loopback do not establish real-platform or real-account availability.",
+    "Two exact TAIL model xfails remain; four STALE/LOWER cases were fixed and exactly migrated. The source-suite skip count and unchanged identities are taken from verified gates.",
+    "Original HTTP four-chunk 90 MiB/s, BT 114 MiB/s and first-row 1ms limits remain unresolved; v0.21 does not claim a new throughput or 100-cycle soak pass.",
+    "GUI smoke uses offscreen QPA; native Windows interaction, screen readers and real-account Run changes were not tested.",
+    "Helper EXE checks protocol and profile file manifests, not packet-level native-network observations.",
+    "A file unreadable before a receipt batch is created has only the current-run failure result; restart recovery is not promised.",
+    "Hidden-window global key filters are detached; source-suite completion does not establish complete native Qt lifecycle or performance.",
+    "Explorer reveal selects the original file or folder in its parent directory; actual Explorer success was not tested. Binding-only checks do not initialize COM, parse a path, or request an action."
+  ]
+}

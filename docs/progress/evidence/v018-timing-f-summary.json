@@ -1,0 +1,491 @@
+{
+  "schema": 1,
+  "phase": "timing-F",
+  "raw_directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-f",
+  "selected": 138,
+  "completed_setup": 138,
+  "completed_teardown": 138,
+  "each_setup_teardown_once_and_all_teardown_passed": true,
+  "report_counts": {
+    "setup": {
+      "passed": 137,
+      "skipped": 1
+    },
+    "call": {
+      "passed": 137
+    },
+    "teardown": {
+      "passed": 138
+    }
+  },
+  "failed": 0,
+  "passed": 137,
+  "skipped": 1,
+  "xfailed": 0,
+  "setup_skipped_nodeids": [
+    "tests/test_youtube_speed.py::test_throughput_on_an_emulated_1_gbps_line"
+  ],
+  "known_call_skipped_nodeids": [],
+  "actual_collection_nodeids_sha256": "90de4c45f8a8f967ab1879ad1ac524a13a2b154ff1677803e4c6771bd856f7dd",
+  "all_worker_collections_identical_order": true,
+  "worker_reports_equal_master_including_duration": true,
+  "process_records": [
+    {
+      "label": "master",
+      "configured_pid": 4392,
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "terminal_order_correct": true,
+      "trace_directly_read_empty": true,
+      "trace": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-f\\workers\\master-4392.trace.log",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "native": null,
+      "jsonl": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-f\\workers\\master-4392.jsonl",
+        "bytes": 161376,
+        "sha256": "d6d61a2d494a8e1d8cac23b78d981c9442cde25dfb610d9715ba400e0f665991"
+      }
+    }
+  ],
+  "all_exits_zero_and_unconfigure": true,
+  "all_traces_directly_read_empty": true,
+  "original_five_recovery": [
+    {
+      "nodeid": "tests/test_v018_e2e.py::test_e1_preview_targets_instagram_safely_but_wrong_identity_worker_is_refused",
+      "reports": {
+        "setup": {
+          "at": 1794506514.5055022,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e1_preview_targets_instagram_safely_but_wrong_identity_worker_is_refused",
+          "when": "setup",
+          "outcome": "passed",
+          "duration": 0.7379649999929825
+        },
+        "call": {
+          "at": 1794506516.3257632,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e1_preview_targets_instagram_safely_but_wrong_identity_worker_is_refused",
+          "when": "call",
+          "outcome": "passed",
+          "duration": 1.8203911000018707
+        },
+        "teardown": {
+          "at": 1794506516.7960477,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e1_preview_targets_instagram_safely_but_wrong_identity_worker_is_refused",
+          "when": "teardown",
+          "outcome": "passed",
+          "duration": 0.4699920999992173
+        }
+      }
+    },
+    {
+      "nodeid": "tests/test_v018_e2e.py::test_e2_preview_to_real_niconico_and_pinterest_downloads",
+      "reports": {
+        "setup": {
+          "at": 1794506516.8010888,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e2_preview_to_real_niconico_and_pinterest_downloads",
+          "when": "setup",
+          "outcome": "passed",
+          "duration": 0.004996899995603599
+        },
+        "call": {
+          "at": 1794506517.8812368,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e2_preview_to_real_niconico_and_pinterest_downloads",
+          "when": "call",
+          "outcome": "passed",
+          "duration": 1.0801069000008283
+        },
+        "teardown": {
+          "at": 1794506518.3142354,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e2_preview_to_real_niconico_and_pinterest_downloads",
+          "when": "teardown",
+          "outcome": "passed",
+          "duration": 0.43346759999985807
+        }
+      }
+    },
+    {
+      "nodeid": "tests/test_v018_e2e.py::test_e3_one_site_waits_yields_its_slot_and_keeps_cooldown_after_restart",
+      "reports": {
+        "setup": {
+          "at": 1794506518.319893,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e3_one_site_waits_yields_its_slot_and_keeps_cooldown_after_restart",
+          "when": "setup",
+          "outcome": "passed",
+          "duration": 0.005164600006537512
+        },
+        "call": {
+          "at": 1794506520.5828185,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e3_one_site_waits_yields_its_slot_and_keeps_cooldown_after_restart",
+          "when": "call",
+          "outcome": "passed",
+          "duration": 2.2627397000032943
+        },
+        "teardown": {
+          "at": 1794506520.8668535,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e3_one_site_waits_yields_its_slot_and_keeps_cooldown_after_restart",
+          "when": "teardown",
+          "outcome": "passed",
+          "duration": 0.28356199999689125
+        }
+      }
+    },
+    {
+      "nodeid": "tests/test_v018_e2e.py::test_e4_old_sites_task_promotes_and_downloads_without_moving_old_files",
+      "reports": {
+        "setup": {
+          "at": 1794506520.8729115,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e4_old_sites_task_promotes_and_downloads_without_moving_old_files",
+          "when": "setup",
+          "outcome": "passed",
+          "duration": 0.005199499995796941
+        },
+        "call": {
+          "at": 1794506521.4989297,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e4_old_sites_task_promotes_and_downloads_without_moving_old_files",
+          "when": "call",
+          "outcome": "passed",
+          "duration": 0.6263081000070088
+        },
+        "teardown": {
+          "at": 1794506521.8728418,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e4_old_sites_task_promotes_and_downloads_without_moving_old_files",
+          "when": "teardown",
+          "outcome": "passed",
+          "duration": 0.3741371999931289
+        }
+      }
+    },
+    {
+      "nodeid": "tests/test_v018_e2e.py::test_e7_finish_exception_marks_failure_and_next_same_platform_task_runs",
+      "reports": {
+        "setup": {
+          "at": 1794506527.0155084,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e7_finish_exception_marks_failure_and_next_same_platform_task_runs",
+          "when": "setup",
+          "outcome": "passed",
+          "duration": 0.005024000012781471
+        },
+        "call": {
+          "at": 1794506528.9478252,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e7_finish_exception_marks_failure_and_next_same_platform_task_runs",
+          "when": "call",
+          "outcome": "passed",
+          "duration": 1.932342600004631
+        },
+        "teardown": {
+          "at": 1794506529.3875806,
+          "event": "report",
+          "nodeid": "tests/test_v018_e2e.py::test_e7_finish_exception_marks_failure_and_next_same_platform_task_runs",
+          "when": "teardown",
+          "outcome": "passed",
+          "duration": 0.44007009999768343
+        }
+      }
+    }
+  ],
+  "console_summary": "137 passed, 1 skipped, 6230 deselected in 422.91s (0:07:02)",
+  "console_counts": {
+    "passed": 137,
+    "skipped": 1,
+    "deselected": 6230
+  },
+  "pytest_seconds": 422.91,
+  "outer_seconds": 423.2969999999914,
+  "result": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-validation-phase=timing",
+      "-n",
+      "0",
+      "--max-worker-restart=0",
+      "--durations=20",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-f\\workers",
+      "--og-case-timeout=180"
+    ],
+    "pid": 26292,
+    "deadline_seconds": 1800,
+    "seconds": 423.2969999999914,
+    "exit_code": 0,
+    "timed_out": false,
+    "pytest_environment": {
+      "PYTHONPATH": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab"
+    },
+    "changed_files": [],
+    "dependencies_changed": false
+  },
+  "PID_boundary": "Popen result PID and configure PID retained separately; no inferred identity/relationship.",
+  "xfail_boundary": "wasxfail absent from plugin; exact six original known call-skipped IDs plus raw console six xfailed required.",
+  "artifact_hashes": {
+    "pytest.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-f\\pytest.log",
+      "bytes": 2486,
+      "sha256": "b7f105521bf10e0b918256137cb887693249a81ae36827fb88fdff2b5f4f267e"
+    },
+    "result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-f\\result.json",
+      "bytes": 796,
+      "sha256": "dd14694121c60cbe9ba70b29b3aab7e1d240898498d09532b740c614c6ec5a72"
+    },
+    "source-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-f\\source-after.json",
+      "bytes": 61278,
+      "sha256": "62ebcaf85a6975b0e2dd051c563ac2fc48574d08c0f1f7d0ec06cd81e7d9b454"
+    },
+    "source-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-f\\source-before.json",
+      "bytes": 61278,
+      "sha256": "bc5eaec6d1950ada5996404abb8a3370e5833146f6ef52b37caf18c82950c214"
+    },
+    "workers\\master-4392.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-f\\workers\\master-4392.jsonl",
+      "bytes": 161376,
+      "sha256": "d6d61a2d494a8e1d8cac23b78d981c9442cde25dfb610d9715ba400e0f665991"
+    },
+    "workers\\master-4392.trace.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-f\\workers\\master-4392.trace.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "source": {
+    "files": 559,
+    "dependencies": 17,
+    "head": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+    "python": "3.12.10",
+    "source_map_compact_sha256": "852e7f80ee1bf10faffa05854e753df5e70a1ab67c2abcdd339c91768e03bf4c",
+    "ten_stored_snapshot_objects_identical": true,
+    "locked_versions_match_required_and_installed": true,
+    "dependency_locks": {
+      "requirements.lock.txt": "5b138c964eaf7df302e2e20019747931988abbc6ba9b9c91db15c4e199ed9b9b",
+      "requirements.native.lock.txt": "039e94ddc9f8b43188e3b75bc15801c781fe478ca4a8acf24e52aa7937e3ac81"
+    },
+    "fixture_hashes": {
+      "tests/test_v018_e2e.py": "de4c85f1af156ee6a3987a723d2b022ba063fee3418cb6f779488a880fc56236",
+      "tests/v018_e2e_worker.py": "353059032e816504afb108683179ce145fff7afb732ecbd2a91610bd777a4233"
+    },
+    "snapshots": {
+      "collection_before": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release6-collection\\source-before.json",
+        "bytes": 61276,
+        "sha256": "03dac65a1ff0bb3d562591e576ad26c5d2ea9d11fa8c4bc5d2a6ab42f26c651c"
+      },
+      "collection_after": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release6-collection\\source-after.json",
+        "bytes": 61276,
+        "sha256": "8ed48032e479ce4cfbd03a480d19cdac14291104cdeef637183e0a210a49c7ee"
+      },
+      "functional-G_before": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\source-before.json",
+        "bytes": 61278,
+        "sha256": "01d37b22cd371cc64ee337488766515e25949816e564fde3eb8f6a53f2ff0970"
+      },
+      "functional-G_after": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\source-after.json",
+        "bytes": 61278,
+        "sha256": "6dee7f9e81658900c6a9e9aab33f4617577b6de1911b7e4b537156aceb22d88c"
+      },
+      "timing-E_before": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\source-before.json",
+        "bytes": 61278,
+        "sha256": "0fc16a2f56818f6b1eb7ebda5295a18bff05dbf0ffd626285472e13ff137ff54"
+      },
+      "timing-E_after": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\source-after.json",
+        "bytes": 61278,
+        "sha256": "06edd5780ad575cde1819f3be19680886f5b0f1ff9506e0700d9404ae6118016"
+      },
+      "functional-H_before": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-h\\source-before.json",
+        "bytes": 61278,
+        "sha256": "32df26ff39160c5852e7d22d682b0180c132f3d50dda883e2f8f38e99b400086"
+      },
+      "functional-H_after": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-h\\source-after.json",
+        "bytes": 61278,
+        "sha256": "e48aa9e476a94d7c3e6de8cead96f7cc9157a3e9209aa54b17738b0ae4859e05"
+      },
+      "timing-F_before": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-f\\source-before.json",
+        "bytes": 61278,
+        "sha256": "bc5eaec6d1950ada5996404abb8a3370e5833146f6ef52b37caf18c82950c214"
+      },
+      "timing-F_after": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-f\\source-after.json",
+        "bytes": 61278,
+        "sha256": "62ebcaf85a6975b0e2dd051c563ac2fc48574d08c0f1f7d0ec06cd81e7d9b454"
+      }
+    },
+    "no_live_source_or_installed_environment_used_as_provenance": true
+  },
+  "collection_proof": {
+    "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\progress\\evidence\\v018-release6-collection.json",
+    "bytes": 1329273,
+    "sha256": "693d17e4357277ab34d23298eba6e4912c1919a93170b281752f6370160a3c13"
+  },
+  "selected_nodeids": [
+    "tests/test_bulk_dispatch_workers.py::test_batch_action_during_a_terminal_callback_waits_for_worker_exit_without_losing_intent[cancel-True]",
+    "tests/test_bulk_dispatch_workers.py::test_batch_action_during_a_terminal_callback_waits_for_worker_exit_without_losing_intent[retry-False]",
+    "tests/test_bulk_dispatch_workers.py::test_cancel_running_batch_releases_window_and_does_not_reappear",
+    "tests/test_bulk_dispatch_workers.py::test_real_failed_workers_retry_under_the_same_durable_identity",
+    "tests/test_bulk_dispatch_workers.py::test_real_workers_drain_thirty_rows_with_bounded_window_and_safe_terminal_unload",
+    "tests/test_bulk_dispatch_workers.py::test_resume_while_a_running_pause_is_still_finishing_does_not_leave_a_stuck_paused_row",
+    "tests/test_bulk_dispatch_workers.py::test_running_batch_pause_unloads_stopped_workers_and_resume_keeps_identity_and_part",
+    "tests/test_bulk_dispatch_workers.py::test_stop_checkpoint_recover_uses_same_ids_and_finishes_existing_parts",
+    "tests/test_bulk_run_kills.py::test_six_random_kills_lose_no_link_and_repeat_none",
+    "tests/test_bulk_run_mixed.py::test_a_pasted_link_and_a_subscription_update_start_before_the_bulk_rows",
+    "tests/test_bulk_run_mixed.py::test_a_stuck_instagram_never_holds_up_the_other_platforms",
+    "tests/test_bulk_run_mixed.py::test_pausing_instagram_starts_no_new_instagram_worker",
+    "tests/test_bulk_run_mixed.py::test_the_breaker_stops_a_platform_that_keeps_asking_for_a_login",
+    "tests/test_chunked_download.py::test_chunks_one_disables_splitting",
+    "tests/test_chunked_download.py::test_connection_cap_limits_chunks",
+    "tests/test_chunked_download.py::test_mirror_with_different_size_is_not_spliced",
+    "tests/test_chunked_download.py::test_parallel_chunks_identical_file",
+    "tests/test_chunked_download.py::test_resume_half_finished_chunk_map",
+    "tests/test_chunked_download.py::test_server_ignoring_range_uses_single_stream",
+    "tests/test_chunked_download.py::test_slow_chunk_switches_mirror",
+    "tests/test_dy_service.py::test_a_crashed_browser_is_swapped_before_the_next_request",
+    "tests/test_dy_service.py::test_a_page_past_the_memory_cap_is_swapped_between_two_requests",
+    "tests/test_dy_service.py::test_chromium_defaults_and_resource_filter_settings",
+    "tests/test_dy_service.py::test_connect_browser_falls_back_when_service_unusable",
+    "tests/test_dy_service.py::test_connect_browser_lite_raises",
+    "tests/test_dy_service.py::test_defaults_shorter_idle_and_release",
+    "tests/test_dy_service.py::test_idle_from_env",
+    "tests/test_dy_service.py::test_idle_release_closes_browser_and_get_json_reopens_the_page",
+    "tests/test_dy_service.py::test_idle_timeout_exits",
+    "tests/test_dy_service.py::test_memory_readings_go_to_the_service_log_and_to_the_client",
+    "tests/test_dy_service.py::test_no_release_without_a_browser_and_idle_exit_still_wins",
+    "tests/test_dy_service.py::test_ping_is_instant_while_browser_busy",
+    "tests/test_dy_service.py::test_profile_change_recreates_browser",
+    "tests/test_dy_service.py::test_release_from_env",
+    "tests/test_dy_service.py::test_release_mode_keeps_browser_and_calls_release",
+    "tests/test_dy_service.py::test_release_waits_longer_during_a_listing",
+    "tests/test_dy_service.py::test_round_trip_and_shared_browser",
+    "tests/test_dy_service.py::test_shutdown_removes_state_file",
+    "tests/test_dy_service.py::test_stale_state_file_is_ignored",
+    "tests/test_dy_service.py::test_state_file_json_shape",
+    "tests/test_dy_service.py::test_the_service_log_keeps_the_runs_before",
+    "tests/test_dy_service.py::test_warm_browser_serves_other_pages_without_reload",
+    "tests/test_dy_service.py::test_wrong_token_rejected",
+    "tests/test_dy_service_limits.py::test_connection_cap",
+    "tests/test_dy_service_limits.py::test_open_and_list_begin_refuse_foreign_urls",
+    "tests/test_dy_service_limits.py::test_overlong_request_line_is_refused",
+    "tests/test_dy_service_limits.py::test_pid_alive",
+    "tests/test_dy_service_limits.py::test_request_without_newline_within_limit_is_refused",
+    "tests/test_dy_service_limits.py::test_stop_service_confirmed_removes_state",
+    "tests/test_dy_service_limits.py::test_stop_service_keeps_state_of_a_live_unconfirmed_service",
+    "tests/test_dy_service_limits.py::test_url_allowed[-False]",
+    "tests/test_dy_service_limits.py::test_url_allowed[file:///C:/Windows/win.ini-False]",
+    "tests/test_dy_service_limits.py::test_url_allowed[http://douyin.com/-True]",
+    "tests/test_dy_service_limits.py::test_url_allowed[https://douyin.com.evil.example/-False]",
+    "tests/test_dy_service_limits.py::test_url_allowed[https://evil.example/-False]",
+    "tests/test_dy_service_limits.py::test_url_allowed[https://notdouyin.com/user/x-False]",
+    "tests/test_dy_service_limits.py::test_url_allowed[https://www.douyin.com/collection/1-True]",
+    "tests/test_dy_service_limits.py::test_url_allowed[https://www.douyin.com/user/abc-True]",
+    "tests/test_dy_service_limits.py::test_url_allowed[https://www.iesdouyin.com/share/video/1-True]",
+    "tests/test_dy_service_limits.py::test_url_allowed[javascript:alert(1)-False]",
+    "tests/test_scale.py::test_dialog_first_paint_paging_and_memory",
+    "tests/test_scale.py::test_dialog_star_toggle_with_all_rows_loaded",
+    "tests/test_scale.py::test_grid_scroll_requests_only_visible_tiles",
+    "tests/test_scale.py::test_queries_under_budget",
+    "tests/test_scale.py::test_report_table",
+    "tests/test_scale.py::test_tags_favorites_and_bulk_queries_under_budget",
+    "tests/test_scale.py::test_v011_dialog_size_order_and_duplicates_at_scale",
+    "tests/test_scale.py::test_v011_orders_and_filters_page_correctly_under_budget",
+    "tests/test_scale.py::test_v012_moved_folders_keep_their_stars_at_scale",
+    "tests/test_scheduler_cancel.py::test_cancel_running_task_kills_process_tree_and_ends_canceled",
+    "tests/test_scheduler_cancel.py::test_canceled_running_task_can_be_retried",
+    "tests/test_scheduler_cancel.py::test_shutdown_kills_running_workers",
+    "tests/test_speed_limit.py::test_limit_400kb_takes_about_five_seconds",
+    "tests/test_speed_limit.py::test_limit_below_min_speed_never_switches_mirror",
+    "tests/test_speed_limit.py::test_limit_is_shared_by_parallel_chunks",
+    "tests/test_speed_limit.py::test_limit_zero_is_unchanged",
+    "tests/test_speed_limit.py::test_rate_limiter_unit",
+    "tests/test_speed_limit.py::test_ytdl_runner_gets_ratelimit",
+    "tests/test_v014_e2e_bt.py::test_t1_a_pasted_magnet_from_the_notice_to_its_folder",
+    "tests/test_v014_e2e_bt.py::test_t2_a_dropped_hybrid_torrent_asks_for_its_files_first",
+    "tests/test_v014_e2e_bt.py::test_t7_a_started_torrent_keeps_its_folder_a_queued_one_follows_the_new_one",
+    "tests/test_v014_e2e_bt_stop.py::test_t3_a_killed_worker_is_retried_and_goes_on",
+    "tests/test_v014_e2e_bt_stop.py::test_t3_pause_and_resume_fetch_at_most_one_piece_again",
+    "tests/test_v014_e2e_bt_stop.py::test_t3_the_exit_saves_the_resume_point_and_the_next_start_goes_on",
+    "tests/test_v014_e2e_bt_stop.py::test_t4_delete_with_data_stops_the_worker_first_then_trashes_every_file",
+    "tests/test_v014_e2e_bt_stop.py::test_t4_remove_keeping_the_files_then_maintenance_trashes_the_orphan",
+    "tests/test_v014_e2e_upgrade.py::test_u1_upgrade_from_real_v013_data",
+    "tests/test_v014_e2e_upgrade.py::test_u2_rollback_to_v013_keeps_the_old_data_and_pins_what_it_does_with_v014s",
+    "tests/test_v014_e2e_upgrade.py::test_u3_forward_again_downloads_nothing_twice_and_resumes_the_torrents_in_place",
+    "tests/test_v014_e2e_upgrade.py::test_u3_v014s_rebuild_drops_what_v013_indexed_in_the_bt_folder",
+    "tests/test_v016_e2e_bulk.py::test_m1_a_mixed_batch_keeps_every_platform_within_its_cap_and_a_stuck_one_holds_up_nobody",
+    "tests/test_v016_e2e_bulk.py::test_m2_pausing_instagram_from_the_chip_menu_starts_no_instagram_worker",
+    "tests/test_v016_e2e_bulk.py::test_m3_delete_asks_with_counts_undo_restores_and_bulk_rows_wait_held",
+    "tests/test_v016_e2e_bulk.py::test_m4_a_restart_holds_the_batch_with_a_notice_and_instagram_waits_out_its_cooldown",
+    "tests/test_v016_e2e_bulk.py::test_m5_the_breaker_holds_instagram_after_five_and_a_saved_login_lifts_it",
+    "tests/test_v016_e2e_bulk.py::test_m6_count_mode_never_fakes_a_share_and_incomplete_rows_are_kept_and_completed_in_order",
+    "tests/test_v016_e2e_upgrade.py::test_u1_the_cooldown_notice_promises_no_start_while_the_queue_waits",
+    "tests/test_v016_e2e_upgrade.py::test_u1_upgrade_from_real_v015_data",
+    "tests/test_v016_e2e_upgrade.py::test_u2_rollback_to_v015_keeps_the_old_data_and_pins_what_it_does_with_v016s",
+    "tests/test_v016_e2e_upgrade.py::test_u3_a_batch_paused_by_hand_in_v015_stays_paused",
+    "tests/test_v016_e2e_upgrade.py::test_u3_forward_again_downloads_nothing_twice_and_takes_over_what_v015_wrote",
+    "tests/test_v018_e2e.py::test_e1_preview_targets_instagram_safely_but_wrong_identity_worker_is_refused",
+    "tests/test_v018_e2e.py::test_e2_preview_to_real_niconico_and_pinterest_downloads",
+    "tests/test_v018_e2e.py::test_e3_one_site_waits_yields_its_slot_and_keeps_cooldown_after_restart",
+    "tests/test_v018_e2e.py::test_e4_old_sites_task_promotes_and_downloads_without_moving_old_files",
+    "tests/test_v018_e2e.py::test_e5_exclusively_locked_subscriptions_are_readonly_and_never_replaced",
+    "tests/test_v018_e2e.py::test_e6_locked_scheduler_state_cools_instagram_until_user_continues",
+    "tests/test_v018_e2e.py::test_e7_finish_exception_marks_failure_and_next_same_platform_task_runs",
+    "tests/test_v018_e2e.py::test_e8_platform_page_has_no_network_cookie_reads_or_kernel_imports",
+    "tests/test_v018_integration_lifecycle.py::test_bt_exit_saving_text_never_becomes_unread_history",
+    "tests/test_v018_integration_lifecycle.py::test_concurrent_real_thread_exceptions_are_bounded_and_keep_distinct_causes",
+    "tests/test_v018_integration_lifecycle.py::test_hidden_real_run_gui_session_query_persists_queue_and_cooldown",
+    "tests/test_v018_integration_lifecycle.py::test_locked_previous_crash_rotation_preserves_evidence_and_later_recovers",
+    "tests/test_v018_integration_lifecycle.py::test_real_owner_death_releases_lease_but_closed_pipe_does_not",
+    "tests/test_v018_upgrade_roundtrip.py::test_released_gui_roundtrip_keeps_paused_data_and_documents_lost_site_waits[0.15.0-6c76890]",
+    "tests/test_v018_upgrade_roundtrip.py::test_released_gui_roundtrip_keeps_paused_data_and_documents_lost_site_waits[0.16.0-51a023a]",
+    "tests/test_v018_upgrade_roundtrip.py::test_released_gui_roundtrip_keeps_paused_data_and_documents_lost_site_waits[0.17.0-a1f8978]",
+    "tests/test_worker_watchdog.py::test_a_clock_set_back_does_not_stretch_a_saved_cooldown",
+    "tests/test_worker_watchdog.py::test_a_short_link_resolved_to_a_profile_is_marked_when_cut_short",
+    "tests/test_worker_watchdog.py::test_a_stalled_attempt_on_a_vanished_download_root_waits_for_the_drive",
+    "tests/test_worker_watchdog.py::test_cut_short_attempts_mark_the_author_folder",
+    "tests/test_worker_watchdog.py::test_last_event_time_is_runtime_only",
+    "tests/test_worker_watchdog.py::test_mark_cut_short_keeps_a_marker_that_forces_a_scan_and_the_cap",
+    "tests/test_worker_watchdog.py::test_platform_change_victims_wait_unfinished_during_the_update",
+    "tests/test_worker_watchdog.py::test_rate_limit_wait_is_no_hang",
+    "tests/test_worker_watchdog.py::test_root_check_of_a_failed_attempt_never_holds_the_lock",
+    "tests/test_worker_watchdog.py::test_shutdown_kills_the_workers_before_it_writes_the_markers",
+    "tests/test_worker_watchdog.py::test_silent_worker_is_killed_retried_with_a_full_scan_and_frees_the_slot",
+    "tests/test_worker_watchdog.py::test_stale_verify_note_goes_with_the_hold",
+    "tests/test_worker_watchdog.py::test_the_worker_says_what_a_short_link_resolved_to",
+    "tests/test_worker_watchdog.py::test_victims_saved_during_the_update_come_back_as_plain_queued_tasks",
+    "tests/test_worker_watchdog.py::test_waits_of_the_old_instance_go_on_in_the_new_one",
+    "tests/test_worker_watchdog.py::test_watchdog_policy",
+    "tests/test_worker_watchdog.py::test_watchdog_restarts_the_deadlines_after_the_pc_slept",
+    "tests/test_worker_watchdog.py::test_watchdog_waits_for_a_rate_limit_and_ignores_finished_workers",
+    "tests/test_youtube_speed.py::test_a_5_mb_s_limit_holds_for_the_whole_task",
+    "tests/test_youtube_speed.py::test_a_killed_worker_resumes_byte_identical",
+    "tests/test_youtube_speed.py::test_throughput_on_an_emulated_1_gbps_line"
+  ],
+  "verification": "Completed artifacts only; stdlib, no project imports/tests/polling."
+}

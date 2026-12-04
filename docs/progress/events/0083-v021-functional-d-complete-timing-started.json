@@ -1,0 +1,22 @@
+{
+  "id": "0083-v021-functional-d-complete-timing-started",
+  "title": "0.21完整功能D通过6558项，同源422项串行已启动",
+  "at": "2026-11-13T05:48:00+00:00",
+  "status": "v021_functional_d_passed_timing_a_running",
+  "summary": "候选2d4a2fa完整功能6622项6558P/62skip/2xf，220.53秒（外层221.109），无失败。严格逐worker/raw-summary审计通过，同源同HEAD的422项串行已开始；当前不能宣布整版回归或冻结交付完成。",
+  "changes": [
+    "功能D完成后回收原外层进程；不修改源码、测试、工具或HEAD，立即启动timing-a：n0、原case180秒、整轮1800秒。",
+    "功能D严格审计原件保存evidence/v021-functional-d-audit.json；调用既定inspect_phase(successful=True)，核对精确6622功能节点、全部master/worker记录、正常结束、每节点阶段及原两TAIL。通用inspect输出status沿用baseline_completed字段，本事件明确其为当前功能候选的完整通过，串行尚在运行。"
+  ],
+  "validation": [
+    "功能D raw summary：6558 passed, 62 skipped, 2 xfailed, 21 warnings in 220.53s；外层exit0、未超时、源640文件/17依赖不变，map b9382c6de97897ca7433e3f38015d84725125af1810959f0ad3f12ae21119c4b。",
+    "11进程完整finish/unconfigure、所有native trace直接读取为空，独立原始报告无缺失/重复/失败。候选HEAD始终2d4a2fa733b7a343073a9347a88f58f167848c4f。",
+    "独立架构代理只读审查新冻结定位脚本42例，未见阻断问题；真实匹配文件和UNC都未请求revealTrue，显式操作分支仅缺失/类型不符/不支持，预期状态/reason与当前源码及早期入口一致，清理使用原Popen句柄。尚未实际执行该冻结脚本。",
+    "脚本default-unchecked注释称DTO默认False，而封装实际显式传False，是覆盖描述的小偏差；该例只证明明确False分支。源码默认False另有单元/子进程覆盖，不夸大此冻结case。"
+  ],
+  "remaining": [
+    "等待422项串行完整结束，联合验证与0.20基线精确skip、四项迁移及两TAIL分类；保持源码/HEAD冻结，文档只追加不提交。",
+    "成功后保存doc-only发布候选、独立归档、full/lite构建、原生/17冻结/10volume/28metadata/42reveal验收、ZIP逐项核验及7文件交付；旧失败轮A/B/C全部保留。",
+    "两个TAIL、LOWER细小边界舍入、既有吞吐/冷表格/百轮原始趋势仍开放，0.22-0.30未完成；不碰真实用户数据/账号/平台/旧安装，不安装依赖或推送。"
+  ]
+}

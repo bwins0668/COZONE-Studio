@@ -1,0 +1,22 @@
+{
+  "id": "0012-notice-lifetime-fixed-and-functional-b",
+  "title": "关闭通知的回调绑定生命周期，重新冻结功能B",
+  "at": "2026-11-12T15:05:44Z",
+  "status": "功能B运行，尚未发布",
+  "summary": "旧测试主窗泄漏的定向清理暴露一处真实产品回调边界。已先红后修并冻结，再跑完整功能B；不以定向通过替代全套。",
+  "changes": [
+    "4个测试模块现在明确关闭自己创建的窗口并deleteLater/flush：test_contracts_v016_wiring、test_v012_regr3、test_v016_g4_subs、test_v018_g4_controls。未改主题/GC/像素断言/业务时限，visual前23个遗留MainWindow降为0。",
+    "NoticeBar.showEvent无context的singleShot会在控件立即销毁后访问已删除label。真实显示→销毁→处理事件反证先1F1P，再改为QTimer.singleShot(0,self,self._relayout)。用本机PySide签名和已有用法确认支持，存活布局仍执行，销毁后自动取消。",
+    "未用测试先processEvents排空来隐藏产品错误；最终清理直接hide/delete/flush。新回归两个生命周期分支正常收集。"
+  ],
+  "validation": [
+    "原70节点组合28.71秒，清理后约8秒；最终含新2例72 passed8.69秒、exit0，日志无RuntimeError/Traceback。notice_bar SHA16dafa8f76460780826c0a9d97a65147f4b9c67f3a8501c35481e1d833fa82a8。",
+    "重新实测收集6322=functional6184+timing138，重叠0遗漏0；evidence/v018-release2-collection.json。项目Ruff与diffcheck通过。",
+    "功能B由外层包装器启动session12085、Temp/og/v018-release-functional-b；与A独立新目录、10workers、禁重派、180秒phase和1800秒整个命令期限。",
+    "旧274全景+4hint严格标明单行修复前源清单。G2在收到B冻结通知前已顺序完成新源hint100/150各两图，均exit0/0网络/无异常，旧文件未覆盖；新源137文件清单818d242ba5aab3f5ee4ca404c19d989d54ff37ce6ce1a8ffcc32dcb2dbe3a169，仅notice_bar与旧清单不同。新4图仅证明相关界面，不冒充重新渲染全部全景。"
+  ],
+  "remaining": [
+    "等待功能B、串行timing及同源重复完整检查；最终构建、性能、浸泡和发布未完成。",
+    "三份0.19实施/验收计划仅规划，0.18验收通过前不实现。"
+  ]
+}

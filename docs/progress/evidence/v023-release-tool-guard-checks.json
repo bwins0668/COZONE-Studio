@@ -1,0 +1,146 @@
+{
+  "schema": 1,
+  "status": "v2_isolated_release_tool_guard_checks_passed_not_release_validation",
+  "at": "2026-11-13T10:55:56.564580+00:00",
+  "generator": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-prepare-release-helper-v2.py",
+    "sha256": "8d48138c31bec310a6439b2893f5cfbb6d2cbb5b855c1bd7d1ac02a1e055616c"
+  },
+  "delivered_auditor": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-audit-v2.py",
+    "sha256": "62d5a1354fbb9446b415be4088b83fb26181d680a76206b395dbf034d3b74fc2"
+  },
+  "review_report": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-release-tool-review-before-gates.json",
+    "sha256": "2876370463cb9cd1d6ae6e60cc818770add3407850baef3ff6b67ef90bf1ba82"
+  },
+  "original_tools_unchanged": true,
+  "actual_workspace_tags_unchanged": true,
+  "fixtures": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-release-tool-guards-01336c8d",
+  "checks": [
+    {
+      "name": "generated_checker_extracted_startup_guard_rejects_optimization",
+      "status": "passed",
+      "exit": 1
+    },
+    {
+      "name": "same_guard_allows_normal_stub",
+      "status": "passed",
+      "exit": 0
+    },
+    {
+      "name": "generator_own_optimization_refusal_retained",
+      "status": "passed",
+      "exit": 1
+    },
+    {
+      "name": "annotated_fixture_tag_with_exact_source_is_accepted",
+      "status": "passed"
+    },
+    {
+      "name": "lightweight_fixture_tag_with_same_source_is_rejected",
+      "status": "rejected_as_expected"
+    },
+    {
+      "name": "empty_doc_diff_is_accepted_without_phantom_path",
+      "status": "passed"
+    },
+    {
+      "name": "documentation_rename_matches_no_renames_provenance_including_utf8_paths",
+      "status": "passed"
+    },
+    {
+      "name": "annotated_tag_at_other_source_commit_is_rejected",
+      "status": "rejected_as_expected"
+    },
+    {
+      "name": "valid_sequential_phase_PID_reuse_is_accepted",
+      "status": "passed"
+    },
+    {
+      "name": "legacy_cross_phase_PID_rule_demonstrably_rejected_valid_reuse",
+      "status": "rejected_as_expected"
+    },
+    {
+      "name": "duplicate_PID_within_one_phase_remains_rejected",
+      "status": "rejected_as_expected"
+    },
+    {
+      "name": "duplicate_worker_label_remains_rejected",
+      "status": "rejected_as_expected"
+    },
+    {
+      "name": "boolean_PID_remains_rejected",
+      "status": "rejected_as_expected"
+    },
+    {
+      "name": "valid_verified_and_delivered_statuses_accepted",
+      "status": "passed"
+    },
+    {
+      "name": "unverified_preflight_status_rejected",
+      "status": "rejected_as_expected"
+    },
+    {
+      "name": "matching_failed_receipt_and_manifest_statuses_rejected",
+      "status": "rejected_as_expected"
+    },
+    {
+      "name": "actual_v022_source_row_shape_without_bytes_is_accepted",
+      "status": "passed"
+    },
+    {
+      "name": "actual_v022_binary_row_shape_is_accepted",
+      "status": "passed"
+    },
+    {
+      "name": "ZIP_byte_substitution_is_rejected",
+      "status": "rejected_as_expected"
+    },
+    {
+      "name": "ZIP_path_escape_is_rejected_without_extracting",
+      "status": "rejected_as_expected"
+    },
+    {
+      "name": "exact_seven_file_names_accepted",
+      "status": "passed"
+    },
+    {
+      "name": "eighth_file_rejected",
+      "status": "rejected_as_expected"
+    },
+    {
+      "name": "missing_seventh_file_rejected",
+      "status": "rejected_as_expected"
+    }
+  ],
+  "preserved_generator_AST": [
+    "_rg_sha",
+    "_rg_load",
+    "_rg_git",
+    "_rg_map",
+    "replace_once",
+    "main"
+  ],
+  "preserved_auditor_AST": [
+    "require",
+    "owned",
+    "digest",
+    "record",
+    "read",
+    "audit_zip",
+    "git"
+  ],
+  "helper_checks_SHA256": "8205405afee6c401a5c9d0367ce5d0401f05efe9e7635ba142f3e579bc6eb6c1",
+  "injected_functions_AST_equal_to_v2_source": true,
+  "rendered_checker_in_memory_SHA256": "eaab8a71f1a27c286448813a394fdb0c1e42d4f79af14a9a3f9c8f1d75bf4b24",
+  "rendered_checker_written": false,
+  "actual_gate_archive_inputs_read": false,
+  "actual_preflight_or_delivery_executed": false,
+  "pytest_or_product_executed": false,
+  "repository_written": false,
+  "limits": [
+    "Checks cover isolated pure guards and temporary Git/ZIP data, not actual v0.23 source gates or deliverables.",
+    "The existing verifier 10a16 input pin is unchanged; its normal non-optimized invocation remains required."
+  ]
+}

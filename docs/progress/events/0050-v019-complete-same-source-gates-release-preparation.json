@@ -1,0 +1,23 @@
+{
+  "id": "0050-v019-complete-same-source-gates-release-preparation",
+  "title": "0.19同源完整6690节点门禁通过，进入干净源码与双变体构建验收",
+  "at": "2026-11-12T23:05:43.691729+00:00",
+  "status": "complete_source_gates_passed_packaging_pending",
+  "summary": "206055a候选完整功能F 6328 passed, 62 skipped, 6 xfailed, 20 warnings in 456.50s (0:07:36)；完整串行C 293 passed, 1 skipped, 6396 deselected, 4 warnings in 824.75s (0:13:44)。两轮正常exit0，同一596文件/17依赖/HEAD/源Map，联合验证6690节点互补无漏无重，原63skip与6known xfail精确保持。此为源码门禁通过，尚非打包交付结论。",
+  "changes": [
+    "root仅追加交接/证据及README/0.19笔记，源码功能事实已完成，包是否交付以归档后产生的清单为准；所有验证与构建源文件不变。",
+    "保留旧A-E失败/诊断与B串行旧源通过的独立事实，不拼轮、不抹失败。原skip/xfail及断言不放宽；新修键盘测试清理不改产品或旧订阅test。",
+    "只读规划0.20固定scope/真实受理/批次停止、0.21结果定位及三旧磁盘episode、0.22订阅逐项结果/写失败恢复，0.25扫描墙与旧吞吐限制，已存独立规划文档；均未实施，不算0.19成果。",
+    "外部源码审计工具参数化后经G2独立静态审查补齐完整门禁map锚定、输入raw冻结、安全输出与异常边界；V1/V2均保留，准备使用V3。AST准备不等于实际archive审计通过。"
+  ],
+  "validation": [
+    "严格联合派生Temp/og/v019-complete-frozen-206055a.json SHA256 b65a25d86ec4c3b336147f9ebe9111a22040acea9426bf31f9a06e8876f9e378；repo同名evidence副本含每phase、baseline、原始文件SHA与限制。",
+    "最终源Map 857d9d7f19432686e7cad24dfd80b304942cab52c3b3ba0603740aed90b4f71a；完整raw为v019-functional-f与v019-timing-final-c，collection-final6三个独立进程6690=6396+294。",
+    "旧6xfail仍有真实未解决行为，不能从功能通过推导全性能/全模型通过。真实账号、平台在线请求、用户数据与Run实验均未参与。"
+  ],
+  "remaining": [
+    "文档提交后证明596源Map仍同，干净Git archive逐文件/真实Git blob+EOL独立审计，然后full/lite顺序SkipDependencies构建。",
+    "实际两变体native/GUI、原17 frozen smoke及新helper继承pipe协议；保存所有源/依赖/产品前后hash和临时profile边界。失败先记录修复，不先打发布标签。",
+    "通过后本地v0.19.0标签/源码和包清单/校验/bundle形成断点，不推送、不替换日常旧安装；再启动0.20实质流程，持续自动推进最终0.30。"
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "selected": 138,
+  "completed_teardown": 138,
+  "matches_selected_proof": true,
+  "failed": [
+    "tests/test_v014_e2e_bt.py::test_t1_a_pasted_magnet_from_the_notice_to_its_folder",
+    "tests/test_v014_e2e_bt.py::test_t2_a_dropped_hybrid_torrent_asks_for_its_files_first",
+    "tests/test_v014_e2e_upgrade.py::test_u3_v014s_rebuild_drops_what_v013_indexed_in_the_bt_folder",
+    "tests/test_v016_e2e_bulk.py::test_m5_the_breaker_holds_instagram_after_five_and_a_saved_login_lifts_it",
+    "tests/test_v016_e2e_upgrade.py::test_u1_upgrade_from_real_v015_data",
+    "tests/test_v016_e2e_upgrade.py::test_u2_rollback_to_v015_keeps_the_old_data_and_pins_what_it_does_with_v016s"
+  ],
+  "skipped": [
+    "tests/test_youtube_speed.py::test_throughput_on_an_emulated_1_gbps_line"
+  ],
+  "result": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-validation-phase=timing",
+      "-n",
+      "0",
+      "--max-worker-restart=0",
+      "--durations=20",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-a\\workers",
+      "--og-case-timeout=180"
+    ],
+    "pid": 60948,
+    "deadline_seconds": 1800.0,
+    "seconds": 433.0310000000027,
+    "exit_code": 1,
+    "timed_out": false,
+    "changed_files": [],
+    "dependencies_changed": false
+  },
+  "console_summary": "6 failed, 131 passed, 1 skipped, 6184 deselected in 432.55s"
+}

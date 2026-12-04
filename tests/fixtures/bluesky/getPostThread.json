@@ -1,0 +1,61 @@
+{
+ "thread": {
+  "$type": "app.bsky.feed.defs#threadViewPost",
+  "post": {
+   "uri": "at://did:plc:alice0000000000000000/app.bsky.feed.post/3kaaa1",
+   "cid": "bafypost3kaaa1",
+   "author": {
+    "did": "did:plc:alice0000000000000000",
+    "handle": "alice.test",
+    "displayName": "Alice"
+   },
+   "record": {
+    "$type": "app.bsky.feed.post",
+    "text": "两张图",
+    "createdAt": "2026-11-01T10:00:00.000Z",
+    "langs": [
+     "zh"
+    ],
+    "embed": {
+     "$type": "app.bsky.embed.images",
+     "images": [
+      {
+       "alt": "图 1",
+       "image": {
+        "$type": "blob",
+        "ref": {
+         "$link": "bafyimg1"
+        },
+        "mimeType": "image/jpeg",
+        "size": 1000
+       },
+       "aspectRatio": {
+        "width": 800,
+        "height": 600
+       }
+      },
+      {
+       "alt": "图 2",
+       "image": {
+        "$type": "blob",
+        "ref": {
+         "$link": "bafyimg2"
+        },
+        "mimeType": "image/jpeg",
+        "size": 1000
+       },
+       "aspectRatio": {
+        "width": 800,
+        "height": 600
+       }
+      }
+     ]
+    }
+   },
+   "replyCount": 0,
+   "repostCount": 1,
+   "likeCount": 5,
+   "indexedAt": "2026-11-01T10:00:00.000Z"
+  }
+ }
+}

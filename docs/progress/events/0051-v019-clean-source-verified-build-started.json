@@ -1,0 +1,23 @@
+{
+  "id": "0051-v019-clean-source-verified-build-started",
+  "title": "0.19干净源码1048文件独立审计通过，full/lite顺序构建启动",
+  "at": "2026-11-12T23:07:15.456319+00:00",
+  "status": "clean_archive_verified_build_running_not_delivered",
+  "summary": "源码提交2eed80a相对完整门禁206055a仅13个文档/证据文件变化。干净Git archive共1048文件，经独立真实cat-file body、完整集合、Git属性及EOL/BOM审计通过；596验证文件仍对应原冻结map，原始字节与归档差异仅允许的行尾转换。已启动既有venv下full→lite顺序构建，SkipDependencies，无构建结论或发布标签。",
+  "changes": [
+    "独立审计V3真实执行exit0/7.359秒；537 Python及1spec仅AST解析，未导入产品或运行额外测试。原6个EOL/BOM负例与新增8个参数边界向量均实际通过，不再只是静态准备。",
+    "1042归档文件与Git blob精确相同，6个按明确eol=crlf展开；相对工作树912精确、135仅CRLF→LF、1仅声明的LF→CRLF。136 raw不同没有被冒称逐字节完全相同，没有Unicode/BOM/内容宽松归一化。",
+    "审计以可信联合门禁summary原始SHA锚定完整snapshot计数/head/map及两phase各自map，逐596验证文件检查实际工作树rawSHA及archive EOL关系；输入证据末尾逐字节不变，输出在源树外。",
+    "构建源为Temp/og/v019-clean-2eed80a-a/src，输出v019-build-2eed80a-a，继续采用原1800秒双变体总预算与临时三配置，root独占构建。"
+  ],
+  "validation": [
+    "源ZIP SHA256 1a2e0c70f8eeddbdc51d6803572d4658e27a2499aa94f1c0b7f2a6141d36bd2b；manifest SHA256 14a1ed32edc4c2e3e620d23af99094e3012d7c959f7763752f33d65cf5cd76a4，完整manifest与ZIP在v019-clean-2eed80a-a。",
+    "独立审计Temp/og/v019-clean-source-independent-2eed.json SHA256 169d1688af686b3210db1590e13e402faf778a3a2dcefce3bcd4f63bf7f9c64f；repo evidence同名副本。审计脚本V3 SHA19966bec65da7d07e1812d6d2d3002a9493f9eb269171457a54405e02d1c6103，经G2只读复核。",
+    "完整门禁仍为206055a：F6328P62skip6xf、C293P1skip，联合summary SHAb65a25d86ec4c3b336147f9ebe9111a22040acea9426bf31f9a06e8876f9e378；文档提交没有借用不同产品字节。"
+  ],
+  "remaining": [
+    "等实际full/lite构建完成并核source/deps/product manifest；失败原始日志保留。",
+    "两变体native+GUI、原17 frozen smoke、新helper真实继承pipe协议，全部在临时配置与loopback；源windowed模拟不代替真实EXE结果。",
+    "实际验收通过后才本地tag/交付清单/校验/bundle，不推送、不替换用户旧程序；随后0.20实作并持续至0.30。0.18性能/6known模型限制仍未宣称解决。"
+  ]
+}

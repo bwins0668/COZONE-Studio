@@ -1,0 +1,220 @@
+{
+  "schema": 1,
+  "status": "independent_collection_only_verified_not_test_execution",
+  "head": "f088fbd58b81c9dacd013772059482224b4166da",
+  "collection": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\verified.json",
+    "sha256": "8e7f814f2a513f9d5891c1ca8fd8fff9830dc7768f2f6a24f65ca6170f005086",
+    "schema": 3,
+    "counts": {
+      "all": 7437,
+      "functional": 6824,
+      "timing": 613
+    }
+  },
+  "source_files": 707,
+  "source_map_sha256": "a3958f911872220efedb5b46168914231dc2d7b39c3cbff3f5d0189935d76d3c",
+  "current_raw_source707_matches_all3_collection_before_after": true,
+  "dependencies17_actual_installed": {
+    "gallery_dl": {
+      "required": "1.32.18",
+      "installed": "1.32.18",
+      "metadata_sha256": "976fd4957340416a1d8aca13966809b83da67e799ee8f7210e5d701d8591af7e"
+    },
+    "yt-dlp": {
+      "required": "2026.10.26",
+      "installed": "2026.10.26",
+      "metadata_sha256": "5523c4803f68a48ee82608e830db576080b0dff69247f0ffbc314ceb6fef4936"
+    },
+    "requests": {
+      "required": "2.34.2",
+      "installed": "2.34.2",
+      "metadata_sha256": "8c384ba3e979480faae2859d3c5e6c1276dd2c3616e322e124d52c8cfc556f27"
+    },
+    "urllib3": {
+      "required": "2.8.0",
+      "installed": "2.8.0",
+      "metadata_sha256": "10898c620e8007c030e07fa5622b68358a43010025dfbd78a1cb797699de2bb4"
+    },
+    "certifi": {
+      "required": "2026.10.23",
+      "installed": "2026.10.23",
+      "metadata_sha256": "e463e38f7fe7da36a11e6d3fecc5dfa5b97be8c8022620400750d79ae7d842bc"
+    },
+    "charset-normalizer": {
+      "required": "3.5.2",
+      "installed": "3.5.2",
+      "metadata_sha256": "49e955a09e1a159e0846872798006e8db7d518d8d70c637066fefdb08d3d9f7b"
+    },
+    "idna": {
+      "required": "3.20",
+      "installed": "3.20",
+      "metadata_sha256": "dbd8c14c1e4ca1e0c9824a6dbc7cbbf78884f38eb52d91148cd3025f671e4b85"
+    },
+    "PySide6": {
+      "required": "6.12.0",
+      "installed": "6.12.0",
+      "metadata_sha256": "8deea00d1df56b7d6b944cc05c226e56d3f408280217516f9444c60ab74dfd76"
+    },
+    "PySide6_Essentials": {
+      "required": "6.12.0",
+      "installed": "6.12.0",
+      "metadata_sha256": "c5eacdfdda84b8d0e026020a630e6a732bd403c00fc17e3efb9e2e92df0b98a7"
+    },
+    "PySide6_Addons": {
+      "required": "6.12.0",
+      "installed": "6.12.0",
+      "metadata_sha256": "07e5881696922ebc849f5f6b60c6d184ae7724e86b28bac5f707cac5e40ef518"
+    },
+    "shiboken6": {
+      "required": "6.12.0",
+      "installed": "6.12.0",
+      "metadata_sha256": "2e443fc68a670b00b5ee6f2d67fa3005613de00a8294a8f257c6c1263032009a"
+    },
+    "imageio-ffmpeg": {
+      "required": "0.7.0",
+      "installed": "0.7.0",
+      "metadata_sha256": "4075fdc8d801fd272685fc779a3881a01c343e48db371b79c061a8c4062df096"
+    },
+    "pyinstaller": {
+      "required": "6.22.3",
+      "installed": "6.22.3",
+      "metadata_sha256": "2991d3dcd53fe9966b8c16586322a7f9bbc564dd4752c190bd4fe8d6747f7046"
+    },
+    "pyinstaller-hooks-contrib": {
+      "required": "2026.9",
+      "installed": "2026.9",
+      "metadata_sha256": "1820f1a8a554ce1b6ae528c7fe502f4676c844eb1151f7f040adc8010052b0ba"
+    },
+    "deno": {
+      "required": "2.9.8",
+      "installed": "2.9.8",
+      "metadata_sha256": "6bbb664ce002c3d92c1039ca30fbe6e231e9342840148450baecbfdb8285f47b"
+    },
+    "yt-dlp-ejs": {
+      "required": "0.8.0",
+      "installed": "0.8.0",
+      "metadata_sha256": "2d6df8d1b8d23d7c0b8499207e183e3a34a7dfa4c8cd5525a8cbb782ce80b2c7"
+    },
+    "libtorrent": {
+      "required": "2.0.15",
+      "installed": "2.0.15",
+      "metadata_sha256": "1aecd1f74159b046d241ce5cd11877c06117c04e15ff6dc2dc35e1f64a85cfb9"
+    }
+  },
+  "baseline": {
+    "version": "0.23.0",
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\verified.json",
+    "sha256": "eb6a54f02927d7d1ae1eb13372234d7a5fb59109812e8160d795c60cddaf6f09",
+    "all7268_and_original_partitions_preserved": true
+  },
+  "superseded_final2": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final2\\verified.json",
+    "sha256": "dbcddb6ae0ce2fd54b3687151aa1b995e35e44526e19b022cbf7f2e5f71f5e58",
+    "all7429_nodes_and_original_partitions_preserved": true,
+    "exact_new8_T_only": [
+      "tests/test_v024_local_kernel_check.py::test_source_digest_four_real_readers_are_bounded_ordered_and_joined",
+      "tests/test_v024_local_kernel_check.py::test_source_digest_frozen_executable_hash_is_still_appended",
+      "tests/test_v024_local_kernel_check.py::test_source_digest_growth_after_admission_is_refused_before_open",
+      "tests/test_v024_local_kernel_check.py::test_source_digest_matches_original_order_and_reopens_raw_pyc_resources_with_same_stat",
+      "tests/test_v024_local_kernel_check.py::test_source_digest_reader_failure_propagates_and_joins_its_scope",
+      "tests/test_v024_local_kernel_check.py::test_source_digest_real_outside_junction_is_never_opened",
+      "tests/test_v024_local_kernel_check.py::test_source_digest_refuses_over_budget_file_before_it_is_opened[bytes]",
+      "tests/test_v024_local_kernel_check.py::test_source_digest_refuses_over_budget_file_before_it_is_opened[files]"
+    ]
+  },
+  "additions": {
+    "all": 169,
+    "functional": 95,
+    "timing": 74,
+    "overlap": [],
+    "migrations": []
+  },
+  "source_skip_policy": {
+    "status": "predeclared_source_only_frozen_skip_exception_not_release_acceptance",
+    "exact_additional_setup_skip_ids": [
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-full]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-lite]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-full]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-lite]"
+    ],
+    "original_setup_skip_ids_unchanged": true,
+    "original_skip_count": 63,
+    "new_call_skips_allowed": false,
+    "original_strict_TAIL_ids": 2,
+    "original_frozen_smoke_cases": 17,
+    "original_helper_cases": 80,
+    "new_frozen_release_cases_required_separately": 4
+  },
+  "all_three_collect_processes_config_collection_session_finish_unconfigure_no_execution": true,
+  "collection_raw_evidence": {
+    "all": {
+      "event_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\all\\workers\\master-39912.jsonl",
+      "event_sha256": "ed01b4f6035864d742e598324cb786916833a69011c7e0f250048b8620ad9e9d",
+      "log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\all\\pytest.log",
+      "log_sha256": "24b2d04110ab4dd69d8b0fcabcb0affb38b8941b9e3fcf0931eb9029e9e9b0af",
+      "trace": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\all\\workers\\master-39912.trace.log",
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "trace_bytes": 0
+    },
+    "functional": {
+      "event_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\functional\\workers\\master-3860.jsonl",
+      "event_sha256": "b10778445356985a5be1e1d736e369ba14f2f4654aa4f0d9ed949ec03f70caff",
+      "log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\functional\\pytest.log",
+      "log_sha256": "e03ba4de66c2281d6203b4d2663351bffbb580f2b0d4f7c8d47eca8d66f04501",
+      "trace": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\functional\\workers\\master-3860.trace.log",
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "trace_bytes": 0
+    },
+    "timing": {
+      "event_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\timing\\workers\\master-60192.jsonl",
+      "event_sha256": "bb77ef113d0ca2ef5e9cb4be8be850ed1fe25f371cae65cfdcf6ae0487506b0c",
+      "log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\timing\\pytest.log",
+      "log_sha256": "a8fd3434a8889dfe442b275512a41caeb3f9a1e2a44878f252691b4cda34fd6c",
+      "trace": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\timing\\workers\\master-60192.trace.log",
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "trace_bytes": 0
+    }
+  },
+  "producer_actual_tool_and_all_raw_SHA_verified": {
+    "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-additions-final3\\verified.json",
+    "sha256": "8b213b7b306b7e2ada85b2cf435353dba693cbc5e3a80de7b76b556577518ca9",
+    "tool": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-final-gate-tools-a\\v024-prepare-additions.py",
+      "sha256": "47c1d29d3b4ff864517b0e22188707ffbbd171a4f4ec9b1ecac6018795817ba3"
+    },
+    "raw_sha256": {
+      "verified.json": "8b213b7b306b7e2ada85b2cf435353dba693cbc5e3a80de7b76b556577518ca9",
+      "partition.json": "d7bab2f95f587c481d7d9f6d32d89575ebe775fa2aa9d23282e3b91852a1032f",
+      "source-before.json": "0c3aad3e8ae94ad5e1f44a1909cbb38eda5e2ef44a101b2a73c51d2c9952a6ec",
+      "source-after.json": "6575d2c2a090234f702f4c4f0d58c3cc74b654b970538d5c3bb00dcd48521d9a",
+      "all/workers/master-57912.jsonl": "4b625b95eea253157a7691ec99de9a90ebe4fde0fa4f89971744637f4f88d21a",
+      "all/pytest.log": "1a2b24c6665211a478762a01d912551e13d6ed20881fee9d729659ad109ef00b",
+      "all/workers/master-57912.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "policy.json": "4031726b6c1ebd711cdc8d2558c4da252252d534eb44cf2695f478ae65391164",
+      "ast-inventory.json": "e0a59edcf9ffb131e710d67b590a727dee83e005b8577ccb216bd38cef106f38"
+    }
+  },
+  "additional_tool_pins": [
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\ast-inventory.json",
+      "sha256": "e0a59edcf9ffb131e710d67b590a727dee83e005b8577ccb216bd38cef106f38"
+    },
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-additions-final3\\partition.json",
+      "sha256": "d7bab2f95f587c481d7d9f6d32d89575ebe775fa2aa9d23282e3b91852a1032f"
+    }
+  ],
+  "reader_origin": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-verify-complete-phases.py",
+    "sha256": "ac27f17b396fecd8bfe472cf73e61c1b1630c9e81bc838f33d40c04ca8a59d07",
+    "only8_readonly_helpers_not_main": true
+  },
+  "limits": [
+    "Collection only, no completed final3F/T success inferred; growing execution evidence not read.",
+    "No product/Qt/pytest/collection/build/verifier-main was started by this independent auditor.",
+    "No source or HEAD mutation.",
+    "Original17frozen/80helper/compiled4 and release remain mandatory separate evidence."
+  ],
+  "scope_stop_after_version": "0.25.0"
+}

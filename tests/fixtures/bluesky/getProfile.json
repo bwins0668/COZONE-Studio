@@ -1,0 +1,10 @@
+{
+ "did": "did:plc:alice0000000000000000",
+ "handle": "alice.test",
+ "displayName": "Alice",
+ "description": "测试账号",
+ "followersCount": 3,
+ "followsCount": 2,
+ "postsCount": 5,
+ "avatar": "https://cdn.bsky.app/img/avatar/plain/did:plc:alice0000000000000000/bafyavatar@jpeg"
+}

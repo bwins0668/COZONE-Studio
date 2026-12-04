@@ -1,0 +1,539 @@
+{
+  "schema": 1,
+  "status": "minimal_source_fix_targeted_verified_compiled_rebuild_still_required",
+  "head": "7879ac8228f9c4a04cafa2db41c764d9ba595470",
+  "base": "2644ade5fa3d8b5c58fcfeddc40174f4709e8817",
+  "worktree": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-fix-2644ade",
+  "clean": true,
+  "changed_product_functions": [
+    "_isolate",
+    "_diagnostic_error"
+  ],
+  "audit_and_real_API_function_AST_unchanged": true,
+  "all_old_test_function_AST_unchanged": true,
+  "new_tests": [
+    "test_diagnostic_keeps_exception_without_reading_unavailable_frozen_source",
+    "test_real_ytdlp_calls_with_frozen_style_roots_without_ambient_plugin_discovery"
+  ],
+  "formal_original_compiled_failure": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\result.json",
+    "sha256": "44a66d8f71135b22379cdb679424c406f65fc0cad0bd50dac29e9435ecd14ea8",
+    "actual_result": "2 passed 2 failed; full/lite yt_dlp fixture calls failed; original source/products/deps stable"
+  },
+  "actual_compiled_single_factor": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a",
+    "result_sha256": "826f7188c527f372e7cb98b1398466f0539bbe73cd76a62e55119fc06ba9d290",
+    "records": [
+      {
+        "variant": "full",
+        "plugins_disabled": false,
+        "phase": "snapshot",
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-full\\OmniGrab\\OmniGrab.exe",
+          "--local-kernel-check-helper"
+        ],
+        "exe_sha256": "81b14e8ba7f02314f43189c28810fd8b0e8d6465a88ece4c3f51e2e58184fd91",
+        "pid": 28256,
+        "original_handle": 588,
+        "handle_closed": true,
+        "reaped": true,
+        "exit_code": 0,
+        "timed_out": false,
+        "seconds": 0.40378220001002774,
+        "state": "snapshot",
+        "checks": [
+          {
+            "name": "actual_source_snapshot",
+            "state": "passed",
+            "reason": ""
+          }
+        ],
+        "raw": [
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-original-control\\snapshot\\request.json",
+            "sha256": "489651869854e474129192d71ff77af4c7733cac0eb4024845b56c0c3560d887"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-original-control\\snapshot\\stdout.bin",
+            "sha256": "44a5fe8da9b605ef4a9be158a910496b56c13450448e229187c3ac31080ae1e0"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-original-control\\snapshot\\stderr.log",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-original-control\\snapshot\\process.json",
+            "sha256": "6cef6209a453df5eba168460b4ed26db85eecc0886844ff4821902c60ce40987"
+          }
+        ]
+      },
+      {
+        "variant": "full",
+        "plugins_disabled": false,
+        "phase": "check",
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-full\\OmniGrab\\OmniGrab.exe",
+          "--local-kernel-check-helper"
+        ],
+        "exe_sha256": "81b14e8ba7f02314f43189c28810fd8b0e8d6465a88ece4c3f51e2e58184fd91",
+        "pid": 23224,
+        "original_handle": 504,
+        "handle_closed": true,
+        "reaped": true,
+        "exit_code": 0,
+        "timed_out": false,
+        "seconds": 0.7341165000107139,
+        "state": "failed",
+        "checks": [
+          {
+            "name": "actual_source_pin",
+            "state": "passed",
+            "reason": ""
+          },
+          {
+            "name": "omnigrab_existing_compat_names",
+            "state": "passed",
+            "reason": ""
+          },
+          {
+            "name": "ytdlp_local_extract_process_prepare_no_download",
+            "state": "failed",
+            "reason": "RuntimeError"
+          }
+        ],
+        "raw": [
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-original-control\\check\\request.json",
+            "sha256": "353acf7468b4f89a6d5b04d1d49d52e89ad97afd111e5c15bb914d0572688d8a"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-original-control\\check\\stdout.bin",
+            "sha256": "87da18e423fece2464ab19f0506ca280e57647775f8515cf4df9c79b8051fd17"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-original-control\\check\\stderr.log",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-original-control\\check\\process.json",
+            "sha256": "b3a58e3dc71183915982bd8e1db6fcf2fc95e60a28e23031378744b41c38a6b6"
+          }
+        ]
+      },
+      {
+        "variant": "full",
+        "plugins_disabled": true,
+        "phase": "snapshot",
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-full\\OmniGrab\\OmniGrab.exe",
+          "--local-kernel-check-helper"
+        ],
+        "exe_sha256": "81b14e8ba7f02314f43189c28810fd8b0e8d6465a88ece4c3f51e2e58184fd91",
+        "pid": 52576,
+        "original_handle": 448,
+        "handle_closed": true,
+        "reaped": true,
+        "exit_code": 0,
+        "timed_out": false,
+        "seconds": 0.3644217999826651,
+        "state": "snapshot",
+        "checks": [
+          {
+            "name": "actual_source_snapshot",
+            "state": "passed",
+            "reason": ""
+          }
+        ],
+        "raw": [
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-plugins-disabled\\snapshot\\request.json",
+            "sha256": "8a2044275f33ca87504404a11248c48dbecab567331cbbcbdc1d58c6c58582f1"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-plugins-disabled\\snapshot\\stdout.bin",
+            "sha256": "80caf5439680951b93d91ae6203e53dd7c23a415beee7d56e94c61532fb1b3d2"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-plugins-disabled\\snapshot\\stderr.log",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-plugins-disabled\\snapshot\\process.json",
+            "sha256": "42424c40275a17e254f8edd966914142dfe9306163d24a32c3fba1baf08f752a"
+          }
+        ]
+      },
+      {
+        "variant": "full",
+        "plugins_disabled": true,
+        "phase": "check",
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-full\\OmniGrab\\OmniGrab.exe",
+          "--local-kernel-check-helper"
+        ],
+        "exe_sha256": "81b14e8ba7f02314f43189c28810fd8b0e8d6465a88ece4c3f51e2e58184fd91",
+        "pid": 28052,
+        "original_handle": 504,
+        "handle_closed": true,
+        "reaped": true,
+        "exit_code": 0,
+        "timed_out": false,
+        "seconds": 0.6986287999898195,
+        "state": "passed",
+        "checks": [
+          {
+            "name": "actual_source_pin",
+            "state": "passed",
+            "reason": ""
+          },
+          {
+            "name": "omnigrab_existing_compat_names",
+            "state": "passed",
+            "reason": ""
+          },
+          {
+            "name": "ytdlp_local_extract_process_prepare_no_download",
+            "state": "passed",
+            "reason": ""
+          }
+        ],
+        "raw": [
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-plugins-disabled\\check\\request.json",
+            "sha256": "54a084fa644e69109d41791497dceb6a3df41010f001a7bf845ae5fba2fb6983"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-plugins-disabled\\check\\stdout.bin",
+            "sha256": "799f149a285fca6a173811777f7721a956b8fd8e3298b0d67dd1383413d95ec2"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-plugins-disabled\\check\\stderr.log",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\full-plugins-disabled\\check\\process.json",
+            "sha256": "37dd503f4bebbe85c1f39751e767e3146ef476952bfddcac86a90b10b83e61b6"
+          }
+        ]
+      },
+      {
+        "variant": "lite",
+        "plugins_disabled": false,
+        "phase": "snapshot",
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-lite\\OmniGrab\\OmniGrab.exe",
+          "--local-kernel-check-helper"
+        ],
+        "exe_sha256": "270eb612663bd4ab80ef9bc23d92fbdc8800412f8a2f9aec5ddebc9a057531bb",
+        "pid": 48452,
+        "original_handle": 448,
+        "handle_closed": true,
+        "reaped": true,
+        "exit_code": 0,
+        "timed_out": false,
+        "seconds": 0.3728265000099782,
+        "state": "snapshot",
+        "checks": [
+          {
+            "name": "actual_source_snapshot",
+            "state": "passed",
+            "reason": ""
+          }
+        ],
+        "raw": [
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-original-control\\snapshot\\request.json",
+            "sha256": "d980141251ad571cba5cad9866fd2a2ba89d051e3e59b92c34224efec7062ca2"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-original-control\\snapshot\\stdout.bin",
+            "sha256": "67b8e89ed90301541722fcea5324e0bbd60f20f361539b029c54ba2b508b3ac7"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-original-control\\snapshot\\stderr.log",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-original-control\\snapshot\\process.json",
+            "sha256": "15ec51ef9034bfbc2e336f85455120dff48cd1cb937e6755a45b316f749cd145"
+          }
+        ]
+      },
+      {
+        "variant": "lite",
+        "plugins_disabled": false,
+        "phase": "check",
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-lite\\OmniGrab\\OmniGrab.exe",
+          "--local-kernel-check-helper"
+        ],
+        "exe_sha256": "270eb612663bd4ab80ef9bc23d92fbdc8800412f8a2f9aec5ddebc9a057531bb",
+        "pid": 21236,
+        "original_handle": 656,
+        "handle_closed": true,
+        "reaped": true,
+        "exit_code": 0,
+        "timed_out": false,
+        "seconds": 0.702671700011706,
+        "state": "failed",
+        "checks": [
+          {
+            "name": "actual_source_pin",
+            "state": "passed",
+            "reason": ""
+          },
+          {
+            "name": "omnigrab_existing_compat_names",
+            "state": "passed",
+            "reason": ""
+          },
+          {
+            "name": "ytdlp_local_extract_process_prepare_no_download",
+            "state": "failed",
+            "reason": "RuntimeError"
+          }
+        ],
+        "raw": [
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-original-control\\check\\request.json",
+            "sha256": "7f2641e8c401a620ef2b6dbb93dff40f92bf9a19fbfb9c50c9a975e92d83c1b3"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-original-control\\check\\stdout.bin",
+            "sha256": "54479920cd4186b439042a2d6bcf8519e5b92259e80434833c42783d60f6941d"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-original-control\\check\\stderr.log",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-original-control\\check\\process.json",
+            "sha256": "4836c6f30599cd1cdc970ed8def4f01a1a3f37bbbfd64005f0ffcc7fd3764e0a"
+          }
+        ]
+      },
+      {
+        "variant": "lite",
+        "plugins_disabled": true,
+        "phase": "snapshot",
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-lite\\OmniGrab\\OmniGrab.exe",
+          "--local-kernel-check-helper"
+        ],
+        "exe_sha256": "270eb612663bd4ab80ef9bc23d92fbdc8800412f8a2f9aec5ddebc9a057531bb",
+        "pid": 50980,
+        "original_handle": 436,
+        "handle_closed": true,
+        "reaped": true,
+        "exit_code": 0,
+        "timed_out": false,
+        "seconds": 0.3917916000063997,
+        "state": "snapshot",
+        "checks": [
+          {
+            "name": "actual_source_snapshot",
+            "state": "passed",
+            "reason": ""
+          }
+        ],
+        "raw": [
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-plugins-disabled\\snapshot\\request.json",
+            "sha256": "c337b469891156245e74f2702e14cef6f40e289e904783cf4e82e60928f00680"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-plugins-disabled\\snapshot\\stdout.bin",
+            "sha256": "ac7163a8c0cc05e0682c3974cb736a73f0e4c30d9c000bddfef7586fb8a7c9ef"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-plugins-disabled\\snapshot\\stderr.log",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-plugins-disabled\\snapshot\\process.json",
+            "sha256": "d9a26b5c5b1151955901c2881558ae3a0d7f161a550056fe1392dd970e95dba1"
+          }
+        ]
+      },
+      {
+        "variant": "lite",
+        "plugins_disabled": true,
+        "phase": "check",
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-lite\\OmniGrab\\OmniGrab.exe",
+          "--local-kernel-check-helper"
+        ],
+        "exe_sha256": "270eb612663bd4ab80ef9bc23d92fbdc8800412f8a2f9aec5ddebc9a057531bb",
+        "pid": 49148,
+        "original_handle": 696,
+        "handle_closed": true,
+        "reaped": true,
+        "exit_code": 0,
+        "timed_out": false,
+        "seconds": 0.7723503999877721,
+        "state": "passed",
+        "checks": [
+          {
+            "name": "actual_source_pin",
+            "state": "passed",
+            "reason": ""
+          },
+          {
+            "name": "omnigrab_existing_compat_names",
+            "state": "passed",
+            "reason": ""
+          },
+          {
+            "name": "ytdlp_local_extract_process_prepare_no_download",
+            "state": "passed",
+            "reason": ""
+          }
+        ],
+        "raw": [
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-plugins-disabled\\check\\request.json",
+            "sha256": "c505c33f19e02493257a584984b218b9760d574f9daeceeda613840fd9a75261"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-plugins-disabled\\check\\stdout.bin",
+            "sha256": "d40995df08bcfc2cf8509379ad63b03a67def2c23ec4fa6894e4265c176aae64"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-plugins-disabled\\check\\stderr.log",
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugins-causal-a\\lite-plugins-disabled\\check\\process.json",
+            "sha256": "2d33a58e7abac9842035a8487e5a3a22860bd075b547147811b21ae5c1a15ccf"
+          }
+        ]
+      }
+    ],
+    "original_exe_bytes_unchanged": true,
+    "whole_product_map_captured_by_this_probe": false,
+    "calls_not_skipped": true,
+    "only_control_treatment_change": "YTDLP_NO_PLUGINS=1 in isolated child environment"
+  },
+  "source_equivalent_probe": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-diagnostic-a",
+    "scripts": [
+      {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-diagnostic-a\\probe.py",
+        "sha256": "152b4eeee9e339c3b2f1dfbfd4145260f98bcd7ce3e454afe8f27cb94b5d3c24"
+      },
+      {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-diagnostic-a\\source-frozen-worker.py",
+        "sha256": "dcc033bc0e4717f8c8cecf21c1ebfaa9643d976454bc43b13e19b427e308fd64"
+      },
+      {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-diagnostic-a\\check\\stderr.log",
+        "sha256": "98ad6673fcf6c4fad430fce04132f79bb278dc77f15aede63d9722041e672e0f"
+      }
+    ],
+    "observed_stack": "YoutubeDL.__init__ -> load_all_plugins -> iter_modules/importlib; original strict local_kernel_network_or_process_forbidden",
+    "exact_audit_event_recorded": false,
+    "socket_gethostname_is_static_platform_uname_chain_inference": true,
+    "real_network_connection_or_subprocess_started_claimed": false
+  },
+  "normal_red_green": [
+    {
+      "name": "v024-frozen-kernel-plugin-diagnostic-red-b",
+      "head": "d4eee7dba4afbe28a1c6b435f2b01616829374e5",
+      "nodes": 2,
+      "stages": 6,
+      "call_outcome": "failed",
+      "source_files": 707,
+      "dependencies": 17,
+      "seconds": 7.969000000011874,
+      "exit_code": 1,
+      "source_head_dependencies_unchanged": true,
+      "normalfinish_unconfigure_emptytrace": true,
+      "files": [
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-red-b\\result.json",
+          "sha256": "2f2396fd9a49de3a94bf800022a6478330e46ec57c57fb849e794f55b60c55c3"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-red-b\\pytest.log",
+          "sha256": "14edb11564ccf5ef059333c5df93cbf72454801166eb708f93701defd954289c"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-red-b\\source-before.json",
+          "sha256": "e998d2dd2e29cb123b3c9220819aa2d0be8279ce7e7dbfae7699f06e6e429a2a"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-red-b\\source-after.json",
+          "sha256": "6a8663c43d99916609598586b32f7558904142c3db967158fa1bbae32397448f"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-red-b\\workers\\master-41492.jsonl",
+          "sha256": "9179890e3f6bb2ddcfda3e12c2488698daccd848d924b9b52c60dbcdcd3c0b1f"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-red-b\\workers\\master-41492.trace.log",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ]
+    },
+    {
+      "name": "v024-frozen-kernel-plugin-diagnostic-green-a",
+      "head": "7879ac8228f9c4a04cafa2db41c764d9ba595470",
+      "nodes": 33,
+      "stages": 99,
+      "call_outcome": "passed",
+      "source_files": 707,
+      "dependencies": 17,
+      "seconds": 26.75,
+      "exit_code": 0,
+      "source_head_dependencies_unchanged": true,
+      "normalfinish_unconfigure_emptytrace": true,
+      "files": [
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-green-a\\result.json",
+          "sha256": "5c010ba6000b2ff5426e778bbe6a9f19ad5a357f4a7d585e0099b605b473e518"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-green-a\\pytest.log",
+          "sha256": "24633db35683ea13b931008e95c071d36a4b10010999c99565f159156b9d2c75"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-green-a\\source-before.json",
+          "sha256": "9c1abbc844278f83f55b44fb24b284d097f66bf20267a678af0619a002fed1c6"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-green-a\\source-after.json",
+          "sha256": "71f6743381bfbceab7f282cb4ca5145fb549840ef4581acaed6eb7ca7eb6b714"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-green-a\\workers\\master-30472.jsonl",
+          "sha256": "3972f587793723ecbef50415f505c747f9067345df96a6ca14fece8a7958cf8d"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-green-a\\workers\\master-30472.trace.log",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ]
+    }
+  ],
+  "producer_error_original_preserved": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-plugin-diagnostic-red-a",
+    "description": "First real SDK case failed, but diagnostic test global linecache monkeypatch also disrupted pytest traceback formatting; not counted as valid two-red gate. d4eee7d narrowed patch to _call before assertions; unchanged assertions then normal red-b2F."
+  },
+  "fix_semantics": [
+    "Only this local-check helper isolates yt-dlp plugin discovery; ordinary download engines unchanged.",
+    "No audit whitelist enlargement, no real API omission, no protocol, deadline, source_digest, metadata fixture, account, network or version change.",
+    "Diagnostic prints bounded8 frame metadata and original exception without linecache/source file reads; normal output remains strict JSON."
+  ],
+  "checks": {
+    "AST": true,
+    "diffcheck": true,
+    "Ruff_E9_F": true,
+    "Ruff_E_F_existing_E501_only": 7
+  },
+  "limitations": [
+    "Actual old EXE environment-only causal checks are not a rebuilt fixed product gate.",
+    "Rebuilt full/lite and original17/80/new4 formal acceptance plus final source F/T must be rerun by Root.",
+    "Diagnostic source-line guard test proves the boundary failure; actual old frozen stderr absence was not instrumented enough to uniquely attribute every empty message.",
+    "No main/source archive/dist/ZIP modified; only owned diagnostic worktree tests/product source and own Temp evidence changed."
+  ]
+}

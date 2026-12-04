@@ -1,0 +1,24 @@
+{
+  "id": "0090-v021-complete-frozen-source-gates-and-release-docs",
+  "title": "0.21完整同源7085节点严格联合及独立复核通过，准备文档发布候选",
+  "at": "2026-11-13T06:46:00+00:00",
+  "status": "v021_source_gates_complete_doc_only_release_candidate_not_built",
+  "summary": "最终500c367完整功能F6598P/62skip/2xf，串行B422P/1skip，合计7085=7020P+63skip+2TAIL，严格联合及独立只读复核通过。643验证文件/17依赖同源。仅更新README/变更笔记/证据/交接准备发布候选，尚未归档、构建、创建tag或交付。",
+  "changes": [
+    "保留并复制真实联合报告到evidence/v021-complete-source-gates.json，字节SHA与Temp原件相同；README写实际源门禁、.21文件名/功能及回退边界，新增v0.21变更笔记，实施记录追加最终状态但保全部历史失败。",
+    "当前变动仅README.md、交接文件.md及docs，不触碰643验证路径。发布源码提交将仅含这些文档，需实际diff及独立归档继续核对，不以准备步骤冒充发布完成。",
+    "v0.22只读契约准备保存，明确固定范围/逐项回执/保存重试、保旧tuple/政策及无凭据引用，不重算v19添加审查/v20控制/v21定位；尚未实施或运行反例。"
+  ],
+  "validation": [
+    "功能F raw6598P/62skip/2xf/20warnings/218.68秒，外层219.219；串行B raw422P/1skip/6662deselected/4warnings/985.66秒，外层986.078。两者exit0、未超时、源/HEAD/依赖不变。",
+    "既定严格verifier对0.20基线、collector、原skip IDs、两TAIL、四精迁移及同源冻结全部通过，status=both_complete_frozen_phases_verified。HEAD500c367cdf6eb8d8134dda633aec1d49be829b7e，643文件map2c4308ff1606d1797e00f654573df0ced787879f62441947942bc2c37a75467f，17 required==installed。",
+    "联合报告SHA256 710ac2382884d708717b44239e40f802ec7bf27949d5ceac476cbf3e9e5cac7e；独立安全代理只读重建实际7085节点/全部阶段，核44报告引用SHA、12进程正常configure/finish0/unconfigure、空trace直接读取、F master/worker投影相等及collector6原件/log SHA，无执行case的collect-only与互补集合均确认。",
+    "独立代理另核原Git四tuple AST/模块SHA、新四节点call实际passed、源码strict两TAIL；当前工作区643文件SHA仍与两阶段相同，pending只doc允许列表。未运行pytest/生成器/构建或改文件。",
+    "归档独立审计工具实际SHA19966bec65da7d07e1812d6d2d3002a9493f9eb269171457a54405e02d1c6103；生成器当前SHA5169840801e5513422ffdc1eec4395f8edb3f10aba2710b4b01ec8155304b90c，均仍须按实际后续输入执行。"
+  ],
+  "remaining": [
+    "保存doc-only源码发布候选，核实际commit diff/643map；干净git归档、独立Git blob/EOL/BOM/ZIP来源审计，包含README真实Git与归档来源。",
+    "full/lite构建、Windows EXE组件及离屏GUI、原17冻结、10volume/28metadata/42reveal验收，全部source/product manifests及ZIP逐entry CRC/SHA/大小核验。真Explorer正向显示不执行，不扩大声明。",
+    "仅全部预检完成后创建本地v0.21 tag和7文件交付/校验/bundle；不安装、推送或触碰旧程序和真实数据/账号/平台。之后自动推进0.22至0.30，原TAIL/细小舍入/性能限制保持。"
+  ]
+}

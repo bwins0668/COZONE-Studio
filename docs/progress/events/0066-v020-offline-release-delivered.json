@@ -1,0 +1,25 @@
+{
+  "id": "0066-v020-offline-release-delivered",
+  "title": "0.20 full/lite原生、GUI、冻结和ZIP验收通过并本地交付，继续0.21",
+  "at": "2026-11-13T03:08:29.802399+00:00",
+  "status": "v020_delivered_offline_functional_release_with_disclosed_limits",
+  "summary": "v0.20.0已本地交付，源码842d793768d9ca88fc64f877dfd4dd62a21079bd，tag对象3ee0bfc5197b7aa9876d3b0240c53bc95e4f3c7e。full/lite、自检/BT/JS、离屏GUI启停、冻结16P/1原联网skip和10辅助协议案例均通过；全阶段源/产品/依赖稳定，所有ZIP文件匹配。未安装或推送，旧安装保留；总目标继续0.21–0.30。",
+  "changes": [
+    "交付目录Temp/og/OmniGrab-v0.20.0-delivery-20261113共7文件：full/lite ZIP、source ZIP、source-manifest、release-manifest、delivery-receipt、SHA256SUMS。每项已复制后再次SHA核验。",
+    "README、0.20变更笔记及路线状态更新为已交付；源tag保持842d793，后续交付文档不冒充源码包的一部分，614验证源再核对未变。",
+    "新preflight校验器由原0.19完整只读checker复制并固定本轮真实事实，核对source gates SHA、1102归档/614验证文件、12docs差异。执行前修正旧preflight文件名短缀，原准备收据+v2校正收据保留，不涉及产品或验收条件。"
+  ],
+  "validation": [
+    "完整源码6810=6506功能+304串行，6741P/63原skip/6旧known xfail，全部节点及三阶段核对；combined SHA44b04cdabe16014e9f0a8abd998825efb3e316148c46de77ae45632f8d0110ff。",
+    "full构建57.734秒/173文件570208530字节；lite42.203秒/139文件306290366字节，SkipDependencies、临时配置、原source map不变。实际EXE SHA见packaging summary，与native/frozen/helper记录一致。",
+    "两个原生BT64MiB及JS探针、自检退出0；两个离屏GUI--tray/--quit观察正常exit0、不强杀、database quick_check=ok。冻结17节点16P/1原联网skip，三阶段各一次、正常unconfigure及空trace；不是新增完整native桌面/读屏器证据。",
+    "辅助协议每变体5例共10，正确请求exit0、布尔代次/超大参数exit2且stdout0，stderr0、owned退出、临时profile不变、未创建OmniGrab APPDATA。此范围是协议/配置/卷信息，不是native网络抓包证明。",
+    "full ZIP239789309字节 SHA36d6ad427e969fb091e52a717931a054a84df249c042da66f5483d8efba71b8a；lite130032926字节 SHAec32b1c5d4fb80d0226457ffaaa9c1b731f608ac1a4a2f10a4ee2ca7ae635ae8。312产品文件内容/大小/CRC与构建及后续实物逐一匹配，ZIP无重复/越界/符号链接条目。",
+    "source ZIP30261591字节 SHA f110ddb5fbbde2493c7e420a5ea68ecac25a06a18863259dd10e94c12e81acca；release-manifest SHA7502e0399c3e2f8c6b72fcb58e158972861fd4a4ba0e43b16c8a146446eadc0a；preflight SHA2569b0c2fc75c1c0c7482c89fd3c683bfbc9eb77af2819a3282ecaf69ea06f03。"
+  ],
+  "remaining": [
+    "保存交付证据文档提交并制作完整历史bundle/校验收据，再正式进入0.21：实际结果清单、只读文件检查、已确认改名跟随、去重解释、本机磁盘等待恢复。",
+    "六旧strict xfail未移除，原HTTP/BT吞吐、首次表格1ms与原始百轮趋势限制未消除；本版不声明全性能或新100轮通过。0.21按原轨迹实际修复后才迁移KNOWN。",
+    "代理仍额度受限，本轮归档/产品/ZIP为root用不同纯审计机制核对，没有新独立代理签字。未来0.21–0.30每轮继续实质功能、反例、审计修复、全套和可追溯交接；总goal active，无真实用户数据/账号/平台或现有安装操作。"
+  ]
+}

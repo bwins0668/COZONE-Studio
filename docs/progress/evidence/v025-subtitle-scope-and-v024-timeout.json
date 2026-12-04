@@ -1,0 +1,41 @@
+{
+  "status": "actual_reports_archived_without_rewriting_originals",
+  "at": "2026-11-13T14:00:19.855472+00:00",
+  "files": [
+    {
+      "name": "v024-collection-independent-final2.json",
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-independent-final2.json",
+      "original_sha256": "d26fb94a11f8f7f924f9c4224a2e8c3c8193d66c2300a1d0918bacbed80573a8",
+      "archived_sha256": "d26fb94a11f8f7f924f9c4224a2e8c3c8193d66c2300a1d0918bacbed80573a8",
+      "transform": "CRLF_to_LF_only"
+    },
+    {
+      "name": "v024-functional-independent-final2-5ad122c.json",
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-functional-independent-final2-5ad122c.json",
+      "original_sha256": "71b6783b859b02486679fe1964b6ee81f171c457414856ce8487b6c641db5f62",
+      "archived_sha256": "6cd0dfed8541daca3ee3815dd067dfc558c18bb82e2917231b09fe23e813b8dd",
+      "transform": "CRLF_to_LF_only"
+    },
+    {
+      "name": "v024-visual-deadline-independent-5ad122c.json",
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-visual-deadline-independent-5ad122c.json",
+      "original_sha256": "22df913956727dfa4a284b7549f50dfa0eab94149dab3688834ad43c7262449a",
+      "archived_sha256": "06d1ff4d5765ea426b75bac1f219ef880f23fa99cd2874777d2adc175c308bba",
+      "transform": "CRLF_to_LF_only"
+    },
+    {
+      "name": "v025-youtube-subtitles-implementation-report.json",
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-youtube-subtitles-implementation-report.json",
+      "original_sha256": "f590eebc92f0eb0ec5897113aeea484855df46264b557838af0e7a2fb192f522",
+      "archived_sha256": "f590eebc92f0eb0ec5897113aeea484855df46264b557838af0e7a2fb192f522",
+      "transform": "CRLF_to_LF_only"
+    },
+    {
+      "name": "v025-youtube-subtitles-independent-e289e21-errata.json",
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-youtube-subtitles-independent-e289e21-errata.json",
+      "original_sha256": "161ad5b99b88a2ca41e2168343eaed6a51284349f3a045fc2cad31779295f719",
+      "archived_sha256": "96813cbcc7e5ebe9d79791e523e03975a4632b0c5f1a74ccd19f2c1cb19a43db",
+      "transform": "CRLF_to_LF_only"
+    }
+  ]
+}

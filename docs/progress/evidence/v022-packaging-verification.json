@@ -1,0 +1,508 @@
+{
+  "source_commit": "98443c948217ff8b99e15c41c70a9de012b603c4",
+  "validated_head": "d965d6c3c1b5cb5415676f696818f56d912bcaec",
+  "reports": {
+    "archive": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-clean-source-independent-98443c9-b.json",
+      "bytes": 12306,
+      "sha256": "97afd9bff5d2b120eea83f92b41fb504f00f64b137db3f07f358bad9dda084e4",
+      "status": "verified"
+    },
+    "build": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\launcher-evidence\\result.json",
+      "bytes": 63782,
+      "sha256": "6a855a6b7d2fe119a099a6dadbe5ab759eb13a9bf4981eae44d2465fb697ec86",
+      "status": "passed"
+    },
+    "native": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-native-gui-98443c9-a\\result.json",
+      "bytes": 27205,
+      "sha256": "2e323386041e8b5e1f4e05309f2937fbcfdf6631879d31e812262b8595ff36b5",
+      "status": "passed"
+    },
+    "frozen": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-frozen-smoke-98443c9-a\\result.json",
+      "bytes": 7392,
+      "sha256": "3b18f62fc2e2a2ce2e560176b7df276ceddfafbc72b08eb73a87d7a920f154f7",
+      "status": "passed"
+    },
+    "volume": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-frozen-helper-98443c9-a\\result.json",
+      "bytes": 31785,
+      "sha256": "e3eb68b0f94053e6e1d649476f0896c075f90a930c3783dc971a306c5e0a9486",
+      "status": "passed"
+    },
+    "metadata": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-frozen-result-helper-98443c9-a\\result.json",
+      "bytes": 88621,
+      "sha256": "ea7532c1a0aa6d37f807d175818cb4829758870ad45283c036f94d9818655ae5",
+      "status": "passed"
+    },
+    "reveal": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-frozen-reveal-helper-98443c9-a\\result.json",
+      "bytes": 133655,
+      "sha256": "f0927f6fc7c8a0d77c244c7292394ee130a7c94edb2b9198e76b0a8c9feb703b",
+      "status": "passed"
+    },
+    "preflight": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-release-preflight-98443c9.json",
+      "bytes": 5549,
+      "sha256": "652cb453eebbc373669cab00a4fa9e6e458b86657d26dc453fd482b030a95983",
+      "status": "all_release_inputs_verified_not_installed"
+    }
+  },
+  "archive": {
+    "status": "verified",
+    "commit": "98443c948217ff8b99e15c41c70a9de012b603c4",
+    "method": "Git ls-tree + actual git cat-file --batch bodies, independent of original archive verifier",
+    "scope": "read-only committed-source tree and validated-file mapping; AST only, no product import/test/build",
+    "files": 1232,
+    "source_bytes": 56059184,
+    "python_ast_files": 597,
+    "spec_ast_files": 1,
+    "archive_sha256": "e43f51173b12336981cb89e9dad51c47b8a25e9150a118207923af8115af0ef8",
+    "manifest_sha256": "dcdac83625c041aa782409b1b66e0dc04430584b15a7ca7320cc78b87b002235",
+    "precommit_manifest_sha256": "85430d9ec50e5a1e85f4d49bd6d7d56a2276148351ffeaf2b4fde0dc178804a5",
+    "archive_transforms": {
+      "exact_Git_blob": 1226,
+      "Git_blob_LF_to_CRLF_explicit_eol_crlf": 6
+    },
+    "tested_archive_mappings": {
+      "exact": 1071,
+      "CRLF_to_LF_only": 160,
+      "text_EOL_to_CRLF_explicit_eol_crlf": 1
+    },
+    "raw_different_count": 161,
+    "raw_different_paths": [
+      "docs/progress/events/0002-security-and-first-groups.json",
+      "docs/progress/events/0003-g4-and-platform-validation.json",
+      "docs/progress/events/0004-ui-audit-fixes-and-isolation.json",
+      "docs/progress/evidence/v018-before-full.json",
+      "docs/progress/evidence/v018-build-preflight-summary.json",
+      "docs/progress/evidence/v018-candidate-b-summary.json",
+      "docs/progress/evidence/v018-clean-source-independent.json",
+      "docs/progress/evidence/v018-delivery-receipt.json",
+      "docs/progress/evidence/v018-final-source-provenance.json",
+      "docs/progress/evidence/v018-first-current-round-summary.json",
+      "docs/progress/evidence/v018-formal-a-summary.json",
+      "docs/progress/evidence/v018-functional-2-before.json",
+      "docs/progress/evidence/v018-functional-3-before.json",
+      "docs/progress/evidence/v018-functional-a-summary.json",
+      "docs/progress/evidence/v018-functional-after.json",
+      "docs/progress/evidence/v018-functional-b-summary.json",
+      "docs/progress/evidence/v018-functional-before.json",
+      "docs/progress/evidence/v018-functional-c-summary.json",
+      "docs/progress/evidence/v018-functional-d-summary.json",
+      "docs/progress/evidence/v018-functional-e-summary.json",
+      "docs/progress/evidence/v018-functional-f-summary.json",
+      "docs/progress/evidence/v018-functional-g-summary.json",
+      "docs/progress/evidence/v018-functional-h-summary.json",
+      "docs/progress/evidence/v018-functional-mid.json",
+      "docs/progress/evidence/v018-g3-v016-after-bulk.json",
+      "docs/progress/evidence/v018-g3-v016-after-upgrade.json",
+      "docs/progress/evidence/v018-g3-v016-before.json",
+      "docs/progress/evidence/v018-g3-v016-upgrade-recheck-after.json",
+      "docs/progress/evidence/v018-g3-v016-upgrade-recheck-before.json",
+      "docs/progress/evidence/v018-gui03-product-provenance.json",
+      "docs/progress/evidence/v018-model-smoke.json",
+      "docs/progress/evidence/v018-phase-collection.json",
+      "docs/progress/evidence/v018-phase-final-collection.json",
+      "docs/progress/evidence/v018-release-collection.json",
+      "docs/progress/evidence/v018-release2-collection.json",
+      "docs/progress/evidence/v018-release3-collection.json",
+      "docs/progress/evidence/v018-release4-collection.json",
+      "docs/progress/evidence/v018-release5-collection.json",
+      "docs/progress/evidence/v018-release6-collection.json",
+      "docs/progress/evidence/v018-soak-summary.json",
+      "docs/progress/evidence/v018-test-eof-cleanup.json",
+      "docs/progress/evidence/v018-timing-a-summary.json",
+      "docs/progress/evidence/v018-timing-b-summary.json",
+      "docs/progress/evidence/v018-timing-c-summary.json",
+      "docs/progress/evidence/v018-timing-d-summary.json",
+      "docs/progress/evidence/v018-timing-e-summary.json",
+      "docs/progress/evidence/v018-two-rounds-summary.json",
+      "docs/progress/evidence/v018-upgrade/0.15.0.json",
+      "docs/progress/evidence/v018-upgrade/0.16.0.json",
+      "docs/progress/evidence/v018-upgrade/0.17.0.json",
+      "docs/progress/evidence/v018-worker-bootstrap-isolation-summary.json",
+      "docs/progress/evidence/v019-bt-visual-g2-summary.json",
+      "docs/progress/evidence/v019-clean-source-independent-2eed.json",
+      "docs/progress/evidence/v019-complete-frozen-206055a.json",
+      "docs/progress/evidence/v019-final-collection.json",
+      "docs/progress/evidence/v019-final-collection2.json",
+      "docs/progress/evidence/v019-final3-precollection-proof.json",
+      "docs/progress/evidence/v019-final6-collection-summary.json",
+      "docs/progress/evidence/v019-functional-d-diagnostic-v2.json",
+      "docs/progress/evidence/v019-functional-e-complete-failed.json",
+      "docs/progress/evidence/v019-functional-f-complete-206055a.json",
+      "docs/progress/evidence/v019-hint-restore-isolated-2-result.json",
+      "docs/progress/evidence/v019-legacy-oracle-identity.json",
+      "docs/progress/evidence/v019-producer-cleanup-final-result.json",
+      "docs/progress/evidence/v019-producer-cleanup-targeted.json",
+      "docs/progress/evidence/v019-released-router-witness.json",
+      "docs/progress/evidence/v019-render-isolated-87-result.json",
+      "docs/progress/evidence/v019-router-v018-static-identity.json",
+      "docs/progress/evidence/v019-sub-prefix-reproduction.json",
+      "docs/progress/evidence/v019-targeted-final-g1.json",
+      "docs/progress/evidence/v019-theme-layout-g2-summary.json",
+      "docs/progress/evidence/v019-timing-a-diagnostic.json",
+      "docs/progress/evidence/v019-timing-b-complete-3f0.json",
+      "docs/progress/evidence/v019-visual-g2-summary.json",
+      "docs/progress/evidence/v020-clean-source-independent-842d793.json",
+      "docs/progress/evidence/v020-complete-frozen-b99c3a1.json",
+      "docs/progress/evidence/v020-delivery-receipt.json",
+      "docs/progress/evidence/v020-release-manifest.json",
+      "docs/progress/evidence/v021-candidate-d-collection.json",
+      "docs/progress/evidence/v021-candidate-e-collection.json",
+      "docs/progress/evidence/v021-candidate-f-collection.json",
+      "docs/progress/evidence/v021-complete-source-gates.json",
+      "docs/progress/evidence/v021-delivery-independent.json",
+      "docs/progress/evidence/v021-delivery-receipt.json",
+      "docs/progress/evidence/v021-functional-d-audit.json",
+      "docs/progress/evidence/v021-functional-e-audit.json",
+      "docs/progress/evidence/v021-functional-f-audit.json",
+      "docs/progress/evidence/v021-hold-chronology.json",
+      "docs/progress/evidence/v021-legacy-producer-and-real-rollback.json",
+      "docs/progress/evidence/v021-packaging-verification.json",
+      "docs/progress/evidence/v021-release-manifest.json",
+      "docs/progress/evidence/v021-release-preflight.json",
+      "docs/progress/evidence/v021-result-real-e2e.json",
+      "docs/progress/evidence/v021-safe-result-reveal.json",
+      "docs/progress/evidence/v021-timing-a-audit.json",
+      "docs/progress/evidence/v022-bt-diagnostics-summary.json",
+      "docs/progress/evidence/v022-collection-summary.json",
+      "docs/progress/reference/audit017_confirmed.json",
+      "docs/progress/reference/v018_plan_dump.txt",
+      "docs/progress/v018-audit-ledger.md",
+      "docs/progress/v018-final-audit-closeout-prep.md",
+      "docs/progress/v018-input-cost-fix.md",
+      "docs/progress/v019-theme-layout-g2.md",
+      "docs/progress/v021-independent-review.md",
+      "docs/screenshots/README.md",
+      "docs/screenshots/checks.json",
+      "docs/soak/2026-11-01-soak.md",
+      "docs/soak/2026-11-02-fast-soak-09d8d64.md",
+      "docs/soak/2026-11-02-fast-soak-v0.9.0.md",
+      "docs/真机核对清单.md",
+      "requirements.txt",
+      "tests/README.md",
+      "tests/fixtures/bilibili/card.json",
+      "tests/fixtures/bilibili/gen_web_ticket.json",
+      "tests/fixtures/bilibili/medialist_page1.json",
+      "tests/fixtures/bilibili/opus_detail.json",
+      "tests/fixtures/bilibili/opus_feed_page1.json",
+      "tests/fixtures/bilibili/opus_page_state.json",
+      "tests/fixtures/bilibili/space_archives_page1.json",
+      "tests/fixtures/bilibili/view.json",
+      "tests/fixtures/bilibili/ytdlp_formats.json",
+      "tests/fixtures/douyin/aweme_detail.json",
+      "tests/fixtures/douyin/video_gears.json",
+      "tests/fixtures/instagram/dash_ladder.json",
+      "tests/fixtures/instagram/post.json",
+      "tests/fixtures/instagram/profile_page_markers.json",
+      "tests/fixtures/instagram/timeline_page1.json",
+      "tests/fixtures/instagram/user_info.json",
+      "tests/fixtures/soak2/appdata/OmniGrab/logs/2026-11-01/231823_threads_nasa_310a60667b.log.txt",
+      "tests/fixtures/soak2/appdata/OmniGrab/logs/2026-11-01/232236_instagram_nasa_54d7026dfa.log.txt",
+      "tests/fixtures/soak2/appdata/OmniGrab/logs/2026-11-02/002116_threads_nasa_8a31d5977b.log.txt",
+      "tests/fixtures/soak2/appdata/OmniGrab/logs/2026-11-02/002135_threads_nasa_8a31d5977b.log.txt",
+      "tests/fixtures/soak2/appdata/OmniGrab/logs/2026-11-02/002225_x_NASA_7114c82738.log.txt",
+      "tests/fixtures/soak2/appdata/OmniGrab/logs/2026-11-02/002353_tiktok_nasa_078b6a64f3.log.txt",
+      "tests/fixtures/soak2/appdata/OmniGrab/logs/2026-11-02/002646_weibo_2803301701_113eb4d9c6.log.txt",
+      "tests/fixtures/soak2/appdata/OmniGrab/subscriptions.json",
+      "tests/fixtures/soak2/appdata/OmniGrab/tasks_archive.jsonl",
+      "tests/fixtures/threads/post.json",
+      "tests/fixtures/threads/profile_page.json",
+      "tests/fixtures/threads/profile_page2.json",
+      "tests/fixtures/tiktok/gdl_messages.json",
+      "tests/fixtures/tiktok/oembed_item.json",
+      "tests/fixtures/v018/registry-help.json",
+      "tests/fixtures/weibo/imagewall_page1.json",
+      "tests/fixtures/weibo/profile_info.json",
+      "tests/fixtures/weibo/status_show.json",
+      "tests/fixtures/weibo/waterfall_page1.json",
+      "tests/fixtures/x/fxtwitter_status.json",
+      "tests/fixtures/x/gdl_messages.json",
+      "tests/fixtures/x/syndication_tweet.json",
+      "tests/fixtures/x/video_variants.json",
+      "tests/fixtures/x/vxtwitter_status.json",
+      "tests/fixtures/xiaohongshu/h5_note_images.json",
+      "tests/fixtures/xiaohongshu/h5_note_live.json",
+      "tests/fixtures/xiaohongshu/h5_note_video.json",
+      "tests/fixtures/xiaohongshu/web_note_video.json",
+      "tests/fixtures/xiaohongshu/web_profile_masked.json",
+      "tests/soak/run_soak3.ps1",
+      "tests/test_v016_g4_subs.py",
+      "tests/test_v018_g4_controls.py",
+      "tests/test_v018_input_whitespace_cost.py"
+    ],
+    "utf8_bom_paths": [
+      "check.ps1",
+      "ship.ps1"
+    ],
+    "pure_validation_vectors": {
+      "declared_lf_to_crlf_positive": true,
+      "one_content_byte_mutation_rejected": true,
+      "bom_removal_rejected": true,
+      "undeclared_crlf_expansion_rejected": true,
+      "binary_crlf_change_rejected": true,
+      "lone_cr_content_change_rejected": true
+    },
+    "effective_attributes_scope": "Effective read-only Git check-attr values; actual tree/blob bytes independently obtained using cat-file --batch",
+    "source": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-clean-98443c9-a\\src",
+    "zip": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-clean-98443c9-a\\src.zip",
+    "validated_files": 656,
+    "validated_head": "d965d6c3c1b5cb5415676f696818f56d912bcaec",
+    "validated_snapshot": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-functional-c\\source-before.json",
+    "validated_snapshot_sha256": "c6c804b02ae3572ca4777b061b421c9d2ae91a1ef323ec727f9e6ad0b383d497",
+    "validation_summary": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-complete-frozen-d965d6c.json",
+    "validation_summary_sha256": "8051dfb3746dff6ab9a5422d9c3b4c0b6aee3f5d368beb71c7d234628be74032",
+    "parameter_boundary_vectors": {
+      "complete_verified_map_positive": true,
+      "empty_snapshot_rejected": true,
+      "truncated_snapshot_rejected": true,
+      "changed_snapshot_rejected": true,
+      "changed_head_rejected": true,
+      "output_in_source_rejected": true,
+      "output_in_repo_rejected": true,
+      "output_over_input_rejected": true
+    },
+    "live_worktree_scope": "Every validated path raw SHA equals frozen validation snapshot; ZIP transformation independently checked against those same bytes; docs may be a later commit",
+    "auditor_origin_sha256": "408e161e6f4be0826e4e7914e3a6430b8789f3f04bee78d65df14832296c0ead",
+    "seconds": 8.86
+  },
+  "build": {
+    "source_unchanged": true,
+    "variants": [
+      {
+        "exit": 0,
+        "seconds": 73.5
+      },
+      {
+        "exit": 0,
+        "seconds": 59.515999999974156
+      }
+    ],
+    "products": {
+      "dist-full": {
+        "files": 170,
+        "bytes": 570261284
+      },
+      "dist-lite": {
+        "files": 136,
+        "bytes": 306343120
+      },
+      "release": {
+        "files": 2,
+        "bytes": 369912186
+      }
+    }
+  },
+  "native": {
+    "full": {
+      "gui_exit": 0,
+      "observed_exit": 0,
+      "forced_cleanup": false,
+      "database_quick_check": "ok",
+      "native": {
+        "selfcheck": {
+          "exit": 0,
+          "info": {
+            "version": "0.22.0",
+            "variant": "full",
+            "webengine": true,
+            "multimedia": "ffmpeg",
+            "qt": "6.12.0",
+            "ffmpeg": true,
+            "gallery_dl": "1.32.18",
+            "yt_dlp": "2026.10.26",
+            "python": "3.12.10",
+            "libtorrent": "2.0.15",
+            "yt_dlp_ejs": "0.8.0",
+            "js_runtime": {
+              "runtime": "deno",
+              "version": "2.9.8",
+              "exe": true,
+              "scripts": true,
+              "ok": true
+            }
+          }
+        },
+        "bt": {
+          "exit": 0,
+          "info": {
+            "probe": "bt",
+            "ok": true,
+            "pid": 58260,
+            "version": "2.0.15.0",
+            "dlls": {
+              "msvcp140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\dist-full\\OmniGrab\\_internal\\libtorrent\\MSVCP140.dll",
+              "vcruntime140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\dist-full\\OmniGrab\\_internal\\VCRUNTIME140.dll",
+              "vcruntime140_1.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\dist-full\\OmniGrab\\_internal\\VCRUNTIME140_1.dll"
+            },
+            "dlls_in_bundle": true,
+            "selftest": {
+              "ok": true,
+              "version": "2.0.15.0",
+              "bytes": 67108864,
+              "seconds": 0.984,
+              "note": ""
+            },
+            "pyside6": false,
+            "note": ""
+          }
+        },
+        "js": {
+          "exit": 0,
+          "info": {
+            "probe": "js",
+            "pid": 13088,
+            "ok": true,
+            "deno": "2.9.8",
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\dist-full\\OmniGrab\\_internal\\deno\\deno.exe",
+            "ejs": "0.8.0",
+            "source": "python package",
+            "seconds": 0.23,
+            "note": "",
+            "in_bundle": true
+          }
+        }
+      }
+    },
+    "lite": {
+      "gui_exit": 0,
+      "observed_exit": 0,
+      "forced_cleanup": false,
+      "database_quick_check": "ok",
+      "native": {
+        "selfcheck": {
+          "exit": 0,
+          "info": {
+            "version": "0.22.0",
+            "variant": "lite",
+            "webengine": false,
+            "multimedia": "ffmpeg",
+            "qt": "6.12.0",
+            "ffmpeg": true,
+            "gallery_dl": "1.32.18",
+            "yt_dlp": "2026.10.26",
+            "python": "3.12.10",
+            "libtorrent": "2.0.15",
+            "yt_dlp_ejs": "0.8.0",
+            "js_runtime": {
+              "runtime": "deno",
+              "version": "2.9.8",
+              "exe": true,
+              "scripts": true,
+              "ok": true
+            }
+          }
+        },
+        "bt": {
+          "exit": 0,
+          "info": {
+            "probe": "bt",
+            "ok": true,
+            "pid": 22116,
+            "version": "2.0.15.0",
+            "dlls": {
+              "msvcp140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\dist-lite\\OmniGrab\\_internal\\libtorrent\\MSVCP140.dll",
+              "vcruntime140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\dist-lite\\OmniGrab\\_internal\\VCRUNTIME140.dll",
+              "vcruntime140_1.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\dist-lite\\OmniGrab\\_internal\\VCRUNTIME140_1.dll"
+            },
+            "dlls_in_bundle": true,
+            "selftest": {
+              "ok": true,
+              "version": "2.0.15.0",
+              "bytes": 67108864,
+              "seconds": 0.968,
+              "note": ""
+            },
+            "pyside6": false,
+            "note": ""
+          }
+        },
+        "js": {
+          "exit": 0,
+          "info": {
+            "probe": "js",
+            "pid": 45052,
+            "ok": true,
+            "deno": "2.9.8",
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\dist-lite\\OmniGrab\\_internal\\deno\\deno.exe",
+            "ejs": "0.8.0",
+            "source": "python package",
+            "seconds": 0.233,
+            "note": "",
+            "in_bundle": true
+          }
+        }
+      }
+    }
+  },
+  "frozen_tests": {
+    "collected_nodeids": [
+      "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[full]",
+      "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[lite]",
+      "tests/test_frozen_smoke.py::test_lite_bundle_has_no_webengine_files",
+      "tests/test_frozen_smoke.py::test_full_bundle_has_webengine_dlls",
+      "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[full]",
+      "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[lite]",
+      "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[full]",
+      "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[lite]",
+      "tests/test_frozen_smoke.py::test_native_probe_bt[full]",
+      "tests/test_frozen_smoke.py::test_native_probe_bt[lite]",
+      "tests/test_frozen_smoke.py::test_native_probe_js[full]",
+      "tests/test_frozen_smoke.py::test_native_probe_js[lite]",
+      "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[full]",
+      "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[lite]",
+      "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[full]",
+      "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[lite]",
+      "tests/test_frozen_smoke.py::test_full_exe_cli_dry_run_writes_nothing"
+    ],
+    "collected": 17,
+    "offline_passed": 16,
+    "network_skipped": 1,
+    "all_setup_teardown_exactly_once": true,
+    "report_multiset_matches_exactly": true,
+    "session_exitstatus": 0,
+    "unconfigure": true,
+    "trace_directly_read_empty": true,
+    "event_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-frozen-smoke-98443c9-a\\workers\\master-57428.jsonl",
+    "event_sha256": "0099976218d8ac36c714858f95dd6a01c114933c3bf14977d03845c090a203b6",
+    "trace_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-frozen-smoke-98443c9-a\\workers\\master-57428.trace.log",
+    "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "helper_counts": {
+    "volume": 10,
+    "metadata": 28,
+    "reveal": 42
+  },
+  "zip_checks": {
+    "full": {
+      "status": "all_zip_files_match_built_and_current_tree",
+      "crc32_checked": true,
+      "files": 170,
+      "uncompressed_bytes": 570261284,
+      "archive": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\release\\OmniGrab-win64-v0.22.0.zip",
+        "bytes": 239835442,
+        "sha256": "1e4a3a7869b6536401b588d3f47250fa5d025d7bb0a6e842f8dd28e018c3d1f3"
+      }
+    },
+    "lite": {
+      "status": "all_zip_files_match_built_and_current_tree",
+      "crc32_checked": true,
+      "files": 136,
+      "uncompressed_bytes": 306343120,
+      "archive": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-build-98443c9-a\\release\\OmniGrab-win64-lite-v0.22.0.zip",
+        "bytes": 130076744,
+        "sha256": "7b29c0cc04b951188da3ffc1c1a3bff5bf61c18dcefc14b48b29426d81266b8f"
+      }
+    }
+  },
+  "actual_explorer_success_tested": false,
+  "installed": false,
+  "pushed": false
+}

@@ -1,0 +1,606 @@
+{
+  "schema": 1,
+  "status": "accepted_resource_and_direct_handle_scope",
+  "independent_review": "Read-only stdlib JSON/JSONL/CSV, source text/hash and arithmetic. No soak/strict rerun, project/Qt import, fresh process probe, network or payload scan; pickle snapshots retained/hashed, not deserialized.",
+  "session": 61146,
+  "raw_directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01",
+  "launcher_exit": 0,
+  "launcher_seconds": 1283.9689999999973,
+  "original_verdict": "PASS",
+  "mandatory_metrics": [
+    {
+      "key": "private_b",
+      "label": "私有字节",
+      "value": 32.885767064701895,
+      "limit": 50.0,
+      "unit": "KB / 批",
+      "first": 83076.0,
+      "last": 87244.0,
+      "kind": "slope",
+      "raw": 60.40171635049684,
+      "note": "已扣除完成第 42 批时 1877 KB 的一次性跳变（快照中新出现的 ≥ 256 KB 单块），未扣除时 +60.40 KB / 批",
+      "ok": true
+    },
+    {
+      "key": "handles",
+      "label": "句柄",
+      "value": 0.006142728093947606,
+      "limit": 0.2,
+      "unit": "个 / 批",
+      "first": 447.0,
+      "last": 447.0,
+      "kind": "slope",
+      "ok": true
+    },
+    {
+      "key": "gdi",
+      "label": "GDI 对象",
+      "value": 0.0,
+      "limit": 0.1,
+      "unit": "个 / 批",
+      "first": 0.0,
+      "last": 0.0,
+      "kind": "slope",
+      "ok": true
+    },
+    {
+      "key": "user",
+      "label": "USER 对象",
+      "value": 0.0002935862691960253,
+      "limit": 0.1,
+      "unit": "个 / 批",
+      "first": 14.0,
+      "last": 14.0,
+      "kind": "slope",
+      "ok": true
+    },
+    {
+      "key": "py_threads",
+      "label": "Python 线程",
+      "value": 0.0,
+      "limit": 2.0,
+      "unit": "个（末 5 批 − 首 5 批）",
+      "first": 4.0,
+      "last": 4.0,
+      "kind": "delta",
+      "ok": true
+    },
+    {
+      "key": "qt_objects",
+      "label": "主窗口 QObject",
+      "value": 0.0,
+      "limit": 10.0,
+      "unit": "个（末 5 批 − 首 5 批）",
+      "first": 342.0,
+      "last": 342.0,
+      "kind": "delta",
+      "ok": true
+    },
+    {
+      "key": "py_small",
+      "label": "Python 堆小块（< 256 KB，首末快照）",
+      "value": 1.9155936535493827,
+      "limit": 10.0,
+      "unit": "KB / 批",
+      "ok": true,
+      "first": 444.4375,
+      "last": 599.6005859375,
+      "kind": "snapshot"
+    }
+  ],
+  "independent_arithmetic": {
+    "six_event_metrics_recomputed": {
+      "qt_objects": 0.0,
+      "user": 0.0002935862691960253,
+      "handles": 0.006142728093947606,
+      "gdi": 0.0,
+      "private_b": 60.40171635049684,
+      "py_threads": 0.0
+    },
+    "py_small_reported_totals_divided_by_81": 1.9155936535493827,
+    "raw_private_exceeds_50": true,
+    "discount_rule": "Original evaluator only: one >=256KiB newly appearing allocation may offset one largest step; raw60.401716 retained beside adjusted32.885767. Not a changed limit.",
+    "snapshot_boundary": "Absolute small-allocation totals and large-block attribution are original analyzer outputs; this review rechecks files/hashes/report agreement and arithmetic without Snapshot.load."
+  },
+  "window": {
+    "planned_cycles": 100,
+    "actual_batch_and_started_records": 102,
+    "growth_done_derived_labels": [
+      20,
+      100
+    ],
+    "growth_points": 81,
+    "snapshot_batches": [
+      20,
+      101
+    ],
+    "snapshot_denominator": 81,
+    "snapshot_files": [
+      {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\tracemalloc\\snap_020.pickle",
+        "bytes": 96248,
+        "sha256": "b86dc1f1e4a0b51c42ea9f729fed4cbdbd408189b029589ea077a26860c1636b"
+      },
+      {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\tracemalloc\\snap_101.pickle",
+        "bytes": 122789,
+        "sha256": "28e1bb428a8a164c3cc07ccdd21bac52640abd38cd80a967357006c4c619acbc"
+      }
+    ],
+    "done_event_count": 21,
+    "done_labels": [
+      1,
+      7,
+      12,
+      18,
+      23,
+      25,
+      29,
+      35,
+      41,
+      44,
+      49,
+      53,
+      56,
+      61,
+      68,
+      71,
+      77,
+      82,
+      88,
+      95,
+      99
+    ],
+    "meaning": "batch k has derived done=k-1; batch-start does not assert idle. 102 starts/21 union-done labels do not mean each subscription completed100 times."
+  },
+  "workers": {
+    "fake_engine_events": 531,
+    "new_posts": 168,
+    "by_platform": {
+      "bilibili": {
+        "events": 102,
+        "run_counter_min": 1,
+        "run_counter_max": 102,
+        "new_posts": 32,
+        "existing_files_skipped": 1188
+      },
+      "instagram": {
+        "events": 21,
+        "run_counter_min": 1,
+        "run_counter_max": 21,
+        "new_posts": 8,
+        "existing_files_skipped": 216
+      },
+      "threads": {
+        "events": 102,
+        "run_counter_min": 1,
+        "run_counter_max": 102,
+        "new_posts": 32,
+        "existing_files_skipped": 1188
+      },
+      "tiktok": {
+        "events": 102,
+        "run_counter_min": 1,
+        "run_counter_max": 102,
+        "new_posts": 32,
+        "existing_files_skipped": 1188
+      },
+      "weibo": {
+        "events": 102,
+        "run_counter_min": 1,
+        "run_counter_max": 102,
+        "new_posts": 32,
+        "existing_files_skipped": 1188
+      },
+      "x": {
+        "events": 102,
+        "run_counter_min": 1,
+        "run_counter_max": 102,
+        "new_posts": 32,
+        "existing_files_skipped": 1188
+      }
+    },
+    "admission_histogram": {
+      "added=6,skipped_existing_or_unsubscribable=0": 22,
+      "added=5,skipped_existing_or_unsubscribable=1": 80
+    },
+    "total_added_fake": 532,
+    "total_skipped_aggregate": 80,
+    "skip_reason_boundary": "started.skipped is aggregate duplicate/unsupported admission accounting; raw hook has no per-platform rest/cooldown history. Sample counts are time-sample frequencies; final messages are only the exit snapshot. Never infer IG skipped=N minus worker completions or require 100 runs per platform.",
+    "final_platform_status_including_archive": {
+      "bt": {
+        "done": 202,
+        "queued": 2
+      },
+      "instagram": {
+        "queued": 1,
+        "done": 21
+      },
+      "x": {
+        "done": 102
+      },
+      "threads": {
+        "done": 101,
+        "queued": 1
+      },
+      "tiktok": {
+        "done": 101,
+        "queued": 1
+      },
+      "weibo": {
+        "done": 102
+      },
+      "bilibili": {
+        "done": 102
+      }
+    },
+    "final_unfinished_messages": {
+      "instagram:queued:": 1,
+      "threads:queued:增量更新：连续 10 个作品的文件都已存在，停止继续翻页（想完整重新扫描可取消勾选「只补新内容」）": 1,
+      "tiktok:queued:增量更新：连续 10 个作品的文件都已存在，停止继续翻页（想完整重新扫描可取消勾选「只补新内容」）": 1,
+      "bt:queued:上次未完成，已重新排队": 2
+    }
+  },
+  "bt": {
+    "requests": 102,
+    "magnets": 204,
+    "added": 204,
+    "done": 202,
+    "queued": 2,
+    "failed_need_login_canceled": 0,
+    "hook_errors": [],
+    "allowed_final_unfinished": 2,
+    "payload_each_MiB": 16,
+    "real_engine_loopback": true,
+    "tracker": {
+      "url": "http://127.0.0.1:50928/announce",
+      "pid": 52584
+    },
+    "seed_stop_exists": true,
+    "control_files_count": 204,
+    "control_file_hash_manifest_sha256": "8a3ad720b15d19994ee0ec82516240d4bff0146990479ae169026e7fe685b73d"
+  },
+  "isolation": {
+    "offscreen": true,
+    "outer_profile": {
+      "APPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\profile\\AppData\\Roaming",
+      "LOCALAPPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\profile\\AppData\\Local",
+      "USERPROFILE": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\profile",
+      "QT_QPA_FONTDIR": "C:\\WINDOWS\\Fonts",
+      "QT_QPA_PLATFORM": "offscreen",
+      "OG_BT_LOOPBACK": "1"
+    },
+    "driver_profile": {
+      "APPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\driver-profile\\AppData\\Roaming",
+      "LOCALAPPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\driver-profile\\AppData\\Local",
+      "USERPROFILE": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\driver-profile",
+      "TEMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\driver-profile\\tmp",
+      "TMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\driver-profile\\tmp"
+    },
+    "gui_profile": {
+      "APPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\appdata",
+      "LOCALAPPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\profile\\AppData\\Local",
+      "USERPROFILE": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\profile",
+      "TEMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\driver-profile\\tmp",
+      "TMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\driver-profile\\tmp",
+      "QT_QPA_PLATFORM": "offscreen",
+      "QT_QPA_FONTDIR": "C:\\Windows\\Fonts",
+      "OG_BT_LOOPBACK": "1",
+      "PYTHONPATH": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\src;C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\inject"
+    },
+    "settings_changed_fields": [
+      "use_system_proxy"
+    ],
+    "watch_clipboard_already_false_before_guard": true,
+    "final_flags": {
+      "check_updates": false,
+      "auto_update_kernel": false,
+      "health_probe": false,
+      "autostart": false,
+      "use_system_proxy": false,
+      "watch_clipboard": false
+    },
+    "IG_pacing_unchanged": {
+      "mode": "on",
+      "rest_s": [
+        30,
+        90
+      ],
+      "session_h": 3,
+      "session_rest_min": 20,
+      "after_block_h": 24
+    },
+    "fixture_after_prepare_before_gui": true,
+    "fixture_at": 1794506859.735383,
+    "gui_started_at": 1794506859.7394457,
+    "not_product_change": true
+  },
+  "source": {
+    "parent_files": 559,
+    "parent_dependencies": 17,
+    "parent_head": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+    "parent_map_sha256": "852e7f80ee1bf10faffa05854e753df5e70a1ab67c2abcdd339c91768e03bf4c",
+    "parent_before_after_equal": true,
+    "full_original_and_copy_entries": 1177,
+    "four_full_manifests_equal": true,
+    "full_map_compact_sha256": "8ffbb63fd638d48a3336f2e99a88b7b60c32afa4a208d42c8ee98d6da386e536",
+    "helpers_before_after_equal_and_live_copy_hashes_checked": {
+      "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\soak\\fast_soak.py": {
+        "sha256": "4e4e52fc23513f9fbaf060905f2d68285c76d4c150d587274d65b338f7532a63",
+        "bytes": 38672
+      },
+      "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\soak\\fast_soak_site.py": {
+        "sha256": "f398aed4e7e1147de26ae1b8f2a301c74fbc7c2a895c7b0886edc01331da1e56",
+        "bytes": 17005
+      },
+      "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\soak\\sample.py": {
+        "sha256": "5e5585e0e5f01268cbdb80d92b8605e3a949ac80f3eb55274f62e1f3bcf5d4c1",
+        "bytes": 15536
+      },
+      "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\soak\\bt_soak_seed.py": {
+        "sha256": "3b55a61e49551aa6243453c5677b16ae47f3275c28b1b043adb568a2458db894",
+        "bytes": 5437
+      }
+    },
+    "inject_matches_fake_helper": true,
+    "driver_inputs_before_after_equal": {
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-soak-driver.py": "c60be94e1d9ab88b3ac24ee21498bae703674b8a8601f10b09f585e844fab7d5",
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-soak-verify.py": "2b1f785fec51c06e3baad37c1d89143aca87609a0d9d43dadf8816b09d98242d"
+    },
+    "runtime_only_boundary": "Source invariance is for soak interval. Later permitted documentation updates belong to a new candidate-build manifest."
+  },
+  "exit": {
+    "raw_lifecycle_status": "observed_not_yet_verified",
+    "original_meta_quit": "--quit rc 0, GUI rc 0",
+    "gui_died": false,
+    "direct_children": [
+      {
+        "role": "prepare",
+        "pid": 9128,
+        "observed_exit": 0,
+        "driver_forced_cleanup": false,
+        "methods": []
+      },
+      {
+        "role": "seeder",
+        "pid": 52308,
+        "observed_exit": 0,
+        "driver_forced_cleanup": false,
+        "methods": []
+      },
+      {
+        "role": "gui",
+        "pid": 64464,
+        "observed_exit": 0,
+        "driver_forced_cleanup": false,
+        "methods": []
+      },
+      {
+        "role": "sampler",
+        "pid": 23372,
+        "observed_exit": 1,
+        "driver_forced_cleanup": false,
+        "methods": []
+      },
+      {
+        "role": "quit",
+        "pid": 25484,
+        "observed_exit": 0,
+        "driver_forced_cleanup": false,
+        "methods": []
+      },
+      {
+        "role": "taskkill",
+        "pid": 46784,
+        "observed_exit": 0,
+        "driver_forced_cleanup": false,
+        "methods": []
+      }
+    ],
+    "sampler_exit1_expected": "One original fast_soak._kill_tree taskkill targets sampler23372; invoker46784 exits0 and original sampler HANDLE exits1. GUI was not killed. Seeder exits0 after stop.",
+    "driver_rescue_cleanup": false,
+    "direct_handles_empty": true,
+    "sample_rows": 2184,
+    "sample_summary_rows": 252,
+    "sampled_distinct_pids": 869,
+    "recorded_exit_probe_state_counts": {
+      "absent_invalid_parameter": 867,
+      "handle_signaled": 2
+    },
+    "direct_GUI_PID": 64464,
+    "hooked_GUI_PID": 52320,
+    "PID_relation_boundary": "CSV actually records hooked52320 ppid64464, both role GUI; preserve separate identities and original sampled-exit evidence, no fresh PID query.",
+    "sampled_pids_gone": true,
+    "full_descendant_tree_empty": null,
+    "full_tree_boundary": "Does not prove unsampled or detached GUI grandchildren absent; no success default for that claim"
+  },
+  "coverage_limits": [
+    "Six synthetic FakeEngine platforms only, not real platforms/accounts, not four new engines/Sites coverage.",
+    "Real BT is loopback only. Offscreen Qt is not Windows-native tray/visual/frozen-EXE validation.",
+    "No per-platform historical rest/cooldown attribution, no claim every recorded point idle.",
+    "No proof unsampled/detached descendants absent; full tree unknown.",
+    "Does not clear existing GUI/HTTP/BT throughput targets or approve build/install/release."
+  ],
+  "artifacts": {
+    "launcher-result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\launcher-result.json",
+      "bytes": 2323,
+      "sha256": "e14a458d060f851f850a5ec77f4ba259af588f9eadf1f067dca79150afee1429"
+    },
+    "lock-acquire.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\lock-acquire.log",
+      "bytes": 37,
+      "sha256": "4bfc8fc1a7e67e229f206cca2934a7a683b19c34fda0ff7c0cf8b330d8d5e34b"
+    },
+    "lock-release.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\lock-release.log",
+      "bytes": 37,
+      "sha256": "25c1b9c666c523b02bc5e4e8b5a38139cf0f2666a62a0c6b7edb87a5e86e9492"
+    },
+    "source-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\source-before.json",
+      "bytes": 61276,
+      "sha256": "26c04861ea3e47f5091a549b973eacad55ceff567be96511acca290832e07f38"
+    },
+    "source-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\source-after.json",
+      "bytes": 61276,
+      "sha256": "2380d5ad44398cc96809f8caf34930c7508403b6ab249dfe785d78ffe6347058"
+    },
+    "audit/strict-verification.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\strict-verification.json",
+      "bytes": 24262,
+      "sha256": "fffe6801fb9d414a76cfb9ec511e9426a3ff7281469a1e98c916a20bcbab597c"
+    },
+    "audit/lifecycle.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\lifecycle.json",
+      "bytes": 157262,
+      "sha256": "895dbba1c67e525cb29978c595ddb1d01794c96bb7719add93d16d2bd70a255e"
+    },
+    "audit/gui-settings-guard.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\gui-settings-guard.json",
+      "bytes": 2917,
+      "sha256": "fd897331b56115e1e433dada8447416920d7a923f6cd321008839907c3a7f759"
+    },
+    "audit/gui-settings-before.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\gui-settings-before.bin",
+      "bytes": 5667,
+      "sha256": "d90cbf2711f38eafed0bde841d5df7cd28cae4395a964dd4b9366f8a13912a05"
+    },
+    "audit/gui-settings-after.bin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\gui-settings-after.bin",
+      "bytes": 5375,
+      "sha256": "56a6a89eb09beed0de3952d78263cd6c3a9ead36101c0d6e3190e5c8f10ed78e"
+    },
+    "audit/driver.raw.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\driver.raw.log",
+      "bytes": 1636,
+      "sha256": "e3eb80dca74ea59332169168bd403be96f2c960ad1400a227b9fa8b9af69a9e3"
+    },
+    "audit/source-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\source-before.json",
+      "bytes": 179964,
+      "sha256": "12c6e6fd066d8f0a6f9935a3d26e3155d8dabaf321e2bf6fa13a29e44e8bfab4"
+    },
+    "audit/source-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\source-after.json",
+      "bytes": 179964,
+      "sha256": "12c6e6fd066d8f0a6f9935a3d26e3155d8dabaf321e2bf6fa13a29e44e8bfab4"
+    },
+    "audit/copied-source-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\copied-source-before.json",
+      "bytes": 179964,
+      "sha256": "12c6e6fd066d8f0a6f9935a3d26e3155d8dabaf321e2bf6fa13a29e44e8bfab4"
+    },
+    "audit/copied-source-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\copied-source-after.json",
+      "bytes": 179964,
+      "sha256": "12c6e6fd066d8f0a6f9935a3d26e3155d8dabaf321e2bf6fa13a29e44e8bfab4"
+    },
+    "audit/helpers-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\helpers-before.json",
+      "bytes": 837,
+      "sha256": "f5538c80b87d44da25a1f40f6a637b4af7688592c4e40609cd7e604c72b34a19"
+    },
+    "audit/helpers-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\audit\\helpers-after.json",
+      "bytes": 837,
+      "sha256": "f5538c80b87d44da25a1f40f6a637b4af7688592c4e40609cd7e604c72b34a19"
+    },
+    "soak\\gui.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\gui.log",
+      "bytes": 10557,
+      "sha256": "90d512a7891cd1d15da8e547ead05f0fae085e242adce9ae9955f1f63d87fdee"
+    },
+    "soak\\sampler.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\sampler.log",
+      "bytes": 33307,
+      "sha256": "97d4728b15e57ee72e51b6e816e93c5c8a335732ea0df85847d01612352d1799"
+    },
+    "soak\\bt_seed.out": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\bt_seed.out",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "soak\\bt\\seed.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\bt\\seed.log",
+      "bytes": 8706,
+      "sha256": "42d3ad045a8bd7c9eb838df1d96efed9125cf99eaf15baac82255f0ab00433e0"
+    },
+    "soak\\report.md": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\report.md",
+      "bytes": 5923,
+      "sha256": "f7c2bfeed44ceb0adfb841f05418fa103863f76003ddbec68764ee84bf6b0574"
+    },
+    "soak\\soak.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\soak.json",
+      "bytes": 618,
+      "sha256": "c67a322d1b10ea0d2c593c509e4d6e468d18b6dfba995af10d1670b2c35a72ff"
+    },
+    "soak\\verdict.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\verdict.json",
+      "bytes": 3214,
+      "sha256": "aaef819dccebc2e2d1eee2a36ae9508871c3e89b9885a07fffd9406a69ef1560"
+    },
+    "soak\\gui_batches.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\gui_batches.jsonl",
+      "bytes": 62581,
+      "sha256": "3932865604ecd8a4b42e9c5e36cc1eb5023d53bed832662de0b787369d912f87"
+    },
+    "soak\\workers.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\workers.jsonl",
+      "bytes": 63323,
+      "sha256": "4e71afc8a1bcd0c4c3c0ab51a95c65a42302e049ae716375af77b7cfd8646bfd"
+    },
+    "soak\\samples.csv": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\samples.csv",
+      "bytes": 391561,
+      "sha256": "c119123a8b4fec5af37fbb7e5476b1abd090f053eb47da51dadddf5083e88d9e"
+    },
+    "soak\\summary.csv": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\summary.csv",
+      "bytes": 49996,
+      "sha256": "6527ea2b0fd5dd962e82cccb113f747fb1a7f1641193d04940953a2a46113e8c"
+    },
+    "soak\\tracemalloc\\snap_020.pickle": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\tracemalloc\\snap_020.pickle",
+      "bytes": 96248,
+      "sha256": "b86dc1f1e4a0b51c42ea9f729fed4cbdbd408189b029589ea077a26860c1636b"
+    },
+    "soak\\tracemalloc\\snap_101.pickle": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\tracemalloc\\snap_101.pickle",
+      "bytes": 122789,
+      "sha256": "28e1bb428a8a164c3cc07ccdd21bac52640abd38cd80a967357006c4c619acbc"
+    },
+    "soak/appdata/OmniGrab/settings.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\appdata\\OmniGrab\\settings.json",
+      "bytes": 5689,
+      "sha256": "ec36c811c409543f1df201db4d8294f2a8b91050a13edaac2de6a48dc5de031f"
+    },
+    "soak/appdata/OmniGrab/tasks.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\appdata\\OmniGrab\\tasks.json",
+      "bytes": 50149,
+      "sha256": "d1caed4338db429ea1d3a250d77f29dd6b01e19bc8263fe13d1cdb6f0de78205"
+    },
+    "soak/appdata/OmniGrab/tasks_archive.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\appdata\\OmniGrab\\tasks_archive.jsonl",
+      "bytes": 836889,
+      "sha256": "d5264db3b2a3a5e90aa9a2e45c7ec3fba9cbd0ae74c924c5ac167a18abb3366d"
+    },
+    "soak/bt/tracker.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\bt\\tracker.json",
+      "bytes": 56,
+      "sha256": "4aa619892a614c52d4b31da6df2d550f13f5a00c82ffe5315fb4e9f00a507819"
+    },
+    "soak/bt/stop": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\bt\\stop",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "soak/inject/sitecustomize.py": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-perf-final\\soak-audited-01\\soak\\inject\\sitecustomize.py",
+      "bytes": 17005,
+      "sha256": "f398aed4e7e1147de26ae1b8f2a301c74fbc7c2a895c7b0886edc01331da1e56"
+    }
+  }
+}

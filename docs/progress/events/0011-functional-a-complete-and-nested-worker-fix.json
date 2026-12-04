@@ -1,0 +1,23 @@
+{
+  "id": "0011-functional-a-complete-and-nested-worker-fix",
+  "title": "功能A完整结束，修复验证工具的嵌套进程识别",
+  "at": "2026-11-12T15:00:08Z",
+  "status": "0.18候选仍未发布，下一轮冻结前收尾",
+  "summary": "功能A全部6182项完成：6 failed、6108 passed、62 skipped、6 xfailed、7 warnings／350.83秒。六项失败全部属于本轮新增的验证基础设施；不能把它们省略而说全套绿。",
+  "changes": [
+    "证据插件错误地把继承PYTEST_XDIST_WORKER环境变量的子pytest主进程当作实际worker，导致串行诊断被拒、嵌套controller重定向输出及多出native日志。改用xdist实际config.workerinput元数据；不靠清空测试环境掩盖产品识别错误。",
+    "在独立报告与双worker sentinel明确注入gw_inherited_parent环境，要求串行子进程记录为master且不接管原生日志；真正worker仍有固定sink。",
+    "功能A视觉38项均完成，但深色setup/teardown显著慢于毫秒绘制。G2只读定位4个旧测试模块只停线程不释放自己创建的主窗，已授权最小生命周期修复和定向计数对照，尚未记为完成。"
+  ],
+  "validation": [
+    "包装器总时351.672秒、pytest350.83秒、exit1、无外层超时，产品/测试/工具来源前后没有变化，17项锁定依赖未变。",
+    "10个worker collection完全相同，每个6182项；全部6182项有teardown结果，无漏执行。汇总evidence/v018-functional-a-summary.json，原始完整日志/阶段/native文件在Temp/og/v018-release-functional-a。",
+    "原来媒体删除及备份恢复visible/tray/takeover/tray+takeover在本次实际通过。所有产品相关失败未再次出现，但整个发布检查仍失败。",
+    "修复后的证据插件、合成crash、外层runner及真实avutil因果回归：双worker 9 passed／6.16秒，开启真实证据目录与45秒phase限制，没有自动重派。",
+    "0.19三组仅准备输入技术、回执路径和UX验收计划；不改0.18产品/测试/工具，不提前称为实现。"
+  ],
+  "remaining": [
+    "G2完成明确4个旧测试窗体清理与原像素断言对照，冻结后重新运行功能与串行timing并重复完整连绿。",
+    "NoInstall双变体、打包后临时profile启动、性能/浸泡、正式文档与提交仍待执行。"
+  ]
+}

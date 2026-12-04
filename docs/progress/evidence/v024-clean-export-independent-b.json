@@ -1,0 +1,210 @@
+{
+  "schema": 1,
+  "status": "independent_clean_export_normal_entry_fixture19_verified",
+  "source_head": "eca4802778c49386d48422334b01e8ce15d27db3",
+  "archive": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-public-engine-kit-export-b.zip",
+    "bytes": 17882,
+    "sha256": "ecb8da8fa2f89c34b0d44a0f5e06dd6251d509e50e9c15f0c69e05cfd58a5c22",
+    "zip_entries": {
+      "examples/__init__.py": {
+        "bytes": 83,
+        "sha256": "fe7445ef63d6a4bef2fc3ebb588af8734dac1e11b4449b7f2ddf4921efe4edd0",
+        "crc32": "90f91665"
+      },
+      "examples/public_engine_kit/__init__.py": {
+        "bytes": 89,
+        "sha256": "08f8dc75e4be3cdadba38224db15ba9ab370009687354fbb08cc639b6a1ff6ff",
+        "crc32": "627d6a6c"
+      },
+      "examples/public_engine_kit/engine.py": {
+        "bytes": 9346,
+        "sha256": "e3af243a41b16ffb78b0618661628e82c4065006fc6f95c472c03585100a56d8",
+        "crc32": "e46de963"
+      },
+      "examples/public_engine_kit/fixtures/public_item.json": {
+        "bytes": 335,
+        "sha256": "38a4c2b801b1aed89a94c94823558f28aedcb1e0bbcd11c76473de790995822e",
+        "crc32": "a97e3585"
+      },
+      "examples/public_engine_kit/fixtures/private_item.json": {
+        "bytes": 127,
+        "sha256": "b246ba65f4831827f90c39ea7d3e9f3dd318fe0964cfd69ab8449e98abbfb6c9",
+        "crc32": "770a4a9f"
+      },
+      "examples/public_engine_kit/fixtures/one_pixel.png.b64": {
+        "bytes": 94,
+        "sha256": "1e626c8a04002cd5ac1e4ca80deb79da565407b2ccaf6ceff031dde995abac14",
+        "crc32": "20e9407e"
+      },
+      "tests/test_v024_public_engine_kit.py": {
+        "bytes": 8705,
+        "sha256": "ab05192a60ce71a7945ec97e0155d7866ed352f7f5302a115b7754f6862e65be",
+        "crc32": "e4f7c0ea"
+      },
+      "tools/public_engine_kit.py": {
+        "bytes": 11361,
+        "sha256": "36daa40bbee33cdd4c4c1f251e7b73aea928cbef3d033ceb43307fb34f45f76a",
+        "crc32": "b5f86976"
+      },
+      "docs/公开引擎扩展模板.md": {
+        "bytes": 8127,
+        "sha256": "638f5e948ec640a1c75a13b01baf6ffcf063882f815fceb54179fbe2eba32e11",
+        "crc32": "dba3e5df"
+      },
+      "kit-manifest.json": {
+        "bytes": 2098,
+        "sha256": "169ecbccb7796a58c60d140fe6637d7b31c2f2e5b3f72bf559c48d9306d9d5b8",
+        "crc32": "2ec2c544"
+      }
+    },
+    "crc_all_passed": true,
+    "payload9_equal_manifest_clean_source": true
+  },
+  "manifest": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-public-engine-kit-clean-b\\kit-manifest.json",
+    "bytes": 2098,
+    "sha256": "169ecbccb7796a58c60d140fe6637d7b31c2f2e5b3f72bf559c48d9306d9d5b8",
+    "standalone_app": false,
+    "registry_changed": false,
+    "requires_existing_source_development_dependencies": true
+  },
+  "clean_layout_exact10_files_no_missing_helper_assumption": true,
+  "actual_command": [
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+    "-B",
+    "-P",
+    "-X",
+    "utf8",
+    "-m",
+    "pytest",
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-public-engine-kit-clean-b\\tests\\test_v024_public_engine_kit.py",
+    "-c",
+    "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\pytest.ini",
+    "--rootdir",
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-public-engine-kit-clean-b",
+    "--confcutdir",
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-public-engine-kit-clean-b",
+    "-q",
+    "-n0",
+    "-p",
+    "xdist.plugin",
+    "-p",
+    "no:cacheprovider",
+    "--capture=sys",
+    "-p",
+    "tests.conftest",
+    "--og-validation-phase=all",
+    "--og-case-timeout=180",
+    "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kit-clean-export-check-b\\workers"
+  ],
+  "owned_launcher_pid": 46892,
+  "recorded_pytest_master_pid": 2588,
+  "process_scope": "Normal exit0 is the existing launcher result produced by execute waiting its original Popen handle; separate master configure/filename/finish0/unconfigure identity verified from raw events. No fresh PID probe or claim of equal identities/complete descendant-tree sampling.",
+  "launcher_seconds": 4.35999999998603,
+  "pytest_summary_seconds": 4.07,
+  "collected": 19,
+  "passed": 19,
+  "nodeids": [
+    "tests/test_v024_public_engine_kit.py::test_public_single_post_end_to_end[save-1-1]",
+    "tests/test_v024_public_engine_kit.py::test_public_single_post_end_to_end[probe-1-1]",
+    "tests/test_v024_public_engine_kit.py::test_public_single_post_end_to_end[images-off-0-0]",
+    "tests/test_v024_public_engine_kit.py::test_public_single_post_end_to_end[max-zero-0-0]",
+    "tests/test_v024_public_engine_kit.py::test_http_refusals_are_structured_and_never_trigger_a_second_access_method[401-unsupported]",
+    "tests/test_v024_public_engine_kit.py::test_http_refusals_are_structured_and_never_trigger_a_second_access_method[403-unsupported]",
+    "tests/test_v024_public_engine_kit.py::test_http_refusals_are_structured_and_never_trigger_a_second_access_method[404-permanent]",
+    "tests/test_v024_public_engine_kit.py::test_http_refusals_are_structured_and_never_trigger_a_second_access_method[429-rate_limited]",
+    "tests/test_v024_public_engine_kit.py::test_http_refusals_are_structured_and_never_trigger_a_second_access_method[503-transient]",
+    "tests/test_v024_public_engine_kit.py::test_metadata_refusals_leave_no_download_tree[private]",
+    "tests/test_v024_public_engine_kit.py::test_metadata_refusals_leave_no_download_tree[foreign-media]",
+    "tests/test_v024_public_engine_kit.py::test_metadata_refusals_leave_no_download_tree[identity-mismatch]",
+    "tests/test_v024_public_engine_kit.py::test_link_refusal_happens_before_any_request[http://gallery.example/posts/Post-1]",
+    "tests/test_v024_public_engine_kit.py::test_link_refusal_happens_before_any_request[https://gallery.example/private/Post-1]",
+    "tests/test_v024_public_engine_kit.py::test_link_refusal_happens_before_any_request[https://gallery.example.evil.example/posts/Post-1]",
+    "tests/test_v024_public_engine_kit.py::test_link_refusal_happens_before_any_request[https://user:fake@gallery.example/posts/Post-1]",
+    "tests/test_v024_public_engine_kit.py::test_existing_file_uses_real_skip_and_cancellation_starts_no_request",
+    "tests/test_v024_public_engine_kit.py::test_public_example_never_opens_a_supplied_cookie_file",
+    "tests/test_v024_public_engine_kit.py::test_first_media_429_stops_before_requesting_second_media"
+  ],
+  "all_node_phases_reports_order_verified": true,
+  "raw_events": 118,
+  "trace_empty": true,
+  "source_files707_current_raw_equal_before_after": true,
+  "dependencies17_required_recorded_current_installed_equal": true,
+  "source_head_before_after_current_equal": true,
+  "environment_assessment": {
+    "fixed_hook_source_path_checks_preserved": true,
+    "profile_home_appdata_localdata_temp_pytest_plugin_and_proxy_isolation_in_exact_audited_tool": true,
+    "isolated_artifact_root_observed": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kit-clean-export-check-b\\profile\\AppData\\Local\\Temp\\og",
+    "scope": "Environment construction is established by the exact source tool and passing isolation hooks plus owned profile artifacts, not a separately recorded complete child-environment dump."
+  },
+  "original_failed_a_retained": {
+    "result": {
+      "bytes": 1556,
+      "sha256": "ce45e6771e33915c895bfc8a12bffc85c68af4e6bdc8e22889d2431c821eea31"
+    },
+    "log": {
+      "bytes": 101,
+      "sha256": "e2e09278efc21fe9113901dd4131669c632ba5d00bda96d94c1a48b40f2f35b4"
+    },
+    "events": {
+      "bytes": 25918,
+      "sha256": "a267e58a6b66820d80b524bf5984e77fb2ec1db6c546546db4ec5d80c059e019"
+    },
+    "launcher_pid": 19544,
+    "pytest_master_pid": 31352,
+    "pytest_call_passes": 19,
+    "tool_status": "kit_fixture_check_failed",
+    "reason": "Two previous incorrect launcher-PID==pytest-master checks rejected Windows venv redirector identities despite successful pytest; no product test failed."
+  },
+  "minimal_pid_fix": {
+    "old_tool_sha256": "d869379eb4882efd0a3204a0216c3160e4d9af735d0f05500c3d89ab478c2ab4",
+    "new_tool_sha256": "36daa40bbee33cdd4c4c1f251e7b73aea928cbef3d033ceb43307fb34f45f76a",
+    "only_function_ast_changed": "check_kit",
+    "all_other_function_asts_preserved": 6,
+    "removed_guards_only": [
+      "assert paths[0].name == f\"master-{result['pid']}.jsonl\"",
+      "assert events[0]['pid'] == result['pid'] and events[0]['worker'] == 'master'"
+    ],
+    "remaining_old_assert_AST_preserved": 11,
+    "actual_master_positive_int_filename_worker_checks_retained": true,
+    "original_owned_handle_deadline_logic_unchanged": true,
+    "trace_sha_added": true
+  },
+  "raw_files": {
+    "result.json": {
+      "bytes": 1886,
+      "sha256": "4ab45666cd76f05dd054e0534315e04dd5ae31ba1c634654e159304fa9c1249d"
+    },
+    "source-before.json": {
+      "bytes": 77843,
+      "sha256": "764d84c9edf5f0d0bcd5410297aa0e9eb6272f57693eb72d4d731b60c14428ca"
+    },
+    "source-after.json": {
+      "bytes": 77843,
+      "sha256": "d320aaf756ecff0a11ba95df9a072bfeaf0458eb16cbd311e3d5ec402b122990"
+    },
+    "payload.json": {
+      "bytes": 1397,
+      "sha256": "b0217c266a6f51d8e54fa8810e5bc3d243dd45cea0b66daaff25a52978a14b83"
+    },
+    "pytest.log": {
+      "bytes": 101,
+      "sha256": "6d589754e01ec36e2505779f4a96640e1cdd77445cc08b4a32b745f3319e0744"
+    },
+    "workers\\master-2588.jsonl": {
+      "bytes": 25892,
+      "sha256": "f53f1ec910def1b68c64bd87ad044a7c2ab7160163af8c8cba33c454d0e8e8eb"
+    },
+    "workers\\master-2588.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "scope_limits": [
+    "Only unregistered fictional .example contributor kit fixture tests. No whole-application, real platform/account, full-suite or release acceptance.",
+    "whole_application_verified remains false; this result is not a trusted platform support receipt.",
+    "No pytest/product/Qt/build/network rerun or repository modification in this independent review."
+  ],
+  "findings": []
+}

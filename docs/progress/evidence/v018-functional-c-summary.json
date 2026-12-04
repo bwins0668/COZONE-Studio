@@ -1,0 +1,55 @@
+{
+  "selected": 6196,
+  "complete_teardown": 6196,
+  "worker_collections_identical": true,
+  "failed": [
+    {
+      "nodeid": "tests/test_v018_pins.py::test_subscriptions_keep_rows_and_refuse_read_only_mutation",
+      "when": "call"
+    }
+  ],
+  "exits": {
+    "gw0-23892": 0,
+    "gw1-26732": 0,
+    "gw2-61032": 0,
+    "gw3-55400": 0,
+    "gw4-48976": 0,
+    "gw5-54020": 0,
+    "gw6-412": 0,
+    "gw7-15988": 0,
+    "gw8-53444": 1,
+    "gw9-60400": 0,
+    "master-42608": 1
+  },
+  "result": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-validation-phase=functional",
+      "-n",
+      "10",
+      "--max-worker-restart=0",
+      "--durations=20",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-c\\workers",
+      "--og-case-timeout=180",
+      "--dist",
+      "loadgroup"
+    ],
+    "pid": 12544,
+    "deadline_seconds": 1800.0,
+    "seconds": 334.10899999999674,
+    "exit_code": 1,
+    "timed_out": false,
+    "changed_files": [],
+    "dependencies_changed": false
+  },
+  "console_summary": "1 failed, 6127 passed, 62 skipped, 6 xfailed, 6 warnings in 333.69s"
+}

@@ -1,0 +1,12 @@
+{
+  "version": "0.23.0",
+  "status": "versioned_full_installation_files_verified",
+  "directory": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.23.0",
+  "executable": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.23.0\\OmniGrab\\OmniGrab.exe",
+  "files": 171,
+  "source_archive": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.23.0-delivery-20261113\\OmniGrab-win64-v0.23.0.zip",
+  "archive_sha256": "0a78893bff8cd44033a9e4acc6ab29e334c32392f8e11f3627b3a87e3ab7aa8f",
+  "source_commit": "5fd0b8a6916ee61e8a58d923a34921230755051a",
+  "launched": false,
+  "authorization": "User requested the latest version desktop shortcut on 2026-11-13"
+}

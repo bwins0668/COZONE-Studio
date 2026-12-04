@@ -1,0 +1,25 @@
+{
+  "id": "0055-v020-startup-and-bulk-commit-audit",
+  "title": "0.20修复控制启动泄漏、已提交批量结果误报与批准期间竞态",
+  "at": "2026-11-13T01:38:13.906202+00:00",
+  "status": "v020_targeted_audit_progress_full_gates_pending",
+  "summary": "本轮先复现控制线程启动2F、批量提交后5F、旧进度回调1F和弹窗批准竞态2F，再修复；最终分组54P、22P、含旧批量界面的52P。每组保存原始失败、正常收尾及组内源码/依赖/HEAD稳定证据，不合称完整0.20通过。",
+  "changes": [
+    "未开始的控制计划停止即终结为逐项skipped/stopped；Qt worker构造或start失败均释放slot、停止timer并显示未执行。连续64次故障后第65次可正常暂停，不耗尽64项registry。",
+    "批量结果先记不可变受理事实，通知异常仅记日志，不再将成功事务改写为未生效；受控retry的旧进度回调故障也不阻止后续分段及收尾。",
+    "平台user hold写入后读回失败保留已提交结果，对该batch/platform暂时阻拦派发，后台下一轮重读；继续只移除user原因，need_verify等仍保留。持续同一分段错误不再每tick重复通知。",
+    "真实临时MainWindow/BulkDialog覆盖210条X跨分页+A/Pinterest、B/X与普通运行任务的范围、切批后原retry卡与stop token、4/8已提交后停止并暂停A、B保持，以及后台读取期间改变媒体选项。SQLite线程guard覆盖按钮入口，未用GUI读取数据库。",
+    "新retry批准保留原worker token直至批准返回，提交前再核对取消、会话、generation、媒体选项和shutdown。模拟批准期间改变媒体/较后hold的2项反例原失败，修后均不提交旧retry。",
+    "更新0.20简报、控制契约和0.19–0.30路线的当前状态，保原候选评估和未完成范围，避免旧规划页误称尚未实施。"
+  ],
+  "validation": [
+    "evidence/v020-startup-bulk-audit.json验证9轮真实结果、逐节点setup/call/teardown、正常session_finish/unconfigure、空trace及日志SHA。",
+    "startup-green-01 54P/2.80秒；bulk-progress-green-01 22P/2.01秒；bulk-modal-green-01 52P/9.03秒（外层9.422秒），包括旧test_bulk_dialog和v017_g3_gui。",
+    "无新增依赖、真实账号、平台请求、真实用户下载目录或安装变更。三个代理额度仍不可用，root继续审计修复，不宣称新独立代理验证。"
+  ],
+  "remaining": [
+    "进程Popen窗口/错误清理、first-login策略、停止剩余控制、真实四域派发及新卡片文案继续审计。",
+    "补1000×480明暗/DPR1/1.5截图并实际查看；Ruff/兼容pin和完整同源功能/串行门禁、源码归档/full+lite/冻结验收后才交付0.20。",
+    "总目标保持active，0.21–0.30仍未实施，不能将本次定向通过当作完成。"
+  ]
+}

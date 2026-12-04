@@ -1,0 +1,168 @@
+{
+  "schema": 4,
+  "status": "exact_complementary_collection_verified_not_execution",
+  "counts": {
+    "all": 6921,
+    "functional": 6562,
+    "timing": 359
+  },
+  "head_at_collection": "cfafea465fa0f553168803d9c2d09c971c54a9f0",
+  "validation_files": 631,
+  "validation_file_map_sha256": "b9fe07b672d3097702c6404316cc110717e689efaa0f6b272dfe0b159f931a15",
+  "intersection": [],
+  "unselected": [],
+  "duplicates": [],
+  "old_nodes_all_preserved": false,
+  "old_nodes_preserved_via_exact_migrations": true,
+  "old_serial_nodes_unchanged": true,
+  "migration_file": {
+    "path": "docs\\progress\\evidence\\v021-disk-node-migration.json",
+    "sha256": "19b7330d0a31b392544e363a6069d261a3d45e8529db1a5f781e110414795a7e"
+  },
+  "sources": {
+    "all": {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-collection-final1\\all\\workers\\master-50556.jsonl",
+      "sha256": "8b85d580bba998739f898652bfbe0847a1ba7858ce85216629c7329e2b1b341f",
+      "log_sha256": "fe74f4f4d9dd2303cd8e514b002f2eb5c647bfcd8a6ebb4748f7932a1451e3d0"
+    },
+    "functional": {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-collection-final1\\functional\\workers\\master-65832.jsonl",
+      "sha256": "46ffce5436f830d404c5367e175846546d2754c6c57737919b4d81c691e5343a",
+      "log_sha256": "93b83359e399efef6c9f49ffda47f4124fa83bd852ce08859b1f47a02412c2af"
+    },
+    "timing": {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-collection-final1\\timing\\workers\\master-23764.jsonl",
+      "sha256": "62f9dc1be5c0d7c8ca9375e27dcc054a00fece2b411d1d30d02b32336050c3e8",
+      "log_sha256": "fa0d8b350607a831c8e81293098d680992f8b7c4a5a507bfd015a1d167029327"
+    }
+  },
+  "processes": [
+    {
+      "phase": "all",
+      "command": [
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+        "-B",
+        "-X",
+        "utf8",
+        "-m",
+        "pytest",
+        "tests",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--capture=sys",
+        "--og-validation-phase=all",
+        "-n0",
+        "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-collection-final1\\all\\workers",
+        "--og-case-timeout=180"
+      ],
+      "exit_code": 0,
+      "seconds": 3.2820000000065193
+    },
+    {
+      "phase": "functional",
+      "command": [
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+        "-B",
+        "-X",
+        "utf8",
+        "-m",
+        "pytest",
+        "tests",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--capture=sys",
+        "--og-validation-phase=functional",
+        "-n0",
+        "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-collection-final1\\functional\\workers",
+        "--og-case-timeout=180"
+      ],
+      "exit_code": 0,
+      "seconds": 3.172000000005937
+    },
+    {
+      "phase": "timing",
+      "command": [
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+        "-B",
+        "-X",
+        "utf8",
+        "-m",
+        "pytest",
+        "tests",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--capture=sys",
+        "--og-validation-phase=timing",
+        "-n0",
+        "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-collection-final1\\timing\\workers",
+        "--og-case-timeout=180"
+      ],
+      "exit_code": 0,
+      "seconds": 3.1560000000026776
+    }
+  ],
+  "raw_collection": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-collection-final1\\verified.json",
+    "sha256": "2b24b4beaf700d1bee8d1052b2c86b2a77a49084cefb42dbf2220ab906676384"
+  },
+  "new_nodes": {
+    "all": 111,
+    "functional": 56,
+    "timing": 55
+  },
+  "migration_negatives": {
+    "status": "seven_invalid_migrations_rejected_before_collection",
+    "vectors": [
+      {
+        "name": "missing-case",
+        "exit_code": 1,
+        "pytest_not_started": true,
+        "log_sha256": "19add338c9eede434e22335f9e88a5f035a8e8e778623948116567c1ef5d7c00"
+      },
+      {
+        "name": "duplicate-target",
+        "exit_code": 1,
+        "pytest_not_started": true,
+        "log_sha256": "696b9b3860719171d21b032f14b0487410b6d8d6645e34be4842445b4993c2fe"
+      },
+      {
+        "name": "different-finding",
+        "exit_code": 1,
+        "pytest_not_started": true,
+        "log_sha256": "19add338c9eede434e22335f9e88a5f035a8e8e778623948116567c1ef5d7c00"
+      },
+      {
+        "name": "changed-original-tuple",
+        "exit_code": 1,
+        "pytest_not_started": true,
+        "log_sha256": "622ddf1a9a959f94681e1d35a8c813eafa566cdae1d7516d6990f8917f552d1f"
+      },
+      {
+        "name": "changed-candidate-module",
+        "exit_code": 1,
+        "pytest_not_started": true,
+        "log_sha256": "8f78e47600eee83274dacc95f1b4254c394fb14bd0796e8a667076271d06cf87"
+      },
+      {
+        "name": "changed-original-module",
+        "exit_code": 1,
+        "pytest_not_started": true,
+        "log_sha256": "3ed65cd68e69fbc2e150ce5c3939885370710ec4aa28bd03517382d834581c00"
+      },
+      {
+        "name": "unrelated-node",
+        "exit_code": 1,
+        "pytest_not_started": true,
+        "log_sha256": "0b9d80cea8e24f749ba9cf54157c46059acdaf57978e78a6bfe949de4184c572"
+      }
+    ],
+    "collector_sha256": "386cf5c032cc2cebd6cfa8df306de0205607bbf58fb94b8cfa457489b65ff253",
+    "verifier_sha256": "4c9549a483761551717211affe37e101772d99fc241474f8fb109061e6507e48"
+  }
+}

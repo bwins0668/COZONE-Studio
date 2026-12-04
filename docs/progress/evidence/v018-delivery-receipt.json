@@ -1,0 +1,143 @@
+{
+  "status": "passed",
+  "commit": "15e686db364319b1b6383dc3fe6941a7288007e0",
+  "dist_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a",
+  "deployment_requested": true,
+  "app_started": false,
+  "run_key_touched": false,
+  "recursive_delete": false,
+  "packages_installed": false,
+  "recovery": "Only finish root-created B staged link; installation files read/hashed, never overwritten",
+  "original_failed_result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-deliver-15e686d-b\\result.json",
+  "original_failed_result_sha256": "17ae7d7bd5f27b863a864eca58e4c8258fc5c982ed448f58f87a2b8f91975894",
+  "acceptance": {
+    "commit": "15e686db364319b1b6383dc3fe6941a7288007e0",
+    "source": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-clean-20261113-c\\src",
+    "source_files": 952,
+    "source_snapshots_equal": true,
+    "products_snapshots_equal": true,
+    "dependency_versions": {
+      "gallery-dl": {
+        "required": "1.32.18",
+        "installed": "1.32.18"
+      },
+      "yt-dlp": {
+        "required": "2026.10.26",
+        "installed": "2026.10.26"
+      },
+      "requests": {
+        "required": "2.34.2",
+        "installed": "2.34.2"
+      },
+      "urllib3": {
+        "required": "2.8.0",
+        "installed": "2.8.0"
+      },
+      "certifi": {
+        "required": "2026.10.23",
+        "installed": "2026.10.23"
+      },
+      "charset-normalizer": {
+        "required": "3.5.2",
+        "installed": "3.5.2"
+      },
+      "idna": {
+        "required": "3.20",
+        "installed": "3.20"
+      },
+      "pyside6": {
+        "required": "6.12.0",
+        "installed": "6.12.0"
+      },
+      "pyside6-essentials": {
+        "required": "6.12.0",
+        "installed": "6.12.0"
+      },
+      "pyside6-addons": {
+        "required": "6.12.0",
+        "installed": "6.12.0"
+      },
+      "shiboken6": {
+        "required": "6.12.0",
+        "installed": "6.12.0"
+      },
+      "imageio-ffmpeg": {
+        "required": "0.7.0",
+        "installed": "0.7.0"
+      },
+      "pyinstaller": {
+        "required": "6.22.3",
+        "installed": "6.22.3"
+      },
+      "pyinstaller-hooks-contrib": {
+        "required": "2026.9",
+        "installed": "2026.9"
+      },
+      "deno": {
+        "required": "2.9.8",
+        "installed": "2.9.8"
+      },
+      "yt-dlp-ejs": {
+        "required": "0.8.0",
+        "installed": "0.8.0"
+      },
+      "libtorrent": {
+        "required": "2.0.15",
+        "installed": "2.0.15"
+      }
+    },
+    "physical_metadata_scope": "frozen before/after only; pre-build snapshot establishes versions, not metadata bytes",
+    "archive_manifest_sha256": "e2c3d802120262b0c4a892bcc81562f94782e32946a2674cd698e7baea6a00f0",
+    "dependency_version_snapshot_sha256": "bb119af41fa8b33174e41fcd1b3fc2e4b995a2db593dd9c5152d6aac482cf744"
+  },
+  "zips": {
+    "full": {
+      "zip": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\release\\OmniGrab-win64-v0.18.0.zip",
+      "zip_sha256": "93842893949e02ef90a35c54497a6ce2c156fe78301622e3d4d01925b56773ad",
+      "file_count": 171
+    },
+    "lite": {
+      "zip": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\release\\OmniGrab-win64-lite-v0.18.0.zip",
+      "zip_sha256": "d0adb36c08ff65aa2c56d2c9368845928fd566497cb802abc6af55ed39ae169d",
+      "file_count": 137
+    }
+  },
+  "deployment": {
+    "install_dir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.18.0",
+    "exe": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.18.0\\OmniGrab\\OmniGrab.exe",
+    "exe_sha256": "4f6992baea3f5cc4914e0e4370412d8a86296c2ae3ee714c75b80f64e1687d95",
+    "file_count": 171,
+    "bytes": 569999140,
+    "tree_manifest_sha256": "d46aa7a5528e65f0d0d14ca36cd42f93e0d8abc8ed8b655088dcebad8aba0517",
+    "shortcut": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab v0.18.0.lnk",
+    "shortcut_sha256": "86c6480ce2982726718795e18ec39029ec4366c34ed2d04d704eea3879f03e36",
+    "shortcut_readback": {
+      "icon": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.18.0\\OmniGrab\\OmniGrab.exe,0",
+      "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.18.0\\OmniGrab\\OmniGrab.exe",
+      "working_directory": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.18.0\\OmniGrab"
+    },
+    "shortcut_readback_process": {
+      "command": [
+        "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        "CgAkAEUAcgByAG8AcgBBAGMAdABpAG8AbgBQAHIAZQBmAGUAcgBlAG4AYwBlACAAPQAgACcAUwB0AG8AcAAnAAoAWwBDAG8AbgBzAG8AbABlAF0AOgA6AE8AdQB0AHAAdQB0AEUAbgBjAG8AZABpAG4AZwAgAD0AIABOAGUAdwAtAE8AYgBqAGUAYwB0ACAAUwB5AHMAdABlAG0ALgBUAGUAeAB0AC4AVQBUAEYAOABFAG4AYwBvAGQAaQBuAGcAKAAkAGYAYQBsAHMAZQApAAoAJABzAGgAZQBsAGwAIAA9ACAATgBlAHcALQBPAGIAagBlAGMAdAAgAC0AQwBvAG0ATwBiAGoAZQBjAHQAIABXAFMAYwByAGkAcAB0AC4AUwBoAGUAbABsAAoAJABsAGkAbgBrACAAPQAgACQAcwBoAGUAbABsAC4AQwByAGUAYQB0AGUAUwBoAG8AcgB0AGMAdQB0ACgAJABlAG4AdgA6AE8ARwBfAFIARQBBAEQAXwBMAEkATgBLACkACgBAAHsAdABhAHIAZwBlAHQAPQAkAGwAaQBuAGsALgBUAGEAcgBnAGUAdABQAGEAdABoADsAdwBvAHIAawBpAG4AZwBfAGQAaQByAGUAYwB0AG8AcgB5AD0AJABsAGkAbgBrAC4AVwBvAHIAawBpAG4AZwBEAGkAcgBlAGMAdABvAHIAeQA7AGkAYwBvAG4APQAkAGwAaQBuAGsALgBJAGMAbwBuAEwAbwBjAGEAdABpAG8AbgB9AHwAQwBvAG4AdgBlAHIAdABUAG8ALQBKAHMAbwBuACAALQBDAG8AbQBwAHIAZQBzAHMACgA="
+      ],
+      "cwd": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-deliver-15e686d-c",
+      "timeout": 30,
+      "binary_log": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-deliver-15e686d-c\\final-link-readback.raw.log",
+      "pid": 5032,
+      "exit": 0,
+      "seconds": 0.23399999999674037,
+      "observed_exit": 0,
+      "log_sha256": "cf90d930510458b3467d89093e77254c528231530ace72fed5dbf9f15d93f598"
+    },
+    "app_started": false,
+    "existing_files_overwritten": false
+  }
+}

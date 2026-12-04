@@ -1,0 +1,158 @@
+{
+  "status": "targeted_whole_attempt_probe_guard_and_legacy_byte_contracts_passed_new_freeze_pending",
+  "rounds": {
+    "v021-attempt-dry-run-red-01": {
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_result_events.py::test_result_mode_follows_actual_sent_options_even_when_current_options_change_after_feed",
+          "tests/test_v021_result_e2e.py::test_actual_whole_task_dry_run_skip_events_do_not_become_download_history",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-attempt-dry-run-red-01\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 59924,
+        "exit_code": 1,
+        "seconds": 3.812999999994645,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "counts": {
+        "passed": 1,
+        "failed": 4
+      },
+      "nodes": [
+        "tests/test_v021_result_events.py::test_result_mode_follows_actual_sent_options_even_when_current_options_change_after_feed[False-file]",
+        "tests/test_v021_result_events.py::test_result_mode_follows_actual_sent_options_even_when_current_options_change_after_feed[True-file]",
+        "tests/test_v021_result_events.py::test_result_mode_follows_actual_sent_options_even_when_current_options_change_after_feed[True-folder]",
+        "tests/test_v021_result_e2e.py::test_actual_whole_task_dry_run_skip_events_do_not_become_download_history[existing-and-deleted]",
+        "tests/test_v021_result_e2e.py::test_actual_whole_task_dry_run_skip_events_do_not_become_download_history[size-cap]"
+      ],
+      "sha256": {
+        "pytest.log": "b2e393ee809dfcc8ca5d6126066b8f44a6c83550206e56724ff872d5c52c2667",
+        "result.json": "8d9f2bf579bb52f00565d80eca489e5ba7f1d976136ac1aaa9252f13037eabac",
+        "source-after.json": "31e533239f2df5e6f4c333c0fe0c73e9a2187d39ad3a5db16660abc27bfb4950",
+        "source-before.json": "b776f18bcada38a8ada1e52a3609fbfa312098f39bc45f63fc053ad3adb9ea9a",
+        "workers\\master-34520.jsonl": "41ef792c8345230d49f0459300880bc77c7edc2cb84f52aee85440d06c94a058",
+        "workers\\master-34520.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    "v021-dry-mode-and-pins-green-01": {
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_result_events.py",
+          "tests/test_v021_result_e2e.py",
+          "tests/test_v021_result_rename_ui.py",
+          "tests/test_v021_skip_protocol.py",
+          "tests/test_v021_result_history.py",
+          "tests/test_v018_pins.py::test_unmodified_paths_are_byte_identical",
+          "tests/test_v016_pins.py::test_x_and_tiktok_through_gallery_dl_are_v015s",
+          "tests/test_gui_v014_tasks.py::test_a_paused_torrent_keeps_size_and_share_after_a_restart",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-dry-mode-and-pins-green-01\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 55104,
+        "exit_code": 0,
+        "seconds": 17.265999999988708,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "counts": {
+        "passed": 43
+      },
+      "nodes": [
+        "tests/test_v021_result_events.py::test_result_mode_follows_actual_sent_options_even_when_current_options_change_after_feed[False-file]",
+        "tests/test_v021_result_events.py::test_result_mode_follows_actual_sent_options_even_when_current_options_change_after_feed[True-file]",
+        "tests/test_v021_result_events.py::test_result_mode_follows_actual_sent_options_even_when_current_options_change_after_feed[True-folder]",
+        "tests/test_v021_result_events.py::test_real_file_events_survive_a_changed_output_root_and_state_roundtrip",
+        "tests/test_v021_result_events.py::test_late_real_file_event_cannot_be_adopted_by_changed_task_identity[replacement]",
+        "tests/test_v021_result_events.py::test_late_real_file_event_cannot_be_adopted_by_changed_task_identity[membership]",
+        "tests/test_v021_result_events.py::test_late_real_file_event_cannot_be_adopted_by_changed_task_identity[spec]",
+        "tests/test_v021_result_events.py::test_late_real_file_event_cannot_be_adopted_by_changed_task_identity[epoch]",
+        "tests/test_v021_result_events.py::test_late_real_file_event_cannot_be_adopted_by_changed_task_identity[intent]",
+        "tests/test_v021_result_events.py::test_late_real_file_event_cannot_be_adopted_by_changed_task_identity[url]",
+        "tests/test_v021_result_events.py::test_planned_files_and_bt_reported_directories_are_not_saved_file_proof[dry_run]",
+        "tests/test_v021_result_events.py::test_planned_files_and_bt_reported_directories_are_not_saved_file_proof[bt_folder]",
+        "tests/test_v021_result_e2e.py::test_real_two_board_download_restores_exact_results_after_settings_change_and_missing_file",
+        "tests/test_v021_result_e2e.py::test_real_download_library_rename_preserves_tags_and_updates_only_confirmed_result",
+        "tests/test_v021_result_e2e.py::test_actual_gallery_skips_distinguish_present_file_from_honoured_deletion_record",
+        "tests/test_v021_result_e2e.py::test_actual_same_title_same_day_pins_keep_distinct_id_paths_and_original_bytes",
+        "tests/test_v021_result_e2e.py::test_real_gallery_download_beyond_260_character_path_is_checkable_without_truncation",
+        "tests/test_v021_result_e2e.py::test_real_emoji_path_below_260_codepoints_but_above_260_utf16_units_is_checkable",
+        "tests/test_v021_result_e2e.py::test_actual_whole_task_dry_run_skip_events_do_not_become_download_history[existing-and-deleted]",
+        "tests/test_v021_result_e2e.py::test_actual_whole_task_dry_run_skip_events_do_not_become_download_history[size-cap]",
+        "tests/test_v021_result_rename_ui.py::test_refused_or_rolled_back_library_rename_preserves_record_and_file[conflict]",
+        "tests/test_v021_result_rename_ui.py::test_refused_or_rolled_back_library_rename_preserves_record_and_file[running]",
+        "tests/test_v021_result_rename_ui.py::test_refused_or_rolled_back_library_rename_preserves_record_and_file[disk_error]",
+        "tests/test_v021_result_rename_ui.py::test_refused_or_rolled_back_library_rename_preserves_record_and_file[index_rollback]",
+        "tests/test_v021_result_rename_ui.py::test_refused_or_rolled_back_library_rename_preserves_record_and_file[capture_error]",
+        "tests/test_v021_result_rename_ui.py::test_idle_successful_rename_is_saved_on_the_ordinary_tick_without_exit_or_force",
+        "tests/test_v021_skip_protocol.py::test_skip_explanation_keeps_legacy_message_and_side_scope[False]",
+        "tests/test_v021_skip_protocol.py::test_skip_explanation_keeps_legacy_message_and_side_scope[True]",
+        "tests/test_v021_skip_protocol.py::test_old_three_argument_adapter_keeps_the_same_message",
+        "tests/test_v021_skip_protocol.py::test_plain_legacy_file_call_adds_no_optional_explanation",
+        "tests/test_v021_result_history.py::test_optional_result_history_roundtrips_existing_task_data",
+        "tests/test_v021_result_history.py::test_many_unicode_events_keep_recent_facts_with_an_explicit_coverage_bound",
+        "tests/test_v021_result_history.py::test_invalid_event_cannot_push_an_exactly_full_history_past_its_byte_budget",
+        "tests/test_v021_result_history.py::test_corrupt_result_timestamp_keeps_the_task_loadable_and_marks_coverage_unknown",
+        "tests/test_v021_result_history.py::test_queue_snapshot_caps_result_payloads_and_preserves_live_history_and_task_order",
+        "tests/test_v021_result_history.py::test_exhausted_persistence_budget_does_not_serialize_retained_paths",
+        "tests/test_v018_pins.py::test_unmodified_paths_are_byte_identical[gdl_hints-data0]",
+        "tests/test_v018_pins.py::test_unmodified_paths_are_byte_identical[gdl_x_tt-data1]",
+        "tests/test_v018_pins.py::test_unmodified_paths_are_byte_identical[ig_429-data2]",
+        "tests/test_v018_pins.py::test_unmodified_paths_are_byte_identical[progress-data3]",
+        "tests/test_v018_pins.py::test_unmodified_paths_are_byte_identical[notices-data4]",
+        "tests/test_v016_pins.py::test_x_and_tiktok_through_gallery_dl_are_v015s",
+        "tests/test_gui_v014_tasks.py::test_a_paused_torrent_keeps_size_and_share_after_a_restart"
+      ],
+      "sha256": {
+        "pytest.log": "40b2e410dd6912eef7cd3216cfbb139e81e2e1c886d8b22306c40656d94959b6",
+        "result.json": "9685cfc139efb12e8124eb778edf37d4c9dbd8f84acbf3d6e607aae470879988",
+        "source-after.json": "a6b212bbbebebd32954016efdab01b83564908dd5653d315c1ae33c474b24518",
+        "source-before.json": "48980b385b3ddcbca3d3366588bf51ff2374acb8548a93ed887a79d68ba8b18a",
+        "workers\\master-56240.jsonl": "f0e1735d6527570c696c0257693285267edab01aa06fcc0b3b88421baaee5dbb",
+        "workers\\master-56240.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  },
+  "functional_b": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-functional-b-audit.json",
+    "sha256": "ab5ffe1a66fa34a18bf17ae87384330118f43b3e0cb9aa4f09287b61b55f4075",
+    "summary": "3 failed, 6499 passed, 62 skipped, 2 xfailed, 19 warnings in 218.27s (0:03:38)"
+  },
+  "old_assertion_files_unchanged": {
+    "tests/test_v018_pins.py": "866cbad7b6d67d5c55819849569f956c437393ffb2cc57db166913777de549ee",
+    "tests/test_v016_pins.py": "db36498606ea6ae5a11e6a959639929009b5b4294d28f30243057ed62fcf7ee4",
+    "tests/test_gui_v014_tasks.py": "56fab96544d5bda6a3cb225fdbab532fdc47b0093ebd40f9bf90429b088509b6"
+  },
+  "independent_readonly_postfix_review": {
+    "agent": "/root/architecture",
+    "scope": "49aea83 plus final working candidate",
+    "new_confirmed_findings": 0,
+    "ran_tests": false
+  }
+}

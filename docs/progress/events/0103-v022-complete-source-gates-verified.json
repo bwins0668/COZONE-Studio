@@ -1,0 +1,25 @@
+{
+  "id": "0103-v022-complete-source-gates-verified",
+  "title": "0.22最终普通同源7173门禁与严格联合通过，进入doc-only源码归档和双变体验收",
+  "at": "2026-11-13T09:19:03.237357+00:00",
+  "status": "v022_complete_source_gates_passed_portable_release_pending",
+  "summary": "d965d6c最终F-c/T-b真实正常通过，7173=7108P63skip2既有TAIL，656文件17依赖一致，12进程逐节点原始记录与严格联合校验通过。历史T-a失败和独立fixture修复仍分开披露，不追认原因。源码已验收，便携包尚未交付。",
+  "changes": [
+    "精确复制联合原件至docs/progress/evidence/v022-complete-source-gates.json，SHA8051dfb3746dff6ab9a5422d9c3b4c0b6aee3f5d368beb71c7d234628be74032；另保存collection及BT诊断来源摘要。",
+    "README、变更笔记和路线状态改为真实源码已验收，包名使用0.22且交付/构建状态以清单为准；不提前说便携包完成。doc-only提交后才归档，所有656验证文件保持不变。",
+    "安全组准备外部0.22 release generator，真实模板仍pin旧0.20 checker，动态读取已过7173/656与将实际产生的archive pin；原80helper/ZIP/源/tag/分离verify-deliver守卫保持，当前只准备不算交付。"
+  ],
+  "validation": [
+    "functional-c：6612P62skip2TAIL21warnings247.62s（outer248.125），11进程正常终结、emptytrace、old skip exact。",
+    "timing-b：496P1skip6676deselected4warnings1005.43s（outer1005.875），master正常终结、emptytrace；标准T7call13.980s通过，无额外observer。仅PYTEST_ADDOPTS --showlocals加失败报告，所有路线/60s原oracle/180s逐例/1800s整阶段保持。",
+    "Root真正运行已冻结verifier145532e2f90219b93587b40488be5b12dda24f0ca14bcf05d5b00b372b9fae4a，exit0/status both_complete_frozen_phases_verified，joint SHA8051df...4032。",
+    "安全组独立读回并重构collector/F/T全部原件SHA、阶段、12进程、正常结束和联合字段，当前656验证源码map8c51d1653d481581ba8b4a3e024a40c4f7819af157dcbaaa05f448a7d33db63d、HEADd965d6c、17deps精确同；旧63skip和2TAIL原样。",
+    "最终4张light/dark×420/720×480 offscreen DPR1图架构组实际查看，主要按钮/提示完整、表格/长详情滚动可用；不外推native desktop/150%/读屏器。"
+  ],
+  "remaining": [
+    "生成只含README/docs差异的干净归档源commit，实际snapshot/archive/独立Gitblob与参数边界向量核验；不修改验证源码或依赖。",
+    "full/lite真实构建、各selfcheck+GUI与原17frozen/10旧helper/28metadata/42reveal协议，再逐ZIP所有entryCRC+SHA/size/源来源、精确tag后本地交付。",
+    "历史T-a一次metadata超时仍具体原因未知，已修复的独立fixture缺陷不作其因果；既有TAIL/舍入/吞吐/RSS/原生界面与真实平台限制保持。",
+    "交付后bundle与完整断点保存再实施.23只读准备，自动推进至.30，原用户数据/账号/安装/注册表/推送限制保持。"
+  ]
+}

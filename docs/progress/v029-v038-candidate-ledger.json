@@ -1,0 +1,438 @@
+{
+  "schema": "omnigrab.forward-work-ledger.v1",
+  "updated_at": "2026-11-15T08:03:49.849833+09:00",
+  "objective": "User event0152: complete real usable downloads, direct context actions without manual parsing, previews, clear UI, evidence-based removal of obsolete modules, all-current tests and audits; formally deliver v0.38.0. Continue after each intermediate release.",
+  "root_frozen_source": "daf3dd79fa96d9b58a212d80e363f2b908e3f421",
+  "root_version": "0.28.1",
+  "no_real_accounts_or_daily_data": true,
+  "version_feature_assignment_may_follow_dependencies": true,
+  "baseline_release": {
+    "build_receipt": "v0281-build-final-d-patch-build-evidence/patch-build.json",
+    "source_summary": "v0281-validation-tooling/final-source-validation-summary-daf3.json",
+    "actual_unique_source_cases": 3913,
+    "source_case_heads": [
+      "d67531d16672f1d75eed1b45c3871341e34e6bce",
+      "79c9a594bf1626a010644937f9040a2948c2d0bc",
+      "7c62b26b3303b90d44154d85b5d3e9f04b31ce64",
+      "db922cef7f35b9a54788cb7bd0d0a3d6197e571f",
+      "3bb13d05490bcc79fb3f26d1f08e2aa1fa22b81c",
+      "daf3dd79fa96d9b58a212d80e363f2b908e3f421"
+    ],
+    "public_music_main": "v0281-final-public-music-c/result.json",
+    "public_ebook_main": "v0281-final-public-ebooks-d/result.json",
+    "compiled19": "v0281-frozen-final-d/result.json",
+    "compiled32": "v0281-compiled-resource-final-d/result.json",
+    "desktop_placement_checkpoint": "actual_D_placement_and_independent_readback_passed_CP_not_run_yet",
+    "actual_delivery_head_cases": 114,
+    "compiled_physical_readback": "v0281-compiled-resource-final-verify-d/result.json",
+    "acceptance": "v0281-acceptance-final-d.json",
+    "global_safety": "v0281-intake/final-root-D-safety-closure-daf3dd79.json",
+    "version_delivery_status": "D actual local delivery, two COM shortcuts and portable four files verified; postdocs checkpoint pending actual external authority",
+    "candidate_history": "A/B/C not placed; D accepted and placed. A ACK race; B query-identity error; C reader mismatch incomplete; D title privacy and stable README. Original evidence preserved.",
+    "actual_placement": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-placement-final-d\\placement-result.json",
+        "bytes": 11679,
+        "sha256": "dd6807c297e39b3463974b5be4fa99cff478dfac23b54b16d81ddabd61e1e63d"
+      },
+      "archived": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\338c35951fba\\08fb4f9c42fc81f0da18\\placement-result.json",
+        "bytes": 11679,
+        "sha256": "dd6807c297e39b3463974b5be4fa99cff478dfac23b54b16d81ddabd61e1e63d",
+        "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/338c35951fba/08fb4f9c42fc81f0da18/placement-result.json",
+        "archive_relative": "g/338c35951fba/08fb4f9c42fc81f0da18/placement-result.json"
+      }
+    },
+    "actual_independent_readback": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-placement-readback-final-d\\result.json",
+        "bytes": 20959,
+        "sha256": "7dabb4c8ae756cc1297ae68ac722c6347d3e3e48b3975c118b44cc652fca7454"
+      },
+      "archived": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\73223d1e92ce\\c1b7a1b0df9d8086a02b\\result.json",
+        "bytes": 20959,
+        "sha256": "7dabb4c8ae756cc1297ae68ac722c6347d3e3e48b3975c118b44cc652fca7454",
+        "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/73223d1e92ce/c1b7a1b0df9d8086a02b/result.json",
+        "archive_relative": "g/73223d1e92ce/c1b7a1b0df9d8086a02b/result.json"
+      }
+    },
+    "actual_portable": {
+      "directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 便携测试包\\v0.28.1",
+      "files": {
+        "OmniGrab-win64-v0.28.1.zip": {
+          "bytes": 259580882,
+          "sha256": "4368911307bf63813d0943cc588990fa13021f4137c4e488470f7fe53bfd6ae3"
+        },
+        "OmniGrab-native-sources-v0.26.0.zip": {
+          "bytes": 336198773,
+          "sha256": "f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b"
+        },
+        "测试说明.txt": {
+          "bytes": 3521,
+          "sha256": "6993f95beb8ed540d4c565a193fca05ce9fd97b7e63a66cf09193cb7b326604c"
+        },
+        "SHA256SUMS.txt": {
+          "bytes": 278,
+          "sha256": "843e63c58e042fca6389f3c150a5d30b9f66f1d9cefda9a18565a9bb191bc551"
+        }
+      }
+    },
+    "actual_shortcuts": {
+      "versioned": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab v0.28.1.lnk",
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.1\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.1\\OmniGrab\\OmniGrab.exe",
+        "pin": {
+          "bytes": 1516,
+          "sha256": "6c1c5733e7966949da2baa0ae31c557a2bb742f05ce7e7c620773a329858fbf7"
+        }
+      },
+      "latest": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 最新版.lnk",
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.1\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.1\\OmniGrab\\OmniGrab.exe",
+        "pin": {
+          "bytes": 1516,
+          "sha256": "6c1c5733e7966949da2baa0ae31c557a2bb742f05ce7e7c620773a329858fbf7"
+        }
+      }
+    },
+    "actual_evidence_archive": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-evidence-delivery-final-d.json",
+        "bytes": 2801,
+        "sha256": "ca94f9fe546c8e2fbd655a3f79343468a35322e173b3b3cae28a0cf5a4d84fa2"
+      },
+      "archived": null
+    },
+    "source_tag": {
+      "name": "v0.28.1",
+      "object": "36bd1df69b9298ec6e4d0fa29fdd062411442d24",
+      "target": "daf3dd79fa96d9b58a212d80e363f2b908e3f421",
+      "annotated": true
+    },
+    "recovery_authority": {
+      "status_at_this_postdocs": "not_run_requires_actual_postdocs_commit",
+      "directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.28.1",
+      "completion_receipt": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.28.1-完成回执.json",
+      "independent_receipt": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.28.1-独立核验回执.json",
+      "source_tag": "v0.28.1",
+      "source_head": "daf3dd79fa96d9b58a212d80e363f2b908e3f421",
+      "postdocs_HEAD": "actual external completion receipt records the postdocs commit; no predicted self hash",
+      "requirements": "11 canonical artifacts; all refs and managed worktree HEADs; fresh short mirror/work clones; fsck; tracked Gitblob/EOL; all ZIP CRC; durable copy and independent readback",
+      "short_work_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\c281a\\w",
+      "matching_actual_external_receipt_overrides_frozen_pending_state": true,
+      "do_not_repeat_completed_delivery_after_matching_receipt": true,
+      "preserve_this_version_artifacts_then_continue_new_v029_v038_rounds": true
+    }
+  },
+  "future_deliverables": [
+    {
+      "intended_version": "0.29.0",
+      "owner": "/root/v029_direct_download",
+      "state": "source_candidate_ready_not_root_merged",
+      "receipt": "v029-intake/direct-download-owner-result.json",
+      "scope": "music and ebooks real context menu automatic detail/best option/single Main confirmation/standard CLI",
+      "component_results": "109P music,81P ebooks,2P actual Main; separate original heads, not one summed root run"
+    },
+    {
+      "intended_version": "0.30.0",
+      "owner": "/root/v030_content_preview",
+      "state": "source_candidates_ready_frozen_integration_pending",
+      "scope": "243P preview core;321P library/native integration;23P Main quit with12 natural GUI children; separate actual heads. Need final full/lite frozen preview/quit.",
+      "integration_owner": "/root/v030_preview_integration",
+      "integration_scope": "library_previews.py/library_dialog.py real rows, mixed file actions, pending native ownership; Main quit gate still necessary",
+      "packaging_scope": "QtPdf already installed but two spec exclusions need narrow removal; real DLL+licenses/source attachment required; original .26 attachment only Mihomo/Go",
+      "receipt": "v030-preview-intake/preview-owner-result.json",
+      "integration_receipt": "v0281-intake/v030-library-preview-integration-owner-result.json",
+      "shutdown_receipt": "v030-preview-shutdown-intake/owner-result.json",
+      "packaging_source_original": "c80f6a512e4f78586e6054cdfa20d918ebf0e894",
+      "native_sources_prepare": "v030-native-source-package-preparation.json"
+    },
+    {
+      "intended_version": "0.31.0",
+      "owner": "/root/v031_product_flow_audit",
+      "state": "five_source_candidates_ready_not_root_merged",
+      "receipts": [
+        "v031-audit/toolbar-owner-result.json",
+        "v031-audit/collection-library-route-owner-result.json"
+      ],
+      "scope": "toolbar 12 to6, tools/native badge/scoped menus23P; collection library scope route4RED to28P; future workspace title/source wording/720 no character wrap; metadata hook pending consumer",
+      "receipt": "v031-audit/owner-result.json"
+    },
+    {
+      "intended_version": "0.32.0",
+      "owner": "/root/v032_capabilities_cleanup",
+      "state": "pure groups ready; dead GUI367P combined final review; group database consumer pending",
+      "receipt": "v032-capabilities-audit/final-source-scope-owner-result.json",
+      "scope": "pure caption metadata75P; dead resource_bt native body to refusal48P; historical maintenance text; future precise old widget extraction/removal and explicit TXT document indexing needed",
+      "dependencies": "caption consumer from v035 heap + v031 on_file_saved; never overwrite existing sidecar or stable provider identity",
+      "phase2_receipt": "v032-legacy-gui-cleanup/phase2-owner-source-green.json"
+    },
+    {
+      "intended_version": "0.33.0",
+      "owner": "/root/v0281_authorized_connection",
+      "state": "source_candidates_ready_not_root_merged",
+      "manager_receipt": "v0281-intake/v033-connection-session-source-switch-owner-result.json",
+      "page_receipt": "v033-intake/page-connection-show-owner-result.json",
+      "scope": "102P Main same head plus true one-login No/Yes/Yes two-file CLI C1P; remember base ACK/query/title fixes must remain when integrating future own leaves",
+      "Main_owner": "/root/v028_main_integration",
+      "Main_receipt": "v0281-intake/v033-main-session-owner-result.json"
+    },
+    {
+      "intended_version": "0.34.0",
+      "owner": "/root/v034_capture_direct_flow",
+      "state": "source_candidate_ready_not_root_merged",
+      "receipt": "v034-intake/v034-capture-direct-owner-result.json",
+      "scope": "right-click media candidate save and platform direct Scheduler admission,109P integrated; exact worker wrapper fixture seam declared; not public Tencent proof"
+    },
+    {
+      "intended_version": "0.35.0",
+      "owner": "/root/v035_performance",
+      "state": "performance/caption/TXT source candidates ready; group identity+JSON recovery implementation in progress",
+      "scope": "TaskModel actual Qt10k delete median3549ms to115ms/selection preserved; Library Timer N to0 and stop zero; caption consumer+pure helper189P. Broad old tests28F also fail baseline and remain for full-suite maintenance",
+      "raw_proof": "v0281-v035-metadata-combined-a/result.json",
+      "dependency_note": "indexer heap may need earlier integration for metadata; keep TaskModel as independent measured performance result",
+      "receipt": "v035-performance-owner-result.json",
+      "txt_consumer_receipt": "v038-text-document-consumer-owner-result.json"
+    },
+    {
+      "intended_version": "0.36.0",
+      "owner": "/root/v036_accessibility_errors",
+      "state": "keyboard85P candidate ready; general49 screenshot contrast/header fix ready independent review",
+      "scope": "settings/notices/input keyboard or recoverability in currently unowned files; source same frozen baseline; avoids other UI owners",
+      "receipt": "v036-accessibility-owner-result.json",
+      "theme_header_source": "9aefea480851e0cbf5139c986e6d20738f4502c3 -> fdf46434c7adfcb3ae6602be6ad09c1e78d2c715 -> b7f1b982fc53fec8046b68d242a1b2361abacef0 -> 0e77a860d518d4aea96e48188d3fff3d4f59a2f7"
+    },
+    {
+      "intended_version": "0.37.0",
+      "owner": "/root/v038_full_suite_preparation",
+      "state": "whole-current suite tools toy3 validated; existing mixed maintenance source candidates ready; actual product full suite not yet run",
+      "receipts": [
+        "v038-suite-preparation/gui-bt-contract-final-owner.json",
+        "v038-suite-preparation/historical-skips/stub-maintenance-owner-result.json"
+      ],
+      "scope": "mixed old BT success tests to current rejection56P; empty stubs to current real contracts45P; screenshots must actually render after current UI, phase1 only static candidate; updater no-op network contracts and real held-back note2RED2GREEN separate product leaf",
+      "whole_gate": "v038-suite-preparation/tooling/manifest-v4.json",
+      "suite_plan": "canonical all-current collection plus explicit mutually exclusive shards with exact raw node union;180case and <=1800phase budgets unchanged;0skip formal, no blind historical skip reuse",
+      "index": "v038-suite-preparation/parent-preparation-index-a.json",
+      "exact_shard_tool": "v038-suite-preparation/tooling-union/plumbing/readiness-v2-final.json",
+      "additional_receipts": [
+        "v038-suite-preparation/gui-bt-delete-final-owner.json",
+        "v038-suite-preparation/v016-core-contract/owner-result.json",
+        "v038-suite-preparation/library-relocate-fixture/owner-result.json",
+        "v038-suite-preparation/updater-network-maintenance-owner-result.json",
+        "v038-suite-preparation/updater-held-reason-owner-result.json"
+      ],
+      "remaining": "screenshots modern/library final persisted QA; task archive fixture timer pollution; all final product nodes exact collection/shards at .38"
+    },
+    {
+      "intended_version": "0.38.0",
+      "owner": "/root",
+      "state": "not_started_final_release",
+      "scope": "all-current full tests/real capability coverage, audit and repair, remove genuinely obsolete UI, inspect final preview/native cleanup, complete release package+shortcut+handoff+restorable checkpoint; no remote push implied"
+    }
+  ],
+  "cross_cutting": [
+    "Every intermediate version needs actual portable ZIP+SUMS+notes+corresponding native source attachment in Desktop fixed package directory; latest and versioned COM shortcut readback; handoff and actual full recovery checkpoint.",
+    "Source snapshots import ROOT directly; do not change ROOT while actual runner or builder has not finished source-after.",
+    "Before checkpoint --all bundle, coordinate a short common Git-ref/worktree-HEAD freeze with all future owners; uncommitted worktree content is excluded by the existing CP tool and must not be claimed recovered.",
+    "BT remains removed: 35 magnet search sources/search-copy-share preserved; direct download only for genuinely supported file payloads, not reintroduced unusable BT.",
+    "Known new gaps: explicit downloaded text/plain .txt currently treated as caption by Library; implement explicit intent-only document admission with old sidecar semantics preserved. Preview Main/App quit must retain native cleanup owner until actual completion."
+  ],
+  "post_D_test_only_to_integrate_before_final_suite": {
+    "original": "291b2ece79de80f3a50a85f6a6c25193aef2ea13",
+    "scope": "label persistence log INFO positive assertion only; no product change; not merged into D frozen source",
+    "receipt": "v0281-intake/connection-label-persistence-owner-result.json"
+  },
+  "owner_receipt_pins_at_foundation_delivery": {
+    "v029-intake/direct-download-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v029-intake\\direct-download-owner-result.json",
+        "bytes": 8849,
+        "sha256": "fb8c87cb447841af086551586df1623e26182004cb0c21fd89376b413c765488"
+      },
+      "archived": null
+    },
+    "v030-preview-intake/preview-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v030-preview-intake\\preview-owner-result.json",
+        "bytes": 17746,
+        "sha256": "0136afb1f70e5c328336d79dd41eee70b1d3093ce59acceb58eaf336835b1a53"
+      },
+      "archived": null
+    },
+    "v0281-intake/v030-library-preview-integration-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-intake\\v030-library-preview-integration-owner-result.json",
+        "bytes": 13527,
+        "sha256": "efab00a17959588177fa6738d4f17de0a182b019047a4242879302d73e2f0f0c"
+      },
+      "archived": null
+    },
+    "v030-preview-shutdown-intake/owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v030-preview-shutdown-intake\\owner-result.json",
+        "bytes": 19648,
+        "sha256": "ca11cc2473fd9962ba9839cde71a23ec70b1da9408ba597154ff52e9ca8a2f98"
+      },
+      "archived": null
+    },
+    "v031-audit/toolbar-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v031-audit\\toolbar-owner-result.json",
+        "bytes": 7179,
+        "sha256": "dd6c1b5bc610f6f0443839694691681a6748cbe0313c69c383a0460f2a26624b"
+      },
+      "archived": null
+    },
+    "v031-audit/collection-library-route-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v031-audit\\collection-library-route-owner-result.json",
+        "bytes": 6566,
+        "sha256": "a290435ed2c9a3c927d1f1b9677f08f60d6cdd2306dae6bda41f853cbdce9f5a"
+      },
+      "archived": null
+    },
+    "v031-audit/owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v031-audit\\owner-result.json",
+        "bytes": 5004,
+        "sha256": "3fa3928dacaacc4716d861a30abcecb6154826d7e652f151a88b583a2db3ad24"
+      },
+      "archived": null
+    },
+    "v032-capabilities-audit/final-source-scope-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v032-capabilities-audit\\final-source-scope-owner-result.json",
+        "bytes": 9093,
+        "sha256": "88b11a86332463e6b62cfd3c3997a7e69c0a30eec07679e9612e7b63fa9f73e0"
+      },
+      "archived": null
+    },
+    "v032-legacy-gui-cleanup/phase2-owner-source-green.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v032-legacy-gui-cleanup\\phase2-owner-source-green.json",
+        "bytes": 22960,
+        "sha256": "7c0109f8742dbd962d460b26f7c935fc68710362714e87af42dd65d00209672f"
+      },
+      "archived": null
+    },
+    "v0281-intake/v033-connection-session-source-switch-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-intake\\v033-connection-session-source-switch-owner-result.json",
+        "bytes": 4688,
+        "sha256": "31af4ff28b1d1e4debbba8029985c08b682e7ba5e845dbe72c7d98c2f1b24fba"
+      },
+      "archived": null
+    },
+    "v033-intake/page-connection-show-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v033-intake\\page-connection-show-owner-result.json",
+        "bytes": 10932,
+        "sha256": "5308a330d81615aa51a6337f8543199cb0436dc02e77f51180fdf36b5392a848"
+      },
+      "archived": null
+    },
+    "v0281-intake/v033-main-session-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-intake\\v033-main-session-owner-result.json",
+        "bytes": 12593,
+        "sha256": "ba199a98fa3f5a16b3fc838064ee7f6983fd7aa60e4f430329ea2b523dc3d5c4"
+      },
+      "archived": null
+    },
+    "v034-intake/v034-capture-direct-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v034-intake\\v034-capture-direct-owner-result.json",
+        "bytes": 8123,
+        "sha256": "165e9aaaadca4cb2e5624a4e2106527411e42f02177cab8ec94416cc9e64117e"
+      },
+      "archived": null
+    },
+    "v035-performance-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v035-performance-owner-result.json",
+        "bytes": 15094,
+        "sha256": "8eec51e8117f942febfa13306b399934f257176d34e04e581f06b1f3e95e2dae"
+      },
+      "archived": null
+    },
+    "v038-text-document-consumer-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v038-text-document-consumer-owner-result.json",
+        "bytes": 10808,
+        "sha256": "7e9c0fddf497168bc931125891c0d68f604ff85294ff6f10377e778cb540bb7e"
+      },
+      "archived": null
+    },
+    "v036-accessibility-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v036-accessibility-owner-result.json",
+        "bytes": 10099,
+        "sha256": "43bb6a5cee840086fa321959d6780110b7d39fc2196931bc2f42ae7db868978c"
+      },
+      "archived": null
+    },
+    "v038-suite-preparation/gui-bt-contract-final-owner.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v038-suite-preparation\\gui-bt-contract-final-owner.json",
+        "bytes": 8373,
+        "sha256": "1850c56844ecb43657a290b392276953cb7535e00c34450a347e41016dee779e"
+      },
+      "archived": null
+    },
+    "v038-suite-preparation/historical-skips/stub-maintenance-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v038-suite-preparation\\historical-skips\\stub-maintenance-owner-result.json",
+        "bytes": 5756,
+        "sha256": "9200bf15bb4390401e7d52397ff4dcb40ed364f274565994d124738b22a8abaf"
+      },
+      "archived": null
+    },
+    "v038-suite-preparation/gui-bt-delete-final-owner.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v038-suite-preparation\\gui-bt-delete-final-owner.json",
+        "bytes": 11624,
+        "sha256": "03e9758c1b11c4240684c6efb12d20b5bde48e3b05496d4cb71a2fa8bb85ad57"
+      },
+      "archived": null
+    },
+    "v038-suite-preparation/v016-core-contract/owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v038-suite-preparation\\v016-core-contract\\owner-result.json",
+        "bytes": 7001,
+        "sha256": "50a5906798fde8aa519fb1efa41d449c3cd79e18958408b365dbb80094fc0a4a"
+      },
+      "archived": null
+    },
+    "v038-suite-preparation/library-relocate-fixture/owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v038-suite-preparation\\library-relocate-fixture\\owner-result.json",
+        "bytes": 5557,
+        "sha256": "be04eaea634faa579109b86cd2e0e661c007d35b9d006b2d76a564a12ec1584a"
+      },
+      "archived": null
+    },
+    "v038-suite-preparation/updater-network-maintenance-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v038-suite-preparation\\updater-network-maintenance-owner-result.json",
+        "bytes": 17841,
+        "sha256": "7916151c2ea9393c1be1a4693cbf64ce9048c21afe5843b527fa7d6b3b8ea673"
+      },
+      "archived": null
+    },
+    "v038-suite-preparation/updater-held-reason-owner-result.json": {
+      "original": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v038-suite-preparation\\updater-held-reason-owner-result.json",
+        "bytes": 28957,
+        "sha256": "c310e518c44b99e56d65d203c530fb5336f659924de9f328378e0aa34522a9c5"
+      },
+      "archived": null
+    }
+  },
+  "future_state_interpretation": "Original source candidates/OWN receipts are not Root merges, final integration, compiled acceptance, portable delivery or formal0.38 completion. Uncommitted worktree content is not claimed recovered by a Git --all bundle."
+}

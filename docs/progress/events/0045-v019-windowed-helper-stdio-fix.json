@@ -1,0 +1,24 @@
+{
+  "id": "0045-v019-windowed-helper-stdio-fix",
+  "title": "0.19完整串行B通过，真实管道复现窗口版helper标准流缺陷并局部修复",
+  "at": "2026-11-12T22:02:47.798205+00:00",
+  "status": "serial_b_passed_old_candidate_stdio_fixed_new_frozen_gates_pending",
+  "summary": "候选3f0完整205项串行B正常exit0：204 passed、1 skipped、6481 deselected，566.672秒。595验证文件、17依赖、HEAD与Map前后一致，全部事件/进程/trace严格对账。独立只读打包入口审查发现stdin被windowed恢复为BufferedReader却取.buffer，串行结束后真实pipe反例1 failed/0.56秒；仅helper读取两行修复，最终相关44 passed/2.44秒。新候选要重新执行完整功能与串行，B不能借作新字节通过。",
+  "changes": [
+    "__main__._ensure_stdio的旧标准流契约保持：stdin open(fd0,rb)返回BufferedReader，旧worker_proc.read_spec用os.read。只在path_preview_worker以getattr(stdin,buffer,stdin)兼容原文本wrapper或已重开二进制流，MAX_WIRE_BYTES+1/DTO/早期入口/audit不变。",
+    "新增3真实隔离pipe反例valid_unc/oversized/bool_generation；child保活原六streams防fd被GC关闭，再把sys streams与__streams__设None，经真实__main__.main重开，检查BufferedReader无buffer、协议/identity、禁加载Qt/settings/Cookie/引擎/网络/额外写盘。",
+    "red valid PID61764/原handle752正常exit2/stdout0；非法输入先2P/.64秒仍exit2。修后valid PID39540/原handle812 exit0/478字节协议，两个非法仍exit2/空stdout；5秒原句柄界限内全正常退出。stderr唯一OG_PATH_STDIO审计行由测试wrapper输出并严格解析，真实helper没有新增日志。",
+    "原44项包含整path_preview与旧contracts_v014 source/frozen-stdio longworker、read_spec实pipe和line/control相关节点；__main__/worker_proc原字节未改。此为source windowed模拟，实际full/lite EXE协议仍未执行，不能冒称frozen验收。"
+  ],
+  "validation": [
+    "完整串行B原始Temp/og/v019-timing-final-b；严格派生repo evidence/v019-timing-b-complete-3f0.json，Map b0e62250f7111fc5c553c59dbfeea925f28debd9b3edae1b11bc0097b23db241；源3f0仅此轮全串行已通过，功能D尚未跑。",
+    "stdio原始日志Temp/og/v019-helper-stdio-red-01.log、-reject-before-01.log、-green-01.log及同名目录逐case events/stdout/stderr/source-before-after；6文件scope各轮前后同，wrapper无forbidden attempts/imports。",
+    "新helper SHA C6B42C8D3335CBA0D3D0F331B72754ABFC04CDA50D02EEA93DA6A529BEB27A48；新test SHA9EDA4679D6B46ABF0543F61A0F5EF68C68681092F6A56621C9828931617C4323；Ruff/diffcheck通过。",
+    "root全snapshot确认B之后唯一验证文件差异是helper和其test，共595文件/17依赖，新增精确3节点已AST核对；预期6689=6484功能+205串行，实际三进程collection待commit后执行。"
+  ],
+  "remaining": [
+    "commit新候选后全冻结，重收集all/functional/timing核旧6686全保留与3新增；先完整functional D，再完整serial C，同一新HEAD/595文件Map且全部raw事件核对。",
+    "新源码门禁通过后clean archive/full+lite/native/GUI/frozen smoke与两真实EXE helper协议；0.19仍未发布，README维持已交付0.18。",
+    "0.18已公开性能限制仍保留，0.20仅规划，最终0.30目标active。"
+  ]
+}

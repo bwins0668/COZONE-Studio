@@ -1,0 +1,107 @@
+{
+  "schema": 1,
+  "status": "independent_static_release_tool_review_no_confirmed_blocker_not_future_release_acceptance",
+  "inputs": {
+    "generator": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-prepare-release-helper.py",
+      "sha256": "f885ea8f5e7e05d92d470233fff59d8d07df2f53bd5bd8538340165e08a3e3c3"
+    },
+    "auditor": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-delivered-audit.py",
+      "sha256": "b97d4b553d38edeb4621d7dcafeae8c43cb733ce046500dfec8e91d347b2cf22"
+    },
+    "prep": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-release-tools.static-preparation.json",
+      "sha256": "f4f19d08214357c294ac9c6b999c1d3054111a556f2f5886933175911d257542"
+    },
+    "old_generator": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-prepare-release-helper-v2.py",
+      "sha256": "8d48138c31bec310a6439b2893f5cfbb6d2cbb5b855c1bd7d1ac02a1e055616c"
+    },
+    "old_auditor": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-audit-v2.py",
+      "sha256": "62d5a1354fbb9446b415be4088b83fb26181d680a76206b395dbf034d3b74fc2"
+    },
+    "template": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-release-checkpoint.py",
+      "sha256": "ed8f1b1f79f765808470a1c85367fb9ba7c383a1669ff4314b1d6bb61b251715"
+    }
+  },
+  "AST_checks": {
+    "generator": true,
+    "auditor": true,
+    "five_original_generator_helpers_unchanged": [
+      "_rg_sha",
+      "_rg_load",
+      "_rg_git",
+      "_rg_map",
+      "replace_once"
+    ],
+    "seven_original_auditor_helpers_unchanged": [
+      "require",
+      "owned",
+      "digest",
+      "record",
+      "read",
+      "audit_zip",
+      "git"
+    ],
+    "old80_HELPER_CHECKS_literal_byte_exact": true,
+    "new_kernel_validator_AST_identical_generator_auditor_and_in_memory_checker": true,
+    "all_replace_once_anchors_unique_on_true_v020_template": true,
+    "in_memory_checker_AST_valid": true,
+    "in_memory_invalid_sentinel_bytes": 57305,
+    "in_memory_invalid_sentinel_sha256": "f47b1918e784fbc0cd64cea93df23873f3b15eaa1cc651acd05e4be2bc5af474",
+    "in_memory_checker_written_or_executed": false,
+    "generator_auditor_and_checker_early_O_reject": true
+  },
+  "confirmed_static_guards": [
+    "Actual .24 schema2 completed joint+schema3 collection pinned to7428=6824F604T/707/map3c5984/head2202, .23 eb6/5309/578b baseline and all7268 nodes/phases preserved without migrations.",
+    "Source setup skip IDs are exact old63 plus four named frozen IDs; exact TAIL2/call skip policy and12 phase process/raw/trace/source/dependency lineage retained.",
+    "Actual future gates/archive raw SHA inputs required before any generated output; archive extent dynamic, source707 excluded from doc-only changes, root README/handoff/docs allowlist and README Git/archive provenance retained.",
+    "Mandatory ninth kernel_frozen evidence: pinned actual launcher/observer/old PREP tools, same actual source/product maps,17 dependency metadata, exact4 all-stage passes,8 real owned handles+wire/raw/pin/20s/profile evidence reread.",
+    "Original parent launcher PID and actual pytest master PID are stored separately; no obsolete equality assumption.",
+    "Actual frozen EXE SHA and local loaded locked version/API names/source pins bound to build and all other stage product/source maps.",
+    "Actual full/lite summary bytes equal source pin; strict source parser report required; compiled reader/GUI scope staysFalse throughout preflight/manifest/receipt/auditor.",
+    "Old17 smoke and10/28/42 helper80 bytes/guards preserved; exact7 delivery files, six SUMS, ZIP per-entry safe path/duplicates/CRC/SHA/size checks, source archive/blob/EOL chain retained.",
+    "Verify writes only fresh preflight; deliver revalidates exact preflight and requires annotated v0.24.0 tag before copying new delivery. Installed/pushed/real Explorer/newsoak false retained.",
+    "Dynamic actual pass counts/archivecount/source commit; no guessed future .24 gates/archive/kernel result or false acceptance. Future plan explicitly completes .25 then stops."
+  ],
+  "cosmetic_nonblocking_notes": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-prepare-release-helper.py",
+      "line": 47,
+      "note": "_release_inputs docstring still says actual .23 gates; runtime asserts explicitly .24. Cosmetic only."
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-prepare-release-helper.py",
+      "line": 115,
+      "note": "Comment calls generated .24 verifier .23; functional .23 references are intentional pinned baseline/origin."
+    }
+  ],
+  "trust_boundary": "Caller must provide actual accepted joint/archive/kernel report SHA pins. Original source verifier main lineage inherits previously reviewed generator trust, not arbitrary supplied status JSON. This review did not manufacture any future reports.",
+  "not_executed": [
+    "generator main",
+    "_release_inputs",
+    "_verify_kernel_frozen",
+    "actual generated checker",
+    "delivered auditor main",
+    "preflight",
+    "tag",
+    "deliver",
+    "archive verifier",
+    "frozen launcher",
+    "EXE",
+    "pytest",
+    "Qt",
+    "build",
+    "product import"
+  ],
+  "required_real_followup": [
+    "Finish and independently accept actual T then actual joint on same2202 source707/17.",
+    "Actual doc-only source/archive validation, both builds, native/GUI/old17+80 and additional compiled4 must provide real consistent originals.",
+    "Run generator only after actual joint+archive; actual verify/tag/deliver and independent delivery audit remain separate."
+  ],
+  "repo_or_HEAD_modified": false,
+  "scope_stop_after_version": "0.25.0"
+}

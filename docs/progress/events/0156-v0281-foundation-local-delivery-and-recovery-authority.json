@@ -1,0 +1,25 @@
+{
+  "id": "0156-v0281-foundation-local-delivery-and-recovery-authority",
+  "title": "0.28.1基础D已实际交付，后置恢复以外部回执为准并继续0.38",
+  "at": "2026-11-15T08:03:49.849833+09:00",
+  "status": "local_delivery_and_evidence_verified_checkpoint_after_postdocs_not_yet_run",
+  "summary": "D生产源daf3dd79fa96d9b58a212d80e363f2b908e3f421与tag v0.28.1完成八角色接受、fresh成品和实际本地放置。桌面最新版／版本双COM与固定便携四件经独立新进程读回，A/B/C未分发历史保留。完整恢复须在本后置文档提交后真实执行，以桌面完成／独立回执为权威，不预写成功或自身HEAD。用户终点仍0.38，基础版恢复后继续后续实质轮次。",
+  "changes": [
+    "六音乐＋六书籍公开源预配置、五可选独立会话、最高可用／strict边界、ALAC有限子集、书籍原件优先及BT搜索-only均保留；未来右键自动下载／预览／UI候选未混入本版。",
+    "六失败node／两测试模块的pure-test21b隔离、notice25d、ACK9834、querye6f真实第二文件skipA→两正确文件、anchor-title虚构标记隐私RED→d481修复均精确留原HEAD；INFO测试291b为后置未合入D。",
+    "实际Programs184文件，EXE16952213B／SHA fe1a658083cc571b3dfb1144309b91eb4db012aad7ed70f56a5b40e622f0848b；双新lnk1516B均target/workdir v.28.1、args空，旧0.28程序和已存在versioned／latest备份保留。",
+    "完整便携ZIP259580882B／SHA4368911307bf63813d0943cc588990fa13021f4137c4e488470f7fe53bfd6ae3；native336198773B保原f2a433…，notes3521B、SUMS278B，完整成员CRC／SHA及严格四件通过。"
+  ],
+  "validation": [
+    "typed3913个唯一节点跨六实际HEAD，D114P／0skip／0F，原交93／新增21；不是全部同D或全部现行全套。八角色各保实际报告与原执行／窄绑定范围。",
+    "fresh D full／lite资源32P／0skip及新进程实体复核，原冻结19节点18P＋原公网条件1skip。C仅full16进程／lite0 incomplete及新reader准备0 fresh执行保留，不能把它改称C32通过。",
+    "公网音乐原79c9 MP37994558B完整199.810612s；中文Wiki原7c62 EPUB25101B／bb514849…，CRC／OPF／spine3及中文正文通过；D角色为窄delta绑定，未重跑公网或真实账号。",
+    "实际placement／independent回执及完整pins见docs/handoff/2026-11-15-v0281-sources/post-delivery-receipts.json；16锁／34分发与native前后身份守护无变，六Job最终0。",
+    "metadata含index2803件／115450126B，最初stage2819项；index SHA6c50d887…、证据ZIP20021786B／e1a4eb5…，独立CRC／逐成员SHA及暂存canonical Gitblob通过，未更动已封存bytes。"
+  ],
+  "remaining": [
+    "提交后真实执行11件完整恢复：全refs／managed WT、短路径mirror/work clones／fsck／tracked Gitblob／ZIP CRC／持久复制；实际权威C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.28.1-完成回执.json及C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.28.1-独立核验回执.json，无匹配回执前不称恢复成功。",
+    "匹配恢复回执后继续docs/progress/v029-v038-candidate-ledger.json的OWN候选；原state／receipt保持，未merge、未成品和未分发不冒已完成，未提交工作树不冒已被--all bundle恢复。",
+    "终局0.38仍须全部现行适用测试、全面审计修复、真实能力／预览／UI／失效清理及正式发布，每版实际portable／双COM／交接／CP要求不变。"
+  ]
+}

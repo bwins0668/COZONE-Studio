@@ -1,0 +1,24 @@
+# Lint settings of check.ps1 (v0.16): pycodestyle errors (E) and pyflakes (F) only, over cozone/ and tests/.
+# Line length 120 as in the code base.  E501 is not checked repo-wide (about 390 older lines are longer); the per-change
+# lint checks every changed file with --line-length 120:
+#     python -m ruff check --isolated --select E,F,W,B --line-length 120 <files>
+# A few older test files keep their one-line statements (E702) and short names (E741).
+line-length = 120
+target-version = "py312"
+extend-exclude = ["docs", "assets", "pyi_hooks"]
+
+[lint]
+select = ["E", "F"]
+ignore = ["E501"]
+
+[lint.per-file-ignores]
+# Vendored upstream code (PyYAML star imports, Nayuki qrcodegen tabs) stays byte-faithful.
+"cozone/_vendor/*" = ["F403", "F405", "E401", "E101", "E713", "F841"]
+# Older v0.28.1 test files keep one-line statements and fixture re-imports.
+"tests/test_v0281_*" = ["E701", "E702", "E731", "F401", "F811", "F841"]
+"tests/gui_scripts/gui_features.py" = ["E702"]
+"tests/gui_scripts/gui_shots.py" = ["E702"]
+"tests/test_downloader.py" = ["E702"]
+"tests/test_speed_limit.py" = ["E702"]
+"tests/test_downloader_integrity.py" = ["E741"]
+"tests/test_dry_run.py" = ["E741"]

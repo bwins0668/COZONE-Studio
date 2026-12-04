@@ -1,0 +1,24 @@
+{
+  "id": "0028-audited-soak-complete-before-candidate",
+  "title": "百轮浸泡完成，准备候选双变体",
+  "at": "2026-11-12T18:29:39Z",
+  "status": "离屏资源与直接句柄范围通过；构建尚未开始",
+  "summary": "session61146审计百轮soak实际exit0，外层1283.969秒，严格产物验证为accepted_resource_and_direct_handle_scope。root复核七项指标、两份快照、真实任务计数、GUI与辅助进程退出和隔离收据；G2继续独立收证。",
+  "changes": [
+    "README与v0.18变更笔记对齐当前两完整轮6299P/63skip/6xf、输入03优化和已完成soak，保留完整带宽及七列首次性能限制；双变体仍明确未验收。",
+    "百轮期间全部仓库源码与文档冻结，无产品/测试改动。源本体、复制树、三个live helper、Temp driver/verifier均前后逐文件同一；外层559/17依赖快照一致。结束后才恢复文档记录。",
+    "G1仅Temp准备冻结pytest启动器，未执行或收集：精确17项=16离线P+1网络skip，原native/import300秒不变，固定证据守卫330与父3000秒。现有候选build/manual wrapper也仍未执行。"
+  ],
+  "validation": [
+    "增长窗口派生索引20–100共81点，snap_020.pickle96248字节、snap_101.pickle122789字节；7mandatory全部有限且ok=True。私有原始60.401716KB/周期，按原规则扣一次1877KB大块跳变后32.885767≤50；不是原始斜率过线。",
+    "句柄OLS0.006143≤0.2、GDI0≤0.1、USER0.000294≤0.1；Python线程首末5点中位差0≤2、QObject差0≤10；Python小块堆1.915594≤10KB/周期，分母81。",
+    "参数100周期，实际记录102次started；非BT FakeEngine531次完成，Instagram21次/其余五平台各102次；done标签仅21个，不是所有批次空闲或各平台100次。正常IG节奏on未关闭。",
+    "BT实际204加入、202done、2queued，无错误；退出总待办5项真实保留，未伪称所有任务完成。GUI与quit实际exit0，seeder0，sampler原脚本有意taskkill后exit1且killer0；driver_forced_cleanup均False。直接句柄与已采样PID退出核查通过，完整未观测孙进程树仍unknown。",
+    "三临时profile及offscreen明确，原四项安全开关False，GUI启动前额外fixture仅固定use_system_proxy/watch_clipboard=False并保留IG全配置；before/after原字节与收据保留，不读取真实账号。合作锁实际已释放free。"
+  ],
+  "remaining": [
+    "G2独立原始证据摘要完成后冻结文档，执行现有venv/SkipDependencies/NoZip候选full+lite顺序构建；缺依赖不安装，失败保留。",
+    "候选两变体原生/GUI/冻结pytest通过后整理发布说明，完整提交当前已验树并逐blob/行尾核对干净Git archive，再从archive正式双ZIP构建和独立烟测。",
+    "原HTTP87.4<90、BT104.6<114及严格七列首次/max目标公开保留，不声称all_gates_pass；旧安装/快捷方式/真实用户profile不动，0.19实施尚未开始。"
+  ]
+}

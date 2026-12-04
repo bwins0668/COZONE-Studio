@@ -1,0 +1,109 @@
+{
+ "feed": [
+  {
+   "post": {
+    "uri": "at://did:plc:alice0000000000000000/app.bsky.feed.post/3kaaa3",
+    "cid": "bafypost3kaaa3",
+    "author": {
+     "did": "did:plc:alice0000000000000000",
+     "handle": "alice.test",
+     "displayName": "Alice"
+    },
+    "record": {
+     "$type": "app.bsky.feed.post",
+     "text": "一条回复",
+     "createdAt": "2026-10-28T08:00:00.000Z",
+     "langs": [
+      "zh"
+     ],
+     "embed": {
+      "$type": "app.bsky.embed.images",
+      "images": [
+       {
+        "alt": "图 1",
+        "image": {
+         "$type": "blob",
+         "ref": {
+          "$link": "bafyimg3"
+         },
+         "mimeType": "image/jpeg",
+         "size": 1000
+        },
+        "aspectRatio": {
+         "width": 800,
+         "height": 600
+        }
+       }
+      ]
+     },
+     "reply": {
+      "root": {
+       "uri": "at://did:plc:bob00000000000000000000/app.bsky.feed.post/3kbbb1",
+       "cid": "bafypost3kbbb1"
+      },
+      "parent": {
+       "uri": "at://did:plc:bob00000000000000000000/app.bsky.feed.post/3kbbb1",
+       "cid": "bafypost3kbbb1"
+      }
+     }
+    },
+    "replyCount": 0,
+    "repostCount": 1,
+    "likeCount": 0,
+    "indexedAt": "2026-10-28T08:00:00.000Z"
+   }
+  },
+  {
+   "post": {
+    "uri": "at://did:plc:alice0000000000000000/app.bsky.feed.post/3kaaa4",
+    "cid": "bafypost3kaaa4",
+    "author": {
+     "did": "did:plc:alice0000000000000000",
+     "handle": "alice.test",
+     "displayName": "Alice"
+    },
+    "record": {
+     "$type": "app.bsky.feed.post",
+     "text": "一条引用",
+     "createdAt": "2026-10-27T08:00:00.000Z",
+     "langs": [
+      "zh"
+     ],
+     "embed": {
+      "$type": "app.bsky.embed.recordWithMedia",
+      "media": {
+       "$type": "app.bsky.embed.images",
+       "images": [
+        {
+         "alt": "图 1",
+         "image": {
+          "$type": "blob",
+          "ref": {
+           "$link": "bafyimg4"
+          },
+          "mimeType": "image/jpeg",
+          "size": 1000
+         },
+         "aspectRatio": {
+          "width": 800,
+          "height": 600
+         }
+        }
+       ]
+      },
+      "record": {
+       "record": {
+        "uri": "at://did:plc:bob00000000000000000000/app.bsky.feed.post/3kbbb2",
+        "cid": "bafypost3kbbb2"
+       }
+      }
+     }
+    },
+    "replyCount": 0,
+    "repostCount": 1,
+    "likeCount": 0,
+    "indexedAt": "2026-10-27T08:00:00.000Z"
+   }
+  }
+ ]
+}

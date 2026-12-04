@@ -1,0 +1,21 @@
+{
+  "id": "0048-v019-keyboard-producer-cleanup-targeted",
+  "title": "0.19修复键盘测试修饰键清理，原订阅测试顺序回归通过",
+  "at": "2026-11-12T22:41:26.393196+00:00",
+  "status": "targeted_passed_final_collection_and_full_gates_pending",
+  "summary": "仅收据键盘测试finally在活QWindow释放Shift并验证NoModifier；原8Tab+8ShiftBacktab与焦点、文本、零提交断言完整保留。producer→原订阅4项→新增review共6P/1.76秒，12个call边界modifier均0，原目标真实选中1行并调用所选更新、新增1个manual且不标新的任务。",
+  "changes": [
+    "原订阅测试逐字未动，SHA CC51B105C82CF308D38DA67E90BA8538E6E5CE047A5CC3FF78D31B7352D34E0B；产品未作此次修复。仅producer测试清理全局Qt键状态，无任意等待或consumer selection flags替换。",
+    "finally保留原reject/wait_orphans，新增modifier断言只在原body无异常时执行，避免覆盖原业务断言；root AST对比证明原try body完全相同。",
+    "永久review仅1个新增节点，检查真实cancel、active/bulk owner为空、选中及按钮状态、真实callback(1,0)、新ID/manual/not-new，附有限观察JSON。故意CtrlShift红测试原字节存Temp作为诊断，不进入永久全套。"
+  ],
+  "validation": [
+    "Temp/og/v019-sub-update-cleanup-green.log及同名-evidence，6项setup/call/teardown全passed、session_finish0/unconfigure、trace空；root纯解析原始observer验证modifier归零及两次_update。",
+    "repo evidence/v019-producer-cleanup-targeted.json记录节点、原日志与事件SHA和范围限制。此6项不等同226重跑或整体通过；原E和226失败均永久保留。"
+  ],
+  "remaining": [
+    "独立只读审查、Ruff/diff检查、commit冻结后，三个独立collect进程验证6689旧节点保留+1新增，timing294不变，预期all6690/functional6396。",
+    "完整functional F与timing C同HEAD/源Map/依赖执行并核原skip/6xfail及每case生命周期。通过后实际clean archive/full+lite/native/GUI/frozen smoke/真实helper协议，才建0.19发布断点。",
+    "0.19仍未发布，0.18既有性能限制未宣告解决，0.20尚未实施，最终0.30目标active。"
+  ]
+}

@@ -1,0 +1,103 @@
+{
+ "_meta": {
+  "source": "desktop page /explore/6a9e234f00000000250363b5 (same note as h5_note_video, anonymous, browser-like headers)",
+  "recorded": "2026-11-02",
+  "note": "desktop shape: note.noteDetailMap[<id>].note; no originVideoKey for anonymous visitors; author replaced"
+ },
+ "data": {
+  "note": {
+   "noteDetailMap": {
+    "6a9e234f00000000250363b5": {
+     "note": {
+      "noteId": "6a9e234f00000000250363b5",
+      "type": "video",
+      "title": "迷你乡村火车轨道建造",
+      "desc": "",
+      "time": 1788748623000,
+      "lastUpdateTime": 1788749162000,
+      "tagList": [],
+      "xsecToken": "CBpKGafHuOp-Vw7cwcM_hSbPHgPujX4ujSF3i9O2ltFhw=",
+      "user": {
+       "userId": "5f0000000000000000000001",
+       "nickname": "测试作者",
+       "xsecToken": "ABfixtureUserToken="
+      },
+      "imageList": [
+       {
+        "fileId": "spectrum/1040g34o324q3tm4j1g105qktb7t4oe05a7vmev0",
+        "width": 1056,
+        "height": 1880,
+        "url": "",
+        "urlDefault": "http://sns-webpic-qc.xhscdn.com/202611021538/5361168fcef30afa6830d2ec795651f0/spectrum/1040g34o324q3tm4j1g105qktb7t4oe05a7vmev0!nd_dft_wlteh_webp_3",
+        "urlPre": "http://sns-webpic-qc.xhscdn.com/202611021538/b33e158b12136b07b8be33d5d20ba88e/spectrum/1040g34o324q3tm4j1g105qktb7t4oe05a7vmev0!nd_prv_wlteh_webp_3",
+        "infoList": [
+         {
+          "imageScene": "WB_PRV",
+          "url": "http://sns-webpic-qc.xhscdn.com/202611021538/b33e158b12136b07b8be33d5d20ba88e/spectrum/1040g34o324q3tm4j1g105qktb7t4oe05a7vmev0!nd_prv_wlteh_webp_3"
+         },
+         {
+          "url": "http://sns-webpic-qc.xhscdn.com/202611021538/5361168fcef30afa6830d2ec795651f0/spectrum/1040g34o324q3tm4j1g105qktb7t4oe05a7vmev0!nd_dft_wlteh_webp_3",
+          "imageScene": "WB_DFT"
+         }
+        ],
+        "livePhoto": false,
+        "stream": {},
+        "traceId": ""
+       }
+      ],
+      "video": {
+       "media": {
+        "videoId": 138096608838025950,
+        "video": {
+         "hdrType": 0,
+         "drmType": 0,
+         "streamTypes": [
+          258
+         ],
+         "bizName": 110,
+         "bizId": "282211801160442805",
+         "duration": 60,
+         "md5": "cf9ab3284d9e938cac7d21ef8e83f90a"
+        },
+        "stream": {
+         "h264": [
+          {
+           "width": 720,
+           "height": 1282,
+           "size": 21088322,
+           "avgBitrate": 2841756,
+           "videoBitrate": 2778962,
+           "videoCodec": "h264",
+           "streamDesc": "X264_MP4",
+           "qualityType": "HD",
+           "fps": 30,
+           "duration": 59367,
+           "format": "mp4",
+           "masterUrl": "http://sns-video-zl.xhscdn.com/stream/1/110/258/01ea9e22527a02e101037001a079ba5e7b_258.mp4?sign=REDACTED&t=REDACTED",
+           "backupUrls": [
+            "http://sns-bak-v10.xhscdn.com/stream/1/110/258/01ea9e22527a02e101037001a079ba5e7b_258.mp4"
+           ]
+          }
+         ],
+         "h265": [],
+         "av1": [],
+         "h266": []
+        }
+       },
+       "capa": {
+        "duration": 59
+       }
+      }
+     }
+    }
+   },
+   "serverRequestInfo": {
+    "state": "success",
+    "errorCode": 0,
+    "errMsg": ""
+   },
+   "firstNoteId": "6a9e234f00000000250363b5",
+   "currentNoteId": "6a9e234f00000000250363b5"
+  }
+ }
+}

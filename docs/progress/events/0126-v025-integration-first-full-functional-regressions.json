@@ -1,0 +1,23 @@
+{
+  "id": "0126-v025-integration-first-full-functional-regressions",
+  "title": "保留v0.25首次完整F失败，三路修复兼容与媒体释放边界",
+  "at": "2026-11-14T01:42:49.609547+09:00",
+  "status": "v0.25进行中；源码门禁未通过；未构建新发行包",
+  "summary": "633候选99针对通过及7536互补收集已完成，但完整F实际14F6741P62skip。逐流区分12真实call失败与2个原180秒媒体释放watchdog导致的workercrashed，21预选节点未运行；T没有执行。三路修复，不把局部绿色替代完整验收。",
+  "changes": [
+    "主树合并633为402c64d；显式42行尾映射与无内容变化索引renormalize记录d1a88cb3，当前Git产品源码与候选对应，旧失败分支冻结。",
+    "7个settings合同以exact三新增默认/type/order投影修复，oldsuite/assert保持，主树cherry9c46cfe。",
+    "route两个新组合仅窄声明既有ED2K与独立BT token边界，无depth只修旧反事实stub接新可选keyword，保原oracle；候选定向通过，固定历史向量耦合仍在完善。",
+    "status文案/原进程doublekill与视频release阻塞由第三组独立诊断；两个watchdog不写成已证segfault或负载原因。"
+  ],
+  "validation": [
+    "633 source733/map864/17deps/HEAD前后稳。actualcollection0684ecd3为7536=6838F698T，old7439及phase全保/new97=14F83T；adapter-v3修正原UnboundLocalError后真实收集，旧错误out保留，独审9cf8aaa5。",
+    "完整F raw297.12s/outer297.64，normalexit1；无T阶段或联合通过结论。详细未完成节点与原watchdog日志另由独审补齐，不伪造finish/unconfigure。",
+    "settings组52P/5.57s独审4a438c59；route/depth组342P/19.38s独审4c79a7bb；这些都是针对验证，非当前整轮通过。"
+  ],
+  "remaining": [
+    "完成control/媒体释放诊断修复及每组独审，实际集成，更新真实新增module政策与phase allowlist。",
+    "新冻结源重新collect/F/T、双变体构建及原17+80+4编译门禁、便携ZIP逐成员/桌面shortcut读回/交接/最终断点。",
+    "v0.25全部完成后停止；无真实用户数据、账号、平台访问或CUse操作。"
+  ]
+}

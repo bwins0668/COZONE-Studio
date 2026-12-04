@@ -1,0 +1,450 @@
+#!/usr/bin/env bash
+# Build COZONE macOS .app bundles and compressed UDZO .dmg disk images (arm64 / x86_64).
+#
+# Usage:
+#   bash scripts/build_macos.sh                        # builds Full + Lite for host arch
+#   bash scripts/build_macos.sh --full --arch arm64    # Full COZONE.app + DMG only
+#   bash scripts/build_macos.sh --lite --arch x86_64   # Lite COZONE-Lite.app + DMG only
+#
+# Outputs (under <out-root>/release, default ${TMPDIR:-/tmp}/cozone-macos-build/release):
+#   COZONE-macos-<arch>-v<version>.dmg
+#   COZONE-macos-<arch>-lite-v<version>.dmg
+#   SHA256SUMS-macos-<arch>.txt
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+BUILD_FULL=0
+BUILD_LITE=0
+ARCH=""
+OUT_ROOT="${OG_MACOS_OUT_ROOT:-}"
+VENV_DIR="${OG_MACOS_VENV:-}"
+SKIP_DEPS=0
+NO_DMG=0
+
+usage() {
+    cat <<'EOF'
+Usage: bash scripts/build_macos.sh [options]
+
+Options:
+  --full                Build Full variant (COZONE.app -> COZONE-macos-<arch>-v<ver>.dmg)
+  --lite                Build Lite variant (COZONE-Lite.app -> COZONE-macos-<arch>-lite-v<ver>.dmg)
+  --arch <arm64|x86_64> Target macOS architecture (default: host uname -m)
+  --out-root <dir>      Output build/staging/release directory outside the repo
+  --venv <dir>          Isolated build virtualenv path
+  --skip-deps           Validate existing build venv against lock files without installing
+  --no-dmg              Build, sign, and selfcheck .app bundles only (skip hdiutil DMG)
+  -h, --help            Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --full)
+            BUILD_FULL=1
+            shift
+            ;;
+        --lite)
+            BUILD_LITE=1
+            shift
+            ;;
+        --arch)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --arch requires arm64 or x86_64" >&2
+                exit 2
+            fi
+            ARCH="$2"
+            shift 2
+            ;;
+        --arch=*)
+            ARCH="${1#*=}"
+            shift
+            ;;
+        --out-root)
+            OUT_ROOT="$2"
+            shift 2
+            ;;
+        --venv)
+            VENV_DIR="$2"
+            shift 2
+            ;;
+        --skip-deps)
+            SKIP_DEPS=1
+            shift
+            ;;
+        --no-dmg)
+            NO_DMG=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "error: unknown option '$1'" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ "${BUILD_FULL}" -eq 0 && "${BUILD_LITE}" -eq 0 ]]; then
+    BUILD_FULL=1
+    BUILD_LITE=1
+fi
+
+if [[ -z "${ARCH}" ]]; then
+    RAW_ARCH="$(uname -m)"
+    case "${RAW_ARCH}" in
+        arm64|aarch64) ARCH="arm64" ;;
+        x86_64|amd64)  ARCH="x86_64" ;;
+        *)
+            echo "error: unsupported host architecture '${RAW_ARCH}' (expected arm64 or x86_64)" >&2
+            exit 2
+            ;;
+    esac
+fi
+
+if [[ "${ARCH}" != "arm64" && "${ARCH}" != "x86_64" ]]; then
+    echo "error: --arch must be 'arm64' or 'x86_64', got '${ARCH}'" >&2
+    exit 2
+fi
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "error: scripts/build_macos.sh must run on macOS (Darwin)" >&2
+    exit 2
+fi
+
+if [[ -z "${OUT_ROOT}" ]]; then
+    OUT_ROOT="${TMPDIR:-/tmp}/cozone-macos-build"
+fi
+mkdir -p "${OUT_ROOT}"
+OUT_ROOT="$(cd "${OUT_ROOT}" && pwd)"
+
+if [[ -z "${VENV_DIR}" ]]; then
+    VENV_DIR="${OUT_ROOT}/venv-${ARCH}"
+fi
+
+RELEASE_DIR="${OUT_ROOT}/release"
+mkdir -p "${RELEASE_DIR}"
+
+PYTHON_BOOTSTRAP="${PYTHON_BIN:-python3}"
+PY="${VENV_DIR}/bin/python"
+
+if [[ ! -x "${PY}" ]]; then
+    if [[ "${SKIP_DEPS}" -eq 1 ]]; then
+        echo "error: --skip-deps requires an existing build venv at ${PY}" >&2
+        exit 1
+    fi
+    "${PYTHON_BOOTSTRAP}" -m venv "${VENV_DIR}"
+    "${PY}" -m pip install --upgrade pip
+fi
+
+LOCK_FILE="${REPO_ROOT}/requirements.lock.txt"
+NATIVE_LOCK_FILE="${REPO_ROOT}/requirements.macos.native.txt"
+
+if [[ "${SKIP_DEPS}" -eq 1 ]]; then
+    "${PY}" - "${LOCK_FILE}" "${NATIVE_LOCK_FILE}" <<'PYEOF'
+import importlib.metadata as metadata
+import pathlib
+import re
+import sys
+
+problems = []
+count = 0
+for filename in sys.argv[1:]:
+    for line in pathlib.Path(filename).read_text(encoding="utf-8-sig").splitlines():
+        match = re.match(r"^\s*([A-Za-z0-9_.-]+)==([^\s;#]+)", line)
+        if not match:
+            continue
+        name, expected = match.groups()
+        try:
+            actual = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            actual = "missing"
+        count += 1
+        if actual != expected:
+            problems.append(f"{name}: installed {actual}, required {expected}")
+if problems:
+    raise SystemExit("Build venv does not match lock files:\n" + "\n".join(problems))
+print(f"Validated {count} locked macOS dependencies")
+PYEOF
+else
+    "${PY}" -m pip install -r "${LOCK_FILE}"
+    "${PY}" -m pip install --no-deps -r "${NATIVE_LOCK_FILE}"
+fi
+
+VERSION="$("${PY}" - "${REPO_ROOT}/cozone/__init__.py" <<'PYEOF'
+import pathlib
+import re
+import sys
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig")
+match = re.search(r'__version__\s*=\s*"([^"]+)"', text)
+if not match:
+    raise SystemExit("Unable to parse __version__ from cozone/__init__.py")
+print(match.group(1))
+PYEOF
+)"
+
+echo "Building COZONE v${VERSION} for macOS (${ARCH})"
+
+# Resolve external-test documentation (v1.0.0 uses docs/v100-external-test.md; pre-bump branches fall back cleanly).
+EXTERNAL_TEST_DOC="${REPO_ROOT}/docs/v100-external-test.md"
+if [[ ! -f "${EXTERNAL_TEST_DOC}" ]]; then
+    VER_CODE="$("${PY}" -c 'import sys; p = sys.argv[1].split("."); print(f"v{p[0]}{int(p[1]):02d}-external-test.md")' "${VERSION}")"
+    if [[ -f "${REPO_ROOT}/docs/${VER_CODE}" ]]; then
+        EXTERNAL_TEST_DOC="${REPO_ROOT}/docs/${VER_CODE}"
+    else
+        EXTERNAL_TEST_DOC="$(ls -1 "${REPO_ROOT}"/docs/v*-external-test.md | sort | tail -n 1)"
+    fi
+fi
+
+run_privacy_gate() {
+    local target_tree="$1"
+    local priv_words_file="${OUT_ROOT}/.private-words-check.txt"
+    local local_user="${USER:-${LOGNAME:-runner}}"
+    if [[ ${#local_user} -lt 4 ]]; then
+        local_user="macos_${local_user}_host"
+    fi
+    if [[ -n "${COZONE_PRIVATE_WORDS:-}" && -f "${COZONE_PRIVATE_WORDS}" ]]; then
+        cp "${COZONE_PRIVATE_WORDS}" "${priv_words_file}"
+        printf '\n%s\n' "${local_user}" >> "${priv_words_file}"
+    elif [[ -f "${HOME}/.cozone-private-words.txt" ]]; then
+        cp "${HOME}/.cozone-private-words.txt" "${priv_words_file}"
+        printf '\n%s\n' "${local_user}" >> "${priv_words_file}"
+    else
+        printf '%s\n' "${local_user}" > "${priv_words_file}"
+    fi
+    COZONE_PRIVATE_WORDS="${priv_words_file}" USERNAME="${local_user}" \
+        "${PY}" "${REPO_ROOT}/tools/privacy_gate.py" --tree "${target_tree}"
+    rm -f "${priv_words_file}"
+}
+
+run_isolated_probes() {
+    local app_path="$1"
+    local variant="$2"
+    local macos_bin="${app_path}/Contents/MacOS/COZONE"
+    local probe_env_dir="${OUT_ROOT}/probe-${variant}-${ARCH}"
+
+    if [[ ! -x "${macos_bin}" ]]; then
+        echo "error: missing executable ${macos_bin}" >&2
+        exit 1
+    fi
+
+    rm -rf "${probe_env_dir}"
+    mkdir -p "${probe_env_dir}/home" "${probe_env_dir}/appdata" "${probe_env_dir}/local" "${probe_env_dir}/tmp"
+
+    local selfcheck_json
+    selfcheck_json="$(
+        HOME="${probe_env_dir}/home" \
+        APPDATA="${probe_env_dir}/appdata" \
+        LOCALAPPDATA="${probe_env_dir}/local" \
+        TMPDIR="${probe_env_dir}/tmp" \
+        QT_QPA_PLATFORM="offscreen" \
+        DENO_NO_UPDATE_CHECK="1" \
+        "${macos_bin}" --selfcheck
+    )"
+    echo "selfcheck (${variant}): ${selfcheck_json}"
+
+    "${PY}" - "${variant}" "${VERSION}" "${selfcheck_json}" <<'PYEOF'
+import json
+import sys
+
+want_variant, want_version, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+info = json.loads(raw)
+if info.get("variant") != want_variant:
+    raise SystemExit(f"selfcheck variant mismatch: {info.get('variant')!r} != {want_variant!r}")
+if info.get("version") != want_version:
+    raise SystemExit(f"selfcheck version mismatch: {info.get('version')!r} != {want_version!r}")
+want_we = want_variant == "full"
+if bool(info.get("webengine")) is not want_we:
+    raise SystemExit(f"selfcheck webengine={info.get('webengine')!r}, expected {want_we}")
+if info.get("ffmpeg") is not True:
+    raise SystemExit("selfcheck: bundled ffmpeg was not detected")
+if not info.get("js_runtime", {}).get("ok"):
+    raise SystemExit(f"selfcheck: js_runtime failed: {info.get('js_runtime')}")
+if "error" in info:
+    raise SystemExit(f"selfcheck reported error: {info['error']}")
+PYEOF
+
+    local js_probe_json
+    js_probe_json="$(
+        HOME="${probe_env_dir}/home" \
+        APPDATA="${probe_env_dir}/appdata" \
+        LOCALAPPDATA="${probe_env_dir}/local" \
+        TMPDIR="${probe_env_dir}/tmp" \
+        QT_QPA_PLATFORM="offscreen" \
+        DENO_NO_UPDATE_CHECK="1" \
+        "${macos_bin}" --native-probe js
+    )"
+    echo "native-probe js (${variant}): ${js_probe_json}"
+
+    "${PY}" - "${js_probe_json}" <<'PYEOF'
+import json
+import sys
+
+info = json.loads(sys.argv[1])
+if not info.get("ok") or info.get("probe") != "js":
+    raise SystemExit(f"native-probe js failed: {info}")
+PYEOF
+
+    if [[ -d "${probe_env_dir}/appdata/COZONE" ]]; then
+        echo "error: diagnostic probe wrote into isolated APPDATA/COZONE" >&2
+        exit 1
+    fi
+    rm -rf "${probe_env_dir}"
+}
+
+build_variant() {
+    local variant="$1"
+    local og_lite="$2"
+    local app_name="$3"
+    local dmg_name="$4"
+    local vol_name="$5"
+
+    local dist_dir="${OUT_ROOT}/dist-${variant}-${ARCH}"
+    local work_dir="${OUT_ROOT}/work-${variant}-${ARCH}"
+    local stage_dir="${OUT_ROOT}/stage-${variant}-${ARCH}"
+    local app_path="${dist_dir}/${app_name}"
+    local dmg_path="${RELEASE_DIR}/${dmg_name}"
+
+    rm -rf "${dist_dir}" "${work_dir}" "${stage_dir}"
+    mkdir -p "${dist_dir}" "${work_dir}"
+
+    # Verify .icns builder directly before invoking PyInstaller.
+    "${PY}" "${REPO_ROOT}/tools/make_icns.py" \
+        --input "${REPO_ROOT}/assets/cozone.png" \
+        --output "${work_dir}/cozone.icns"
+    "${PY}" "${REPO_ROOT}/tools/make_icns.py" --verify "${work_dir}/cozone.icns"
+
+    (
+        cd "${REPO_ROOT}"
+        PATH="${VENV_DIR}/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+        OG_LITE="${og_lite}" \
+        OG_MACOS_ARCH="${ARCH}" \
+        "${PY}" -m PyInstaller COZONE-macos.spec \
+            --noconfirm \
+            --clean \
+            --distpath "${dist_dir}" \
+            --workpath "${work_dir}"
+    )
+
+    if [[ ! -d "${app_path}" ]]; then
+        echo "error: PyInstaller did not produce ${app_path}" >&2
+        exit 1
+    fi
+
+    # Ensure executable permissions on main binary and bundled deno before sealing code signature.
+    chmod 755 "${app_path}/Contents/MacOS/COZONE"
+    if [[ -f "${app_path}/Contents/Frameworks/deno/deno" ]]; then
+        chmod 755 "${app_path}/Contents/Frameworks/deno/deno"
+    fi
+
+    # Copy release documentation inside Contents/Resources/docs BEFORE codesign so the bundle seal stays intact.
+    local app_docs_dir="${app_path}/Contents/Resources/docs"
+    mkdir -p "${app_docs_dir}"
+    cp "${REPO_ROOT}/README.md" "${app_docs_dir}/README.md"
+    cp "${REPO_ROOT}/LICENSE" "${app_docs_dir}/LICENSE"
+    cp "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${app_docs_dir}/THIRD_PARTY_NOTICES.md"
+    cp "${EXTERNAL_TEST_DOC}" "${app_docs_dir}/$(basename "${EXTERNAL_TEST_DOC}")"
+
+    # Ad-hoc deep codesign (e.g. codesign --force --deep --sign - COZONE.app) and strict signature verification.
+    codesign --force --deep --sign - "${app_path}"
+    codesign --verify --deep --strict "${app_path}"
+
+    # Isolated runtime verification: COZONE.app/Contents/MacOS/COZONE --selfcheck & --native-probe js.
+    run_isolated_probes "${app_path}" "${variant}"
+
+    if [[ "${NO_DMG}" -eq 1 ]]; then
+        return 0
+    fi
+
+    # Stage DMG folder with .app bundle (ditto preserves macOS framework symlinks!), /Applications link, and docs.
+    mkdir -p "${stage_dir}"
+    ditto "${app_path}" "${stage_dir}/${app_name}"
+    ln -s /Applications "${stage_dir}/Applications"
+    cp "${REPO_ROOT}/README.md" "${stage_dir}/README.md"
+    cp "${REPO_ROOT}/LICENSE" "${stage_dir}/LICENSE"
+    cp "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${stage_dir}/THIRD_PARTY_NOTICES.md"
+    cp "${EXTERNAL_TEST_DOC}" "${stage_dir}/$(basename "${EXTERNAL_TEST_DOC}")"
+
+    # Privacy gate on staged DMG payload before packing UDZO image.
+    run_privacy_gate "${stage_dir}"
+
+    rm -f "${dmg_path}"
+    hdiutil create \
+        -volname "${vol_name}" \
+        -srcfolder "${stage_dir}" \
+        -ov \
+        -format UDZO \
+        "${dmg_path}"
+    hdiutil verify "${dmg_path}"
+    rm -rf "${stage_dir}"
+
+    echo "Packaged DMG: ${dmg_path}"
+}
+
+if [[ "${BUILD_FULL}" -eq 1 ]]; then
+    build_variant \
+        "full" \
+        "0" \
+        "COZONE.app" \
+        "COZONE-macos-${ARCH}-v${VERSION}.dmg" \
+        "COZONE v${VERSION}"
+fi
+
+if [[ "${BUILD_LITE}" -eq 1 ]]; then
+    build_variant \
+        "lite" \
+        "1" \
+        "COZONE-Lite.app" \
+        "COZONE-macos-${ARCH}-lite-v${VERSION}.dmg" \
+        "COZONE Lite v${VERSION}"
+fi
+
+run_privacy_gate "${RELEASE_DIR}"
+
+if [[ "${NO_DMG}" -eq 0 ]]; then
+    SUMS_FILE="${RELEASE_DIR}/SHA256SUMS-macos-${ARCH}.txt"
+    "${PY}" - "${RELEASE_DIR}" "${ARCH}" "${VERSION}" "${SUMS_FILE}" <<'PYEOF'
+import hashlib
+import pathlib
+import sys
+
+release_dir = pathlib.Path(sys.argv[1])
+arch = sys.argv[2]
+version = sys.argv[3]
+sums_file = pathlib.Path(sys.argv[4])
+
+dmgs = sorted(release_dir.glob(f"COZONE-macos-{arch}-*v{version}.dmg"), key=lambda p: p.name)
+if not dmgs:
+    raise SystemExit(f"No DMG files found in {release_dir} for {arch} v{version}")
+
+lines = []
+for dmg in dmgs:
+    h = hashlib.sha256()
+    with dmg.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    digest = h.hexdigest().lower()
+    lines.append(f"{digest}  {dmg.name}")
+
+sums_file.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+# Read-back verification
+for line in sums_file.read_text(encoding="utf-8").splitlines():
+    if not line.strip():
+        continue
+    expected, filename = line.split("  ", 1)
+    target = release_dir / filename
+    actual = hashlib.sha256(target.read_bytes()).hexdigest().lower()
+    if expected != actual or expected != expected.lower() or len(expected) != 64:
+        raise SystemExit(f"SHA256 read-back mismatch for {filename}")
+print(f"Wrote {sums_file.name}:\n" + "\n".join(lines))
+PYEOF
+fi
+
+echo "macOS (${ARCH}) build completed cleanly in ${RELEASE_DIR}"

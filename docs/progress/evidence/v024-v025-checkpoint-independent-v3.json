@@ -1,0 +1,149 @@
+{
+  "schema": 1,
+  "status": "checkpoint_v3_static_review_and_ownedTemp_guards_ready_no_operational_checkpoint_apply",
+  "at_utc": "2026-11-13T14:23:41.618588+00:00",
+  "tools": {
+    "reviewed_v2": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-save-complete-checkpoint-draft-v2.py",
+      "sha256": "874600f028c74374c06f697f86deb47192147ce25ecdd99469fcdaf7ad4c7642"
+    },
+    "fixed_new_v3": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-save-complete-checkpoint-draft-v3.py",
+      "sha256": "2d782e7e4dd55c36db602a58be603a7b28cf7213ffb733ea885b18aef99a42fc"
+    },
+    "v023_origin": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-save-complete-checkpoint-v3.py",
+      "sha256": "59196708427e17bfc8b51ef7303587cdfb2126914ad790df25717b7a48c5dca8"
+    }
+  },
+  "confirmed_v2_issue": {
+    "priority": "P2",
+    "finding": "Final eleven-file block checks only the ten entries and count/name of SHA256SUMS; malformed SUMS passes. README and nine originals can also become a new readback baseline if changed before entries is captured. Expected in-memory bytes must remain authoritative.",
+    "pure_AST_ownedTemp_proof": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-independent-negative-a\\result.json",
+      "sha256": "b602864083ce106ad653ce59302b396f00892dd90c1e76d77e8beb74c323d8d6"
+    },
+    "actualDesktop_or_full_release_apply_used_for_proof": false
+  },
+  "v3_fix": {
+    "all11_expected_memory_binding": true,
+    "expected_originals": "nine original records held before copy",
+    "expected_README": "len/readme SHA from generated in-memory bytes",
+    "expected_SUMS": "len/sums SHA from generated in-memory bytes",
+    "stage_and_postrename_full_inventory_verified": true,
+    "real_NTFS_junction_negative_rejected": true,
+    "exact_version_scope": [
+      "0.24.0",
+      "0.25.0"
+    ],
+    "v024_no_tail_policy_field": true,
+    "v025_explicit_policy_path_and_sha_required": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-exact-tail-outcome-policy-v1.json",
+      "sha256": "cc34d6148dd1708587c9d2c1a8b810d101728627bf3752fc57398884c85d8d6c"
+    },
+    "known_empty_alone_rejected": true,
+    "two_original_F_TAILs_need_original_worker_three_stage_hard_passed": true,
+    "source_AST_reference": "7513076b7331869079ceff5390103f7a8970df69",
+    "all_old_named_declarations_including_run_tt_and_oracle_bodies_unchanged_except_known_parameters": true,
+    "only_test_known_open_cases_decorator_ignored_for_ast_and_two_case_vectors_exact": true
+  },
+  "static_preserved": {
+    "old_functions_and_classes_AST_equal_except_main_and_accepted_source_evidence": [
+      "require",
+      "sha",
+      "read",
+      "map_sha",
+      "file_record",
+      "pinned",
+      "doc_only",
+      "Git",
+      "refs",
+      "worktree_snapshot",
+      "source_snapshot",
+      "checked_local",
+      "actual_desktop",
+      "verify_delivery",
+      "ps_quote",
+      "recovery_readme",
+      "copy_new"
+    ],
+    "old_verify_delivery_AST_equal": true,
+    "mandatory_preflight_evidence": [
+      "build",
+      "frozen_smoke",
+      "helper",
+      "kernel_frozen",
+      "metadata_helper",
+      "native_gui",
+      "reveal_helper",
+      "source_archive",
+      "source_gates"
+    ],
+    "evidence_count": 9,
+    "seven_delivery_files_and_original_17_80_4_scope_preserved": true,
+    "all_normal_refs_HEAD_and_Git_managed_detached_worktree_heads_exact_union_preserved": true,
+    "original_reader8_AST_checks_deadlines_raw_stages_source_maps_preserved": true,
+    "fresh_stage_same_parent_no_replace_and_no_source_worktree_changes_preserved": true
+  },
+  "ownedTemp_results": {
+    "v2_negative_and_real_Git_bundle_README_restore": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-independent-negative-a\\result.json",
+      "sha256": "b602864083ce106ad653ce59302b396f00892dd90c1e76d77e8beb74c323d8d6"
+    },
+    "v3_22_checks_17_negatives_rejected": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-independent-negative-b\\result.json",
+      "sha256": "31cfa807aadbb9e60de5ed998977e8e505a62a6abf9cdbef5a02d9744e774684"
+    },
+    "optimized_and_futureversion_CLI_early_rejections": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-checkpoint-independent-negative-cli-c\\result.json",
+      "sha256": "2aaf4559a238b43b9a91a551cd908d31ed68a5c588dfe70a4a8cc69a8f054d2c"
+    }
+  },
+  "current_candidate_historical_context": {
+    "collection_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final2\\verified.json",
+    "collection_sha256": "dbcddb6ae0ce2fd54b3687151aa1b995e35e44526e19b022cbf7f2e5f71f5e58",
+    "head": "5ad122c56e6f702ddd54eb17ba10c0e48fc3ca74",
+    "counts": {
+      "all": 7429,
+      "functional": 6824,
+      "timing": 605
+    },
+    "F2_T2_facts": {
+      "v024-functional-final2": {
+        "result_sha256": "81130786da4a72148c446a7641dc28f95ea584498abd1885194332cdcd2e5c8a",
+        "log_sha256": "ac4a3c314fedaaaa670fd3ad5da46d164556fbe44623537cd6482f303c78517a",
+        "exit_code": 0,
+        "timed_out": false,
+        "deadline_seconds": 1800.0,
+        "seconds": 277.2029999999795,
+        "changed_files": [],
+        "dependencies_changed": false,
+        "raw_summary_tail": "mport_at_50000_posts\n14.89s call     tests/test_v016_g4_children.py::test_an_instance_that_never_quits_is_never_taken_over\n14.65s call     tests/test_updater.py::test_a_yt_dlp_update_brings_its_ejs_and_both_are_routed\n12.44s call     tests/test_bt_engine.py::test_the_upload_cap_holds_while_it_downloads_and_ends_at_completion\n12.37s call     tests/test_v013_e2e_upgrade.py::test_u2_rollback_to_v012_keeps_everything_and_loses_only_v013s_extras\n12.32s call     tests/test_v013_e2e_upgrade.py::test_u1_upgrade_from_real_v012_data\n11.90s call     tests/test_behaviour_diff.py::test_planted_mutants_are_reported_with_a_shrunk_example\n6760 passed, 62 skipped, 2 xfailed, 21 warnings in 276.47s (0:04:36)\n"
+      },
+      "v024-timing-final2": {
+        "result_sha256": "eed7fa204f9ff257a470d2b0de783975216a86965718e89fce40f5cf2dfc3ebe",
+        "log_sha256": "83f661fcd65a8dac6080f40055c726793a64a982e4b8b12b177002e68db537a6",
+        "exit_code": 1,
+        "timed_out": false,
+        "deadline_seconds": 1800.0,
+        "seconds": 1204.0,
+        "changed_files": [],
+        "dependencies_changed": false,
+        "raw_summary_tail": "     tests/test_chunked_download.py::test_mirror_with_different_size_is_not_spliced\n10.10s call     tests/test_v024_local_kernel_check.py::test_real_helper_calls_installed_kernel_without_network_or_account_access[kernels1]\n10.06s call     tests/test_v024_support_visual.py::test_settings_support_visual_child_exits_normally[dpr1.5-dark]\n9.56s call     tests/test_v014_e2e_bt.py::test_t1_a_pasted_magnet_from_the_notice_to_its_folder\n=========================== short test summary info ===========================\nFAILED tests/test_v024_support_visual.py::test_settings_support_visual_child_exits_normally[dpr1-light]\n1 failed, 599 passed, 5 skipped, 6824 deselected, 4 warnings in 1203.49s (0:20:03)\n"
+      }
+    },
+    "meaning": "Actual F2 passed but T2 exited1; no accepted joint/release may be inferred from collection or those runs. Earlier2202 joint explicitly held was actually rejected before phase acceptance."
+  },
+  "limitations": [
+    "No real Desktop/delivery/main checkpoint apply, no valid complete release payload, no fabricated future .24/.25 green input was used.",
+    "Positive synthetic six-stage rows exercised only a pure helper contract, not complete gate acceptance; source AST self-comparison used actual751 immutable blob.",
+    "Owned miniGit repo actual bundle+README restoration tests used only dummy local commits/tag/worktree, not product repository or actual release tag.",
+    "Copied packet is exactly eleven durable files; external original raw evidence remains referenced by pinned paths, not embedded in the bundle by this tool.",
+    "Git native subprocess receipts preserve original inherited tool semantics; no new claim of independently observed OS process/job tree.",
+    "Remaining operational use requires actual completed gates and independent joint/archive/delivery/preflight and eventual independent recovery audit.",
+    "Source-only release/GUI or new subtitle compiled checks are not accepted by this checkpoint preparation."
+  ],
+  "repo_original_v2_subtitle_or_budget_tree_modified": false,
+  "actual_products_Qt_tests_compiled_or_Desktop_apply_launched": false,
+  "next": "Independent peer review of v3; only after actual acceptance use at .24/.25 checkpoint. Stop after .25."
+}

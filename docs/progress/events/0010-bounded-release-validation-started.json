@@ -1,0 +1,23 @@
+{
+  "id": "0010-bounded-release-validation-started",
+  "title": "固定原生日志与全流程期限，重启冻结发布检查",
+  "at": "2026-11-12T14:53:03Z",
+  "status": "功能阶段A运行中，尚未发布",
+  "summary": "产品与测试再次冻结，以真正0.18.0身份启动新版发布包装器。为原生句柄问题采用稳定日志捕获，崩溃不重派，所有结果保留。",
+  "changes": [
+    "证据插件在worker收集前固定fd1/2及Windows标准HANDLE到.native.log，并保留至进程结束；独立双worker证明确实收到Python、os.write两路和真实avutil输出，HANDLE稳定。",
+    "新增外层run_validation_phase.py：1800秒整个命令期限、日志、原始退出码、来源与锁定依赖快照；180秒逐phase保护继续保留。真实失败和超时子进程回归2 passed1.91秒。",
+    "G3独立合成crash用例1 passed1.50秒：2worker、8项收集、7项真正执行、1明确crashed、6passed、1未执行均可对账；不宣称上游restart>0修好。",
+    "独立浸泡脚本补齐三个用户目录隔离和系统字体；真正子进程Qt/Python六个位置在临时work内，fast_soak完整27 passed2.19秒。"
+  ],
+  "validation": [
+    "最终实测收集all6320=functional6182+timing138，重叠0遗漏0，保存evidence/v018-release-collection.json和三份原始收集日志。",
+    "100%全景136PNG和150%138PNG均0finding、exit0、无fatal；各倍率另外2张真实可见idle hint，均0网络尝试。137产品/截图源清单前后完全一致；人工抽查和自动检查分开记录v018-final-visual.md。",
+    "媒体/证据插件正式组合6 passed5.64秒；G1额外独立双worker2 passed9.02秒，包含session_finish原生日志可达。当前无产品SQLite伪修复。",
+    "项目Ruff与git diff --check通过；整套functional-A session62471运行，完整证据Temp/og/v018-release-functional-a。"
+  ],
+  "remaining": [
+    "等待本轮functional完整结果，失败先定位再修；通过后执行全局串行timing，再按同源口径重复连绿。",
+    "双变体构建/原生探针/性能/浸泡及正式发布说明尚待执行；0.19仍仅规划。"
+  ]
+}

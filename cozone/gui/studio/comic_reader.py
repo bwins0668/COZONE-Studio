@@ -1,0 +1,676 @@
+"""The comic reader (v0.93): one page, two pages, or a continuous strip.  Decodes only what is near the screen."""
+from __future__ import annotations
+
+from collections.abc import Callable
+import time
+import weakref
+
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter
+from PySide6.QtWidgets import (
+    QAbstractScrollArea,
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core.comic_models import PageRef
+from .section_kit import ElidedLabel, PictureQueue, StateLine
+from .theme import _SVG_PATHS, mono_font, studio_theme
+
+MODES = (("single", "单页"), ("double", "双页"), ("strip", "连续滚动"))
+FITS = (("width", "适合宽度"), ("height", "适合高度"), ("original", "原始大小"))
+BUDGET = 256 << 20
+SAVE_MS = 800
+END_AGAIN_S = (0.6, 8.0)                  # (one spin of the wheel must not skip a chapter)
+_GAP = 8
+STRIP_W = 860.0
+_HOVER_SHOW_Y = 36
+_HOVER_HIDE_Y = 56
+
+
+class ComicCanvas(QAbstractScrollArea):
+    """Lays the pages out and paints them.  ``current`` is the page at the top of the view."""
+
+    page_changed = Signal(int)
+    end_reached = Signal(int)                # +1 past the last page, -1 before the first
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setFrameShape(QAbstractScrollArea.NoFrame)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("漫画页面")
+        self.mode, self.fit, self.rtl, self.zoom = "single", "height", False, 1.0
+        self.pages: list[PageRef] = []
+        self.current = 0
+        self._sizes: dict[int, tuple[int, int]] = {}
+        self._rects: list[tuple[int, QRectF]] = []
+        self._queue: PictureQueue | None = None
+        self._decode_size = (0, 0)
+        self._busy = False
+        self.verticalScrollBar().valueChanged.connect(self._scrolled)
+        self.horizontalScrollBar().valueChanged.connect(lambda _v: self.viewport().update())
+        self._resized = QTimer(self)
+        self._resized.setSingleShot(True)
+        self._resized.setInterval(150)
+        self._resized.timeout.connect(self._redecode)
+
+    # ------------------------------------------------------------ content
+    def open(self, pages: list[PageRef], read: Callable, start: int = 0) -> None:
+        self.close_pages()
+        self.pages = list(pages)
+        self._sizes.clear()
+        self.current = max(0, min(int(start), len(self.pages) - 1)) if self.pages else 0
+        self._queue = PictureQueue(lambda i, stop, p=tuple(pages): read(p[i], stop), limit=3, budget=BUDGET, raw_budget=64 << 20,
+                                   parent=self)
+        self._queue.ready.connect(self._loaded)
+        self._queue.failed.connect(lambda _i, _t: self.viewport().update())
+        self._decode_size = self._target_size()
+        self._queue.size = self._decode_size
+        self._relayout()
+        self._go(self.current)
+
+    def close_pages(self) -> None:
+        self._resized.stop()
+        if self._queue is not None:
+            self._queue.close()
+            self._queue.deleteLater()
+            self._queue = None
+        self.pages, self._rects = [], []
+
+    def configure(self, *, mode: str | None = None, fit: str | None = None, rtl: bool | None = None) -> None:
+        self.mode = mode if mode in dict(MODES) else self.mode
+        self.fit = fit if fit in dict(FITS) else self.fit
+        self.rtl = self.rtl if rtl is None else bool(rtl)
+        self.zoom = 1.0
+        self._redecode()
+        self._go(self.current)
+
+    def _spread(self, index: int) -> list[int]:
+        """Two pages: the cover stands alone, then 1-2, 3-4, ..."""
+        if self.mode != "double" or index == 0:
+            return [index]
+        first = index if index % 2 else index - 1
+        return [i for i in (first, first + 1) if i < len(self.pages)]
+
+    # ------------------------------------------------------------ layout
+    def _page_size(self, i: int) -> tuple[float, float]:
+        w, h = self._sizes.get(i, (800, 1200))
+        view = self.viewport().size()
+        share = 2 if self.mode == "double" and len(self._spread(i)) == 2 else 1
+        room_w = max(40.0, (view.width() - (_GAP if share == 2 else 0)) / share)
+        if self.fit == "original":
+            scale = 1.0 / max(1.0, self.devicePixelRatioF())
+        elif self.mode == "strip" or self.fit == "width":
+            scale = min(room_w, STRIP_W if self.mode == "strip" else room_w) / w
+        else:
+            scale = min(room_w / w, max(40.0, view.height()) / h)
+        scale *= self.zoom
+        return w * scale, h * scale
+
+    def _relayout(self) -> None:
+        self._busy = True
+        view = self.viewport().size()
+        rects: list[tuple[int, QRectF]] = []
+        if self.pages:
+            if self.mode == "strip":
+                y = 0.0
+                for i in range(len(self.pages)):
+                    w, h = self._page_size(i)
+                    w, h = round(w), max(1, round(h))             # (whole pixels: no seams between the pieces)
+                    rects.append((i, QRectF((view.width() - w) // 2, y, w, h)))
+                    y += h
+            else:
+                spread = self._spread(self.current)
+                sizes = [self._page_size(i) for i in spread]
+                total = sum(s[0] for s in sizes) + _GAP * (len(sizes) - 1)
+                x = max(0.0, (view.width() - total) / 2)
+                order = list(zip(spread, sizes))
+                for i, (w, h) in (reversed(order) if self.rtl else order):
+                    rects.append((i, QRectF(x, max(0.0, (view.height() - h) / 2), w, h)))
+                    x += w + _GAP
+        width = max((r.right() for _i, r in rects), default=0.0)
+        left = min((r.left() for _i, r in rects), default=0.0)
+        if left < 0:                       # wider than the view: the whole page must stay reachable
+            rects = [(i, r.translated(-left, 0)) for i, r in rects]
+            width -= left
+        height = max((r.bottom() for _i, r in rects), default=0.0)
+        self._rects = rects
+        bar = self.verticalScrollBar()
+        bar.setRange(0, max(0, int(height - view.height())))
+        bar.setPageStep(max(1, view.height()))
+        bar.setSingleStep(60)
+        side = self.horizontalScrollBar()
+        side.setRange(0, max(0, int(width - view.width())))
+        side.setPageStep(max(1, view.width()))
+        self._busy = False
+        self.viewport().update()
+
+    def _visible(self) -> list[int]:
+        top = self.verticalScrollBar().value()
+        area = QRectF(0, top, 1e9, self.viewport().height())
+        return [i for i, r in self._rects if r.bottom() > area.top() and r.top() < area.bottom()]
+
+    def _request(self) -> None:
+        if self._queue is None or not self.pages:
+            return
+        shown = self._visible() or [self.current]
+        ahead = [i for i in range(max(shown) + 1, max(shown) + (7 if self.mode == "strip" else 4)) if i < len(self.pages)]
+        behind = [min(shown) - 1] if min(shown) > 0 else []
+        near = list(dict.fromkeys([*shown, *ahead, *behind]))
+        self._queue.want(near, keep=set(shown))
+
+    def _loaded(self, i: int) -> None:
+        image = self._queue.image(i) if self._queue is not None else None
+        if image is None:
+            return
+        if i not in self._sizes:
+            anchor = self._anchor()
+            # the decoded picture may be scaled; only its shape matters except for "original"
+            self._sizes[i] = (image.width(), image.height())
+            self._relayout()
+            self._restore(anchor)
+            self._request()
+        self.viewport().update()
+
+    def _anchor(self) -> tuple[int, float]:
+        rect = next((r for i, r in self._rects if i == self.current), None)
+        if rect is None or rect.height() <= 0:
+            return self.current, 0.0
+        return self.current, (self.verticalScrollBar().value() - rect.top()) / rect.height()
+
+    def _restore(self, anchor: tuple[int, float]) -> None:
+        rect = next((r for i, r in self._rects if i == anchor[0]), None)
+        if rect is not None and self.mode == "strip":
+            self._busy = True
+            self.verticalScrollBar().setValue(int(rect.top() + anchor[1] * rect.height()))
+            self._busy = False
+
+    def _target_size(self) -> tuple[int, int]:
+        if self.fit == "original":
+            return 0, 0
+        ratio = self.devicePixelRatioF()
+        view = self.viewport().size()
+        w = int(max(64, view.width()) * ratio * self.zoom)
+        if self.mode == "strip":
+            w = min(w, int(STRIP_W * ratio * self.zoom))
+        elif self.mode == "double":
+            w //= 2
+        return w, int(max(64, view.height()) * ratio * self.zoom) if self.mode != "strip" and self.fit == "height" else 0
+
+    def _redecode(self) -> None:
+        target = self._target_size()
+        anchor = self._anchor()
+        if self._queue is not None and target != self._decode_size:
+            self._decode_size = self._queue.size = target
+            self._queue.forget_images()
+            if self.fit == "original":
+                self._sizes.clear()
+        self._relayout()
+        self._restore(anchor)
+        self._request()
+
+    # ------------------------------------------------------------ moving
+    def _set_current(self, i: int) -> None:
+        if i != self.current:
+            self.current = i
+            self.page_changed.emit(i)
+
+    def _go(self, i: int, *, bottom: bool = False) -> None:
+        if not self.pages:
+            return
+        i = max(0, min(i, len(self.pages) - 1))
+        self._set_current(self._spread(i)[0])
+        self._relayout()
+        self._busy = True
+        if self.mode == "strip":
+            rect = next(r for n, r in self._rects if n == i)
+            self.verticalScrollBar().setValue(int(rect.top()) + (1 if i else 0))
+        else:
+            self.verticalScrollBar().setValue(self.verticalScrollBar().maximum() if bottom else 0)
+            side = self.horizontalScrollBar()
+            side.setValue(side.maximum() if self.rtl else 0)
+        self._busy = False
+        self._request()
+
+    def goto(self, i: int) -> None:
+        self._go(i)
+
+    def step(self, delta: int) -> None:
+        if not self.pages:
+            return
+        spread = self._spread(self.current)
+        target = (spread[-1] + 1) if delta > 0 else (spread[0] - 1)
+        if not 0 <= target < len(self.pages):
+            self.end_reached.emit(1 if delta > 0 else -1)
+            return
+        self._go(target, bottom=False)
+
+    def _scrolled(self, _value: int) -> None:
+        if self._busy:
+            return
+        if self.mode == "strip" and self._rects:
+            line = self.verticalScrollBar().value() + 2
+            bar = self.verticalScrollBar()
+            if bar.maximum() > 0 and bar.value() >= bar.maximum():
+                self._set_current(len(self.pages) - 1)
+            else:
+                self._set_current(next((i for i, r in self._rects if r.top() <= line < r.bottom()), self.current))
+        self._request()
+        self.viewport().update()
+
+    def turn(self, down: bool) -> None:
+        """Space / wheel: scroll inside the page first, then turn it."""
+        bar = self.verticalScrollBar()
+        at_end = bar.value() >= bar.maximum() if down else bar.value() <= 0
+        if self.mode != "strip" and at_end:
+            before = self.current
+            self.step(1 if down else -1)
+            if not down and before != self.current:
+                bar.setValue(bar.maximum())
+        elif at_end:
+            self.end_reached.emit(1 if down else -1)
+        else:
+            bar.setValue(bar.value() + (1 if down else -1) * int(self.viewport().height() * 0.9))
+
+    # ------------------------------------------------------------ events
+    def keyPressEvent(self, e) -> None:  # noqa: N802
+        key = e.key()
+        if e.modifiers() & (Qt.ControlModifier | Qt.AltModifier):
+            e.ignore()
+        elif key in (Qt.Key_Left, Qt.Key_Right):
+            forward = (key == Qt.Key_Right) != (self.rtl and self.mode != "strip")
+            self.step(1 if forward else -1)
+        elif key in (Qt.Key_Space, Qt.Key_PageDown):
+            self.turn(not (key == Qt.Key_Space and e.modifiers() & Qt.ShiftModifier))
+        elif key == Qt.Key_PageUp:
+            self.turn(False)
+        elif key == Qt.Key_Home:
+            self.goto(0)
+        elif key == Qt.Key_End:
+            self.goto(len(self.pages) - 1)
+        elif key in (Qt.Key_Up, Qt.Key_Down):
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.value() + (60 if key == Qt.Key_Down else -60))
+        else:
+            e.ignore()
+
+    def wheelEvent(self, e) -> None:  # noqa: N802
+        dy = e.angleDelta().y()
+        if not dy:
+            e.ignore()
+            return
+        if e.modifiers() & Qt.ControlModifier:
+            self.zoom = max(0.5, min(3.0, self.zoom * (1.15 if dy > 0 else 1 / 1.15)))
+            self._relayout()
+            self._resized.start()
+        elif self.mode == "strip" or self.verticalScrollBar().maximum() > 0 and not (
+                self.verticalScrollBar().value() >= self.verticalScrollBar().maximum() if dy < 0
+                else self.verticalScrollBar().value() <= 0):
+            bar = self.verticalScrollBar()
+            if self.mode == "strip" and (bar.value() >= bar.maximum() if dy < 0 else bar.value() <= 0):
+                self.end_reached.emit(1 if dy < 0 else -1)
+            bar.setValue(bar.value() - dy)
+        else:
+            self.step(1 if dy < 0 else -1)
+        e.accept()
+
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        self.setFocus()
+        if e.button() != Qt.LeftButton or self._queue is None:
+            return
+        at = e.position()
+        point = (at.x() + self.horizontalScrollBar().value(), at.y() + self.verticalScrollBar().value())
+        for i, r in self._rects:
+            if r.contains(*point) and self._queue.error(i):
+                self._queue.retry(i)
+                self.viewport().update()
+                return
+        if self.mode != "strip" and not e.modifiers():
+            third = self.viewport().width() / 3
+            if at.x() < third:
+                self.step(1 if self.rtl else -1)
+            elif at.x() > 2 * third:
+                self.step(-1 if self.rtl else 1)
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        super().resizeEvent(e)
+        anchor = self._anchor()
+        self._relayout()
+        self._restore(anchor)
+        if self.isVisible():
+            self._resized.start()
+
+    def hideEvent(self, e) -> None:  # noqa: N802
+        self._resized.stop()
+        super().hideEvent(e)
+
+    def scrollContentsBy(self, _dx, _dy) -> None:  # noqa: N802
+        self.viewport().update()
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self.viewport())
+        p.fillRect(self.viewport().rect(), QColor(studio_theme.token("bg")))
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        dx, dy = self.horizontalScrollBar().value(), self.verticalScrollBar().value()
+        for i in self._visible():
+            rect = next(r for n, r in self._rects if n == i).translated(-dx, -dy)
+            image = self._queue.image(i) if self._queue is not None else None
+            if image is not None:
+                p.drawImage(rect, image)
+                continue
+            p.fillRect(rect, QColor(studio_theme.token("card2")))
+            error = self._queue.error(i) if self._queue is not None else ""
+            p.setPen(QColor(studio_theme.token("muted")))
+            p.drawText(rect.intersected(QRectF(self.viewport().rect())), Qt.AlignCenter | Qt.TextWordWrap,
+                       f"第 {i + 1} 页\n{error}\n点击重试" if error else f"第 {i + 1} 页")
+        p.end()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(120, 120)
+
+
+class ComicReader(QWidget):
+    back_requested = Signal()
+    chapter_requested = Signal(int)          # +1 / -1
+    progress = Signal(int, int, str, bool)   # page, pages, mode, rtl
+    fullscreen_requested = Signal(bool)
+    page_changed = Signal(int, int)          # current (0-based), total
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._full = False
+        self._last_end = (0, 0.0)
+        self._unbind_theme: Callable[[], None] | None = None
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self.bar = QFrame(self)
+        self.bar.setObjectName("comicReaderBar")
+        self.bar.setFrameShape(QFrame.NoFrame)
+        self.bar.setAttribute(Qt.WA_StyledBackground, True)
+        self.bar.setFixedHeight(42)
+        row = QHBoxLayout(self.bar)
+        row.setContentsMargins(10, 4, 10, 4)
+        row.setSpacing(6)
+        self.back = self._button("返回", "返回章节列表", self.back_requested.emit)
+        row.addWidget(self.back)
+        self.title = ElidedLabel(self.bar)
+        row.addWidget(self.title, 1)
+        self.prev_chapter = self._button("上一话", "上一话", lambda: self.chapter_requested.emit(-1))
+        self.next_chapter = self._button("下一话", "下一话", lambda: self.chapter_requested.emit(1))
+        self.next_chapter.setLayoutDirection(Qt.RightToLeft)
+        row.addWidget(self.prev_chapter)
+        row.addWidget(self.next_chapter)
+        self.mode = self._combo(MODES, "阅读模式", lambda: self._configure(mode=self.mode.currentData()))
+        self.fit = self._combo(FITS, "页面大小", lambda: self._configure(fit=self.fit.currentData()))
+        self.direction = self._combo((("ltr", "从左到右"), ("rtl", "从右到左")), "翻页方向",
+                                     lambda: self._configure(rtl=self.direction.currentData() == "rtl"))
+        for w in (self.mode, self.fit, self.direction):
+            row.addWidget(w)
+        self.full = self._button("全屏", "全屏（F）", self.toggle_fullscreen)
+        row.addWidget(self.full)
+        self.counter = QLabel("", self.bar)
+        self.counter.setObjectName("comicReaderCounter")
+        self.counter.setFont(mono_font(9.0, bold=True))
+        self.counter.setProperty("mono", True)
+        self.counter.setProperty("role", "muted")
+        self.counter.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.counter.setMinimumWidth(52)
+        row.addWidget(self.counter)
+        root.addWidget(self.bar)
+        self.state = StateLine(self)                 # (loading the next chapter; the old one stays readable)
+        root.addWidget(self.state)
+        self.notice = QLabel("", self)
+        self.notice.setTextFormat(Qt.PlainText)
+        self.notice.setContentsMargins(12, 4, 12, 4)
+        self.notice.hide()
+        root.addWidget(self.notice)
+        self.canvas = ComicCanvas(self)
+        self.fit.setCurrentIndex(self.fit.findData(self.canvas.fit))
+        self.canvas.page_changed.connect(self._page_changed)
+        self.canvas.end_reached.connect(self._end)
+        root.addWidget(self.canvas, 1)
+        self.credit = QLabel("", self)
+        self.credit.setTextFormat(Qt.PlainText)
+        self.credit.setProperty("role", "muted")
+        self.credit.setContentsMargins(12, 2, 12, 2)
+        root.addWidget(self.credit)
+        self._save = QTimer(self)
+        self._save.setSingleShot(True)
+        self._save.setInterval(SAVE_MS)
+        self._save.timeout.connect(self._emit_progress)
+        self.setFocusProxy(self.canvas)
+        self.setMouseTracking(True)
+        self.bar.setMouseTracking(True)
+        self.canvas.setMouseTracking(True)
+        self.canvas.viewport().setMouseTracking(True)
+        self.canvas.viewport().installEventFilter(self)
+        self.bar.installEventFilter(self)
+        self._bind_theme()
+        self._apply_theme_styles()
+
+    def _bind_theme(self) -> None:
+        ref = weakref.ref(self)
+        bound = [True]
+
+        def _unbind(*_args) -> None:
+            if not bound[0]:
+                return
+            bound[0] = False
+            try:
+                studio_theme.theme_changed.disconnect(_on_theme)
+            except (RuntimeError, TypeError):
+                pass
+
+        def _on_theme(_name: str = "") -> None:
+            w = ref()
+            if w is None:
+                _unbind()
+                return
+            try:
+                _ = w.objectName()
+                w._apply_theme_styles()
+            except RuntimeError:
+                _unbind()
+
+        self._unbind_theme = _unbind
+        studio_theme.theme_changed.connect(_on_theme)
+        try:
+            self.destroyed.connect(_unbind)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+    def _apply_theme_styles(self) -> None:
+        surface = studio_theme.token("surface")
+        divider = studio_theme.token("divider")
+        self.bar.setStyleSheet(
+            f"#comicReaderBar {{ background: {surface}; border: none; border-bottom: 1px solid {divider}; }}"
+        )
+        self.back.setIcon(studio_theme.icon("chevron_left", "muted", 14))
+        self.prev_chapter.setIcon(studio_theme.icon("skip_back", "muted", 13))
+        self.next_chapter.setIcon(studio_theme.icon("skip_forward", "muted", 13))
+        self._sync_full_icon()
+
+    def _sync_full_icon(self) -> None:
+        if self._full:
+            icon_name = "minimize" if "minimize" in _SVG_PATHS else "maximize_fit"
+        else:
+            icon_name = "maximize" if "maximize" in _SVG_PATHS else "maximize_fit"
+        self.full.setIcon(studio_theme.icon(icon_name, "muted", 14))
+
+    def _button(self, text: str, name: str, slot) -> QPushButton:
+        b = QPushButton(text, self.bar)
+        b.setProperty("tier", "ghost")
+        b.setAutoDefault(False)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setFixedHeight(30)
+        b.setIconSize(QSize(14, 14))
+        b.setAccessibleName(name)
+        b.setToolTip(name)
+        b.clicked.connect(lambda: slot())
+        return b
+
+    def _combo(self, items, name: str, slot) -> QComboBox:
+        c = QComboBox(self.bar)
+        for key, text in items:
+            c.addItem(text, key)
+        c.setFixedHeight(30)
+        c.setStyleSheet("QComboBox { padding-top: 0px; padding-bottom: 0px; }")
+        c.setAccessibleName(name)
+        c.setToolTip(name)
+        c.activated.connect(lambda _i: slot())
+        return c
+
+    def open(self, title: str, pages: list[PageRef], read, *, start: int = 0, mode: str = "", rtl: bool = False,
+             credit: str = "", has_prev: bool = False, has_next: bool = False) -> None:
+        if self._unbind_theme is None:
+            self._bind_theme()
+            self._apply_theme_styles()
+        self.flush()
+        self.title.set_full(title)
+        self.credit.setText(credit)
+        self.credit.setVisible(bool(credit))
+        self.notice.hide()
+        self._last_end = (0, 0.0)
+        self.prev_chapter.setEnabled(has_prev)
+        self.next_chapter.setEnabled(has_next)
+        c = self.canvas
+        c.mode = mode if mode in dict(MODES) else c.mode
+        c.rtl = rtl
+        self.mode.setCurrentIndex(self.mode.findData(c.mode))
+        self.direction.setCurrentIndex(self.direction.findData("rtl" if rtl else "ltr"))
+        self._sync_fit()
+        c.open(pages, read, start)
+        self._sync_page_counter(c.current)
+        if c.pages:
+            self.page_changed.emit(int(c.current), len(c.pages))
+        c.setFocus()
+
+    def _configure(self, **kw) -> None:
+        self.canvas.configure(**kw)
+        self._sync_fit()
+        self._save.start()
+        self.canvas.setFocus()
+
+    def _sync_fit(self) -> None:
+        self.fit.setEnabled(self.canvas.mode != "strip")           # (a strip always fits the width)
+
+    def _sync_page_counter(self, i: int) -> None:
+        self.notice.hide()
+        n = len(self.canvas.pages)
+        self.counter.setText(f"{i + 1} / {n}" if n else "")
+        if n:
+            self._save.start()
+
+    def _page_changed(self, i: int) -> None:
+        self._sync_page_counter(i)
+        self.page_changed.emit(int(i), len(self.canvas.pages))
+
+    def _emit_progress(self) -> None:
+        if self.canvas.pages:
+            self.progress.emit(self.canvas.current, len(self.canvas.pages), self.canvas.mode, self.canvas.rtl)
+
+    def flush(self) -> None:
+        if self._save.isActive():
+            self._save.stop()
+            self._emit_progress()
+
+    def _end(self, side: int) -> None:
+        more = self.next_chapter.isEnabled() if side > 0 else self.prev_chapter.isEnabled()
+        text = ("已是最后一页" if side > 0 else "已是第一页") + (("，再翻一次看下一话" if side > 0 else "，可点「上一话」") if more else "")
+        before, at = self._last_end
+        now = time.monotonic()
+        if side > 0 and more and before == side and END_AGAIN_S[0] <= now - at <= END_AGAIN_S[1]:
+            self._last_end = (0, 0.0)
+            self.chapter_requested.emit(1)
+            return
+        if before != side or now - at > END_AGAIN_S[1]:
+            self._last_end = (side, now)
+        self.notice.setText(text)
+        self.notice.show()
+
+    def toggle_fullscreen(self) -> None:
+        self.set_fullscreen(not self._full)
+
+    def set_fullscreen(self, on: bool) -> None:
+        if on == self._full:
+            return
+        self._full = on
+        self.bar.setVisible(not on)
+        self.full.setText("退出全屏" if on else "全屏")
+        self._sync_full_icon()
+        self.credit.setVisible(not on and bool(self.credit.text()))
+        self.fullscreen_requested.emit(on)
+        self.canvas.setFocus()
+
+    def _sync_fullscreen_bar(self, y: float, *, on_bar: bool = False) -> None:
+        if not self._full:
+            return
+        if on_bar or y <= _HOVER_SHOW_Y:
+            if not self.bar.isVisible():
+                self.bar.show()
+        elif y > _HOVER_HIDE_Y:
+            if self.bar.isVisible() and QApplication.activePopupWidget() is None:
+                self.bar.hide()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if self._full and event.type() == QEvent.MouseMove and watched in (self.canvas.viewport(), self.bar):
+            was_visible = self.bar.isVisible()
+            pt = watched.mapTo(self, event.position().toPoint())
+            self._sync_fullscreen_bar(pt.y(), on_bar=(watched is self.bar))
+            if self.bar.isVisible() != was_visible:
+                return True
+        return super().eventFilter(watched, event)
+
+    def mouseMoveEvent(self, e) -> None:  # noqa: N802
+        if self._full:
+            self._sync_fullscreen_bar(e.position().y())
+        super().mouseMoveEvent(e)
+
+    def leaveEvent(self, e) -> None:  # noqa: N802
+        if self._full and self.bar.isVisible() and QApplication.activePopupWidget() is None:
+            self.bar.hide()
+        super().leaveEvent(e)
+
+    def handle_escape(self) -> bool:
+        if not self._full:
+            return False
+        self.set_fullscreen(False)
+        return True
+
+    def keyPressEvent(self, e) -> None:  # noqa: N802
+        if e.key() == Qt.Key_F and not e.modifiers():
+            self.toggle_fullscreen()
+        elif e.key() == Qt.Key_M and not e.modifiers():
+            self.mode.setCurrentIndex((self.mode.currentIndex() + 1) % self.mode.count())
+            self._configure(mode=self.mode.currentData())
+        else:
+            super().keyPressEvent(e)
+
+    def hideEvent(self, e) -> None:  # noqa: N802
+        self._save.stop()
+        self.canvas._resized.stop()
+        super().hideEvent(e)
+
+    def closeEvent(self, e) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(e)
+
+    def shut(self) -> None:
+        self.flush()
+        self._save.stop()
+        self.set_fullscreen(False)
+        self.canvas.close_pages()
+        self.canvas._resized.stop()
+        if self._unbind_theme is not None:
+            self._unbind_theme()
+            self._unbind_theme = None
+
+    def shutdown(self) -> None:
+        self.shut()

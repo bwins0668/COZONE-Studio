@@ -1,0 +1,388 @@
+{
+  "schema": 3,
+  "status": "exact_complementary_collection_verified_not_execution",
+  "counts": {
+    "all": 7173,
+    "functional": 6676,
+    "timing": 497
+  },
+  "head_at_collection": "d965d6c3c1b5cb5415676f696818f56d912bcaec",
+  "validation_files": 656,
+  "validation_file_map_sha256": "8c51d1653d481581ba8b4a3e024a40c4f7819af157dcbaaa05f448a7d33db63d",
+  "dependencies": {
+    "gallery_dl": {
+      "required": "1.32.18",
+      "installed": "1.32.18"
+    },
+    "yt-dlp": {
+      "required": "2026.10.26",
+      "installed": "2026.10.26"
+    },
+    "requests": {
+      "required": "2.34.2",
+      "installed": "2.34.2"
+    },
+    "urllib3": {
+      "required": "2.8.0",
+      "installed": "2.8.0"
+    },
+    "certifi": {
+      "required": "2026.10.23",
+      "installed": "2026.10.23"
+    },
+    "charset-normalizer": {
+      "required": "3.5.2",
+      "installed": "3.5.2"
+    },
+    "idna": {
+      "required": "3.20",
+      "installed": "3.20"
+    },
+    "PySide6": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "PySide6_Essentials": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "PySide6_Addons": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "shiboken6": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "imageio-ffmpeg": {
+      "required": "0.7.0",
+      "installed": "0.7.0"
+    },
+    "pyinstaller": {
+      "required": "6.22.3",
+      "installed": "6.22.3"
+    },
+    "pyinstaller-hooks-contrib": {
+      "required": "2026.9",
+      "installed": "2026.9"
+    },
+    "deno": {
+      "required": "2.9.8",
+      "installed": "2.9.8"
+    },
+    "yt-dlp-ejs": {
+      "required": "0.8.0",
+      "installed": "0.8.0"
+    },
+    "libtorrent": {
+      "required": "2.0.15",
+      "installed": "2.0.15"
+    }
+  },
+  "intersection": [],
+  "unselected": [],
+  "duplicates": [],
+  "previous_provenance": {
+    "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-collection-final6\\verified.json",
+    "sha256": "46750cc66c595b077803a363cbd0d536148f6026a3034be3c3ca14aad8b7aefd",
+    "schema": 4,
+    "status": "exact_complementary_collection_verified_not_execution",
+    "counts": {
+      "all": 7085,
+      "functional": 6662,
+      "timing": 423
+    },
+    "head_at_collection": "500c367cdf6eb8d8134dda633aec1d49be829b7e",
+    "validation_files": 643,
+    "validation_file_map_sha256": "2c4308ff1606d1797e00f654573df0ced787879f62441947942bc2c37a75467f"
+  },
+  "expected_additions_provenance": {
+    "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-new-node-precollection-03\\partition.json",
+    "sha256": "04c6432d07aba8375f7e066b8de2e0d7505f83f6e4db95610b452021bf45e207"
+  },
+  "added_nodes_from_previous": [
+    "tests/test_v022_sub_run_write.py::test_actual_locked_write_and_save_only_retries_do_not_repeat_a_failure_or_claim_saved",
+    "tests/test_v022_sub_run_write.py::test_backup_success_does_not_advance_main_serial_and_removal_counts_one_main_write",
+    "tests/test_v022_sub_run_write.py::test_damaged_save_rejection_is_explicit_even_when_save_failed_text_is_empty[False]",
+    "tests/test_v022_sub_run_write.py::test_damaged_save_rejection_is_explicit_even_when_save_failed_text_is_empty[True]",
+    "tests/test_v022_sub_run_write.py::test_false_save_result_without_error_text_is_still_a_failed_write",
+    "tests/test_v022_sub_run_write.py::test_literal_legacy_json_and_subscription_fields_never_gain_runtime_receipt_fields",
+    "tests/test_v022_sub_run_write.py::test_local_partial_success_and_failure_preserve_the_existing_entire_member_policy[failed-kwargs0-changes0]",
+    "tests/test_v022_sub_run_write.py::test_local_partial_success_and_failure_preserve_the_existing_entire_member_policy[local-kwargs3-changes3]",
+    "tests/test_v022_sub_run_write.py::test_local_partial_success_and_failure_preserve_the_existing_entire_member_policy[ok-kwargs2-changes2]",
+    "tests/test_v022_sub_run_write.py::test_local_partial_success_and_failure_preserve_the_existing_entire_member_policy[partial-kwargs1-changes1]",
+    "tests/test_v022_sub_run_write.py::test_readonly_and_missing_each_replace_last_receipt_without_memory_or_disk_changes[False]",
+    "tests/test_v022_sub_run_write.py::test_readonly_and_missing_each_replace_last_receipt_without_memory_or_disk_changes[True]",
+    "tests/test_v022_sub_run_write.py::test_serial_starts_at_zero_is_read_only_and_neither_initialization_nor_missing_writes",
+    "tests/test_v022_sub_run_write.py::test_success_receipt_is_frozen_and_ordinary_successful_save_only_advances_serial",
+    "tests/test_v022_pending_write_edges.py::test_failed_completion_store_switch_does_not_save_old_fact_into_new_store",
+    "tests/test_v022_pending_write_edges.py::test_failed_completion_then_removal_or_same_url_readd_never_replays_into_replacement[False]",
+    "tests/test_v022_pending_write_edges.py::test_failed_completion_then_removal_or_same_url_readd_never_replays_into_replacement[True]",
+    "tests/test_v022_pending_write_edges.py::test_late_retry_callback_after_controller_shutdown_cannot_write_a_pending_fact",
+    "tests/test_v022_pending_write_edges.py::test_new_completed_run_replaces_old_pending_fact_and_retry_only_flushes_latest[done]",
+    "tests/test_v022_pending_write_edges.py::test_new_completed_run_replaces_old_pending_fact_and_retry_only_flushes_latest[failed]",
+    "tests/test_v022_pending_write_edges.py::test_unrelated_successful_member_rename_save_already_includes_the_pending_run",
+    "tests/test_v022_subscription_e2e.py::test_actual_running_subscription_after_remove_readd_finishes_without_recording_on_the_replacement",
+    "tests/test_v022_subscription_e2e.py::test_actual_subscription_preview_download_failed_save_retry_and_restart_keep_one_run",
+    "tests/test_v022_subscription_scope.py::test_actual_locked_readonly_store_cannot_create_updates_or_advance_check_times[dialog]",
+    "tests/test_v022_subscription_scope.py::test_actual_locked_readonly_store_cannot_create_updates_or_advance_check_times[manual]",
+    "tests/test_v022_subscription_scope.py::test_actual_locked_readonly_store_cannot_create_updates_or_advance_check_times[timer]",
+    "tests/test_v022_subscription_scope.py::test_actual_locked_readonly_store_cannot_create_updates_or_advance_check_times[tray]",
+    "tests/test_v022_subscription_scope.py::test_actual_result_write_failure_is_visible_and_retry_does_not_record_the_run_twice",
+    "tests/test_v022_subscription_scope.py::test_live_original_cold_member_still_queues_once_on_the_real_worker_callback",
+    "tests/test_v022_subscription_scope.py::test_removed_or_same_url_readded_member_is_not_adopted_by_an_old_cold_callback[False]",
+    "tests/test_v022_subscription_scope.py::test_removed_or_same_url_readded_member_is_not_adopted_by_an_old_cold_callback[True]",
+    "tests/test_v022_subscription_scope.py::test_submitted_download_content_survives_unrelated_main_checkbox_changes_while_route_warms",
+    "tests/test_v022_subscription_update_ui.py::test_checks_freeze_selected_visible_and_all_in_existing_table_order",
+    "tests/test_v022_subscription_update_ui.py::test_legacy_constructor_hides_optional_controls_and_direct_update_stays_direct",
+    "tests/test_v022_subscription_update_ui.py::test_pending_write_refresh_and_retry_are_separate_from_run_recording",
+    "tests/test_v022_subscription_update_ui.py::test_preparing_cancel_keeps_created_task_row_and_closed_submitted_receipt_is_passive",
+    "tests/test_v022_subscription_update_ui.py::test_receipt_buttons_and_keyboard_fit_with_optional_visual_evidence[420-dark]",
+    "tests/test_v022_subscription_update_ui.py::test_receipt_buttons_and_keyboard_fit_with_optional_visual_evidence[420-light]",
+    "tests/test_v022_subscription_update_ui.py::test_receipt_buttons_and_keyboard_fit_with_optional_visual_evidence[720-dark]",
+    "tests/test_v022_subscription_update_ui.py::test_receipt_buttons_and_keyboard_fit_with_optional_visual_evidence[720-light]",
+    "tests/test_v022_subscription_update_ui.py::test_receipt_keeps_literal_full_details_and_routes_only_opaque_callback_identity[False]",
+    "tests/test_v022_subscription_update_ui.py::test_receipt_keeps_literal_full_details_and_routes_only_opaque_callback_identity[True]",
+    "tests/test_v022_subscription_update_ui.py::test_submit_is_single_shot_and_closing_submitted_view_does_not_cancel_operation",
+    "tests/test_v022_subscription_update_ui.py::test_unsubmitted_preview_cancels_once_on_each_close_path[cancel]",
+    "tests/test_v022_subscription_update_ui.py::test_unsubmitted_preview_cancels_once_on_each_close_path[close]",
+    "tests/test_v022_subscription_update_ui.py::test_unsubmitted_preview_cancels_once_on_each_close_path[escape]",
+    "tests/test_v022_tooltip_literal.py::test_tooltip_rich_text_rendering_preserves_exact_raw_cell_details_and_copy[literal-name]",
+    "tests/test_v022_tooltip_literal.py::test_tooltip_rich_text_rendering_preserves_exact_raw_cell_details_and_copy[multiline-reason]",
+    "tests/test_v022_tracker_integrity.py::test_concurrent_announces_return_valid_compact_responses_without_self_peers[add-port]",
+    "tests/test_v022_tracker_integrity.py::test_concurrent_announces_return_valid_compact_responses_without_self_peers[remove-existing-port]",
+    "tests/test_v022_undo_write_receipts.py::test_failed_undo_reactivates_original_unsaved_fact_even_after_a_successful_removal_save[no-intermediate-refresh]",
+    "tests/test_v022_undo_write_receipts.py::test_failed_undo_reactivates_original_unsaved_fact_even_after_a_successful_removal_save[refresh-after-removal]",
+    "tests/test_v022_undo_write_receipts.py::test_successful_undo_clears_obsolete_abandoned_warning_after_the_original_fact_is_really_saved[no-intermediate-refresh]",
+    "tests/test_v022_undo_write_receipts.py::test_successful_undo_clears_obsolete_abandoned_warning_after_the_original_fact_is_really_saved[refresh-after-removal]",
+    "tests/test_v022_update_dialog_refresh.py::test_receipt_scope_or_current_text_change_still_replaces_details[current-text-changes]",
+    "tests/test_v022_update_dialog_refresh.py::test_receipt_scope_or_current_text_change_still_replaces_details[new-operation-same-text]",
+    "tests/test_v022_update_dialog_refresh.py::test_receipt_scope_or_current_text_change_still_replaces_details[select-another-row]",
+    "tests/test_v022_update_dialog_refresh.py::test_refresh_preserves_current_details_cursor_selection_scroll_and_focus[another-row-completes]",
+    "tests/test_v022_update_dialog_refresh.py::test_refresh_preserves_current_details_cursor_selection_scroll_and_focus[same-view]",
+    "tests/test_v022_update_dialog_refresh.py::test_same_operation_long_table_refresh_preserves_current_column_selection_and_scroll[another-table-row-completes]",
+    "tests/test_v022_update_dialog_refresh.py::test_same_operation_long_table_refresh_preserves_current_column_selection_and_scroll[same-table]",
+    "tests/test_v022_update_intent_edges.py::test_a_new_manual_content_intent_supersedes_the_blocked_old_token_only",
+    "tests/test_v022_update_intent_edges.py::test_cancel_seals_owned_cold_callback_even_when_worker_done_was_already_queued[done-already-queued]",
+    "tests/test_v022_update_intent_edges.py::test_cancel_seals_owned_cold_callback_even_when_worker_done_was_already_queued[worker-blocked]",
+    "tests/test_v022_update_intent_edges.py::test_closing_and_immediately_reopening_details_never_reuses_a_deferred_deleted_window",
+    "tests/test_v022_update_intent_edges.py::test_cold_callback_rechecks_readonly_choices_store_and_window_lifetime[options]",
+    "tests/test_v022_update_intent_edges.py::test_cold_callback_rechecks_readonly_choices_store_and_window_lifetime[readonly]",
+    "tests/test_v022_update_intent_edges.py::test_cold_callback_rechecks_readonly_choices_store_and_window_lifetime[shutdown]",
+    "tests/test_v022_update_intent_edges.py::test_cold_callback_rechecks_readonly_choices_store_and_window_lifetime[store]",
+    "tests/test_v022_update_intent_edges.py::test_commit_rechecks_original_scope_without_falling_back_to_current_selection[member]",
+    "tests/test_v022_update_intent_edges.py::test_commit_rechecks_original_scope_without_falling_back_to_current_selection[readonly]",
+    "tests/test_v022_update_intent_edges.py::test_commit_rechecks_original_scope_without_falling_back_to_current_selection[selection]",
+    "tests/test_v022_update_intent_edges.py::test_commit_rechecks_original_scope_without_falling_back_to_current_selection[store]",
+    "tests/test_v022_update_intent_edges.py::test_ctor_reentry_keeps_the_newer_preview_and_seals_the_outer_captured_operation",
+    "tests/test_v022_update_intent_edges.py::test_fast_real_worker_cache_result_is_not_queued_once_inline_and_then_overwritten_as_duplicate",
+    "tests/test_v022_update_intent_edges.py::test_late_callback_failure_does_not_leave_a_permanent_preparing_receipt[admission]",
+    "tests/test_v022_update_intent_edges.py::test_late_callback_failure_does_not_leave_a_permanent_preparing_receipt[route]",
+    "tests/test_v022_update_intent_edges.py::test_late_callbacks_after_close_cannot_open_a_task_or_persist_a_run[run-completion]",
+    "tests/test_v022_update_intent_edges.py::test_late_callbacks_after_close_cannot_open_a_task_or_persist_a_run[task-details]",
+    "tests/test_v022_update_intent_edges.py::test_mixed_submission_exception_cannot_later_admit_a_cold_row_already_reported_as_error[after-admission]",
+    "tests/test_v022_update_intent_edges.py::test_mixed_submission_exception_cannot_later_admit_a_cold_row_already_reported_as_error[before-admission]",
+    "tests/test_v022_update_intent_edges.py::test_partial_submission_failure_keeps_the_actually_created_task_and_never_replays_it",
+    "tests/test_v022_update_intent_edges.py::test_preview_freezes_rows_and_content_without_any_admission_or_persistence",
+    "tests/test_v022_update_intent_edges.py::test_preview_member_removed_during_widget_construction_cannot_be_submitted",
+    "tests/test_v022_update_intent_edges.py::test_replaced_preview_is_sealed_and_cannot_accumulate_or_admit_hidden_intentions",
+    "tests/test_v022_update_intent_edges.py::test_replacing_an_invalid_old_warm_token_finishes_the_old_receipt_without_clearing_the_new_one[options]",
+    "tests/test_v022_update_intent_edges.py::test_replacing_an_invalid_old_warm_token_finishes_the_old_receipt_without_clearing_the_new_one[readd]",
+    "tests/test_v022_update_intent_edges.py::test_worker_start_failure_releases_only_its_pending_rows_and_returns_a_truthful_receipt"
+  ],
+  "added_partition": {
+    "functional": [
+      "tests/test_v022_sub_run_write.py::test_actual_locked_write_and_save_only_retries_do_not_repeat_a_failure_or_claim_saved",
+      "tests/test_v022_sub_run_write.py::test_backup_success_does_not_advance_main_serial_and_removal_counts_one_main_write",
+      "tests/test_v022_sub_run_write.py::test_damaged_save_rejection_is_explicit_even_when_save_failed_text_is_empty[False]",
+      "tests/test_v022_sub_run_write.py::test_damaged_save_rejection_is_explicit_even_when_save_failed_text_is_empty[True]",
+      "tests/test_v022_sub_run_write.py::test_false_save_result_without_error_text_is_still_a_failed_write",
+      "tests/test_v022_sub_run_write.py::test_literal_legacy_json_and_subscription_fields_never_gain_runtime_receipt_fields",
+      "tests/test_v022_sub_run_write.py::test_local_partial_success_and_failure_preserve_the_existing_entire_member_policy[failed-kwargs0-changes0]",
+      "tests/test_v022_sub_run_write.py::test_local_partial_success_and_failure_preserve_the_existing_entire_member_policy[local-kwargs3-changes3]",
+      "tests/test_v022_sub_run_write.py::test_local_partial_success_and_failure_preserve_the_existing_entire_member_policy[ok-kwargs2-changes2]",
+      "tests/test_v022_sub_run_write.py::test_local_partial_success_and_failure_preserve_the_existing_entire_member_policy[partial-kwargs1-changes1]",
+      "tests/test_v022_sub_run_write.py::test_readonly_and_missing_each_replace_last_receipt_without_memory_or_disk_changes[False]",
+      "tests/test_v022_sub_run_write.py::test_readonly_and_missing_each_replace_last_receipt_without_memory_or_disk_changes[True]",
+      "tests/test_v022_sub_run_write.py::test_serial_starts_at_zero_is_read_only_and_neither_initialization_nor_missing_writes",
+      "tests/test_v022_sub_run_write.py::test_success_receipt_is_frozen_and_ordinary_successful_save_only_advances_serial"
+    ],
+    "timing": [
+      "tests/test_v022_pending_write_edges.py::test_failed_completion_store_switch_does_not_save_old_fact_into_new_store",
+      "tests/test_v022_pending_write_edges.py::test_failed_completion_then_removal_or_same_url_readd_never_replays_into_replacement[False]",
+      "tests/test_v022_pending_write_edges.py::test_failed_completion_then_removal_or_same_url_readd_never_replays_into_replacement[True]",
+      "tests/test_v022_pending_write_edges.py::test_late_retry_callback_after_controller_shutdown_cannot_write_a_pending_fact",
+      "tests/test_v022_pending_write_edges.py::test_new_completed_run_replaces_old_pending_fact_and_retry_only_flushes_latest[done]",
+      "tests/test_v022_pending_write_edges.py::test_new_completed_run_replaces_old_pending_fact_and_retry_only_flushes_latest[failed]",
+      "tests/test_v022_pending_write_edges.py::test_unrelated_successful_member_rename_save_already_includes_the_pending_run",
+      "tests/test_v022_subscription_e2e.py::test_actual_running_subscription_after_remove_readd_finishes_without_recording_on_the_replacement",
+      "tests/test_v022_subscription_e2e.py::test_actual_subscription_preview_download_failed_save_retry_and_restart_keep_one_run",
+      "tests/test_v022_subscription_scope.py::test_actual_locked_readonly_store_cannot_create_updates_or_advance_check_times[dialog]",
+      "tests/test_v022_subscription_scope.py::test_actual_locked_readonly_store_cannot_create_updates_or_advance_check_times[manual]",
+      "tests/test_v022_subscription_scope.py::test_actual_locked_readonly_store_cannot_create_updates_or_advance_check_times[timer]",
+      "tests/test_v022_subscription_scope.py::test_actual_locked_readonly_store_cannot_create_updates_or_advance_check_times[tray]",
+      "tests/test_v022_subscription_scope.py::test_actual_result_write_failure_is_visible_and_retry_does_not_record_the_run_twice",
+      "tests/test_v022_subscription_scope.py::test_live_original_cold_member_still_queues_once_on_the_real_worker_callback",
+      "tests/test_v022_subscription_scope.py::test_removed_or_same_url_readded_member_is_not_adopted_by_an_old_cold_callback[False]",
+      "tests/test_v022_subscription_scope.py::test_removed_or_same_url_readded_member_is_not_adopted_by_an_old_cold_callback[True]",
+      "tests/test_v022_subscription_scope.py::test_submitted_download_content_survives_unrelated_main_checkbox_changes_while_route_warms",
+      "tests/test_v022_subscription_update_ui.py::test_checks_freeze_selected_visible_and_all_in_existing_table_order",
+      "tests/test_v022_subscription_update_ui.py::test_legacy_constructor_hides_optional_controls_and_direct_update_stays_direct",
+      "tests/test_v022_subscription_update_ui.py::test_pending_write_refresh_and_retry_are_separate_from_run_recording",
+      "tests/test_v022_subscription_update_ui.py::test_preparing_cancel_keeps_created_task_row_and_closed_submitted_receipt_is_passive",
+      "tests/test_v022_subscription_update_ui.py::test_receipt_buttons_and_keyboard_fit_with_optional_visual_evidence[420-dark]",
+      "tests/test_v022_subscription_update_ui.py::test_receipt_buttons_and_keyboard_fit_with_optional_visual_evidence[420-light]",
+      "tests/test_v022_subscription_update_ui.py::test_receipt_buttons_and_keyboard_fit_with_optional_visual_evidence[720-dark]",
+      "tests/test_v022_subscription_update_ui.py::test_receipt_buttons_and_keyboard_fit_with_optional_visual_evidence[720-light]",
+      "tests/test_v022_subscription_update_ui.py::test_receipt_keeps_literal_full_details_and_routes_only_opaque_callback_identity[False]",
+      "tests/test_v022_subscription_update_ui.py::test_receipt_keeps_literal_full_details_and_routes_only_opaque_callback_identity[True]",
+      "tests/test_v022_subscription_update_ui.py::test_submit_is_single_shot_and_closing_submitted_view_does_not_cancel_operation",
+      "tests/test_v022_subscription_update_ui.py::test_unsubmitted_preview_cancels_once_on_each_close_path[cancel]",
+      "tests/test_v022_subscription_update_ui.py::test_unsubmitted_preview_cancels_once_on_each_close_path[close]",
+      "tests/test_v022_subscription_update_ui.py::test_unsubmitted_preview_cancels_once_on_each_close_path[escape]",
+      "tests/test_v022_tooltip_literal.py::test_tooltip_rich_text_rendering_preserves_exact_raw_cell_details_and_copy[literal-name]",
+      "tests/test_v022_tooltip_literal.py::test_tooltip_rich_text_rendering_preserves_exact_raw_cell_details_and_copy[multiline-reason]",
+      "tests/test_v022_tracker_integrity.py::test_concurrent_announces_return_valid_compact_responses_without_self_peers[add-port]",
+      "tests/test_v022_tracker_integrity.py::test_concurrent_announces_return_valid_compact_responses_without_self_peers[remove-existing-port]",
+      "tests/test_v022_undo_write_receipts.py::test_failed_undo_reactivates_original_unsaved_fact_even_after_a_successful_removal_save[no-intermediate-refresh]",
+      "tests/test_v022_undo_write_receipts.py::test_failed_undo_reactivates_original_unsaved_fact_even_after_a_successful_removal_save[refresh-after-removal]",
+      "tests/test_v022_undo_write_receipts.py::test_successful_undo_clears_obsolete_abandoned_warning_after_the_original_fact_is_really_saved[no-intermediate-refresh]",
+      "tests/test_v022_undo_write_receipts.py::test_successful_undo_clears_obsolete_abandoned_warning_after_the_original_fact_is_really_saved[refresh-after-removal]",
+      "tests/test_v022_update_dialog_refresh.py::test_receipt_scope_or_current_text_change_still_replaces_details[current-text-changes]",
+      "tests/test_v022_update_dialog_refresh.py::test_receipt_scope_or_current_text_change_still_replaces_details[new-operation-same-text]",
+      "tests/test_v022_update_dialog_refresh.py::test_receipt_scope_or_current_text_change_still_replaces_details[select-another-row]",
+      "tests/test_v022_update_dialog_refresh.py::test_refresh_preserves_current_details_cursor_selection_scroll_and_focus[another-row-completes]",
+      "tests/test_v022_update_dialog_refresh.py::test_refresh_preserves_current_details_cursor_selection_scroll_and_focus[same-view]",
+      "tests/test_v022_update_dialog_refresh.py::test_same_operation_long_table_refresh_preserves_current_column_selection_and_scroll[another-table-row-completes]",
+      "tests/test_v022_update_dialog_refresh.py::test_same_operation_long_table_refresh_preserves_current_column_selection_and_scroll[same-table]",
+      "tests/test_v022_update_intent_edges.py::test_a_new_manual_content_intent_supersedes_the_blocked_old_token_only",
+      "tests/test_v022_update_intent_edges.py::test_cancel_seals_owned_cold_callback_even_when_worker_done_was_already_queued[done-already-queued]",
+      "tests/test_v022_update_intent_edges.py::test_cancel_seals_owned_cold_callback_even_when_worker_done_was_already_queued[worker-blocked]",
+      "tests/test_v022_update_intent_edges.py::test_closing_and_immediately_reopening_details_never_reuses_a_deferred_deleted_window",
+      "tests/test_v022_update_intent_edges.py::test_cold_callback_rechecks_readonly_choices_store_and_window_lifetime[options]",
+      "tests/test_v022_update_intent_edges.py::test_cold_callback_rechecks_readonly_choices_store_and_window_lifetime[readonly]",
+      "tests/test_v022_update_intent_edges.py::test_cold_callback_rechecks_readonly_choices_store_and_window_lifetime[shutdown]",
+      "tests/test_v022_update_intent_edges.py::test_cold_callback_rechecks_readonly_choices_store_and_window_lifetime[store]",
+      "tests/test_v022_update_intent_edges.py::test_commit_rechecks_original_scope_without_falling_back_to_current_selection[member]",
+      "tests/test_v022_update_intent_edges.py::test_commit_rechecks_original_scope_without_falling_back_to_current_selection[readonly]",
+      "tests/test_v022_update_intent_edges.py::test_commit_rechecks_original_scope_without_falling_back_to_current_selection[selection]",
+      "tests/test_v022_update_intent_edges.py::test_commit_rechecks_original_scope_without_falling_back_to_current_selection[store]",
+      "tests/test_v022_update_intent_edges.py::test_ctor_reentry_keeps_the_newer_preview_and_seals_the_outer_captured_operation",
+      "tests/test_v022_update_intent_edges.py::test_fast_real_worker_cache_result_is_not_queued_once_inline_and_then_overwritten_as_duplicate",
+      "tests/test_v022_update_intent_edges.py::test_late_callback_failure_does_not_leave_a_permanent_preparing_receipt[admission]",
+      "tests/test_v022_update_intent_edges.py::test_late_callback_failure_does_not_leave_a_permanent_preparing_receipt[route]",
+      "tests/test_v022_update_intent_edges.py::test_late_callbacks_after_close_cannot_open_a_task_or_persist_a_run[run-completion]",
+      "tests/test_v022_update_intent_edges.py::test_late_callbacks_after_close_cannot_open_a_task_or_persist_a_run[task-details]",
+      "tests/test_v022_update_intent_edges.py::test_mixed_submission_exception_cannot_later_admit_a_cold_row_already_reported_as_error[after-admission]",
+      "tests/test_v022_update_intent_edges.py::test_mixed_submission_exception_cannot_later_admit_a_cold_row_already_reported_as_error[before-admission]",
+      "tests/test_v022_update_intent_edges.py::test_partial_submission_failure_keeps_the_actually_created_task_and_never_replays_it",
+      "tests/test_v022_update_intent_edges.py::test_preview_freezes_rows_and_content_without_any_admission_or_persistence",
+      "tests/test_v022_update_intent_edges.py::test_preview_member_removed_during_widget_construction_cannot_be_submitted",
+      "tests/test_v022_update_intent_edges.py::test_replaced_preview_is_sealed_and_cannot_accumulate_or_admit_hidden_intentions",
+      "tests/test_v022_update_intent_edges.py::test_replacing_an_invalid_old_warm_token_finishes_the_old_receipt_without_clearing_the_new_one[options]",
+      "tests/test_v022_update_intent_edges.py::test_replacing_an_invalid_old_warm_token_finishes_the_old_receipt_without_clearing_the_new_one[readd]",
+      "tests/test_v022_update_intent_edges.py::test_worker_start_failure_releases_only_its_pending_rows_and_returns_a_truthful_receipt"
+    ]
+  },
+  "old_nodes_all_preserved": true,
+  "old_serial_nodes_unchanged": true,
+  "sources": {
+    "all": {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-collection-final3\\all\\workers\\master-66028.jsonl",
+      "sha256": "e8d6c0c2779b1d74bb2639412ed6adfcfacd90f719da0c4ffcf58b1124ae7cf9",
+      "log_sha256": "e8321375ae911b19262a1cf37e8d815576d7dfc990f7f587379e4b1a53e2a065",
+      "trace_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-collection-final3\\all\\workers\\master-66028.trace.log",
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "event_count": 4
+    },
+    "functional": {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-collection-final3\\functional\\workers\\master-37044.jsonl",
+      "sha256": "34e324cad94179a0ff874465bcc302504439018886b5e838c3847d5540bd65da",
+      "log_sha256": "879aa6885b07473de43c6a13df5c26d29c3e6af15dbbe89eec3f9bc2104cb7d0",
+      "trace_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-collection-final3\\functional\\workers\\master-37044.trace.log",
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "event_count": 4
+    },
+    "timing": {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-collection-final3\\timing\\workers\\master-65228.jsonl",
+      "sha256": "adf1b9c0042e8d6c6665fcbbcbd629e3d3ec0b556e98cfdaf1a6e98672558547",
+      "log_sha256": "ea910c8840c1149e3cf0e135197711a1354f8514fc0058d8c3915eaf952aff6a",
+      "trace_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-collection-final3\\timing\\workers\\master-65228.trace.log",
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "event_count": 4
+    }
+  },
+  "processes": [
+    {
+      "phase": "all",
+      "command": [
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+        "-B",
+        "-X",
+        "utf8",
+        "-m",
+        "pytest",
+        "tests",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--capture=sys",
+        "--og-validation-phase=all",
+        "-n0",
+        "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-collection-final3\\all\\workers",
+        "--og-case-timeout=180"
+      ],
+      "exit_code": 0,
+      "seconds": 3.312000000005355
+    },
+    {
+      "phase": "functional",
+      "command": [
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+        "-B",
+        "-X",
+        "utf8",
+        "-m",
+        "pytest",
+        "tests",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--capture=sys",
+        "--og-validation-phase=functional",
+        "-n0",
+        "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-collection-final3\\functional\\workers",
+        "--og-case-timeout=180"
+      ],
+      "exit_code": 0,
+      "seconds": 3.1719999999913853
+    },
+    {
+      "phase": "timing",
+      "command": [
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+        "-B",
+        "-X",
+        "utf8",
+        "-m",
+        "pytest",
+        "tests",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--capture=sys",
+        "--og-validation-phase=timing",
+        "-n0",
+        "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-collection-final3\\timing\\workers",
+        "--og-case-timeout=180"
+      ],
+      "exit_code": 0,
+      "seconds": 3.0780000000086147
+    }
+  ],
+  "nodeids_retained_in_external_original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-collection-final3\\verified.json",
+  "original_sha256": "3f2cdd9aa4cfdd9735956a38f5abc8f6bb9c2f68b7eae3b334549afaac69c50b"
+}

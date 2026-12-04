@@ -1,0 +1,3405 @@
+"""COZONE Studio single-window shell: Top OmniBar, collapsible NavRail, Page Stack, Drawer & Tray."""
+from __future__ import annotations
+
+import ctypes
+import importlib
+import os
+import shutil
+import sys
+import time
+import weakref
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QGuiApplication, QIcon, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QProgressBar,
+    QPushButton,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ... import __version__
+from ...core.platform_groups import ALL_NETDISK_SET
+from ...core.scheduler import FAILED, NEED_LOGIN, NEED_VERIFY, QUEUED, RUNNING
+from ...core.settings import Settings, app_dir
+from ..library_restore import offer_library_restore
+from ..task_model import fmt_bytes
+from . import media_focus as media_focus_mod
+from .engine_host import StudioHost
+from .media_focus import claim_media_focus, release_media_focus, subscribe_focus_changed
+from .motion import (
+    FadeSlideStack,
+    WindowThemeVeil,
+    attach_window_frame_clock,
+    motion_enabled,
+    sync_window_motion_policy,
+)
+from .omnibar import OmniBar
+from .page_cinema import CinemaHubPage
+from .theme import apply_windows_titlebar, format_shortcut_display, mono_font, studio_theme
+from .widgets import (
+    AnimatedNavRail,
+    ClipboardBar,
+    DropZoneOverlay,
+    MiniNowPlayingCard,
+    NavRailButton,
+    SlideDrawer,
+    StatusBadge,
+    ToastBanner,
+    studio_confirm,
+)
+
+if TYPE_CHECKING:
+    from .mini_pill import MiniFloatingPill, QuickHelpOverlay
+    from .omnibar import WorkspaceSwitcherPopover
+    from .page_capture import CapturePage
+    from .page_control_center import ControlCenterPage
+    from .page_discover import DiscoverHubPage
+    from .page_library import LibraryPage
+    from .page_live import LiveHubPage
+    from .page_sniff import SniffStudioPage
+    from .page_subscriptions import SubscriptionsPage
+    from .page_transfers import TransfersPage
+    from .pip_window import MiniPiPWindow
+    from .widgets_palette import GlobalCommandPalette
+
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "AccountsDialog": (".accounts_overlay", "AccountsDialog"),
+    "CapturePage": (".page_capture", "CapturePage"),
+    "ControlCenterPage": (".page_control_center", "ControlCenterPage"),
+    "DiscoverHubPage": (".page_discover", "DiscoverHubPage"),
+    "LibraryPage": (".page_library", "LibraryPage"),
+    "LiveHubPage": (".page_live", "LiveHubPage"),
+    "SniffStudioPage": (".page_sniff", "SniffStudioPage"),
+    "SubscriptionsPage": (".page_subscriptions", "SubscriptionsPage"),
+    "TransfersPage": (".page_transfers", "TransfersPage"),
+}
+
+
+def __getattr__(name: str):
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        mod = importlib.import_module(mod_name, __package__)
+        return getattr(mod, attr_name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+_NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("capture", "采集", "plus"),
+    ("discover", "全网搜源", "search"),
+    ("sniff", "网页嗅探", "globe"),
+    ("transfers", "传输", "download"),
+    ("subscriptions", "订阅追更", "sync"),
+    ("library", "作品库", "grid"),
+)
+
+_CINEMA_NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("cinema_discover", "热映片库", "grid"),
+    ("cinema_watch", "在线播放", "play"),
+    ("cinema_watchlist", "追剧与历史", "star"),
+    ("cinema_sources", "免登片源", "layers"),
+)
+
+_LIVE_NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("live_home", "频道热播", "radio"),
+    ("live_fav", "我的收藏", "star"),
+    ("live_sources", "源管理", "layers"),
+)
+
+_MUSIC_NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("music_discover", "在线音乐", "music"),
+    ("music_cnhifi", "CNHiFi 专区", "disc"),
+    ("music_player", "正在播放", "play"),
+    ("music_library", "本地与收藏", "heart"),
+)
+
+_WORKSPACE_RAIL_ITEMS: tuple[tuple[str, str, str, str], ...] = (
+    ("cinema", "影院", "影院", "film"),
+    ("live", "直播", "直播", "tv"),
+    ("music", "音乐", "音乐", "music"),
+    ("grab", "采集", "采集", "download"),
+)
+
+_SHORT_NAV_LABELS: dict[str, str] = {
+    "cinema_discover": "片库",
+    "cinema_watch": "播放",
+    "cinema_watchlist": "追剧",
+    "cinema_sources": "片源",
+    "live_home": "频道",
+    "live_fav": "收藏",
+    "live_sources": "源",
+    "music_discover": "乐库",
+    "music_cnhifi": "CNHiFi",
+    "music_player": "播放",
+    "music_library": "曲库",
+    "music_sources": "CNHiFi",
+    "capture": "采集",
+    "discover": "搜源",
+    "sniff": "嗅探",
+    "transfers": "传输",
+    "subscriptions": "订阅",
+    "library": "作品",
+    "control": "设置",
+}
+_GRAB_NAV_KEYS: frozenset[str] = frozenset(k for k, _l, _i in _NAV_ITEMS)
+_CINEMA_NAV_KEYS: frozenset[str] = frozenset(k for k, _l, _i in _CINEMA_NAV_ITEMS)
+_LIVE_NAV_KEYS: frozenset[str] = frozenset(k for k, _l, _i in _LIVE_NAV_ITEMS)
+_MUSIC_NAV_KEYS: frozenset[str] = frozenset(k for k, _l, _i in _MUSIC_NAV_ITEMS)
+_LAZY_PAGE_KEYS: frozenset[str] = frozenset(
+    {"capture", "transfers", "discover", "sniff", "subscriptions", "library", "control"}
+)
+_RAIL_BTN_H_COLLAPSED: int = 42
+_RAIL_BTN_H_EXPANDED: int = 36
+
+_MEDIA_KEY_ACTIONS: dict[int, str] = {
+    int(Qt.Key_MediaTogglePlayPause): "toggle_play",
+    int(Qt.Key_MediaPlay): "play",
+    int(Qt.Key_MediaPause): "pause",
+    int(Qt.Key_MediaNext): "next",
+    int(Qt.Key_MediaPrevious): "previous",
+    int(Qt.Key_MediaStop): "stop",
+    int(Qt.Key_VolumeMute): "toggle_mute",
+}
+
+
+try:
+    import shiboken6 as _shiboken6
+except Exception:  # pragma: no cover
+    _shiboken6 = None
+
+
+def _qevent_cpp_ptr(event: QEvent) -> int:
+    if _shiboken6 is not None:
+        try:
+            ptrs = _shiboken6.getCppPointer(event)
+            if ptrs:
+                return int(ptrs[0])
+        except Exception:
+            pass
+    return id(event)
+
+
+class GlobalMediaKeyFilter(QObject):
+    """Lightweight event filter dispatching hardware media keys to media_focus."""
+
+    def __init__(self, window: StudioWindow):
+        super().__init__(window)
+        self._window = window
+        self._installed_app: QCoreApplication | None = None
+        self._installed_win = False
+        self._prop_state: tuple[weakref.ref[QWidget], int, int] | None = None
+
+    def install(self) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            if self._installed_app is not app:
+                if self._installed_app is not None:
+                    try:
+                        self._installed_app.removeEventFilter(self)
+                    except RuntimeError:
+                        pass
+                app.installEventFilter(self)
+                self._installed_app = app
+            return
+        if not self._installed_win and self._window is not None:
+            self._window.installEventFilter(self)
+            self._installed_win = True
+
+    def uninstall(self) -> None:
+        self._prop_state = None
+        if self._installed_app is not None:
+            try:
+                self._installed_app.removeEventFilter(self)
+            except RuntimeError:
+                pass
+            self._installed_app = None
+        if self._installed_win and self._window is not None:
+            try:
+                self._window.removeEventFilter(self)
+            except RuntimeError:
+                pass
+            self._installed_win = False
+
+    def _should_intercept_target(self, watched: object) -> bool:
+        win = self._window
+        if win is None or getattr(win, "_shut", False):
+            return False
+        if watched is win or watched is self._installed_app:
+            return True
+        if not isinstance(watched, QWidget):
+            return False
+        top = watched.window()
+        if top is win:
+            return True
+        if top is getattr(win, "_mini_pill", None) or top is getattr(win, "_pip_window", None):
+            return top is not None
+        if top is not None and top.objectName() in ("dbPlayerWindow", "javdbPlayerWindow"):
+            parent_ref = getattr(top, "_parent_ref", None)
+            owner_win = parent_ref() if callable(parent_ref) else getattr(top, "_parent_window", None)
+            return owner_win is None or owner_win is win
+        if top is not None and top.parentWidget() is win:
+            return True
+        return False
+
+    def _record_propagation_origin(self, watched: object, key_code: int, cpp_ptr: int) -> None:
+        if isinstance(watched, QWidget) and not watched.isWindow():
+            self._prop_state = (weakref.ref(watched), key_code, cpp_ptr)
+        else:
+            self._prop_state = None
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        ev_type = event.type()
+        if ev_type == QEvent.KeyRelease:
+            self._prop_state = None
+            return False
+        if ev_type != QEvent.KeyPress:
+            return False
+        if not isinstance(watched, QWidget) and watched is not self._installed_app:
+            return False
+        key_fn = getattr(event, "key", None)
+        if not callable(key_fn):
+            return False
+        key_code = int(key_fn())
+        cpp_ptr = _qevent_cpp_ptr(event)
+        if self._prop_state is not None and isinstance(watched, QWidget):
+            orig_ref, orig_key, orig_ptr = self._prop_state
+            orig_leaf = orig_ref()
+            if (
+                orig_leaf is not None
+                and watched is not orig_leaf
+                and watched.isAncestorOf(orig_leaf)
+                and key_code == orig_key
+                and cpp_ptr == orig_ptr
+            ):
+                if watched.isWindow():
+                    self._prop_state = None
+                return False
+            self._prop_state = None
+        if not self._should_intercept_target(watched):
+            return False
+        if hasattr(event, "isAutoRepeat") and event.isAutoRepeat():
+            self._record_propagation_origin(watched, key_code, cpp_ptr)
+            return False
+        action = _MEDIA_KEY_ACTIONS.get(key_code)
+        if not action:
+            return False
+        if action == "play":
+            nvk_fn = getattr(event, "nativeVirtualKey", None)
+            if callable(nvk_fn) and int(nvk_fn() or 0) == 0xB3:
+                action = "toggle_play"
+        dispatch_fn = getattr(media_focus_mod, "dispatch_media_action", None)
+        if not callable(dispatch_fn):
+            return False
+        owner_fn = getattr(media_focus_mod, "active_media_owner", None)
+        active_owner = owner_fn() if callable(owner_fn) else None
+        handled = bool(dispatch_fn(action))
+        if not handled and action == "play" and active_owner is not None:
+            handled = bool(dispatch_fn("toggle_play"))
+        if handled or active_owner is not None:
+            self._prop_state = None
+            accept_fn = getattr(event, "accept", None)
+            if callable(accept_fn):
+                accept_fn()
+            return True
+        self._record_propagation_origin(watched, key_code, cpp_ptr)
+        return False
+
+
+class StudioWindow(QMainWindow):
+    """Main unified COZONE Studio shell uniting all 22 platforms and workflows cleanly."""
+
+    _bridge_takeover_signal = Signal(object)
+    _bridge_admit_signal = Signal(str, str)
+    _lan_invoke_signal = Signal(object)
+
+    def __init__(self, settings: Settings, *, start_in_tray: bool = False, resume_restored: bool = False,
+                 parent: QWidget | None = None):
+        super().__init__(parent)
+        self.s = settings
+        self._start_in_tray = bool(start_in_tray)
+        self._force_quit = False
+        self._shut = False
+        self._rail_collapsed = False
+        self._user_rail_override: bool | None = None
+        self._current_workspace = "cinema"
+        self._workspace_last_page: dict[str, str] = {
+            "cinema": "cinema_discover",
+            "grab": "capture",
+            "live": "live_home",
+            "music": "music_discover",
+        }
+        self._current_page = "cinema_discover"
+        self.page_cinema: CinemaHubPage | None = None
+        self.page_live: LiveHubPage | None = None
+        self.page_music = None
+        self._page_capture: CapturePage | None = None
+        self._page_transfers: TransfersPage | None = None
+        self._page_discover: DiscoverHubPage | None = None
+        self._page_sniff: SniffStudioPage | None = None
+        self._page_subscriptions: SubscriptionsPage | None = None
+        self._page_library: LibraryPage | None = None
+        self._page_control: ControlCenterPage | None = None
+        self._cmd_palette: GlobalCommandPalette | None = None
+        self._quick_help: QuickHelpOverlay | None = None
+        self._workspace_popover: WorkspaceSwitcherPopover | None = None
+        self._mini_pill: MiniFloatingPill | None = None
+        self._pip_window: MiniPiPWindow | None = None
+        self._unsub_media_focus = None
+        self._bridge_bound_port: int = 0
+        self._bridge_token: str = ""
+        self._bridge_active: bool = False
+        self._cinema_fullscreen = False
+        self._live_fullscreen = False
+        self._db_fullscreen = False
+        self._live_restore_pending = False
+        self._live_radio_keep_alive = False
+        self._pre_fs_maximized = False
+        self._nav_buttons: dict[str, NavRailButton] = {}
+        self._nav_labels: dict[str, str] = {}
+        self._ws_rail_buttons: dict[str, NavRailButton] = {}
+        self._ws_rail_labels: dict[str, str] = {}
+        self._tray: QSystemTrayIcon | None = None
+        self._tray_hinted = False
+        self._latest_app_release = None
+        self._app_update_badge_active = False
+        self._app_update_worker = None
+        self._net_recovery_worker = None
+        self._cached_lib_new: int = 0
+        self._cached_kw_new: int = 0
+        self._disk_sample_at: float = 0.0
+        self._disk_sample_gen: int = 0
+        self._disk_worker = None
+
+        self.setObjectName("ogStudio")
+        self.setWindowTitle("COZONE")
+        self.resize(1260, 830)
+        self.setMinimumSize(940, 620)
+        self.setAcceptDrops(True)
+
+        # Frameless integrated titlebar on real Windows desktop (native Snap/Shadow via Win32 DWM)
+        app_inst = QGuiApplication.instance()
+        plat_name = app_inst.platformName().lower() if app_inst is not None else ""
+        self._frameless = (
+            sys.platform == "win32"
+            and plat_name == "windows"
+            and os.environ.get("OG_NATIVE_TITLEBAR") != "1"
+        )
+        self._dwm_styled = False
+        if self._frameless:
+            self.setWindowFlags(
+                Qt.Window
+                | Qt.FramelessWindowHint
+                | Qt.WindowMinMaxButtonsHint
+                | Qt.WindowSystemMenuHint
+            )
+
+        # Ensure Studio 4.0 full appearance tokens (theme + accent + density + scale + motion feel) are active cleanly
+        _mmode = str(getattr(settings, "motion_mode", "system") or "system")
+        _mfeel = "reduced" if _mmode == "reduced" else ("snappy" if _mmode == "snappy" else "fluid")
+        studio_theme.apply(
+            getattr(settings, "theme", "obsidian"),
+            accent=getattr(settings, "ui_accent", "cobalt"),
+            density=getattr(settings, "ui_density", "comfortable"),
+            scale=int(getattr(settings, "ui_scale", 100) or 100),
+            reduced_motion=(_mmode == "reduced"),
+            motion_feel=_mfeel,
+        )
+
+        # Core shared FrameClock + headless engine host
+        self.frame_clock = attach_window_frame_clock(self, settings)
+        self.host = StudioHost(
+            settings,
+            start_in_tray=start_in_tray,
+            resume_restored=resume_restored,
+            parent=self,
+        )
+        self.sched = self.host.sched
+
+        # Root container
+        self._central = QWidget(self)
+        self.setCentralWidget(self._central)
+        root_lay = QVBoxLayout(self._central)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(0)
+
+        # 1. Top OmniBar (with integrated frameless window buttons when active)
+        self.omnibar = OmniBar(self.host, self._central)
+        self.omnibar.set_frameless_controls(self._frameless)
+        root_lay.addWidget(self.omnibar)
+
+        # 2. Body split: Collapsible AnimatedNavRail + FadeSlideStack Main Stage
+        body = QWidget(self._central)
+        body_lay = QHBoxLayout(body)
+        body_lay.setContentsMargins(0, 0, 0, 0)
+        body_lay.setSpacing(0)
+
+        self.nav_rail = AnimatedNavRail(body)
+        self.nav_rail.setFixedWidth(68)
+        self._nav_lay = QVBoxLayout(self.nav_rail)
+        nav_lay = self._nav_lay
+        nav_lay.setContentsMargins(8, 10, 8, 10)
+        nav_lay.setSpacing(4)
+
+        # Always-visible 3-workspace primary switcher at top of NavRail (COZONE v0.80.0 Unified Shell)
+        for ws_idx, (ws_key, ws_full, ws_short, ws_icon) in enumerate(_WORKSPACE_RAIL_ITEMS, 1):
+            wbtn = NavRailButton(f"  {ws_full}", self.nav_rail)
+            wbtn.setCheckable(True)
+            wbtn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
+            wbtn.setIconSize(QSize(18, 18))
+            wbtn.setCursor(Qt.PointingHandCursor)
+            ws_tip = (
+                format_shortcut_display(f"切换到 {ws_full}（Ctrl+Shift+{ws_idx}）")
+                if sys.platform == "darwin"
+                else f"切换到 {ws_full}"
+            )
+            wbtn.setToolTip(ws_tip)
+            wbtn.set_short_label(ws_short)
+            wbtn.setProperty("_icon_name", ws_icon)
+            wbtn.clicked.connect(lambda _c=False, w=ws_key: self.switch_workspace(w))
+            nav_lay.addWidget(wbtn)
+            self._ws_rail_buttons[ws_key] = wbtn
+            self._ws_rail_labels[ws_key] = ws_full
+
+        ws_div = QFrame(self.nav_rail)
+        ws_div.setObjectName("studioDialogDivider")
+        ws_div.setFixedHeight(1)
+        self._ws_rail_div = ws_div
+        nav_lay.addSpacing(2)
+        nav_lay.addWidget(ws_div)
+        nav_lay.addSpacing(2)
+
+        for key, label, icon_name in _NAV_ITEMS:
+            btn = NavRailButton(f"  {label}", self.nav_rail)
+            btn.setCheckable(True)
+            btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
+            btn.setIconSize(QSize(18, 18))
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(label)
+            btn.set_short_label(_SHORT_NAV_LABELS.get(key, label[:2]))
+            btn.clicked.connect(lambda _c=False, k=key: self._on_nav_button_clicked(k))
+            nav_lay.addWidget(btn)
+            self._nav_buttons[key] = btn
+            self._nav_labels[key] = label
+            btn.setProperty("_icon_name", icon_name)
+
+        for items in (_CINEMA_NAV_ITEMS, _LIVE_NAV_ITEMS, _MUSIC_NAV_ITEMS):
+            for key, label, icon_name in items:
+                btn = NavRailButton(f"  {label}", self.nav_rail)
+                btn.setCheckable(True)
+                btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
+                btn.setIconSize(QSize(18, 18))
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setToolTip(label)
+                btn.set_short_label(_SHORT_NAV_LABELS.get(key, label[:2]))
+                btn.clicked.connect(lambda _c=False, k=key: self._on_nav_button_clicked(k))
+                btn.hide()
+                nav_lay.addWidget(btn)
+                self._nav_buttons[key] = btn
+                self._nav_labels[key] = label
+                btn.setProperty("_icon_name", icon_name)
+
+        # Hidden legacy quick cycle button kept for compatibility with external callers/tests
+        self.ws_quick_btn = NavRailButton("  切换工作区", self.nav_rail)
+        self.ws_quick_btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
+        self.ws_quick_btn.setIconSize(QSize(18, 18))
+        self.ws_quick_btn.setCursor(Qt.PointingHandCursor)
+        self.ws_quick_btn.setToolTip("切换工作区")
+        self.ws_quick_btn.set_short_label("采集")
+        self.ws_quick_btn.setProperty("_icon_name", "download")
+        self.ws_quick_btn.clicked.connect(self._cycle_workspace)
+        self.ws_quick_btn.hide()
+        nav_lay.addWidget(self.ws_quick_btn)
+
+        nav_lay.addStretch(1)
+
+        # Subtle group divider separating primary workspace from system tools
+        rail_div = QFrame(self.nav_rail)
+        rail_div.setObjectName("studioDialogDivider")
+        rail_div.setFixedHeight(1)
+        self._rail_div = rail_div
+        nav_lay.addWidget(rail_div)
+        nav_lay.addSpacing(6)
+
+        # Persistent Mini-Now-Playing Pill when Music is playing/loaded outside Discover Music
+        self.mini_player = MiniNowPlayingCard(self.nav_rail)
+        nav_lay.addWidget(self.mini_player)
+        nav_lay.addSpacing(4)
+
+        # Disk storage summary capsule inside NavRail footer
+        self.disk_card = QFrame(self.nav_rail)
+        self.disk_card.setObjectName("studioSurfaceCard")
+        dc_lay = QVBoxLayout(self.disk_card)
+        dc_lay.setContentsMargins(10, 8, 10, 8)
+        dc_lay.setSpacing(5)
+        self.disk_lbl = QLabel("可用空间计算中…", self.disk_card)
+        self.disk_lbl.setFont(mono_font(8.2))
+        self.disk_lbl.setProperty("role", "subtle")
+        self.disk_bar = QProgressBar(self.disk_card)
+        self.disk_bar.setFixedHeight(4)
+        self.disk_bar.setTextVisible(False)
+        self.disk_bar.setRange(0, 100)
+        dc_lay.addWidget(self.disk_lbl)
+        dc_lay.addWidget(self.disk_bar)
+        nav_lay.addWidget(self.disk_card)
+        nav_lay.addSpacing(4)
+
+        # Online App Update modal trigger (GitHub Releases) — hidden until a newer version exists
+        self.app_update_btn = NavRailButton("  在线更新", self.nav_rail)
+        self.app_update_btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
+        self.app_update_btn.setIconSize(QSize(18, 18))
+        self.app_update_btn.setCursor(Qt.PointingHandCursor)
+        self.app_update_btn.set_short_label("更新")
+        self.app_update_btn.setProperty("_icon_name", "upgrade")
+        self.app_update_btn.setToolTip("检查更新")
+        self.app_update_btn.clicked.connect(self.open_app_update_dialog)
+        nav_lay.addWidget(self.app_update_btn)
+        self.app_update_btn.hide()
+
+        # Accounts & Members modal trigger (single global entry)
+        self.accounts_btn = NavRailButton("  账号与会员", self.nav_rail)
+        self.accounts_btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
+        self.accounts_btn.setIconSize(QSize(18, 18))
+        self.accounts_btn.setCursor(Qt.PointingHandCursor)
+        self.accounts_btn.setToolTip("账号与会员中心")
+        self.accounts_btn.set_short_label("账号")
+        self.accounts_btn.clicked.connect(lambda: self.open_accounts())
+        self.accounts_btn.setProperty("_icon_name", "user")
+        nav_lay.addWidget(self.accounts_btn)
+
+        # Control Center nav item
+        ctrl_btn = NavRailButton("  控制中心", self.nav_rail)
+        ctrl_btn.setCheckable(True)
+        ctrl_btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
+        ctrl_btn.setIconSize(QSize(18, 18))
+        ctrl_btn.setCursor(Qt.PointingHandCursor)
+        ctrl_tip = format_shortcut_display("控制中心（Ctrl+7）") if sys.platform == "darwin" else "控制中心"
+        ctrl_btn.setToolTip(ctrl_tip)
+        ctrl_btn.set_short_label("设置")
+        ctrl_btn.clicked.connect(lambda: self.switch_page("control"))
+        ctrl_btn.setProperty("_icon_name", "settings")
+        nav_lay.addWidget(ctrl_btn)
+        self._nav_buttons["control"] = ctrl_btn
+        self._nav_labels["control"] = "控制中心"
+
+        body_lay.addWidget(self.nav_rail)
+
+        # Main workspace crossfade stack (off-screen pages hydrate lazily via @property)
+        self.stack = FadeSlideStack(body)
+        self._pages: dict[str, QWidget] = {}
+
+        body_lay.addWidget(self.stack, 1)
+        root_lay.addWidget(body, 1)
+
+        # 3. Overlays anchored inside central widget (heavy overlays hydrate lazily via @property)
+        self.popover = self.omnibar.attach_popover(self._central)
+        self.drawer = SlideDrawer(self._central, width=420)
+        self.toast = ToastBanner(self._central)
+        self.clip_bar = ClipboardBar(self._central)
+        self.drop_overlay = DropZoneOverlay(self._central)
+        self._theme_veil = WindowThemeVeil(self._central)
+
+        self._wire_signals()
+        self._setup_shortcuts()
+        self._setup_tray()
+        self._media_key_filter = GlobalMediaKeyFilter(self)
+        self._media_key_filter.install()
+        self.destroyed.connect(lambda _obj=None, flt=self._media_key_filter: flt.uninstall())
+        self._macos_dock_handler = None
+        if sys.platform == "darwin":
+            from ..app import install_macos_dock_handler
+
+            qapp_inst = QApplication.instance()
+            if isinstance(qapp_inst, QApplication):
+                self._macos_dock_handler = install_macos_dock_handler(
+                    qapp_inst,
+                    self,
+                    start_in_tray=self._start_in_tray,
+                )
+        self._setup_browser_bridge()
+        self._setup_net_recovery()
+        self.omnibar.set_nav_rail_visible(True)
+        self._refresh_nav_icons()
+        self._set_rail_collapsed(True)
+        self.switch_workspace("cinema", target_page="cinema_discover")
+        self._refresh_lib_badge_cache()
+        self._refresh_kw_badge_cache()
+        self._refresh_shell_badges()
+        if self._should_check_app_updates():
+            QTimer.singleShot(6000, self, self._start_background_app_update_check)
+
+    # ------------------------------------------------------------------ cold-start lazy page & overlay hydration
+    @property
+    def page_capture(self) -> CapturePage:
+        if self._page_capture is None:
+            cls = globals().get("CapturePage")
+            if cls is None:
+                from .page_capture import CapturePage as cls
+            pg = cls(self.host, self.stack)
+            pg.submitted.connect(lambda: self.switch_page("transfers"))
+            pg.open_accounts_requested.connect(self.open_accounts)
+            pg.scrape_web_requested.connect(self._open_web_scrape_dialog)
+            pg.open_bulk_batches_requested.connect(
+                lambda: (self.switch_page("transfers"), self.page_transfers.switch_sub("bulk"))
+            )
+            pg.open_bt_settings.connect(
+                lambda: (self.switch_page("control"), self.page_control.select_tab("engines"))
+            )
+            self.stack.addWidget(pg)
+            self._pages["capture"] = pg
+            self._page_capture = pg
+        return self._page_capture
+
+    @page_capture.setter
+    def page_capture(self, value: CapturePage | None) -> None:
+        self._page_capture = value
+        if value is not None:
+            self._pages["capture"] = value
+
+    @property
+    def page_transfers(self) -> TransfersPage:
+        if self._page_transfers is None:
+            cls = globals().get("TransfersPage")
+            if cls is None:
+                from .page_transfers import TransfersPage as cls
+            pg = cls(self.host, self.stack)
+            pg.inspect_requested.connect(self._open_drawer_content)
+            pg.open_in_sniff_requested.connect(self._open_url_in_sniff)
+            pg.search_alt_requested.connect(lambda kw: self._search_in_discover(kw, tab="netdisk"))
+            pg.open_capture_requested.connect(lambda: self.switch_page("capture"))
+            pg.open_accounts_requested.connect(self.open_accounts)
+            pg.open_discover_requested.connect(
+                lambda: (self.switch_page("discover"), self.page_discover.ensure_tab("netdisk"))
+            )
+            self.stack.addWidget(pg)
+            self._pages["transfers"] = pg
+            self._page_transfers = pg
+        return self._page_transfers
+
+    @page_transfers.setter
+    def page_transfers(self, value: TransfersPage | None) -> None:
+        self._page_transfers = value
+        if value is not None:
+            self._pages["transfers"] = value
+
+    @property
+    def cmd_palette(self) -> GlobalCommandPalette:
+        if self._cmd_palette is None:
+            from .widgets_palette import GlobalCommandPalette
+
+            self._cmd_palette = GlobalCommandPalette(
+                self._central,
+                self._palette_commands,
+                semantic_provider=self._palette_semantic_entries,
+            )
+        return self._cmd_palette
+
+    @cmd_palette.setter
+    def cmd_palette(self, value: GlobalCommandPalette | None) -> None:
+        self._cmd_palette = value
+
+    @property
+    def quick_help(self) -> QuickHelpOverlay:
+        if self._quick_help is None:
+            from .mini_pill import QuickHelpOverlay
+
+            self._quick_help = QuickHelpOverlay(self._central)
+        return self._quick_help
+
+    @quick_help.setter
+    def quick_help(self, value: QuickHelpOverlay | None) -> None:
+        self._quick_help = value
+
+    @property
+    def workspace_popover(self) -> WorkspaceSwitcherPopover:
+        if self._workspace_popover is None:
+            from .omnibar import WorkspaceSwitcherPopover
+
+            pop = WorkspaceSwitcherPopover(self._central, self.omnibar.workspace_btn)
+            pop.workspace_selected.connect(self.switch_workspace)
+            pop.visibility_changed.connect(self.omnibar.set_workspace_open)
+            pop.set_active_workspace(self._current_workspace)
+            self._workspace_popover = pop
+        return self._workspace_popover
+
+    @workspace_popover.setter
+    def workspace_popover(self, value: WorkspaceSwitcherPopover | None) -> None:
+        self._workspace_popover = value
+
+    @property
+    def mini_pill(self) -> MiniFloatingPill:
+        if self._mini_pill is None:
+            from .mini_pill import MiniFloatingPill
+
+            pill = MiniFloatingPill(None)
+            pill.restore_requested.connect(self._restore_from_mini_pill)
+            pill.toggle_pause_requested.connect(self.host.toggle_paused)
+            pill.text_dropped.connect(lambda txt: self._submit_from_omnibar(txt, ""))
+            pill.files_dropped.connect(lambda paths: self.page_capture.handle_dropped_files(paths))
+            self._mini_pill = pill
+        return self._mini_pill
+
+    @mini_pill.setter
+    def mini_pill(self, value: MiniFloatingPill | None) -> None:
+        self._mini_pill = value
+
+    @property
+    def pip_window(self) -> MiniPiPWindow:
+        if self._pip_window is None:
+            from .pip_window import MiniPiPWindow
+
+            pip = MiniPiPWindow(None)
+            pip.restore_requested.connect(self._restore_from_pip)
+            pip.closed_by_user.connect(self._on_pip_closed_by_user)
+            self._pip_window = pip
+        return self._pip_window
+
+    @pip_window.setter
+    def pip_window(self, value: MiniPiPWindow | None) -> None:
+        self._pip_window = value
+
+    @property
+    def page_discover(self) -> DiscoverHubPage:
+        if self._page_discover is None:
+            cls = globals().get("DiscoverHubPage")
+            if cls is None:
+                from .page_discover import DiscoverHubPage as cls
+            pg = cls(self.host, self.stack)
+            pg.submitted.connect(lambda: self.switch_page("transfers"))
+            pg.locate_task_requested.connect(self._locate_discover_task)
+            pg.open_bt_settings.connect(
+                lambda: (self.switch_page("control"), self.page_control.select_tab("engines"))
+            )
+            pg.open_accounts_requested.connect(self.open_accounts)
+            pg.open_in_sniff_with_code.connect(self._open_url_in_sniff)
+            pg.inspect_requested.connect(self._open_drawer_content)
+            pg.music_state_changed.connect(self._on_discover_music_state_changed)
+            if hasattr(pg, "music_search_requested"):
+                pg.music_search_requested.connect(self._search_in_music)
+            self.stack.addWidget(pg)
+            self._pages["discover"] = pg
+            self._page_discover = pg
+        return self._page_discover
+
+    @page_discover.setter
+    def page_discover(self, value: DiscoverHubPage | None) -> None:
+        self._page_discover = value
+        if value is not None:
+            self._pages["discover"] = value
+
+    @property
+    def page_sniff(self) -> SniffStudioPage:
+        if self._page_sniff is None:
+            cls = globals().get("SniffStudioPage")
+            if cls is None:
+                from .page_sniff import SniffStudioPage as cls
+            pg = cls(self.host, self.stack)
+            pg.submitted.connect(lambda: self.switch_page("transfers"))
+            pg.route_platform_url.connect(self._route_sniff_url)
+            pg.scrape_web_requested.connect(self._open_web_scrape_dialog)
+            pg.set_bridge_status(self._bridge_bound_port, active=self._bridge_active)
+            self.stack.addWidget(pg)
+            self._pages["sniff"] = pg
+            self._page_sniff = pg
+        return self._page_sniff
+
+    @page_sniff.setter
+    def page_sniff(self, value: SniffStudioPage | None) -> None:
+        self._page_sniff = value
+        if value is not None:
+            self._pages["sniff"] = value
+
+    @property
+    def page_subscriptions(self) -> SubscriptionsPage:
+        if self._page_subscriptions is None:
+            cls = globals().get("SubscriptionsPage")
+            if cls is None:
+                from .page_subscriptions import SubscriptionsPage as cls
+            pg = cls(self.host, self.stack)
+            pg.inspect_requested.connect(self._open_drawer_content)
+            pg.open_library_new.connect(
+                lambda src: (self.switch_page("library"), self.page_library.show_new(src=src))
+            )
+            self.stack.addWidget(pg)
+            self._pages["subscriptions"] = pg
+            self._page_subscriptions = pg
+        return self._page_subscriptions
+
+    @page_subscriptions.setter
+    def page_subscriptions(self, value: SubscriptionsPage | None) -> None:
+        self._page_subscriptions = value
+        if value is not None:
+            self._pages["subscriptions"] = value
+
+    @property
+    def page_library(self) -> LibraryPage:
+        if self._page_library is None:
+            cls = globals().get("LibraryPage")
+            if cls is None:
+                from .page_library import LibraryPage as cls
+            pg = cls(self.host, self.stack)
+            self.stack.addWidget(pg)
+            self._pages["library"] = pg
+            self._page_library = pg
+        return self._page_library
+
+    @page_library.setter
+    def page_library(self, value: LibraryPage | None) -> None:
+        self._page_library = value
+        if value is not None:
+            self._pages["library"] = value
+
+    @property
+    def page_control(self) -> ControlCenterPage:
+        if self._page_control is None:
+            cls = globals().get("ControlCenterPage")
+            if cls is None:
+                from .page_control_center import ControlCenterPage as cls
+            pg = cls(self.host, self.stack)
+            pg.settings_saved.connect(self._on_settings_saved)
+            pg.lan_remote_toggled.connect(self._toggle_lan_remote)
+            pg.theme_preference_changed = self._apply_theme_pref
+            if self._bridge_active and self._bridge_bound_port > 0:
+                pg.set_bridge_info(self._bridge_bound_port, self._bridge_token)
+            self.stack.addWidget(pg)
+            self._pages["control"] = pg
+            self._page_control = pg
+        return self._page_control
+
+    @page_control.setter
+    def page_control(self, value: ControlCenterPage | None) -> None:
+        self._page_control = value
+        if value is not None:
+            self._pages["control"] = value
+
+    def _ensure_lazy_page(self, key: str) -> QWidget | None:
+        if key == "capture":
+            return self.page_capture
+        if key == "transfers":
+            return self.page_transfers
+        if key == "discover":
+            return self.page_discover
+        if key == "sniff":
+            return self.page_sniff
+        if key == "subscriptions":
+            return self.page_subscriptions
+        if key == "library":
+            return self.page_library
+        if key == "control":
+            return self.page_control
+        return self._pages.get(key)
+
+    # ------------------------------------------------------------------ compatibility properties for helpers/tests
+    @property
+    def library(self):
+        return self.host.library
+
+    @property
+    def _lib_problem(self) -> str:
+        return self.host._lib_problem
+
+    def _adopt_library(self, lib) -> None:
+        self.host.adopt_library(lib)
+
+    def notify(self, text: str, title: str = "", level: str = "info", tray: bool = False,
+               timeout_ms: int = 3200, actions=None, key: str = "") -> None:
+        self.host.notify(text, title=title or "COZONE", level=level, actions=actions or (), key=key)
+        if timeout_ms >= 0:
+            self.toast.flash(text, duration_ms=max(1800, timeout_ms) if timeout_ms else 3200, level=level)
+        if tray and self._tray is not None and self._tray.isVisible() and not self.isVisible():
+            try:
+                self._tray.showMessage(title or "COZONE", text, QSystemTrayIcon.Information, 3500)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ signal wiring
+    def _wire_signals(self) -> None:
+        studio_theme.theme_changed.connect(self._on_theme_changed)
+        if self._unsub_media_focus is None:
+            unsub = subscribe_focus_changed(self._on_media_focus_changed)
+            self._unsub_media_focus = unsub
+            self.destroyed.connect(lambda _obj=None, fn=unsub: fn())
+
+        # OmniBar interactions
+        self.omnibar.toggle_rail_clicked.connect(self._toggle_rail)
+        self.omnibar.workspace_toggle_clicked.connect(self._toggle_workspace_popover)
+        self.omnibar.cinema_search_requested.connect(self._search_in_cinema)
+        self.omnibar.live_search_requested.connect(self._search_in_live)
+        self.omnibar.music_search_requested.connect(self._search_in_music)
+        self.omnibar.command_palette_clicked.connect(self._popup_cmd_palette)
+        self.omnibar.bridge_clicked.connect(
+            lambda: (self.switch_page("control"), self.page_control.select_tab("general"))
+        )
+        self.omnibar.pause_clicked.connect(self.host.toggle_paused)
+        self.omnibar.notifications_clicked.connect(self._open_notifications_drawer)
+        self.omnibar.theme_toggle_clicked.connect(self._cycle_theme)
+        self.omnibar.mini_pill_clicked.connect(self.toggle_mini_pill)
+        self.omnibar.help_clicked.connect(self._open_db_portal)
+        self.omnibar.win_minimize_clicked.connect(self.showMinimized)
+        self.omnibar.win_maximize_clicked.connect(self._toggle_maximize)
+        self.omnibar.win_close_clicked.connect(self.close)
+
+        # IntentPopover actions
+        self.popover.submit_requested.connect(self._submit_from_omnibar)
+        self.popover.login_requested.connect(self.open_accounts)
+        self.popover.discover_requested.connect(self._search_in_discover)
+        self.popover.netdisk_discover_requested.connect(lambda kw: self._search_in_discover(kw, tab="netdisk"))
+        self.popover.discover_all_requested.connect(self._search_all_in_discover)
+        self.popover.scrape_web_requested.connect(self._open_web_scrape_dialog)
+        self.clip_bar.download_clicked.connect(lambda raw: self._submit_from_omnibar(raw, ""))
+        self.clip_bar.pick_clicked.connect(self._pick_from_clipboard_bar)
+
+        # Mini-player interactions (lazy pages wire their own signals on first hydration)
+        self.mini_player.play_clicked.connect(self._mini_toggle_play)
+        self.mini_player.next_clicked.connect(self._mini_next_track)
+        self.mini_player.jump_requested.connect(self._mini_open_music)
+
+        # Host events
+        self._bridge_takeover_signal.connect(self._on_bridge_takeover, Qt.QueuedConnection)
+        self._bridge_admit_signal.connect(self._on_bridge_admit, Qt.QueuedConnection)
+        self._lan_invoke_signal.connect(lambda fn: fn() if callable(fn) else None, Qt.QueuedConnection)
+        self.host.toast_requested.connect(self.toast.flash)
+        self.host.tasks_updated.connect(self._refresh_shell_badges)
+        self.host.notices_changed.connect(self._refresh_shell_badges)
+        self.host.subscriptions_changed.connect(self._on_subscriptions_changed)
+        self.host.status_changed.connect(self._refresh_shell_badges)
+        self.host.library_changed.connect(self._on_library_changed)
+        self.host.update_action_requested.connect(
+            lambda: (self.switch_page("control"), self.page_control.select_tab("health"), self.page_control._open_updater())
+        )
+
+    def _open_db_portal(self) -> None:
+        # E2 惰性接线：帮助手势四击后打开 DB 门户覆盖层（B1 open_portal 自带去重）
+        from .db_portal import open_portal
+
+        open_portal(self)
+
+    def _close_db_portal(self) -> None:
+        # E3 惰性关闭：优先走 db_portal 正规关闭路径；
+        # ImportError 回退按 objectName 硬拆覆盖层，保证 hide/tray/shutdown 一定清场
+        try:
+            from .db_portal import close_portal
+        except ImportError:
+            for portal in self.findChildren(QWidget, "dbPortal"):
+                portal.deleteLater()
+            if self._db_fullscreen:
+                self._set_db_window_fullscreen(False)
+            return
+        close_portal(self)
+        if self._db_fullscreen:
+            self._set_db_window_fullscreen(False)
+
+    def _popup_cmd_palette(self) -> None:
+        # G3 兜底：DB 门户活着时 Ctrl+K 不弹命令面板（Esc 已由 portal 拦截）
+        if self._db_portal_active:
+            return
+        self.cmd_palette.popup()
+
+    def _toggle_quick_help(self) -> None:
+        # G3 兜底：DB 门户活着时 F1 不弹快捷帮助
+        if self._db_portal_active:
+            return
+        self.quick_help.toggle()
+
+    @property
+    def _db_portal_active(self) -> bool:
+        # E5 状态来源选择：按 objectName 扫描活动覆盖层，跳过已进入 _closing / 显式隐藏但尚未 DeferredDelete 的残影
+        for w in self.findChildren(QWidget, "dbPortal"):
+            try:
+                if getattr(w, "_closing", False):
+                    continue
+                if w.isHidden() and (
+                    hasattr(w, "_closing") or w.testAttribute(Qt.WA_WState_ExplicitShowHide)
+                ):
+                    continue
+                return True
+            except RuntimeError:
+                continue
+        return False
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl+K"), self, self._popup_cmd_palette)
+        QShortcut(QKeySequence("Ctrl+F"), self, self._focus_page_search)
+        QShortcut(QKeySequence(Qt.Key_F1), self, self._toggle_quick_help)
+        self._workspace_nav_shortcuts: dict[int, QShortcut] = {}
+        for idx in range(1, len(_NAV_ITEMS) + 1):
+            sc = QShortcut(QKeySequence(f"Ctrl+{idx}"), self, lambda i=idx: self._switch_workspace_nav_index(i))
+            self._workspace_nav_shortcuts[idx] = sc
+        QShortcut(QKeySequence("Ctrl+7"), self, lambda: self.switch_page("control"))
+        QShortcut(QKeySequence("Ctrl+Shift+1"), self, lambda: self.switch_workspace("cinema"))
+        QShortcut(QKeySequence("Ctrl+Shift+2"), self, lambda: self.switch_workspace("live"))
+        QShortcut(QKeySequence("Ctrl+Shift+3"), self, lambda: self.switch_workspace("music"))
+        QShortcut(QKeySequence("Ctrl+Shift+4"), self, lambda: self.switch_workspace("grab"))
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self._handle_escape)
+
+    def _workspace_nav_items(self, ws_id: str | None = None) -> tuple[tuple[str, str, str], ...]:
+        ws = ws_id or self._current_workspace
+        return {
+            "cinema": _CINEMA_NAV_ITEMS,
+            "live": _LIVE_NAV_ITEMS,
+            "music": _MUSIC_NAV_ITEMS,
+            "grab": _NAV_ITEMS,
+        }.get(ws, _NAV_ITEMS)
+
+    def _switch_workspace_nav_index(self, one_based_index: int) -> None:
+        items = self._workspace_nav_items()
+        idx = int(one_based_index) - 1
+        if 0 <= idx < len(items):
+            self.switch_page(items[idx][0])
+
+    def _on_nav_button_clicked(self, key: str) -> None:
+        if (
+            key == "cinema_watch"
+            and self.page_cinema is not None
+            and getattr(self.page_cinema, "_cur_item", None) is None
+        ):
+            self.toast.flash("请先在片库选择影片")
+            self.switch_page("cinema_discover")
+            return
+        self.switch_page(key)
+
+    def _focus_page_search(self) -> None:
+        cur = self._current_page
+        if cur == "transfers":
+            self.page_transfers.search_box.setFocus()
+        elif cur == "library":
+            self.page_library.search_edit.setFocus()
+        elif cur == "discover" and hasattr(self.page_discover, "fed_input"):
+            self.page_discover.fed_input.setFocus()
+        elif cur == "control":
+            self.page_control.search_box.setFocus()
+        elif cur == "subscriptions" and hasattr(self.page_subscriptions, "kw_add_edit"):
+            self.page_subscriptions.kw_add_edit.setFocus()
+        elif cur == "capture":
+            self.page_capture.link_edit.setFocus()
+        elif cur in _CINEMA_NAV_KEYS and self.page_cinema is not None:
+            if self._cinema_fullscreen:
+                self._set_cinema_fullscreen(False)
+            if hasattr(self.page_cinema, "search_edit"):
+                self.page_cinema.search_edit.setFocus()
+                self.page_cinema.search_edit.selectAll()
+        elif cur in _MUSIC_NAV_KEYS and self.page_music is not None:
+            cnhifi = getattr(self.page_music, "cnhifi_page", None)
+            if cur == "music_cnhifi" and cnhifi is not None and hasattr(cnhifi, "search_input"):
+                cnhifi.search_input.setFocus()
+                cnhifi.search_input.selectAll()
+            elif hasattr(self.page_music, "search_input"):
+                self.page_music.search_input.setFocus()
+                self.page_music.search_input.selectAll()
+        elif cur == "live_home" and self.page_live is not None:
+            if self._live_fullscreen:
+                self._set_live_fullscreen(False)
+            self.page_live.search_edit.setFocus()
+            self.page_live.search_edit.selectAll()
+
+    def _handle_escape(self) -> None:
+        if self._live_fullscreen:
+            self._set_live_fullscreen(False)
+            return
+        if self._cinema_fullscreen and self.page_cinema is not None:
+            self.page_cinema.exit_fullscreen()
+            return
+        if self._quick_help is not None and self._quick_help.isVisible():
+            self._quick_help.dismiss()
+        elif self._cmd_palette is not None and self._cmd_palette.isVisible():
+            self._cmd_palette.dismiss()
+        elif self._workspace_popover is not None and self._workspace_popover.isVisible():
+            self._workspace_popover.dismiss()
+        elif self.popover.isVisible():
+            self.popover.dismiss()
+        elif self.drawer.isVisible():
+            self.drawer.dismiss()
+        elif (
+            self._page_transfers is not None
+            and self.stack.currentWidget() is self._page_transfers
+            and self._page_transfers.inline_code_bar.isVisible()
+        ):
+            self._page_transfers.inline_code_bar.hide()
+        elif (
+            self._page_transfers is not None
+            and self.stack.currentWidget() is self._page_transfers
+            and self._page_transfers.split_inspector.isVisible()
+        ):
+            self._page_transfers.hide_split_inspector()
+        elif self._page_library is not None and self.stack.currentWidget() is self._page_library and self._page_library.stage_stack.currentIndex() == 1:
+            self._page_library._close_lightbox()
+        elif (
+            self._current_workspace == "cinema"
+            and self._current_page == "cinema_watch"
+            and self.page_cinema is not None
+        ):
+            if not self._is_pip_keeping("cinema"):
+                try:
+                    self.page_cinema.pause_if_playing()
+                except RuntimeError:
+                    pass
+            self.switch_page("cinema_discover")
+
+    # ------------------------------------------------------------------ navigation & overlays
+    def _toggle_workspace_popover(self) -> None:
+        self.workspace_popover.toggle()
+
+    def _ensure_cinema_page(self) -> CinemaHubPage:
+        if self.page_cinema is None:
+            pg = CinemaHubPage(self.host, self.stack)
+            pg.download_links_requested.connect(self._admit_from_cinema)
+            pg.watchlist_badge_changed.connect(self._set_cinema_watchlist_badge)
+            pg.section_changed.connect(self._sync_cinema_nav_selection)
+            pg.fullscreen_requested.connect(self._set_cinema_fullscreen)
+            if hasattr(pg, "pip_requested"):
+                pg.pip_requested.connect(lambda: self._toggle_pip("cinema"))
+            if hasattr(pg, "search_4k_requested"):
+                pg.search_4k_requested.connect(self._search_4k_from_cinema)
+            self.stack.addWidget(pg)
+            self.page_cinema = pg
+        return self.page_cinema
+
+    def _ensure_live_page(self) -> LiveHubPage:
+        if self.page_live is None:
+            cls = globals().get("LiveHubPage")
+            if cls is None:
+                from .page_live import LiveHubPage as cls
+            pg = cls(self.host, self.stack)
+            pg.fullscreen_requested.connect(self._set_live_fullscreen)
+            if hasattr(pg, "live_nav_mode_changed"):
+                pg.live_nav_mode_changed.connect(self._sync_live_nav_selection)
+            if hasattr(pg, "pip_requested"):
+                pg.pip_requested.connect(lambda: self._toggle_pip("live"))
+            pg.installEventFilter(self)
+            self.stack.addWidget(pg)
+            self.page_live = pg
+        return self.page_live
+
+    def _ensure_music_page(self):
+        if self.page_music is None:
+            from .page_music import MusicHubPage
+
+            pg = MusicHubPage(self.host, self.stack)
+            if hasattr(pg, "section_changed"):
+                pg.section_changed.connect(self._sync_music_nav_selection)
+            if hasattr(pg, "music_state_changed"):
+                pg.music_state_changed.connect(self._refresh_mini_player)
+            if hasattr(pg, "open_accounts_requested"):
+                pg.open_accounts_requested.connect(self.open_accounts)
+            if hasattr(pg, "submitted"):
+                pg.submitted.connect(lambda: (self.switch_workspace("grab"), self.switch_page("transfers")))
+            self.stack.addWidget(pg)
+            self.page_music = pg
+        return self.page_music
+
+    def _is_pip_keeping(self, ws_id: str) -> bool:
+        return bool(
+            self._pip_window is not None
+            and self._pip_window.is_active
+            and self._pip_window.owner_workspace == ws_id
+        )
+
+    def _toggle_pip(self, ws_id: str) -> None:
+        if self._pip_window is not None and self._pip_window.is_active and self._pip_window.owner_workspace == ws_id:
+            self._close_pip()
+            return
+        if self._pip_window is not None and self._pip_window.is_active:
+            self._close_pip()
+        if ws_id == "cinema":
+            pg = self._ensure_cinema_page()
+            player = pg.player
+            title = player.now_lbl.text().strip() if hasattr(player, "now_lbl") else "影院"
+        elif ws_id == "live":
+            pg = self._ensure_live_page()
+            player = getattr(pg, "_player", None) or getattr(pg, "player", None)
+            title = player.now_lbl.text().strip() if hasattr(player, "now_lbl") else "直播"
+        else:
+            return
+        sink = player.video_sink() if hasattr(player, "video_sink") else None
+        if sink is None:
+            self.toast.flash("播放后可打开小窗")
+            return
+        if self._live_fullscreen:
+            self._set_live_fullscreen(False)
+        if self._cinema_fullscreen:
+            self._set_cinema_fullscreen(False)
+        if self.page_live is not None:
+            self.page_live._pip_keep_alive = (ws_id == "live")
+        self.pip_window.attach(ws_id, player, title or "小窗")
+        self.toast.flash("小窗已打开，切换页面后仍会播放")
+
+    def _on_pip_closed_by_user(self, ws_id: str) -> None:
+        # the button reads 「关闭小窗并停止播放」: the window is gone, its player must not go on unseen
+        self._close_pip()
+        if ws_id == "live":
+            self._stop_live_playback()
+        elif ws_id == "cinema" and self.page_cinema is not None:
+            self.page_cinema.pause_if_playing()
+
+    def _restore_from_pip(self, ws_id: str = "") -> None:
+        if self._pip_window is None:
+            return
+        # the window has detached (owner cleared) before it emits: the owner comes with the signal
+        ws = ws_id or self._pip_window.owner_workspace or self._current_workspace
+        self._close_pip()
+        if ws == "cinema":
+            self.switch_workspace("cinema", target_page="cinema_watch")
+            if self.page_cinema is not None:
+                player = getattr(self.page_cinema, "player", None)
+                is_playing_fn = getattr(player, "is_playing", None)
+                try:
+                    if callable(is_playing_fn) and is_playing_fn():
+                        claim_media_focus("cinema", self.page_cinema.pause_if_playing)
+                except RuntimeError:
+                    pass
+        elif ws == "live":
+            self.switch_workspace("live", target_page="live_home")
+            if self.page_live is not None:
+                player = getattr(self.page_live, "_player", None) or getattr(self.page_live, "player", None)
+                is_playing_fn = getattr(player, "is_playing", None)
+                try:
+                    if callable(is_playing_fn) and is_playing_fn():
+                        claim_media_focus("live", self.page_live.pause_if_playing)
+                except RuntimeError:
+                    pass
+        self._show_from_tray()
+
+    def _close_pip(self) -> None:
+        if self._pip_window is not None:
+            try:
+                self._pip_window.detach()
+            except Exception:
+                pass
+        if self.page_live is not None:
+            self.page_live._pip_keep_alive = False
+
+    def _stop_library_lightbox(self) -> None:
+        lib = self._page_library
+        if lib is None:
+            return
+        stop_fn = getattr(lib, "stop_lightbox_playback", None)
+        if callable(stop_fn):
+            try:
+                stop_fn()
+            except RuntimeError:
+                pass
+            return
+        try:
+            if (
+                hasattr(lib, "stage_stack")
+                and lib.stage_stack.currentIndex() == 1
+                and hasattr(lib, "lightbox")
+                and hasattr(lib.lightbox, "stop_media")
+            ):
+                lib.lightbox.stop_media()
+        except RuntimeError:
+            pass
+
+    def _pause_cinema_for_exit(self) -> None:
+        if self._cinema_fullscreen:
+            self._set_cinema_fullscreen(False)
+        if self.page_cinema is not None and not self._is_pip_keeping("cinema"):
+            try:
+                self.page_cinema.pause_if_playing()
+            except RuntimeError:
+                pass
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self.page_live and event.type() == QEvent.Hide:
+            if not self._is_pip_keeping("live"):
+                self._stop_live_playback()
+        return super().eventFilter(watched, event)
+
+    def _cycle_workspace(self) -> None:
+        order = ("cinema", "live", "music", "grab")
+        index = order.index(self._current_workspace) if self._current_workspace in order else 0
+        self.switch_workspace(order[(index + 1) % len(order)])
+
+    def _search_in_live(self, keyword: str) -> None:
+        self.switch_workspace("live", target_page="live_home")
+        if self.page_live is not None:
+            target = keyword.strip()
+            if target.lower().startswith(("http://", "https://")) and ".m3u" in target.lower():
+                self.page_live.import_edit.setText(target)
+                self.page_live.import_playlist()
+            else:
+                self.page_live.search_keyword(target)
+
+    def _set_live_fullscreen(self, active: bool) -> None:
+        want = bool(active)
+        if want == self._live_fullscreen:
+            return
+        if want and self._cinema_fullscreen:
+            self._set_cinema_fullscreen(False)
+        self._live_fullscreen = want
+        if want:
+            self._live_restore_pending = False
+            self._pre_fs_maximized = self.isMaximized()
+            self.omnibar.hide()
+            self.nav_rail.hide()
+            self.omnibar.set_nav_rail_visible(False)
+            if self._workspace_popover is not None:
+                self._workspace_popover.dismiss()
+            if self.page_live is not None:
+                self.page_live.set_fullscreen_mode(True)
+            self.showFullScreen()
+        else:
+            if self.page_live is not None:
+                self.page_live.set_fullscreen_mode(False)
+            self.omnibar.show()
+            self.nav_rail.show()
+            self.omnibar.set_nav_rail_visible(True)
+            if self.isVisible() and not self.isMinimized():
+                self._restore_live_window_mode()
+            else:
+                state = self.windowState()
+                if state & Qt.WindowFullScreen:
+                    self.setWindowState(state & ~Qt.WindowFullScreen)
+                self._live_restore_pending = True
+
+    def _restore_live_window_mode(self) -> None:
+        self._live_restore_pending = False
+        if self._pre_fs_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+
+    def _stop_live_playback(self, *, force: bool = False) -> None:
+        self._set_live_fullscreen(False)
+        if not force and self._is_pip_keeping("live"):
+            return
+        self._live_radio_keep_alive = False
+        if self.page_live is not None:
+            if not self._is_pip_keeping("live"):
+                self.page_live._pip_keep_alive = False
+            self.page_live.stop_playback()
+
+    def _set_cinema_fullscreen(self, active: bool) -> None:
+        want = bool(active)
+        if want == self._cinema_fullscreen:
+            return
+        if want and self._live_fullscreen:
+            self._set_live_fullscreen(False)
+        self._cinema_fullscreen = want
+        if want:
+            self._live_restore_pending = False
+            self._pre_fs_maximized = self.isMaximized()
+            self.omnibar.hide()
+            self.nav_rail.hide()
+            self.omnibar.set_nav_rail_visible(False)
+            if self._workspace_popover is not None:
+                self._workspace_popover.dismiss()
+            if self.page_cinema is not None:
+                self.page_cinema.set_fullscreen_mode(True)
+            self.showFullScreen()
+        else:
+            self.omnibar.show()
+            self.nav_rail.show()
+            self.omnibar.set_nav_rail_visible(True)
+            if self.page_cinema is not None:
+                self.page_cinema.set_fullscreen_mode(False)
+            if self._pre_fs_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+
+    def _set_db_window_fullscreen(self, active: bool) -> None:
+        # FS 全屏三态（B1 T7 duck-call 契约名，板块发全屏请求时门户会调本方法）。
+        # 单向互斥仲裁：进入 db 全屏时若 cinema/live 全屏活着先退（调既有退出方法）；
+        # 退出 db 全屏不自动恢复其他全屏。门户自身 bar 的显隐由 db_portal._set_chrome_visible 处理。
+        want = bool(active)
+        if want == self._db_fullscreen:
+            return
+        self._db_fullscreen = want
+        if want:
+            if self._cinema_fullscreen:
+                self._set_cinema_fullscreen(False)
+            if self._live_fullscreen:
+                self._set_live_fullscreen(False)
+            self._pre_fs_maximized = self.isMaximized()
+            self.showFullScreen()
+        else:
+            if self.isVisible() and not self.isMinimized() and not getattr(self, "_in_hide_event", False):
+                if self._pre_fs_maximized:
+                    self.showMaximized()
+                else:
+                    self.showNormal()
+            elif self.windowState() & Qt.WindowFullScreen:
+                self.setWindowState(self.windowState() & ~Qt.WindowFullScreen)
+
+    def _set_cinema_watchlist_badge(self, count: int) -> None:
+        btn = self._nav_buttons.get("cinema_watchlist")
+        if btn is not None:
+            btn.set_badge(int(count or 0), "accent")
+
+    def _sync_cinema_nav_selection(self, section: str) -> None:
+        if self._current_workspace != "cinema" or section not in _CINEMA_NAV_KEYS:
+            return
+        self._current_page = section
+        self._workspace_last_page["cinema"] = section
+        for k, btn in self._nav_buttons.items():
+            btn.setChecked(k == section)
+        self.nav_rail.set_active_button(self._nav_buttons.get(section), animate=True)
+        self._refresh_nav_icons()
+
+    def _sync_live_nav_selection(self, section: str) -> None:
+        if self._current_workspace != "live" or section not in _LIVE_NAV_KEYS:
+            return
+        btn_target = self._nav_buttons.get(section)
+        if self._current_page == section and btn_target is not None and btn_target.isChecked():
+            return
+        self._current_page = section
+        self._workspace_last_page["live"] = section
+        for k, btn in self._nav_buttons.items():
+            btn.setChecked(k == section)
+        self.nav_rail.set_active_button(btn_target, animate=True)
+        self._refresh_nav_icons()
+
+    def _admit_from_cinema(self, raw_links: str) -> None:
+        self.switch_workspace("grab", target_page="capture")
+        self._submit_from_omnibar(raw_links, "")
+
+    def _search_in_cinema(self, keyword: str) -> None:
+        self.switch_workspace("cinema", target_page="cinema_discover")
+        if self.page_cinema is not None:
+            self.page_cinema.search_keyword(keyword)
+
+    def _search_4k_from_cinema(self, title: str) -> None:
+        kw = f"{str(title or '').strip()} 4K".strip()
+        if not kw:
+            return
+        self.switch_workspace("grab", target_page="discover")
+        self.page_discover.search_keyword(kw, tab="netdisk")
+
+    def _sync_music_nav_selection(self, section: str) -> None:
+        if section == "music_sources":
+            section = "music_cnhifi"
+        if self._current_workspace != "music" or section not in _MUSIC_NAV_KEYS:
+            return
+        self._current_page = section
+        self._workspace_last_page["music"] = section
+        for k, btn in self._nav_buttons.items():
+            btn.setChecked(k == section)
+        self.nav_rail.set_active_button(self._nav_buttons.get(section), animate=True)
+        self._refresh_nav_icons()
+
+    def _search_in_music(self, keyword: str) -> None:
+        self.switch_workspace("music", target_page="music_discover")
+        pg = self._ensure_music_page()
+        if pg is not None and hasattr(pg, "search_keyword"):
+            pg.search_keyword(keyword)
+
+    def _apply_workspace_rail(self, ws_id: str) -> None:
+        nav_sets = {
+            "cinema": _CINEMA_NAV_KEYS,
+            "grab": _GRAB_NAV_KEYS,
+            "live": _LIVE_NAV_KEYS,
+            "music": _MUSIC_NAV_KEYS,
+        }
+        visible_keys = nav_sets.get(ws_id, _GRAB_NAV_KEYS)
+        for wk, wbtn in self._ws_rail_buttons.items():
+            wbtn.setChecked(wk == ws_id)
+        for k, btn in self._nav_buttons.items():
+            btn.setVisible(k in visible_keys or k == "control")
+        next_workspace = {"cinema": "live", "live": "music", "music": "grab", "grab": "cinema"}.get(ws_id, "cinema")
+        next_labels = {"cinema": "影院", "live": "直播", "music": "音乐", "grab": "采集"}
+        next_icons = {"cinema": "film", "live": "tv", "music": "music", "grab": "download"}
+        if hasattr(self, "ws_quick_btn"):
+            self.ws_quick_btn.set_short_label(next_labels[next_workspace])
+            self.ws_quick_btn.setProperty("_icon_name", next_icons[next_workspace])
+            if not self._rail_collapsed:
+                self.ws_quick_btn.setText(f"  {next_labels[next_workspace]}")
+            self._refresh_nav_icons()
+        self.omnibar.set_workspace_mode(ws_id)
+        self.omnibar.set_nav_rail_visible(not self.nav_rail.isHidden())
+        if self._workspace_popover is not None:
+            self._workspace_popover.set_active_workspace(ws_id)
+
+    def switch_workspace(self, ws_id: str, *, target_page: str | None = None) -> None:
+        norm = str(ws_id or "").strip().lower()
+        if norm not in {"cinema", "grab", "live", "music"}:
+            norm = "grab"
+        # E5 清场守卫：门户活着时切页先收门户（仿 cinema 全屏清场模式）
+        if self._db_portal_active:
+            self._close_db_portal()
+        if self._current_workspace == "live" and norm != "live":
+            self._stop_live_playback()
+        if self._current_workspace == "cinema" and norm != "cinema":
+            self._pause_cinema_for_exit()
+        if norm != "grab":
+            self._stop_library_lightbox()
+        self._current_workspace = norm
+        if norm == "cinema":
+            self._ensure_cinema_page()
+        elif norm == "live":
+            self._ensure_live_page()
+        elif norm == "music":
+            self._ensure_music_page()
+        self._apply_workspace_rail(norm)
+        defaults = {
+            "cinema": "cinema_discover",
+            "grab": "capture",
+            "live": "live_home",
+            "music": "music_discover",
+        }
+        dest = target_page or self._workspace_last_page.get(norm) or defaults[norm]
+        self.switch_page(dest)
+
+    def switch_page(self, key: str) -> None:
+        # E5 清场守卫：门户活着时切页先收门户（仿 cinema 全屏清场模式）
+        if self._db_portal_active:
+            self._close_db_portal()
+        if key == "music_sources":
+            key = "music_cnhifi"
+        if key != "library":
+            self._stop_library_lightbox()
+        if key in _LIVE_NAV_KEYS:
+            if self._current_workspace != "live":
+                self._pause_cinema_for_exit()
+                self._current_workspace = "live"
+                self._apply_workspace_rail("live")
+            pg = self._ensure_live_page()
+            self._current_page = key
+            self._workspace_last_page["live"] = key
+            for k, btn in self._nav_buttons.items():
+                btn.setChecked(k == key)
+            self.nav_rail.set_active_button(self._nav_buttons.get(key), animate=True)
+            self.stack.setCurrentWidget(pg)
+            if key == "live_fav" and hasattr(pg, "show_favorites_view"):
+                pg.show_favorites_view()
+            elif key == "live_sources" and hasattr(pg, "show_sources_view"):
+                pg.show_sources_view()
+            elif key == "live_home" and hasattr(pg, "show_home_view"):
+                pg.show_home_view()
+            self._refresh_nav_icons()
+            self._refresh_mini_player()
+            return
+        if self._current_workspace == "live" and key not in _LIVE_NAV_KEYS:
+            self._stop_live_playback()
+        if key in _MUSIC_NAV_KEYS:
+            if self._current_workspace != "music":
+                self._pause_cinema_for_exit()
+                self._current_workspace = "music"
+                self._apply_workspace_rail("music")
+            pg = self._ensure_music_page()
+            self._current_page = key
+            self._workspace_last_page["music"] = key
+            for k, btn in self._nav_buttons.items():
+                btn.setChecked(k == key)
+            self.nav_rail.set_active_button(self._nav_buttons.get(key), animate=True)
+            self.stack.setCurrentWidget(pg)
+            if hasattr(pg, "set_section"):
+                pg.set_section(key)
+            self._refresh_nav_icons()
+            self._refresh_mini_player()
+            return
+        if key in _CINEMA_NAV_KEYS:
+            if self._current_workspace != "cinema":
+                self._current_workspace = "cinema"
+                self._apply_workspace_rail("cinema")
+            pg = self._ensure_cinema_page()
+            self._current_page = key
+            self._workspace_last_page["cinema"] = key
+            for k, btn in self._nav_buttons.items():
+                btn.setChecked(k == key)
+            self.nav_rail.set_active_button(self._nav_buttons.get(key), animate=True)
+            self.stack.setCurrentWidget(pg)
+            pg.set_section(key)
+            self._refresh_nav_icons()
+            self._refresh_mini_player()
+            return
+        just_created = False
+        if key in _LAZY_PAGE_KEYS:
+            was_hydrated = key in self._pages
+            self._ensure_lazy_page(key)
+            just_created = (not was_hydrated) and (key in self._pages)
+        if key not in self._pages:
+            return
+        if key == "control":
+            self._pause_cinema_for_exit()
+        elif key in _GRAB_NAV_KEYS and self._current_workspace != "grab":
+            self._pause_cinema_for_exit()
+            self._current_workspace = "grab"
+            self._apply_workspace_rail("grab")
+        self._current_page = key
+        if key in _GRAB_NAV_KEYS:
+            self._workspace_last_page["grab"] = key
+        for k, btn in self._nav_buttons.items():
+            btn.setChecked(k == key)
+        self.nav_rail.set_active_button(self._nav_buttons.get(key), animate=True)
+        w = self._pages[key]
+        self.stack.setCurrentWidget(w)
+        if key == "discover":
+            self.page_discover.ensure_tab()
+        elif key == "sniff":
+            self.page_sniff.ensure_initialized()
+        elif key == "transfers":
+            self.page_transfers.refresh()
+        elif key == "subscriptions":
+            if not just_created:
+                self.page_subscriptions.refresh()
+        elif key == "library":
+            if not just_created:
+                self.page_library.refresh()
+        elif key == "control":
+            self.page_control.refresh_health_and_updates()
+        self._refresh_nav_icons()
+        self._refresh_mini_player()
+
+    def _unsubscribe_media_focus(self) -> None:
+        unsub = getattr(self, "_unsub_media_focus", None)
+        if callable(unsub):
+            self._unsub_media_focus = None
+            try:
+                unsub()
+            except Exception:
+                pass
+
+    def _pause_discover_music(self) -> None:
+        if getattr(self, "_shut", False):
+            return
+        disc = self._page_discover
+        if disc is None:
+            return
+        try:
+            ws = disc.music_workspace() if hasattr(disc, "music_workspace") else None
+            player = getattr(ws, "player", None) if ws is not None else None
+            if player is not None:
+                playing = False
+                if hasattr(player, "mini_state") and callable(player.mini_state):
+                    state = player.mini_state()
+                    playing = bool(state[2]) if isinstance(state, (tuple, list)) and len(state) >= 3 else False
+                elif isinstance(getattr(player, "playing", None), bool):
+                    playing = bool(player.playing)
+                if playing:
+                    pause_if_fn = getattr(player, "pause_if_playing", None)
+                    pause_fn = getattr(player, "pause", None)
+                    toggle_fn = getattr(player, "toggle", None)
+                    inner = getattr(player, "player", None)
+                    if callable(pause_if_fn):
+                        pause_if_fn()
+                    elif callable(pause_fn):
+                        pause_fn()
+                    elif callable(toggle_fn):
+                        toggle_fn()
+                    elif inner is not None and callable(getattr(inner, "pause", None)):
+                        inner.pause()
+        except RuntimeError:
+            return
+        try:
+            self._refresh_mini_player()
+        except RuntimeError:
+            pass
+
+    def _on_discover_music_state_changed(self) -> None:
+        if getattr(self, "_shut", False):
+            return
+        disc = self._page_discover
+        if disc is not None:
+            try:
+                ws = disc.music_workspace() if hasattr(disc, "music_workspace") else None
+                player = getattr(ws, "player", None) if ws is not None else None
+                if player is not None and hasattr(player, "mini_state") and callable(player.mini_state):
+                    state = player.mini_state()
+                    if isinstance(state, (tuple, list)) and len(state) >= 3 and bool(state[2]):
+                        claim_media_focus("discover_music", self._pause_discover_music)
+            except RuntimeError:
+                return
+        try:
+            self._refresh_mini_player()
+        except RuntimeError:
+            pass
+
+    def _on_media_focus_changed(self, owner: str | None) -> None:
+        if getattr(self, "_shut", False):
+            return
+        try:
+            pip = self._pip_window
+            if (
+                owner is not None
+                and owner != "pip"
+                and pip is not None
+                and pip.is_active
+                and owner != getattr(pip, "owner_workspace", "")
+            ):
+                pip.pause_if_playing()
+        except RuntimeError:
+            pass
+        if owner in ("music", "discover_music"):
+            if self.page_cinema is not None and not self._cinema_fullscreen:
+                try:
+                    self.page_cinema.pause_if_playing()
+                except RuntimeError:
+                    pass
+            if self.page_live is not None and not self._live_fullscreen:
+                try:
+                    self.page_live.pause_if_playing()
+                except RuntimeError:
+                    pass
+        try:
+            self._refresh_mini_player()
+        except RuntimeError:
+            pass
+
+    def _refresh_mini_player(self) -> None:
+        if not hasattr(self, "mini_player"):
+            return
+        if self.page_music is not None:
+            pg = self.page_music
+            playing = bool(pg.is_playing()) if hasattr(pg, "is_playing") else False
+            raw_sum = pg.current_track_summary() if hasattr(pg, "current_track_summary") else None
+            title, sub, has_track, pct = "", "", False, 0.0
+            if isinstance(raw_sum, dict):
+                title = str(raw_sum.get("title") or "")
+                sub = str(raw_sum.get("sub") or raw_sum.get("artist") or "")
+                has_track = bool(raw_sum.get("has_track", bool(title)))
+                pct = float(raw_sum.get("progress_pct", 0.0) or 0.0)
+            elif isinstance(raw_sum, (tuple, list)):
+                if len(raw_sum) >= 4:
+                    title, sub = str(raw_sum[0] or ""), str(raw_sum[1] or "")
+                    playing = bool(raw_sum[2])
+                    has_track = bool(raw_sum[3])
+                    if len(raw_sum) >= 5:
+                        pct = float(raw_sum[4] or 0.0)
+                elif len(raw_sum) >= 2:
+                    title, sub = str(raw_sum[0] or ""), str(raw_sum[1] or "")
+                    has_track = bool(title)
+                elif len(raw_sum) == 1:
+                    title = str(raw_sum[0] or "")
+                    has_track = bool(title)
+            elif isinstance(raw_sum, str) and raw_sum.strip():
+                title = raw_sum.strip()
+                has_track = True
+            if has_track:
+                on_music_ws = self._current_workspace == "music"
+                self.mini_player.set_track_state(title, sub, playing, bool(has_track and not on_music_ws), progress_pct=pct)
+                if self._mini_pill is not None:
+                    self._mini_pill.set_now_playing_hint(title if playing else "")
+                return
+        disc = self._page_discover
+        ws = disc.music_workspace() if disc is not None else None
+        player = getattr(ws, "player", None) if ws is not None else None
+        if player is None or not hasattr(player, "mini_state"):
+            self.mini_player.set_track_state("", "", False, False, progress_pct=0.0)
+            if self._mini_pill is not None:
+                self._mini_pill.set_now_playing_hint("")
+            return
+        if hasattr(player, "position_pct_changed") and getattr(self, "_mini_progress_player", None) is not player:
+            self._mini_progress_player = player
+            player.position_pct_changed.connect(self.mini_player.set_progress_pct)
+        title, sub, playing, has_track = player.mini_state()
+        pct = float(getattr(player, "progress_pct", 0.0) or 0.0)
+        on_music_view = (
+            self._current_workspace == "music"
+            or (self._current_page == "discover" and disc is not None and disc.current_tab() == "music")
+        )
+        self.mini_player.set_track_state(title, sub, playing, bool(has_track and not on_music_view), progress_pct=pct)
+        if self._mini_pill is not None:
+            self._mini_pill.set_now_playing_hint(title if playing else "")
+
+    def _mini_toggle_play(self) -> None:
+        if self.page_music is not None and hasattr(self.page_music, "toggle_play"):
+            self.page_music.toggle_play()
+            return
+        disc = self._page_discover
+        ws = disc.music_workspace() if disc is not None else None
+        player = getattr(ws, "player", None) if ws is not None else None
+        if player is not None and hasattr(player, "toggle"):
+            player.toggle()
+
+    def _mini_next_track(self) -> None:
+        if self.page_music is not None and hasattr(self.page_music, "next_track"):
+            self.page_music.next_track()
+            return
+        disc = self._page_discover
+        ws = disc.music_workspace() if disc is not None else None
+        player = getattr(ws, "player", None) if ws is not None else None
+        if player is not None and hasattr(player, "next_requested"):
+            player.next_requested.emit()
+
+    def _mini_open_music(self) -> None:
+        self.switch_workspace("music")
+
+    def _set_rail_collapsed(self, collapsed: bool) -> None:
+        self._rail_collapsed = bool(collapsed)
+        target_w = 68 if self._rail_collapsed else 208
+        btn_h = _RAIL_BTN_H_COLLAPSED if self._rail_collapsed else _RAIL_BTN_H_EXPANDED
+        was_updates = self.updatesEnabled()
+        self.setUpdatesEnabled(False)
+        try:
+            if hasattr(self, "_nav_lay"):
+                if self._rail_collapsed:
+                    self._nav_lay.setContentsMargins(8, 10, 8, 10)
+                    self._nav_lay.setSpacing(4)
+                else:
+                    self._nav_lay.setContentsMargins(12, 12, 10, 12)
+                    self._nav_lay.setSpacing(4)
+            if self._rail_collapsed:
+                self.disk_card.hide()
+                for wbtn in self._ws_rail_buttons.values():
+                    wbtn.setText("")
+                    wbtn.setFixedHeight(btn_h)
+                    wbtn.set_collapsed(True)
+                for btn in self._nav_buttons.values():
+                    btn.setText("")
+                    btn.setFixedHeight(btn_h)
+                    btn.set_collapsed(True)
+                if hasattr(self, "ws_quick_btn"):
+                    self.ws_quick_btn.setText("")
+                    self.ws_quick_btn.setFixedHeight(btn_h)
+                    self.ws_quick_btn.set_collapsed(True)
+                if hasattr(self, "app_update_btn"):
+                    self.app_update_btn.setText("")
+                    self.app_update_btn.setFixedHeight(btn_h)
+                    self.app_update_btn.set_collapsed(True)
+                self.accounts_btn.setText("")
+                self.accounts_btn.setFixedHeight(btn_h)
+                self.accounts_btn.set_collapsed(True)
+            else:
+                self.disk_card.show()
+                for wk, wlbl in self._ws_rail_labels.items():
+                    wbtn = self._ws_rail_buttons[wk]
+                    wbtn.setText(f"  {wlbl}")
+                    wbtn.setFixedHeight(btn_h)
+                    wbtn.set_collapsed(False)
+                for k, base_lbl in self._nav_labels.items():
+                    self._nav_buttons[k].setText(f"  {base_lbl}")
+                    self._nav_buttons[k].setFixedHeight(btn_h)
+                    self._nav_buttons[k].set_collapsed(False)
+                if hasattr(self, "ws_quick_btn"):
+                    next_workspace = {"cinema": "live", "live": "music", "music": "grab", "grab": "cinema"}.get(self._current_workspace, "cinema")
+                    next_labels = {"cinema": "影院", "live": "直播", "music": "音乐", "grab": "采集"}
+                    self.ws_quick_btn.setText(f"  {next_labels[next_workspace]}")
+                    self.ws_quick_btn.setFixedHeight(btn_h)
+                    self.ws_quick_btn.set_collapsed(False)
+                if hasattr(self, "app_update_btn"):
+                    self.app_update_btn.setText("  在线更新")
+                    self.app_update_btn.setFixedHeight(btn_h)
+                    self.app_update_btn.set_collapsed(False)
+                self.accounts_btn.setText("  账号与会员")
+                self.accounts_btn.setFixedHeight(btn_h)
+                self.accounts_btn.set_collapsed(False)
+            if hasattr(self, "mini_player"):
+                self.mini_player.set_collapsed(self._rail_collapsed)
+            self.nav_rail.setFixedWidth(target_w)
+            self.nav_rail.set_active_button(
+                self._nav_buttons.get(self._current_page),
+                animate=motion_enabled(self),
+            )
+            self._refresh_nav_icons()
+        finally:
+            self.setUpdatesEnabled(was_updates)
+        if not self._rail_collapsed:
+            self._refresh_disk_bar()
+
+    def _toggle_rail(self) -> None:
+        target = not self._rail_collapsed
+        self._user_rail_override = target
+        self._set_rail_collapsed(target)
+
+    def _toggle_maximize(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def _apply_win32_frameless_style(self) -> None:
+        """Enable Windows 11 native resize frame, Snap Layouts & subtle drop shadow on frameless window."""
+        if not self._frameless or self._dwm_styled or sys.platform != "win32":
+            return
+        try:
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            user32 = ctypes.windll.user32
+            dwmapi = ctypes.windll.dwmapi
+            GWL_STYLE = -16
+            WS_THICKFRAME = 0x00040000
+            WS_CAPTION = 0x00C00000
+            WS_MAXIMIZEBOX = 0x00010000
+            WS_MINIMIZEBOX = 0x00020000
+            style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_THICKFRAME | WS_CAPTION | WS_MAXIMIZEBOX | WS_MINIMIZEBOX)
+
+            class _MARGINS(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_int), ("right", ctypes.c_int), ("top", ctypes.c_int), ("bottom", ctypes.c_int)]
+
+            m = _MARGINS(0, 0, 1, 0)
+            dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(m))
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0027)
+            self._dwm_styled = True
+        except Exception:
+            pass
+
+    def _is_titlebar_drag_point(self, pos: QPoint) -> bool:
+        """True when client pos may initiate Win32 frameless caption drag."""
+        portal = getattr(self, "_db_portal", None)
+        try:
+            if not (isinstance(portal, QWidget) and portal.isVisible()):
+                portal = next(
+                    (w for w in self.findChildren(QWidget, "dbPortal") if w.isVisible()),
+                    None,
+                )
+        except RuntimeError:
+            portal = next(
+                (w for w in self.findChildren(QWidget, "dbPortal") if w.isVisible()),
+                None,
+            )
+        if portal is not None:
+            fn = getattr(portal, "is_drag_region", None)
+            return bool(fn(portal.mapFrom(self, pos))) if callable(fn) else False
+        for ov in (
+            getattr(self, "_quick_help", None),
+            getattr(self, "_cmd_palette", None),
+            getattr(self, "drawer", None),
+            getattr(self, "drop_overlay", None),
+        ):
+            if ov is not None and ov.isVisible() and ov.geometry().contains(pos):
+                return False
+        if not self.omnibar.isVisible():
+            return False
+        return self.omnibar.is_drag_region(self.omnibar.mapFrom(self, pos))
+
+    def nativeEvent(self, eventType, message):  # noqa: N802
+        if self._frameless and sys.platform == "win32" and eventType in (b"windows_generic_MSG", "windows_generic_MSG"):
+            try:
+                from ctypes import wintypes
+
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0083 and msg.wParam:  # WM_NCCALCSIZE
+                    if self.isMaximized() and not self.isFullScreen():
+                        user32 = ctypes.windll.user32
+                        pad = user32.GetSystemMetrics(32) + user32.GetSystemMetrics(92)  # SM_CXSIZEFRAME + SM_CXPADDEDBORDER
+                        rect = ctypes.cast(msg.lParam, ctypes.POINTER(wintypes.RECT)).contents
+                        rect.left += pad
+                        rect.top += pad
+                        rect.right -= pad
+                        rect.bottom -= pad
+                    return True, 0
+                if msg.message == 0x0084:  # WM_NCHITTEST
+                    if self.isFullScreen():
+                        return True, 1  # HTCLIENT: no edge resize handles in fullscreen cinema mode
+                    x = ctypes.c_short(msg.lParam & 0xFFFF).value
+                    y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+                    dpr = float(self.devicePixelRatioF() or 1.0)
+                    lx = int(round(x / dpr)) - self.geometry().left()
+                    ly = int(round(y / dpr)) - self.geometry().top()
+                    w, h = self.width(), self.height()
+                    b = 6
+                    if not self.isMaximized():
+                        left = lx < b
+                        right = lx >= w - b
+                        top = ly < b
+                        bottom = ly >= h - b
+                        if top and left:
+                            return True, 13  # HTTOPLEFT
+                        if top and right:
+                            return True, 14  # HTTOPRIGHT
+                        if bottom and left:
+                            return True, 16  # HTBOTTOMLEFT
+                        if bottom and right:
+                            return True, 17  # HTBOTTOMRIGHT
+                        if left:
+                            return True, 10  # HTLEFT
+                        if right:
+                            return True, 11  # HTRIGHT
+                        if top:
+                            return True, 12  # HTTOP
+                        if bottom:
+                            return True, 15  # HTBOTTOM
+                    bar_h = max(self.omnibar.height(), 48)
+                    if 0 <= ly < bar_h and self._is_titlebar_drag_point(QPoint(lx, ly)):
+                        return True, 2  # HTCAPTION
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange and hasattr(self, "omnibar"):
+            self.omnibar.set_maximized(self.isMaximized())
+            if self.isMinimized():
+                if self._db_portal_active:
+                    self._close_db_portal()
+                if self._live_fullscreen or self._current_workspace == "live":
+                    self._stop_live_playback()
+                self._pause_cinema_for_exit()
+                self._stop_library_lightbox()
+            elif (
+                not self.isMinimized()
+                and self._live_restore_pending
+                and not self._live_fullscreen
+                and self.isVisible()
+            ):
+                self._restore_live_window_mode()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if not self._shut:
+            self._in_hide_event = True
+            try:
+                if self._db_portal_active:
+                    self._close_db_portal()
+                self._stop_live_playback()
+                self._pause_cinema_for_exit()
+                self._stop_library_lightbox()
+            finally:
+                self._in_hide_event = False
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._live_restore_pending and not self._live_fullscreen and not self.isMinimized():
+            self._restore_live_window_mode()
+        self._apply_win32_frameless_style()
+        apply_windows_titlebar(self)
+        QTimer.singleShot(
+            0,
+            self,
+            lambda: None
+            if self._shut
+            else self.nav_rail.set_active_button(self._nav_buttons.get(self._current_page), animate=False),
+        )
+
+    def _open_drawer_content(self, title: str, widget: QWidget) -> None:
+        self.drawer.show_content(title, widget)
+
+    def _locate_discover_task(self, task_id: str) -> None:
+        self.switch_page("transfers")
+        if self.page_transfers.locate_task(task_id):
+            self.drawer.dismiss()
+        else:
+            self.host.toast_requested.emit("该任务已不在传输队列中")
+
+    def _position_drawer(self) -> None:
+        self.drawer.place()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        narrow = self.width() < 1080
+        if hasattr(self, "omnibar"):
+            self.omnibar.set_compact(narrow)
+        if self._user_rail_override is False and narrow and not self._rail_collapsed:
+            self._set_rail_collapsed(True)
+        if hasattr(self, "drawer") and self.drawer.isVisible():
+            self.drawer.place()
+        if hasattr(self, "popover") and self.popover.isVisible():
+            self.popover.place()
+        ws_pop = getattr(self, "_workspace_popover", None)
+        if ws_pop is not None and ws_pop.isVisible():
+            ws_pop.place()
+        if hasattr(self, "toast") and self.toast.isVisible():
+            self.toast.place()
+        if hasattr(self, "clip_bar") and self.clip_bar.isVisible():
+            self.clip_bar.place()
+        pal = getattr(self, "_cmd_palette", None)
+        if pal is not None and pal.isVisible():
+            pal.place()
+        qhelp = getattr(self, "_quick_help", None)
+        if qhelp is not None and qhelp.isVisible():
+            qhelp.place()
+        # G4 兜底：门户覆盖层跟随窗口尺寸（portal 自挂事件过滤器，此处显式兜底无害）
+        portal = self.findChild(QWidget, "dbPortal")
+        if portal is not None and hasattr(portal, "sync_geometry"):
+            portal.sync_geometry()
+
+    # ------------------------------------------------------------------ OmniBar / Discover / Accounts
+    def _submit_from_omnibar(self, raw: str, code: str) -> None:
+        info = self.host.analyse_text(raw)
+        if info.get("has_bt"):
+            from ...core.bt_policy import bt_enabled
+            from .. import bt_notice
+            if bt_enabled() and bt_notice.need_notice(self.host.s):
+                choice = bt_notice.ask_notice(self, self.host.s)
+                if choice == bt_notice.SETTINGS:
+                    self.switch_page("control")
+                    self.page_control.select_tab("engines")
+                    return
+                if choice != bt_notice.GO:
+                    return
+        s = self.host.s
+        added, dup, errs = self.host.admit_text(
+            raw,
+            images=bool(getattr(s, "images", True)),
+            videos=bool(getattr(s, "videos", True)),
+            audios=bool(getattr(s, "audios", True)),
+            documents=bool(getattr(s, "documents", True)),
+            captions=bool(getattr(s, "captions", False)),
+            stop_on_existing=max(1, int(getattr(s, "stop_on_existing", 10) or 10)) if getattr(s, "incremental", True) else 0,
+            max_items=int(getattr(s, "default_max_items", 0) or 0),
+            access_code=code,
+        )
+        if added > 0 or dup > 0:
+            self.omnibar.input.clear()
+            self.switch_page("transfers")
+            if errs:
+                self.toast.flash(errs[0])
+        elif errs:
+            self.toast.flash(errs[0])
+        else:
+            self.toast.flash("未识别到下载链接，可搜索关键词")
+
+    def _search_in_discover(self, keyword: str, tab: str | None = None) -> None:
+        self.switch_page("discover")
+        self.page_discover.search_keyword(keyword, tab=tab)
+
+    def _search_all_in_discover(self, keyword: str) -> None:
+        self.switch_page("discover")
+        self.page_discover.search_all_tabs(keyword)
+
+    def _open_web_scrape_dialog(self, url: str) -> None:
+        target = str(url or "").strip()
+        if not target:
+            return
+        from PySide6.QtWidgets import QDialog
+        from ...core.input_analysis import apply_netdisk_code
+        from .web_scrape_dialog import WebScrapePickerDialog
+
+        dlg = WebScrapePickerDialog(target, proxy=self.host.s.proxy_for("sites"), parent=self)
+        if dlg.exec() == QDialog.Accepted:
+            picks = dlg.selected_shares()
+            if picks:
+                blocks = []
+                for it in picks:
+                    u = apply_netdisk_code(it.url, it.access_code) if it.access_code else it.url
+                    lines = [u]
+                    if it.unpack_password:
+                        lines.append(f"解压密码：{it.unpack_password}")
+                    blocks.append("\n".join(lines))
+                joined = "\n\n".join(blocks)
+                s = self.host.s
+                added, dup, errs = self.host.admit_text(
+                    joined,
+                    images=bool(getattr(s, "images", True)),
+                    videos=bool(getattr(s, "videos", True)),
+                    audios=bool(getattr(s, "audios", True)),
+                    documents=bool(getattr(s, "documents", True)),
+                    captions=bool(getattr(s, "captions", False)),
+                    stop_on_existing=max(1, int(getattr(s, "stop_on_existing", 10) or 10)) if getattr(s, "incremental", True) else 0,
+                    max_items=int(getattr(s, "default_max_items", 0) or 0),
+                )
+                if added > 0:
+                    self.omnibar.input.clear()
+                    self.switch_page("transfers")
+                    self.toast.flash(f"已从网页批量添加 {added} 个有效分享" + (f"（跳过 {dup} 个重复）" if dup else ""))
+                elif dup > 0:
+                    self.toast.flash(f"选中的 {dup} 个分享均已在活跃队列中")
+                elif errs:
+                    self.toast.flash(errs[0])
+        dlg.deleteLater()
+
+    def _route_sniff_url(self, url: str) -> None:
+        self.page_capture.link_edit.setPlainText(url)
+        self.page_capture._refresh_analysis()
+        self.switch_page("capture")
+        self.toast.flash("链接已导入采集")
+
+    def _open_url_in_sniff(self, url: str, password: str = "") -> None:
+        self.switch_page("sniff")
+        self.page_sniff.open_url(url, password=password)
+        pwd_note = f"（提取码：{password} 已置顶）" if password else ""
+        self.toast.flash(f"已打开网页{pwd_note}，点击网页下载按钮可接管下载")
+
+    def offer_clipboard_text(self, text: str, *, async_probe: bool = True, probe_fn=None) -> bool:
+        """Analyze copied text and show ClipboardBar immediately, then refine async if short/netdisk link."""
+        raw = str(text or "").strip()
+        if not raw:
+            return False
+        info = self.host.analyse_text(raw)
+        if int(info.get("count") or 0) <= 0:
+            return False
+        plats = list(info.get("platforms") or ())
+        p0 = plats[0] if plats else "sites"
+        from ...core import platforms as PF
+        from ...core import router as _rt
+        from ...core.share_extract import _NETDISK_PLATFORMS
+
+        lbl = PF.label(p0) if PF.is_known(p0) else p0
+        can_pick = int(info.get("count") or 0) == 1 and p0 in ALL_NETDISK_SET
+        summary = f"检测到 {lbl} 链接（{info['count']} 条）"
+        upwds = tuple(info.get("unpack_passwords") or ())
+        if upwds:
+            summary += f" · 解压码: {upwds[0]}"
+        self.clip_bar.offer(raw, summary, can_pick=can_pick)
+
+        gen = getattr(self, "_clip_probe_gen", 0) + 1
+        self._clip_probe_gen = gen
+        cands = list(info.get("candidates") or ())
+        if async_probe and (probe_fn is not None or os.environ.get("OG_INTENT_PROBE", "1") != "0") and len(cands) == 1 and (p0 in _NETDISK_PLATFORMS or _rt.is_short_url(cands[0].url)):
+            from ...core.intent_probe import probe_input_intent
+            from ..qthreads import FnWorker, release
+
+            fn = probe_fn or probe_input_intent
+            settings_obj = self.host.s
+
+            def _work(stop):
+                return fn(raw, settings=settings_obj, stop=stop)
+
+            w = FnWorker(_work)
+            self._clip_probe_worker = w
+
+            def _done(res, err, g=gen, wk=w):
+                if wk is getattr(self, "_clip_probe_worker", None):
+                    self._clip_probe_worker = None
+                release(wk)
+                if g != getattr(self, "_clip_probe_gen", 0) or err or res is None or not self.clip_bar.isVisible():
+                    return
+                res_lbl = PF.label(res.platform) if PF.is_known(res.platform) else res.platform
+                if res.dead_alert:
+                    msg = f"该 {res_lbl} 分享已取消或失效" + (f"：《{res.title[:26]}》" if res.title else "")
+                else:
+                    bits = [f"检测到 {res_lbl}"]
+                    if res.title:
+                        bits.append(f"《{res.title[:26]}》")
+                    if res.size_text:
+                        bits.append(res.size_text)
+                    if res.tier_reason:
+                        bits.append(res.tier_reason)
+                    msg = " · ".join(bits)
+                can_pick_now = res.platform in ALL_NETDISK_SET
+                self.clip_bar.offer(raw, msg, can_pick=can_pick_now)
+
+            w.done.connect(_done, Qt.QueuedConnection)
+            w.start()
+        return True
+
+    def _pick_from_clipboard_bar(self, raw: str) -> None:
+        self.switch_page("capture")
+        self.page_capture.link_edit.setPlainText(raw)
+        self.page_capture._refresh_analysis()
+        self.page_capture._pick_netdisk_files()
+
+    def _on_settings_saved(self) -> None:
+        sync_window_motion_policy(self, self.s)
+        dock_h = getattr(self, "_macos_dock_handler", None)
+        if dock_h is not None and hasattr(dock_h, "sync_quit_policy"):
+            dock_h.sync_quit_policy()
+        if self._page_capture is not None:
+            self._page_capture.refresh_bt_state()
+        if self._page_discover is not None:
+            self._page_discover.refresh_contexts(reload_sources=False)
+        if self._page_sniff is not None:
+            self._page_sniff.refresh_proxy()
+        pm = getattr(self, "page_music", None)
+        cnhifi_pg = getattr(pm, "cnhifi_page", None) if pm is not None else None
+        if cnhifi_pg is not None and hasattr(cnhifi_pg, "refresh_account_state"):
+            try:
+                cnhifi_pg.refresh_account_state()
+            except Exception:
+                pass
+        self._disk_sample_at = 0.0
+        if not self._rail_collapsed:
+            self._refresh_disk_bar()
+
+    def open_accounts(self, focus_platform: str = "") -> None:
+        cls = globals().get("AccountsDialog")
+        if cls is None:
+            from .accounts_overlay import AccountsDialog as cls
+        dlg = cls(self.host, self, focus_platform=focus_platform or "")
+        dlg.exec()
+        dlg.deleteLater()
+        self.host.refresh_queued_specs()
+        self._on_settings_saved()
+
+    def _quit_for_app_update(self) -> None:
+        self._force_quit = True
+        self.close()
+
+    def _apply_app_release_visibility(self, info) -> None:
+        if info is not None:
+            self._latest_app_release = info
+        has_update = bool(info is not None and getattr(info, "update_available", False))
+        prev_has_update = bool(getattr(self, "_app_update_badge_active", False))
+        self._app_update_badge_active = has_update
+        if hasattr(self, "app_update_btn"):
+            self.app_update_btn.setVisible(has_update)
+            if has_update:
+                tag = str(getattr(info, "tag_name", "") or "").strip()
+                if not tag and getattr(info, "version", ""):
+                    tag = f"v{getattr(info, 'version')}"
+                self.app_update_btn.set_badge(1, "accent")
+                self.app_update_btn.setToolTip(f"可更新至 {tag}")
+            else:
+                self.app_update_btn.set_badge(0, "muted")
+                self.app_update_btn.setToolTip("检查更新")
+        if has_update != prev_has_update:
+            self._refresh_nav_icons()
+
+    def open_app_update_dialog(self) -> None:
+        from .app_update_dialog import AppUpdateDialog
+
+        dlg = AppUpdateDialog(
+            self.host,
+            self,
+            preloaded_info=self._latest_app_release,
+            request_app_quit=self._quit_for_app_update,
+        )
+        dlg.release_checked.connect(self._apply_app_release_visibility)
+        dlg.exec()
+        dlg.deleteLater()
+
+    def _should_check_app_updates(self) -> bool:
+        if self._shut or not bool(getattr(self.s, "check_updates", False)):
+            return False
+        if (
+            os.environ.get("PYTEST_CURRENT_TEST")
+            or os.environ.get("OG_SKIP_UPDATE_CHECK") == "1"
+            or os.environ.get("OG_BT_LOOPBACK") == "1"
+        ):
+            return False
+        return True
+
+    def _start_background_app_update_check(self) -> None:
+        if not self._should_check_app_updates():
+            return
+        from ..qthreads import FnWorker
+
+        proxy = ""
+        try:
+            proxy = str(self.s.proxy_for("sites") or "")
+        except Exception:
+            proxy = ""
+
+        def _work(_stop):
+            from ...core.app_updater import check_latest_release
+
+            return check_latest_release(proxy=proxy)
+
+        w = FnWorker(_work)
+        self._app_update_worker = w
+        w.done.connect(lambda res, err, wk=w: self._on_background_app_update_checked(wk, res, err), Qt.QueuedConnection)
+        w.start()
+
+    def _on_background_app_update_checked(self, worker, info, err) -> None:
+        from ..qthreads import release
+
+        if worker is getattr(self, "_app_update_worker", None):
+            self._app_update_worker = None
+        release(worker)
+        if self._shut or err or info is None:
+            return
+        self._apply_app_release_visibility(info)
+
+    def _open_notifications_drawer(self) -> None:
+        panel = QWidget()
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 8)
+        mark_btn = QPushButton("全部标为已读", panel)
+        mark_btn.setProperty("tier", "ghost")
+        mark_btn.setCursor(Qt.PointingHandCursor)
+        mark_btn.clicked.connect(lambda: (self.host.mark_all_notices_read(), self._open_notifications_drawer()))
+        top.addStretch(1)
+        top.addWidget(mark_btn)
+        lay.addLayout(top)
+
+        notices = self.host.notifications
+        if not notices:
+            empty = QLabel("当前没有未处理通知，一切运行平稳。", panel)
+            empty.setProperty("role", "muted")
+            lay.addWidget(empty)
+        level_labels = {
+            "info": "提示",
+            "warn": "注意",
+            "warning": "注意",
+            "error": "异常",
+            "err": "异常",
+        }
+        for n in notices:
+            div = QFrame(panel)
+            div.setObjectName("studioDialogDivider")
+            div.setFixedHeight(1)
+            lay.addWidget(div)
+            row = QWidget(panel)
+            rl = QVBoxLayout(row)
+            rl.setContentsMargins(2, 10, 2, 10)
+            rl.setSpacing(6)
+            head = QHBoxLayout()
+            head.setContentsMargins(0, 0, 0, 0)
+            head.setSpacing(8)
+            title_lbl = QLabel(n.title or "通知", row)
+            title_font = title_lbl.font()
+            title_font.setBold(True)
+            title_lbl.setFont(title_font)
+            head.addWidget(title_lbl, 1)
+            lvl_key = str(n.level or "info").strip().lower()
+            role = "err" if lvl_key in ("error", "err") else ("warn" if lvl_key in ("warn", "warning") else "accent")
+            badge_text = "已读" if n.read else level_labels.get(lvl_key, "提示")
+            head.addWidget(StatusBadge(badge_text, "muted" if n.read else role, row))
+            rl.addLayout(head)
+            msg = QLabel(n.text, row)
+            msg.setWordWrap(True)
+            msg.setProperty("role", "muted")
+            rl.addWidget(msg)
+            if n.actions:
+                arow = QHBoxLayout()
+                arow.setContentsMargins(0, 2, 0, 0)
+                arow.setSpacing(6)
+                for a_idx, (albl, cb) in enumerate(n.actions):
+                    ab = QPushButton(albl, row)
+                    if a_idx == 0:
+                        ab.setProperty("tier", "primary")
+                    ab.setCursor(Qt.PointingHandCursor)
+                    ab.clicked.connect(lambda _c=False, fn=cb: fn())
+                    arow.addWidget(ab)
+                arow.addStretch(1)
+                rl.addLayout(arow)
+            lay.addWidget(row)
+        self._open_drawer_content("通知与异常中心", panel)
+        self.host.mark_all_notices_read()
+
+    def _palette_commands(self) -> list[tuple[str, str, callable]]:
+        fmt = format_shortcut_display
+        return [
+            ("影院", fmt("Ctrl+Shift+1"), lambda: self.switch_workspace("cinema")),
+            ("直播", fmt("Ctrl+Shift+2"), lambda: self.switch_workspace("live")),
+            ("音乐", fmt("Ctrl+Shift+3"), lambda: self.switch_workspace("music", target_page="music_discover")),
+            ("采集工作区", fmt("Ctrl+Shift+4"), lambda: self.switch_workspace("grab")),
+            ("采集", fmt("Ctrl+1"), lambda: self.switch_page("capture")),
+            ("全网搜源", fmt("Ctrl+2"), lambda: self.switch_page("discover")),
+            ("网页嗅探", fmt("Ctrl+3"), lambda: self.switch_page("sniff")),
+            ("传输", fmt("Ctrl+4"), lambda: self.switch_page("transfers")),
+            ("订阅追更", fmt("Ctrl+5"), lambda: self.switch_page("subscriptions")),
+            ("作品库", fmt("Ctrl+6"), lambda: self.switch_page("library")),
+            ("控制中心", fmt("Ctrl+7"), lambda: self.switch_page("control")),
+            ("检查更新", f"当前版本 v{__version__}", self.open_app_update_dialog),
+            ("账号与会员", "登录和管理会员凭据", lambda: self.open_accounts()),
+            ("网络与代理", "控制中心",
+             lambda: (self.switch_page("control"), self.page_control.select_tab("network"))),
+            ("搜索音乐", "音乐",
+             lambda: self.switch_workspace("music", target_page="music_discover")),
+            ("通知", "查看警告与恢复操作", self._open_notifications_drawer),
+            ("暂停 / 继续下载", "传输", self.host.toggle_paused),
+            ("切换下载浮条", "可拖入下载链接", self.toggle_mini_pill),
+            ("快捷键", "F1", lambda: self.quick_help.popup()),
+            ("切换主题", "Obsidian / Midnight / Alabaster / Warm Paper", self._cycle_theme),
+            ("清理与查重", "清理缓存、孤立 BT 分片与 SHA-256 重复大文件",
+             lambda: (self.switch_page("control"), self.page_control.select_tab("health"), self.page_control.scan_cleanup())),
+        ]
+
+    def _palette_semantic_entries(self, raw: str) -> list[tuple[str, str, callable]]:
+        from ...core import platforms as _PF
+
+        q_raw = (raw or "").strip()
+        prefix = q_raw[0] if q_raw[:1] in ("@", "#", "!", "?") else ""
+        term = (q_raw[1:] if prefix else q_raw).strip().lower()
+        out: list[tuple[str, str, callable]] = []
+
+        if prefix in ("", "@"):
+            for tid, st in list(self.sched.tasks.items())[-20:][::-1]:
+                title = str(st.cur_name or getattr(st.spec, "url", "") or tid).strip()
+                plat = getattr(st.spec, "platform", "")
+                if term and term not in title.lower() and term not in plat.lower():
+                    continue
+                out.append((
+                    f"@ 任务 · {title[:44]}",
+                    f"{plat} · {st.status}",
+                    lambda id_=tid: (self.switch_page("transfers"), self.page_transfers.locate_task(id_)),
+                ))
+
+        if prefix in ("", "#") and self.host.library is not None:
+            try:
+                rows = self.host.library.query(search=term or None, limit=12) or ()
+            except Exception:
+                rows = ()
+            for r in list(rows)[:10]:
+                caption = str(r.get("caption") or r.get("author_name") or r.get("work_id") or "").strip() or f"作品 #{r.get('id', '')}"
+                plat = str(r.get("platform", "") or "")
+                wid = str(r.get("author_name") or r.get("work_id") or "")
+                out.append((
+                    f"# 作品库 · {caption[:44]}",
+                    plat,
+                    lambda k=wid: (self.switch_page("library"), self.page_library.search_edit.setText(k), self.page_library.refresh()),
+                ))
+
+        if prefix in ("", "!"):
+            sections = (
+                ("常规与外观", "主题、强调色、下载目录、动效等级", "general"),
+                ("网络与策略", "代理、分平台限速、定时下载", "network"),
+                ("引擎与 BT", "画质上限、yt-dlp、BT 端口与 DHT", "engines"),
+                ("清理与健康", "缓存清理、去重扫盘、内核升级与诊断", "health"),
+            )
+            for lbl, hint, key in sections:
+                if term and term not in lbl.lower() and term not in hint.lower() and term not in key:
+                    continue
+                out.append((
+                    f"! 设置 · {lbl}",
+                    hint,
+                    lambda k=key, t=term: (self.switch_page("control"), self.page_control.select_tab(k), self.page_control.search_box.setText(t)),
+                ))
+
+        if prefix in ("", "?"):
+            for p in _PF.REGISTRY:
+                if term and term not in p.label.lower() and term not in p.key.lower():
+                    continue
+                out.append((
+                    f"? 平台 · {p.label}",
+                    p.key,
+                    lambda pk=p.key: (self.switch_page("capture"), self.open_accounts(pk) if pk in self.host.s.cookie_spec(pk) or p.login else None),
+                ))
+        return out[:48]
+
+    # ------------------------------------------------------------------ Mini Floating Pill & Theme handling
+    def toggle_mini_pill(self) -> None:
+        if self._mini_pill is not None and self._mini_pill.isVisible():
+            self._mini_pill.hide()
+            return
+        pill = self.mini_pill
+        self._update_mini_pill_metrics()
+        self._refresh_mini_player()
+        pill.show()
+        pill.raise_()
+
+    def _restore_from_mini_pill(self) -> None:
+        self._show_from_tray()
+        self.switch_page("transfers")
+
+    def _update_mini_pill_metrics(self) -> None:
+        if self._mini_pill is None:
+            return
+        tasks = list(self.sched.tasks.values())
+        running = [t for t in tasks if t.status == RUNNING]
+        queued = sum(1 for t in tasks if t.status == QUEUED)
+        speed = sum(float(getattr(t, "speed", 0) or 0) for t in running)
+        pcts = []
+        for t in running:
+            ct = float(getattr(t, "cur_total", 0) or 0)
+            cd = float(getattr(t, "cur_done", 0) or 0)
+            if ct > 0:
+                pcts.append(min(100.0, 100.0 * cd / ct))
+            else:
+                pcts.append(float(getattr(t, "pct", 0.0) or 0.0))
+        avg_pct = (sum(pcts) / len(pcts)) if pcts else 0.0
+        self._mini_pill.update_metrics(
+            speed_bps=speed,
+            running=len(running),
+            queued=queued,
+            avg_pct=avg_pct,
+            paused=bool(self.sched.paused),
+        )
+
+    def _cycle_theme(self) -> None:
+        order = ("obsidian", "midnight", "alabaster", "paper")
+        cur = studio_theme.name if studio_theme.name in order else "obsidian"
+        nxt = order[(order.index(cur) + 1) % len(order)]
+        self._apply_theme_pref(nxt)
+
+    def _apply_theme_pref(self, pref: str) -> None:
+        norm = str(pref or "obsidian").strip().lower()
+        if norm in ("dark", "light", "system", "obsidian", "midnight", "alabaster", "paper"):
+            self.s.theme = norm
+            try:
+                self.s.save()
+            except Exception:
+                pass
+        mmode = str(getattr(self.s, "motion_mode", "system") or "system")
+        mfeel = "reduced" if mmode == "reduced" else ("snappy" if mmode == "snappy" else "fluid")
+
+        def _do_apply() -> None:
+            studio_theme.apply(
+                norm,
+                accent=getattr(self.s, "ui_accent", "cobalt"),
+                density=getattr(self.s, "ui_density", "comfortable"),
+                scale=int(getattr(self.s, "ui_scale", 100) or 100),
+                reduced_motion=(mmode == "reduced"),
+                motion_feel=mfeel,
+            )
+
+        if hasattr(self, "_theme_veil"):
+            self._theme_veil.capture_and_run(_do_apply)
+        else:
+            _do_apply()
+        sync_window_motion_policy(self, self.s)
+
+    def _on_theme_changed(self, _name: str) -> None:
+        if self._shut:
+            return
+        apply_windows_titlebar(self)
+        btn_h = _RAIL_BTN_H_COLLAPSED if self._rail_collapsed else _RAIL_BTN_H_EXPANDED
+        for wbtn in self._ws_rail_buttons.values():
+            wbtn.setFixedHeight(btn_h)
+        for btn in self._nav_buttons.values():
+            btn.setFixedHeight(btn_h)
+        if hasattr(self, "ws_quick_btn"):
+            self.ws_quick_btn.setFixedHeight(btn_h)
+        if hasattr(self, "app_update_btn"):
+            self.app_update_btn.setFixedHeight(btn_h)
+        if hasattr(self, "accounts_btn"):
+            self.accounts_btn.setFixedHeight(btn_h)
+        self._refresh_nav_icons()
+        self.nav_rail.update()
+        if self._page_transfers is not None:
+            self._page_transfers.list_view.doItemsLayout()
+
+    def _refresh_nav_icons(self) -> None:
+        for wk, wbtn in self._ws_rail_buttons.items():
+            icon_name = wbtn.property("_icon_name")
+            if icon_name:
+                role = "accent" if wk == self._current_workspace else "muted"
+                wbtn.setIcon(studio_theme.icon(icon_name, role=role, size=18))
+        for k, btn in self._nav_buttons.items():
+            icon_name = btn.property("_icon_name")
+            if icon_name:
+                role = "text" if k == self._current_page else "muted"
+                btn.setIcon(studio_theme.icon(icon_name, role=role, size=18))
+        if hasattr(self, "ws_quick_btn"):
+            w_ic = self.ws_quick_btn.property("_icon_name") or "download"
+            self.ws_quick_btn.setIcon(studio_theme.icon(w_ic, role="muted", size=18))
+        if hasattr(self, "app_update_btn"):
+            upd_role = "accent" if (self._latest_app_release is not None and getattr(self._latest_app_release, "update_available", False)) else "muted"
+            self.app_update_btn.setIcon(studio_theme.icon("upgrade", role=upd_role, size=18))
+        self.accounts_btn.setIcon(studio_theme.icon("user", role="muted", size=18))
+        if hasattr(self, "mini_player"):
+            self.mini_player.refresh_icons()
+
+    # ------------------------------------------------------------------ Live badge & storage updates
+    def _refresh_lib_badge_cache(self) -> None:
+        if self.host.library is not None:
+            try:
+                self._cached_lib_new = int(self.host.library.count_new() or 0)
+            except Exception:
+                self._cached_lib_new = 0
+        else:
+            self._cached_lib_new = 0
+
+    def _refresh_kw_badge_cache(self) -> None:
+        try:
+            from ...core.keyword_watch import KeywordWatchStore
+
+            self._cached_kw_new = sum(len(w.new_items) for w in KeywordWatchStore(app_dir()).load())
+        except Exception:
+            self._cached_kw_new = 0
+
+    def _on_library_changed(self) -> None:
+        if self._shut:
+            return
+        self._refresh_lib_badge_cache()
+        self._refresh_shell_badges()
+
+    def _on_subscriptions_changed(self) -> None:
+        if self._shut:
+            return
+        self._refresh_kw_badge_cache()
+        self._refresh_shell_badges()
+
+    def _refresh_shell_badges(self) -> None:
+        if self._shut:
+            return
+        self.omnibar.refresh_status()
+        tasks = list(self.sched.tasks.values())
+        attention = sum(1 for t in tasks if t.status in (FAILED, NEED_LOGIN, NEED_VERIFY))
+        active = sum(1 for t in tasks if t.status in (RUNNING, QUEUED, NEED_LOGIN, NEED_VERIFY))
+        n_new = self._cached_lib_new
+        kw_new = self._cached_kw_new
+        sub_total = n_new + kw_new
+
+        if "transfers" in self._nav_buttons:
+            self._nav_buttons["transfers"].set_badge(
+                attention if attention else active,
+                "err" if attention else "accent",
+            )
+        if "subscriptions" in self._nav_buttons:
+            self._nav_buttons["subscriptions"].set_badge(sub_total, "err")
+        if "library" in self._nav_buttons:
+            self._nav_buttons["library"].set_badge(n_new, "accent")
+
+        self._update_mini_pill_metrics()
+        self._refresh_disk_bar()
+
+    @staticmethod
+    def _sample_disk_usage(root: str) -> tuple[int, int] | None:
+        try:
+            probe = root if os.path.exists(root) else os.path.dirname(root) or os.path.expanduser("~")
+            usage = shutil.disk_usage(probe)
+            used_pct = int((usage.used / max(1, usage.total)) * 100)
+            return used_pct, int(usage.free)
+        except OSError:
+            return None
+
+    def _apply_disk_usage(self, sample: tuple[int, int] | None) -> None:
+        if sample is None:
+            self.disk_bar.setValue(0)
+            self.disk_lbl.setText("磁盘空间未知")
+            return
+        used_pct, free_bytes = sample
+        self.disk_bar.setValue(used_pct)
+        self.disk_lbl.setText(f"磁盘剩余 {fmt_bytes(free_bytes)}")
+
+    def _refresh_disk_bar(self, sync: bool = False) -> None:
+        if self._shut:
+            return
+        root = str(self.s.out_dir or "").strip() or os.path.expanduser("~")
+        now = time.monotonic()
+        if sync:
+            self._disk_sample_at = now
+            self._apply_disk_usage(self._sample_disk_usage(root))
+            return
+        if self._rail_collapsed or self.disk_card.isHidden():
+            return
+        if self._disk_sample_at > 0.0 and (now - self._disk_sample_at) < 30.0:
+            return
+        if self._disk_worker is not None:
+            return
+        from ..qthreads import FnWorker
+
+        self._disk_sample_at = now
+        self._disk_sample_gen += 1
+        gen = self._disk_sample_gen
+
+        def _work(_stop):
+            return self._sample_disk_usage(root)
+
+        w = FnWorker(_work)
+        self._disk_worker = w
+        w.done.connect(
+            lambda res, err, g=gen, wk=w: self._on_disk_sampled(g, wk, res, err),
+            Qt.QueuedConnection,
+        )
+        w.start()
+
+    def _on_disk_sampled(self, gen: int, worker, sample, err) -> None:
+        from ..qthreads import release
+
+        if worker is self._disk_worker:
+            self._disk_worker = None
+        release(worker)
+        if self._shut or gen != self._disk_sample_gen:
+            return
+        if err:
+            self._apply_disk_usage(None)
+            return
+        self._apply_disk_usage(sample)
+
+    # ------------------------------------------------------------------ Drag & Drop anywhere
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        md = event.mimeData()
+        if md.hasUrls() or md.hasImage() or md.hasText():
+            if hasattr(self, "drop_overlay"):
+                self.drop_overlay.show_over()
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        if hasattr(self, "drop_overlay"):
+            self.drop_overlay.dismiss()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        if hasattr(self, "drop_overlay"):
+            self.drop_overlay.dismiss()
+        md = event.mimeData()
+        if md.hasUrls():
+            paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile() and u.toLocalFile()]
+            if paths:
+                self.page_capture.handle_dropped_files(paths)
+                self.switch_page("capture")
+                event.acceptProposedAction()
+                return
+        if md.hasImage():
+            from PySide6.QtGui import QImage
+            img = md.imageData()
+            if isinstance(img, QImage) and not img.isNull():
+                self.page_capture.handle_dropped_image(img)
+                self.switch_page("capture")
+                event.acceptProposedAction()
+                return
+        if md.hasText():
+            txt = md.text().strip()
+            if txt:
+                self.page_capture.link_edit.setPlainText(txt)
+                self.switch_page("capture")
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    # ------------------------------------------------------------------ Tray & Lifecycle (app.py contract)
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self)
+        icon = self.windowIcon()
+        if icon.isNull():
+            base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[3]))
+            png = base / "assets" / "cozone.png"
+            if png.exists():
+                icon = QIcon(str(png))
+            else:
+                icon = studio_theme.icon("bolt", role="accent", size=24)
+        tray.setIcon(icon)
+        tray.setToolTip("COZONE")
+
+        menu = QMenu(self)
+        menu.addAction("显示 COZONE", self._show_from_tray)
+        menu.addAction("影院", lambda: (self._show_from_tray(), self.switch_workspace("cinema", target_page="cinema_discover")))
+        menu.addAction("直播", lambda: (self._show_from_tray(), self.switch_workspace("live", target_page="live_home")))
+        menu.addAction("音乐", lambda: (self._show_from_tray(), self.switch_workspace("music", target_page="music_discover")))
+        menu.addAction("采集", lambda: (self._show_from_tray(), self.switch_page("capture")))
+        menu.addAction("搜索网盘", lambda: (self._show_from_tray(), self.switch_page("discover"), self.page_discover.ensure_tab("netdisk")))
+        menu.addAction("传输", lambda: (self._show_from_tray(), self.switch_page("transfers")))
+        menu.addSeparator()
+        menu.addAction("立即下载剪贴板链接", self._tray_download_clipboard)
+        menu.addAction("显示 / 隐藏迷你悬浮球", self.toggle_mini_pill)
+        menu.addAction("切换看剧限速 (2 MB/s)", lambda: self.page_transfers.watch_limit_btn.toggle())
+        menu.addAction("暂停 / 继续全部队列", self.host.toggle_paused)
+        menu.addSeparator()
+        menu.addAction("退出 COZONE", lambda: self.quit_app(force=False))
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda reason: self._show_from_tray() if reason == QSystemTrayIcon.Trigger else None
+        )
+        tray.show()
+        self._tray = tray
+
+    def show_initial(self) -> None:
+        if self._start_in_tray and self._tray is not None and self._tray.isVisible():
+            if sys.platform == "win32":
+                self.winId()  # Hidden tray instances must receive native session-end messages.
+            self.hide()
+        else:
+            self.show()
+        QTimer.singleShot(300, self, lambda: offer_library_restore(self))
+        if self.s.onboarding_state == "pending" and not self.s.read_only:
+            self.s.onboarding_state = "done"
+            try:
+                self.s.save()
+            except OSError:
+                self.s.onboarding_state = "pending"
+
+    def _show_from_tray(self) -> None:
+        self.setWindowState((self.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _session_end(self) -> None:
+        try:
+            self.s.save()
+        except Exception:
+            pass
+        self.host.save_tasks(force=True)
+        self.host._save_waits()
+
+    def _internal_error(self, title: str, message: str = "") -> None:
+        text = message or title or "内部发生异常"
+        self.notify(text, title=title or "程序异常", level="error")
+
+    def quit_app(self, force: bool = False) -> None:
+        if not force:
+            running = self.sched.running_count() if hasattr(self.sched, "running_count") else 0
+            op = self._page_library.op_running() if self._page_library is not None else False
+            if running or op:
+                if not studio_confirm(
+                    self,
+                    "确认退出",
+                    f"当前仍有 {running} 个活跃传输或作品库整理正在运行，确定停止并保存进度后退出？",
+                    ok_text="停止并退出",
+                    cancel_text="继续下载",
+                    danger=True,
+                    default_ok=False,
+                ):
+                    return
+        self._close_pip()
+        self._stop_live_playback(force=True)
+        self._force_quit = True
+        self.shutdown()
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        tray_or_dock_available = (
+            (self._tray is not None and self._tray.isVisible())
+            or sys.platform == "darwin"
+        )
+        if (
+            not self._force_quit
+            and not self._shut
+            and bool(getattr(self.s, "minimize_to_tray", False))
+            and tray_or_dock_available
+        ):
+            if self._db_portal_active:
+                self._close_db_portal()
+            self._stop_live_playback()
+            self._pause_cinema_for_exit()
+            self._stop_library_lightbox()
+            event.ignore()
+            self.hide()
+            if not self._tray_hinted and self._tray is not None and self._tray.isVisible():
+                self._tray_hinted = True
+                try:
+                    self._tray.showMessage("COZONE", "窗口已最小化至系统托盘继续运行", QSystemTrayIcon.Information, 2500)
+                except Exception:
+                    pass
+            return
+        self._close_pip()
+        self._stop_live_playback(force=True)
+        self._pause_cinema_for_exit()
+        self._stop_library_lightbox()
+        self._unsubscribe_media_focus()
+        self.shutdown()
+        event.accept()
+
+    def _setup_browser_bridge(self) -> None:
+        self._bridge_server = None
+        self._bridge_bound_port = 0
+        self._bridge_token = ""
+        self._bridge_active = False
+        if os.environ.get("OG_DISABLE_BRIDGE", "").strip() == "1":
+            if self._page_sniff is not None:
+                self._page_sniff.set_bridge_status(0, active=False)
+            return
+        try:
+            from ...core.browser_bridge import BrowserBridgeServer, DEFAULT_BRIDGE_PORT
+            from ...core.settings import app_dir
+
+            port = int(os.environ.get("OG_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT)) or DEFAULT_BRIDGE_PORT)
+            srv = BrowserBridgeServer(
+                on_takeover=lambda payload: self._bridge_takeover_signal.emit(payload),
+                on_admit=lambda text, pwd: self._bridge_admit_signal.emit(text, pwd),
+                port=port,
+                base_dir=app_dir(),
+            )
+            bound_port = srv.start()
+            self._bridge_server = srv
+            self._bridge_bound_port = bound_port
+            self._bridge_token = srv.token
+            self._bridge_active = True
+            if self._page_control is not None:
+                self._page_control.set_bridge_info(bound_port, srv.token)
+            self.omnibar.set_bridge_status(bound_port)
+            if self._page_sniff is not None:
+                self._page_sniff.set_bridge_status(bound_port, active=True)
+        except Exception:
+            self._bridge_server = None
+            self._bridge_bound_port = 0
+            self._bridge_token = ""
+            self._bridge_active = False
+            if self._page_sniff is not None:
+                self._page_sniff.set_bridge_status(0, active=False)
+
+    def _tray_download_clipboard(self) -> None:
+        cb = QApplication.clipboard()
+        txt = (cb.text() if cb is not None else "").strip()
+        if not txt:
+            self.toast.flash("剪贴板为空")
+            return
+        self._submit_from_omnibar(txt, "")
+
+    def _toggle_lan_remote(self, enabled: bool) -> None:
+        cur = getattr(self, "_lan_remote", None)
+        if not enabled:
+            if cur is not None:
+                cur.stop()
+                self._lan_remote = None
+            self.page_control.set_lan_remote_state(False)
+            self.toast.flash("局域网手机遥控已关闭")
+            return
+        if cur is not None and cur.running:
+            self.page_control.set_lan_remote_state(True, cur.access_url, cur.pin)
+            return
+        try:
+            from ...core.lan_remote import DEFAULT_LAN_PORT, LanRemoteServer
+            from ...core.netdisk_search_adapters import search_netdisk_sources
+            from ...core.netdisk_search_models import rank_netdisk_hits
+            from ...core.netdisk_search_store import NetdiskSourceStore
+            from ...core.scheduler import DONE, QUEUED, RUNNING
+            from ...core.settings import app_dir
+
+            def _status_snap() -> dict:
+                tasks = list(self.host.sched.tasks.values())
+                bps = sum(float(getattr(t, "speed", 0) or 0) for t in tasks if t.status == RUNNING)
+                return {
+                    "running": sum(1 for t in tasks if t.status == RUNNING),
+                    "queued": sum(1 for t in tasks if t.status == QUEUED),
+                    "done": sum(1 for t in tasks if t.status == DONE),
+                    "paused": bool(self.host.sched.paused),
+                    "speed_text": f"{fmt_bytes(bps)}/s" if bps > 0 else "空闲",
+                }
+
+            def _phone_search(kw: str) -> list[dict]:
+                srcs = NetdiskSourceStore(app_dir()).load()
+                hits, _st = search_netdisk_sources(srcs, kw, proxy=self.host.s.proxy_for("sites"), timeout=15.0)
+                return [
+                    {
+                        "platform": h.platform,
+                        "platform_label": h.platform_label,
+                        "title": h.title,
+                        "password": h.password,
+                        "source_name": h.source_name,
+                        "admit_line": h.admit_line(),
+                    }
+                    for h in rank_netdisk_hits(hits)[:30]
+                ]
+
+            def _toggle_pause() -> bool:
+                target = not bool(self.host.sched.paused)
+                self.host.sched.set_paused(target)
+                self._lan_invoke_signal.emit(
+                    lambda: (
+                        setattr(self.host, "_idle_status_settled", False),
+                        self.host.status_changed.emit(),
+                    )
+                    if not self._shut
+                    else None
+                )
+                return target
+
+            def _lan_tasks() -> list[dict]:
+                from ...core import task_display as _TD
+
+                rows: list[dict] = []
+                for tid, st in list(self.host.sched.tasks.items())[-24:]:
+                    title = str(st.cur_name or getattr(st.spec, "url", "") or tid).strip()
+                    if len(title) > 72:
+                        title = title[:69] + "…"
+                    done, total = int(st.ok or 0), int(st.total or 0)
+                    if total > 0:
+                        prog = f"{done}/{total} · {fmt_bytes(int(st.bytes_done or 0))}"
+                    elif st.bytes_done:
+                        prog = fmt_bytes(int(st.bytes_done))
+                    else:
+                        prog = str(st.message or "")[:48] or _TD.LABELS.get(st.status, st.status)
+                    rows.append({
+                        "id": tid,
+                        "status": st.status,
+                        "status_label": _TD.LABELS.get(_TD.display_status(st), st.status),
+                        "title": title,
+                        "platform": getattr(st.spec, "platform", ""),
+                        "platform_label": _TD.platform_text(st),
+                        "progress_text": prog,
+                        "updated_at": float(getattr(st, "ended", 0) or getattr(st, "started", 0) or 0),
+                    })
+                rows.reverse()
+                return rows
+
+            def _lan_task_action(tid: str, action: str) -> dict:
+                st = self.host.sched.tasks.get(tid)
+                if st is None:
+                    return {"ok": False, "error": "task_not_found"}
+                if action == "retry":
+                    if st.status in (RUNNING, QUEUED):
+                        return {"ok": False, "error": "task_already_active"}
+                    self.host.sched.retry(tid)
+                    ok = st.status == QUEUED
+                    if ok:
+                        def _emit_retry() -> None:
+                            if not self._shut:
+                                self.host._tasks_dirty = True
+                                self.host._idle_status_settled = False
+                                self.host.tasks_updated.emit()
+                                self.host.status_changed.emit()
+
+                        self._lan_invoke_signal.emit(_emit_retry)
+                    return {"ok": ok, "id": tid, "action": "retry"}
+                if action == "cancel":
+                    ok = bool(self.host.sched.cancel(tid))
+                    if ok:
+                        def _emit_cancel() -> None:
+                            if not self._shut:
+                                self.host._tasks_dirty = True
+                                self.host._idle_status_settled = False
+                                self.host.tasks_updated.emit()
+                                self.host.status_changed.emit()
+
+                        self._lan_invoke_signal.emit(_emit_cancel)
+                    return {"ok": ok, "id": tid, "action": "cancel"}
+                return {"ok": False, "error": "unsupported_action"}
+
+            port = int(os.environ.get("OG_LAN_PORT", str(DEFAULT_LAN_PORT)) or DEFAULT_LAN_PORT)
+            bind_host = os.environ.get("OG_LAN_BIND", "0.0.0.0")
+            srv = LanRemoteServer(
+                on_admit=lambda text: self._bridge_admit_signal.emit(text, ""),
+                on_toggle_pause=_toggle_pause,
+                status_provider=_status_snap,
+                search_provider=_phone_search,
+                tasks_provider=_lan_tasks,
+                task_action_handler=_lan_task_action,
+                media_root_provider=lambda: str(getattr(self.host.s, "out_dir", "") or ""),
+                port=port,
+                bind_host=bind_host,
+            )
+            url, pin = srv.start()
+            self._lan_remote = srv
+            self.page_control.set_lan_remote_state(True, url, pin)
+            self.toast.flash(f"局域网手机遥控已开启（PIN：{pin}）")
+        except Exception as exc:
+            self._lan_remote = None
+            self.page_control.set_lan_remote_state(False)
+            self.toast.flash(f"启动局域网遥控失败：{exc}")
+
+    def _on_bridge_takeover(self, payload: dict) -> None:
+        if self._shut:
+            return
+        self.page_sniff._on_browser_download_takeover(payload)
+
+    def _on_bridge_admit(self, text: str, password: str) -> None:
+        if self._shut:
+            return
+        self._submit_from_omnibar(text, password)
+
+    def _setup_net_recovery(self) -> None:
+        self._net_recovery_timer = QTimer(self)
+        self._net_recovery_timer.setInterval(45_000)
+        self._net_recovery_timer.timeout.connect(self._check_network_recovery)
+        self._net_recovery_timer.start()
+
+    def _net_recovery_candidates(self) -> list[str]:
+        from ...core.scheduler import FAILED
+
+        net_markers = ("网络不可用", "connection", "timed out", "timeout", "dns", "断开", "reset")
+        return [
+            t.id
+            for t in self.host.sched.tasks.values()
+            if t.status == FAILED and any(m in (t.message or "").lower() for m in net_markers)
+        ]
+
+    def _on_net_recovery_probed(self, worker, ok, err) -> None:
+        from ..qthreads import release
+
+        if worker is getattr(self, "_net_recovery_worker", None):
+            self._net_recovery_worker = None
+        release(worker)
+        if self._shut or self.host.sched.paused or err or not ok:
+            return
+        candidates = self._net_recovery_candidates()
+        if not candidates:
+            return
+        resumed = self.host.retry_tasks(candidates)
+        if resumed > 0:
+            self.toast.flash(f"网络已恢复，自动续传 {resumed} 个因断网中断的任务")
+
+    def _check_network_recovery(self, *, probe_fn=None) -> int:
+        """Auto-resume tasks that failed due to transient network drops once connectivity recovers."""
+        if self._shut or self.host.sched.paused:
+            return 0
+        candidates = self._net_recovery_candidates()
+        if not candidates:
+            return 0
+        if callable(probe_fn):
+            try:
+                ok = bool(probe_fn())
+            except Exception:
+                ok = False
+            if not ok:
+                return 0
+            resumed = self.host.retry_tasks(candidates)
+            if resumed > 0:
+                self.toast.flash(f"网络已恢复，自动续传 {resumed} 个因断网中断的任务")
+            return resumed
+
+        if getattr(self, "_net_recovery_worker", None) is not None:
+            return 0
+        from ..qthreads import FnWorker
+
+        def _probe_work(_stop):
+            import socket
+            try:
+                socket.getaddrinfo("www.baidu.com", 443, type=socket.SOCK_STREAM)
+                return True
+            except OSError:
+                return False
+
+        w = FnWorker(_probe_work)
+        self._net_recovery_worker = w
+        w.done.connect(
+            lambda res, err, wk=w: self._on_net_recovery_probed(wk, res, err),
+            Qt.QueuedConnection,
+        )
+        w.start()
+        return 0
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        mkf = getattr(self, "_media_key_filter", None)
+        if mkf is not None:
+            mkf.uninstall()
+        dock_h = getattr(self, "_macos_dock_handler", None)
+        if dock_h is not None:
+            self._macos_dock_handler = None
+            try:
+                dock_h.close()
+            except Exception:
+                pass
+        try:
+            studio_theme.theme_changed.disconnect(self._on_theme_changed)
+        except (RuntimeError, TypeError):
+            pass
+        self._unsubscribe_media_focus()
+        if hasattr(self, "toast") and self.toast is not None:
+            try:
+                clear_fn = getattr(self.toast, "clear", None)
+                if callable(clear_fn):
+                    clear_fn()
+                else:
+                    for it in list(getattr(self.toast, "_items", ())):
+                        tmr = getattr(it, "_timer", None)
+                        if tmr is not None:
+                            tmr.stop()
+                        it.hide()
+                        it.deleteLater()
+                    items = getattr(self.toast, "_items", None)
+                    if isinstance(items, list):
+                        items.clear()
+                    bc = getattr(self.toast, "_bar_clock", None)
+                    if bc is not None:
+                        bc.set_active(False)
+                    self.toast.hide()
+            except Exception:
+                pass
+        if hasattr(self, "omnibar") and self.omnibar is not None:
+            try:
+                self.omnibar.shutdown()
+            except Exception:
+                pass
+        if self._page_discover is not None:
+            release_media_focus("discover_music")
+        if self._db_portal_active or getattr(self, "_db_portal", None) is not None:
+            self._close_db_portal()
+        self._close_pip()
+        self._stop_live_playback(force=True)
+        if hasattr(self, "_net_recovery_timer") and self._net_recovery_timer is not None:
+            try:
+                self._net_recovery_timer.stop()
+            except Exception:
+                pass
+        if getattr(self, "_lan_remote", None) is not None:
+            try:
+                self._lan_remote.stop()
+            except Exception:
+                pass
+            self._lan_remote = None
+        if getattr(self, "_bridge_server", None) is not None:
+            try:
+                self._bridge_server.stop()
+            except Exception:
+                pass
+            self._bridge_server = None
+        try:
+            self.drawer.dismiss()
+            self.drawer.clear_body()
+        except Exception:
+            pass
+        if self._mini_pill is not None:
+            try:
+                unbind_fn = getattr(self._mini_pill, "_unbind_theme", None)
+                if callable(unbind_fn):
+                    unbind_fn()
+                self._mini_pill.hide()
+                self._mini_pill.close()
+            except Exception:
+                pass
+        if self._pip_window is not None:
+            try:
+                self._pip_window.detach()
+                self._pip_window.close()
+            except Exception:
+                pass
+        for pg in (
+            self._page_capture,
+            self._page_transfers,
+            self._page_library,
+            self._page_discover,
+            self._page_sniff,
+            self._page_subscriptions,
+            self._page_control,
+            self.page_cinema,
+            self.page_live,
+            self.page_music,
+        ):
+            if pg is None:
+                continue
+            fn = getattr(pg, "shutdown", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+        self._clip_probe_gen = getattr(self, "_clip_probe_gen", 0) + 1
+        cw = getattr(self, "_clip_probe_worker", None)
+        if cw is not None:
+            self._clip_probe_worker = None
+            try:
+                from ..qthreads import release
+                release(cw)
+            except Exception:
+                pass
+        aw = getattr(self, "_app_update_worker", None)
+        if aw is not None:
+            self._app_update_worker = None
+            try:
+                from ..qthreads import release
+                release(aw)
+            except Exception:
+                pass
+        nw = getattr(self, "_net_recovery_worker", None)
+        if nw is not None:
+            self._net_recovery_worker = None
+            try:
+                from ..qthreads import release
+                release(nw)
+            except Exception:
+                pass
+        self._disk_sample_gen += 1
+        dw = getattr(self, "_disk_worker", None)
+        if dw is not None:
+            self._disk_worker = None
+            try:
+                from ..qthreads import release
+                dw.cancel()
+                release(dw)
+            except Exception:
+                pass
+        try:
+            self.popover.dismiss()
+        except Exception:
+            pass
+        if self._workspace_popover is not None:
+            try:
+                unbind_fn = getattr(self._workspace_popover, "_unbind_theme", None)
+                if callable(unbind_fn):
+                    unbind_fn()
+                self._workspace_popover.dismiss()
+            except Exception:
+                pass
+        if self._cmd_palette is not None and self._cmd_palette.isVisible():
+            try:
+                self._cmd_palette.dismiss()
+            except Exception:
+                pass
+        if self._quick_help is not None and self._quick_help.isVisible():
+            try:
+                self._quick_help.dismiss()
+            except Exception:
+                pass
+        if getattr(self, "frame_clock", None) is not None:
+            try:
+                self.frame_clock.close()
+            except Exception:
+                pass
+        pol = getattr(self, "_og_motion_policy", None)
+        if pol is not None:
+            try:
+                pol.close()
+            except Exception:
+                pass
+        try:
+            self.host.shutdown()
+        except Exception:
+            pass
+        if self._tray is not None:
+            try:
+                self._tray.hide()
+            except Exception:
+                pass
+            self._tray = None

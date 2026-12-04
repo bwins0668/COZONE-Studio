@@ -1,0 +1,83 @@
+[
+  {
+    "path": "tests/test_contracts_v018_engines.py",
+    "before_sha256": "6016f41d2c84f9e87b3c433a8f062e0aafafacdbf49e8f0ebf764b21e3bc1a89",
+    "after_sha256": "d48b1379b670c7a07754db09c94dfcdfec5b9d2a8429187d9a8ce3388b5d969b",
+    "removed_bytes": 1,
+    "before_preserved": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-test-eof-cleanup\\test_contracts_v018_engines.py",
+    "only_terminal_line_endings_removed": true,
+    "python_ast_equal_without_location_attributes": true
+  },
+  {
+    "path": "tests/test_v018_big_box.py",
+    "before_sha256": "24c2e1b2b5fcf40eaca1d7b14d3f9e1160ec6b2968368ddd0f670406ccc1b779",
+    "after_sha256": "c26e5963b8788673ea8fca76112878cf9fd332fae34910f570c06fe369aa9fcb",
+    "removed_bytes": 1,
+    "before_preserved": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-test-eof-cleanup\\test_v018_big_box.py",
+    "only_terminal_line_endings_removed": true,
+    "python_ast_equal_without_location_attributes": true
+  },
+  {
+    "path": "tests/test_v018_g1_pin_texts.py",
+    "before_sha256": "f6dd6e1806c017a7265bb6cd3f35b9f4f798f0ad094c97d9b5b9646e218a8337",
+    "after_sha256": "7abe2cb216943066b0c511fd7e43c6886d8bb0f6023605cf1b2ad93b777296b6",
+    "removed_bytes": 1,
+    "before_preserved": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-test-eof-cleanup\\test_v018_g1_pin_texts.py",
+    "only_terminal_line_endings_removed": true,
+    "python_ast_equal_without_location_attributes": true
+  },
+  {
+    "path": "tests/test_v018_html_paste.py",
+    "before_sha256": "3396c9b9beeb491a5d32e4ccd97d88bc571ab8258fe2693ea5c291e3a64b32f5",
+    "after_sha256": "bb794c907eaf1de6937634c8780ab470b3862a43cc4d6493d544a21373b481bb",
+    "removed_bytes": 1,
+    "before_preserved": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-test-eof-cleanup\\test_v018_html_paste.py",
+    "only_terminal_line_endings_removed": true,
+    "python_ast_equal_without_location_attributes": true
+  },
+  {
+    "path": "tests/test_v018_paste_shapes.py",
+    "before_sha256": "c1fb5195bfd8d4053f546e856294203668a49062aa1dd53ff48479b3f8756e5d",
+    "after_sha256": "2c6566213a7169eaf45aeb4cd4f09169686524c2a9f42a09806a3888990a57a0",
+    "removed_bytes": 1,
+    "before_preserved": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-test-eof-cleanup\\test_v018_paste_shapes.py",
+    "only_terminal_line_endings_removed": true,
+    "python_ast_equal_without_location_attributes": true
+  },
+  {
+    "path": "tests/test_v018_repaste.py",
+    "before_sha256": "94dd16e7190897fa84ea1cbf24193dd33423f6a4c025300c069e950b58ef73a3",
+    "after_sha256": "4262e342807e5bd5182b7809f8091c713e4935ab4508f4979a7b84f833e54460",
+    "removed_bytes": 1,
+    "before_preserved": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-test-eof-cleanup\\test_v018_repaste.py",
+    "only_terminal_line_endings_removed": true,
+    "python_ast_equal_without_location_attributes": true
+  },
+  {
+    "path": "tests/test_v018_short_links.py",
+    "before_sha256": "5e4a751b4c591e68dd730ba6cbbc4e16f2005bef30439d7e2ace3ce617021ea7",
+    "after_sha256": "a56181119a45c3698b545601e2ebd046fccc9ba40910525acafa2b3e367dcdd7",
+    "removed_bytes": 1,
+    "before_preserved": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-test-eof-cleanup\\test_v018_short_links.py",
+    "only_terminal_line_endings_removed": true,
+    "python_ast_equal_without_location_attributes": true
+  },
+  {
+    "path": "tests/test_v018_sites_engine_flags.py",
+    "before_sha256": "e072f4692ed14811f4ae80894b44fb4d9448821d5145ce42b95ff284e77de1c4",
+    "after_sha256": "82d00abcfbdc5e07c9c8dc03c5b234f5f32450d2270c642765572b82fc716c28",
+    "removed_bytes": 1,
+    "before_preserved": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-test-eof-cleanup\\test_v018_sites_engine_flags.py",
+    "only_terminal_line_endings_removed": true,
+    "python_ast_equal_without_location_attributes": true
+  },
+  {
+    "path": "tests/test_v018_unknown_pages.py",
+    "before_sha256": "8baf53b8aab7d10d21613a0f9b5cf725736d77d62d5f528361e2d0b507d3fe4a",
+    "after_sha256": "49037b995a737f8fff0e1f5a4afa040bb81e8dd9c8b19aab792bd378970e5b2a",
+    "removed_bytes": 1,
+    "before_preserved": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-test-eof-cleanup\\test_v018_unknown_pages.py",
+    "only_terminal_line_endings_removed": true,
+    "python_ast_equal_without_location_attributes": true
+  }
+]

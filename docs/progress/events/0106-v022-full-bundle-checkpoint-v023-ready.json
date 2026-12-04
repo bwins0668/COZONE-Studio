@@ -1,0 +1,22 @@
+{
+  "id": "0106-v022-full-bundle-checkpoint-v023-ready",
+  "title": "0.22完整Git断点保存，0.23从真实反例继续",
+  "at": "2026-11-13T09:37:53.460475+00:00",
+  "status": "v022_checkpoint_complete_v023_next_global_goal_active",
+  "summary": "交付记录提交f164f21已保存。11引用完整Git bundle经create/verify/list-heads及SHA核对；外部checkpoint含源tag、656文件map、17依赖、七交付哈希、报告来源和明确0.23计划。0.22交付与断点完成，目标继续至0.30。",
+  "changes": [
+    "bundle C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-delivered-20261113-1837-b.bundle，44100676字节，SHA9d07ece77da6868b3bb3b7d342178b7d494e324a139b3b0bb6b875c679a1199f；包含本地0.18–0.22标签和交付记录f164f21完整历史。",
+    "checkpoint C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-delivered-checkpoint-20261113-1837-b.json，SHA00a7d2b215f62ef7ec8368b235f3a6289df2379835d2d42e4b4a21f655187e9f；next_version=0.23.0，next_plan=v023-readonly-preparation.md。",
+    "bundle包含交付文档提交，不包含随后本条自描述事件，避免自引用；发布标签仍指98443c9。"
+  ],
+  "validation": [
+    "checkpoint实际重新snapshot核656验证文件与17锁定依赖逐字节/逐版本和完整F-c冻结一致；相对发布源码的11个改动仅README/docs/交接，创建bundle前后Git干净且HEAD不变。",
+    "实际bundle create/verify退出0，list-heads11引用含v0.22.0对象d2bbd64158415facc0afe2942223391a4b7b94c9及f164f21；未推送/安装/改用户程序。",
+    "首份1837 checkpoint状态字符串错误沿用“v022_next”，其next_version与plan本已正确指0.23；原件完整保留。只修外部工具状态文字，在新-b路径重新snapshot/create/verify保存一致断点；未改产品/源码或覆盖原证据。"
+  ],
+  "remaining": [
+    "解冻v0.23工作：核心固定全范围原子整理、查询revision/合并、预览来源版本与非破坏缺失核对，先真实失败再最小修复和完整流程。",
+    "并发实现分配独立文件，所有实际Qt/测试/构建由Root串行执行；测试或构建期间所有源码/测试/工具/HEAD必须冻结。",
+    "保旧筛选/标签非共有项/打开即已看/元数据导入/取消扫描/身份策略；不新增无必要schema，不把旧能力重复计为新增。原TAIL/舍入/性能及T7未知仍披露。"
+  ]
+}

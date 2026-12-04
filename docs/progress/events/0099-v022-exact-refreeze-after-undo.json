@@ -1,0 +1,23 @@
+{
+  "id": "0099-v022-exact-refreeze-after-undo",
+  "title": "0.22撤销修复后正式重收7171节点，原7167与7085及分区均保留，开始d0f18bd新完整门禁",
+  "at": "2026-11-13T08:02:55.450335+00:00",
+  "status": "v022_final2_collection_verified_new_complete_gates_next",
+  "summary": "重新冻结d0f18bd，655文件/17依赖。正式collect-only 7171=6676F495T，新增86=14F72T；除.21旧7085全保留，还额外验证本轮final1原7167及原分区全保留，只增4个真实undo时序反例。旧F-a不拼接新源码。",
+  "changes": [
+    "新冻结HEAD d0f18bd57ba6a4fcdd1115dad8d0b6a173b1a8af；map 03209f05ecb1b829bd8d503e3fbdddc360d3467d2b01f5383b8e961a229e7ccd。",
+    "producer/collector仅把预声明白名单新增第9个undo模块，原schema3/基线SHA/固定集合/原节点及分区/源稳定与空trace守卫均保留；没有删除固定集合守卫或根据失败挪节点。",
+    "597 tracked Python/spec AST、19改动Python Ruff均通过，重新收集时Git干净；此后若追加交接文档也不改验证源码/工具/HEAD。"
+  ],
+  "validation": [
+    "v022-new-node-precollection-02实际86=14F72T；v022-collection-final2三次collect-only exit0，源/HEAD/17依赖前后稳定，无测试执行事件。",
+    "final2 verified SHA a7787bb15127eb14461ff765377efb4466ff200e7192e0b759d790f95fe22c96；额外final1原节点及分区对账保存C:/Users/lvgua/AppData/Local/Temp/og/v022-final2-preserves-final1.json。",
+    "原7167节点完全保留，F集合原样，T仅多4个undo原测试；旧.21原7085仍通过正式collector严格对账。",
+    "完整执行尚待新functional/timing两阶段，131定向通过不是完整新源码门禁。"
+  ],
+  "remaining": [
+    "依次执行新完整functional 10worker和timing serial，逐例180秒、整阶段1800秒原阈值，不与旧F-a混用。",
+    "只有同HEAD/同map两阶段正常通过后，才运行严格只读verifier并做归档/双构建/冻结协议/ZIP校验与本地交付。",
+    "保存交付bundle后继续.23至.30；原隐私、不安装推送和已披露性能/TAIL等约束不变。"
+  ]
+}

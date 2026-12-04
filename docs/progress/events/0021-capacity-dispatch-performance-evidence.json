@@ -1,0 +1,23 @@
+{
+  "id": "0021-capacity-dispatch-performance-evidence",
+  "title": "百万容量与真实调度通过，严格GUI性能缺口保留",
+  "at": "2026-11-12T16:39:03Z",
+  "status": "容量与调度exit0；GUI预算四组合exit1；带宽门禁运行中",
+  "summary": "两个标准完整轮次仍有效；随后实际GUI矩阵暴露首次七列绘制及少量fresh预览超限，没有将平均值或全套pytest绿当作性能达标。容量百万条与调度200驻留已实际完成，调度只迁移独立CLI压力fixture，产品未改。",
+  "changes": [
+    "GUI采集脚本仅在Temp修正尾空块与临时缺失metadata验证；02四组合均完整执行且保留全部原始样本、失败状态和来源。",
+    "独立调度CLI显式设置paused测试Scheduler的Instagram limit100，匹配resident_cap=2*limit的200压力目标；保留原200、稳定ID、暂停/重启与100k GUI断言。558源映射唯一变化是tests/tools/bulk_dispatch_bench.py，正式pytest和产品未改，不声称该工具新字节已被两轮覆盖。",
+    "一次有界调用profile/GC诊断及独立历史三cell比较均exit0，仅诊断采集，无budget verdict；G1正解读。带宽gates单独运行，未与其他重负载并发。"
+  ],
+  "validation": [
+    "Temp/og/v018-perf-results-02：place300首次/正式max<1ms，100k插入179–183ms<600；light1.5 fresh200两次19.2191/19.6205ms>15；首次queued七列1.420–1.479ms>1，四组strict budget_missed，原结果不改。",
+    "capacity实际exit0/216.469s：TXT/CSV各百万accepted，重复百万全dup，100k粘贴峰值42.69MiB，分页/claim/重启保持；raw SHA efccc8078786e66167a9c424ffe3ea909167ace609dcaa41e97ae83d7dc1c8ef。",
+    "原dispatch失败保留；隔离新副本诊断8tick恒4且无hold，确认默认配额4。迁移后新副本完整exit0/11.567s，200驻留、稳定ID/暂停重启、中断恢复、旧JSON0均通过；100k Qt导入4.890s/100可见行，heartbeat max35.28ms，raw SHA d57c44fa9e7ce5a2e22b858a0f234036cce808146341860306c69daa46423e98。",
+    "诊断Temp/og/v018-perf-diagnostic-01三child全部exit0，budget_verdict=null；无凭据/真实剪贴板/外网/下载。bandwidth前558快照已保存，session16839运行中，结束后自动比对源码；剩余空间约264GiB。"
+  ],
+  "remaining": [
+    "基于真实profile决定首次与长尾的优化归属，不改变预算或删除失败；严格02门槛未全部通过。",
+    "等待完整bandwidth gates，再100批离线soak；不运行历史真实平台浸泡脚本。",
+    "更新78项审计状态，保留精确缺口；双变体候选/正式干净归档构建与native/GUI smoke尚未执行，0.18仍未发布。"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "id": "0018-first-full-round-green-second-started",
+  "title": "D功能与B串行整轮同源通过，进入第二轮",
+  "at": "2026-11-12T16:06:07Z",
+  "status": "首轮完整通过，functional-E运行中",
+  "summary": "D功能6128P62skip6xfail与B串行137P1skip均完整exit0，覆盖6334项选择且互补无漏项。B所有138项有teardown；558源文件、依赖与HEAD在两阶段完全相同。",
+  "changes": [
+    "无产品/测试/工具修改，源码保持冻结。session43736已根据串行B成功结果自动启动第二轮功能E；随后串行C仍须E完整成功。"
+  ],
+  "validation": [
+    "串行B为137 passed、1 skipped／425.44秒，外层425.828秒、exit0、无超时，收集与证明138项完全匹配、每项有teardown、failed0、session_finish0及unconfigure、trace为空。",
+    "D的source-before与B的source-before/source-after逐文件映射、依赖和HEAD均完全相同；没有用跨修改的分段结果拼成一轮。",
+    "唯一skip是既有opt-in YouTube 1Gbps基准，后续独立bandwidth gates会开启；标准全套保留此skip明示，未把它计pass。结构化汇总evidence/v018-timing-b-summary.json。"
+  ],
+  "remaining": [
+    "等待功能E与串行C组成第二轮全部成功后统一对账。",
+    "构建/原生和GUI探针、性能/容量/带宽、100批浸泡、正式发布说明与提交尚未完成，0.18仍未发布，0.19仅规划。"
+  ]
+}

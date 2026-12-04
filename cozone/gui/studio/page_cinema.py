@@ -1,0 +1,3420 @@
+"""COZONE Login-Free Online Cinema Workspace v2.0.
+
+Key v2.0 upgrades:
+- Pre-scaled HiDPI poster cache (0 UI-thread scaling) + pooled poster HTTP session + 10-min failure cache + 150MB disk LRU.
+- Skeleton loading cards, hover play badge, watchlist star badge, and Continue Watching strip.
+- Unified search / direct-URL bar (reclaims top height) + sub-second streaming search across all enabled sources.
+- Monotonic _play_gen race guard, semantic episode alignment on route switch, non-destructive route cross-match,
+  instant resume from history with background route hydration, widescreen & fullscreen episode drawer,
+  and chunked/sortable/filterable episode selector for 50–1000+ episode series.
+"""
+from __future__ import annotations
+
+import os
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from PySide6.QtCore import QModelIndex, QPoint, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListView,
+    QMenu,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QStackedWidget,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+import requests
+from requests.adapters import HTTPAdapter
+
+from ...core.cinema_models import (
+    CinemaCategory,
+    CinemaItem,
+    CinemaSource,
+    PlayEpisode,
+    PlayRoute,
+    clean_cinema_title,
+    detect_quality_badge,
+    extract_search_queries,
+    is_direct_stream_url,
+    make_item_key,
+    match_episode_index,
+)
+from ...core.cinema_providers import (
+    fetch_cinema_detail,
+    fetch_playable_catalog_page,
+    match_playable_routes,
+    search_cinema_sources,
+    verify_stream_url,
+)
+from ...core.cinema_curated import WEEKDAY_LABELS, get_curated_vertical_items
+from ...core.cinema_metadata import resolve_rating_badge
+from ...core.cinema_sources import (
+    CINEMA_VERTICALS,
+    CinemaSourceStore,
+    filter_items_for_vertical,
+    match_vertical_provider_category,
+)
+from ...core.cinema_store import CinemaStore, WatchHistoryEntry, WatchlistEntry
+from ...core.settings import app_dir
+from ..qthreads import FnWorker, disconnect_all, release
+from .cinema_player import CinemaPlayerWidget, _fmt_ms
+from .cinema_poster_wall import (
+    _CARD_H,
+    _CARD_W,
+    _POSTER_DRAW_H,
+    _POSTER_DRAW_W,
+    _POSTER_H as _POSTER_H,
+    _AutoHeightPosterListView,
+    _CinemaGridModel,
+    _CinemaHeroBanner,
+    _CinemaPosterDelegate,
+    _PosterCache,
+    _fmt_relative_time,
+    _scale_crop_qimage,
+)
+from .cinema_sources_dialog import CinemaSourcesPanel
+from .theme import studio_theme
+from .widgets import FlowLayout, StudioCard
+
+try:
+    from . import media_focus as media_focus_mod
+    from .media_focus import claim_media_focus, release_media_focus
+except ImportError:
+    media_focus_mod = None  # type: ignore[assignment]
+
+    def claim_media_focus(owner_key: str, pause_cb=None) -> None:
+        return None
+
+    def release_media_focus(owner_key: str) -> None:
+        return None
+
+_CINEMA_MEDIA_KEY_ACTIONS: dict[int, str] = {
+    int(Qt.Key_MediaTogglePlayPause): "toggle_play",
+    int(Qt.Key_MediaPlay): "play",
+    int(Qt.Key_MediaPause): "pause",
+    int(Qt.Key_MediaNext): "next",
+    int(Qt.Key_MediaPrevious): "previous",
+    int(Qt.Key_MediaStop): "stop",
+    int(Qt.Key_VolumeMute): "toggle_mute",
+}
+
+_EP_CHUNK_SIZE = 30
+
+
+def _poster_request_headers(url: str) -> dict[str, str]:
+    headers = {"Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"}
+    host = (urlsplit(url).hostname or "").lower()
+    if host in {"douban.com", "doubanio.com"} or host.endswith((".douban.com", ".doubanio.com")):
+        headers["Referer"] = "https://movie.douban.com/"
+    elif host == "rrdynb.com" or host.endswith(".rrdynb.com"):
+        headers["Referer"] = "https://www.rrdynb.com/"
+    return headers
+
+
+class CinemaHubPage(QWidget):
+    """Main stage for the Login-Free Online Cinema workspace v2.0."""
+
+    download_links_requested = Signal(str)  # raw URLs sent to COZONE download queue
+    search_4k_requested = Signal(str)       # 1-click "搜本片 4K 原盘（网盘/磁力）"
+    watchlist_badge_changed = Signal(int)
+    section_changed = Signal(str)
+    fullscreen_requested = Signal(bool)
+    pip_requested = Signal()
+    _poster_ready = Signal(str, object, bytes, float)  # (url, cropped_QImage, raw_bytes, dpr)
+    _stream_cats_ready = Signal(int, object)  # (gen, list[CinemaCategory])
+    _stream_item_ready = Signal(int, object, int, int)  # (gen, CinemaItem|None, done, total)
+    _search_batch_ready = Signal(int, object, int, int)  # (gen, list[CinemaItem], done, total)
+
+    def __init__(self, host_obj, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._host = host_obj
+        base_dir = app_dir()
+        self._base_dir = base_dir
+        self._source_store = CinemaSourceStore(base_dir)
+        self._store = CinemaStore(base_dir)
+        self._sources: list[CinemaSource] = self._source_store.load()
+        self._current_section = "cinema_discover"
+        self._current_vertical = "curated"
+        self._current_weekday = 0  # 0 = all days, 1..7 = Mon..Sun
+        self._curated_sub_feed = "all"
+        self._provider_categories: list[CinemaCategory] = []
+        self._vertical_buttons: dict[str, QPushButton] = {}
+        self._weekday_buttons: dict[int, QPushButton] = {}
+        self._current_category = "all"
+        self._current_page = 1
+        self._current_keyword = ""
+        self._loaded_once = False
+        self._watchlist_bg_checked = False
+        self._loading_more = False
+        self._has_more_pages = True
+        self._req_gen = 0
+        self._play_gen = 0
+        self._catalog_worker: FnWorker | None = None
+        self._streamed_count = 0
+        self._active_workers: list[FnWorker] = []
+        self._cur_item: CinemaItem | None = None
+        self._cur_route_idx = 0
+        self._cur_ep_idx = 0
+        self._ep_reversed = False
+        self._ep_chunk_idx = 0
+        self._ep_filter_text = ""
+        self._widescreen_mode = False
+        self._fullscreen = False
+        self._fs_drawer_open = False
+        self._pip_keep_alive = False
+        self._playback_workers: list[FnWorker] = []
+        self._failed_route_indices: set[int] = set()
+        self._auto_failover_cross_matched = False
+        self._last_ep_pos_ms: int = 0
+        self._last_ep_pos_key: tuple[str, int] = ("", -1)
+        self._raw_discover_items: list[CinemaItem] = []
+        self._watchlist_keys_cache: set[str] = set()
+        self._poster_cache = _PosterCache(disk_dir=base_dir / "cinema_posters")
+        self._poster_inflight: set[str] = set()
+        self._poster_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="og-poster")
+        self._poster_sessions: dict[str, requests.Session] = {}
+        self._poster_sessions_lock = threading.Lock()
+        self._hooked_mp = None
+
+        self._poster_ready.connect(self._on_poster_loaded, Qt.QueuedConnection)
+        self._stream_cats_ready.connect(self._on_stream_cats, Qt.QueuedConnection)
+        self._stream_item_ready.connect(self._on_stream_item, Qt.QueuedConnection)
+        self._search_batch_ready.connect(self._on_search_batch, Qt.QueuedConnection)
+
+        self._root_lay = QVBoxLayout(self)
+        self._root_lay.setContentsMargins(18, 10, 18, 10)
+        self._root_lay.setSpacing(6)
+
+        self.sub_stack = QStackedWidget(self)
+        self._root_lay.addWidget(self.sub_stack, 1)
+
+        self._build_discover_view()
+        self._build_watch_view()
+        self._build_watchlist_view()
+        self._build_sources_view()
+
+        self._shut = False
+        self._init_load_timer = QTimer(self)
+        self._init_load_timer.setSingleShot(True)
+        self._init_load_timer.setInterval(60)
+        self._init_load_timer.timeout.connect(self._on_deferred_initial_load)
+
+        self._watchlist_check_timer = QTimer(self)
+        self._watchlist_check_timer.setSingleShot(True)
+        self._watchlist_check_timer.setInterval(3500)
+        self._watchlist_check_timer.timeout.connect(self._on_deferred_watchlist_check)
+
+        # Lightweight 16ms single-shot coalescers so high-frequency poster loads & streaming never stall UI thread
+        self._pending_poster_urls: set[str] = set()
+        self._pending_item_keys: set[str] = set()
+        self._pending_grid_full_repaint: bool = False
+        self._pending_grid_height_sync: bool = False
+        self._grid_repaint_timer = QTimer(self)
+        self._grid_repaint_timer.setSingleShot(True)
+        self._grid_repaint_timer.setInterval(16)
+        self._grid_repaint_timer.timeout.connect(self._flush_grid_repaint)
+
+        self._pending_stream_gen: int = -1
+        self._pending_stream_items: list[CinemaItem] = []
+        self._pending_stream_progress: tuple[int, int, int] | None = None
+        self._pending_search_batch: tuple[int, list[CinemaItem], int, int] | None = None
+        self._stream_flush_timer = QTimer(self)
+        self._stream_flush_timer.setSingleShot(True)
+        self._stream_flush_timer.setInterval(16)
+        self._stream_flush_timer.timeout.connect(self._flush_stream_updates)
+
+        self._pending_prefs: tuple[str, dict] | None = None
+        self._prefs_save_timer = QTimer(self)
+        self._prefs_save_timer.setSingleShot(True)
+        self._prefs_save_timer.setInterval(400)
+        self._prefs_save_timer.timeout.connect(self._flush_pending_prefs)
+
+        self._sync_source_combo()
+        self._refresh_watchlist_views()
+        studio_theme.theme_changed.connect(self._on_theme_changed)
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            self._watchlist_check_timer.start()
+
+    def _schedule_grid_repaint(
+        self,
+        *,
+        full: bool = False,
+        sync_height: bool = False,
+        poster_url: str = "",
+        item_key: str = "",
+    ) -> None:
+        if self._shut:
+            return
+        if poster_url:
+            self._pending_poster_urls.add(poster_url)
+        if item_key:
+            self._pending_item_keys.add(item_key)
+        if full:
+            self._pending_grid_full_repaint = True
+        if sync_height:
+            self._pending_grid_height_sync = True
+        if not self._grid_repaint_timer.isActive():
+            self._grid_repaint_timer.start()
+
+    def _flush_grid_repaint(self) -> None:
+        if self._shut:
+            self._pending_poster_urls.clear()
+            self._pending_item_keys.clear()
+            self._pending_grid_full_repaint = False
+            self._pending_grid_height_sync = False
+            return
+        urls = self._pending_poster_urls
+        keys = self._pending_item_keys
+        full = self._pending_grid_full_repaint
+        sync_h = self._pending_grid_height_sync
+        self._pending_poster_urls = set()
+        self._pending_item_keys = set()
+        self._pending_grid_full_repaint = False
+        self._pending_grid_height_sync = False
+        try:
+            if sync_h:
+                self._sync_discover_grid_height()
+            if full:
+                self.grid_view.viewport().update()
+            else:
+                vp = self.grid_view.viewport()
+                dirty_indices: list[QModelIndex] = []
+                if urls:
+                    dirty_indices.extend(self.grid_model.notify_urls_loaded(urls))
+                if keys:
+                    dirty_indices.extend(self.grid_model.notify_item_keys_changed(keys))
+                seen_rows: set[int] = set()
+                for idx in dirty_indices:
+                    row = idx.row()
+                    if row in seen_rows:
+                        continue
+                    seen_rows.add(row)
+                    rect = self.grid_view.visualRect(idx)
+                    if rect.isValid():
+                        vp.update(rect.adjusted(-4, -4, 4, 4))
+            if urls and hasattr(self, "hero_banner"):
+                cur_hero = self.hero_banner.current_item()
+                if cur_hero is not None and cur_hero.poster_url in urls:
+                    self.hero_banner.update()
+        except RuntimeError:
+            pass
+
+    def _clear_pending_stream_updates(self) -> None:
+        self._pending_stream_gen = -1
+        self._pending_stream_items.clear()
+        self._pending_stream_progress = None
+        self._pending_search_batch = None
+        try:
+            self._stream_flush_timer.stop()
+        except Exception:
+            pass
+
+    def _flush_stream_updates(self) -> None:
+        if self._shut:
+            self._clear_pending_stream_updates()
+            return
+        try:
+            if self._pending_stream_progress is not None or self._pending_stream_items:
+                s_gen = self._pending_stream_gen
+                batch = self._pending_stream_items
+                prog = self._pending_stream_progress
+                self._pending_stream_items = []
+                self._pending_stream_progress = None
+                if s_gen == self._req_gen:
+                    if batch:
+                        self._streamed_count += len(batch)
+                        self.grid_model.append_items(batch)
+                        if hasattr(self, "hero_banner") and not self._current_keyword:
+                            for it in batch:
+                                self.hero_banner.maybe_adopt_stream_item(it)
+                            self.hero_banner.show()
+                        if self._grid_stack.currentWidget() is not self.grid_view:
+                            self._grid_stack.setCurrentWidget(self.grid_view)
+                            self._sync_discover_grid_height()
+                    if prog is not None and prog[0] == self._req_gen:
+                        _g, done_n, total_n = prog
+                        self.catalog_status_lbl.setText(
+                            f"正在加载 · 已就绪 {self._streamed_count} 部（{done_n}/{total_n}）"
+                        )
+
+            sb = self._pending_search_batch
+            self._pending_search_batch = None
+            if sb is not None:
+                b_gen, b_items, done_n, total_n = sb
+                if b_gen == self._req_gen:
+                    if b_items:
+                        self._show_grid_items(b_items, "")
+                    self.catalog_status_lbl.setText(
+                        f"正在搜索「{self._current_keyword}」· 已找到 {len(b_items)} 部（{done_n}/{total_n}）"
+                    )
+        except RuntimeError:
+            pass
+
+    def _on_theme_changed(self, *_args) -> None:
+        if self._shut:
+            return
+        try:
+            self._schedule_grid_repaint(full=True)
+            self._search_action.setIcon(studio_theme.icon("search", "subtle", 15))
+            self._clear_search_action.setIcon(studio_theme.icon("x", "subtle", 13))
+            if hasattr(self, "more_discover_btn"):
+                self.more_discover_btn.setIcon(studio_theme.icon("settings", "text", 15))
+            self._polish_player_transport_buttons()
+            self._apply_watch_theme_styles()
+            self._refresh_search_chips()
+            self._refresh_continue_bar()
+        except RuntimeError:
+            pass
+
+    def _on_deferred_initial_load(self) -> None:
+        if self._shut or self._current_section != "cinema_discover":
+            return
+        if (os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("OG_BT_LOOPBACK") == "1") and os.environ.get("OG_CINEMA_AUTO_LOAD") != "1":
+            return
+        if not self._raw_discover_items and not self._current_keyword:
+            if self._current_vertical == "curated":
+                self._load_curated_vertical("curated")
+            else:
+                self._reload_catalog()
+
+    # ------------------------------------------------------------------ UI Builders
+    def _build_discover_view(self) -> None:
+        page = QWidget(self.sub_stack)
+        self._page_discover = page
+        outer_lay = QVBoxLayout(page)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        outer_lay.setSpacing(0)
+
+        # Single full-page scroll container: Hero Banner + Filters + Continue Watching + Poster Grid scroll together!
+        self._discover_scroll = QScrollArea(page)
+        self._discover_scroll.setWidgetResizable(True)
+        self._discover_scroll.setFrameShape(QFrame.NoFrame)
+        self._discover_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._discover_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._discover_scroll.verticalScrollBar().valueChanged.connect(self._on_discover_scroll)
+        outer_lay.addWidget(self._discover_scroll, 1)
+
+        content = QWidget(self._discover_scroll)
+        self._discover_scroll.setWidget(content)
+
+        lay = QVBoxLayout(content)
+        lay.setContentsMargins(0, 0, 8, 18)
+        lay.setSpacing(8)
+
+        # Design #02 Signature: Panoramic Cinematic Hero Stage (scrolls smoothly out of view as you browse!)
+        self.hero_banner = _CinemaHeroBanner(
+            self._poster_cache,
+            self._request_poster,
+            lambda: self._watchlist_keys_cache,
+            content,
+        )
+        self.hero_banner.play_requested.connect(lambda it: self.open_item(it, auto_play=True))
+        self.hero_banner.watchlist_requested.connect(self._toggle_item_watchlist)
+        lay.addWidget(self.hero_banner)
+
+        # Sleek Monochrome Section Header + Site Switcher + Quick Search / Direct-URL + ⚙ menu
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        self._discover_heading_lbl = QLabel(dict(CINEMA_VERTICALS).get(self._current_vertical, "精选热榜"), content)
+        self._discover_heading_lbl.setProperty("role", "section")
+        self._discover_heading_lbl.setTextFormat(Qt.PlainText)
+        hdr.addWidget(self._discover_heading_lbl)
+
+        self.src_combo = QComboBox(content)
+        self.src_combo.setMinimumWidth(196)
+        self.src_combo.setFixedHeight(32)
+        self.src_combo.setToolTip("选择片源站")
+        self.src_combo.currentIndexChanged.connect(self._on_source_combo_changed)
+        hdr.addWidget(self.src_combo)
+
+        self.search_box = QFrame(content)
+        self.search_box.setObjectName("cinemaSearchBox")
+        self.search_box.setFixedHeight(34)
+        search_lay = QHBoxLayout(self.search_box)
+        search_lay.setContentsMargins(2, 2, 2, 2)
+        search_lay.setSpacing(2)
+        self.search_edit = QLineEdit(self.search_box)
+        self.search_edit.setFixedHeight(30)
+        self.search_edit.setMinimumWidth(160)
+        self.search_edit.setStyleSheet("QLineEdit { background: transparent; border: none; padding: 0 4px 0 9px; }")
+        self.search_edit.setAccessibleName("搜索影片或粘贴视频直链")
+        self._search_action = self.search_edit.addAction(studio_theme.icon("search", "subtle", 15), QLineEdit.LeadingPosition)
+        self._clear_search_action = self.search_edit.addAction(studio_theme.icon("x", "subtle", 13), QLineEdit.TrailingPosition)
+        self._clear_search_action.setVisible(False)
+        self._clear_search_action.triggered.connect(self._clear_search)
+        self.search_edit.textChanged.connect(self._on_search_text_changed)
+        self.search_edit.returnPressed.connect(self._on_search_submitted)
+        self.direct_edit = self.search_edit  # unified alias
+        search_lay.addWidget(self.search_edit, 1)
+
+        self.search_btn = QPushButton("搜索", self.search_box)
+        self.search_btn.setProperty("tier", "primary")
+        self.search_btn.setFixedSize(68, 30)
+        self.search_btn.setCursor(Qt.PointingHandCursor)
+        self.search_btn.setToolTip("搜索影片或播放直链（Enter）")
+        self.search_btn.clicked.connect(self._on_search_submitted)
+        search_lay.addWidget(self.search_btn)
+        hdr.addWidget(self.search_box, 1)
+
+        self.more_discover_btn = QPushButton("", content)
+        self.more_discover_btn.setIcon(studio_theme.icon("settings", "text", 15))
+        self.more_discover_btn.setIconSize(QSize(15, 15))
+        self.more_discover_btn.setProperty("pill", True)
+        self.more_discover_btn.setFixedSize(34, 34)
+        self.more_discover_btn.setStyleSheet("QPushButton { padding: 0px; }")
+        self.more_discover_btn.setCursor(Qt.PointingHandCursor)
+        self.more_discover_btn.setToolTip("刷新片单、片源与测速、诊断清缓存")
+        self.more_discover_btn.clicked.connect(self._open_discover_more_menu)
+        hdr.addWidget(self.more_discover_btn)
+        lay.addLayout(hdr)
+
+        # Clean Row 2: Category pills + subtle Year/Sort filters
+        cat_row = QHBoxLayout()
+        cat_row.setSpacing(6)
+        cat_bar = QWidget(content)
+        self._cat_scroll = QScrollArea(content)
+        self._cat_scroll.setWidget(cat_bar)
+        self._cat_scroll.setWidgetResizable(True)
+        self._cat_scroll.setFixedHeight(40)
+        self._cat_scroll.setFrameShape(QFrame.NoFrame)
+        self._cat_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._cat_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._cat_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollBar:horizontal { height: 6px; margin: 0; }"
+            "QScrollBar::handle:horizontal { min-width: 24px; border-radius: 3px; }"
+            "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }"
+        )
+        self.cat_flow = QHBoxLayout(cat_bar)
+        self.cat_flow.setContentsMargins(0, 4, 0, 4)
+        self.cat_flow.setSpacing(6)
+        self.cat_flow.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self._category_group = QButtonGroup(self)
+        self._category_group.setExclusive(True)
+        cat_row.addWidget(self._cat_scroll, 1)
+
+        self.year_combo = QComboBox(content)
+        self.year_combo.setFixedSize(112, 32)
+        for lbl, val in (("全部年份", "all"), ("2026", "2026"), ("2025", "2025"), ("2024", "2024"), ("更早", "older")):
+            self.year_combo.addItem(lbl, val)
+        self.year_combo.currentIndexChanged.connect(self._apply_discover_filters)
+        cat_row.addWidget(self.year_combo)
+
+        self.sort_combo = QComboBox(content)
+        self.sort_combo.setFixedSize(112, 32)
+        for lbl, val in (("默认推荐", "default"), ("多线优先", "routes"), ("高清优先", "quality")):
+            self.sort_combo.addItem(lbl, val)
+        self.sort_combo.currentIndexChanged.connect(self._apply_discover_filters)
+        cat_row.addWidget(self.sort_combo)
+        lay.addLayout(cat_row)
+
+        # Render the 8 expanded Cinema verticals immediately (精选热榜 / 电影 / 剧集 / 动漫·新番周历 / 纪录片·人文 / 综艺·演唱会 / 体育·赛事 / 短剧专区)
+        self._render_vertical_tabs()
+
+        # Contextual Mon-Sun Anime Calendar selector (shown when 动漫·新番周历 is active)
+        self._anime_weekday_bar = QWidget(content)
+        wd_lay = QHBoxLayout(self._anime_weekday_bar)
+        wd_lay.setContentsMargins(0, 0, 0, 0)
+        wd_lay.setSpacing(6)
+        wd_title = QLabel("新番周历：", self._anime_weekday_bar)
+        wd_title.setProperty("role", "muted")
+        wd_lay.addWidget(wd_title)
+        self._weekday_group = QButtonGroup(self)
+        self._weekday_group.setExclusive(True)
+        for wd_val, wd_lbl in ((0, "全部新番"),) + WEEKDAY_LABELS:
+            wb = QPushButton(wd_lbl, self._anime_weekday_bar)
+            wb.setProperty("pill", True)
+            wb.setCheckable(True)
+            wb.setChecked(wd_val == self._current_weekday)
+            wb.setFixedHeight(26)
+            wb.setMinimumWidth(48 if wd_val > 0 else 70)
+            wb.setCursor(Qt.PointingHandCursor)
+            wb.clicked.connect(lambda _c=False, d=wd_val: self.select_anime_weekday(d))
+            self._weekday_group.addButton(wb)
+            self._weekday_buttons[wd_val] = wb
+            wd_lay.addWidget(wb)
+        wd_lay.addStretch(1)
+        self._anime_weekday_bar.hide()
+        lay.addWidget(self._anime_weekday_bar)
+
+        # Contextual Douban Curated sub-strip (shown when 精选热榜 is active)
+        self._curated_sub_bar = QWidget(content)
+        cs_lay = QHBoxLayout(self._curated_sub_bar)
+        cs_lay.setContentsMargins(0, 0, 0, 0)
+        cs_lay.setSpacing(6)
+        cs_lbl = QLabel("豆瓣榜单：", self._curated_sub_bar)
+        cs_lbl.setProperty("role", "muted")
+        cs_lay.addWidget(cs_lbl)
+        self._curated_sub_group = QButtonGroup(self)
+        self._curated_sub_group.setExclusive(True)
+        for sf_id, sf_lbl in (
+            ("all", "综合热榜"),
+            ("movie_hot", "豆瓣热门电影"),
+            ("movie_top", "豆瓣高分经典"),
+            ("tv_hot", "豆瓣热门剧集"),
+        ):
+            sb = QPushButton(sf_lbl, self._curated_sub_bar)
+            sb.setProperty("pill", True)
+            sb.setCheckable(True)
+            sb.setChecked(sf_id == self._curated_sub_feed)
+            sb.setFixedHeight(26)
+            sb.setCursor(Qt.PointingHandCursor)
+            sb.clicked.connect(lambda _c=False, sf=sf_id: self._select_curated_sub_feed(sf))
+            self._curated_sub_group.addButton(sb)
+            cs_lay.addWidget(sb)
+        cs_lay.addStretch(1)
+        self._curated_sub_bar.setVisible(self._is_curated_douban_active())
+        lay.addWidget(self._curated_sub_bar)
+
+        # Compact quick search history / popular picks strip
+        self._search_chips_bar = QWidget(content)
+        self._search_chips_lay = QHBoxLayout(self._search_chips_bar)
+        self._search_chips_lay.setContentsMargins(0, 0, 0, 0)
+        self._search_chips_lay.setSpacing(6)
+        lay.addWidget(self._search_chips_bar)
+        self._refresh_search_chips()
+
+        # Visual Continue Watching strip (poster thumb + progress bar + 1-click resume)
+        self._continue_bar = QFrame(content)
+        self._continue_bar.setFrameShape(QFrame.NoFrame)
+        self._continue_bar.setStyleSheet("QFrame { background: transparent; border: none; }")
+        cbl = QHBoxLayout(self._continue_bar)
+        cbl.setContentsMargins(0, 2, 0, 2)
+        cbl.setSpacing(10)
+        cw_lbl = QLabel("继续观看", self._continue_bar)
+        cw_lbl.setProperty("role", "section")
+        cbl.addWidget(cw_lbl)
+        self._continue_cards_lay = QHBoxLayout()
+        self._continue_cards_lay.setSpacing(8)
+        cbl.addLayout(self._continue_cards_lay, 1)
+        self._continue_bar.hide()
+        lay.addWidget(self._continue_bar)
+
+        # Slim status line
+        self.catalog_status_lbl = QLabel("正在加载片单…", content)
+        self.catalog_status_lbl.setProperty("role", "muted")
+        self.catalog_status_lbl.setTextFormat(Qt.PlainText)
+        lay.addWidget(self.catalog_status_lbl)
+
+        # Auto-height Grid vs Empty state stack (expands seamlessly inside full-page QScrollArea)
+        self._grid_stack = QStackedWidget(content)
+        self.grid_model = _CinemaGridModel(content)
+        self.grid_view = _AutoHeightPosterListView(content)
+        self.grid_view.setModel(self.grid_model)
+        self.grid_view.setViewMode(QListView.IconMode)
+        self.grid_view.setResizeMode(QListView.Adjust)
+        self.grid_view.setMovement(QListView.Static)
+        self.grid_view.setUniformItemSizes(True)
+        self.grid_view.setGridSize(QSize(_CARD_W + 6, _CARD_H + 6))
+        self.grid_view.setSpacing(4)
+        self.grid_view.setMouseTracking(True)
+        self.grid_view.setFrameShape(QFrame.NoFrame)
+        self.grid_view.setStyleSheet("QListView { background: transparent; border: none; }")
+        self.grid_delegate = _CinemaPosterDelegate(
+            self._poster_cache,
+            self._request_poster,
+            lambda: self._watchlist_keys_cache,
+            self.grid_view,
+            rating_lookup_fn=self._lookup_item_rating,
+        )
+        self.grid_view.setItemDelegate(self.grid_delegate)
+        self.grid_view.clicked.connect(self._on_grid_clicked)
+        self.grid_view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.grid_view.customContextMenuRequested.connect(self._on_grid_context_menu)
+        self.grid_view.height_changed.connect(self._on_grid_height_changed)
+        self.grid_model.modelReset.connect(self._sync_discover_grid_height)
+        self.grid_model.rowsInserted.connect(self._sync_discover_grid_height)
+        self._grid_stack.addWidget(self.grid_view)
+
+        self._empty_card = QFrame(content)
+        self._empty_card.setObjectName("studioEmptyState")
+        self._empty_card.setFixedHeight(320)
+        el = QVBoxLayout(self._empty_card)
+        el.setAlignment(Qt.AlignCenter)
+        el.setSpacing(8)
+        self._empty_lbl = QLabel("正在加载片单…", self._empty_card)
+        self._empty_lbl.setProperty("role", "muted")
+        self._empty_lbl.setAlignment(Qt.AlignCenter)
+        self._empty_lbl.setWordWrap(True)
+        self._empty_lbl.setTextFormat(Qt.PlainText)
+        el.addWidget(self._empty_lbl)
+        self._grid_stack.addWidget(self._empty_card)
+
+        lay.addWidget(self._grid_stack)
+
+        # Subtle infinite-scroll status footer (auto-loads next page when scrolling near bottom!)
+        self._infinite_foot_lbl = QLabel("向下滚动自动加载更多影片", content)
+        self._infinite_foot_lbl.setProperty("role", "subtle")
+        self._infinite_foot_lbl.setAlignment(Qt.AlignCenter)
+        self._infinite_foot_lbl.setFixedHeight(34)
+        lay.addWidget(self._infinite_foot_lbl)
+        lay.addStretch(1)
+
+        self._page_discover = page
+        self.sub_stack.addWidget(page)
+
+    def _build_watch_view(self) -> None:
+        page = QWidget(self.sub_stack)
+        self._watch_lay = QHBoxLayout(page)
+        self._watch_lay.setContentsMargins(0, 0, 0, 0)
+        self._watch_lay.setSpacing(12)
+
+        left = QVBoxLayout()
+        left.setSpacing(8)
+        self._watch_hdr = QWidget(page)
+        back_row = QHBoxLayout(self._watch_hdr)
+        back_row.setContentsMargins(0, 0, 0, 0)
+        back_btn = QPushButton("‹ 返回海报墙", self._watch_hdr)
+        back_btn.setProperty("tier", "ghost")
+        back_btn.setCursor(Qt.PointingHandCursor)
+        back_btn.clicked.connect(lambda: self.set_section("cinema_discover"))
+        back_row.addWidget(back_btn)
+        self.watch_title_lbl = QLabel("未选择影片", self._watch_hdr)
+        self.watch_title_lbl.setProperty("role", "title")
+        self.watch_title_lbl.setTextFormat(Qt.PlainText)
+        back_row.addWidget(self.watch_title_lbl, 1)
+
+        self.search_4k_btn = QPushButton("搜 4K 原盘", self._watch_hdr)
+        self.search_4k_btn.setProperty("tier", "primary")
+        self.search_4k_btn.setProperty("pill", True)
+        self.search_4k_btn.setCursor(Qt.PointingHandCursor)
+        self.search_4k_btn.setToolTip("搜索 4K 原盘（网盘或磁力）")
+        self.search_4k_btn.clicked.connect(self._emit_search_4k_current)
+        back_row.addWidget(self.search_4k_btn)
+
+        self.watchlist_btn = QPushButton("加入追剧单", self._watch_hdr)
+        self.watchlist_btn.setProperty("pill", True)
+        self.watchlist_btn.setCursor(Qt.PointingHandCursor)
+        self.watchlist_btn.clicked.connect(self._toggle_current_watchlist)
+        back_row.addWidget(self.watchlist_btn)
+        left.addWidget(self._watch_hdr)
+
+        self.player = CinemaPlayerWidget(self._host, page)
+        _orig_play_episode = self.player.play_episode
+
+        def _play_episode_keep_cinema_actions(*args, **kwargs):
+            ok = _orig_play_episode(*args, **kwargs)
+            if not getattr(self, "_shut", False) and (
+                self._current_section == "cinema_watch" or self._is_pip_active()
+            ):
+                owner_fn = getattr(media_focus_mod, "active_media_owner", None)
+                if callable(owner_fn) and owner_fn() == "cinema":
+                    self._register_cinema_media_actions()
+            return ok
+
+        self.player.play_episode = _play_episode_keep_cinema_actions  # type: ignore[method-assign]
+        self.player.set_prefs_dir(self._base_dir)
+        self.player.progress_snapshot.connect(self._on_progress_snapshot)
+        self.player.episode_finished.connect(self._play_next_episode)
+        self.player.prewarm_next_requested.connect(self._on_prewarm_next_requested)
+        self.player.prev_episode_requested.connect(self._play_prev_episode)
+        self.player.next_episode_requested.connect(self._play_next_episode)
+        self.player.playback_failed.connect(self._on_player_failover)
+        self.player.fullscreen_toggled.connect(self._on_player_fullscreen_toggled)
+        self.player.fullscreen_drawer_requested.connect(self._toggle_fullscreen_drawer)
+        self.player.widescreen_toggled.connect(self._set_widescreen_mode)
+        self.player.prefs_changed.connect(self._on_player_prefs_changed)
+        self.player.auto_next_changed.connect(self._sync_auto_next_pill)
+        self.player.download_episode_requested.connect(self._on_download_episode)
+        self.player.retry_other_source_requested.connect(lambda: self._cross_match_current(silent=False))
+        self.player.search_alt_keyword_requested.connect(self._search_alt_keyword_current)
+        self.player.search_4k_requested.connect(self._emit_search_4k_current)
+        self.player.back_to_discover_requested.connect(lambda: self.set_section("cinema_discover"))
+        self.player.pip_requested.connect(self.pip_requested.emit)
+        self.player.status_message.connect(self._flash_toast)
+        self.player.playback_started.connect(self._on_cinema_playback_started)
+        self.player.playback_generation_changed.connect(self._on_cinema_playback_generation)
+        if hasattr(self.player, "top_back_btn"):
+            self.player.top_back_btn.setVisible(False)
+        self._polish_player_transport_buttons()
+        left.addWidget(self.player, 1)
+        self._watch_lay.addLayout(left, 3)
+
+        side = StudioCard(page, padding=(14, 12, 14, 12), spacing=8)
+        side.setFixedWidth(340)
+        self._watch_side = side
+        sl = side.body_layout()
+
+        self.meta_lbl = QLabel("请从「影视发现」选择一部影片", side)
+        self.meta_lbl.setWordWrap(True)
+        self.meta_lbl.setTextFormat(Qt.PlainText)
+        self.meta_lbl.setProperty("role", "muted")
+        sl.addWidget(self.meta_lbl)
+
+        route_row = QHBoxLayout()
+        route_row.setSpacing(6)
+        route_row.addWidget(QLabel("清晰线路", side))
+        self.route_combo = QComboBox(side)
+        self.route_combo.currentIndexChanged.connect(self._on_route_changed)
+        route_row.addWidget(self.route_combo, 1)
+        sl.addLayout(route_row)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(6)
+        self.cross_match_btn = QPushButton("换源", side)
+        self.cross_match_btn.setProperty("pill", True)
+        self.cross_match_btn.setFixedHeight(28)
+        self.cross_match_btn.setCursor(Qt.PointingHandCursor)
+        self.cross_match_btn.setToolTip("搜索备用线路，保持播放")
+        self.cross_match_btn.clicked.connect(lambda: self._cross_match_current(silent=False))
+        action_row.addWidget(self.cross_match_btn, 1)
+
+        self.local_cache_btn = QPushButton("缓存本集", side)
+        self.local_cache_btn.setProperty("pill", True)
+        self.local_cache_btn.setFixedHeight(28)
+        self.local_cache_btn.setCursor(Qt.PointingHandCursor)
+        self.local_cache_btn.setToolTip("缓存本集为 MP4，离线播放")
+        self.local_cache_btn.clicked.connect(self._cache_current_episode_local)
+        action_row.addWidget(self.local_cache_btn, 1)
+
+        self.batch_cache_btn = QPushButton("批量缓存", side)
+        self.batch_cache_btn.setProperty("pill", True)
+        self.batch_cache_btn.setFixedHeight(28)
+        self.batch_cache_btn.setCursor(Qt.PointingHandCursor)
+        self.batch_cache_btn.setToolTip("将本集及后续加入下载")
+        self.batch_cache_btn.clicked.connect(self._batch_download_episodes)
+        action_row.addWidget(self.batch_cache_btn, 1)
+        sl.addLayout(action_row)
+
+        self.send_pan_btn = QPushButton("网盘原盘下载", side)
+        self.send_pan_btn.setProperty("pill", True)
+        self.send_pan_btn.setFixedHeight(28)
+        self.send_pan_btn.setCursor(Qt.PointingHandCursor)
+        self.send_pan_btn.clicked.connect(self._send_download_links)
+        self.send_pan_btn.hide()
+        sl.addWidget(self.send_pan_btn)
+
+        # Episode header + auto-next toggle pill + reverse order + quick filter
+        ep_hdr = QHBoxLayout()
+        ep_hdr.setSpacing(6)
+        self.ep_hint_lbl = QLabel("选集列表", side)
+        self.ep_hint_lbl.setProperty("role", "section")
+        ep_hdr.addWidget(self.ep_hint_lbl, 1)
+
+        self.auto_next_btn = QPushButton("自动连播", side)
+        self.auto_next_btn.setProperty("pill", True)
+        self.auto_next_btn.setCheckable(True)
+        self.auto_next_btn.setChecked(bool(getattr(self.player, "_auto_next", True)))
+        self.auto_next_btn.setFixedHeight(24)
+        self.auto_next_btn.setCursor(Qt.PointingHandCursor)
+        self.auto_next_btn.setToolTip("片尾自动连播下一集")
+        self.auto_next_btn.toggled.connect(self._on_auto_next_pill_toggled)
+        ep_hdr.addWidget(self.auto_next_btn)
+
+        self.ep_sort_btn = QPushButton("正序", side)
+        self.ep_sort_btn.setProperty("tier", "ghost")
+        self.ep_sort_btn.setFixedHeight(24)
+        self.ep_sort_btn.setCursor(Qt.PointingHandCursor)
+        self.ep_sort_btn.setToolTip("切换选集正序 / 倒序排列")
+        self.ep_sort_btn.clicked.connect(self._toggle_ep_order)
+        ep_hdr.addWidget(self.ep_sort_btn)
+        sl.addLayout(ep_hdr)
+
+        self.ep_filter_edit = QLineEdit(side)
+        self.ep_filter_edit.setAccessibleName("筛选集数")
+        self.ep_filter_edit.addAction(studio_theme.icon("search", "subtle", 15), QLineEdit.LeadingPosition)
+        self.ep_filter_edit.setFixedHeight(28)
+        self.ep_filter_edit.textChanged.connect(self._on_ep_filter_changed)
+        self.ep_filter_edit.hide()
+        sl.addWidget(self.ep_filter_edit)
+
+        self._ep_chunk_bar = QWidget(side)
+        self._ep_chunk_flow = FlowLayout(self._ep_chunk_bar, margin=0, spacing=4)
+        self._ep_chunk_bar.hide()
+        sl.addWidget(self._ep_chunk_bar)
+
+        self._ep_scroll = QScrollArea(side)
+        self._ep_scroll.setWidgetResizable(True)
+        self._ep_scroll.setFrameShape(QFrame.NoFrame)
+        self._ep_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self._ep_holder = QWidget(self._ep_scroll)
+        self._ep_flow = FlowLayout(self._ep_holder, margin=2, spacing=6)
+        self._ep_scroll.setWidget(self._ep_holder)
+        sl.addWidget(self._ep_scroll, 2)
+
+        summary_lbl = QLabel("简介", side)
+        summary_lbl.setProperty("role", "muted")
+        sl.addWidget(summary_lbl)
+        self.summary_box = QPlainTextEdit(side)
+        self.summary_box.setReadOnly(True)
+        self.summary_box.setFrameShape(QFrame.NoFrame)
+        self.summary_box.setMaximumHeight(110)
+        sl.addWidget(self.summary_box)
+        self._apply_watch_theme_styles()
+
+        self._watch_lay.addWidget(side)
+        self._page_watch = page
+        self.sub_stack.addWidget(page)
+
+    def _build_watchlist_view(self) -> None:
+        page = QWidget(self.sub_stack)
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(7)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        t_lbl = QLabel("追剧与历史", page)
+        t_lbl.setProperty("role", "title")
+        hdr.addWidget(t_lbl, 1)
+
+        self.wl_filter_edit = QLineEdit(page)
+        self.wl_filter_edit.setAccessibleName("筛选追剧与历史")
+        self.wl_filter_edit.addAction(studio_theme.icon("search", "subtle", 15), QLineEdit.LeadingPosition)
+        self.wl_filter_edit.setFixedWidth(200)
+        self.wl_filter_edit.textChanged.connect(lambda _t: self._refresh_watchlist_views())
+        hdr.addWidget(self.wl_filter_edit)
+
+        self.check_upd_btn = QPushButton("检查追剧更新", page)
+        self.check_upd_btn.setProperty("tier", "primary")
+        self.check_upd_btn.setCursor(Qt.PointingHandCursor)
+        self.check_upd_btn.clicked.connect(self._check_watchlist_updates)
+        hdr.addWidget(self.check_upd_btn)
+
+        self.clear_hist_btn = QPushButton("清空历史", page)
+        self.clear_hist_btn.setProperty("tier", "ghost")
+        self.clear_hist_btn.setCursor(Qt.PointingHandCursor)
+        self.clear_hist_btn.clicked.connect(self._clear_all_history)
+        hdr.addWidget(self.clear_hist_btn)
+        lay.addLayout(hdr)
+
+        tabs = QTabWidget(page)
+        wl_scroll = QScrollArea(tabs)
+        wl_scroll.setWidgetResizable(True)
+        wl_scroll.setFrameShape(QFrame.NoFrame)
+        self._wl_wrap = QWidget(wl_scroll)
+        self._wl_lay = QVBoxLayout(self._wl_wrap)
+        self._wl_lay.setContentsMargins(4, 8, 4, 8)
+        self._wl_lay.setSpacing(8)
+        wl_scroll.setWidget(self._wl_wrap)
+        tabs.addTab(wl_scroll, "我的追剧单")
+
+        hist_scroll = QScrollArea(tabs)
+        hist_scroll.setWidgetResizable(True)
+        hist_scroll.setFrameShape(QFrame.NoFrame)
+        self._hist_wrap = QWidget(hist_scroll)
+        self._hist_lay = QVBoxLayout(self._hist_wrap)
+        self._hist_lay.setContentsMargins(4, 8, 4, 8)
+        self._hist_lay.setSpacing(8)
+        hist_scroll.setWidget(self._hist_wrap)
+        tabs.addTab(hist_scroll, "观看历史（断点续播）")
+
+        lay.addWidget(tabs, 1)
+        self._page_watchlist = page
+        self.sub_stack.addWidget(page)
+
+    def _build_sources_view(self) -> None:
+        self.sources_panel = CinemaSourcesPanel(self._host, self.sub_stack)
+        self.sources_panel.sources_changed.connect(self._on_sources_updated)
+        self.sources_panel.toast_requested.connect(self._flash_toast)
+        self.sub_stack.addWidget(self.sources_panel)
+
+    # ------------------------------------------------------------------ Navigation & Layout Modes
+    def _is_pip_active(self) -> bool:
+        if getattr(self, "_pip_keep_alive", False):
+            return True
+        try:
+            win = self.window()
+        except RuntimeError:
+            return False
+        if win is not None and win is not self:
+            fn = getattr(win, "_is_pip_keeping", None)
+            if callable(fn):
+                try:
+                    return bool(fn("cinema"))
+                except Exception:
+                    return False
+        return False
+
+    def _can_auto_play_watch(self, gen: int, orig_key: str | None = None) -> bool:
+        if getattr(self, "_shut", False) or gen != self._play_gen:
+            return False
+        if orig_key is not None and (self._cur_item is None or self._cur_item.key != orig_key):
+            return False
+        return self._current_section == "cinema_watch" or self._is_pip_active()
+
+    def _cancel_playback_workers(self) -> None:
+        workers = list(getattr(self, "_playback_workers", ()))
+        if hasattr(self, "_playback_workers"):
+            self._playback_workers.clear()
+        for w in workers:
+            if w in self._active_workers:
+                self._active_workers.remove(w)
+            try:
+                w.cancel()
+            except Exception:
+                pass
+            try:
+                disconnect_all(w.done)
+            except Exception:
+                pass
+            release(w)
+
+    def _disarm_player_timers(self) -> None:
+        player = getattr(self, "player", None)
+        if player is None:
+            return
+        for tname in ("_load_watchdog", "_stall_timer", "_save_timer", "_fs_hide_timer", "_boost_hold_timer"):
+            tmr = getattr(player, tname, None)
+            if tmr is not None:
+                try:
+                    tmr.stop()
+                except Exception:
+                    pass
+
+    def stop_and_cancel_playback(self) -> None:
+        """Cancel pending playback resolution/failover work, stop the player, and release media focus."""
+        self._play_gen += 1
+        self._cancel_playback_workers()
+        self._disarm_player_timers()
+        player = getattr(self, "player", None)
+        if player is not None and not getattr(self, "_shut", False):
+            try:
+                if self._fullscreen or getattr(player, "is_fullscreen", False):
+                    self.exit_fullscreen()
+                stop_fn = getattr(player, "stop_playback", None)
+                if callable(stop_fn):
+                    stop_fn()
+                elif player.is_playing():
+                    player.toggle_play()
+                rel_fn = getattr(player, "release_idle_memory", None)
+                if callable(rel_fn):
+                    rel_fn()
+            except RuntimeError:
+                pass
+        release_media_focus("cinema")
+
+    def set_section(self, section: str) -> None:
+        mapping = {
+            "cinema_discover": self._page_discover,
+            "cinema_watch": self._page_watch,
+            "cinema_watchlist": self._page_watchlist,
+            "cinema_sources": self.sources_panel,
+        }
+        target = mapping.get(section)
+        if target is None:
+            return
+        prev_section = self._current_section
+        self._current_section = section
+        if (
+            section != "cinema_watch"
+            and (prev_section == "cinema_watch" or bool(self._playback_workers))
+            and not self._is_pip_active()
+        ):
+            self.stop_and_cancel_playback()
+        elif section != "cinema_watch":
+            self.exit_fullscreen()
+        self.sub_stack.setCurrentWidget(target)
+        self.section_changed.emit(section)
+        if section == "cinema_discover":
+            self._refresh_continue_bar()
+            if not self._loaded_once:
+                self._loaded_once = True
+                self._init_load_timer.start()
+        elif section == "cinema_watchlist":
+            self._refresh_watchlist_views()
+        elif section == "cinema_sources":
+            self.sources_panel.reload()
+
+    def search_keyword(self, keyword: str) -> None:
+        kw = str(keyword or "").strip()
+        self.set_section("cinema_discover")
+        self.search_edit.setText(kw)
+        if kw:
+            self._on_search_submitted()
+
+    def pause_if_playing(self, *, force: bool = False) -> None:
+        if getattr(self, "_shut", False) or not hasattr(self, "player") or self.player is None:
+            return
+        is_fs = bool(getattr(self, "_fullscreen", False) or getattr(self.player, "is_fullscreen", False))
+        if is_fs and not force:
+            return
+        self._play_gen += 1
+        self._cancel_playback_workers()
+        self._disarm_player_timers()
+        try:
+            if is_fs:
+                self.player.exit_fullscreen()
+            pause_fn = getattr(self.player, "pause_if_playing", None)
+            if callable(pause_fn):
+                pause_fn()
+            elif self.player.is_playing():
+                self.player.toggle_play()
+            self.player.release_idle_memory()
+        except RuntimeError:
+            pass
+
+    def _cinema_media_actions(self) -> dict[str, object]:
+        return {
+            "toggle_play": self._media_toggle_play,
+            "play": self._media_play,
+            "pause": self._media_pause,
+            "next": self._play_next_episode,
+            "previous": self._play_prev_episode,
+            "toggle_mute": self._media_toggle_mute,
+            "stop": self._media_stop_and_back,
+        }
+
+    def _register_cinema_media_actions(self) -> None:
+        if getattr(self, "_shut", False):
+            return
+        reg_fn = getattr(media_focus_mod, "register_media_actions", None)
+        if callable(reg_fn):
+            reg_fn("cinema", self._cinema_media_actions())
+
+    def _media_toggle_play(self) -> None:
+        if getattr(self, "_shut", False) or not hasattr(self, "player") or self.player is None:
+            return
+        self.player.toggle_play()
+
+    def _media_play(self) -> None:
+        if getattr(self, "_shut", False) or not hasattr(self, "player") or self.player is None:
+            return
+        if not self.player.is_playing():
+            self.player.toggle_play()
+
+    def _media_pause(self) -> None:
+        if getattr(self, "_shut", False) or not hasattr(self, "player") or self.player is None:
+            return
+        pause_fn = getattr(self.player, "pause_if_playing", None)
+        if callable(pause_fn):
+            pause_fn()
+        elif self.player.is_playing():
+            self.player.toggle_play()
+
+    def _media_toggle_mute(self) -> None:
+        if getattr(self, "_shut", False) or not hasattr(self, "player") or self.player is None:
+            return
+        toggle_fn = getattr(self.player, "toggle_mute", None)
+        if callable(toggle_fn):
+            toggle_fn()
+            return
+        mute_btn = getattr(self.player, "mute_btn", None)
+        if mute_btn is not None and hasattr(mute_btn, "toggle"):
+            mute_btn.toggle()
+
+    def _media_stop_and_back(self) -> None:
+        if getattr(self, "_shut", False):
+            return
+        self.stop_and_cancel_playback()
+        if self._current_section != "cinema_discover":
+            self.set_section("cinema_discover")
+
+    def _handle_cinema_media_key(self, event) -> bool:
+        action = _CINEMA_MEDIA_KEY_ACTIONS.get(int(event.key()))
+        if not action:
+            return False
+        if event.isAutoRepeat():
+            return True
+        owner_fn = getattr(media_focus_mod, "active_media_owner", None)
+        dispatch_fn = getattr(media_focus_mod, "dispatch_media_action", None)
+        owner = owner_fn() if callable(owner_fn) else None
+        if owner is not None:
+            if callable(dispatch_fn):
+                dispatch_fn(action)
+            return True
+        if self._current_section != "cinema_watch" and not self._is_pip_active():
+            return False
+        local_map = self._cinema_media_actions()
+        cb = local_map.get(action)
+        if callable(cb):
+            cb()
+        return True
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._handle_cinema_media_key(event):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _claim_cinema_focus(self) -> None:
+        if not getattr(self, "_shut", False):
+            claim_media_focus("cinema", self.pause_if_playing)
+            self._register_cinema_media_actions()
+
+    def _on_cinema_playback_started(self) -> None:
+        if self._current_section == "cinema_watch" or self._is_pip_active():
+            self._claim_cinema_focus()
+
+    def _on_cinema_playback_generation(self, _gen: int = 0) -> None:
+        if not getattr(self, "_shut", False):
+            if self._current_section == "cinema_watch" or self._is_pip_active():
+                owner_fn = getattr(media_focus_mod, "active_media_owner", None)
+                if callable(owner_fn) and owner_fn() == "cinema":
+                    self._register_cinema_media_actions()
+            QTimer.singleShot(0, self, self._hook_player_media_state)
+
+    def _unhook_player_media_state(self) -> None:
+        mp = getattr(self, "_hooked_mp", None)
+        self._hooked_mp = None
+        if mp is not None:
+            for sig_name, slot in (
+                ("playbackStateChanged", self._on_cinema_mp_state_changed),
+                ("positionChanged", self._on_cinema_mp_position_changed),
+            ):
+                sig = getattr(mp, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(slot)
+                    except (RuntimeError, TypeError):
+                        pass
+
+    def _hook_player_media_state(self) -> None:
+        if getattr(self, "_shut", False) or not hasattr(self, "player") or self.player is None:
+            return
+        if self._current_section == "cinema_watch" or self._is_pip_active():
+            owner_fn = getattr(media_focus_mod, "active_media_owner", None)
+            if callable(owner_fn) and owner_fn() == "cinema":
+                self._register_cinema_media_actions()
+        mp = getattr(self.player, "_mp", None)
+        if mp is self._hooked_mp:
+            return
+        self._unhook_player_media_state()
+        if mp is not None and hasattr(mp, "playbackStateChanged"):
+            try:
+                mp.playbackStateChanged.connect(self._on_cinema_mp_state_changed)
+                if hasattr(mp, "positionChanged"):
+                    mp.positionChanged.connect(self._on_cinema_mp_position_changed)
+                self._hooked_mp = mp
+            except (RuntimeError, TypeError):
+                self._hooked_mp = None
+
+    def _on_cinema_mp_position_changed(self, pos_ms: int) -> None:
+        if getattr(self, "_shut", False) or self._cur_item is None:
+            return
+        pos_i = int(pos_ms or 0)
+        if pos_i <= 0:
+            return
+        ep_key = (self._cur_item.key, self._cur_ep_idx)
+        resume_pending = False
+        if hasattr(self, "player") and self.player is not None:
+            fn = getattr(self.player, "_resume_unfinished", None)
+            if callable(fn):
+                try:
+                    resume_pending = bool(fn())
+                except Exception:
+                    resume_pending = False
+        if self._last_ep_pos_key == ep_key and resume_pending:
+            self._last_ep_pos_ms = max(self._last_ep_pos_ms, pos_i)
+        else:
+            self._last_ep_pos_key = ep_key
+            self._last_ep_pos_ms = pos_i
+
+    def _on_cinema_mp_state_changed(self, state) -> None:
+        if getattr(self, "_shut", False):
+            return
+        if self.player.is_playing() or getattr(state, "name", "") == "PlayingState":
+            self._claim_cinema_focus()
+
+    def _on_player_fullscreen_toggled(self, active: bool) -> None:
+        self.set_fullscreen_mode(active)
+        self.fullscreen_requested.emit(active)
+
+    def _toggle_fullscreen_drawer(self) -> None:
+        if not self.player.is_fullscreen:
+            return
+        self._fs_drawer_open = not self._fs_drawer_open
+        self._watch_side.setVisible(self._fs_drawer_open)
+
+    def _set_widescreen_mode(self, wide: bool) -> None:
+        self._widescreen_mode = bool(wide)
+        if not self.player.is_fullscreen and hasattr(self, "_watch_side"):
+            self._watch_side.setVisible(not self._widescreen_mode)
+
+    def set_fullscreen_mode(self, active: bool) -> None:
+        fs = bool(active)
+        self._fullscreen = fs
+        self._fs_drawer_open = False
+        if hasattr(self, "_watch_hdr"):
+            self._watch_hdr.setVisible(not fs)
+        if hasattr(self, "_watch_side"):
+            self._watch_side.setVisible(False if fs else (not self._widescreen_mode))
+        if hasattr(self, "_root_lay"):
+            self._root_lay.setContentsMargins(0, 0, 0, 0) if fs else self._root_lay.setContentsMargins(18, 12, 18, 12)
+        if hasattr(self, "_watch_lay"):
+            self._watch_lay.setSpacing(0 if fs else 12)
+        if hasattr(self, "player"):
+            if self.player.is_fullscreen != fs:
+                self.player.set_fullscreen_state(fs)
+            top_back = getattr(self.player, "top_back_btn", None)
+            if top_back is not None:
+                top_back.setVisible(fs)
+
+    def exit_fullscreen(self) -> None:
+        if hasattr(self, "player") and self.player.is_fullscreen:
+            self.player.exit_fullscreen()
+
+    # ------------------------------------------------------------------ Selectable Site & Streaming Discovery
+    def _proxy_addr(self) -> str | None:
+        if self._host is not None and hasattr(self._host, "s"):
+            try:
+                return self._host.s.proxy_for("sites") or None
+            except Exception:
+                return None
+        return None
+
+    def _sync_source_combo(self) -> None:
+        cur_id = self.src_combo.currentData()
+        self.src_combo.blockSignals(True)
+        self.src_combo.clear()
+        enabled = [s for s in self._sources if s.enabled and s.role in ("catalog", "both")]
+
+        def _prio(s: CinemaSource) -> int:
+            if s.id == "rrdynb_catalog":
+                return 0
+            if s.kind == "hot_aggregator":
+                return 1
+            if s.role == "catalog":
+                return 2
+            return 3
+
+        enabled.sort(key=_prio)
+        for s in enabled:
+            self.src_combo.addItem(s.name, s.id)
+        if cur_id:
+            idx = self.src_combo.findData(cur_id)
+            if idx >= 0:
+                self.src_combo.setCurrentIndex(idx)
+        self.src_combo.blockSignals(False)
+
+    def _on_sources_updated(self) -> None:
+        self._sources = self.sources_panel.current_sources()
+        self._sync_source_combo()
+        if self._loaded_once:
+            self._reload_catalog()
+
+    def _active_source(self) -> CinemaSource | None:
+        sid = self.src_combo.currentData()
+        for s in self._sources:
+            if s.id == sid:
+                return s
+        return next((s for s in self._sources if s.enabled), None)
+
+    def _on_source_combo_changed(self, _idx: int) -> None:
+        self._current_category = "all"
+        self._current_page = 1
+        self._current_keyword = ""
+        self.search_edit.clear()
+        self._sync_discover_heading()
+        if self._loaded_once:
+            self._reload_catalog()
+
+    def _change_page(self, delta: int) -> None:
+        self._current_page = max(1, self._current_page + delta)
+        self._reload_catalog()
+
+    def _lookup_item_rating(self, item: CinemaItem) -> str:
+        return resolve_rating_badge(item.title, remarks=item.remarks, store=self._store)
+
+    def _emit_search_4k_current(self) -> None:
+        if self._cur_item is None or not self._cur_item.title:
+            self._flash_toast("选择影片后可搜索原盘")
+            return
+        title = self._cur_item.title.strip()
+        self._flash_toast(f"正在检索《{title}》4K 原盘（网盘 / 磁力）…")
+        self.search_4k_requested.emit(title)
+
+    def _render_vertical_tabs(self) -> None:
+        while self.cat_flow.count():
+            it = self.cat_flow.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._vertical_buttons.clear()
+        parent_w = self._cat_scroll.widget() if hasattr(self, "_cat_scroll") and self._cat_scroll.widget() is not None else self
+        for vid, label in CINEMA_VERTICALS:
+            btn = QPushButton(label, parent_w)
+            btn.setProperty("pill", True)
+            btn.setCheckable(True)
+            btn.setChecked(vid == self._current_vertical)
+            btn.setFixedHeight(30)
+            btn.setMinimumWidth(60)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _ch=False, v=vid: self.select_vertical(v))
+            self._category_group.addButton(btn)
+            self._vertical_buttons[vid] = btn
+            self.cat_flow.addWidget(btn)
+            btn.show()
+        self.cat_flow.addStretch(1)
+
+    def _is_curated_douban_active(self) -> bool:
+        if getattr(self, "_current_keyword", ""):
+            return False
+        vid = str(getattr(self, "_current_vertical", "curated") or "").strip().lower()
+        if vid in ("curated", "douban"):
+            return True
+        btn = getattr(self, "_vertical_buttons", {}).get(vid)
+        if btn is not None and btn.text().strip() in ("精选热榜", "豆瓣榜单"):
+            return True
+        return False
+
+    def _sync_discover_heading(self) -> None:
+        lbl = getattr(self, "_discover_heading_lbl", None)
+        if lbl is None:
+            return
+        if self._current_keyword:
+            lbl.setText("搜索结果")
+        else:
+            lbl.setText(dict(CINEMA_VERTICALS).get(self._current_vertical, "精选热榜"))
+
+    def _apply_watch_theme_styles(self) -> None:
+        if hasattr(self, "summary_box"):
+            muted = studio_theme.token("muted")
+            self.summary_box.setStyleSheet(
+                f"QPlainTextEdit {{ background: transparent; border: none; padding: 0px; color: {muted}; }}"
+            )
+
+    def _polish_player_transport_buttons(self) -> None:
+        player = getattr(self, "player", None)
+        if player is None:
+            return
+        zero_pad = "QPushButton { padding: 0px; }"
+        icon_sz = QSize(14, 14)
+        for attr in ("play_btn", "mute_btn", "next_ep_btn"):
+            btn = getattr(player, attr, None)
+            if btn is not None:
+                btn.setStyleSheet(zero_pad)
+                btn.setIconSize(icon_sz)
+        next_btn = getattr(player, "next_ep_btn", None)
+        if next_btn is not None:
+            next_btn.setText("")
+            next_btn.setIcon(studio_theme.icon("skip_forward", "text", 14))
+
+    def select_vertical(self, vertical_id: str) -> None:
+        vid = str(vertical_id or "curated").strip().lower()
+        valid_ids = {v for v, _ in CINEMA_VERTICALS}
+        if vid not in valid_ids:
+            vid = "curated"
+        self._current_vertical = vid
+        self._current_page = 1
+        self._current_keyword = ""
+        self._sync_discover_heading()
+        btn = self._vertical_buttons.get(vid)
+        if btn is not None and not btn.isChecked():
+            btn.setChecked(True)
+        if hasattr(self, "_anime_weekday_bar"):
+            self._anime_weekday_bar.setVisible(vid == "anime")
+        if hasattr(self, "_curated_sub_bar"):
+            self._curated_sub_bar.setVisible(self._is_curated_douban_active())
+
+        if vid in ("curated", "anime"):
+            self._load_curated_vertical(vid)
+            return
+
+        # For Movie/TV/Documentary/Variety/Sports/Short Drama: map to provider category if available, else curated vertical
+        mapped_cat = match_vertical_provider_category(vid, self._provider_categories)
+        if mapped_cat:
+            self._current_category = mapped_cat
+            self._reload_catalog()
+        else:
+            self._load_curated_vertical(vid)
+
+    def select_anime_weekday(self, weekday: int) -> None:
+        wd = int(weekday or 0)
+        if not (0 <= wd <= 7):
+            wd = 0
+        self._current_weekday = wd
+        wb = self._weekday_buttons.get(wd)
+        if wb is not None and not wb.isChecked():
+            wb.setChecked(True)
+        if self._current_vertical != "anime":
+            self.select_vertical("anime")
+        else:
+            self._load_curated_vertical("anime")
+
+    def _select_curated_sub_feed(self, sub_feed: str) -> None:
+        self._curated_sub_feed = str(sub_feed or "all")
+        if self._current_vertical != "curated":
+            self.select_vertical("curated")
+        else:
+            self._load_curated_vertical("curated")
+
+    def _load_curated_vertical(self, vertical_id: str) -> None:
+        self._cancel_catalog_worker()
+        self._clear_pending_stream_updates()
+        self._req_gen += 1
+        gen = self._req_gen
+        self._loading_more = False
+        self._has_more_pages = False
+        wd = self._current_weekday
+        sub_feed = self._curated_sub_feed
+        proxy = self._proxy_addr()
+        v_label = dict(CINEMA_VERTICALS).get(vertical_id, vertical_id)
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            items = get_curated_vertical_items(vertical_id, weekday=wd, sub_feed=sub_feed, proxy=proxy)
+            self.catalog_status_lbl.setText(f"共 {len(items)} 部可播")
+            self._show_grid_items(items, f"{v_label}暂无精选条目")
+            return
+
+        self.catalog_status_lbl.setText(f"正在加载「{v_label}」…")
+        self._show_skeletons(10)
+        w = FnWorker(
+            lambda _stop: get_curated_vertical_items(vertical_id, weekday=wd, sub_feed=sub_feed, proxy=proxy, timeout=5.0)
+        )
+        self._catalog_worker = w
+        self._active_workers.append(w)
+
+        def _done(res, err, wk=w, g=gen, vl=v_label):
+            if wk is self._catalog_worker:
+                self._catalog_worker = None
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            if g != self._req_gen:
+                return
+            items = list(res) if (not err and res) else []
+            self.catalog_status_lbl.setText(f"共 {len(items)} 部可播")
+            self._show_grid_items(items, f"{vl}暂无精选条目")
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+
+    def _render_categories(self, cats: list[CinemaCategory]) -> None:
+        # Preserve the 8 curated vertical tabs while caching upstream provider categories for mapping
+        if cats:
+            self._provider_categories = list(cats)
+        if not self._vertical_buttons:
+            self._render_vertical_tabs()
+
+    def _select_category(self, cid: str) -> None:
+        self._current_category = cid
+        self._current_page = 1
+        self._current_keyword = ""
+        self._sync_discover_heading()
+        self._reload_catalog()
+
+    def _on_grid_height_changed(self, h: int) -> None:
+        if hasattr(self, "_grid_stack") and self._grid_stack.currentWidget() is self.grid_view:
+            self._grid_stack.setFixedHeight(max(320, int(h)))
+
+    def _sync_discover_grid_height(self, *_args) -> None:
+        if hasattr(self, "grid_view") and hasattr(self.grid_view, "sync_height"):
+            h = self.grid_view.sync_height()
+            if hasattr(self, "_grid_stack") and self._grid_stack.currentWidget() is self.grid_view:
+                self._grid_stack.setFixedHeight(max(320, int(h)))
+
+    def _on_discover_scroll(self, value: int) -> None:
+        if (
+            self._shut
+            or self._current_keyword
+            or not self._loaded_once
+            or self._loading_more
+            or not self._has_more_pages
+            or not self._raw_discover_items
+        ):
+            return
+        sb = self._discover_scroll.verticalScrollBar()
+        if sb is not None and sb.maximum() > 0 and value >= sb.maximum() - 280:
+            self._load_more_page()
+
+    def _show_empty_state(self, message: str) -> None:
+        self._empty_lbl.setText(message)
+        self._grid_stack.setCurrentWidget(self._empty_card)
+        self._grid_stack.setFixedHeight(320)
+
+    def _show_skeletons(self, count: int = 12) -> None:
+        self.grid_model.set_skeletons(count)
+        self._grid_stack.setCurrentWidget(self.grid_view)
+        self._sync_discover_grid_height()
+        self._schedule_grid_repaint(full=True)
+
+    def _filter_sort_items(self, items: list[CinemaItem]) -> list[CinemaItem]:
+        yr_mode = self.year_combo.currentData() if hasattr(self, "year_combo") else "all"
+        sort_mode = self.sort_combo.currentData() if hasattr(self, "sort_combo") else "default"
+        out = list(items)
+        # Automatically filter 短剧/爽剧/微短剧 OUT of 电影/剧集/精选热榜 unless 短剧专区 is explicitly selected
+        if not self._current_keyword:
+            out = filter_items_for_vertical(out, self._current_vertical)
+        if yr_mode and yr_mode != "all":
+            if yr_mode == "older":
+                out = [it for it in out if it.year and it.year.isdigit() and int(it.year) < 2024]
+            else:
+                out = [it for it in out if it.year == str(yr_mode)]
+        if sort_mode == "routes":
+            out.sort(key=lambda it: (len(it.routes), len(it.routes[0].episodes) if it.routes else 0), reverse=True)
+        elif sort_mode == "quality":
+            out.sort(
+                key=lambda it: (
+                    detect_quality_badge(f"{it.remarks} {it.routes[0].quality if it.routes else ''}")[0],
+                    len(it.routes),
+                ),
+                reverse=True,
+            )
+        return out
+
+    def _apply_discover_filters(self, *_args) -> None:
+        if not self._raw_discover_items:
+            return
+        filtered = self._filter_sort_items(self._raw_discover_items)
+        self.grid_model.set_items(filtered)
+        if filtered:
+            self._grid_stack.setCurrentWidget(self.grid_view)
+            self._sync_discover_grid_height()
+            self._schedule_grid_repaint(full=True)
+        else:
+            self._show_empty_state("当前年份/筛选条件下暂无匹配影片，可切回「全部年份」。")
+
+    def _show_grid_items(self, items: list[CinemaItem], empty_hint: str) -> None:
+        self._raw_discover_items = list(items)
+        shown = self._filter_sort_items(items)
+        self.grid_model.set_items(shown)
+        if hasattr(self, "hero_banner"):
+            show_hero = (not bool(self._current_keyword)) and bool(shown)
+            if shown and not self._current_keyword:
+                self.hero_banner.set_items(shown)
+            self.hero_banner.setVisible(show_hero or (not bool(self._current_keyword) and bool(self.hero_banner.current_item())))
+        if shown:
+            self._grid_stack.setCurrentWidget(self.grid_view)
+            self._sync_discover_grid_height()
+            self._schedule_grid_repaint(full=True)
+        else:
+            self._show_empty_state(empty_hint or "当前筛选条件下暂无影片")
+        if hasattr(self, "_infinite_foot_lbl"):
+            if self._current_keyword:
+                self._infinite_foot_lbl.setText(f"已展示全部 {len(shown)} 条搜索结果" if shown else "")
+            elif not shown:
+                self._infinite_foot_lbl.setText("")
+            elif self._has_more_pages:
+                self._infinite_foot_lbl.setText(f"已加载 {len(self._raw_discover_items)} 部可播影片 · 向下滚动自动加载更多")
+            else:
+                self._infinite_foot_lbl.setText(f"已加载全部 {len(self._raw_discover_items)} 部可播影片")
+
+    def _load_more_page(self) -> None:
+        src = self._active_source()
+        if src is None or self._loading_more or not self._has_more_pages:
+            return
+        self._loading_more = True
+        self._current_page += 1
+        proxy = self._proxy_addr()
+        cat = self._current_category
+        pg = self._current_page
+        all_srcs = list(self._sources)
+        gen = self._req_gen
+        if hasattr(self, "_infinite_foot_lbl"):
+            self._infinite_foot_lbl.setText(f"正在自动加载第 {pg} 页…")
+        w = FnWorker(lambda stop: fetch_playable_catalog_page(src, all_srcs, category=cat, page=pg, proxy=proxy, timeout=8.0, stop=stop))
+        self._active_workers.append(w)
+
+        def _done(res, err, wk=w, g=gen, s_obj=src, page_n=pg):
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            if g != self._req_gen:
+                return
+            self._loading_more = False
+            if err or res is None:
+                self._current_page = max(1, self._current_page - 1)
+                if hasattr(self, "_infinite_foot_lbl"):
+                    self._infinite_foot_lbl.setText("自动加载下一页失败，继续下滑可重试")
+                return
+            more_items, _cats, _f = res
+            existing_keys = {x.key for x in self._raw_discover_items}
+            added = [x for x in more_items if x.key not in existing_keys]
+            if added:
+                self._raw_discover_items.extend(added)
+                self.grid_model.append_items(self._filter_sort_items(added))
+                self._sync_discover_grid_height()
+                self.catalog_status_lbl.setText(f"共 {len(self._raw_discover_items)} 部可播")
+                if hasattr(self, "_infinite_foot_lbl"):
+                    self._infinite_foot_lbl.setText(f"已加载 {len(self._raw_discover_items)} 部可播影片 · 向下滚动自动加载更多")
+            else:
+                self._has_more_pages = False
+                if hasattr(self, "_infinite_foot_lbl"):
+                    self._infinite_foot_lbl.setText(f"已加载当前分类全部 {len(self._raw_discover_items)} 部可播影片")
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+
+    def _on_grid_context_menu(self, pos: QPoint) -> None:
+        idx = self.grid_view.indexAt(pos)
+        if not idx.isValid():
+            return
+        it = self.grid_model.item_at(idx.row())
+        if it is None:
+            return
+        menu = QMenu(self)
+        menu.addAction("播放").triggered.connect(lambda _c=False, item=it: self.open_item(item, auto_play=True))
+        in_wl = it.key in self._watchlist_keys_cache
+        menu.addAction("移出追剧单" if in_wl else "加入追剧单").triggered.connect(
+            lambda _c=False, item=it: self._toggle_item_watchlist(item)
+        )
+        menu.addAction("复制片名").triggered.connect(lambda _c=False, title=it.title: self._copy_text(title, f"已复制片名：{title}"))
+        menu.addAction("搜本片 4K 原盘（网盘/磁力）").triggered.connect(
+            lambda _c=False, title=it.title: self.search_4k_requested.emit(title)
+        )
+        if it.playable and it.routes[0].episodes:
+            menu.addSeparator()
+            menu.addAction("离线缓存首集").triggered.connect(
+                lambda _c=False, url=it.routes[0].episodes[0].url: self.download_links_requested.emit(url)
+            )
+        menu.exec(self.grid_view.viewport().mapToGlobal(pos))
+
+    def _toggle_item_watchlist(self, item: CinemaItem) -> None:
+        added = self._store.toggle_watchlist(item)
+        if added:
+            self._watchlist_keys_cache.add(item.key)
+        else:
+            self._watchlist_keys_cache.discard(item.key)
+        self._schedule_grid_repaint(item_key=item.key)
+        if hasattr(self, "hero_banner"):
+            self.hero_banner.refresh_watchlist()
+        self._flash_toast(f"已加入追剧单：{item.title}" if added else f"已移出追剧单：{item.title}")
+        self.watchlist_badge_changed.emit(self._store.count_updates())
+
+    def _copy_text(self, text: str, toast: str) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+            self._flash_toast(toast)
+
+    def _cancel_catalog_worker(self) -> None:
+        prev = self._catalog_worker
+        if prev is not None:
+            self._catalog_worker = None
+            if prev in self._active_workers:
+                self._active_workers.remove(prev)
+            release(prev)
+
+    def _on_stream_cats(self, gen: int, cats: list[CinemaCategory]) -> None:
+        if gen != self._req_gen or not cats:
+            return
+        self._render_categories(cats)
+
+    def _on_stream_item(self, gen: int, item: CinemaItem | None, done_n: int, total_n: int) -> None:
+        if self._shut or gen != self._req_gen:
+            return
+        if self._pending_stream_gen != gen:
+            self._pending_stream_items.clear()
+            self._pending_stream_gen = gen
+        if item is not None:
+            self._pending_stream_items.append(item)
+        self._pending_stream_progress = (gen, done_n, total_n)
+        if not self._stream_flush_timer.isActive():
+            self._stream_flush_timer.start()
+
+    def _on_search_batch(self, gen: int, items: list[CinemaItem], done_n: int, total_n: int) -> None:
+        if self._shut or gen != self._req_gen:
+            return
+        self._pending_search_batch = (gen, list(items) if items else [], done_n, total_n)
+        if not self._stream_flush_timer.isActive():
+            self._stream_flush_timer.start()
+
+    def _reload_catalog(self) -> None:
+        src = self._active_source()
+        if src is None:
+            self.catalog_status_lbl.setText("没有启用的片源站，可在「免登片源」启用")
+            self._show_grid_items([], "没有启用的片源站，可在「免登片源」启用")
+            return
+        self._cancel_catalog_worker()
+        self._clear_pending_stream_updates()
+        self._req_gen += 1
+        gen = self._req_gen
+        self._streamed_count = 0
+        self._loading_more = False
+        self._has_more_pages = True
+        if hasattr(self, "_discover_scroll"):
+            self._discover_scroll.verticalScrollBar().setValue(0)
+        if hasattr(self, "_infinite_foot_lbl"):
+            self._infinite_foot_lbl.setText("正在加载片单…")
+        loading_msg = (
+            f"正在加载 {src.name} 的片单…"
+            if src.kind == "rrdynb_catalog"
+            else f"正在加载 {src.name}…"
+        )
+        self.catalog_status_lbl.setText(loading_msg)
+        self._show_skeletons(12)
+
+        proxy = self._proxy_addr()
+        cat = self._current_category
+        pg = self._current_page
+        all_srcs = list(self._sources)
+
+        def _work(stop):
+            try:
+                return fetch_playable_catalog_page(
+                    src,
+                    all_srcs,
+                    category=cat,
+                    page=pg,
+                    proxy=proxy,
+                    timeout=8.0,
+                    on_categories=lambda cs, g=gen: self._stream_cats_ready.emit(g, cs),
+                    on_item_resolved=lambda it, dn, tn, g=gen: self._stream_item_ready.emit(g, it, dn, tn),
+                    stop=stop,
+                )
+            except TypeError:
+                return fetch_playable_catalog_page(
+                    src,
+                    all_srcs,
+                    category=cat,
+                    page=pg,
+                    proxy=proxy,
+                    timeout=8.0,
+                    stop=stop,
+                )
+
+        w = FnWorker(_work)
+        self._catalog_worker = w
+        self._active_workers.append(w)
+
+        def _done(res, err, wk=w, g=gen, s_obj=src):
+            if wk is self._catalog_worker:
+                self._catalog_worker = None
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            if g != self._req_gen:
+                return
+            self._clear_pending_stream_updates()
+            if err or res is None:
+                msg = f"加载失败（{s_obj.name}）：{str(err)[:90]}"
+                self.catalog_status_lbl.setText(msg)
+                self._show_empty_state(msg + "。可刷新或切换片源站")
+                return
+            items, cats, _filtered = res
+            if cats:
+                self._render_categories(cats)
+            self.catalog_status_lbl.setText(f"共 {len(items)} 部可播")
+            self._show_grid_items(
+                items,
+                f"{s_obj.name} 本页暂无可播影片，可翻页、切换片源站或搜索片名",
+            )
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+
+    def _open_discover_more_menu(self) -> None:
+        menu = QMenu(self)
+        menu.addAction("刷新当前片单").triggered.connect(self._reload_catalog)
+        menu.addAction("高级：片源管理与测速").triggered.connect(lambda: self.set_section("cinema_sources"))
+        menu.addSeparator()
+        menu.addAction("诊断与清理影院缓存").triggered.connect(self.sources_panel._open_diagnostics)
+        menu.exec(self.more_discover_btn.mapToGlobal(QPoint(0, self.more_discover_btn.height())))
+
+    def _refresh_search_chips(self) -> None:
+        if not hasattr(self, "_search_chips_lay"):
+            return
+        self._clear_layout_widgets(self._search_chips_lay)
+        recent = self._store.list_recent_searches(limit=6)
+        if not recent:
+            if hasattr(self, "_search_chips_bar"):
+                self._search_chips_bar.hide()
+            return
+        if hasattr(self, "_search_chips_bar"):
+            self._search_chips_bar.show()
+        tag_lbl = QLabel("最近搜索：", self._search_chips_bar)
+        tag_lbl.setProperty("role", "muted")
+        self._search_chips_lay.addWidget(tag_lbl)
+        card_bg = studio_theme.token("card2")
+        hover_bg = studio_theme.token("hover")
+        border_col = studio_theme.token("border")
+        border_strong = studio_theme.token("border_strong")
+        muted_col = studio_theme.token("muted")
+        text_col = studio_theme.token("text")
+        chip_qss = (
+            f"QPushButton {{ padding: 2px 10px; border-radius: 13px; border: 1px solid {border_col}; "
+            f"background: {card_bg}; color: {muted_col}; font-size: 12px; }} "
+            f"QPushButton:hover {{ background: {hover_bg}; border-color: {border_strong}; color: {text_col}; }}"
+        )
+        for kw in recent:
+            b = QPushButton(kw, self._search_chips_bar)
+            b.setProperty("tier", "ghost")
+            b.setStyleSheet(chip_qss)
+            b.setFixedHeight(28)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, q=kw: self.search_keyword(q))
+            self._search_chips_lay.addWidget(b)
+        clr = QPushButton("清空", self._search_chips_bar)
+        clr.setProperty("tier", "ghost")
+        clr.setStyleSheet(chip_qss)
+        clr.setFixedHeight(28)
+        clr.setCursor(Qt.PointingHandCursor)
+        clr.clicked.connect(lambda: (self._store.clear_search_history(), self._refresh_search_chips()))
+        self._search_chips_lay.addWidget(clr)
+        self._search_chips_lay.addStretch(1)
+
+    def _clear_search(self) -> None:
+        self.search_edit.clear()
+        self.search_edit.setFocus()
+        if self._current_keyword:
+            self._current_keyword = ""
+            self._sync_discover_heading()
+            if hasattr(self, "_curated_sub_bar"):
+                self._curated_sub_bar.setVisible(self._is_curated_douban_active())
+            if self._current_vertical == "curated":
+                self._load_curated_vertical("curated")
+            else:
+                self._reload_catalog()
+
+    def _on_search_text_changed(self, text: str) -> None:
+        has_text = bool(text.strip())
+        self._clear_search_action.setVisible(has_text)
+        if is_direct_stream_url(text.strip()):
+            self.search_btn.setText("播放")
+            self.search_btn.setToolTip("播放视频直链（Enter）")
+        else:
+            self.search_btn.setText("搜索")
+            self.search_btn.setToolTip("搜索影片（Enter）")
+
+    def _on_search_submitted(self) -> None:
+        kw = self.search_edit.text().strip()
+        if not kw:
+            self._current_keyword = ""
+            self._sync_discover_heading()
+            if self._current_vertical == "curated":
+                self._load_curated_vertical("curated")
+            else:
+                self._reload_catalog()
+            return
+        if is_direct_stream_url(kw):
+            self._play_direct_url(kw)
+            return
+        try:
+            self._store.record_search(kw)
+            self._refresh_search_chips()
+        except Exception:
+            pass
+        self._cancel_catalog_worker()
+        self._clear_pending_stream_updates()
+        self._current_keyword = kw
+        self._sync_discover_heading()
+        self._loading_more = False
+        self._has_more_pages = False
+        if hasattr(self, "_discover_scroll"):
+            self._discover_scroll.verticalScrollBar().setValue(0)
+        if hasattr(self, "hero_banner"):
+            self.hero_banner.hide()
+        if hasattr(self, "_curated_sub_bar"):
+            self._curated_sub_bar.hide()
+        self._req_gen += 1
+        gen = self._req_gen
+        msg = f"正在搜索「{kw}」…"
+        self.catalog_status_lbl.setText(msg)
+        self._show_skeletons(10)
+        proxy = self._proxy_addr()
+        srcs = list(self._sources)
+        sel_site = self._active_source()
+
+        def _work(stop):
+            try:
+                return search_cinema_sources(
+                    srcs,
+                    kw,
+                    selected_site=sel_site,
+                    proxy=proxy,
+                    timeout=6.0,
+                    on_batch=lambda items_b, dn, tn, g=gen: self._search_batch_ready.emit(g, items_b, dn, tn),
+                    stop=stop,
+                )
+            except TypeError:
+                return search_cinema_sources(
+                    srcs,
+                    kw,
+                    selected_site=sel_site,
+                    proxy=proxy,
+                    timeout=6.0,
+                    stop=stop,
+                )
+
+        w = FnWorker(_work)
+        self._catalog_worker = w
+        self._active_workers.append(w)
+
+        def _done(res, err, wk=w, g=gen, q=kw):
+            if wk is self._catalog_worker:
+                self._catalog_worker = None
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            if g != self._req_gen:
+                return
+            self._clear_pending_stream_updates()
+            if err or res is None:
+                self.catalog_status_lbl.setText(f"搜索失败：{err}")
+                self._show_empty_state(f"搜索失败：{err}")
+                return
+            items, _statuses, _filtered = res
+            self.catalog_status_lbl.setText(f"「{q}」共 {len(items)} 部可播")
+            self._show_grid_items(
+                items,
+                f"未找到「{q}」的可播资源\n\n可换简短片名重试，或在「免登片源」添加接口。",
+            )
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+
+    # ------------------------------------------------------------------ Pooled Async Poster Loader (HiDPI Pre-Scale)
+    def _get_poster_session(self, proxy: str | None) -> requests.Session:
+        key = str(proxy or "")
+        lock = getattr(self, "_poster_sessions_lock", None)
+        if lock is not None:
+            with lock:
+                sess = self._poster_sessions.get(key)
+                if sess is not None:
+                    return sess
+                sess = self._build_poster_session(proxy)
+                self._poster_sessions[key] = sess
+                return sess
+        sess = self._poster_sessions.get(key)
+        if sess is None:
+            sess = self._build_poster_session(proxy)
+            self._poster_sessions[key] = sess
+        return sess
+
+    @staticmethod
+    def _build_poster_session(proxy: str | None) -> requests.Session:
+        sess = requests.Session()
+        sess.trust_env = False
+        sess.headers["User-Agent"] = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        )
+        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=24)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        if proxy:
+            sess.proxies = {"http": proxy, "https": proxy}
+        return sess
+
+    def _request_poster(self, url: str) -> None:
+        if self._shut or not url or url in self._poster_inflight or self._poster_cache.is_failed(url):
+            return
+        dpr = max(1.0, min(2.0, float(self.devicePixelRatioF() if hasattr(self, "devicePixelRatioF") else 1.0)))
+        if self._poster_cache.get(url, dpr=dpr) is not None:
+            return
+        self._poster_inflight.add(url)
+        proxy = self._proxy_addr()
+        tw = max(1, int(round(_POSTER_DRAW_W * dpr)))
+        th = max(1, int(round(_POSTER_DRAW_H * dpr)))
+
+        def _job():
+            load_disk = getattr(self._poster_cache, "load_disk_image", None)
+            if callable(load_disk):
+                try:
+                    cached_img = load_disk(url, dpr=dpr)
+                    if cached_img is not None and not cached_img.isNull():
+                        self._poster_ready.emit(url, cached_img, b"", dpr)
+                        return
+                except Exception:
+                    pass
+            try:
+                sess = self._get_poster_session(proxy)
+                r = sess.get(url, headers=_poster_request_headers(url), timeout=7.0, stream=True)
+                try:
+                    if r.status_code == 200:
+                        data = r.content[:2 * 1024 * 1024]
+                        img = QImage.fromData(data)
+                        if not img.isNull():
+                            cropped = _scale_crop_qimage(img, tw, th)
+                            save_disk = getattr(self._poster_cache, "save_disk_bytes", None)
+                            if callable(save_disk):
+                                try:
+                                    save_disk(url, data)
+                                    self._poster_ready.emit(url, cropped, b"", dpr)
+                                    return
+                                except Exception:
+                                    pass
+                            self._poster_ready.emit(url, cropped, data, dpr)
+                            return
+                finally:
+                    r.close()
+            except Exception:
+                pass
+            self._poster_ready.emit(url, QImage(), b"", dpr)
+
+        try:
+            self._poster_pool.submit(_job)
+        except Exception:
+            self._poster_inflight.discard(url)
+
+    def _on_poster_loaded(self, url: str, img: QImage, raw: bytes, dpr: float) -> None:
+        self._poster_inflight.discard(url)
+        if self._shut:
+            return
+        if not img.isNull():
+            put_image = getattr(self._poster_cache, "put_image", None)
+            if callable(put_image):
+                put_image(url, img, dpr=dpr, raw_bytes=raw or None)
+            else:
+                pix = QPixmap.fromImage(img)
+                pix.setDevicePixelRatio(max(1.0, min(2.0, float(dpr or 1.0))))
+                self._poster_cache.put(url, pix, raw_bytes=raw)
+            self._schedule_grid_repaint(poster_url=url)
+        else:
+            self._poster_cache.mark_failed(url)
+
+    # ------------------------------------------------------------------ Direct URL Quick Play & Item Detail
+    def _play_direct_url(self, raw: str) -> None:
+        if not is_direct_stream_url(raw):
+            self._flash_toast("请输入有效的 http(s):// .m3u8 或 .mp4 直链地址")
+            return
+        ep = PlayEpisode(name="直链播放", url=raw, index=0)
+        rt = PlayRoute(name="用户直链", source_id="direct", source_name="用户直链", episodes=(ep,))
+        title = raw.rsplit("/", 1)[-1].split("?", 1)[0] or "直链视频"
+        item = CinemaItem(
+            key=make_item_key(title, "", raw),
+            title=title,
+            source_id="direct",
+            source_name="用户直链",
+            routes=(rt,),
+        )
+        self.search_edit.clear()
+        self._claim_cinema_focus()
+        self.open_item(item, auto_play=True)
+
+    def _play_direct_input(self) -> None:
+        self._play_direct_url(self.search_edit.text().strip())
+
+    def _on_grid_clicked(self, index: QModelIndex) -> None:
+        it = self.grid_model.item_at(index.row())
+        if it is not None:
+            self.open_item(it, auto_play=True)
+
+    def open_item(
+        self,
+        item: CinemaItem,
+        *,
+        auto_play: bool = True,
+        resume_entry: WatchHistoryEntry | None = None,
+        hydrate_routes_bg: bool = False,
+    ) -> None:
+        self._flush_pending_prefs()
+        self._play_gen += 1
+        self._cancel_playback_workers()
+        self._cur_item = item
+        self._cur_route_idx = 0
+        self._cur_ep_idx = 0
+        self._ep_reversed = False
+        self._ep_chunk_idx = 0
+        self._ep_filter_text = ""
+        self.ep_sort_btn.setText("正序")
+        self.ep_filter_edit.blockSignals(True)
+        self.ep_filter_edit.clear()
+        self.ep_filter_edit.blockSignals(False)
+        self._failed_route_indices.clear()
+        self._auto_failover_cross_matched = False
+        self._last_ep_pos_ms = 0
+        self._last_ep_pos_key = ("", -1)
+        self.set_section("cinema_watch")
+        self._store.clear_update_flag(item.key)
+        self.watchlist_badge_changed.emit(self._store.count_updates())
+        self._render_watch_meta(item)
+
+        # Load per-series (or global) playback preferences (skip intro/outro, speed, aspect)
+        try:
+            self.player.apply_series_prefs(self._store.get_series_prefs(item.key))
+        except Exception:
+            pass
+
+        if item.playable:
+            self._populate_routes(item, auto_play=auto_play, resume_entry=resume_entry)
+            if item.source_id == "rrdynb_catalog" and item.detail_url and not item.download_links:
+                self._enrich_catalog_detail_async(item)
+            if hydrate_routes_bg:
+                self._hydrate_full_routes_async(item)
+            return
+
+        src = next((s for s in self._sources if s.id == item.source_id), None)
+        self.meta_lbl.setText(f"正在加载《{item.title}》详情与免登录播放线路…")
+        proxy = self._proxy_addr()
+        all_srcs = list(self._sources)
+        pgen = self._play_gen
+
+        def _work(stop):
+            detailed = fetch_cinema_detail(src, item, proxy=proxy, timeout=10.0, stop=stop) if src is not None else item
+            if not detailed.playable:
+                matched = match_playable_routes(all_srcs, detailed.title, year=detailed.year, proxy=proxy, timeout=8.0, stop=stop)
+                if matched:
+                    detailed = replace(detailed, routes=matched)
+            return detailed
+
+        w = FnWorker(_work)
+        self._active_workers.append(w)
+        self._playback_workers.append(w)
+
+        def _done(res, err, wk=w, orig_key=item.key, g=pgen):
+            if wk in self._playback_workers:
+                self._playback_workers.remove(wk)
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            if not self._can_auto_play_watch(g, orig_key):
+                return
+            if err or res is None:
+                self.meta_lbl.setText(f"详情加载失败：{err}")
+                return
+            self._cur_item = res
+            self._render_watch_meta(res)
+            self._populate_routes(res, auto_play=auto_play, resume_entry=resume_entry)
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+
+    def _hydrate_full_routes_async(self, item: CinemaItem) -> None:
+        """Background full-route hydration after instant history resume (never interrupts current playback)."""
+        pgen = self._play_gen
+        if not self._can_auto_play_watch(pgen, item.key):
+            return
+        proxy = self._proxy_addr()
+        srcs = list(self._sources)
+        w = FnWorker(lambda stop: match_playable_routes(srcs, item.title, year=item.year, proxy=proxy, timeout=7.0, stop=stop))
+        self._active_workers.append(w)
+        self._playback_workers.append(w)
+
+        def _done(res, err, wk=w, orig_key=item.key, g=pgen):
+            if wk in self._playback_workers:
+                self._playback_workers.remove(wk)
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            if err or not res or not self._can_auto_play_watch(g, orig_key):
+                return
+            self._merge_extra_routes_preserving_playback(res, announce=False, play_gen=g)
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+
+    def _enrich_catalog_detail_async(self, item: CinemaItem) -> None:
+        pgen = self._play_gen
+        src = next((s for s in self._sources if s.id == item.source_id), None)
+        if src is None or not self._can_auto_play_watch(pgen, item.key):
+            return
+        proxy = self._proxy_addr()
+        w = FnWorker(lambda stop: fetch_cinema_detail(src, item, proxy=proxy, timeout=8.0, stop=stop))
+        self._active_workers.append(w)
+        self._playback_workers.append(w)
+
+        def _done(res, err, wk=w, orig_key=item.key, g=pgen):
+            if wk in self._playback_workers:
+                self._playback_workers.remove(wk)
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            if err or res is None or not self._can_auto_play_watch(g, orig_key):
+                return
+            self._cur_item = replace(
+                self._cur_item,
+                summary=res.summary or self._cur_item.summary,
+                download_links=res.download_links or self._cur_item.download_links,
+            )
+            self._render_watch_meta(self._cur_item)
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+
+    def _on_player_prefs_changed(self, prefs: dict) -> None:
+        if getattr(self, "_shut", False):
+            return
+        key = self._cur_item.key if self._cur_item is not None else "_global_"
+        self._pending_prefs = (key, dict(prefs or {}))
+        self._prefs_save_timer.start()
+
+    def _flush_pending_prefs(self) -> None:
+        tmr = getattr(self, "_prefs_save_timer", None)
+        if tmr is not None and tmr.isActive():
+            tmr.stop()
+        pending, self._pending_prefs = getattr(self, "_pending_prefs", None), None
+        if pending is None:
+            return
+        key, prefs = pending
+        try:
+            self._store.save_series_prefs(
+                key,
+                skip_intro_sec=int(prefs.get("skip_intro_sec", 0)),
+                skip_outro_sec=int(prefs.get("skip_outro_sec", 0)),
+                playback_rate=float(prefs.get("playback_rate", 1.0)),
+                aspect_mode=str(prefs.get("aspect_mode", "fit")),
+                volume=int(prefs.get("volume", 85)),
+                muted=bool(prefs.get("muted", False)),
+            )
+            self._store.save_series_prefs(
+                "_global_",
+                playback_rate=float(prefs.get("playback_rate", 1.0)),
+                aspect_mode=str(prefs.get("aspect_mode", "fit")),
+                volume=int(prefs.get("volume", 85)),
+                muted=bool(prefs.get("muted", False)),
+            )
+        except Exception:
+            pass
+
+    def _format_route_label(self, rt: PlayRoute) -> str:
+        # Clean consumer-friendly label without raw internal codec/m3u8 suffixes
+        clean_name = (rt.source_name or rt.name).split("（")[0].strip()
+        if not clean_name:
+            clean_name = rt.name
+        bits = [clean_name]
+        if rt.quality:
+            bits.append(rt.quality)
+        return f"{' · '.join(bits)}（{len(rt.episodes)} 集）"
+
+    def _local_cache_path(self, item: CinemaItem, ep: PlayEpisode) -> Path:
+        from ...core.live_ffmpeg_bridge import make_cinema_cache_path
+
+        out_dir = ""
+        if self._host is not None and hasattr(self._host, "s"):
+            out_dir = str(getattr(self._host.s, "out_dir", "") or "")
+        return make_cinema_cache_path(out_dir, item.title, ep.name)
+
+    def _has_local_cache(self, item: CinemaItem, ep: PlayEpisode) -> Path | None:
+        fp = self._local_cache_path(item, ep)
+        try:
+            if fp.is_file() and fp.stat().st_size > 256 * 1024:
+                return fp
+        except OSError:
+            pass
+        return None
+
+    def _cache_current_episode_local(self) -> None:
+        item = self._cur_item
+        ep = self._current_episode_obj()
+        if item is None or ep is None or not ep.url:
+            self._flash_toast("选择剧集后可缓存")
+            return
+        existing = self._has_local_cache(item, ep)
+        if existing is not None:
+            self._flash_toast(f"本集已在本地缓存：{existing.name}")
+            return
+        out_path = self._local_cache_path(item, ep)
+        self.local_cache_btn.setEnabled(False)
+        self.local_cache_btn.setText("缓存中…")
+        self._flash_toast(f"正在缓存《{item.title} · {ep.name}》…")
+        stream_url = self.player._cur_proxy_url or ep.url
+
+        def _work(_stop):
+            from ...core.live_ffmpeg_bridge import LiveMP4Recorder
+
+            rec = LiveMP4Recorder(stream_url, out_path)
+            rec.start()
+            return rec.wait_finished(timeout=600)
+
+        w = FnWorker(_work, abandon=True)
+        self._active_workers.append(w)
+
+        def _done(res, err, wk=w, key=item.key):
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            self.local_cache_btn.setEnabled(True)
+            self.local_cache_btn.setText("缓存本集")
+            if err or not res:
+                self._flash_toast(f"本地缓存失败：{err or '未知错误'}")
+                return
+            path, size, _dur = res
+            if size > 0:
+                self._flash_toast(f"已缓存到本地（{size / (1024 * 1024):.1f} MB）：{path.name}")
+                if self._cur_item is not None and self._cur_item.key == key and 0 <= self._cur_route_idx < len(self._cur_item.routes):
+                    self._render_episode_buttons(self._cur_item.routes[self._cur_route_idx], active_idx=self._cur_ep_idx)
+            else:
+                self._flash_toast("本地缓存未生成有效文件，请重试")
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+
+    def _render_watch_meta(self, item: CinemaItem) -> None:
+        self.watch_title_lbl.setText(item.title)
+        bits = [b for b in (item.year, item.area, item.category, item.remarks) if b]
+        lines = [" · ".join(bits) if bits else item.source_name]
+        if item.director:
+            lines.append(f"导演：{item.director}")
+        if item.actor:
+            lines.append(f"主演：{item.actor[:80]}")
+        self.meta_lbl.setText("\n".join(lines))
+        self.summary_box.setPlainText(item.summary or "（暂无简介）")
+        in_wl = self._store.is_in_watchlist(item.key)
+        self.watchlist_btn.setText("已在追剧单" if in_wl else "加入追剧单")
+        self.send_pan_btn.setVisible(bool(item.download_links))
+        if item.download_links:
+            self.send_pan_btn.setText(f"网盘原盘下载 ({len(item.download_links)})")
+        # Apply per-series remembered skip intro/outro & playback rate
+        try:
+            prefs = self._store.get_series_prefs(item.key)
+            if prefs and hasattr(self.player, "apply_prefs"):
+                self.player.apply_prefs(prefs)
+        except Exception:
+            pass
+        self._enrich_watch_meta_async(item)
+
+    def _enrich_watch_meta_async(self, item: CinemaItem) -> None:
+        import os
+        from ...core.cinema_metadata import fetch_open_cinema_metadata, normalize_meta_title
+
+        title_key = normalize_meta_title(item.title)
+        if not title_key or item.source_id == "direct":
+            return
+        pgen = self._play_gen
+
+        def _apply_meta(meta: dict, g: int = pgen) -> None:
+            if not self._can_auto_play_watch(g, item.key):
+                return
+            rating = str(meta.get("rating") or "").strip()
+            summary = str(meta.get("summary") or "").strip()
+            if rating and f"★ {rating}" not in self.meta_lbl.text():
+                self.meta_lbl.setText(f"★ {rating}  ·  {self.meta_lbl.text()}")
+            if summary and (not item.summary or self.summary_box.toPlainText().strip() == "（暂无简介）"):
+                self.summary_box.setPlainText(summary)
+
+        cached = self._store.get_cached_metadata(title_key)
+        if cached is not None:
+            _apply_meta(cached)
+            return
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        proxy = self._proxy_addr()
+        w = FnWorker(
+            lambda _stop: fetch_open_cinema_metadata(item.title, year=item.year, proxy=proxy, timeout=3.5),
+            abandon=True,
+        )
+        self._active_workers.append(w)
+        self._playback_workers.append(w)
+
+        def _done(res, err, wk=w, g=pgen):
+            if wk in self._playback_workers:
+                self._playback_workers.remove(wk)
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            if err or res is None or getattr(self, "_shut", False):
+                return
+            try:
+                self._store.save_cached_metadata(
+                    title_key,
+                    rating=res.rating,
+                    poster_url=res.poster_url,
+                    summary=res.summary,
+                    director=res.director,
+                    actor=res.actor,
+                )
+            except Exception:
+                pass
+            _apply_meta(
+                {
+                    "rating": res.rating,
+                    "summary": res.summary,
+                },
+                g=g,
+            )
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+
+    def _populate_routes(
+        self,
+        item: CinemaItem,
+        *,
+        auto_play: bool = True,
+        resume_entry: WatchHistoryEntry | None = None,
+    ) -> None:
+        self.route_combo.blockSignals(True)
+        self.route_combo.clear()
+        for rt in item.routes:
+            self.route_combo.addItem(self._format_route_label(rt))
+        self.route_combo.blockSignals(False)
+
+        if not item.playable:
+            self._clear_episodes()
+            self.ep_hint_lbl.setText("暂无可播线路")
+            self.player.show_friendly_error(
+                f"暂未匹配到《{item.title}》的免登直连线路",
+                "内置片源均不可用，可全源换词检索或搜索 4K 网盘原盘",
+                no_routes=True,
+            )
+            self._flash_toast(f"《{item.title}》暂无直连线路，可尝试「全源换词检索」或「搜 4K 网盘原盘」")
+            return
+
+        hist = resume_entry or self._store.get_progress(item.key)
+        r_idx = 0
+        e_idx = 0
+        resume_ms = 0
+        if hist is not None:
+            for idx, rt in enumerate(item.routes):
+                if rt.name == hist.route_name:
+                    r_idx = idx
+                    break
+            eps = item.routes[r_idx].episodes
+            if 0 <= hist.episode_index < len(eps):
+                e_idx = hist.episode_index
+                resume_ms = hist.position_ms
+            elif hist.episode_name:
+                e_idx = match_episode_index(eps, PlayEpisode(hist.episode_name, hist.episode_url, hist.episode_index), 0)
+                resume_ms = hist.position_ms
+            # Smart >95% watched auto-advance: if previous episode was finished, start next episode from 00:00!
+            if hist.duration_ms > 60_000 and resume_ms >= int(hist.duration_ms * 0.95) and e_idx + 1 < len(eps):
+                e_idx += 1
+                resume_ms = 0
+                self._flash_toast(f"上一集已看完，自动从下一集「{eps[e_idx].name}」起播")
+
+        self._cur_route_idx = r_idx
+        self._cur_ep_idx = e_idx
+        self._ep_chunk_idx = e_idx // _EP_CHUNK_SIZE
+        self.route_combo.blockSignals(True)
+        self.route_combo.setCurrentIndex(r_idx)
+        self.route_combo.blockSignals(False)
+        self._render_episode_buttons(item.routes[r_idx], active_idx=e_idx)
+        pgen = self._play_gen
+        if auto_play and item.routes[r_idx].episodes and self._can_auto_play_watch(pgen, item.key):
+            self._start_episode(r_idx, e_idx, resume_ms=resume_ms, preflight=True)
+            # Silently populate additional backup 1080P routes in background when <3 routes exist
+            if len(item.routes) < 3 and item.source_id != "direct":
+                self._cross_match_current(silent=True)
+
+    def _clear_layout_widgets(self, layout) -> None:
+        while layout.count():
+            it = layout.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _clear_episodes(self) -> None:
+        self._clear_layout_widgets(self._ep_flow)
+        self._clear_layout_widgets(self._ep_chunk_flow)
+        self._ep_chunk_bar.hide()
+        self.ep_filter_edit.hide()
+
+    def _toggle_ep_order(self) -> None:
+        self._ep_reversed = not self._ep_reversed
+        self.ep_sort_btn.setText("倒序" if self._ep_reversed else "正序")
+        if self._cur_item and 0 <= self._cur_route_idx < len(self._cur_item.routes):
+            self._render_episode_buttons(self._cur_item.routes[self._cur_route_idx], active_idx=self._cur_ep_idx)
+
+    def _on_ep_filter_changed(self, text: str) -> None:
+        self._ep_filter_text = text.strip().lower()
+        if self._cur_item and 0 <= self._cur_route_idx < len(self._cur_item.routes):
+            self._render_episode_buttons(self._cur_item.routes[self._cur_route_idx], active_idx=self._cur_ep_idx)
+
+    def _select_ep_chunk(self, chunk_idx: int) -> None:
+        self._ep_chunk_idx = max(0, int(chunk_idx))
+        if self._cur_item and 0 <= self._cur_route_idx < len(self._cur_item.routes):
+            self._render_episode_buttons(self._cur_item.routes[self._cur_route_idx], active_idx=self._cur_ep_idx)
+
+    def _render_episode_buttons(self, route: PlayRoute, *, active_idx: int) -> None:
+        self._clear_layout_widgets(self._ep_flow)
+        self._clear_layout_widgets(self._ep_chunk_flow)
+        total = len(route.episodes)
+        self.ep_hint_lbl.setText(f"选集（共 {total} 集）")
+        self.ep_filter_edit.setVisible(total > 20)
+
+        ordered = list(enumerate(route.episodes))
+        if self._ep_reversed:
+            ordered.reverse()
+
+        flt = self._ep_filter_text
+        if flt:
+            ordered = [(i, ep) for i, ep in ordered if flt in ep.name.lower() or flt == str(i + 1)]
+            self._ep_chunk_bar.hide()
+            visible_pairs = ordered[:120]
+        elif len(ordered) > _EP_CHUNK_SIZE:
+            n_chunks = (len(ordered) + _EP_CHUNK_SIZE - 1) // _EP_CHUNK_SIZE
+            self._ep_chunk_idx = max(0, min(n_chunks - 1, self._ep_chunk_idx))
+            for ci in range(n_chunks):
+                s0 = ci * _EP_CHUNK_SIZE + 1
+                s1 = min(len(ordered), (ci + 1) * _EP_CHUNK_SIZE)
+                cb = QPushButton(f"{s0}-{s1}", self._ep_chunk_bar)
+                cb.setProperty("pill", True)
+                cb.setCheckable(True)
+                cb.setChecked(ci == self._ep_chunk_idx)
+                cb.setFixedHeight(24)
+                cb.setCursor(Qt.PointingHandCursor)
+                cb.clicked.connect(lambda _c=False, c_i=ci: self._select_ep_chunk(c_i))
+                self._ep_chunk_flow.addWidget(cb)
+                cb.show()
+            self._ep_chunk_bar.show()
+            start = self._ep_chunk_idx * _EP_CHUNK_SIZE
+            visible_pairs = ordered[start : start + _EP_CHUNK_SIZE]
+        else:
+            self._ep_chunk_bar.hide()
+            visible_pairs = ordered
+
+        for idx, ep in visible_pairs:
+            cached_fp = self._has_local_cache(self._cur_item, ep) if self._cur_item is not None else None
+            label = ("✓ " if cached_fp is not None else "") + ep.name[:11]
+            btn = QPushButton(label, self._ep_holder)
+            btn.setProperty("tier", "primary" if idx == active_idx else "ghost")
+            btn.setProperty("pill", True)
+            btn.setMinimumWidth(68)
+            btn.setFixedHeight(30)
+            btn.setCursor(Qt.PointingHandCursor)
+            if len(ep.name) > 12:
+                btn.setToolTip(ep.name)
+            btn.clicked.connect(lambda _c=False, ei=idx: self._start_episode(self._cur_route_idx, ei, resume_ms=0))
+            self._ep_flow.addWidget(btn)
+            btn.show()
+
+    def _start_episode(self, route_idx: int, ep_idx: int, *, resume_ms: int = 0, preflight: bool = False) -> None:
+        item = self._cur_item
+        if (
+            getattr(self, "_shut", False)
+            or (self._current_section != "cinema_watch" and not self._is_pip_active())
+            or item is None
+            or not (0 <= route_idx < len(item.routes))
+        ):
+            return
+        route = item.routes[route_idx]
+        if not (0 <= ep_idx < len(route.episodes)):
+            return
+        self._play_gen += 1
+        pgen = self._play_gen
+        self._cur_route_idx = route_idx
+        self._cur_ep_idx = ep_idx
+        self._last_ep_pos_key = (item.key, ep_idx)
+        self._last_ep_pos_ms = max(0, int(resume_ms or 0))
+        if not self._ep_reversed and len(route.episodes) > _EP_CHUNK_SIZE:
+            self._ep_chunk_idx = ep_idx // _EP_CHUNK_SIZE
+        self.route_combo.blockSignals(True)
+        self.route_combo.setCurrentIndex(route_idx)
+        self.route_combo.blockSignals(False)
+        self._render_episode_buttons(route, active_idx=ep_idx)
+        ep = route.episodes[ep_idx]
+        cached_fp = self._has_local_cache(item, ep)
+        if cached_fp is not None:
+            local_ep = replace(ep, url=cached_fp.as_uri())
+            self._claim_cinema_focus()
+            self.player.play_episode(item, route, local_ep, resume_ms=resume_ms)
+            self._register_cinema_media_actions()
+            self._hook_player_media_state()
+            self.player.show_osd("正在播放本地缓存")
+            return
+        src = next((s for s in self._sources if s.id == route.source_id), None)
+        hdrs = dict(src.headers) if src is not None and src.headers else None
+
+        if not preflight or len(item.routes) <= 1:
+            self._claim_cinema_focus()
+            self.player.play_episode(item, route, ep, resume_ms=resume_ms, headers=hdrs)
+            self._register_cinema_media_actions()
+            self._hook_player_media_state()
+            return
+
+        # Pre-flight 3-hop probe guarded by monotonic _play_gen so fast episode switching never races!
+        proxy = self._proxy_addr()
+        w = FnWorker(lambda _stop: verify_stream_url(ep.url, headers=hdrs, proxy=proxy, timeout=3.5))
+        self._active_workers.append(w)
+        self._playback_workers.append(w)
+
+        def _done(ok, _err, wk=w, r_i=route_idx, e_i=ep_idx, rms=resume_ms, key=item.key, g=pgen):
+            if wk in self._playback_workers:
+                self._playback_workers.remove(wk)
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            if not self._can_auto_play_watch(g, key):
+                return
+            if not (0 <= r_i < len(self._cur_item.routes)) or not (0 <= e_i < len(self._cur_item.routes[r_i].episodes)):
+                return
+            if ok:
+                self._claim_cinema_focus()
+                self.player.play_episode(
+                    self._cur_item,
+                    self._cur_item.routes[r_i],
+                    self._cur_item.routes[r_i].episodes[e_i],
+                    resume_ms=rms,
+                    headers=hdrs,
+                )
+                self._register_cinema_media_actions()
+                self._hook_player_media_state()
+            else:
+                self._on_player_failover("预检未通过", keep_ms=rms, silent=True)
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+
+    def _current_episode_obj(self) -> PlayEpisode | None:
+        if self._cur_item is None or not (0 <= self._cur_route_idx < len(self._cur_item.routes)):
+            return None
+        eps = self._cur_item.routes[self._cur_route_idx].episodes
+        if 0 <= self._cur_ep_idx < len(eps):
+            return eps[self._cur_ep_idx]
+        return None
+
+    def _on_auto_next_pill_toggled(self, checked: bool) -> None:
+        if hasattr(self, "player"):
+            self.player.set_auto_next(bool(checked), announce=True)
+
+    def _sync_auto_next_pill(self, enabled: bool) -> None:
+        if hasattr(self, "auto_next_btn"):
+            self.auto_next_btn.blockSignals(True)
+            self.auto_next_btn.setChecked(bool(enabled))
+            self.auto_next_btn.blockSignals(False)
+
+    def _search_alt_keyword_current(self) -> None:
+        if self._cur_item is None or not self._cur_item.title:
+            self.set_section("cinema_discover")
+            return
+        raw_title = self._cur_item.title.strip()
+        queries = extract_search_queries(raw_title)
+        short_kw = queries[-1] if queries else clean_cinema_title(raw_title)
+        if not short_kw:
+            short_kw = raw_title
+        self.search_keyword(short_kw)
+
+    def _effective_failover_resume_ms(self, keep_ms: int | None = None) -> int:
+        candidates = [0]
+        if keep_ms is not None:
+            candidates.append(max(0, int(keep_ms)))
+        if hasattr(self, "player") and self.player is not None:
+            try:
+                candidates.append(max(0, int(self.player.current_position_ms() or 0)))
+            except Exception:
+                pass
+            cur_ep = self._current_episode_obj()
+            player_ep = getattr(self.player, "_cur_episode", None)
+            if player_ep is cur_ep or (
+                cur_ep is not None and getattr(player_ep, "index", None) == cur_ep.index
+            ):
+                for attr in ("_last_valid_pos_ms", "_pending_seek_ms"):
+                    try:
+                        candidates.append(max(0, int(getattr(self.player, attr, 0) or 0)))
+                    except Exception:
+                        pass
+        if (
+            self._cur_item is not None
+            and self._last_ep_pos_key == (self._cur_item.key, self._cur_ep_idx)
+        ):
+            candidates.append(max(0, int(self._last_ep_pos_ms or 0)))
+        return max(candidates)
+
+    def _on_player_failover(self, reason: str, *, keep_ms: int | None = None, silent: bool = False) -> None:
+        """Automatically fail over to the next healthy route with semantic episode alignment."""
+        if not self._can_auto_play_watch(self._play_gen):
+            return
+        item = self._cur_item
+        if item is None or not item.routes:
+            return
+        cur_ep = self._current_episode_obj()
+        pos = self._effective_failover_resume_ms(keep_ms)
+        self._failed_route_indices.add(self._cur_route_idx)
+        next_idx = next((i for i in range(len(item.routes)) if i not in self._failed_route_indices), None)
+        if next_idx is None:
+            if (
+                len(item.routes) <= 1
+                and item.source_id != "direct"
+                and not self._auto_failover_cross_matched
+            ):
+                self._auto_failover_cross_matched = True
+                self._flash_toast("播放失败，正在搜索备用线路…")
+                self.player.show_osd("正在自动跨源匹配备用线路…", duration_ms=2000)
+                self._cross_match_current(
+                    silent=False,
+                    auto_play_new=True,
+                    resume_ms=pos,
+                    fallback_ep=cur_ep,
+                )
+                return
+            self._flash_toast("线路均不可用，可换源重搜或用外置播放器")
+            self.player.show_friendly_error(
+                "当前影片线路暂时拥堵或已失效",
+                "可换源重搜或用外置播放器",
+            )
+            return
+        target_ep = match_episode_index(item.routes[next_idx].episodes, cur_ep, fallback_idx=self._cur_ep_idx)
+        if not silent:
+            self._flash_toast(f"已自动切换至备用线路：{item.routes[next_idx].name}")
+            self.player.show_osd(f"切线：{item.routes[next_idx].name}")
+        self._start_episode(next_idx, target_ep, resume_ms=pos, preflight=False)
+
+    def _on_route_changed(self, new_idx: int) -> None:
+        item = self._cur_item
+        if item is None or not (0 <= new_idx < len(item.routes)) or new_idx == self._cur_route_idx:
+            return
+        cur_ep = self._current_episode_obj()
+        keep_ms = self._effective_failover_resume_ms()
+        target_ep = match_episode_index(item.routes[new_idx].episodes, cur_ep, fallback_idx=self._cur_ep_idx)
+        self._failed_route_indices.discard(new_idx)
+        self._start_episode(new_idx, target_ep, resume_ms=keep_ms, preflight=False)
+        self._flash_toast(f"已切换线路：{item.routes[new_idx].name}（保持进度）")
+        self.player.show_osd(f"线路：{item.routes[new_idx].name}")
+
+    def _play_prev_episode(self) -> None:
+        item = self._cur_item
+        if item is None or not (0 <= self._cur_route_idx < len(item.routes)):
+            return
+        route = item.routes[self._cur_route_idx]
+        prv = self._cur_ep_idx - 1
+        if prv >= 0:
+            self._start_episode(self._cur_route_idx, prv, resume_ms=0)
+            self._flash_toast(f"切换到上一集：{route.episodes[prv].name}")
+            self.player.show_osd(f"上一集：{route.episodes[prv].name}")
+        else:
+            self.player.show_osd("已是第一集")
+
+    def _on_prewarm_next_requested(self) -> None:
+        """Background-prewarm next episode 45s before end of current episode for 0s black-screen autoplay."""
+        if not self._can_auto_play_watch(self._play_gen):
+            return
+        item = self._cur_item
+        if item is None or not (0 <= self._cur_route_idx < len(item.routes)):
+            return
+        route = item.routes[self._cur_route_idx]
+        nxt = self._cur_ep_idx + 1
+        if nxt >= len(route.episodes):
+            return
+        next_ep = route.episodes[nxt]
+        src = next((s for s in self._sources if s.id == route.source_id), None)
+        hdrs = dict(src.headers) if src is not None and src.headers else None
+        self.player.prewarm_next_episode(next_ep.url, headers=hdrs)
+        self.player.show_next_episode_banner(next_ep.name)
+
+    def _batch_download_episodes(self) -> None:
+        """Push remaining episodes (from current episode onward, up to 12) to COZONE download queue."""
+        item = self._cur_item
+        if item is None or not (0 <= self._cur_route_idx < len(item.routes)):
+            self._flash_toast("当前没有可离线缓存的线路")
+            return
+        eps = item.routes[self._cur_route_idx].episodes
+        if not eps:
+            return
+        batch = eps[self._cur_ep_idx : self._cur_ep_idx + 12]
+        urls = [ep.url for ep in batch if ep.url]
+        if urls:
+            self._flash_toast(f"已加入下载：{len(urls)} 集（从 {batch[0].name} 起）")
+            self.download_links_requested.emit("\n".join(urls))
+
+    def _play_next_episode(self) -> None:
+        if not self._can_auto_play_watch(self._play_gen):
+            return
+        item = self._cur_item
+        if item is None or not (0 <= self._cur_route_idx < len(item.routes)):
+            return
+        route = item.routes[self._cur_route_idx]
+        nxt = self._cur_ep_idx + 1
+        if nxt < len(route.episodes):
+            self._start_episode(self._cur_route_idx, nxt, resume_ms=0)
+            self._flash_toast(f"自动连播下一集：{route.episodes[nxt].name}")
+            self.player.show_osd(f"下一集：{route.episodes[nxt].name}")
+        else:
+            self.player.show_osd("已是最后一集")
+
+    def _merge_extra_routes_preserving_playback(
+        self,
+        new_routes: tuple[PlayRoute, ...],
+        *,
+        announce: bool = True,
+        play_gen: int | None = None,
+        preserve_failed: bool = False,
+    ) -> int:
+        """Incrementally append newly matched routes without resetting the active playing route/episode."""
+        if self._cur_item is None or getattr(self, "_shut", False):
+            return 0
+        if play_gen is not None and play_gen != self._play_gen:
+            return 0
+        old_routes = self._cur_item.routes
+        seen = {ep.url for r in old_routes for ep in r.episodes}
+        extra = tuple(r for r in new_routes if any(ep.url not in seen for ep in r.episodes))
+        if not extra:
+            if announce:
+                self._flash_toast("当前已包含全部可用线路")
+            return 0
+        merged_routes = old_routes + extra
+        if preserve_failed and self._failed_route_indices:
+            failed_keys = {
+                (old_routes[i].source_id, old_routes[i].name)
+                for i in self._failed_route_indices
+                if 0 <= i < len(old_routes)
+            }
+            self._failed_route_indices = {
+                i
+                for i, rt in enumerate(merged_routes)
+                if i < len(old_routes)
+                and (i in self._failed_route_indices or (rt.source_id, rt.name) in failed_keys)
+            }
+        else:
+            self._failed_route_indices.clear()
+        self._cur_item = replace(self._cur_item, routes=merged_routes)
+        self.route_combo.blockSignals(True)
+        for rt in extra:
+            self.route_combo.addItem(self._format_route_label(rt))
+        self.route_combo.setCurrentIndex(self._cur_route_idx)
+        self.route_combo.blockSignals(False)
+        if (
+            not self.player.is_playing()
+            and len(self._cur_item.routes) == len(extra)
+            and self._can_auto_play_watch(self._play_gen if play_gen is None else play_gen, self._cur_item.key)
+        ):
+            self._populate_routes(self._cur_item, auto_play=True)
+        elif announce:
+            self._flash_toast(f"已补充 {len(extra)} 条免登录播放线路（不中断当前播放）")
+        return len(extra)
+
+    def _cross_match_current(
+        self,
+        *,
+        silent: bool = False,
+        auto_play_new: bool = False,
+        resume_ms: int = 0,
+        fallback_ep: PlayEpisode | None = None,
+    ) -> None:
+        item = self._cur_item
+        pgen = self._play_gen
+        if item is None or not self._can_auto_play_watch(pgen, item.key):
+            return
+        if not silent and not auto_play_new:
+            self._flash_toast(f"正在为《{item.title}》搜索更多高清备用线路…")
+        proxy = self._proxy_addr()
+        srcs = list(self._sources)
+
+        w = FnWorker(lambda stop: match_playable_routes(srcs, item.title, year=item.year, proxy=proxy, timeout=8.0, stop=stop))
+        self._active_workers.append(w)
+        self._playback_workers.append(w)
+
+        def _done(
+            res,
+            err,
+            wk=w,
+            orig_key=item.key,
+            is_silent=silent,
+            do_play=auto_play_new,
+            pos_ms=resume_ms,
+            fb_ep=fallback_ep,
+            g=pgen,
+        ):
+            if wk in self._playback_workers:
+                self._playback_workers.remove(wk)
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            if not self._can_auto_play_watch(g, orig_key):
+                return
+            if err or not res:
+                if do_play:
+                    self._flash_toast("线路均不可用，可换源重搜或用外置播放器")
+                    self.player.show_friendly_error(
+                        "当前影片线路暂时拥堵或已失效",
+                        "未找到备用线路，可换源重搜或用外置播放器",
+                    )
+                elif not is_silent:
+                    self._flash_toast("暂未发现更多额外线路")
+                return
+            old_len = len(self._cur_item.routes)
+            added = self._merge_extra_routes_preserving_playback(
+                res,
+                announce=not is_silent and not do_play,
+                play_gen=g,
+                preserve_failed=bool(do_play or is_silent),
+            )
+            if do_play:
+                if not self._can_auto_play_watch(g, orig_key):
+                    return
+                if added > 0 and old_len < len(self._cur_item.routes):
+                    target_ep = match_episode_index(
+                        self._cur_item.routes[old_len].episodes,
+                        fb_ep or self._current_episode_obj(),
+                        fallback_idx=self._cur_ep_idx,
+                    )
+                    self._flash_toast(f"已自动跨源切换至备用线路：{self._cur_item.routes[old_len].name}")
+                    self.player.show_osd(f"跨源切线：{self._cur_item.routes[old_len].name}")
+                    self._start_episode(old_len, target_ep, resume_ms=pos_ms, preflight=False)
+                else:
+                    self._flash_toast("线路均不可用，可换源重搜或用外置播放器")
+                    self.player.show_friendly_error(
+                        "当前影片线路暂时拥堵或已失效",
+                        "未找到新线路，可换源重搜或用外置播放器",
+                    )
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+
+    # ------------------------------------------------------------------ Continue Watching, Watchlist & History
+    def _make_thumb_label(self, poster_url: str, parent: QWidget, w: int = 44, h: int = 60) -> QLabel:
+        lbl = QLabel(parent)
+        lbl.setFixedSize(w, h)
+        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setStyleSheet(
+            f"background: {studio_theme.token('card2')}; color: {studio_theme.token('muted')}; border-radius: 6px;"
+        )
+        pix = self._poster_cache.get(poster_url) if poster_url else None
+        if pix is not None and not pix.isNull():
+            lbl.setPixmap(pix.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+        else:
+            lbl.setText("影")
+            if poster_url:
+                self._request_poster(poster_url)
+        return lbl
+
+    def _refresh_continue_bar(self) -> None:
+        if not hasattr(self, "_continue_cards_lay"):
+            return
+        self._clear_layout_widgets(self._continue_cards_lay)
+        hist = self._store.list_history(limit=4)
+        if not hist:
+            self._continue_bar.hide()
+            return
+        card_bg = studio_theme.token("card")
+        card_hover = studio_theme.token("hover")
+        card_border = studio_theme.token("border")
+        card_border_strong = studio_theme.token("border_strong")
+        txt_col = studio_theme.token("text")
+        muted_col = studio_theme.token("muted")
+        accent_col = studio_theme.token("accent")
+        card_qss = (
+            f"QFrame#cinemaContinueCard {{ background: {card_bg}; border: 1px solid {card_border}; border-radius: 8px; }}"
+            f"QFrame#cinemaContinueCard:hover {{ background: {card_hover}; border-color: {card_border_strong}; }}"
+        )
+        go_qss = (
+            f"QPushButton {{ padding: 0px 2px; border: none; background: transparent; color: {txt_col}; "
+            "text-align: left; font-size: 12px; font-weight: 600; } "
+            f"QPushButton:hover {{ color: {accent_col}; background: transparent; }}"
+        )
+        x_qss = (
+            f"QPushButton {{ padding: 0px; border: none; background: transparent; color: {muted_col}; "
+            "font-size: 14px; border-radius: 6px; } "
+            f"QPushButton:hover {{ background: {card_hover}; color: {txt_col}; }}"
+        )
+        for h in hist:
+            card = QFrame(self._continue_bar)
+            card.setObjectName("cinemaContinueCard")
+            card.setStyleSheet(card_qss)
+            card.setFixedHeight(60)
+            card.setMinimumWidth(196)
+            card.setMaximumWidth(256)
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(8, 6, 8, 6)
+            cl.setSpacing(8)
+            cl.addWidget(self._make_thumb_label(h.poster_url, card, w=32, h=46))
+
+            pct = int(round(h.position_ms * 100 / h.duration_ms)) if h.duration_ms > 0 else 0
+            info_col = QVBoxLayout()
+            info_col.setContentsMargins(0, 2, 0, 2)
+            info_col.setSpacing(4)
+            t_txt = h.title if len(h.title) <= 9 else (h.title[:8] + "…")
+            e_txt = h.episode_name if len(h.episode_name) <= 6 else h.episode_name[:6]
+            go_btn = QPushButton(f"{t_txt} · {e_txt}", card)
+            go_btn.setProperty("tier", "ghost")
+            go_btn.setStyleSheet(go_qss)
+            go_btn.setFixedHeight(22)
+            go_btn.setCursor(Qt.PointingHandCursor)
+            go_btn.setToolTip(f"继续观看 {h.title} · {h.episode_name}\n已看 {_fmt_ms(h.position_ms)} / {_fmt_ms(h.duration_ms)} ({pct}%)")
+            go_btn.clicked.connect(lambda _c=False, entry=h: self._resume_history_entry(entry))
+            info_col.addWidget(go_btn)
+
+            pb = QProgressBar(card)
+            pb.setRange(0, 100)
+            pb.setValue(max(0, min(100, pct)))
+            pb.setTextVisible(False)
+            pb.setFixedHeight(4)
+            info_col.addWidget(pb)
+            cl.addLayout(info_col, 1)
+
+            x_btn = QPushButton("×", card)
+            x_btn.setProperty("tier", "ghost")
+            x_btn.setStyleSheet(x_qss)
+            x_btn.setFixedSize(22, 22)
+            x_btn.setCursor(Qt.PointingHandCursor)
+            x_btn.setToolTip("从继续观看移除")
+            x_btn.clicked.connect(lambda _c=False, key=h.item_key: (self._store.delete_history(key), self._refresh_continue_bar()))
+            cl.addWidget(x_btn)
+
+            self._continue_cards_lay.addWidget(card)
+        self._continue_cards_lay.addStretch(1)
+        self._continue_bar.show()
+
+    def _on_progress_snapshot(
+        self,
+        item: CinemaItem,
+        route_name: str,
+        ep_index: int,
+        ep_name: str,
+        ep_url: str,
+        pos_ms: int,
+        dur_ms: int,
+    ) -> None:
+        if (
+            pos_ms > 0
+            and self._cur_item is not None
+            and item is not None
+            and item.key == self._cur_item.key
+            and ep_index == self._cur_ep_idx
+        ):
+            self._last_ep_pos_key = (item.key, ep_index)
+            self._last_ep_pos_ms = max(self._last_ep_pos_ms, int(pos_ms))
+        try:
+            self._store.record_progress(
+                item,
+                route_name=route_name,
+                episode_index=ep_index,
+                episode_name=ep_name,
+                episode_url=ep_url,
+                position_ms=pos_ms,
+                duration_ms=dur_ms,
+            )
+        except Exception:
+            pass
+
+    def _toggle_current_watchlist(self) -> None:
+        if self._cur_item is None:
+            return
+        added = self._store.toggle_watchlist(self._cur_item)
+        self.watchlist_btn.setText("已在追剧单" if added else "加入追剧单")
+        if added:
+            self._watchlist_keys_cache.add(self._cur_item.key)
+        else:
+            self._watchlist_keys_cache.discard(self._cur_item.key)
+        self._schedule_grid_repaint(item_key=self._cur_item.key)
+        if hasattr(self, "hero_banner"):
+            self.hero_banner.refresh_watchlist()
+        self._flash_toast("已加入追剧单" if added else "已移出追剧单")
+        self.watchlist_badge_changed.emit(self._store.count_updates())
+
+    def _clear_all_history(self) -> None:
+        self._store.clear_all_history()
+        self._refresh_watchlist_views()
+        self._refresh_continue_bar()
+        self._flash_toast("已清空观看历史")
+
+    def _refresh_watchlist_views(self) -> None:
+        flt = self.wl_filter_edit.text().strip().lower() if hasattr(self, "wl_filter_edit") else ""
+        self._clear_layout_widgets(self._wl_lay)
+        entries = self._store.list_watchlist()
+        self._watchlist_keys_cache = {e.item_key for e in entries}
+        shown_wl = [e for e in entries if not flt or flt in e.title.lower()]
+        if not shown_wl:
+            empty = QLabel(
+                "暂无追剧，可在播放页添加" if not flt else "无匹配追剧条目。",
+                self._wl_wrap,
+            )
+            empty.setProperty("role", "muted")
+            self._wl_lay.addWidget(empty)
+        for e in shown_wl:
+            card = StudioCard(self._wl_wrap, padding=(10, 8, 10, 8), spacing=6)
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            row.addWidget(self._make_thumb_label(e.poster_url, card))
+            badge = " · [有更新]" if e.has_update else ""
+            lbl = QLabel(f"{e.title}  ({e.year or e.category or '影视'}){badge}", card)
+            lbl.setProperty("role", "section")
+            lbl.setTextFormat(Qt.PlainText)
+            sub = QLabel(f"最新状态：{e.latest_remarks or e.last_remarks or '已收藏'}", card)
+            sub.setProperty("role", "muted")
+            sub.setTextFormat(Qt.PlainText)
+            info = QVBoxLayout()
+            info.setSpacing(3)
+            info.addWidget(lbl)
+            info.addWidget(sub)
+            row.addLayout(info, 1)
+
+            go_btn = QPushButton("继续观看", card)
+            go_btn.setProperty("tier", "primary")
+            go_btn.setCursor(Qt.PointingHandCursor)
+            go_btn.clicked.connect(lambda _c=False, entry=e: self._resume_watchlist_entry(entry))
+            row.addWidget(go_btn)
+
+            rm_btn = QPushButton("移出", card)
+            rm_btn.setProperty("tier", "ghost")
+            rm_btn.clicked.connect(lambda _c=False, entry=e: self._remove_watchlist_entry(entry))
+            row.addWidget(rm_btn)
+            card.body_layout().addLayout(row)
+            self._wl_lay.addWidget(card)
+        self._wl_lay.addStretch(1)
+
+        self._clear_layout_widgets(self._hist_lay)
+        hist = self._store.list_history()
+        shown_h = [h for h in hist if not flt or flt in h.title.lower()]
+        if not shown_h:
+            empty_h = QLabel(
+                "暂无观看历史，播放进度保存在本机" if not flt else "无匹配观看历史。",
+                self._hist_wrap,
+            )
+            empty_h.setProperty("role", "muted")
+            self._hist_lay.addWidget(empty_h)
+        for h in shown_h:
+            card = StudioCard(self._hist_wrap, padding=(10, 8, 10, 8), spacing=6)
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            row.addWidget(self._make_thumb_label(h.poster_url, card))
+            pct = int(round(h.position_ms * 100 / h.duration_ms)) if h.duration_ms > 0 else 0
+            rel_t = _fmt_relative_time(h.updated_at)
+            lbl = QLabel(f"{h.title} · {h.episode_name}", card)
+            lbl.setProperty("role", "section")
+            lbl.setTextFormat(Qt.PlainText)
+            sub = QLabel(
+                f"{_fmt_ms(h.position_ms)} / {_fmt_ms(h.duration_ms)} ({pct}%)  ·  {h.route_name}"
+                + (f"  ·  {rel_t}" if rel_t else ""),
+                card,
+            )
+            sub.setProperty("role", "muted")
+            sub.setTextFormat(Qt.PlainText)
+            pb = QProgressBar(card)
+            pb.setRange(0, 100)
+            pb.setValue(max(0, min(100, pct)))
+            pb.setTextVisible(False)
+            pb.setFixedHeight(5)
+
+            info = QVBoxLayout()
+            info.setSpacing(4)
+            info.addWidget(lbl)
+            info.addWidget(sub)
+            info.addWidget(pb)
+            row.addLayout(info, 1)
+
+            go_btn = QPushButton("续播", card)
+            go_btn.setProperty("tier", "primary")
+            go_btn.setCursor(Qt.PointingHandCursor)
+            go_btn.clicked.connect(lambda _c=False, entry=h: self._resume_history_entry(entry))
+            row.addWidget(go_btn)
+
+            del_btn = QPushButton("删除", card)
+            del_btn.setProperty("tier", "ghost")
+            del_btn.clicked.connect(
+                lambda _c=False, key=h.item_key: (
+                    self._store.delete_history(key),
+                    self._refresh_watchlist_views(),
+                    self._refresh_continue_bar(),
+                )
+            )
+            row.addWidget(del_btn)
+            card.body_layout().addLayout(row)
+            self._hist_lay.addWidget(card)
+        self._hist_lay.addStretch(1)
+        self._refresh_continue_bar()
+        self.watchlist_badge_changed.emit(self._store.count_updates())
+
+    def _resume_watchlist_entry(self, entry: WatchlistEntry) -> None:
+        item = CinemaItem(
+            key=entry.item_key,
+            title=entry.title,
+            source_id=entry.source_id,
+            source_name=entry.source_id,
+            vod_id=entry.vod_id,
+            poster_url=entry.poster_url,
+            year=entry.year,
+            category=entry.category,
+            remarks=entry.latest_remarks or entry.last_remarks,
+            detail_url=entry.detail_url,
+        )
+        self.open_item(item, auto_play=True)
+
+    def _remove_watchlist_entry(self, entry: WatchlistEntry) -> None:
+        dummy = CinemaItem(key=entry.item_key, title=entry.title, source_id=entry.source_id, source_name="")
+        self._store.toggle_watchlist(dummy)
+        self._refresh_watchlist_views()
+
+    def _resume_history_entry(self, entry: WatchHistoryEntry) -> None:
+        """Instant resume using cached episode_url, while hydrating full routes & episodes in background!"""
+        ep = PlayEpisode(name=entry.episode_name or "续播", url=entry.episode_url, index=0)
+        routes = (
+            PlayRoute(name=entry.route_name or "上次线路", source_id=entry.source_id, source_name=entry.route_name, episodes=(ep,)),
+        ) if entry.episode_url else ()
+        item = CinemaItem(
+            key=entry.item_key,
+            title=entry.title,
+            source_id=entry.source_id,
+            source_name=entry.source_id,
+            vod_id=entry.vod_id,
+            poster_url=entry.poster_url,
+            detail_url=entry.detail_url,
+            routes=routes,
+        )
+        self.open_item(item, auto_play=True, resume_entry=entry, hydrate_routes_bg=bool(routes))
+
+    @staticmethod
+    def _extract_ep_count(text: str) -> int:
+        m = re.search(r"(\d{1,4})\s*[集话話期]", str(text or ""))
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                return 0
+        return 0
+
+    def _on_deferred_watchlist_check(self) -> None:
+        if self._shut or self._watchlist_bg_checked or os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        self._watchlist_bg_checked = True
+        self.check_watchlist_updates_background(allow_in_tests=False)
+
+    def check_watchlist_updates_background(self, *, allow_in_tests: bool = False, route_fetcher=None) -> int:
+        """Background episode-count update check for starred watchlist items; strictly guarded offline in pytest."""
+        if not allow_in_tests and os.environ.get("PYTEST_CURRENT_TEST") and route_fetcher is None:
+            return 0
+        entries = self._store.list_watchlist()
+        if not entries:
+            return 0
+        proxy = self._proxy_addr()
+        all_srcs = list(self._sources)
+
+        def _check_entries(stop=None) -> int:
+            updated = 0
+            for e in entries[:12]:
+                if stop is not None and getattr(stop, "is_set", lambda: False)():
+                    break
+                try:
+                    if callable(route_fetcher):
+                        routes = route_fetcher(e)
+                    else:
+                        routes = match_playable_routes(all_srcs, e.title, year=e.year, proxy=proxy, timeout=6.0, stop=stop)
+                    if not routes:
+                        continue
+                    new_cnt = max((len(r.episodes) for r in routes), default=0)
+                    prev_cnt = self._extract_ep_count(e.latest_remarks or e.last_remarks)
+                    if new_cnt > 0 and (prev_cnt == 0 or new_cnt > prev_cnt):
+                        rem = f"更新至第{new_cnt}集 · {len(routes)} 线可播"
+                        if self._store.mark_update(e.item_key, rem):
+                            updated += 1
+                except Exception:
+                    continue
+            return updated
+
+        if callable(route_fetcher) and allow_in_tests:
+            n = _check_entries()
+            self._refresh_watchlist_views()
+            return n
+
+        w = FnWorker(_check_entries, abandon=True)
+        self._active_workers.append(w)
+
+        def _done(_res, _err, wk=w):
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            if not self._shut:
+                self.watchlist_badge_changed.emit(self._store.count_updates())
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+        return 0
+
+    def _check_watchlist_updates(self) -> None:
+        entries = self._store.list_watchlist()
+        if not entries:
+            self._flash_toast("追剧单为空")
+            return
+        self._flash_toast(f"正在检查 {len(entries)} 部追剧更新…")
+        proxy = self._proxy_addr()
+        all_srcs = list(self._sources)
+
+        def _work(stop):
+            updated = 0
+            for e in entries:
+                try:
+                    routes = match_playable_routes(all_srcs, e.title, year=e.year, proxy=proxy, timeout=8.0, stop=stop)
+                    if routes:
+                        rem = f"共 {len(routes[0].episodes)} 集 · {len(routes)} 线可播"
+                        if self._store.mark_update(e.item_key, rem):
+                            updated += 1
+                except Exception:
+                    continue
+            return updated
+
+        w = FnWorker(_work)
+        self._active_workers.append(w)
+
+        def _done(res, err, wk=w):
+            if wk in self._active_workers:
+                self._active_workers.remove(wk)
+            release(wk)
+            n = int(res or 0) if not err else 0
+            self._refresh_watchlist_views()
+            self._flash_toast(f"追更检查完成：发现 {n} 部有新剧集更新" if n > 0 else "追更检查完成：暂无新集更新")
+
+        w.done.connect(_done, Qt.QueuedConnection)
+        w.start()
+
+    # ------------------------------------------------------------------ Handoff to COZONE Download Queue
+    def _on_download_episode(self, url: str, _title: str) -> None:
+        if url:
+            self.download_links_requested.emit(url)
+
+    def _send_download_links(self) -> None:
+        if self._cur_item is None or not self._cur_item.download_links:
+            return
+        self.download_links_requested.emit("\n".join(self._cur_item.download_links))
+
+    def _flash_toast(self, text: str) -> None:
+        if self._host is not None and hasattr(self._host, "toast_requested"):
+            self._host.toast_requested.emit(text)
+
+    def _stop_timers(self) -> None:
+        self._pending_poster_urls.clear()
+        self._pending_item_keys.clear()
+        self._pending_grid_full_repaint = False
+        self._pending_grid_height_sync = False
+        self._clear_pending_stream_updates()
+        for timer_attr in (
+            "_init_load_timer",
+            "_watchlist_check_timer",
+            "_grid_repaint_timer",
+            "_stream_flush_timer",
+            "_prefs_save_timer",
+        ):
+            tmr = getattr(self, timer_attr, None)
+            if tmr is not None:
+                try:
+                    tmr.stop()
+                except Exception:
+                    pass
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._flush_pending_prefs()
+        self._stop_timers()
+        if hasattr(self, "hero_banner"):
+            try:
+                self.hero_banner._auto_timer.stop()
+            except Exception:
+                pass
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._flush_pending_prefs()
+        self._stop_timers()
+        if hasattr(self, "hero_banner"):
+            try:
+                self.hero_banner._auto_timer.stop()
+            except Exception:
+                pass
+        super().closeEvent(event)
+
+    def shutdown(self) -> None:
+        self._flush_pending_prefs()
+        self._shut = True
+        release_media_focus("cinema")
+        self._unhook_player_media_state()
+        self._req_gen += 1
+        self._play_gen += 1
+        self._cancel_playback_workers()
+        self._stop_timers()
+        try:
+            studio_theme.theme_changed.disconnect(self._on_theme_changed)
+        except Exception:
+            pass
+        if hasattr(self, "hero_banner"):
+            self.hero_banner.shutdown()
+        for w in list(self._active_workers):
+            release(w)
+        self._active_workers.clear()
+        try:
+            self._poster_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        lock = getattr(self, "_poster_sessions_lock", None)
+        if lock is not None:
+            with lock:
+                sessions = list(self._poster_sessions.values())
+                self._poster_sessions.clear()
+        else:
+            sessions = list(self._poster_sessions.values())
+            self._poster_sessions.clear()
+        for s in sessions:
+            try:
+                s.close()
+            except Exception:
+                pass
+        self.sources_panel.shutdown()
+        self.player.shutdown()
+        self._store.close()

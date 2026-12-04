@@ -1,0 +1,305 @@
+{
+  "schema": 1,
+  "status": "independently_recomputed_adapter_v3_and_actual_collection_verified_not_source_phases",
+  "adapter": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-prepare-gates-v3.py",
+    "sha256": "75167d4ab5c517a51b4beb73b5d3ac9820402e6ffecf4068118eb78528b159b6"
+  },
+  "collection": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-collection-6335204-b\\verified.json",
+    "sha256": "0684ecd3568a343453ae85966fd73aa63e2d076369584b72e4c44970a5ecac2d",
+    "counts": {
+      "all": 7536,
+      "functional": 6838,
+      "timing": 698
+    }
+  },
+  "head": "6335204efcae60a8412e4e8e4fe116fa78f976e8",
+  "source_files": 733,
+  "source_map_sha256": "86406a2ed33322227209a9c618f1875c355f4b7b7a9b022958b5df0bdf8540e3",
+  "dependencies": {
+    "gallery_dl": {
+      "required": "1.32.18",
+      "installed": "1.32.18"
+    },
+    "yt-dlp": {
+      "required": "2026.10.26",
+      "installed": "2026.10.26"
+    },
+    "requests": {
+      "required": "2.34.2",
+      "installed": "2.34.2"
+    },
+    "urllib3": {
+      "required": "2.8.0",
+      "installed": "2.8.0"
+    },
+    "certifi": {
+      "required": "2026.10.23",
+      "installed": "2026.10.23"
+    },
+    "charset-normalizer": {
+      "required": "3.5.2",
+      "installed": "3.5.2"
+    },
+    "idna": {
+      "required": "3.20",
+      "installed": "3.20"
+    },
+    "PySide6": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "PySide6_Essentials": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "PySide6_Addons": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "shiboken6": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "imageio-ffmpeg": {
+      "required": "0.7.0",
+      "installed": "0.7.0"
+    },
+    "pyinstaller": {
+      "required": "6.22.3",
+      "installed": "6.22.3"
+    },
+    "pyinstaller-hooks-contrib": {
+      "required": "2026.9",
+      "installed": "2026.9"
+    },
+    "deno": {
+      "required": "2.9.8",
+      "installed": "2.9.8"
+    },
+    "yt-dlp-ejs": {
+      "required": "0.8.0",
+      "installed": "0.8.0"
+    },
+    "libtorrent": {
+      "required": "2.0.15",
+      "installed": "2.0.15"
+    }
+  },
+  "baseline_old_nodes_preserved": {
+    "all": 7439,
+    "functional": 6824,
+    "timing": 615
+  },
+  "new_nodes": {
+    "all": 97,
+    "functional": 14,
+    "timing": 83
+  },
+  "old_phase_migrations": 0,
+  "adapter_reverse_whole_AST_same_v2": true,
+  "all16_reader_guard_AST_unchanged": [
+    "require",
+    "sha",
+    "load_json",
+    "record",
+    "pinned",
+    "git_blob",
+    "module_policy",
+    "marker_proof",
+    "verify_bound_inputs",
+    "verify_source_policy",
+    "raw_pins",
+    "verify_phase_budget",
+    "validate_baseline",
+    "verify_producer_originals",
+    "verify_proof_files",
+    "validate_candidate"
+  ],
+  "original8_reader_defs_loaded_without_changes": true,
+  "oracle_fixed751_all80_AST_proof": {
+    "schema": 1,
+    "status": "fixed751_all80_AST_preserved_only_exact_xfail_marks_removed_not_execution",
+    "candidate_head": "6335204efcae60a8412e4e8e4fe116fa78f976e8",
+    "candidate_marker_sha256": "9c58be233672424f65501438fe5c4f794c9d1f832a1a34c73c12f5488a0989d4",
+    "reference": {
+      "commit": "7513076b7331869079ceff5390103f7a8970df69",
+      "path": "tests/test_marker_model.py",
+      "sha256": "23825ff0af14818982ed5ec87a422b33e92802f41b38675bf53f1c795b92f099"
+    },
+    "definition_AST_sha256": {
+      "Config": "ca31436595b479d4ec8a2ad51185dd49656d06d26e3a5e77f61e0dab74ad0784",
+      "Ctx": "42600245d23d91274dc3a65ce96d27486fa7ef0bf65f36bb098b406ea1ffa662",
+      "Post": "7c7416dccc15a87aa4e22b01994ab47e4e7a2e22f69fe29d6783f592c7e1928c",
+      "Run": "7a44364d60061363fe1b2b0f86b078783f37770fe2b520c1edfaa8d6bbabf452",
+      "Violation": "db4e8dda495c4bca5f5072c9a6c0c6b101c034618531ea9b9d0edb027b91d6f6",
+      "World": "7979c9ad8e567f4e27bcda31c1e87a782b7819f3d4ddf8a8d9cc7bdebbbd2c86",
+      "_Clock": "16993afd9a3d8426bf346908dc4db54fc4e7b3f71a5a4800188f69029874f712",
+      "_Crash": "513f904512b8baa33fb06ec55a85025a2a2b9c85378eeed8d558534475997b71",
+      "_DyEngine": "02424e5e76c54b8ec33538b2d306df86f1f38aca2dbcb4a4294a0e1d17185d87",
+      "_IgClient": "bfacc50409dc309c7acb62ece875cd4378567f1de432006273e4a45923765307",
+      "_IgEngine": "f2dccc69c91bf33572ac9b11330db2faff509aa31dca914f20c2749cb0abfd5f",
+      "_Interrupt": "d5ad45c0a2040500d12a70bb725501d75302856c22d0ef16beffc06bb98316d3",
+      "_Kill": "481597b950338edfca81e57e6714615fdbd73284a45f3cc5cdd2edd454ef3622",
+      "_check_done": "c4a3ab72c702c8c4fe67817c74ecf5153ea4830a0d15d5a9cc5d30340adbf52f",
+      "_fails": "6a3b4e9c39ea06ec2dfb29abb6d0fd3c88f1b97876e66c009be1afbf6e8478c5",
+      "_folder": "8a28e09ac3a871626591c2e5994aab842faeaeffcb8cee92bdf25664b546380b",
+      "_post_spec": "72638932f85fe2671974917810a0e2abeb6dba491bbcb44d3bfd7c1a43a79bc8",
+      "_real_writes": "e5c41127ebfcd968f505c61955f3f99f7d59426dc1aeed184157d3c972b65595",
+      "_round": "e391429091eaff584d71eb66115dcbcf0bbaaff5c5a912a97f43d0fdfaf74095",
+      "_said": "865b0d079b5d78623064bbbc60266ba1d6ecdb7edf5d61faa149e44f1df5397c",
+      "_short": "b9c51c342df52597e86b4cf5824377a543223f9ea742fef5777fe56df70ac6de",
+      "_simpler": "244785762c36fae6547d7e1b48d1cc7728e4df043daed33d20544be8bcefd33e",
+      "_simpler_cfg": "301ed7d842627eeb205ead6ade12b2a722e40ed748fe5720c81a37094517fb9c",
+      "_simpler_posts": "2a90f4a6639184fc6d8e9bc6a68f6baf848fab9282a6e7f997aa5deb9536fb2f",
+      "_simpler_run": "bb45613a8cf923fa30e9ed1e637b626775e75e7053f47fec2b69ddebd0b2b225",
+      "_st": "cc5f784e8f9ccb170257d1abaa217cf62951c26017c9ab9a06f76dfd1b4380b2",
+      "_world": "91ce6969ad2b7ebbcde2f82467b3c18901a00fe092d4c27faeff10340d2ff703",
+      "announced": "2cdbeac74a6557df2dc5f4d01bda0a026b8e917cb6d18ad6274ad9cf755cd1e7",
+      "apply": "ad095fe95ec34dc8eaa0602120c6bcabaee58dca261d87636362054a07a0f77e",
+      "check": "368c235950cb67066a0a948147a30130cd8b0ae2c60d5c403bc18c07a40c8ada",
+      "check_run": "fa436bdfaf862280f93cec57fa112c8a2f2fcee2df9fd45c5c489c0456b449ba",
+      "clock": "9d7ce7358a45ee5c4f56662d5f518b00274db8895b8d199a60b3016a3bcd684a",
+      "day_of": "33c615a45743e659f7052f4bf4c53571048b6228abfe9507bf3b4158db940f22",
+      "do_run": "c930d801e5fa1abe635c94d17908212682991968ec76fc2d9abc5e4723f27d2d",
+      "do_tail": "9318f647850b4b53be5977be67bb538d58ab5b99bab88a32b73286a8accce0fd",
+      "execute": "26dc258cfe50a5f05299e59122ad39ef818310e61b2c28d2a0f440bd2535d50e",
+      "gen_action": "3658bd531d85ea7459610d1ffa3b19713294febc113cddf48a81fa196d9e8ecf",
+      "gen_config": "190574df41093918518300cbf0d35b61dba40f3e38c722423eb467e0e7a91792",
+      "gen_run": "7f29cd16f00e98d44d29621f6487afe27f60268a4e4a0dbd6d7b769648b83331",
+      "main": "a3d76dfa89b87ac478bf3a72f2e25e09cb87239dbd0e1bce7296df85ff2ee9ae",
+      "mstate": "80261d5817b8a1e618606286a9f622dbd52c147baf351f5bdf925c25066f6d53",
+      "options_of": "4e593f4a4c0ea18d26576575d614d0f8c659dc476184d0cb3265cc234cf704e1",
+      "page_size": "a9bb358e2827c4cf20d649ebaa99fd661df96ba411bda3cc97933fb7686ff649",
+      "random_case": "5b5aeab0a9b2558216034377c11fd672f26b94f1d2d406686ec76971607dc61b",
+      "rechecked": "b44ad222ff14399c9b65cc2e0cdeacaeaaea28caaaea383e9d883712ee432f0a",
+      "refused_from": "1a78945a2aa3afb28222fb25765d858209cd9bad4c7f0c1bad881f9061bcc619",
+      "run_dy": "755ef9a422d7b96bbdc71f694ad32bd3f5c8d9ae4094e08c22df66f6136b3f56",
+      "run_ig": "e9675342838df444ba23121f7543e86e0e3936b2e46cd50d8116efc822168c40",
+      "run_tt": "499e3b6191b7bd2080e1a835f614e791cf57d306ab4f62f713d16bd09ee76829",
+      "show_case": "a587da2c708d604efea7cee0007c9ba3d93a0add7dafe1d4adbe16b9f4e5b532",
+      "shrink": "2d1ff4866e7182bc2cbeba1bb983de8c4fd9644b897acdf0a8cbcc121aa0a8f4",
+      "test_a_fetched_failed_post_on_top_is_no_progress": "ba5c99954f910a72d618aa6417e22ce135dbcd49b6f240828fb428b33e299b66",
+      "test_a_limited_run_never_revives_given_up_files": "fcdef73e3ad767692a1269d5a35b0d4a57c3b011f4263f8717345a5ece2a43c0",
+      "test_a_limited_run_that_gives_up_what_it_retried_says_so": "46013e823329abaa2bda41647761d97778334341213489be6c3983f29577fa42",
+      "test_a_post_that_fails_to_parse_does_not_hide_a_running_download": "46a486ba1da2c61c30c0056e2f7401a94469cf185b1fa9d2523c10edadaa9e6b",
+      "test_a_work_whose_files_failed_before_is_no_new_work_on_top": "ad887bb482a93a2beba2f806ec86eb79e5df0d35a53ac64c155fab24cb110599",
+      "test_an_incremental_run_cut_above_the_recorded_depth_forces_the_next_run": "5b0f9e8b1f0e7993a0738cb107fcc993a77e9e3afd335dda695414d8cc4e90d5",
+      "test_an_incremental_run_keeps_a_gaveup_marker": "fdb61eea8eaa4c4e725150524486b10d642414943790d15348de016e5a824aa7",
+      "test_an_update_cut_where_the_full_scans_are_keeps_the_rest": "56059d20fc2bd166a972f9fe4c393987ece90bfb870dc61e3580b8975592359b",
+      "test_cut_short_markers_force_the_next_scan_but_count_and_reset_nothing": "a367ffffa6ee424b2a3dd2f2b1ac4911468a989dd420e720ad3e770b1245f251",
+      "test_depth_zero_and_cuts_without_depth_never_count": "e3dd880fb79402f8f10a43e3de7ac4d86ed169c9964c022cec4e12255e4180ed",
+      "test_dy_update_stopped_before_the_cap_keeps_the_logged_in_ranges": "ca09c5ea46af64f31d761d0991732da956bcdda72f0cb99a1fb56638995440c2",
+      "test_failures_of_a_cut_run_stay_on_record": "c86a3472a3782d1d98240d509b1eb8982d7f2853dde973b0ff69bd5685108718",
+      "test_finish_listing_waits_for_the_downloads_still_running": "467949d18a91a65b9782975191fbf0d97523cc1ba2b407aeaeb357d32afa786f",
+      "test_gallery_dl_files_that_all_failed_keep_the_marker": "10ca9e68ac52a8c3f1af7c71eaf4c0b32b207c50a5378f19b25eef18c7999494",
+      "test_getting_deeper_starts_over": "117c9d4010f2ae4c31f4fc36af2256c84346a0cbe0f3721457af831c6db5917b",
+      "test_guard_raises_this_machines_problems": "fc284f798b388d331948b14c16fe24c2b92851e538cf556ccbe48e9bc1fde592",
+      "test_ig_walls_were_tail_violations_at_v012": "a02edee1822b798edb29e34c3490301eb6ac5b45fe8094f80e8cdfa5fba1da85",
+      "test_known_open_cases": "a775ac6c742a0b86b6bcfe246fde73a83d061c430401cc045a72590e30f0906e",
+      "test_listing_interrupted_raises_this_machines_problems_without_a_marker": "74c1ffa9da62780c1254afc01128430dc3dc10fc9d8bbda408a3072fe6430df2",
+      "test_new_works_between_updates_keep_a_resting_marker": "5d278549b96bde4c4ff2f0b0e439a91063b70ab070ffaff4c19726d10991efe0",
+      "test_new_works_on_top_are_no_progress": "a77971a807703be42c3e7d840755d9e7182e807ce023d3decd593efccf915e0c",
+      "test_random_sequences": "062c76fec28880b9cd5c7f6055873c6ec0e314e406cf4ed6721cb90edcb59dc3",
+      "test_regression_examples": "6b8b3bce71247e8fd37f1b708fd473bf81512d87155927e33d454aa41b93ef12",
+      "test_retries_of_one_update_are_one_round_then_a_full_scan_every_seven_days": "148e91be3bee9d0816aef3db01f1b9f0696a88aa1d469abfa29f25b40b00e6a1",
+      "test_round_fields_survive_a_marker_rewrite_and_a_set_back_clock": "44e103aa5b1091cfe38bf9679fb17a903094447322357aeb90dd70ce8cb0c387",
+      "test_the_gate_cases_have_no_instagram_wall": "2f19f98a205b8c47bbb6d4c5f1fbb75622ad6341e38ea102d7a8182dbddc3e59",
+      "test_tiktok_dated_run_that_ended_before_its_range_reports_the_cap": "6ece089a0a9f52b12c97dbabf1d52f4c943d88437ac0e944b4a6ac2ec7b495f3",
+      "ts_of": "0c71b273976575c524a45165e3e88f77851e839c495d66840e86498f70e37fac",
+      "valid": "77018bf8a9247f0ddbaf9374df212c24ba6b0e1bedf6d407f417256225204565"
+    },
+    "vector_declaration_AST_sha256": {
+      "KNOWN": "4fda982408021a09660a6992716ac43e0b95f3833d809ef50c9f100033a403ea",
+      "KNOWN_WHY": "3f9cabbc27787825537197920ed84becba3129bcc13b8e0caa6d909af9e62112"
+    },
+    "exact_tail_outcome_policy": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-exact-tail-outcome-policy-v1.json",
+      "sha256": "cc34d6148dd1708587c9d2c1a8b810d101728627bf3752fc57398884c85d8d6c"
+    },
+    "exact_ids": [
+      "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+      "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]"
+    ]
+  },
+  "module_policy": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-modules-policy-fdb461a.json",
+    "sha256": "18849a95e36c3a5806316b86cade484f1faf9a169e827418e3edd7605c6f68aa"
+  },
+  "exact_tail_policy": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-exact-tail-outcome-policy-v1.json",
+    "sha256": "cc34d6148dd1708587c9d2c1a8b810d101728627bf3752fc57398884c85d8d6c"
+  },
+  "source67skip_policy": {
+    "status": "predeclared_source_only_frozen_skip_exception_not_release_acceptance",
+    "exact_additional_setup_skip_ids": [
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-full]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-lite]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-full]",
+      "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-lite]"
+    ],
+    "original_setup_skip_ids_unchanged": true,
+    "original_skip_count": 63,
+    "new_call_skips_allowed": false,
+    "original_strict_TAIL_ids": 2,
+    "original_frozen_smoke_cases": 17,
+    "original_helper_cases": 80,
+    "new_frozen_release_cases_required_separately": 4
+  },
+  "generated_main_symbols": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-gate-tools-6335204-b\\v025-prepare-additions.py",
+      "sha256": "6947367786634dad7e1b73df47d880cde2ffe3332f613a3b6c24457f2f62dd42",
+      "dedicated_helper_global": true,
+      "old_main_AST_same_except_helper_call": true,
+      "actual_main_completed_collect_only": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-gate-tools-6335204-b\\v025-collect-candidate.py",
+      "sha256": "4ee136189840ef663e534d4b6eb11fe0904ab0cc0eeb897a59360ba9d236984d",
+      "dedicated_helper_global": true,
+      "old_main_AST_same_except_helper_call": true,
+      "actual_main_completed_collect_only": true
+    }
+  ],
+  "future_verifier_main_parsed_only_no_record_local_shadow": true,
+  "raw_collect_only_originals": {
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-collection-6335204-b\\all\\workers\\master-30064.jsonl": {
+      "sha256": "a59f7416cbb49ca97ff673d5fc4865640a0082fcf265cd0b9f0413948acddace",
+      "pid": 30064,
+      "events": 4,
+      "nodes": 7536
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-collection-6335204-b\\functional\\workers\\master-39652.jsonl": {
+      "sha256": "53be58f0cf32e1b8449a2e96ba522ac259675003463e63a92dd9f074a43e30e4",
+      "pid": 39652,
+      "events": 4,
+      "nodes": 6838
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-collection-6335204-b\\timing\\workers\\master-19432.jsonl": {
+      "sha256": "8e7a061ffc1291713d77917f4e9753fe614259dad84b474914fbad07cf2355ee",
+      "pid": 19432,
+      "events": 4,
+      "nodes": 698
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-new-node-precollection-6335204-b\\all\\workers\\master-48908.jsonl": {
+      "sha256": "8f079f2f476e6933b20bd659f3d5ce7de04e43496915bb2adcd5fb12f81762fc",
+      "pid": 48908,
+      "events": 4,
+      "nodes": 97
+    }
+  },
+  "bad_v2_collection_preserved": {
+    "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-collection-6335204-a",
+    "no_verified_or_case_execution": true
+  },
+  "scope": [
+    "actual producer and complementary three collection processes all normal0/four events/emptytrace",
+    "733 actual raw source files rehashed and17 installed exact dependency versions checked",
+    "fixed751 marker all80 + KNOWN vectors/proof source SHA verified twice via rawfile and Gitblob",
+    "no pytest/product/Qt/collection/main/render executed by this independent audit",
+    "no source/ref/worktree mutation",
+    "actual F/T not yet accepted; architecture may begin functional phase with180/1800 n10 restart0 and wait root before timing"
+  ]
+}

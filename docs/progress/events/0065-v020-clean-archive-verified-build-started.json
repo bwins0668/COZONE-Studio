@@ -1,0 +1,23 @@
+{
+  "id": "0065-v020-clean-archive-verified-build-started",
+  "title": "0.20发行源码842d793干净归档与独立纯审计通过，顺序双构建启动",
+  "at": "2026-11-13T03:04:07.957398+00:00",
+  "status": "v020_clean_source_verified_build_started_not_delivered",
+  "summary": "发行源码842d793768d9ca88fc64f877dfd4dd62a21079bd相对验证b99c3a1仅12个文档/证据文件，全部614验证文件完全一致。1102文件干净归档通过独立实际Git blob/EOL/BOM/AST审计；现有venv、SkipDependencies的full→lite顺序构建已启动，尚未包验收或交付。",
+  "changes": [
+    "README/变更笔记/交接与完整双阶段证据提交后Git clean，先snapshot再git archive，没有从dirty目录构建。",
+    "另备新v020-release-checkpoint.py，真实源码/双阶段SHA、1102归档文件、614验证文件及12文档差异固定；仅准备未执行验收，不继承旧0.19交付事实。"
+  ],
+  "validation": [
+    "干净包Temp/og/v020-clean-842d793-a：1102文件、54,516,750字节、555 Python AST及1 spec AST；1096个原Git blob精确相同，6个显式eol=crlf变换。",
+    "相对冻结的工作区原字节964精确、137仅CRLF→LF、1显式LF→CRLF；138项raw不同都有完整映射，不声称所有源码字节原样相同。",
+    "归档ZIP SHA f110ddb5fbbde2493c7e420a5ea68ecac25a06a18863259dd10e94c12e81acca；manifest SHA d9d39eda20a9627f00b1331289c3ddba6f521945e1bd660b412104cc230be248。",
+    "纯审计工具v3 SHA19966bec65da7d07e1812d6d2d3002a9493f9eb269171457a54405e02d1c6103，报告内auditor_origin字段是旧工具起源SHA，不能误作本次脚本SHA；本次实际工具已另行核实。",
+    "6项EOL/BOM/内容反证和8项参数边界全通过，无项目import/test/build；report本轮耗时7.603秒，验证map/head/combined SHA精确绑定。"
+  ],
+  "remaining": [
+    "构建目录Temp/og/v020-build-842d793-a，owned exec session20229；继续同一会话，full/lite不并行、不装依赖，不修改clean/src。",
+    "双构建通过再逐一原生BT/JS/自检及临时GUI启停、冻结17项、辅助协议10例；所有阶段源、产品、依赖保持，逐个ZIP文件/CRC/SHA核对后才打tag和本地交付。",
+    "当前没有0.20安装、推送、账号或真实平台操作；源码双阶段通过不代表所有原性能限制或真实平台可用性。交付后继续0.21–0.30。"
+  ]
+}

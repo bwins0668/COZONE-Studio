@@ -1,0 +1,26 @@
+{
+  "id": "0046-v019-functional-d-diagnosis-and-render-context",
+  "title": "0.19功能D不完整且有1真实失败，保留诊断并精确隔离87绘制与2恢复时序节点",
+  "at": "2026-11-12T22:20:12.616040+00:00",
+  "status": "diagnostic_incomplete_failed_new_partition_pending_full_gates",
+  "summary": "0348候选功能D被root受控结束，607.625秒、exit1、timed_out=False（人工诊断结束，非完整pytest通过）。10worker各收集6484相同节点；worker call6345P/6既有xf-skip/1真实F，setup62skip；8个worker unconfigure其中7个exit0、gw7 exit1，另2个及master未正常完成。70项无setup event、72项无teardown report。595源/17依赖/HEAD前后一致。不能把局部或独立重跑拼为完整绿。",
+  "changes": [
+    "完整原始事件汇总发现此前尾部日志漏报的真实F：test_v018_new_platform_hint_review隐藏窗口[minimized]，showNormal后原QTest.qWait(60)通知尚未可见；failed report完整保留。不是声称没有断言失败，也不能肯定仅CPU/OS导致。",
+    "另两个绘制/主题模块在保留旧主窗的worker中仍推进，但setup/teardown达到38–50秒，绘制call约0.03秒；main_delegates77仅10call时剩67，theme10仅2call。未见timeout trace，不称死锁；没有延1800deadline或改任何绘制阈值。",
+    "root先核对独占D链runner51768→pytest redirector58160→master18816，原创建时间及OpenProcess句柄620均核实；只taskkill该自建58160树，原句柄退出1，runner正常保存source-after/result。完整before/after及native stop日志在D目录；未按进程名全杀。",
+    "原样87项在新独立进程完整通过：87P7.56秒（外层7.859秒）、exit0，全部阶段/finish/unconfigure、trace空、595源码和依赖无变，支持上下文隔离；包含少量内存MainWindow与原200次绘制平均<5ms断言，不能说全部纯无窗像素或已过原1msGUI预算。",
+    "原tray/minimized两项原样独立2P1.10秒（外层1.391）、exit0，60ms/fixture10ms不变；不抹D原F。仅迁移此2node family，模块其它语义测试留functional，未按同文件一锅搬走。",
+    "tests/conftest.py唯一验证文件差异：完整test_main_delegates77+test_theme10归serial，再加原恢复family2精准节点；原38pixel与单220ms repaste安排保留。总6689节点无新增/删除，预期functional6395、timing294；必须重collect实证，产品/绘制fixture/断言/像素oracle均未改。"
+  ],
+  "validation": [
+    "D raw Temp/og/v019-functional-d，owned-phase-stop-before.json/owned-phase-stop.json/owned-phase-stop.raw.log；verified-diagnostic-v2.json修正完整失败计数与8worker退出状态，旧v1留存。repo副本evidence/v019-functional-d-diagnostic-v2.json。",
+    "独立原87证据Temp/og/v019-render-isolated-87，原2证据v019-hint-restore-isolated-2；root逐项setup/call/teardown计数87与2、全部passed、正常session/unconfigure与空trace已核。",
+    "G2只读确认两模块主目标主题/绘制及87精确原节点、恢复family2窄时序；未运行/改源。root只改分类器且Ruff通过，595其余文件与17依赖同D前。"
+  ],
+  "remaining": [
+    "commit分类与诊断断点，全冻结；新三进程collect证明all6689原样、恰89节点F→T、无漏无重，F6395/T294。",
+    "新同源完整functional E与完整serial C，原始Node集合/允许skip+6xfail/每个worker正常退出/完整源Map均严格核对；独立87+2不能代替完整294串行。",
+    "若原60ms在完整serial仍失败，保原时限用事件QPC/窗口状态/timer/notice/ack取证；不得延qWait掩盖。",
+    "0.19仍未发布，原.18性能限制未清。实际full/lite frozen helper及构建验收仍待完成；.20只规划，最终.30目标active。"
+  ]
+}

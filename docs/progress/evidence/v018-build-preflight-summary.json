@@ -1,0 +1,118 @@
+{
+  "status": "targeted_passed",
+  "module_items": 13,
+  "new_items": 2,
+  "old_items_preserved": 11,
+  "setup_call_teardown_all_passed": true,
+  "master_exitstatus": 0,
+  "unconfigure": true,
+  "trace_directly_empty": true,
+  "scope_delta_relative_to_852e": {
+    "build.ps1": {
+      "old": "84855897cb83fb09e4c07760ee44c4cecd4c12f99c0872be96d27f9f944bdbbb",
+      "new": "1cd1676f061e0bbd0f1da5031b2a89b6a6484c20c86f740156db1a33fdc85902"
+    },
+    "tests/test_build_environment.py": {
+      "old": "fb038db91a44eb47db0916fbd248a32b226a45189123c2eb3b91ee0d99d4a04a",
+      "new": "b1a4b515f0b47e6c63bb07d6df2bc3a8d6666782df663dc99cb2b4c8561a9d23"
+    }
+  },
+  "unchanged_product_files": 117,
+  "source_before_after_equal": true,
+  "dependencies_before_after_equal": true,
+  "head_before_after_equal": true,
+  "rawlog_sha256": "457d320e709cc67c07cbc76d607bace2d4021ec45cf444952e0bb37ed1eb9aa2",
+  "source_compact_sha256": "f2201cebea0d0103d67fb926d8e049bf7653fe0043aae8f9d7ddbca0fc82c27c",
+  "controls": [
+    {
+      "revision": "old",
+      "outcome": "match",
+      "build": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\build-v018-before-stdin.ps1",
+      "build_sha256": "84855897cb83fb09e4c07760ee44c4cecd4c12f99c0872be96d27f9f944bdbbb",
+      "command": [
+        "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-build-dependencies-branch\\branch.ps1"
+      ],
+      "exit": 1,
+      "stdout": "@@BUILD_BRANCH {\"python_mode\":\"-c\",\"statements\":3,\"native_commands\":1,\"ps_major\":5}\r\n",
+      "stderr": "  File \"<string>\", line 7\r\n    match = re.match(r^\\s*([A-Za-z0-9_.-]+)==([^\\s;]+), line)\r\n                        ^\r\nSyntaxError: unexpected character after line continuation character\r\nExisting dependency validation failed; no packages installed\r\nAt line:1 char:28\r\n+ ... DE -ne 0) { throw \"Existing dependency validation failed; no packages ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : OperationStopped: (Existing depend...kages installed:String) [], RuntimeException\r\n    + FullyQualifiedErrorId : Existing dependency validation failed; no packages installed\r\n \r\n",
+      "diagnostic_present": false,
+      "stdout_sha256": "482bbfbdfcc810d3fbb84521272fad2f96143882375f4627723d2b59a43aa33f",
+      "stderr_sha256": "279f12062b54fac22bb0a3267331c1bac33e48da273d3166148972793e8f7239",
+      "regression_expectation_passed": false
+    },
+    {
+      "revision": "old",
+      "outcome": "mismatch",
+      "build": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\build-v018-before-stdin.ps1",
+      "build_sha256": "84855897cb83fb09e4c07760ee44c4cecd4c12f99c0872be96d27f9f944bdbbb",
+      "command": [
+        "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-build-dependencies-branch\\branch.ps1"
+      ],
+      "exit": 1,
+      "stdout": "@@BUILD_BRANCH {\"python_mode\":\"-c\",\"statements\":3,\"native_commands\":1,\"ps_major\":5}\r\n",
+      "stderr": "  File \"<string>\", line 7\r\n    match = re.match(r^\\s*([A-Za-z0-9_.-]+)==([^\\s;]+), line)\r\n                        ^\r\nSyntaxError: unexpected character after line continuation character\r\nExisting dependency validation failed; no packages installed\r\nAt line:1 char:28\r\n+ ... DE -ne 0) { throw \"Existing dependency validation failed; no packages ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : OperationStopped: (Existing depend...kages installed:String) [], RuntimeException\r\n    + FullyQualifiedErrorId : Existing dependency validation failed; no packages installed\r\n \r\n",
+      "diagnostic_present": false,
+      "stdout_sha256": "482bbfbdfcc810d3fbb84521272fad2f96143882375f4627723d2b59a43aa33f",
+      "stderr_sha256": "279f12062b54fac22bb0a3267331c1bac33e48da273d3166148972793e8f7239",
+      "regression_expectation_passed": false
+    },
+    {
+      "revision": "new",
+      "outcome": "match",
+      "build": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\build.ps1",
+      "build_sha256": "1cd1676f061e0bbd0f1da5031b2a89b6a6484c20c86f740156db1a33fdc85902",
+      "command": [
+        "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-build-dependencies-branch\\branch.ps1"
+      ],
+      "exit": 0,
+      "stdout": "@@BUILD_BRANCH {\"python_mode\":\"-\",\"statements\":3,\"native_commands\":1,\"ps_major\":5}\r\nValidated 17 locked dependencies; no packages installed\r\n@@BUILD_BRANCH_DONE\r\n",
+      "stderr": "",
+      "diagnostic_present": false,
+      "stdout_sha256": "ba3cc5e1bc88f6482be042b9e7f0a74b1eadc0dc5fb721cdf69b0987f80e3112",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "regression_expectation_passed": true
+    },
+    {
+      "revision": "new",
+      "outcome": "mismatch",
+      "build": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\build.ps1",
+      "build_sha256": "1cd1676f061e0bbd0f1da5031b2a89b6a6484c20c86f740156db1a33fdc85902",
+      "command": [
+        "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-build-dependencies-branch\\branch.ps1"
+      ],
+      "exit": 1,
+      "stdout": "@@BUILD_BRANCH {\"python_mode\":\"-\",\"statements\":3,\"native_commands\":1,\"ps_major\":5}\r\n",
+      "stderr": "Existing build environment does not match lock files:\r\nrequests: installed 2.34.2, required 0.0.0\r\nExisting dependency validation failed; no packages installed\r\nAt line:1 char:28\r\n+ ... DE -ne 0) { throw \"Existing dependency validation failed; no packages ...\r\n+                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\r\n    + CategoryInfo          : OperationStopped: (Existing depend...kages installed:String) [], RuntimeException\r\n    + FullyQualifiedErrorId : Existing dependency validation failed; no packages installed\r\n \r\n",
+      "diagnostic_present": true,
+      "stdout_sha256": "9426bde036a4d2d855dcc59c58f29364a76e652ec42b0808d97b822544cd99d2",
+      "stderr_sha256": "77db9067ef10144c5acd19c6e9a8400581fbcffe2197d45d52579917e60ee247",
+      "regression_expectation_passed": true
+    }
+  ],
+  "no_build_install_or_product_execution": true,
+  "preparation_error_note": "An initial control wrapper used misspelled encoding utf8-sig before starting any PowerShell/Python validator. Corrected to utf-8-sig; abandoned empty old-match directory retained."
+}

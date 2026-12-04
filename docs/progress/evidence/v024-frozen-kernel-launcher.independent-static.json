@@ -1,0 +1,175 @@
+{
+  "schema": 1,
+  "status": "prepared_only_independent_static_review_no_confirmed_blocker",
+  "tool": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-launcher.py",
+    "bytes": 28318,
+    "sha256": "ff1f62a6ecff8f3d6fcdac9fad948fd211e1c0c19d713f67e0fb9d3d1f9b10ff",
+    "function_lines": {
+      "digest": [
+        184,
+        185
+      ],
+      "load_tools": [
+        188,
+        198
+      ],
+      "verify_events": [
+        201,
+        234
+      ],
+      "verify_wires": [
+        237,
+        311
+      ],
+      "verify_support_resources": [
+        314,
+        335
+      ],
+      "execute": [
+        338,
+        362
+      ],
+      "main": [
+        365,
+        474
+      ]
+    }
+  },
+  "embedded_observer": {
+    "AST_valid": true,
+    "UTF8_LF_sha256": "2734ecfa0899386be0cde0999ea964a82a2af7d409259d4c2ba3470027525b4f",
+    "delegates_real_Popen_communicate_and_context_exit": true,
+    "no_fake_kernel_response_or_timeout_rewrite_found": true
+  },
+  "preparation": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-launcher.preparation.json",
+    "sha256": "388a89b00000f58cee73a3dcd658c25b7418a74af44ef77f0f05f810085cd0aa",
+    "status": "PREPARED_ONLY_NOT_ACCEPTANCE",
+    "stored_help_sha_matches": true,
+    "help_not_rerun_by_reviewer": true
+  },
+  "original_tools": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-packaging-prep\\prep_common.py",
+      "sha256": "5f9383f04b4027ad7e4cbd59b4ea0c07a12331189f4c97b75a738c15a8f68dcc"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-packaging-prep\\frozen_pytest_launcher.py",
+      "sha256": "9fd697991c099e7f982ff227bc9e4aa3972c442a183ff65ee2c415957c6a6c81"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-packaging-prep\\manual_gui_launcher.py",
+      "sha256": "216c9c96a0d555021df57f76967b4630ce386eef44302688e16a3b7170287d18"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-frozen-helper-check.py",
+      "sha256": "0b3e46cd3d93582f829297d8d90815242c0c1fdb4a06457f0125ab4f0676e12e"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-frozen-result-helper-check.py",
+      "sha256": "2cb56b7da179acd000bca6a61fb1b55830fb1dfc41a9beec8dda7764e719fc6c"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-frozen-reveal-helper-check.py",
+      "sha256": "74836a05701bfb49d1d24ffb94792d2880b2d7edb5a15886f6ff4a415d4596da"
+    }
+  ],
+  "actual_source_reference_pins_match": [
+    {
+      "path": "tests/test_v024_local_kernel_frozen.py",
+      "sha256": "1cd7a09b614ad1484d32335ce4f0e161c5dafa03aaf43c05926204306c6d55e9"
+    },
+    {
+      "path": "tests/test_v024_local_kernel_check.py",
+      "sha256": "f4ecc90bce97d9a0e9f4bde1d2a8e911f1d8051de60682ddd4d4222bb695e182"
+    },
+    {
+      "path": "tests/conftest.py",
+      "sha256": "ee7de1b9da0732a156828135e15a31aebd9093bdac9ad14378c5bf139fbf81dc"
+    },
+    {
+      "path": "tests/tools/validation_evidence.py",
+      "sha256": "66ca98149c7e8c301978c20355b1c4e2284dbffe642298f1297e8d44a23f6374"
+    },
+    {
+      "path": "omnigrab/core/local_kernel_check.py",
+      "sha256": "4ab2cd3374236d877faa16b15b903d930e2c96b9b19d18fbfb9da7e294a3b15b"
+    },
+    {
+      "path": "omnigrab/core/local_kernel_check_worker.py",
+      "sha256": "626731866369b37e042e416f9e6280e2bc258f7c06bd5f90ca2cfa14b729c40d"
+    },
+    {
+      "path": "omnigrab/gui/platform_support_provider.py",
+      "sha256": "1a0f7106a0e3bf1fa7bc7bb5b608aaff7089773ef39b86e4d27fbf1d1fb7b14f"
+    },
+    {
+      "path": "omnigrab/core/support_details.py",
+      "sha256": "3ba2e4002604ff6348ffac73ae74bf0a01c642f17150933b25523d6ad4f069bf"
+    },
+    {
+      "path": "omnigrab/resources/support-summary.json",
+      "sha256": "8b65194043fec6ca10843135f1e0afdc02a2d548c43d9b7c658b81a7d665e5a6"
+    },
+    {
+      "path": "OmniGrab.spec",
+      "sha256": "540d6562d9f3f31e943ddc2e91c65baaee7cd55d646f582e9a9f371efe73c3c2"
+    },
+    {
+      "path": "omnigrab/__main__.py",
+      "sha256": "f2fe603a9d2087d18fcabbe786d682b0816a618ccaaac62bc5ebdacf8b85506f"
+    }
+  ],
+  "static_findings": [
+    {
+      "scope": "admission",
+      "conclusion": "Requires both existing full/lite EXEs before pytest, reviewed existing venv, actual source version, new owned Temp output outside source/dist/venv, actual17 locked installed metadata; no install/update/bootstrap path."
+    },
+    {
+      "scope": "case oracle",
+      "conclusion": "Only original frozen module -n0 --frozen, original20s helper timeout/180s case/default300s whole budget; exact4 historical IDs, every setup/call/teardown P, no skip/xfail/failure metadata, ordered complete lifecycle and empty trace."
+    },
+    {
+      "scope": "helper ownership and wire",
+      "conclusion": "Observer records actual8 original Popen handles and binary exchanges/profile before-after. Verification requires exit0/reap/close/single exchange, node/kernel/variant identity, frozen source, locked real loaded version and all required actual local-call checks."
+    },
+    {
+      "scope": "two-phase ownership",
+      "conclusion": "Exact snapshot then check per node, same generation/context except actual snapshot recordSHA/pins; second pins equal actual snapshot origin/fingerprint/source. Response.matches independently binds id/gen/platform/context."
+    },
+    {
+      "scope": "dependency key",
+      "conclusion": "gallery-dl lookup is correct: imported original locked_metadata canonicalizes gallery_dl to gallery-dl. It must not be confused with source snapshot raw lock-name keys."
+    },
+    {
+      "scope": "network/profile",
+      "conclusion": "Parent Python socket paths blocked; only exact helper command accepted inside case call; helper retains own explicit no-network/account/process audit. Fresh profile manifests unchanged required. This is not native packet-level observation."
+    },
+    {
+      "scope": "source/products",
+      "conclusion": "Before/after full manifest/dependency/script equality required, original exclusions explicit. Optional approved input maps support exact equality; release integration still must provide accepted same-source/build maps."
+    },
+    {
+      "scope": "resource",
+      "conclusion": "Actual full/lite summary bytes checked against source compile-time pin and pure source strict parser; explicitly records compiled reader and GUI not executed. Does not pretend4 kernel cases prove UI rendering."
+    },
+    {
+      "scope": "old gates",
+      "conclusion": "No original17 or10/28/42 checker edited or invoked by new gate. Report explicitly says new4/eight processes do not replace original17/80."
+    }
+  ],
+  "limits_requiring_real_acceptance": [
+    "No actual compiled .24 EXE was launched in preparation or this audit; source-shaped and AST/help checks cannot establish compiled success.",
+    "New gate deliberately does not prove source/build equivalence or EXE application version; release verifier and original17 must bind same actual source/product/EXE SHA maps.",
+    "Frozen resource bytes/source parser do not prove compiled resource reader or support GUI; independent actual full/lite GUI flow remains necessary.",
+    "Default whole deadline300 is declared; operator must not raise after a failed run to manufacture pass.",
+    "Only current original4 cases/expected fixtures reviewed; this does not broaden arbitrary subprocess permissions or network/real-account proof.",
+    "Original profile/manifest checks are point-in-time and exclude explicitly declared caches/bytecode."
+  ],
+  "source_reference_current_head": "2202f62bc626e110f522f2b20ea7cc2817381540",
+  "reviewer_executed_launcher_or_help_or_main": false,
+  "reviewer_executed_pytest_collection_Qt_EXE_build_or_product_import": false,
+  "repository_or_HEAD_modified_by_reviewer": false,
+  "scope_stop_after_version": "0.25.0"
+}

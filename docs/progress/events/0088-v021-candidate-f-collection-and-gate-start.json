@@ -1,0 +1,21 @@
+{
+  "id": "0088-v021-candidate-f-collection-and-gate-start",
+  "title": "0.21候选F冻结精确7085节点，完整功能F已启动",
+  "at": "2026-11-13T06:22:20+00:00",
+  "status": "v021_functional_f_running_not_passed",
+  "summary": "干净候选500c367已实际收集7085=6662功能+423串行，643验证文件/17依赖。新增275=156功能+119串行；旧节点/阶段及四精确模型迁移保持，功能F已启动。前E旧原因顺序缺陷修复后须重新完整验证，T_B尚未启动。",
+  "changes": [
+    "只追加12个真实SQLite原因顺序用例为功能模块，不移动任何原节点或阶段，未改原case180时限。两个暂停入口共享事务插入，DDL和旧测试不动；原功能E失败完整保留。",
+    "collection-final6由干净Git运行独立all/F/T三次collect-only；精确0.20节点映射、原四tuple AST/模型SHA、旧REG和17锁定依赖严格核对。"
+  ],
+  "validation": [
+    "HEAD 500c367cdf6eb8d8134dda633aec1d49be829b7e；643文件map2c4308ff1606d1797e00f654573df0ced787879f62441947942bc2c37a75467f；无交集/重复/遗漏。",
+    "precollect-f仅收新增275项/20模块；三份完整收集无setup/call/teardown执行，均正常finish/unconfigure、空原生trace、源HEAD依赖不变。原件Temp/og/v021-collection-final6/verified.json，摘要evidence/v021-candidate-f-collection.json。",
+    "完整功能F仍10workers/loadgroup、整轮1800秒、原case180秒；运行中源/测试/工具/HEAD保持冻结。本文档事件仅追加，不提交改变HEAD。"
+  ],
+  "remaining": [
+    "等待功能F完整结束并严格审计，随后同源423项串行B与联合基线、原skip、两TAIL及四迁移核验。当前collect-only和脚本准备都不能计pass。",
+    "外部发布生成器按新实际7085/643更新硬事实，仍须真实联合gates与archive存在并按SHA验证后才能生成checker；当前未运行。",
+    "完整gates后doc-only发布、独立归档、full/lite构建/native/17冻结/80helper/ZIP交付仍待完成，再继续0.22-0.30。旧两TAIL/细小舍入/吞吐/冷表格/百轮趋势开放项保持；不碰真实用户数据/账号/平台/旧安装。"
+  ]
+}

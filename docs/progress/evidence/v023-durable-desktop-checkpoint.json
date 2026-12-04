@@ -1,0 +1,55 @@
+{
+  "status": "durable_desktop_checkpoint_files_rehashed",
+  "version": "0.23.0",
+  "directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.23.0",
+  "source_head": "f95fde5168be8f23d34108221125541c63871104",
+  "files": [
+    {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.23.0\\repository.bundle",
+      "bytes": 44053378,
+      "sha256": "98edb9a537e143e4cb64149b4ea041a0b3fd07e78b3b58b4e41b03b9e32c73a0"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.23.0\\checkpoint.json",
+      "bytes": 39879,
+      "sha256": "c1c97aad87275d432ac6f16f744b3767e8248606ffc35cdd7de195f35f89b190"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.23.0\\delivery\\delivery-receipt.json",
+      "bytes": 3232,
+      "sha256": "9c3acbe22326cb044cebc8f1a02afa049c80863c3b61a480ba23efa62df9704c"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.23.0\\delivery\\OmniGrab-source-v0.23.0.zip",
+      "bytes": 30936501,
+      "sha256": "03d9d2963806ed8d6731f5f946b7a5462fa5dec143a1cb5dd736e9edbe69f89a"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.23.0\\delivery\\OmniGrab-win64-lite-v0.23.0.zip",
+      "bytes": 130123182,
+      "sha256": "7926697c0af33dadeac1fa41c1330ee9e5317801b222e8aab5264de6de6d31a0"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.23.0\\delivery\\OmniGrab-win64-v0.23.0.zip",
+      "bytes": 239876498,
+      "sha256": "0a78893bff8cd44033a9e4acc6ab29e334c32392f8e11f3627b3a87e3ab7aa8f"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.23.0\\delivery\\release-manifest.json",
+      "bytes": 8042,
+      "sha256": "41f30fbb0c631a4256f8d2c72033dcdb58176b91583d862484107aae54d981cb"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.23.0\\delivery\\SHA256SUMS.txt",
+      "bytes": 554,
+      "sha256": "98093d78ac6b700ed9fe96063f9468ccd2cfd8f669d98777ea7e7ba480f8b107"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.23.0\\delivery\\source-manifest.json",
+      "bytes": 902725,
+      "sha256": "f26861a4e07e6fc50375699881e19635cecccad9dde9974d851d86055f82a629"
+    }
+  ],
+  "source_checkpoint": "c1c97aad87275d432ac6f16f744b3767e8248606ffc35cdd7de195f35f89b190",
+  "original_evidence_preserved": true
+}

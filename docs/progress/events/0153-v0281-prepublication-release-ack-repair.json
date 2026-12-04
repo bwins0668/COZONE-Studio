@@ -1,0 +1,23 @@
+{
+  "id": "0153-v0281-prepublication-release-ack-repair",
+  "title": "基础版交付前修复释放确认竞态，保留A成品并准备B实际验收",
+  "at": "2026-11-15T06:24:13.221197+09:00",
+  "status": "source_repaired_build_B_pending_no_desktop_placement",
+  "summary": "终点仍为用户最新0.38正式发布。0.28.1基础A已完成真实公开音乐／中文书籍和19／32成品检查，但未来长会话测试发现成功文件被误报中断；发布前先修共享Engine释放确认竞态，A证据完整保留，B必须重新构建与成品检查。",
+  "changes": [
+    "原Engine发送release后立即关闭并返回，worker done可能先让broker owner_guard失效；最小独立9834叶等待既有released ACK，最多2秒并可取消，失败仅固定释放未确认提示，不重发能力、不追加文件错误计数或掩盖原异常。",
+    "源码只改共享授权Engine及其测试，另合真实BaseMainbeforeclose检查；未来0.29～0.38功能没有混进本基础版。",
+    "每版快捷方式、便携四件、交接与实际完整恢复要求保持；未做Programs／桌面placement，当前桌面仍是已交付0.28.0。"
+  ],
+  "validation": [
+    "原exact7c62 controlled延迟ACK严格RED报告17747B／SHA256 1d12d40ac288c90fde5ddabfbd383fd455f70ceb9c715108176f2c0f6093ca16；修后127P／0skip，报告252671B／SHA256 d6d290a5333c93a6259c56853aadc447c6d8cc29847406bd4df2fcc7254c701d，独审41b4dc25c9268bd042670fc289a11c1fa3658dbcd40f6cf3f69ffa063515d57d。",
+    "原Base真MainA单次1P未复现，不能称RED；ACK后同BaseMainB1P，beforeclose无retained／stage／错误提示，独审c822aeff083c802fa17ff7110f4f863502304b76e67c85a7f6362bff79db06ca。未来会话真B确有误提示，单加ACK后真C同登录两文件通过，三者范围分开，不声称当前base出现孤儿进程。",
+    "A build7c62成功（17240B／SHA579995a106bbb245ba0ccbe67fbe0fbc0e2a1be2e372ff59dbdc357bc4ba4cfd），frozen19实际18P与原公网1skip，full／lite32P及独立物理payload复核通过；不能将这些A结果改标B。",
+    "A真实公开代表：音乐网易云7994558B，完整解码199.810612秒；中文维基文库25101B，CRC／OPF／spine3与232汉字正文通过。聚合12字段aa6e5303bf557329e6b543c263d9f1aae17d7d7381bf2561a9f86a6eca7d649b明确music79／book7c原HEAD。"
+  ],
+  "remaining": [
+    "新Root冻结后进行受影响ACK／BaseMain／manager／resource helper实际源码回归，按typed节点去重并精确承接既有3874，不声称全部在同HEAD运行。",
+    "以新冻结HEAD fresh构建B full／lite，重新19／32与实体核验；8角色摘要、接受与placement必须绑定B，不用A EXE替代。",
+    "实际快捷方式读回、便携包、证据封存／Gitblob校验与完整恢复断点后继续0.29右键下载等已并行候选，最终0.38全现行测试／全面审计／正式交付仍未完成。"
+  ]
+}

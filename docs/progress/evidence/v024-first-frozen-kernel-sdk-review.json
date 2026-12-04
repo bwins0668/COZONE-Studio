@@ -1,0 +1,385 @@
+{
+  "schema": 1,
+  "status": "readonly_failed_compiled4_SDK_boundary_review_not_fix_acceptance",
+  "source_commit": "2644ade5fa3d8b5c58fcfeddc40174f4709e8817",
+  "failed_gate": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\result.json",
+    "sha256": "44a66d8f71135b22379cdb679424c406f65fc0cad0bd50dac29e9435ecd14ea8",
+    "bytes": 6865
+  },
+  "four_check_wires": [
+    {
+      "case": "pytest_greoeblh",
+      "kernel": "gallery_dl",
+      "variant": "full",
+      "state": "passed",
+      "checks": [
+        {
+          "name": "actual_source_pin",
+          "state": "passed",
+          "reason": ""
+        },
+        {
+          "name": "omnigrab_existing_compat_names",
+          "state": "passed",
+          "reason": ""
+        },
+        {
+          "name": "gallery_config_roundtrip",
+          "state": "passed",
+          "reason": ""
+        },
+        {
+          "name": "gallery_formatter_parse",
+          "state": "passed",
+          "reason": ""
+        },
+        {
+          "name": "gallery_job_path_construct_without_run",
+          "state": "passed",
+          "reason": ""
+        }
+      ],
+      "process": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-full\\OmniGrab\\OmniGrab.exe",
+          "--local-kernel-check-helper"
+        ],
+        "exit_code": 0,
+        "timed_out": false,
+        "timeout": 20,
+        "seconds": 0.7807705999875907,
+        "request_sha256": "05e0ad310fe58b6644df228e730bfceb6c9b72e01d53050549f418d644fc7322",
+        "stdout_sha256": "4ee150db59a91d7466d03fef355838f1e126d33418cd3843580f641690d5c65f",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "isolation": {
+          "HOME": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_greoeblh\\source-profile",
+          "USERPROFILE": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_greoeblh\\source-profile",
+          "APPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_greoeblh\\source-profile\\AppData\\Roaming",
+          "LOCALAPPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_greoeblh\\source-profile\\AppData\\Local",
+          "TEMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_greoeblh\\source-profile\\tmp",
+          "TMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_greoeblh\\source-profile\\tmp"
+        }
+      },
+      "raw_wire_version": 1,
+      "saved_response_equals_wire_except_removed_version": true,
+      "raw": {
+        "request.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_greoeblh\\check\\request.json",
+          "sha256": "05e0ad310fe58b6644df228e730bfceb6c9b72e01d53050549f418d644fc7322",
+          "bytes": 998
+        },
+        "response.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_greoeblh\\check\\response.json",
+          "sha256": "9bb2927eb670e92278f6f1fc47ee6f0fad683c08f673bb890d12e8a04fd52d29",
+          "bytes": 1700
+        },
+        "stdout.bin": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_greoeblh\\check\\stdout.bin",
+          "sha256": "4ee150db59a91d7466d03fef355838f1e126d33418cd3843580f641690d5c65f",
+          "bytes": 1268
+        },
+        "stderr.log": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_greoeblh\\check\\stderr.log",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        },
+        "process.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_greoeblh\\check\\process.json",
+          "sha256": "167f2138ea2884393c6080808f00a7157a3d71d12e446b3c1752b2bc2520eb76",
+          "bytes": 1495
+        }
+      }
+    },
+    {
+      "case": "pytest_hur1n1qs",
+      "kernel": "gallery_dl",
+      "variant": "lite",
+      "state": "passed",
+      "checks": [
+        {
+          "name": "actual_source_pin",
+          "state": "passed",
+          "reason": ""
+        },
+        {
+          "name": "omnigrab_existing_compat_names",
+          "state": "passed",
+          "reason": ""
+        },
+        {
+          "name": "gallery_config_roundtrip",
+          "state": "passed",
+          "reason": ""
+        },
+        {
+          "name": "gallery_formatter_parse",
+          "state": "passed",
+          "reason": ""
+        },
+        {
+          "name": "gallery_job_path_construct_without_run",
+          "state": "passed",
+          "reason": ""
+        }
+      ],
+      "process": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-lite\\OmniGrab\\OmniGrab.exe",
+          "--local-kernel-check-helper"
+        ],
+        "exit_code": 0,
+        "timed_out": false,
+        "timeout": 20,
+        "seconds": 0.7508550000202376,
+        "request_sha256": "4dfa3c3269077ca9867a178145fb7cca0f59d98e13a536f343dc43b6caefce36",
+        "stdout_sha256": "0be4813c4a6775534e15cedf0c3f8aca944074ee17a8dbc48777b08c8749cc93",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "isolation": {
+          "HOME": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_hur1n1qs\\source-profile",
+          "USERPROFILE": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_hur1n1qs\\source-profile",
+          "APPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_hur1n1qs\\source-profile\\AppData\\Roaming",
+          "LOCALAPPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_hur1n1qs\\source-profile\\AppData\\Local",
+          "TEMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_hur1n1qs\\source-profile\\tmp",
+          "TMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_hur1n1qs\\source-profile\\tmp"
+        }
+      },
+      "raw_wire_version": 1,
+      "saved_response_equals_wire_except_removed_version": true,
+      "raw": {
+        "request.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_hur1n1qs\\check\\request.json",
+          "sha256": "4dfa3c3269077ca9867a178145fb7cca0f59d98e13a536f343dc43b6caefce36",
+          "bytes": 998
+        },
+        "response.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_hur1n1qs\\check\\response.json",
+          "sha256": "141e9dc862f5f7c883b5db081702f2993d60962dbc0b9800ab36b41a8a84e8af",
+          "bytes": 1700
+        },
+        "stdout.bin": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_hur1n1qs\\check\\stdout.bin",
+          "sha256": "0be4813c4a6775534e15cedf0c3f8aca944074ee17a8dbc48777b08c8749cc93",
+          "bytes": 1268
+        },
+        "stderr.log": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_hur1n1qs\\check\\stderr.log",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        },
+        "process.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_hur1n1qs\\check\\process.json",
+          "sha256": "f09a55648be134b447e27081df4daa8f9dad64ab96b3d978eadf263250dcf8bd",
+          "bytes": 1495
+        }
+      }
+    },
+    {
+      "case": "pytest_ibjnjyk8",
+      "kernel": "yt_dlp",
+      "variant": "lite",
+      "state": "failed",
+      "checks": [
+        {
+          "name": "actual_source_pin",
+          "state": "passed",
+          "reason": ""
+        },
+        {
+          "name": "omnigrab_existing_compat_names",
+          "state": "passed",
+          "reason": ""
+        },
+        {
+          "name": "ytdlp_local_extract_process_prepare_no_download",
+          "state": "failed",
+          "reason": "RuntimeError"
+        }
+      ],
+      "process": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-lite\\OmniGrab\\OmniGrab.exe",
+          "--local-kernel-check-helper"
+        ],
+        "exit_code": 0,
+        "timed_out": false,
+        "timeout": 20,
+        "seconds": 0.7955223000026308,
+        "request_sha256": "78c46f61f05f1bcc9f8757a80ecff4c455639ee34241e5cd91f2b7d2057b564f",
+        "stdout_sha256": "44da0f3f547183590f8e4d06c3de61f27153d032c8c0ab5638950ecfbf4e3602",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "isolation": {
+          "HOME": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_ibjnjyk8\\source-profile",
+          "USERPROFILE": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_ibjnjyk8\\source-profile",
+          "APPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_ibjnjyk8\\source-profile\\AppData\\Roaming",
+          "LOCALAPPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_ibjnjyk8\\source-profile\\AppData\\Local",
+          "TEMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_ibjnjyk8\\source-profile\\tmp",
+          "TMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_ibjnjyk8\\source-profile\\tmp"
+        }
+      },
+      "raw_wire_version": 1,
+      "saved_response_equals_wire_except_removed_version": true,
+      "raw": {
+        "request.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_ibjnjyk8\\check\\request.json",
+          "sha256": "78c46f61f05f1bcc9f8757a80ecff4c455639ee34241e5cd91f2b7d2057b564f",
+          "bytes": 986
+        },
+        "response.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_ibjnjyk8\\check\\response.json",
+          "sha256": "6e2b9e166ce6b0d3f88ebfef6e650c692c869fab00b2d562f25b3f8ce9326e88",
+          "bytes": 1480
+        },
+        "stdout.bin": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_ibjnjyk8\\check\\stdout.bin",
+          "sha256": "44da0f3f547183590f8e4d06c3de61f27153d032c8c0ab5638950ecfbf4e3602",
+          "bytes": 1166
+        },
+        "stderr.log": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_ibjnjyk8\\check\\stderr.log",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        },
+        "process.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_ibjnjyk8\\check\\process.json",
+          "sha256": "7489cd571a1f9daa43e1c57f4b3574c7946eee2cdc5b74fc88240d4b0be9edf2",
+          "bytes": 1495
+        }
+      }
+    },
+    {
+      "case": "pytest_zfqkifo1",
+      "kernel": "yt_dlp",
+      "variant": "full",
+      "state": "failed",
+      "checks": [
+        {
+          "name": "actual_source_pin",
+          "state": "passed",
+          "reason": ""
+        },
+        {
+          "name": "omnigrab_existing_compat_names",
+          "state": "passed",
+          "reason": ""
+        },
+        {
+          "name": "ytdlp_local_extract_process_prepare_no_download",
+          "state": "failed",
+          "reason": "RuntimeError"
+        }
+      ],
+      "process": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-full\\OmniGrab\\OmniGrab.exe",
+          "--local-kernel-check-helper"
+        ],
+        "exit_code": 0,
+        "timed_out": false,
+        "timeout": 20,
+        "seconds": 0.7777529000013601,
+        "request_sha256": "ac814545d56d6c61639056197af93105173d3f4df3bca2ff5a44fd533a22f041",
+        "stdout_sha256": "9fb823cfe7ee88d9bdeee29a00ce29da5610cf0d9e6550b75553f0f0ea41c838",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "isolation": {
+          "HOME": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_zfqkifo1\\source-profile",
+          "USERPROFILE": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_zfqkifo1\\source-profile",
+          "APPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_zfqkifo1\\source-profile\\AppData\\Roaming",
+          "LOCALAPPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_zfqkifo1\\source-profile\\AppData\\Local",
+          "TEMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_zfqkifo1\\source-profile\\tmp",
+          "TMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\fixture-local\\Temp\\og\\pytest_zfqkifo1\\source-profile\\tmp"
+        }
+      },
+      "raw_wire_version": 1,
+      "saved_response_equals_wire_except_removed_version": true,
+      "raw": {
+        "request.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_zfqkifo1\\check\\request.json",
+          "sha256": "ac814545d56d6c61639056197af93105173d3f4df3bca2ff5a44fd533a22f041",
+          "bytes": 986
+        },
+        "response.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_zfqkifo1\\check\\response.json",
+          "sha256": "1fc72681271ac582f393702e61f501fa6ffcf6019e763ffaaf0d1869d9959967",
+          "bytes": 1480
+        },
+        "stdout.bin": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_zfqkifo1\\check\\stdout.bin",
+          "sha256": "9fb823cfe7ee88d9bdeee29a00ce29da5610cf0d9e6550b75553f0f0ea41c838",
+          "bytes": 1166
+        },
+        "stderr.log": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_zfqkifo1\\check\\stderr.log",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        },
+        "process.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\test-wire\\pytest_zfqkifo1\\check\\process.json",
+          "sha256": "23078ee70bc433cd884179384028c8c75eccfc58dc4010c1ebf2057d13994ad3",
+          "bytes": 1495
+        }
+      }
+    }
+  ],
+  "diagnostic_stderr": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-diagnostic-a\\check\\stderr.log",
+    "sha256": "98ad6673fcf6c4fad430fce04132f79bb278dc77f15aede63d9722041e672e0f",
+    "bytes": 2022
+  },
+  "source_pins": {
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-clean-2644ade-a\\src\\omnigrab\\core\\local_kernel_check_worker.py": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-clean-2644ade-a\\src\\omnigrab\\core\\local_kernel_check_worker.py",
+      "sha256": "042ec32253076d3b46e5ac84fd3153ec69551e04e4151ec64a0f9ce6aa397b3f",
+      "bytes": 19822
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\yt_dlp\\YoutubeDL.py": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\yt_dlp\\YoutubeDL.py",
+      "sha256": "1e6e127e8b03e987dfe81dc83e8de1217145339280e043feb867de168aef3e21",
+      "bytes": 218917
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\yt_dlp\\plugins.py": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\yt_dlp\\plugins.py",
+      "sha256": "106991d3275a6a136ca46ae0b334cd5f8f988c77bddd638e85cc3581fe8f652b",
+      "bytes": 8215
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\yt_dlp\\globals.py": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\yt_dlp\\globals.py",
+      "sha256": "cd5afd8a68685dc5c7a02b55d1502b4f9fbe1069a33b571f3b120abb8c42cd23",
+      "bytes": 1259
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\yt_dlp\\update.py": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Lib\\site-packages\\yt_dlp\\update.py",
+      "sha256": "0dbbcff7ea6521c87a16a570faff14580e49f4d3cb192eb3026645a5894f05dc",
+      "bytes": 25571
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Programs\\Python\\Python312\\Lib\\platform.py": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\Python\\Python312\\Lib\\platform.py",
+      "sha256": "2ba439e96bd5962b3c1f3569b5ac6dc37fbf4920fca2cfd447140de14dbb81b3",
+      "bytes": 44747
+    }
+  },
+  "confirmed": [
+    "Original full/lite GDL pass; both YT fixture API checks fail RuntimeError; source-pin/compat checks pass",
+    "All4 inspected check helpers exit0 with valid v1 wire, matching identity, empty stderr; original pytest gate exits1 without timeout",
+    "Diagnostic source-equivalent frozen-roots probe reaches YoutubeDL ctor -> load_all_plugins -> iter_modules -> importlib -> audit RuntimeError. Chained exception shows platform.uname os.uname unavailable",
+    "SDK auto_init=False does not suppress default plugin discovery; YTDLP_NO_PLUGINS returns before both regular and legacy plugin discovery"
+  ],
+  "static_boundaries": [
+    "Python312 platform.uname missing-os.uname fallback calls _node -> socket.gethostname. Original worker rejects every socket.* event. This may explain unified network_or_process_forbidden without any actual connection or child launch",
+    "Later SDK legacy plugin import probes exe-parent/ytdlp_plugins on frozen, while helper allows _internal. Its suppression handles FileNotFoundError only, so unrelated-read RuntimeError is a later static candidate; not shown reached"
+  ],
+  "not_proven": [
+    "Original failure/diagnostic do not name exact audit event",
+    "No observed external connection, FFmpeg execution, JS solve, or successful child process from these records",
+    "Later exe-parent plugin read is not established as cause",
+    "No post-fix compiled4 acceptance or full handle-cleanup audit claimed here"
+  ],
+  "recommendation": "Fresh same-EXE/fixture controlled YTDLP_NO_PLUGINS=1 contrast, then minimal helper-isolation fix and actual rebuild/compiled4 retest. Preserve all audit/path/Cookie/write/socket/process guards; do not broaden read roots.",
+  "limits": [
+    "Read/hash/JSON/AST only, no product/Qt/SDK import or execution",
+    "Detailed original handle cleanup remains the separate runtime reviewer scope",
+    "Build independently passed; original compiled4 failure remains release blocker"
+  ],
+  "modified_repo_source_or_products": false,
+  "scope_stop_after_version": "0.25.0"
+}

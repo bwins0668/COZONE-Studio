@@ -1,0 +1,28 @@
+{
+  "id": "0137-v026-frozen-browser-qt-order-and-final-source-freeze",
+  "title": "真实编译暴露Qt启动顺序缺口，修复及18项诊断通过后重冻源码",
+  "at": "2026-11-14T16:53:43.604327+09:00",
+  "status": "修复后源码组件59P和资源EXE诊断18P；新冻结完整F/T与最终交付待执行",
+  "summary": "fc29源码完整回归与双独立读验真实通过：8318节点=8251P+67原setupskip，45真实typed子测试通过，830文件/17META稳定。但实际编译诊断发现custom PyInstaller hook在浏览器隔离前导入QtCore，故fc29不被采用为最终发行。修复保持预载拒绝守卫，延后原Qt配置登记；新代码必须重新冻结和完整F/T。",
+  "changes": [
+    "先前两build失败原件保留：a在启动前因隔离HOME丢原Git globalignore而误报未提交；仅将原已忽略的/.claude/settings.local.json精确规则保真到repo info/exclude，原文件内容未读、tracked/HEAD不变。",
+    "b实际唯一构建137.625秒exit0、Job141到0、两ZIP/dist/source/17META均匹配，但wrapper错误把已验收OpenSSL和TAIL只读路径套Temp输出约束。fresh formal-v2 b667401e仅为这两实际authority验证记录建立精确readonly registry；47+58纯控制通过，旧工具/失败报告不改。",
+    "b资源诊断full前8项真过、第9browser退出2，lite未执行，总incomplete；case预填passed不作为通过。证据链为custom runtimehook→create_embedded_qt_conf→首次PySide6.QtCore导入时flags缺失→正确preload guard拒绝。",
+    "root e54e748/7ee2dd9合入最小产品修复：hook仅对--resource-browser延后Qt配置，worker在验证及六env/Chromium flags之后调用原PyInstaller注册函数；原拒绝守卫、其他argv及native-probe行为保留。",
+    "真实冷child先2F6P再完整browser59P，新增8节点留在原T模块，actual35模块仍8F27T，conftest不变。旧validation830不含pyi_hooks；hook独立SHA/Gitblob与rthooks.dat须由whole Git archive/实际build整树补证，不泛称830map覆盖该目录。",
+    "own clean6cf8c17明确DIAGNOSTIC构建完成；新资源EXE实际18/18通过，full真实WebEngine loopback成功、lite实际拒绝，原180/420预算、所有原进程回收/Close/Job0。它不是最终发行包，不能拼接旧fc29源码gates。",
+    "原六编译诊断的原gate均passed，native正常exit0/数据库检查/selfcheck/BT/JS均通过；外层按SHA全局唯一定位日志错误拒绝full/lite相同内容日志。保留outerfailed215547B，不改绿；fresh身份绑定reader只读修复中，原6stage OS已exit且Job/after快照完成。",
+    "fc29历史候选375文件127730949B已原字节入Git678fe186，F61/61/T11/11/merged133/133完整，index d6d35ea6d7ba3b7ba847db19c7c6254c4053904121847e68451e2953f4896fbe；非发行状态明确。"
+  ],
+  "validation": [
+    "fc29 gates ced6dfcd023fdf7f219352592b6ed08328036518fd2f2fa5bfdbefd121cd2120；independent joint1095b40661bf3dcf5716e3349104900cd43208c36c97f3da1908f1e83ba71a6d，旧真实源码通过仅限该freeze。",
+    "hookfix component green result7cc28f554104c74a2d77ae6becfef095ac3a41ce5528fc232af89e11d31b9295；最终summary539fb91d81dffe4bcf7df69aa1c6aa22c4bb71ac81aa42a19ded882104c782f9，hook SHA62f6b2769cd538f057d8f5535213f590b7c67f14b564968eba3fa02babc14372。",
+    "diagnostic build d7f203a11f97f7e0e6b4b2ad6147f8f33534b850a9ba160b134fc392c5c7d0f9；resource actual18 result44ad8197f8e981aa222e5895f24dd1ee68555b854a8d359a0432e77b58502f87，逐stdout/expected/exit0/Job0独立读回44ec1917c3a2f1c723a5efb3f6895a1f29b228330010d913d9f5da669dc8649f。",
+    "legacy diagnostic outer真实failed b0bb83e0ff8b6b1fe267d6ace04fb64ef5b9d5a6b2af3fddac662b8400d7a4ca；原gate与外层读验错误分别记载，不替代最终正式compiled acceptance。"
+  ],
+  "remaining": [
+    "以本提交之后真实clean40位HEAD重新collect all/F/T并完整F10→T0；不拼旧passed记录为新源码通过。T单独运行，全部diagnostic Job/OS已结束后才启动，禁止checkout/build/archive/额外Qt负载。",
+    "fresh compiled-independent reader修正相同内容日志的variant/PID/固定路径身份，不pickfirst、不取消SHA；新正式build/18资源/原17/80/4/native均按最终包实际执行。",
+    "新acceptedHEAD的全部Git源码归档与13runtime绑定、8件发行和独审、桌面4件测试包/最新版快捷方式读回、12件恢复断点及停止v0.26仍待实际完成。"
+  ]
+}

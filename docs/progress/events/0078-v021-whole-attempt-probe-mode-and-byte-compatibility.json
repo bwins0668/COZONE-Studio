@@ -1,0 +1,23 @@
+{
+  "id": "0078-v021-whole-attempt-probe-mode-and-byte-compatibility",
+  "title": "0.21整次dry-run结果隔离与原字节/BT签名兼容修复，独立复核闭环",
+  "at": "2026-11-13T04:54:55.121240+00:00",
+  "status": "v021_probe_mode_and_byte_contracts_targeted_passed_full_candidate_c_pending",
+  "summary": "功能B完整6499P/3F/62skip/2xf，原普通已存在新增冗余字段破两条字节pins、保存签名末项破BT合同；旧测试未改，现保普通事件字节与BT末项。另实际整任务dry-run skip及选项晚变反例4F/1P，经出站选项快照隔离修复；扩大43P。独立架构代理只读复核最终小批无新可证实问题，尚待候选C整版门禁。",
+  "changes": [
+    "existing_skip仅在解释不同于旧已存在消息时发skip_explanation，普通文件事件继续字节相同；删除/未知原因的新解释仍到结果清单，原status/msg/计数/side listing不变。",
+    "_save_signature将ResultHistory放在BT xfer前，保其结构性dirty作用与原sig[-1]合同；仍不在GUI序列化历史JSON或读磁盘。",
+    "_run完成slow/仍然继续调整后复制TaskSpec/options并固定实际发出的dry_run布尔值；新file和folder记录均按原attempt模式处理，既有State/Spec owner校验和原on_file接口行为保持。"
+  ],
+  "validation": [
+    "功能B49aea83完整6566项6499P/3F/62skip/2xf/19warnings/218.27秒，外层218.750；11正常进程/三阶段/空trace及源/HEAD/依赖稳定，经准备的严格checker完整原始核验。原三失败测试文件SHA保持，断言不删不改。",
+    "真实gallery/CLI dry-run已有+删除记忆和2MiB大小上限skip，均不会写新媒体却原会进history；合成真实管道分别测试发送后live options翻转、file/folder模式，首轮4F/1P/3.33秒。",
+    "最终43P/16.79秒（外层17.266）：含上述5项、新事件/实际结果/改名/协议/历史及原完整v018字节对照函数、v016 X/TikTok pins、原暂停BT保存签名断言；Ruff/diff通过。",
+    "独立代理先确认生产链，再只读复核最终guard/选项快照、普通字节字段抑制和签名排列，没有运行测试或改文件；报告v021-independent-review.md追加，原件evidence/v021-dry-mode-and-byte-compatibility.json。"
+  ],
+  "remaining": [
+    "当前122新增预期60功能/62串行；新候选完整collect应6932=6566功能+366串行，632验证文件/17依赖。四精确KNOWN迁移保持；旧A/B均不可作最终通过门禁。",
+    "保存此候选后重新收集/功能C与同源串行，再联合证据审计/干净归档/双构建/原生/旧新helper冻结/ZIP交付0.21。",
+    "原舍入、两个TAIL及旧性能开放项保持，无真实用户数据/账号/平台/旧安装、依赖或推送改变；继续至0.30。"
+  ]
+}

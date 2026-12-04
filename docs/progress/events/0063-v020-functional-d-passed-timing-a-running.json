@@ -1,0 +1,20 @@
+{
+  "id": "0063-v020-functional-d-passed-timing-a-running",
+  "title": "0.20功能D逐节点完整通过，开始同源304项串行A",
+  "at": "2026-11-13T02:49:21.252147+00:00",
+  "status": "v020_functional_d_complete_passed_timing_a_running_not_release",
+  "summary": "第四候选b99c3a1完整功能D 6438P/62skip/6既有xfail/20warnings，205.13秒（外层205.578秒）；严格阶段审计通过。随后同HEAD、614文件、17依赖启动完整串行A304项；尚无完整双阶段或发行结论。",
+  "changes": [
+    "功能D包括历史进程资源修复；没有引用功能C充当当前代码验收。D期间只追加文档，源码/测试/tools/HEAD保持冻结。",
+    "变更笔记及路线状态更新到第四候选，消除仍写首候选117项的陈旧说明。0.21只读规划补充显式JSON字段、失败事件folder、原KNOWN迁移证明边界；未实施下一轮产品或试验。"
+  ],
+  "validation": [
+    "evidence/v020-functional-d-complete.json SHA ebf860579946552027c2e348ea39391fdf5d53c9537c5b04f9bdfca24b8933df；核实6506节点、master/10worker报告一致、三阶段无遗漏或重复、11正常收尾和空trace、精确旧62skip/6xfail集合。",
+    "D前后map SHA 83ccb6a39a68a763a785062faf02aad3be2209b04bb26d078255d546da5fc475、HEAD及17依赖稳定；串行A/source-before逐文件与D相同。完整收集6810=6506+304、120新增原分组已在0062核实。"
+  ],
+  "remaining": [
+    "串行A在Temp/og/v020-timing-a、owned exec session55773运行；续同一会话或result.json观察完成，原case180/父1800秒，不并行任何Qt/pytest/build，不改代码或HEAD。",
+    "完成后严格联合核实6810节点、精确skip/xfail、源依赖HEAD、全部进程退出；有红则保原证据再修，不能用定向通过覆盖。",
+    "之后保存发行文档提交并证明验证文件完全一致，再干净归档/纯审计/full+lite/原生与冻结/辅助协议/本地交付。0.20尚未发行，0.21–0.30继续，六项旧模型问题和性能开放项仍在；没有用户数据、账号、平台或安装改变。"
+  ]
+}

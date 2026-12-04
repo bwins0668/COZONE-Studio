@@ -1,0 +1,178 @@
+{
+  "schema": 3,
+  "status": "exact_complementary_collection_verified_not_execution",
+  "counts": {
+    "all": 6690,
+    "functional": 6396,
+    "timing": 294
+  },
+  "head_at_collection": "206055a7d8646e027528e40185af1aa00752cc9d",
+  "validation_files": 596,
+  "validation_file_map_sha256": "857d9d7f19432686e7cad24dfd80b304942cab52c3b3ba0603740aed90b4f71a",
+  "dependencies": {
+    "gallery_dl": {
+      "required": "1.32.18",
+      "installed": "1.32.18"
+    },
+    "yt-dlp": {
+      "required": "2026.10.26",
+      "installed": "2026.10.26"
+    },
+    "requests": {
+      "required": "2.34.2",
+      "installed": "2.34.2"
+    },
+    "urllib3": {
+      "required": "2.8.0",
+      "installed": "2.8.0"
+    },
+    "certifi": {
+      "required": "2026.10.23",
+      "installed": "2026.10.23"
+    },
+    "charset-normalizer": {
+      "required": "3.5.2",
+      "installed": "3.5.2"
+    },
+    "idna": {
+      "required": "3.20",
+      "installed": "3.20"
+    },
+    "PySide6": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "PySide6_Essentials": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "PySide6_Addons": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "shiboken6": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "imageio-ffmpeg": {
+      "required": "0.7.0",
+      "installed": "0.7.0"
+    },
+    "pyinstaller": {
+      "required": "6.22.3",
+      "installed": "6.22.3"
+    },
+    "pyinstaller-hooks-contrib": {
+      "required": "2026.9",
+      "installed": "2026.9"
+    },
+    "deno": {
+      "required": "2.9.8",
+      "installed": "2.9.8"
+    },
+    "yt-dlp-ejs": {
+      "required": "0.8.0",
+      "installed": "0.8.0"
+    },
+    "libtorrent": {
+      "required": "2.0.15",
+      "installed": "2.0.15"
+    }
+  },
+  "intersection": [],
+  "unselected": [],
+  "duplicates": [],
+  "added_nodes_from_previous": [
+    "tests/test_v019_subscription_review.py::test_selected_update_after_cancel_reports_real_selection_callback_and_owners"
+  ],
+  "old_nodes_all_preserved": true,
+  "old_serial_nodes_unchanged": true,
+  "sources": {
+    "all": {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-collection-final6\\all\\workers\\master-59764.jsonl",
+      "sha256": "9b11036f9fd4290af20589bb39998c36d64e8a0c645d26873b68d69119df791c",
+      "log_sha256": "e72a3c19f83af5c95cac29f6233b91611ea2b5bae49723ce10d7ecf2cf2aefe8"
+    },
+    "functional": {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-collection-final6\\functional\\workers\\master-32920.jsonl",
+      "sha256": "17d229f17128a3b9e1f0b1d1eff78cf3c93e227cf1455be5b601a2c314702227",
+      "log_sha256": "cfa414fa9d1079c6b2c4557845b8102cdfb6bbd1e7d19d6a1fc5dbde0ee0b04c"
+    },
+    "timing": {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-collection-final6\\timing\\workers\\master-57464.jsonl",
+      "sha256": "1fa5d49530e5c8e1a37fa0f92fca4928776837834d031e258c5e294bb5821a7c",
+      "log_sha256": "fd981f25a597cd5e22fa4e5b0ff5132cdad357163378bc0c78ebb455bf4e9e1f"
+    }
+  },
+  "processes": [
+    {
+      "phase": "all",
+      "command": [
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+        "-B",
+        "-X",
+        "utf8",
+        "-m",
+        "pytest",
+        "tests",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--capture=sys",
+        "--og-validation-phase=all",
+        "-n0",
+        "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-collection-final6\\all\\workers",
+        "--og-case-timeout=180"
+      ],
+      "exit_code": 0,
+      "seconds": 2.8280000000086147
+    },
+    {
+      "phase": "functional",
+      "command": [
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+        "-B",
+        "-X",
+        "utf8",
+        "-m",
+        "pytest",
+        "tests",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--capture=sys",
+        "--og-validation-phase=functional",
+        "-n0",
+        "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-collection-final6\\functional\\workers",
+        "--og-case-timeout=180"
+      ],
+      "exit_code": 0,
+      "seconds": 2.7340000000112923
+    },
+    {
+      "phase": "timing",
+      "command": [
+        "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+        "-B",
+        "-X",
+        "utf8",
+        "-m",
+        "pytest",
+        "tests",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--capture=sys",
+        "--og-validation-phase=timing",
+        "-n0",
+        "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-collection-final6\\timing\\workers",
+        "--og-case-timeout=180"
+      ],
+      "exit_code": 0,
+      "seconds": 2.5930000000080327
+    }
+  ]
+}

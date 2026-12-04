@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "version": "0.20.0",
+  "status": "delivered_offline_functional_release_with_disclosed_limits",
+  "source_commit": "842d793768d9ca88fc64f877dfd4dd62a21079bd",
+  "source_tag": "v0.20.0",
+  "delivery": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.20.0-delivery-20261113",
+  "release_manifest_sha256": "7502e0399c3e2f8c6b72fcb58e158972861fd4a4ba0e43b16c8a146446eadc0a",
+  "source_suite": {
+    "total": 6810,
+    "passed": 6741,
+    "skipped": 63,
+    "known_xfailed": 6
+  },
+  "frozen_smoke": {
+    "collected": 17,
+    "passed": 16,
+    "network_skipped": 1
+  },
+  "helper_cases": 10,
+  "artifacts": {
+    "OmniGrab-win64-v0.20.0.zip": {
+      "bytes": 239789309,
+      "sha256": "36d6ad427e969fb091e52a717931a054a84df249c042da66f5483d8efba71b8a"
+    },
+    "OmniGrab-win64-lite-v0.20.0.zip": {
+      "bytes": 130032926,
+      "sha256": "ec32b1c5d4fb80d0226457ffaaa9c1b731f608ac1a4a2f10a4ee2ca7ae635ae8"
+    },
+    "OmniGrab-source-v0.20.0.zip": {
+      "bytes": 30261591,
+      "sha256": "f110ddb5fbbde2493c7e420a5ea68ecac25a06a18863259dd10e94c12e81acca"
+    },
+    "source-manifest.json": {
+      "bytes": 775739,
+      "sha256": "d9d39eda20a9627f00b1331289c3ddba6f521945e1bd660b412104cc230be248"
+    }
+  },
+  "installed": false,
+  "pushed": false,
+  "next": "Begin substantive v0.21 actual-result location and local-wait recovery, then continue through v0.30.",
+  "limits": [
+    "Offline fixtures and loopback do not establish real-platform or real-account availability.",
+    "Six exact pre-existing model xfails remain; 63 source-suite skips preserve their original rules.",
+    "Original HTTP four-chunk 90 MiB/s, BT 114 MiB/s and first-row 1ms limits remain unresolved; v0.20 does not claim a new throughput or 100-cycle soak pass.",
+    "GUI smoke uses offscreen QPA; native Windows interaction, screen readers and real-account Run changes were not tested.",
+    "Helper EXE checks protocol and profile file manifests, not packet-level native-network observations.",
+    "A file unreadable before a receipt batch is created has only the current-run failure result; restart recovery is not promised.",
+    "Hidden-window global key filters are detached in this release; source-suite completion does not establish complete native Qt lifecycle or performance."
+  ]
+}

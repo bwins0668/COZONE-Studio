@@ -1,0 +1,115 @@
+{
+  "schema": "omnigrab.v0262.mixed-ui-edges-partial-retirement.v1",
+  "source_baseline": "df4b1436644ae53c620d2d54e5dc82a9c005375a",
+  "file": "tests/test_v026_ui_edges.py",
+  "original_source_sha256": "c3802815a2a01c9d12332e5567d8504d5e657bd22adbc402549ebfe75c3c5c06",
+  "original_source_retained_in_git": true,
+  "retirement_scope": "Nine removed resource-to-BT bulk/admission/modal test definitions only; no whole-module collect_ignore.",
+  "reason": "User removed built-in BT downloads, resource-to-download queue admission and native metadata actions in v0.26.2.",
+  "retired_tests": [
+    {
+      "name": "test_terminal_resource_receipt_releases_slot_and_preserves_actual_details",
+      "definition_line": 52,
+      "decorator_start_line": 50,
+      "end_line": 68
+    },
+    {
+      "name": "test_more_than_32_failed_resource_imports_do_not_exhaust_active_slots",
+      "definition_line": 71,
+      "decorator_start_line": 71,
+      "end_line": 79
+    },
+    {
+      "name": "test_foreign_receipt_cannot_retire_or_resume_a_resource_batch",
+      "definition_line": 82,
+      "decorator_start_line": 82,
+      "end_line": 88
+    },
+    {
+      "name": "test_complete_resource_receipt_resumes_only_current_owner",
+      "definition_line": 91,
+      "decorator_start_line": 91,
+      "end_line": 101
+    },
+    {
+      "name": "test_superseded_owner_receipt_keeps_received_batch_without_auto_resume",
+      "definition_line": 104,
+      "decorator_start_line": 104,
+      "end_line": 113
+    },
+    {
+      "name": "test_resource_owner_is_rechecked_after_each_possible_modal_return",
+      "definition_line": 118,
+      "decorator_start_line": 116,
+      "end_line": 149
+    },
+    {
+      "name": "test_large_import_does_not_start_after_bulk_open_retires_owner",
+      "definition_line": 152,
+      "decorator_start_line": 152,
+      "end_line": 157
+    },
+    {
+      "name": "test_real_modal_exit_or_cancel_prevents_late_main_window_admission",
+      "definition_line": 255,
+      "decorator_start_line": 254,
+      "end_line": 304
+    },
+    {
+      "name": "test_real_bulk_approval_modal_rechecks_owner_before_dispatch",
+      "definition_line": 308,
+      "decorator_start_line": 307,
+      "end_line": 362
+    }
+  ],
+  "retired_test_definitions": 9,
+  "runtime_parametrized_case_count_inferred": false,
+  "retired_helpers": [
+    "hits",
+    "Signal",
+    "ImportDialog",
+    "batch_owner"
+  ],
+  "removed_imports": [
+    "copy",
+    "types.SimpleNamespace",
+    "TaskOptions",
+    "TaskSpec",
+    "ResourceHit",
+    "tests.test_v026_resource_admission.Harness",
+    "tests.test_v026_resource_admission.MAGNET"
+  ],
+  "kept_tests": [
+    {
+      "name": "test_real_main_window_reconciles_builtin_switches_and_custom_without_rewriting_store",
+      "original_definition_line": 189,
+      "body_ast_exactly_preserved": true,
+      "assertions": 6
+    },
+    {
+      "name": "test_source_merge_limit_is_visible_and_saved_custom_rules_are_not_erased",
+      "original_definition_line": 214,
+      "body_ast_exactly_preserved": true,
+      "assertions": 8
+    },
+    {
+      "name": "test_damaged_resource_store_remains_unchanged_and_error_visible",
+      "original_definition_line": 239,
+      "body_ast_exactly_preserved": true,
+      "assertions": 4
+    }
+  ],
+  "fixtures_preserved": [
+    "app",
+    "window"
+  ],
+  "fixture_only_lifecycle_change": "After existing close/deleteLater/processEvents, explicitly deliver Qt DeferredDelete on the GUI thread; no GC policy or budget change.",
+  "replacement_coverage": [
+    "tests/test_v0262_bt_retired.py::test_scheduler_new_admission_rejects_before_record_or_spawn",
+    "tests/test_v0262_bt_retired.py::test_historical_tasks_remain_visible_but_cannot_restart",
+    "tests/test_v0262_bt_retired.py::test_bulk_control_refuses_bt_before_refresh_and_hold",
+    "tests/test_v0262_gui_bt_entries.py",
+    "tests/test_v0262_search_only_workflow.py::test_real_search_copy_export_favorites_without_bt"
+  ],
+  "product_or_ROOT_modified": false
+}

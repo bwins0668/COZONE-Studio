@@ -1,0 +1,383 @@
+{
+  "schema": 1,
+  "status": "independent_v023_source_archive_build_native_frozen_helpers_and_preflight_verified",
+  "at": "2026-11-13T11:09:33.620325+00:00",
+  "validated_head": "578b02cc7310d5973372d844fd5f588dd16c0f6b",
+  "release_source_commit": "5fd0b8a6916ee61e8a58d923a34921230755051a",
+  "observed_head": "4359d57d781024798cb6d19ddf5ad21a449e7056",
+  "worktree_clean_at_observation": true,
+  "pending_paths": [],
+  "worktree_scope": "Post-delivery documentation work is recorded separately; all 674 validated inputs remain byte-identical.",
+  "source_suite": {
+    "total": 7268,
+    "passed": 7203,
+    "skipped": 63,
+    "known_xfailed": 2
+  },
+  "source_phases": {
+    "functional": {
+      "selected": 6729,
+      "raw_summary": "6665 passed, 62 skipped, 2 xfailed, 19 warnings in 227.67s (0:03:47)",
+      "raw_counts": {
+        "passed": 6665,
+        "skipped": 62,
+        "xfailed": 2,
+        "warning": 19
+      },
+      "seconds": 228.18799999999464,
+      "exit_code": 0
+    },
+    "timing": {
+      "selected": 539,
+      "raw_summary": "538 passed, 1 skipped, 6729 deselected, 4 warnings in 828.23s (0:13:48)",
+      "raw_counts": {
+        "passed": 538,
+        "skipped": 1,
+        "deselected": 6729,
+        "warning": 4
+      },
+      "seconds": 828.6410000000033,
+      "exit_code": 0
+    }
+  },
+  "validated_files": 674,
+  "source_map_sha256": "6dfbb7a53d90eb6a9850d6bd80441688bb27de22a2013de74b6bc1a51190dc51",
+  "dependencies": {
+    "gallery_dl": {
+      "required": "1.32.18",
+      "installed": "1.32.18"
+    },
+    "yt-dlp": {
+      "required": "2026.10.26",
+      "installed": "2026.10.26"
+    },
+    "requests": {
+      "required": "2.34.2",
+      "installed": "2.34.2"
+    },
+    "urllib3": {
+      "required": "2.8.0",
+      "installed": "2.8.0"
+    },
+    "certifi": {
+      "required": "2026.10.23",
+      "installed": "2026.10.23"
+    },
+    "charset-normalizer": {
+      "required": "3.5.2",
+      "installed": "3.5.2"
+    },
+    "idna": {
+      "required": "3.20",
+      "installed": "3.20"
+    },
+    "PySide6": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "PySide6_Essentials": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "PySide6_Addons": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "shiboken6": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "imageio-ffmpeg": {
+      "required": "0.7.0",
+      "installed": "0.7.0"
+    },
+    "pyinstaller": {
+      "required": "6.22.3",
+      "installed": "6.22.3"
+    },
+    "pyinstaller-hooks-contrib": {
+      "required": "2026.9",
+      "installed": "2026.9"
+    },
+    "deno": {
+      "required": "2.9.8",
+      "installed": "2.9.8"
+    },
+    "yt-dlp-ejs": {
+      "required": "0.8.0",
+      "installed": "0.8.0"
+    },
+    "libtorrent": {
+      "required": "2.0.15",
+      "installed": "2.0.15"
+    }
+  },
+  "doc_only_diff": {
+    "from_commit": "578b02cc7310d5973372d844fd5f588dd16c0f6b",
+    "to_commit": "5fd0b8a6916ee61e8a58d923a34921230755051a",
+    "files": [
+      "README.md",
+      "docs/notes/v0.23-变更笔记.md",
+      "docs/progress/events/0111-v023-full-suite-and-independent-verification.json",
+      "docs/progress/evidence/v023-collection-independent.json",
+      "docs/progress/evidence/v023-complete-source-gates.json",
+      "docs/progress/evidence/v023-functional-independent.json",
+      "docs/progress/evidence/v023-joint-independent.json",
+      "docs/progress/v019-v030-roadmap.md",
+      "docs/progress/v023-integration.md",
+      "交接文件.md"
+    ],
+    "count": 10,
+    "name_list_sha256": "978ad9477c4a895112ae3795c594d61d1c29fe78c0a88bb211cb04c6cbe77793",
+    "method": "actual git diff --no-renames --name-only; validated paths excluded; README/docs/root handoff allowlist"
+  },
+  "archive": {
+    "files": 1279,
+    "source_bytes": 56976399,
+    "actual_Git_cat_file_blob_bodies_verified": true,
+    "source_ZIP_members_and_CRC_verified": true,
+    "archive_sha256": "03d9d2963806ed8d6731f5f946b7a5462fa5dec143a1cb5dd736e9edbe69f89a",
+    "manifest_sha256": "f26861a4e07e6fc50375699881e19635cecccad9dde9974d851d86055f82a629",
+    "transforms": {
+      "exact_Git_blob": 1273,
+      "Git_blob_LF_to_CRLF_explicit_eol_crlf": 6
+    },
+    "Python_AST_files": 615,
+    "spec_AST_files": 1
+  },
+  "build": [
+    {
+      "variant": "full",
+      "pid": 23084,
+      "exit": 0,
+      "observed_exit": 0,
+      "seconds": 84.4210000000021,
+      "raw_log": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-build-5fd0b8a-a\\launcher-evidence\\full.raw.log",
+        "bytes": 112498,
+        "sha256": "136ba026c8b76f03836ae9871a0454b104857b80b002e7a5b76d4afc9f18cdb9"
+      },
+      "files": 171,
+      "uncompressed_bytes": 570306038,
+      "selfcheck": {
+        "version": "0.23.0",
+        "variant": "full",
+        "webengine": true,
+        "multimedia": "ffmpeg",
+        "qt": "6.12.0",
+        "ffmpeg": true,
+        "gallery_dl": "1.32.18",
+        "yt_dlp": "2026.10.26",
+        "python": "3.12.10",
+        "libtorrent": "2.0.15",
+        "yt_dlp_ejs": "0.8.0",
+        "js_runtime": {
+          "runtime": "deno",
+          "version": "2.9.8",
+          "exe": true,
+          "scripts": true,
+          "ok": true
+        }
+      }
+    },
+    {
+      "variant": "lite",
+      "pid": 3620,
+      "exit": 0,
+      "observed_exit": 0,
+      "seconds": 56.469000000011874,
+      "raw_log": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-build-5fd0b8a-a\\launcher-evidence\\lite.raw.log",
+        "bytes": 100695,
+        "sha256": "3dea7654b65a1b850c77cffe3a852b682ef461adf9432a54a4c9c5fd63e32d13"
+      },
+      "files": 137,
+      "uncompressed_bytes": 306387874,
+      "selfcheck": {
+        "version": "0.23.0",
+        "variant": "lite",
+        "webengine": false,
+        "multimedia": "ffmpeg",
+        "qt": "6.12.0",
+        "ffmpeg": true,
+        "gallery_dl": "1.32.18",
+        "yt_dlp": "2026.10.26",
+        "python": "3.12.10",
+        "libtorrent": "2.0.15",
+        "yt_dlp_ejs": "0.8.0",
+        "js_runtime": {
+          "runtime": "deno",
+          "version": "2.9.8",
+          "exe": true,
+          "scripts": true,
+          "ok": true
+        }
+      }
+    }
+  ],
+  "native": {
+    "full": {
+      "version": "0.23.0",
+      "webengine": true,
+      "bt_bytes": 67108864,
+      "js": {
+        "probe": "js",
+        "pid": 60648,
+        "ok": true,
+        "deno": "2.9.8",
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-build-5fd0b8a-a\\dist-full\\OmniGrab\\_internal\\deno\\deno.exe",
+        "ejs": "0.8.0",
+        "source": "python package",
+        "seconds": 0.298,
+        "note": "",
+        "in_bundle": true
+      },
+      "gui_exit": 0,
+      "forced_cleanup": false,
+      "database_quick_check": "ok"
+    },
+    "lite": {
+      "version": "0.23.0",
+      "webengine": false,
+      "bt_bytes": 67108864,
+      "js": {
+        "probe": "js",
+        "pid": 25688,
+        "ok": true,
+        "deno": "2.9.8",
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-build-5fd0b8a-a\\dist-lite\\OmniGrab\\_internal\\deno\\deno.exe",
+        "ejs": "0.8.0",
+        "source": "python package",
+        "seconds": 0.24,
+        "note": "",
+        "in_bundle": true
+      },
+      "gui_exit": 0,
+      "forced_cleanup": false,
+      "database_quick_check": "ok"
+    }
+  },
+  "frozen_smoke": {
+    "collected": 17,
+    "passed": 16,
+    "network_skipped": 1,
+    "exact_skips": [
+      "tests/test_frozen_smoke.py::test_full_exe_cli_dry_run_writes_nothing"
+    ],
+    "event": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-frozen-smoke-5fd0b8a-a\\workers\\master-41472.jsonl",
+      "bytes": 17853,
+      "sha256": "e108f476826c3518e23e3c80d0f7eb9aa9d9db4c58c6a8297d93438617ba1821"
+    },
+    "trace": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-frozen-smoke-5fd0b8a-a\\workers\\master-41472.trace.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "raw_log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-frozen-smoke-5fd0b8a-a\\pytest.raw.log",
+      "bytes": 113,
+      "sha256": "2f0166ee44ae2f7784bfe9ee11b17e03ab810b2505c224b6798fa06c2bff79e7"
+    }
+  },
+  "helpers": {
+    "volume": 10,
+    "metadata": 28,
+    "reveal": 42,
+    "total": 80,
+    "raw_streams_strict_wire_owned_handles_and_profiles_rechecked": true,
+    "actual_matching_reveal_sent": false,
+    "actual_explorer_success_tested": false
+  },
+  "all_stage_source_product_maps_equal": true,
+  "current_product_map_files": 364,
+  "evidence": {
+    "source_gates": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-complete-frozen-578b02c.json",
+      "bytes": 49580,
+      "sha256": "5309d1d9d73de1665bad372eac0e43c1a377742410153c51abadad794e8cc737"
+    },
+    "source_archive": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-clean-source-independent-5fd0b8a-a.json",
+      "bytes": 12603,
+      "sha256": "0a66634ebc52fb9e308dd6ee605f5856580e4c3ae8bc19750eca2ab25ab5b569"
+    },
+    "build": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-build-5fd0b8a-a\\launcher-evidence\\result.json",
+      "bytes": 64128,
+      "sha256": "2c9184a5b58cff5276aec6123fcc8da6572b4879ffd0b6fbcbc95c8a5f889266"
+    },
+    "native_gui": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-native-gui-5fd0b8a-a\\result.json",
+      "bytes": 27192,
+      "sha256": "d17f7d8753b1fc5bd60ad3748734459149b279fb976c79a87ac41cb6f8bb771e"
+    },
+    "frozen_smoke": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-frozen-smoke-5fd0b8a-a\\result.json",
+      "bytes": 7392,
+      "sha256": "908339b908c1619bb4bc5058910711bb8158bb67512f802d56a93b3626e15b00"
+    },
+    "helper": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-frozen-helper-5fd0b8a-a\\result.json",
+      "bytes": 31780,
+      "sha256": "22ba3b9fc2017726afa151c2a1f8de5438c5319b625a4d10852987f523ecbfca"
+    },
+    "metadata_helper": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-frozen-result-helper-5fd0b8a-a\\result.json",
+      "bytes": 88623,
+      "sha256": "dd3671cbcff6a413f87d507a917331f150b000ffcd3eb55c3503669223fd9b19"
+    },
+    "reveal_helper": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-frozen-reveal-helper-5fd0b8a-a\\result.json",
+      "bytes": 133650,
+      "sha256": "ce80f2155d05d3206fe41b30a62ad6d33aeb1a628209a9d412f3e330a93cf217"
+    }
+  },
+  "preflight": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-release-preflight-5fd0b8a.json",
+    "bytes": 5540,
+    "sha256": "6ab668e306bb48b3ad0e3e5c49e24572a58e5d062a95ec5b3f60630ecffd6fcc"
+  },
+  "checker": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-release-checkpoint-v2.py",
+    "bytes": 38703,
+    "sha256": "79bff88df0049deebdd085a1f3fcc9327f01b386a378277f919784bacbc8ab27"
+  },
+  "checker_preparation": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-release-checkpoint-v2.preparation.json",
+    "bytes": 4030,
+    "sha256": "c498e264dd818c0241b776feb7f39525f12b94892531be04f2966a4ac1c3393d"
+  },
+  "actual_delivered_ZIP_audit": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivery-independent-5fd0b8a.json",
+    "bytes": 1928,
+    "sha256": "5f108fac93b93b6975d8f53ae5a01084a2cd11efee8ce778ce79d8a5eb77bb82"
+  },
+  "delivered_ZIP_members": {
+    "source": {
+      "files": 1279,
+      "uncompressed_bytes": 56976399
+    },
+    "full": {
+      "files": 171,
+      "uncompressed_bytes": 570306038
+    },
+    "lite": {
+      "files": 137,
+      "uncompressed_bytes": 306387874
+    }
+  },
+  "auditor_ran_tests_or_products": false,
+  "auditor_modified_repository_tags_or_delivery": false,
+  "auditor_corrections": [
+    "An initial aggregation pass omitted Counter from the stdlib-only wire validator namespace and stopped before writing a report. Counter was supplied and the complete aggregation was rerun; no input evidence or product was changed."
+  ],
+  "limits": [
+    "Offscreen GUI and temporary fixtures do not establish native desktop, high DPI, screen readers, real accounts or real platform availability.",
+    "Reveal is bindings-only or unchecked/refusal; no actual matching Explorer action was sent.",
+    "No native network packet capture; helper scope is raw protocol/profile and owned-process observations.",
+    "Read-only source-phase and helper wire validators were loaded as verified stdlib-only AST code, not project imports or product/verifier mains.",
+    "Raw Git blobs and all source ZIP members were rechecked; completed binary ZIP per-entry results were bound via the exact delivered-audit hash rather than decompressed again.",
+    "No new soak/throughput or historical T7 causality claim."
+  ]
+}

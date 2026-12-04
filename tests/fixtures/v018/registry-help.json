@@ -1,0 +1,82 @@
+{
+  "instagram": {
+    "naming": "下载目录\\instagram\\<用户名>\\<日期>_<帖子代码>_<序号>.<扩展名>",
+    "links": "主页、帖子 / Reels、快拍和精选",
+    "engine_text": "gallery-dl"
+  },
+  "x": {
+    "naming": "下载目录\\x\\<用户名>\\<日期>_<推文 id>_<序号>.<扩展名>",
+    "links": "主页、单条推文、列表",
+    "engine_text": "gallery-dl"
+  },
+  "threads": {
+    "naming": "下载目录\\threads\\<用户名>\\<日期>_<帖子代码>_<序号>.<扩展名>",
+    "links": "主页、单个帖子",
+    "engine_text": "自带"
+  },
+  "weibo": {
+    "naming": "下载目录\\weibo\\<昵称>\\<日期>_<微博 id>_<序号>.<扩展名>",
+    "links": "主页、单条微博",
+    "engine_text": "自带"
+  },
+  "bilibili": {
+    "naming": "下载目录\\bilibili\\<UP主>\\<日期>_<BV号>_<标题>.mp4",
+    "links": "UP主主页、单个视频、合集 / 列表 / 收藏夹、图文",
+    "engine_text": "yt-dlp"
+  },
+  "douyin": {
+    "naming": "下载目录\\douyin\\<昵称>\\<日期>_<作品 id>_<序号>.<扩展名>",
+    "links": "主页、单个作品、合集",
+    "engine_text": "自带"
+  },
+  "tiktok": {
+    "naming": "下载目录\\tiktok\\<用户名>\\<日期>_<作品 id>_<标题>.<扩展名>",
+    "links": "主页、单个视频 / 图文",
+    "engine_text": "gallery-dl"
+  },
+  "xiaohongshu": {
+    "naming": "下载目录\\xiaohongshu\\<昵称>\\<日期>_<笔记 id>_<序号>.<扩展名>",
+    "links": "主页、单篇笔记",
+    "engine_text": "自带"
+  },
+  "youtube": {
+    "naming": "下载目录\\youtube\\<频道>\\<日期>_<视频 id>_<标题>.mp4",
+    "links": "频道、单个视频 / Shorts、播放列表",
+    "engine_text": "yt-dlp"
+  },
+  "bt": {
+    "naming": "下载目录\\bt\\<种子名>\\…（可在「BT 下载」设置里换保存位置）",
+    "links": "磁力链接、.torrent 文件",
+    "engine_text": "libtorrent"
+  },
+  "bluesky": {
+    "naming": "下载目录\\bluesky\\<用户名>\\<日期>_<帖子 id>_<序号>.<扩展名>",
+    "links": "主页、单条帖子",
+    "engine_text": "gallery-dl"
+  },
+  "niconico": {
+    "naming": "下载目录\\niconico\\<投稿者>\\<日期>_<sm号>_<标题前 60 字>.mp4",
+    "links": "单个视频、投稿者的全部视频、公开的 mylist 和系列",
+    "engine_text": "yt-dlp"
+  },
+  "pinterest": {
+    "naming": "下载目录\\pinterest\\<画板主人>\\<画板名>\\<日期>_<pin号>_<序号>.<扩展名>",
+    "links": "单个 pin、画板、画板分区、用户主页",
+    "engine_text": "gallery-dl"
+  },
+  "twitch": {
+    "naming": "下载目录\\twitch\\<频道>\\<日期>_<v号或 slug>_<标题前 60 字>.mp4",
+    "links": "录像、片段、频道的录像 / 片段列表、合集",
+    "engine_text": "yt-dlp"
+  },
+  "tumblr": {
+    "naming": "下载目录\\tumblr\\<博客>\\<日期>_<帖子 id>_<序号>.<扩展名>",
+    "links": "博客、单帖（不下转发）",
+    "engine_text": "gallery-dl"
+  },
+  "sites": {
+    "naming": "下载目录\\sites\\<网站>\\<作者>\\…",
+    "links": "gallery-dl / yt-dlp 认得的其他网站上的公开内容",
+    "engine_text": "gallery-dl / yt-dlp"
+  }
+}

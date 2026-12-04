@@ -1,0 +1,54 @@
+{
+ "recorded": "2026-11-06, anonymous, flat listing (extract_info process=False), first page only",
+ "channel_root": {
+  "url": "https://www.youtube.com/@jawed",
+  "meta": {
+   "id": "UC4QobU6STFB0P71PMvOGN5A",
+   "title": "jawed - Videos",
+   "channel": "jawed",
+   "channel_id": "UC4QobU6STFB0P71PMvOGN5A",
+   "uploader": "jawed",
+   "uploader_id": "@jawed",
+   "webpage_url": "https://www.youtube.com/@jawed/videos",
+   "_type": "playlist"
+  },
+  "tabs": [
+   {
+    "name": "videos",
+    "entries": [
+     {
+      "id": "jNQXAC9IVRw",
+      "title": "Me at the zoo",
+      "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      "live_status": null,
+      "availability": null,
+      "duration": 19,
+      "timestamp": null,
+      "channel_id": null
+     }
+    ]
+   }
+  ]
+ },
+ "uploads_playlist": {
+  "url": "https://www.youtube.com/playlist?list=UU4QobU6STFB0P71PMvOGN5A",
+  "meta": {
+   "id": "UU4QobU6STFB0P71PMvOGN5A",
+   "title": "Uploads from jawed",
+   "channel": "jawed",
+   "channel_id": "UC4QobU6STFB0P71PMvOGN5A",
+   "uploader": "jawed",
+   "webpage_url": "https://www.youtube.com/playlist?list=UU4QobU6STFB0P71PMvOGN5A"
+  },
+  "entries": [
+   {
+    "id": "jNQXAC9IVRw",
+    "title": "Me at the zoo",
+    "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    "live_status": null,
+    "availability": null,
+    "duration": 19
+   }
+  ]
+ }
+}

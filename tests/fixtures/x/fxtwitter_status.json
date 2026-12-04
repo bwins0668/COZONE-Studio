@@ -1,0 +1,98 @@
+{
+ "_meta": {
+  "source": "api.fxtwitter.com/status/2116256206922616862",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "code": 200,
+  "message": "OK",
+  "tweet": {
+   "url": "https://x.com/NASA/status/2116256206922616862",
+   "id": "2116256206922616862",
+   "text": "After more than a year on a simulated Mars mission that will help us better prepare for future long-duration stays on the Moon and Mars, four crew members will \"return\" to Earth. Watch the crew exit live: https://www.youtube.com/live/2MONMgAmXNU",
+   "raw_text": {
+    "text": "After more than a year on a simulated Mars mission that will help us better prepare for future long-duration stays on the Moon and Mars, four crew members will \"return\" to Earth. Watch the crew exit live: https://t.co/VBpDUHwPf2 https://t.co/DYtRTwLt8i",
+    "display_text_range": [
+     0,
+     228
+    ],
+    "facets": [
+     {
+      "type": "url",
+      "indices": [
+       205,
+       228
+      ],
+      "original": "https://t.co/VBpDUHwPf2",
+      "replacement": "https://www.youtube.com/live/2MONMgAmXNU",
+      "display": "youtube.com/live/2MONMgAmX…"
+     },
+     {
+      "type": "media",
+      "indices": [
+       229,
+       252
+      ],
+      "id": "2116256203709833216",
+      "display": "pic.x.com/DYtRTwLt8i",
+      "original": "https://t.co/DYtRTwLt8i",
+      "replacement": "https://x.com/NASA/status/2116256206922616862/photo/1"
+     }
+    ]
+   },
+   "author": {
+    "screen_name": "NASA",
+    "url": "https://x.com/NASA",
+    "id": "11348282",
+    "media_count": 28221,
+    "name": "NASA",
+    "joined": "Wed Dec 19 20:20:32 +0000 2007",
+    "protected": false,
+    "website": {
+     "url": "http://www.nasa.gov/",
+     "display_url": "nasa.gov"
+    },
+    "verification": {
+     "verified": true,
+     "verified_at": null,
+     "type": "government"
+    },
+    "avatar_color": null
+   },
+   "created_at": "Fri Oct 30 19:49:32 +0000 2026",
+   "created_timestamp": 1793389772,
+   "is_note_tweet": false,
+   "community_note": null,
+   "lang": "en",
+   "replying_to": null,
+   "replying_to_status": null,
+   "media": {
+    "all": [
+     {
+      "type": "photo",
+      "id": "2116256203709833216",
+      "url": "https://pbs.twimg.com/media/HV5zzgvXYAAqPJW.jpg?name=orig",
+      "width": 2000,
+      "height": 1240,
+      "altText": "The four members of NASA’s CHAPEA (Crew Health and Performance Exploration Analog) Mission 2 stand in their workspace after spending a year in their isolated and confined habitat. They are wearing black jumpsuits with patches on the arms and chest."
+     }
+    ],
+    "photos": [
+     {
+      "type": "photo",
+      "id": "2116256203709833216",
+      "url": "https://pbs.twimg.com/media/HV5zzgvXYAAqPJW.jpg?name=orig",
+      "width": 2000,
+      "height": 1240,
+      "altText": "The four members of NASA’s CHAPEA (Crew Health and Performance Exploration Analog) Mission 2 stand in their workspace after spending a year in their isolated and confined habitat. They are wearing black jumpsuits with patches on the arms and chest."
+     }
+    ]
+   },
+   "twitter_card": "summary_large_image",
+   "color": null,
+   "provider": "twitter",
+   "reposted_by": null
+  }
+ }
+}

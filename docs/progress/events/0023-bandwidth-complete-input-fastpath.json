@@ -1,0 +1,27 @@
+{
+  "id": "0023-bandwidth-complete-input-fastpath",
+  "title": "带宽完整收证，输入性能窄修先红后绿",
+  "at": "2026-11-12T17:03:16Z",
+  "status": "输入三项四矩阵达标；独立声明规则继续收口；最新全套未执行",
+  "summary": "完整bandwidth真实exit1/928.328秒，7项中5通过2未达标。之后完成真实旧函数对候选16055组等义差分和5行fastpath窄修，23项正式反证先2F21P后23P，原方法03矩阵输入三项四组合均过，七列绘制仍strict fail。",
+  "changes": [
+    "router._split_glued仅在前一字符isspace时直接重置active并continue，跳过必失败的增长前缀搜索；不改Route.key、归档/查询/磁链的非空白逻辑。新增tests/test_v018_input_whitespace_cost.py，旧方法实际200次前缀search被非计时反证捕获。",
+    "较早两轮完整558源快照的成功保留为历史；最新559源已变，重新回归不能继承当时同源结论。独立调度CLI压力fixture迁移仍单列。README和检查记录明确当前最新源码尚未完整验收。",
+    "新测试字面让P14动态harvest从2838到2848链接、改变组合，暴露v018独立声明规则将分行archive前缀与下一条bare链接误拼接。单text旧函数与候选真实输出相同；G1只修v018测试声明及8项反证，旧GOLDEN/MUTANTS不动，正在严格复验。",
+    "初次带宽诊断因新增的总handler==4校验过强而harness_error；实际取消probe与4媒体lane短暂重叠成5，不是5路媒体。修订Temp统计区分probe/媒体并保留所有聚合，尚未新执行，不动原门槛。"
+  ],
+  "validation": [
+    "Temp/og/v018-fastpath-diff-01真实exit0/6.328s，16055生成case全部相同，含Unicode空白及12000固定seed随机，两个坏函数敏感度检出；此集合不含后来动态生成的完整newname/archive组合，未夸大覆盖。",
+    "新正式23项：旧源2F21P0.45s，两个失败均200次增长前缀search；修后23P0.42s。Temp/og/v018-fastpath-{old,new}-test保留日志/前后快照。",
+    "03矩阵四child各exit1，但gates preview200/place300/paste100000均True，row_paint=False；无预算放宽，不将整个矩阵称pass。原02四组失败及全部raw均保留，G1正整理详细指标。",
+    "focused17模块真实1F545P/51.20s，source/deps不变；唯一声明规则孔洞。新8反证原5F3P/0.45s→8P/0.40s，但随后的整v018 pins+linkends为2F83P/18.56s，检出old==new捷径过宽会漏杀真实mutant及过严source位置边界，G1继续修，不接受假绿。",
+    "bandwidth最终：prealloc0.0007s、4MiB请求边界、limit5=5.0、YT93.8、BT S5 ratio1.294均过；HTTP87.4<90和BT S2=104.6<114未达，原始raw SHA8226a4f5556685d7e1ce4d75798269273a287398e2dcc49f570268d94778535a。",
+    "诊断run-8a33d958c41c4aeaa52f041e8e60c08a真实22.171s/harness_error，A完成2GiB/513请求/512×4MiB，B未启动，清理无错且锁释放；不能称完整诊断或性能pass。"
+  ],
+  "remaining": [
+    "G1严格修好独立规则、真mutants必杀、完成focused复验后重收集当前完整集合并重新执行整体轮次。",
+    "修订HTTP诊断一次新目录执行，分清实际时钟量化/供给与消费，不推定唯一原因或修改吞吐阈值。",
+    "100轮soak外层新增约束须符合原runner契约：不能虚造每平台100次或done编号齐全要求；默认IG节奏保持，实际批前采样/平台次数/稀疏done标签如实记录。资源门槛、完整数据和退出核查保持。",
+    "尚未浸泡/构建/提交/归档/交付；0.18仍候选，之后继续0.19–0.30。"
+  ]
+}

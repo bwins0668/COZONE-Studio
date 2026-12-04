@@ -1,0 +1,450 @@
+{
+  "status": "controlled_stop_incomplete_diagnostic_not_passed",
+  "head": "0348c2c98568b94e20d3711446bb1da4032d8b43",
+  "selected_per_worker": 6484,
+  "identical_collections": 10,
+  "seconds": 607.625,
+  "exit_code": 1,
+  "timed_out": false,
+  "owned_stop_record": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-functional-d\\owned-phase-stop.json",
+  "worker_report_counts": {
+    "setup": {
+      "passed": 6352,
+      "skipped": 62
+    },
+    "call": {
+      "passed": 6345,
+      "skipped": 6,
+      "failed": 1
+    },
+    "teardown": {
+      "passed": 6412
+    }
+  },
+  "never_setup_event": [
+    "tests/test_theme.py::test_idle_progress_bar_is_a_visible_trough",
+    "tests/test_theme.py::test_library_dialog_labels_are_palette_driven",
+    "tests/test_theme.py::test_media_switches_show_hover_and_press_like_any_button[dark]",
+    "tests/test_theme.py::test_media_switches_show_hover_and_press_like_any_button[light]",
+    "tests/test_theme.py::test_polish_palette_rules_disabled_alternate_and_inputs",
+    "tests/test_theme.py::test_system_theme_follows_color_scheme_changes",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[dark-False-1.0]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[dark-False-1.5]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[dark-True-1.0]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[dark-True-1.5]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[light-False-1.0]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[light-False-1.5]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[light-True-1.0]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[light-True-1.5]",
+    "tests/visual/test_main_delegates.py::test_fetching_shows_no_percent_and_moves[dark-1.0]",
+    "tests/visual/test_main_delegates.py::test_fetching_shows_no_percent_and_moves[dark-1.5]",
+    "tests/visual/test_main_delegates.py::test_fetching_shows_no_percent_and_moves[light-1.0]",
+    "tests/visual/test_main_delegates.py::test_fetching_shows_no_percent_and_moves[light-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-done-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-done-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-failed-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-failed-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-incomplete-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-incomplete-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-partial-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-partial-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-paused-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-paused-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-done-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-done-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-failed-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-failed-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-incomplete-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-incomplete-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-partial-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-partial-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-paused-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-paused-1.5]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-accent]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-error]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-muted]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-ok]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-warn]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-accent]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-error]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-muted]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-ok]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-warn]",
+    "tests/visual/test_main_delegates.py::test_info_reads_muted_only_for_rows_that_need_nothing[dark]",
+    "tests/visual/test_main_delegates.py::test_info_reads_muted_only_for_rows_that_need_nothing[light]",
+    "tests/visual/test_main_delegates.py::test_ratio_fills_the_left_part_of_the_track[dark-0.75-cell0-1.5]",
+    "tests/visual/test_main_delegates.py::test_ratio_fills_the_left_part_of_the_track[dark-0.75-cell1-1.0]",
+    "tests/visual/test_main_delegates.py::test_ratio_fills_the_left_part_of_the_track[dark-0.75-cell1-1.5]",
+    "tests/visual/test_main_delegates.py::test_row_paint_cost[dark]",
+    "tests/visual/test_main_delegates.py::test_row_paint_cost[light]",
+    "tests/visual/test_main_delegates.py::test_selected_cell_paints_the_fill_on_the_selection[dark-1.0]",
+    "tests/visual/test_main_delegates.py::test_selected_cell_paints_the_fill_on_the_selection[dark-1.5]",
+    "tests/visual/test_main_delegates.py::test_selected_cell_paints_the_fill_on_the_selection[light-1.0]",
+    "tests/visual/test_main_delegates.py::test_selected_cell_paints_the_fill_on_the_selection[light-1.5]",
+    "tests/visual/test_main_delegates.py::test_selected_row_of_the_task_table_has_no_base_line[dark]",
+    "tests/visual/test_main_delegates.py::test_selected_row_of_the_task_table_has_no_base_line[light]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[dark-False-1.0]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[dark-False-1.5]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[dark-True-1.0]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[dark-True-1.5]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[light-False-1.0]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[light-False-1.5]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[light-True-1.0]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[light-True-1.5]",
+    "tests/visual/test_main_delegates.py::test_the_progress_text_fits_its_slot"
+  ],
+  "setup_started_without_report": [],
+  "without_setup_report": [
+    "tests/test_theme.py::test_idle_progress_bar_is_a_visible_trough",
+    "tests/test_theme.py::test_library_dialog_labels_are_palette_driven",
+    "tests/test_theme.py::test_media_switches_show_hover_and_press_like_any_button[dark]",
+    "tests/test_theme.py::test_media_switches_show_hover_and_press_like_any_button[light]",
+    "tests/test_theme.py::test_polish_palette_rules_disabled_alternate_and_inputs",
+    "tests/test_theme.py::test_system_theme_follows_color_scheme_changes",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[dark-False-1.0]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[dark-False-1.5]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[dark-True-1.0]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[dark-True-1.5]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[light-False-1.0]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[light-False-1.5]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[light-True-1.0]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[light-True-1.5]",
+    "tests/visual/test_main_delegates.py::test_fetching_shows_no_percent_and_moves[dark-1.0]",
+    "tests/visual/test_main_delegates.py::test_fetching_shows_no_percent_and_moves[dark-1.5]",
+    "tests/visual/test_main_delegates.py::test_fetching_shows_no_percent_and_moves[light-1.0]",
+    "tests/visual/test_main_delegates.py::test_fetching_shows_no_percent_and_moves[light-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-done-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-done-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-failed-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-failed-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-incomplete-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-incomplete-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-partial-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-partial-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-paused-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-paused-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-done-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-done-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-failed-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-failed-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-incomplete-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-incomplete-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-partial-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-partial-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-paused-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-paused-1.5]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-accent]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-error]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-muted]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-ok]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-warn]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-accent]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-error]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-muted]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-ok]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-warn]",
+    "tests/visual/test_main_delegates.py::test_info_reads_muted_only_for_rows_that_need_nothing[dark]",
+    "tests/visual/test_main_delegates.py::test_info_reads_muted_only_for_rows_that_need_nothing[light]",
+    "tests/visual/test_main_delegates.py::test_ratio_fills_the_left_part_of_the_track[dark-0.75-cell0-1.5]",
+    "tests/visual/test_main_delegates.py::test_ratio_fills_the_left_part_of_the_track[dark-0.75-cell1-1.0]",
+    "tests/visual/test_main_delegates.py::test_ratio_fills_the_left_part_of_the_track[dark-0.75-cell1-1.5]",
+    "tests/visual/test_main_delegates.py::test_row_paint_cost[dark]",
+    "tests/visual/test_main_delegates.py::test_row_paint_cost[light]",
+    "tests/visual/test_main_delegates.py::test_selected_cell_paints_the_fill_on_the_selection[dark-1.0]",
+    "tests/visual/test_main_delegates.py::test_selected_cell_paints_the_fill_on_the_selection[dark-1.5]",
+    "tests/visual/test_main_delegates.py::test_selected_cell_paints_the_fill_on_the_selection[light-1.0]",
+    "tests/visual/test_main_delegates.py::test_selected_cell_paints_the_fill_on_the_selection[light-1.5]",
+    "tests/visual/test_main_delegates.py::test_selected_row_of_the_task_table_has_no_base_line[dark]",
+    "tests/visual/test_main_delegates.py::test_selected_row_of_the_task_table_has_no_base_line[light]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[dark-False-1.0]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[dark-False-1.5]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[dark-True-1.0]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[dark-True-1.5]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[light-False-1.0]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[light-False-1.5]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[light-True-1.0]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[light-True-1.5]",
+    "tests/visual/test_main_delegates.py::test_the_progress_text_fits_its_slot"
+  ],
+  "without_teardown_report": [
+    "tests/test_theme.py::test_idle_progress_bar_is_a_visible_trough",
+    "tests/test_theme.py::test_library_dialog_labels_are_palette_driven",
+    "tests/test_theme.py::test_media_switches_show_hover_and_press_like_any_button[dark]",
+    "tests/test_theme.py::test_media_switches_show_hover_and_press_like_any_button[light]",
+    "tests/test_theme.py::test_notice_bar_level_colours_follow_theme_and_palette_changes",
+    "tests/test_theme.py::test_polish_palette_rules_disabled_alternate_and_inputs",
+    "tests/test_theme.py::test_system_theme_follows_color_scheme_changes",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[dark-False-1.0]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[dark-False-1.5]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[dark-True-1.0]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[dark-True-1.5]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[light-False-1.0]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[light-False-1.5]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[light-True-1.0]",
+    "tests/visual/test_main_delegates.py::test_count_mode_never_fakes_a_share_until_done[light-True-1.5]",
+    "tests/visual/test_main_delegates.py::test_fetching_shows_no_percent_and_moves[dark-1.0]",
+    "tests/visual/test_main_delegates.py::test_fetching_shows_no_percent_and_moves[dark-1.5]",
+    "tests/visual/test_main_delegates.py::test_fetching_shows_no_percent_and_moves[light-1.0]",
+    "tests/visual/test_main_delegates.py::test_fetching_shows_no_percent_and_moves[light-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-done-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-done-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-failed-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-failed-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-incomplete-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-incomplete-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-partial-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-partial-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-paused-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[dark-paused-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-done-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-done-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-failed-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-failed-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-incomplete-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-incomplete-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-partial-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-partial-1.5]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-paused-1.0]",
+    "tests/visual/test_main_delegates.py::test_fill_colour_follows_the_display_status[light-paused-1.5]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-accent]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-error]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-muted]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-ok]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[dark-warn]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-accent]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-error]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-muted]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-ok]",
+    "tests/visual/test_main_delegates.py::test_fills_stand_out_on_a_selected_row[light-warn]",
+    "tests/visual/test_main_delegates.py::test_info_reads_muted_only_for_rows_that_need_nothing[dark]",
+    "tests/visual/test_main_delegates.py::test_info_reads_muted_only_for_rows_that_need_nothing[light]",
+    "tests/visual/test_main_delegates.py::test_ratio_fills_the_left_part_of_the_track[dark-0.75-cell0-1.0]",
+    "tests/visual/test_main_delegates.py::test_ratio_fills_the_left_part_of_the_track[dark-0.75-cell0-1.5]",
+    "tests/visual/test_main_delegates.py::test_ratio_fills_the_left_part_of_the_track[dark-0.75-cell1-1.0]",
+    "tests/visual/test_main_delegates.py::test_ratio_fills_the_left_part_of_the_track[dark-0.75-cell1-1.5]",
+    "tests/visual/test_main_delegates.py::test_row_paint_cost[dark]",
+    "tests/visual/test_main_delegates.py::test_row_paint_cost[light]",
+    "tests/visual/test_main_delegates.py::test_selected_cell_paints_the_fill_on_the_selection[dark-1.0]",
+    "tests/visual/test_main_delegates.py::test_selected_cell_paints_the_fill_on_the_selection[dark-1.5]",
+    "tests/visual/test_main_delegates.py::test_selected_cell_paints_the_fill_on_the_selection[light-1.0]",
+    "tests/visual/test_main_delegates.py::test_selected_cell_paints_the_fill_on_the_selection[light-1.5]",
+    "tests/visual/test_main_delegates.py::test_selected_row_of_the_task_table_has_no_base_line[dark]",
+    "tests/visual/test_main_delegates.py::test_selected_row_of_the_task_table_has_no_base_line[light]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[dark-False-1.0]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[dark-False-1.5]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[dark-True-1.0]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[dark-True-1.5]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[light-False-1.0]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[light-False-1.5]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[light-True-1.0]",
+    "tests/visual/test_main_delegates.py::test_status_pills_and_platform_dots_reach_3_to_1[light-True-1.5]",
+    "tests/visual/test_main_delegates.py::test_the_progress_text_fits_its_slot"
+  ],
+  "worker_states": [
+    {
+      "name": "gw0-40476.jsonl",
+      "sha256": "ceb85702ccb0c0a99dbc86a714922c17b9dd9e5c2fd88bf34d31c63c10709f3a",
+      "last_event": {
+        "at": 1794521290.1901364,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794521290.188137,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigure": true,
+      "trace_bytes": 0
+    },
+    {
+      "name": "gw1-57572.jsonl",
+      "sha256": "327ea4c5fbe091d2128e0215e72eb1bad2624839397101e3b06d4df12144d61b",
+      "last_event": {
+        "at": 1794521607.3342106,
+        "event": "teardown",
+        "nodeid": "tests/visual/test_main_delegates.py::test_ratio_fills_the_left_part_of_the_track[dark-0.75-cell0-1.0]"
+      },
+      "session_finish": [],
+      "unconfigure": false,
+      "trace_bytes": 0
+    },
+    {
+      "name": "gw2-46188.jsonl",
+      "sha256": "5c3bbf73db2c9dece380a93fa31e29ee42802bfc2d2b4342bb6069552c27eb01",
+      "last_event": {
+        "at": 1794521290.1291363,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794521290.1091359,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigure": true,
+      "trace_bytes": 0
+    },
+    {
+      "name": "gw3-63408.jsonl",
+      "sha256": "5f5c9aaa3458304ec9bb99e96f081160dc1e124a3c6ea7f95b3986e9b0649da9",
+      "last_event": {
+        "at": 1794521290.055136,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794521290.0521362,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigure": true,
+      "trace_bytes": 0
+    },
+    {
+      "name": "gw4-14056.jsonl",
+      "sha256": "dc3b829a593db676870904c94d23f7999485bf9391a1b934db0a1c578377e5d7",
+      "last_event": {
+        "at": 1794521300.3994277,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794521300.3984275,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigure": true,
+      "trace_bytes": 0
+    },
+    {
+      "name": "gw5-59444.jsonl",
+      "sha256": "992b89ed3b79dfa5aa881a0dd3f0181f5a79dc46e1122ad4773bf51fb28212ba",
+      "last_event": {
+        "at": 1794521600.8715694,
+        "event": "teardown",
+        "nodeid": "tests/test_theme.py::test_notice_bar_level_colours_follow_theme_and_palette_changes"
+      },
+      "session_finish": [],
+      "unconfigure": false,
+      "trace_bytes": 0
+    },
+    {
+      "name": "gw6-43852.jsonl",
+      "sha256": "f121ce555f7761ce128859fd3342a1865733be8ce526cad3f3c391c4ea0d03ca",
+      "last_event": {
+        "at": 1794521320.6094382,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794521320.608431,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigure": true,
+      "trace_bytes": 0
+    },
+    {
+      "name": "gw7-25084.jsonl",
+      "sha256": "3ac71f8a80ea323703c99f91c0511ce2e6cb4822c8f367c8993398e858a59d46",
+      "last_event": {
+        "at": 1794521290.0420372,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794521290.0390375,
+          "event": "session_finish",
+          "exitstatus": 1
+        }
+      ],
+      "unconfigure": true,
+      "trace_bytes": 0
+    },
+    {
+      "name": "gw8-32260.jsonl",
+      "sha256": "b8198fcc27c01f88effac3298bbe45b570d4b0f0cb0e55afe5390bbf9fdb1824",
+      "last_event": {
+        "at": 1794521290.2595732,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794521290.2565742,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigure": true,
+      "trace_bytes": 0
+    },
+    {
+      "name": "gw9-51664.jsonl",
+      "sha256": "91ccf7744f6ced7c40ee6d0b9a705ec8137bbd6aee477585fe1fe75f14edcb27",
+      "last_event": {
+        "at": 1794521365.7321646,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794521365.7311697,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigure": true,
+      "trace_bytes": 0
+    }
+  ],
+  "validation_files": 595,
+  "source_changed": [],
+  "dependencies_changed": false,
+  "all_timeout_traces_empty": true,
+  "reason": "A real 60ms window-restore notice assertion failed. Separately, two theme/render modules slowed in global stylesheet setup/teardown while calls kept progressing; root stopped only this owned diagnostic tree with verified handle/PID/creation. This run is neither complete nor green.",
+  "separate_fresh_87_directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-render-isolated-87",
+  "new_partition_plan": {
+    "all": 6689,
+    "functional": 6395,
+    "timing": 294,
+    "moved_unchanged_modules": {
+      "tests/visual/test_main_delegates.py": 77,
+      "tests/test_theme.py": 10
+    },
+    "moved_exact_node_family": 2
+  },
+  "limits": [
+    "This partial run cannot be combined with isolated passes into a complete green gate.",
+    "The classification change is validation context isolation, not a product performance or general window lifetime fix.",
+    "Fresh original 2 restore cases passing does not prove the prior failure was solely CPU/OS scheduling; preserve the failed report and original 60ms."
+  ],
+  "schema": 2,
+  "failures": [
+    {
+      "worker": "gw7-25084.jsonl",
+      "at": 1794521205.6095417,
+      "event": "report",
+      "nodeid": "tests/test_v018_new_platform_hint_review.py::test_a_hidden_window_waits_then_displays_once_without_a_sticky_notice[minimized]",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.22556439999607392,
+      "failure": "visible_window = <omnigrab.gui.main_window.MainWindow(0x23e192df580) at 0x0000023E15AA1440>\nhidden = 'minimized'\n\n    @pytest.mark.parametrize(\"hidden\", [\"tray\", \"minimized\"])\n    def test_a_hidden_window_waits_then_displays_once_without_a_sticky_notice(visible_window, hidden):\n        window = visible_window\n        window.hide() if hidden == \"tray\" else window.showMinimized()\n        assert not window._new_platforms_hint() and _acknowledged() is None\n        assert not any(\"这一版新增\" in text for text in window.notices.texts())\n        timer = window._new_platforms_timer\n        for _ in range(3):\n            assert not window._new_platforms_hint() and window._new_platforms_timer is timer\n        window.showNormal()\n        QTest.qWait(60)\n>       assert window.isVisible() and window.notices.isVisible() and window.notices.current.startswith(\"这一版新增\")\nE       assert (True and False)\nE        +  where True = <built-in method isVisible of MainWindow object at 0x0000023E15AA1440>()\nE        +    where <built-in method isVisible of MainWindow object at 0x0000023E15AA1440> = <omnigrab.gui.main_window.MainWindow(0x23e192df580) at 0x0000023E15AA1440>.isVisible\nE        +  and   False = <built-in method isVisible of NoticeBar object at 0x0000023E15A0F340>()\nE        +    where <built-in method isVisible of NoticeBar object at 0x0000023E15A0F340> = <omnigrab.gui.notice_bar.NoticeBar(0x23e1570eaa0, name=\"noticeBar\") at 0x0000023E15A0F340>.isVisible\nE        +      where <omnigrab.gui.notice_bar.NoticeBar(0x23e1570eaa0, name=\"noticeBar\") at 0x0000023E15A0F340> = <omnigrab.gui.main_window.MainWindow(0x23e192df580) at 0x0000023E15AA1440>.notices\n\ntests\\test_v018_new_platform_hint_review.py:80: AssertionError"
+    }
+  ],
+  "completed_worker_exitstatuses": {
+    "gw0-40476.jsonl": 0,
+    "gw2-46188.jsonl": 0,
+    "gw3-63408.jsonl": 0,
+    "gw4-14056.jsonl": 0,
+    "gw6-43852.jsonl": 0,
+    "gw7-25084.jsonl": 1,
+    "gw8-32260.jsonl": 0,
+    "gw9-51664.jsonl": 0
+  },
+  "separate_fresh_2_directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-hint-restore-isolated-2"
+}

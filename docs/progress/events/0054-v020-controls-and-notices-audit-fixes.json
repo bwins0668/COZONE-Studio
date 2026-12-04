@@ -1,0 +1,26 @@
+{
+  "id": "0054-v020-controls-and-notices-audit-fixes",
+  "title": "0.20修复控制身份与退出证据边界，长通知和真实进程链通过定向验证",
+  "at": "2026-11-13T01:28:45.068301+00:00",
+  "status": "v020_targeted_user_flows_passed_bulk_and_full_gates_pending",
+  "summary": "root接管后完成自动反例审计：控制5项真实失败修复后43P（含追加的准备期间新owner竞争）；本次等待误读新owner反例1F后52P；通知/旧总结兼容31P；真实主窗8P及三个真实子进程链最终3P/5.03秒。各轮原始失败均保留、各轮源/依赖/HEAD不漂移，不能将不同源码的小轮拼为完整通过。0.20仍未完成。",
+  "changes": [
+    "新retry/resume在锁内及准备后提交前复核其他活动URL owner、旧worker收尾及刷新占用，拒绝重复排队；旧public默认pause/resume/retry不改。StopProgress只有实际结束及原进程退出（或确未spawn）才能settled，缺退出证据仍待确认，未解析进程状态的GUI poll不触碰native handle。",
+    "新增ControlItem.current_ref记录真正提交后的epoch等身份；peek_control_wait_snapshot在同锁验证原State/Spec和owner/member/epoch/intent再读内存等待，stale/拒绝项不能借同ID新任务的root/queue等待。",
+    "TaskModel.upsert现在替换同ID新对象并清旧wait缓存：真实UI反例原来7P1F，修后8P，另新增等待串owner反例1F后合组52P。RunScope仅绑定实际本轮及其历史身份；旧行移除、同ID换对象、新attempt都不被老总结收编，返回完整列表可清scope。",
+    "长通知可展开为literal文本与固定回调快照，最多64000字符渲染、复制保完整；长动作转入可滚动详情，不撑宽窗口，Tab/Esc不触发动作。原先6389px撑宽的反例修复。只读文本Ctrl+End验证滚动到底而非错误要求移动只读光标，测试finally显式释放Ctrl；原失败记录留存。",
+    "兼容轮原1F来自不必要地改了已结束失败轮标题，现仅有waiting时换结果提示，保旧结束标题和attention route同时私有绑定本轮scope；旧测试/原断言未改，最终31P。",
+    "真实worker初轮两CLI shim参数错误、一新测试误用旧同步取任务helper；仅修新测试shim/等真实receipt，不改产品骗过。第二轮暴露新入口仍沿用“续传点已保留”和保存失败缺最终反馈；修成新控制普通“已暂停”及实际失败结果，旧同步入口原消息保留。第三个失败是误把lazy线程登记非空当线程活着，改查实际is_alive并落盘dead-thread证据，不延deadline。"
+  ],
+  "validation": [
+    "所有轮次详见repo evidence/v020-control-notice-targeted.json，包含失败/通过节点、原日志及事件SHA、外层时间、各轮稳定性和真实PID/原handle/退出观察。",
+    "真实长任务测试用原worker CLI、stdin stop reader和现有fake-long engine加测试保存闸门：闸门前control_sent但无stopped/exit；放行后真实停止回执+exit0，resume实际第二attempt生成已知字节，保全局pause、Pinterest冷却和Instagram假验证。不是原生BT下载性能证明。",
+    "实际gallery-dl/Pinterest本机HTTP：暂停时原PID44120/handle2080已退出1，未收到stopped事件但已确认强停，262144字节part保留；继续后4194306字节逐字节相同且part消失。后台线程登记仍有一个alive=False，非活进程。",
+    "保存失败的真实子进程最终FAILED、无停止回执，受理requested历史不改写；界面明确“停止结果：失败1项”，不称已停稳。所有真实profile、账号、浏览器Cookie及平台网络继续未触及。"
+  ],
+  "remaining": [
+    "补批次平台四域、分页/切批、可停止长retry的真实UI及DB失败/回滚、晚批准/关闭重开等全流程；现有14项bulk core通过仍不替代UI。",
+    "补Popen窗口/失败清理边界、真实停止剩余、多操作/关闭取消、first-login策略和非GUI I/O证据；窄屏/DPR1/1.5明暗截图与键盘查尾部。",
+    "Ruff/旧模型与兼容pin、完整同源functional/timing、干净archive/full+lite与冻结验收后才交付0.20；再持续0.21–0.30。代理额度仍不可用，root自动审计与修复继续，不虚称新独立代理审查已完成。"
+  ]
+}

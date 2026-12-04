@@ -1,0 +1,57 @@
+{
+  "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-timing-a",
+  "selected": 422,
+  "raw_summary": "2 failed, 419 passed, 1 skipped, 6622 deselected, 4 warnings in 970.17s (0:16:10)",
+  "raw_counts": {
+    "failed": 2,
+    "passed": 419,
+    "skipped": 1,
+    "deselected": 6622,
+    "warning": 4
+  },
+  "expected_deselected": 6622,
+  "status": "baseline_failed",
+  "setup_skip_ids": [
+    "tests/test_youtube_speed.py::test_throughput_on_an_emulated_1_gbps_line"
+  ],
+  "call_skip_ids": [],
+  "known_xfailed_ids": [],
+  "seconds": 970.625,
+  "exit_code": 1,
+  "processes": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-timing-a\\workers\\master-54188.jsonl",
+      "sha256": "55cdc71d3abd87bbb70c82730547fa414b892d3233d87f95b27377123d8ef092",
+      "pid": 54188,
+      "worker": "master",
+      "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-timing-a\\workers\\master-54188.trace.log",
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "trace_bytes": 0,
+      "reports": 1265,
+      "session_exitstatus": 1,
+      "unconfigured": true
+    }
+  ],
+  "source_files": 640,
+  "dependencies": 17,
+  "head": "2d4a2fa733b7a343073a9347a88f58f167848c4f",
+  "map_sha256": "b9382c6de97897ca7433e3f38015d84725125af1810959f0ad3f12ae21119c4b",
+  "raw_files": {
+    "result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-timing-a\\result.json",
+      "sha256": "373a264bcf8d177e6c50af3da1da8bd03e3ad9348b9500417171719b751d48f9"
+    },
+    "source-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-timing-a\\source-before.json",
+      "sha256": "94191b8518c0012ed5488718603f65f8e97b16984e31143a9a719055debc3023"
+    },
+    "source-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-timing-a\\source-after.json",
+      "sha256": "8cde6dd99e908854d95365b56121e783820cfa95cd271bf7140e9e508d04560b"
+    },
+    "pytest.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-timing-a\\pytest.log",
+      "sha256": "52e94eab4611f229d42bdd16363776f6fd044ce60e5b286a68c9c3ba31d9accf"
+    }
+  }
+}

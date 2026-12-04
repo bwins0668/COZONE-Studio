@@ -1,0 +1,54 @@
+{
+  "at": "2026-11-13T14:59:38.629426+00:00",
+  "files": [
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-independent-2644ade.json",
+      "archived_relative": "docs/progress/evidence/v024-first-build-independent-2644ade.json",
+      "original_sha256": "27af9d1db59695fd57ab0bb768d504802a358450e67ed6ffe0b63cfafb0e106f",
+      "archived_sha256": "27af9d1db59695fd57ab0bb768d504802a358450e67ed6ffe0b63cfafb0e106f",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-runtime-independent-2644ade-final-failed4.json",
+      "archived_relative": "docs/progress/evidence/v024-first-runtime-independent-2644ade-failed4.json",
+      "original_sha256": "31ff765d175398c59163ae753cf21a536acef47630f8298653d74af6c39a5930",
+      "archived_sha256": "31ff765d175398c59163ae753cf21a536acef47630f8298653d74af6c39a5930",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-sdk-readonly-review-2644ade.json",
+      "archived_relative": "docs/progress/evidence/v024-first-frozen-kernel-sdk-review.json",
+      "original_sha256": "3e07d50d899346871743a4436dce4955626ea194d97b247aad9b4430f47eaf7b",
+      "archived_sha256": "3e07d50d899346871743a4436dce4955626ea194d97b247aad9b4430f47eaf7b",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\result.json",
+      "archived_relative": "docs/progress/evidence/v024-first-frozen-kernel-failed.json",
+      "original_sha256": "44a66d8f71135b22379cdb679424c406f65fc0cad0bd50dac29e9435ecd14ea8",
+      "archived_sha256": "41f38dfb3d17576b63c8381f4f23916467289c6dbd7dba5b02c919cfb2ace4a3",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-fix-7879ac8-report.json",
+      "archived_relative": "docs/progress/evidence/v024-frozen-kernel-fix-7879ac8-report.json",
+      "original_sha256": "02edb37ed0f39b035b52077caf73687e658d6e4b78866ff193ff57ed97d681bd",
+      "archived_sha256": "02edb37ed0f39b035b52077caf73687e658d6e4b78866ff193ff57ed97d681bd",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-audit-fdb461a.json",
+      "archived_relative": "docs/progress/evidence/v025-combined-subtitles-audit-fdb461a.json",
+      "original_sha256": "cbb0bb1162fce4ce5caccb9d6ca141810b2474cd19fdb142573aefc0e557f430",
+      "archived_sha256": "cbb0bb1162fce4ce5caccb9d6ca141810b2474cd19fdb142573aefc0e557f430",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-budget-combination-independent-final-fdb461a.json",
+      "archived_relative": "docs/progress/evidence/v025-budget-combination-independent-final-fdb461a.json",
+      "original_sha256": "4756d0faf5d548270ff712c78fd69eb3ef1f51fe7f419234e1553306c05fda49",
+      "archived_sha256": "4756d0faf5d548270ff712c78fd69eb3ef1f51fe7f419234e1553306c05fda49",
+      "transformation": "CRLF_to_LF_only"
+    }
+  ]
+}

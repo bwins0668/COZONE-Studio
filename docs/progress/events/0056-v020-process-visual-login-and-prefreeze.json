@@ -1,0 +1,28 @@
+{
+  "id": "0056-v020-process-visual-login-and-prefreeze",
+  "title": "0.20真实进程边界与通知键盘修复，新增109项合组通过并准备完整门禁",
+  "at": "2026-11-13T01:48:59.587944+00:00",
+  "status": "v020_pre_freeze_targeted_passed_full_release_pending",
+  "summary": "root在开发断点c1059c380a34a29ac64d90b1de6b9097d6b6f029之后继续审计，修复进程退出证据、长通知键盘选择与操作尾部、首登录选择恢复链、批量过期控制卡片。新增109项合组109P/17.11秒，两主题×DPR1/1.5各9P并实际查看12张最终PNG。0.20完整门禁及交付仍待完成。",
+  "changes": [
+    "真实OS子进程2项原反例失败：Popen返回窗口强停虽真实退出却没记force；输出异常后实际退出没被记录。现由后台线程观察poll的实际退出码，kill_now记强停事实，不能确认的假进程仍保留停止中；48项含原进程/E2E组通过。未增加GUI wait/poll或改旧PAUSED默认文案。",
+    "通知详情激活后保文本焦点，readonly显式允许键盘选择，Ctrl+End能到多行通知末尾；操作按钮支持PageUp/PageDown/Home/End阅读其长说明，Esc不执行。渲染上限64000、完整复制、固定回调快照保持。",
+    "新增视觉测试最初验证scrollbar.value==maximum；键盘选择修复后实际尾部光标可见但90/91为Qt底部留白，改为文档末尾cursor且cursorRect全在viewport，保原旧通知测试断言。另两DPR失败系Esc后WA_DeleteOnClose已删除对象，再调用isVisible；改核对bar详情引用已清空，原失败日志保留。",
+    "首登录反例1F证明paused retry没加入原通知任务集合。controller在后台受理后发独立operation_applied，GUI仅对当前完整ref仍匹配的PAUSED项补原gate通知。实际照常更新可继续这一项，全局pause保持；策略登录读取线程断言为非GUI。",
+    "ControlItem增加运行期message快照，不改变持久格式；反馈区分真正重排、仍等通知选择和跟随订阅保持暂停，并保精确订阅恢复说明，不再把受理PAUSED计作ready。",
+    "新ControlStaleError区分永久失去generation/mark所有权与暂时SQLite占用。过期卡片结束并释放其旧runtime操作，不删改后来持久mark；2F后修复，含原批量与v013登录保护的84项通过。",
+    "停止剩余UI验证第一项已提交保留、第二项未受理不变；关闭controller时未返回的后台仍占全局slot，返回后新controller才能执行。初轮失败是新fixture用同一个X帖子123不同用户名，规范化正确识别同URL owner冲突；新fixture为第二帖子显式124后14P，未改生产去重规则。",
+    "完整门禁前将新增3个真实下载E2E、2个真实进程异常边界、4个主题渲染节点列入serial；原6690节点不重新分类。下一步实际collect核对补集，不能先把预期计数写成完整通过。"
+  ],
+  "validation": [
+    "evidence/v020-process-visual-and-login.json逐轮验证26组原始节点/三阶段/正常session_finish+unconfigure/空trace、源依赖HEAD稳定及SHA；所有红轮与诊断轮保留。",
+    "新增11个模块109节点合组109P/17.11秒，外层17.532秒；新视觉全4节点+notice5：DPR1 9P/4.15秒、DPR1.5 9P/4.26秒。",
+    "最终12张原始PNG均由root实际view_image：主窗1000×480、批量管理1000×480、通知720×420逻辑像素，两主题两DPR；按钮/通知完整尾部可达。仍是offscreen Qt，非真实桌面/读屏器实测。",
+    "Ruff检查omnigrab和v020全部新测试/worker及conftest通过，git diff --check通过。已保存开发提交c1059c3，尚无v0.20 tag或安装。"
+  ],
+  "remaining": [
+    "冻结当前产品/测试/tools/HEAD，实际独立collect all/functional/timing及旧节点包含核对；完整同源双阶段门禁和严格原始事件审计。",
+    "完整门禁发现问题必须保红证据并修复后重冻，不能拼接不同源码的通过组。门禁后干净源码归档/full+lite/GUI/冻结与辅助协议检查及本地交付。",
+    "0.21–0.30仍待继续，六个旧known xfail与性能开放项保持，不因本轮定向通过消失。代理额度仍不可用，由root持续审计，目标active。"
+  ]
+}

@@ -1,0 +1,752 @@
+{
+  "schema": 1,
+  "status": "owned_source_digest_performance_fix_targeted_verified_not_formal_source_gate",
+  "created_at": "2026-11-13T14:06:44.569809+00:00",
+  "worktree": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-digest-perf-5ad122c",
+  "commit": "3b436a7e4575671a8dcc63daeb09da43cff82d07",
+  "clean": true,
+  "changed_files": {
+    "omnigrab/core/local_kernel_check_worker.py": "042ec32253076d3b46e5ac84fd3153ec69551e04e4151ec64a0f9ce6aa397b3f",
+    "tests/test_v024_local_kernel_check.py": "e609558a7079df3f9d1a0526fb6bd10401d10848d5af1fcca57c1eefb317d3fc"
+  },
+  "runner": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-run-targeted.py",
+    "sha256": "6e0340d4d851eb00519b4a4f467567f78488483f0e3c199e56707b79c262f1c7",
+    "whole_deadline": 600,
+    "case_deadline": 180,
+    "GUI_deadline": 10
+  },
+  "prior_two_real_failures": {
+    "report": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-visual-deadline-independent-5ad122c.json",
+    "sha256": "22df913956727dfa4a284b7549f50dfa0eab94149dab3688834ad43c7262449a",
+    "source_head": "5ad122c56e6f702ddd54eb17ba10c0e48fc3ca74",
+    "evidence": [
+      "v024-timing-final2",
+      "v024-visual-deadline-isolated-a"
+    ]
+  },
+  "original_serial_golden": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-digest-perf-golden-5ad122c.json",
+    "sha256": "c5ddc6f3595743ded803ca88b879f961059a9d9df1693c2ee92e4946ddef250e",
+    "fingerprint": "f64c72ecfb2f999d8bed59977364d61f41f811542221a417725b1d28daeefce5",
+    "file_count": 2089,
+    "bytes": 20776634,
+    "actualSDK_all_files_rehashed_same": true
+  },
+  "original_definitions_AST_unchanged": {
+    "omnigrab/core/local_kernel_check_worker.py": {
+      "_inside": true,
+      "_local_path": true,
+      "_file_hash": true,
+      "_record": true,
+      "_approved_dirs": true,
+      "_isolate": true,
+      "_diagnostic_error": true,
+      "_call": true,
+      "_gallery_calls": true,
+      "_ytdlp_calls": true,
+      "inspect": true,
+      "main": true
+    },
+    "tests/test_v024_local_kernel_check.py": {
+      "diagnostic_directory": true,
+      "_run_evidenced": true,
+      "context": true,
+      "test_request_is_strict_and_all_source_evidence_identity_fields_match": true,
+      "test_passed_cannot_omit_a_requested_kernel_or_fake_all_checks_with_empty_observations": true,
+      "test_source_pin_and_record_are_part_of_the_request_identity": true,
+      "assert_real_helper_calls": true,
+      "test_real_helper_calls_installed_kernel_without_network_or_account_access": true,
+      "test_real_helper_rejects_current_record_changed_between_snapshot_and_calls": true,
+      "_minimal_lifecycle_child": true,
+      "test_minimal_hidden_support_only_closes_and_pumps_in_normal_child": true,
+      "test_minimal_idle_binding_without_request_closes_and_pumps_in_normal_child": true,
+      "test_minimal_active_binding_two_phase_close_after_scope_return_normal_child": true,
+      "test_minimal_active_transport_without_binding_close_after_scope_return_normal_child": true
+    }
+  },
+  "new_regression_nodes_passed": 8,
+  "rounds": {
+    "v024-kernel-perf-single-a": {
+      "selected": 1,
+      "setup_call_teardown_all_passed": true,
+      "actual_master_pid": 32952,
+      "outer_launcher_pid": 31436,
+      "normal_lifecycle": true,
+      "trace_empty": true,
+      "source_head": "3b436a7e4575671a8dcc63daeb09da43cff82d07",
+      "source707_head17deps_unchanged": true,
+      "outer_seconds": 10.15700000000652,
+      "whole_deadline": 600,
+      "case_deadline": 180,
+      "views": {
+        "v024-support-light-dpr1": {
+          "total_GUI_seconds": 6.853273099986836,
+          "original_GUI_deadline": 10,
+          "SDK_fingerprint": "f64c72ecfb2f999d8bed59977364d61f41f811542221a417725b1d28daeefce5",
+          "IO": [
+            {
+              "phase": "snapshot",
+              "slot": "helper-01",
+              "seconds": 2.201761300006183,
+              "stdout_bytes": 973,
+              "exit_code": 0
+            },
+            {
+              "phase": "check",
+              "slot": "helper-02",
+              "seconds": 4.5971428000193555,
+              "stdout_bytes": 1131,
+              "exit_code": 0
+            },
+            {
+              "phase": "snapshot",
+              "slot": "helper-03",
+              "seconds": 0.010596300009638071,
+              "stdout_bytes": 0,
+              "exit_code": 1
+            },
+            {
+              "phase": "snapshot",
+              "slot": "helper-04",
+              "seconds": 0.0215291999920737,
+              "stdout_bytes": 0,
+              "exit_code": 1
+            }
+          ],
+          "cleanup_complete": true,
+          "orphans": 0
+        }
+      },
+      "PNG": {
+        "v024-support-light-dpr1/720x480": {
+          "bytes": 87023,
+          "sha256": "719547060cb9ed6117863c8a07930fae665a11a4b3b79a197936d2fe7f181793",
+          "RGBA_pixel_sha256": "d0e391d290a335a60a154fa3552e3391b871bba848f56dabe55f7ebbf705e67d",
+          "physical": [
+            720,
+            480
+          ],
+          "all_PNG_chunk_CRCs_verified": true
+        },
+        "v024-support-light-dpr1/420x480": {
+          "bytes": 62326,
+          "sha256": "8d0e3b35fe327e46111e23f5a8aa8942ae78fc376540af6d976d40fd31dcdf72",
+          "RGBA_pixel_sha256": "a80290108a0f1882b7f3496375edc273501b1539c68ce842741278fd8b6c23c3",
+          "physical": [
+            420,
+            480
+          ],
+          "all_PNG_chunk_CRCs_verified": true
+        }
+      },
+      "helper_handles": [
+        {
+          "case": "v024-support-light-dpr1",
+          "slot": "helper-01",
+          "pid": 53992,
+          "original_handle": 1120
+        },
+        {
+          "case": "v024-support-light-dpr1",
+          "slot": "helper-02",
+          "pid": 3944,
+          "original_handle": 1132
+        },
+        {
+          "case": "v024-support-light-dpr1",
+          "slot": "helper-03",
+          "pid": 33936,
+          "original_handle": 1272
+        },
+        {
+          "case": "v024-support-light-dpr1",
+          "slot": "helper-04",
+          "pid": 55352,
+          "original_handle": 1140
+        }
+      ],
+      "raw_sha256": {
+        "pytest.log": "c63e98db39c69105f8c1be750be0f0f27e87997ea2d13279b7d48e74e0f263c3",
+        "result.json": "ad0154f789ec6ef1660173d2f4dee64dc9edfc14396b9bd2d578da14bf83b3e7",
+        "source-after.json": "66ecf6a753baa8803cd03ab716c2521d13e0bf18df0c9510241fee63b6598b41",
+        "source-before.json": "800b1f530f9c89b286a02e77460a4201edbb5fe318b2f39a168a6f4a91c9c754",
+        "workers/master-32952.jsonl": "11ca84e7d214ed02f36a0914ac1d3556bcab32c6819fe9ab8bb857ffefe5731c",
+        "workers/master-32952.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/420x480.png": "8d0e3b35fe327e46111e23f5a8aa8942ae78fc376540af6d976d40fd31dcdf72",
+        "runtime-images/v024-support-light-dpr1/720x480.png": "719547060cb9ed6117863c8a07930fae665a11a4b3b79a197936d2fe7f181793",
+        "runtime-images/v024-support-light-dpr1/child-report.json": "05ebf8e670792e023ea67ecfd75e4f0c211a87ddf852c376a0d7da4b2708c0cf",
+        "runtime-images/v024-support-light-dpr1/process.json": "6449ddf2684eea2777f583546f9ee2f4f6ea9284b94d7fedc6b719eeb442e4b0",
+        "runtime-images/v024-support-light-dpr1/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/stdout.log": "ddfd2d496cdac47a296e728b9974a1b6ee63389cf56425b78224503c6be22d5f",
+        "runtime-images/v024-support-light-dpr1/helper-01/io.jsonl": "5a433083b9025726ba0f7c6d437a0ceeef04fded8662e9338ca1a7bc7b936202",
+        "runtime-images/v024-support-light-dpr1/helper-01/process.json": "99ee8a4a1ddbdf4ac1764b295b60633aa320f770f708a31b74490e45aa2efb52",
+        "runtime-images/v024-support-light-dpr1/helper-01/request.json": "b3f01e3f3142d5ac7a48684cb23d1ee815e60c71b84fd4900a763680c7ff4afd",
+        "runtime-images/v024-support-light-dpr1/helper-01/response.json": "28d032afdc5febde308f0ad7639bace3083f6e04911bf689f9592c6f3e9a1365",
+        "runtime-images/v024-support-light-dpr1/helper-01/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/helper-01/stdin.bin": "0c6004e6526ce78a5bf3a6d71ef1f9c5d799891e075a8a44c1bf19cd501b76f3",
+        "runtime-images/v024-support-light-dpr1/helper-01/stdout.bin": "7f59befc875339ac8925c054dc484cb0dbd4dbc0e4e8d4901abcf3286c7c347c",
+        "runtime-images/v024-support-light-dpr1/helper-02/io.jsonl": "e64b4c1513975d605c009b6e8715c841ec7501b1212cd5da78d94093c3f8f31f",
+        "runtime-images/v024-support-light-dpr1/helper-02/process.json": "38aa364549927b08bb208835581b75404300bf0e89921fb9578362c2b0a5da34",
+        "runtime-images/v024-support-light-dpr1/helper-02/request.json": "7f3f49379a948cce97bd5822f9c8f31c4b0e80c738f337bfd4e01a888cba3a76",
+        "runtime-images/v024-support-light-dpr1/helper-02/response.json": "820c711c55c83ffddbddeb8dcc76ef55ec7eadcd824db45e97dd6c58307133d1",
+        "runtime-images/v024-support-light-dpr1/helper-02/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/helper-02/stdin.bin": "a690c7bc54fe3621003b3d290a0cb05056bd92850ecbbe91424c918eaccfbfab",
+        "runtime-images/v024-support-light-dpr1/helper-02/stdout.bin": "cf6d91d0df0e215a4e6c1535af3c5cfc7b2fa652a2eb1b917728b10b822ce6ad",
+        "runtime-images/v024-support-light-dpr1/helper-03/io.jsonl": "685f20dc01676ae5a16874cb51d98514a617ec0cb5c4ae5900320d96e5c6e345",
+        "runtime-images/v024-support-light-dpr1/helper-03/process.json": "399655e18b0f51fd2ba6d8f213b81a183a70eb90eb9ae016d8d7b555e6b3fee5",
+        "runtime-images/v024-support-light-dpr1/helper-03/request.json": "c142fcdb73da4c6f6b06d95c0c26b1eb1d9ebde98abb47f32d820dde14913061",
+        "runtime-images/v024-support-light-dpr1/helper-03/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/helper-03/stdin.bin": "33e464348e8524a38495dbdb2808b93d8e98396be5855b4f674cc9bf7e1130e3",
+        "runtime-images/v024-support-light-dpr1/helper-03/stdout.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/helper-04/io.jsonl": "cb87459a35046fbe2d5430048c6e1d79f77a2e83ff6e51d6a0d531c51771ab3a",
+        "runtime-images/v024-support-light-dpr1/helper-04/process.json": "fcf0e0e1943ad1da5765e97240c203b584038d6adf16f0bacd1581cf40799a95",
+        "runtime-images/v024-support-light-dpr1/helper-04/request.json": "fdc8e486f00d328aa2508a44bfa92ea0a2a7b659f7eef1e188c12a2081a86553",
+        "runtime-images/v024-support-light-dpr1/helper-04/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/helper-04/stdin.bin": "9a6206e0a11c0556fc1f26ca3f76530296a04cbaf67a16139730640aa83ad213",
+        "runtime-images/v024-support-light-dpr1/helper-04/stdout.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    "v024-kernel-perf-components-a": {
+      "selected": 42,
+      "setup_call_teardown_all_passed": true,
+      "actual_master_pid": 23924,
+      "outer_launcher_pid": 54952,
+      "normal_lifecycle": true,
+      "trace_empty": true,
+      "source_head": "3b436a7e4575671a8dcc63daeb09da43cff82d07",
+      "source707_head17deps_unchanged": true,
+      "outer_seconds": 49.905999999988126,
+      "whole_deadline": 600,
+      "case_deadline": 180,
+      "views": {
+        "v024-support-dark-dpr1": {
+          "total_GUI_seconds": 6.652528699982213,
+          "original_GUI_deadline": 10,
+          "SDK_fingerprint": "f64c72ecfb2f999d8bed59977364d61f41f811542221a417725b1d28daeefce5",
+          "IO": [
+            {
+              "phase": "snapshot",
+              "slot": "helper-01",
+              "seconds": 2.1561822000076063,
+              "stdout_bytes": 973,
+              "exit_code": 0
+            },
+            {
+              "phase": "check",
+              "slot": "helper-02",
+              "seconds": 4.448503999999957,
+              "stdout_bytes": 1131,
+              "exit_code": 0
+            },
+            {
+              "phase": "snapshot",
+              "slot": "helper-03",
+              "seconds": 0.006890299991937354,
+              "stdout_bytes": 0,
+              "exit_code": 1
+            },
+            {
+              "phase": "snapshot",
+              "slot": "helper-04",
+              "seconds": 0.015213600010611117,
+              "stdout_bytes": 0,
+              "exit_code": 1
+            }
+          ],
+          "cleanup_complete": true,
+          "orphans": 0
+        },
+        "v024-support-dark-dpr1.5": {
+          "total_GUI_seconds": 6.067892599996412,
+          "original_GUI_deadline": 10,
+          "SDK_fingerprint": "f64c72ecfb2f999d8bed59977364d61f41f811542221a417725b1d28daeefce5",
+          "IO": [
+            {
+              "phase": "snapshot",
+              "slot": "helper-01",
+              "seconds": 1.9824779000191484,
+              "stdout_bytes": 973,
+              "exit_code": 0
+            },
+            {
+              "phase": "check",
+              "slot": "helper-02",
+              "seconds": 4.041971700004069,
+              "stdout_bytes": 1131,
+              "exit_code": 0
+            },
+            {
+              "phase": "snapshot",
+              "slot": "helper-03",
+              "seconds": null,
+              "stdout_bytes": null,
+              "exit_code": 1
+            },
+            {
+              "phase": "snapshot",
+              "slot": "helper-04",
+              "seconds": 0.012358899984974414,
+              "stdout_bytes": 0,
+              "exit_code": 1
+            }
+          ],
+          "cleanup_complete": true,
+          "orphans": 0
+        },
+        "v024-support-light-dpr1": {
+          "total_GUI_seconds": 6.570576199999778,
+          "original_GUI_deadline": 10,
+          "SDK_fingerprint": "f64c72ecfb2f999d8bed59977364d61f41f811542221a417725b1d28daeefce5",
+          "IO": [
+            {
+              "phase": "snapshot",
+              "slot": "helper-01",
+              "seconds": 2.05287800001679,
+              "stdout_bytes": 973,
+              "exit_code": 0
+            },
+            {
+              "phase": "check",
+              "slot": "helper-02",
+              "seconds": 4.458156700013205,
+              "stdout_bytes": 1131,
+              "exit_code": 0
+            },
+            {
+              "phase": "snapshot",
+              "slot": "helper-03",
+              "seconds": 0.016379600012442097,
+              "stdout_bytes": 0,
+              "exit_code": 1
+            },
+            {
+              "phase": "snapshot",
+              "slot": "helper-04",
+              "seconds": null,
+              "stdout_bytes": null,
+              "exit_code": 1
+            }
+          ],
+          "cleanup_complete": true,
+          "orphans": 0
+        },
+        "v024-support-light-dpr1.5": {
+          "total_GUI_seconds": 6.295343399979174,
+          "original_GUI_deadline": 10,
+          "SDK_fingerprint": "f64c72ecfb2f999d8bed59977364d61f41f811542221a417725b1d28daeefce5",
+          "IO": [
+            {
+              "phase": "snapshot",
+              "slot": "helper-01",
+              "seconds": 2.207513699977426,
+              "stdout_bytes": 973,
+              "exit_code": 0
+            },
+            {
+              "phase": "check",
+              "slot": "helper-02",
+              "seconds": 4.038349100010237,
+              "stdout_bytes": 1131,
+              "exit_code": 0
+            },
+            {
+              "phase": "snapshot",
+              "slot": "helper-03",
+              "seconds": null,
+              "stdout_bytes": null,
+              "exit_code": 1
+            },
+            {
+              "phase": "snapshot",
+              "slot": "helper-04",
+              "seconds": null,
+              "stdout_bytes": null,
+              "exit_code": 1
+            }
+          ],
+          "cleanup_complete": true,
+          "orphans": 0
+        }
+      },
+      "PNG": {
+        "v024-support-dark-dpr1/720x480": {
+          "bytes": 87775,
+          "sha256": "9b30c1583860fe760a1ef3dc60c8da39868efe1403f753ef97bb0c3eeb7661d8",
+          "RGBA_pixel_sha256": "eaaba895e799b59c026499e2735f55c4f80b2e7be40d1964c8baa916a302dbfd",
+          "physical": [
+            720,
+            480
+          ],
+          "all_PNG_chunk_CRCs_verified": true
+        },
+        "v024-support-dark-dpr1/420x480": {
+          "bytes": 62724,
+          "sha256": "365c15ec8af898ac27c37f482c5f57342c9ab14433a8686382c085cd13eee0b5",
+          "RGBA_pixel_sha256": "82cb86e8c09b0bcbee4e4e9714aba9e5fc4567ea3474049799e1cceda05941c8",
+          "physical": [
+            420,
+            480
+          ],
+          "all_PNG_chunk_CRCs_verified": true
+        },
+        "v024-support-dark-dpr1.5/720x480": {
+          "bytes": 156295,
+          "sha256": "7111f83de8a729e8b40d36d22c95fc99548459bee5e266160e05f14da5c91ac9",
+          "RGBA_pixel_sha256": "de4ace57fb33818274dd8fc8f580dbee0d4f14465d60ed948fc131d4749cd158",
+          "physical": [
+            1080,
+            720
+          ],
+          "all_PNG_chunk_CRCs_verified": true
+        },
+        "v024-support-dark-dpr1.5/420x480": {
+          "bytes": 116801,
+          "sha256": "42b3e169d0b3ba9325c91d56d9f4d58c2aa8e3e5c06b437f0575d2d1ee55a56e",
+          "RGBA_pixel_sha256": "e17b3ffe44eaee17462f309c5f034f72347a6a32fe14b3cbda549d9dce839098",
+          "physical": [
+            630,
+            720
+          ],
+          "all_PNG_chunk_CRCs_verified": true
+        },
+        "v024-support-light-dpr1/720x480": {
+          "bytes": 87023,
+          "sha256": "719547060cb9ed6117863c8a07930fae665a11a4b3b79a197936d2fe7f181793",
+          "RGBA_pixel_sha256": "d0e391d290a335a60a154fa3552e3391b871bba848f56dabe55f7ebbf705e67d",
+          "physical": [
+            720,
+            480
+          ],
+          "all_PNG_chunk_CRCs_verified": true
+        },
+        "v024-support-light-dpr1/420x480": {
+          "bytes": 62326,
+          "sha256": "8d0e3b35fe327e46111e23f5a8aa8942ae78fc376540af6d976d40fd31dcdf72",
+          "RGBA_pixel_sha256": "a80290108a0f1882b7f3496375edc273501b1539c68ce842741278fd8b6c23c3",
+          "physical": [
+            420,
+            480
+          ],
+          "all_PNG_chunk_CRCs_verified": true
+        },
+        "v024-support-light-dpr1.5/720x480": {
+          "bytes": 155385,
+          "sha256": "bd4854630d1cbe6e9e5845abc2a2aedcb346925689ca62b45fa97a094da0fa8c",
+          "RGBA_pixel_sha256": "a367285d2ca62479f149e3cbb94e497c0471005906e0210a76dd162abf30dfaa",
+          "physical": [
+            1080,
+            720
+          ],
+          "all_PNG_chunk_CRCs_verified": true
+        },
+        "v024-support-light-dpr1.5/420x480": {
+          "bytes": 116279,
+          "sha256": "20ea6ef7a2e5b462042ed0af77ee7e642fff726a68c519a12cd6039488ff8975",
+          "RGBA_pixel_sha256": "4b7426b21e6d03dc94b7dce2735c77d978b2a0175764775fbd2c6307d763016f",
+          "physical": [
+            630,
+            720
+          ],
+          "all_PNG_chunk_CRCs_verified": true
+        }
+      },
+      "helper_handles": [
+        {
+          "case": "v024-support-dark-dpr1",
+          "slot": "helper-01",
+          "pid": 48256,
+          "original_handle": 1104
+        },
+        {
+          "case": "v024-support-dark-dpr1",
+          "slot": "helper-02",
+          "pid": 23836,
+          "original_handle": 1176
+        },
+        {
+          "case": "v024-support-dark-dpr1",
+          "slot": "helper-03",
+          "pid": 24380,
+          "original_handle": 1248
+        },
+        {
+          "case": "v024-support-dark-dpr1",
+          "slot": "helper-04",
+          "pid": 66536,
+          "original_handle": 616
+        },
+        {
+          "case": "v024-support-dark-dpr1.5",
+          "slot": "helper-01",
+          "pid": 37116,
+          "original_handle": 1224
+        },
+        {
+          "case": "v024-support-dark-dpr1.5",
+          "slot": "helper-02",
+          "pid": 7916,
+          "original_handle": 1080
+        },
+        {
+          "case": "v024-support-dark-dpr1.5",
+          "slot": "helper-03",
+          "pid": 50368,
+          "original_handle": 1368
+        },
+        {
+          "case": "v024-support-dark-dpr1.5",
+          "slot": "helper-04",
+          "pid": 13776,
+          "original_handle": 1164
+        },
+        {
+          "case": "v024-support-light-dpr1",
+          "slot": "helper-01",
+          "pid": 48432,
+          "original_handle": 1392
+        },
+        {
+          "case": "v024-support-light-dpr1",
+          "slot": "helper-02",
+          "pid": 57432,
+          "original_handle": 1096
+        },
+        {
+          "case": "v024-support-light-dpr1",
+          "slot": "helper-03",
+          "pid": 61004,
+          "original_handle": 1064
+        },
+        {
+          "case": "v024-support-light-dpr1",
+          "slot": "helper-04",
+          "pid": 55488,
+          "original_handle": 1444
+        },
+        {
+          "case": "v024-support-light-dpr1.5",
+          "slot": "helper-01",
+          "pid": 42772,
+          "original_handle": 1380
+        },
+        {
+          "case": "v024-support-light-dpr1.5",
+          "slot": "helper-02",
+          "pid": 41680,
+          "original_handle": 1324
+        },
+        {
+          "case": "v024-support-light-dpr1.5",
+          "slot": "helper-03",
+          "pid": 16164,
+          "original_handle": 1188
+        },
+        {
+          "case": "v024-support-light-dpr1.5",
+          "slot": "helper-04",
+          "pid": 16972,
+          "original_handle": 1384
+        }
+      ],
+      "raw_sha256": {
+        "pytest.log": "52dc34e485b4d36cfe304c73b49cae726ab2c04b10a0b8e625ac14f83044d43a",
+        "result.json": "f580290e35572b12f2e2581d59c3c09fa7df4e0bd2f70d824aa2c8e14ebfd361",
+        "source-after.json": "2e9a7c3c96f4665267e60b3f41b49f09c69ad02abd112a18f0f0c6b5182ba189",
+        "source-before.json": "fa30cdacf4f969a7db1949b6794c0dd03b4ad7d0989fc4b46e6b7af7a3fe5ff2",
+        "workers/master-23924.jsonl": "664df440a8ed573421eaf024e81855f313d9717ca3dd5469c9ca3b4392f19d9d",
+        "workers/master-23924.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_0tkrekim/qt-lifecycle.jsonl": "bbbba52a2d1bc544643aed30a361e3d44a2ef3b7820d2a165c36a6ebc8c99356",
+        "helper-records/pytest_5a4wawmk/qt-lifecycle.jsonl": "92370ca3846934c67346fd3f070617e8cfa905dfd7af2d7cccb1ed83d90b6dda",
+        "helper-records/pytest_5duz1x12/qt-lifecycle.jsonl": "02bfc4f32a6124be8f379f9ccfaa4047da810be21d767bd97c0953c959a32a83",
+        "helper-records/pytest_ile0fbwn/qt-lifecycle.jsonl": "efd22b3d9774b8f47c2633cea557c47b34eba253b658719c41aa1383faeafebb",
+        "helper-records/pytest_pchjt9c9/qt-lifecycle.jsonl": "21c4b973db8ee7b144dfbcbdafd0d4e4c5d3cf0cd04d30d1575a271ef59f1ff5",
+        "helper-records/pytest_yrjknbpf/qt-lifecycle.jsonl": "6c2310aee3e04464ca51abecfb5ee513237d076e7f6be44c1c21251680916ede",
+        "helper-records/pytest__hxqteu7/qt-lifecycle.jsonl": "0305517f900c373b0e207f5b7eb5a313bd012316464aeb70f985675ebae48247",
+        "helper-records/pytest_08dajh6d/check/process.json": "d10652217a3f27f970f35203386559ae593d84eff4ef016a9daca316636bc24e",
+        "helper-records/pytest_08dajh6d/check/request.json": "8a2a5e257f660b023308a11aa9f795cf24bdd0a8ab0ee43b985301e827742437",
+        "helper-records/pytest_08dajh6d/check/response.json": "bdb0b59455be7e5464bf09ef81754eb695237833348017be63bb76709cda9b1b",
+        "helper-records/pytest_08dajh6d/check/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_08dajh6d/check/stdout.bin": "a9ed3645cd7ad00c2d4cf71280e35c9a7b31d4c88de166286870152538918588",
+        "helper-records/pytest_08dajh6d/snapshot/process.json": "697e95744b09a833f78e7b2685bb8cee51b3fa9e12127c57deae676d69558b97",
+        "helper-records/pytest_08dajh6d/snapshot/request.json": "58990726466ba5b0bc40293fd2970c21e3da6ce91dc0c902bcf2d9bd2fb33951",
+        "helper-records/pytest_08dajh6d/snapshot/response.json": "168f4256985d40a450f744f3ff7c11f7df848b800a0d91b64e9d08194ba24392",
+        "helper-records/pytest_08dajh6d/snapshot/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_08dajh6d/snapshot/stdout.bin": "f4691b41cf120102a207992de58464249a71facc7a602b7b03871e6d002b319c",
+        "helper-records/pytest_csomw4zc/minimal-binding-idle/child-report.json": "b2de354cb9acbea7e7e1f8409d29585063e6a0b3b958bb09d8dabe9acfaa156b",
+        "helper-records/pytest_csomw4zc/minimal-binding-idle/lifecycle.jsonl": "97eb6260602fd80bb69956e83bbe0c83a8bee40625baebb4fd9850716c873998",
+        "helper-records/pytest_csomw4zc/minimal-binding-idle/process.json": "12bc36bc1e720c9af642c56e4674955db37d1aadb6b48dfd15e4b29423f85c13",
+        "helper-records/pytest_csomw4zc/minimal-binding-idle/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_csomw4zc/minimal-binding-idle/stdout.log": "d1767a3c8bd4ca6f9f4ab78f45e1889476d4383c8764ff63548ae5ec2ca0134b",
+        "helper-records/pytest_gixyvdh4/minimal-support-only/child-report.json": "abf60666093eaa2608a24ef36596e871720df2c94a134b0547869e88a58e59e1",
+        "helper-records/pytest_gixyvdh4/minimal-support-only/lifecycle.jsonl": "1f76d8e0df522c01a06f09af6210b32c782d10be0203745c1ec3923a5d4226b8",
+        "helper-records/pytest_gixyvdh4/minimal-support-only/process.json": "c466e8baf9a42f632443d7efea18f2032b29afc5aa592397239a60a0908592b8",
+        "helper-records/pytest_gixyvdh4/minimal-support-only/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_gixyvdh4/minimal-support-only/stdout.log": "5c31b63568f031749001c878ab8bec442012763e04579745c101d9b8c363707b",
+        "helper-records/pytest_qo2c5iex/check/process.json": "89e82308a12d7b06c126f238f735bce08541a2d3dd0f8540db519cf204d45cfc",
+        "helper-records/pytest_qo2c5iex/check/request.json": "8a15f73c7de5d14ba37425748c48155e03c10068882385a653c0e1dc53b355a5",
+        "helper-records/pytest_qo2c5iex/check/response.json": "ee42a786fad3a68c4254af8d9d94c48ddd768f80705ad678e9f01659c3a85f74",
+        "helper-records/pytest_qo2c5iex/check/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_qo2c5iex/check/stdout.bin": "5bcc3472953f95623453c0e8bdae1f42e06b4dd364248b43f0e487783fb1f208",
+        "helper-records/pytest_qo2c5iex/snapshot/process.json": "9d79dc0713038bbff36d1a1a0e487fbf5e91356ee7ca3e9ab4a02d59d20627b2",
+        "helper-records/pytest_qo2c5iex/snapshot/request.json": "8bdc7df0e8e26dee82ce72f9c413525afcd460e482022177d7e4bf189a9b8770",
+        "helper-records/pytest_qo2c5iex/snapshot/response.json": "203a6ddb94c6a5ec23b5cdb9833aad326cd892cd754d400a70f6e345100984cd",
+        "helper-records/pytest_qo2c5iex/snapshot/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_qo2c5iex/snapshot/stdout.bin": "fad219fcf7170e836a2a262227ab9d30f90ca63d14da612507ca5cb56edce70e",
+        "helper-records/pytest_qrgmg8kr/minimal-active-without-binding/child-report.json": "6013bc169c001f05a4df79f8b31fe33d522f2637d6cc3df33dcf63098fe184ad",
+        "helper-records/pytest_qrgmg8kr/minimal-active-without-binding/lifecycle.jsonl": "ba753318d214917a07b5f3ae0ad3a8e964a34a2dff70b214c14d10db5d7535de",
+        "helper-records/pytest_qrgmg8kr/minimal-active-without-binding/process.json": "bc5350d6091aed5a5f8e48d52618d5e2e0a6136357aa370d4aaa1a4b396235b1",
+        "helper-records/pytest_qrgmg8kr/minimal-active-without-binding/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_qrgmg8kr/minimal-active-without-binding/stdout.log": "744dac18ad92a78a005734555ffa48e27e38f1485af156ced61f169c6f01c09a",
+        "helper-records/pytest_t9o91wlv/minimal-active-binding/child-report.json": "6b45cd287691d9f406002816e981d9eed718b6bcbf6d27f858614d4956be2d28",
+        "helper-records/pytest_t9o91wlv/minimal-active-binding/lifecycle.jsonl": "634f63a8d22df026ff3cd815696cf9c5d0b40fa2a2c72dc0d32bff88638d9a4f",
+        "helper-records/pytest_t9o91wlv/minimal-active-binding/process.json": "a57ed87f1062de226eaf18f361d970df7abd930ad37b2ece4438c8a47e46d79a",
+        "helper-records/pytest_t9o91wlv/minimal-active-binding/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_t9o91wlv/minimal-active-binding/stdout.log": "849a9bf4e1b385f0f2a335a714cf1c56dea4d5214d322c1ace37eef8cf88586c",
+        "runtime-images/v024-support-dark-dpr1/420x480.png": "365c15ec8af898ac27c37f482c5f57342c9ab14433a8686382c085cd13eee0b5",
+        "runtime-images/v024-support-dark-dpr1/720x480.png": "9b30c1583860fe760a1ef3dc60c8da39868efe1403f753ef97bb0c3eeb7661d8",
+        "runtime-images/v024-support-dark-dpr1/child-report.json": "f9a2b5f1ae22c306c3cb0fb9f120212f2057a36bb3f7271f51a8b163b9cd4ec0",
+        "runtime-images/v024-support-dark-dpr1/process.json": "e9ebae09be008e21d6b8c76839d50aa6039d8f62b36e93e1fcdf316ae86ff4ad",
+        "runtime-images/v024-support-dark-dpr1/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-dark-dpr1/stdout.log": "ddfd2d496cdac47a296e728b9974a1b6ee63389cf56425b78224503c6be22d5f",
+        "runtime-images/v024-support-dark-dpr1.5/420x480.png": "42b3e169d0b3ba9325c91d56d9f4d58c2aa8e3e5c06b437f0575d2d1ee55a56e",
+        "runtime-images/v024-support-dark-dpr1.5/720x480.png": "7111f83de8a729e8b40d36d22c95fc99548459bee5e266160e05f14da5c91ac9",
+        "runtime-images/v024-support-dark-dpr1.5/child-report.json": "ba316176e98e7b910d5b6761c9982ebab86a43de712f40d12db0600953b27e78",
+        "runtime-images/v024-support-dark-dpr1.5/process.json": "3e469a11750947ba529cb1b312078aa9f260c1256a6dcb6940675567123319a3",
+        "runtime-images/v024-support-dark-dpr1.5/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-dark-dpr1.5/stdout.log": "ddfd2d496cdac47a296e728b9974a1b6ee63389cf56425b78224503c6be22d5f",
+        "runtime-images/v024-support-light-dpr1/420x480.png": "8d0e3b35fe327e46111e23f5a8aa8942ae78fc376540af6d976d40fd31dcdf72",
+        "runtime-images/v024-support-light-dpr1/720x480.png": "719547060cb9ed6117863c8a07930fae665a11a4b3b79a197936d2fe7f181793",
+        "runtime-images/v024-support-light-dpr1/child-report.json": "62ba40a3a3ef7ce049204082d64185238b84dd800617ccd3e4ac8d5143886ac1",
+        "runtime-images/v024-support-light-dpr1/process.json": "c86f1e126813d937d46768274967b8f99c95f9d52443d37cd5e048b90c5c5399",
+        "runtime-images/v024-support-light-dpr1/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/stdout.log": "ddfd2d496cdac47a296e728b9974a1b6ee63389cf56425b78224503c6be22d5f",
+        "runtime-images/v024-support-light-dpr1.5/420x480.png": "20ea6ef7a2e5b462042ed0af77ee7e642fff726a68c519a12cd6039488ff8975",
+        "runtime-images/v024-support-light-dpr1.5/720x480.png": "bd4854630d1cbe6e9e5845abc2a2aedcb346925689ca62b45fa97a094da0fa8c",
+        "runtime-images/v024-support-light-dpr1.5/child-report.json": "c8ddee6d1f85d974e88248b8251bff8750b07b11cebd1b59a6b35534585ce8aa",
+        "runtime-images/v024-support-light-dpr1.5/process.json": "8e86937d269765af183def1c36a7dccdb9de883e6ef7830f5c151aac30f7b5fc",
+        "runtime-images/v024-support-light-dpr1.5/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1.5/stdout.log": "ddfd2d496cdac47a296e728b9974a1b6ee63389cf56425b78224503c6be22d5f",
+        "runtime-images/v024-support-dark-dpr1/helper-01/io.jsonl": "e1614d0707fb0487439b8f4cfae8329f3339324df5abaaac2fff812a2a0d9de4",
+        "runtime-images/v024-support-dark-dpr1/helper-01/process.json": "0b8ce48e9758acc2daa9e45b19fdff86e0fa22f8c801b92fb1c41101fefc891e",
+        "runtime-images/v024-support-dark-dpr1/helper-01/request.json": "f41ac5b245d2556ced80a37d9d8d50e47c16a0261ebe9a8b4d4a118f6cd317d7",
+        "runtime-images/v024-support-dark-dpr1/helper-01/response.json": "a30c2cae5f1e8572531c3c0d3fca0e37c021d20b2e2473be376c131d1142151d",
+        "runtime-images/v024-support-dark-dpr1/helper-01/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-dark-dpr1/helper-01/stdin.bin": "a6825ab4a03419876f475e07d1dfec5cddbc067f99546c1cd48a313bd92dea44",
+        "runtime-images/v024-support-dark-dpr1/helper-01/stdout.bin": "7fc0b6b181c732c0648ee52598688033b5a59941498148f6cc3711b55a4e6a27",
+        "runtime-images/v024-support-dark-dpr1/helper-02/io.jsonl": "61f3d83fb082515d67c9e0e42e9c11f2f67814f2e38c6cc14459a8b61f18eec5",
+        "runtime-images/v024-support-dark-dpr1/helper-02/process.json": "1474b961814dea0a530abe108f5a673562cfd612b970d9431710d1d08630d31a",
+        "runtime-images/v024-support-dark-dpr1/helper-02/request.json": "4a56e98d6cb838832fa6c9938983a8f888e1baf742169731f7fc7bb992da256a",
+        "runtime-images/v024-support-dark-dpr1/helper-02/response.json": "9451f345b61f75403bd33bd4cb6ac3b1bb9e854c6c170e714dd396d4480fede9",
+        "runtime-images/v024-support-dark-dpr1/helper-02/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-dark-dpr1/helper-02/stdin.bin": "595b4ae932130c90208003fc14c4a4aa0898a1595d9978f1af62d36417cfaf29",
+        "runtime-images/v024-support-dark-dpr1/helper-02/stdout.bin": "8049bc59e83f6ce9acf6f2c6a16ed9c003299f584c08eb9f7a076e4a98d910f4",
+        "runtime-images/v024-support-dark-dpr1/helper-03/io.jsonl": "607845c0e5286f1e82875f5abb928454cb29c606f3e7b644effdccb9788ce70e",
+        "runtime-images/v024-support-dark-dpr1/helper-03/process.json": "c2ae8325443ba5ee49d5d99a73eec6c5374d51c18fda07fd9fb1ba7d236eaca3",
+        "runtime-images/v024-support-dark-dpr1/helper-03/request.json": "3fbef4fe3ccb5e56dbe44fed6300f2576176a7d2a55443255b0bc7b150c4a6b2",
+        "runtime-images/v024-support-dark-dpr1/helper-03/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-dark-dpr1/helper-03/stdin.bin": "0da2179c849d39ce8f4021df81510980eb743cbd42976ff7733fd2b76bf2018c",
+        "runtime-images/v024-support-dark-dpr1/helper-03/stdout.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-dark-dpr1/helper-04/io.jsonl": "76b16ce76cace8f52ac1a514fd8b288bbcee7b1a6a84ed447c39132450c65a0b",
+        "runtime-images/v024-support-dark-dpr1/helper-04/process.json": "7bd2539b3a6f2be3c56e1dad115dec9757b6a9fa6583eee4442aa2195e820932",
+        "runtime-images/v024-support-dark-dpr1/helper-04/request.json": "6d8f09b7433b70257547bda175f6337dc8174c7877b710c32c756e56a6a44a89",
+        "runtime-images/v024-support-dark-dpr1/helper-04/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-dark-dpr1/helper-04/stdin.bin": "93c78dd7100d4da0211706875c2110af6651f48a8cc4651c60d4e22008434859",
+        "runtime-images/v024-support-dark-dpr1/helper-04/stdout.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-dark-dpr1.5/helper-01/io.jsonl": "e4b7cf7536d553dee649e23a27df1ac10c1a4c44045dc204c67acfe7921f68f7",
+        "runtime-images/v024-support-dark-dpr1.5/helper-01/process.json": "d749a6946a1ff5048e63535b4eaf403f674df0ecd67414de642cf363d002e99d",
+        "runtime-images/v024-support-dark-dpr1.5/helper-01/request.json": "18ed10f1fdbc1a6af276a586b6111df12d796713862e091e7577f48c1824eb71",
+        "runtime-images/v024-support-dark-dpr1.5/helper-01/response.json": "5cc255b65ffcd3a3231baaebf7ea6de829e74811a93fd3d7ffe4ca3dfe788e4d",
+        "runtime-images/v024-support-dark-dpr1.5/helper-01/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-dark-dpr1.5/helper-01/stdin.bin": "6785371098c1550ce436abfeaf5d9f1ca6540bea1b4f8a5e00daf98b50566285",
+        "runtime-images/v024-support-dark-dpr1.5/helper-01/stdout.bin": "22dc23724d5cd5ea39a93c08d18ea28cb8e226d882fdd164fa4a72621a68e52b",
+        "runtime-images/v024-support-dark-dpr1.5/helper-02/io.jsonl": "cfed785dec56ca4132fb3404354877f1089aa4bac81d60792191921ead1ca30d",
+        "runtime-images/v024-support-dark-dpr1.5/helper-02/process.json": "33a84f515cce161820c15f12f570e0d8ad17f4ef8730c8323c6d4658e2eb5d8f",
+        "runtime-images/v024-support-dark-dpr1.5/helper-02/request.json": "0cf90127c6d631b67ba388167b3f30477d484f7df340549606d834e7af4249ea",
+        "runtime-images/v024-support-dark-dpr1.5/helper-02/response.json": "bc04dd326297e4c8bd85e1c89fd73cb966ae048e0aa9be927ae32e39066ebc52",
+        "runtime-images/v024-support-dark-dpr1.5/helper-02/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-dark-dpr1.5/helper-02/stdin.bin": "0036b21a1d8c487bfce09083e6f24866e457664a87df8aaa9d8feded28794eac",
+        "runtime-images/v024-support-dark-dpr1.5/helper-02/stdout.bin": "d72693944de6395ddaa741e4d4ac156b1322039537196ae4be465e011b094d24",
+        "runtime-images/v024-support-dark-dpr1.5/helper-03/io.jsonl": "385da23327c4f2c7c6dc5f836a4b981715037f2001c36b304289c19ae7dba881",
+        "runtime-images/v024-support-dark-dpr1.5/helper-03/process.json": "7734a52dc840c3fedaa32a18905b9084ef190974bd24ff4af86c8950d92601d9",
+        "runtime-images/v024-support-dark-dpr1.5/helper-03/request.json": "e25c0860c73a7600c9d21112acd202a87f446c02dcab00a6b6eaa404413392a3",
+        "runtime-images/v024-support-dark-dpr1.5/helper-03/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-dark-dpr1.5/helper-03/stdin.bin": "ed9b87fc202ef2051686fa1068ddd51cb546b8c00ec80f4d39d1012dcb434f7b",
+        "runtime-images/v024-support-dark-dpr1.5/helper-04/io.jsonl": "5b4ebba4cc40e6966bcccab5a97ed71a7def81cf0207267af5d60deea2b7289a",
+        "runtime-images/v024-support-dark-dpr1.5/helper-04/process.json": "c213e51ea890171e7ff1611d353938f070ea2e83aadc17a2d9d05c56d4e2a8bf",
+        "runtime-images/v024-support-dark-dpr1.5/helper-04/request.json": "b62318b11f90b5532ac074934ec5465351002f8dbe9334828ffcb6c4f88b4e3d",
+        "runtime-images/v024-support-dark-dpr1.5/helper-04/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-dark-dpr1.5/helper-04/stdin.bin": "283d7fb25fb9a4917bcdcd8cf8a93f551aad065fbe259d66ea6ba56940154866",
+        "runtime-images/v024-support-dark-dpr1.5/helper-04/stdout.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/helper-01/io.jsonl": "d471628d2dd12cf03279ce3b0042574500dd3b02f54877afd19559bfd26c881d",
+        "runtime-images/v024-support-light-dpr1/helper-01/process.json": "8d92d03190fc77f3e4a5e7ff5476e648195fc78013588d6226b983d808b447b0",
+        "runtime-images/v024-support-light-dpr1/helper-01/request.json": "ab230963d17d3d873a3efdf81ec58e0d535997392c0a5369814be69b0797b803",
+        "runtime-images/v024-support-light-dpr1/helper-01/response.json": "8540d6d534fde864f94da37102e4fcc1cfb33929450d9b472fcd12ca1baf1622",
+        "runtime-images/v024-support-light-dpr1/helper-01/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/helper-01/stdin.bin": "7a1122f5409a98f51689a1f6d441d6cc9bf15c1f5bedb0b59502080fd965d60c",
+        "runtime-images/v024-support-light-dpr1/helper-01/stdout.bin": "e9db12072d7505793b4bfb171ecdcc6fc1e61e4b7ad2bb5af16d01eee35df644",
+        "runtime-images/v024-support-light-dpr1/helper-02/io.jsonl": "1d30be1b536f9c97d11ef2d124e9c08f43efcfcfdf10911fd8a210d7fc232c47",
+        "runtime-images/v024-support-light-dpr1/helper-02/process.json": "2fc8f035d3c7f3f4e50dd615e1347ffa73b632458d90f6f59995566cc252e4d8",
+        "runtime-images/v024-support-light-dpr1/helper-02/request.json": "5afc173cdd5dea03657711146504ad841f63b0dd3dcf930dd549663267ee361f",
+        "runtime-images/v024-support-light-dpr1/helper-02/response.json": "32a9ffd905d23f8a1309d0fc85cbd55bc5ea41218f8a94b3dd759a3d261466e7",
+        "runtime-images/v024-support-light-dpr1/helper-02/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/helper-02/stdin.bin": "87ea75440ffa84844b812ae69a7eed684a532103ba9179dd724a3362d9251342",
+        "runtime-images/v024-support-light-dpr1/helper-02/stdout.bin": "1779c2abfa4ecfcca16dcdfd2adb756ced14865f531effa37fea7a8850a1e59d",
+        "runtime-images/v024-support-light-dpr1/helper-03/io.jsonl": "de3a05862f687bbc14d26d6ec6d861b185aabb5de0565d40aadea7195a7cc842",
+        "runtime-images/v024-support-light-dpr1/helper-03/process.json": "1676a65b10fca4a0123b1ca0285560471c98fad5e5a4a2f5b87aab82681c88ea",
+        "runtime-images/v024-support-light-dpr1/helper-03/request.json": "d1aabb6658eaa2277ce28bb11f01dc65824245eb38190f9f9b043f9d67e917f1",
+        "runtime-images/v024-support-light-dpr1/helper-03/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/helper-03/stdin.bin": "2954cb445c4d04927db67753d5638a057d28e81073fbb481e01921a77fcd8b75",
+        "runtime-images/v024-support-light-dpr1/helper-03/stdout.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/helper-04/io.jsonl": "65238f8dbd15f1c045eae2c043bf9ef65024a14b3ab79a43f2b80d4d0cfbc22a",
+        "runtime-images/v024-support-light-dpr1/helper-04/process.json": "2744b25fc121b87e2ea6914428089c87301a24a4e126cac9793010b1137fd103",
+        "runtime-images/v024-support-light-dpr1/helper-04/request.json": "90f4c657e81769a4f8692fa09696fa32407004d5a7620116bbe8d7f5ae6a147e",
+        "runtime-images/v024-support-light-dpr1/helper-04/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1/helper-04/stdin.bin": "9d560d2ec0698038789b78be9e0b36edfff585aa12021e3bbc7775e626cf824e",
+        "runtime-images/v024-support-light-dpr1.5/helper-01/io.jsonl": "53158ec6a5c80437acaf5d206b534f4efd9140ca35e8f653c395d7b92e2d2cda",
+        "runtime-images/v024-support-light-dpr1.5/helper-01/process.json": "44e7dbffe1647b647007d226dffd738f21dc331dbf8cb9483ba269c6d6842e2f",
+        "runtime-images/v024-support-light-dpr1.5/helper-01/request.json": "4fef127d7d1b06008606c280069832e369daabf580f04bf53797bfd51b5a977a",
+        "runtime-images/v024-support-light-dpr1.5/helper-01/response.json": "5714fa7c9b06c44a5c696146ac5d470cdcff93622db2d439a8923de9f70df37d",
+        "runtime-images/v024-support-light-dpr1.5/helper-01/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1.5/helper-01/stdin.bin": "11e0368b046e51cd27a963f924283dfc63436f79bfce945344b85ad01270aa59",
+        "runtime-images/v024-support-light-dpr1.5/helper-01/stdout.bin": "2f35bbaad805822c4eea501cbc0678a8b0ffde9d71f5d8379c25bc01f9a12800",
+        "runtime-images/v024-support-light-dpr1.5/helper-02/io.jsonl": "a042fc83bfd6791772af926f6fc11e0ab7ccf15642e722782719b9be42ebd193",
+        "runtime-images/v024-support-light-dpr1.5/helper-02/process.json": "5db0df2b4e9a2f31d37aef609afabc8088df8ca610a30d72bea68d6c0f02b597",
+        "runtime-images/v024-support-light-dpr1.5/helper-02/request.json": "f783734d94dafabe80841dd707ce040d7e310a14b348eee80d5d5f1456168186",
+        "runtime-images/v024-support-light-dpr1.5/helper-02/response.json": "62baa882031fa139228417761a3b7a74239366478de77c71765c5265c1098912",
+        "runtime-images/v024-support-light-dpr1.5/helper-02/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1.5/helper-02/stdin.bin": "1fd787d5024d04428ec279e4846b9f775634468ca6ca23a1bfb5a11dd31d3e90",
+        "runtime-images/v024-support-light-dpr1.5/helper-02/stdout.bin": "2ae8d27310a260dd420889aacb4b9fe481f299bea181fff2013b4265f45f7f90",
+        "runtime-images/v024-support-light-dpr1.5/helper-03/io.jsonl": "fcc977770698f5b0bd002cc51cb62eaf24b73f2618e032ca23d6e11b215c3f8f",
+        "runtime-images/v024-support-light-dpr1.5/helper-03/process.json": "b9fb2205cd39662992c909504cda3c3e27225769840481bea68a6fd2196550ef",
+        "runtime-images/v024-support-light-dpr1.5/helper-03/request.json": "5e32ed07471d67dc7cce1216002c74ad2476ec8bf3ed558c356568127d114131",
+        "runtime-images/v024-support-light-dpr1.5/helper-03/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1.5/helper-03/stdin.bin": "96ecbffa87d50186b3641651b1a78019b11ac2936cbfa5d5b02840d10df2b85f",
+        "runtime-images/v024-support-light-dpr1.5/helper-04/io.jsonl": "a9199b11bf1cd11074351e619b30d6f44c7186f50ef21ebebcb0ac5ab40ee375",
+        "runtime-images/v024-support-light-dpr1.5/helper-04/process.json": "9822d652708a9cd683e3c1c36727336a399dc049f33c40cdfde2c97a693e34bd",
+        "runtime-images/v024-support-light-dpr1.5/helper-04/request.json": "5e1174e6529e6895d13831e661cb813bb55eb569735c79c685b3fdf9bfb54dc3",
+        "runtime-images/v024-support-light-dpr1.5/helper-04/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "runtime-images/v024-support-light-dpr1.5/helper-04/stdin.bin": "4f1e21e6ad534bd3b6b132333c6483c2469761e37bde855d4378a2f41f62ff19"
+      }
+    }
+  },
+  "preserved_guards": [
+    "All three fresh full source passes, all py/pyc/resources/no-extension files, original ordered relative-name+per-fileSHA fingerprint; no content/digest caching.",
+    "At most4 in-flight reads with4 scoped threads; producer original symlink/resolve containment/stat budget and reader fresh revalidation+size-change refusal before open.",
+    "Original open audit/path/Cookie/write-root/socket/subprocess functions AST unchanged; MAX_SOURCE_FILES12000/MAX_SOURCE_BYTES256MiB and frozen executable trailing hash unchanged.",
+    "Normal and failed readers join scope; real outsidejunction not opened; mutated same-stat pyc/resources change fingerprint; admitted-file growth rejected before open.",
+    "Same original10 GUI and20 helper test budgets,180case/600whole; owned original canceled processes reaped and all handles closed."
+  ],
+  "EOL_scope": "Initial performance-tree42 raw differences were individually proven exactCRLF/LF in prior failure report; current runs assert their own exact707source/17deps, not rawidentity with main checkout.",
+  "root_independent_report": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-perf-root-independent.json",
+    "sha256": "7f538331c64fc8d35bcbbc3bc6aa03ab7140b91dfef3bda454d46c955e583a1b"
+  },
+  "limits": [
+    "Targeted source only. Original5ad F2 and failedT2 are historical and cannot establish the changed source; fresh candidate collection and both complete phases required.",
+    "No compiledfull/lite4, original17frozen/80helper/build/release or unresolved throughput/soak pass is inferred.",
+    "Old stdout0 timeout cannot identify precise hash/import/API stage. New whole GUI transaction is measured within unchanged10seconds.",
+    "No old failure or old assertion was deleted, no signature/file was skipped, no account/path guard or deadline weakened."
+  ],
+  "scope_stop_after_version": "0.25.0"
+}

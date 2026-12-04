@@ -1,0 +1,24 @@
+{
+  "id": "0098-v022-undo-inclusion-proof-red-green",
+  "title": "0.22旧候选完整功能通过后继续审计，真实撤销保存3失败修复为131通过并重新冻结",
+  "at": "2026-11-13T08:01:30.505430+00:00",
+  "status": "v022_undo_fix_passed_subsets_new_freeze_full_rerun_required",
+  "summary": "940a候选功能完整6612P62skip2TAIL通过，但独立审查确认正常删除/撤销路径不能用全局保存序号推断事实包含。新4真实反例3F1P后，改为主保存原成员/链接/事实证明，全部新增与旧订阅131通过。旧完整F不与后续新源码拼接；将重新收集并完整重跑。",
+  "changes": [
+    "Store新增runtime-only run_is_saved精确证明：从给_write的同一成员列表在写前捕获原对象、URL/key、9项运行事实，只有主save实际成功替换；失败/备份不改变证明，save_serial仍作观察序号。",
+    "控制器保留失去成员的原pending身份，仅状态查询局部计abandoned；同一原对象undo失败重新可retry，真正保存成功清旧提示，新同URL对象仍不接管、不重放。Subscription/RunWrite字段、_saved/_write JSON和record_run政策不变。",
+    "新增4个真实Win32锁/主文件重载/禁止二次record_run的undo例，归timing，不减少既有节点；完整collector/producer声明需从8扩9模块，原guards保留。",
+    "保存v023-readonly-preparation，只读规划已有能力与SQLite标签部分提交、查询revision、预览缓存等候选；未实施/未跑反例，须0.22交付后再动。"
+  ],
+  "validation": [
+    "v022-functional-a实际6612P62skip2TAIL20warnings288.46s，外层289s，11进程正常逐节点阶段/trace/源HEAD依赖核验通过；独立只读报告v022-functional-a-independent-superseded.json SHA545b145f1811f6c0c4ef47295482ec4819132f06c7343937da93e3070822552d，明确仅旧候选功能，不是最终双阶段。",
+    "v022-undo-fact-inclusion-red-01：3F1P1.49s，normal完整退出，源HEAD依赖稳定。两个失败undo分别显示pending错误清0或不能retry，成功undo after-refresh仍永久旧警告。仅断言主文件，不声称backup不含事实。",
+    "v022-undo-fact-inclusion-all-green-02：131P48.28s，外层48.812s，源HEAD依赖稳定；原4个undo测试不改，旧Store14/其它成员与回调/UI/E2E全部过。",
+    "安全组只读复审确认快照取自同一members列表写前，只有主保存成功替换，原成员/URL/key/事实精确对账；JSON字段与运行计账政策未变。Ruff通过。"
+  ],
+  "remaining": [
+    "重新提交候选、collector final2，额外比较final1原7167及其分区也完整保留，新4只timing；所有旧7085合同仍固定。",
+    "完整functional与timing依次从新同一HEAD/map执行；旧F-a保留但不用于新源码最终拼接。",
+    "通过后源码归档、双构建、冻结17+10+28+42协议及GUI/ZIP来源逐项验收，本地交付和bundle，继续.23至.30。原用户数据/账号/平台/安装/推送限制与性能/TAIL开放项保持。"
+  ]
+}

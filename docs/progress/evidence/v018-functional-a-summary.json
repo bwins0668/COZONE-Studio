@@ -1,0 +1,64 @@
+{
+  "selected": 6182,
+  "completed_teardown": 6182,
+  "worker_count": 10,
+  "all_worker_collections_identical": true,
+  "complete": true,
+  "master_exit": 1,
+  "failed": [
+    {
+      "nodeid": "tests/test_validation_evidence.py::test_two_workers_keep_native_output_and_stable_handles",
+      "when": "call"
+    },
+    {
+      "nodeid": "tests/test_validation_evidence.py::test_evidence_reports_collection_and_real_outcome[False]",
+      "when": "call"
+    },
+    {
+      "nodeid": "tests/test_validation_evidence.py::test_evidence_reports_collection_and_real_outcome[True]",
+      "when": "call"
+    },
+    {
+      "nodeid": "tests/test_validation_evidence.py::test_stuck_case_exits_and_keeps_uncaptured_stack[call]",
+      "when": "call"
+    },
+    {
+      "nodeid": "tests/test_validation_evidence.py::test_stuck_case_exits_and_keeps_uncaptured_stack[teardown]",
+      "when": "call"
+    },
+    {
+      "nodeid": "tests/test_v018_validation_crash.py::test_two_workers_fail_without_restart_and_expose_unexecuted_cases",
+      "when": "call"
+    }
+  ],
+  "result": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-validation-phase=functional",
+      "-n",
+      "10",
+      "--max-worker-restart=0",
+      "--durations=20",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-a\\workers",
+      "--og-case-timeout=180",
+      "--dist",
+      "loadgroup"
+    ],
+    "pid": 14012,
+    "deadline_seconds": 1800.0,
+    "seconds": 351.6719999999914,
+    "exit_code": 1,
+    "timed_out": false,
+    "changed_files": [],
+    "dependencies_changed": false
+  }
+}

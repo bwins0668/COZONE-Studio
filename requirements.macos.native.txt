@@ -1,0 +1,10 @@
+# Native macOS dependencies for COZONE release bundles (arm64 Apple Silicon + x86_64 Intel).
+# Installed by scripts/build_macos.sh into the isolated build venv alongside requirements.lock.txt:
+#   python -m pip install --no-deps -r requirements.macos.native.txt
+#
+#   deno        JS runtime yt-dlp solves YouTube n / sig challenges with (bundled as deno/deno + deno/VERSION)
+#   yt-dlp-ejs  Challenge solver scripts paired with yt-dlp==2026.10.26 in requirements.lock.txt
+#   libtorrent  Built-in BT native binding (bundled in COZONE.app full variant; excluded from COZONE-Lite.app)
+deno==2.9.8
+yt-dlp-ejs==0.8.0
+libtorrent==2.0.15

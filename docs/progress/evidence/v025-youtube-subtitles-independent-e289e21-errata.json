@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "status": "single_source_conclusion_corrected_original_report_preserved",
+  "created_at": "2026-11-13T13:41:05.555503+00:00",
+  "original_report": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-youtube-subtitles-independent-e289e21.json",
+    "sha256": "86554c65a9462d7aa1a551e4ebbc09e38a9d3b490bc64c2979de1e4e55e55cc5"
+  },
+  "reviewed_original_commit": "e289e2140357327628d149a5928e4ac470f90262",
+  "statement_retracted": "confirmed_source_facts: 429 becomes rate-limited",
+  "correction": "Original refused_status explicitly recognizes only REFUSED_STATUS (403/410). The e289 subtitle branch checking refused_status(error)==429 is unreachable for a real HTTP429; it wraps that error as TransientError instead of structured rate-limit failure. The prior report inferred behavior from this branch without tracing the helper and must not be used to claim 429 acceptance.",
+  "impact": "Selected subtitle429 may receive transient rather than platform rate-limit handling; other source facts and independently read 12core+4UI stages remain as reported. No remote exploit claim.",
+  "later_fix_readonly_observed": {
+    "commit": "2b4f7f73593829f0077d4161afa885ad0a5b0c86",
+    "old_engine_blob_sha256": "df41361a6f1ed9c23688ef68492e94c119ac4c721155b0e0f9e504569907fd48",
+    "fixed_engine_blob_sha256": "7097640dcd9a2cf76d47045676549c5edc89d8fe4986f72a0a2ee2b01b6c9e6e",
+    "change": "Read actual error.response.status_code then recognize429 directly; local errors still re-raise. Existing MediaDownloader.fetch ultimately re-raises the actual underlying HTTPError.",
+    "actual_new_test_result_verified_by_this_errata": false
+  },
+  "original_report_modified": false,
+  "Qt_pytest_product_or_network_executed": false,
+  "source_or_HEAD_modified": false
+}

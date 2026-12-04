@@ -1,0 +1,24 @@
+{
+  "id": "0131-v026-all-component-fixes-and-evidence-frozen",
+  "title": "所有组件修复汇合，归档真实证据并准备冻结全量回归",
+  "at": "2026-11-14T13:10:31.453728+09:00",
+  "status": "组件收口完成，正式源码全量验收即将开始",
+  "summary": "UI最终122项全部通过；31个新版本测试模块已显式分6F/25T，原相位和合同未改。主分支已合并全部产品修复及编译诊断代码，组件原始证据完成单独Git归档，接下来锁定实际提交执行完整互补源码验收。",
+  "changes": [
+    "公开目录来源+规则指纹原子保存、旧schema无marker兼容、损坏marker禁写；同ID新规则/版本/显式删除/新builtin/custom跨重开保留。",
+    "最后一轮UI反例发现fault状态按钮晚一拍禁用，产品已改为同回调立即禁止新提交，未放宽测试断言。",
+    "77个本轮非vendor Python变更文件AST解析及ruff全部通过；清除8文件未用import等静态问题，不删除原测试assert。",
+    "组件归档305份原件13038847B、连索引与源码恢复证明共319文件40101285B，副本逐SHA核验；原报告绝对路径不改、另列映射。"
+  ],
+  "validation": [
+    "最终UI122P/0skip/0xf，真实4MiB受控loopback BT以256KiB/s完成且worker退出0，17依赖METADATA/源hash前后不变。",
+    "新增内部--resource-selfcheck已在GUI/settings启动前接线，仅允许9项有限隔离诊断，源码30不同case全部通过，最后native清理改动原1case另复测通过；尚无actualEXE通过声称。",
+    "component-evidence/index.json SHA965d8d1130b585e9abc8d1aa79f42390883f5001f65eeb1b6a87caabbdffab06，主协调再次运行verify-archive纯副本核验。",
+    "明确保留4处历史missing：旧proxy red1 runner被覆盖、日期red未提交测试、2controller red未提交快照版本；oracle stdin独立脚本当时未保存。没有拿当前脚本伪造历史字节，也不因此否定已保存的当前冻结green原件。"
+  ],
+  "remaining": [
+    "取得本提交完成后的实际HEAD及clean状态，禁止写源码/文档直至完整all/F/T收集与两相位执行完成；F10后T0，T时不并行构建。",
+    "从同源完整F/T raw派生31模块无漏覆盖的v026子集证明，不额外重复跑同一集。",
+    "actual full/lite构建与原17/80/4和新增18case编译验收、8件发行/桌面4件及最新快捷方式读回、12件恢复断点和停止声明仍待完成。"
+  ]
+}

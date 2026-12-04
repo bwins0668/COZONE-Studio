@@ -1,0 +1,26 @@
+{
+  "id": "0136-v026-timing-failures-and-parallel-repairs",
+  "title": "保留完整T的21项失败并完成五路定向修复",
+  "at": "2026-11-14T15:31:01.496014+09:00",
+  "status": "组件全部通过，等待合并后新完整F/T，尚无v0.26交付",
+  "summary": "771e5ddc真实收集8285=6970F+1315T；F自然结束6908P/0F/62原setupskip，245.922秒；T自然结束1289P/21F/5原setupskip，1155.219秒。未将F单独成功或组件结果拼接成整体验收，下一冻结重新完整运行。",
+  "changes": [
+    "F42 v5仅以显式-p插件在每个pytest master/worker启动时设置stdlib tempfile缓存到已有短测试根；六项隔离env原样保留、未新增全局TMPDIR，旧producer归属guards不改。原9upgrade失败等43项真实复测通过。",
+    "F43显式打开日志先进入Downloads，被动恢复不切页；旧首用流程仅补一次真实Capture导航，38原assert保留，组合24P。",
+    "F44仅关闭隐藏页定时器合并、请求发出刷新quiet活动、清除继承TMPDIR，真实受控4F→51P；原预算/旧断言保留，实际内层profile与sentinel清理通过。",
+    "F45旧UI/workflow的helper allowlist精确接纳受信纯解析命令，27个纯guard负控及组合102P；产品deadline/DTO/三行/BT cap/原receipt断言未改。",
+    "F46同一个早建字幕浮层在setCentralWidget后转为真实central祖先的子控件；原place实现及旧字幕helper/assert全部保留。旧视觉场景显式Downloads、使用真实viewport可见band，原900宽/像素assert/sel±12保留；两DPR字幕+两主题视觉4P。",
+    "F47 round3归档131文件92351843B；F raw49/49、T raw9/9、三collector流/日志/进程原件均齐，六份828源码快照825原blob+3明确PS1CRLF可恢复。历史失败原件不重写。"
+  ],
+  "validation": [
+    "F原报告SHA bb3426f4cc213cb7aa8870669889a5d76d5a47cf61a5d22083d6cc9312c7ed5b；T原报告SHA 05e3c45c783df40a0728bbaa5377a7a421a148812208e34f033dedacc93be4a3；原Job均自然Active0且句柄回收。",
+    "F43 summary 3c31834fee804b6c8c8b4288659959354da479c7dc4cf59b411d68f1a8d95560；F44 summary 3851f4d31824052700dfe571790b33a28c717a36e2cdb6295988cb50a7c52653；F45 summary 0b882cbbc28a1e20b4aed63e7dc9357f5eff910601a096c83f6ad63cb53c4f46；F46 actual4P result 4e468fbf5a3d1acd1ef40b93eed1edd07a8fa136cc70f596af8550eec2a745e1。",
+    "round3总index SHA67d996f5b17ea8a1aeb913651ce58010ac2b67aa5fc6feef507d2f24e9d9681f。",
+    "失败T期间一次误启动的新worktree checkout实际exec wall4.7648s、reflog14:32:34–35JST，已立即停止额外活动；21报告16在其前5在其后，未将任何失败归咎负载或改为pass。下次完整T期间禁止新checkout/build/archive。"
+  ],
+  "remaining": [
+    "实际盘点新模块phase、合并后失败节点复测、静态检查；新的clean冻结源码完整v5 all/F/T exact收集，F10→T0；保持180秒case/1800秒phase/restart0。",
+    "只有实际全源码与不同reader的joint通过后，准备acceptedHEAD源码、绑定13原生runtime Gitblob，再真实full/lite构建和新18/旧17/80/4/native编译验收。",
+    "发行8件/桌面测试4件及最新版快捷方式目标和工作目录读回/开发断点12件恢复核验仍待执行，最终停止于v0.26。"
+  ]
+}

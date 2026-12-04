@@ -1,0 +1,23 @@
+{
+  "id": "0033-formal-build-and-frozen-passed",
+  "title": "正式双ZIP与两版原生GUI冻结测试通过",
+  "at": "2026-11-12T18:52:56Z",
+  "status": "正式93729整链exit0；ZIP逐成员及新目录交付待执行",
+  "summary": "session93729最终输出FORMAL_ARCHIVE_FULL_LITE_NATIVE_GUI_FROZEN_COMPLETE并exit0。从15e686d的952文件归档构建full/lite两正式ZIP，独立manual和精确冻结测试全部成功；尚未安装或启动真实用户profile。",
+  "changes": [
+    "正式输出Temp/og/r018-15e686d-a，ZIP为OmniGrab-win64-v0.18.0.zip与OmniGrab-win64-lite-v0.18.0.zip；原候选与失败目录均保留。",
+    "G3独立Git cat-file --batch及check-attr --source=15e686d复核952树/ZIP/提取源/manifest/precommit映射通过，500.py和1.spec均AST解析成功；六纯规则向量包含内容/BOM/非声明行尾变更拒绝。首轮错误比较后续live工作树的scope失败保留，新C报告分开。",
+    "G1仅Temp准备正式ZIP→dist逐文件核验及显式fresh-only交付器，G2仅Temp独立复核正式三阶段。两者尚未执行安装，非独立发布批准。"
+  ],
+  "validation": [
+    "正式full构建exit0/51.344秒、lite exit0/44.093秒，no_zip=False，source manifest前后一致。full171文件569999140字节，lite137文件306080976字节。",
+    "正式full ZIP239585480字节，SH A93842893949e02ef90a35c54497a6ce2c156fe78301622e3d4d01925b56773ad；lite129828446字节，SHAd0adb36c08ff65aa2c56d2c9368845928fd566497cb802abc6af55ed39ae169d。当前SHA来自实际构建文件manifest，待逐成员读验。",
+    "正式manual两版passed，source/products前后一致；frozen真实16P1skip/11.59秒，outer11.890秒exit0，17精确节点及teardown/退出/trace通过，source/products/17metadata前后一致；rawSHA57dc54ce30c0504438d30a15b86fd685a529f42d9ad83a2ce9c7f62678344cad。",
+    "源码独立摘要Temp/v018-clean-source-independent-c.json SHA46aa1b103fc00f74c3258f9e721940c8c4ddae9ae9c1548844795e805b3fa6e3；952文件49571308字节，无内容差异，仅111声明行尾，BOM全部保留。"
+  ],
+  "remaining": [
+    "逐成员读取两个正式ZIP验证路径/CRC/大小/SHA与对应dist和build清单完全一致，来源及阶段证据保持精确作用域。",
+    "生成full/lite/source交付目录与SHA256清单；只在新Programs目标与新桌面lnk均不存在时交付，不删除旧版、不启动真实用户profile、不改Run。",
+    "完成交付证据后提交后续文档，保留构建源码commit15e686d与文档commit区别，接着自动实施0.19。"
+  ]
+}

@@ -1,0 +1,1379 @@
+"""CNHiFi (hires.cnhifi.net) VIP Hi-Res music catalog & detail adapter.
+
+Respects the site's anti-risk-control model:
+- Lazy search only when the user holds an active local VIP session.
+- Never batch-prefetches album detail pages; fetches ``/show/?id=...`` solely when
+  the user plays or opens download choices for one specific album.
+- Separates APlayer audition MP3 streams (``availability='preview'``) from full
+  Hi-Res netdisk share packages (``format='netdisk'`` + extracted access/unzip codes).
+"""
+from __future__ import annotations
+
+import html
+from html.parser import HTMLParser
+import re
+from urllib.parse import parse_qs, urljoin, urlsplit
+
+from .aggregation_models import CatalogItem, DownloadOption, ProviderInfo, SearchPage
+from .audio_quality import AudioQuality
+from .cnhifi_account import (
+    CnhifiAccountError,
+    DISPLAY_NAME,
+    ORIGIN,
+    active_account,
+    canonicalize_cnhires_url,
+    inspect_response_safety,
+)
+from .music_providers import MusicProviderError, _check_cancel, _query_limit
+
+MAX_BODY_BYTES = 1024 * 1024
+MAX_NODES = 30000
+MAX_DEPTH = 96
+MAX_ITEMS = 30
+_IGNORED = frozenset(("script", "style", "svg", "noscript", "template"))
+_VOID = frozenset(("area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"))
+_HIDDEN_INLINE_TAGS = frozenset(("span", "font", "i", "b", "em", "small", "sup", "sub"))
+_HIDDEN_STYLE_RE = re.compile(r"(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?:\D|$)|opacity\s*:\s*0(?:\D|$))", re.I)
+_HIDDEN_CLASSES = frozenset(("jammer", "hide", "hidden", "d-none", "invisible"))
+_CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]+)\}", re.S)
+_CSS_CLASS_SEL_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_-]{0,63})")
+_BLOCK_BREAK_TAGS = frozenset(("br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"))
+_SPEC_RE = re.compile(
+    r"(?P<codec>WAV|FLAC|DSD\d*|DSF|DFF|APE|ALAC|MP3|AAC)"
+    r"(?:[^0-9]*(?P<rate>\d+(?:\.\d+)?)\s*k(?:hz)?)?"
+    r"(?:[^0-9]*(?P<bits>\d{2})\s*bit)?",
+    re.I,
+)
+_UNZIP_RE = re.compile(r"默认解压密码[:：]?\s*([A-Za-z0-9._-]{2,32})", re.I)
+_APLAYER_URL_RE = re.compile(r"""url\s*:\s*(['"])(https?://[^'"]+)\1""", re.I)
+_APLAYER_NAME_RE = re.compile(r"""name\s*:\s*(['"])([^'"]{1,200})\1""", re.I)
+_DURATION_RE = re.compile(r"(?:\b|\(|\[|【)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\b|\)|\]|】)")
+_TRACK_LINE_RE = re.compile(
+    r"^\s*(?:(?:CD|DISC)\s*\d+\s*[-_.]?\s*)?0*(\d{1,3})\s*(?:[\.、:：\)\]]|\s+-\s+|\s*-\s+)(.+?)\s*$",
+    re.I,
+)
+_TRACK_NOISE_RE = re.compile(
+    r"(百度网盘|夸克网盘|阿里云盘|123云盘|迅雷云盘|天翼云盘|蓝奏云|解压密码|提取码|立即下载|VIP会员|退出登录|个人中心|首页|分类)",
+    re.I,
+)
+_RELEASE_RE = re.compile(
+    r"(?:发行(?:时间|日期)?|出版(?:时间|公司)?|唱片公司|厂牌|年份|发售日期)[:：]\s*([^<\r\n]{2,64})",
+    re.I,
+)
+_NETDISK_HOST_MAP: dict[str, tuple[str, str]] = {
+    "pan.baidu.com": ("baidu", "百度网盘"),
+    "yun.baidu.com": ("baidu", "百度网盘"),
+    "pan.quark.cn": ("quark", "夸克网盘"),
+    "pan.uc.cn": ("uc", "UC网盘"),
+    "www.aliyundrive.com": ("aliyun", "阿里云盘"),
+    "aliyundrive.com": ("aliyun", "阿里云盘"),
+    "www.alipan.com": ("aliyun", "阿里云盘"),
+    "alipan.com": ("aliyun", "阿里云盘"),
+    "www.123pan.com": ("pan123", "123云盘"),
+    "www.123684.com": ("pan123", "123云盘"),
+    "www.123865.com": ("pan123", "123云盘"),
+    "www.123912.com": ("pan123", "123云盘"),
+    "123pan.com": ("pan123", "123云盘"),
+    "pan.xunlei.com": ("xunlei", "迅雷云盘"),
+    "cloud.189.cn": ("cloud189", "天翼云盘"),
+    "caiyun.139.com": ("cloud139", "移动云盘"),
+}
+_DIRECT_AUDIO_EXTS = ("flac", "wav", "mp3", "m4a", "aac", "ogg", "opus", "aiff", "ape")
+_EXT_MIMES = {
+    "flac": "audio/flac",
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "m4a": "audio/mp4",
+    "aac": "audio/aac",
+    "ogg": "audio/ogg",
+    "opus": "audio/ogg",
+    "aiff": "audio/aiff",
+    "ape": "audio/x-ape",
+}
+
+
+class _Node:
+    __slots__ = ("tag", "attrs", "children", "parent")
+
+    def __init__(self, tag: str, attrs: dict[str, str] | None = None):
+        self.tag = tag
+        self.attrs = attrs or {}
+        self.children: list = []
+        self.parent: _Node | None = None
+
+    def classes(self) -> set[str]:
+        return set(self.attrs.get("class", "").split())
+
+    def nodes(self):
+        stack = [self]
+        while stack:
+            node = stack.pop()
+            yield node
+            stack.extend(child for child in reversed(node.children) if isinstance(child, _Node))
+
+    def text(self, limit: int = 1024, *, exclude_classes: frozenset[str] = frozenset()) -> str:
+        values: list[str] = []
+        size = 0
+        stack = list(reversed(self.children))
+        while stack and size < limit * 2:
+            child = stack.pop()
+            if isinstance(child, str):
+                values.append(child[: limit * 2 - size])
+                size += len(values[-1])
+            elif not (exclude_classes and (child.classes() & exclude_classes)):
+                stack.extend(reversed(child.children))
+        return re.sub(r"\s+", " ", " ".join(values)).strip()[:limit]
+
+
+class _Document(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = _Node("root")
+        self.stack = [self.root]
+        self.count = 0
+        self.ignored: list[str] = []
+        self.scripts: list[str] = []
+        self.styles: list[str] = []
+        self._in_script = False
+        self._in_style = False
+        self.og_image: str = ""
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag == "script":
+            self._in_script = True
+        elif tag == "style":
+            self._in_style = True
+        if self.ignored:
+            if tag in _IGNORED or tag == self.ignored[-1]:
+                self.ignored.append(tag)
+            return
+        if tag in _IGNORED:
+            self.ignored.append(tag)
+            return
+        attr_map = {str(k).lower(): str(v or "")[:4096] for k, v in attrs[:48]}
+        if tag in _HIDDEN_INLINE_TAGS and (
+            "hidden" in attr_map
+            or bool(_HIDDEN_STYLE_RE.search(attr_map.get("style", "")))
+            or bool(set(attr_map.get("class", "").lower().split()) & _HIDDEN_CLASSES)
+        ):
+            self.ignored.append(tag)
+            return
+        self.count += 1
+        if self.count > MAX_NODES or len(self.stack) >= MAX_DEPTH:
+            raise MusicProviderError("CNHiFi 页面结构超过处理上限")
+        node = _Node(tag, attr_map)
+        parent = self.stack[-1]
+        node.parent = parent
+        parent.children.append(node)
+        if tag == "meta" and not self.og_image:
+            meta_key = (node.attrs.get("property") or node.attrs.get("name") or "").strip().lower()
+            if meta_key == "og:image":
+                og_val = node.attrs.get("content", "").strip()
+                if og_val:
+                    self.og_image = og_val
+        if tag not in _VOID:
+            self.stack.append(node)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag == "script":
+            self._in_script = False
+        elif tag == "style":
+            self._in_style = False
+        if self.ignored:
+            if tag == self.ignored[-1]:
+                self.ignored.pop()
+            return
+        for idx in range(len(self.stack) - 1, 0, -1):
+            if self.stack[idx].tag == tag:
+                del self.stack[idx:]
+                break
+
+    def handle_data(self, data):
+        if self._in_script and data:
+            if len(self.scripts) < 32 and ("APlayer" in data or "audio" in data):
+                self.scripts.append(data[:32768])
+            return
+        if self._in_style and data:
+            if len(self.styles) < 16:
+                self.styles.append(data[:32768])
+            return
+        if not self.ignored and data:
+            children = self.stack[-1].children
+            piece = data[:65536]
+            if children and isinstance(children[-1], str) and len(children[-1]) + len(piece) <= 65536:
+                children[-1] += piece
+            else:
+                children.append(piece)
+
+
+def _extract_hidden_css_classes(styles: list[str]) -> set[str]:
+    """Collect CSS class names declared invisible inside <style> blocks (anti-copy UID watermarks)."""
+    hidden: set[str] = set()
+    if not styles:
+        return hidden
+    blob = re.sub(r"/\*.*?\*/", "", "\n".join(styles), flags=re.S)
+    for m_rule in _CSS_RULE_RE.finditer(blob):
+        sel_text, decl_text = m_rule.group(1), m_rule.group(2)
+        if not _HIDDEN_STYLE_RE.search(decl_text):
+            continue
+        for part in sel_text.split(","):
+            part = part.strip()
+            if not part or ":" in part:
+                continue
+            for cls in _CSS_CLASS_SEL_RE.findall(part):
+                hidden.add(cls.lower())
+    return hidden
+
+
+def _prune_hidden_inline_nodes(root: _Node, hidden_classes: set[str]) -> None:
+    """Remove inline watermark nodes matching stylesheet-hidden classes and merge adjacent text."""
+    if not hidden_classes:
+        return
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if not node.children:
+            continue
+        new_children: list = []
+        for child in node.children:
+            if isinstance(child, _Node) and child.tag in _HIDDEN_INLINE_TAGS:
+                cls_low = {c.lower() for c in child.classes()}
+                if cls_low & hidden_classes:
+                    continue
+            if isinstance(child, str) and new_children and isinstance(new_children[-1], str):
+                new_children[-1] += child
+            else:
+                new_children.append(child)
+                if isinstance(child, _Node):
+                    stack.append(child)
+        node.children = new_children
+
+
+def _parse_html_doc(raw: bytes) -> tuple[_Node, list[str], str, str]:
+    if not isinstance(raw, bytes) or len(raw) > MAX_BODY_BYTES:
+        raise MusicProviderError("CNHiFi 页面体积超过限制")
+    text = raw.decode("utf-8", "replace")
+    parser = _Document()
+    parser.feed(text)
+    parser.close()
+    hidden_css = _extract_hidden_css_classes(parser.styles)
+    if hidden_css:
+        _prune_hidden_inline_nodes(parser.root, hidden_css)
+    return parser.root, parser.scripts, text, parser.og_image
+
+
+def _parse_html(raw: bytes) -> tuple[_Node, list[str], str]:
+    root, scripts, text, _og = _parse_html_doc(raw)
+    return root, scripts, text
+
+
+def parse_audio_spec(spec_text: str) -> AudioQuality | None:
+    """Parse badge like 'WAV|48kHz/24bit' or 'FLAC|96kHz/24bit' or 'DSD64' into AudioQuality."""
+    clean = re.sub(r"\s+", " ", str(spec_text or "")).strip()
+    if not clean:
+        return None
+    m = _SPEC_RE.search(clean)
+    if not m:
+        return None
+    raw_codec = m.group("codec").lower()
+    codec = "dsd" if raw_codec.startswith("dsd") or raw_codec in ("dsf", "dff") else raw_codec
+    rate = None
+    if m.group("rate"):
+        try:
+            rate = int(round(float(m.group("rate")) * 1000))
+        except ValueError:
+            rate = None
+    bits = None
+    if m.group("bits"):
+        try:
+            bits = int(m.group("bits"))
+        except ValueError:
+            bits = None
+    lossless = codec in ("wav", "flac", "dsd", "ape", "alac")
+    return AudioQuality(
+        codec=codec,
+        container=codec,
+        sample_rate=rate,
+        bit_depth=bits,
+        lossless=lossless,
+        label=clean[:64],
+        verified=False,
+    )
+
+
+def _netdisk_platform(url: str) -> tuple[str, str] | None:
+    try:
+        sp = urlsplit(str(url or "").strip())
+    except ValueError:
+        return None
+    if sp.scheme not in ("http", "https") or not sp.hostname:
+        return None
+    host = sp.hostname.lower()
+    if host in _NETDISK_HOST_MAP:
+        return _NETDISK_HOST_MAP[host]
+    if "lanzou" in host:
+        return ("lanzou", "蓝奏云")
+    if "ctfile" in host:
+        return ("ctfile", "城通网盘")
+    return None
+
+
+def _abs_url(href: str, origin: str = ORIGIN) -> str:
+    raw = str(href or "").strip()
+    if not raw or raw.startswith(("#", "javascript:", "mailto:")):
+        return ""
+    joined = urljoin(canonicalize_cnhires_url(origin).rstrip("/") + "/", raw)
+    try:
+        sp = urlsplit(joined)
+        if sp.scheme in ("http", "https") and sp.hostname:
+            return canonicalize_cnhires_url(joined)
+    except ValueError:
+        pass
+    return ""
+
+
+def extract_cnhires_item_id(url: str) -> str:
+    """Canonicalize a cnhires.com / hires.cnhifi.net album URL and extract its validated item id."""
+    canon = canonicalize_cnhires_url(url)
+    if not canon:
+        return ""
+    try:
+        sp = urlsplit(canon)
+    except ValueError:
+        return ""
+    if (sp.hostname or "").lower() != "hires.cnhifi.net":
+        return ""
+    ids = parse_qs(sp.query).get("id") or []
+    item_id = ids[0].strip() if ids else ""
+    return item_id if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item_id) else ""
+
+
+def _parse_duration_sec(text: str) -> tuple[int, str]:
+    """Extract (duration_sec, remaining_text) from a track line containing MM:SS or H:MM:SS."""
+    m = _DURATION_RE.search(text)
+    if not m:
+        return 0, text
+    p1, p2, p3 = m.group(1), m.group(2), m.group(3)
+    if p3 is not None:
+        sec = int(p1) * 3600 + int(p2) * 60 + int(p3)
+    else:
+        sec = int(p1) * 60 + int(p2)
+    cleaned = (text[: m.start()] + " " + text[m.end() :]).strip()
+    cleaned = re.sub(r"[\s\-–—]+$", "", cleaned).strip()
+    return sec, cleaned
+
+
+def _clean_track_candidate(raw_title: str, *, default_index: int) -> dict[str, object] | None:
+    line = re.sub(r"\s+", " ", html.unescape(str(raw_title or ""))).strip()
+    if not line or len(line) < 2 or len(line) > 220:
+        return None
+    if _TRACK_NOISE_RE.search(line):
+        return None
+    idx = default_index
+    title = line
+    m_line = _TRACK_LINE_RE.match(line)
+    if m_line:
+        idx = int(m_line.group(1))
+        title = m_line.group(2).strip()
+    spec = ""
+    m_spec = _SPEC_RE.search(title)
+    if m_spec:
+        spec = m_spec.group(0).strip()
+    duration_sec, title = _parse_duration_sec(title)
+    title = re.sub(r"\s+", " ", title).strip(" -–—·|")
+    if not title or len(title) < 1 or _TRACK_NOISE_RE.search(title):
+        return None
+    return {
+        "index": max(1, int(idx)),
+        "title": title[:180],
+        "duration_sec": max(0, int(duration_sec)),
+        "spec": spec[:48],
+    }
+
+
+def _extract_tracks_from_root(root: _Node, raw_text: str) -> list[dict[str, object]]:
+    """Extract album tracklist from <table>, <li>, or numbered lines in detail HTML."""
+    tracks: list[dict[str, object]] = []
+    seen_titles: set[str] = set()
+
+    def _add(entry: dict[str, object] | None) -> None:
+        if entry is None:
+            return
+        key = str(entry["title"]).lower()
+        if key in seen_titles:
+            return
+        seen_titles.add(key)
+        tracks.append(entry)
+
+    # 1. Table rows (<tr> with <td> cells)
+    for node in root.nodes():
+        if node.tag != "table":
+            continue
+        row_tracks: list[dict[str, object]] = []
+        for tr in node.nodes():
+            if tr.tag != "tr":
+                continue
+            cells = [c.text(limit=180) for c in tr.children if isinstance(c, _Node) and c.tag in ("td", "th")]
+            cells = [c for c in cells if c]
+            if len(cells) < 2:
+                continue
+            joined = " ".join(cells)
+            if _TRACK_NOISE_RE.search(joined):
+                continue
+            first = cells[0].strip().rstrip(".、:")
+            if first.isdigit() and 1 <= int(first) <= 200:
+                idx = int(first)
+                title_part = cells[1]
+                rest = " ".join(cells[2:])
+                dur, _ = _parse_duration_sec(rest or title_part)
+                if dur == 0:
+                    dur, title_part = _parse_duration_sec(title_part)
+                spec_m = _SPEC_RE.search(rest or title_part)
+                entry = _clean_track_candidate(title_part, default_index=idx)
+                if entry is not None:
+                    if dur and not entry["duration_sec"]:
+                        entry["duration_sec"] = dur
+                    if spec_m and not entry["spec"]:
+                        entry["spec"] = spec_m.group(0).strip()[:48]
+                    row_tracks.append(entry)
+        if row_tracks:
+            for e in row_tracks:
+                _add(e)
+            if tracks:
+                return tracks[:200]
+
+    # 2. List items (<li> inside <ul> / <ol>)
+    _NAV_CLASS_HINTS = ("nav", "menu", "header", "footer", "download", "btn", "breadcrumb", "pager", "page")
+    _TRACK_CLASS_HINTS = ("track", "song", "qumu", "music", "playlist", "miaoshu", "detail", "content", "list")
+    for list_node in root.nodes():
+        if list_node.tag not in ("ul", "ol"):
+            continue
+        cls_id = (list_node.attrs.get("class", "") + " " + list_node.attrs.get("id", "")).lower()
+        if any(h in cls_id for h in _NAV_CLASS_HINTS):
+            continue
+        has_track_hint = any(h in cls_id for h in _TRACK_CLASS_HINTS) or list_node.tag == "ol"
+        li_items = [c for c in list_node.children if isinstance(c, _Node) and c.tag == "li"]
+        if not li_items:
+            continue
+        numbered_hits = 0
+        parsed_li: list[dict[str, object]] = []
+        for pos, li in enumerate(li_items, start=1):
+            # Skip nav links pointing to site pages
+            anchors = [a for a in li.nodes() if a.tag == "a"]
+            if anchors and any("/show/" in a.attrs.get("href", "") or "/user/" in a.attrs.get("href", "") for a in anchors):
+                continue
+            txt = li.text(limit=220)
+            if not txt or _TRACK_NOISE_RE.search(txt):
+                continue
+            is_numbered = _TRACK_LINE_RE.match(txt) is not None
+            if is_numbered:
+                numbered_hits += 1
+            if is_numbered or has_track_hint:
+                entry = _clean_track_candidate(txt, default_index=pos)
+                if entry is not None:
+                    parsed_li.append(entry)
+        if parsed_li and (numbered_hits >= 1 or (has_track_hint and len(parsed_li) >= 2)):
+            for e in parsed_li:
+                _add(e)
+            if tracks:
+                return tracks[:200]
+
+    # 3. Numbered lines extracted from the sanitized DOM tree (hidden watermarks already dropped, entities unescaped)
+    buf_parts: list[str] = []
+    stack: list[object] = list(reversed(root.children))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            buf_parts.append(cur)
+        elif isinstance(cur, _Node):
+            if cur.tag == "br":
+                buf_parts.append("\n")
+            elif cur.tag in _BLOCK_BREAK_TAGS:
+                buf_parts.append("\n")
+                stack.append("\n")
+                stack.extend(reversed(cur.children))
+            else:
+                stack.extend(reversed(cur.children))
+    text_blocks: list[str] = []
+    for line in "".join(buf_parts).splitlines():
+        s = re.sub(r"\s+", " ", html.unescape(line)).strip()
+        if s and _TRACK_LINE_RE.match(s):
+            text_blocks.append(s)
+    if text_blocks:
+        for pos, line in enumerate(text_blocks, start=1):
+            _add(_clean_track_candidate(line, default_index=pos))
+    return tracks[:200]
+
+
+def extract_tracklist_from_html(raw: bytes | str) -> list[dict[str, object]]:
+    """Public helper to extract tracklist entries from detail HTML."""
+    raw_bytes = raw.encode("utf-8", "replace") if isinstance(raw, str) else raw
+    root, _scripts, raw_text = _parse_html(raw_bytes)
+    return _extract_tracks_from_root(root, raw_text)
+
+
+def extract_detail_metadata(
+    raw: bytes | str,
+    item: CatalogItem | None = None,
+    *,
+    origin: str = ORIGIN,
+) -> dict[str, object]:
+    """Extract structured album metadata, tracklist, audition stream, and netdisk mirrors from detail HTML."""
+    raw_bytes = raw.encode("utf-8", "replace") if isinstance(raw, str) else raw
+    canon_origin = canonicalize_cnhires_url(origin) or ORIGIN
+    safety = inspect_response_safety(raw_bytes, endpoint="show")
+    if safety in ("rate_limit", "captcha"):
+        raise CnhifiAccountError("检测到 CNHiFi 风控或安全验证，已暂停获取详情。", code=safety)
+    if safety == "logged_out":
+        return {
+            "safety": "logged_out",
+            "title": getattr(item, "title", "") if item is not None else "",
+            "artist": (item.creators[0] if item is not None and getattr(item, "creators", ()) else ""),
+            "cover_url": getattr(item, "artwork_url", "") if item is not None else "",
+            "source_url": canonicalize_cnhires_url(getattr(item, "source_url", "")) if item is not None else "",
+            "spec_badge": (item.formats[0] if item is not None and getattr(item, "formats", ()) else ""),
+            "quality": None,
+            "release_info": "",
+            "description": "",
+            "tracks": [],
+            "audition_url": "",
+            "unzip_password": "",
+            "mirrors": [],
+        }
+
+    root, scripts, raw_text, og_image = _parse_html_doc(raw_bytes)
+    name_node = next((n for n in root.nodes() if "details_name" in n.classes()), None)
+    spec_node = next((n for n in root.nodes() if "biaoshi" in n.classes()), None)
+    from_node = next((n for n in root.nodes() if "from" in n.classes()), None)
+    desc_node = next((n for n in root.nodes() if "details_miaoshu" in n.classes()), None)
+    copy_node = next((n for n in root.nodes() if n.tag == "input" and n.attrs.get("id") == "copy"), None)
+
+    album_title = (
+        name_node.text(limit=240)
+        if name_node is not None
+        else (getattr(item, "title", "") if item is not None else "")
+    )
+    artist = (
+        from_node.text(limit=128)
+        if from_node is not None
+        else (item.creators[0] if item is not None and getattr(item, "creators", ()) else "")
+    )
+    spec = (
+        spec_node.text(limit=64)
+        if spec_node is not None
+        else (item.formats[0] if item is not None and getattr(item, "formats", ()) else "")
+    )
+    quality = parse_audio_spec(spec)
+
+    _cover_node, detail_cover = _extract_best_cover_url(root, canon_origin, og_image=og_image)
+    fallback_cover = getattr(item, "artwork_url", "") if item is not None else ""
+    if detail_cover:
+        cover_url = detail_cover
+    elif fallback_cover and not _is_cnhifi_badge_image(fallback_cover):
+        cover_url = fallback_cover
+    else:
+        cover_url = ""
+
+    description = desc_node.text(limit=1200) if desc_node is not None else ""
+    m_rel = _RELEASE_RE.search(raw_text)
+    release_info = re.sub(r"\s+", " ", m_rel.group(1)).strip() if m_rel else ""
+
+    unzip_pwd = copy_node.attrs.get("value", "").strip()[:64] if copy_node is not None else ""
+    if not unzip_pwd:
+        m_unzip = _UNZIP_RE.search(raw_text)
+        if m_unzip:
+            unzip_pwd = m_unzip.group(1).strip()
+
+    mirrors: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    from ..engines.netdisk import pwd_from_query, text_pwd
+
+    for node in root.nodes():
+        if node.tag != "a":
+            continue
+        href = _abs_url(node.attrs.get("href", ""), canon_origin)
+        if not href or href in seen_urls:
+            continue
+        nd = _netdisk_platform(href)
+        if nd is None:
+            continue
+        seen_urls.add(href)
+        plat, plat_label = nd
+        anchor_txt = node.text(limit=120)
+        pwd = pwd_from_query(href) or text_pwd(anchor_txt)
+        note_parts = [f"提取码 {pwd}" if pwd else "需核实是否免密"]
+        if unzip_pwd:
+            note_parts.append(f"默认解压密码 {unzip_pwd}")
+        mirrors.append(
+            {
+                "platform": plat,
+                "platform_label": plat_label,
+                "url": href,
+                "access_code": pwd,
+                "unzip_password": unzip_pwd,
+                "note": " · ".join(note_parts),
+            }
+        )
+
+    audition_url = ""
+    for script_body in scripts:
+        m_url = _APLAYER_URL_RE.search(script_body)
+        if m_url:
+            cand = _abs_url(m_url.group(2), canon_origin)
+            if cand:
+                audition_url = cand
+                break
+
+    tracks = _extract_tracks_from_root(root, raw_text)
+    source_url = canonicalize_cnhires_url(getattr(item, "source_url", "")) if item is not None else ""
+    if not source_url and item is not None and getattr(item, "item_id", ""):
+        source_url = f"{canon_origin}/show/?id={item.item_id}"
+
+    return {
+        "safety": None,
+        "title": album_title,
+        "artist": artist,
+        "cover_url": cover_url,
+        "source_url": source_url,
+        "spec_badge": spec,
+        "quality": quality,
+        "release_info": release_info,
+        "description": description,
+        "tracks": tracks,
+        "audition_url": audition_url,
+        "unzip_password": unzip_pwd,
+        "mirrors": mirrors,
+    }
+
+
+_BADGE_ALT_WORDS = frozenset((
+    "hi-res",
+    "hires",
+    "hi res",
+    "hi-res audio",
+    "hr",
+    "vip",
+    "svip",
+    "专享",
+    "免费",
+    "logo",
+    "icon",
+    "badge",
+))
+_BADGE_ALT_RE = re.compile(r"^hi[-_\s]?res(\s*audio)?$", re.I)
+_BADGE_ATTR_HINTS = (
+    "badge",
+    "icon",
+    "logo",
+    "vip",
+    "qrcode",
+    "avatar",
+    "emoji",
+    "hr-icon",
+    "hires-tag",
+)
+_BADGE_STEMS = frozenset((
+    "hr",
+    "hires",
+    "hi-res",
+    "hi_res",
+    "vip",
+    "svip",
+    "logo",
+    "icon",
+    "qrcode",
+    "avatar",
+    "loading",
+    "lazy",
+    "placeholder",
+    "default",
+    "blank",
+    "spacer",
+    "badge",
+))
+_BADGE_STEM_COMPOUND_RE = re.compile(r"^(?:hi[-_]?res|hr|vip|svip)[-_]?(?:icon|badge|tag|logo)$", re.I)
+_BADGE_PATH_HINTS = ("/logo", "/icon", "/qrcode", "/avatar", "/loading")
+_PSEUDO_TITLES = frozenset((
+    "hi-res",
+    "hires",
+    "hi res",
+    "hr",
+    "vip",
+    "svip",
+    "专享",
+    "免费",
+    "立即下载",
+    "查看详情",
+    "cover",
+    "封面",
+))
+_COVER_LAZY_ATTRS = (
+    "data-original",
+    "data-src",
+    "data-lazy-src",
+    "lay-src",
+    "data-url",
+    "data-echo",
+    "data-img",
+    "data-cover",
+    "data-bg",
+    "src",
+    "srcset",
+)
+_COVER_CONTAINER_HINTS = (
+    "details_img",
+    "zhuanji_img",
+    "cover",
+    "album",
+    "pic",
+    "thumb",
+    "fengmian",
+    "tuijian_item",
+)
+_LIST_WRAPPER_HINTS = ("list", "grid", "row", "container", "wrapper", "content", "main", "page", "wrap")
+_BG_URL_RE = re.compile(r"""background(?:-image)?\s*:\s*[^;]*?url\(\s*['"]?([^'")\s]+)['"]?\s*\)""", re.I)
+_DIM_NUM_RE = re.compile(r"^\s*(\d{1,4})(?:\s*px)?\s*$", re.I)
+_SRCSET_WIDTH_RE = re.compile(r"^(\d+)w$", re.I)
+_SRCSET_DENSITY_RE = re.compile(r"^(\d+(?:\.\d+)?)x$", re.I)
+_TITLE_CLASS_PRIORITY = ("zhuanji_title", "album_title", "details_name", "title", "name")
+_ARTIST_CLASS_PRIORITY = ("zhuanji_zz", "artist", "singer", "author", "from", "zz")
+_SPEC_CLASS_PRIORITY = ("bm", "biaoshi", "spec")
+
+
+def _is_cnhifi_badge_image(url: str, img_node: _Node | None = None) -> bool:
+    """Detect tiny HR/VIP/logo badge icons without false-positiving on ``hires.*`` hostnames."""
+    if img_node is not None:
+        alt = re.sub(r"\s+", " ", str(img_node.attrs.get("alt", "") or "")).strip().casefold()
+        if alt and (alt in _BADGE_ALT_WORDS or _BADGE_ALT_RE.match(alt)):
+            return True
+        cls_id = (str(img_node.attrs.get("class", "") or "") + " " + str(img_node.attrs.get("id", "") or "")).lower()
+        if any(h in cls_id for h in _BADGE_ATTR_HINTS):
+            return True
+        for dim_attr in ("width", "height"):
+            dim_m = _DIM_NUM_RE.match(str(img_node.attrs.get(dim_attr, "") or ""))
+            if dim_m:
+                val = int(dim_m.group(1))
+                if 1 <= val <= 79:
+                    return True
+
+    raw_url = str(url or "").strip()
+    if raw_url:
+        try:
+            path_low = (urlsplit(raw_url).path or "").lower()
+        except ValueError:
+            path_low = ""
+        if path_low:
+            if any(h in path_low for h in _BADGE_PATH_HINTS):
+                return True
+            filename = path_low.rsplit("/", 1)[-1]
+            stem = filename.rsplit(".", 1)[0] if "." in filename else filename
+            if stem in _BADGE_STEMS or _BADGE_STEM_COMPOUND_RE.match(stem):
+                return True
+    return False
+
+
+def _pick_srcset_url(raw: str) -> str:
+    """Pick the highest-width (or first) candidate URL from an HTML srcset attribute."""
+    best_url = ""
+    best_rank = (-1, -1.0)
+    for part in str(raw or "").split(","):
+        tokens = part.strip().split()
+        if not tokens:
+            continue
+        cand_url = tokens[0].strip()
+        if not cand_url or cand_url.lower().startswith("data:"):
+            continue
+        rank = (0, 0.0)
+        if len(tokens) >= 2:
+            desc = tokens[1].strip()
+            mw = _SRCSET_WIDTH_RE.match(desc)
+            if mw:
+                rank = (2, float(int(mw.group(1))))
+            else:
+                mx = _SRCSET_DENSITY_RE.match(desc)
+                if mx:
+                    rank = (1, float(mx.group(1)))
+        if not best_url or rank > best_rank:
+            best_url = cand_url
+            best_rank = rank
+    return best_url
+
+
+def _node_in_cover_container(node: _Node, stop_at: _Node | None = None) -> bool:
+    cur: _Node | None = node
+    for _ in range(7):
+        if cur is None:
+            break
+        cls_id = (cur.attrs.get("class", "") + " " + cur.attrs.get("id", "")).lower()
+        if any(h in cls_id for h in _COVER_CONTAINER_HINTS):
+            return True
+        if cur is stop_at:
+            break
+        cur = cur.parent
+    return False
+
+
+def _score_cover_url(url: str, node: _Node | None, scope: _Node, *, is_og: bool = False, is_lazy: bool = False) -> int:
+    score = 35 if is_og else 10
+    if is_lazy:
+        score += 5
+    if node is not None and _node_in_cover_container(node, scope):
+        score += 50
+    try:
+        sp = urlsplit(url)
+        host_low = (sp.hostname or "").lower()
+        path_low = (sp.path or "").lower()
+    except ValueError:
+        host_low = ""
+        path_low = ""
+    if (
+        any(h in host_low for h in ("myqcloud.com", "aliyuncs.com", "qiniucdn", "cos."))
+        or any(p in path_low for p in ("/upload", "/cover", "/pic"))
+        or path_low.endswith(".webp")
+    ):
+        score += 40
+    return score
+
+
+def _extract_best_cover_url(scope: _Node, origin: str, *, og_image: str = "") -> tuple[_Node | None, str]:
+    """Select the highest-scoring non-badge album cover inside ``scope``."""
+    best: tuple[int, int, _Node | None, str] | None = None
+    order = 0
+
+    def _consider(raw_val: str, img_node: _Node | None, ctx_node: _Node | None, *, is_og: bool = False, is_lazy: bool = False) -> None:
+        nonlocal best, order
+        cand = str(raw_val or "").strip()
+        if not cand or cand.lower().startswith("data:"):
+            return
+        resolved = _abs_url(cand, origin)
+        if not resolved or _is_cnhifi_badge_image(resolved, img_node):
+            return
+        sc = _score_cover_url(resolved, ctx_node, scope, is_og=is_og, is_lazy=is_lazy)
+        order += 1
+        key = (sc, -order)
+        if best is None or key > (best[0], best[1]):
+            best = (sc, -order, img_node, resolved)
+
+    for n in scope.nodes():
+        if n.tag == "img":
+            for attr in _COVER_LAZY_ATTRS:
+                raw = str(n.attrs.get(attr, "") or "").strip()
+                if not raw:
+                    continue
+                if attr == "srcset":
+                    raw = _pick_srcset_url(raw)
+                _consider(raw, n, n, is_lazy=(attr not in ("src", "srcset")))
+        style_val = str(n.attrs.get("style", "") or "")
+        if style_val and "url(" in style_val.lower():
+            for m_bg in _BG_URL_RE.finditer(style_val):
+                _consider(m_bg.group(1), None, n, is_lazy=True)
+        for bg_attr in ("data-bg", "data-background"):
+            if n.tag == "img" and bg_attr == "data-bg":
+                continue
+            bg_val = str(n.attrs.get(bg_attr, "") or "").strip()
+            if bg_val:
+                _consider(bg_val, None, n, is_lazy=True)
+
+    if og_image:
+        _consider(og_image, None, None, is_og=True)
+
+    if best is None:
+        return None, ""
+    return best[2], best[3]
+
+
+def _extract_img_cover(node: _Node, origin: str) -> tuple[_Node | None, str]:
+    """Find best album cover inside a card node (delegates to ``_extract_best_cover_url``)."""
+    return _extract_best_cover_url(node, origin)
+
+
+def _is_pseudo_title(text: str) -> bool:
+    clean = re.sub(r"\s+", " ", str(text or "")).strip(" -–—·|[]【】()")
+    if not clean:
+        return True
+    low = clean.casefold()
+    return low in _PSEUDO_TITLES or _BADGE_ALT_RE.match(low) is not None
+
+
+def _anchor_item_id(node: _Node, canon_origin: str) -> str:
+    if node.tag != "a":
+        return ""
+    classes = node.classes()
+    href = node.attrs.get("href", "").strip()
+    href_low = href.lower()
+    if "tuijian_item" not in classes and "/show/" not in href_low and "show/?" not in href_low:
+        return ""
+    abs_href = _abs_url(href, canon_origin)
+    parsed = urlsplit(abs_href or href)
+    item_ids = parse_qs(parsed.query).get("id") or []
+    item_id = item_ids[0].strip() if item_ids else ""
+    if not item_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item_id):
+        return ""
+    return item_id
+
+
+def _subtree_has_other_id(node: _Node, target_id: str, anchor_ids: dict[int, str]) -> bool:
+    for desc in node.nodes():
+        aid = anchor_ids.get(id(desc))
+        if aid and aid != target_id:
+            return True
+    return False
+
+
+def _is_list_wrapper(node: _Node) -> bool:
+    if node.tag in ("ul", "ol", "table", "tbody", "thead", "section", "main", "nav", "header", "footer", "body", "html", "root"):
+        return True
+    tokens = set(re.split(r"[\s_-]+", (node.attrs.get("class", "") + " " + node.attrs.get("id", "")).lower()))
+    return bool(tokens & set(_LIST_WRAPPER_HINTS))
+
+
+def _resolve_card_node(anchors: list[_Node], item_id: str, anchor_ids: dict[int, str]) -> _Node:
+    """Climb from the item's anchor(s) to the enclosing single-album card container."""
+    card = anchors[0]
+    # Include sibling anchors belonging to the exact same card via LCA when safe.
+    if len(anchors) > 1:
+        ancestors: list[_Node] = []
+        cur: _Node | None = anchors[0]
+        while cur is not None:
+            ancestors.append(cur)
+            cur = cur.parent
+        anc_set = {id(a): idx for idx, a in enumerate(ancestors)}
+        best_idx = 0
+        for other in anchors[1:]:
+            cur = other
+            while cur is not None and id(cur) not in anc_set:
+                cur = cur.parent
+            if cur is None:
+                continue
+            cand_idx = anc_set[id(cur)]
+            if cand_idx > best_idx and cur.tag not in ("root", "body", "html"):
+                if not _subtree_has_other_id(cur, item_id, anchor_ids):
+                    best_idx = cand_idx
+        card = ancestors[best_idx]
+
+    # Climb further to pick up sibling cover/title/spec wrappers inside the same card.
+    hops = 0
+    while card.parent is not None and hops < 4:
+        parent = card.parent
+        if parent.tag in ("root", "body", "html"):
+            break
+        if _subtree_has_other_id(parent, item_id, anchor_ids):
+            break
+        if _is_list_wrapper(parent):
+            break
+        card = parent
+        hops += 1
+    return card
+
+
+def _extract_card_title(card_node: _Node, card_anchors: list[_Node], cover_img: _Node | None) -> str:
+    exclude = frozenset(("vipzs",))
+    for cls_name in _TITLE_CLASS_PRIORITY:
+        for n in card_node.nodes():
+            if cls_name in n.classes():
+                cand = n.text(limit=240, exclude_classes=exclude)
+                if not _is_pseudo_title(cand):
+                    return cand
+    for htag in ("h1", "h2", "h3", "h4", "h5"):
+        for n in card_node.nodes():
+            if n.tag == htag:
+                cand = n.text(limit=240, exclude_classes=exclude)
+                if not _is_pseudo_title(cand):
+                    return cand
+    for a in card_anchors:
+        cand_attr = re.sub(r"\s+", " ", a.attrs.get("title", "")).strip()[:240]
+        if not _is_pseudo_title(cand_attr):
+            return cand_attr
+    for a in card_anchors:
+        cand_txt = a.text(limit=240, exclude_classes=frozenset(("vipzs", "img-badge", "bm")))
+        if not _is_pseudo_title(cand_txt):
+            return cand_txt
+    if cover_img is not None and not _is_cnhifi_badge_image("", cover_img):
+        alt = re.sub(r"\s+", " ", cover_img.attrs.get("alt", "")).strip()[:240]
+        if not _is_pseudo_title(alt):
+            return alt
+    for n in card_node.nodes():
+        if n.tag == "img" and not _is_cnhifi_badge_image("", n):
+            alt = re.sub(r"\s+", " ", n.attrs.get("alt", "")).strip()[:240]
+            if not _is_pseudo_title(alt):
+                return alt
+    fallback = card_node.text(limit=200, exclude_classes=frozenset(("vipzs", "img-badge", "bm")))
+    return "" if _is_pseudo_title(fallback) else fallback
+
+
+def parse_search_html(raw: bytes, *, query: str = "", origin: str = ORIGIN) -> list[CatalogItem]:
+    """Extract CNHiFi search/browse album cards from authenticated HTML."""
+    canon_origin = canonicalize_cnhires_url(origin) or ORIGIN
+    safety = inspect_response_safety(raw, endpoint="search")
+    if safety in ("rate_limit", "captcha"):
+        raise CnhifiAccountError("检测到 CNHiFi 风控或安全验证，已暂停检索。", code=safety)
+    if safety == "logged_out":
+        raise CnhifiAccountError("CNHiFi 登录会话已失效，请重新登录后再检索。", code="logged_out")
+
+    root, _scripts, _text = _parse_html(raw)
+    groups: dict[str, list[_Node]] = {}
+    anchor_ids: dict[int, str] = {}
+    for node in root.nodes():
+        item_id = _anchor_item_id(node, canon_origin)
+        if not item_id:
+            continue
+        anchor_ids[id(node)] = item_id
+        groups.setdefault(item_id, []).append(node)
+
+    items: list[CatalogItem] = []
+    for item_id, anchors in groups.items():
+        card_node = _resolve_card_node(anchors, item_id, anchor_ids)
+        card_anchors = [n for n in card_node.nodes() if anchor_ids.get(id(n)) == item_id] or [anchors[0]]
+
+        img_node, cover_url = _extract_best_cover_url(card_node, canon_origin)
+        title = _extract_card_title(card_node, card_anchors, img_node)
+        if not title:
+            continue
+
+        artist = ""
+        for cls_name in _ARTIST_CLASS_PRIORITY:
+            artist_node = next((n for n in card_node.nodes() if cls_name in n.classes()), None)
+            if artist_node is not None:
+                artist = artist_node.text(limit=128)
+                if artist:
+                    break
+
+        spec = ""
+        for cls_name in _SPEC_CLASS_PRIORITY:
+            spec_node = next((n for n in card_node.nodes() if cls_name in n.classes()), None)
+            if spec_node is not None:
+                spec = spec_node.text(limit=64)
+                if spec:
+                    break
+        if not spec:
+            m_spec = _SPEC_RE.search(card_node.text(limit=512))
+            if m_spec:
+                spec = m_spec.group(0).strip()[:64]
+
+        vip_node = next((n for n in card_node.nodes() if "vipzs" in n.classes()), None)
+        free_node = next((n for n in card_node.nodes() if "img-badge" in n.classes()), None)
+        is_free = free_node is not None and "免费" in free_node.text(limit=20)
+        if not is_free and vip_node is not None:
+            tier_label = "VIP 会员专享"
+        else:
+            tier_label = "免费资源" if is_free else "VIP 会员专享"
+        show_url = _abs_url(f"/show/?id={item_id}", canon_origin)
+
+        tier = "free" if is_free else "vip"
+        desc_parts = [p for p in (spec, tier_label, "站内 Hi-Res 原盘网盘下载") if p]
+        evidence = ["cnhifi:vip_catalog", f"cnhifi:tier:{tier}"]
+        if spec:
+            evidence.append(f"cnhifi:spec:{spec}")
+
+        items.append(
+            CatalogItem(
+                provider_id="cnhifi_music",
+                item_id=item_id,
+                kind="music",
+                title=title,
+                creators=(artist,) if artist else (),
+                source_url=show_url,
+                description=" · ".join(desc_parts),
+                artwork_url=cover_url,
+                formats=(spec,) if spec else (),
+                evidence=tuple(evidence),
+            )
+        )
+        if len(items) >= MAX_ITEMS:
+            break
+    return items
+
+
+def parse_detail_html(raw: bytes, item: CatalogItem, *, origin: str = ORIGIN) -> tuple[DownloadOption, ...]:
+    """Parse /show/?id=... into netdisk Hi-Res options and APlayer preview streams."""
+    safety = inspect_response_safety(raw, endpoint="show")
+    if safety in ("rate_limit", "captcha"):
+        raise CnhifiAccountError("检测到 CNHiFi 风控或安全验证，已暂停获取详情。", code=safety)
+    if safety == "logged_out":
+        return (
+            DownloadOption(
+                provider_id=item.provider_id,
+                item_id=item.item_id,
+                option_id="needs-auth",
+                title=item.title,
+                availability="needs_auth",
+                source_url=item.source_url,
+                note="CNHiFi 登录会话已失效，请在音乐工坊重新登录后重试。",
+                recording_id=item.item_id,
+            ),
+        )
+
+    root, scripts, raw_text = _parse_html(raw)
+    name_node = next((n for n in root.nodes() if "details_name" in n.classes()), None)
+    spec_node = next((n for n in root.nodes() if "biaoshi" in n.classes()), None)
+    copy_node = next((n for n in root.nodes() if n.tag == "input" and n.attrs.get("id") == "copy"), None)
+
+    album_title = name_node.text(limit=240) if name_node is not None else item.title
+    spec = spec_node.text(limit=64) if spec_node is not None else (item.formats[0] if item.formats else "")
+    quality = parse_audio_spec(spec)
+    unzip_pwd = copy_node.attrs.get("value", "").strip()[:64] if copy_node is not None else ""
+    if not unzip_pwd:
+        m_unzip = _UNZIP_RE.search(raw_text)
+        if m_unzip:
+            unzip_pwd = m_unzip.group(1).strip()
+
+    options: list[DownloadOption] = []
+    seen_urls: set[str] = set()
+
+    # 1. Extract Netdisk share links (primary lossless album delivery on cnhifi)
+    for idx, node in enumerate(root.nodes()):
+        if node.tag != "a":
+            continue
+        href = _abs_url(node.attrs.get("href", ""), origin)
+        if not href or href in seen_urls:
+            continue
+        nd = _netdisk_platform(href)
+        if nd is not None:
+            from ..engines.netdisk import pwd_from_query, text_pwd
+
+            seen_urls.add(href)
+            plat, plat_label = nd
+            anchor_txt = node.text(limit=120)
+            pwd = pwd_from_query(href) or text_pwd(anchor_txt)
+            note_parts = [f"提取码 {pwd}" if pwd else "需核实是否免密"]
+            if unzip_pwd:
+                note_parts.append(f"默认解压密码 {unzip_pwd}")
+            ev = ["cnhifi:netdisk", f"netdisk_platform:{plat}"]
+            if pwd:
+                ev.append(f"netdisk_pwd:{pwd}")
+            if unzip_pwd:
+                ev.append(f"unzip_pwd:{unzip_pwd}")
+            if spec:
+                ev.append(f"cnhifi:spec:{spec}")
+            options.append(
+                DownloadOption(
+                    provider_id=item.provider_id,
+                    item_id=item.item_id,
+                    option_id=f"netdisk-{plat}-{idx}",
+                    title=f"{plat_label} · {spec or album_title}"[:240],
+                    url=href,
+                    format="netdisk",
+                    mime="application/x-cozone-netdisk",
+                    quality=quality,
+                    availability="public",
+                    source_url=item.source_url,
+                    is_original=True,
+                    evidence=tuple(ev),
+                    note=" · ".join(note_parts),
+                    recording_id=item.item_id,
+                )
+            )
+            continue
+
+        # Rare direct audio anchor
+        path_low = urlsplit(href).path.lower()
+        ext = next((e for e in _DIRECT_AUDIO_EXTS if path_low.endswith("." + e)), "")
+        if ext and "/user/" not in path_low:
+            seen_urls.add(href)
+            options.append(
+                DownloadOption(
+                    provider_id=item.provider_id,
+                    item_id=item.item_id,
+                    option_id=f"direct-{ext}-{idx}",
+                    title=album_title,
+                    url=href,
+                    format=ext,
+                    mime=_EXT_MIMES.get(ext, "audio/mpeg"),
+                    quality=quality,
+                    availability="public",
+                    source_url=item.source_url,
+                    is_original=True,
+                    evidence=("cnhifi:direct_audio",),
+                    recording_id=item.item_id,
+                )
+            )
+
+    # 2. Extract APlayer audition stream (preview playback only, never lossless download)
+    for script_idx, script_body in enumerate(scripts):
+        m_url = _APLAYER_URL_RE.search(script_body)
+        if not m_url:
+            continue
+        audition_url = _abs_url(m_url.group(2), origin)
+        if not audition_url or audition_url in seen_urls:
+            continue
+        seen_urls.add(audition_url)
+        m_name = _APLAYER_NAME_RE.search(script_body)
+        track_name = m_name.group(2).strip() if m_name else album_title
+        path_low = urlsplit(audition_url).path.lower()
+        ext = next((e for e in _DIRECT_AUDIO_EXTS if path_low.endswith("." + e)), "mp3")
+        options.append(
+            DownloadOption(
+                provider_id=item.provider_id,
+                item_id=item.item_id,
+                option_id=f"audition-{script_idx}",
+                title=track_name,
+                url=audition_url,
+                format=ext,
+                mime=_EXT_MIMES.get(ext, "audio/mpeg"),
+                quality=AudioQuality(codec=ext, container=ext, lossless=False, label="站内试听", verified=False),
+                availability="preview",
+                source_url=item.source_url,
+                is_original=False,
+                evidence=("cnhifi:audition_stream", "source:preview_only"),
+                note="站内试听音轨（完整 Hi-Res 原盘请通过上方网盘选项下载）",
+                recording_id=item.item_id,
+            )
+        )
+
+    if not options:
+        return (
+            DownloadOption(
+                provider_id=item.provider_id,
+                item_id=item.item_id,
+                option_id="unavailable",
+                title=album_title,
+                availability="unavailable",
+                source_url=item.source_url,
+                note="该页面暂未解析到网盘或直接音频地址，可能需VIP或站方调整了下载结构。",
+                recording_id=item.item_id,
+            ),
+        )
+    return tuple(options)
+
+
+class CnhifiMusicProvider:
+    """User-authenticated CNHiFi Hi-Res music catalog & VIP netdisk source."""
+
+    info = ProviderInfo(
+        id="cnhifi_music",
+        name=DISPLAY_NAME,
+        kind="music",
+        homepage=ORIGIN + "/",
+        description="需登录本人账号；检索 Hi-Res WAV/FLAC/DSD 专辑并通过网盘原盘下载，内置串行限速与防风控保护。",
+    )
+
+    def __init__(self, fetch=None, account=None, **config):
+        if config:
+            raise MusicProviderError("CNHiFi 音乐源不接受外部自定义字段")
+        if fetch is not None and not callable(fetch):
+            raise MusicProviderError("CNHiFi 传输回调无效")
+        self._fetch = fetch
+        self._account = account
+
+    def _active_account(self):
+        return self._account if self._account is not None else active_account()
+
+    def search(self, query, *, cursor="", limit=25, cancel=None, timeout=25, proxy=None) -> SearchPage:
+        _check_cancel(cancel)
+        query, limit = _query_limit(query, limit)
+        if not query:
+            return SearchPage(self.info.id, warnings=("请输入歌手、专辑或曲名进行 CNHiFi 检索。",))
+        if len(query) > 160:
+            return SearchPage(self.info.id, warnings=("关键词过长，已跳过 CNHiFi 检索。",))
+
+        try:
+            if self._fetch is not None:
+                resp = self._fetch("search", {"key": query}, cancel=cancel, timeout=timeout, proxy=proxy)
+            else:
+                account = self._active_account()
+                if account is None or not account.logged_in:
+                    # Zero HTTP requests when user has not signed in to CNHiFi
+                    return SearchPage(
+                        self.info.id,
+                        warnings=("CNHiFi（Hi-Res 会员库）尚未登录；点击「CNHiFi 账号」登录后可同步检索高解析原盘。",),
+                    )
+                if account.cooldown_remaining > 0:
+                    mins = max(1, int((account.cooldown_remaining + 59) // 60))
+                    return SearchPage(
+                        self.info.id,
+                        warnings=(f"CNHiFi 处于防风控安全冷却中（约剩 {mins} 分钟），本轮已跳过检索以保护账号。",),
+                    )
+                resp = account.fetch("search", {"key": query}, cancel=cancel, timeout=timeout, proxy=proxy)
+            items = parse_search_html(resp.body, query=query)
+        except CnhifiAccountError as exc:
+            return SearchPage(self.info.id, warnings=(str(exc),))
+
+        capped = tuple(items[: min(limit, MAX_ITEMS)])
+        return SearchPage(self.info.id, capped, "", (), len(items) > len(capped))
+
+    def browse(
+        self,
+        *,
+        category: str = "",
+        page: int = 1,
+        limit: int = 25,
+        cancel=None,
+        timeout: float = 25,
+        proxy=None,
+    ) -> SearchPage:
+        """Browse CNHiRes / CNHiFi homepage or category shelf (requires active VIP login)."""
+        _check_cancel(cancel)
+        params: dict[str, object] = {}
+        cat = str(category or "").strip()
+        if cat and cat.lower() not in ("latest", "home", "index", "all"):
+            params["cat"] = cat
+        if page and int(page) > 1:
+            params["page"] = int(page)
+        try:
+            if self._fetch is not None:
+                resp = self._fetch("browse", params, cancel=cancel, timeout=timeout, proxy=proxy)
+            else:
+                account = self._active_account()
+                if account is None or not account.logged_in:
+                    return SearchPage(
+                        self.info.id,
+                        warnings=("CNHiRes / CNHiFi（cnhires.com 会员库）尚未登录；登录后可浏览分类与最新上架原盘。",),
+                    )
+                if account.cooldown_remaining > 0:
+                    mins = max(1, int((account.cooldown_remaining + 59) // 60))
+                    return SearchPage(
+                        self.info.id,
+                        warnings=(f"CNHiFi 处于防风控安全冷却中（约剩 {mins} 分钟），本轮已跳过浏览以保护账号。",),
+                    )
+                resp = account.fetch("browse", params, cancel=cancel, timeout=timeout, proxy=proxy)
+            items = parse_search_html(resp.body, query=cat)
+        except CnhifiAccountError as exc:
+            return SearchPage(self.info.id, warnings=(str(exc),))
+
+        capped = tuple(items[: min(max(1, int(limit)), MAX_ITEMS)])
+        return SearchPage(self.info.id, capped, "", (), len(items) > len(capped))
+
+    def detail(self, item: CatalogItem, *, cancel=None, timeout=25, proxy=None) -> tuple[DownloadOption, ...]:
+        _check_cancel(cancel)
+        if not isinstance(item, CatalogItem) or item.provider_id != self.info.id or item.kind != "music" or item.redacted:
+            raise MusicProviderError("CNHiFi 条目身份无效")
+        try:
+            if self._fetch is not None:
+                resp = self._fetch("show", {"id": item.item_id}, cancel=cancel, timeout=timeout, proxy=proxy)
+            else:
+                account = self._active_account()
+                if account is None or not account.logged_in:
+                    return (
+                        DownloadOption(
+                            provider_id=self.info.id,
+                            item_id=item.item_id,
+                            option_id="needs-auth",
+                            title=item.title,
+                            availability="needs_auth",
+                            source_url=item.source_url,
+                            note="CNHiFi 会员库需登录后获取网盘原盘链；请在上方「CNHiFi 账号」登录。",
+                            recording_id=item.item_id,
+                        ),
+                    )
+                resp = account.fetch("show", {"id": item.item_id}, cancel=cancel, timeout=timeout, proxy=proxy)
+            return parse_detail_html(resp.body, item)
+        except CnhifiAccountError as exc:
+            raise MusicProviderError(str(exc)) from None
+
+
+__all__ = [
+    "CnhifiMusicProvider",
+    "canonicalize_cnhires_url",
+    "extract_cnhires_item_id",
+    "extract_detail_metadata",
+    "extract_tracklist_from_html",
+    "parse_audio_spec",
+    "parse_detail_html",
+    "parse_search_html",
+]

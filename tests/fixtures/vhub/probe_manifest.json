@@ -1,0 +1,1826 @@
+{
+  "schema": "cozone.vhub.probe_manifest.v1",
+  "generated_at": "2026-12-01T13:03:51Z",
+  "elapsed_seconds": 35.06,
+  "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+  "summary": {
+    "total_probed": 31,
+    "active_playable": 14,
+    "active_static_json": 3,
+    "active_static_html": 9,
+    "active_webengine": 2,
+    "lite_compatible": 12,
+    "archived_legacy": 17
+  },
+  "candidates": [
+    {
+      "key": "missav",
+      "title": "MissAV",
+      "group": "original_13",
+      "status": "active_static_html",
+      "active_base": "https://missav.live",
+      "mirrors": [
+        "https://missav.live",
+        "https://missav123.com",
+        "https://missav.ws",
+        "https://missav.ai"
+      ],
+      "categories": [
+        {
+          "key": "chinese-subtitle",
+          "label": "中文字幕",
+          "path_or_tid": "/dm278/chinese-subtitle"
+        },
+        {
+          "key": "new",
+          "label": "最新",
+          "path_or_tid": "/new"
+        },
+        {
+          "key": "today-hot",
+          "label": "今日热门",
+          "path_or_tid": "/dm301/today-hot"
+        },
+        {
+          "key": "weekly-hot",
+          "label": "本周热门",
+          "path_or_tid": "/dm170/weekly-hot"
+        },
+        {
+          "key": "monthly-hot",
+          "label": "本月热门",
+          "path_or_tid": "/dm273/monthly-hot"
+        }
+      ],
+      "search_url_template": "https://missav.live/search/{query}?page={page}",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 JPEG 330x222",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        "Referer": "https://missav.live/"
+      },
+      "stream_verified": true,
+      "stream_kind": "hls",
+      "stream_status": "ua_only=403(text/html); referer=200 #EXTM3U; referer_origin=200 #EXTM3U",
+      "catalog_verified": true,
+      "catalog_item_count": 12,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": true,
+      "sample_items": [
+        {
+          "title": "【完全主觀】當她發現我是處男的那一刻，我的經紀人就開始對我獻殷勤，用傲嬌的語氣說些蕎話，我立刻把她變成了我夢寐以求的、方便的、即刻就能滿足我性慾的性寵物！ 13次無保護性行為，滿足了...",
+          "url": "https://missav.live/hmn-916-chinese-subtitle",
+          "cover_url": "https://d.surrit.com/hmn-916-chinese-subtitle/cover-t.jpg",
+          "duration": "2:37:54",
+          "badge": "中文字幕"
+        },
+        {
+          "title": "我與一位溫柔甜美、成熟可愛的女同事的婚外情讓我深陷其中，也讓我的婚姻瀕臨崩潰。我一秒鐘都不想跟她分開。我們的性愛令人欲罷不能。 ——筱崎沙保",
+          "url": "https://missav.live/ipzz-963-chinese-subtitle",
+          "cover_url": "https://d.surrit.com/ipzz-963-chinese-subtitle/cover-t.jpg",
+          "duration": "2:25:51",
+          "badge": "中文字幕"
+        },
+        {
+          "title": "和我的淫蕩姑媽進行了兩天一夜的榨精之旅，她每晚都和丈夫做愛。我，一個處女，被徹底征服，性慾也隨之覺醒……我忘卻了一切，沉迷於持續不斷的無保護性行為。 ——椎名由奈",
+          "url": "https://missav.live/jur-914-chinese-subtitle",
+          "cover_url": "https://d.surrit.com/jur-914-chinese-subtitle/cover-t.jpg",
+          "duration": "1:54:57",
+          "badge": "中文字幕"
+        }
+      ],
+      "extraction_notes": "Static mirrors missav.live and missav123.com serve full catalog & detail HTML directly (HTTP 200, no CF); missav.ws and missav.ai sit behind Cloudflare and work as WebEngine fallback mirrors. Detail page embeds Dean Edwards packed JS yielding https://c.surrit.com/{uuid}/playlist.m3u8 and 720p/video.m3u8. surrit.com playlist.m3u8 rejects bare UA with HTTP 403 and returns HTTP 200 #EXTM3U with Referer + Origin.",
+      "fixture_files": [
+        "tests/fixtures/vhub/missav_list.html",
+        "tests/fixtures/vhub/missav_detail.html"
+      ]
+    },
+    {
+      "key": "p91",
+      "title": "91porn",
+      "group": "original_13",
+      "status": "active_static_html",
+      "active_base": "https://91porn.com",
+      "mirrors": [
+        "https://91porn.com"
+      ],
+      "categories": [
+        {
+          "key": "rf",
+          "label": "最近加精",
+          "path_or_tid": "/v.php?category=rf&viewtype=basic"
+        },
+        {
+          "key": "top",
+          "label": "本月最热",
+          "path_or_tid": "/v.php?category=top&viewtype=basic"
+        },
+        {
+          "key": "hd",
+          "label": "高清专区",
+          "path_or_tid": "/v.php?category=hd&viewtype=basic"
+        },
+        {
+          "key": "mf",
+          "label": "收藏最多",
+          "path_or_tid": "/v.php?category=mf&viewtype=basic"
+        },
+        {
+          "key": "long",
+          "label": "长片专区",
+          "path_or_tid": "/v.php?category=long&viewtype=basic"
+        }
+      ],
+      "search_url_template": "https://91porn.com/search_result.php?search_id={query}&search_type=search_videos&page={page}",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 JPEG 168x300",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": true,
+      "stream_kind": "mp4",
+      "stream_status": "ua_only=206 video/mp4; referer=206 video/mp4; referer_origin=206 video/mp4",
+      "catalog_verified": true,
+      "catalog_item_count": 47,
+      "pagination_verified": true,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": true,
+      "sample_items": [
+        {
+          "title": "91porn video",
+          "url": "https://91porn.com/view_video.php?viewkey=71c27a9ce0806319f5be&page=1&c=a487bvg-sSTuXR19Dcd6bFfhjY7vx2alX5ilgVmdF&viewtype=basic&category=rf",
+          "cover_url": "https://1729130453.rsc.cdn77.org/thumb/1263566.jpg",
+          "duration": "00:01:54",
+          "badge": "HD"
+        },
+        {
+          "title": "91porn video",
+          "url": "https://91porn.com/view_video.php?viewkey=321605287bd62219f122&page=1&c=487bvg-sSTuXR19Dcd6bFfhjY7vx2alX5ilgVmdF&viewtype=basic&category=rf",
+          "cover_url": "https://1729130453.rsc.cdn77.org/thumb/1263630.jpg",
+          "duration": "00:06:18",
+          "badge": "HD"
+        },
+        {
+          "title": "91porn video",
+          "url": "https://91porn.com/view_video.php?viewkey=57fba79e7b352aead5a9&page=1&c=a487bvg-sSTuXR19Dcd6bFfhjY7vx2alX5ilgVmdF&viewtype=basic&category=rf",
+          "cover_url": "https://1729130453.rsc.cdn77.org/thumb/1263593.jpg",
+          "duration": "00:06:03",
+          "badge": "HD"
+        }
+      ],
+      "extraction_notes": "Public anonymous access works on >3-day-old videos across rf/top/hd/mf/long categories (newest <3d videos require login and are not bypassed). Detail HTML contains document.write(strencode2(\"%3c%73%6f%75%72%63%65...\")) -> URL-unquote -> <source src=\"...mp4\">. Covers on cdn77.org are 400x225 (16:9) JPEG with no Referer required; MP4 returns HTTP 206 with UA only.",
+      "fixture_files": [
+        "tests/fixtures/vhub/p91_list.html",
+        "tests/fixtures/vhub/p91_detail.html"
+      ]
+    },
+    {
+      "key": "mw",
+      "title": "麻豆社",
+      "group": "original_13",
+      "status": "active_static_html",
+      "active_base": "https://madou.club",
+      "mirrors": [
+        "https://madou.club"
+      ],
+      "categories": [
+        {
+          "key": "latest",
+          "label": "最新",
+          "path_or_tid": "/"
+        },
+        {
+          "key": "md",
+          "label": "麻豆传媒",
+          "path_or_tid": "/category/%e9%ba%bb%e8%b1%86%e4%bc%a0%e5%aa%92"
+        },
+        {
+          "key": "91cm",
+          "label": "91制片厂",
+          "path_or_tid": "/category/91%e5%88%b6%e7%89%87%e5%8e%82"
+        },
+        {
+          "key": "guodong",
+          "label": "果冻传媒",
+          "path_or_tid": "/category/%e6%9e%9c%e5%86%bb%e4%bc%a0%e5%aa%92"
+        },
+        {
+          "key": "mitao",
+          "label": "蜜桃影像",
+          "path_or_tid": "/category/%e8%9c%9c%e6%a1%83%e5%bd%b1%e5%83%8f"
+        },
+        {
+          "key": "tianmei",
+          "label": "天美传媒",
+          "path_or_tid": "/category/%e5%a4%a9%e7%be%8e%e4%bc%a0%e5%aa%92"
+        },
+        {
+          "key": "xingkong",
+          "label": "星空无限",
+          "path_or_tid": "/category/%e6%98%9f%e7%a9%ba%e6%97%a0%e9%99%90%e4%bc%a0%e5%aa%92"
+        },
+        {
+          "key": "hongkongdoll",
+          "label": "HongKongDoll",
+          "path_or_tid": "/category/hongkongdoll"
+        }
+      ],
+      "search_url_template": "https://madou.club/page/{page}?s={query}",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 JPEG 1500x843",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": true,
+      "stream_kind": "hls",
+      "stream_status": "ua_only=200 #EXTM3U; referer=200 #EXTM3U; referer_origin=200 #EXTM3U",
+      "catalog_verified": true,
+      "catalog_item_count": 19,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": true,
+      "sample_items": [
+        {
+          "title": "巨乳痴女主观镜头 淫语射精JOI",
+          "url": "https://madou.club/%e5%b7%a8%e4%b9%b3%e7%97%b4%e5%a5%b3%e4%b8%bb%e8%a7%82%e9%95%9c%e5%a4%b4-%e6%b7%ab%e8%af%ad%e5%b0%84%e7%b2%bejoi.html",
+          "cover_url": "https://madou.club/covers/2025/10/c54836b04bf9c47.jpg",
+          "duration": "",
+          "badge": "中文剧情"
+        },
+        {
+          "title": "撩对点 她会主动把腿打开",
+          "url": "https://madou.club/%e6%92%a9%e5%af%b9%e7%82%b9-%e5%a5%b9%e4%bc%9a%e4%b8%bb%e5%8a%a8%e6%8a%8a%e8%85%bf%e6%89%93%e5%bc%80.html",
+          "cover_url": "https://madou.club/covers/2025/10/bde84a099388588.jpg",
+          "duration": "",
+          "badge": "中文剧情"
+        },
+        {
+          "title": "MDWP0034 淫行超商 上班偷欢女店员",
+          "url": "https://madou.club/mdwp0034-%e6%b7%ab%e8%a1%8c%e8%b6%85%e5%95%86-%e4%b8%8a%e7%8f%ad%e5%81%b7%e6%ac%a2%e5%a5%b3%e5%ba%97%e5%91%98.html",
+          "cover_url": "https://madou.club/covers/2025/06/c6a5d7af2c4c5d3.jpg",
+          "duration": "",
+          "badge": "中文剧情"
+        }
+      ],
+      "extraction_notes": "Static WordPress HTML catalog (20 items/page, clean studio categories, /page/{n} paging, ?s={query} search). Stripping -240x180 suffix from cover URL yields 1500x843 (16:9) HD JPEG. Detail page embeds https://dash.madou.club/share/{id}; one static GET with Referer extracts var token & var m3u8 -> https://dash.madou.club/videos/{id}/index.m3u8?token={jwt} (HTTP 200 #EXTM3U, UA-only).",
+      "fixture_files": [
+        "tests/fixtures/vhub/mw_list.html",
+        "tests/fixtures/vhub/mw_detail.html",
+        "tests/fixtures/vhub/mw_embed.html"
+      ]
+    },
+    {
+      "key": "jable",
+      "title": "Jable.TV",
+      "group": "mainstream",
+      "status": "active_webengine",
+      "active_base": "https://jable.tv",
+      "mirrors": [
+        "https://jable.tv"
+      ],
+      "categories": [
+        {
+          "key": "latest-updates",
+          "label": "最近更新",
+          "path_or_tid": "/latest-updates/"
+        },
+        {
+          "key": "hot",
+          "label": "热门影片",
+          "path_or_tid": "/hot/"
+        },
+        {
+          "key": "new-release",
+          "label": "全新上市",
+          "path_or_tid": "/new-release/"
+        },
+        {
+          "key": "chinese-subtitle",
+          "label": "中文字幕",
+          "path_or_tid": "/categories/chinese-subtitle/"
+        }
+      ],
+      "search_url_template": "https://jable.tv/search/{query}/?mode=async&function=get_block&block_id=list_videos_videos_list_search_result&from={page}",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 JPEG 320x180",
+      "stream_tier": "tier2_webengine",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": true,
+      "stream_kind": "hls",
+      "stream_status": "ua_only=200 #EXTM3U; referer=200 #EXTM3U; referer_origin=200 #EXTM3U",
+      "catalog_verified": true,
+      "catalog_item_count": 24,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": true,
+      "requires_webengine_stream": true,
+      "lite_compatible": false,
+      "sample_items": [
+        {
+          "title": "DFE-117 請深喉幹我 求你了。 真野祈",
+          "url": "https://jable.tv/videos/dfe-117/",
+          "cover_url": "https://assets-cdn.jable.tv/contents/videos_screenshots/63000/63744/320x180/1.jpg",
+          "duration": "1:56:05",
+          "badge": "HD"
+        },
+        {
+          "title": "WAAA-714 お客様を出迎え即尺おもてなし精飲 口淫ごっくん受付嬢 五日市芽依",
+          "url": "https://jable.tv/videos/waaa-714/",
+          "cover_url": "https://assets-cdn.jable.tv/contents/videos_screenshots/63000/63690/320x180/1.jpg",
+          "duration": "2:07:37",
+          "badge": "HD"
+        },
+        {
+          "title": "WAAA-713 【胸糞NTR】大学に入り直した妻がヤリサー新歓コンパで寝取られた件。うんと年下のヤリチンに酔い潰され中出しされまくっていたなんて… JULIA",
+          "url": "https://jable.tv/videos/waaa-713/",
+          "cover_url": "https://assets-cdn.jable.tv/contents/videos_screenshots/63000/63689/320x180/1.jpg",
+          "duration": "2:00:17",
+          "badge": "HD"
+        }
+      ],
+      "extraction_notes": "Cloudflare passive challenge clears cleanly in silent QWebEnginePage (~3 s). Covers on assets-cdn.jable.tv are 320x180 (16:9) JPEG with no Referer. Detail HTML exposes var hlsUrl = 'https://*.mushroomtrack.com/hls/.../*.m3u8' (also sniffed by interceptor); playlist returns HTTP 200 #EXTM3U with UA-only.",
+      "fixture_files": [
+        "tests/fixtures/vhub/jable_list.html",
+        "tests/fixtures/vhub/jable_detail.html"
+      ]
+    },
+    {
+      "key": "avple",
+      "title": "Avple.TV",
+      "group": "mainstream",
+      "status": "active_webengine",
+      "active_base": "https://avple.tv",
+      "mirrors": [
+        "https://avple.tv"
+      ],
+      "categories": [
+        {
+          "key": "home",
+          "label": "首页精选",
+          "path_or_tid": "/"
+        },
+        {
+          "key": "latest",
+          "label": "最新更新",
+          "path_or_tid": "/tags/121/1/default"
+        },
+        {
+          "key": "chinese-sub",
+          "label": "中文字幕",
+          "path_or_tid": "/tags/121/1/default"
+        }
+      ],
+      "search_url_template": "https://avple.tv/search?key={query}&page={page}",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 WEBP 320x180",
+      "stream_tier": "tier2_webengine",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": true,
+      "stream_kind": "hls",
+      "stream_status": "ua_only=200 #EXTM3U; referer=200 #EXTM3U; referer_origin=200 #EXTM3U",
+      "catalog_verified": true,
+      "catalog_item_count": 87,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": true,
+      "requires_webengine_stream": true,
+      "lite_compatible": false,
+      "sample_items": [
+        {
+          "title": "海邊搭訕多情女大",
+          "url": "https://avple.tv/video/113752400357743",
+          "cover_url": "https://asserts.avple.tv/file/avple-asserts/1796129353692/preview/1.webp",
+          "duration": "34:57",
+          "badge": "HD"
+        },
+        {
+          "title": "情如煙花綻放",
+          "url": "https://avple.tv/video/141546675158504",
+          "cover_url": "https://asserts.avple.tv/file/avple-asserts/1796129286962/preview/1.webp",
+          "duration": "43:23",
+          "badge": "HD"
+        },
+        {
+          "title": "巨乳欲女招嫖男妓",
+          "url": "https://avple.tv/video/135470808848613",
+          "cover_url": "https://asserts.avple.tv/file/avple-asserts/1796129224887/preview/1.webp",
+          "duration": "30:13",
+          "badge": "HD"
+        }
+      ],
+      "extraction_notes": "Cloudflare-gated SPA/SSR portal cleared in silent QWebEnginePage. Tier 2 request interceptor captures clean *.cdnedge.live/.../playlist.m3u8 returning HTTP 200 #EXTM3U (UA-only). Cover: ua_only=200 WEBP 320x180.",
+      "fixture_files": [
+        "tests/fixtures/vhub/avple_list.html",
+        "tests/fixtures/vhub/avple_detail.html"
+      ]
+    },
+    {
+      "key": "eporner",
+      "title": "Eporner",
+      "group": "mainstream",
+      "status": "active_static_json",
+      "active_base": "https://www.eporner.com",
+      "mirrors": [
+        "https://www.eporner.com"
+      ],
+      "categories": [
+        {
+          "key": "top-weekly",
+          "label": "本周热门",
+          "path_or_tid": "order=top-weekly"
+        },
+        {
+          "key": "latest",
+          "label": "最新上传",
+          "path_or_tid": "order=latest"
+        },
+        {
+          "key": "top-rated",
+          "label": "最高评分",
+          "path_or_tid": "order=top-rated"
+        },
+        {
+          "key": "most-popular",
+          "label": "最多播放",
+          "path_or_tid": "order=most-popular"
+        },
+        {
+          "key": "japanese",
+          "label": "日系专区",
+          "path_or_tid": "query=japanese&order=top-weekly"
+        },
+        {
+          "key": "4k",
+          "label": "4K 超清",
+          "path_or_tid": "query=4k&order=top-weekly"
+        }
+      ],
+      "search_url_template": "https://www.eporner.com/api/v2/video/search/?per_page=24&page={page}&thumbsize=big&query={query}&format=json",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 JPEG 640x360",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": true,
+      "stream_kind": "hls+mp4",
+      "stream_status": "ua_only=200 #EXTM3U; referer=200 #EXTM3U; referer_origin=200 #EXTM3U",
+      "catalog_verified": true,
+      "catalog_item_count": 24,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": true,
+      "sample_items": [
+        {
+          "title": "Ourdream | Busty Asian And Her Friend FUCK This Lucky Guy (FFM)",
+          "url": "https://www.eporner.com/video-MLzSE1mYmkS/ourdream-busty-asian-and-her-friend-fuck-this-lucky-guy-ffm/",
+          "cover_url": "https://static-ca-cdn.eporner.com/thumbs/static4/1/18/189/18927046/8_360.jpg",
+          "duration": "12:50",
+          "badge": "HD"
+        },
+        {
+          "title": "Sexy Medical Store Owner Showing Her Naked Body",
+          "url": "https://www.eporner.com/video-mDsKJtc2jQt/sexy-medical-store-owner-showing-her-naked-body/",
+          "cover_url": "https://static-ca-cdn.eporner.com/thumbs/static4/1/19/190/19010663/15_360.jpg",
+          "duration": "2:28",
+          "badge": "HD"
+        },
+        {
+          "title": "Mukanya Judes Tapi Bodynya Kenceng",
+          "url": "https://www.eporner.com/video-QoU864fbY8v/mukanya-judes-tapi-bodynya-kenceng/",
+          "cover_url": "https://static-ca-cdn.eporner.com/thumbs/static4/1/18/188/18800128/14_360.jpg",
+          "duration": "7:40",
+          "badge": "HD"
+        }
+      ],
+      "extraction_notes": "Official public REST JSON API (/api/v2/video/search/?format=json) with 640x360 (16:9) covers, search, sorting, and pagination. Detail HTML exposes EP.video.player.vid + 32-hex hash -> convert four 8-hex chunks to base36 -> GET /xhr/video/{vid}?hash={h36}&domain=www.eporner.com&fallback=false&embed=false&supportedFormats=hls,dash,mp4 -> adaptive HLS #EXTM3U + 1080p/720p MP4 (UA-only).",
+      "fixture_files": [
+        "tests/fixtures/vhub/eporner_list.json",
+        "tests/fixtures/vhub/eporner_detail.html",
+        "tests/fixtures/vhub/eporner_xhr.json"
+      ]
+    },
+    {
+      "key": "javbangers",
+      "title": "JavBangers",
+      "group": "mainstream",
+      "status": "active_static_html",
+      "active_base": "https://www.javbangers.com",
+      "mirrors": [
+        "https://www.javbangers.com"
+      ],
+      "categories": [
+        {
+          "key": "latest",
+          "label": "最新更新",
+          "path_or_tid": "/latest-updates/"
+        },
+        {
+          "key": "top-rated",
+          "label": "高分精选",
+          "path_or_tid": "/top-rated/"
+        },
+        {
+          "key": "most-popular",
+          "label": "热门排行",
+          "path_or_tid": "/most-popular/"
+        },
+        {
+          "key": "uncensored",
+          "label": "无码专区",
+          "path_or_tid": "/categories/uncensored/"
+        },
+        {
+          "key": "english-sub",
+          "label": "字幕专区",
+          "path_or_tid": "/categories/english-subtitled/"
+        }
+      ],
+      "search_url_template": "https://www.javbangers.com/search/{query}/{page}/",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 JPEG 300x168",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        "Referer": "https://www.javbangers.com/video/413678/siro-4924-when-i-heard-that-it-was-a-maid-cafe-clerk-i-thought-it-would-be-moe"
+      },
+      "stream_verified": true,
+      "stream_kind": "mp4",
+      "stream_status": "ua_only=403(text/html); referer=206 video/mp4; referer_origin=206 video/mp4",
+      "catalog_verified": true,
+      "catalog_item_count": 30,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": true,
+      "sample_items": [
+        {
+          "title": "SIRO-4924 When I Heard That It Was A Maid Cafe Clerk, I Thought It Would Be Moe",
+          "url": "https://www.javbangers.com/video/413678/siro-4924-when-i-heard-that-it-was-a-maid-cafe-clerk-i-thought-it-would-be-moe",
+          "cover_url": "https://jav.cdntrex.com/contents/videos_screenshots/413000/413678/300x168/1.jpg",
+          "duration": "57:46",
+          "badge": "HD"
+        },
+        {
+          "title": "355OPCYN-359 Sumire",
+          "url": "https://www.javbangers.com/video/413676/355opcyn-359-sumire",
+          "cover_url": "https://jav.cdntrex.com/contents/videos_screenshots/413000/413676/300x168/1.jpg",
+          "duration": "55:15",
+          "badge": "HD"
+        },
+        {
+          "title": "598HMT-018 Gonzo Sex With A Dirty Little Sister Who Loves Blowjobs!",
+          "url": "https://www.javbangers.com/video/413677/598hmt-018-gonzo-sex-with-a-dirty-little-sister-who-loves-blowjobs",
+          "cover_url": "https://jav.cdntrex.com/contents/videos_screenshots/413000/413677/300x168/1.jpg",
+          "duration": "51:16",
+          "badge": "HD"
+        }
+      ],
+      "extraction_notes": "Static KVS HTML catalog (300x168 16:9 covers on cdntrex.com, no Referer needed). Detail page flashvars expose direct video_url / video_alt_url MP4 streams (480p/720p/1080p). Stream probe: ua_only=403(text/html); referer=206 video/mp4; referer_origin=206 video/mp4.",
+      "fixture_files": [
+        "tests/fixtures/vhub/javbangers_list.html",
+        "tests/fixtures/vhub/javbangers_detail.html"
+      ]
+    },
+    {
+      "key": "porntrex",
+      "title": "PornTrex",
+      "group": "mainstream",
+      "status": "active_static_html",
+      "active_base": "https://www.porntrex.com",
+      "mirrors": [
+        "https://www.porntrex.com"
+      ],
+      "categories": [
+        {
+          "key": "latest",
+          "label": "最新更新",
+          "path_or_tid": "/latest-updates/"
+        },
+        {
+          "key": "top-rated",
+          "label": "高分精选",
+          "path_or_tid": "/top-rated/"
+        },
+        {
+          "key": "most-popular",
+          "label": "热门排行",
+          "path_or_tid": "/most-popular/"
+        },
+        {
+          "key": "4k",
+          "label": "4K 超清",
+          "path_or_tid": "/categories/4k-porn/"
+        },
+        {
+          "key": "asian",
+          "label": "亚洲专区",
+          "path_or_tid": "/categories/asian/"
+        }
+      ],
+      "search_url_template": "https://www.porntrex.com/search/{query}/{page}/",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 JPEG 300x168",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": true,
+      "stream_kind": "mp4",
+      "stream_status": "ua_only=206 video/mp4; referer=206 video/mp4; referer_origin=206 video/mp4",
+      "catalog_verified": true,
+      "catalog_item_count": 85,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": true,
+      "sample_items": [
+        {
+          "title": "Add to Favourites",
+          "url": "https://www.porntrex.com/video/3426867/alsscan-wikki-k-skin-tight",
+          "cover_url": "https://ptx.cdntrex.com/contents/videos_screenshots/3426000/3426867/300x168/1.jpg?v=3",
+          "duration": "16:42",
+          "badge": "1080p"
+        },
+        {
+          "title": "Add to Favourites",
+          "url": "https://www.porntrex.com/video/3426865/alsscan-trinity-olsen-pedicured-bts2",
+          "cover_url": "https://ptx.cdntrex.com/contents/videos_screenshots/3426000/3426865/300x168/1.jpg?v=3",
+          "duration": "24:35",
+          "badge": "1080p"
+        },
+        {
+          "title": "Add to Favourites",
+          "url": "https://www.porntrex.com/video/3426781/privatesociety-private-pussy-party2",
+          "cover_url": "https://ptx.cdntrex.com/contents/videos_screenshots/3426000/3426781/300x168/1.jpg?v=3",
+          "duration": "30:53",
+          "badge": "1080p"
+        }
+      ],
+      "extraction_notes": "Static KVS HTML catalog (300x168 16:9 covers on cdntrex.com, no Referer needed). Detail page flashvars expose direct video_url / video_alt_url MP4 streams (480p/720p/1080p). Stream probe: ua_only=206 video/mp4; referer=206 video/mp4; referer_origin=206 video/mp4.",
+      "fixture_files": [
+        "tests/fixtures/vhub/porntrex_list.html",
+        "tests/fixtures/vhub/porntrex_detail.html"
+      ]
+    },
+    {
+      "key": "xvideos",
+      "title": "XVideos",
+      "group": "mainstream",
+      "status": "active_static_html",
+      "active_base": "https://www.xvideos.com",
+      "mirrors": [
+        "https://www.xvideos.com"
+      ],
+      "categories": [
+        {
+          "key": "home",
+          "label": "推荐热门",
+          "path_or_tid": "/"
+        },
+        {
+          "key": "new",
+          "label": "最新发布",
+          "path_or_tid": "/new/1"
+        },
+        {
+          "key": "best",
+          "label": "精选榜单",
+          "path_or_tid": "/best"
+        },
+        {
+          "key": "japanese",
+          "label": "日系专区",
+          "path_or_tid": "/?k=japanese"
+        },
+        {
+          "key": "hd",
+          "label": "高清专区",
+          "path_or_tid": "/?k=hd+1080p"
+        }
+      ],
+      "search_url_template": "https://www.xvideos.com/?k={query}&p={page_zero}",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 JPEG 368x208",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": true,
+      "stream_kind": "hls+mp4",
+      "stream_status": "ua_only=200 #EXTM3U; referer=200 #EXTM3U; referer_origin=200 #EXTM3U",
+      "catalog_verified": true,
+      "catalog_item_count": 47,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": true,
+      "sample_items": [
+        {
+          "title": "THREE OF THE DAWN-A KOREAN LOVE STORY Part 1-Aipornmix(Generated AI)",
+          "url": "https://www.xvideos.com/video.oloufabf8c2/59904886/0/three_of_the_dawn-a_korean_love_story_part_1-aipornmix_generated_ai_",
+          "cover_url": "https://thumb-cdn77.xvideos-cdn.com/c993b5e0-8413-4c32-81f4-02046570a4e4/6/xv_26_t.jpg",
+          "duration": "10分钟",
+          "badge": "1080p"
+        },
+        {
+          "title": "WTF!!! HOW OLD IS SHE? 18",
+          "url": "https://www.xvideos.com/video.olobclp5eb7/59904886/0/wtf_how_old_is_she_18",
+          "cover_url": "https://thumb-cdn77.xvideos-cdn.com/bb1a89b8-a61d-4961-88dc-07b1110251d3/6/xv_28_t.jpg",
+          "duration": "13分钟",
+          "badge": "1440p"
+        },
+        {
+          "title": "Busty Korean Gym Beauty Hana Gets a Creampie After Her Workout AI",
+          "url": "https://www.xvideos.com/video.olpcmaa5290/59904886/0/busty_korean_gym_beauty_hana_gets_a_creampie_after_her_workout_ai",
+          "cover_url": "https://thumb-cdn77.xvideos-cdn.com/fbc1228e-04d6-4549-a99f-17950847eccc/6/xv_28_t.jpg",
+          "duration": "10分钟",
+          "badge": "1080p"
+        }
+      ],
+      "extraction_notes": "Static HTML catalog (368x208 16:9 covers on xvideos-cdn.com, no Referer). Detail HTML embeds html5player.setVideoHLS('...hls.m3u8') and setVideoUrlHigh('...mp4'); both return HTTP 200 #EXTM3U / HTTP 206 video/mp4 with UA-only.",
+      "fixture_files": [
+        "tests/fixtures/vhub/xvideos_list.html",
+        "tests/fixtures/vhub/xvideos_detail.html"
+      ]
+    },
+    {
+      "key": "hqporner",
+      "title": "HQPorner",
+      "group": "mainstream",
+      "status": "active_static_html",
+      "active_base": "https://hqporner.com",
+      "mirrors": [
+        "https://hqporner.com"
+      ],
+      "categories": [
+        {
+          "key": "top",
+          "label": "热门精选",
+          "path_or_tid": "/top"
+        },
+        {
+          "key": "hdporn",
+          "label": "最新高清",
+          "path_or_tid": "/hdporn"
+        },
+        {
+          "key": "4k",
+          "label": "4K 专区",
+          "path_or_tid": "/category/4k-porn"
+        },
+        {
+          "key": "60fps",
+          "label": "60FPS 高帧",
+          "path_or_tid": "/category/1080p-60fps"
+        },
+        {
+          "key": "japanese",
+          "label": "日系精选",
+          "path_or_tid": "/category/japanese"
+        }
+      ],
+      "search_url_template": "https://hqporner.com/?q={query}&p={page}",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 JPEG 403x227",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": true,
+      "stream_kind": "mp4",
+      "stream_status": "ua_only=206 video/mp4; referer=206 video/mp4; referer_origin=206 video/mp4",
+      "catalog_verified": true,
+      "catalog_item_count": 50,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": true,
+      "sample_items": [
+        {
+          "title": "seduced by my stepmom",
+          "url": "https://hqporner.com/hdporn/82041-seduced_by_my_stepmom.html",
+          "cover_url": "https://fastporndelivery.hqporner.com/imgs/63/25/eea03f9e1167292_main.jpg",
+          "duration": "",
+          "badge": "HD"
+        },
+        {
+          "title": "how to cum in sleeping stepsister",
+          "url": "https://hqporner.com/hdporn/82719-how_to_cum_in_sleeping_stepsister.html",
+          "cover_url": "https://fastporndelivery.hqporner.com/imgs/93/14/c84ed4466a1d119_main.jpg",
+          "duration": "",
+          "badge": "HD"
+        },
+        {
+          "title": "spring cumming!",
+          "url": "https://hqporner.com/hdporn/92567-spring_cumming.html",
+          "cover_url": "https://fastporndelivery.hqporner.com/imgs/77/52/90f87216eaae7f7_main.jpg",
+          "duration": "",
+          "badge": "HD"
+        }
+      ],
+      "extraction_notes": "Static HTML catalog (403x227 16:9 covers on fastporndelivery.hqporner.com, no Referer). Detail HTML embeds //mydaddy.cc/video/{id}/; one static GET with Referer yields 360p/720p/1080p direct MP4 on bigcdn.cc returning HTTP 206 video/mp4 with UA-only.",
+      "fixture_files": [
+        "tests/fixtures/vhub/hqporner_list.html",
+        "tests/fixtures/vhub/hqporner_detail.html",
+        "tests/fixtures/vhub/hqporner_embed.html"
+      ]
+    },
+    {
+      "key": "xhamster",
+      "title": "xHamster",
+      "group": "mainstream",
+      "status": "active_static_html",
+      "active_base": "https://xhamster.com",
+      "mirrors": [
+        "https://xhamster.com"
+      ],
+      "categories": [
+        {
+          "key": "trending",
+          "label": "热门推荐",
+          "path_or_tid": "/"
+        },
+        {
+          "key": "newest",
+          "label": "最新上传",
+          "path_or_tid": "/newest"
+        },
+        {
+          "key": "best",
+          "label": "精选高分",
+          "path_or_tid": "/best/weekly"
+        },
+        {
+          "key": "4k",
+          "label": "4K 超清",
+          "path_or_tid": "/4k"
+        },
+        {
+          "key": "japanese",
+          "label": "日系专区",
+          "path_or_tid": "/categories/japanese"
+        }
+      ],
+      "search_url_template": "https://xhamster.com/search/{query}?page={page}",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 WEBP 1280x720",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": true,
+      "stream_kind": "hls",
+      "stream_status": "ua_only=200 #EXTM3U; referer=200 #EXTM3U; referer_origin=200 #EXTM3U",
+      "catalog_verified": true,
+      "catalog_item_count": 10,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": true,
+      "sample_items": [
+        {
+          "title": "Stepmom Is Too Sexy - S20:E5",
+          "url": "https://xhamster.com/videos/stepmom-is-too-sexy-s20-e5-xh2d3s3",
+          "cover_url": "https://ic-vt-nss.xhcdn.com/a/NzQwN2M4NWQ4ZTJlMjA0MmY0OGNkZmQ0OTdlMjU2NDA/s(w:1280,h:720),webp/024/320/852/v2/2560x1440.214.webp",
+          "duration": "21:53",
+          "badge": ""
+        },
+        {
+          "title": "Dick Flash in Park (uncensored) a Stranger Caught Me Jerking off and Helped Me Cum",
+          "url": "https://xhamster.com/videos/dick-flash-in-park-uncensored-a-stranger-caught-me-jerking-off-and-helped-me-cum-xhytyGL",
+          "cover_url": "https://ic-vt-nss.xhcdn.com/a/YzZhMWQ5ZWUzOTZkMjQ5NjZjMjA1NjlkMGFkYTljYTM/s(w:1280,h:720),webp/031/574/097/1280x720.17944354.jpg",
+          "duration": "05:07",
+          "badge": ""
+        },
+        {
+          "title": "CUMPILATION #1 The best facial on a 18 years old Asian",
+          "url": "https://xhamster.com/videos/cumpilation-1-the-best-facial-on-a-18-years-old-asian-xhFO5cf",
+          "cover_url": "https://ic-vt-nss.xhcdn.com/a/ODM4NTkwMDNjZTA1ZTQ0MmZjYzhhNjAwOGYyMTcwZDM/s(w:1280,h:720),webp/025/152/826/1280x720.17255194.jpg",
+          "duration": "05:42",
+          "badge": ""
+        }
+      ],
+      "extraction_notes": "Static HTML catalog (960x540 16:9 covers on xhcdn.com, no Referer). Detail HTML embeds adaptive HLS master .m3u8 URL (144p..1080p) returning HTTP 200 #EXTM3U with UA-only. Saved fixtures have client IP tokens scrubbed.",
+      "fixture_files": [
+        "tests/fixtures/vhub/xhamster_list.html",
+        "tests/fixtures/vhub/xhamster_detail.html"
+      ]
+    },
+    {
+      "key": "njavtv",
+      "title": "nJAV.TV",
+      "group": "mainstream",
+      "status": "active_static_html",
+      "active_base": "https://njavtv.com",
+      "mirrors": [
+        "https://njavtv.com"
+      ],
+      "categories": [
+        {
+          "key": "chinese-subtitle",
+          "label": "中文字幕",
+          "path_or_tid": "/dm339/cn/chinese-subtitle"
+        },
+        {
+          "key": "new",
+          "label": "最新上市",
+          "path_or_tid": "/cn/new"
+        },
+        {
+          "key": "today-hot",
+          "label": "今日热门",
+          "path_or_tid": "/cn/today-hot"
+        },
+        {
+          "key": "weekly-hot",
+          "label": "本周热门",
+          "path_or_tid": "/cn/weekly-hot"
+        }
+      ],
+      "search_url_template": "https://njavtv.com/cn/search/{query}?page={page}",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 JPEG 330x222",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        "Referer": "https://njavtv.com/"
+      },
+      "stream_verified": true,
+      "stream_kind": "hls",
+      "stream_status": "ua_only=403(text/html); referer=200 #EXTM3U; referer_origin=200 #EXTM3U",
+      "catalog_verified": true,
+      "catalog_item_count": 12,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": true,
+      "sample_items": [
+        {
+          "title": "【完全主观】当她发现我是处男的那一刻，我的经纪人就开始对我献殷勤，用傲娇的语气说些荞话，我立刻把她变成了我梦寐以求的、方便的、即刻就能满足我性欲的性宠物！ 13次无保护性行为，满足了...",
+          "url": "https://njavtv.com/cn/hmn-916-chinese-subtitle",
+          "cover_url": "https://d.surrit.com/hmn-916-chinese-subtitle/cover-t.jpg",
+          "duration": "2:37:54",
+          "badge": "中文字幕"
+        },
+        {
+          "title": "我与一位温柔甜美、成熟可爱的女同事的婚外情让我深陷其中，也让我的婚姻濒临崩溃。我一秒钟都不想跟她分开。我们的性爱令人欲罢不能。 ——筱崎沙保",
+          "url": "https://njavtv.com/cn/ipzz-963-chinese-subtitle",
+          "cover_url": "https://d.surrit.com/ipzz-963-chinese-subtitle/cover-t.jpg",
+          "duration": "2:25:51",
+          "badge": "中文字幕"
+        },
+        {
+          "title": "和我的淫荡姑妈进行了两天一夜的榨精之旅，她每晚都和丈夫做爱。我，一个处女，被彻底征服，性欲也随之觉醒……我忘却了一切，沉迷于持续不断的无保护性行为。 ——椎名由奈",
+          "url": "https://njavtv.com/cn/jur-914-chinese-subtitle",
+          "cover_url": "https://d.surrit.com/jur-914-chinese-subtitle/cover-t.jpg",
+          "duration": "1:54:57",
+          "badge": "中文字幕"
+        }
+      ],
+      "extraction_notes": "Static HTML (no CF) sharing MissAV thumbnail DOM and Dean Edwards packed surrit.com HLS streams. Requires Referer: https://njavtv.com/ + Origin: https://njavtv.com on playlist.m3u8 (UA-only gets 403).",
+      "fixture_files": [
+        "tests/fixtures/vhub/njavtv_list.html",
+        "tests/fixtures/vhub/njavtv_detail.html"
+      ]
+    },
+    {
+      "key": "maccms_shayu",
+      "title": "鲨鱼资源",
+      "group": "maccms_vod",
+      "status": "active_static_json",
+      "active_base": "https://shayuapi.com/api.php/provide/vod/",
+      "mirrors": [
+        "https://shayuapi.com/api.php/provide/vod/"
+      ],
+      "categories": [
+        {
+          "key": "1",
+          "label": "国产情色",
+          "path_or_tid": "1"
+        },
+        {
+          "key": "2",
+          "label": "日本无码",
+          "path_or_tid": "2"
+        },
+        {
+          "key": "3",
+          "label": "AV明星",
+          "path_or_tid": "3"
+        },
+        {
+          "key": "20",
+          "label": "中文字幕",
+          "path_or_tid": "20"
+        },
+        {
+          "key": "21",
+          "label": "网红主播",
+          "path_or_tid": "21"
+        },
+        {
+          "key": "22",
+          "label": "成人动漫",
+          "path_or_tid": "22"
+        },
+        {
+          "key": "23",
+          "label": "欧美情色",
+          "path_or_tid": "23"
+        },
+        {
+          "key": "24",
+          "label": "国模私拍",
+          "path_or_tid": "24"
+        },
+        {
+          "key": "25",
+          "label": "长腿丝袜",
+          "path_or_tid": "25"
+        },
+        {
+          "key": "26",
+          "label": "邻家人妻",
+          "path_or_tid": "26"
+        },
+        {
+          "key": "27",
+          "label": "韩国伦理",
+          "path_or_tid": "27"
+        },
+        {
+          "key": "28",
+          "label": "香港伦理",
+          "path_or_tid": "28"
+        },
+        {
+          "key": "31",
+          "label": "精品推荐",
+          "path_or_tid": "31"
+        },
+        {
+          "key": "32",
+          "label": "原纱央莉",
+          "path_or_tid": "32"
+        },
+        {
+          "key": "33",
+          "label": "柚木TINA",
+          "path_or_tid": "33"
+        },
+        {
+          "key": "34",
+          "label": "大桥未久",
+          "path_or_tid": "34"
+        }
+      ],
+      "search_url_template": "https://shayuapi.com/api.php/provide/vod/?ac=detail&wd={query}&pg={page}",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 JPEG 800x449",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": true,
+      "stream_kind": "hls",
+      "stream_status": "ua_only=200 #EXTM3U",
+      "catalog_verified": true,
+      "catalog_item_count": 20,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": true,
+      "sample_items": [
+        {
+          "title": "SODS-076 夏目响10小时狂干特辑！22次爆操内射，极品肉便器彻底沦陷",
+          "url": "https://2611.sysl2026.com/20261130/cDMNJGzE/index.m3u8",
+          "cover_url": "https://un.shayu260522.top/upload/vod/20261201-1/17435063882edd6d970037a9c2395946.jpg",
+          "duration": "",
+          "badge": "HD"
+        },
+        {
+          "title": "[无码] 糖糖婚礼遭伴郎下药 极品骚穴被狂干内射",
+          "url": "https://2611.sysl2026.com/20261130/5J3wNyVH/index.m3u8",
+          "cover_url": "https://un.shayu260522.top/upload/vod/20261201-1/83261037610a4fb4634a439478116d91.jpg",
+          "duration": "",
+          "badge": "HD"
+        },
+        {
+          "title": "SKMJ-684 学生妹被爆操内射，骚穴沦陷不懂爱",
+          "url": "https://2611.sysl2026.com/20261130/Fd0k0OSW/index.m3u8",
+          "cover_url": "https://un.shayu260522.top/upload/vod/20261201-1/2569a37a6da3c54c259b50cce90b1166.jpg",
+          "duration": "",
+          "badge": "HD"
+        }
+      ],
+      "extraction_notes": "Standard MacCMS v10 JSON endpoint (22 clean categories, 0 forbidden categories). Returns direct .m3u8 vod_play_url in ac=detail (zero extra detail fetch needed; works on Full & Lite). Cover: ua_only=200 JPEG 800x449. Stream: ua_only=200 #EXTM3U.",
+      "fixture_files": [
+        "tests/fixtures/vhub/maccms_shayu_list.json",
+        "tests/fixtures/vhub/maccms_shayu_detail.json"
+      ]
+    },
+    {
+      "key": "maccms_kxgav",
+      "title": "开心果资源",
+      "group": "maccms_vod",
+      "status": "active_static_json",
+      "active_base": "https://www.kxgav.com/api/json.php",
+      "mirrors": [
+        "https://www.kxgav.com/api/json.php"
+      ],
+      "categories": [],
+      "search_url_template": "https://www.kxgav.com/api/json.php?ac=detail&wd={query}&pg={page}",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": true,
+      "cover_status": "ua_only=200 JPEG 720x406",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": true,
+      "stream_kind": "hls",
+      "stream_status": "ua_only=200 #EXTM3U",
+      "catalog_verified": true,
+      "catalog_item_count": 18,
+      "pagination_verified": true,
+      "search_verified": true,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": true,
+      "sample_items": [
+        {
+          "title": "满是女吻舔鲍蕾丝按摩店八乃翼中谷玲奈 new",
+          "url": "https://video34.bpzy1.com/video/20220726/297ef0348d08093e48be7faf07b5d8f2/index.m3u8",
+          "cover_url": "https://pic34.anzise.com/pic/20220726/297ef0348d08093e48be7faf07b5d8f2/1.jpg",
+          "duration": "",
+          "badge": ""
+        },
+        {
+          "title": "DDH-127 - ほの「手伝ってあげよっか？w」男勝りな女友達のオナサポに抗えず●った勢いでベッドイン超美巨乳パイズリのお返しに生チ●ポをハメたら精子を吸い上 new",
+          "url": "https://video45.bpzy1.com/video/20230210/93103cd943e9c7ffac349d88e23475c4/index.m3u8",
+          "cover_url": "https://pic45.anzise.com/pic/20230210/93103cd943e9c7ffac349d88e23475c4/1.jpg",
+          "duration": "",
+          "badge": ""
+        },
+        {
+          "title": "STAR-396 - 古川いおり止まらない…超大量潮吹き 古川いおり new",
+          "url": "https://video40.bpzy1.com/video/20230128/508ffea4582f09279148326f87f66282/index.m3u8",
+          "cover_url": "https://pic40.anzise.com/pic/20230128/508ffea4582f09279148326f87f66282/1.jpg",
+          "duration": "",
+          "badge": ""
+        }
+      ],
+      "extraction_notes": "Standard MacCMS v10 JSON endpoint (0 clean categories, 0 forbidden categories). Returns direct .m3u8 vod_play_url in ac=detail (zero extra detail fetch needed; works on Full & Lite). Cover: ua_only=200 JPEG 720x406. Stream: ua_only=200 #EXTM3U.",
+      "fixture_files": [
+        "tests/fixtures/vhub/maccms_kxgav_list.json",
+        "tests/fixtures/vhub/maccms_kxgav_detail.json"
+      ]
+    },
+    {
+      "key": "av91",
+      "title": "91AV",
+      "group": "original_13",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://91av.tv/",
+        "https://91av.cc/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "Legacy private-app module; public web domains dead/stub (114B empty redirect). Live check: https://91av.tv/ -> ERR:HTTPSConnectionPool(host='91av.tv', port=443): Max retries e | https://91av.cc/ -> HTTP 200 (114B, title='')",
+      "fixture_files": []
+    },
+    {
+      "key": "dsp91",
+      "title": "91短视频",
+      "group": "original_13",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://91dsp.com/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "Legacy private-app module; no reachable anonymous public web catalog/stream. Live check: https://91dsp.com/ -> ERR:('Connection aborted.', ConnectionResetError(10054, '遠端主機已強制",
+      "fixture_files": []
+    },
+    {
+      "key": "insav",
+      "title": "InsAV",
+      "group": "original_13",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://insav.tv/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "Verified independent domain insav.tv (assets on mnaoxnp.bvkz53.com, zero affiliation with instagram.com/Meta). However its SPA API (/api/video/indexLists) uses custom encrypted payloads ({data, suffix}); marked archived_legacy rather than replicating private crypto. Live check: https://insav.tv/ -> HTTP 200 (6170B, title='INS')",
+      "fixture_files": []
+    },
+    {
+      "key": "mmav",
+      "title": "MMAV / 7mmtv",
+      "group": "original_13",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://mmav.tv/",
+        "https://7mmtv.sx/zh/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "mmav.tv unreachable; 7mmtv.sx embeds third-party obfuscated hosters (playmogo/doodstream) with anti-headless redirect. Live check: https://mmav.tv/ -> ERR:HTTPSConnectionPool(host='mmav.tv', port=443): Max retries e | https://7mmtv.sx/zh/ -> HTTP 200 (120138B, title='7mmtv.sx - Watch JAV Online')",
+      "fixture_files": []
+    },
+    {
+      "key": "yhub",
+      "title": "YHub",
+      "group": "original_13",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://yhub.tv/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "Legacy private-app module; public domain does not resolve. Live check: https://yhub.tv/ -> dns_error:[Errno 11001] getaddrinfo failed",
+      "fixture_files": []
+    },
+    {
+      "key": "mdtv",
+      "title": "MDTV",
+      "group": "original_13",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://madou.tv/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "madou.tv origin down (HTTP 521). Active Madou catalog is served via mw (madou.club). Live check: https://madou.tv/ -> HTTP 521 (6949B, title='madou.tv | 521: Web server is down')",
+      "fixture_files": []
+    },
+    {
+      "key": "djr",
+      "title": "DJR",
+      "group": "original_13",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://djr.tv/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "Legacy private-app module; public domain does not resolve. Live check: https://djr.tv/ -> dns_error:[Errno 11001] getaddrinfo failed",
+      "fixture_files": []
+    },
+    {
+      "key": "aijav",
+      "title": "AIJAV",
+      "group": "original_13",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://aijav.cc/zh/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "aijav.cc uses React SSR + encrypted private API (newavapi.9xyrp3kg4b86.com {data, suffix}); no plain public stream. Live check: https://aijav.cc/zh/ -> HTTP 200 (312531B, title='')",
+      "fixture_files": []
+    },
+    {
+      "key": "one",
+      "title": "ONE",
+      "group": "original_13",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://onejav.com/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "Legacy private-app module; onejav.com is CF-gated torrent index with no online HLS/MP4 stream. Live check: https://onejav.com/ -> HTTP 403 (5654B, title='Just a moment...')",
+      "fixture_files": []
+    },
+    {
+      "key": "txvlog",
+      "title": "TxVlog",
+      "group": "original_13",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://txvlog.com/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "Legacy private-app module (糖心); public web endpoint unreachable/TLS reset. Live check: https://txvlog.com/ -> ERR:HTTPSConnectionPool(host='txvlog.com', port=443): Max retrie",
+      "fixture_files": []
+    },
+    {
+      "key": "netflav",
+      "title": "Netflav",
+      "group": "mainstream",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://netflav.com/",
+        "https://netflav5.com/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "Catalog HTTP 200 (__NEXT_DATA__ present), but detail srcs/otherSrcs are empty for anonymous static requests (DMM preview only). Live check: https://netflav.com/ -> HTTP 200 (406343B, title='Netflav - 主頁 / Home') | https://netflav5.com/ -> HTTP 200 (407410B, title='Netflav - 主頁 / Home')",
+      "fixture_files": []
+    },
+    {
+      "key": "supjav",
+      "title": "SupJav",
+      "group": "mainstream",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://supjav.com/zh/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier2_webengine",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "unverified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": true,
+      "requires_webengine_stream": true,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "Cloudflare clears in QWebEnginePage (78 list links), but video pages use third-party hoster buttons requiring manual host selection/popups; no clean direct stream.",
+      "fixture_files": []
+    },
+    {
+      "key": "spankbang",
+      "title": "SpankBang",
+      "group": "mainstream",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://spankbang.com/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier2_webengine",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "unverified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": true,
+      "requires_webengine_stream": true,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "Cloudflare interactive challenge did not auto-clear in silent headless QWebEnginePage (no CAPTCHA bypass per policy).",
+      "fixture_files": []
+    },
+    {
+      "key": "rouvideo",
+      "title": "肉视频 (Rou.video)",
+      "group": "mainstream",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://rou.video/v"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier2_webengine",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "unverified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": true,
+      "requires_webengine_stream": true,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "SPA list loads in QWebEnginePage (26 items), but video API returns obfuscated/empty payload to passive headless sniffing.",
+      "fixture_files": []
+    },
+    {
+      "key": "javguru",
+      "title": "JAV.Guru",
+      "group": "mainstream",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://jav.guru/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "Returns HTTP 403 block to anonymous HTTP requests. Live check: https://jav.guru/ -> HTTP 403 (41B, title='')",
+      "fixture_files": []
+    },
+    {
+      "key": "cableav",
+      "title": "CableAV",
+      "group": "mainstream",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://cableav.tv/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "Redirects to tokenized HTTP 401 gate. Live check: https://cableav.tv/ -> HTTP 200 (472B, title='Loading...')",
+      "fixture_files": []
+    },
+    {
+      "key": "tktube",
+      "title": "TKTube",
+      "group": "mainstream",
+      "status": "archived_legacy",
+      "active_base": "",
+      "mirrors": [
+        "https://tktube.com/zh/"
+      ],
+      "categories": [],
+      "search_url_template": "",
+      "cover_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "cover_verified": false,
+      "cover_status": "not_active",
+      "stream_tier": "tier1_static",
+      "stream_headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+      },
+      "stream_verified": false,
+      "stream_kind": "",
+      "stream_status": "not_verified",
+      "catalog_verified": false,
+      "catalog_item_count": 0,
+      "pagination_verified": false,
+      "search_verified": false,
+      "requires_webengine_catalog": false,
+      "requires_webengine_stream": false,
+      "lite_compatible": false,
+      "sample_items": [],
+      "extraction_notes": "DNS NXDOMAIN (unreachable). Live check: https://tktube.com/zh/ -> dns_error:[Errno 11001] getaddrinfo failed",
+      "fixture_files": []
+    }
+  ]
+}

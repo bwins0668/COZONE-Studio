@@ -1,0 +1,26 @@
+{
+ "_meta": {
+  "source": "hand-made DASH ladder in the shape of the recorded post.json video item",
+  "recorded": "2026-11-02",
+  "note": "the scrubber truncates recorded manifests (>4000 chars); representation attributes (FBQualityLabel / FBContentLength / width / height / bandwidth) copied from post.json, values per rung"
+ },
+ "data": {
+  "code": "DLadder01",
+  "pk": "3700000000000000001",
+  "taken_at": 1761757200,
+  "media_type": 2,
+  "has_audio": true,
+  "video_versions": [
+   {
+    "type": 101,
+    "width": 720,
+    "height": 1280,
+    "url": "https://scontent.cdninstagram.com/o1/v/t16/f2/m86/prog720.mp4?efg=REDACTED"
+   }
+  ],
+  "video_dash_manifest": "<?xml version=\"1.0\"?><MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT43S\"><Period id=\"0\" duration=\"PT43S\"><AdaptationSet id=\"0\" contentType=\"video\" segmentAlignment=\"true\"><Representation id=\"1080v\" bandwidth=\"2600000\" codecs=\"vp09.00.31.08.00.01.01.01.00\" mimeType=\"video/mp4\" sar=\"1:1\" FBEncodingTag=\"dash_r2evevp9-r1gen2vp9_q260\" FBContentLength=\"14000000\" width=\"1080\" height=\"1920\" frameRate=\"15360/512\" FBQualityClass=\"hd\" FBQualityLabel=\"1080p\"><BaseURL>https://scontent.cdninstagram.com/o1/v/t2/f2/m86/1080.mp4?efg=REDACTED&amp;oh=REDACTED</BaseURL></Representation><Representation id=\"720v\" bandwidth=\"1300000\" codecs=\"vp09.00.31.08.00.01.01.01.00\" mimeType=\"video/mp4\" sar=\"1:1\" FBEncodingTag=\"dash_r2evevp9-r1gen2vp9_q130\" FBContentLength=\"7000000\" width=\"720\" height=\"1280\" frameRate=\"15360/512\" FBQualityClass=\"hd\" FBQualityLabel=\"720p\"><BaseURL>https://scontent.cdninstagram.com/o1/v/t2/f2/m86/720.mp4?efg=REDACTED&amp;oh=REDACTED</BaseURL></Representation><Representation id=\"480v\" bandwidth=\"600000\" codecs=\"vp09.00.31.08.00.01.01.01.00\" mimeType=\"video/mp4\" sar=\"1:1\" FBEncodingTag=\"dash_r2evevp9-r1gen2vp9_q60\" FBContentLength=\"3200000\" width=\"480\" height=\"852\" frameRate=\"15360/512\" FBQualityClass=\"sd\" FBQualityLabel=\"480p\"><BaseURL>https://scontent.cdninstagram.com/o1/v/t2/f2/m86/480.mp4?efg=REDACTED&amp;oh=REDACTED</BaseURL></Representation><Representation id=\"360v\" bandwidth=\"300000\" codecs=\"vp09.00.31.08.00.01.01.01.00\" mimeType=\"video/mp4\" sar=\"1:1\" FBEncodingTag=\"dash_r2evevp9-r1gen2vp9_q30\" FBContentLength=\"1600000\" width=\"360\" height=\"640\" frameRate=\"15360/512\" FBQualityClass=\"sd\" FBQualityLabel=\"360p\"><BaseURL>https://scontent.cdninstagram.com/o1/v/t2/f2/m86/360.mp4?efg=REDACTED&amp;oh=REDACTED</BaseURL></Representation></AdaptationSet><AdaptationSet id=\"1\" contentType=\"audio\"><Representation id=\"auda\" bandwidth=\"96000\" codecs=\"mp4a.40.5\" mimeType=\"audio/mp4\" FBContentLength=\"520000\" audioSamplingRate=\"44100\"><BaseURL>https://scontent.cdninstagram.com/o1/v/t16/f2/m69/aud.mp4?efg=REDACTED&amp;oh=REDACTED</BaseURL></Representation></AdaptationSet></Period></MPD>",
+  "user": {
+   "username": "nasa"
+  }
+ }
+}

@@ -1,0 +1,23 @@
+{
+  "id": "0024-current-full-rounds-restarted",
+  "title": "声明漏洞严格收口，新源码两完整轮次启动",
+  "at": "2026-11-12T17:18:43Z",
+  "status": "functional-F exit0；timing-D运行中，后续阶段仅前步通过才启动",
+  "summary": "独立声明规则已保留旧MUTANTS并补三个真实false-accept反证，最终17模块557P。当前559文件再次冻结；收集6368项互补无遗漏，root链92843顺序F→D→G→E，以两个当前源码完整轮次取代旧快照验证。",
+  "changes": [
+    "G1严格修复archive源相邻及source位置投影，撤回过宽old==new捷径；G3独立指出重复链接和query内bare误取两孔，正式3项反证先3F后3P，最终旧12个真实mutants仍必杀。没有删/固定动态harvest或修改旧GOLDEN/MUTANTS。",
+    "完整收集证明evidence/v018-release5-collection.json：6368=6230功能+138串行，交集0遗漏0；559 files compact JSON SHAf9190baf08621205d0b492e822609b92858725608d2ed846ac8d71e2ec9b0c8a。默认json序列SHAf12f8b55a55ea2e788c480b848132f3ca887516a020c6dc9b2d72c0d40efdc3f是同一files对象另一序列化，字段已明示，不是假漂移。",
+    "Temp准备审计型soak父启动器2700秒、原合作锁与三profile，调用G3生命周期/strict driver，不改repo工具。启动前仅在本run假profile将use_system_proxy/watch_clipboard显式False，保存收据并保持原IG节奏；尚未执行soak。"
+  ],
+  "validation": [
+    "最终focused-4：557P51.72秒，外层52.14、exit0、559文件/17依赖不变；G3只读重算日志/清单与最终规则hash并核对两孔修复，独立审查没有冒称自己运行。",
+    "functional-F实际6162 passed62skip6xfail5warnings412.59秒，外层413.094秒exit0，无超时、changed_files=[]/dependencies_changed=False；G1正在逐项核验6230 teardown、worker退出和raw SHA。timing-D已由成功条件自动启动。",
+    "HTTP r2诊断真实exit0/null budget，43.562秒、cleanup_errors=[]，独立run-0997b0206144486386e4a8daf9475982；A98.5536/B99.2653MiB/s，每阶段完整2GiB逐字节校验、513请求/512×4MiB、媒体峰4/各lane1，所有计数归零。",
+    "R2离线事件重放1538 server/1026 client匹配。关键lane主要等共同server LINK与20ms响应；A局部fsync/write延迟存在，但B仅快0.72%且验证区间不对称，不证明持续产品I/O瓶颈或原87.4的唯一原因。原完整门禁HTTP/BT S2两个未达标和r1失败均保留，不以诊断一次覆盖。"
+  ],
+  "remaining": [
+    "等待92843剩余timing-D→functional-G→timing-E，任何非零停止；独立按全部6368集合对账、四阶段源/依赖/HEAD一致，不能只看输出百分比。",
+    "完整100轮自动更新周期soak仍未执行。其done=k-1只是原工具周期索引，报告实际平台运行/skip/done标签，禁止说六平台各100或每点全空闲；资源门槛/双snapshot/退出核查不变。",
+    "候选/干净归档双变体构建、native/GUI/frozen烟测、Git提交与交付尚未执行；0.18仍候选，严格7列首次预算与原两个吞吐目标保持开放。"
+  ]
+}

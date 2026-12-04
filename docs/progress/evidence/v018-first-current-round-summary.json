@@ -1,0 +1,362 @@
+{
+  "schema": 1,
+  "status": "first_current_source_round_complete_not_two_rounds",
+  "session": 71172,
+  "round": [
+    "functional-G",
+    "timing-E"
+  ],
+  "verification": "Read-only actual node sets, raw report/lifecycle replay, trace reads, artifact hashes and six stored snapshots. No tests or runtime probes; H is not polled.",
+  "counts": {
+    "selected": 6368,
+    "functional": 6230,
+    "timing": 138,
+    "passed": 6299,
+    "skipped": 63,
+    "xfailed": 6,
+    "failed": 0,
+    "completed_teardown": 6368
+  },
+  "coverage": {
+    "actual_G_collection": 6230,
+    "actual_E_collection": 138,
+    "actual_intersection": 0,
+    "actual_union_matches_release6_all": true,
+    "all_selected_teardown_passed": true,
+    "no_nodeid_rewriting": true
+  },
+  "source": {
+    "files": 559,
+    "dependencies": 17,
+    "head": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+    "source_map_compact_sha256": "852e7f80ee1bf10faffa05854e753df5e70a1ab67c2abcdd339c91768e03bf4c",
+    "six_stored_snapshot_objects_match": true,
+    "all_installed_match_locked_required": true,
+    "old_F_D_source_f919_not_used_as_current_baseline": true
+  },
+  "phases": {
+    "functional-G": {
+      "summary": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\progress\\evidence\\v018-functional-g-summary.json",
+        "bytes": 28748,
+        "sha256": "2c62c45b58d302f5f7841998de4af18fd76bd770ee6ca0db7e3599c09bc28948"
+      },
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-validation-phase=functional",
+          "-n",
+          "10",
+          "--max-worker-restart=0",
+          "--durations=20",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers",
+          "--og-case-timeout=180",
+          "--dist",
+          "loadgroup"
+        ],
+        "pid": 24140,
+        "deadline_seconds": 1800,
+        "seconds": 409.64100000000326,
+        "exit_code": 0,
+        "timed_out": false,
+        "pytest_environment": {
+          "PYTHONPATH": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab"
+        },
+        "changed_files": [],
+        "dependencies_changed": false
+      },
+      "console_summary": "6162 passed, 62 skipped, 6 xfailed, 6 warnings in 409.22s (0:06:49)\r",
+      "report_counts": {
+        "setup": {
+          "passed": 6168,
+          "skipped": 62
+        },
+        "call": {
+          "passed": 6162,
+          "skipped": 6
+        },
+        "teardown": {
+          "passed": 6230
+        }
+      },
+      "actual_collection_artifacts": [
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw0-55548.jsonl",
+          "bytes": 1344175,
+          "sha256": "24a93c4c558dfa6d65c3a5df85c67f6795f10a5073f0d8b9240bb2ba83c6ab11"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw1-33484.jsonl",
+          "bytes": 1020370,
+          "sha256": "fbe7ac8b870b3afd73d3bfca4058041adad13bcc5ff82156e6242201f5ef8212"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw2-25896.jsonl",
+          "bytes": 1077741,
+          "sha256": "1f61e99f46634e19e8407ce774b0d73c69d7a10edb47ff352d7509f0008d4c16"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw3-34720.jsonl",
+          "bytes": 1579334,
+          "sha256": "06b61932c1a07c198e965e192e3f2ac88ec63ed4453912ff24c2d236836eb35c"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw4-65376.jsonl",
+          "bytes": 1130708,
+          "sha256": "218d1e5ab51104c988f25ee2802e502fa43351435857070f22e18d6f2fa86dff"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw5-9324.jsonl",
+          "bytes": 1166667,
+          "sha256": "a82049435fd42dab082d4c3bc2d7bab411a2c2c8df8eda910b95c02d1da6eac1"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw6-58884.jsonl",
+          "bytes": 1467323,
+          "sha256": "8c4ea2f45e451bbc1d1cb10ba9432850cf684d4ed567ed2f2e1a3f8f9309520a"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw7-25620.jsonl",
+          "bytes": 1228867,
+          "sha256": "9ec107fa91825583b61250f5dfab170970032260ebbfead3ab0996419d9f6774"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw8-23100.jsonl",
+          "bytes": 1575093,
+          "sha256": "706467972f46595632e9bf315353e6cd2ff85cb78dba0ae84ccdd1728b003b96"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw9-63680.jsonl",
+          "bytes": 1577354,
+          "sha256": "ba6ca9cddb49c532c57533b803172ec3ba358eb12b52f9a0f625aadec207f86f"
+        }
+      ],
+      "collection_boundary": "Actual collections are present in ten worker JSONLs; xdist master has reports but no collection event.",
+      "all_G_summary_artifact_hashes_rechecked": true,
+      "worker_reports_equal_master_including_duration": true,
+      "processes": [
+        {
+          "file": "gw0-55548.jsonl",
+          "pid": 55548,
+          "session_exitstatus": 0,
+          "unconfigure": true,
+          "trace": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw0-55548.trace.log",
+            "bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "file": "gw1-33484.jsonl",
+          "pid": 33484,
+          "session_exitstatus": 0,
+          "unconfigure": true,
+          "trace": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw1-33484.trace.log",
+            "bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "file": "gw2-25896.jsonl",
+          "pid": 25896,
+          "session_exitstatus": 0,
+          "unconfigure": true,
+          "trace": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw2-25896.trace.log",
+            "bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "file": "gw3-34720.jsonl",
+          "pid": 34720,
+          "session_exitstatus": 0,
+          "unconfigure": true,
+          "trace": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw3-34720.trace.log",
+            "bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "file": "gw4-65376.jsonl",
+          "pid": 65376,
+          "session_exitstatus": 0,
+          "unconfigure": true,
+          "trace": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw4-65376.trace.log",
+            "bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "file": "gw5-9324.jsonl",
+          "pid": 9324,
+          "session_exitstatus": 0,
+          "unconfigure": true,
+          "trace": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw5-9324.trace.log",
+            "bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "file": "gw6-58884.jsonl",
+          "pid": 58884,
+          "session_exitstatus": 0,
+          "unconfigure": true,
+          "trace": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw6-58884.trace.log",
+            "bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "file": "gw7-25620.jsonl",
+          "pid": 25620,
+          "session_exitstatus": 0,
+          "unconfigure": true,
+          "trace": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw7-25620.trace.log",
+            "bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "file": "gw8-23100.jsonl",
+          "pid": 23100,
+          "session_exitstatus": 0,
+          "unconfigure": true,
+          "trace": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw8-23100.trace.log",
+            "bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "file": "gw9-63680.jsonl",
+          "pid": 63680,
+          "session_exitstatus": 0,
+          "unconfigure": true,
+          "trace": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\gw9-63680.trace.log",
+            "bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        {
+          "file": "master-57760.jsonl",
+          "pid": 57760,
+          "session_exitstatus": 0,
+          "unconfigure": true,
+          "trace": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\workers\\master-57760.trace.log",
+            "bytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        }
+      ],
+      "all_11_processes_exit0_and_unconfigure": true,
+      "all_11_trace_files_directly_read_empty": true
+    },
+    "timing-E": {
+      "summary": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\progress\\evidence\\v018-timing-e-summary.json",
+        "bytes": 19752,
+        "sha256": "535bc47725d2426452baa7ca8382a5f5f2e4a56fe8e356edad7be7aa1e7fdab5"
+      },
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-validation-phase=timing",
+          "-n",
+          "0",
+          "--max-worker-restart=0",
+          "--durations=20",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\workers",
+          "--og-case-timeout=180"
+        ],
+        "pid": 50668,
+        "deadline_seconds": 1800,
+        "seconds": 422.625,
+        "exit_code": 0,
+        "timed_out": false,
+        "pytest_environment": {
+          "PYTHONPATH": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab"
+        },
+        "changed_files": [],
+        "dependencies_changed": false
+      },
+      "console_summary": "137 passed, 1 skipped, 6230 deselected in 422.24s (0:07:02)",
+      "report_counts": {
+        "setup": {
+          "passed": 137,
+          "skipped": 1
+        },
+        "call": {
+          "passed": 137
+        },
+        "teardown": {
+          "passed": 138
+        }
+      },
+      "all_138_teardown_passed": true,
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "trace_directly_read_empty": true
+    }
+  },
+  "durations": {
+    "G_pytest_seconds": 409.22,
+    "E_pytest_seconds": 422.24,
+    "sum_pytest_seconds": 831.46,
+    "G_outer_seconds": 409.64100000000326,
+    "E_outer_seconds": 422.625,
+    "sum_outer_phase_seconds": 832.2660000000033,
+    "not_claimed_as_exact_whole_chain_elapsed": true
+  },
+  "xfail_boundary": "G six call-skipped reports correspond to six console xfailed; plugin does not serialize wasxfail. E has no xfail.",
+  "old_D_five_nodes": {
+    "all_now_call_and_teardown_passed": true,
+    "nodeids": [
+      "tests/test_v018_e2e.py::test_e1_preview_targets_instagram_safely_but_wrong_identity_worker_is_refused",
+      "tests/test_v018_e2e.py::test_e2_preview_to_real_niconico_and_pinterest_downloads",
+      "tests/test_v018_e2e.py::test_e3_one_site_waits_yields_its_slot_and_keeps_cooldown_after_restart",
+      "tests/test_v018_e2e.py::test_e4_old_sites_task_promotes_and_downloads_without_moving_old_files",
+      "tests/test_v018_e2e.py::test_e7_finish_exception_marks_failure_and_next_same_platform_task_runs"
+    ],
+    "source_captured_in_E_summary": true
+  },
+  "remaining": {
+    "second_round_not_verified_here": [
+      "functional-H",
+      "timing-F"
+    ],
+    "H_started_per_root_at_assignment": true,
+    "no_H_polling_or_future_phase_success_claim": true,
+    "two_complete_current_source_rounds": false,
+    "does_not_approve_release": true,
+    "GUI_strict_budget_failures_unchanged": true,
+    "HTTP_original_median_87_4_below_90_unchanged": true,
+    "BT_S2_below_114_unchanged": true
+  }
+}

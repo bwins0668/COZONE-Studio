@@ -1,0 +1,415 @@
+{
+  "status": "v021_offscreen_visual_and_keyboard_targeted_passed_not_native_or_complete_version",
+  "rounds": {
+    "v021-result-visual-dpr1-01": {
+      "passed": 6,
+      "seconds": 2.9679999999934807,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr1-01",
+      "nodes": [
+        "tests/test_v021_result_visual.py::test_result_states_fit_short_window_and_keep_keyboard_access[light]",
+        "tests/test_v021_result_visual.py::test_result_states_fit_short_window_and_keep_keyboard_access[dark]",
+        "tests/test_v016_g1_layout.py::test_visible_task_rows[size0-14]",
+        "tests/test_v016_g1_layout.py::test_visible_task_rows[size1-13]",
+        "tests/test_v016_g1_layout.py::test_visible_task_rows[size2-8]",
+        "tests/test_v021_result_ui.py::test_keyboard_reaches_actions_literal_path_end_and_escape_only_closes_result"
+      ],
+      "log_sha256": "6718a5abca2f8e98a791b0db71f7f9963f930ca9684ef3002c1d1f26dbd70ab9",
+      "events_sha256": "74cec587a6e0e9b5d58b4f3400878526167826a0a6626f1197cea042b401b8e2",
+      "head": "d35aef98f3c322338d0b08db9b9aa35547e1a915",
+      "source_map_sha256": "c7e6b06a4d777ae8ed29b21c5dbedc121d23ec7ddfe4d1fcb0d956b110c0d5a9",
+      "source_deps_head_unchanged_within_run": true
+    },
+    "v021-result-visual-dpr15-01": {
+      "passed": 6,
+      "seconds": 2.937999999994645,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr15-01",
+      "nodes": [
+        "tests/test_v021_result_visual.py::test_result_states_fit_short_window_and_keep_keyboard_access[light]",
+        "tests/test_v021_result_visual.py::test_result_states_fit_short_window_and_keep_keyboard_access[dark]",
+        "tests/test_v016_g1_layout.py::test_visible_task_rows[size0-14]",
+        "tests/test_v016_g1_layout.py::test_visible_task_rows[size1-13]",
+        "tests/test_v016_g1_layout.py::test_visible_task_rows[size2-8]",
+        "tests/test_v021_result_ui.py::test_keyboard_reaches_actions_literal_path_end_and_escape_only_closes_result"
+      ],
+      "log_sha256": "8a87a4d49679b911bf8a22a3f38a8f9d04c4defe0706cc6f27bd168c8fef09cd",
+      "events_sha256": "b5d004e3d660ac2250f4ea68753594e7cc0e72500afb4a9e606e5f2e28936ee5",
+      "head": "d35aef98f3c322338d0b08db9b9aa35547e1a915",
+      "source_map_sha256": "c7e6b06a4d777ae8ed29b21c5dbedc121d23ec7ddfe4d1fcb0d956b110c0d5a9",
+      "source_deps_head_unchanged_within_run": true
+    },
+    "v021-result-visual-dpr1-02": {
+      "passed": 20,
+      "seconds": 5.936999999990803,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr1-02",
+      "nodes": [
+        "tests/test_v021_result_visual.py::test_result_states_fit_short_window_and_keep_keyboard_access[light]",
+        "tests/test_v021_result_visual.py::test_result_states_fit_short_window_and_keep_keyboard_access[dark]",
+        "tests/test_v016_g1_layout.py::test_visible_task_rows[size0-14]",
+        "tests/test_v016_g1_layout.py::test_visible_task_rows[size1-13]",
+        "tests/test_v016_g1_layout.py::test_visible_task_rows[size2-8]",
+        "tests/test_v021_result_ui.py::test_result_entry_is_lazy_and_uses_recorded_path_without_probe_or_root_fallback[False]",
+        "tests/test_v021_result_ui.py::test_real_check_opens_only_recorded_parent_then_missing_disables_open",
+        "tests/test_v021_result_ui.py::test_switching_task_cancels_old_probe_and_preserves_single_service",
+        "tests/test_v021_result_ui.py::test_reopening_while_spawn_returns_late_keeps_original_service_and_one_child",
+        "tests/test_v021_result_ui.py::test_changed_owner_keeps_snapshot_and_explicit_open_uses_new_owner",
+        "tests/test_v021_result_ui.py::test_context_action_captured_before_identity_change_cannot_adopt_new_scope[replacement]",
+        "tests/test_v021_result_ui.py::test_context_action_captured_before_identity_change_cannot_adopt_new_scope[membership]",
+        "tests/test_v021_result_ui.py::test_context_action_captured_before_identity_change_cannot_adopt_new_scope[spec]",
+        "tests/test_v021_result_ui.py::test_context_action_captured_before_identity_change_cannot_adopt_new_scope[epoch]",
+        "tests/test_v021_result_ui.py::test_context_action_captured_before_identity_change_cannot_adopt_new_scope[intent]",
+        "tests/test_v021_result_ui.py::test_empty_legacy_record_is_unknown_and_never_replaced_with_folder_guess",
+        "tests/test_v021_result_ui.py::test_attempt_changing_during_dialog_construction_does_not_commit_a_different_scope",
+        "tests/test_v021_result_ui.py::test_menu_construction_cannot_recapture_a_later_attempt",
+        "tests/test_v021_result_ui.py::test_refresh_revalidates_before_loading_records_and_keeps_original_view_when_attempt_changes",
+        "tests/test_v021_result_ui.py::test_keyboard_reaches_actions_literal_path_end_and_escape_only_closes_result"
+      ],
+      "log_sha256": "044da2241fc5b6240d028a489599d8730a91442542ada2ee3039bdf046e78451",
+      "events_sha256": "aa594511f57d9fd0d55ef90ce40ae702d6aedcc48b9f33c771c3aac0bf3b3332",
+      "head": "d35aef98f3c322338d0b08db9b9aa35547e1a915",
+      "source_map_sha256": "f5ae9164586f2169b0bcd0fc100db9970c661e6507c81abc2a41b39d370382de",
+      "source_deps_head_unchanged_within_run": true
+    },
+    "v021-result-visual-dpr15-02": {
+      "passed": 20,
+      "seconds": 5.889999999999418,
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr15-02",
+      "nodes": [
+        "tests/test_v021_result_visual.py::test_result_states_fit_short_window_and_keep_keyboard_access[light]",
+        "tests/test_v021_result_visual.py::test_result_states_fit_short_window_and_keep_keyboard_access[dark]",
+        "tests/test_v016_g1_layout.py::test_visible_task_rows[size0-14]",
+        "tests/test_v016_g1_layout.py::test_visible_task_rows[size1-13]",
+        "tests/test_v016_g1_layout.py::test_visible_task_rows[size2-8]",
+        "tests/test_v021_result_ui.py::test_result_entry_is_lazy_and_uses_recorded_path_without_probe_or_root_fallback[False]",
+        "tests/test_v021_result_ui.py::test_real_check_opens_only_recorded_parent_then_missing_disables_open",
+        "tests/test_v021_result_ui.py::test_switching_task_cancels_old_probe_and_preserves_single_service",
+        "tests/test_v021_result_ui.py::test_reopening_while_spawn_returns_late_keeps_original_service_and_one_child",
+        "tests/test_v021_result_ui.py::test_changed_owner_keeps_snapshot_and_explicit_open_uses_new_owner",
+        "tests/test_v021_result_ui.py::test_context_action_captured_before_identity_change_cannot_adopt_new_scope[replacement]",
+        "tests/test_v021_result_ui.py::test_context_action_captured_before_identity_change_cannot_adopt_new_scope[membership]",
+        "tests/test_v021_result_ui.py::test_context_action_captured_before_identity_change_cannot_adopt_new_scope[spec]",
+        "tests/test_v021_result_ui.py::test_context_action_captured_before_identity_change_cannot_adopt_new_scope[epoch]",
+        "tests/test_v021_result_ui.py::test_context_action_captured_before_identity_change_cannot_adopt_new_scope[intent]",
+        "tests/test_v021_result_ui.py::test_empty_legacy_record_is_unknown_and_never_replaced_with_folder_guess",
+        "tests/test_v021_result_ui.py::test_attempt_changing_during_dialog_construction_does_not_commit_a_different_scope",
+        "tests/test_v021_result_ui.py::test_menu_construction_cannot_recapture_a_later_attempt",
+        "tests/test_v021_result_ui.py::test_refresh_revalidates_before_loading_records_and_keeps_original_view_when_attempt_changes",
+        "tests/test_v021_result_ui.py::test_keyboard_reaches_actions_literal_path_end_and_escape_only_closes_result"
+      ],
+      "log_sha256": "a186b298b77a52b5dd86ea33845b2f417236cc521650005cdc54b83444a8d965",
+      "events_sha256": "233826f549c011dba7cd7712af6ff884ba96f4f2825cf43e1cd715bd213127cd",
+      "head": "d35aef98f3c322338d0b08db9b9aa35547e1a915",
+      "source_map_sha256": "f5ae9164586f2169b0bcd0fc100db9970c661e6507c81abc2a41b39d370382de",
+      "source_deps_head_unchanged_within_run": true
+    }
+  },
+  "final_images": {
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr1-02\\runtime\\v021-light-dpr1-main.png": {
+      "sha256": "c0fb2af695bdf3fbae20ebc52c295e1ddb24abd8e19de9027660d57ee855114c",
+      "logical": [
+        1000,
+        480
+      ],
+      "physical": [
+        1000,
+        480
+      ],
+      "dpr": 1.0,
+      "appearance": "light",
+      "state": "main",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr1-02\\runtime\\v021-light-dpr1-operations.png": {
+      "sha256": "491749d6e1cc54fa5279ffacceac197c425cc01803e83544a5e4bd9f59a0d258",
+      "logical": [
+        820,
+        260
+      ],
+      "physical": [
+        820,
+        260
+      ],
+      "dpr": 1.0,
+      "appearance": "light",
+      "state": "operations",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr1-02\\runtime\\v021-light-dpr1-results.png": {
+      "sha256": "a8265646fa9fc05dc2060416d0527c8ddbcc01c24f578514a81e1338e3bacf3e",
+      "logical": [
+        720,
+        480
+      ],
+      "physical": [
+        720,
+        480
+      ],
+      "dpr": 1.0,
+      "appearance": "light",
+      "state": "results",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr1-02\\runtime\\v021-light-dpr1-narrow-stale.png": {
+      "sha256": "a579438b5d20a25cc983c53836d25948f5b2aa410f4ad7b502fd1a3e99b102ce",
+      "logical": [
+        420,
+        480
+      ],
+      "physical": [
+        420,
+        480
+      ],
+      "dpr": 1.0,
+      "appearance": "light",
+      "state": "narrow_stale",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr1-02\\runtime\\v021-light-dpr1-empty.png": {
+      "sha256": "7e7379f4e700271b6958aa99ee357102c5890ca515c360be36a240c1c374af53",
+      "logical": [
+        720,
+        480
+      ],
+      "physical": [
+        720,
+        480
+      ],
+      "dpr": 1.0,
+      "appearance": "light",
+      "state": "empty",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr1-02\\runtime\\v021-dark-dpr1-main.png": {
+      "sha256": "f882296fd39c0cc9639a769baf802f0a5d48127c4f5b87573cdf5f6d940bcd67",
+      "logical": [
+        1000,
+        480
+      ],
+      "physical": [
+        1000,
+        480
+      ],
+      "dpr": 1.0,
+      "appearance": "dark",
+      "state": "main",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr1-02\\runtime\\v021-dark-dpr1-operations.png": {
+      "sha256": "8f1b40d4b227f1df03a119ebcf6115c02aa993386a79dff5e0e437bdb0f0a921",
+      "logical": [
+        820,
+        260
+      ],
+      "physical": [
+        820,
+        260
+      ],
+      "dpr": 1.0,
+      "appearance": "dark",
+      "state": "operations",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr1-02\\runtime\\v021-dark-dpr1-results.png": {
+      "sha256": "c94e776c7d984a9d313410127228fbfc406647d77204a2165407dba96ccffdc9",
+      "logical": [
+        720,
+        480
+      ],
+      "physical": [
+        720,
+        480
+      ],
+      "dpr": 1.0,
+      "appearance": "dark",
+      "state": "results",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr1-02\\runtime\\v021-dark-dpr1-narrow-stale.png": {
+      "sha256": "eff6780b27e8152c7d52ead3eb3ce3ecf0c708fc491b97d2087ac2d3b5e18701",
+      "logical": [
+        420,
+        480
+      ],
+      "physical": [
+        420,
+        480
+      ],
+      "dpr": 1.0,
+      "appearance": "dark",
+      "state": "narrow_stale",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr1-02\\runtime\\v021-dark-dpr1-empty.png": {
+      "sha256": "1f850cf5ac0df0b9731246995142e2eee0bedb7e261032133c16f4f1d320fbc8",
+      "logical": [
+        720,
+        480
+      ],
+      "physical": [
+        720,
+        480
+      ],
+      "dpr": 1.0,
+      "appearance": "dark",
+      "state": "empty",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr15-02\\runtime\\v021-light-dpr1.5-main.png": {
+      "sha256": "743c425a1790ad49e977653ee7e1747552ec8bdee7a76654705d77dba2ba75d7",
+      "logical": [
+        1000,
+        480
+      ],
+      "physical": [
+        1500,
+        720
+      ],
+      "dpr": 1.5,
+      "appearance": "light",
+      "state": "main",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr15-02\\runtime\\v021-light-dpr1.5-operations.png": {
+      "sha256": "a07d35fc1aa73f743dd0e7054e873dfe9f56b0db17fd6c5d79753052bd862fd3",
+      "logical": [
+        820,
+        260
+      ],
+      "physical": [
+        1230,
+        390
+      ],
+      "dpr": 1.5,
+      "appearance": "light",
+      "state": "operations",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr15-02\\runtime\\v021-light-dpr1.5-results.png": {
+      "sha256": "5b9fc0bcef3de74590a1ea5a423627cdbf933d205e89705bad76c5f0131255e2",
+      "logical": [
+        720,
+        480
+      ],
+      "physical": [
+        1080,
+        720
+      ],
+      "dpr": 1.5,
+      "appearance": "light",
+      "state": "results",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr15-02\\runtime\\v021-light-dpr1.5-narrow-stale.png": {
+      "sha256": "45c69f3abb15d5dab21c88e44f10dd159addcd40acd4120b86b040f06ad2dfa6",
+      "logical": [
+        420,
+        480
+      ],
+      "physical": [
+        630,
+        720
+      ],
+      "dpr": 1.5,
+      "appearance": "light",
+      "state": "narrow_stale",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr15-02\\runtime\\v021-light-dpr1.5-empty.png": {
+      "sha256": "6affe4497a2f0d55acbe4743cf6a5330bf4d5b4ee2190883743b8cf818258519",
+      "logical": [
+        720,
+        480
+      ],
+      "physical": [
+        1080,
+        720
+      ],
+      "dpr": 1.5,
+      "appearance": "light",
+      "state": "empty",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr15-02\\runtime\\v021-dark-dpr1.5-main.png": {
+      "sha256": "9b83f66bda60ed9150eb49247a69a6f6235a150aba3569c8674715ec5bbad926",
+      "logical": [
+        1000,
+        480
+      ],
+      "physical": [
+        1500,
+        720
+      ],
+      "dpr": 1.5,
+      "appearance": "dark",
+      "state": "main",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr15-02\\runtime\\v021-dark-dpr1.5-operations.png": {
+      "sha256": "22f5db1bba70342530f0e88dba707238ce24be8a6cea5c7aa78efeeb798ee832",
+      "logical": [
+        820,
+        260
+      ],
+      "physical": [
+        1230,
+        390
+      ],
+      "dpr": 1.5,
+      "appearance": "dark",
+      "state": "operations",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr15-02\\runtime\\v021-dark-dpr1.5-results.png": {
+      "sha256": "598c35fd4ab208ea2b71a1a76fc43733b6a7792b9edd92b866f8981bef11ed95",
+      "logical": [
+        720,
+        480
+      ],
+      "physical": [
+        1080,
+        720
+      ],
+      "dpr": 1.5,
+      "appearance": "dark",
+      "state": "results",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr15-02\\runtime\\v021-dark-dpr1.5-narrow-stale.png": {
+      "sha256": "dd7ca24d716920e0697ddb0a3e16abee9a350164dffac22c0a1caf326bc48980",
+      "logical": [
+        420,
+        480
+      ],
+      "physical": [
+        630,
+        720
+      ],
+      "dpr": 1.5,
+      "appearance": "dark",
+      "state": "narrow_stale",
+      "actually_viewed_by_root": true
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-visual-dpr15-02\\runtime\\v021-dark-dpr1.5-empty.png": {
+      "sha256": "0f5052f14bb0a31f5d8c52a779f143638a20dee7f717ef2cea2038e6e59c22b3",
+      "logical": [
+        720,
+        480
+      ],
+      "physical": [
+        1080,
+        720
+      ],
+      "dpr": 1.5,
+      "appearance": "dark",
+      "state": "empty",
+      "actually_viewed_by_root": true
+    }
+  },
+  "manual_review": "All twenty final PNGs were opened through view_image and visually reviewed by root. No clipped action, missing scope message or rich-text interpretation found. Empty-state information was regrouped after reviewing the earlier DPR1 images.",
+  "limits": [
+    "Qt offscreen screenshots and synthetic keyboard are not native Windows/screen-reader acceptance.",
+    "The visual records are constructed metadata only, including long paths; no real long-path filesystem or live platform claim.",
+    "Default old 14/13/8 visible-row assertions passed unchanged at both DPRs. New controls live in a lazy panel/dialog.",
+    "Control-release cleanup modifies only the new v0.21 keyboard producer; it releases on the live windowHandle and preserves all key/cursor/visibility assertions.",
+    "No v0.21 actual-engine results, rename, skip explanation, disk-model fixes, complete source gates or package delivery yet."
+  ]
+}

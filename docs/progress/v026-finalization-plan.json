@@ -1,0 +1,359 @@
+{
+  "schema": 1,
+  "status": "v026_delivery_verified_durable_checkpoint_json_is_final_authority",
+  "at": "2026-11-14T18:10:24.995192+09:00",
+  "max_independent_tasks": 64,
+  "tasks": [
+    {
+      "id": "F26-01",
+      "result": "保存原始未提交与未跟踪源码、diff、完整Git bundle",
+      "status": "complete",
+      "owner": "root"
+    },
+    {
+      "id": "F26-02",
+      "result": "有界HTML解析、深度/token/取消期限和恶意fixture",
+      "status": "component_verified_integrated",
+      "owner": "parser",
+      "evidence": "parser 29P with frozen v2; final root-source gate still pending"
+    },
+    {
+      "id": "F26-03",
+      "result": "日期排序与未知日期语义",
+      "status": "component_verified_integrated",
+      "owner": "results",
+      "evidence": "dates/results 22P/66 stages; final root-source gate still pending"
+    },
+    {
+      "id": "F26-04",
+      "result": "API分页合同与逐规则离线fixture",
+      "status": "component_verified_integrated",
+      "owner": "assets + catalog_matrix"
+    },
+    {
+      "id": "F26-05",
+      "result": "内置目录与保存设置合并",
+      "status": "component_verified_integrated",
+      "owner": "ui"
+    },
+    {
+      "id": "F26-06",
+      "result": "失败/取消/部分批次终态释放pending",
+      "status": "component_verified_integrated",
+      "owner": "ui"
+    },
+    {
+      "id": "F26-07",
+      "result": "模态返回和退出前迟到入队防护",
+      "status": "component_verified_integrated",
+      "owner": "ui"
+    },
+    {
+      "id": "F26-08",
+      "result": "代理状态回收不阻塞GUI",
+      "status": "component_verified_integrated",
+      "owner": "proxy"
+    },
+    {
+      "id": "F26-09",
+      "result": "代理刷新路由与Qt回调/关闭边界",
+      "status": "component_verified_integrated",
+      "owner": "proxy"
+    },
+    {
+      "id": "F26-10",
+      "result": "自建内核独立loopback功能验收",
+      "status": "component_verified_integrated",
+      "owner": "assets"
+    },
+    {
+      "id": "F26-11",
+      "result": "内核来源、许可和对应源码/构建材料",
+      "status": "component_verified_integrated",
+      "owner": "assets"
+    },
+    {
+      "id": "F26-12",
+      "result": "full/lite资源、内核、vendor数据打包",
+      "status": "component_verified_integrated",
+      "owner": "assets"
+    },
+    {
+      "id": "F26-13",
+      "result": "动态浏览器/网络helper边界与生命周期",
+      "status": "component_verified_integrated",
+      "owner": "controller"
+    },
+    {
+      "id": "F26-14",
+      "result": "controller解析取消/期限/代次与详情回执",
+      "status": "component_verified_integrated",
+      "owner": "controller"
+    },
+    {
+      "id": "F26-15",
+      "result": "真实测试分区与runner源码依赖前后快照",
+      "status": "component_verified_integrated",
+      "owner": "quality"
+    },
+    {
+      "id": "F26-16",
+      "result": "冻结后当前新模块与关键端到端统一验收",
+      "status": "ready_for_round3_frozen_full_validation",
+      "owner": "root"
+    },
+    {
+      "id": "F26-17",
+      "result": "完整源码functional阶段",
+      "status": "complete_final_source_functional_verified",
+      "owner": "root",
+      "evidence": "771e5ddc: 6908P/0F/62 exact historical setup skips, 245.922s; T failed, no full acceptance"
+    },
+    {
+      "id": "F26-18",
+      "result": "完整源码timing阶段",
+      "status": "complete_final_source_timing_verified",
+      "owner": "root",
+      "evidence": "771e5ddc: 1289P/21F/5 exact historical setup skips, 1155.219s; original failures preserved"
+    },
+    {
+      "id": "F26-19",
+      "result": "真实源码归档及独立身份核验",
+      "status": "complete_2735_file_frozen_Git_archive_verified",
+      "owner": "root",
+      "evidence": "Latest identity-only prepared-771e5ddc-a is a failed source candidate; never distribute it. Prepare again for actual accepted HEAD."
+    },
+    {
+      "id": "F26-20",
+      "result": "full/lite构建与旧17/80/4编译验收",
+      "status": "complete_final_original17_80_4_native_compiled_verified",
+      "owner": "root"
+    },
+    {
+      "id": "F26-21",
+      "result": "新资源/代理/原字幕编译关键流程验收",
+      "status": "complete_final_resource18_compiled_verified",
+      "owner": "root"
+    },
+    {
+      "id": "F26-22",
+      "result": "本地tag/八文件交付/ZIP逐成员审计",
+      "status": "complete_release8_annotated_tag_independent_audit",
+      "owner": "root"
+    },
+    {
+      "id": "F26-23",
+      "result": "桌面最新快捷方式/便携ZIP/SHA/说明",
+      "status": "complete_programs_portable4_versioned_and_latest_shortcuts_verified",
+      "owner": "root"
+    },
+    {
+      "id": "F26-24",
+      "result": "完整Git/交付恢复断点与恢复核验",
+      "status": "final_result_authority_is_durable_checkpoint_json_created_after_this_commit",
+      "owner": "root"
+    },
+    {
+      "id": "F26-25",
+      "result": "最终交接、限制对账、停止于v0.26",
+      "status": "final_handoff_written_stop_after_durable_checkpoint_verifies",
+      "owner": "root"
+    },
+    {
+      "id": "F26-26",
+      "result": "恢复现有测试环境缺失文件并核原RECORD/版本/METADATA",
+      "status": "complete",
+      "owner": "root",
+      "evidence": "docs\\handoff\\2026-11-14-v026-final\\reports\\environment-integrity.json"
+    },
+    {
+      "id": "F26-27",
+      "result": "旧Settings投影兼容预审",
+      "status": "complete_diagnostic_only",
+      "owner": "legacy_compat",
+      "evidence": "7 positive +16 rejection stdlib checks; no pytest claim; no source changes needed"
+    },
+    {
+      "id": "F26-28",
+      "result": "完整源码两相位及joint独立重算",
+      "status": "complete_final_source_and_independent_joint_verified",
+      "owner": "legacy_compat + quality"
+    },
+    {
+      "id": "F26-29",
+      "result": "保留HTML父级排除上下文，拒绝伪division下载候选",
+      "status": "component_verified_integrated",
+      "owner": "parser",
+      "evidence": "24 real failures before fix; 222P after fix; root20ae27e"
+    },
+    {
+      "id": "F26-30",
+      "result": "真实v026 clean archive build wrapper与原owned Job复用",
+      "status": "complete_formal_builder_v2_executed_verified",
+      "owner": "date_sort_final"
+    },
+    {
+      "id": "F26-31",
+      "result": "组件原件及校验映射随Git断点归档",
+      "status": "complete",
+      "owner": "controller_final",
+      "evidence": "component-evidence/index.json SHA965d8d1130b585e9abc8d1aa79f42390883f5001f65eeb1b6a87caabbdffab06; 305 raw originals; 319 archivefiles; historical gaps disclosed"
+    },
+    {
+      "id": "F26-32",
+      "result": "从实际发行清单生成简明中文分发测试说明的外部工具",
+      "status": "complete_actual_notes_generated_and_persisted",
+      "owner": "ui_review"
+    },
+    {
+      "id": "F26-33",
+      "result": "消除11个mixin重复包装并保留真实导航/可见性",
+      "status": "component_verified_integrated",
+      "owner": "mixin_contract_fix"
+    },
+    {
+      "id": "F26-34",
+      "result": "4个更新器回归失败的字节码长路径诊断与短根复测",
+      "status": "original_failed_cases_pass_with_corrected_harness",
+      "owner": "updater_regression"
+    },
+    {
+      "id": "F26-35",
+      "result": "7个下载引擎回归的真实原因分型与短根复测",
+      "status": "original_failed_cases_pass_with_corrected_harness",
+      "owner": "engine_compat"
+    },
+    {
+      "id": "F26-36",
+      "result": "4项旧可见表格场景在新三板块显式进入Downloads",
+      "status": "component_verified_integrated",
+      "owner": "workspace_compat"
+    },
+    {
+      "id": "F26-37",
+      "result": "无scheduler合法宿主的批次恢复回执与模态owner边界",
+      "status": "component_verified_integrated",
+      "owner": "proxy_review"
+    },
+    {
+      "id": "F26-38",
+      "result": "修复真实长用户目录被yt-dlp trim截断导致错位置",
+      "status": "component_verified_integrated",
+      "owner": "engine_compat"
+    },
+    {
+      "id": "F26-39",
+      "result": "原失败all/F/T收集和F6939完整原件及第二轮摘要归档",
+      "status": "complete",
+      "owner": "controller_final",
+      "evidence": "128files88425648B round1 index1e56c60ca0b536d4d4d65ed0c48900dcdebdbcffd3f7279c70c64cfa38af140e; root Gitraw bytechecked"
+    },
+    {
+      "id": "F26-40",
+      "result": "独立参考组合兼容BT保留与invalid磁力后的HTTP恢复",
+      "status": "component_verified_integrated",
+      "owner": "route_pin_diagnosis",
+      "evidence": "originalroute1F -> full related99P; newpureF31; oldasserts50/helpers/router/TAIL unchanged"
+    },
+    {
+      "id": "F26-41",
+      "result": "第二完整F失败/collector全原件及精确源码proof归档",
+      "status": "complete",
+      "owner": "controller_final",
+      "evidence": "107files84269671B index7780ddaabe4435c5ed01974c978198fb143165971e571f8736895e0de73955df; root Gitblob100%verified"
+    },
+    {
+      "id": "F26-42",
+      "result": "修复pytest tempfile缓存归属，独立v5 bootstrap与真实原upgrade流程复证",
+      "status": "complete_v5_protocol_verified_final_complete_phases",
+      "owner": "quality"
+    },
+    {
+      "id": "F26-43",
+      "result": "首用快捷键场景与显式日志导航兼容新三分区",
+      "status": "component_verified_integrated",
+      "owner": "first_use_fix"
+    },
+    {
+      "id": "F26-44",
+      "result": "隐藏浏览器timer/quiet活动与TMPDIR内层profile归属修复",
+      "status": "component_verified_integrated",
+      "owner": "browser_worker_final"
+    },
+    {
+      "id": "F26-45",
+      "result": "资源集成旧进程guard精确接纳新增纯解析helper",
+      "status": "component_verified_integrated",
+      "owner": "controller_final"
+    },
+    {
+      "id": "F26-46",
+      "result": "字幕浮层同对象回归central祖先与下载表可见像素验收",
+      "status": "component_verified_integrated",
+      "owner": "workspace_compat"
+    },
+    {
+      "id": "F26-47",
+      "result": "真实771 collection/F通过/T失败全原件及源码恢复证明归档",
+      "status": "complete",
+      "owner": "updater_regression"
+    },
+    {
+      "id": "F26-48",
+      "result": "fc29真实source通过与build/compiled失败候选375原件随Git归档",
+      "status": "complete",
+      "owner": "final_acceptance_archive"
+    },
+    {
+      "id": "F26-49",
+      "result": "保持隔离守卫并延后冻结浏览器Qt配置登记",
+      "status": "complete_Qt_order_fix_verified_final_source_and_EXEs",
+      "owner": "browser_worker_final"
+    },
+    {
+      "id": "F26-50",
+      "result": "正式build包装器已验证readonly输入的窄路径复核",
+      "status": "complete_formal_v2_readonly_contract_verified_actual_build",
+      "owner": "date_sort_final"
+    },
+    {
+      "id": "F26-51",
+      "result": "原1800Job隔离诊断构建修复后full和lite",
+      "status": "complete_diagnostic_only_preserved_not_used_as_release",
+      "owner": "root + diagnostic_builder"
+    },
+    {
+      "id": "F26-52",
+      "result": "原六编译阶段诊断与相同内容日志按身份核验",
+      "status": "complete_original6_formal_verified_v4_origin_binding",
+      "owner": "compiled_guardian"
+    },
+    {
+      "id": "F26-53",
+      "result": "最终源码/编译/发行/放置证据原件与多origin映射随Git断点归档",
+      "status": "complete_raw_archive_copied_byte_verified",
+      "owner": "final_acceptance_archive",
+      "evidence": {
+        "path": "C:/Users/lvgua/AppData/Local/Temp/og/v026-release-evidence-2460f75-a",
+        "prefix": "docs/handoff/2026-11-14-v026-final/release-evidence-2460f75",
+        "index_sha": "7408cae090c805af6b3fbd1885c1c898b69db8fa2398b4c727f15e4727111abc",
+        "files": 806,
+        "bytes": 131182544
+      }
+    },
+    {
+      "id": "F26-54",
+      "result": "明确最新版桌面alias从已验versionedlink建立并双COM读回",
+      "status": "complete",
+      "owner": "root",
+      "evidence": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v026-latest-shortcut-2460f75-a\\result.json",
+        "bytes": 4157,
+        "sha256": "36080ad237b362be332a6171e334030866be04e0b113728f8eba03e4e713a5d9"
+      }
+    }
+  ],
+  "source_freeze_required_for_formal_validation": true,
+  "real_profile_access": false,
+  "advance_after_v026": false
+}

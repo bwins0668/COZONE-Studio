@@ -1,0 +1,579 @@
+{
+  "schema": 1,
+  "status": "actual_six_real_tail_passed_and_two_unchanged_strict_xpasses_preserved",
+  "at_utc": "2026-11-13T12:50:27.965632+00:00",
+  "worktree": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-independent-red-2202f62",
+  "head": "7513076b7331869079ceff5390103f7a8970df69",
+  "clean": true,
+  "repo_edited": false,
+  "strict_xfail_migrated": false,
+  "old_test_assertions_edited": false,
+  "launcher_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-run-targeted.py",
+  "launcher_sha256": "6e0340d4d851eb00519b4a4f467567f78488483f0e3c199e56707b79c262f1c7",
+  "prior_independent_static_report_sha256": "e9cec505ad56b6643a5faf4efc042c77e9e9837c36b444892f31ea4b5dd0db47",
+  "runs": {
+    "v025-tail-real-fixed-a": {
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v025_tail_runner.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-tail-real-fixed-a\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 600.0,
+        "pid": 37744,
+        "exit_code": 0,
+        "seconds": 2.625,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "interpretation": "six real production-chain regressions passed",
+      "launcher_pid": 37744,
+      "actual_master_pid": 21376,
+      "normal_lifecycle": true,
+      "events": 40,
+      "report_count": 18,
+      "trace_empty": true,
+      "source_files": 709,
+      "dependencies": 17,
+      "source_head": "7513076b7331869079ceff5390103f7a8970df69",
+      "source_and_dependencies_and_head_equal": true,
+      "cases": {
+        "tests/test_v025_tail_runner.py::test_tiktok_real_runner_repeated_same_cut_rests_without_claiming_complete[429]": {
+          "setup": {
+            "outcome": "passed"
+          },
+          "call": {
+            "outcome": "passed"
+          },
+          "teardown": {
+            "outcome": "passed"
+          }
+        },
+        "tests/test_v025_tail_runner.py::test_tiktok_real_runner_repeated_same_cut_rests_without_claiming_complete[bad-list-page]": {
+          "setup": {
+            "outcome": "passed"
+          },
+          "call": {
+            "outcome": "passed"
+          },
+          "teardown": {
+            "outcome": "passed"
+          }
+        },
+        "tests/test_v025_tail_runner.py::test_tiktok_seen_but_date_excluded_cut_records_depth_and_keeps_error[429]": {
+          "setup": {
+            "outcome": "passed"
+          },
+          "call": {
+            "outcome": "passed"
+          },
+          "teardown": {
+            "outcome": "passed"
+          }
+        },
+        "tests/test_v025_tail_runner.py::test_tiktok_seen_but_date_excluded_cut_records_depth_and_keeps_error[bad-list-page]": {
+          "setup": {
+            "outcome": "passed"
+          },
+          "call": {
+            "outcome": "passed"
+          },
+          "teardown": {
+            "outcome": "passed"
+          }
+        },
+        "tests/test_v025_tail_runner.py::test_instagram_real_http_seen_posts_without_files_keep_cut_depth_and_error[date-excluded]": {
+          "setup": {
+            "outcome": "passed"
+          },
+          "call": {
+            "outcome": "passed"
+          },
+          "teardown": {
+            "outcome": "passed"
+          }
+        },
+        "tests/test_v025_tail_runner.py::test_instagram_real_http_seen_posts_without_files_keep_cut_depth_and_error[no-address]": {
+          "setup": {
+            "outcome": "passed"
+          },
+          "call": {
+            "outcome": "passed"
+          },
+          "teardown": {
+            "outcome": "passed"
+          }
+        }
+      },
+      "raw_pins": {
+        "result.json": {
+          "bytes": 562,
+          "sha256": "17a4a2bc152fe10f1ea61676c29486074fa69d4655fa4e27b558646716e4abd5"
+        },
+        "pytest.log": {
+          "bytes": 100,
+          "sha256": "2ca09ea1ee06ecb6bec748ea16f3548126321795ae0c1a17ed5be7794bdafd99"
+        },
+        "source-before.json": {
+          "bytes": 77268,
+          "sha256": "9050fdf45cc9c69bcc5c92aa3ffe1d599ccbdc6204b3b56325f41301b8296210"
+        },
+        "source-after.json": {
+          "bytes": 77268,
+          "sha256": "ac586228b4b3ad0448882f517bd7592f39c413893f8db97d76189fb8702a9502"
+        },
+        "workers\\master-21376.jsonl": {
+          "bytes": 8613,
+          "sha256": "d6f97023eb94b92f61f2e9ebd6c0bfc739af64a2fe3580c92e6aef3d37e77634"
+        },
+        "workers\\master-21376.trace.log": {
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      }
+    },
+    "v025-tail-original-strict-xpass-a": {
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]",
+          "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-tail-original-strict-xpass-a\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 600.0,
+        "pid": 33920,
+        "exit_code": 1,
+        "seconds": 1.3589999999967404,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "interpretation": "both original assertions pass under unchanged strict xfail, intentionally reported as XPASS(strict) failures; not a green suite run",
+      "launcher_pid": 33920,
+      "actual_master_pid": 60296,
+      "normal_lifecycle": true,
+      "events": 16,
+      "report_count": 6,
+      "trace_empty": true,
+      "source_files": 709,
+      "dependencies": 17,
+      "source_head": "7513076b7331869079ceff5390103f7a8970df69",
+      "source_and_dependencies_and_head_equal": true,
+      "cases": {
+        "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]": {
+          "setup": {
+            "outcome": "passed"
+          },
+          "call": {
+            "outcome": "failed",
+            "failure": "[XPASS(strict)] gallery-dl 的列表被限流截断时还不记深度（v0.13 顺延）"
+          },
+          "teardown": {
+            "outcome": "passed"
+          }
+        },
+        "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]": {
+          "setup": {
+            "outcome": "passed"
+          },
+          "call": {
+            "outcome": "failed",
+            "failure": "[XPASS(strict)] 截断前没有带文件的帖子时 Instagram 不写标记（v0.12 起如此）"
+          },
+          "teardown": {
+            "outcome": "passed"
+          }
+        }
+      },
+      "raw_pins": {
+        "result.json": {
+          "bytes": 708,
+          "sha256": "e6756cb2687e0c4886878f8033691eecfaca53104eca23d4b90cf0d26cce9a23"
+        },
+        "pytest.log": {
+          "bytes": 783,
+          "sha256": "d8a9ff51ee3183d31ef7e6aa7dc784064153940c290c2709745ad03ec2a41c99"
+        },
+        "source-before.json": {
+          "bytes": 77268,
+          "sha256": "4804116aa76875216757f91cbfdfc0884d19782b52990ac94ce8163417c408b5"
+        },
+        "source-after.json": {
+          "bytes": 77268,
+          "sha256": "3467c34ff390d85724273e4d6ab04cf3a94d7cabd61c4314311b42f96fa6503c"
+        },
+        "workers\\master-60296.jsonl": {
+          "bytes": 2678,
+          "sha256": "153af95916d98743067c853ba60b848b06303174e56f3bfeffc8475e8e9274a5"
+        },
+        "workers\\master-60296.trace.log": {
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      }
+    }
+  },
+  "next_regression_selectors_discovered_ast_only": {
+    "tests/test_incremental_tiktok.py": {
+      "raw_sha256": "47582b7d02b6ec04ab1c77134a3aac050d4e58a6282ad8b1eddc3ac65c0ed6cb",
+      "top_level_functions": [
+        "test_pending_and_boundary_judge_at_the_next_posts_directory",
+        "test_boundary_with_a_new_file_resets_and_never_stops",
+        "test_first_full_download_requests_every_post_page",
+        "test_full_scan_lists_every_page_but_requests_no_page_of_a_complete_post",
+        "test_nothing_new_needs_one_listing_page_and_no_post_page",
+        "test_new_and_partial_posts_are_requested_and_named_from_the_post_page",
+        "test_streak_completed_by_the_last_entry_of_a_page_fetches_the_next_page",
+        "test_listing_goes_exactly_as_far_as_the_streak_needs",
+        "test_real_download_of_a_new_post_uses_the_post_page_urls",
+        "test_date_range_keeps_the_full_listing_but_skips_post_pages",
+        "test_undecidable_listing_entry_is_requested_quietly",
+        "test_patches_are_removed_after_the_run",
+        "test_incomplete_marker_forces_a_full_listing_without_post_pages",
+        "test_stop_happens_before_the_next_post_is_touched",
+        "test_post_page_403_is_a_failed_file_and_keeps_the_marker_until_given_up",
+        "test_post_failure_with_gallery_dl_status_0_does_not_clear_the_marker",
+        "test_listing_page_that_keeps_failing_marks_the_listing_incomplete",
+        "test_listing_shorter_than_the_video_count_is_capped",
+        "test_a_listing_cut_by_its_limit_or_dates_is_never_judged_by_the_count",
+        "test_users_cookies_txt_is_never_rewritten"
+      ],
+      "selectors": [
+        "tests/test_incremental_tiktok.py::test_pending_and_boundary_judge_at_the_next_posts_directory",
+        "tests/test_incremental_tiktok.py::test_boundary_with_a_new_file_resets_and_never_stops",
+        "tests/test_incremental_tiktok.py::test_first_full_download_requests_every_post_page",
+        "tests/test_incremental_tiktok.py::test_full_scan_lists_every_page_but_requests_no_page_of_a_complete_post",
+        "tests/test_incremental_tiktok.py::test_nothing_new_needs_one_listing_page_and_no_post_page",
+        "tests/test_incremental_tiktok.py::test_new_and_partial_posts_are_requested_and_named_from_the_post_page",
+        "tests/test_incremental_tiktok.py::test_streak_completed_by_the_last_entry_of_a_page_fetches_the_next_page",
+        "tests/test_incremental_tiktok.py::test_listing_goes_exactly_as_far_as_the_streak_needs",
+        "tests/test_incremental_tiktok.py::test_real_download_of_a_new_post_uses_the_post_page_urls",
+        "tests/test_incremental_tiktok.py::test_date_range_keeps_the_full_listing_but_skips_post_pages",
+        "tests/test_incremental_tiktok.py::test_undecidable_listing_entry_is_requested_quietly",
+        "tests/test_incremental_tiktok.py::test_patches_are_removed_after_the_run",
+        "tests/test_incremental_tiktok.py::test_incomplete_marker_forces_a_full_listing_without_post_pages",
+        "tests/test_incremental_tiktok.py::test_stop_happens_before_the_next_post_is_touched",
+        "tests/test_incremental_tiktok.py::test_post_page_403_is_a_failed_file_and_keeps_the_marker_until_given_up",
+        "tests/test_incremental_tiktok.py::test_post_failure_with_gallery_dl_status_0_does_not_clear_the_marker",
+        "tests/test_incremental_tiktok.py::test_listing_page_that_keeps_failing_marks_the_listing_incomplete",
+        "tests/test_incremental_tiktok.py::test_listing_shorter_than_the_video_count_is_capped",
+        "tests/test_incremental_tiktok.py::test_a_listing_cut_by_its_limit_or_dates_is_never_judged_by_the_count",
+        "tests/test_incremental_tiktok.py::test_users_cookies_txt_is_never_rewritten"
+      ],
+      "parameterized_node_count": "not collected or guessed"
+    },
+    "tests/test_gdl_incremental.py": {
+      "raw_sha256": "d18673698caff3ea7cb318578df9b635fe4fe5240a053c0775034d9b6f318f55",
+      "top_level_functions": [
+        "test_disabled_limit_never_stops",
+        "test_one_ten_image_post_is_one_post_not_ten_files",
+        "test_three_fully_existing_posts_stop_at_the_next_post_boundary",
+        "test_count_info_stops_immediately_on_the_last_file",
+        "test_a_new_file_inside_a_post_resets_the_streak",
+        "test_finish_judges_last_post_without_aborting",
+        "test_files_without_post_key_are_each_their_own_post",
+        "test_post_key_fallback_order",
+        "test_run_gallery_dl_configures_per_post_skip"
+      ],
+      "selectors": [
+        "tests/test_gdl_incremental.py::test_disabled_limit_never_stops",
+        "tests/test_gdl_incremental.py::test_one_ten_image_post_is_one_post_not_ten_files",
+        "tests/test_gdl_incremental.py::test_three_fully_existing_posts_stop_at_the_next_post_boundary",
+        "tests/test_gdl_incremental.py::test_count_info_stops_immediately_on_the_last_file",
+        "tests/test_gdl_incremental.py::test_a_new_file_inside_a_post_resets_the_streak",
+        "tests/test_gdl_incremental.py::test_finish_judges_last_post_without_aborting",
+        "tests/test_gdl_incremental.py::test_files_without_post_key_are_each_their_own_post",
+        "tests/test_gdl_incremental.py::test_post_key_fallback_order",
+        "tests/test_gdl_incremental.py::test_run_gallery_dl_configures_per_post_skip"
+      ],
+      "parameterized_node_count": "not collected or guessed"
+    },
+    "tests/test_gdl_media.py": {
+      "raw_sha256": "deb25bfcc9eff054b2f52bcf65393364a92d753e561283261c8626a75622538d",
+      "top_level_functions": [
+        "test_x_tweet_is_downloaded_by_media_downloader_with_gdl_headers",
+        "test_x_engine_single_tweet_via_gallery_dl_path",
+        "test_fallback_urls_rotate_inside_media_downloader",
+        "test_403_for_media_downloader_falls_back_to_gallery_dl_downloader",
+        "test_403_everywhere_is_one_failure",
+        "test_ytdl_urls_and_files_without_extension_stay_with_gallery_dl",
+        "test_speed_limit_reaches_media_downloader",
+        "test_per_post_streak_through_native_path",
+        "test_gallery_dl_own_download_failure_is_not_hidden_by_a_parallel_native_download",
+        "test_a_listing_cut_by_a_rate_limit_cools_the_platform",
+        "test_a_rate_limit_before_any_file_is_the_schedulers",
+        "test_gallery_dl_own_downloader_with_the_network_down_stops_the_task",
+        "test_the_deferred_fallback_with_the_network_down",
+        "test_gallery_dl_own_downloader_on_a_vanished_drive_waits_for_the_drive",
+        "test_tiktok_engine_video_via_native_download",
+        "test_tiktok_photo_post_files_count_as_one_post",
+        "test_native_download_can_be_disabled",
+        "test_http_status_helper",
+        "test_tiktok_size_cap_through_native_path",
+        "test_tiktok_size_cap_dry_run_same_decision",
+        "test_size_cap_in_gallery_dl_fallback_downloader"
+      ],
+      "selectors": [
+        "tests/test_gdl_media.py::test_x_tweet_is_downloaded_by_media_downloader_with_gdl_headers",
+        "tests/test_gdl_media.py::test_x_engine_single_tweet_via_gallery_dl_path",
+        "tests/test_gdl_media.py::test_fallback_urls_rotate_inside_media_downloader",
+        "tests/test_gdl_media.py::test_403_for_media_downloader_falls_back_to_gallery_dl_downloader",
+        "tests/test_gdl_media.py::test_403_everywhere_is_one_failure",
+        "tests/test_gdl_media.py::test_ytdl_urls_and_files_without_extension_stay_with_gallery_dl",
+        "tests/test_gdl_media.py::test_speed_limit_reaches_media_downloader",
+        "tests/test_gdl_media.py::test_per_post_streak_through_native_path",
+        "tests/test_gdl_media.py::test_gallery_dl_own_download_failure_is_not_hidden_by_a_parallel_native_download",
+        "tests/test_gdl_media.py::test_a_listing_cut_by_a_rate_limit_cools_the_platform",
+        "tests/test_gdl_media.py::test_a_rate_limit_before_any_file_is_the_schedulers",
+        "tests/test_gdl_media.py::test_gallery_dl_own_downloader_with_the_network_down_stops_the_task",
+        "tests/test_gdl_media.py::test_the_deferred_fallback_with_the_network_down",
+        "tests/test_gdl_media.py::test_gallery_dl_own_downloader_on_a_vanished_drive_waits_for_the_drive",
+        "tests/test_gdl_media.py::test_tiktok_engine_video_via_native_download",
+        "tests/test_gdl_media.py::test_tiktok_photo_post_files_count_as_one_post",
+        "tests/test_gdl_media.py::test_native_download_can_be_disabled",
+        "tests/test_gdl_media.py::test_http_status_helper",
+        "tests/test_gdl_media.py::test_tiktok_size_cap_through_native_path",
+        "tests/test_gdl_media.py::test_tiktok_size_cap_dry_run_same_decision",
+        "tests/test_gdl_media.py::test_size_cap_in_gallery_dl_fallback_downloader"
+      ],
+      "parameterized_node_count": "not collected or guessed"
+    },
+    "tests/test_gdl_compat.py": {
+      "raw_sha256": "c3609fbe499aa5adcb5c6f7c2bb7a6d367db853de6aeda433540ff78a8d61150",
+      "top_level_functions": [
+        "test_the_table_matches_the_installed_packages",
+        "test_names_are_checked_on_the_job_instance_too",
+        "test_native_download_path_when_every_name_is_there",
+        "test_other_platforms_extractor_names_do_not_matter_at_run_time",
+        "test_a_missing_job_attribute_falls_back_to_gallery_dls_own_download",
+        "test_a_name_missing_in_the_running_gallery_dl_is_found_and_falls_back"
+      ],
+      "selectors": [
+        "tests/test_gdl_compat.py::test_the_table_matches_the_installed_packages",
+        "tests/test_gdl_compat.py::test_names_are_checked_on_the_job_instance_too",
+        "tests/test_gdl_compat.py::test_native_download_path_when_every_name_is_there",
+        "tests/test_gdl_compat.py::test_other_platforms_extractor_names_do_not_matter_at_run_time",
+        "tests/test_gdl_compat.py::test_a_missing_job_attribute_falls_back_to_gallery_dls_own_download",
+        "tests/test_gdl_compat.py::test_a_name_missing_in_the_running_gallery_dl_is_found_and_falls_back"
+      ],
+      "parameterized_node_count": "not collected or guessed"
+    },
+    "tests/test_gdl_visitor.py": {
+      "raw_sha256": "37814e93e51f7c67268b4704fb006fd6fb9c0ed7b61a6b8d85096fb575ef8e38",
+      "top_level_functions": [
+        "test_stored_identity_goes_to_every_session_and_is_kept",
+        "test_fresh_identity_is_saved_and_reused",
+        "test_user_cookies_never_mix_with_a_visitor_identity",
+        "test_identity_that_gets_nothing_but_errors_is_forgotten",
+        "test_switched_off_means_nothing_loaded_or_saved",
+        "test_anonymous_rule_matches_make_session"
+      ],
+      "selectors": [
+        "tests/test_gdl_visitor.py::test_stored_identity_goes_to_every_session_and_is_kept",
+        "tests/test_gdl_visitor.py::test_fresh_identity_is_saved_and_reused",
+        "tests/test_gdl_visitor.py::test_user_cookies_never_mix_with_a_visitor_identity",
+        "tests/test_gdl_visitor.py::test_identity_that_gets_nothing_but_errors_is_forgotten",
+        "tests/test_gdl_visitor.py::test_switched_off_means_nothing_loaded_or_saved",
+        "tests/test_gdl_visitor.py::test_anonymous_rule_matches_make_session"
+      ],
+      "parameterized_node_count": "not collected or guessed"
+    },
+    "tests/test_ig_profile_recovery.py": {
+      "raw_sha256": "8414e37d34ed0e15597969b10e4f3ee4d62a74068521bceb2ceef0f62a7c1416",
+      "top_level_functions": [
+        "test_field_exception_stays_transient_instead_of_claiming_the_doc_id_changed",
+        "test_complete_data_with_a_server_note_elsewhere_is_used",
+        "test_a_field_exception_on_the_listing_itself_still_fails",
+        "test_a_field_exception_that_took_a_post_away_still_fails",
+        "test_a_field_exception_that_took_the_post_away_is_no_gated_post",
+        "test_invalid_doc_ids_still_use_discovery_and_report_the_operation_failure",
+        "test_explicit_rate_limits_keep_bounded_backoff_without_a_doc_or_anonymous_fallback",
+        "test_missing_or_unrelated_connections_are_not_a_completed_empty_profile",
+        "test_a_real_empty_profile_is_still_a_successful_empty_listing",
+        "test_successful_pages_keep_their_nodes_and_pass_the_actual_cursor",
+        "test_a_missing_or_repeated_next_cursor_never_claims_the_profile_ended",
+        "test_profile_field_errors_fail_first_page_or_keep_downloaded_files_and_the_gap"
+      ],
+      "selectors": [
+        "tests/test_ig_profile_recovery.py::test_field_exception_stays_transient_instead_of_claiming_the_doc_id_changed",
+        "tests/test_ig_profile_recovery.py::test_complete_data_with_a_server_note_elsewhere_is_used",
+        "tests/test_ig_profile_recovery.py::test_a_field_exception_on_the_listing_itself_still_fails",
+        "tests/test_ig_profile_recovery.py::test_a_field_exception_that_took_a_post_away_still_fails",
+        "tests/test_ig_profile_recovery.py::test_a_field_exception_that_took_the_post_away_is_no_gated_post",
+        "tests/test_ig_profile_recovery.py::test_invalid_doc_ids_still_use_discovery_and_report_the_operation_failure",
+        "tests/test_ig_profile_recovery.py::test_explicit_rate_limits_keep_bounded_backoff_without_a_doc_or_anonymous_fallback",
+        "tests/test_ig_profile_recovery.py::test_missing_or_unrelated_connections_are_not_a_completed_empty_profile",
+        "tests/test_ig_profile_recovery.py::test_a_real_empty_profile_is_still_a_successful_empty_listing",
+        "tests/test_ig_profile_recovery.py::test_successful_pages_keep_their_nodes_and_pass_the_actual_cursor",
+        "tests/test_ig_profile_recovery.py::test_a_missing_or_repeated_next_cursor_never_claims_the_profile_ended",
+        "tests/test_ig_profile_recovery.py::test_profile_field_errors_fail_first_page_or_keep_downloaded_files_and_the_gap"
+      ],
+      "parameterized_node_count": "not collected or guessed"
+    },
+    "tests/test_v016_g2_instagram.py": {
+      "raw_sha256": "fc8ce14edf4409d2e6b092500176f4defbe5ae163bca01767f1d622ade3d1622",
+      "top_level_functions": [
+        "test_a_challenged_account_stops_at_once_and_goes_on_after_the_verification",
+        "test_a_soft_block_in_the_reels_section_cools_instagram_down_at_once",
+        "test_a_logged_in_profile_with_nothing_says_so_without_an_anonymous_request",
+        "test_an_anonymous_profile_refused_on_the_first_page_is_anon_refused"
+      ],
+      "selectors": [
+        "tests/test_v016_g2_instagram.py::test_a_challenged_account_stops_at_once_and_goes_on_after_the_verification",
+        "tests/test_v016_g2_instagram.py::test_a_soft_block_in_the_reels_section_cools_instagram_down_at_once",
+        "tests/test_v016_g2_instagram.py::test_a_logged_in_profile_with_nothing_says_so_without_an_anonymous_request",
+        "tests/test_v016_g2_instagram.py::test_an_anonymous_profile_refused_on_the_first_page_is_anon_refused"
+      ],
+      "parameterized_node_count": "not collected or guessed"
+    },
+    "tests/test_v018_g2_instagram_safety.py": {
+      "raw_sha256": "09a4e032d94c6c8d2ab6879e897fae2565232e825315ee0267ae858211299442",
+      "top_level_functions": [
+        "test_real_gallery_dl_stops_at_the_first_refused_api_answer",
+        "test_refusal_reaches_scheduler_cooldown_or_verification_hold",
+        "test_known_dead_login_fallback_receives_no_cookie_and_does_not_mutate_original",
+        "test_fallback_protection_reason_wins_over_expired_cookie",
+        "test_instagram_uses_at_least_its_native_jitter_and_respects_a_higher_throttle",
+        "test_ig_client_with_a_login_never_retries_a_refusal",
+        "test_successful_api_media_text_is_not_a_refusal",
+        "test_api_rate_limit_after_saving_a_file_is_not_hidden_as_a_success"
+      ],
+      "selectors": [
+        "tests/test_v018_g2_instagram_safety.py::test_real_gallery_dl_stops_at_the_first_refused_api_answer",
+        "tests/test_v018_g2_instagram_safety.py::test_refusal_reaches_scheduler_cooldown_or_verification_hold",
+        "tests/test_v018_g2_instagram_safety.py::test_known_dead_login_fallback_receives_no_cookie_and_does_not_mutate_original",
+        "tests/test_v018_g2_instagram_safety.py::test_fallback_protection_reason_wins_over_expired_cookie",
+        "tests/test_v018_g2_instagram_safety.py::test_instagram_uses_at_least_its_native_jitter_and_respects_a_higher_throttle",
+        "tests/test_v018_g2_instagram_safety.py::test_ig_client_with_a_login_never_retries_a_refusal",
+        "tests/test_v018_g2_instagram_safety.py::test_successful_api_media_text_is_not_a_refusal",
+        "tests/test_v018_g2_instagram_safety.py::test_api_rate_limit_after_saving_a_file_is_not_hidden_as_a_success"
+      ],
+      "parameterized_node_count": "not collected or guessed"
+    },
+    "tests/test_marker_ranges.py": {
+      "raw_sha256": "9311a6e00fe01ffde87ebea00e4e72a2726cd45476d1d078f7a38d1f409c32c7",
+      "top_level_functions": [
+        "test_range_covers_is_a_newest_first_prefix",
+        "test_a_limited_run_scans_its_range_once_and_the_marker_waits_for_a_run_without_limits",
+        "test_an_interrupted_limited_run_records_no_range",
+        "test_a_limited_subscription_after_a_cut_short_run_scans_its_range_once",
+        "test_a_cut_short_dated_run_is_closed_by_the_next_run_with_that_range",
+        "test_limited_weibo_updates_after_a_cut_short_run_need_no_statuses_show",
+        "test_a_limit_the_tiktok_profile_never_reaches_is_a_complete_listing",
+        "test_a_limited_anonymous_run_on_a_capped_folder_records_its_failed_file",
+        "test_cut_short_and_allowed_markers_on_a_capped_folder_force_the_anonymous_run",
+        "test_a_logged_in_run_names_the_real_reason_of_a_cut_short_marker_on_a_capped_folder",
+        "test_allow_on_a_failed_marker_keeps_its_files_and_a_limited_run_keeps_the_intent",
+        "test_cut_short_on_a_given_up_marker_keeps_the_give_up_count",
+        "test_a_marker_written_while_a_task_runs_survives_that_task"
+      ],
+      "selectors": [
+        "tests/test_marker_ranges.py::test_range_covers_is_a_newest_first_prefix",
+        "tests/test_marker_ranges.py::test_a_limited_run_scans_its_range_once_and_the_marker_waits_for_a_run_without_limits",
+        "tests/test_marker_ranges.py::test_an_interrupted_limited_run_records_no_range",
+        "tests/test_marker_ranges.py::test_a_limited_subscription_after_a_cut_short_run_scans_its_range_once",
+        "tests/test_marker_ranges.py::test_a_cut_short_dated_run_is_closed_by_the_next_run_with_that_range",
+        "tests/test_marker_ranges.py::test_limited_weibo_updates_after_a_cut_short_run_need_no_statuses_show",
+        "tests/test_marker_ranges.py::test_a_limit_the_tiktok_profile_never_reaches_is_a_complete_listing",
+        "tests/test_marker_ranges.py::test_a_limited_anonymous_run_on_a_capped_folder_records_its_failed_file",
+        "tests/test_marker_ranges.py::test_cut_short_and_allowed_markers_on_a_capped_folder_force_the_anonymous_run",
+        "tests/test_marker_ranges.py::test_a_logged_in_run_names_the_real_reason_of_a_cut_short_marker_on_a_capped_folder",
+        "tests/test_marker_ranges.py::test_allow_on_a_failed_marker_keeps_its_files_and_a_limited_run_keeps_the_intent",
+        "tests/test_marker_ranges.py::test_cut_short_on_a_given_up_marker_keeps_the_give_up_count",
+        "tests/test_marker_ranges.py::test_a_marker_written_while_a_task_runs_survives_that_task"
+      ],
+      "parameterized_node_count": "not collected or guessed"
+    },
+    "tests/test_marker_model.py": {
+      "raw_sha256": "23825ff0af14818982ed5ec87a422b33e92802f41b38675bf53f1c795b92f099",
+      "top_level_functions": [
+        "test_regression_examples",
+        "test_known_open_cases",
+        "test_the_gate_cases_have_no_instagram_wall",
+        "test_ig_walls_were_tail_violations_at_v012",
+        "test_finish_listing_waits_for_the_downloads_still_running",
+        "test_a_post_that_fails_to_parse_does_not_hide_a_running_download",
+        "test_a_limited_run_never_revives_given_up_files",
+        "test_a_limited_run_that_gives_up_what_it_retried_says_so",
+        "test_dy_update_stopped_before_the_cap_keeps_the_logged_in_ranges",
+        "test_gallery_dl_files_that_all_failed_keep_the_marker",
+        "test_tiktok_dated_run_that_ended_before_its_range_reports_the_cap",
+        "test_new_works_on_top_are_no_progress",
+        "test_retries_of_one_update_are_one_round_then_a_full_scan_every_seven_days",
+        "test_getting_deeper_starts_over",
+        "test_a_fetched_failed_post_on_top_is_no_progress",
+        "test_depth_zero_and_cuts_without_depth_never_count",
+        "test_cut_short_markers_force_the_next_scan_but_count_and_reset_nothing",
+        "test_an_incremental_run_cut_above_the_recorded_depth_forces_the_next_run",
+        "test_an_update_cut_where_the_full_scans_are_keeps_the_rest",
+        "test_new_works_between_updates_keep_a_resting_marker",
+        "test_a_work_whose_files_failed_before_is_no_new_work_on_top",
+        "test_an_incremental_run_keeps_a_gaveup_marker",
+        "test_failures_of_a_cut_run_stay_on_record",
+        "test_round_fields_survive_a_marker_rewrite_and_a_set_back_clock",
+        "test_listing_interrupted_raises_this_machines_problems_without_a_marker",
+        "test_guard_raises_this_machines_problems",
+        "test_random_sequences"
+      ],
+      "selectors": [
+        "tests/test_marker_model.py::test_regression_examples",
+        "tests/test_marker_model.py::test_the_gate_cases_have_no_instagram_wall",
+        "tests/test_marker_model.py::test_ig_walls_were_tail_violations_at_v012",
+        "tests/test_marker_model.py::test_finish_listing_waits_for_the_downloads_still_running",
+        "tests/test_marker_model.py::test_a_post_that_fails_to_parse_does_not_hide_a_running_download",
+        "tests/test_marker_model.py::test_a_limited_run_never_revives_given_up_files",
+        "tests/test_marker_model.py::test_a_limited_run_that_gives_up_what_it_retried_says_so",
+        "tests/test_marker_model.py::test_dy_update_stopped_before_the_cap_keeps_the_logged_in_ranges",
+        "tests/test_marker_model.py::test_gallery_dl_files_that_all_failed_keep_the_marker",
+        "tests/test_marker_model.py::test_tiktok_dated_run_that_ended_before_its_range_reports_the_cap",
+        "tests/test_marker_model.py::test_new_works_on_top_are_no_progress",
+        "tests/test_marker_model.py::test_retries_of_one_update_are_one_round_then_a_full_scan_every_seven_days",
+        "tests/test_marker_model.py::test_getting_deeper_starts_over",
+        "tests/test_marker_model.py::test_a_fetched_failed_post_on_top_is_no_progress",
+        "tests/test_marker_model.py::test_depth_zero_and_cuts_without_depth_never_count",
+        "tests/test_marker_model.py::test_cut_short_markers_force_the_next_scan_but_count_and_reset_nothing",
+        "tests/test_marker_model.py::test_an_incremental_run_cut_above_the_recorded_depth_forces_the_next_run",
+        "tests/test_marker_model.py::test_an_update_cut_where_the_full_scans_are_keeps_the_rest",
+        "tests/test_marker_model.py::test_new_works_between_updates_keep_a_resting_marker",
+        "tests/test_marker_model.py::test_a_work_whose_files_failed_before_is_no_new_work_on_top",
+        "tests/test_marker_model.py::test_an_incremental_run_keeps_a_gaveup_marker",
+        "tests/test_marker_model.py::test_failures_of_a_cut_run_stay_on_record",
+        "tests/test_marker_model.py::test_round_fields_survive_a_marker_rewrite_and_a_set_back_clock",
+        "tests/test_marker_model.py::test_listing_interrupted_raises_this_machines_problems_without_a_marker",
+        "tests/test_marker_model.py::test_guard_raises_this_machines_problems",
+        "tests/test_marker_model.py::test_random_sequences"
+      ],
+      "parameterized_node_count": "not collected or guessed"
+    }
+  },
+  "limits": [
+    "No third regression run started; old TT/IG/marker suites remain execution-pending.",
+    "Strict XPASS run intentionally exits 1; preserve raw evidence before any Root-authorized KNOWN migration.",
+    "709/17 source records are the actual frozen worktree inputs; raw files are bound above.",
+    "Correctness fixtures control module-local clocks/sleeps; these results make no real-throughput or real-platform claim.",
+    "Original runner records Popen PID and wait result but not an explicit closed-handle receipt; this review does not invent one."
+  ]
+}

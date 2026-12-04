@@ -1,0 +1,138 @@
+{
+ "_meta": {
+  "source": "https://x.com/i/status/2116256206922616862",
+  "recorded": "2026-11-01",
+  "note": "gallery-dl DataJob messages, scrubbed (record_gdl.py)"
+ },
+ "data": [
+  {
+   "type": "Directory",
+   "kwdict": {
+    "tweet_id": 2116256206922616862,
+    "retweet_id": 0,
+    "quote_id": 0,
+    "quoted_id": 0,
+    "reply_id": 0,
+    "conversation_id": 2116256206922616862,
+    "source_id": 0,
+    "date": {
+     "__datetime__": "2026-10-30T19:49:32"
+    },
+    "author": {
+     "id": 11348282,
+     "name": "NASA",
+     "nick": "NASA",
+     "date": {
+      "__datetime__": "2007-12-19T20:20:32"
+     },
+     "profile_banner": "https://pbs.twimg.com/profile_banners/11348282/1788992290",
+     "favourites_count": 17056,
+     "followers_count": 92296090,
+     "friends_count": 115,
+     "listed_count": 96852,
+     "media_count": 28221,
+     "statuses_count": 74481,
+     "verified": false,
+     "protected": false,
+     "profile_image": "https://pbs.twimg.com/profile_images/1321163587679784960/0ZxKlEKB.jpg",
+     "url": "http://www.nasa.gov/"
+    },
+    "user": {
+     "id": 11348282,
+     "name": "NASA",
+     "nick": "NASA",
+     "date": {
+      "__datetime__": "2007-12-19T20:20:32"
+     },
+     "profile_banner": "https://pbs.twimg.com/profile_banners/11348282/1788992290",
+     "favourites_count": 17056,
+     "followers_count": 92296090,
+     "friends_count": 115,
+     "listed_count": 96852,
+     "media_count": 28221,
+     "statuses_count": 74481,
+     "verified": false,
+     "protected": false,
+     "profile_image": "https://pbs.twimg.com/profile_images/1321163587679784960/0ZxKlEKB.jpg",
+     "url": "http://www.nasa.gov/"
+    },
+    "lang": "en",
+    "source": "",
+    "sensitive": false,
+    "sensitive_flags": [],
+    "content": "After more than a year on a simulated Mars mission that will help us better prepare for future long-duration stays on the Moon and Mars, four crew members will \"return\" to Earth. Watch the crew exit live: https://www.youtube.com/live/2MONMgAmXNU",
+    "count": 1,
+    "category": "twitter",
+    "subcategory": "tweet"
+   }
+  },
+  {
+   "type": "Url",
+   "url": "https://pbs.twimg.com/media/HV5zzgvXYAAqPJW?format=jpg&name=orig",
+   "kwdict": {
+    "filename": "HV5zzgvXYAAqPJW",
+    "extension": "jpg",
+    "type": "photo",
+    "width": 2000,
+    "height": 1240,
+    "sensitive_flags": [],
+    "source_id": 0,
+    "tweet_id": 2116256206922616862,
+    "retweet_id": 0,
+    "quote_id": 0,
+    "quoted_id": 0,
+    "reply_id": 0,
+    "conversation_id": 2116256206922616862,
+    "date": {
+     "__datetime__": "2026-10-30T19:49:32"
+    },
+    "author": {
+     "id": 11348282,
+     "name": "NASA",
+     "nick": "NASA",
+     "date": {
+      "__datetime__": "2007-12-19T20:20:32"
+     },
+     "profile_banner": "https://pbs.twimg.com/profile_banners/11348282/1788992290",
+     "favourites_count": 17056,
+     "followers_count": 92296090,
+     "friends_count": 115,
+     "listed_count": 96852,
+     "media_count": 28221,
+     "statuses_count": 74481,
+     "verified": false,
+     "protected": false,
+     "profile_image": "https://pbs.twimg.com/profile_images/1321163587679784960/0ZxKlEKB.jpg",
+     "url": "http://www.nasa.gov/"
+    },
+    "user": {
+     "id": 11348282,
+     "name": "NASA",
+     "nick": "NASA",
+     "date": {
+      "__datetime__": "2007-12-19T20:20:32"
+     },
+     "profile_banner": "https://pbs.twimg.com/profile_banners/11348282/1788992290",
+     "favourites_count": 17056,
+     "followers_count": 92296090,
+     "friends_count": 115,
+     "listed_count": 96852,
+     "media_count": 28221,
+     "statuses_count": 74481,
+     "verified": false,
+     "protected": false,
+     "profile_image": "https://pbs.twimg.com/profile_images/1321163587679784960/0ZxKlEKB.jpg",
+     "url": "http://www.nasa.gov/"
+    },
+    "lang": "en",
+    "source": "",
+    "sensitive": false,
+    "content": "After more than a year on a simulated Mars mission that will help us better prepare for future long-duration stays on the Moon and Mars, four crew members will \"return\" to Earth. Watch the crew exit live: https://www.youtube.com/live/2MONMgAmXNU",
+    "count": 1,
+    "category": "twitter",
+    "subcategory": "tweet",
+    "num": 1
+   }
+  }
+ ]
+}

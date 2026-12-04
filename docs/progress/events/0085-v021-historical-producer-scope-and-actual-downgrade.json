@@ -1,0 +1,23 @@
+{
+  "id": "0085-v021-historical-producer-scope-and-actual-downgrade",
+  "title": "0.21串行A完整留证，历史producer严格投影及实际新旧新降级验证通过",
+  "at": "2026-11-13T06:09:11.263098+00:00",
+  "status": "v021_legacy_producer_targeted_passed_candidate_e_full_gates_pending",
+  "summary": "串行A完整419P/2F/1skip，970.17秒，两条历史回退因当前producer混入新可选历史字段。仅历史Flow实例snapshot加严格v014/v016格式投影，旧9测试/340断言AST全保；原两模块9P，规则与实际下载回退链37P，实际JSON类型追加1P。尚待新候选完整门禁，功能D不作为改变后最终通过。",
+  "changes": [
+    "投影只发生在两个历史Flow创建的Scheduler实例，验证整个raw和每个历史的唯一键、严格类型、32条/8KiB及精确codec roundtrip后，只剥离result_history，其余core/URL/options/未知字段值类型原样。原raw/投影按序号xb+fsync落盘，manifest最后写含SHA；不改生产持久化、共享World、旧reader或原oracle。",
+    "实际v021→Git64574b0真v013GUI→v021链完全不使用投影：实际Pinterest两文件下载及有界历史、旧GUI读写、任务核心JSON及类型保留、历史被丢弃、两文件SHA不变、新GUI恢复显示记录不可用且不启动检查/定位/重下。仅一个DONE任务和两文件样本，不能外推所有状态/旧版。",
+    "README开发说明改为后台资源管理器在上级选原项；如实披露旧版保存可能丢结果历史，不能据此断言下载文件丢失。独立安全代理只读AST/隔离审查，root统一实际测试。"
+  ],
+  "validation": [
+    "串行A 422项419P/2F/1skip/6622deselected/4warnings/970.17秒，外层970.625，exit1未超时，正常finish/unconfigure/全部阶段、空trace、640文件/依赖/HEAD不变；严格audit在evidence/v021-timing-a-audit.json。",
+    "首次规则28+实际rollback1共29P/3.41秒；两个历史升级回退完整模块9P/90.01秒；规则与全部.21真实E2E37P/14.02秒；独立审查指出普通dict相等不证明类型后，新case补严格JSON拼写比较，1P/3.28秒。每轮完整三阶段/空trace/源HEAD依赖稳定，Ruff通过。",
+    "原v014四test/185assert与v016五test/155assert逐一AST相等；实际producer捕获35份raw/legacy对照、119个移除历史行，全部原字节SHA/每个其他JSON值类型核验，见evidence/v021-legacy-producer-and-real-rollback.json。",
+    "外部发布生成器只修根交接文件白名单，SHA现98d6023696430fb262c9e08f283bf2ce2ea2b3ce24dd15b32ef3b77b33084e23，仍未运行。原7044/640硬值须等新实际收集更新，不能拿预测当门禁。"
+  ],
+  "remaining": [
+    "保存干净候选E，重新实际收集新节点/阶段与精确四项迁移，完整功能E及同源串行B；任何失败仍完整留证/实修，不复用旧map通过。",
+    "随后严格联合证据、doc-only发布、独立源码归档/full-lite构建/native/17冻结/10volume/28metadata/42reveal/ZIP交付。两TAIL、细小舍入与既有吞吐/冷表格/百轮趋势开放项保留。",
+    "0.22订阅harness已只读定位真实store/worker/写失败/三入口候选，未实施；先0.21交付再继续0.30。仍不碰真实用户数据/账号/平台/旧安装，不安装依赖或推送。"
+  ]
+}

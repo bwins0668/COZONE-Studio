@@ -1,0 +1,44 @@
+{
+  "status": "old_entire_module_ast_preserved_except_declared_parallel_observation_producer",
+  "old_release": "2eed80ab836f8dcd23c479a101efe2f67f95e05a",
+  "old_sha256": "6a6971a32387397a3e907f9107b754a9e994676cfeb631aeefd0ebf61f873915",
+  "current_sha256": "e96358bf855570e54c58a6287fa05ac7a165ac6faa8d62347b406e5f0e70e2e6",
+  "normalized_call_sites": 1,
+  "baseline_case": {
+    "status": "archived_v019_observation_not_v020_gate",
+    "source": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-clean-2eed80a-a\\src",
+    "release": "2eed80ab836f8dcd23c479a101efe2f67f95e05a",
+    "pid": 24484,
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-B",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests/test_v016_e2e_safety.py::test_a5_my_platforms_in_every_list_and_the_daily_probe_never_instagram",
+      "-q",
+      "-n0",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-v019-probe-order-baseline-01\\workers",
+      "--og-case-timeout=180"
+    ],
+    "deadline": 90,
+    "exit": 0,
+    "seconds": 3.062999999994645,
+    "files": 1048,
+    "source_unchanged": true,
+    "test_git_blob_sha256": "6a6971a32387397a3e907f9107b754a9e994676cfeb631aeefd0ebf61f873915"
+  },
+  "negative_scope_cases": [
+    "tests/test_v020_probe_observation.py::test_probe_scope_observation_normalizes_only_order_without_hiding_extra_duplicate_or_missing_calls[calls0-True]",
+    "tests/test_v020_probe_observation.py::test_probe_scope_observation_normalizes_only_order_without_hiding_extra_duplicate_or_missing_calls[calls1-True]",
+    "tests/test_v020_probe_observation.py::test_probe_scope_observation_normalizes_only_order_without_hiding_extra_duplicate_or_missing_calls[calls2-False]",
+    "tests/test_v020_probe_observation.py::test_probe_scope_observation_normalizes_only_order_without_hiding_extra_duplicate_or_missing_calls[calls3-False]",
+    "tests/test_v020_probe_observation.py::test_probe_scope_observation_normalizes_only_order_without_hiding_extra_duplicate_or_missing_calls[calls4-False]"
+  ],
+  "meaning": "Keep every invocation and canonicalize only display order under a test lock. Original exact equality, platform count, duplicate and Instagram exclusions remain.",
+  "limit": "Archived v0.19 actual baseline passed once; this is not evidence that v0.19 failed."
+}

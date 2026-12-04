@@ -1,0 +1,1255 @@
+{
+  "schema": 1,
+  "status": "independently_verified_source_settings_lifetime_control_red_bound_green",
+  "at_utc": "2026-11-13T12:59:30.554283+00:00",
+  "tools_sha256": {
+    "v024-settings-lifetime-probe-v2.py": "1c0a9723ed3480fcde4f2bb236c04f44a9003eb93018ef88610389b6c2b16a63",
+    "v024-settings-lifetime-launcher-v2.py": "cf895c4fce39446e62145875d2dd4fce5384c67659436d16faa54453b6c719e7",
+    "v024-settings-lifetime-probe.py": "30ed615da846f35e12d3ac5184b31df286c9e93bdc30c1d08ca56d91df7b5c8c",
+    "v024-settings-lifetime-launcher.py": "6f75825baa6fd9896c0b0dfe8c4f4bdec8422b432473334a56ea0b77da64fd7a"
+  },
+  "tool_AST_guards": {
+    "probe_full_AST_equal_after_removing_only_parent_pid": true,
+    "parent_pid_field_additions": 1,
+    "launcher_nonmain_helpers_AST_equal": [
+      "require",
+      "sha",
+      "save",
+      "map_sha",
+      "snapshot",
+      "profile_env",
+      "close_handle",
+      "owned",
+      "git"
+    ],
+    "child_oracles_guards_setup_theme_cleanup_unchanged": true,
+    "launcher_v2_changes": "child-v2 filename, lineage metadata/positive PID guards, exact command/source/output/profile guards; old raw evidence not relabeled"
+  },
+  "runs": {
+    "v024-settings-lifetime-control-b": {
+      "result_sha256": "d7816dffd7ace9f77369452e5e5e6628dc850889366ae9b53a374cb8dd85c87b",
+      "child_result_sha256": "6a540b66c1e738681b1fab9155ee2aabc0b15414d87c2f9f548ee79189b8b171",
+      "child_observations_sha256": "c11953c54684d6d709b8c45fc2fa9d0538dafc0de6d2bad45630eca8b391a467",
+      "source": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-settings-gc-control-2202f62",
+      "head": "2202f62bc626e110f522f2b20ea7cc2817381540",
+      "exit": 1,
+      "launcher_pid": 24968,
+      "qt_child_pid": 25868,
+      "actual_parent_pid": 24968,
+      "native_handle_scope": "original venv Popen launcher only; no actual Qt child native handle was opened",
+      "process_receipts": [
+        {
+          "file": "child-run.process.json",
+          "sha256": "b8a9e9f3e795dd509bc51d69313290eb5d0846c1dca50dae0fc31949f36cc044",
+          "pid": 24968,
+          "exit": 1,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-01.process.json",
+          "sha256": "0341f89cba7e59f4d7652eeb7bfb3c3d878019619606479ad24ddd4b5b0bee6c",
+          "pid": 24088,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-02.process.json",
+          "sha256": "3908799a5313952e7eeb3111c5cefbcef789323977f60e7ccee468003af35d5c",
+          "pid": 63920,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-03.process.json",
+          "sha256": "6074a390d5965d4823c4bad8519397f57bd95be420288836f03f8dbe4665339c",
+          "pid": 47088,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-04.process.json",
+          "sha256": "52d6a54eb783f13839fad59c2ff93fce9399ccf405fe8dcaeb97ca1a3db334da",
+          "pid": 27944,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-05.process.json",
+          "sha256": "fd6ff63e3d8b0cc00e9d2e104e619237f22f8f0ccfa826d4f285d7d30e5b21b8",
+          "pid": 46796,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-06.process.json",
+          "sha256": "7267501d86ddf26f34bb1485bcbadf9048937394acb7610f77b3b0f536a5a9dc",
+          "pid": 63192,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-07.process.json",
+          "sha256": "f23ebbd6d76d8eaaad4731270775742a2c9f4e4c1c3eea989cf9764da1c8bf72",
+          "pid": 9160,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-08.process.json",
+          "sha256": "0c84649f62fa2ca739570709f4cc684009a2171b569e2fb3e12950e5646a727d",
+          "pid": 5812,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-09.process.json",
+          "sha256": "627dfcfc1600ea50e22e28076a3ace15e3dc939493afc8ef42c5d08a67247164",
+          "pid": 52664,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-10.process.json",
+          "sha256": "ad04e7358b5f0797ea1481ad4b7afab48d2f0abef6fc8cbc05980f2cb13aefc1",
+          "pid": 61516,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        }
+      ],
+      "raw_files_rehashed": 42,
+      "all_raw_pins_match": true,
+      "707_source_files_rehashed": true,
+      "17_dependency_versions_verified": true,
+      "five_rounds": [
+        {
+          "round": 1,
+          "close_returned": true,
+          "finished_before_release": [
+            0
+          ],
+          "visible_after_close": false,
+          "after_settle": {
+            "label": "settled",
+            "widgets": 1023,
+            "top_level_widgets": 54,
+            "owned_widgets_alive": 1023,
+            "owned_settings_alive": 1,
+            "weakrefs": [
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              }
+            ]
+          }
+        },
+        {
+          "round": 2,
+          "close_returned": true,
+          "finished_before_release": [
+            0
+          ],
+          "visible_after_close": false,
+          "after_settle": {
+            "label": "settled",
+            "widgets": 2046,
+            "top_level_widgets": 108,
+            "owned_widgets_alive": 2046,
+            "owned_settings_alive": 2,
+            "weakrefs": [
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              },
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              }
+            ]
+          }
+        },
+        {
+          "round": 3,
+          "close_returned": true,
+          "finished_before_release": [
+            0
+          ],
+          "visible_after_close": false,
+          "after_settle": {
+            "label": "settled",
+            "widgets": 3069,
+            "top_level_widgets": 162,
+            "owned_widgets_alive": 3069,
+            "owned_settings_alive": 3,
+            "weakrefs": [
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              },
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              },
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              }
+            ]
+          }
+        },
+        {
+          "round": 4,
+          "close_returned": true,
+          "finished_before_release": [
+            0
+          ],
+          "visible_after_close": false,
+          "after_settle": {
+            "label": "settled",
+            "widgets": 4092,
+            "top_level_widgets": 216,
+            "owned_widgets_alive": 4092,
+            "owned_settings_alive": 4,
+            "weakrefs": [
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              },
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              },
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              },
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              }
+            ]
+          }
+        },
+        {
+          "round": 5,
+          "close_returned": true,
+          "finished_before_release": [
+            0
+          ],
+          "visible_after_close": false,
+          "after_settle": {
+            "label": "settled",
+            "widgets": 5115,
+            "top_level_widgets": 270,
+            "owned_widgets_alive": 5115,
+            "owned_settings_alive": 5,
+            "weakrefs": [
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              },
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              },
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              },
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              },
+              {
+                "wrapper_alive": true,
+                "native_valid": true
+              }
+            ]
+          }
+        }
+      ],
+      "before_explicit_cleanup": {
+        "label": "before_explicit_cleanup",
+        "widgets": 5115,
+        "top_level_widgets": 270,
+        "owned_widgets_alive": 5115,
+        "owned_settings_alive": 5,
+        "weakrefs": [
+          {
+            "wrapper_alive": true,
+            "native_valid": true
+          },
+          {
+            "wrapper_alive": true,
+            "native_valid": true
+          },
+          {
+            "wrapper_alive": true,
+            "native_valid": true
+          },
+          {
+            "wrapper_alive": true,
+            "native_valid": true
+          },
+          {
+            "wrapper_alive": true,
+            "native_valid": true
+          }
+        ]
+      },
+      "after_explicit_cleanup": {
+        "label": "after_explicit_cleanup",
+        "widgets": 0,
+        "top_level_widgets": 0,
+        "owned_widgets_alive": 0,
+        "owned_settings_alive": 0,
+        "weakrefs": [
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          },
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          },
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          },
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          },
+          {
+            "wrapper_alive": true,
+            "native_valid": false
+          }
+        ]
+      },
+      "guards_empty": true,
+      "errors_empty": true,
+      "bootstrap_called": false,
+      "profile_redirected": true,
+      "theme_wall_seconds_observations_only": [
+        [
+          "baseline",
+          "dark",
+          0.004465300007723272
+        ],
+        [
+          "baseline",
+          "light",
+          0.0038827000244054943
+        ],
+        [
+          "round_1",
+          "dark",
+          0.32516909998958
+        ],
+        [
+          "round_1",
+          "light",
+          0.3119261999963783
+        ],
+        [
+          "round_2",
+          "dark",
+          0.6624243000114802
+        ],
+        [
+          "round_2",
+          "light",
+          0.7226463000115473
+        ],
+        [
+          "round_3",
+          "dark",
+          1.1710886000073515
+        ],
+        [
+          "round_3",
+          "light",
+          1.1697882000007667
+        ],
+        [
+          "round_4",
+          "dark",
+          1.5105383999762125
+        ],
+        [
+          "round_4",
+          "light",
+          1.652587200020207
+        ],
+        [
+          "round_5",
+          "dark",
+          1.9657726000004914
+        ],
+        [
+          "round_5",
+          "light",
+          2.119143099989742
+        ]
+      ],
+      "eol_only_differences": {
+        "examples/public_engine_kit/fixtures/one_pixel.png.b64": {
+          "control_sha256": "9ee1b8c824556600d28c8a581223679c5dac7b5171f618aecb3b64e194a17df0",
+          "reference_sha256": "1e626c8a04002cd5ac1e4ca80deb79da565407b2ccaf6ceff031dde995abac14",
+          "lf_sha256": "9ee1b8c824556600d28c8a581223679c5dac7b5171f618aecb3b64e194a17df0"
+        },
+        "requirements.txt": {
+          "control_sha256": "c7931ce87c5d20ab918aa344cefd5f7a0eeb2bee541df4c6d7b246729dbc6c52",
+          "reference_sha256": "3277b0f6ed4569340a10ccc29f51709d51d5fb55a76e76c82c0a213b5f7bdf12",
+          "lf_sha256": "c7931ce87c5d20ab918aa344cefd5f7a0eeb2bee541df4c6d7b246729dbc6c52"
+        },
+        "tests/fixtures/bilibili/card.json": {
+          "control_sha256": "c2e36872a02f952ad3e80f68f99ecb14dc69c904d514f52717c387cbc989d50c",
+          "reference_sha256": "c239c75f7b58140bcd04e156e76486a2c3691cf3b31b436fe0dd4d664b4048e5",
+          "lf_sha256": "c2e36872a02f952ad3e80f68f99ecb14dc69c904d514f52717c387cbc989d50c"
+        },
+        "tests/fixtures/bilibili/gen_web_ticket.json": {
+          "control_sha256": "28b8d7be70fc326876dc16234e7decf25ca9880a931f7d439bb93c0048edf529",
+          "reference_sha256": "77baab71c66a6b37328b3db9af28c9db062e19be5ef87eaf0eba5f9bf2c04ff4",
+          "lf_sha256": "28b8d7be70fc326876dc16234e7decf25ca9880a931f7d439bb93c0048edf529"
+        },
+        "tests/fixtures/bilibili/medialist_page1.json": {
+          "control_sha256": "f4d2c6be7f13ee296c53223ac15a58a78cac8e8ddca3725012a59d7cfe9af717",
+          "reference_sha256": "303d038d8adda1ddcaba822d591d56a964cfb59afe40754d2d5a497350566e6b",
+          "lf_sha256": "f4d2c6be7f13ee296c53223ac15a58a78cac8e8ddca3725012a59d7cfe9af717"
+        },
+        "tests/fixtures/bilibili/opus_detail.json": {
+          "control_sha256": "60b5ecf5f2d7562547e13758b1cde9f09e735b279fda34ce546ca489edb1b5ef",
+          "reference_sha256": "21cb030970cb953d2bfd4d5ed597be251a9812fd8f96956f87d8f6f04769ded6",
+          "lf_sha256": "60b5ecf5f2d7562547e13758b1cde9f09e735b279fda34ce546ca489edb1b5ef"
+        },
+        "tests/fixtures/bilibili/opus_feed_page1.json": {
+          "control_sha256": "67301e4207487b467ac438cbbeddd110d89787a4516a94c6789ba126e96cd430",
+          "reference_sha256": "0a6155803428ce838caa267b3137ce85da707ff8f68a2454b44c071d3bb31169",
+          "lf_sha256": "67301e4207487b467ac438cbbeddd110d89787a4516a94c6789ba126e96cd430"
+        },
+        "tests/fixtures/bilibili/opus_page_state.json": {
+          "control_sha256": "3c393d8cf1a2012805c54e21cef3997b7090bdd4ee1eef90971bfef0379bb148",
+          "reference_sha256": "bee9089d55fc86b9c10a91bbe95398db0f96079efb77dca4d1ec21c23c675e11",
+          "lf_sha256": "3c393d8cf1a2012805c54e21cef3997b7090bdd4ee1eef90971bfef0379bb148"
+        },
+        "tests/fixtures/bilibili/space_archives_page1.json": {
+          "control_sha256": "edf31b95a69ebd4d472127c9ca032e1b6320fc55b046368bf752f60080199dac",
+          "reference_sha256": "80de4d0eca4c9ee3e2b3a10bf39e1f25a6498645919dd6f9081684f8622458c0",
+          "lf_sha256": "edf31b95a69ebd4d472127c9ca032e1b6320fc55b046368bf752f60080199dac"
+        },
+        "tests/fixtures/bilibili/view.json": {
+          "control_sha256": "d8c697caf76e7111644a80eddaeff610970609c1ef13666e7c568b68297921a6",
+          "reference_sha256": "f6a6e933e792251fe973cf02e2d2e4392eb91ccb8def2077d54a10d494f729e1",
+          "lf_sha256": "d8c697caf76e7111644a80eddaeff610970609c1ef13666e7c568b68297921a6"
+        },
+        "tests/fixtures/bilibili/ytdlp_formats.json": {
+          "control_sha256": "cffdd4fbc22a93abc5c5a6a66460d99f558efffc7c4ccb209623ebdc52028787",
+          "reference_sha256": "04abda612ec9e16ebcc7c96ca41071bc0aea26b61f56f9f360e96c8ce8176a1d",
+          "lf_sha256": "cffdd4fbc22a93abc5c5a6a66460d99f558efffc7c4ccb209623ebdc52028787"
+        },
+        "tests/fixtures/douyin/aweme_detail.json": {
+          "control_sha256": "03e93afddaa14877ceb32727c9e48bfbd366ea4e5ec04a8236bc2023bdd589fe",
+          "reference_sha256": "fec9b110236eb15ea0cdbdd4ce538624e30e075261487c6a82516afa0e7184f0",
+          "lf_sha256": "03e93afddaa14877ceb32727c9e48bfbd366ea4e5ec04a8236bc2023bdd589fe"
+        },
+        "tests/fixtures/douyin/video_gears.json": {
+          "control_sha256": "357ac414df73b3f9531b670475dd494617e31ffd4d7418dbb2b48af3da9d583c",
+          "reference_sha256": "e615b403c12bb9122e8a548931872c5fc06341c1de7942e4ad9dee94b9bd3fa6",
+          "lf_sha256": "357ac414df73b3f9531b670475dd494617e31ffd4d7418dbb2b48af3da9d583c"
+        },
+        "tests/fixtures/instagram/dash_ladder.json": {
+          "control_sha256": "512baffbc7fecfdb590dafb91884099556fd997b54090c28f3f3bf3468e15900",
+          "reference_sha256": "c1c037f9d9467cd5d521d58d2819d46f210ee3150d7938c320fad1e7c75ef46c",
+          "lf_sha256": "512baffbc7fecfdb590dafb91884099556fd997b54090c28f3f3bf3468e15900"
+        },
+        "tests/fixtures/instagram/post.json": {
+          "control_sha256": "d412bd11a4acb91f2e5b8c987a3458b3a2882db54536007d3768afb531a09467",
+          "reference_sha256": "d45e0448ef1a30da032c6b361f5c288ff9da002b02f1b589f7c9da7a1f92db8f",
+          "lf_sha256": "d412bd11a4acb91f2e5b8c987a3458b3a2882db54536007d3768afb531a09467"
+        },
+        "tests/fixtures/instagram/profile_page_markers.json": {
+          "control_sha256": "99ae67fab276f3844854511ea0acdb7c22492d25126c741a037f76af55806ef0",
+          "reference_sha256": "112409fc0cbea9097bf45d2dbf28472ac5209db7b85232553d88174416ba6fe3",
+          "lf_sha256": "99ae67fab276f3844854511ea0acdb7c22492d25126c741a037f76af55806ef0"
+        },
+        "tests/fixtures/instagram/timeline_page1.json": {
+          "control_sha256": "dbf10a0d5db95c284e8b8ddd8c8d2c22095375f61c42b83ed684fc257bdbc6af",
+          "reference_sha256": "151b55ad7ad430f526f425c13881faed31e02e69c2d07bf1bd2f5a3aaad9273d",
+          "lf_sha256": "dbf10a0d5db95c284e8b8ddd8c8d2c22095375f61c42b83ed684fc257bdbc6af"
+        },
+        "tests/fixtures/instagram/user_info.json": {
+          "control_sha256": "8ad71d7e618ffbb74e129743bd0c089def46f0e75d2f6babfcc788aa531668ee",
+          "reference_sha256": "20caacd6f42e423bd03850b06803060453784314b21611cf869e112f00949d90",
+          "lf_sha256": "8ad71d7e618ffbb74e129743bd0c089def46f0e75d2f6babfcc788aa531668ee"
+        },
+        "tests/fixtures/soak2/appdata/OmniGrab/subscriptions.json": {
+          "control_sha256": "1689022c52fd25a784c2c3a000a53e9432357842bba5d978a772ffd8836b2d51",
+          "reference_sha256": "c9504c1d8ac20ca6384ca85e68cb6eb19b27bde18ca5779f4e0ca7d67d0da392",
+          "lf_sha256": "1689022c52fd25a784c2c3a000a53e9432357842bba5d978a772ffd8836b2d51"
+        },
+        "tests/fixtures/threads/post.json": {
+          "control_sha256": "05fc49599a3e97d20a9c4e7195500218a7a40dd98b05a0aadf5b2735bc8146bb",
+          "reference_sha256": "18e4be49f9a22afd375f3ad98fd990b2ac28e633aeb5e7011d4674c0a79f410a",
+          "lf_sha256": "05fc49599a3e97d20a9c4e7195500218a7a40dd98b05a0aadf5b2735bc8146bb"
+        },
+        "tests/fixtures/threads/profile_page.json": {
+          "control_sha256": "f2997452b806855e61e99ecfd9ed4656f1acf3b46a0a322c3f24a6609105a7fd",
+          "reference_sha256": "ba9fc69e8a294e534b02f821c5ae19b4fd190bed408e656dc0f5cfccc74904dd",
+          "lf_sha256": "f2997452b806855e61e99ecfd9ed4656f1acf3b46a0a322c3f24a6609105a7fd"
+        },
+        "tests/fixtures/threads/profile_page2.json": {
+          "control_sha256": "2f5d0d4370a315e08385ae22c34bdda218b58c6c78b275a2476e7af781048c43",
+          "reference_sha256": "e0503c650f64a0b2d0b0c9403fb438a2c1c6b8975edb1754d52bb0c8d73f022c",
+          "lf_sha256": "2f5d0d4370a315e08385ae22c34bdda218b58c6c78b275a2476e7af781048c43"
+        },
+        "tests/fixtures/tiktok/gdl_messages.json": {
+          "control_sha256": "d6bddf5d6618dcd004d6521992f1fd47c9dc2e1a3c6e8805b69ae48ef42f6aeb",
+          "reference_sha256": "db2adb150fc12fecc45bb657140591ea316a17a8c8d283fd6663fa37d4caab5b",
+          "lf_sha256": "d6bddf5d6618dcd004d6521992f1fd47c9dc2e1a3c6e8805b69ae48ef42f6aeb"
+        },
+        "tests/fixtures/tiktok/oembed_item.json": {
+          "control_sha256": "558efb0649a83b5bef03cb1d4f91ad2d1b542f654e701e66e8b949f967c99879",
+          "reference_sha256": "5dd6f8e435459697fb4bf067abdb0882503cded42260a34d81fa7f7cae5dbe8d",
+          "lf_sha256": "558efb0649a83b5bef03cb1d4f91ad2d1b542f654e701e66e8b949f967c99879"
+        },
+        "tests/fixtures/v018/registry-help.json": {
+          "control_sha256": "051e9c2a40f778f6101d0730d417ad128aacff9c22cb1ef4091d3f1681af0553",
+          "reference_sha256": "899a9ef9064370f7ec3a8d5accae381090708100f1568f398d45bec95986ddba",
+          "lf_sha256": "051e9c2a40f778f6101d0730d417ad128aacff9c22cb1ef4091d3f1681af0553"
+        },
+        "tests/fixtures/weibo/imagewall_page1.json": {
+          "control_sha256": "874e57ee368f4956b3d5df88c43ea8d73311ecd74191dc813f4a096fb8df49d3",
+          "reference_sha256": "054e4e790128065f6937021752168e2210ee5a561a7032d1a6654aa189ccc967",
+          "lf_sha256": "874e57ee368f4956b3d5df88c43ea8d73311ecd74191dc813f4a096fb8df49d3"
+        },
+        "tests/fixtures/weibo/profile_info.json": {
+          "control_sha256": "cf70110ac40e055536ea5fd1cd0e4f359f919335afc22ce207b293389643d96d",
+          "reference_sha256": "46dacbed46f92c0effb7980819408aeb8a97865dee60a30c131f126298e8bd53",
+          "lf_sha256": "cf70110ac40e055536ea5fd1cd0e4f359f919335afc22ce207b293389643d96d"
+        },
+        "tests/fixtures/weibo/status_show.json": {
+          "control_sha256": "bb704534770000076fbc0384d9d7e57cbfdff1c548da28dd59b27019152827bd",
+          "reference_sha256": "ef6748aee0157d05938e2c4a68ae9663e090a8aee6cb84e858b3ed5e29f305f8",
+          "lf_sha256": "bb704534770000076fbc0384d9d7e57cbfdff1c548da28dd59b27019152827bd"
+        },
+        "tests/fixtures/weibo/waterfall_page1.json": {
+          "control_sha256": "ca1765db1ea0a1e63b15abd11f1e0d08c2c7c72b60f7bf134d2c7b67019eb1ef",
+          "reference_sha256": "08ef772314abab260298871152700669a38bbb22c991a6165c3666aa823cf3eb",
+          "lf_sha256": "ca1765db1ea0a1e63b15abd11f1e0d08c2c7c72b60f7bf134d2c7b67019eb1ef"
+        },
+        "tests/fixtures/x/fxtwitter_status.json": {
+          "control_sha256": "801953ba336f22ceef50c90d235b6b9c9699fd0ea5f4d6a19dc8b56c9fc88cd3",
+          "reference_sha256": "b9bbae876e9c9d214eab065e3d36831869fdb0ccc9abc1c2db102330eae1e76d",
+          "lf_sha256": "801953ba336f22ceef50c90d235b6b9c9699fd0ea5f4d6a19dc8b56c9fc88cd3"
+        },
+        "tests/fixtures/x/gdl_messages.json": {
+          "control_sha256": "cc717a1e23b9f80d8bf2c4e618e9e3b3da8c071a121e7449983d8e64e9cc4ceb",
+          "reference_sha256": "52b769a3093fef1fccc5e9999e82f945bae4b4e33cc7218724cf3786f3b7e698",
+          "lf_sha256": "cc717a1e23b9f80d8bf2c4e618e9e3b3da8c071a121e7449983d8e64e9cc4ceb"
+        },
+        "tests/fixtures/x/syndication_tweet.json": {
+          "control_sha256": "d601ee12a406cf568c80f2a69885547ec6c468d3e6bc6d2d018eef084b7edc68",
+          "reference_sha256": "23663e4aecf0e63df4d6df2cc25227cf281ce04bf65ffe3c4afd0790375dff17",
+          "lf_sha256": "d601ee12a406cf568c80f2a69885547ec6c468d3e6bc6d2d018eef084b7edc68"
+        },
+        "tests/fixtures/x/video_variants.json": {
+          "control_sha256": "28a99c19fb7c65d30e88131d3657c8141c7a50edf757e352e89a998094ebc4e0",
+          "reference_sha256": "beb646bca7cb10b04148d95f634f526121bffc269c7c3243210d8bfa828b343c",
+          "lf_sha256": "28a99c19fb7c65d30e88131d3657c8141c7a50edf757e352e89a998094ebc4e0"
+        },
+        "tests/fixtures/x/vxtwitter_status.json": {
+          "control_sha256": "df4dcd0035b74b4c9b5e7a8e48f5d93642996960e19dc2b313b0b4a4399ed099",
+          "reference_sha256": "0e732d129fe9a9fa81003408e00c93b47b2734f3120419b0048f4b7e5bd9a469",
+          "lf_sha256": "df4dcd0035b74b4c9b5e7a8e48f5d93642996960e19dc2b313b0b4a4399ed099"
+        },
+        "tests/fixtures/xiaohongshu/h5_note_images.json": {
+          "control_sha256": "1539055d7addf181c7962cc9bbf538b782712e4f14ff4e458b673ac4fce0b109",
+          "reference_sha256": "3ccf0894d4921b1cb8d9584c87b367f4a6f2acb42b6ce377333ef46932b4b886",
+          "lf_sha256": "1539055d7addf181c7962cc9bbf538b782712e4f14ff4e458b673ac4fce0b109"
+        },
+        "tests/fixtures/xiaohongshu/h5_note_live.json": {
+          "control_sha256": "7fceb3c5d47303f5c14417e4c82deac6035d6ab6b9ed6bd663f1ffbbdb622d6b",
+          "reference_sha256": "0aac190d3168458e2ff632b9ad33963516ad8c154effc6f7f714c8f68d064f30",
+          "lf_sha256": "7fceb3c5d47303f5c14417e4c82deac6035d6ab6b9ed6bd663f1ffbbdb622d6b"
+        },
+        "tests/fixtures/xiaohongshu/h5_note_video.json": {
+          "control_sha256": "6101f9e9369322af5a8475898fe793bf56f0c70a15e4b418e2c09b7cf9df8697",
+          "reference_sha256": "a44f720c7a7a8bcda24b2e353895826d3c0f7d5df2eb1da0a91e5bf061f74018",
+          "lf_sha256": "6101f9e9369322af5a8475898fe793bf56f0c70a15e4b418e2c09b7cf9df8697"
+        },
+        "tests/fixtures/xiaohongshu/web_note_video.json": {
+          "control_sha256": "e0202908003774d73ace2b98e092d83877d9fd63f90e5c626fed152c84405575",
+          "reference_sha256": "4766278f828db8548bb854fbcad0be873724ad93f606be74a2e1250b3d9bd708",
+          "lf_sha256": "e0202908003774d73ace2b98e092d83877d9fd63f90e5c626fed152c84405575"
+        },
+        "tests/fixtures/xiaohongshu/web_profile_masked.json": {
+          "control_sha256": "a59235c5b2047c9916753f236c611134a0cfe1ad2174fe32a39cb39eed7b888b",
+          "reference_sha256": "2dbd14f1be2851eb633d81800fb5048ad3aa2912211628a56914919c5fa8b762",
+          "lf_sha256": "a59235c5b2047c9916753f236c611134a0cfe1ad2174fe32a39cb39eed7b888b"
+        },
+        "tests/test_v016_g4_subs.py": {
+          "control_sha256": "4356dddbdd862f3b198e2f817c06a11bb4968d375046a6871b35fa7b2fc078d2",
+          "reference_sha256": "2eed66ab73b1824a3bdbfd83c5adfff45881f8d78b49b851ef9778f0c5cfe1ae",
+          "lf_sha256": "4356dddbdd862f3b198e2f817c06a11bb4968d375046a6871b35fa7b2fc078d2"
+        },
+        "tests/test_v018_g4_controls.py": {
+          "control_sha256": "6314c4ea531c234b07a6b230a36e4100167b4ea682f30d21fe429055394f00e0",
+          "reference_sha256": "c327d67de66ea491592589d34c8a9de082d2b3f4f4321b94f0088eaf22567d00",
+          "lf_sha256": "6314c4ea531c234b07a6b230a36e4100167b4ea682f30d21fe429055394f00e0"
+        },
+        "tests/test_v018_input_whitespace_cost.py": {
+          "control_sha256": "f5f795ac3c1a758ee5b8db27c448496784c67f1d39a8912ef83d55ab16ea12ab",
+          "reference_sha256": "04dfc95e47f1aa50fdcc25ce690812f3ec6193f5540acd1e47709a9ac15155cd",
+          "lf_sha256": "f5f795ac3c1a758ee5b8db27c448496784c67f1d39a8912ef83d55ab16ea12ab"
+        }
+      },
+      "reference_head_at_execution": "2202f62bc626e110f522f2b20ea7cc2817381540"
+    },
+    "v024-settings-lifetime-bound-c": {
+      "result_sha256": "a9d19b9759b017a4d13d2db829285e8fd27f310d2f7f0778e9e5776f69d7b8a4",
+      "child_result_sha256": "b26ec822559e3e79cb4d56872ebc2c13d6da4911effc47542112c8474839a212",
+      "child_observations_sha256": "201a00c7a304b809273b9c2e29a3c872ec1bd2bc287af0a4e819cd4315cb43dc",
+      "source": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-settings-gc-bound-2202f62",
+      "head": "202199ab088ef48bcb6b82209ba5cad412adf5c4",
+      "exit": 0,
+      "launcher_pid": 63036,
+      "qt_child_pid": 54640,
+      "actual_parent_pid": 63036,
+      "native_handle_scope": "original venv Popen launcher only; no actual Qt child native handle was opened",
+      "process_receipts": [
+        {
+          "file": "child-run.process.json",
+          "sha256": "47270bf012bf50711dee8086eaf8e7b428cad34de98942fa62b740028251904d",
+          "pid": 63036,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-01.process.json",
+          "sha256": "48c1e88c6aeb081ef6e941e68f2be9d1b58aeb562baf2e0da2970016f822615a",
+          "pid": 45540,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-02.process.json",
+          "sha256": "f5863ff5f85568afdbe9ce719307e231bfb1e37a00c4522ef70404a290c2a2bd",
+          "pid": 57152,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-03.process.json",
+          "sha256": "8b9fc9862592b0c1da8cdc39fe17c88300c7152de494e5d67b6d1fadbfebc94d",
+          "pid": 29120,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-04.process.json",
+          "sha256": "f1b4be118e3337975fdc4559260cb8ec72560de0bf46510412bfd9d96522309e",
+          "pid": 2004,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-05.process.json",
+          "sha256": "e2c77f22d61464655b3c39ee4b3b77c92cac5131e36458dec0d5fcd0b7035ccc",
+          "pid": 35416,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-06.process.json",
+          "sha256": "3c49086d0cd8c150f163cc535590231d591c75ec882fd3fe5bb7136089866f5b",
+          "pid": 34640,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-07.process.json",
+          "sha256": "6f672cccff523de3a71b8873e34f8bc8e1f1edf202cee22ea4bdec1eb135e3c5",
+          "pid": 9488,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-08.process.json",
+          "sha256": "16ab9dd598e5dc390da7647389da93d6084d57fa33c50b83023884e4a3a2224d",
+          "pid": 24484,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-09.process.json",
+          "sha256": "5b10639d084ca8ae7e2ed0292a4b2d978e8dad62b69cc1e8b99757f38af447b5",
+          "pid": 28596,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        },
+        {
+          "file": "git-10.process.json",
+          "sha256": "d3f342be39f7cc5855df99befd912039f9eb8fecfa7a2e8234c51d5a0218ef37",
+          "pid": 48468,
+          "exit": 0,
+          "reaped": true,
+          "original_handle_closed": true
+        }
+      ],
+      "raw_files_rehashed": 42,
+      "all_raw_pins_match": true,
+      "707_source_files_rehashed": true,
+      "17_dependency_versions_verified": true,
+      "five_rounds": [
+        {
+          "round": 1,
+          "close_returned": true,
+          "finished_before_release": [
+            0
+          ],
+          "visible_after_close": false,
+          "after_settle": {
+            "label": "settled",
+            "widgets": 0,
+            "top_level_widgets": 0,
+            "owned_widgets_alive": 0,
+            "owned_settings_alive": 0,
+            "weakrefs": [
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              }
+            ]
+          }
+        },
+        {
+          "round": 2,
+          "close_returned": true,
+          "finished_before_release": [
+            0
+          ],
+          "visible_after_close": false,
+          "after_settle": {
+            "label": "settled",
+            "widgets": 0,
+            "top_level_widgets": 0,
+            "owned_widgets_alive": 0,
+            "owned_settings_alive": 0,
+            "weakrefs": [
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              },
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              }
+            ]
+          }
+        },
+        {
+          "round": 3,
+          "close_returned": true,
+          "finished_before_release": [
+            0
+          ],
+          "visible_after_close": false,
+          "after_settle": {
+            "label": "settled",
+            "widgets": 0,
+            "top_level_widgets": 0,
+            "owned_widgets_alive": 0,
+            "owned_settings_alive": 0,
+            "weakrefs": [
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              },
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              },
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              }
+            ]
+          }
+        },
+        {
+          "round": 4,
+          "close_returned": true,
+          "finished_before_release": [
+            0
+          ],
+          "visible_after_close": false,
+          "after_settle": {
+            "label": "settled",
+            "widgets": 0,
+            "top_level_widgets": 0,
+            "owned_widgets_alive": 0,
+            "owned_settings_alive": 0,
+            "weakrefs": [
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              },
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              },
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              },
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              }
+            ]
+          }
+        },
+        {
+          "round": 5,
+          "close_returned": true,
+          "finished_before_release": [
+            0
+          ],
+          "visible_after_close": false,
+          "after_settle": {
+            "label": "settled",
+            "widgets": 0,
+            "top_level_widgets": 0,
+            "owned_widgets_alive": 0,
+            "owned_settings_alive": 0,
+            "weakrefs": [
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              },
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              },
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              },
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              },
+              {
+                "wrapper_alive": false,
+                "native_valid": false
+              }
+            ]
+          }
+        }
+      ],
+      "before_explicit_cleanup": {
+        "label": "before_explicit_cleanup",
+        "widgets": 0,
+        "top_level_widgets": 0,
+        "owned_widgets_alive": 0,
+        "owned_settings_alive": 0,
+        "weakrefs": [
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          },
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          },
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          },
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          },
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          }
+        ]
+      },
+      "after_explicit_cleanup": {
+        "label": "after_explicit_cleanup",
+        "widgets": 0,
+        "top_level_widgets": 0,
+        "owned_widgets_alive": 0,
+        "owned_settings_alive": 0,
+        "weakrefs": [
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          },
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          },
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          },
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          },
+          {
+            "wrapper_alive": false,
+            "native_valid": false
+          }
+        ]
+      },
+      "guards_empty": true,
+      "errors_empty": true,
+      "bootstrap_called": false,
+      "profile_redirected": true,
+      "theme_wall_seconds_observations_only": [
+        [
+          "baseline",
+          "dark",
+          0.005180700012715533
+        ],
+        [
+          "baseline",
+          "light",
+          0.005473400000482798
+        ],
+        [
+          "round_1",
+          "dark",
+          0.005433499987702817
+        ],
+        [
+          "round_1",
+          "light",
+          0.016143999993801117
+        ],
+        [
+          "round_2",
+          "dark",
+          0.0019752999942284077
+        ],
+        [
+          "round_2",
+          "light",
+          0.0011787000112235546
+        ],
+        [
+          "round_3",
+          "dark",
+          0.002319599996553734
+        ],
+        [
+          "round_3",
+          "light",
+          0.0010443000064697117
+        ],
+        [
+          "round_4",
+          "dark",
+          0.0016338999848812819
+        ],
+        [
+          "round_4",
+          "light",
+          0.0008163999882526696
+        ],
+        [
+          "round_5",
+          "dark",
+          0.0016974999743979424
+        ],
+        [
+          "round_5",
+          "light",
+          0.001043800002662465
+        ]
+      ],
+      "eol_only_differences": {
+        "examples/public_engine_kit/fixtures/one_pixel.png.b64": {
+          "control_sha256": "9ee1b8c824556600d28c8a581223679c5dac7b5171f618aecb3b64e194a17df0",
+          "reference_sha256": "1e626c8a04002cd5ac1e4ca80deb79da565407b2ccaf6ceff031dde995abac14",
+          "lf_sha256": "9ee1b8c824556600d28c8a581223679c5dac7b5171f618aecb3b64e194a17df0"
+        },
+        "requirements.txt": {
+          "control_sha256": "c7931ce87c5d20ab918aa344cefd5f7a0eeb2bee541df4c6d7b246729dbc6c52",
+          "reference_sha256": "3277b0f6ed4569340a10ccc29f51709d51d5fb55a76e76c82c0a213b5f7bdf12",
+          "lf_sha256": "c7931ce87c5d20ab918aa344cefd5f7a0eeb2bee541df4c6d7b246729dbc6c52"
+        },
+        "tests/fixtures/bilibili/card.json": {
+          "control_sha256": "c2e36872a02f952ad3e80f68f99ecb14dc69c904d514f52717c387cbc989d50c",
+          "reference_sha256": "c239c75f7b58140bcd04e156e76486a2c3691cf3b31b436fe0dd4d664b4048e5",
+          "lf_sha256": "c2e36872a02f952ad3e80f68f99ecb14dc69c904d514f52717c387cbc989d50c"
+        },
+        "tests/fixtures/bilibili/gen_web_ticket.json": {
+          "control_sha256": "28b8d7be70fc326876dc16234e7decf25ca9880a931f7d439bb93c0048edf529",
+          "reference_sha256": "77baab71c66a6b37328b3db9af28c9db062e19be5ef87eaf0eba5f9bf2c04ff4",
+          "lf_sha256": "28b8d7be70fc326876dc16234e7decf25ca9880a931f7d439bb93c0048edf529"
+        },
+        "tests/fixtures/bilibili/medialist_page1.json": {
+          "control_sha256": "f4d2c6be7f13ee296c53223ac15a58a78cac8e8ddca3725012a59d7cfe9af717",
+          "reference_sha256": "303d038d8adda1ddcaba822d591d56a964cfb59afe40754d2d5a497350566e6b",
+          "lf_sha256": "f4d2c6be7f13ee296c53223ac15a58a78cac8e8ddca3725012a59d7cfe9af717"
+        },
+        "tests/fixtures/bilibili/opus_detail.json": {
+          "control_sha256": "60b5ecf5f2d7562547e13758b1cde9f09e735b279fda34ce546ca489edb1b5ef",
+          "reference_sha256": "21cb030970cb953d2bfd4d5ed597be251a9812fd8f96956f87d8f6f04769ded6",
+          "lf_sha256": "60b5ecf5f2d7562547e13758b1cde9f09e735b279fda34ce546ca489edb1b5ef"
+        },
+        "tests/fixtures/bilibili/opus_feed_page1.json": {
+          "control_sha256": "67301e4207487b467ac438cbbeddd110d89787a4516a94c6789ba126e96cd430",
+          "reference_sha256": "0a6155803428ce838caa267b3137ce85da707ff8f68a2454b44c071d3bb31169",
+          "lf_sha256": "67301e4207487b467ac438cbbeddd110d89787a4516a94c6789ba126e96cd430"
+        },
+        "tests/fixtures/bilibili/opus_page_state.json": {
+          "control_sha256": "3c393d8cf1a2012805c54e21cef3997b7090bdd4ee1eef90971bfef0379bb148",
+          "reference_sha256": "bee9089d55fc86b9c10a91bbe95398db0f96079efb77dca4d1ec21c23c675e11",
+          "lf_sha256": "3c393d8cf1a2012805c54e21cef3997b7090bdd4ee1eef90971bfef0379bb148"
+        },
+        "tests/fixtures/bilibili/space_archives_page1.json": {
+          "control_sha256": "edf31b95a69ebd4d472127c9ca032e1b6320fc55b046368bf752f60080199dac",
+          "reference_sha256": "80de4d0eca4c9ee3e2b3a10bf39e1f25a6498645919dd6f9081684f8622458c0",
+          "lf_sha256": "edf31b95a69ebd4d472127c9ca032e1b6320fc55b046368bf752f60080199dac"
+        },
+        "tests/fixtures/bilibili/view.json": {
+          "control_sha256": "d8c697caf76e7111644a80eddaeff610970609c1ef13666e7c568b68297921a6",
+          "reference_sha256": "f6a6e933e792251fe973cf02e2d2e4392eb91ccb8def2077d54a10d494f729e1",
+          "lf_sha256": "d8c697caf76e7111644a80eddaeff610970609c1ef13666e7c568b68297921a6"
+        },
+        "tests/fixtures/bilibili/ytdlp_formats.json": {
+          "control_sha256": "cffdd4fbc22a93abc5c5a6a66460d99f558efffc7c4ccb209623ebdc52028787",
+          "reference_sha256": "04abda612ec9e16ebcc7c96ca41071bc0aea26b61f56f9f360e96c8ce8176a1d",
+          "lf_sha256": "cffdd4fbc22a93abc5c5a6a66460d99f558efffc7c4ccb209623ebdc52028787"
+        },
+        "tests/fixtures/douyin/aweme_detail.json": {
+          "control_sha256": "03e93afddaa14877ceb32727c9e48bfbd366ea4e5ec04a8236bc2023bdd589fe",
+          "reference_sha256": "fec9b110236eb15ea0cdbdd4ce538624e30e075261487c6a82516afa0e7184f0",
+          "lf_sha256": "03e93afddaa14877ceb32727c9e48bfbd366ea4e5ec04a8236bc2023bdd589fe"
+        },
+        "tests/fixtures/douyin/video_gears.json": {
+          "control_sha256": "357ac414df73b3f9531b670475dd494617e31ffd4d7418dbb2b48af3da9d583c",
+          "reference_sha256": "e615b403c12bb9122e8a548931872c5fc06341c1de7942e4ad9dee94b9bd3fa6",
+          "lf_sha256": "357ac414df73b3f9531b670475dd494617e31ffd4d7418dbb2b48af3da9d583c"
+        },
+        "tests/fixtures/instagram/dash_ladder.json": {
+          "control_sha256": "512baffbc7fecfdb590dafb91884099556fd997b54090c28f3f3bf3468e15900",
+          "reference_sha256": "c1c037f9d9467cd5d521d58d2819d46f210ee3150d7938c320fad1e7c75ef46c",
+          "lf_sha256": "512baffbc7fecfdb590dafb91884099556fd997b54090c28f3f3bf3468e15900"
+        },
+        "tests/fixtures/instagram/post.json": {
+          "control_sha256": "d412bd11a4acb91f2e5b8c987a3458b3a2882db54536007d3768afb531a09467",
+          "reference_sha256": "d45e0448ef1a30da032c6b361f5c288ff9da002b02f1b589f7c9da7a1f92db8f",
+          "lf_sha256": "d412bd11a4acb91f2e5b8c987a3458b3a2882db54536007d3768afb531a09467"
+        },
+        "tests/fixtures/instagram/profile_page_markers.json": {
+          "control_sha256": "99ae67fab276f3844854511ea0acdb7c22492d25126c741a037f76af55806ef0",
+          "reference_sha256": "112409fc0cbea9097bf45d2dbf28472ac5209db7b85232553d88174416ba6fe3",
+          "lf_sha256": "99ae67fab276f3844854511ea0acdb7c22492d25126c741a037f76af55806ef0"
+        },
+        "tests/fixtures/instagram/timeline_page1.json": {
+          "control_sha256": "dbf10a0d5db95c284e8b8ddd8c8d2c22095375f61c42b83ed684fc257bdbc6af",
+          "reference_sha256": "151b55ad7ad430f526f425c13881faed31e02e69c2d07bf1bd2f5a3aaad9273d",
+          "lf_sha256": "dbf10a0d5db95c284e8b8ddd8c8d2c22095375f61c42b83ed684fc257bdbc6af"
+        },
+        "tests/fixtures/instagram/user_info.json": {
+          "control_sha256": "8ad71d7e618ffbb74e129743bd0c089def46f0e75d2f6babfcc788aa531668ee",
+          "reference_sha256": "20caacd6f42e423bd03850b06803060453784314b21611cf869e112f00949d90",
+          "lf_sha256": "8ad71d7e618ffbb74e129743bd0c089def46f0e75d2f6babfcc788aa531668ee"
+        },
+        "tests/fixtures/soak2/appdata/OmniGrab/subscriptions.json": {
+          "control_sha256": "1689022c52fd25a784c2c3a000a53e9432357842bba5d978a772ffd8836b2d51",
+          "reference_sha256": "c9504c1d8ac20ca6384ca85e68cb6eb19b27bde18ca5779f4e0ca7d67d0da392",
+          "lf_sha256": "1689022c52fd25a784c2c3a000a53e9432357842bba5d978a772ffd8836b2d51"
+        },
+        "tests/fixtures/threads/post.json": {
+          "control_sha256": "05fc49599a3e97d20a9c4e7195500218a7a40dd98b05a0aadf5b2735bc8146bb",
+          "reference_sha256": "18e4be49f9a22afd375f3ad98fd990b2ac28e633aeb5e7011d4674c0a79f410a",
+          "lf_sha256": "05fc49599a3e97d20a9c4e7195500218a7a40dd98b05a0aadf5b2735bc8146bb"
+        },
+        "tests/fixtures/threads/profile_page.json": {
+          "control_sha256": "f2997452b806855e61e99ecfd9ed4656f1acf3b46a0a322c3f24a6609105a7fd",
+          "reference_sha256": "ba9fc69e8a294e534b02f821c5ae19b4fd190bed408e656dc0f5cfccc74904dd",
+          "lf_sha256": "f2997452b806855e61e99ecfd9ed4656f1acf3b46a0a322c3f24a6609105a7fd"
+        },
+        "tests/fixtures/threads/profile_page2.json": {
+          "control_sha256": "2f5d0d4370a315e08385ae22c34bdda218b58c6c78b275a2476e7af781048c43",
+          "reference_sha256": "e0503c650f64a0b2d0b0c9403fb438a2c1c6b8975edb1754d52bb0c8d73f022c",
+          "lf_sha256": "2f5d0d4370a315e08385ae22c34bdda218b58c6c78b275a2476e7af781048c43"
+        },
+        "tests/fixtures/tiktok/gdl_messages.json": {
+          "control_sha256": "d6bddf5d6618dcd004d6521992f1fd47c9dc2e1a3c6e8805b69ae48ef42f6aeb",
+          "reference_sha256": "db2adb150fc12fecc45bb657140591ea316a17a8c8d283fd6663fa37d4caab5b",
+          "lf_sha256": "d6bddf5d6618dcd004d6521992f1fd47c9dc2e1a3c6e8805b69ae48ef42f6aeb"
+        },
+        "tests/fixtures/tiktok/oembed_item.json": {
+          "control_sha256": "558efb0649a83b5bef03cb1d4f91ad2d1b542f654e701e66e8b949f967c99879",
+          "reference_sha256": "5dd6f8e435459697fb4bf067abdb0882503cded42260a34d81fa7f7cae5dbe8d",
+          "lf_sha256": "558efb0649a83b5bef03cb1d4f91ad2d1b542f654e701e66e8b949f967c99879"
+        },
+        "tests/fixtures/v018/registry-help.json": {
+          "control_sha256": "051e9c2a40f778f6101d0730d417ad128aacff9c22cb1ef4091d3f1681af0553",
+          "reference_sha256": "899a9ef9064370f7ec3a8d5accae381090708100f1568f398d45bec95986ddba",
+          "lf_sha256": "051e9c2a40f778f6101d0730d417ad128aacff9c22cb1ef4091d3f1681af0553"
+        },
+        "tests/fixtures/weibo/imagewall_page1.json": {
+          "control_sha256": "874e57ee368f4956b3d5df88c43ea8d73311ecd74191dc813f4a096fb8df49d3",
+          "reference_sha256": "054e4e790128065f6937021752168e2210ee5a561a7032d1a6654aa189ccc967",
+          "lf_sha256": "874e57ee368f4956b3d5df88c43ea8d73311ecd74191dc813f4a096fb8df49d3"
+        },
+        "tests/fixtures/weibo/profile_info.json": {
+          "control_sha256": "cf70110ac40e055536ea5fd1cd0e4f359f919335afc22ce207b293389643d96d",
+          "reference_sha256": "46dacbed46f92c0effb7980819408aeb8a97865dee60a30c131f126298e8bd53",
+          "lf_sha256": "cf70110ac40e055536ea5fd1cd0e4f359f919335afc22ce207b293389643d96d"
+        },
+        "tests/fixtures/weibo/status_show.json": {
+          "control_sha256": "bb704534770000076fbc0384d9d7e57cbfdff1c548da28dd59b27019152827bd",
+          "reference_sha256": "ef6748aee0157d05938e2c4a68ae9663e090a8aee6cb84e858b3ed5e29f305f8",
+          "lf_sha256": "bb704534770000076fbc0384d9d7e57cbfdff1c548da28dd59b27019152827bd"
+        },
+        "tests/fixtures/weibo/waterfall_page1.json": {
+          "control_sha256": "ca1765db1ea0a1e63b15abd11f1e0d08c2c7c72b60f7bf134d2c7b67019eb1ef",
+          "reference_sha256": "08ef772314abab260298871152700669a38bbb22c991a6165c3666aa823cf3eb",
+          "lf_sha256": "ca1765db1ea0a1e63b15abd11f1e0d08c2c7c72b60f7bf134d2c7b67019eb1ef"
+        },
+        "tests/fixtures/x/fxtwitter_status.json": {
+          "control_sha256": "801953ba336f22ceef50c90d235b6b9c9699fd0ea5f4d6a19dc8b56c9fc88cd3",
+          "reference_sha256": "b9bbae876e9c9d214eab065e3d36831869fdb0ccc9abc1c2db102330eae1e76d",
+          "lf_sha256": "801953ba336f22ceef50c90d235b6b9c9699fd0ea5f4d6a19dc8b56c9fc88cd3"
+        },
+        "tests/fixtures/x/gdl_messages.json": {
+          "control_sha256": "cc717a1e23b9f80d8bf2c4e618e9e3b3da8c071a121e7449983d8e64e9cc4ceb",
+          "reference_sha256": "52b769a3093fef1fccc5e9999e82f945bae4b4e33cc7218724cf3786f3b7e698",
+          "lf_sha256": "cc717a1e23b9f80d8bf2c4e618e9e3b3da8c071a121e7449983d8e64e9cc4ceb"
+        },
+        "tests/fixtures/x/syndication_tweet.json": {
+          "control_sha256": "d601ee12a406cf568c80f2a69885547ec6c468d3e6bc6d2d018eef084b7edc68",
+          "reference_sha256": "23663e4aecf0e63df4d6df2cc25227cf281ce04bf65ffe3c4afd0790375dff17",
+          "lf_sha256": "d601ee12a406cf568c80f2a69885547ec6c468d3e6bc6d2d018eef084b7edc68"
+        },
+        "tests/fixtures/x/video_variants.json": {
+          "control_sha256": "28a99c19fb7c65d30e88131d3657c8141c7a50edf757e352e89a998094ebc4e0",
+          "reference_sha256": "beb646bca7cb10b04148d95f634f526121bffc269c7c3243210d8bfa828b343c",
+          "lf_sha256": "28a99c19fb7c65d30e88131d3657c8141c7a50edf757e352e89a998094ebc4e0"
+        },
+        "tests/fixtures/x/vxtwitter_status.json": {
+          "control_sha256": "df4dcd0035b74b4c9b5e7a8e48f5d93642996960e19dc2b313b0b4a4399ed099",
+          "reference_sha256": "0e732d129fe9a9fa81003408e00c93b47b2734f3120419b0048f4b7e5bd9a469",
+          "lf_sha256": "df4dcd0035b74b4c9b5e7a8e48f5d93642996960e19dc2b313b0b4a4399ed099"
+        },
+        "tests/fixtures/xiaohongshu/h5_note_images.json": {
+          "control_sha256": "1539055d7addf181c7962cc9bbf538b782712e4f14ff4e458b673ac4fce0b109",
+          "reference_sha256": "3ccf0894d4921b1cb8d9584c87b367f4a6f2acb42b6ce377333ef46932b4b886",
+          "lf_sha256": "1539055d7addf181c7962cc9bbf538b782712e4f14ff4e458b673ac4fce0b109"
+        },
+        "tests/fixtures/xiaohongshu/h5_note_live.json": {
+          "control_sha256": "7fceb3c5d47303f5c14417e4c82deac6035d6ab6b9ed6bd663f1ffbbdb622d6b",
+          "reference_sha256": "0aac190d3168458e2ff632b9ad33963516ad8c154effc6f7f714c8f68d064f30",
+          "lf_sha256": "7fceb3c5d47303f5c14417e4c82deac6035d6ab6b9ed6bd663f1ffbbdb622d6b"
+        },
+        "tests/fixtures/xiaohongshu/h5_note_video.json": {
+          "control_sha256": "6101f9e9369322af5a8475898fe793bf56f0c70a15e4b418e2c09b7cf9df8697",
+          "reference_sha256": "a44f720c7a7a8bcda24b2e353895826d3c0f7d5df2eb1da0a91e5bf061f74018",
+          "lf_sha256": "6101f9e9369322af5a8475898fe793bf56f0c70a15e4b418e2c09b7cf9df8697"
+        },
+        "tests/fixtures/xiaohongshu/web_note_video.json": {
+          "control_sha256": "e0202908003774d73ace2b98e092d83877d9fd63f90e5c626fed152c84405575",
+          "reference_sha256": "4766278f828db8548bb854fbcad0be873724ad93f606be74a2e1250b3d9bd708",
+          "lf_sha256": "e0202908003774d73ace2b98e092d83877d9fd63f90e5c626fed152c84405575"
+        },
+        "tests/fixtures/xiaohongshu/web_profile_masked.json": {
+          "control_sha256": "a59235c5b2047c9916753f236c611134a0cfe1ad2174fe32a39cb39eed7b888b",
+          "reference_sha256": "2dbd14f1be2851eb633d81800fb5048ad3aa2912211628a56914919c5fa8b762",
+          "lf_sha256": "a59235c5b2047c9916753f236c611134a0cfe1ad2174fe32a39cb39eed7b888b"
+        },
+        "tests/test_v016_g4_subs.py": {
+          "control_sha256": "4356dddbdd862f3b198e2f817c06a11bb4968d375046a6871b35fa7b2fc078d2",
+          "reference_sha256": "2eed66ab73b1824a3bdbfd83c5adfff45881f8d78b49b851ef9778f0c5cfe1ae",
+          "lf_sha256": "4356dddbdd862f3b198e2f817c06a11bb4968d375046a6871b35fa7b2fc078d2"
+        },
+        "tests/test_v018_g4_controls.py": {
+          "control_sha256": "6314c4ea531c234b07a6b230a36e4100167b4ea682f30d21fe429055394f00e0",
+          "reference_sha256": "c327d67de66ea491592589d34c8a9de082d2b3f4f4321b94f0088eaf22567d00",
+          "lf_sha256": "6314c4ea531c234b07a6b230a36e4100167b4ea682f30d21fe429055394f00e0"
+        },
+        "tests/test_v018_input_whitespace_cost.py": {
+          "control_sha256": "f5f795ac3c1a758ee5b8db27c448496784c67f1d39a8912ef83d55ab16ea12ab",
+          "reference_sha256": "04dfc95e47f1aa50fdcc25ce690812f3ec6193f5540acd1e47709a9ac15155cd",
+          "lf_sha256": "f5f795ac3c1a758ee5b8db27c448496784c67f1d39a8912ef83d55ab16ea12ab"
+        }
+      },
+      "reference_head_at_execution": "2202f62bc626e110f522f2b20ea7cc2817381540"
+    }
+  },
+  "causal_source_delta": {
+    "paths": [
+      "omnigrab/gui/settings_dialog.py"
+    ],
+    "exact_raw_single_replacement": true,
+    "cleanup_method_AST_unchanged": true,
+    "control_head": "2202f62bc626e110f522f2b20ea7cc2817381540",
+    "bound_head": "202199ab088ef48bcb6b82209ba5cad412adf5c4",
+    "control_reference_42_EOL_only_deltas_disclosed_and_Git_LF_equal": true
+  },
+  "old_a_failure_preserved": {
+    "result_sha256": "a55c8fe1f95dfae408ac66207b0b0637ba77216f21d96a6207b38d022311eaf1",
+    "status": "launcher_error",
+    "child_status": "oracle_failed",
+    "actual_qt_exit": 1,
+    "launcher_pid": 14624,
+    "qt_child_pid": 28116,
+    "parent_pid_unavailable_not_backfilled": true,
+    "reason": "old launcher wrongly required venv Popen PID equals actual Qt child; it remains launcher_error, while separate actual Qt child observations remain real five oracle failures"
+  },
+  "main_successor_not_misrepresented_as_frozen_2202": {
+    "head_now": "d49799afda4e03a4c1f2993ca787e6b84fbd2a53",
+    "source_paths_changed_from_2202": [
+      "omnigrab/gui/settings_dialog.py",
+      "tests/test_v024_platform_support_ui.py"
+    ],
+    "raw_current_vs_recorded_reference_differences": [
+      "omnigrab/gui/settings_dialog.py",
+      "tests/test_v024_platform_support_ui.py"
+    ],
+    "meaning": "control/bound probes bind original execution-time 2202 reference; current main adds new lifecycle test and the single product connection fix. No running target records were read."
+  },
+  "scope_limits": [
+    "Source-only parentless temporary Settings, fresh redirected profile and normal QApplication.exec. No compiled/frozen product acceptance.",
+    "Both five-round probes observe finished(0); bound callback targets unchanged zero-argument cleanup. Probe does not open active support window/controller, so active binding/controller close is separately covered by the newly added lifecycle regression, not claimed from this probe.",
+    "Normal main-window Settings.exec path already calls deleteLater; do not generalize this temporary close-only leak to all daily entry paths.",
+    "Both native Qt processes report normal app.exec return and no guard/error; original native Popen handles owned and closed only for venv launcher scope, no claim of actual Qt child handle ownership.",
+    "Cleanup only selects this probe-owned native Settings roots; native owned widgets zero after explicit cleanup. Control may retain a Python wrapper whose C++ object is invalid; do not claim every post-cleanup control weakref is dead.",
+    "Python network/subprocess/winreg actions were audited and denied; Qt native OS internals are not an OS sandbox and are not claimed exhaustively forbidden.",
+    "Theme wall/CPU samples are observations, not a new threshold, timing acceptance, or full .24 T rerun.",
+    "Four reported launcher/Qt PIDs were absent in a separate read-only Get-Process observation at audit time; this supplements normal exits rather than claiming an OS-wide orphan proof."
+  ],
+  "repo_or_tools_edited": false,
+  "qt_product_pytest_or_collect_executed_by_auditor": false,
+  "report_only": true
+}

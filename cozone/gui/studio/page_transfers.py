@@ -1,0 +1,2116 @@
+"""Transfers Hub page: Active Queue (cards + inline recovery), Bulk Batches, Archive & Task Inspector."""
+from __future__ import annotations
+
+import os
+
+from PySide6.QtCore import (
+    QItemSelection,
+    QItemSelectionModel,
+    QModelIndex,
+    QPoint,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import (
+    QDesktopServices,
+    QFont,
+    QGuiApplication,
+    QKeySequence,
+    QRegion,
+    QShortcut,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListView,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core import diagnostics as D, platforms as PF
+from ...core.platform_groups import ALL_NETDISK_SET
+from ...core.scheduler import CANCELED, DONE, FAILED, NEED_LOGIN, NEED_VERIFY, PAUSED, QUEUED, RUNNING, TaskState
+from ...core.settings import LOGIN_PLATFORMS
+from ...core.task_display import ACTION_STATUSES, platform_text
+from ...core.task_results import ResultOwnerRef
+from ..login_dialog import LoginBrowser
+from ..result_probe_controller import ResultProbeController
+from ..result_reveal_controller import ResultRevealController
+from ..task_archive import archive_file, archive_record_key, read_archive
+from ..task_model import fmt_bytes
+from ..task_result_dialog import TaskResultDialog
+from .motion import FadeSlideStack, bind_frame_clock, motion_enabled
+from .theme import mono_font, studio_theme
+from .widgets import (
+    EmptyState,
+    KpiMetricCard,
+    PillSegment,
+    StatusBadge,
+    StudioCard,
+    studio_confirm,
+    studio_prompt,
+)
+from .transfers_model import (
+    _STATUS_ROLE_MAP as _STATUS_ROLE_MAP,
+    SpeedSparkline as SpeedSparkline,
+    StudioTaskDelegate as StudioTaskDelegate,
+    StudioTransferModel as StudioTransferModel,
+    _channel_badge_text as _channel_badge_text,
+    _human_task_title as _human_task_title,
+    _primary_action_info as _primary_action_info,
+)
+
+
+class TransfersPage(QWidget):
+    """Unified Queue, Bulk Batches, Archive History, and Right-Drawer Task Inspector."""
+
+    inspect_requested = Signal(str, object)  # title, QWidget
+    open_in_sniff_requested = Signal(str)    # url -> open in Sniff Studio for takeover
+    search_alt_requested = Signal(str)       # keyword -> search alternative netdisk sources in Discover Hub
+    open_capture_requested = Signal()
+    open_discover_requested = Signal()
+    open_accounts_requested = Signal(str)
+
+    def __init__(self, host_obj, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._host = host_obj
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 18, 24, 16)
+        root.setSpacing(12)
+
+        # Header + Segment + Actions
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        title = QLabel("传输", self)
+        title.setProperty("role", "title")
+        head.addWidget(title)
+
+        self.sub_seg = PillSegment([("queue", "活跃队列"), ("bulk", "批量批次"), ("archive", "历史归档")], self)
+        self.sub_seg.changed.connect(self._on_sub_changed)
+        head.addWidget(self.sub_seg)
+        head.addStretch(1)
+
+        self.search_box = QLineEdit(self)
+        self.search_box.setAccessibleName("搜索任务、平台或状态")
+        self.search_box.setClearButtonEnabled(True)
+        self.search_box.setFixedWidth(242)
+        self.search_box.addAction(studio_theme.icon("search", "subtle", 14), QLineEdit.LeadingPosition)
+        self.search_box.textChanged.connect(lambda t: (self.model.set_search(t), self._sync_queue_empty()))
+        head.addWidget(self.search_box)
+
+        retry_btn = QPushButton("重试全部异常", self)
+        retry_btn.clicked.connect(self._retry_failed)
+        clear_btn = QPushButton("清理已完成", self)
+        clear_btn.setProperty("tier", "ghost")
+        clear_btn.clicked.connect(self._clear_finished)
+        head.addWidget(retry_btn)
+        head.addWidget(clear_btn)
+        root.addLayout(head)
+
+        # Status Filter Tabs (left) separated from telemetry & borderless utility actions (right)
+        self.filter_bar = QWidget(self)
+        fl = QHBoxLayout(self.filter_bar)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setSpacing(8)
+        self.filter_seg = PillSegment(
+            [
+                ("all", "全部"),
+                ("attention", "需处理"),
+                ("running", "下载中"),
+                ("queued", "排队"),
+                ("done", "已完成"),
+            ],
+            self.filter_bar,
+        )
+        self.filter_seg.changed.connect(self.set_filter)
+        self._filter_btns: dict[str, QPushButton] = dict(self.filter_seg._buttons)
+        fl.addWidget(self.filter_seg)
+        fl.addStretch(1)
+
+        self.sparkline = SpeedSparkline(self.filter_bar)
+        fl.addWidget(self.sparkline)
+        self.speed_lbl = QLabel("空闲", self.filter_bar)
+        self.speed_lbl.setFont(mono_font(8.6, bold=True))
+        self.speed_lbl.setMinimumWidth(56)
+        self.speed_lbl.setProperty("role", "muted")
+        fl.addWidget(self.speed_lbl)
+
+        util_div = QFrame(self.filter_bar)
+        util_div.setObjectName("studioDialogDivider")
+        util_div.setFixedSize(1, 16)
+        fl.addWidget(util_div)
+
+        self.multi_select_btn = QPushButton("多选", self.filter_bar)
+        self.multi_select_btn.setProperty("tier", "ghost")
+        self.multi_select_btn.setCheckable(True)
+        self.multi_select_btn.setCursor(Qt.PointingHandCursor)
+        self.multi_select_btn.setToolTip("点击卡片或复选框切换选择")
+        self.multi_select_btn.toggled.connect(self._toggle_multi_select)
+        fl.addWidget(self.multi_select_btn)
+
+        self.select_all_btn = QPushButton("全选", self.filter_bar)
+        self.select_all_btn.setProperty("tier", "ghost")
+        self.select_all_btn.setCursor(Qt.PointingHandCursor)
+        self.select_all_btn.clicked.connect(self._toggle_select_all_tasks)
+        fl.addWidget(self.select_all_btn)
+
+        # Hidden compatible controls tucked into the unified "策略" menu
+        self.watch_limit_btn = QPushButton("限速 2M", self.filter_bar)
+        self.watch_limit_btn.setProperty("pill", True)
+        self.watch_limit_btn.setCheckable(True)
+        self.watch_limit_btn.setToolTip("开启限速 2 MB/s，关闭恢复全速")
+        self.watch_limit_btn.toggled.connect(self._toggle_watch_speed_limit)
+        self.watch_limit_btn.hide()
+
+        self.post_action_combo = QComboBox(self.filter_bar)
+        self.post_action_combo.setMaximumWidth(142)
+        self.post_action_combo.setToolTip("全部下载完成后执行")
+        for key, label in (
+            ("none", "完成后：无动作"),
+            ("notify", "完成后：声音/通知提醒"),
+            ("extract_zip", "完成后：自动安全解压 .zip"),
+            ("sleep", "完成后：60秒倒计时休眠"),
+        ):
+            self.post_action_combo.addItem(label, key)
+        self.post_action_combo.hide()
+
+        self.policy_btn = QPushButton("策略", self.filter_bar)
+        self.policy_btn.setProperty("tier", "ghost")
+        self.policy_btn.setIcon(studio_theme.icon("sliders", "muted", 13))
+        self.policy_btn.setCursor(Qt.PointingHandCursor)
+        self.policy_btn.setToolTip("设置下载限速和完成后的操作")
+        policy_menu = QMenu(self.policy_btn)
+        self._act_watch_limit = policy_menu.addAction("开启看剧限速（2 MB/s）")
+        self._act_watch_limit.setCheckable(True)
+        self._act_watch_limit.toggled.connect(self.watch_limit_btn.setChecked)
+        self.watch_limit_btn.toggled.connect(self._act_watch_limit.setChecked)
+        policy_menu.addSeparator()
+        post_sub = policy_menu.addMenu("队列全部完成后")
+        self._post_action_acts: list = []
+        for idx in range(self.post_action_combo.count()):
+            lbl = self.post_action_combo.itemText(idx)
+            act = post_sub.addAction(lbl)
+            act.setCheckable(True)
+            act.setChecked(idx == 0)
+            act.triggered.connect(lambda _c=False, i=idx: self.post_action_combo.setCurrentIndex(i))
+            self._post_action_acts.append(act)
+
+        def _sync_policy_ui(_idx: int = 0) -> None:
+            cur = self.post_action_combo.currentIndex()
+            for i, a in enumerate(self._post_action_acts):
+                a.setChecked(i == cur)
+            tags: list[str] = []
+            if self.watch_limit_btn.isChecked():
+                tags.append("2M")
+            if cur > 0:
+                tags.append("完成后")
+            self.policy_btn.setText(f"策略 · {'/'.join(tags)}" if tags else "策略")
+            self.policy_btn.setProperty("bridge", "active" if tags else "")
+            self.policy_btn.style().unpolish(self.policy_btn)
+            self.policy_btn.style().polish(self.policy_btn)
+
+        self.post_action_combo.currentIndexChanged.connect(_sync_policy_ui)
+        self.watch_limit_btn.toggled.connect(lambda _b: _sync_policy_ui())
+        self.policy_btn.setMenu(policy_menu)
+        fl.addWidget(self.policy_btn)
+        root.addWidget(self.filter_bar)
+
+        self._shut = False
+        self._prev_active_count = 0
+        self._post_action_fired = False
+        self._refresh_dirty = False
+        self._paused_dirty = False
+        self._bulk_dirty = False
+        self._paused_banner_sig: tuple | None = None
+        self._diag_banner_sig: tuple | None = None
+        self._last_task_struct_sig: tuple | None = None
+        self._progress_refresh_timer = QTimer(self, singleShot=True, interval=100, timeout=self.refresh)
+        self._arch_load_gen: int = 0
+        self._arch_worker = None
+        self._saved_speed_limit_kb = int(getattr(self._host.s, "global_download_kb", 0) or 0)
+        self._spark_timer = QTimer(self)
+        self._spark_timer.setInterval(1200)
+        self._spark_timer.timeout.connect(self._sample_speed)
+        if any(t.status in (RUNNING, QUEUED) for t in self._host.sched.tasks.values()):
+            self._spark_timer.start()
+        self._shimmer_timer = QTimer(self)
+        self._shimmer_timer.setInterval(50)
+        self._shimmer_timer.timeout.connect(self._tick_shimmer)
+        self._shimmer_clock = bind_frame_clock(self, self._on_shimmer_frame)
+        self._shimmer_last_ts: float | None = None
+
+        # Pause Recovery Banner (global queue pause or per-platform pause)
+        self.pause_banner = StudioCard(self, padding=(14, 10, 14, 10), spacing=6)
+        self.pause_banner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.pause_banner.setMinimumHeight(52)
+        pb_lay = self.pause_banner.body_layout()
+        self._pause_row = QHBoxLayout()
+        self._pause_row.setContentsMargins(0, 0, 0, 0)
+        self._pause_row.setSpacing(10)
+        self._pause_lbl = QLabel("", self.pause_banner)
+        self._pause_row.addWidget(self._pause_lbl, 1)
+        self._resume_q_btn = QPushButton("立即继续全部队列", self.pause_banner)
+        self._resume_q_btn.setProperty("tier", "primary")
+        self._resume_q_btn.clicked.connect(lambda: (self._host.set_paused(False), self.refresh()))
+        self._pause_row.addWidget(self._resume_q_btn)
+        self._resume_plat_row = QHBoxLayout()
+        self._resume_plat_row.setContentsMargins(0, 0, 0, 0)
+        self._resume_plat_row.setSpacing(6)
+        self._pause_row.addLayout(self._resume_plat_row)
+        pb_lay.addLayout(self._pause_row)
+        self.pause_banner.hide()
+        root.addWidget(self.pause_banner)
+
+        # Smart Diagnostic & Recovery Summary Banner (P5)
+        self.diag_banner = StudioCard(self, padding=(14, 9, 14, 9), spacing=4)
+        self.diag_banner.setObjectName("studioSurfaceCard")
+        self.diag_banner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        db_lay = self.diag_banner.body_layout()
+        diag_row = QHBoxLayout()
+        diag_row.setContentsMargins(0, 0, 0, 0)
+        diag_row.setSpacing(10)
+        self._diag_badge = StatusBadge("诊断建议", "warn", self.diag_banner)
+        diag_words = QVBoxLayout()
+        diag_words.setContentsMargins(0, 0, 0, 0)
+        diag_words.setSpacing(1)
+        self._diag_lbl = QLabel("", self.diag_banner)
+        self._diag_lbl.setTextFormat(Qt.PlainText)
+        df = QFont(self._diag_lbl.font())
+        df.setWeight(QFont.Weight.DemiBold)
+        self._diag_lbl.setFont(df)
+        diag_words.addWidget(self._diag_lbl)
+        diag_row.addWidget(self._diag_badge, 0, Qt.AlignVCenter)
+        diag_row.addLayout(diag_words, 1)
+        self._diag_actions_row = QHBoxLayout()
+        self._diag_actions_row.setContentsMargins(0, 0, 0, 0)
+        self._diag_actions_row.setSpacing(6)
+        diag_row.addLayout(self._diag_actions_row)
+        db_lay.addLayout(diag_row)
+        self.diag_banner.hide()
+        root.addWidget(self.diag_banner)
+
+        # Non-modal inline extraction-code recovery bubble (P6)
+        self._inline_code_task_id: str = ""
+        self.inline_code_bar = QFrame(self)
+        self.inline_code_bar.setObjectName("studioInlineCodeBar")
+        ic_lay = QHBoxLayout(self.inline_code_bar)
+        ic_lay.setContentsMargins(14, 8, 14, 8)
+        ic_lay.setSpacing(8)
+        ic_badge = StatusBadge("补填提取码", "accent", self.inline_code_bar)
+        self._inline_code_lbl = QLabel("", self.inline_code_bar)
+        self._inline_code_lbl.setTextFormat(Qt.PlainText)
+        self.inline_code_edit = QLineEdit(self.inline_code_bar)
+        self.inline_code_edit.setAccessibleName("补填提取码")
+        self.inline_code_edit.setFixedWidth(210)
+        self.inline_code_edit.returnPressed.connect(self._submit_inline_code)
+        ic_apply = QPushButton("应用并重试", self.inline_code_bar)
+        ic_apply.setProperty("tier", "primary")
+        ic_apply.clicked.connect(self._submit_inline_code)
+        ic_close = QPushButton("关闭", self.inline_code_bar)
+        ic_close.setProperty("tier", "ghost")
+        ic_close.clicked.connect(self.inline_code_bar.hide)
+        ic_lay.addWidget(ic_badge)
+        ic_lay.addWidget(self._inline_code_lbl, 1)
+        ic_lay.addWidget(self.inline_code_edit)
+        ic_lay.addWidget(ic_apply)
+        ic_lay.addWidget(ic_close)
+        self.inline_code_bar.hide()
+        root.addWidget(self.inline_code_bar)
+
+        # Stacked Subviews + Wide-screen Collapsible Right Split Inspector (>=1240px)
+        self._body_split = QHBoxLayout()
+        self._body_split.setContentsMargins(0, 0, 0, 0)
+        self._body_split.setSpacing(12)
+        self.stack = FadeSlideStack(self)
+        self._body_split.addWidget(self.stack, 1)
+
+        self.split_inspector = QFrame(self)
+        self.split_inspector.setObjectName("studioSplitInspector")
+        self.split_inspector.setFixedWidth(360)
+        si_lay = QVBoxLayout(self.split_inspector)
+        si_lay.setContentsMargins(14, 12, 14, 12)
+        si_lay.setSpacing(8)
+        si_head = QHBoxLayout()
+        self._split_title = QLabel("任务详情", self.split_inspector)
+        self._split_title.setProperty("role", "section")
+        si_close = QPushButton("收起", self.split_inspector)
+        si_close.setProperty("tier", "ghost")
+        si_close.setCursor(Qt.PointingHandCursor)
+        si_close.clicked.connect(self.hide_split_inspector)
+        si_head.addWidget(self._split_title, 1)
+        si_head.addWidget(si_close)
+        si_lay.addLayout(si_head)
+        self._split_scroll = QScrollArea(self.split_inspector)
+        self._split_scroll.setWidgetResizable(True)
+        self._split_scroll.setFrameShape(QFrame.NoFrame)
+        si_lay.addWidget(self._split_scroll, 1)
+        self.split_inspector.hide()
+        self._inspected_task_id: str = ""
+        self._body_split.addWidget(self.split_inspector)
+        root.addLayout(self._body_split, 1)
+
+        # 0: Queue ListView + Calm EmptyState stack
+        self.queue_stack = QStackedWidget(self.stack)
+        self.model = StudioTransferModel(self._host, self)
+        self.list_view = QListView(self.queue_stack)
+        self.list_view.setModel(self.model)
+        self.list_view.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.list_view.setMouseTracking(True)
+        self.list_view.setFrameShape(QFrame.NoFrame)
+        self.list_view.setStyleSheet("QListView { background: transparent; border: none; }")
+        self.delegate = StudioTaskDelegate(self.list_view)
+        self.delegate.action_triggered.connect(self._on_row_action)
+        self.delegate.folder_triggered.connect(self._open_task_folder)
+        self.delegate.inspect_triggered.connect(self.open_inspector)
+        self.delegate.remove_triggered.connect(self._remove_one_task)
+        self.delegate.toggle_select_triggered.connect(self._toggle_index_selection)
+        self.list_view.setItemDelegate(self.delegate)
+        self.list_view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list_view.customContextMenuRequested.connect(self._on_queue_context_menu)
+        self.list_view.doubleClicked.connect(lambda idx: self.open_inspector(idx.data(Qt.UserRole)))
+        QShortcut(QKeySequence(Qt.Key_Delete), self.list_view, self._remove_selected, context=Qt.WidgetShortcut)
+        QShortcut(QKeySequence.SelectAll, self.list_view, self._select_all_tasks, context=Qt.WidgetShortcut)
+        QShortcut(QKeySequence(Qt.Key_Space), self.list_view, self._toggle_selected_pause, context=Qt.WidgetShortcut)
+        QShortcut(QKeySequence(Qt.Key_Return), self.list_view, self._inspect_current_row, context=Qt.WidgetShortcut)
+        self.queue_stack.addWidget(self.list_view)
+
+        self.queue_empty_state = EmptyState(
+            "暂无下载任务",
+            "可粘贴链接开始下载。",
+            icon_name="download",
+            action_text="前往采集",
+            on_action=self.open_capture_requested.emit,
+            secondary_text="搜索网盘",
+            on_secondary=self.open_discover_requested.emit,
+            parent=self.queue_stack,
+        )
+        self.queue_stack.addWidget(self.queue_empty_state)
+        self.stack.addWidget(self.queue_stack)
+
+        # 1: Bulk Batches (top batch bar + scrollable container)
+        self._bulk_selected_ids: set[str] = set()
+        self._bulk_checks: dict[str, QCheckBox] = {}
+        bulk_page = QWidget(self.stack)
+        bulk_page_lay = QVBoxLayout(bulk_page)
+        bulk_page_lay.setContentsMargins(0, 0, 0, 0)
+        bulk_page_lay.setSpacing(8)
+        self._bulk_top_bar = QFrame(bulk_page)
+        self._bulk_top_bar.setObjectName("studioSurfaceCard")
+        btl = QHBoxLayout(self._bulk_top_bar)
+        btl.setContentsMargins(12, 8, 12, 8)
+        btl.setSpacing(8)
+        self.bulk_sel_all_cb = QCheckBox("全选批次", self._bulk_top_bar)
+        self.bulk_sel_all_cb.clicked.connect(self._toggle_select_all_bulk)
+        btl.addWidget(self.bulk_sel_all_cb)
+        self.bulk_sel_lbl = QLabel("已选 0 个批次", self._bulk_top_bar)
+        self.bulk_sel_lbl.setProperty("role", "muted")
+        btl.addWidget(self.bulk_sel_lbl)
+        btl.addStretch(1)
+        b_cancel = QPushButton("取消所选", self._bulk_top_bar)
+        b_cancel.clicked.connect(self._cancel_selected_bulk)
+        b_del = QPushButton("删除所选", self._bulk_top_bar)
+        b_del.setProperty("tier", "danger")
+        b_del.clicked.connect(self._delete_selected_bulk)
+        b_clean = QPushButton("清理已结束批次", self._bulk_top_bar)
+        b_clean.setProperty("tier", "ghost")
+        b_clean.clicked.connect(self._clear_finished_bulk)
+        for btn in (b_cancel, b_del, b_clean):
+            btl.addWidget(btn)
+        self._bulk_top_bar.hide()
+        bulk_page_lay.addWidget(self._bulk_top_bar)
+
+        bulk_scroll = QScrollArea(bulk_page)
+        bulk_scroll.setWidgetResizable(True)
+        bulk_scroll.setFrameShape(QFrame.NoFrame)
+        self.bulk_host = QWidget(bulk_scroll)
+        self.bulk_lay = QVBoxLayout(self.bulk_host)
+        self.bulk_lay.setContentsMargins(0, 4, 8, 8)
+        self.bulk_lay.setSpacing(10)
+        bulk_scroll.setWidget(self.bulk_host)
+        bulk_page_lay.addWidget(bulk_scroll, 1)
+        self.stack.addWidget(bulk_page)
+
+        # 2: Archive History (top multi-select/delete bar + scrollable container)
+        self._arch_selected_keys: set[str] = set()
+        self._arch_checks: dict[str, QCheckBox] = {}
+        arch_page = QWidget(self.stack)
+        arch_page_lay = QVBoxLayout(arch_page)
+        arch_page_lay.setContentsMargins(0, 0, 0, 0)
+        arch_page_lay.setSpacing(8)
+        self._arch_top_bar = QFrame(arch_page)
+        self._arch_top_bar.setObjectName("studioSurfaceCard")
+        atl = QHBoxLayout(self._arch_top_bar)
+        atl.setContentsMargins(12, 8, 12, 8)
+        atl.setSpacing(8)
+        self.arch_sel_all_cb = QCheckBox("全选归档", self._arch_top_bar)
+        self.arch_sel_all_cb.clicked.connect(self._toggle_select_all_archive)
+        atl.addWidget(self.arch_sel_all_cb)
+        self.arch_sel_lbl = QLabel("已选 0 条", self._arch_top_bar)
+        self.arch_sel_lbl.setProperty("role", "muted")
+        atl.addWidget(self.arch_sel_lbl)
+        atl.addStretch(1)
+        a_open = QPushButton("打开归档目录", self._arch_top_bar)
+        a_open.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(archive_file().parent))))
+        a_del = QPushButton("删除所选", self._arch_top_bar)
+        a_del.setProperty("tier", "danger")
+        a_del.clicked.connect(self._delete_selected_archive)
+        a_clr = QPushButton("清空全部归档", self._arch_top_bar)
+        a_clr.setProperty("tier", "ghost")
+        a_clr.clicked.connect(self._clear_all_archive)
+        for btn in (a_open, a_del, a_clr):
+            atl.addWidget(btn)
+        self._arch_top_bar.hide()
+        arch_page_lay.addWidget(self._arch_top_bar)
+
+        arch_scroll = QScrollArea(arch_page)
+        arch_scroll.setWidgetResizable(True)
+        arch_scroll.setFrameShape(QFrame.NoFrame)
+        self.arch_host = QWidget(arch_scroll)
+        self.arch_lay = QVBoxLayout(self.arch_host)
+        self.arch_lay.setContentsMargins(0, 4, 8, 8)
+        self.arch_lay.setSpacing(8)
+        arch_scroll.setWidget(self.arch_host)
+        arch_page_lay.addWidget(arch_scroll, 1)
+        self.stack.addWidget(arch_page)
+
+        # Multi-select batch bar
+        self.bulk_bar = QFrame(self)
+        self.bulk_bar.setObjectName("studioBulkBar")
+        bbl = QHBoxLayout(self.bulk_bar)
+        bbl.setContentsMargins(14, 8, 14, 8)
+        bbl.setSpacing(8)
+        self.sel_count_lbl = QLabel("", self.bulk_bar)
+        bbl.addWidget(self.sel_count_lbl)
+        bbl.addStretch(1)
+        for lbl, fn, tier in (
+            ("全选", self._select_all_tasks, "ghost"),
+            ("取消选择", self._clear_selection, "ghost"),
+            ("暂停所选", self._pause_selected, ""),
+            ("继续所选", self._resume_selected, ""),
+            ("置顶优先", self._prioritize_selected_front, ""),
+            ("移至队尾", self._prioritize_selected_back, ""),
+            ("重试所选", self._retry_selected, ""),
+            ("删除所选", self._remove_selected, "danger"),
+        ):
+            btn = QPushButton(lbl, self.bulk_bar)
+            if tier:
+                btn.setProperty("tier", tier)
+            btn.clicked.connect(fn)
+            bbl.addWidget(btn)
+        self.bulk_bar.hide()
+        root.addWidget(self.bulk_bar)
+
+        self.list_view.selectionModel().selectionChanged.connect(self._update_bulk_bar)
+        self._host.tasks_updated.connect(self._on_tasks_updated)
+        self._host.status_changed.connect(self._on_status_changed)
+        self._host.bulk_changed.connect(self._on_bulk_changed)
+        self.refresh()
+
+    def set_filter(self, key: str) -> None:
+        if key in self._filter_btns:
+            self.filter_seg.set_current(key, emit=False)
+        else:
+            for k, b in self._filter_btns.items():
+                b.setChecked(k == key)
+        self.model.set_filter(key)
+        self._sync_queue_empty()
+        self.refresh_counts()
+
+    def _sync_queue_empty(self) -> None:
+        if self.model.rowCount() == 0:
+            total_tasks = len(self._host.sched.tasks)
+            if total_tasks > 0:
+                self.queue_empty_state.set_content(
+                    "当前筛选条件下无匹配任务",
+                    "可以清空搜索框或切回「全部」查看其余队列任务。",
+                    icon_name="layers",
+                )
+            else:
+                self.queue_empty_state.set_content(
+                    "暂无下载任务",
+                    "可粘贴链接开始下载。",
+                    icon_name="download",
+                )
+            self.queue_stack.setCurrentWidget(self.queue_empty_state)
+        else:
+            self.queue_stack.setCurrentWidget(self.list_view)
+
+    def switch_sub(self, sub: str) -> None:
+        self.sub_seg.set_current(sub, emit=False)
+        self._on_sub_changed(sub)
+
+    def locate_task(self, task_id: str) -> bool:
+        if task_id not in self._host.sched.tasks:
+            return False
+        self.switch_sub("queue")
+        self.search_box.clear()
+        self.set_filter("all")
+        for row in range(self.model.rowCount()):
+            task = self.model.task_at(row)
+            if task is not None and task.id == task_id:
+                index = self.model.index(row, 0)
+                self.list_view.selectionModel().setCurrentIndex(index, QItemSelectionModel.ClearAndSelect)
+                self.list_view.scrollTo(index)
+                self.list_view.setFocus()
+                return True
+        return False
+
+    def _on_sub_changed(self, key: str) -> None:
+        idx = {"queue": 0, "bulk": 1, "archive": 2}.get(key, 0)
+        self.stack.setCurrentIndex(idx)
+        self.filter_bar.setVisible(idx == 0)
+        if idx != 0:
+            self.bulk_bar.hide()
+        else:
+            self._update_bulk_bar()
+        if hasattr(self, "_refresh_diag_banner"):
+            self._refresh_diag_banner()
+        if idx == 1:
+            self._bulk_dirty = False
+            self.refresh_bulk()
+            self._sync_shimmer_state(0)
+        elif idx == 2:
+            self.refresh_archive()
+            self._sync_shimmer_state(0)
+        else:
+            self._sync_shimmer_state()
+
+    def _task_structure_sig(self) -> tuple:
+        return tuple(
+            (tid, st.status, getattr(st, "login_problem", ""))
+            for tid, st in self._host.sched.tasks.items()
+        )
+
+    def _on_tasks_updated(self) -> None:
+        if self._shut:
+            return
+        if not self.isVisible():
+            self._refresh_dirty = True
+            if self._progress_refresh_timer.isActive():
+                self._progress_refresh_timer.stop()
+            self._sync_shimmer_state(0)
+            if (
+                self._prev_active_count > 0
+                or any(t.status in (RUNNING, QUEUED) for t in self._host.sched.tasks.values())
+            ):
+                if not self._spark_timer.isActive():
+                    self._spark_timer.start()
+            return
+        struct_sig = self._task_structure_sig()
+        if struct_sig != self._last_task_struct_sig:
+            if self._progress_refresh_timer.isActive():
+                self._progress_refresh_timer.stop()
+            self.refresh()
+            return
+        if not self._progress_refresh_timer.isActive():
+            self._progress_refresh_timer.start()
+
+    def _on_status_changed(self) -> None:
+        if not self.isVisible():
+            self._paused_dirty = True
+            return
+        self._refresh_paused_banner()
+
+    def _on_bulk_changed(self) -> None:
+        if not self.isVisible() or self.stack.currentIndex() != 1:
+            self._bulk_dirty = True
+            return
+        self.refresh_bulk()
+
+    def refresh(self) -> None:
+        if self._shut:
+            return
+        if self._progress_refresh_timer.isActive():
+            self._progress_refresh_timer.stop()
+        self._refresh_dirty = False
+        self._paused_dirty = False
+        self._last_task_struct_sig = self._task_structure_sig()
+        sel_ids = {st.id for st in self._selected_tasks()}
+        did_reset = self.model.rebuild()
+        if did_reset and sel_ids and self.model.rowCount() > 0:
+            sm = self.list_view.selectionModel()
+            sm.blockSignals(True)
+            sel = QItemSelection()
+            for r in range(self.model.rowCount()):
+                st = self.model.task_at(r)
+                if st is not None and st.id in sel_ids:
+                    idx = self.model.index(r, 0)
+                    sel.select(idx, idx)
+            if not sel.isEmpty():
+                sm.select(sel, QItemSelectionModel.ClearAndSelect)
+            sm.blockSignals(False)
+            if self.isVisible():
+                self.list_view.viewport().update()
+        elif sel_ids and self.model.rowCount() > 0:
+            pass
+        self._sync_queue_empty()
+        self.refresh_counts()
+        self._refresh_paused_banner()
+        self._refresh_diag_banner()
+        self._update_bulk_bar()
+        self._sync_shimmer_state()
+
+    def _retry_task_ids(self, task_ids: list[str]) -> None:
+        n = self._host.retry_tasks(task_ids)
+        self._host.toast_requested.emit(
+            f"已重新排队 {n} 个异常任务" if n else "所选异常任务暂无可重入队项",
+            level="ok" if n else "info",
+        )
+        self.refresh()
+
+    def _clear_diag_actions(self) -> None:
+        while self._diag_actions_row.count():
+            it = self._diag_actions_row.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _refresh_diag_banner(self) -> None:
+        if not hasattr(self, "diag_banner"):
+            return
+        if self.stack.currentIndex() != 0:
+            sig: tuple = ("hidden_tab",)
+            if sig == self._diag_banner_sig:
+                return
+            self._diag_banner_sig = sig
+            self._clear_diag_actions()
+            self.diag_banner.hide()
+            return
+        ts = list(self._host.sched.tasks.values())
+        auth_tasks = [
+            t for t in ts
+            if t.status in (NEED_LOGIN, NEED_VERIFY) or t.login_problem in (NEED_LOGIN, NEED_VERIFY)
+        ]
+        failed_tasks = [t for t in ts if t.status == FAILED and t not in auth_tasks]
+        if not auth_tasks and not failed_tasks:
+            sig = ("empty",)
+            if sig == self._diag_banner_sig:
+                return
+            self._diag_banner_sig = sig
+            self._clear_diag_actions()
+            self.diag_banner.hide()
+            return
+
+        _NETDISK_PLATS = ALL_NETDISK_SET
+        dead_tasks = []
+        retry_tasks = []
+        for t in failed_tasks:
+            msg = f"{getattr(t, 'message', '') or ''} {getattr(t, 'error_kind', '') or ''} {getattr(t, 'error_reason', '') or ''}".lower()
+            is_dead_reason = any(k in msg for k in ("失效", "取消", "不存在", "expired", "404", "deleted", "分享已"))
+            if (t.spec.platform in _NETDISK_PLATS and is_dead_reason) or (is_dead_reason and t.spec.platform == "sites"):
+                dead_tasks.append(t)
+            else:
+                retry_tasks.append(t)
+
+        parts: list[str] = []
+        if auth_tasks:
+            auth_plats = []
+            for t in auth_tasks:
+                lbl = PF.label(t.spec.platform) if PF.is_known(t.spec.platform) else t.spec.platform
+                if lbl and lbl not in auth_plats:
+                    auth_plats.append(lbl)
+            parts.append(f"{len(auth_tasks)} 项需刷新登录/验证（{'、'.join(auth_plats[:3])}）")
+        if dead_tasks:
+            parts.append(f"{len(dead_tasks)} 项网盘分享可能已失效")
+        if retry_tasks:
+            parts.append(f"{len(retry_tasks)} 项网络/解析失败可重试")
+
+        first_auth = auth_tasks[0] if auth_tasks else None
+        auth_sig = (
+            (first_auth.id, first_auth.status, first_auth.login_problem, first_auth.spec.platform, first_auth.spec.url)
+            if first_auth is not None
+            else None
+        )
+        dead_kw = ""
+        if dead_tasks:
+            cand_title = str(getattr(dead_tasks[0], "cur_name", "") or "").strip()
+            dead_kw = cand_title if cand_title and not cand_title.startswith("http") else _human_task_title(dead_tasks[0])
+            if dead_kw.startswith("http") or ("任务" in dead_kw and len(dead_kw) <= 6):
+                dead_kw = ""
+        retry_ids = tuple(t.id for t in retry_tasks)
+        sig = ("shown", len(auth_tasks), len(failed_tasks), tuple(parts), auth_sig, bool(dead_tasks), dead_kw, retry_ids)
+        if sig == self._diag_banner_sig:
+            return
+        self._diag_banner_sig = sig
+
+        self._clear_diag_actions()
+        self._diag_badge.set_badge(f"{len(auth_tasks) + len(failed_tasks)} 项异常", "err" if failed_tasks else "warn")
+        self._diag_lbl.setText("异常原因：" + " · ".join(parts))
+
+        if first_auth is not None:
+            btn_auth = QPushButton("去刷新登录", self.diag_banner)
+            btn_auth.setProperty("tier", "primary")
+            btn_auth.setCursor(Qt.PointingHandCursor)
+            def _fix_auth(_checked=False, task=first_auth):
+                if task.spec.platform in LOGIN_PLATFORMS or str(task.spec.url or "").startswith(("http://", "https://")):
+                    mode = "verify" if (task.status == NEED_VERIFY or task.login_problem == NEED_VERIFY) else "login"
+                    self._on_row_action(task, mode)
+                else:
+                    self.open_accounts_requested.emit(task.spec.platform)
+            btn_auth.clicked.connect(_fix_auth)
+            self._diag_actions_row.addWidget(btn_auth)
+
+        if dead_tasks:
+            btn_alt = QPushButton("搜源找替代源", self.diag_banner)
+            btn_alt.setProperty("pill", True)
+            btn_alt.setCursor(Qt.PointingHandCursor)
+            btn_alt.clicked.connect(
+                lambda _c=False, q=dead_kw: self.search_alt_requested.emit(q) if q else self.open_discover_requested.emit()
+            )
+            self._diag_actions_row.addWidget(btn_alt)
+
+        if retry_tasks:
+            btn_retry = QPushButton(f"重试 {len(retry_tasks)} 项", self.diag_banner)
+            if not auth_tasks:
+                btn_retry.setProperty("tier", "primary")
+            else:
+                btn_retry.setProperty("pill", True)
+            btn_retry.setCursor(Qt.PointingHandCursor)
+            ids = list(retry_ids)
+            btn_retry.clicked.connect(lambda _c=False, tids=ids: self._retry_task_ids(tids))
+            self._diag_actions_row.addWidget(btn_retry)
+
+        self.diag_banner.show()
+
+    def _refresh_paused_banner(self) -> None:
+        paused_global = bool(self._host.sched.paused)
+        paused_plats = dict(self._host.sched.paused_platforms() or {})
+        sig = (paused_global, tuple(sorted(paused_plats.keys())))
+        if sig == self._paused_banner_sig:
+            return
+        self._paused_banner_sig = sig
+
+        while self._resume_plat_row.count():
+            it = self._resume_plat_row.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        if not paused_global and not paused_plats:
+            self.pause_banner.hide()
+            return
+        parts = []
+        if paused_global:
+            parts.append("全局下载队列已暂停")
+        if paused_plats:
+            names = [PF.label(p) if PF.is_known(p) else p for p in paused_plats]
+            parts.append("已暂停平台：" + "、".join(names))
+        self._pause_lbl.setText(" · ".join(parts))
+        self._resume_q_btn.setVisible(paused_global)
+        for p in paused_plats:
+            pname = PF.label(p) if PF.is_known(p) else p
+            b = QPushButton(f"恢复 {pname}", self.pause_banner)
+            b.setProperty("tier", "primary")
+            b.clicked.connect(lambda _c=False, pk=p: (self._host.sched.resume_platform(pk), self.refresh()))
+            self._resume_plat_row.addWidget(b)
+            b.show()
+        self.pause_banner.show()
+
+    def refresh_counts(self) -> None:
+        ts = list(self._host.sched.tasks.values())
+        attn = sum(1 for t in ts if t.status in ACTION_STATUSES or t.login_problem in (NEED_LOGIN, NEED_VERIFY))
+        run = sum(1 for t in ts if t.status == RUNNING)
+        q = sum(1 for t in ts if t.status in (QUEUED, PAUSED))
+        done = sum(1 for t in ts if t.status in (DONE, CANCELED))
+        self.filter_seg.set_label("all", f"全部 ({len(ts)})")
+        self.filter_seg.set_label("attention", f"需处理 ({attn})")
+        self.filter_seg.set_label("running", f"下载中 ({run})")
+        self.filter_seg.set_label("queued", f"排队 ({q})")
+        self.filter_seg.set_label("done", f"已完成 ({done})")
+
+    def _selected_tasks(self) -> list[TaskState]:
+        out = []
+        seen: set[str] = set()
+        for idx in self.list_view.selectionModel().selectedIndexes():
+            st = idx.data(Qt.UserRole)
+            if st is not None and st.id not in seen:
+                seen.add(st.id)
+                out.append(st)
+        return out
+
+    def _toggle_multi_select(self, checked: bool) -> None:
+        self.delegate.set_multi_select(checked)
+        self.multi_select_btn.setProperty("bridge", "active" if checked else "")
+        self.multi_select_btn.style().unpolish(self.multi_select_btn)
+        self.multi_select_btn.style().polish(self.multi_select_btn)
+        self.list_view.viewport().update()
+        self._update_bulk_bar()
+
+    def _toggle_index_selection(self, index: QModelIndex) -> None:
+        if not index.isValid():
+            return
+        sm = self.list_view.selectionModel()
+        sm.select(index, QItemSelectionModel.Toggle)
+        sm.setCurrentIndex(index, QItemSelectionModel.NoUpdate)
+        self.list_view.viewport().update()
+
+    def _select_all_tasks(self) -> None:
+        n = self.model.rowCount()
+        if n <= 0:
+            return
+        sm = self.list_view.selectionModel()
+        sel = QItemSelection(self.model.index(0, 0), self.model.index(n - 1, 0))
+        sm.select(sel, QItemSelectionModel.ClearAndSelect)
+        self.list_view.viewport().update()
+
+    def _toggle_select_all_tasks(self) -> None:
+        n = self.model.rowCount()
+        if n <= 0:
+            return
+        if len(self._selected_tasks()) >= n:
+            self._clear_selection()
+        else:
+            self._select_all_tasks()
+
+    def _clear_selection(self) -> None:
+        self.list_view.selectionModel().clearSelection()
+        if hasattr(self, "multi_select_btn") and self.multi_select_btn.isChecked():
+            self.multi_select_btn.setChecked(False)
+        self.list_view.viewport().update()
+
+    def _update_bulk_bar(self) -> None:
+        sel = self._selected_tasks()
+        in_queue = self.stack.currentIndex() == 0
+        multi_on = hasattr(self, "multi_select_btn") and self.multi_select_btn.isChecked()
+        show = in_queue and (len(sel) >= 1 or multi_on)
+        self.bulk_bar.setVisible(show)
+        if show:
+            if sel:
+                self.sel_count_lbl.setText(f"已选中 {len(sel)} 个任务")
+            else:
+                self.sel_count_lbl.setText("多选模式 · 点击任务卡片或左侧复选框勾选")
+        if hasattr(self, "select_all_btn"):
+            n = self.model.rowCount()
+            self.select_all_btn.setText("取消全选" if n > 0 and len(sel) >= n else "全选")
+
+    def _pause_selected(self) -> None:
+        for st in self._selected_tasks():
+            self._host.sched.pause(st.id)
+        self.refresh()
+
+    def _resume_selected(self) -> None:
+        for st in self._selected_tasks():
+            self._host.sched.resume(st.id)
+        self.refresh()
+
+    def _retry_selected(self) -> None:
+        self._host.retry_tasks([st.id for st in self._selected_tasks()])
+
+    def _remove_one_task(self, st: TaskState) -> None:
+        if st is None:
+            return
+        self._host.remove_tasks([st.id])
+        self._host.toast_requested.emit("已从队列删除该任务")
+        self.refresh()
+
+    def _remove_selected(self) -> None:
+        sel = self._selected_tasks()
+        if not sel:
+            return
+        self._host.remove_tasks([st.id for st in sel])
+        self._host.toast_requested.emit(f"已从队列删除 {len(sel)} 个任务")
+        self.refresh()
+
+    def _on_queue_context_menu(self, pos) -> None:
+        idx = self.list_view.indexAt(pos)
+        if not idx.isValid():
+            return
+        st = idx.data(Qt.UserRole)
+        if st is None:
+            return
+        sm = self.list_view.selectionModel()
+        if not sm.isSelected(idx):
+            sm.select(idx, QItemSelectionModel.ClearAndSelect)
+        sel = self._selected_tasks()
+        n = len(sel)
+        m = QMenu(self)
+        if n == 1:
+            m.addAction("查看详情与日志", lambda: self.open_inspector(st))
+            if st.spec.url.startswith(("http://", "https://")):
+                m.addAction("用网页嗅探", lambda: self._on_row_action(st, "sniff_takeover"))
+                m.addAction("复制链接", lambda: (QGuiApplication.clipboard().setText(st.spec.url), self._host.toast_requested.emit("已复制任务链接")))
+            if st.folder and os.path.exists(st.folder):
+                m.addAction("打开下载目录", lambda: self._on_row_action(st, "folder"))
+            m.addSeparator()
+        m.addAction(f"重试所选 ({n})" if n > 1 else "重试任务", self._retry_selected)
+        m.addAction("暂停所选" if n > 1 else "暂停任务", self._pause_selected)
+        m.addAction("继续所选" if n > 1 else "继续任务", self._resume_selected)
+        m.addAction("置顶优先", self._prioritize_selected_front)
+        m.addAction("移至队尾", self._prioritize_selected_back)
+        m.addSeparator()
+        m.addAction("全选当前列表 (Ctrl+A)", self._select_all_tasks)
+        m.addAction("取消选择", self._clear_selection)
+        m.addSeparator()
+        m.addAction(f"删除所选 ({n}) (Del)" if n > 1 else "从队列删除 (Del)", self._remove_selected)
+        m.exec(self.list_view.viewport().mapToGlobal(pos))
+        m.deleteLater()
+
+    def _prioritize_selected_front(self) -> None:
+        sel = self._selected_tasks()
+        if not sel:
+            return
+        for st in reversed(sel):
+            self._move_queue_priority(st, front=True)
+
+    def _prioritize_selected_back(self) -> None:
+        sel = self._selected_tasks()
+        if not sel:
+            return
+        for st in sel:
+            self._move_queue_priority(st, front=False)
+
+    def _retry_failed(self) -> None:
+        n = self._host.retry_all_failed()
+        self._host.toast_requested.emit(f"已重新排队 {n} 个异常任务" if n else "没有待重试的异常任务")
+
+    def _clear_finished(self) -> None:
+        n = self._host.clear_finished()
+        self._host.toast_requested.emit(f"已移出 {n} 条已完成/取消任务" if n else "没有可清理的任务")
+
+    def _on_row_action(self, st: TaskState, key: str) -> None:
+        if key == "login":
+            if st.spec.platform in LOGIN_PLATFORMS:
+                dlg = LoginBrowser(st.spec.platform, self, self._host.s, verify=False)
+                res = dlg.exec()
+                saved = res == QDialog.Accepted or getattr(dlg, "result", "") == "saved"
+                dlg.deleteLater()
+                self._host.refresh_queued_specs()
+                if saved:
+                    if self._host._bulk_dispatcher is not None:
+                        try:
+                            self._host._bulk_dispatcher.login_saved(st.spec.platform)
+                        except Exception:
+                            pass
+                    n = self._host.retry_tasks([st.id])
+                    if n:
+                        self._host.toast_requested.emit("登录已刷新，已自动重新排队续传")
+            elif st.spec.url.startswith(("http://", "https://")):
+                self.open_in_sniff_requested.emit(st.spec.url)
+        elif key == "verify":
+            if st.spec.platform in LOGIN_PLATFORMS:
+                dlg = LoginBrowser(st.spec.platform, self, self._host.s, verify=True, target_url=st.spec.url)
+                res = dlg.exec()
+                ok = res == QDialog.Accepted or getattr(dlg, "result", "") in ("saved", "verified")
+                dlg.deleteLater()
+                self._host.refresh_queued_specs()
+                if ok:
+                    n = self._host.retry_tasks([st.id])
+                    if n:
+                        self._host.toast_requested.emit("验证完成，已恢复下载")
+            elif st.spec.url.startswith(("http://", "https://")):
+                self.open_in_sniff_requested.emit(st.spec.url)
+        elif key == "code":
+            self._open_inline_code_bar(st)
+        elif key == "sniff_takeover":
+            from ...engines.netdisk import pwd_from_query
+            pwd = pwd_from_query(st.spec.url) or ""
+            self.open_in_sniff_requested.emit(st.spec.url)
+            if pwd:
+                self._host.toast_requested.emit(f"已打开网页，提取码：{pwd}")
+        elif key == "folder":
+            target = st.folder if st.folder and os.path.exists(st.folder) else self._host.s.out_dir
+            if target:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        elif key == "pause":
+            self._host.sched.pause(st.id)
+        elif key == "resume":
+            if st.spec.platform in self._host.sched.paused_platforms():
+                self._host.sched.resume_platform(st.spec.platform)
+            self._host.sched.resume(st.id)
+        elif key == "resume_platform":
+            self._host.sched.resume_platform(st.spec.platform)
+            if st.status == PAUSED:
+                self._host.sched.resume(st.id)
+            self._host.toast_requested.emit(f"已恢复 {platform_text(st)} 下载")
+        elif key == "retry":
+            self._host.retry_tasks([st.id])
+        self.refresh()
+
+    def open_inspector(self, st: TaskState | None) -> None:
+        if st is None:
+            return
+        panel = QWidget()
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+
+        def _add_divider() -> None:
+            div = QFrame(panel)
+            div.setObjectName("studioDialogDivider")
+            div.setFixedHeight(1)
+            lay.addWidget(div)
+
+        t_lbl = QLabel(st.cur_name or st.spec.url, panel)
+        t_lbl.setWordWrap(True)
+        t_lbl.setProperty("role", "section")
+        lay.addWidget(t_lbl)
+
+        url_lbl = QLabel(st.spec.url, panel)
+        url_lbl.setWordWrap(True)
+        url_lbl.setProperty("role", "muted")
+        lay.addWidget(url_lbl)
+
+        # Inline netdisk access code quick-fix (flat section with hairline divider)
+        if st.spec.platform in ALL_NETDISK_SET:
+            _add_divider()
+            code_lbl = QLabel("网盘提取码", panel)
+            code_lbl.setProperty("role", "muted")
+            lay.addWidget(code_lbl)
+            crow = QHBoxLayout()
+            crow.setSpacing(6)
+            code_in = QLineEdit(panel)
+            code_in.setAccessibleName("网盘提取码")
+            apply_btn = QPushButton("应用并重试", panel)
+            apply_btn.setProperty("tier", "primary")
+            apply_btn.clicked.connect(lambda: self._apply_netdisk_code(st, code_in.text().strip()))
+            crow.addWidget(code_in, 1)
+            crow.addWidget(apply_btn)
+            lay.addLayout(crow)
+
+        # Action section (flat, hairline-divided; compact 3-button primary row fits 328px cleanly)
+        _add_divider()
+        if st.status == PAUSED:
+            res_btn = QPushButton("继续下载", panel)
+            res_btn.setProperty("tier", "primary")
+            res_btn.clicked.connect(lambda _c=False, task=st: self._on_row_action(task, "resume"))
+            lay.addWidget(res_btn)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(6)
+        r_btn = QPushButton("重试", panel)
+        r_btn.clicked.connect(lambda _c=False, task=st: (self._host.retry_tasks([task.id]), self.refresh()))
+        o_btn = QPushButton("打开目录", panel)
+        o_btn.clicked.connect(lambda: self._on_row_action(st, "folder"))
+        del_btn = QPushButton("移除", panel)
+        del_btn.setProperty("tier", "danger")
+
+        def _remove_from_inspector():
+            self._remove_one_task(st)
+            if self._inspected_task_id == st.id:
+                self.hide_split_inspector()
+            win = self.window()
+            if hasattr(win, "drawer"):
+                win.drawer.dismiss()
+                win.drawer.clear_body()
+
+        del_btn.clicked.connect(_remove_from_inspector)
+        row1.addWidget(r_btn, 1)
+        row1.addWidget(o_btn, 1)
+        row1.addWidget(del_btn, 1)
+        lay.addLayout(row1)
+
+        hist = getattr(st, "result_history", None)
+        if hist is not None and getattr(hist, "records", ()):
+            owner_ref = ResultOwnerRef.capture(st)
+            res_hist_btn = QPushButton("查看下载结果…", panel)
+            res_hist_btn.clicked.connect(lambda _c=False, task=st, ref=owner_ref: self._open_task_results(task, ref))
+            lay.addWidget(res_hist_btn)
+        if st.spec.url.startswith(("http://", "https://")):
+            sn_btn = QPushButton("用网页嗅探", panel)
+            sn_btn.setToolTip("在网页点击免费下载，转入传输")
+            sn_btn.clicked.connect(lambda _c=False, u=st.spec.url: self.open_in_sniff_requested.emit(u))
+            lay.addWidget(sn_btn)
+        if st.spec.platform in ALL_NETDISK_SET and st.status == FAILED:
+            alt_kw = self._alt_search_keyword(st)
+            if alt_kw:
+                alt_btn = QPushButton("换其他网盘源（免登优先）", panel)
+                alt_btn.setProperty("tier", "primary")
+                alt_btn.setToolTip(f"搜索「{alt_kw}」的替代源")
+                alt_btn.clicked.connect(lambda _c=False, k=alt_kw: self.search_alt_requested.emit(k))
+                lay.addWidget(alt_btn)
+        if st.spec.url.startswith(("http://", "https://", "magnet:?")):
+            th_row = QHBoxLayout()
+            th_row.setSpacing(6)
+            th_open = QPushButton("交给系统迅雷", panel)
+            th_open.clicked.connect(lambda _c=False, u=st.spec.url: self._handoff_thunder(u, copy_only=False))
+            th_copy = QPushButton("复制 thunder://", panel)
+            th_copy.setProperty("tier", "ghost")
+            th_copy.clicked.connect(lambda _c=False, u=st.spec.url: self._handoff_thunder(u, copy_only=True))
+            th_row.addWidget(th_open)
+            th_row.addWidget(th_copy)
+            lay.addLayout(th_row)
+        if st.status in (QUEUED, PAUSED):
+            pr_row = QHBoxLayout()
+            pr_row.setSpacing(6)
+            top_b = QPushButton("置顶优先下载", panel)
+            top_b.clicked.connect(lambda _c=False, tid=st.id: (self._host.sched.move_to_front(tid), self._host.toast_requested.emit("已置顶优先下载"), self.refresh()))
+            bot_b = QPushButton("移至队尾", panel)
+            bot_b.setProperty("tier", "ghost")
+            bot_b.clicked.connect(lambda _c=False, tid=st.id: (self._host.sched.move_to_back(tid), self._host.toast_requested.emit("已移至队列末尾"), self.refresh()))
+            pr_row.addWidget(top_b)
+            pr_row.addWidget(bot_b)
+            lay.addLayout(pr_row)
+        if st.status == DONE:
+            from pathlib import Path as _Path
+            from ...core.archive_extract import find_extractable_archive
+            from ...core.post_process import plan_episode_renames
+
+            arc_path = find_extractable_archive(st.folder or "", st.cur_name or "")
+            if arc_path is not None:
+                from ...core.archive_extract import detect_split_archive_group
+
+                split_grp = detect_split_archive_group(arc_path)
+                if split_grp is not None and split_grp.missing_volumes:
+                    uz_label = f"分卷缺失（缺 {len(split_grp.missing_volumes)} 个）：{arc_path.name}"
+                else:
+                    uz_label = f"解压：{arc_path.name}"
+                uz_btn = QPushButton(uz_label, panel)
+                uz_btn.setProperty("tier", "primary")
+                uz_btn.clicked.connect(lambda _c=False, zp=arc_path, task=st: self._extract_zip_task(zp, task=task))
+                lay.addWidget(uz_btn)
+            done_file = self._locate_done_file(st)
+            if done_file is not None:
+                sha_btn = QPushButton("计算 SHA-256 校验值并复制", panel)
+                sha_btn.clicked.connect(lambda _c=False, fp=done_file: self._compute_sha256_file(fp))
+                lay.addWidget(sha_btn)
+                if done_file.suffix.lower() in (".mkv", ".ts", ".flv", ".webm", ".avi", ".mov", ".mp4"):
+                    ff_row = QHBoxLayout()
+                    ff_row.setSpacing(6)
+                    if done_file.suffix.lower() != ".mp4":
+                        remux_b = QPushButton("FFmpeg 无损封装 MP4", panel)
+                        remux_b.clicked.connect(lambda _c=False, fp=done_file: self._ffmpeg_remux(fp))
+                        ff_row.addWidget(remux_b)
+                    aud_b = QPushButton("提取音轨 (.mp3)", panel)
+                    aud_b.clicked.connect(lambda _c=False, fp=done_file: self._ffmpeg_extract_audio(fp))
+                    ff_row.addWidget(aud_b)
+                    lay.addLayout(ff_row)
+                if done_file.suffix.lower() in (".mp3", ".m4a", ".flac"):
+                    tag_b = QPushButton("写入音轨标题 / 歌手标签…", panel)
+                    tag_b.clicked.connect(lambda _c=False, fp=done_file, task=st: self._ffmpeg_tag_audio(fp, task))
+                    lay.addWidget(tag_b)
+            if st.folder and _Path(st.folder).is_dir() and len(plan_episode_renames(st.folder)) >= 2:
+                ren_btn = QPushButton("剧集批量规范重命名预览…", panel)
+                ren_btn.clicked.connect(lambda _c=False, fd=st.folder: self._preview_episode_rename(fd))
+                lay.addWidget(ren_btn)
+
+        if st.spec.platform != "bt":
+            plat_row = QHBoxLayout()
+            paused_map = self._host.sched.paused_platforms()
+            is_pp = st.spec.platform in paused_map
+            p_btn = QPushButton(f"恢复平台 ({platform_text(st)})" if is_pp else f"暂停平台 ({platform_text(st)})", panel)
+            p_btn.clicked.connect(
+                lambda: (
+                    self._host.sched.resume_platform(st.spec.platform) if is_pp
+                    else self._host.sched.pause_platform(st.spec.platform),
+                    self.refresh(),
+                    self.open_inspector(st),
+                )
+            )
+            plat_row.addWidget(p_btn)
+            lay.addLayout(plat_row)
+
+        # Logs viewer with redacted copy
+        _add_divider()
+        log_head = QHBoxLayout()
+        log_head.addWidget(QLabel("任务运行日志", panel))
+        log_head.addStretch(1)
+        copy_log_btn = QPushButton("脱敏复制", panel)
+        copy_log_btn.setProperty("tier", "ghost")
+        log_head.addWidget(copy_log_btn)
+        lay.addLayout(log_head)
+
+        log_box = QPlainTextEdit(panel)
+        log_box.setReadOnly(True)
+        log_box.setMinimumHeight(240)
+        raw_lines = [f"[{tm}] [{lvl}] {msg}" for tm, lvl, msg in list(getattr(st, "logs", ()) or ())]
+        if st.message:
+            raw_lines.append(f"[STATE] {st.message}")
+        log_text = "\n".join(raw_lines) if raw_lines else "（暂无日志输出）"
+        log_box.setPlainText(log_text)
+        copy_log_btn.clicked.connect(
+            lambda: (QGuiApplication.clipboard().setText(D.scrub_text(log_text)), self._host.toast_requested.emit("已复制脱敏日志"))
+        )
+        lay.addWidget(log_box)
+        title_txt = f"任务详情 · {platform_text(st)}"
+        if self.width() >= 1240:
+            self._inspected_task_id = st.id
+            self._split_title.setText(title_txt)
+            old_w = self._split_scroll.takeWidget()
+            if old_w is not None:
+                old_w.deleteLater()
+            self._split_scroll.setWidget(panel)
+            self.split_inspector.show()
+        else:
+            self.hide_split_inspector()
+            self.inspect_requested.emit(title_txt, panel)
+
+    def hide_split_inspector(self) -> None:
+        self._inspected_task_id = ""
+        if hasattr(self, "split_inspector"):
+            self.split_inspector.hide()
+            old_w = self._split_scroll.takeWidget()
+            if old_w is not None:
+                old_w.deleteLater()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "split_inspector") and self.split_inspector.isVisible() and self.width() < 1240:
+            self.hide_split_inspector()
+
+    def _open_inline_code_bar(self, st: TaskState) -> None:
+        self._inline_code_task_id = st.id
+        name = str(st.cur_name or getattr(st.spec, "url", "") or st.id).strip()
+        if len(name) > 48:
+            name = name[:45] + "…"
+        self._inline_code_lbl.setText(f"[{platform_text(st)}] {name}")
+        self.inline_code_edit.clear()
+        self.inline_code_bar.show()
+        self.inline_code_edit.setFocus()
+
+    def _submit_inline_code(self) -> None:
+        code = self.inline_code_edit.text().strip()
+        tid = self._inline_code_task_id
+        st = self._host.sched.tasks.get(tid) if tid else None
+        if st is None or not code:
+            if not code:
+                self._host.toast_requested.emit("请输入提取码后再重试")
+            return
+        self.inline_code_bar.hide()
+        self._apply_netdisk_code(st, code)
+
+    def _inspect_current_row(self) -> None:
+        idx = self.list_view.currentIndex()
+        st = idx.data(Qt.UserRole) if idx.isValid() else None
+        if st is not None:
+            self.open_inspector(st)
+
+    def _toggle_selected_pause(self) -> None:
+        sel = self._selected_tasks()
+        if not sel:
+            idx = self.list_view.currentIndex()
+            st = idx.data(Qt.UserRole) if idx.isValid() else None
+            sel = [st] if st is not None else []
+        if not sel:
+            return
+        for st in sel:
+            if st.status == PAUSED:
+                self._host.sched.resume(st.id)
+            elif st.status in (RUNNING, QUEUED):
+                self._host.sched.pause(st.id)
+        self.refresh()
+
+    def _open_task_folder(self, st: TaskState) -> None:
+        if st is None:
+            return
+        folder = str(getattr(st, "folder", "") or getattr(st.spec, "out_dir", "") or "").strip()
+        if folder and os.path.exists(folder):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+        else:
+            self._host.toast_requested.emit("当前任务输出目录尚未生成或已被移除", level="warn")
+
+    def _open_task_results(self, st: TaskState, owner_ref: ResultOwnerRef) -> None:
+        with self._host.sched._lock:
+            current = self._host.sched.tasks.get(st.id)
+            if current is not st or not owner_ref.matches(current):
+                self._host.toast_requested.emit("该任务已变更或移除，详情视图已失效")
+                return
+        if getattr(self, "_result_probe_ctrl", None) is None:
+            job = getattr(self._host.sched, "_job", None)
+            self._result_probe_ctrl = ResultProbeController(self, job=job)
+        if getattr(self, "_result_reveal_ctrl", None) is None:
+            job = getattr(self._host.sched, "_job", None)
+            self._result_reveal_ctrl = ResultRevealController(self, job=job)
+        dlg = TaskResultDialog(
+            self._host.sched,
+            self._result_probe_ctrl,
+            self,
+            reveal_controller=self._result_reveal_ctrl,
+        )
+        if dlg.show_task(st, expected_ref=owner_ref):
+            dlg.show()
+            dlg.raise_()
+        else:
+            dlg.close()
+            dlg.deleteLater()
+
+    def _apply_netdisk_code(self, st: TaskState, code: str) -> None:
+        if not code:
+            return
+        from ...core.input_analysis import apply_netdisk_code
+        st.spec.url = apply_netdisk_code(st.spec.url, code)
+        n = self._host.retry_tasks([st.id])
+        self._host.toast_requested.emit(
+            "已写入提取码并重新加入下载队列" if n else "已更新提取码（任务当前状态未重试，请手动点击重试）"
+        )
+        self.refresh()
+
+    @staticmethod
+    def _alt_search_keyword(st: TaskState) -> str:
+        raw = str(st.cur_name or "").strip()
+        if not raw or raw.startswith(("http://", "https://")):
+            return ""
+        base = os.path.splitext(os.path.basename(raw))[0].strip()
+        return base[:60] if len(base) >= 2 else ""
+
+    def _handoff_thunder(self, url: str, *, copy_only: bool = False) -> None:
+        from ...core.resource_handoff import encode_thunder_uri, open_in_thunder
+
+        try:
+            uri = encode_thunder_uri(url)
+        except ValueError as exc:
+            self._host.toast_requested.emit(str(exc))
+            return
+        if copy_only:
+            cb = QGuiApplication.clipboard()
+            if cb is not None:
+                cb.setText(uri)
+            self._host.toast_requested.emit("已复制 thunder:// 迅雷专用链接")
+            return
+        err = open_in_thunder(url)
+        self._host.toast_requested.emit(err or "已交给系统迅雷客户端打开")
+
+    def _extract_zip_task(self, zip_path, task: TaskState | None = None) -> None:
+        from ...core.archive_extract import (
+            SplitArchiveIncompleteError,
+            collect_candidate_passwords,
+            extract_archive_with_passwords,
+        )
+        from ...core.automation_rules import PasswordVaultStore
+        from ...core.settings import app_dir
+
+        vault = PasswordVaultStore(app_dir())
+        extra_pwds: list[str] = []
+        if task is not None:
+            meta = getattr(task.spec.options, "media", None) or {}
+            if isinstance(meta, dict) and meta.get("unpack_password"):
+                extra_pwds.append(str(meta["unpack_password"]))
+        vault_pwds = vault.candidates_for(
+            task_id=task.id if task is not None else "",
+            folder=str(getattr(zip_path, "parent", "") or ""),
+            platform=getattr(getattr(task, "spec", None), "platform", "") if task is not None else "",
+            title_hint=getattr(zip_path, "name", ""),
+        )
+        cand_pwds = collect_candidate_passwords(
+            getattr(zip_path, "parent", None),
+            extra_passwords=extra_pwds,
+            vault_passwords=vault_pwds,
+        )
+        try:
+            dest, count, used_pwd = extract_archive_with_passwords(zip_path, passwords=cand_pwds)
+            if used_pwd:
+                vault.remember(
+                    used_pwd,
+                    label=getattr(zip_path, "name", ""),
+                    platform=getattr(getattr(task, "spec", None), "platform", "") if task is not None else "",
+                    task_id=task.id if task is not None else "",
+                    folder=str(getattr(zip_path, "parent", "") or ""),
+                )
+            pwd_note = "（已自动匹配解压密码）" if used_pwd else ""
+            self._host.toast_requested.emit(f"已安全解压 {count} 个文件到：{dest.name}{pwd_note}")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest)))
+        except SplitArchiveIncompleteError as exc:
+            self._host.toast_requested.emit(str(exc))
+        except ValueError as exc:
+            if "密码" in str(exc):
+                pwd, ok = studio_prompt(
+                    self,
+                    "输入解压密码",
+                    f"压缩包 {zip_path.name} 受密码保护，请输入解压密码：",
+                    password_mode=True,
+                )
+                if ok and pwd.strip():
+                    try:
+                        dest, count, _u = extract_archive_with_passwords(zip_path, passwords=[pwd.strip()])
+                        vault.remember(
+                            pwd.strip(),
+                            label=getattr(zip_path, "name", ""),
+                            platform=getattr(getattr(task, "spec", None), "platform", "") if task is not None else "",
+                            task_id=task.id if task is not None else "",
+                            folder=str(getattr(zip_path, "parent", "") or ""),
+                        )
+                        self._host.toast_requested.emit(f"已安全解压 {count} 个文件并记忆密码到密码库：{dest.name}")
+                        QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest)))
+                        return
+                    except Exception as exc2:
+                        self._host.toast_requested.emit(f"解压失败：{exc2}")
+                        return
+            self._host.toast_requested.emit(f"解压失败：{exc}")
+        except Exception as exc:
+            self._host.toast_requested.emit(f"解压失败：{exc}")
+
+    @staticmethod
+    def _locate_done_file(st: TaskState):
+        from pathlib import Path as _Path
+
+        folder = str(st.folder or "").strip()
+        if not folder:
+            return None
+        p = _Path(folder)
+        if p.is_file():
+            return p
+        if not p.is_dir():
+            return None
+        if st.cur_name:
+            cand = p / os.path.basename(st.cur_name)
+            if cand.is_file():
+                return cand
+        files = sorted((f for f in p.iterdir() if f.is_file()), key=lambda x: x.stat().st_size, reverse=True)
+        return files[0] if files else None
+
+    def _compute_sha256_file(self, file_path) -> None:
+        from ...core.post_process import compute_file_sha256
+
+        try:
+            digest = compute_file_sha256(file_path)
+            cb = QGuiApplication.clipboard()
+            if cb is not None:
+                cb.setText(digest)
+            self._host.toast_requested.emit(f"SHA-256 已复制：{digest[:16]}…{digest[-8:]}")
+        except Exception as exc:
+            self._host.toast_requested.emit(f"计算 SHA-256 失败：{exc}")
+
+    def _ffmpeg_remux(self, file_path) -> None:
+        from ...core.post_process import remux_to_mp4
+
+        try:
+            dst = remux_to_mp4(file_path, ffmpeg_bin=getattr(self._host.s, "ffmpeg_path", None) or None)
+            self._host.toast_requested.emit(f"已完成无损 MP4 封装：{dst.name}")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(dst.parent)))
+        except Exception as exc:
+            self._host.toast_requested.emit(f"封装失败：{exc}")
+
+    def _ffmpeg_extract_audio(self, file_path) -> None:
+        from ...core.post_process import extract_audio_track
+
+        try:
+            dst = extract_audio_track(file_path, fmt="mp3", ffmpeg_bin=getattr(self._host.s, "ffmpeg_path", None) or None)
+            self._host.toast_requested.emit(f"已提取音轨：{dst.name}")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(dst.parent)))
+        except Exception as exc:
+            self._host.toast_requested.emit(f"提取音轨失败：{exc}")
+
+    def _ffmpeg_tag_audio(self, file_path, task: TaskState | None = None) -> None:
+        from ...core.post_process import embed_audio_metadata
+
+        default_title = file_path.stem
+        title, ok = studio_prompt(self, "写入音频元信息", "输入标题（留空沿用文件名）：", text=default_title)
+        if not ok:
+            return
+        artist, _ = studio_prompt(
+            self,
+            "写入音频元信息",
+            "输入歌手 / 创作者（选填）：",
+            text=platform_text(task) if task is not None else "",
+        )
+        try:
+            embed_audio_metadata(
+                file_path,
+                title=title.strip() or default_title,
+                artist=artist.strip(),
+                ffmpeg_bin=getattr(self._host.s, "ffmpeg_path", None) or None,
+            )
+            self._host.toast_requested.emit(f"已写入元信息标签：{file_path.name}")
+        except Exception as exc:
+            self._host.toast_requested.emit(f"写入元信息失败：{exc}")
+
+    def _preview_episode_rename(self, folder: str) -> None:
+        from ...core.post_process import apply_episode_renames, plan_episode_renames, undo_episode_renames
+
+        plan = plan_episode_renames(folder)
+        if not plan:
+            self._host.toast_requested.emit("当前目录未识别到可规范化的多集视频文件")
+            return
+        preview_lines = [f"{src.name}  →  {dst.name}" for src, dst in plan[:12]]
+        if len(plan) > 12:
+            preview_lines.append(f"… 共 {len(plan)} 个文件")
+        if not studio_confirm(
+            self,
+            "剧集批量规范重命名预览",
+            "确认按以下规则重命名？\n\n" + "\n".join(preview_lines),
+            ok_text="确认重命名",
+            cancel_text="取消",
+            default_ok=False,
+        ):
+            return
+        done = apply_episode_renames(plan)
+        self._last_rename_undo = done
+        self._host.toast_requested.emit(f"已规范重命名 {len(done)} 集（如误改可在弹窗撤回）")
+        if done:
+            keep = studio_confirm(
+                self,
+                "重命名完成",
+                f"已完成 {len(done)} 个视频文件规范重命名。\n若不满意可点击「立即撤回」恢复原文件名。",
+                ok_text="保留命名",
+                cancel_text="立即撤回",
+                default_ok=True,
+            )
+            if not keep:
+                n = undo_episode_renames(done)
+                self._host.toast_requested.emit(f"已撤销 {n} 个文件重命名")
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._refresh_dirty:
+            self.refresh()
+        elif self._paused_dirty:
+            self._paused_dirty = False
+            self._refresh_paused_banner()
+        if self._bulk_dirty and self.stack.currentIndex() == 1:
+            self._bulk_dirty = False
+            self.refresh_bulk()
+        self._sample_speed()
+        if hasattr(self, "_spark_timer") and not self._spark_timer.isActive():
+            self._spark_timer.start()
+        self.list_view.viewport().update()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if hasattr(self, "_progress_refresh_timer") and self._progress_refresh_timer.isActive():
+            self._progress_refresh_timer.stop()
+            self._refresh_dirty = True
+        if hasattr(self, "_shimmer_clock") and self._shimmer_clock is not None:
+            self._shimmer_clock.set_active(False)
+        self._shimmer_last_ts = None
+        if hasattr(self, "_shimmer_timer") and self._shimmer_timer.isActive():
+            self._shimmer_timer.stop()
+        if hasattr(self, "_spark_timer") and self._spark_timer.isActive() and self._prev_active_count == 0:
+            self._spark_timer.stop()
+        super().hideEvent(event)
+
+    def _running_visible_region(self) -> QRegion:
+        vp = self.list_view.viewport()
+        vp_rect = vp.rect()
+        if vp_rect.isEmpty() or self.model.rowCount() <= 0:
+            return QRegion()
+        region = QRegion()
+        top_idx = self.list_view.indexAt(QPoint(12, 8))
+        start_row = top_idx.row() if top_idx.isValid() else 0
+        for row in range(max(0, start_row), self.model.rowCount()):
+            idx = self.model.index(row, 0)
+            vr = self.list_view.visualRect(idx)
+            if vr.top() > vp_rect.bottom():
+                break
+            if vr.intersects(vp_rect):
+                st = self.model.task_at(row)
+                if st is not None and st.status == RUNNING:
+                    region = region.united(vr.intersected(vp_rect))
+        return region
+
+    def _on_shimmer_frame(self, now: float) -> None:
+        if not self.isVisible() or not motion_enabled(self) or self.stack.currentIndex() != 0:
+            if hasattr(self, "_shimmer_clock") and self._shimmer_clock is not None:
+                self._shimmer_clock.set_active(False)
+            self._shimmer_last_ts = None
+            return
+        dt = (1.0 / 60.0) if self._shimmer_last_ts is None else max(1.0 / 240.0, min(0.05, now - self._shimmer_last_ts))
+        self._shimmer_last_ts = now
+        nxt = self.delegate._shimmer_phase + dt * 0.72
+        self.delegate.set_shimmer_phase(nxt)
+        self.sparkline.set_pulse_phase(nxt * 0.8)
+        if self.sparkline._samples and self.sparkline._samples[-1] > 0:
+            self.sparkline.update()
+        dirty = self._running_visible_region()
+        if not dirty.isEmpty():
+            self.list_view.viewport().update(dirty)
+
+    def _tick_shimmer(self) -> None:
+        import time
+        if not self.isVisible() or not motion_enabled(self):
+            self._shimmer_timer.stop()
+            return
+        self._on_shimmer_frame(time.perf_counter())
+
+    def shutdown(self) -> None:
+        self._shut = True
+        self._arch_load_gen += 1
+        aw = getattr(self, "_arch_worker", None)
+        if aw is not None:
+            self._arch_worker = None
+            try:
+                from ..qthreads import release
+
+                aw.cancel()
+                release(aw)
+            except Exception:
+                pass
+        clk = getattr(self, "_shimmer_clock", None)
+        if clk is not None:
+            try:
+                clk.close()
+            except Exception:
+                pass
+            self._shimmer_clock = None
+        for attr in ("_spark_timer", "_shimmer_timer", "_progress_refresh_timer"):
+            tm = getattr(self, attr, None)
+            if tm is not None:
+                try:
+                    tm.stop()
+                except Exception:
+                    pass
+        for attr in ("_result_probe_ctrl", "_result_reveal_ctrl"):
+            ctrl = getattr(self, attr, None)
+            if ctrl is not None:
+                try:
+                    ctrl.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    def _toggle_watch_speed_limit(self, checked: bool) -> None:
+        if checked:
+            self._saved_speed_limit_kb = int(getattr(self._host.s, "global_download_kb", 0) or 0)
+            self._host.s.global_download_kb = 2048
+            self._host.s.speed_limit_kb = 2048
+            self._host.toast_requested.emit("已开启「看剧限速」：全局限速 2 MB/s")
+        else:
+            restore = int(self._saved_speed_limit_kb or 0)
+            self._host.s.global_download_kb = restore
+            self._host.s.speed_limit_kb = 0
+            self._host.toast_requested.emit("已恢复全速下载模式")
+        try:
+            self._host.refresh_queued_specs()
+        except Exception:
+            pass
+
+    def _sync_shimmer_state(self, running_n: int | None = None) -> None:
+        if running_n is None:
+            running_n = sum(1 for t in self._host.sched.tasks.values() if t.status == RUNNING)
+        if hasattr(self, "_shimmer_clock") and self._shimmer_clock is not None:
+            need_shimmer = running_n > 0 and self.isVisible() and motion_enabled(self) and self.stack.currentIndex() == 0
+            if not need_shimmer:
+                self._shimmer_last_ts = None
+            self._shimmer_clock.set_active(need_shimmer)
+        if hasattr(self, "_shimmer_timer") and self._shimmer_timer.isActive():
+            self._shimmer_timer.stop()
+
+    def _sample_speed(self) -> None:
+        tasks = list(self._host.sched.tasks.values())
+        active_n = sum(1 for t in tasks if t.status in (RUNNING, QUEUED))
+        if active_n > 0:
+            self._post_action_fired = False
+        elif self._prev_active_count > 0 and active_n == 0 and not self._post_action_fired:
+            self._post_action_fired = True
+            self._run_post_queue_action(tasks)
+        self._prev_active_count = active_n
+
+        if not self.isVisible():
+            self._sync_shimmer_state(0)
+            if active_n == 0 and hasattr(self, "_spark_timer") and self._spark_timer.isActive():
+                self._spark_timer.stop()
+            return
+
+        running_n = sum(1 for t in tasks if t.status == RUNNING)
+        total_bps = sum(float(getattr(t, "speed", 0) or 0) for t in tasks if t.status == RUNNING)
+        self.sparkline.push_speed(total_bps)
+        self.speed_lbl.setText(f"{fmt_bytes(total_bps)}/s" if total_bps > 0 else "空闲")
+
+        self._sync_shimmer_state(running_n)
+
+    def _run_post_queue_action(self, tasks: list[TaskState]) -> None:
+        mode = str(self.post_action_combo.currentData() or "none")
+        if mode == "none":
+            return
+        if mode == "notify":
+            QGuiApplication.beep()
+            self._host.toast_requested.emit("全部下载已完成")
+            return
+        if mode == "extract_zip":
+            from ...core.archive_extract import (
+                SplitArchiveIncompleteError,
+                collect_candidate_passwords,
+                extract_archive_with_passwords,
+                find_extractable_archive,
+            )
+
+            extracted_n = 0
+            incomplete_notes: list[str] = []
+            for t in tasks:
+                if t.status != DONE:
+                    continue
+                arch = find_extractable_archive(t.folder or "", t.cur_name or "")
+                if arch is not None and not arch.with_suffix("").exists():
+                    extra_pwds: list[str] = []
+                    meta = getattr(t.spec.options, "media", None) or {}
+                    if isinstance(meta, dict) and meta.get("unpack_password"):
+                        extra_pwds.append(str(meta["unpack_password"]))
+                    cand_pwds = collect_candidate_passwords(arch.parent, extra_passwords=extra_pwds)
+                    try:
+                        extract_archive_with_passwords(arch, passwords=cand_pwds)
+                        extracted_n += 1
+                    except SplitArchiveIncompleteError as exc:
+                        incomplete_notes.append(f"{arch.name}: {', '.join(exc.missing_volumes)}")
+                    except Exception:
+                        continue
+            msg = f"队列已完成，自动安全解压了 {extracted_n} 个压缩包"
+            if incomplete_notes:
+                msg += f"（另有分卷缺失：{'; '.join(incomplete_notes[:2])}）"
+            self._host.toast_requested.emit(msg)
+            return
+        if mode == "sleep":
+            if studio_confirm(
+                self,
+                "下载已完成 · 准备休眠",
+                "下载已完成，是否休眠电脑？可选择保持开机。",
+                ok_text="立即休眠",
+                cancel_text="保持开机",
+                danger=True,
+                default_ok=False,
+            ):
+                import subprocess as _sp
+                try:
+                    _sp.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
+                except OSError:
+                    pass
+
+    def _sync_bulk_selection_ui(self) -> None:
+        valid_ids = set(self._bulk_checks.keys())
+        self._bulk_selected_ids.intersection_update(valid_ids)
+        n = len(self._bulk_selected_ids)
+        self.bulk_sel_lbl.setText(f"已选 {n} 个批次")
+        self.bulk_sel_all_cb.blockSignals(True)
+        self.bulk_sel_all_cb.setChecked(bool(valid_ids) and n == len(valid_ids))
+        self.bulk_sel_all_cb.blockSignals(False)
+
+    def _on_bulk_check(self, bid: str, checked: bool) -> None:
+        if checked:
+            self._bulk_selected_ids.add(bid)
+        else:
+            self._bulk_selected_ids.discard(bid)
+        self._sync_bulk_selection_ui()
+
+    def _toggle_select_all_bulk(self) -> None:
+        on = self.bulk_sel_all_cb.isChecked()
+        for bid, cb in self._bulk_checks.items():
+            cb.blockSignals(True)
+            cb.setChecked(on)
+            cb.blockSignals(False)
+            if on:
+                self._bulk_selected_ids.add(bid)
+            else:
+                self._bulk_selected_ids.discard(bid)
+        self._sync_bulk_selection_ui()
+
+    def _cancel_selected_bulk(self) -> None:
+        ids = list(self._bulk_selected_ids)
+        if not ids:
+            self._host.toast_requested.emit("选择要取消的批次")
+            return
+        n = self._host.cancel_bulk_batches(ids)
+        self._host.toast_requested.emit(f"已发起取消 {n} 个批次" if n else "所选批次均已结束")
+        self.refresh_bulk()
+
+    def _delete_selected_bulk(self) -> None:
+        ids = list(self._bulk_selected_ids)
+        if not ids:
+            self._host.toast_requested.emit("选择要删除的批次")
+            return
+        deleted, canceled = self._host.delete_bulk_batches(ids)
+        if deleted or canceled:
+            msg = f"已删除 {deleted} 个批次" if deleted else ""
+            if canceled:
+                msg += (f"；已取消 {canceled} 个进行中批次（结算后可再次删除）" if msg else f"已发起取消 {canceled} 个活跃批次，结算后可删除")
+            self._host.toast_requested.emit(msg)
+        else:
+            self._host.toast_requested.emit("未删除任何批次")
+        self.refresh_bulk()
+
+    def _clear_finished_bulk(self) -> None:
+        ids = [
+            str(b.get("id") or "")
+            for b in self._host.bulk_batches()
+            if int(b.get("claimed", 0) or 0) == 0 and str(b.get("status") or "") not in ("importing", "ready")
+        ]
+        if not ids:
+            self._host.toast_requested.emit("没有已结束的批量批次可清理")
+            return
+        deleted, _ = self._host.delete_bulk_batches(ids)
+        self._host.toast_requested.emit(f"已清理 {deleted} 个已结束批次")
+        self.refresh_bulk()
+
+    def refresh_bulk(self) -> None:
+        self._bulk_checks.clear()
+        while self.bulk_lay.count():
+            it = self.bulk_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        batches = self._host.bulk_batches()
+        self._bulk_top_bar.setVisible(bool(batches))
+        if not batches:
+            self._bulk_selected_ids.clear()
+            empty = QLabel("暂无批次，可在采集页导入 TXT 或 CSV", self.bulk_host)
+            empty.setProperty("role", "muted")
+            self.bulk_lay.addWidget(empty)
+            empty.show()
+            self.bulk_lay.addStretch(1)
+            return
+        status_map = {
+            "importing": "导入中",
+            "ready": "排队运行",
+            "paused": "已暂停",
+            "complete": "已完成",
+            "canceled": "已取消",
+            "interrupted": "导入中断",
+        }
+        for b in batches:
+            bid = str(b.get("id") or "")
+            status = str(b.get("status") or "")
+            card = StudioCard(self.bulk_host)
+            cl = card.body_layout()
+            top = QHBoxLayout()
+            cb = QCheckBox(card)
+            cb.setChecked(bid in self._bulk_selected_ids)
+            cb.toggled.connect(lambda checked, i=bid: self._on_bulk_check(i, checked))
+            self._bulk_checks[bid] = cb
+            top.addWidget(cb)
+            top.addWidget(QLabel(f"{b.get('name') or bid} · {status_map.get(status, status)}", card))
+            top.addStretch(1)
+            if self._host._bulk_store is not None:
+                claimed = int(b.get("claimed", 0) or 0)
+                if status == "ready":
+                    p_btn = QPushButton("暂停", card)
+                    p_btn.clicked.connect(lambda _c=False, i=bid: self._host.pause_bulk_batch(i))
+                    top.addWidget(p_btn)
+                elif status == "paused":
+                    r_btn = QPushButton("继续", card)
+                    r_btn.setProperty("tier", "primary")
+                    r_btn.clicked.connect(lambda _c=False, i=bid: self._host.resume_bulk_batch(i))
+                    top.addWidget(r_btn)
+                if int(b.get("failed", 0) or 0) > 0:
+                    rt_btn = QPushButton("重试失败", card)
+                    rt_btn.clicked.connect(lambda _c=False, i=bid: self._host.retry_bulk_batch(i))
+                    top.addWidget(rt_btn)
+                if status in ("ready", "paused"):
+                    c_btn = QPushButton("取消批次", card)
+                    c_btn.clicked.connect(lambda _c=False, i=bid: self._host.cancel_bulk_batch(i))
+                    top.addWidget(c_btn)
+                del_lbl = "删除批次" if (claimed == 0 and status not in ("importing", "ready")) else "取消并删除"
+                del_btn = QPushButton(del_lbl, card)
+                del_btn.setProperty("tier", "ghost")
+                del_btn.clicked.connect(lambda _c=False, i=bid: self._host.delete_bulk_batch(i))
+                top.addWidget(del_btn)
+            cl.addLayout(top)
+            cnt_lbl = QLabel(
+                f"总计 {b.get('total', 0)} · 待处理 {b.get('pending', 0)} · 进行中 {b.get('claimed', 0)} · "
+                f"完成 {b.get('done', 0)} · 失败 {b.get('failed', 0)}",
+                card,
+            )
+            cnt_lbl.setProperty("role", "muted")
+            cl.addWidget(cnt_lbl)
+            self.bulk_lay.addWidget(card)
+            card.show()
+        self.bulk_lay.addStretch(1)
+        self._sync_bulk_selection_ui()
+
+    def _requeue_archived_url(self, url: str) -> None:
+        if not url:
+            return
+        added, dup, errs = self._host.admit_text(url)
+        if added:
+            self._host.toast_requested.emit("已将历史任务重新加入下载队列")
+            self.switch_sub("queue")
+            self.refresh()
+        elif dup:
+            self._host.toast_requested.emit("该链接已在当前活跃队列中")
+        elif errs:
+            self._host.toast_requested.emit(errs[0])
+
+    def _sync_archive_selection_ui(self) -> None:
+        valid = set(self._arch_checks.keys())
+        self._arch_selected_keys.intersection_update(valid)
+        n = len(self._arch_selected_keys)
+        self.arch_sel_lbl.setText(f"已选 {n} 条")
+        self.arch_sel_all_cb.blockSignals(True)
+        self.arch_sel_all_cb.setChecked(bool(valid) and n == len(valid))
+        self.arch_sel_all_cb.blockSignals(False)
+
+    def _on_arch_check(self, key: str, checked: bool) -> None:
+        if checked:
+            self._arch_selected_keys.add(key)
+        else:
+            self._arch_selected_keys.discard(key)
+        self._sync_archive_selection_ui()
+
+    def _toggle_select_all_archive(self) -> None:
+        on = self.arch_sel_all_cb.isChecked()
+        for key, cb in self._arch_checks.items():
+            cb.blockSignals(True)
+            cb.setChecked(on)
+            cb.blockSignals(False)
+            if on:
+                self._arch_selected_keys.add(key)
+            else:
+                self._arch_selected_keys.discard(key)
+        self._sync_archive_selection_ui()
+
+    def _delete_archive_keys(self, keys: list[str]) -> None:
+        if not keys:
+            self._host.toast_requested.emit("选择要删除的归档记录")
+            return
+        n = self._host.delete_archive_records(keys)
+        self._arch_selected_keys.difference_update(keys)
+        self._host.toast_requested.emit(f"已删除 {n} 条历史归档记录" if n else "未找到可删除的归档记录")
+        self.refresh_archive()
+
+    def _delete_selected_archive(self) -> None:
+        self._delete_archive_keys(list(self._arch_selected_keys))
+
+    def _clear_all_archive(self) -> None:
+        rows = read_archive()
+        if not rows:
+            return
+        if not studio_confirm(
+            self,
+            "清空历史归档",
+            f"确定永久清除全部 {len(rows)} 条历史归档记录？（不会删除已下载的本地文件）",
+            ok_text="永久清空",
+            cancel_text="取消",
+            danger=True,
+            default_ok=False,
+        ):
+            return
+        n = self._host.clear_archive_records()
+        self._arch_selected_keys.clear()
+        self._host.toast_requested.emit(f"已清空 {n} 条历史归档")
+        self.refresh_archive()
+
+    def refresh_archive(self, *, sync: bool | None = None) -> None:
+        if self._shut:
+            return
+        use_sync = bool(os.environ.get("PYTEST_CURRENT_TEST")) if sync is None else bool(sync)
+        self._arch_load_gen += 1
+        gen = self._arch_load_gen
+        prev_worker = self._arch_worker
+        if prev_worker is not None:
+            self._arch_worker = None
+            try:
+                from ..qthreads import release
+
+                prev_worker.cancel()
+                release(prev_worker)
+            except Exception:
+                pass
+
+        reader = read_archive
+
+        def _load_archive_payload(_stop=None):
+            rows = list(reader() or ())
+            existing_folders: set[str] = set()
+            for row in rows[:60]:
+                if isinstance(row, dict):
+                    folder = str(row.get("folder") or "").strip()
+                    if folder and folder not in existing_folders and os.path.exists(folder):
+                        existing_folders.add(folder)
+            return rows, existing_folders
+
+        if use_sync:
+            try:
+                rows, existing_folders = _load_archive_payload()
+            except Exception:
+                rows, existing_folders = [], set()
+            self._render_archive_rows(rows, existing_folders)
+            return
+
+        from ..qthreads import FnWorker
+
+        w = FnWorker(_load_archive_payload)
+        self._arch_worker = w
+        w.done.connect(
+            lambda res, err, g=gen, wk=w: self._on_archive_loaded(g, wk, res, err),
+            Qt.QueuedConnection,
+        )
+        w.start()
+
+    def _on_archive_loaded(self, gen: int, worker, res, err) -> None:
+        from ..qthreads import release
+
+        if worker is self._arch_worker:
+            self._arch_worker = None
+        release(worker)
+        if self._shut or gen != self._arch_load_gen:
+            return
+        if err or not isinstance(res, tuple) or len(res) != 2:
+            self._render_archive_rows([], set())
+            return
+        rows, existing_folders = res
+        self._render_archive_rows(list(rows or ()), set(existing_folders or ()))
+
+    def _render_archive_rows(self, rows: list, existing_folders: set[str]) -> None:
+        self._arch_checks.clear()
+        while self.arch_lay.count():
+            it = self.arch_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._arch_top_bar.setVisible(bool(rows))
+        if not rows:
+            self._arch_selected_keys.clear()
+            empty = QLabel("暂无已归档的历史任务", self.arch_host)
+            empty.setProperty("role", "muted")
+            self.arch_lay.addWidget(empty)
+            empty.show()
+            self.arch_lay.addStretch(1)
+            return
+        # P2 Lightweight Download Stats Banner Card
+        from collections import Counter as _Counter
+
+        plat_cnt = _Counter(
+            (r.get("spec") or {}).get("platform", "unknown")
+            for r in rows
+            if isinstance(r, dict)
+        )
+        free_n = sum(plat_cnt.get(k, 0) for k in ("lanzou", "ctfile", "gofile", "pixeldrain", "mediafire"))
+        top_p = plat_cnt.most_common(1)[0] if plat_cnt else None
+        top_name = (PF.label(top_p[0]) if PF.is_known(top_p[0]) else top_p[0]) if top_p else "—"
+        top_note = f"{top_p[1]} 项归档" if top_p else "暂无记录"
+        kpi_wrap = QWidget(self.arch_host)
+        kpi_row = QHBoxLayout(kpi_wrap)
+        kpi_row.setContentsMargins(0, 0, 0, 2)
+        kpi_row.setSpacing(10)
+        kpi_row.addWidget(KpiMetricCard("累计归档任务", str(len(rows)), "本地已完成/结束记录", role="text", parent=kpi_wrap), 1)
+        kpi_row.addWidget(KpiMetricCard("免登直下通道", str(free_n), "蓝奏 / 城通 / 海外直连", role="ok", parent=kpi_wrap), 1)
+        kpi_row.addWidget(KpiMetricCard("归档最多的平台", top_name, top_note, role="accent", parent=kpi_wrap), 1)
+        self.arch_lay.addWidget(kpi_wrap)
+        kpi_wrap.show()
+        for row in rows[:60]:
+            spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
+            url = spec.get("url", "")
+            plat = spec.get("platform", "unknown")
+            folder = str(row.get("folder") or "").strip()
+            rkey = archive_record_key(row)
+            card = StudioCard(self.arch_host, padding=(12, 8, 12, 8), spacing=4)
+            hl = QHBoxLayout()
+            cb = QCheckBox(card)
+            cb.setChecked(rkey in self._arch_selected_keys)
+            cb.toggled.connect(lambda checked, k=rkey: self._on_arch_check(k, checked))
+            self._arch_checks[rkey] = cb
+            hl.addWidget(cb)
+            hl.addWidget(QLabel(f"[{PF.label(plat) if PF.is_known(plat) else plat}] {row.get('cur_name') or url}", card), 1)
+            if url:
+                re_b = QPushButton("重新下载", card)
+                re_b.clicked.connect(lambda _c=False, u=url: self._requeue_archived_url(u))
+                hl.addWidget(re_b)
+            if folder and folder in existing_folders:
+                open_b = QPushButton("打开目录", card)
+                open_b.clicked.connect(lambda _c=False, f=folder: QDesktopServices.openUrl(QUrl.fromLocalFile(f)))
+                hl.addWidget(open_b)
+            del_b = QPushButton("删除", card)
+            del_b.setProperty("tier", "ghost")
+            del_b.clicked.connect(lambda _c=False, k=rkey: self._delete_archive_keys([k]))
+            hl.addWidget(del_b)
+            card.body_layout().addLayout(hl)
+            self.arch_lay.addWidget(card)
+            card.show()
+        self.arch_lay.addStretch(1)
+        self._sync_archive_selection_ui()

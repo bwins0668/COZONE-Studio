@@ -1,0 +1,33 @@
+{
+  "id": "0127-v025-limited-local-delivery-and-checkpoint-boundary",
+  "title": "v0.25限定验收、本地便携交付与完整断点的证据边界",
+  "at": "2026-11-14 JST",
+  "status": "limited_local_delivery_verified_checkpoint_proof_generated_after_this_commit",
+  "summary": "用户明确排除整轮回归。发布源码8336ad5已完成必要定向和双变体编译验收，七文件与桌面便携包/快捷方式已独审交付；随后只生成并实际恢复完整Git断点，结果以桌面checkpoint.json为准。历史失败不改绿，v0.26+不启动。",
+  "source_commit": "8336ad5f09abc9c47d6bd7112f3de1aadcdba646",
+  "source_tag": "v0.25.0",
+  "tag_object": "33b5b4314c436775d17bd75c645fa8540cbad409",
+  "full_regression_excluded_by_user": true,
+  "full_regression_passed": false,
+  "user_instruction": "整轮回归排除在0.25外，备注好，先收尾",
+  "changes": [
+    "逐行审4f媒体修复后仅删重复Python stop，保清path后同步空源释放；原设置/路由/控制/字幕/预算修复保留。",
+    "保留原暂停记录并记录本会话明确接手授权；同步最新范围到集成、字幕说明、变更笔记与交接。",
+    "新限定接受工具/独审不套旧完整F/T source_suite。首个v2发行reader误把Windows ZIP分隔符正规化当NUL截断，实际退出1且未建交付目录；新v3/audit-v2只显式处理分隔符，仍拒NUL/穿越/ADS/设备/重复/links并核CRC/SHA/size，原失败、工具和原ZIP保持。",
+    "六个独立智能体分工，主代理复核原件、正式封存、标签、桌面及恢复最终化。没有同目录多产品写入者，没有依赖安装、远程推送、真实平台/账号/Cookies或CUA。"
+  ],
+  "validation": [
+    "最终主树128P、0F/0skip/0未执行，384真实三阶段；737相关文件/17锁依赖/HEAD稳定；6pytest根进程和148原Popen孩子退出回收/原句柄关闭，private Job后代0。",
+    "干净Git归档1486文件。full138.469秒/lite87.485秒，保1800总预算；77/69个自有Job进程最终active0，无termination。source与installed metadata/dist-info字节前后不变，不声称独立hash所有venv payload。",
+    "新EXE原17 smoke=16P+1网络setup未执行；双变体helper共80P；两SDK×双变体内核4P/8阶段；双PE File/ProductVersion0.25.0.0与selfcheck0.25.0、隔离GUI正常退出。120观察Popen均wait/reap/close；预期malformed拒绝及早期quit未就绪允许非零，不称所有子进程exit0。",
+    "七文件与三ZIP/每成员及源码Git身份通过独审；tag前后独审记录分开。full ZIP SHA13e073358d11dd2716746d36316202bf6cc4dd0d3d0310fd029ad1821c4782e7，lite SHAf8f120196da58f3d9ebebb09e0e7d14d0253bad9915c0a5a3464164df27881ac。",
+    "桌面便携目录含完整full ZIP/中文说明/SHA256SUMS；Programs新版本174成员实核；快捷方式IShellLinkW与独立WScript.Shell读回Target/Workdir正确、Args空，不启动Programs副本。",
+    "最终docs/handoff/2026-11-14-v025-final有关键报告/工具及有限日志ZIP；1015成员共38732161原字节，含36份旧633失败raw19573422字节。ZIP SHA f4b3d3e8d0091673e3da05307fb655d00ffe3e790252fd92d33d714eed21dde1；原路径保留，用映射查副本，不声称完整profile/媒体或递归pin闭包。"
+  ],
+  "remaining": [
+    "本版按用户要求未执行整轮回归，不代表全项目完整回归通过。旧63314F/6741P/62skip/20warning、21项未开始、T未执行保原件。旧捕获897行是stop不是898行setSource，未证明native segfault或GIL根因。",
+    "完整断点生成/恢复证明是本次文档提交后的外部证据：桌面OmniGrab 开发断点/v0.25.0/checkpoint.json与SHA256SUMS.txt给出真实状态/HEAD/bundle/refs/worktree HEAD/raw EOL差异。不能让bundle自包含其生成之后的证明；失败不得宣称断点完成。",
+    "仍未验证真实YouTube/账号、编译字幕完整交互/离线链、编译Settings支持页完整原生交互、Explorer实际定位与全部历史吞吐/RSS门槛。BT metadata120秒历史失败根因未解释。",
+    "恢复最终化完成后停止；v0.26-v0.30继续延后，不另开媒体研究、性能优化或新需求。"
+  ]
+}

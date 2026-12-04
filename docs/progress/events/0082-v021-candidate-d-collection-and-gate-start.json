@@ -1,0 +1,22 @@
+{
+  "id": "0082-v021-candidate-d-collection-and-gate-start",
+  "title": "0.21候选D精确收集7044节点并冻结开始完整功能门禁",
+  "at": "2026-11-13T05:44:36.961306+00:00",
+  "status": "v021_functional_d_running_not_passed",
+  "summary": "候选2d4a2fa源码及640验证文件冻结；收集7044=6622功能+422串行，较0.20新增234=116功能+118串行。三份独立收集互补无遗漏，四原模型精确迁移保持，功能D已启动，尚无本轮全量通过结论。",
+  "changes": [
+    "新增模块先实际collect-only，再显式按既定串行模块列表声明新增阶段；保0.20原6810节点的精确四项映射，其余节点及阶段原样保持。collection-final4严格验证四原tuple AST、模型文件SHA、旧REG字面量、无重叠/重复/漏选与依赖版本。",
+    "完整功能D使用10 workers/loadgroup/原case180秒/整轮1800秒，源、HEAD、依赖不得在运行中修改；文档事件只追加不提交。后续串行亦须同源同HEAD。"
+  ],
+  "validation": [
+    "候选HEAD 2d4a2fa733b7a343073a9347a88f58f167848c4f，源码map b9382c6de97897ca7433e3f38015d84725125af1810959f0ad3f12ae21119c4b；640文件、17已安装版本匹配依赖。",
+    "precollect-d仅234新增/18模块，未执行用例；完整all/functional/timing三轮仅收集，均正常结束、原生trace空、无setup/call/teardown执行，源/HEAD/依赖不变。证据evidence/v021-candidate-d-collection.json。",
+    "旧old_nodes_all_preserved=false如实保留，因为四节点改名；old_nodes_preserved_via_exact_migrations=true且每项映射有原tuple及源SHA证据，绝不将有迁移写成所有原名称未动。",
+    "独立冻结定位脚本AST完成42例计划但未运行；metadata脚本28例亦未运行。不把脚本编写/collect-only算作功能或冻结通过。"
+  ],
+  "remaining": [
+    "等待功能D完整正常结束，随后同源422项串行；严格联合审计实际raw summary、worker原三阶段、master/worker收集、原skip及仅两TAIL xfail。",
+    "成功后doc-only发布冻结、源码归档独立核验、双构建/native/原17冻结/10volume/28metadata/42reveal/ZIP交付；发生失败须保留整轮证据并实际修复，不能将历史失败轮计pass。",
+    "0.22订阅边界候选已只读准备；先完成0.21交付再推进0.30，不碰真实用户数据或账号。"
+  ]
+}

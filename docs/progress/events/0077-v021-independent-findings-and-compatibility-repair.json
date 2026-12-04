@@ -1,0 +1,25 @@
+{
+  "id": "0077-v021-independent-findings-and-compatibility-repair",
+  "title": "0.21独立复核两缺陷实证修复，功能A旧消息兼容失败完整保留",
+  "at": "2026-11-13T04:45:54.340333+00:00",
+  "status": "v021_review_repairs_targeted_passed_new_full_freeze_pending",
+  "summary": "独立架构代理在cfafea4只读确认改名缺少周期保存触发，并提出emoji UTF-16边界；root实际两条反例2F后修复。功能A完整6495P/3F/62skip/2xf，3F均是原引擎精确旧消息契约；保旧测试/消息，增加可选解释字段给新结果清单，扩大组314P。新整版候选尚待收集与门禁。",
+  "changes": [
+    "架构代理从pending_init成功启动，只读复核，无测试或文件更改；另两额度错误代理不因此恢复。独立报告v021-independent-review.md保存边界与原发现。",
+    "已提交改名实际有变化才替换历史并在锁外on_change；GUI保存签名包括不可变ResultHistory，非force周期保存可落盘，重复旧计划不发无变化事件，原callback异常不撤销已提交文件/索引事实。",
+    "helper长路径阈值按UTF-16码元；完整emoji原路径字符数<260但UTF-16≥260的真实gallery下载/字节/显式检查通过；只改元数据助手内部拼写。",
+    "真实Emitter.existing_skip保原status/path/msg和计数，另带skip_explanation；SideEmitter继续listing=False，三参数旧适配器仍兼容。新结果清单优先取该解释，旧日志/旧断言不变，未清删除记忆。"
+  ],
+  "validation": [
+    "功能A cfafea4完整6562项：6495P/3F/62skip/2xf/20warnings/293.57秒，外层294.078；11进程正常结束、全部三阶段/空trace、源/HEAD/依赖稳定，经v021 checker inspect_phase精确原始证据审计。3F来自test_integ_engines的gallery fallback/yt-dlp/B站直连删除跳过消息。",
+    "新非force改名保存与emoji助手2F/17.31秒，均是真实路径/SQLite/工作进程/GUI而非合成断言；修后相关113P/1原skip/15.61秒，扩大新协议/映射/改名/真实结果/UI/原引擎与v013/v014契约314P/39.79秒（外层40.265）。",
+    "改名通知断言锁外执行且重复计划0通知；新4个协议节点覆盖主/side事件、原三参数适配、旧file不增加字段。原test_integ_engines整文件SHA与功能A源快照完全相同，三个旧断言未改。",
+    "证据v021-independent-review-repairs.json保存三轮原始SHA、逐节点正常生命周期、独立角色及功能A完整审计；Ruff/diff通过。",
+    "Temp新增冻结result helper准备稿28例，含full/lite的中文/空/缺失/目录/类型改变/BMP长路径/emoji UTF-16长路径/未检查UNC/无效协议/额外argv，源/产品/三重临时profile及两个扩展路径文件显式SHA；仅准备，尚未构建或运行。"
+  ],
+  "remaining": [
+    "累计117新增预期60功能/57串行；重新干净收集应6927=6566功能+361串行，4个精确迁移保持。源/测试已更改，旧功能A不能作新候选通过门禁。",
+    "重新冻结完整双阶段、联合证据审计、干净归档/双构建/原生/冻结17旧case与旧卷根/新结果helper、ZIP交付后才完成0.21。",
+    "舍入、2TAIL和既有性能开放项保持；无真实账号/用户数据/平台/旧安装或依赖/推送改变。继续至0.30，不以定向绿色结案。"
+  ]
+}

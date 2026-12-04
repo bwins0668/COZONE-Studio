@@ -1,0 +1,23 @@
+{
+  "id": "0076-v021-exact-collection-and-first-functional-gate",
+  "title": "0.21精确收集6921项与7种伪迁移拒绝，开始冻结功能门禁",
+  "at": "2026-11-13T04:36:09.207894+00:00",
+  "status": "v021_functional_a_running_no_complete_gate_claim",
+  "summary": "cfafea4干净候选独立三次完整collect：6921=6562功能+359串行，原6810节点仅4个已审计KNOWN→REGRESSION一对一映射，新增111=56功能+55串行，其余旧节点阶段不变。631文件/17依赖固定；功能门禁A已启动，仍在运行，不称通过。",
+  "changes": [
+    "v020收集与v019联合审计器原件保留，派生Temp v021工具仅接受四个固定label/节点映射与原tuple AST；校验候选/原模块SHA、原REGRESSION字面量，逐阶段旧节点经映射加明确新增后必须等于完整节点集合。",
+    "新联合审计器基线继续要求原六xf，当前要求仅余两个TAIL；源模块SHA同时绑定原双阶段及新双阶段，当前mapped新case必须是正常硬回归，不能用改变旧skip/xf分类放宽门禁。"
+  ],
+  "validation": [
+    "准备只收集12个新模块实际111项，按预声明模块56功能/55串行；正式all/functional/timing三次collect无执行、三份正常finish/unconfigure/空trace、源/HEAD/依赖前后稳定。",
+    "正式候选cfafea465fa0f553168803d9c2d09c971c54a9f0，631验证文件，map SHA b9fe07b672d3097702c6404316cc110717e689efaa0f6b272dfe0b159f931a15；全部17依赖required==installed。",
+    "7种缺项/重复目标/改label/改原元组SHA/改候选模块SHA/改原模块SHA/串向其他节点均在pytest collect前拒绝；Temp/v021-migration-negative-01/receipt.json保存精确拒绝日志SHA。",
+    "collector SHA386cf5c032cc2cebd6cfa8df306de0205607bbf58fb94b8cfa457489b65ff253；联合checker准备稿SHA4c9549a483761551717211affe37e101772d99fc241474f8fb109061e6507e48，后者尚未针对完整0.21门禁运行。",
+    "原始v021-collection-final1/verified.json和仓库evidence/v021-collection-summary.json绑定collect原件SHA；v021-functional-a以原10worker/loadgroup、case180、整体1800秒启动，无源码/测试/工具或HEAD在运行期间更改。"
+  ],
+  "remaining": [
+    "功能A正在运行，之后同源串行359及联合原始证据审计；没有结果前不得算整版通过。等待期间仅准备Temp打包/助手验收工具与追加未提交交接文档，不改冻结源/HEAD。",
+    "完整同源两阶段通过后再归档/独立源码审计/双构建/原生/旧新helper冻结/ZIP交付0.21，继续至0.30。舍入、两个TAIL和已披露性能开放项保留。",
+    "无真实用户数据/账号/平台、安装/推送或新依赖改变；并发代理额度仍不可用，本轮root执行，不宣称新的独立代理签字。"
+  ]
+}

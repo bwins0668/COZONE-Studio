@@ -1,0 +1,11 @@
+{
+  "status": "desktop_shortcut_created_and_read_back",
+  "version": "0.23.0",
+  "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab v0.23.0.lnk",
+  "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.23.0\\OmniGrab\\OmniGrab.exe",
+  "working_directory": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.23.0\\OmniGrab",
+  "arguments": "",
+  "bytes": 2466,
+  "sha256": "2a2041e647437fd899bb57b36592a9332cca73842cc21ee3e8d63aa7ede13e2a",
+  "launched": false
+}

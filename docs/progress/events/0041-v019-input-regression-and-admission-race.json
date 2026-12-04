@@ -1,0 +1,24 @@
+{
+  "id": "0041-v019-input-regression-and-admission-race",
+  "title": "0.19输入旧行为红绿与并发受理缺口，新增原子结果设计",
+  "at": "2026-11-12T21:14:53.594614+00:00",
+  "status": "targeted_bt_fixed_admission_race_pending",
+  "summary": "G1两真实主窗BT反例先2 failed/1.09秒，窄修后2 passed/1.00秒；五类mixed问题原文/位置保留和严格旧pin等定向135 passed/46.56秒。新审查发现初查后另一来源抢入任务时，旧try_add仅返回None导致回执缺ID，异页面可能误清；两真实GUI反例已写但尚未执行，原子API尚未实现，不能称已修。G3正独占Qt跑bulk/upgrade端到端，其间产品源码保持一致。",
+  "changes": [
+    "全消费清框仅source=input候选非空且每项实际consumed并有source range；任一拒绝、未决、选项不足、同账号别页、取消选择仍按原URL spans删已接收项并保留问题和原分享文字。",
+    "count/probs均零且有already_queued时恢复原重复skip提示，不读Cookie、不增须知、不改旧intent或偏好。",
+    "确认新的纯值TaskAdmission(created, task_id, url)与Scheduler.admit方案：锁内返回真实created/existing ID/URL快照，旧try_add保持原签名/TaskState或None/回调时机。GUI以锁内URL区分同页和别页，不在try_add失败后另查冒充同一观察。当前仍仅设计。",
+    "G1准备cookie_spec生产调用点注入真实sched.add的同页/异页反例；待G3释放时段先红，再G2实现scheduler、G1接GUI。",
+    "Temp验收脚本完成独立审查修补：精确skip/xfail及摘要、setup/call/teardown事件、进程PID/worker身份；serial deselected精确按全节点减所选节点，而不是误要求零。冻结helper所有失败保存原始记录，volume未知理由限实际backend原因。"
+  ],
+  "validation": [
+    "BT原始红绿与135项日志/零漂移scope证据见Temp/og/v019-bt-input-*；summary SHA256 f427628836b64dca27456afa70c4e5415ea9ca3a0e1c3337f6a3974d2a2431ee。原rules/oracles/4实际mutants均保留。",
+    "G2只做Temp脚本AST和纯旧证据解析：C仍baseline_failed(1F6326P62skip6xf)，serial A仍baseline_failed(11F193P1skip6394 deselected)，没有重分类成通过。verifier SHA256 3ad6c7f05943f36cea237330112bf7f2b309aabf7e549659eee5fbed3e661510，helper SHA256 0b3e46cd3d93582f829297d8d90815242c0c1fdb4a06457f0125ab4f0676e12e。",
+    "新增完整collection launcher仅AST解析准备，未执行。当前没有完整绿门禁、0.19包或发布。"
+  ],
+  "remaining": [
+    "完成G3两个模块；后续测试/源码修改时段明确交接，禁止同时Qt与正在运行worker期间改产品源码。",
+    "两race先红，原子API实现、GUI接入、并发/旧接口/严格pin复查及文档。",
+    "所有修复冻结后重新收集精确互补节点、同源完整serial与functional，clean archive/full+lite/冻结helper与发布断点；0.20仍仅规划，最终0.30目标active。"
+  ]
+}

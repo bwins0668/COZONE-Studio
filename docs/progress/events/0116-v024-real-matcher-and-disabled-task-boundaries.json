@@ -1,0 +1,22 @@
+{
+  "id": "0116-v024-real-matcher-and-disabled-task-boundaries",
+  "title": "v0.24 匹配异常与关闭平台真实反例已冻结，三路进入实施",
+  "status": "v024_real_red_evidence_complete_parallel_implementation",
+  "summary": "首轮 18 个节点实际 16F2P，3.09 秒。其中一个测试读取了错误的事件字段。仅纠正两处 name→path 后，三个完整审计场景均在实际产品行为上失败，1.36 秒。原件与修正后的原件分别保留。",
+  "changes": [
+    "关闭平台的旧任务有七个反例。原实现返回泛化未知链接，或先尝试重定向和其他引擎。新增明确未启用反馈与任务原身份保护，并提供返回输入框重新识别入口。",
+    "本地匹配器的 working/find/suitable 异常会被当作正常支持或普通空匹配。修复须把当前本地故障传到输入与下载结果，并允许修复后重试。",
+    "真实 loopback 下载一文件后遇未知子链接，旧实现仍 done.incomplete=False；真实空列表后的自检异常显示没有内容；健康 gallery 路由还会扫描不相关的 free yt-dlp 匹配器。",
+    "三席分别实施匹配和部分完成事实、能力声明和引擎模板、能力界面和主动本地内核检查。主代理集成关闭平台任务、分区、文档与统一验证。当前源码版本 0.24.0，尚未验收。"
+  ],
+  "validation": [
+    "首轮冻结 HEAD 6d3e32345fd6fe73fcb649ef90022758b8de33dc。仅两处事件字段修正后冻结 HEAD ee5abfb。两次真实运行均正常退出 1，源码、HEAD 与 17 依赖前后一致。",
+    "三个审计用例保留真实 SDK、下载器、worker、Emitter 和 marker 路径，测试仅使用本机服务与隔离假数据。第二轮 first case 已保存真实文件且收到 ok1，随后在 done.incomplete=False 处失败。",
+    "原始 result/log/source/workers 文件的路径和 SHA-256 存于 evidence/v024-matcher-boundary-red.json。外部草案与静态审查均未计为通过。"
+  ],
+  "remaining": [
+    "实现合并后冻结源码，统一跑真实用户流程与原有路由/引擎/输入/菜单回归，按实际失败修复。",
+    "继续两主题两缩放短窗、主动检查正常与取消流程、原生冻结程序与发布验收。v0.24 完成后再交付对应便携包和桌面入口。"
+  ],
+  "at": "2026-11-13T11:17:23.601556+00:00"
+}

@@ -1,0 +1,25 @@
+{
+  "id": "0117-v024-integration-failures-and-isolated-repairs",
+  "title": "v0.24 集成暴露 Qt 原生收尾崩溃，独立下载与协议修复已实测",
+  "at": "2026-11-13T11:35:50.996254+00:00",
+  "status": "v024_partial_components_verified_native_lifecycle_unresolved",
+  "summary": "主树首轮集成因 Qt 原生 Aborted 提前终止，两次最小原节点诊断仍在收尾复现。相互独立的下载模板、协议与后端在单独冻结工作树验证，结果分别保存，不合并成整套通过。",
+  "changes": [
+    "本地 yt-dlp 检查的真实堆栈表明默认格式选择额外探测 FFmpeg，被检查进程策略拒绝。显式 best 格式后真实 API 用例通过；同轮仍在 Qt 收尾崩溃，不能据此说整轮通过。",
+    "未知实际版本 '?' 曾被解析为 passed。严格协议修复后的原独立 audit 已通过。错误应用目录和更新目录越界的真实 helper 反例也通过。",
+    "媒体首响应 429 的反例实际得到 incomplete，并请求第二媒体。独立修复后完整模板 19P，4.23 秒，已将最小修复提交 cherry-pick 到主树。",
+    "支持摘要存在仅工作树 CRLF 哈希与 Git LF 内容不一致的发行缺口。资源规范 LF，声明中的 Python/JSON 文本来源采用明确的 CRLF→LF 规则，BOM、内容和原始执行日志仍严格检查。新增窄回归在独立后端通过。"
+  ],
+  "validation": [
+    "v024-first-integrated-a、kernel-diagnostic-a/b 的主 pytest 都实际 exit3/Aborted，源码、HEAD 与依赖稳定。原始 trace 和诊断原 stdout/stderr/response 均保留，未伪造 session_finish。",
+    "v024-minimal-qt-lifecycle-a 的两个独立正常退出子进程用例实际 2P，1.26 秒。隐藏详情单独关闭与无请求的空闲绑定都通过，当前还不能解释主动绑定收尾崩溃。",
+    "独立树 cfb8ca6 的 media/wire 组合为 1F1P，2.32 秒；模板修复树 9b11405 全模块 19P；源映射各自前后稳定。主树对应修复提交 4e76852。",
+    "独立后端 ec9ce02 完整 358 节点为 354P4F，25.72 秒，全部正常收尾、空 trace、706 文件和 17 依赖稳定。四个新拒绝例先在测试错误解码 '@@OG' 事件前缀时失败；仅修复 harness 后，四个原拒绝断言实际 4P，0.41 秒。修正已集成，原失败记录保留。",
+    "所有轮次原件路径与 SHA 位于 evidence/v024-integration-diagnostics.json。v0.23 桌面程序、快捷方式与可转发测试包已经完成，v0.24 仍是开发候选。"
+  ],
+  "remaining": [
+    "复现并修复主动 Qt 绑定收尾；父子进程原句柄、取消与关闭路径须通过正常收尾，原断言继续保留。",
+    "四条拒绝例的事件解码已纠正并实跑，关联声明哈希同步更新。继续完整同源定向、视觉、全套、归档与两变体发行验收。",
+    "v0.25 TAIL 与低速限流债务问题已有独立只读准备，待本轮验收后以真实反例推进。"
+  ]
+}

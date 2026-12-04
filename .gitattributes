@@ -1,0 +1,22 @@
+# Normalise line endings in the repository; check out with LF except where Windows tooling wants CRLF.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# binaries
+*.png binary
+*.ico binary
+*.jpg binary
+*.gif binary
+*.zip binary
+*.exe binary
+*.dll binary
+*.pyd binary
+*.db binary
+
+# Hash-pinned third-party source, licenses and module inventory retain upstream bytes.
+cozone/_vendor/** -text
+assets/native/mihomo/dependency-lock.json -text
+assets/native/mihomo/THIRD-PARTY-NOTICES.txt -text
+assets/native/mihomo/notice-index.json -text

@@ -1,0 +1,23 @@
+{
+  "id": "0105-v022-seven-file-delivery-and-tag-verified",
+  "title": "0.22本地标签、七文件交付及独立审计完成，保存断点后启动0.23",
+  "at": "2026-11-13T09:36:58.799535+00:00",
+  "status": "v022_delivered_offline_with_disclosed_limits_checkpoint_next",
+  "summary": "本地v0.22.0标签固定98443c9源码，冻结checker先verify再tag再deliver，七文件生成及独立SHA256SUMS/来源/标签/门禁/限制核对通过。未安装或推送。全球目标继续至0.30，下一先保存完整Git断点再实施0.23资料库实质改进。",
+  "changes": [
+    "本地交付目录 C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.22.0-delivery-20261113；精确7文件，6项SHA256SUMS逐项一致。",
+    "annotated tag object d2bbd64158415facc0afe2942223391a4b7b94c9；source 98443c948217ff8b99e15c41c70a9de012b603c4；validated d965d6c3c1b5cb5415676f696818f56d912bcaec；仅10个README/docs差异，656验证文件不变。",
+    "交付后的README、路线和实施记录更新仅为文档，不移动发布标签，不混入未来0.23源码。"
+  ],
+  "validation": [
+    "源码7173=7108P63skip2TAIL，旧7085与分区全部保留，88新用例；17frozen=16P1网络skip，10+28+42=80helper，双ZIP逐entryCRC/SHA/大小通过。",
+    "release-manifest SHA 76e939c62be7560f3840172f2dede4c4f3735bcb210d21169cddeb3ad7a0e3cf；独立七文件报告SHA 1225a7da2a60f4ac2e92e6ca37caa73e79d46573d0f4dfeac3f4bc50e89f3d3f；原件副本在docs/progress/evidence。",
+    "两路只读审计逐原始process/log/master阶段/空trace及全部源/产物/依赖映射通过；full/lite真实冻结EXE selfcheck/BT64MiB/JS/GUI隔离退出均正常，GUI仅offscreen。",
+    "Root七文件auditor由v021适配，固定实际源码/版本/count，验证实际annotated tag类型及manifest一致，SHA76b5899dfe57fb82083e425ae6bcadf9e7c7ecd3f606ecf6bf67e70a2fa2c400；checker冻结75052109...未修改，deliver再次实际验收输入未漂移。"
+  ],
+  "remaining": [
+    "提交交付文档后保存全引用Git bundle/create-verify-list-heads、656文件/17依赖外部checkpoint和7交付文件SHA；避免bundle自描述循环。",
+    "v0.23先真实复现标签两事务、查询revision竞态及同路径预览失效；再实现固定全匹配范围原子整理、非破坏文件核对/预览恢复、有限查询并发，保原政策/metadata。",
+    "两TAIL/舍入/吞吐/RSS/首行及历史T7未知原因继续公开；不宣称新百轮或性能通过；不触碰真实用户数据、平台账号Cookie、旧安装快捷方式，不请求实际Explorer或推送。"
+  ]
+}

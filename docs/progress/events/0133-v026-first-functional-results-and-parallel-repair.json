@@ -1,0 +1,24 @@
+{
+  "id": "0133-v026-first-functional-results-and-parallel-repair",
+  "title": "记录6939项真实功能结果，五组并行修复及场景校正",
+  "at": "2026-11-14T13:30:27.717106+09:00",
+  "status": "首轮F失败已完整保留，未启动T，尚未交付",
+  "summary": "9efd冻结的实际all/F/T收集8242=6939+1303且互补无漏。F10自然跑完264.89秒，6858P/19F/62原setupskip；未执行T或生成完整通过报告。按失败实证分更新器、引擎、GUI可见场景、mixin、批次通知独立处理。",
+  "changes": [
+    "外部v3误把短artifact根嵌进profile，6个用户profile仍隔离但测试路径变长；新v4只修专用Temp/og路径接线，原guard/断言不变。",
+    "mixin11个重复导航包装器删除，导航合回原方法owner；原签名/返回与主体AST保留，独立静态审查通过。",
+    "4个旧UI可见表格场景在各自test局部显式进入Downloads，Capture默认页及隐藏表停止动画/快捷键隔离保留。三旧module整AST仅多4条set_workspace调用，所有原assert/14-13-8阈值/IDs不变。",
+    "批次旧合法consumer无sched被新增guard误拒已定位；同时发现既有通用下载模板在长用户目录被trim_file_name截断到错误位置，纳入最小实质修复，不能只靠短测试根掩盖。"
+  ],
+  "validation": [
+    "当前F原件Temp/og/v026-functional-9efd0a4d-a/result.json 19837300B SHA604776da4656afb7ed25b7ab698473e66038c34495a3b09e8673356bc2d338bf，6939 parent均有完整teardown。",
+    "11个process流结束、3832个owned Job进程最终活动0，824源/17依赖METADATA/HEAD/clean状态前后同，trace全0B。",
+    "Updater源码与v025同；精确230chars源码路径/pyc原子后缀超260时stdlib实测FileNotFoundError被quiet compileall统一包装为SyntaxError，短路径同源成功；原4case仍待v4复测，不声称产品语法修复。",
+    "9efd候选源码归档已从真实Git准备，状态clean_commit_archive_prepared_not_built，preparation SHA853677a7d04d3896dfc79fb9ce0180e009b43d20cfe56cdc3b568f41a0c6a7ec；它未通过完整回归，不能作为最终发行。"
+  ],
+  "remaining": [
+    "v4 targeted工具审定后，各组冻结独立定向验证；真实Downloads可见行数仍若不足须修产品，不降低阈值。",
+    "集成实际产品修复、完整模块重新声明并冻结新HEAD，重新完整all/F/T与独立joint；不把19失败改pass/skip。",
+    "实际构建/编译、最终8件/桌面4件及快捷方式读回、12件恢复断点和停止声明尚未完成。"
+  ]
+}

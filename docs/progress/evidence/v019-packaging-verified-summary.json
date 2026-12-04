@@ -1,0 +1,415 @@
+{
+  "status": "delivered_offline_functional_release_with_disclosed_limits",
+  "source_commit": "2eed80ab836f8dcd23c479a101efe2f67f95e05a",
+  "source_tag": "v0.19.0",
+  "build": {
+    "status": "passed",
+    "variants": [
+      {
+        "exit": 0,
+        "seconds": 55.421000000002095,
+        "raw_sha256": "a2bb71ff1c71e526cb7b80e5fc307d7658ed59bb1cc86bb835e91c8d223b39c3"
+      },
+      {
+        "exit": 0,
+        "seconds": 42.796999999991385,
+        "raw_sha256": "9831e9e39f8cf99fb682b885d589430b49e81b9ffb6935d9a2712b1ff8569557"
+      }
+    ],
+    "source_unchanged": true
+  },
+  "native_gui": {
+    "full": {
+      "exe_sha256": "8c962a3df67df38b6695526b25b0798de2da9d5d1750fc9a7687bb41ad30b968",
+      "native": [
+        {
+          "part": "selfcheck",
+          "info": {
+            "version": "0.19.0",
+            "variant": "full",
+            "webengine": true,
+            "multimedia": "ffmpeg",
+            "qt": "6.12.0",
+            "ffmpeg": true,
+            "gallery_dl": "1.32.18",
+            "yt_dlp": "2026.10.26",
+            "python": "3.12.10",
+            "libtorrent": "2.0.15",
+            "yt_dlp_ejs": "0.8.0",
+            "js_runtime": {
+              "runtime": "deno",
+              "version": "2.9.8",
+              "exe": true,
+              "scripts": true,
+              "ok": true
+            }
+          }
+        },
+        {
+          "part": "bt",
+          "info": {
+            "probe": "bt",
+            "ok": true,
+            "pid": 54904,
+            "version": "2.0.15.0",
+            "dlls": {
+              "msvcp140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\dist-full\\OmniGrab\\_internal\\libtorrent\\MSVCP140.dll",
+              "vcruntime140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\dist-full\\OmniGrab\\_internal\\VCRUNTIME140.dll",
+              "vcruntime140_1.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\dist-full\\OmniGrab\\_internal\\VCRUNTIME140_1.dll"
+            },
+            "dlls_in_bundle": true,
+            "selftest": {
+              "ok": true,
+              "version": "2.0.15.0",
+              "bytes": 67108864,
+              "seconds": 1.032,
+              "note": ""
+            },
+            "pyside6": false,
+            "note": ""
+          }
+        },
+        {
+          "part": "js",
+          "info": {
+            "probe": "js",
+            "pid": 38840,
+            "ok": true,
+            "deno": "2.9.8",
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\dist-full\\OmniGrab\\_internal\\deno\\deno.exe",
+            "ejs": "0.8.0",
+            "source": "python package",
+            "seconds": 0.233,
+            "note": "",
+            "in_bundle": true
+          }
+        }
+      ],
+      "gui_exit": 0,
+      "gui_observed_exit": 0,
+      "gui_seconds": 0.875,
+      "gui_qpa": "offscreen",
+      "database_quick_check": "ok"
+    },
+    "lite": {
+      "exe_sha256": "6bc69548ac58c13e59ed64521d9da4d07d9c544bccefcaf570e147751c7dd7fc",
+      "native": [
+        {
+          "part": "selfcheck",
+          "info": {
+            "version": "0.19.0",
+            "variant": "lite",
+            "webengine": false,
+            "multimedia": "ffmpeg",
+            "qt": "6.12.0",
+            "ffmpeg": true,
+            "gallery_dl": "1.32.18",
+            "yt_dlp": "2026.10.26",
+            "python": "3.12.10",
+            "libtorrent": "2.0.15",
+            "yt_dlp_ejs": "0.8.0",
+            "js_runtime": {
+              "runtime": "deno",
+              "version": "2.9.8",
+              "exe": true,
+              "scripts": true,
+              "ok": true
+            }
+          }
+        },
+        {
+          "part": "bt",
+          "info": {
+            "probe": "bt",
+            "ok": true,
+            "pid": 35568,
+            "version": "2.0.15.0",
+            "dlls": {
+              "msvcp140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\dist-lite\\OmniGrab\\_internal\\libtorrent\\MSVCP140.dll",
+              "vcruntime140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\dist-lite\\OmniGrab\\_internal\\VCRUNTIME140.dll",
+              "vcruntime140_1.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\dist-lite\\OmniGrab\\_internal\\VCRUNTIME140_1.dll"
+            },
+            "dlls_in_bundle": true,
+            "selftest": {
+              "ok": true,
+              "version": "2.0.15.0",
+              "bytes": 67108864,
+              "seconds": 1.031,
+              "note": ""
+            },
+            "pyside6": false,
+            "note": ""
+          }
+        },
+        {
+          "part": "js",
+          "info": {
+            "probe": "js",
+            "pid": 64796,
+            "ok": true,
+            "deno": "2.9.8",
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\dist-lite\\OmniGrab\\_internal\\deno\\deno.exe",
+            "ejs": "0.8.0",
+            "source": "python package",
+            "seconds": 0.237,
+            "note": "",
+            "in_bundle": true
+          }
+        }
+      ],
+      "gui_exit": 0,
+      "gui_observed_exit": 0,
+      "gui_seconds": 0.8589999999967404,
+      "gui_qpa": "offscreen",
+      "database_quick_check": "ok"
+    }
+  },
+  "smoke": {
+    "collected_nodeids": [
+      "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[full]",
+      "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[lite]",
+      "tests/test_frozen_smoke.py::test_lite_bundle_has_no_webengine_files",
+      "tests/test_frozen_smoke.py::test_full_bundle_has_webengine_dlls",
+      "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[full]",
+      "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[lite]",
+      "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[full]",
+      "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[lite]",
+      "tests/test_frozen_smoke.py::test_native_probe_bt[full]",
+      "tests/test_frozen_smoke.py::test_native_probe_bt[lite]",
+      "tests/test_frozen_smoke.py::test_native_probe_js[full]",
+      "tests/test_frozen_smoke.py::test_native_probe_js[lite]",
+      "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[full]",
+      "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[lite]",
+      "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[full]",
+      "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[lite]",
+      "tests/test_frozen_smoke.py::test_full_exe_cli_dry_run_writes_nothing"
+    ],
+    "collected": 17,
+    "offline_passed": 16,
+    "network_skipped": 1,
+    "all_setup_teardown_exactly_once": true,
+    "report_multiset_matches_exactly": true,
+    "session_exitstatus": 0,
+    "unconfigure": true,
+    "trace_directly_read_empty": true,
+    "event_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-frozen-smoke-2eed80a-a\\workers\\master-54588.jsonl",
+    "event_sha256": "a3bfe805ae86567ad583cb4c7d791c87851cab9a23bc80b728b1c8fd772137dd",
+    "trace_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-frozen-smoke-2eed80a-a\\workers\\master-54588.trace.log",
+    "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "helper": [
+    {
+      "variant": "full",
+      "name": "unchecked",
+      "status": "passed",
+      "exe_sha256": "8c962a3df67df38b6695526b25b0798de2da9d5d1750fc9a7687bb41ad30b968",
+      "exit_code": 0,
+      "owned_exit_verified": true,
+      "seconds": 0.1998518000036711,
+      "stdout_bytes": 455,
+      "stdout_sha256": "1d46bc992101856d3483d3c9b8371e370a11ca2155699e5715d42e6c8244fe64",
+      "stderr_bytes": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "profile_unchanged": true,
+      "omnigrab_appdata_created": false
+    },
+    {
+      "variant": "full",
+      "name": "unc",
+      "status": "passed",
+      "exe_sha256": "8c962a3df67df38b6695526b25b0798de2da9d5d1750fc9a7687bb41ad30b968",
+      "exit_code": 0,
+      "owned_exit_verified": true,
+      "seconds": 0.19311649999872316,
+      "stdout_bytes": 483,
+      "stdout_sha256": "b336a34b72cb181cacc0dfa30825f1ce3ce94b0d8f66641c01263991d3db6a89",
+      "stderr_bytes": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "profile_unchanged": true,
+      "omnigrab_appdata_created": false
+    },
+    {
+      "variant": "full",
+      "name": "volume",
+      "status": "passed",
+      "exe_sha256": "8c962a3df67df38b6695526b25b0798de2da9d5d1750fc9a7687bb41ad30b968",
+      "exit_code": 0,
+      "owned_exit_verified": true,
+      "seconds": 0.1925695999962045,
+      "stdout_bytes": 579,
+      "stdout_sha256": "1fb42df11255d394dc91737ec70b4f053907ae54ff10a6ffc576e31a9599aa60",
+      "stderr_bytes": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "profile_unchanged": true,
+      "omnigrab_appdata_created": false
+    },
+    {
+      "variant": "full",
+      "name": "bool-generation",
+      "status": "passed",
+      "exe_sha256": "8c962a3df67df38b6695526b25b0798de2da9d5d1750fc9a7687bb41ad30b968",
+      "exit_code": 2,
+      "owned_exit_verified": true,
+      "seconds": 0.18604849999246653,
+      "stdout_bytes": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "profile_unchanged": true,
+      "omnigrab_appdata_created": false
+    },
+    {
+      "variant": "full",
+      "name": "oversized",
+      "status": "passed",
+      "exe_sha256": "8c962a3df67df38b6695526b25b0798de2da9d5d1750fc9a7687bb41ad30b968",
+      "exit_code": 2,
+      "owned_exit_verified": true,
+      "seconds": 0.18471929999941494,
+      "stdout_bytes": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "profile_unchanged": true,
+      "omnigrab_appdata_created": false
+    },
+    {
+      "variant": "lite",
+      "name": "unchecked",
+      "status": "passed",
+      "exe_sha256": "6bc69548ac58c13e59ed64521d9da4d07d9c544bccefcaf570e147751c7dd7fc",
+      "exit_code": 0,
+      "owned_exit_verified": true,
+      "seconds": 0.18986940001195762,
+      "stdout_bytes": 455,
+      "stdout_sha256": "1d46bc992101856d3483d3c9b8371e370a11ca2155699e5715d42e6c8244fe64",
+      "stderr_bytes": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "profile_unchanged": true,
+      "omnigrab_appdata_created": false
+    },
+    {
+      "variant": "lite",
+      "name": "unc",
+      "status": "passed",
+      "exe_sha256": "6bc69548ac58c13e59ed64521d9da4d07d9c544bccefcaf570e147751c7dd7fc",
+      "exit_code": 0,
+      "owned_exit_verified": true,
+      "seconds": 0.18776559999969322,
+      "stdout_bytes": 483,
+      "stdout_sha256": "b336a34b72cb181cacc0dfa30825f1ce3ce94b0d8f66641c01263991d3db6a89",
+      "stderr_bytes": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "profile_unchanged": true,
+      "omnigrab_appdata_created": false
+    },
+    {
+      "variant": "lite",
+      "name": "volume",
+      "status": "passed",
+      "exe_sha256": "6bc69548ac58c13e59ed64521d9da4d07d9c544bccefcaf570e147751c7dd7fc",
+      "exit_code": 0,
+      "owned_exit_verified": true,
+      "seconds": 0.1895572999928845,
+      "stdout_bytes": 579,
+      "stdout_sha256": "1e282dccb5cdafaabbcaf8fbc5f0a32b05549c3fbc9ae0c198d7a21b9544d4df",
+      "stderr_bytes": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "profile_unchanged": true,
+      "omnigrab_appdata_created": false
+    },
+    {
+      "variant": "lite",
+      "name": "bool-generation",
+      "status": "passed",
+      "exe_sha256": "6bc69548ac58c13e59ed64521d9da4d07d9c544bccefcaf570e147751c7dd7fc",
+      "exit_code": 2,
+      "owned_exit_verified": true,
+      "seconds": 0.18488099999376573,
+      "stdout_bytes": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "profile_unchanged": true,
+      "omnigrab_appdata_created": false
+    },
+    {
+      "variant": "lite",
+      "name": "oversized",
+      "status": "passed",
+      "exe_sha256": "6bc69548ac58c13e59ed64521d9da4d07d9c544bccefcaf570e147751c7dd7fc",
+      "exit_code": 2,
+      "owned_exit_verified": true,
+      "seconds": 0.1853770000016084,
+      "stdout_bytes": 0,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_bytes": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "profile_unchanged": true,
+      "omnigrab_appdata_created": false
+    }
+  ],
+  "zip_checks": {
+    "full": {
+      "status": "all_zip_files_match_built_and_current_tree",
+      "files": 172,
+      "uncompressed_bytes": 570141226,
+      "archive": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\release\\OmniGrab-win64-v0.19.0.zip",
+        "bytes": 239724330,
+        "sha256": "7d9e16c82f7cd4fb3104c2aa9b9638dd05815d048080320f11b0353a1dedbd49"
+      }
+    },
+    "lite": {
+      "status": "all_zip_files_match_built_and_current_tree",
+      "files": 138,
+      "uncompressed_bytes": 306223062,
+      "archive": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\release\\OmniGrab-win64-lite-v0.19.0.zip",
+        "bytes": 129968174,
+        "sha256": "0e547edfa6016871f0bea13598ae3fdaebc9b20f79f7159a559f19a727643240"
+      }
+    }
+  },
+  "evidence": {
+    "source_gates": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-complete-frozen-206055a.json",
+      "bytes": 41540,
+      "sha256": "b65a25d86ec4c3b336147f9ebe9111a22040acea9426bf31f9a06e8876f9e378"
+    },
+    "source_archive": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-clean-source-independent-2eed.json",
+      "bytes": 10766,
+      "sha256": "169d1688af686b3210db1590e13e402faf778a3a2dcefce3bcd4f63bf7f9c64f"
+    },
+    "build": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\launcher-evidence\\result.json",
+      "bytes": 64594,
+      "sha256": "6254e587bc1e6fdfd14f8483046fcd17ceec6c9f704da3e82147c8aaecdd3324"
+    },
+    "native_gui": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-native-gui-2eed80a-a\\result.json",
+      "bytes": 27193,
+      "sha256": "f00b0bd8eb83247395e53095000eb7b4b8c79e6f1743fce7b57d6dc54e09b16e"
+    },
+    "frozen_smoke": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-frozen-smoke-2eed80a-a\\result.json",
+      "bytes": 7392,
+      "sha256": "343a831a0979c2f856e0fd4ce02c6fb6b70b5eee23c965bcc6621685f4026597"
+    },
+    "helper": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-frozen-helper-2eed80a-a\\result.json",
+      "bytes": 31781,
+      "sha256": "67f0aa6763c223c90be4e12e23b4c87c080fbdbcdcb93e173d1e25b467849180"
+    }
+  },
+  "limits": [
+    "Offline fixtures and loopback do not establish real-platform or real-account availability.",
+    "Six exact pre-existing model xfails remain; 63 source-suite skips preserve their original rules.",
+    "Original HTTP four-chunk 90 MiB/s, BT 114 MiB/s and first-row 1ms limits remain unresolved; v0.19 does not claim a new throughput or 100-cycle soak pass.",
+    "GUI smoke uses offscreen QPA; native Windows interaction, screen readers and real-account Run changes were not tested.",
+    "Helper EXE checks protocol and profile file manifests, not packet-level native-network observations.",
+    "A file unreadable before a receipt batch is created has only the current-run failure result; restart recovery is not promised.",
+    "Retained Qt test windows can make global theme changes slow; source-suite completion does not prove their lifecycle is fully repaired."
+  ]
+}

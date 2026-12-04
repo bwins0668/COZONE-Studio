@@ -1,0 +1,769 @@
+{
+  "schema": 1,
+  "scope": "reviewed_offline_summary",
+  "source_commit": "578b02cc7310d5973372d844fd5f588dd16c0f6b",
+  "declarations": {
+    "schema": 1,
+    "declarations": [
+      {
+        "key": "youtube",
+        "label": "YouTube",
+        "summary": "仅声明列举的本地路由；引擎提取与在线状态未知",
+        "kernels": [
+          "yt-dlp"
+        ],
+        "capabilities": [
+          "local-routing"
+        ],
+        "cases": [
+          {
+            "id": "youtube-accept",
+            "capability": "local-routing",
+            "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+            "decision": "accept",
+            "kind": "single",
+            "tab": "",
+            "nodeid": "tests/test_v024_support_cases.py::test_youtube_supported_video_and_recorded_fixture",
+            "test": {
+              "path": "tests/test_v024_support_cases.py",
+              "sha256": "ac5c138d9edd904fa15b1ef040054531819670cda06e9b5d72f5aef382eabf65"
+            },
+            "fixture": {
+              "path": "tests/fixtures/youtube/formats_jNQXAC9IVRw.json",
+              "sha256": "2f4b785e191206f480f2433b6cdb3c415b09bf070ef59405edfbf7f0a342ab9f"
+            }
+          },
+          {
+            "id": "youtube-refuse",
+            "capability": "local-routing",
+            "url": "https://www.youtube.com/results?search_query=offline",
+            "decision": "refuse",
+            "kind": "unknown",
+            "tab": "搜索",
+            "nodeid": "tests/test_v024_support_cases.py::test_youtube_refuses_search_and_preserves_recorded_fixture",
+            "test": {
+              "path": "tests/test_v024_support_cases.py",
+              "sha256": "ac5c138d9edd904fa15b1ef040054531819670cda06e9b5d72f5aef382eabf65"
+            },
+            "fixture": {
+              "path": "tests/fixtures/youtube/formats_jNQXAC9IVRw.json",
+              "sha256": "2f4b785e191206f480f2433b6cdb3c415b09bf070ef59405edfbf7f0a342ab9f"
+            }
+          }
+        ]
+      },
+      {
+        "key": "pinterest",
+        "label": "Pinterest",
+        "summary": "原有公开能力；路由与真实离线引擎用例分别列举，当前均待执行审核，在线状态未知",
+        "kernels": [
+          "gallery-dl"
+        ],
+        "capabilities": [
+          "local-routing",
+          "offline-engine"
+        ],
+        "cases": [
+          {
+            "id": "pinterest-accept",
+            "capability": "local-routing",
+            "url": "https://www.pinterest.com/pin/123/",
+            "decision": "accept",
+            "kind": "single",
+            "tab": "",
+            "nodeid": "tests/test_v024_support_cases.py::test_pinterest_supported_pin_and_handwritten_fixture",
+            "test": {
+              "path": "tests/test_v024_support_cases.py",
+              "sha256": "ac5c138d9edd904fa15b1ef040054531819670cda06e9b5d72f5aef382eabf65"
+            },
+            "fixture": {
+              "path": "tests/fixtures/pinterest/pin.json",
+              "sha256": "dc3b2915ebb647de44555675482500a6e9a3e456aaf10408ed1982ef81129521"
+            }
+          },
+          {
+            "id": "pinterest-refuse",
+            "capability": "local-routing",
+            "url": "https://www.pinterest.com/search/pins/?q=offline",
+            "decision": "refuse",
+            "kind": "unknown",
+            "tab": "搜索",
+            "nodeid": "tests/test_v024_support_cases.py::test_pinterest_refuses_search_and_preserves_handwritten_fixture",
+            "test": {
+              "path": "tests/test_v024_support_cases.py",
+              "sha256": "ac5c138d9edd904fa15b1ef040054531819670cda06e9b5d72f5aef382eabf65"
+            },
+            "fixture": {
+              "path": "tests/fixtures/pinterest/pin.json",
+              "sha256": "dc3b2915ebb647de44555675482500a6e9a3e456aaf10408ed1982ef81129521"
+            }
+          },
+          {
+            "id": "pinterest-engine-accept",
+            "capability": "offline-engine",
+            "url": "https://www.pinterest.com/pin/123/",
+            "decision": "accept",
+            "kind": "single",
+            "tab": "",
+            "nodeid": "tests/test_pinterest_engine.py::test_real_pin_has_publisher_date_and_caption",
+            "test": {
+              "path": "tests/test_pinterest_engine.py",
+              "sha256": "f8b0ab19b5f299413a7c3e7a3d9cbf0ea2b8500dc859757fcc0fa03dbc5afba8"
+            },
+            "fixture": {
+              "path": "tests/fixtures/pinterest/pin.json",
+              "sha256": "dc3b2915ebb647de44555675482500a6e9a3e456aaf10408ed1982ef81129521"
+            }
+          },
+          {
+            "id": "pinterest-engine-refuse",
+            "capability": "offline-engine",
+            "url": "https://www.pinterest.com/search/pins/?q=offline",
+            "decision": "refuse",
+            "kind": "unknown",
+            "tab": "搜索",
+            "nodeid": "tests/test_v024_support_engine_boundaries.py::test_pinterest_worker_refuses_search_before_engine",
+            "test": {
+              "path": "tests/test_v024_support_engine_boundaries.py",
+              "sha256": "84b21244b5c53a893e8ed3bbba4bc38049b34bdef1b11b3bffa2476095d66bf5"
+            },
+            "fixture": {
+              "path": "tests/fixtures/pinterest/pin.json",
+              "sha256": "dc3b2915ebb647de44555675482500a6e9a3e456aaf10408ed1982ef81129521"
+            }
+          }
+        ]
+      },
+      {
+        "key": "threads",
+        "label": "Threads",
+        "summary": "仅声明列举的本地路由；引擎提取与在线状态未知",
+        "kernels": [
+          "own"
+        ],
+        "capabilities": [
+          "local-routing"
+        ],
+        "cases": [
+          {
+            "id": "threads-accept",
+            "capability": "local-routing",
+            "url": "https://www.threads.net/@nasa/post/ABC123",
+            "decision": "accept",
+            "kind": "single",
+            "tab": "",
+            "nodeid": "tests/test_v024_support_cases.py::test_threads_supported_post_and_recorded_fixture",
+            "test": {
+              "path": "tests/test_v024_support_cases.py",
+              "sha256": "ac5c138d9edd904fa15b1ef040054531819670cda06e9b5d72f5aef382eabf65"
+            },
+            "fixture": {
+              "path": "tests/fixtures/threads/post.json",
+              "sha256": "05fc49599a3e97d20a9c4e7195500218a7a40dd98b05a0aadf5b2735bc8146bb"
+            }
+          },
+          {
+            "id": "threads-refuse",
+            "capability": "local-routing",
+            "url": "https://www.threads.net/@nasa/replies",
+            "decision": "refuse",
+            "kind": "profile",
+            "tab": "回复",
+            "nodeid": "tests/test_v024_support_cases.py::test_threads_refuses_replies_and_preserves_recorded_fixture",
+            "test": {
+              "path": "tests/test_v024_support_cases.py",
+              "sha256": "ac5c138d9edd904fa15b1ef040054531819670cda06e9b5d72f5aef382eabf65"
+            },
+            "fixture": {
+              "path": "tests/fixtures/threads/post.json",
+              "sha256": "05fc49599a3e97d20a9c4e7195500218a7a40dd98b05a0aadf5b2735bc8146bb"
+            }
+          }
+        ]
+      },
+      {
+        "key": "niconico",
+        "label": "niconico",
+        "summary": "原有公开能力；路由与真实离线引擎用例分别列举，当前均待执行审核，在线状态未知",
+        "kernels": [
+          "yt-dlp",
+          "ffmpeg"
+        ],
+        "capabilities": [
+          "local-routing",
+          "offline-engine"
+        ],
+        "cases": [
+          {
+            "id": "niconico-accept",
+            "capability": "local-routing",
+            "url": "https://www.nicovideo.jp/watch/sm9",
+            "decision": "accept",
+            "kind": "single",
+            "tab": "",
+            "nodeid": "tests/test_v024_support_cases.py::test_niconico_supported_video_and_handwritten_fixture",
+            "test": {
+              "path": "tests/test_v024_support_cases.py",
+              "sha256": "ac5c138d9edd904fa15b1ef040054531819670cda06e9b5d72f5aef382eabf65"
+            },
+            "fixture": {
+              "path": "tests/fixtures/niconico/watch.json",
+              "sha256": "7e3ac1ba34ec4e08486cb103c9977a7ac7e55d205cd59e80226d4422c0e1faa8"
+            }
+          },
+          {
+            "id": "niconico-refuse",
+            "capability": "local-routing",
+            "url": "https://live.nicovideo.jp/watch/lv123",
+            "decision": "refuse",
+            "kind": "unknown",
+            "tab": "直播",
+            "nodeid": "tests/test_v024_support_cases.py::test_niconico_refuses_live_and_preserves_handwritten_fixture",
+            "test": {
+              "path": "tests/test_v024_support_cases.py",
+              "sha256": "ac5c138d9edd904fa15b1ef040054531819670cda06e9b5d72f5aef382eabf65"
+            },
+            "fixture": {
+              "path": "tests/fixtures/niconico/watch.json",
+              "sha256": "7e3ac1ba34ec4e08486cb103c9977a7ac7e55d205cd59e80226d4422c0e1faa8"
+            }
+          },
+          {
+            "id": "niconico-engine-accept",
+            "capability": "offline-engine",
+            "url": "https://www.nicovideo.jp/watch/sm9",
+            "decision": "accept",
+            "kind": "single",
+            "tab": "",
+            "nodeid": "tests/test_niconico_engine.py::test_real_guest_aes_hls_is_downloaded_by_ffmpeg_with_caption_and_account",
+            "test": {
+              "path": "tests/test_niconico_engine.py",
+              "sha256": "2b0df602fbeae7e0cd1da666486270b5cebc6a390a2c8274ad5afd7333233934"
+            },
+            "fixture": {
+              "path": "tests/fixtures/niconico/watch.json",
+              "sha256": "7e3ac1ba34ec4e08486cb103c9977a7ac7e55d205cd59e80226d4422c0e1faa8"
+            }
+          },
+          {
+            "id": "niconico-engine-refuse",
+            "capability": "offline-engine",
+            "url": "https://live.nicovideo.jp/watch/lv123",
+            "decision": "refuse",
+            "kind": "unknown",
+            "tab": "直播",
+            "nodeid": "tests/test_v024_support_engine_boundaries.py::test_niconico_worker_refuses_live_before_engine",
+            "test": {
+              "path": "tests/test_v024_support_engine_boundaries.py",
+              "sha256": "84b21244b5c53a893e8ed3bbba4bc38049b34bdef1b11b3bffa2476095d66bf5"
+            },
+            "fixture": {
+              "path": "tests/fixtures/niconico/watch.json",
+              "sha256": "7e3ac1ba34ec4e08486cb103c9977a7ac7e55d205cd59e80226d4422c0e1faa8"
+            }
+          }
+        ]
+      },
+      {
+        "key": "twitch",
+        "label": "Twitch",
+        "summary": "原有公开能力；路由与真实离线引擎用例分别列举，当前均待执行审核，在线状态未知",
+        "kernels": [
+          "yt-dlp",
+          "ffmpeg"
+        ],
+        "capabilities": [
+          "local-routing",
+          "offline-engine"
+        ],
+        "cases": [
+          {
+            "id": "twitch-accept",
+            "capability": "local-routing",
+            "url": "https://www.twitch.tv/videos/123",
+            "decision": "accept",
+            "kind": "single",
+            "tab": "",
+            "nodeid": "tests/test_v024_support_cases.py::test_twitch_supported_recording_and_handwritten_fixture",
+            "test": {
+              "path": "tests/test_v024_support_cases.py",
+              "sha256": "ac5c138d9edd904fa15b1ef040054531819670cda06e9b5d72f5aef382eabf65"
+            },
+            "fixture": {
+              "path": "tests/fixtures/twitch/video.json",
+              "sha256": "dcc236ef98d4806743ae5227217cb6ab32fe73635524fd1dbc7f17a39fabc6c0"
+            }
+          },
+          {
+            "id": "twitch-refuse",
+            "capability": "local-routing",
+            "url": "https://www.twitch.tv/channel",
+            "decision": "refuse",
+            "kind": "unknown",
+            "tab": "直播",
+            "nodeid": "tests/test_v024_support_cases.py::test_twitch_refuses_live_and_preserves_handwritten_fixture",
+            "test": {
+              "path": "tests/test_v024_support_cases.py",
+              "sha256": "ac5c138d9edd904fa15b1ef040054531819670cda06e9b5d72f5aef382eabf65"
+            },
+            "fixture": {
+              "path": "tests/fixtures/twitch/video.json",
+              "sha256": "dcc236ef98d4806743ae5227217cb6ab32fe73635524fd1dbc7f17a39fabc6c0"
+            }
+          },
+          {
+            "id": "twitch-engine-accept",
+            "capability": "offline-engine",
+            "url": "https://www.twitch.tv/videos/123",
+            "decision": "accept",
+            "kind": "single",
+            "tab": "",
+            "nodeid": "tests/test_twitch_engine.py::test_recording_hls_and_clip_slug_use_broadcaster_folder",
+            "test": {
+              "path": "tests/test_twitch_engine.py",
+              "sha256": "efb2d2bf761dd6cc7ffd9fcb0e42e200ad7491cf0936abc7bb06179998d032c1"
+            },
+            "fixture": {
+              "path": "tests/fixtures/twitch/video.json",
+              "sha256": "dcc236ef98d4806743ae5227217cb6ab32fe73635524fd1dbc7f17a39fabc6c0"
+            }
+          },
+          {
+            "id": "twitch-engine-refuse",
+            "capability": "offline-engine",
+            "url": "https://www.twitch.tv/channel",
+            "decision": "refuse",
+            "kind": "unknown",
+            "tab": "直播",
+            "nodeid": "tests/test_v024_support_engine_boundaries.py::test_twitch_worker_refuses_live_before_engine",
+            "test": {
+              "path": "tests/test_v024_support_engine_boundaries.py",
+              "sha256": "84b21244b5c53a893e8ed3bbba4bc38049b34bdef1b11b3bffa2476095d66bf5"
+            },
+            "fixture": {
+              "path": "tests/fixtures/twitch/video.json",
+              "sha256": "dcc236ef98d4806743ae5227217cb6ab32fe73635524fd1dbc7f17a39fabc6c0"
+            }
+          }
+        ]
+      },
+      {
+        "key": "tumblr",
+        "label": "Tumblr",
+        "summary": "原有公开能力；路由与真实离线引擎用例分别列举，当前均待执行审核，在线状态未知",
+        "kernels": [
+          "gallery-dl"
+        ],
+        "capabilities": [
+          "local-routing",
+          "offline-engine"
+        ],
+        "cases": [
+          {
+            "id": "tumblr-accept",
+            "capability": "local-routing",
+            "url": "https://www.tumblr.com/alice/123",
+            "decision": "accept",
+            "kind": "single",
+            "tab": "",
+            "nodeid": "tests/test_v024_support_cases.py::test_tumblr_supported_post_and_handwritten_fixture",
+            "test": {
+              "path": "tests/test_v024_support_cases.py",
+              "sha256": "ac5c138d9edd904fa15b1ef040054531819670cda06e9b5d72f5aef382eabf65"
+            },
+            "fixture": {
+              "path": "tests/fixtures/tumblr/post.json",
+              "sha256": "734eda9672968e09717c6a56c88898fc25ed19c0b06cc3a67ccf59f395ea5147"
+            }
+          },
+          {
+            "id": "tumblr-refuse",
+            "capability": "local-routing",
+            "url": "https://www.tumblr.com/likes",
+            "decision": "refuse",
+            "kind": "unknown",
+            "tab": "喜欢",
+            "nodeid": "tests/test_v024_support_cases.py::test_tumblr_refuses_likes_and_preserves_handwritten_fixture",
+            "test": {
+              "path": "tests/test_v024_support_cases.py",
+              "sha256": "ac5c138d9edd904fa15b1ef040054531819670cda06e9b5d72f5aef382eabf65"
+            },
+            "fixture": {
+              "path": "tests/fixtures/tumblr/post.json",
+              "sha256": "734eda9672968e09717c6a56c88898fc25ed19c0b06cc3a67ccf59f395ea5147"
+            }
+          },
+          {
+            "id": "tumblr-engine-accept",
+            "capability": "offline-engine",
+            "url": "https://www.tumblr.com/alice/123",
+            "decision": "accept",
+            "kind": "single",
+            "tab": "",
+            "nodeid": "tests/test_tumblr_engine.py::test_single_post_and_dry_run",
+            "test": {
+              "path": "tests/test_tumblr_engine.py",
+              "sha256": "32cf602e76f87ea9c2adc4d0ee2c2a7de684b40aeb5b58592a867d81bb51f32e"
+            },
+            "fixture": {
+              "path": "tests/fixtures/tumblr/post.json",
+              "sha256": "734eda9672968e09717c6a56c88898fc25ed19c0b06cc3a67ccf59f395ea5147"
+            }
+          },
+          {
+            "id": "tumblr-engine-refuse",
+            "capability": "offline-engine",
+            "url": "https://www.tumblr.com/likes",
+            "decision": "refuse",
+            "kind": "unknown",
+            "tab": "喜欢",
+            "nodeid": "tests/test_v024_support_engine_boundaries.py::test_tumblr_worker_refuses_likes_before_engine",
+            "test": {
+              "path": "tests/test_v024_support_engine_boundaries.py",
+              "sha256": "84b21244b5c53a893e8ed3bbba4bc38049b34bdef1b11b3bffa2476095d66bf5"
+            },
+            "fixture": {
+              "path": "tests/fixtures/tumblr/post.json",
+              "sha256": "734eda9672968e09717c6a56c88898fc25ed19c0b06cc3a67ccf59f395ea5147"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "platforms": [
+    {
+      "key": "instagram",
+      "label": "Instagram",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "主页、帖子 / Reels、快拍和精选",
+      "kernels": [
+        "gallery-dl"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "x",
+      "label": "X / Twitter",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "主页、单条推文、列表",
+      "kernels": [
+        "gallery-dl"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "threads",
+      "label": "Threads",
+      "summary": "原有公开声明；本草案未执行验证。已列具体支持/拒绝例，尚待真实验收。",
+      "public_claims": "主页、单个帖子",
+      "kernels": [
+        "own"
+      ],
+      "declaration_sha256": "b6b39653df78088f27a1363286d7a845569ab0b1aad78a642e6e0c79a63659bf",
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "weibo",
+      "label": "微博",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "主页、单条微博",
+      "kernels": [
+        "own"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "bilibili",
+      "label": "哔哩哔哩",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "UP主主页、单个视频、合集 / 列表 / 收藏夹、图文",
+      "kernels": [
+        "yt-dlp"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "douyin",
+      "label": "抖音",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "主页、单个作品、合集",
+      "kernels": [
+        "own"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "tiktok",
+      "label": "TikTok",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "主页、单个视频 / 图文",
+      "kernels": [
+        "gallery-dl"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "xiaohongshu",
+      "label": "小红书",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "主页、单篇笔记",
+      "kernels": [
+        "own"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "youtube",
+      "label": "YouTube",
+      "summary": "原有公开声明；本草案未执行验证。已列具体支持/拒绝例，尚待真实验收。",
+      "public_claims": "频道、单个视频 / Shorts、播放列表",
+      "kernels": [
+        "yt-dlp"
+      ],
+      "declaration_sha256": "581f8ee6445bd883e647c3d88d51a9b18d6f666defe408b1369eb7cb82c66a10",
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "bluesky",
+      "label": "Bluesky",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "主页、单条帖子",
+      "kernels": [
+        "gallery-dl"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "niconico",
+      "label": "niconico",
+      "summary": "原有公开声明；本草案未执行验证。已列具体支持/拒绝例，尚待真实验收。",
+      "public_claims": "单个视频、投稿者的全部视频、公开的 mylist 和系列",
+      "kernels": [
+        "yt-dlp",
+        "ffmpeg"
+      ],
+      "declaration_sha256": "2fc2e28bc34e1e45c3633e57b965ad46aab71ed3b9efe8e59e09e3893eea7c40",
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "pinterest",
+      "label": "Pinterest",
+      "summary": "原有公开声明；本草案未执行验证。已列具体支持/拒绝例，尚待真实验收。",
+      "public_claims": "单个 pin、画板、画板分区、用户主页",
+      "kernels": [
+        "gallery-dl"
+      ],
+      "declaration_sha256": "b3d6a81cb1d68f2f621bf4aefaa4a864ac715a5181c6f05c2e57243fd64f73d9",
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "twitch",
+      "label": "Twitch",
+      "summary": "原有公开声明；本草案未执行验证。已列具体支持/拒绝例，尚待真实验收。",
+      "public_claims": "录像、片段、频道的录像 / 片段列表、合集",
+      "kernels": [
+        "yt-dlp",
+        "ffmpeg"
+      ],
+      "declaration_sha256": "5c140a6b47403072e9d9479cca9ca0974b42966ab9ffc617d93bbe6efba1f1b7",
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "tumblr",
+      "label": "Tumblr",
+      "summary": "原有公开声明；本草案未执行验证。已列具体支持/拒绝例，尚待真实验收。",
+      "public_claims": "博客、单帖（不下转发）",
+      "kernels": [
+        "gallery-dl"
+      ],
+      "declaration_sha256": "c1e99452689ec6ca12235eebb88a361e1609c657ebdd8bdd5d3c46c378cf995a",
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "lanzou",
+      "label": "蓝奏云",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "蓝奏云 / 蓝奏优享版的分享链接（单文件、文件夹、提取码）",
+      "kernels": [
+        "own"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "quark",
+      "label": "夸克网盘",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "夸克网盘分享链接（单文件、文件夹、提取码；游客小文件，登录大文件）",
+      "kernels": [
+        "own"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "uc",
+      "label": "UC网盘",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "UC 网盘分享链接（单文件、文件夹、提取码；视频原画）",
+      "kernels": [
+        "own"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "baidu",
+      "label": "百度网盘",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "百度网盘分享链接（单文件、文件夹、提取码；需登录，转存即删）",
+      "kernels": [
+        "own"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "pan123",
+      "label": "123云盘",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "123 云盘分享链接（单文件、文件夹、提取码；匿名列目录，登录取链）",
+      "kernels": [
+        "own"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "aliyun",
+      "label": "阿里云盘",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "阿里云盘分享链接（单文件、文件夹、提取码；匿名列目录，登录取链）",
+      "kernels": [
+        "own"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "sites",
+      "label": "其他网站",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "gallery-dl / yt-dlp 认得的其他网站上的公开内容",
+      "kernels": [
+        "gallery-dl",
+        "yt-dlp"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    },
+    {
+      "key": "bt",
+      "label": "BT / 磁力",
+      "summary": "原有公开声明；本草案未执行验证。尚无此项审核摘要，证据未知。",
+      "public_claims": "磁力链接与 .torrent（内置下载）",
+      "kernels": [
+        "own"
+      ],
+      "declaration_sha256": null,
+      "status": "declared",
+      "receipt_sha256": null,
+      "reviewed_chain_sha256": null,
+      "versions": {},
+      "case_ids": []
+    }
+  ]
+}

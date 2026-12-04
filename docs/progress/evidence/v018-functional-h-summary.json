@@ -1,0 +1,943 @@
+{
+  "schema": 1,
+  "phase": "functional-h",
+  "verification": "read-only original-artifact parse; no tests, product imports, new snapshots or runtime probes",
+  "raw_directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-h",
+  "collection_proof": {
+    "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\progress\\evidence\\v018-release6-collection.json",
+    "sha256": "693d17e4357277ab34d23298eba6e4912c1919a93170b281752f6370160a3c13",
+    "counts": {
+      "all": 6368,
+      "functional": 6230,
+      "timing": 138
+    },
+    "partition_complete": true,
+    "overlap": 0,
+    "missing": 0,
+    "execution_exit_codes": {
+      "all": 0,
+      "functional": 0,
+      "timing": 0
+    },
+    "raw_collection_events": {
+      "all": {
+        "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release6-collection\\all\\workers\\master-50888.jsonl",
+        "bytes": 619132,
+        "sha256": "70505d4378d088044eca0bd4ddc4555b99aa69b5ce5cf53ccb20df7de512b24d",
+        "sorted_nodeids_identical_in_order_to_sorted_proof": true,
+        "raw_collection_order_matches_sorted_proof": false,
+        "collected": 6368,
+        "session_exitstatus": 0,
+        "unconfigure": true,
+        "no_cases_executed": true
+      },
+      "functional": {
+        "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release6-collection\\functional\\workers\\master-65660.jsonl",
+        "bytes": 607053,
+        "sha256": "4344271b749cbca7b8f43204916c495258b25ef605702764197a9eb2cfc8ef29",
+        "sorted_nodeids_identical_in_order_to_sorted_proof": true,
+        "raw_collection_order_matches_sorted_proof": false,
+        "collected": 6230,
+        "session_exitstatus": 0,
+        "unconfigure": true,
+        "no_cases_executed": true
+      },
+      "timing": {
+        "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release6-collection\\timing\\workers\\master-52180.jsonl",
+        "bytes": 12372,
+        "sha256": "9f9083786f073dbe89405d696ef7d5b96d5409a9e044bebaf9ba8429eebd1b6d",
+        "sorted_nodeids_identical_in_order_to_sorted_proof": true,
+        "raw_collection_order_matches_sorted_proof": false,
+        "collected": 138,
+        "session_exitstatus": 0,
+        "unconfigure": true,
+        "no_cases_executed": true
+      }
+    }
+  },
+  "selected": 6230,
+  "completed_teardown": 6230,
+  "worker_count": 10,
+  "all_worker_collections_identical_order": true,
+  "collections_match_functional_proof_exactly": true,
+  "nodeid_normalization": {
+    "xdist_suffix_removals": 0,
+    "method": "none needed; original full nodeids match proof set exactly"
+  },
+  "each_selected_setup_and_teardown_exactly_once": true,
+  "worker_reports_equal_master_reports_including_duration": true,
+  "report_counts": {
+    "setup": {
+      "passed": 6168,
+      "skipped": 62
+    },
+    "call": {
+      "passed": 6162,
+      "skipped": 6
+    },
+    "teardown": {
+      "passed": 6230
+    }
+  },
+  "failed": 0,
+  "passed": 6162,
+  "skipped": 62,
+  "xfailed": 6,
+  "warnings": 6,
+  "xfail_evidence_boundary": "six call-skipped report records and console six xfailed agree; plugin does not serialize report.wasxfail",
+  "call_skipped_nodeids": [
+    "tests/test_disk_model.py::test_known_limits[LOWER-reserve-off-during-an-hourly-wait]",
+    "tests/test_disk_model.py::test_known_limits[STALE_FLAG-disk-waited-kept-after-a-pause-and-back-mix2]",
+    "tests/test_disk_model.py::test_known_limits[STALE_FLAG-disk-waited-kept-after-an-idle-drop]",
+    "tests/test_disk_model.py::test_known_limits[STALE_RK-disk-waited-kept-after-an-idle-drop]",
+    "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+    "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]"
+  ],
+  "setup_skipped_nodeids": [
+    "tests/test_behaviour_diff.py::test_the_working_tree_against_the_reference",
+    "tests/test_contracts_v018_engines.py::test_a_stub_platform_task_ends_permanent_in_the_worker[NOTSET]",
+    "tests/test_contracts_v018_engines.py::test_stub_engines[NOTSET]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[bilibili_short]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[bilibili_video]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[douyin_note]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[douyin_user]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[instagram_post]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[instagram_profile]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[threads_post]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[threads_profile]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[tiktok_photo]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[tiktok_video]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[weibo_post]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[weibo_user]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[x_profile]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[x_status]",
+    "tests/test_e2e_network.py::test_cli_downloads_one_item[xiaohongshu_note]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[bilibili_profile]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[bilibili_single]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[douyin_single]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[instagram_profile]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[instagram_single]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[threads_profile]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[threads_single]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[tiktok_profile]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[tiktok_single]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[weibo_profile]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[weibo_single]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[x_profile]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[x_single]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[xiaohongshu_single]",
+    "tests/test_e2e_network.py::test_cli_dry_run_plans_one_item[youtube_single]",
+    "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[full]",
+    "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[lite]",
+    "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[full]",
+    "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[lite]",
+    "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[full]",
+    "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[lite]",
+    "tests/test_frozen_smoke.py::test_full_bundle_has_webengine_dlls",
+    "tests/test_frozen_smoke.py::test_full_exe_cli_dry_run_writes_nothing",
+    "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[full]",
+    "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[lite]",
+    "tests/test_frozen_smoke.py::test_lite_bundle_has_no_webengine_files",
+    "tests/test_frozen_smoke.py::test_native_probe_bt[full]",
+    "tests/test_frozen_smoke.py::test_native_probe_bt[lite]",
+    "tests/test_frozen_smoke.py::test_native_probe_js[full]",
+    "tests/test_frozen_smoke.py::test_native_probe_js[lite]",
+    "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[full]",
+    "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[lite]",
+    "tests/test_network_guard.py::test_network_tests_are_not_guarded",
+    "tests/test_scheduler.py::test_net_nonexistent_instagram_user_fails_permanently",
+    "tests/test_scheduler.py::test_net_small_threads_download_tracks_bytes",
+    "tests/test_screenshots.py::test_screenshot_checks_have_zero_violations",
+    "tests/test_screenshots.py::test_v014_screenshots_have_zero_violations",
+    "tests/test_trash.py::test_real_recycle_bin_one_tiny_file",
+    "tests/test_updater.py::test_net_apply_real_gallery_dl_then_fresh_process_uses_it",
+    "tests/test_updater.py::test_net_background_check_stamp_and_cache",
+    "tests/test_updater.py::test_net_check_and_mirror_fallback",
+    "tests/test_updater.py::test_net_update_dialog_apply_and_restore",
+    "tests/test_updater.py::test_net_update_dialog_check",
+    "tests/test_v013_library.py::test_v013_screenshots_have_zero_violations"
+  ],
+  "process_records": [
+    {
+      "label": "gw0",
+      "pid": 19512,
+      "events": {
+        "configure": 1,
+        "collection": 1,
+        "setup": 877,
+        "report": 2627,
+        "call": 873,
+        "teardown": 877,
+        "session_finish": 1,
+        "unconfigure": 1
+      },
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "last_events": [
+        "session_finish",
+        "unconfigure"
+      ],
+      "trace_file": "gw0-19512.trace.log",
+      "configure_at": 1794505517.0408363,
+      "finish_at": 1794505715.3798544,
+      "collected": 6230,
+      "collection_matches_proof_exactly_without_suffix_changes": true,
+      "setup_items": 877,
+      "teardown_items": 877,
+      "teardown_reports_passed": 877,
+      "native_log_file": "gw0-19512.native.log"
+    },
+    {
+      "label": "gw1",
+      "pid": 38000,
+      "events": {
+        "configure": 1,
+        "collection": 1,
+        "setup": 784,
+        "report": 2352,
+        "call": 784,
+        "teardown": 784,
+        "session_finish": 1,
+        "unconfigure": 1
+      },
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "last_events": [
+        "session_finish",
+        "unconfigure"
+      ],
+      "trace_file": "gw1-38000.trace.log",
+      "configure_at": 1794505517.1879687,
+      "finish_at": 1794505715.1168447,
+      "collected": 6230,
+      "collection_matches_proof_exactly_without_suffix_changes": true,
+      "setup_items": 784,
+      "teardown_items": 784,
+      "teardown_reports_passed": 784,
+      "native_log_file": "gw1-38000.native.log"
+    },
+    {
+      "label": "gw2",
+      "pid": 50600,
+      "events": {
+        "configure": 1,
+        "collection": 1,
+        "setup": 676,
+        "report": 1996,
+        "call": 644,
+        "teardown": 676,
+        "session_finish": 1,
+        "unconfigure": 1
+      },
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "last_events": [
+        "session_finish",
+        "unconfigure"
+      ],
+      "trace_file": "gw2-50600.trace.log",
+      "configure_at": 1794505517.190038,
+      "finish_at": 1794505715.2168543,
+      "collected": 6230,
+      "collection_matches_proof_exactly_without_suffix_changes": true,
+      "setup_items": 676,
+      "teardown_items": 676,
+      "teardown_reports_passed": 676,
+      "native_log_file": "gw2-50600.native.log"
+    },
+    {
+      "label": "gw3",
+      "pid": 47736,
+      "events": {
+        "configure": 1,
+        "collection": 1,
+        "setup": 602,
+        "report": 1806,
+        "call": 602,
+        "teardown": 602,
+        "session_finish": 1,
+        "unconfigure": 1
+      },
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "last_events": [
+        "session_finish",
+        "unconfigure"
+      ],
+      "trace_file": "gw3-47736.trace.log",
+      "configure_at": 1794505517.277433,
+      "finish_at": 1794505715.3698547,
+      "collected": 6230,
+      "collection_matches_proof_exactly_without_suffix_changes": true,
+      "setup_items": 602,
+      "teardown_items": 602,
+      "teardown_reports_passed": 602,
+      "native_log_file": "gw3-47736.native.log"
+    },
+    {
+      "label": "gw4",
+      "pid": 30092,
+      "events": {
+        "configure": 1,
+        "collection": 1,
+        "setup": 540,
+        "report": 1619,
+        "call": 539,
+        "teardown": 540,
+        "session_finish": 1,
+        "unconfigure": 1
+      },
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "last_events": [
+        "session_finish",
+        "unconfigure"
+      ],
+      "trace_file": "gw4-30092.trace.log",
+      "configure_at": 1794505517.3636465,
+      "finish_at": 1794505715.3408546,
+      "collected": 6230,
+      "collection_matches_proof_exactly_without_suffix_changes": true,
+      "setup_items": 540,
+      "teardown_items": 540,
+      "teardown_reports_passed": 540,
+      "native_log_file": "gw4-30092.native.log"
+    },
+    {
+      "label": "gw5",
+      "pid": 50300,
+      "events": {
+        "configure": 1,
+        "collection": 1,
+        "setup": 577,
+        "report": 1728,
+        "call": 574,
+        "teardown": 577,
+        "session_finish": 1,
+        "unconfigure": 1
+      },
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "last_events": [
+        "session_finish",
+        "unconfigure"
+      ],
+      "trace_file": "gw5-50300.trace.log",
+      "configure_at": 1794505517.4528458,
+      "finish_at": 1794505715.1198447,
+      "collected": 6230,
+      "collection_matches_proof_exactly_without_suffix_changes": true,
+      "setup_items": 577,
+      "teardown_items": 577,
+      "teardown_reports_passed": 577,
+      "native_log_file": "gw5-50300.native.log"
+    },
+    {
+      "label": "gw6",
+      "pid": 46700,
+      "events": {
+        "configure": 1,
+        "collection": 1,
+        "setup": 539,
+        "report": 1612,
+        "call": 534,
+        "teardown": 539,
+        "session_finish": 1,
+        "unconfigure": 1
+      },
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "last_events": [
+        "session_finish",
+        "unconfigure"
+      ],
+      "trace_file": "gw6-46700.trace.log",
+      "configure_at": 1794505517.5386972,
+      "finish_at": 1794505715.290855,
+      "collected": 6230,
+      "collection_matches_proof_exactly_without_suffix_changes": true,
+      "setup_items": 539,
+      "teardown_items": 539,
+      "teardown_reports_passed": 539,
+      "native_log_file": "gw6-46700.native.log"
+    },
+    {
+      "label": "gw7",
+      "pid": 56140,
+      "events": {
+        "configure": 1,
+        "collection": 1,
+        "setup": 444,
+        "report": 1332,
+        "call": 444,
+        "teardown": 444,
+        "session_finish": 1,
+        "unconfigure": 1
+      },
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "last_events": [
+        "session_finish",
+        "unconfigure"
+      ],
+      "trace_file": "gw7-56140.trace.log",
+      "configure_at": 1794505517.6256788,
+      "finish_at": 1794505771.6864398,
+      "collected": 6230,
+      "collection_matches_proof_exactly_without_suffix_changes": true,
+      "setup_items": 444,
+      "teardown_items": 444,
+      "teardown_reports_passed": 444,
+      "native_log_file": "gw7-56140.native.log"
+    },
+    {
+      "label": "gw8",
+      "pid": 56924,
+      "events": {
+        "configure": 1,
+        "collection": 1,
+        "setup": 824,
+        "report": 2455,
+        "call": 807,
+        "teardown": 824,
+        "session_finish": 1,
+        "unconfigure": 1
+      },
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "last_events": [
+        "session_finish",
+        "unconfigure"
+      ],
+      "trace_file": "gw8-56924.trace.log",
+      "configure_at": 1794505517.7167296,
+      "finish_at": 1794505715.1378555,
+      "collected": 6230,
+      "collection_matches_proof_exactly_without_suffix_changes": true,
+      "setup_items": 824,
+      "teardown_items": 824,
+      "teardown_reports_passed": 824,
+      "native_log_file": "gw8-56924.native.log"
+    },
+    {
+      "label": "gw9",
+      "pid": 24472,
+      "events": {
+        "configure": 1,
+        "collection": 1,
+        "setup": 367,
+        "report": 1101,
+        "call": 367,
+        "teardown": 367,
+        "session_finish": 1,
+        "unconfigure": 1
+      },
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "last_events": [
+        "session_finish",
+        "unconfigure"
+      ],
+      "trace_file": "gw9-24472.trace.log",
+      "configure_at": 1794505517.8073726,
+      "finish_at": 1794506138.4613552,
+      "collected": 6230,
+      "collection_matches_proof_exactly_without_suffix_changes": true,
+      "setup_items": 367,
+      "teardown_items": 367,
+      "teardown_reports_passed": 367,
+      "native_log_file": "gw9-24472.native.log"
+    },
+    {
+      "label": "master",
+      "pid": 59864,
+      "events": {
+        "configure": 1,
+        "report": 18628,
+        "session_finish": 1,
+        "unconfigure": 1
+      },
+      "session_exitstatus": 0,
+      "unconfigure": true,
+      "last_events": [
+        "session_finish",
+        "unconfigure"
+      ],
+      "trace_file": "master-59864.trace.log",
+      "configure_at": 1794505516.73386,
+      "finish_at": 1794506138.652716
+    }
+  ],
+  "all_session_exits_zero_and_unconfigure": true,
+  "traces_directly_read_empty": true,
+  "traces": [
+    {
+      "file": "workers/gw0-19512.trace.log",
+      "bytes_read": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "workers/gw1-38000.trace.log",
+      "bytes_read": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "workers/gw2-50600.trace.log",
+      "bytes_read": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "workers/gw3-47736.trace.log",
+      "bytes_read": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "workers/gw4-30092.trace.log",
+      "bytes_read": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "workers/gw5-50300.trace.log",
+      "bytes_read": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "workers/gw6-46700.trace.log",
+      "bytes_read": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "workers/gw7-56140.trace.log",
+      "bytes_read": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "workers/gw8-56924.trace.log",
+      "bytes_read": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "workers/gw9-24472.trace.log",
+      "bytes_read": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "workers/master-59864.trace.log",
+      "bytes_read": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "native_logs_preserved": [
+    {
+      "file": "workers/gw0-19512.native.log",
+      "bytes": 3370,
+      "sha256": "3955dc6f0faf9a7589d89faaa24cef5bd83466a7c7131e4664f0b5494bdfb28c"
+    },
+    {
+      "file": "workers/gw1-38000.native.log",
+      "bytes": 4263,
+      "sha256": "c470dc9560b99427c9c31f7b8ff3baa0e99094047f2dd780e706edd7e595f9c3"
+    },
+    {
+      "file": "workers/gw2-50600.native.log",
+      "bytes": 3514,
+      "sha256": "e5bd7e3a6d2a8214a2a2f30c9c5d9730c9d10867fc4018d2b592c0dab5a60ad2"
+    },
+    {
+      "file": "workers/gw3-47736.native.log",
+      "bytes": 2739,
+      "sha256": "5ad397a3c30cc6eea96561eebf1a152b7de9810302d2494b52c3ba7a60f84960"
+    },
+    {
+      "file": "workers/gw4-30092.native.log",
+      "bytes": 3207,
+      "sha256": "3e2e694bf27d120b11e8ba2296a0a016135794f74e74b1258c2643e4536e2bff"
+    },
+    {
+      "file": "workers/gw5-50300.native.log",
+      "bytes": 3207,
+      "sha256": "c58040be3190aa44d668cd3e2174651732084dbb8a8b7559493eb6edb85d1fc3"
+    },
+    {
+      "file": "workers/gw6-46700.native.log",
+      "bytes": 4519,
+      "sha256": "c8d919ef3e7bc1cd769aed4529697528dd8d428dbb41c2d4c8a4f375781d572e"
+    },
+    {
+      "file": "workers/gw7-56140.native.log",
+      "bytes": 3206,
+      "sha256": "92ccdda9a5767a17a4f75f79b9de2d0bf6b2e7acdf088f29305737c0e1f55372"
+    },
+    {
+      "file": "workers/gw8-56924.native.log",
+      "bytes": 5435,
+      "sha256": "8e4cf773e2a2eebcf450d0efcb89ad77f7e9d19207c07feb6485ea1ce148b7aa"
+    },
+    {
+      "file": "workers/gw9-24472.native.log",
+      "bytes": 9703,
+      "sha256": "37fb9b5ad80e373c7e2e73e58f5b403ef4c7eb855929111457cda57f44a1d0bf"
+    }
+  ],
+  "source": {
+    "files": 559,
+    "dependencies": 17,
+    "head": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+    "all_eight_snapshot_files_objects_identical": true,
+    "all_eight_snapshot_dependencies_identical": true,
+    "all_eight_snapshot_head_identical": true,
+    "all_installed_match_locked_required": true,
+    "source_map_compact_sha256": "852e7f80ee1bf10faffa05854e753df5e70a1ab67c2abcdd339c91768e03bf4c",
+    "source_map_compact_serialization": "json.dumps(files, sort_keys=True, separators=(\",\", \":\")); default ensure_ascii=True",
+    "baseline": "release6, functional G and timing E before/after match functional H before/after",
+    "snapshot_artifacts": {
+      "collection_before": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release6-collection\\source-before.json",
+        "bytes": 61276,
+        "sha256": "03dac65a1ff0bb3d562591e576ad26c5d2ea9d11fa8c4bc5d2a6ab42f26c651c"
+      },
+      "collection_after": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release6-collection\\source-after.json",
+        "bytes": 61276,
+        "sha256": "8ed48032e479ce4cfbd03a480d19cdac14291104cdeef637183e0a210a49c7ee"
+      },
+      "functional_g_before": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\source-before.json",
+        "bytes": 61278,
+        "sha256": "01d37b22cd371cc64ee337488766515e25949816e564fde3eb8f6a53f2ff0970"
+      },
+      "functional_g_after": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\source-after.json",
+        "bytes": 61278,
+        "sha256": "6dee7f9e81658900c6a9e9aab33f4617577b6de1911b7e4b537156aceb22d88c"
+      },
+      "timing_e_before": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\source-before.json",
+        "bytes": 61278,
+        "sha256": "0fc16a2f56818f6b1eb7ebda5295a18bff05dbf0ffd626285472e13ff137ff54"
+      },
+      "timing_e_after": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\source-after.json",
+        "bytes": 61278,
+        "sha256": "06edd5780ad575cde1819f3be19680886f5b0f1ff9506e0700d9404ae6118016"
+      },
+      "functional_h_before": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-h\\source-before.json",
+        "bytes": 61278,
+        "sha256": "32df26ff39160c5852e7d22d682b0180c132f3d50dda883e2f8f38e99b400086"
+      },
+      "functional_h_after": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-h\\source-after.json",
+        "bytes": 61278,
+        "sha256": "e48aa9e476a94d7c3e6de8cead96f7cc9157a3e9209aa54b17738b0ae4859e05"
+      }
+    }
+  },
+  "pytest_environment": {
+    "PYTHONPATH": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab",
+    "explicit_repository_root_matches": true,
+    "evidence_boundary": "runner result records environment passed to pytest; isolated World worker behavior was separately accepted in the original 13 targeted tests"
+  },
+  "command_verified": {
+    "functional_phase": true,
+    "workers": 10,
+    "capture": "sys",
+    "dist": "loadgroup",
+    "max_worker_restarts": 0,
+    "case_timeout_seconds": 180,
+    "whole_command_deadline_seconds": 1800
+  },
+  "result": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-validation-phase=functional",
+      "-n",
+      "10",
+      "--max-worker-restart=0",
+      "--durations=20",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-h\\workers",
+      "--og-case-timeout=180",
+      "--dist",
+      "loadgroup"
+    ],
+    "pid": 46152,
+    "deadline_seconds": 1800,
+    "seconds": 622.3279999999941,
+    "exit_code": 0,
+    "timed_out": false,
+    "pytest_environment": {
+      "PYTHONPATH": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab"
+    },
+    "changed_files": [],
+    "dependencies_changed": false
+  },
+  "console_summary": "6162 passed, 62 skipped, 6 xfailed, 6 warnings in 621.91s (0:10:21)\r",
+  "pytest_seconds": 621.91,
+  "outer_seconds": 622.3279999999941,
+  "raw_log_sha256": "1352701c57d859502dcfbc6fb6b9131f5015fa396ca341a781afa0d8976ecaa4",
+  "raw_log_bytes": 11286,
+  "artifact_hashes": {
+    "workers/gw0-19512.jsonl": {
+      "bytes": 1605352,
+      "sha256": "d8015820fff3111c7237d341d8f4f3fd0eebf3dbcadb4b44b5456fd495113d0f"
+    },
+    "workers/gw1-38000.jsonl": {
+      "bytes": 1554018,
+      "sha256": "7d3c614f45f628ad68077e0ca1a694a9230c7d0d1781ad0139678b7f747375cd"
+    },
+    "workers/gw2-50600.jsonl": {
+      "bytes": 1342960,
+      "sha256": "3111a5d033bc622151440d8f46c52ca330a22a98d6794cbf6865341373521b8e"
+    },
+    "workers/gw3-47736.jsonl": {
+      "bytes": 1325808,
+      "sha256": "a6dc8c42fb1fe0a43629d31b285cf9cf235bd798e86c473a309e343cd13f04b5"
+    },
+    "workers/gw4-30092.jsonl": {
+      "bytes": 1198093,
+      "sha256": "d70d72f86e63c82efe62c756ae6ac49f729071595d5e3936e76308b7afc4bbca"
+    },
+    "workers/gw5-50300.jsonl": {
+      "bytes": 1234122,
+      "sha256": "755a87b456c2d2750fb6796f241f3ed8ce87c1bd6536493ecce0a05645e37049"
+    },
+    "workers/gw6-46700.jsonl": {
+      "bytes": 1213306,
+      "sha256": "3fb7ea303b2c3d773e8b570786e95d6361b6316b03214d8855268da2097a8233"
+    },
+    "workers/gw7-56140.jsonl": {
+      "bytes": 1113388,
+      "sha256": "114dbf2136404d2e87334db01315d07f3f6db2f14d524ea8ff9831999d6d64d8"
+    },
+    "workers/gw8-56924.jsonl": {
+      "bytes": 1558108,
+      "sha256": "9c9f24b9a8904c316be0e79b9220ae47e6537e74db8034d041b7f9460fe3c80d"
+    },
+    "workers/gw9-24472.jsonl": {
+      "bytes": 1022359,
+      "sha256": "208e4978891482299dd9c81a727ea1b6b48596304abdc2c4a36debe60d0d3557"
+    },
+    "workers/master-59864.jsonl": {
+      "bytes": 4229762,
+      "sha256": "10c34fc2e33002bea1e88327b6345e033d106af619a8227c13fd63a4ff23f27a"
+    },
+    "workers/gw0-19512.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "workers/gw1-38000.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "workers/gw2-50600.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "workers/gw3-47736.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "workers/gw4-30092.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "workers/gw5-50300.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "workers/gw6-46700.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "workers/gw7-56140.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "workers/gw8-56924.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "workers/gw9-24472.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "workers/master-59864.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "workers/gw0-19512.native.log": {
+      "bytes": 3370,
+      "sha256": "3955dc6f0faf9a7589d89faaa24cef5bd83466a7c7131e4664f0b5494bdfb28c"
+    },
+    "workers/gw1-38000.native.log": {
+      "bytes": 4263,
+      "sha256": "c470dc9560b99427c9c31f7b8ff3baa0e99094047f2dd780e706edd7e595f9c3"
+    },
+    "workers/gw2-50600.native.log": {
+      "bytes": 3514,
+      "sha256": "e5bd7e3a6d2a8214a2a2f30c9c5d9730c9d10867fc4018d2b592c0dab5a60ad2"
+    },
+    "workers/gw3-47736.native.log": {
+      "bytes": 2739,
+      "sha256": "5ad397a3c30cc6eea96561eebf1a152b7de9810302d2494b52c3ba7a60f84960"
+    },
+    "workers/gw4-30092.native.log": {
+      "bytes": 3207,
+      "sha256": "3e2e694bf27d120b11e8ba2296a0a016135794f74e74b1258c2643e4536e2bff"
+    },
+    "workers/gw5-50300.native.log": {
+      "bytes": 3207,
+      "sha256": "c58040be3190aa44d668cd3e2174651732084dbb8a8b7559493eb6edb85d1fc3"
+    },
+    "workers/gw6-46700.native.log": {
+      "bytes": 4519,
+      "sha256": "c8d919ef3e7bc1cd769aed4529697528dd8d428dbb41c2d4c8a4f375781d572e"
+    },
+    "workers/gw7-56140.native.log": {
+      "bytes": 3206,
+      "sha256": "92ccdda9a5767a17a4f75f79b9de2d0bf6b2e7acdf088f29305737c0e1f55372"
+    },
+    "workers/gw8-56924.native.log": {
+      "bytes": 5435,
+      "sha256": "8e4cf773e2a2eebcf450d0efcb89ad77f7e9d19207c07feb6485ea1ce148b7aa"
+    },
+    "workers/gw9-24472.native.log": {
+      "bytes": 9703,
+      "sha256": "37fb9b5ad80e373c7e2e73e58f5b403ef4c7eb855929111457cda57f44a1d0bf"
+    },
+    "pytest.log": {
+      "bytes": 11286,
+      "sha256": "1352701c57d859502dcfbc6fb6b9131f5015fa396ca341a781afa0d8976ecaa4"
+    },
+    "result.json": {
+      "bytes": 838,
+      "sha256": "1927c59a667ce7e9ff58d7872f870feaa9b6823628f3e98243e850850904cc69"
+    },
+    "source-before.json": {
+      "bytes": 61278,
+      "sha256": "32df26ff39160c5852e7d22d682b0180c132f3d50dda883e2f8f38e99b400086"
+    },
+    "source-after.json": {
+      "bytes": 61278,
+      "sha256": "e48aa9e476a94d7c3e6de8cead96f7cc9157a3e9209aa54b17738b0ae4859e05"
+    }
+  },
+  "long_tail": {
+    "last_worker": "gw9",
+    "last_worker_finish_at": 1794506138.4613552,
+    "last_twelve_worker_reports": [
+      {
+        "at": 1794506127.4237485,
+        "event": "report",
+        "nodeid": "tests/visual/test_main_delegates.py::test_row_paint_cost[dark]",
+        "when": "setup",
+        "outcome": "passed",
+        "duration": 3.498432199994568
+      },
+      {
+        "at": 1794506127.467171,
+        "event": "report",
+        "nodeid": "tests/visual/test_main_delegates.py::test_row_paint_cost[dark]",
+        "when": "call",
+        "outcome": "passed",
+        "duration": 0.04336169999442063
+      },
+      {
+        "at": 1794506130.9804792,
+        "event": "report",
+        "nodeid": "tests/visual/test_main_delegates.py::test_row_paint_cost[dark]",
+        "when": "teardown",
+        "outcome": "passed",
+        "duration": 3.51246290000563
+      },
+      {
+        "at": 1794506130.9814737,
+        "event": "report",
+        "nodeid": "tests/visual/test_main_delegates.py::test_the_progress_text_fits_its_slot",
+        "when": "setup",
+        "outcome": "passed",
+        "duration": 0.0005024000129196793
+      },
+      {
+        "at": 1794506130.9814737,
+        "event": "report",
+        "nodeid": "tests/visual/test_main_delegates.py::test_the_progress_text_fits_its_slot",
+        "when": "call",
+        "outcome": "passed",
+        "duration": 0.00034050000249408185
+      },
+      {
+        "at": 1794506130.9925828,
+        "event": "report",
+        "nodeid": "tests/visual/test_main_delegates.py::test_the_progress_text_fits_its_slot",
+        "when": "teardown",
+        "outcome": "passed",
+        "duration": 0.010258399997837842
+      },
+      {
+        "at": 1794506130.9935858,
+        "event": "report",
+        "nodeid": "tests/visual/test_main_delegates.py::test_info_reads_muted_only_for_rows_that_need_nothing[light]",
+        "when": "setup",
+        "outcome": "passed",
+        "duration": 0.0015402999997604638
+      },
+      {
+        "at": 1794506130.9960673,
+        "event": "report",
+        "nodeid": "tests/visual/test_main_delegates.py::test_info_reads_muted_only_for_rows_that_need_nothing[light]",
+        "when": "call",
+        "outcome": "passed",
+        "duration": 0.0011929000029340386
+      },
+      {
+        "at": 1794506131.0071812,
+        "event": "report",
+        "nodeid": "tests/visual/test_main_delegates.py::test_info_reads_muted_only_for_rows_that_need_nothing[light]",
+        "when": "teardown",
+        "outcome": "passed",
+        "duration": 0.011786399991251528
+      },
+      {
+        "at": 1794506134.558946,
+        "event": "report",
+        "nodeid": "tests/visual/test_main_delegates.py::test_info_reads_muted_only_for_rows_that_need_nothing[dark]",
+        "when": "setup",
+        "outcome": "passed",
+        "duration": 3.5509240999963367
+      },
+      {
+        "at": 1794506134.5609465,
+        "event": "report",
+        "nodeid": "tests/visual/test_main_delegates.py::test_info_reads_muted_only_for_rows_that_need_nothing[dark]",
+        "when": "call",
+        "outcome": "passed",
+        "duration": 0.0013069999986328185
+      },
+      {
+        "at": 1794506138.4613552,
+        "event": "report",
+        "nodeid": "tests/visual/test_main_delegates.py::test_info_reads_muted_only_for_rows_that_need_nothing[dark]",
+        "when": "teardown",
+        "outcome": "passed",
+        "duration": 3.900458799995249
+      }
+    ],
+    "last_twelve_phase_counts": {
+      "setup": 4,
+      "call": 4,
+      "teardown": 4
+    },
+    "interpretation_limit": "per-test setup/call/teardown evidence and suite wall time are fixture/test costs, not a user row-paint/application performance benchmark; no unmeasured CPU/font cause is inferred"
+  },
+  "remaining_scope": "This proves functional H only and source identity to G/E/release6. Timing F is not polled or claimed complete; soak has not started; prior 7-column row performance failure remains unchanged."
+}

@@ -1,0 +1,30 @@
+{
+  "id": "0009-full-regression-diagnosis-and-candidate",
+  "title": "三轮整体结果与真实候选分支故障，保留失败后修复",
+  "at": "2026-11-12T14:46:20Z",
+  "status": "0.18.0候选未发布，准备重新冻结验证",
+  "summary": "整体检查暴露了专项未覆盖的真实界面问题与测试基础设施问题。所有失败日志保留；0.18不是已完成状态。第三轮存在一次180秒超时和worker退出，不能记成全部正常退出。",
+  "changes": [
+    "首次functional完整结果32 failed、6034 passed、62 skipped、6 xfailed／550.59秒。视觉worker长期CPU忙，主代理核对精确父子链、创建时间后只终止该自有worker；此项应记为人为结束，不伪装自然崩溃。",
+    "G1精确更新路由、下拉框、相同URL重试和已声明的Sites参数断言；原Route.key、legacy_key、GOLDEN和MUTANTS保持。G3修复自动订阅汇总与迟到验证提示竞态。G2修复更新器缺能力回退、维护页内容高度、测试窗口延迟销毁；没有削弱旧恢复动作断言。",
+    "1200子任务句柄增长经证据定位为Qt测试关闭GC与gallery-dl自环的组合，真实socket/线程无增长；资源压力转为独立无QApplication且正常GC的子进程，阈值不变，未增加产品层伪修复。",
+    "新增按worker记录收集、执行阶段与完整失败的可选证据插件；真实文件输出超时栈，每阶段180秒，禁止自动重派。xdist自定义目录选项改用等号形式并显式tests，解决第2次启动0测试的问题，该次日志保留、退出5，不算产品回归。",
+    "源码版本切到真正0.18.0候选，暴露新平台提示版本分支。新提示原先覆盖恢复/暂停/导入反馈并立即写once；G3修成真实可见空闲才显示12秒临时提示，单个parented timer延期，退出取消，不新增持久键。",
+    "第三轮viewer测试数据库出现原生FFmpeg媒体日志覆盖FTS页。原始DB按SHA完整保存在Temp/og/v018-media-corruption-evidence，不动真实库。G1同DLL独立实验复现关闭stderr旧HANDLE后被SQLite复用，av_log仍向旧HANDLE写；保留HANDLE的对照DB完整。此证据解释测试捕获生命周期，不据此推断日常程序数据已损坏。",
+    "pytest.ini默认改sys捕获以固定原生HANDLE，Python输出仍分用例捕获，原生输出保留外层日志。未修改产品SQLite/FTS补偿此测试故障，独立因果子进程回归由G1补齐。"
+  ],
+  "validation": [
+    "full1失败修复后：G1组合263 passed／98.44秒与额外3 passed；G3组合117 passed／27.57秒；G2原视觉+任务+对话框及额外检查136 passed／32.04秒，另129 passed／36.13秒。以上不替代全套。",
+    "第三轮functional：13 failed、6070 passed、62 skipped、6 xfailed、6 warnings／420.62秒，日志Temp/og/v018-functional-suite-3.log；源码快照v018-functional-3-before.json。",
+    "13项失败=12项新平台提示相关+1项viewer物理库覆盖；12项中11为断言失败，1为backup_tasks[visible]恢复动作被替换后误开SettingsDialog.exec，180秒超时并发生worker退出/原生AV。该栈与原视觉生命周期问题不同。",
+    "G2逐阶段复核本组10模块228节点、684阶段全部passed，38视觉节点未复发。不能把局部记录推广成所有worker均正常。",
+    "G3修后28 passed／9.59秒，完整保留原12失败节点断言，新增9例真实可见窗口。mw_safety SHA61c443c49f19d118407b43fb6afd6600e0ba4fb2b462ac726ec4ffb0887e0677，mw_tray SHA5011349b39f27b7293b69f71caf87d845b7719846405ba9090e6ecc808721ac6。",
+    "证据插件独立4 passed／4.50秒，真实仓库串行3 passed与双worker 3 passed；前者包含调用超时及失败后teardown超时，非仅mock计时器。",
+    "全阶段收集曾核对all6305=functional6167+timing138、重叠0遗漏0；新增测试后必须重新核对，旧数字不当作最终证据。"
+  ],
+  "remaining": [
+    "G1完成媒体句柄因果子进程正式回归与文档，冻结源码和测试后重新快照、执行functional与全局串行timing；必须获得完整通过结果。",
+    "待原计划NoInstall双变体构建、原生探针、最终视觉/性能/浸泡、正式说明与发布提交；未运行的项目不记通过。",
+    "更新78项审计账的实际证据，低优先级已知限制要明确承接；0.19至0.30目前仅路线图，不提前抬版本代替实质功能。"
+  ]
+}

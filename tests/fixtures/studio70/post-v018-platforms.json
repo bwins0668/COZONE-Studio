@@ -1,0 +1,2112 @@
+{
+  "introduced_platforms": [
+    {
+      "key": "lanzou",
+      "label": "蓝奏云",
+      "short": "蓝",
+      "order": 15,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 47,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "www.lanzoui.com",
+      "engine": "lanzou_engine:LanzouEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#53ac9d",
+        "#32675e"
+      ],
+      "hosts": [],
+      "domains": [
+        "lanzou.com",
+        "lanzou.net",
+        "lanzou.org",
+        "lanzou.cn",
+        "lanzox.com",
+        "lanzox.net",
+        "lanzox.org",
+        "lanzox.cn",
+        "lansou.com",
+        "lansou.net",
+        "lansou.org",
+        "lansou.cn",
+        "lansox.com",
+        "lansox.net",
+        "lansox.org",
+        "lansox.cn",
+        "ilanzou.com",
+        "ilanzou.net",
+        "ilanzou.org",
+        "ilanzou.cn",
+        "lanzn.com",
+        "lanzn.net",
+        "lanzn.org",
+        "lanzn.cn",
+        "woozooo.com",
+        "woozooo.net",
+        "woozooo.org",
+        "woozooo.cn",
+        "lanzoua.com",
+        "lanzoua.net",
+        "lanzoua.org",
+        "lanzoua.cn",
+        "lanzoub.com",
+        "lanzoub.net",
+        "lanzoub.org",
+        "lanzoub.cn",
+        "lanzouc.com",
+        "lanzouc.net",
+        "lanzouc.org",
+        "lanzouc.cn",
+        "lanzoud.com",
+        "lanzoud.net",
+        "lanzoud.org",
+        "lanzoud.cn",
+        "lanzoue.com",
+        "lanzoue.net",
+        "lanzoue.org",
+        "lanzoue.cn",
+        "lanzouf.com",
+        "lanzouf.net",
+        "lanzouf.org",
+        "lanzouf.cn",
+        "lanzoug.com",
+        "lanzoug.net",
+        "lanzoug.org",
+        "lanzoug.cn",
+        "lanzouh.com",
+        "lanzouh.net",
+        "lanzouh.org",
+        "lanzouh.cn",
+        "lanzoui.com",
+        "lanzoui.net",
+        "lanzoui.org",
+        "lanzoui.cn",
+        "lanzouj.com",
+        "lanzouj.net",
+        "lanzouj.org",
+        "lanzouj.cn",
+        "lanzouk.com",
+        "lanzouk.net",
+        "lanzouk.org",
+        "lanzouk.cn",
+        "lanzoul.com",
+        "lanzoul.net",
+        "lanzoul.org",
+        "lanzoul.cn",
+        "lanzoum.com",
+        "lanzoum.net",
+        "lanzoum.org",
+        "lanzoum.cn",
+        "lanzoun.com",
+        "lanzoun.net",
+        "lanzoun.org",
+        "lanzoun.cn",
+        "lanzouo.com",
+        "lanzouo.net",
+        "lanzouo.org",
+        "lanzouo.cn",
+        "lanzoup.com",
+        "lanzoup.net",
+        "lanzoup.org",
+        "lanzoup.cn",
+        "lanzouq.com",
+        "lanzouq.net",
+        "lanzouq.org",
+        "lanzouq.cn",
+        "lanzour.com",
+        "lanzour.net",
+        "lanzour.org",
+        "lanzour.cn",
+        "lanzous.com",
+        "lanzous.net",
+        "lanzous.org",
+        "lanzous.cn",
+        "lanzout.com",
+        "lanzout.net",
+        "lanzout.org",
+        "lanzout.cn",
+        "lanzouu.com",
+        "lanzouu.net",
+        "lanzouu.org",
+        "lanzouu.cn",
+        "lanzouv.com",
+        "lanzouv.net",
+        "lanzouv.org",
+        "lanzouv.cn",
+        "lanzouw.com",
+        "lanzouw.net",
+        "lanzouw.org",
+        "lanzouw.cn",
+        "lanzoux.com",
+        "lanzoux.net",
+        "lanzoux.org",
+        "lanzoux.cn",
+        "lanzouy.com",
+        "lanzouy.net",
+        "lanzouy.org",
+        "lanzouy.cn",
+        "lanzouz.com",
+        "lanzouz.net",
+        "lanzouz.org",
+        "lanzouz.cn"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/s/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "(?:[a-z0-9-]+\\.)*ilanzou\\.(?:com|net|org|cn)",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/(?:[A-Za-z0-9_-]+/)?(?P<id>[A-Za-z0-9]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "(?:[a-z0-9-]+\\.)*(?:lanzou[a-z0-9-]*|lan[zs]o[ux]|lanzn|woozooo)\\.(?:com|net|org|cn)",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\lanzou\\<分享标题>\\<文件名>",
+      "links": "蓝奏云 / 蓝奏优享版的分享链接（单文件、文件夹、提取码）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "quark",
+      "label": "夸克网盘",
+      "short": "夸",
+      "order": 16,
+      "web": true,
+      "login": true,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 48,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "pan.quark.cn",
+      "engine": "quark_engine:QuarkEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#6681cc",
+        "#293f7a"
+      ],
+      "hosts": [],
+      "domains": [
+        "quark.cn"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/s/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\quark\\<分享标题>\\<文件名>",
+      "links": "夸克网盘分享链接（单文件、文件夹、提取码；游客小文件，登录大文件）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "uc",
+      "label": "UC网盘",
+      "short": "UC",
+      "order": 17,
+      "web": true,
+      "login": true,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 48,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "drive.uc.cn",
+      "engine": "quark_engine:UcEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#e66419",
+        "#4c3324"
+      ],
+      "hosts": [],
+      "domains": [
+        "uc.cn"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/s/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\uc\\<分享标题>\\<文件名>",
+      "links": "UC 网盘分享链接（单文件、文件夹、提取码；视频原画）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "baidu",
+      "label": "百度网盘",
+      "short": "度",
+      "order": 18,
+      "web": true,
+      "login": true,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 48,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "pan.baidu.com",
+      "engine": "baidu_engine:BaiduEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#a463ee",
+        "#5c13ae"
+      ],
+      "hosts": [],
+      "domains": [
+        "baidu.com"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/s/1(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/share/init",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\baidu\\<分享标题>\\<文件名>",
+      "links": "百度网盘分享链接（单文件、文件夹、提取码；需登录，转存即删）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "pan123",
+      "label": "123云盘",
+      "short": "12",
+      "order": 19,
+      "web": true,
+      "login": true,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 48,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "www.123pan.com",
+      "engine": "pan123_engine:Pan123Engine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#ad8597",
+        "#4b0223"
+      ],
+      "hosts": [],
+      "domains": [
+        "123pan.com",
+        "123pan.cn",
+        "123684.com",
+        "123865.com",
+        "123912.com"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/(?:s|123pan)/(?P<id>[A-Za-z0-9]+-[A-Za-z0-9]+)(?:\\.html)?",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\pan123\\<分享标题>\\<文件名>",
+      "links": "123 云盘分享链接（单文件、文件夹、提取码；匿名列目录，登录取链）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "aliyun",
+      "label": "阿里云盘",
+      "short": "阿",
+      "order": 20,
+      "web": true,
+      "login": true,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 48,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "www.alipan.com",
+      "engine": "aliyun_engine:AliyunEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#c2c1a3",
+        "#343319"
+      ],
+      "hosts": [],
+      "domains": [
+        "alipan.com",
+        "aliyundrive.com"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/s/(?P<id>[A-Za-z0-9_-]+)/folder/(?P<fid>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/s/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\aliyun\\<分享标题>\\<文件名>",
+      "links": "阿里云盘分享链接（单文件、文件夹、提取码；匿名列目录，登录取链）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "ctfile",
+      "label": "城通网盘",
+      "short": "城",
+      "order": 21,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 56,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "webapi.ctfile.com",
+      "engine": "ctfile_engine:CtFileEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#69ff50",
+        "#002828"
+      ],
+      "hosts": [],
+      "domains": [
+        "ctfile.com",
+        "ctfile.net",
+        "ctdisk.com",
+        "474b.com",
+        "306t.com",
+        "590m.com",
+        "089u.com",
+        "n802.com",
+        "pipipan.com",
+        "t00y.com",
+        "d00.cc",
+        "tc5.us",
+        "bego.cc",
+        "400gb.com"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/(?:f|fs|file)/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/(?:d|dir)/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "collection",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\ctfile\\<分享标题>\\<文件名>",
+      "links": "城通网盘公开分享链接（免登录免费通道，支持单文件、文件夹与访问密码）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "xunlei",
+      "label": "迅雷云盘",
+      "short": "迅",
+      "order": 22,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 63,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "pan.xunlei.com",
+      "engine": "xunlei_engine:XunleiEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#eab308",
+        "#0f002d"
+      ],
+      "hosts": [],
+      "domains": [
+        "pan.xunlei.com",
+        "pan.xlpan.com",
+        "xlpan.com"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/(?:s|share)/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\xunlei\\<分享标题>\\<文件名>",
+      "links": "迅雷云盘分享链接（免登录列目录与直链探测；大文件/限流页支持工坊浏览器接管）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "cloud189",
+      "label": "天翼云盘",
+      "short": "翼",
+      "order": 23,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "cloud.189.cn",
+      "engine": "cloud189_engine:Cloud189Engine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#98b8c0",
+        "#707098"
+      ],
+      "hosts": [
+        "cloud.189.cn",
+        "h5.cloud.189.cn"
+      ],
+      "domains": [
+        "cloud.189.cn"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/t/(?P<id>[A-Za-z0-9]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/web/share",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\cloud189\\<分享标题>\\<文件名>",
+      "links": "天翼云盘公开分享链接（免登录列目录、单文件/文件夹与提取码）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "cloud139",
+      "label": "移动云盘",
+      "short": "移",
+      "order": 24,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "yun.139.com",
+      "engine": "cloud139_engine:Cloud139Engine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#009860",
+        "#002800"
+      ],
+      "hosts": [
+        "caiyun.139.com",
+        "yun.139.com",
+        "mcloud.139.com"
+      ],
+      "domains": [
+        "caiyun.139.com",
+        "yun.139.com",
+        "mcloud.139.com"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/(?:w|m)/i/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/(?:w|m)/i",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "",
+          "section": ""
+        },
+        {
+          "pattern": "/shareweb",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\cloud139\\<分享标题>\\<文件名>",
+      "links": "中国移动云盘 / 和彩云公开分享链接（单文件、文件夹与提取码）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "pikpak",
+      "label": "PikPak",
+      "short": "PP",
+      "order": 25,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "mypikpak.com",
+      "engine": "pikpak_engine:PikPakEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#f810a0",
+        "#c000e8"
+      ],
+      "hosts": [],
+      "domains": [
+        "mypikpak.com",
+        "mypikpak.net",
+        "pikpak.me"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/s/(?P<id>[A-Za-z0-9_-]+)/(?P<fid>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/s/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\pikpak\\<分享标题>\\<文件名>",
+      "links": "PikPak 网盘分享链接（单文件、目录树、子目录定位与直链提取）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "gofile",
+      "label": "Gofile",
+      "short": "Gf",
+      "order": 26,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "gofile.io",
+      "engine": "gofile_engine:GofileEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#c8f0c0",
+        "#687858"
+      ],
+      "hosts": [],
+      "domains": [
+        "gofile.io"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/d/(?P<id>[A-Za-z0-9]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\gofile\\<分享标题>\\<文件名>",
+      "links": "Gofile 公开分享链接（免登录递归列目录、支持提取密码与多线程直下）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "pixeldrain",
+      "label": "Pixeldrain",
+      "short": "Pd",
+      "order": 27,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "pixeldrain.com",
+      "engine": "pixeldrain_engine:PixeldrainEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#d0f8f8",
+        "#480050"
+      ],
+      "hosts": [],
+      "domains": [
+        "pixeldrain.com"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/(?:u|d)/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/l/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "collection",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\pixeldrain\\<分享标题>\\<文件名>",
+      "links": "Pixeldrain 公开单文件 / 合集分享链接（高速直链与失效自动探测）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "mediafire",
+      "label": "MediaFire",
+      "short": "MF",
+      "order": 28,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "www.mediafire.com",
+      "engine": "mediafire_engine:MediaFireEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#9898a0",
+        "#706068"
+      ],
+      "hosts": [],
+      "domains": [
+        "mediafire.com",
+        "mfi.re"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/(?:file|file_premium|download|view)/(?P<id>[A-Za-z0-9]+)(?:/.*)?",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/folder/(?P<id>[A-Za-z0-9]+)(?:/.*)?",
+          "kind": "collection",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\mediafire\\<分享标题>\\<文件名>",
+      "links": "MediaFire 公开文件 / 文件夹分享链接（免登录直链与目录树抓取）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "gdrive",
+      "label": "Google Drive",
+      "short": "GD",
+      "order": 29,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        10,
+        20,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "drive.google.com",
+      "engine": "gdrive_engine:GDriveEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#98a000",
+        "#786850"
+      ],
+      "hosts": [
+        "drive.google.com",
+        "drive.usercontent.google.com"
+      ],
+      "domains": [
+        "drive.google.com",
+        "drive.usercontent.google.com"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/file/d/(?P<id>[A-Za-z0-9_-]+)(?:/.*)?",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/drive/(?:u/\\d+/)?folders/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "collection",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/(?:open|uc)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\gdrive\\<分享标题>\\<文件名>",
+      "links": "Google Drive 公开分享文件 / 文件夹（支持大文件确认直链）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "kuaishou",
+      "label": "快手",
+      "short": "快",
+      "order": 30,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        8,
+        16,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "www.kuaishou.com",
+      "engine": "kuaishou_engine:KuaishouEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#f8d098",
+        "#803000"
+      ],
+      "hosts": [],
+      "domains": [
+        "kuaishou.com",
+        "gifshow.com",
+        "chenzhongtech.com"
+      ],
+      "short_hosts": [
+        "v.kuaishou.com",
+        "kuaishou.onelink.me"
+      ],
+      "rules": [
+        {
+          "pattern": "/short-video/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/fw/photo/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/profile/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "profile",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\kuaishou\\<作者>\\<文件名>",
+      "links": "快手短视频、图集及短链（v.kuaishou.com 免水印直采）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "zhihu",
+      "label": "知乎",
+      "short": "知",
+      "order": 31,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        6,
+        12,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "www.zhihu.com",
+      "engine": "zhihu_engine:ZhihuEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#708888",
+        "#687070"
+      ],
+      "hosts": [
+        "zhihu.com",
+        "zhuanlan.zhihu.com"
+      ],
+      "domains": [
+        "zhihu.com"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/p/(?P<id>\\d+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "(?:www\\.)?zhuanlan\\.zhihu\\.com",
+          "ident_template": "p-{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/question/\\d+/answer/(?P<id>\\d+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "a-{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/zvideo/(?P<id>\\d+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "v-{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/pin/(?P<id>\\d+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "pin-{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/people/(?P<id>[A-Za-z0-9_-]+)(?:/.*)?",
+          "kind": "profile",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\zhihu\\<作者>\\<文件名>",
+      "links": "知乎专栏文章、高赞回答原图、ZVideo 视频与正文文案保存",
+      "engine_text": "自带"
+    },
+    {
+      "key": "wechat",
+      "label": "微信公众号",
+      "short": "公",
+      "order": 32,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        8,
+        16,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "mp.weixin.qq.com",
+      "engine": "wechat_engine:WechatEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#809868",
+        "#900050"
+      ],
+      "hosts": [
+        "mp.weixin.qq.com"
+      ],
+      "domains": [
+        "mp.weixin.qq.com"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/s/(?P<id>[A-Za-z0-9_-]+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/s",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\wechat\\<公众号>\\<文件名>",
+      "links": "微信公众号文章高清原图、语音、嵌入视频与文章全文归档",
+      "engine_text": "自带"
+    },
+    {
+      "key": "telegram",
+      "label": "Telegram",
+      "short": "TG",
+      "order": 33,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        8,
+        16,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "t.me",
+      "engine": "telegram_engine:TelegramEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#b88070",
+        "#986858"
+      ],
+      "hosts": [
+        "t.me",
+        "telegram.me"
+      ],
+      "domains": [
+        "t.me",
+        "telegram.me"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/s/(?P<ch>[A-Za-z0-9_]+)/(?P<msg>\\d+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "https://t.me/s/{ch}/{msg}",
+          "tab": "",
+          "lower": true,
+          "host": "",
+          "ident_template": "{ch}/{msg}",
+          "section": ""
+        },
+        {
+          "pattern": "/s/(?P<ch>[A-Za-z0-9_]+)",
+          "kind": "profile",
+          "ident_group": 0,
+          "url_template": "https://t.me/s/{ch}",
+          "tab": "",
+          "lower": true,
+          "host": "",
+          "ident_template": "{ch}",
+          "section": ""
+        },
+        {
+          "pattern": "/(?P<ch>[A-Za-z0-9_]{4,})/(?P<msg>\\d+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "https://t.me/s/{ch}/{msg}",
+          "tab": "",
+          "lower": true,
+          "host": "",
+          "ident_template": "{ch}/{msg}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": false,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\telegram\\<频道名>\\<文件名>",
+      "links": "Telegram 公开频道帖图集、视频与频道正文直采（免登录预览流）",
+      "engine_text": "自带"
+    },
+    {
+      "key": "github",
+      "label": "GitHub",
+      "short": "GH",
+      "order": 34,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "own",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.0,
+      "bulk": [
+        8,
+        16,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "github.com",
+      "engine": "github_engine:GitHubEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#c0a898",
+        "#180808"
+      ],
+      "hosts": [
+        "github.com"
+      ],
+      "domains": [
+        "github.com",
+        "githubusercontent.com"
+      ],
+      "short_hosts": [],
+      "rules": [
+        {
+          "pattern": "/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/releases(?:/tag/(?P<tag>[^/]+)|/latest)?",
+          "kind": "collection",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{owner}/{repo}",
+          "section": ""
+        },
+        {
+          "pattern": "/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/archive/.*",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{owner}/{repo}",
+          "section": ""
+        },
+        {
+          "pattern": "/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)",
+          "kind": "collection",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{owner}/{repo}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\github\\<仓库>\\<文件名>",
+      "links": "GitHub Releases 发行版安装包（自动按系统架构筛选）与源码压缩包",
+      "engine_text": "自带"
+    },
+    {
+      "key": "pixiv",
+      "label": "Pixiv",
+      "short": "Px",
+      "order": 35,
+      "web": true,
+      "login": false,
+      "long": false,
+      "library": true,
+      "probe": false,
+      "kernel": "gallery-dl",
+      "auto_probe": false,
+      "anon_risky": false,
+      "since": 64,
+      "limit": 1,
+      "sleep": 1.5,
+      "bulk": [
+        12,
+        24,
+        0
+      ],
+      "min_cooldown": 0.0,
+      "net_host": "www.pixiv.net",
+      "engine": "pixiv_engine:PixivEngine",
+      "folders": "none",
+      "named": "",
+      "colors": [
+        "#888070",
+        "#500800"
+      ],
+      "hosts": [
+        "pixiv.net"
+      ],
+      "domains": [
+        "pixiv.net"
+      ],
+      "short_hosts": [
+        "pixiv.me"
+      ],
+      "rules": [
+        {
+          "pattern": "/(?:[a-z]{2}/)?artworks/(?P<id>\\d+)",
+          "kind": "single",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        },
+        {
+          "pattern": "/(?:[a-z]{2}/)?users/(?P<id>\\d+)(?:/.*)?",
+          "kind": "profile",
+          "ident_group": 0,
+          "url_template": "",
+          "tab": "",
+          "lower": false,
+          "host": "",
+          "ident_template": "{id}",
+          "section": ""
+        }
+      ],
+      "gdl_modules": [
+        "pixiv"
+      ],
+      "ytdl_modules": [],
+      "failure_notice": true,
+      "short_profiles": false,
+      "ascii_links": true,
+      "case_keys": true,
+      "account_id": "",
+      "eta": false,
+      "auto_update": false,
+      "naming": "下载目录\\pixiv\\<画师名>\\<文件名>",
+      "links": "Pixiv 插画作品（单图/多P/动图 ugoira）与画师主页作品（可选 Cookie）",
+      "engine_text": "gallery-dl（pixiv）"
+    }
+  ],
+  "table_defaults": {
+    "limits": {
+      "lanzou": 1,
+      "quark": 1,
+      "uc": 1,
+      "baidu": 1,
+      "pan123": 1,
+      "aliyun": 1,
+      "ctfile": 1,
+      "xunlei": 1,
+      "cloud189": 1,
+      "cloud139": 1,
+      "pikpak": 1,
+      "gofile": 1,
+      "pixeldrain": 1,
+      "mediafire": 1,
+      "gdrive": 1,
+      "kuaishou": 1,
+      "zhihu": 1,
+      "wechat": 1,
+      "telegram": 1,
+      "github": 1,
+      "pixiv": 1
+    },
+    "sleep": {
+      "lanzou": 1.0,
+      "quark": 1.0,
+      "uc": 1.0,
+      "baidu": 1.0,
+      "pan123": 1.0,
+      "aliyun": 1.0,
+      "ctfile": 1.0,
+      "xunlei": 1.0,
+      "cloud189": 1.0,
+      "cloud139": 1.0,
+      "pikpak": 1.0,
+      "gofile": 1.0,
+      "pixeldrain": 1.0,
+      "mediafire": 1.0,
+      "gdrive": 1.0,
+      "kuaishou": 1.0,
+      "zhihu": 1.0,
+      "wechat": 1.0,
+      "telegram": 1.0,
+      "github": 1.0,
+      "pixiv": 1.5
+    },
+    "proxy_policy": {
+      "lanzou": "global",
+      "quark": "global",
+      "uc": "global",
+      "baidu": "global",
+      "pan123": "global",
+      "aliyun": "global",
+      "ctfile": "global",
+      "xunlei": "global",
+      "cloud189": "global",
+      "cloud139": "global",
+      "pikpak": "global",
+      "gofile": "global",
+      "pixeldrain": "global",
+      "mediafire": "global",
+      "gdrive": "global",
+      "kuaishou": "global",
+      "zhihu": "global",
+      "wechat": "global",
+      "telegram": "global",
+      "github": "global",
+      "pixiv": "global"
+    },
+    "proxy_custom": {
+      "lanzou": "",
+      "quark": "",
+      "uc": "",
+      "baidu": "",
+      "pan123": "",
+      "aliyun": "",
+      "ctfile": "",
+      "xunlei": "",
+      "cloud189": "",
+      "cloud139": "",
+      "pikpak": "",
+      "gofile": "",
+      "pixeldrain": "",
+      "mediafire": "",
+      "gdrive": "",
+      "kuaishou": "",
+      "zhihu": "",
+      "wechat": "",
+      "telegram": "",
+      "github": "",
+      "pixiv": ""
+    },
+    "cookies": {
+      "lanzou": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "quark": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "uc": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "baidu": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "pan123": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "aliyun": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "ctfile": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "xunlei": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "cloud189": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "cloud139": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "pikpak": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "gofile": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "pixeldrain": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "mediafire": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "gdrive": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "kuaishou": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "zhihu": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "wechat": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "telegram": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "github": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      },
+      "pixiv": {
+        "mode": "auto",
+        "file": "",
+        "browser": "firefox"
+      }
+    },
+    "quality_cap": {
+      "lanzou": 0,
+      "quark": 0,
+      "uc": 0,
+      "baidu": 0,
+      "pan123": 0,
+      "aliyun": 0,
+      "ctfile": 0,
+      "xunlei": 0,
+      "cloud189": 0,
+      "cloud139": 0,
+      "pikpak": 0,
+      "gofile": 0,
+      "pixeldrain": 0,
+      "mediafire": 0,
+      "gdrive": 0,
+      "kuaishou": 0,
+      "zhihu": 0,
+      "wechat": 0,
+      "telegram": 0,
+      "github": 0,
+      "pixiv": 0
+    },
+    "bulk_pacing": {
+      "lanzou": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "quark": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "uc": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "baidu": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "pan123": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "aliyun": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "ctfile": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "xunlei": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "cloud189": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "cloud139": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "pikpak": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "gofile": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "pixeldrain": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "mediafire": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "gdrive": {
+        "gap_s": [
+          10,
+          20
+        ],
+        "daily_cap": 0
+      },
+      "kuaishou": {
+        "gap_s": [
+          8,
+          16
+        ],
+        "daily_cap": 0
+      },
+      "zhihu": {
+        "gap_s": [
+          6,
+          12
+        ],
+        "daily_cap": 0
+      },
+      "wechat": {
+        "gap_s": [
+          8,
+          16
+        ],
+        "daily_cap": 0
+      },
+      "telegram": {
+        "gap_s": [
+          8,
+          16
+        ],
+        "daily_cap": 0
+      },
+      "github": {
+        "gap_s": [
+          8,
+          16
+        ],
+        "daily_cap": 0
+      },
+      "pixiv": {
+        "gap_s": [
+          12,
+          24
+        ],
+        "daily_cap": 0
+      }
+    }
+  }
+}

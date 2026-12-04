@@ -1,0 +1,1595 @@
+"""Unified Studio 8.0 motion primitives: QPC FrameClock binding, real PhysicsSpring, theme veil & skeletons."""
+from __future__ import annotations
+
+import math
+import sys
+import time
+import weakref
+from typing import Any, Callable
+
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QObject,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRectF,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+)
+from PySide6.QtGui import QColor, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
+from PySide6.QtWidgets import QAbstractItemView, QStackedWidget, QVBoxLayout, QWidget
+
+from ..frame_clock import FrameClock
+from ..motion_policy import MotionPolicy
+from .theme import apply_windows_titlebar, studio_theme
+
+# Standard Linear / Raycast timing grammar (ms)
+MOTION_MICRO = 115
+MOTION_STANDARD = 190
+MOTION_EMPHASIS = 240
+MOTION_SPRING = 235
+MOTION_SURFACE_VEIL = 110
+
+# Tight outgoing-only snapshot budget for FadeSlideStack: never grab the incoming page, and skip
+# outgoing.grab() for heavy item views (> 24 rows), native video/web surfaces, oversized pages, or
+# widgets that exceeded this budget — falling back to a lightweight ~110ms zero-grab surface veil.
+_GRAB_BUDGET_MS: float = 8.0
+_MAX_SNAPSHOT_HEIGHT_PX: int = 1400
+_MAX_SNAPSHOT_ITEM_ROWS: int = 24
+_MAX_SNAPSHOT_CHILD_WIDGETS: int = 20
+
+
+def _loaded_qt_class(module_name: str, attr_name: str) -> type[QWidget] | None:
+    """Return an already-imported Qt widget class without triggering eager imports (Lite-safe)."""
+    mod = sys.modules.get(module_name)
+    if mod is None:
+        return None
+    cls = getattr(mod, attr_name, None)
+    return cls if isinstance(cls, type) and issubclass(cls, QWidget) else None
+
+_FORCE_MOTION_IN_TESTS: bool = False
+
+
+def set_force_motion_for_tests(enabled: bool) -> None:
+    """Allow unit tests to explicitly exercise animation code paths under offscreen Qt."""
+    global _FORCE_MOTION_IN_TESTS
+    _FORCE_MOTION_IN_TESTS = bool(enabled)
+
+
+def motion_enabled(widget: QWidget | None = None) -> bool:
+    """Return True when smooth UI transitions should run (honors reduced_motion & headless tests)."""
+    if studio_theme.reduced_motion:
+        return False
+    if _FORCE_MOTION_IN_TESTS:
+        return True
+    app = QGuiApplication.instance()
+    if app is not None and app.platformName().lower() in ("offscreen", "minimal"):
+        return False
+    if widget is not None and not widget.isVisible():
+        return False
+    return True
+
+
+def motion_scale() -> float:
+    """Duration multiplier driven by Control Center motion feel ('fluid' | 'snappy' | 'reduced')."""
+    feel = str(getattr(studio_theme, "motion_feel", "fluid") or "fluid").lower()
+    if feel == "reduced" or studio_theme.reduced_motion:
+        return 0.0
+    if feel == "snappy":
+        return 0.72
+    return 1.0
+
+
+def scaled_duration(ms: int) -> int:
+    s = motion_scale()
+    if s <= 0.0 or ms <= 0:
+        return 0
+    return max(55, int(round(ms * s)))
+
+
+def spring_curve(overshoot: float = 0.82) -> QEasingCurve:
+    """Crisp Raycast/Linear damped spring curve with restrained overshoot."""
+    c = QEasingCurve(QEasingCurve.OutBack)
+    c.setOvershoot(max(0.1, min(1.8, float(overshoot))))
+    return c
+
+
+def lerp_color(a: QColor, b: QColor, t: float) -> QColor:
+    """Linearly interpolate two QColors across RGBA channels."""
+    u = max(0.0, min(1.0, float(t)))
+    return QColor(
+        int(round(a.red() + (b.red() - a.red()) * u)),
+        int(round(a.green() + (b.green() - a.green()) * u)),
+        int(round(a.blue() + (b.blue() - a.blue()) * u)),
+        int(round(a.alpha() + (b.alpha() - a.alpha()) * u)),
+    )
+
+
+class PhysicsSpring:
+    """Critically/under-damped spring solver that preserves velocity across rapid retargets."""
+
+    def __init__(
+        self,
+        position: float = 0.0,
+        target: float | None = None,
+        *,
+        velocity: float = 0.0,
+        stiffness: float = 380.0,
+        damping: float = 34.0,
+        epsilon: float = 0.01,
+        vel_epsilon: float = 0.05,
+    ):
+        self.position = float(position)
+        self.target = float(position if target is None else target)
+        self.velocity = float(velocity)
+        self.stiffness = max(20.0, float(stiffness))
+        self.damping = max(1.0, float(damping))
+        self.epsilon = max(1e-4, float(epsilon))
+        self.vel_epsilon = max(1e-3, float(vel_epsilon))
+        self.settled = abs(self.target - self.position) <= self.epsilon and abs(self.velocity) <= self.vel_epsilon
+
+    def retarget(self, new_target: float, *, stiffness: float | None = None, damping: float | None = None) -> None:
+        self.target = float(new_target)
+        if stiffness is not None:
+            self.stiffness = max(20.0, float(stiffness))
+        if damping is not None:
+            self.damping = max(1.0, float(damping))
+        self.settled = abs(self.target - self.position) <= self.epsilon and abs(self.velocity) <= self.vel_epsilon
+        if self.settled:
+            self.position = self.target
+            self.velocity = 0.0
+
+    def step(self, dt: float) -> float:
+        if self.settled:
+            return self.position
+        rem = max(1.0 / 240.0, min(0.05, float(dt or (1.0 / 60.0))))
+        max_sub = 1.0 / 120.0
+        while rem > 1e-6:
+            h = min(rem, max_sub)
+            force = self.stiffness * (self.target - self.position) - self.damping * self.velocity
+            self.velocity += force * h
+            self.position += self.velocity * h
+            rem -= h
+        if not math.isfinite(self.position) or not math.isfinite(self.velocity):
+            self.position = self.target
+            self.velocity = 0.0
+            self.settled = True
+            return self.position
+        if abs(self.target - self.position) <= self.epsilon and abs(self.velocity) <= self.vel_epsilon:
+            self.position = self.target
+            self.velocity = 0.0
+            self.settled = True
+        return self.position
+
+
+def _effective_motion_policy_args(settings: Any = None) -> tuple[str, int]:
+    raw_mode = str(getattr(settings, "motion_mode", "") or ("reduced" if studio_theme.reduced_motion else "system")).strip().lower()
+    if raw_mode == "reduced" or studio_theme.reduced_motion:
+        mode = "reduced"
+    elif raw_mode in ("full", "snappy"):
+        mode = "full" if raw_mode == "full" else "system"
+    else:
+        mode = "system"
+    try:
+        fps = int(getattr(settings, "animation_fps", 0) or 0)
+    except (TypeError, ValueError):
+        fps = 0
+    return mode, (60 if fps == 60 else 0)
+
+
+def attach_window_frame_clock(
+    window: QWidget,
+    settings: Any = None,
+    *,
+    allow_offscreen: bool = False,
+) -> FrameClock:
+    """Create and mount one shared QPC FrameClock + MotionPolicy on ``window``."""
+    existing = getattr(window, "_og_frame_clock", None)
+    if isinstance(existing, FrameClock) and not getattr(existing, "_closed", False):
+        return existing
+    mode, fps = _effective_motion_policy_args(settings)
+    policy = MotionPolicy({"motion_mode": mode, "animation_fps": fps}, parent=window)
+    clock = FrameClock(
+        window,
+        policy=policy,
+        parent=window,
+        allow_offscreen=bool(allow_offscreen or _FORCE_MOTION_IN_TESTS),
+    )
+    setattr(window, "_og_motion_policy", policy)
+    setattr(window, "_og_frame_clock", clock)
+    return clock
+
+
+def sync_window_motion_policy(window: QWidget | None, settings: Any = None) -> None:
+    """Synchronize mounted window MotionPolicy with Settings and studio_theme."""
+    if window is None:
+        return
+    policy = getattr(window, "_og_motion_policy", None)
+    if policy is None:
+        return
+    mode, fps = _effective_motion_policy_args(settings)
+    policy.set_preferences(mode, fps)
+
+
+def window_frame_clock(widget: QWidget | None) -> FrameClock | None:
+    """Resolve the shared FrameClock attached to ``widget``'s window or ancestors."""
+    if widget is None:
+        return None
+    seen: set[int] = set()
+    cur: QObject | None = widget
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        clk = getattr(cur, "_og_frame_clock", None) or getattr(cur, "frame_clock", None)
+        if isinstance(clk, FrameClock) and not getattr(clk, "_closed", False):
+            return clk
+        cur = cur.parent()
+    win = widget.window() if isinstance(widget, QWidget) else None
+    if win is not None and win is not widget:
+        clk = getattr(win, "_og_frame_clock", None) or getattr(win, "frame_clock", None)
+        if isinstance(clk, FrameClock) and not getattr(clk, "_closed", False):
+            return clk
+    return None
+
+
+class _ClockBinding:
+    """Subscribe a frame callback to the nearest window FrameClock with zero-leak idle deactivation."""
+
+    def __init__(self, widget: QWidget, callback: Callable[[float], None]):
+        self._widget = widget
+        self._callback = callback
+        self._clock: FrameClock | None = None
+        self._token: int | None = None
+        self._fallback_timer: QTimer | None = None
+        self._active = False
+        self._closed = False
+        try:
+            widget.destroyed.connect(self.close)
+        except Exception:
+            pass
+
+    def _ensure_clock(self) -> FrameClock | None:
+        if self._clock is not None and not getattr(self._clock, "_closed", False):
+            return self._clock
+        if self._token is not None and self._clock is not None:
+            try:
+                self._clock.unsubscribe(self._token)
+            except Exception:
+                pass
+            self._token = None
+        self._clock = window_frame_clock(self._widget)
+        return self._clock
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def _on_fallback(self) -> None:
+        if not self._active or self._closed:
+            return
+        clk = self._ensure_clock()
+        if clk is not None:
+            self._stop_fallback()
+            if self._token is None:
+                self._token = clk.subscribe(self._callback, active=True)
+            else:
+                clk.update_active(self._token, True)
+            return
+        self._callback(time.perf_counter())
+
+    def _stop_fallback(self) -> None:
+        if self._fallback_timer is not None:
+            try:
+                self._fallback_timer.stop()
+            except Exception:
+                pass
+
+    def set_active(self, active: bool) -> None:
+        if self._closed:
+            return
+        want = bool(active)
+        if not want:
+            self._active = False
+            self._stop_fallback()
+            if self._clock is not None and self._token is not None and not getattr(self._clock, "_closed", False):
+                self._clock.update_active(self._token, False)
+            return
+        if self._active and (self._token is not None or (self._fallback_timer and self._fallback_timer.isActive())):
+            return
+        self._active = True
+        clk = self._ensure_clock()
+        if clk is not None:
+            self._stop_fallback()
+            if self._token is None:
+                self._token = clk.subscribe(self._callback, active=True)
+            else:
+                clk.update_active(self._token, True)
+            return
+        if self._fallback_timer is None:
+            self._fallback_timer = QTimer(self._widget)
+            self._fallback_timer.setInterval(16)
+            self._fallback_timer.timeout.connect(self._on_fallback)
+        if not self._fallback_timer.isActive():
+            self._fallback_timer.start()
+
+    def close(self, *_args) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._active = False
+        self._stop_fallback()
+        if self._fallback_timer is not None:
+            try:
+                self._fallback_timer.deleteLater()
+            except Exception:
+                pass
+            self._fallback_timer = None
+        if self._clock is not None and self._token is not None:
+            try:
+                self._clock.unsubscribe(self._token)
+            except Exception:
+                pass
+        self._token = None
+        self._clock = None
+
+
+def bind_frame_clock(widget: QWidget, callback: Callable[[float], None]) -> _ClockBinding:
+    """Create a managed FrameClock subscription bound to ``widget``'s lifecycle."""
+    return _ClockBinding(widget, callback)
+
+
+class _SpringHideGuard(QObject):
+    """Settle and deactivate a running _SpringDriver immediately when its host widget hides."""
+
+    def __init__(self, driver: _SpringDriver, parent: QWidget):
+        super().__init__(parent)
+        self._driver: _SpringDriver | None = driver
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        drv = self._driver
+        if drv is not None and not drv._closed and watched is drv.parent:
+            if event.type() in (QEvent.Hide, QEvent.HideToParent, QEvent.Close):
+                drv.stop(invoke_finished=True)
+        return False
+
+
+class _SpringDriver:
+    """Drive scalar / QPointF / QRectF values through PhysicsSpring on the shared FrameClock."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        key: str,
+        start: Any,
+        end: Any,
+        on_value: Callable[[Any], None],
+        *,
+        stiffness: float,
+        damping: float,
+        on_finished: Callable[[], None] | None,
+    ):
+        self.parent = parent
+        self.key = key
+        self.on_value = on_value
+        self.on_finished = on_finished
+        self._kind = self._detect_kind(end)
+        self._last_ts: float | None = None
+        self._closed = False
+        self._hide_guard: _SpringHideGuard | None = None
+        s_vals = self._unpack(start)
+        e_vals = self._unpack(end)
+        k, c = self._scaled_params(stiffness, damping)
+        span = max((abs(b - a) for a, b in zip(s_vals, e_vals)), default=1.0)
+        eps = 0.25 if (self._kind in ("rectf", "pointf") or span >= 4.0) else max(0.002, span * 0.004)
+        veps = 1.5 if eps >= 0.2 else max(0.02, span * 0.03)
+        self._springs = [
+            PhysicsSpring(a, b, stiffness=k, damping=c, epsilon=eps, vel_epsilon=veps)
+            for a, b in zip(s_vals, e_vals)
+        ]
+        self._binding = _ClockBinding(parent, self._tick)
+        if all(sp.settled for sp in self._springs):
+            self._finish()
+            return
+        try:
+            guard = _SpringHideGuard(self, parent)
+            parent.installEventFilter(guard)
+            self._hide_guard = guard
+        except Exception:
+            self._hide_guard = None
+        self._binding.set_active(True)
+
+    @staticmethod
+    def _scaled_params(stiffness: float, damping: float) -> tuple[float, float]:
+        feel = str(getattr(studio_theme, "motion_feel", "fluid") or "fluid").lower()
+        if feel == "snappy":
+            return float(stiffness) * 1.45, float(damping) * 1.24
+        return float(stiffness), float(damping)
+
+    @staticmethod
+    def _detect_kind(val: Any) -> str:
+        if isinstance(val, QRectF):
+            return "rectf"
+        if isinstance(val, QPointF):
+            return "pointf"
+        if isinstance(val, int) and not isinstance(val, bool):
+            return "int"
+        return "float"
+
+    def _unpack(self, val: Any) -> tuple[float, ...]:
+        if isinstance(val, QRectF):
+            return (float(val.x()), float(val.y()), float(val.width()), float(val.height()))
+        if isinstance(val, QPointF):
+            return (float(val.x()), float(val.y()))
+        return (float(val),)
+
+    def _pack(self, vals: tuple[float, ...]) -> Any:
+        if self._kind == "rectf":
+            return QRectF(vals[0], vals[1], vals[2], vals[3])
+        if self._kind == "pointf":
+            return QPointF(vals[0], vals[1])
+        if self._kind == "int":
+            return int(round(vals[0]))
+        return float(vals[0])
+
+    def retarget(
+        self,
+        end: Any,
+        *,
+        on_value: Callable[[Any], None],
+        on_finished: Callable[[], None] | None,
+        stiffness: float,
+        damping: float,
+    ) -> None:
+        self.on_value = on_value
+        self.on_finished = on_finished
+        e_vals = self._unpack(end)
+        k, c = self._scaled_params(stiffness, damping)
+        for sp, target in zip(self._springs, e_vals):
+            sp.retarget(target, stiffness=k, damping=c)
+        self._last_ts = None
+        if all(sp.settled for sp in self._springs):
+            self._finish()
+        else:
+            self._binding.set_active(True)
+
+    def _tick(self, now: float) -> None:
+        if self._closed:
+            return
+        dt = (1.0 / 60.0) if self._last_ts is None else max(1.0 / 240.0, min(0.05, now - self._last_ts))
+        self._last_ts = now
+        vals = tuple(sp.step(dt) for sp in self._springs)
+        self.on_value(self._pack(vals))
+        if all(sp.settled for sp in self._springs):
+            self._finish()
+
+    def _finish(self) -> None:
+        self.stop(invoke_finished=True)
+
+    def stop(self, *, invoke_finished: bool = False) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        guard = self._hide_guard
+        self._hide_guard = None
+        if guard is not None:
+            guard._driver = None
+            try:
+                self.parent.removeEventFilter(guard)
+            except Exception:
+                pass
+            try:
+                guard.deleteLater()
+            except Exception:
+                pass
+        self._binding.set_active(False)
+        self._binding.close()
+        store = getattr(self.parent, "_og_spring_anims", None)
+        if isinstance(store, dict) and store.get(self.key) is self:
+            store.pop(self.key, None)
+        if invoke_finished:
+            self.on_value(self._pack(tuple(sp.target for sp in self._springs)))
+            if callable(self.on_finished):
+                self.on_finished()
+
+
+def animate_spring(
+    parent: QWidget,
+    key: str,
+    start: Any,
+    end: Any,
+    on_value: Callable[[Any], None],
+    *,
+    stiffness: float = 380.0,
+    damping: float = 34.0,
+    on_finished: Callable[[], None] | None = None,
+) -> _SpringDriver | None:
+    """Interruptible spring animation driven by the shared FrameClock with velocity preserved."""
+    store = getattr(parent, "_og_spring_anims", None)
+    if store is None:
+        store = {}
+        setattr(parent, "_og_spring_anims", store)
+    if not motion_enabled(parent) or motion_scale() <= 0.0:
+        prev = store.pop(key, None)
+        if prev is not None:
+            prev.stop(invoke_finished=False)
+        on_value(end)
+        if callable(on_finished):
+            on_finished()
+        return None
+    prev = store.get(key)
+    if isinstance(prev, _SpringDriver) and not prev._closed and prev._kind == _SpringDriver._detect_kind(end):
+        prev.retarget(end, on_value=on_value, on_finished=on_finished, stiffness=stiffness, damping=damping)
+        return prev
+    if prev is not None:
+        prev.stop(invoke_finished=False)
+    drv = _SpringDriver(parent, key, start, end, on_value, stiffness=stiffness, damping=damping, on_finished=on_finished)
+    if drv._closed:
+        return None
+    store[key] = drv
+    return drv
+
+
+def animate_property(
+    target: QWidget,
+    prop_name: bytes,
+    start: Any,
+    end: Any,
+    *,
+    duration: int = MOTION_STANDARD,
+    curve: QEasingCurve.Type | QEasingCurve = QEasingCurve.OutCubic,
+    on_finished: Callable[[], None] | None = None,
+) -> QPropertyAnimation | None:
+    """Safely animate a Qt property on ``target``, cancelling any overlapping animation on the same key."""
+    store = getattr(target, "_og_prop_anims", None)
+    if store is None:
+        store = {}
+        setattr(target, "_og_prop_anims", store)
+    prev = store.pop(prop_name, None)
+    if prev is not None:
+        try:
+            prev.stop()
+            prev.deleteLater()
+        except Exception:
+            pass
+
+    eff_dur = scaled_duration(int(duration))
+    if not motion_enabled(target) or eff_dur <= 0:
+        target.setProperty(prop_name.decode("ascii", "ignore"), end)
+        if callable(on_finished):
+            on_finished()
+        return None
+
+    anim = QPropertyAnimation(target, prop_name, target)
+    anim.setDuration(eff_dur)
+    anim.setEasingCurve(curve)
+    anim.setStartValue(start)
+    anim.setEndValue(end)
+
+    def _done() -> None:
+        if store.get(prop_name) is anim:
+            store.pop(prop_name, None)
+        if callable(on_finished):
+            on_finished()
+        try:
+            anim.deleteLater()
+        except Exception:
+            pass
+
+    anim.finished.connect(_done)
+    store[prop_name] = anim
+    anim.start()
+    return anim
+
+
+def animate_variant(
+    parent: QWidget,
+    key: str,
+    start: Any,
+    end: Any,
+    on_value: Callable[[Any], None],
+    *,
+    duration: int = MOTION_STANDARD,
+    curve: QEasingCurve.Type | QEasingCurve = QEasingCurve.OutCubic,
+    on_finished: Callable[[], None] | None = None,
+) -> QVariantAnimation | None:
+    """Animate an arbitrary interpolated value (float, QRectF, QColor) without QGraphicsEffect overhead."""
+    store = getattr(parent, "_og_var_anims", None)
+    if store is None:
+        store = {}
+        setattr(parent, "_og_var_anims", store)
+    prev = store.pop(key, None)
+    if prev is not None:
+        try:
+            prev.stop()
+            prev.deleteLater()
+        except Exception:
+            pass
+
+    eff_dur = scaled_duration(int(duration))
+    if not motion_enabled(parent) or eff_dur <= 0:
+        on_value(end)
+        if callable(on_finished):
+            on_finished()
+        return None
+
+    anim = QVariantAnimation(parent)
+    anim.setDuration(eff_dur)
+    anim.setEasingCurve(curve)
+    anim.setStartValue(start)
+    anim.setEndValue(end)
+    anim.valueChanged.connect(on_value)
+
+    def _done() -> None:
+        if store.get(key) is anim:
+            store.pop(key, None)
+        if callable(on_finished):
+            on_finished()
+        try:
+            anim.deleteLater()
+        except Exception:
+            pass
+
+    anim.finished.connect(_done)
+    store[key] = anim
+    anim.start()
+    return anim
+
+
+class AnimatedProgressTracker:
+    """Lightweight 60fps exponential damping tracker so progress bars & ring gauges glide smoothly."""
+
+    def __init__(self, smoothing: float = 0.24):
+        self._smoothing = max(0.05, min(0.9, float(smoothing)))
+        self._values: dict[str, float] = {}
+
+    def value_for(self, key: str, target: float, *, animate: bool = True) -> float:
+        t = max(0.0, min(100.0, float(target or 0.0)))
+        if not animate or key not in self._values:
+            self._values[key] = t
+            return t
+        cur = self._values[key]
+        if abs(t - cur) < 0.25 or t >= 99.9:
+            self._values[key] = t
+            return t
+        nxt = cur + (t - cur) * self._smoothing
+        self._values[key] = nxt
+        return nxt
+
+    def prune(self, alive_keys: set[str]) -> None:
+        for k in list(self._values.keys()):
+            if k not in alive_keys:
+                self._values.pop(k, None)
+
+    def has_pending(self, targets: dict[str, float]) -> bool:
+        for k, t in targets.items():
+            cur = self._values.get(k)
+            if cur is not None and abs(float(t) - cur) >= 0.35:
+                return True
+        return False
+
+
+class WindowThemeVeil(QWidget):
+    """Smooth 210ms full-window crossfade veil eliminating harsh flashes when switching themes or accents."""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self._pix: QPixmap | None = None
+        self._opacity: float = 0.0
+        self.hide()
+
+    def capture_and_run(self, switch_fn: Callable[[], None], *, duration: int = 215) -> None:
+        host = self.parentWidget()
+        if self.isVisible():
+            self.hide()
+        self._pix = None
+        if host is None or not motion_enabled(host) or host.width() < 80 or host.height() < 80:
+            switch_fn()
+            return
+        snap = host.grab()
+        switch_fn()
+        if snap.isNull():
+            return
+        self._pix = snap
+        self._opacity = 1.0
+        self.setGeometry(0, 0, host.width(), host.height())
+        self.show()
+        self.raise_()
+
+        def _tick(val) -> None:
+            self._opacity = max(0.0, 1.0 - float(val))
+            self.update()
+
+        def _end() -> None:
+            self._pix = None
+            self._opacity = 0.0
+            self.hide()
+
+        animate_variant(
+            self,
+            "theme_veil",
+            0.0,
+            1.0,
+            _tick,
+            duration=duration,
+            curve=QEasingCurve.OutQuart,
+            on_finished=_end,
+        )
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        store = getattr(self, "_og_var_anims", None)
+        if isinstance(store, dict):
+            anim = store.pop("theme_veil", None)
+            if anim is not None:
+                try:
+                    anim.stop()
+                    anim.deleteLater()
+                except Exception:
+                    pass
+        self._pix = None
+        self._opacity = 0.0
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if self._pix is None or self._pix.isNull() or self._opacity <= 0.01:
+            return
+        p = QPainter(self)
+        p.setOpacity(self._opacity)
+        p.drawPixmap(QPoint(0, 0), self._pix)
+        p.end()
+
+
+class _CrossfadeVeil(QWidget):
+    """Lightweight pixmap/surface overlay painting an outgoing fade-out or zero-grab surface veil."""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self._old_pix: QPixmap | None = None
+        self._new_pix: QPixmap | None = None
+        self._surface_veil: bool = False
+        self._progress: float = 0.0
+        self._direction: int = 1
+        self.hide()
+
+    def _stop_anim(self) -> None:
+        store = getattr(self, "_og_var_anims", None)
+        if isinstance(store, dict):
+            anim = store.pop("veil", None)
+            if anim is not None:
+                try:
+                    anim.stop()
+                    anim.deleteLater()
+                except Exception:
+                    pass
+
+    def cancel(self) -> None:
+        self._stop_anim()
+        self._old_pix = None
+        self._new_pix = None
+        self._surface_veil = False
+        self._progress = 0.0
+        if self.isVisible():
+            self.hide()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._stop_anim()
+        self._old_pix = None
+        self._new_pix = None
+        self._surface_veil = False
+        self._progress = 0.0
+        super().hideEvent(event)
+
+    def start_surface_veil(self, *, direction: int = 1, duration: int = MOTION_SURFACE_VEIL) -> None:
+        self.start_transition(None, None, direction=direction, duration=duration)
+
+    def start_transition(
+        self,
+        old_pix: QPixmap | None,
+        new_pix: QPixmap | None = None,
+        *,
+        direction: int = 1,
+        duration: int | None = None,
+    ) -> None:
+        has_old = old_pix is not None and not old_pix.isNull()
+        has_new = new_pix is not None and not new_pix.isNull()
+        self._old_pix = old_pix if has_old else None
+        self._new_pix = new_pix if has_new else None
+        self._surface_veil = not has_old and not has_new
+        self._progress = 0.0
+        self._direction = 1 if direction >= 0 else -1
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        self.setGeometry(0, 0, parent.width(), parent.height())
+        self.show()
+        self.raise_()
+        eff_duration = (
+            int(duration)
+            if duration is not None
+            else (MOTION_SURFACE_VEIL if self._surface_veil else MOTION_STANDARD)
+        )
+
+        def _tick(val) -> None:
+            self._progress = max(0.0, min(1.0, float(val)))
+            self.update()
+
+        def _end() -> None:
+            self._old_pix = None
+            self._new_pix = None
+            self._surface_veil = False
+            self._progress = 0.0
+            self.hide()
+
+        animate_variant(
+            self,
+            "veil",
+            0.0,
+            1.0,
+            _tick,
+            duration=eff_duration,
+            curve=QEasingCurve.OutCubic if self._surface_veil else QEasingCurve.OutQuart,
+            on_finished=_end,
+        )
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        t = self._progress
+        if self._surface_veil:
+            alpha = max(0.0, 0.52 * (1.0 - t))
+            if alpha <= 0.01:
+                return
+            p = QPainter(self)
+            col = QColor(studio_theme.token("bg"))
+            col.setAlphaF(alpha)
+            p.fillRect(self.rect(), col)
+            p.end()
+            return
+        if (self._old_pix is None or self._old_pix.isNull()) and (self._new_pix is None or self._new_pix.isNull()):
+            return
+        p = QPainter(self)
+        if self._new_pix is not None and not self._new_pix.isNull():
+            # Background fill hides the static underlying widget while incoming slides into place
+            p.fillRect(self.rect(), QColor(studio_theme.token("bg")))
+            in_dx = int(round((12.0 * self._direction) * (1.0 - t)))
+            p.setOpacity(min(1.0, t * 1.15))
+            p.drawPixmap(QPoint(in_dx, 0), self._new_pix)
+        if self._old_pix is not None and not self._old_pix.isNull() and (1.0 - t) > 0.01:
+            out_dx = int(round((-10.0 * self._direction) * t))
+            p.setOpacity(max(0.0, 1.0 - t * 1.15))
+            p.drawPixmap(QPoint(out_dx, 0), self._old_pix)
+        p.end()
+
+
+class FadeSlideStack(QStackedWidget):
+    """Drop-in QStackedWidget with outgoing-only snapshot fade or lightweight ~110ms zero-grab surface veil."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._veil = _CrossfadeVeil(self)
+        self._slow_grab_ms: weakref.WeakKeyDictionary[QWidget, float] = weakref.WeakKeyDictionary()
+        self._last_had_new_pix: bool = False
+        self._last_used_surface_veil: bool = False
+
+    def _has_native_web_surface(self, widget: QWidget | None) -> bool:
+        if widget is None:
+            return False
+        name = widget.__class__.__name__.lower()
+        if "sniff" in name or "webengine" in name:
+            return True
+        fn = getattr(widget, "has_native_surface", None)
+        if callable(fn):
+            try:
+                if fn():
+                    return True
+            except Exception:
+                pass
+        web_cls = _loaded_qt_class("PySide6.QtWebEngineWidgets", "QWebEngineView")
+        if web_cls is not None and (isinstance(widget, web_cls) or bool(widget.findChildren(web_cls))):
+            return True
+        return False
+
+    def _has_native_video_surface(self, widget: QWidget | None, *, visible_only: bool = False) -> bool:
+        if widget is None:
+            return False
+        name = widget.__class__.__name__.lower()
+        if ("videowidget" in name or "videosurface" in name) and (not visible_only or widget.isVisible()):
+            return True
+        for mod_name, attr_name in (
+            ("PySide6.QtMultimediaWidgets", "QVideoWidget"),
+            ("PySide6.QtOpenGLWidgets", "QOpenGLWidget"),
+        ):
+            cls = _loaded_qt_class(mod_name, attr_name)
+            if cls is None:
+                continue
+            if isinstance(widget, cls) and (not visible_only or widget.isVisible()):
+                return True
+            children = widget.findChildren(cls)
+            if children and (not visible_only or any(c.isVisible() for c in children)):
+                return True
+        return False
+
+    def _has_heavy_item_view(self, widget: QWidget | None) -> bool:
+        if widget is None:
+            return False
+        views = [widget] if isinstance(widget, QAbstractItemView) else []
+        views.extend(widget.findChildren(QAbstractItemView))
+        for view in views:
+            try:
+                model = view.model()
+                if model is not None and model.rowCount() > _MAX_SNAPSHOT_ITEM_ROWS:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _should_skip_outgoing_grab(self, widget: QWidget | None) -> bool:
+        if widget is None or _GRAB_BUDGET_MS <= 0.0:
+            return True
+        if self.height() > _MAX_SNAPSHOT_HEIGHT_PX or widget.height() > _MAX_SNAPSHOT_HEIGHT_PX:
+            return True
+        if len(widget.findChildren(QWidget)) > _MAX_SNAPSHOT_CHILD_WIDGETS:
+            return True
+        if self._has_native_web_surface(widget) or self._has_native_video_surface(widget):
+            return True
+        if self._has_heavy_item_view(widget):
+            return True
+        prev_ms = self._slow_grab_ms.get(widget)
+        if prev_ms is not None and prev_ms > _GRAB_BUDGET_MS:
+            return True
+        return False
+
+    def setCurrentIndex(self, index: int) -> None:  # noqa: N802
+        old_idx = self.currentIndex()
+        if index == old_idx or index < 0 or index >= self.count():
+            super().setCurrentIndex(index)
+            return
+        self._veil.cancel()
+        old_w = self.currentWidget()
+        new_w = self.widget(index)
+        can_anim = (
+            motion_enabled(self)
+            and old_w is not None
+            and old_w.isVisible()
+            and self.width() > 60
+            and self.height() > 60
+            and not self._has_native_web_surface(new_w)
+            and not self._has_native_video_surface(new_w, visible_only=True)
+        )
+        old_snap: QPixmap | None = None
+        if can_anim and not self._should_skip_outgoing_grab(old_w):
+            t0 = time.perf_counter()
+            try:
+                cand = old_w.grab()
+            except Exception:
+                cand = None
+            old_grab_ms = (time.perf_counter() - t0) * 1000.0
+            if old_grab_ms > _GRAB_BUDGET_MS:
+                try:
+                    self._slow_grab_ms[old_w] = old_grab_ms
+                except TypeError:
+                    pass
+            elif cand is not None and not cand.isNull():
+                self._slow_grab_ms.pop(old_w, None)
+                old_snap = cand
+        super().setCurrentIndex(index)
+        # Never call incoming/new_w.grab() to avoid double full-tree software rasterization.
+        self._last_had_new_pix = False
+        if not can_anim:
+            self._last_used_surface_veil = False
+            return
+        direction = 1 if index > old_idx else -1
+        if old_snap is not None and not old_snap.isNull():
+            self._last_used_surface_veil = False
+            self._veil.start_transition(old_snap, None, direction=direction)
+        else:
+            self._last_used_surface_veil = True
+            self._veil.start_surface_veil(direction=direction, duration=MOTION_SURFACE_VEIL)
+
+    def setCurrentWidget(self, widget: QWidget) -> None:  # noqa: N802
+        idx = self.indexOf(widget)
+        if idx >= 0:
+            self.setCurrentIndex(idx)
+        else:
+            super().setCurrentWidget(widget)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self._veil.isVisible():
+            self._veil.setGeometry(0, 0, self.width(), self.height())
+
+
+class ShimmerSkeleton(QWidget):
+    """Modern Linear-style animated loading skeleton that runs ONLY while visible (0% idle CPU)."""
+
+    def __init__(self, parent: QWidget | None = None, *, rows: int = 4, card_height: int = 58):
+        super().__init__(parent)
+        self._rows = max(1, int(rows))
+        self._card_h = max(36, int(card_height))
+        self._phase: float = -0.35
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(1350)
+        self._anim.setStartValue(-0.35)
+        self._anim.setEndValue(1.35)
+        self._anim.setLoopCount(-1)
+        self._anim.valueChanged.connect(self._on_tick)
+        self._clock_binding: _ClockBinding | None = None
+        self.setMinimumHeight(self._rows * (self._card_h + 10) + 16)
+
+    def _on_tick(self, val) -> None:
+        self._phase = float(val)
+        self.update()
+
+    def _on_frame_tick(self, now: float) -> None:
+        if not self.isVisible() or not motion_enabled(self):
+            if self._clock_binding is not None:
+                self._clock_binding.set_active(False)
+            return
+        self._phase = -0.35 + ((now / 1.35) % 1.0) * 1.70
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not motion_enabled(self):
+            if self._clock_binding is not None:
+                self._clock_binding.set_active(False)
+            if self._anim.state() == QVariantAnimation.Running:
+                self._anim.stop()
+            return
+        if window_frame_clock(self) is not None:
+            if self._anim.state() == QVariantAnimation.Running:
+                self._anim.stop()
+            if self._clock_binding is None:
+                self._clock_binding = bind_frame_clock(self, self._on_frame_tick)
+            self._clock_binding.set_active(True)
+        else:
+            if self._clock_binding is not None:
+                self._clock_binding.set_active(False)
+            if self._anim.state() != QVariantAnimation.Running:
+                self._anim.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if self._clock_binding is not None:
+            self._clock_binding.set_active(False)
+        if self._anim.state() == QVariantAnimation.Running:
+            self._anim.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        base_col = QColor(studio_theme.token("card"))
+        bar_col = QColor(studio_theme.token("card2"))
+        edge_col = QColor(studio_theme.token("border"))
+        hi_col = QColor(255, 255, 255, 24 if studio_theme.is_dark else 110)
+
+        w = float(self.width())
+        y = 8.0
+        for i in range(self._rows):
+            card = QRectF(8.0, y, max(120.0, w - 16.0), float(self._card_h))
+            p.setBrush(base_col)
+            p.setPen(edge_col)
+            p.drawRoundedRect(card, 10.0, 10.0)
+
+            av = QRectF(card.left() + 14.0, card.center().y() - 15.0, 30.0, 30.0)
+            t1_w = max(80.0, (card.width() - 140.0) * (0.58 - (i % 3) * 0.11))
+            t2_w = max(60.0, (card.width() - 140.0) * (0.36 + (i % 2) * 0.14))
+            t1 = QRectF(av.right() + 12.0, card.top() + 12.0, t1_w, 12.0)
+            t2 = QRectF(av.right() + 12.0, card.top() + 32.0, t2_w, 9.0)
+            pill = QRectF(card.right() - 78.0, card.center().y() - 11.0, 62.0, 22.0)
+
+            p.setPen(Qt.NoPen)
+            p.setBrush(bar_col)
+            p.drawRoundedRect(av, 8.0, 8.0)
+            p.drawRoundedRect(t1, 5.0, 5.0)
+            p.drawRoundedRect(t2, 4.5, 4.5)
+            p.drawRoundedRect(pill, 9.0, 9.0)
+
+            if motion_enabled(self):
+                cx = card.left() + self._phase * card.width()
+                span = max(80.0, card.width() * 0.28)
+                grad = QLinearGradient(cx - span, 0.0, cx + span, 0.0)
+                trans = QColor(hi_col)
+                trans.setAlpha(0)
+                grad.setColorAt(0.0, trans)
+                grad.setColorAt(0.5, hi_col)
+                grad.setColorAt(1.0, trans)
+                p.setBrush(grad)
+                p.drawRoundedRect(av, 8.0, 8.0)
+                p.drawRoundedRect(t1, 5.0, 5.0)
+                p.drawRoundedRect(t2, 4.5, 4.5)
+                p.drawRoundedRect(pill, 9.0, 9.0)
+
+            y += self._card_h + 10.0
+        p.end()
+
+
+class CollapsibleSection(QWidget):
+    """Smooth height-animated progressive disclosure wrapper (for platform chips, advanced filters, recog bar)."""
+
+    def __init__(self, content: QWidget, parent: QWidget | None = None, *, expanded: bool = False):
+        super().__init__(parent)
+        self._content = content
+        self._expanded = bool(expanded)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(content)
+        if not self._expanded:
+            self.setMaximumHeight(0)
+            self.hide()
+
+    @property
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool, *, animate: bool = True) -> None:
+        target_exp = bool(expanded)
+        if target_exp == self._expanded and (target_exp == (not self.isHidden())):
+            return
+        self._expanded = target_exp
+        self._content.adjustSize()
+        w = max(240, self.width() or (self.parentWidget().width() if self.parentWidget() else 760))
+        h = self._content.heightForWidth(w)
+        if h <= 0:
+            h = max(40, self._content.sizeHint().height())
+
+        if not animate or not motion_enabled(self):
+            if target_exp:
+                self._content.show()
+                self.setMaximumHeight(16777215)
+                self.show()
+            else:
+                self.setMaximumHeight(0)
+                self._content.hide()
+                self.hide()
+            return
+
+        if target_exp:
+            self._content.show()
+            self.setMaximumHeight(0)
+            self.show()
+            animate_property(
+                self,
+                b"maximumHeight",
+                0,
+                h + 8,
+                duration=MOTION_EMPHASIS,
+                curve=QEasingCurve.OutExpo,
+                on_finished=lambda: self.setMaximumHeight(16777215) if self._expanded else None,
+            )
+        else:
+            cur_h = max(1, self.height())
+
+            def _collapse_done() -> None:
+                if not self._expanded:
+                    self._content.hide()
+                    self.hide()
+
+            animate_property(
+                self,
+                b"maximumHeight",
+                cur_h,
+                0,
+                duration=MOTION_STANDARD,
+                curve=QEasingCurve.OutCubic,
+                on_finished=_collapse_done,
+            )
+
+
+class DialogRevealFilter(QObject):
+    """Non-blocking modal/window reveal motion + automatic DWM titlebar sync on Show/Theme change."""
+
+    def __init__(self, target: QWidget, *, reveal_ms: int = 165):
+        self._target = target
+        self._reveal_ms = int(reveal_ms)
+        self._revealed = False
+        super().__init__(target)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        target = getattr(self, "_target", None)
+        if target is None or watched is not target:
+            return False
+        etype = event.type()
+        if etype == QEvent.Show and not event.spontaneous():
+            apply_windows_titlebar(target)
+            if not getattr(self, "_revealed", False) and motion_enabled(None):
+                self._revealed = True
+                eff = scaled_duration(getattr(self, "_reveal_ms", 165))
+                if eff > 0:
+                    target.setWindowOpacity(0.80)
+                    animate_property(
+                        target,
+                        b"windowOpacity",
+                        0.80,
+                        1.0,
+                        duration=self._reveal_ms,
+                        curve=QEasingCurve.OutCubic,
+                        on_finished=lambda: target.setWindowOpacity(1.0),
+                    )
+        elif etype in (QEvent.PaletteChange, QEvent.ThemeChange):
+            apply_windows_titlebar(target)
+        elif etype in (QEvent.Hide, QEvent.Close):
+            self._revealed = False
+            store = getattr(target, "_og_prop_anims", None)
+            if isinstance(store, dict):
+                anim = store.pop(b"windowOpacity", None)
+                if anim is not None:
+                    try:
+                        anim.stop()
+                        anim.deleteLater()
+                    except Exception:
+                        pass
+            if target.windowOpacity() < 0.99:
+                target.setWindowOpacity(1.0)
+        return False
+
+
+def attach_dialog_motion(dialog: QWidget, *, reveal_ms: int = 165) -> DialogRevealFilter:
+    """Attach smooth reveal motion and Windows DWM chrome sync to a top-level dialog without altering .exec()."""
+    existing = getattr(dialog, "_og_dialog_motion", None)
+    if isinstance(existing, DialogRevealFilter):
+        return existing
+    flt = DialogRevealFilter(dialog, reveal_ms=reveal_ms)
+    dialog.installEventFilter(flt)
+    setattr(dialog, "_og_dialog_motion", flt)
+    apply_windows_titlebar(dialog)
+    return flt
+
+
+def paint_console_hover(
+    painter: QPainter,
+    rect: QRectF,
+    hover_t: float,
+    cursor_pos: QPointF | None = None,
+    *,
+    pressed: bool = False,
+    focused: bool = False,
+    radius: float = 12.0,
+) -> None:
+    """Paint restrained Pearl-Platinum specular rim, warm-pearl radial sheen, press feedback & focus ring."""
+    p = max(0.0, min(1.0, float(hover_t or 0.0)))
+    if p <= 0.005 and not pressed and not focused:
+        return
+    r = QRectF(rect)
+    if r.width() < 8.0 or r.height() < 8.0:
+        return
+
+    is_dark = studio_theme.is_dark
+    rim_hex = "#E4E4E7" if is_dark else "#52525B"
+    try:
+        rim_hex = studio_theme.token("console_rim") or rim_hex
+    except Exception:
+        pass
+    rad = max(2.0, min(float(radius), r.width() * 0.5, r.height() * 0.5))
+
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+
+    if pressed:
+        cx, cy = r.center().x(), r.center().y()
+        painter.translate(cx, cy)
+        painter.scale(0.98, 0.98)
+        painter.translate(-cx, -cy)
+
+    inner = r.adjusted(0.75, 0.75, -0.75, -0.75)
+    clip = QPainterPath()
+    clip.addRoundedRect(inner, rad, rad)
+
+    if p > 0.005:
+        # 1. Soft 4.5% warm-pearl cursor-tracking radial sheen inside rect
+        painter.save()
+        painter.setClipPath(clip)
+        center = QPointF(cursor_pos) if cursor_pos is not None else inner.center()
+        sheen_radius = max(72.0, max(inner.width(), inner.height()) * 0.68)
+        rg = QRadialGradient(center, sheen_radius)
+        peak_alpha = int(round(255 * 0.045 * p))
+        c0 = QColor(248, 248, 252, peak_alpha) if is_dark else QColor(24, 24, 27, peak_alpha)
+        c1 = QColor(c0.red(), c0.green(), c0.blue(), 0)
+        rg.setColorAt(0.0, c0)
+        rg.setColorAt(1.0, c1)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(rg)
+        painter.drawRect(inner)
+        if pressed:
+            press_veil = QColor(0, 0, 0, 18) if is_dark else QColor(9, 9, 11, 12)
+            painter.setBrush(press_veil)
+            painter.drawRect(inner)
+        painter.restore()
+
+        # 2. Outer subtle pearl halo
+        halo_col = QColor(248, 248, 252, int(round(255 * 0.08 * p))) if is_dark else QColor(24, 24, 27, int(round(255 * 0.06 * p)))
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(halo_col, 2.5))
+        painter.drawRoundedRect(r.adjusted(0.25, 0.25, -0.25, -0.25), rad, rad)
+
+        # 3. 1.0px top-to-bottom linear gradient metallic pearl rim
+        rim_g = QLinearGradient(inner.left(), inner.top(), inner.left(), inner.bottom())
+        if is_dark:
+            rim_g.setColorAt(0.0, QColor(255, 255, 255, int(round(255 * 0.34 * p))))
+            rim_g.setColorAt(0.5, QColor(228, 228, 231, int(round(255 * 0.16 * p))))
+            rim_g.setColorAt(1.0, QColor(161, 161, 170, int(round(255 * 0.06 * p))))
+        else:
+            rim_g.setColorAt(0.0, QColor(24, 24, 27, int(round(255 * 0.28 * p))))
+            rim_g.setColorAt(0.5, QColor(63, 63, 70, int(round(255 * 0.16 * p))))
+            rim_g.setColorAt(1.0, QColor(113, 113, 122, int(round(255 * 0.08 * p))))
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(rim_g, 1.0))
+        painter.drawRoundedRect(inner, rad, rad)
+
+    # 4. 2px crisp pearl/charcoal focus ring for keyboard / remote navigation
+    if focused:
+        focus_col = QColor(rim_hex)
+        focus_col.setAlpha(225 if is_dark else 210)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(focus_col, 2.0))
+        painter.drawRoundedRect(r.adjusted(1.0, 1.0, -1.0, -1.0), rad, rad)
+
+    painter.restore()
+
+
+class ConsoleHoverController(QObject):
+    """Console-grade tactile hover/press/focus spring controller bound to WindowFrameClock (0% idle CPU)."""
+
+    BASE_STIFFNESS: float = 420.0
+    BASE_DAMPING: float = 36.0
+
+    def __init__(
+        self,
+        widget: QWidget,
+        *,
+        radius: float = 12.0,
+        on_update: Callable[[float], None] | None = None,
+    ):
+        super().__init__(widget)
+        self._widget = widget
+        self._radius = float(radius)
+        self._on_update = on_update
+        self._hovered: bool = False
+        self._pressed: bool = False
+        self._focused: bool = False
+        self._cursor_pos: QPointF | None = None
+        self._last_ts: float | None = None
+        self._closed: bool = False
+        self._spring = PhysicsSpring(
+            0.0,
+            0.0,
+            stiffness=self.BASE_STIFFNESS,
+            damping=self.BASE_DAMPING,
+            epsilon=0.005,
+            vel_epsilon=0.02,
+        )
+        self._binding = _ClockBinding(widget, self._on_frame_tick)
+        widget.setAttribute(Qt.WA_Hover, True)
+        widget.installEventFilter(self)
+        try:
+            ctrl_ref = weakref.ref(self)
+
+            def _on_widget_destroyed(*_args) -> None:
+                ctrl = ctrl_ref()
+                if ctrl is not None:
+                    ctrl.close()
+
+            widget.destroyed.connect(_on_widget_destroyed)
+        except Exception:
+            pass
+
+    @property
+    def hover_t(self) -> float:
+        return max(0.0, min(1.0, float(self._spring.position)))
+
+    @property
+    def hovered(self) -> bool:
+        return self._hovered
+
+    @property
+    def pressed(self) -> bool:
+        return self._pressed
+
+    @property
+    def focused(self) -> bool:
+        return self._focused
+
+    @property
+    def cursor_pos(self) -> QPointF | None:
+        return self._cursor_pos
+
+    @property
+    def spring(self) -> PhysicsSpring:
+        return self._spring
+
+    @property
+    def active(self) -> bool:
+        return bool(self._binding._active)
+
+    def _spring_params(self) -> tuple[float, float]:
+        feel = str(getattr(studio_theme, "motion_feel", "fluid") or "fluid").lower()
+        if feel == "snappy":
+            return self.BASE_STIFFNESS * 1.45, self.BASE_DAMPING * 1.24
+        return self.BASE_STIFFNESS, self.BASE_DAMPING
+
+    def _retarget(self, target: float) -> None:
+        if self._closed:
+            return
+        t = max(0.0, min(1.0, float(target)))
+        feel = str(getattr(studio_theme, "motion_feel", "fluid") or "fluid").lower()
+        if feel == "reduced" or studio_theme.reduced_motion or not motion_enabled(self._widget):
+            self._spring.position = t
+            self._spring.target = t
+            self._spring.velocity = 0.0
+            self._spring.settled = True
+            self._last_ts = None
+            self._binding.set_active(False)
+            self._notify()
+            return
+        k, c = self._spring_params()
+        self._spring.retarget(t, stiffness=k, damping=c)
+        self._last_ts = None
+        if self._spring.settled:
+            self._binding.set_active(False)
+            self._notify()
+        else:
+            self._binding.set_active(True)
+
+    def _on_frame_tick(self, now: float) -> None:
+        if self._closed or self._widget is None:
+            self._binding.set_active(False)
+            return
+        if not self._widget.isVisible():
+            self.deactivate()
+            return
+        feel = str(getattr(studio_theme, "motion_feel", "fluid") or "fluid").lower()
+        if feel == "reduced" or studio_theme.reduced_motion or not motion_enabled(self._widget):
+            self._spring.position = self._spring.target
+            self._spring.velocity = 0.0
+            self._spring.settled = True
+            self._last_ts = None
+            self._binding.set_active(False)
+            self._notify()
+            return
+        dt = (1.0 / 60.0) if self._last_ts is None else max(1.0 / 240.0, min(0.05, now - self._last_ts))
+        self._last_ts = now
+        self._spring.step(dt)
+        if self._spring.settled:
+            self._binding.set_active(False)
+        self._notify()
+
+    def deactivate(self) -> None:
+        """Immediately settle hover state and deactivate FrameClock subscription (0% idle CPU)."""
+        self._hovered = False
+        self._pressed = False
+        self._spring.position = 0.0
+        self._spring.target = 0.0
+        self._spring.velocity = 0.0
+        self._spring.settled = True
+        self._last_ts = None
+        self._binding.set_active(False)
+        if callable(self._on_update):
+            try:
+                self._on_update(0.0)
+            except Exception:
+                pass
+
+    def _notify(self) -> None:
+        if callable(self._on_update):
+            try:
+                self._on_update(self.hover_t)
+            except Exception:
+                pass
+        if self._widget is not None:
+            try:
+                self._widget.update()
+            except Exception:
+                pass
+
+    def set_hover_state(
+        self,
+        hover_t: float,
+        cursor_pos: QPointF | None = None,
+        *,
+        pressed: bool | None = None,
+        focused: bool | None = None,
+    ) -> None:
+        """Deterministically set hover/press/focus state (useful for previews and offscreen tests)."""
+        t = max(0.0, min(1.0, float(hover_t)))
+        self._hovered = t > 0.01
+        if cursor_pos is not None:
+            self._cursor_pos = QPointF(cursor_pos)
+        if pressed is not None:
+            self._pressed = bool(pressed)
+        if focused is not None:
+            self._focused = bool(focused)
+        self._spring.position = t
+        self._spring.target = t
+        self._spring.velocity = 0.0
+        self._spring.settled = True
+        self._binding.set_active(False)
+        self._notify()
+
+    def paint(self, painter: QPainter, rect: QRectF | None = None, *, radius: float | None = None) -> None:
+        target_rect = rect if rect is not None else QRectF(self._widget.rect())
+        paint_console_hover(
+            painter,
+            target_rect,
+            self.hover_t,
+            self._cursor_pos,
+            pressed=self._pressed,
+            focused=self._focused,
+            radius=self._radius if radius is None else float(radius),
+        )
+
+    def _extract_pos(self, event) -> QPointF | None:
+        if hasattr(event, "position"):
+            return QPointF(event.position())
+        if hasattr(event, "pos"):
+            return QPointF(event.pos())
+        return None
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if self._closed or watched is not self._widget:
+            return False
+        etype = event.type()
+        if etype in (QEvent.HoverEnter, QEvent.Enter):
+            pos = self._extract_pos(event)
+            if pos is not None:
+                self._cursor_pos = pos
+            self._hovered = True
+            self._retarget(1.0)
+        elif etype in (QEvent.HoverMove, QEvent.MouseMove):
+            pos = self._extract_pos(event)
+            if pos is not None:
+                self._cursor_pos = pos
+                if self._hovered or self.hover_t > 0.005:
+                    self._widget.update()
+        elif etype in (QEvent.HoverLeave, QEvent.Leave):
+            self._hovered = False
+            self._pressed = False
+            self._retarget(0.0)
+        elif etype == QEvent.MouseButtonPress:
+            if getattr(event, "button", lambda: Qt.NoButton)() == Qt.LeftButton:
+                pos = self._extract_pos(event)
+                if pos is not None:
+                    self._cursor_pos = pos
+                self._pressed = True
+                self._widget.update()
+        elif etype == QEvent.MouseButtonRelease:
+            if self._pressed:
+                self._pressed = False
+                self._widget.update()
+        elif etype == QEvent.FocusIn:
+            reason = getattr(event, "reason", lambda: Qt.OtherFocusReason)()
+            if reason in (Qt.TabFocusReason, Qt.BacktabFocusReason, Qt.ShortcutFocusReason, Qt.OtherFocusReason):
+                self._focused = True
+                self._widget.update()
+        elif etype == QEvent.FocusOut:
+            if self._focused:
+                self._focused = False
+                self._widget.update()
+        elif etype in (QEvent.Hide, QEvent.HideToParent, QEvent.Close):
+            self.deactivate()
+        return False
+
+    def close(self, *_args) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._binding.set_active(False)
+        self._binding.close()
+
+
+def attach_console_hover(
+    widget: QWidget,
+    *,
+    radius: float = 12.0,
+    on_update: Callable[[float], None] | None = None,
+) -> ConsoleHoverController:
+    """Attach a single managed ConsoleHoverController to ``widget``."""
+    existing = getattr(widget, "_console_hover", None)
+    if isinstance(existing, ConsoleHoverController) and not existing._closed:
+        return existing
+    ctrl = ConsoleHoverController(widget, radius=radius, on_update=on_update)
+    setattr(widget, "_console_hover", ctrl)
+    return ctrl

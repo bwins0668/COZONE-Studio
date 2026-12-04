@@ -1,0 +1,27 @@
+{
+  "id": "0059-v020-functional-b-incomplete-and-lifetime-fixes",
+  "title": "0.20功能B含超时与未执行项，保直接驱动兼容并缩减隐藏窗口事件监听",
+  "at": "2026-11-13T02:29:54.356220+00:00",
+  "status": "v020_functional_b_incomplete_targeted_fixes_and_prefix_passed_refreeze_pending",
+  "summary": "功能B最终7F/6399P/62skip/6既有xfail/20warnings，436.13秒（外层436.563秒），不是完整执行：6504收集、6474开始、6473三阶段完成、1主题case触发原180秒退出、30未开始。六项断言失败来自直接_tick旧语义被新全局pause检查阻拦，另一个为worker崩溃占位。修复后57P、输入生命周期53P、原290项顺序重放288P/2skip，新增119项合组119P；仍须重冻后完整双阶段。",
+  "changes": [
+    "为保旧手工/测试驱动约定，_tick新增keyword-only respect_queue_pause=False；仅生产_loop传True，在实际启动提交前重查暂停。set_paused仍与提交用同RLock。原六个失败测试未改，连同生产模式屏障/旧直接驱动及状态栏共57P。",
+    "gw9在test_token_lookup_follows_the_applied_theme触发原case180秒faulthandler，trace停在input_experience._ExperienceKeys.eventFilter。未加时、未把该语义测试移到串行、未允许worker重启掩盖缺失。诊断JSON逐项列出30未开始及1未收尾，保原非空trace和所有报告。",
+    "隐藏/从未显示的MainWindow原来一直在QApplication全局过滤任意控件的事件；新增Subclass观察真实反例red-02 1F。_ExperienceKeys改为本窗Show时注册全局监听、Hide时退出、本地Show/Hide过滤保留，关闭时两者都移除。显示时Esc原行为继续，隐藏时不取消后台输入/任务。",
+    "最初red-01在QObject构造后monkeypatch virtual method，Qt缓存旧绑定导致连显示态也观察不到，是新harness问题，不能说它证明产品bug。改用真实CountingKeys子类后才得到隐藏态PaletteChange被收到的反例。",
+    "修复后重放原gw9超时前完全相同290个setup顺序，288P/2原skip/4旧warnings，158.36秒（外层158.985秒），主题项29.52秒、trace为空且正常unconfigure。回放是单进程，对比原并行上下文不同，不据此宣称全部并行根因消除。",
+    "本轮另一次选择旧文件名失误：test_v019_input.py/旧onboarding文件并不存在，exit4/0测试；列真实文件后正确53P。该命令不算产品测试或通过门禁。",
+    "10个当时dirty/untracked文件、原字节/SHA、tracked.patch另存Temp/og/v020-debug-checkpoint-20261113-022501，HEAD未改变；完整B记录及本轮代码随后仍要提交。0.21只读核对补充已写文档，未实施产品。"
+  ],
+  "validation": [
+    "evidence/v020-functional-b-incomplete-failed.json核实614源、17依赖、HEAD8c8前后稳定，10正常进程收尾、gw9无session_finish/unconfigure且trace非空；master合成crash记录不冒充实际call/teardown。",
+    "evidence/v020-gated-loop-and-key-lifetime.json核验6轮节点/三阶段/源依赖HEAD、原始SHA、290项精确有序前缀、debug副本及命令选择错误。",
+    "gated-loop-compat-01 57P/5.85秒；hidden-key-filter-green-02 53P/11.97秒（4旧Qt弃用warnings）；refreeze-targeted-03 119P/17.56秒。",
+    "当前119项组内DPR1的8PNG、独立DPR1.5 9P/4.26秒的8PNG，全部SHA与先前已查看的16张原图相同；不是新增native/读屏器证据。Ruff/diff检查通过，旧断言/超时未降。"
+  ],
+  "remaining": [
+    "提交修复、实际collect all/F/T核对119新增，保持旧节点/阶段，重新完整同源功能及串行。当前没有任何0.20完整通过声明。",
+    "完整通过才进行源码归档、纯审计、双构建、原生/GUI/冻结/辅助协议与本地交付，再继续0.21–0.30。",
+    "旧六xfail及性能限制保持；无账号/真实平台/用户数据/安装变化。代理额度仍不可用，root继续推进，目标active。"
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "name": "mihomo",
+  "version": "v1.19.34",
+  "architecture": "windows-amd64-compatible",
+  "license": "GPL-3.0",
+  "release_metadata_url": "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.19.34",
+  "release_url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-windows-amd64-compatible-v1.19.34.zip",
+  "archive_size": 22417383,
+  "archive_sha256": "cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79",
+  "executable_name": "mihomo-windows-amd64-compatible.exe",
+  "packaged_executable_relative_path": "assets/native/mihomo/mihomo-windows-amd64-compatible.exe",
+  "executable_size": 61192704,
+  "executable_sha256": "5a0231811a80b27477ebdee15684b41946d01afbd2114534e9a4b256125ca147",
+  "development_cache_executable": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v026-mihomo-release-a14\\mihomo-windows-amd64-compatible.exe",
+  "development_cache_archive": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v026-mihomo-release-a14\\core.zip",
+  "source": {
+    "tag": "v1.19.34",
+    "commit": "0455d0d28c4526937380505153e65a843d8612e8",
+    "url": "https://codeload.github.com/MetaCubeX/mihomo/tar.gz/refs/tags/v1.19.34",
+    "sha256": "e3284a44f1052f1c454c90d418faa244516c2470bf232b455ea18fc4f5fa6028",
+    "development_cache_archive": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v026-mihomo-source-a14\\source.tar.gz",
+    "files_sha256": {
+      "LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+      "go.mod": "83ca6bf0ac01be6e27d867bce5e2cd88545e0109569f80918943a1a74ffae2cf",
+      "go.sum": "2261c66083889f247acddf9757411fa6980581bf43f009302223e2c94dcb7c3e"
+    }
+  },
+  "binary_build_info": {
+    "evidence_id": "ev_283582e67fcdf1b4ad16491aff9795948f780dc766b7f19490e0d85496d75b40",
+    "go_version": "go1.26.11",
+    "vcs_revision": "0455d0d28c4526937380505153e65a843d8612e8",
+    "vcs_modified": true,
+    "goos": "windows",
+    "goarch": "amd64",
+    "goamd64": "v1",
+    "cgo_enabled": "0",
+    "tags": "with_gvisor",
+    "root_workflow_sha256": "5e6b83a5de95bdc1a3dfc0ef4475611a43ce2ffefecf047ede75bf2adf386f9b"
+  },
+  "compiler_source_candidate": {
+    "repository": "https://github.com/MetaCubeX/go",
+    "observed_branch": "release-branch.go1.26",
+    "commit": "4618a06c17a409f2ae16134c70e563867a630d69",
+    "version_file": "go1.26.8",
+    "source_url": "https://codeload.github.com/MetaCubeX/go/tar.gz/4618a06c17a409f2ae16134c70e563867a630d69",
+    "source_sha256": "190ecad846309882e124a12a33488c234074d9220d707723e5469904dc4af95e",
+    "development_cache_archive": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v026-metacubex-go-src-a14\\source.tar.gz",
+    "qualification": "Observed fork branch source only; its version differs from the executable build info and it is not identified as the compiler source used for that executable."
+  },
+  "dependency_sources": {
+    "development_cache": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v026-mihomo-modules-a15",
+    "manifest_sha256": "af3c4dc0b7bfcf8e41cee0704039e71f1219afef65983834112124557d233479",
+    "verified_modules": 119,
+    "missing_modules": 0,
+    "module_hash": "Go h1 from embedded build info",
+    "notice_files_in_module_archives": 159
+  },
+  "distribution_ready": false,
+  "limitations": [
+    "The binary records the tag commit and vcs.modified=true; the modifications and exact root source are unknown.",
+    "119 embedded Go dependencies and replacements were fetched and h1-verified, but their notices and license obligations have not been fully reviewed.",
+    "The tag workflow selects MetaCubeX's Go fork; the exact compiler source and any additional build or installation materials have not been established.",
+    "Complete corresponding source and required distribution materials must be assessed before release; bit-for-bit reproducibility is not asserted as a legal prerequisite."
+  ]
+}

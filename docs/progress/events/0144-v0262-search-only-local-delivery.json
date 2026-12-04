@@ -1,0 +1,27 @@
+{
+  "id": "0144-v0262-search-only-local-delivery",
+  "title": "v0.26.2搜索版完成本地交付与565份证据封存",
+  "at": "2026-11-14T21:09:09+09:00",
+  "status": "程序、便携包、快捷方式及独立核验完成；完整恢复以桌面实际回执为准",
+  "summary": "移除内置BT下载及原生元数据会话，保留普通网页视频下载；资源区只做搜索、磁链补全/复制、导出、收藏、详情和二维码。原28来源保留并新增7个独立来源，合计35。本地注解tag v0.26.2固定最终B源码a06d3a4661d1a8ecd1cbc127121e988bedfcafaf，未推送。",
+  "changes": [
+    "新Programs/OmniGrab-v0.26.2独立安装182文件；最新版及v0.26.2桌面链接均指向该EXE，COM读回目标、工作目录、空参数并逐字节复核。",
+    "桌面OmniGrab 便携测试包/v0.26.2严格四件：full ZIP、原名原字节Mihomo源代码附件、SHA256SUMS与测试说明；未包含任何真实账号或设置。",
+    "旧v0.26.1程序192文件、版本快捷方式、latest备份全部保持。内置BT运行库与旧执行模块不在full/lite文件表或实际CArchive/PYZ中。",
+    "18个专用旧BT模块精确登记退役；混合模块保留搜索和普通网页行为，UIedges仅移除9项废止定义并保留3项原完整函数，未新增整模块ignore。",
+    "565份metadata共38233439字节封存于docs/handoff/2026-11-14-v0262-search-only；保原始失败、成功、COM原始流、混合编码构建日志与工具，排除profile/SDK/venv/载荷/发行二进制。"
+  ],
+  "validation": [
+    "同BHEAD源码688P/1独立QR解码器缺失skip/27 typed subtests，搜索工作流53P/0skip；实际四组合搜索/复制/导出/收藏重开、无调度/原生BT调用均通过。",
+    "同BHEAD full/lite实际冻结资源18/18及独立verify；冻结smoke18P/1原公网测试skip，GUI启动退出、JS solver、退役CLI拒绝、完整两包与源码映射全部一致，Job最终活动进程0。",
+    "默认收集8210节点/pytest exit0/0errors/native0，不宣称运行8210项；严格报告原failed保留，额外事件已定位为被阻断的urllib3 ::1:0本机IPv6能力探测，无DNS/connect/公网/BT。",
+    "实际placement报告SHAe179d457729f2a647b811a64da04d56efe2c31fdcd697beaeb6f0bd0eb041a55；独立读回SHA1fb146fb2c09e15b7e2513b0477d94760d88804af3f97da6a9e0f1fff1ce6129；旧版保留子报告SHAe9b844285a19b47ecc8493526c9e3dbc52cd9b6d794cf94be66aa9f36f7f2f71。",
+    "full ZIP258591327字节/SHA952d21b99331336091d5760505ef954b336de02539a55001e3ab123018f85e4e；EXE15977736字节/SHA2414a6341b3877c6b92cb82c6d9126d9ce8b2070221d595468684e67afc6e3f6。",
+    "metadata索引219610字节/SHA58c63b9c63e833f86965e4d4acfb442ad18da1f62ec55e3655a689316d281241；evidence ZIP7655962字节/SHA9ef4f0c1ec29ab9e5dffd494c708fbed74b463f1893575420a57b34c076da52f，另进程CRC与所有成员SHA通过。",
+    "565个Git暂存blob以cat-file实际读回，与索引及工作区raw逐字节相同；staged-metadata-readback.json SHAd132c67e72f38da893e2bfbb8ff5aef44f50febc9b89cceadc688fa43bc8e4d0。"
+  ],
+  "remaining": [
+    "提交本后置文档后，使用已审v0262-checkpoint.py对实际最终提交生成桌面v0.26.2十一件恢复包，必须fresh mirror/work clone、fsck、全refs、canonical blob/EOL与ZIP CRC实际通过。",
+    "将实际完成报告持久复制为桌面OmniGrab 开发断点/v0.26.2-完成回执.json并读回SHA；此前不预写恢复成功。成功即停止，不推进旧后续版本路线。"
+  ]
+}

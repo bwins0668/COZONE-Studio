@@ -1,0 +1,236 @@
+{
+ "_meta": {
+  "source": "IGClient.post('DeTUk4sDSp-')",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "__typename": "XIGPolarisVideoMedia",
+  "user": {
+   "pk": "528817151",
+   "username": "nasa",
+   "seo_canonical_url": null,
+   "polaris_ordered_timeline_connection": {
+    "edges": [
+     {
+      "node": {
+       "__typename": "XIGPolarisVideoMedia",
+       "pk": "4004634989362489982",
+       "__isXIGPolarisMedia": "XIGPolarisVideoMedia",
+       "caption": {
+        "text": "POV: you're watching the Earth set\n\nWe just released hundreds of new images and hours of new audio from our Artemis II mission around the Moon this spring. Check out our link in bio for the Artemis II Preliminary Lunar Science Report.\n\n#NASA #ArtemisII #Artemis"
+       },
+       "code": "DeTUk4sDSp-",
+       "seo_canonical_url": null,
+       "display_uri": "https://scontent-nrt6-1.cdninstagram.com/v/t51.82787-15/842191580_18656578867049152_4200499629839780998_n.jpg?stp=dst-jpg_e35_s640x640_tt6&_nc_cat=REDACTED&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJlZmdfdGFnIjoiQ0xJUFMuYmVzdF9pbWFnZV91cmxnZW4uQzMifQ%3D%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70689&oh=REDACTED&oe=REDACTED",
+       "media_type": 2,
+       "product_type": "clips",
+       "user": {
+        "pk": "528817151",
+        "username": "nasa",
+        "id": "17841401474538262"
+       },
+       "id": "POLARIS_4004634989362489982"
+      }
+     },
+     {
+      "node": {
+       "__typename": "XIGPolarisImageMedia",
+       "pk": "4001971394119634476",
+       "__isXIGPolarisMedia": "XIGPolarisImageMedia",
+       "caption": {
+        "text": "Brewing up new stars 🪄\n \n@NASAWebb’s unique view of the stellar nursery known as NGC 7129 reveals numerous stars formerly hidden in this cosmic cauldron. \n \nStars begin their life in cold, dense regions of dust and gas, hiding from view of most telescopes. Webb’s high degree of infrared sensitivity allows astronomers to peer through dust to study these baby stars. \n \nIn this image, we can see stars in various stages of development. The most mature and massive (about 5-8x the mass of our Sun) is the region’s bright central star. In the cavity on the left, appearing in gold, is the largest demonstration of its impact. The outflows from an earlier stage in the star’s development carve into the dense molecular cloud of hydrogen, and combine with the star’s light, causing it to glow. \n \nThe region on the right, represented in red, hides much younger objects than those on the left: protostars. As the protostars accumulate matter and increase mass, they eject outflows of super heated material that interact with matter around the star, creating shocks that cause the textured appearance we see in this image. More protostar outflows are at upper left where a dark shadow is being cast by a protostar disk, visible against the surrounding nebula, depicted in blue. \n \nSeeing these different structures help astronomers study the star lifecycle in various stages, leading to a more complete understanding of our universe. \n\nSee more in the link in @NASAWebb’s bio.\n \nImage credit: NASA, ESA, CSA, STScI, Processing: Alyssa Pagan.\n \nImage description in comments."
+       },
+       "code": "DeJ28eTxo4s",
+       "seo_canonical_url": null,
+       "display_uri": "https://scontent-nrt1-1.cdninstagram.com/v/t51.82787-15/838879752_18633093571001809_7013098794556155636_n.jpg?stp=dst-jpg_e35_s640x640_tt6&_nc_cat=REDACTED&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJlZmdfdGFnIjoiRkVFRC5iZXN0X2ltYWdlX3VybGdlbi5DMyJ9&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt1-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70689&oh=REDACTED&oe=REDACTED",
+       "media_type": 1,
+       "product_type": "feed",
+       "user": {
+        "pk": "549313808",
+        "username": "nasawebb",
+        "id": "17841400054248583"
+       },
+       "id": "POLARIS_4001971394119634476"
+      }
+     },
+     {
+      "node": {
+       "__typename": "XIGPolarisCarouselMedia",
+       "pk": "3999305299946080602",
+       "__isXIGPolarisMedia": "XIGPolarisCarouselMedia",
+       "caption": {
+        "text": "Swipe for countless stars\n\nSagittarius B2 is the most massive and most active star-forming region in the Milky Way. It produces half of the stars in our home galaxy’s core.\n\nThis image of Sagittarius B2 was taken by our @NASAWebb telescope.\n\n#NASA #Space #Stars"
+       },
+       "code": "DeAYvsnn4la",
+       "seo_canonical_url": null,
+       "display_uri": "https://scontent-nrt6-1.cdninstagram.com/v/t51.82787-15/831222439_18653890615049152_5346150317938845760_n.jpg?stp=dst-jpg_e35_s640x640_tt6&_nc_cat=REDACTED&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJlZmdfdGFnIjoiQ0FST1VTRUxfSVRFTS5iZXN0X2ltYWdlX3VybGdlbi5DMyJ9&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70689&oh=REDACTED&oe=REDACTED",
+       "media_type": 8,
+       "product_type": "carousel_container",
+       "user": {
+        "pk": "528817151",
+        "username": "nasa",
+        "id": "17841401474538262"
+       },
+       "carousel_media_count": 3,
+       "id": "POLARIS_3999305299946080602"
+      }
+     },
+     {
+      "node": {
+       "__typename": "XIGPolarisCarouselMedia",
+       "pk": "4019572332096057149",
+       "__isXIGPolarisMedia": "XIGPolarisCarouselMedia",
+       "caption": {
+        "text": "Our Sun knows how to get in the spirit! 🎃\n \nYears ago, our Solar Dynamics Observatory caught our Sun looking like a jack-o’-lantern, with active regions shaped like a carved face.\n \nSwipe to see other cosmic curiosities captured over the years.\n \n#NASA #Halloween #Space\n\nThe wispy white gas of this star-forming cloud, Lupus 3, is 500 light-years away in the constellation Scorpius. It looks something like a wave of ectoplasm or stretch of cobwebs. Which do you see?\n\nAs we set our sights on the Hourglass Nebula, it appears to gaze back at us. This creepy cosmic object is a planetary nebula, the glowing relic of a dying, Sun-like star.\n\nThis ghoulish cloud of gas and dust, called the Ghost Nebula, is 550 light-years away in the constellation Cassiopeia. Its long ghostly veil is shaped by radiation from the bright stars embedded within it.\n\nThis witch is busy brewing baby stars! Named the Witch Head, this nebula is found 800 light-years away in the constellation Orion, just off the hunter’s “knee.”\n\nThis smoky specter is the Cat’s Head Nebula. The intricate, wispy structures of this cloud of dust are traced by @NASAWebb’s keen vision."
+       },
+       "code": "DfIY71Lku89",
+       "seo_canonical_url": null,
+       "display_uri": "https://scontent-nrt6-1.cdninstagram.com/v/t51.82787-15/878249729_18664048495049152_3321764847797115503_n.jpg?stp=dst-jpg_e35_s640x640_tt6&_nc_cat=REDACTED&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJlZmdfdGFnIjoiQ0FST1VTRUxfSVRFTS5iZXN0X2ltYWdlX3VybGdlbi5DMyJ9&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70689&oh=REDACTED&oe=REDACTED",
+       "media_type": 8,
+       "product_type": "carousel_container",
+       "user": {
+        "pk": "528817151",
+        "username": "nasa",
+        "id": "17841401474538262"
+       },
+       "carousel_media_count": 6,
+       "id": "POLARIS_4019572332096057149"
+      }
+     }
+    ]
+   },
+   "id": "17841401474538262",
+   "is_unpublished": false,
+   "full_name": "NASA",
+   "is_verified": true,
+   "is_private": false,
+   "__typename": "User"
+  },
+  "__isXIGPolarisMedia": "XIGPolarisVideoMedia",
+  "pk": "4004634989362489982",
+  "code": "DeTUk4sDSp-",
+  "taken_at": 1791645302,
+  "media_type": 2,
+  "product_type": "clips",
+  "ai_label_info": null,
+  "clips_metadata": {
+   "music_info": null,
+   "original_sound_info": {
+    "audio_asset_id": "28589819277311219",
+    "original_audio_title": "Original audio",
+    "ig_artist": {
+     "username": "nasa",
+     "id": "528817151"
+    },
+    "is_explicit": false,
+    "should_mute_audio": false,
+    "consumption_info": {
+     "should_mute_audio_reason": "",
+     "is_trending_in_clips": false
+    },
+    "audio_filter_infos": []
+   }
+  },
+  "seo_canonical_url": null,
+  "commenting_disabled_for_viewer": null,
+  "caption": {
+   "pk": "18285882637288750",
+   "has_translation": null,
+   "text": "POV: you're watching the Earth set\n\nWe just released hundreds of new images and hours of new audio from our Artemis II mission around the Moon this spring. Check out our link in bio for the Artemis II Preliminary Lunar Science Report.\n\n#NASA #ArtemisII #Artemis",
+   "created_at": 1791645303
+  },
+  "caption_is_edited": false,
+  "original_height": 1908,
+  "original_width": 1074,
+  "id": "POLARIS_4004634989362489982",
+  "display_uri": "https://scontent-nrt6-1.cdninstagram.com/v/t51.82787-15/842191580_18656578867049152_4200499629839780998_n.jpg?stp=dst-jpg_e35_s640x640_tt6&_nc_cat=REDACTED&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJlZmdfdGFnIjoiQ0xJUFMuYmVzdF9pbWFnZV91cmxnZW4uQzMifQ%3D%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70689&oh=REDACTED&oe=REDACTED",
+  "image_versions2": {
+   "additional_candidates": {
+    "first_frame": {
+     "url": "https://scontent-nrt1-2.cdninstagram.com/v/t51.71878-15/843205674_1612394223670482_1972788791317757434_n.jpg?stp=dst-jpegr_e15_tt6&_nc_cat=REDACTED&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjY0MC5oZHIudmlkZW9fZmlyc3RfZnJhbWVfdGh1bWJuYWlsLkMzIn0%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&se=-1&_nc_ht=scontent-nrt1-2.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70689&oh=REDACTED&oe=REDACTED"
+    }
+   },
+   "candidates": [
+    {
+     "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.82787-15/842191580_18656578867049152_4200499629839780998_n.jpg?stp=dst-jpg_e15_tt6&_nc_cat=REDACTED&ig_cache_key=NDAwNDYzNDk4OTM2MjQ4OTk4MjE4NjU2NTc4ODYxMDQ5MTUy.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjEwNzQuc2RyLnZpZGVvX2RlZmF1bHRfY292ZXJfZnJhbWUuQzMifQ%3D%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70689&oh=REDACTED&oe=REDACTED",
+     "height": 1908,
+     "width": 1074
+    },
+    {
+     "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.82787-15/842191580_18656578867049152_4200499629839780998_n.jpg?stp=dst-jpg_e15_p720x720_tt6&_nc_cat=REDACTED&ig_cache_key=NDAwNDYzNDk4OTM2MjQ4OTk4MjE4NjU2NTc4ODYxMDQ5MTUy.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjEwNzQuc2RyLnZpZGVvX2RlZmF1bHRfY292ZXJfZnJhbWUuQzMifQ%3D%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70689&oh=REDACTED&oe=REDACTED",
+     "height": 1279,
+     "width": 720
+    },
+    {
+     "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.82787-15/842191580_18656578867049152_4200499629839780998_n.jpg?stp=dst-jpg_e15_p640x640_tt6&_nc_cat=REDACTED&ig_cache_key=NDAwNDYzNDk4OTM2MjQ4OTk4MjE4NjU2NTc4ODYxMDQ5MTUy.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjEwNzQuc2RyLnZpZGVvX2RlZmF1bHRfY292ZXJfZnJhbWUuQzMifQ%3D%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70689&oh=REDACTED&oe=REDACTED",
+     "height": 1137,
+     "width": 640
+    },
+    {
+     "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.82787-15/842191580_18656578867049152_4200499629839780998_n.jpg?stp=dst-jpg_e15_p480x480_tt6&_nc_cat=REDACTED&ig_cache_key=NDAwNDYzNDk4OTM2MjQ4OTk4MjE4NjU2NTc4ODYxMDQ5MTUy.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjEwNzQuc2RyLnZpZGVvX2RlZmF1bHRfY292ZXJfZnJhbWUuQzMifQ%3D%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70689&oh=REDACTED&oe=REDACTED",
+     "height": 853,
+     "width": 480
+    }
+   ]
+  },
+  "has_audio": true,
+  "is_dash_eligible": 1,
+  "number_of_qualities": 6,
+  "video_dash_manifest": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"urn:mpeg:dash:schema:mpd:2011 DASH-MPD.xsd\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\" minBufferTime=\"PT2S\" type=\"static\" mediaPresentationDuration=\"PT43.766666S\" FBManifestTimestamp=\"1793517813\" FBManifestIdentifier=\"Fuqjt64NGBJyMmV2ZXZwOS1yMWdlbjJ2cDkZdoCckvL1+qNCgLOGnomEpEKAzvSgiYSkQoDp4qOJhKRCgITRpomEpEKAn7+piYSkQoC6rayJhKRCIhgYZGFzaF9sbl9oZWFhY192YnIzX2F1ZGlvIiwZGAt1bHRyYV9saWdodAAWLBQAEhQASA5OT1RfQ0xBU1NJRklFRAA=\"><Period id=\"0\" duration=\"PT43.766666S\"><AdaptationSet id=\"0\" contentType=\"video\" subsegmentAlignment=\"true\" par=\"9:16\" FBUnifiedUploadResolutionMos=\"360:74.6\"><Representation id=\"18656583265049152v\" bandwidth=\"59907\" codecs=\"vp09.00.31.08.00.01.01.01.00\" mimeType=\"video/mp4\" sar=\"1:1\" FBEncodingTag=\"dash_r2evevp9-r1gen2vp9_q40\" FBContentLength=\"327743\" FBPlaybackResolutionMos=\"0:100,360:83.9,480:82.9,720:81.9,1074:82.4\" FBPlaybackResolutionMosConfidenceLevel=\"high\" FBPlaybackResolutionCsvqm=\"0:100,360:92.3,480:89.7,720:83.8\" FBAbrPolicyTags=\"\" width=\"718\" height=\"1276\" frameRate=\"15360/512\" FBQualityClass=\"hd\" FBQualityLabel=\"360p\"><BaseURL>https://scontent-nrt1-1.cdninstagram.com/o1/v/t2/f2/m367/AQOpcmkVHOUgIpWFVu9J9-i3wXg8CceOzhHMntQJw0i_BZBbG2s1dl-PTpllSZgzvh1515FUdDTwlI8XaR5orgVepl5FdIVDYtJHk8E.mp4?_nc_cat=108&amp;_nc_sid=9ca052&amp;_nc_ht=scontent-nrt1-1.cdninstagram.com&amp;_nc_ohc=OjTRDTgG7zAQ7kNvwGmuPd9&amp;efg=eyJ2ZW5jb2RlX3RhZyI6ImlnLXhwdmRzLmNsaXBzLmlnd3d3LUMzLmRhc2hfcjJldmV2cDktcjFnZW4ydnA5X3E0MCIsInZpZGVvX2lkIjpudWxsLCJvaWxfdXJsZ2VuX2FwcF9pZCI6OTM2NjE5NzQzMzkyNDU5LCJjbGllbnRfbmFtZSI6ImlnIiwieHB2X2Fzc2V0X2lkIjoxODY1NjQyNTk2MzA0OTE1MiwiYXNzZXRfYWdlX2RheXMiOjIyLCJ2aV91c2VjYXNlX2lkIjoxMDA5OSwiZHVyYXRpb25fcyI6NDMsImJpdHJhdGUiOjU5OTA3LCJ1cmxnZW5fc291cmNlIjoid3d3In0%3D&amp;ccb=17-1&amp;_nc_gid=KaCYNf28CsFqIRSgEtmlxw&amp;_nc_ss=70689&amp;_nc_zt=28&amp;oh=00_AQQgtkZ1aZvKdTWATeWWFb3r2mXRuvsF-XnlMDG40oiy9g&amp;oe=6AECABB5</BaseURL><SegmentBase indexRange=\"818-957\" timescale=\"15360\" FBMinimumPrefetchRange=\"958-13269\" FBPartialPrefetchDuration=\"2500\" FBPartialPrefetchRange=\"958-26165\" FBFirstSegmentRange=\"958-35069\" FBFirstSegmentDuration=\"5000\" FBSecondSegmentRange=\"35070-73575\" FBPrefetchSegmentRange=\"958-35069\" FBPrefetchSegmentDuration=\"5000\"><Initialization range=\"0-817\"/></SegmentBase></Representation><Representation id=\"18656583268049152v\" bandwidth=\"145758\" codecs=\"vp09.00.31.08.00.01.01.01.00\" mimeType=\"video/mp4\" sar=\"1:1\" FBEncodingTag=\"dash_r2evevp9-r1gen2vp9_q50\" FBContentLength=\"797418\" FBPlaybackResolutionMos=\"0:100,360:87,480:86.1,720:85.1,1074:85.2\" FBPlaybackResolutionMosConfidenceLevel=\"high\" FBPlaybackResolutionCsvqm=\"0:100,360:93.8,480:91.6,720:87\" FBAbrPolicyTags=\"\" width=\"718\" height=\"1276\" frameRate=\"15360/512\" FBQualityClass=\"hd\" FBQualityLabel=\"480p\"><BaseURL>https://scontent-nrt1-1.cdninstagram.com/o1/v/t2/f2/m367/AQMKbXGUkU2Dve8QVfx6CbTBEtTmJL9G4BFYfkwZ26VXFSoKjkR1wsiYRnRa9qqj7LeiSZrtLFS0M4vXEh2Df1InOtuinSkaGtCrClc.mp4?_nc_cat=109&amp;_nc_sid=9ca052&amp;_nc_ht=scontent-nrt1-1.cdninstagram.com&amp;_nc_ohc=DWqCmO27BJ4Q7kNvwGtRpVl&amp;efg=eyJ2ZW5jb2RlX3RhZyI6ImlnLXhwdmRzLmNsaXBzLmlnd3d3LUMzLmRhc2hfcjJldmV2cDktcjFnZW4ydnA5X3E1MCIsInZpZGVvX2lkIjpudWxsLCJvaWxfdXJsZ2VuX2FwcF9pZCI6OTM2NjE5NzQzMzkyNDU5LCJjbGllbnRfbmFtZSI6ImlnIiwieHB2X2Fzc2V0X2lkIjoxODY1NjQyNTk2MzA0OTE1MiwiYXNzZXRfYWdlX2RheXMiOjIyLCJ2aV91c2VjYXNlX2lkIjoxMDA5OSwiZHVyYXRpb25fcyI6NDMsImJpdHJhdGUiOjE0NTc1OCwidXJsZ2VuX3NvdXJjZSI6Ind3dyJ9&amp;ccb=17-1&amp;_nc_gid=KaCYNf28CsFqIRSgEtmlxw&amp;_nc_ss=70689&amp;_nc_zt=28&amp;oh=00_AQR1c_TYLys-FdhpzE2yGehv6M3SHbZ8sppbQg1ZsDgG0A&amp;oe=6AECA952</BaseURL><SegmentBase indexRange=\"818-957\" timescale=\"15360\" FBMinimumPrefetchRange=\"958-17518\" FBPartialPrefetchDuration=\"2500\" FBPartialPrefetchRange=\"958-58147\" FBFirstSegmentRange=\"958-89805\" FBFirstSegmentDuration=\"5000\" FBSecondSegmentRange=\"89806-187397\" FBPrefetchSegmentRange=\"…",
+  "video_versions": [
+   {
+    "type": 101,
+    "url": "https://scontent-nrt6-1.cdninstagram.com/o1/v/t2/f2/m86/AQNUvreb47JFAC3mKM7kF_weYHzhiVF-MfERm99CfyBTok0ezeRdbVW8cH5NXn4mxO8gVi6j1GQ2RU9i4ByvKCLVPHdDruUpsCKYDQI.mp4?_nc_cat=REDACTED&_nc_sid=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_ohc=REDACTED&efg=REDACTED&ccb=REDACTED&vs=968afb625a8cd52f&_nc_vs=REDACTED&_nc_gid=REDACTED&_nc_ss=70689&_nc_zt=REDACTED&oh=REDACTED&oe=REDACTED"
+   },
+   {
+    "type": 102,
+    "url": "https://scontent-nrt6-1.cdninstagram.com/o1/v/t2/f2/m86/AQNUvreb47JFAC3mKM7kF_weYHzhiVF-MfERm99CfyBTok0ezeRdbVW8cH5NXn4mxO8gVi6j1GQ2RU9i4ByvKCLVPHdDruUpsCKYDQI.mp4?_nc_cat=REDACTED&_nc_sid=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_ohc=REDACTED&efg=REDACTED&ccb=REDACTED&vs=968afb625a8cd52f&_nc_vs=REDACTED&_nc_gid=REDACTED&_nc_ss=70689&_nc_zt=REDACTED&oh=REDACTED&oe=REDACTED"
+   },
+   {
+    "type": 103,
+    "url": "https://scontent-nrt6-1.cdninstagram.com/o1/v/t2/f2/m86/AQNUvreb47JFAC3mKM7kF_weYHzhiVF-MfERm99CfyBTok0ezeRdbVW8cH5NXn4mxO8gVi6j1GQ2RU9i4ByvKCLVPHdDruUpsCKYDQI.mp4?_nc_cat=REDACTED&_nc_sid=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_ohc=REDACTED&efg=REDACTED&ccb=REDACTED&vs=968afb625a8cd52f&_nc_vs=REDACTED&_nc_gid=REDACTED&_nc_ss=70689&_nc_zt=REDACTED&oh=REDACTED&oe=REDACTED"
+   }
+  ],
+  "__module_operation_PolarisLoggedOutDesktopWWWMediaItem_media_videoPlayerModule": {
+   "__dr": "PolarisLoggedOutDesktopWWWPostMediaVideoPlayer_media$normalization.graphql"
+  },
+  "__module_component_PolarisLoggedOutDesktopWWWMediaItem_media_videoPlayerModule": {
+   "__dr": "PolarisLoggedOutDesktopWWWPostMediaVideoPlayer.react"
+  },
+  "related_topic_pills": [
+   {
+    "seo_canonical_url": null,
+    "topic_id": "earthrise",
+    "topic_name": "earthrise"
+   },
+   {
+    "seo_canonical_url": null,
+    "topic_id": "apollo-mission",
+    "topic_name": "apollo mission"
+   },
+   {
+    "seo_canonical_url": null,
+    "topic_id": "lunar-surface",
+    "topic_name": "lunar surface"
+   },
+   {
+    "seo_canonical_url": null,
+    "topic_id": "blue-marble",
+    "topic_name": "blue marble"
+   },
+   {
+    "seo_canonical_url": null,
+    "topic_id": "nasa-footage",
+    "topic_name": "nasa footage"
+   }
+  ],
+  "if_is_crawler": null,
+  "__module_operation_PolarisLoggedOutMobileMediaItem_media_videoData": {
+   "__dr": "PolarisLoggedOutMobilePostMediaVideoPlayer_media$normalization.graphql"
+  },
+  "__module_component_PolarisLoggedOutMobileMediaItem_media_videoData": {
+   "__dr": "PolarisLoggedOutMobilePostMediaVideoPlayer.react"
+  }
+ }
+}

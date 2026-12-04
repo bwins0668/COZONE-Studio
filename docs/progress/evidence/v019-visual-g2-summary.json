@@ -1,0 +1,780 @@
+{
+  "status": "accepted_current_scope_with_known_old_baseline_failure",
+  "out": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7",
+  "execution_sha256": "b747364cc16f344a637af5a9c8ed8f3a6af1ece0e83da11f810d28b5ca844112",
+  "seconds": 19.162422399997013,
+  "children": 12,
+  "main_images": 24,
+  "auxiliary_statusbar_images": 24,
+  "source": {
+    "old_files": 117,
+    "current_files": 130,
+    "old_manifest_digest": "0a5b55c65e6ef1400847cc0e12c834eb16722e3a126c0941932408f1b9e664d3",
+    "current_manifest_digest": "ea1f57a9e03b2f4121c4acb5584605e04e773055bb630da4dba1bcf68e61ac27",
+    "old_changed": [],
+    "current_changed": []
+  },
+  "shots": [
+    {
+      "group": "old-status-1-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1-light\\status-1000x600.png",
+      "sha256": "9640879928a9af392241b26516b009a003fb4501ba01c85826c6ecdf42fb6444",
+      "logical_size": [
+        1000,
+        600
+      ],
+      "device_size": [
+        1000,
+        600
+      ],
+      "dpr": 1.0,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 2.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1-light\\result.json",
+      "result_sha256": "aaef3028b08a6a96bd58b63f8f38465731b3ec4bcdc42f7793398ab7ddd186e4"
+    },
+    {
+      "group": "old-status-1-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1-light\\status-1280x600.png",
+      "sha256": "940ce2c882ba7d9def703fa5922682142de40ef86d73cd6fda11ace7c0d21cac",
+      "logical_size": [
+        1280,
+        600
+      ],
+      "device_size": [
+        1280,
+        600
+      ],
+      "dpr": 1.0,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 2.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1-light\\result.json",
+      "result_sha256": "aaef3028b08a6a96bd58b63f8f38465731b3ec4bcdc42f7793398ab7ddd186e4"
+    },
+    {
+      "group": "old-status-1-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1-dark\\status-1000x600.png",
+      "sha256": "f8ce5a4ee15a93c69fb4522283e98f2d6c0a41e25a388097e8799a8664761119",
+      "logical_size": [
+        1000,
+        600
+      ],
+      "device_size": [
+        1000,
+        600
+      ],
+      "dpr": 1.0,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 2.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1-dark\\result.json",
+      "result_sha256": "f9d8236c00ffec99bda681854ccef5485c4e4273959b6276e8d4985681193c86"
+    },
+    {
+      "group": "old-status-1-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1-dark\\status-1280x600.png",
+      "sha256": "fd371e2a2913bdd8449c647c692b7736b4ec97039c23c8ff71e68eac38e5ba0d",
+      "logical_size": [
+        1280,
+        600
+      ],
+      "device_size": [
+        1280,
+        600
+      ],
+      "dpr": 1.0,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 2.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1-dark\\result.json",
+      "result_sha256": "f9d8236c00ffec99bda681854ccef5485c4e4273959b6276e8d4985681193c86"
+    },
+    {
+      "group": "old-status-1.5-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1.5-light\\status-1000x600.png",
+      "sha256": "cd58808fe2a4a62187c10a6f8d9100e02442ad19a1ef322829e59cbab2ffab81",
+      "logical_size": [
+        1000,
+        600
+      ],
+      "device_size": [
+        1500,
+        900
+      ],
+      "dpr": 1.5,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 2.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1.5-light\\result.json",
+      "result_sha256": "6f5149624c653c3f7a39c3334a47fbc69dc6f7aa44e0253c674c517b0af201d2"
+    },
+    {
+      "group": "old-status-1.5-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1.5-light\\status-1280x600.png",
+      "sha256": "c43b0aebb8c1e503a6603c45eacdd0ea61282cfc86afb9fe3d5116fe3a809ac4",
+      "logical_size": [
+        1280,
+        600
+      ],
+      "device_size": [
+        1920,
+        900
+      ],
+      "dpr": 1.5,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 2.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1.5-light\\result.json",
+      "result_sha256": "6f5149624c653c3f7a39c3334a47fbc69dc6f7aa44e0253c674c517b0af201d2"
+    },
+    {
+      "group": "old-status-1.5-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1.5-dark\\status-1000x600.png",
+      "sha256": "28c829474ce2ababa0cb1c2adc271884b3350b2b4fce3a663f35e33cd7084ed3",
+      "logical_size": [
+        1000,
+        600
+      ],
+      "device_size": [
+        1500,
+        900
+      ],
+      "dpr": 1.5,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 2.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1.5-dark\\result.json",
+      "result_sha256": "3462636061506e03d727508650e2c5e15cf77e8170e1ae11c3a07d58fdf61484"
+    },
+    {
+      "group": "old-status-1.5-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1.5-dark\\status-1280x600.png",
+      "sha256": "82bdad24d50b1786af46a4632d4cbee64a56aa9e66178e050435495ff66973bd",
+      "logical_size": [
+        1280,
+        600
+      ],
+      "device_size": [
+        1920,
+        900
+      ],
+      "dpr": 1.5,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 2.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\old-status-1.5-dark\\result.json",
+      "result_sha256": "3462636061506e03d727508650e2c5e15cf77e8170e1ae11c3a07d58fdf61484"
+    },
+    {
+      "group": "current-problems-1-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1-light\\problems-1000x480.png",
+      "sha256": "c1d8b87423745eeadfaeebe56f91c67673f60c2e6fe861e48d41938e300d377d",
+      "logical_size": [
+        1000,
+        480
+      ],
+      "device_size": [
+        1000,
+        480
+      ],
+      "dpr": 1.0,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1-light\\result.json",
+      "result_sha256": "cd75b373f107d806a92cfbe847235f73479aff9934e2339c8b529d6723f119b4",
+      "keyboard": {
+        "visible_tab_actions": [
+          "start",
+          "path_open",
+          "path_edit",
+          "path_check",
+          "edit",
+          "remove",
+          "copy"
+        ],
+        "ctrl_return_added": 1,
+        "ctrl_keypad_enter_added": 1,
+        "queue_paused": true,
+        "escape": {
+          "details_collapsed": true,
+          "input_focused": true,
+          "window_visible": true,
+          "input_visible_pixels": true
+        },
+        "body_scroll_values_seen": [
+          0,
+          67,
+          143,
+          325
+        ],
+        "details_scroll_values_seen": [
+          0,
+          76
+        ]
+      }
+    },
+    {
+      "group": "current-problems-1-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1-light\\problems-1280x600.png",
+      "sha256": "45340e68880e6d7b5dbe0eec973c267acf65424b85ced698b5f14f35c7b07362",
+      "logical_size": [
+        1280,
+        600
+      ],
+      "device_size": [
+        1280,
+        600
+      ],
+      "dpr": 1.0,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1-light\\result.json",
+      "result_sha256": "cd75b373f107d806a92cfbe847235f73479aff9934e2339c8b529d6723f119b4",
+      "keyboard": {
+        "visible_tab_actions": [
+          "start",
+          "path_open",
+          "path_edit",
+          "path_check",
+          "edit",
+          "remove",
+          "copy"
+        ],
+        "ctrl_return_added": 1,
+        "ctrl_keypad_enter_added": 1,
+        "queue_paused": true,
+        "escape": {
+          "details_collapsed": true,
+          "input_focused": true,
+          "window_visible": true,
+          "input_visible_pixels": true
+        },
+        "body_scroll_values_seen": [
+          0,
+          4,
+          205
+        ],
+        "details_scroll_values_seen": [
+          0,
+          76
+        ]
+      }
+    },
+    {
+      "group": "current-problems-1-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1-dark\\problems-1000x480.png",
+      "sha256": "261cd5b00c9c4a801567310068e2ea1567c8fe3715d7109a2be58fa5521d0931",
+      "logical_size": [
+        1000,
+        480
+      ],
+      "device_size": [
+        1000,
+        480
+      ],
+      "dpr": 1.0,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1-dark\\result.json",
+      "result_sha256": "e0248b01ec2027e9a087bd7fdc26eb4686bca84dbb2e88db917c5a0e66dadb7e",
+      "keyboard": {
+        "visible_tab_actions": [
+          "start",
+          "path_open",
+          "path_edit",
+          "path_check",
+          "edit",
+          "remove",
+          "copy"
+        ],
+        "ctrl_return_added": 1,
+        "ctrl_keypad_enter_added": 1,
+        "queue_paused": true,
+        "escape": {
+          "details_collapsed": true,
+          "input_focused": true,
+          "window_visible": true,
+          "input_visible_pixels": true
+        },
+        "body_scroll_values_seen": [
+          0,
+          67,
+          143,
+          325
+        ],
+        "details_scroll_values_seen": [
+          0,
+          76
+        ]
+      }
+    },
+    {
+      "group": "current-problems-1-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1-dark\\problems-1280x600.png",
+      "sha256": "e8d9732dd0c39c493bd162de50e3b2e7ceab45d1316433d684aec02390891e3d",
+      "logical_size": [
+        1280,
+        600
+      ],
+      "device_size": [
+        1280,
+        600
+      ],
+      "dpr": 1.0,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1-dark\\result.json",
+      "result_sha256": "e0248b01ec2027e9a087bd7fdc26eb4686bca84dbb2e88db917c5a0e66dadb7e",
+      "keyboard": {
+        "visible_tab_actions": [
+          "start",
+          "path_open",
+          "path_edit",
+          "path_check",
+          "edit",
+          "remove",
+          "copy"
+        ],
+        "ctrl_return_added": 1,
+        "ctrl_keypad_enter_added": 1,
+        "queue_paused": true,
+        "escape": {
+          "details_collapsed": true,
+          "input_focused": true,
+          "window_visible": true,
+          "input_visible_pixels": true
+        },
+        "body_scroll_values_seen": [
+          0,
+          4,
+          205
+        ],
+        "details_scroll_values_seen": [
+          0,
+          76
+        ]
+      }
+    },
+    {
+      "group": "current-problems-1.5-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1.5-light\\problems-1000x480.png",
+      "sha256": "e9ef42a6a2b6fc0f7154b947a44286125173e846a3cf520267ac8ed8a2903465",
+      "logical_size": [
+        1000,
+        480
+      ],
+      "device_size": [
+        1500,
+        720
+      ],
+      "dpr": 1.5,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1.5-light\\result.json",
+      "result_sha256": "ec1318786d7a93b360f9dceec271ae587439fdf11c97f2acdfb6ae8e021d10b0",
+      "keyboard": {
+        "visible_tab_actions": [
+          "start",
+          "path_open",
+          "path_edit",
+          "path_check",
+          "edit",
+          "remove",
+          "copy"
+        ],
+        "ctrl_return_added": 1,
+        "ctrl_keypad_enter_added": 1,
+        "queue_paused": true,
+        "escape": {
+          "details_collapsed": true,
+          "input_focused": true,
+          "window_visible": true,
+          "input_visible_pixels": true
+        },
+        "body_scroll_values_seen": [
+          0,
+          67,
+          143,
+          325
+        ],
+        "details_scroll_values_seen": [
+          0,
+          76
+        ]
+      }
+    },
+    {
+      "group": "current-problems-1.5-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1.5-light\\problems-1280x600.png",
+      "sha256": "7717711814b919610658607718310a0077b54663d33f569a5106cd6dfb129b5a",
+      "logical_size": [
+        1280,
+        600
+      ],
+      "device_size": [
+        1920,
+        900
+      ],
+      "dpr": 1.5,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1.5-light\\result.json",
+      "result_sha256": "ec1318786d7a93b360f9dceec271ae587439fdf11c97f2acdfb6ae8e021d10b0",
+      "keyboard": {
+        "visible_tab_actions": [
+          "start",
+          "path_open",
+          "path_edit",
+          "path_check",
+          "edit",
+          "remove",
+          "copy"
+        ],
+        "ctrl_return_added": 1,
+        "ctrl_keypad_enter_added": 1,
+        "queue_paused": true,
+        "escape": {
+          "details_collapsed": true,
+          "input_focused": true,
+          "window_visible": true,
+          "input_visible_pixels": true
+        },
+        "body_scroll_values_seen": [
+          0,
+          4,
+          205
+        ],
+        "details_scroll_values_seen": [
+          0,
+          76
+        ]
+      }
+    },
+    {
+      "group": "current-problems-1.5-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1.5-dark\\problems-1000x480.png",
+      "sha256": "a794202375449003260bbd7376506f370e6e7af5eb50c16929c361b5c20a85d6",
+      "logical_size": [
+        1000,
+        480
+      ],
+      "device_size": [
+        1500,
+        720
+      ],
+      "dpr": 1.5,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1.5-dark\\result.json",
+      "result_sha256": "82536422fa9c472371ef1f04495abc698efafb162242fcc31019823b81873c41",
+      "keyboard": {
+        "visible_tab_actions": [
+          "start",
+          "path_open",
+          "path_edit",
+          "path_check",
+          "edit",
+          "remove",
+          "copy"
+        ],
+        "ctrl_return_added": 1,
+        "ctrl_keypad_enter_added": 1,
+        "queue_paused": true,
+        "escape": {
+          "details_collapsed": true,
+          "input_focused": true,
+          "window_visible": true,
+          "input_visible_pixels": true
+        },
+        "body_scroll_values_seen": [
+          0,
+          67,
+          143,
+          325
+        ],
+        "details_scroll_values_seen": [
+          0,
+          76
+        ]
+      }
+    },
+    {
+      "group": "current-problems-1.5-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1.5-dark\\problems-1280x600.png",
+      "sha256": "6706daa567f182d957c00387f243d4c6ab20b59a7ef3083591f6b81c1da9a773",
+      "logical_size": [
+        1280,
+        600
+      ],
+      "device_size": [
+        1920,
+        900
+      ],
+      "dpr": 1.5,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-problems-1.5-dark\\result.json",
+      "result_sha256": "82536422fa9c472371ef1f04495abc698efafb162242fcc31019823b81873c41",
+      "keyboard": {
+        "visible_tab_actions": [
+          "start",
+          "path_open",
+          "path_edit",
+          "path_check",
+          "edit",
+          "remove",
+          "copy"
+        ],
+        "ctrl_return_added": 1,
+        "ctrl_keypad_enter_added": 1,
+        "queue_paused": true,
+        "escape": {
+          "details_collapsed": true,
+          "input_focused": true,
+          "window_visible": true,
+          "input_visible_pixels": true
+        },
+        "body_scroll_values_seen": [
+          0,
+          4,
+          205
+        ],
+        "details_scroll_values_seen": [
+          0,
+          76
+        ]
+      }
+    },
+    {
+      "group": "current-status-1-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1-light\\status-1000x600.png",
+      "sha256": "bede265796a1531edfeb47563787f165602e5f1792fdbe36df13a33a84dacc5c",
+      "logical_size": [
+        1000,
+        600
+      ],
+      "device_size": [
+        1000,
+        600
+      ],
+      "dpr": 1.0,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1-light\\result.json",
+      "result_sha256": "7a1ed96c68ef0895218927b8a9d1900bee44b3750189087e737ac72c53257dda"
+    },
+    {
+      "group": "current-status-1-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1-light\\status-1280x600.png",
+      "sha256": "58d41ba027b578250b2f7d6473a8d152558d7668ce26a941325c6d00cba744e8",
+      "logical_size": [
+        1280,
+        600
+      ],
+      "device_size": [
+        1280,
+        600
+      ],
+      "dpr": 1.0,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1-light\\result.json",
+      "result_sha256": "7a1ed96c68ef0895218927b8a9d1900bee44b3750189087e737ac72c53257dda"
+    },
+    {
+      "group": "current-status-1-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1-dark\\status-1000x600.png",
+      "sha256": "0613ca8a104d2fdb6ba0d21b03d8e0e6e7e2b8b28edce1734917ba156094facb",
+      "logical_size": [
+        1000,
+        600
+      ],
+      "device_size": [
+        1000,
+        600
+      ],
+      "dpr": 1.0,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1-dark\\result.json",
+      "result_sha256": "6f24ed7738f1c91c19e083c6552a269695d7083426f2983a6d4db491577b2468"
+    },
+    {
+      "group": "current-status-1-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1-dark\\status-1280x600.png",
+      "sha256": "dd568b815b1ba7fc157fd403a619bacba8a6eda4eafdc903bad241f22e8502f5",
+      "logical_size": [
+        1280,
+        600
+      ],
+      "device_size": [
+        1280,
+        600
+      ],
+      "dpr": 1.0,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1-dark\\result.json",
+      "result_sha256": "6f24ed7738f1c91c19e083c6552a269695d7083426f2983a6d4db491577b2468"
+    },
+    {
+      "group": "current-status-1.5-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1.5-light\\status-1000x600.png",
+      "sha256": "90a42c40a8a9024e6845f3986d63067ce71d5e4818a4d017b28d945af0cfc348",
+      "logical_size": [
+        1000,
+        600
+      ],
+      "device_size": [
+        1500,
+        900
+      ],
+      "dpr": 1.5,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1.5-light\\result.json",
+      "result_sha256": "6b0196ad7d87be38547d8b3d02aa2a18537c0373e4afba54538d6e4a81c4e63c"
+    },
+    {
+      "group": "current-status-1.5-light",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1.5-light\\status-1280x600.png",
+      "sha256": "d3365be5804353d5d1af2810f90aac7ed6b13793cb8c53df92b8887cbf633ae8",
+      "logical_size": [
+        1280,
+        600
+      ],
+      "device_size": [
+        1920,
+        900
+      ],
+      "dpr": 1.5,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1.5-light\\result.json",
+      "result_sha256": "6b0196ad7d87be38547d8b3d02aa2a18537c0373e4afba54538d6e4a81c4e63c"
+    },
+    {
+      "group": "current-status-1.5-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1.5-dark\\status-1000x600.png",
+      "sha256": "87b7dddfbc8de4aa6b3d8e1d36637226d063f45cc17b5d3e936dc5c81020c460",
+      "logical_size": [
+        1000,
+        600
+      ],
+      "device_size": [
+        1500,
+        900
+      ],
+      "dpr": 1.5,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1.5-dark\\result.json",
+      "result_sha256": "69deda3bcfa01f2ac34680518c74adb5f2cd73aa9b8bfae0baa7900fdd5664e1"
+    },
+    {
+      "group": "current-status-1.5-dark",
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1.5-dark\\status-1280x600.png",
+      "sha256": "eb7b403673cbae3ae332b162e53a79760d0fd2c6b3ecb417640bf1fa2b324828",
+      "logical_size": [
+        1280,
+        600
+      ],
+      "device_size": [
+        1920,
+        900
+      ],
+      "dpr": 1.5,
+      "font": [
+        "Segoe UI",
+        9.5
+      ],
+      "first_status_ink_logical_px": 10.0,
+      "result": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-visual-final-44cc3db3d7\\current-status-1.5-dark\\result.json",
+      "result_sha256": "69deda3bcfa01f2ac34680518c74adb5f2cd73aa9b8bfae0baa7900fdd5664e1"
+    }
+  ],
+  "fatal_matches": [],
+  "offscreen_warning_count": 0,
+  "independent_qt": {
+    "passed": 4,
+    "seconds": 1.66,
+    "exit": 0,
+    "raw": "C:/Users/lvgua/AppData/Local/Temp/og/v019-visual-boundaries-final.log",
+    "sha256": "e4d48bc74c16bdfcc23673334187c075347a6cd2f297317eec2466515dbf3607"
+  },
+  "manual_review": {
+    "tool": "view_image",
+    "main_images_inspected": 24,
+    "scope": "All 24 exact saved main-window PNGs inspected; no edits/crops substituted."
+  },
+  "limits": [
+    "Qt offscreen only; not native Windows or screen reader certification.",
+    "Problem/help expanded view uses nested vertical scrolling; not all queue rows/actions claimed simultaneously visible.",
+    "Ctrl shortcuts here prove queued admission with paused scheduler and zero workers, not completion of download.",
+    "main-12 summary action tail remains outside this pixel-padding evidence.",
+    "Subsequent BT/mixed output-root UI patch requires its own source-diff declaration and focused supplementary evidence; these images are not relabeled as later source."
+  ]
+}

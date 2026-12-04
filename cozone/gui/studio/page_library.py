@@ -1,0 +1,1703 @@
+"""Studio Library page: virtualized thumbnail gallery, inline Lightbox stage, organize & restore toolbox."""
+from __future__ import annotations
+
+import atexit
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Callable
+import weakref
+
+from PySide6.QtCore import (
+    QItemSelection,
+    QItemSelectionModel,
+    QModelIndex,
+    QPoint,
+    QTimer,
+    Qt,
+)
+from PySide6.QtGui import (
+    QKeySequence,
+    QRegion,
+    QShortcut,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListView,
+    QMenu,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core import relocate, trash, userdata
+from ...core.settings import app_dir
+from ...core.library import (
+    FILE_KINDS,
+    KIND_LABELS,
+    normalize_tags,
+    page_after,
+)
+from ..library_export import OpWorker, export_posts
+from ..library_organize import LibraryOrganizeDialog
+from ..library_presentation import _label_platform, src_label, tag_list
+from ..library_restore import open_library_restore
+from ..qthreads import release
+from ..task_model import fmt_bytes
+from ..thumbs import ThumbLoader, rename_cached
+from ..viewer import ViewerDialog
+from .motion import CollapsibleSection, FadeSlideStack, bind_frame_clock, motion_enabled
+from .theme import studio_theme
+try:
+    from .media_focus import claim_media_focus, release_media_focus
+except Exception:  # pragma: no cover
+    def claim_media_focus(_owner: str, _pause_cb=None, *, alias_of: str | None = None) -> None:
+        return None
+
+    def release_media_focus(_owner: str) -> None:
+        return None
+from .widgets import (
+    EmptyState,
+    FlowLayout,
+    PillSegment,
+    StatusBadge,
+    StudioCard,
+    StudioPageHeader,
+    polish_studio_dialog,
+    studio_alert,
+    studio_confirm,
+    studio_prompt,
+    style_dialog_buttons,
+)
+
+from .library_lightbox import (
+    _AUDIO_EXTS as _AUDIO_EXTS,
+    _VIDEO_EXTS as _VIDEO_EXTS,
+    LightboxOverlay as LightboxOverlay,
+    _fmt_media_ms as _fmt_media_ms,
+    _LightboxImageStage as _LightboxImageStage,
+)
+from .library_model import (
+    _PAGE_SIZE as _PAGE_SIZE,
+    _ROLE_ROW as _ROLE_ROW,
+    _ROLE_THUMB_STATE as _ROLE_THUMB_STATE,
+    _TILE_H as _TILE_H,
+    _TILE_IMG_H as _TILE_IMG_H,
+    _TILE_W as _TILE_W,
+    StudioLibraryDelegate as StudioLibraryDelegate,
+    StudioLibraryModel as StudioLibraryModel,
+    _paint_vector_star as _paint_vector_star,
+    _reveal_file_or_folder as _reveal_file_or_folder,
+)
+
+
+LIBRARY_PLAYBACK_FILENAME = "library_playback.json"
+_MAX_PLAYBACK_RECORDS = 500
+_RESUME_MIN_MS = 2000
+_PLAYBACK_FLUSH_DELAY_SEC = 1.5
+_PLAYBACK_STORES: weakref.WeakSet[LibraryPlaybackStore] = weakref.WeakSet()
+_PLAYBACK_STORES_LOCK = threading.Lock()
+
+
+def _flush_all_playback_stores() -> None:
+    with _PLAYBACK_STORES_LOCK:
+        stores = list(_PLAYBACK_STORES)
+    for store in stores:
+        try:
+            store.flush()
+        except Exception:
+            pass
+
+
+atexit.register(_flush_all_playback_stores)
+
+
+def _natural_episode_key(name: str) -> list[tuple[int, object]]:
+    parts = re.split(r"(\d+)", str(name or "").casefold())
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts if p]
+
+
+def find_next_episode_in_folder(file_path: str) -> str | None:
+    """Auto-detect the next video episode in the same folder using natural numeric order."""
+    raw = str(file_path or "").strip()
+    if not raw:
+        return None
+    abs_path = os.path.abspath(raw)
+    folder = os.path.dirname(abs_path)
+    if not folder or not os.path.isdir(folder):
+        return None
+    try:
+        entries = os.listdir(folder)
+    except OSError:
+        return None
+    videos: list[str] = []
+    for name in entries:
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in _VIDEO_EXTS:
+            continue
+        full = os.path.join(folder, name)
+        if os.path.isfile(full):
+            videos.append(full)
+    if len(videos) < 2:
+        return None
+    videos.sort(key=lambda p: _natural_episode_key(os.path.basename(p)))
+    cur_norm = os.path.normcase(abs_path)
+    for idx, cand in enumerate(videos):
+        if os.path.normcase(os.path.abspath(cand)) == cur_norm:
+            return videos[idx + 1] if idx + 1 < len(videos) else None
+    return None
+
+
+class LibraryPlaybackStore:
+    """Persists per-video playback timestamps in ``app_dir() / library_playback.json`` with RAM cache & debounced disk flush."""
+
+    def __init__(self, base_dir: Path | None = None, *, flush_delay_sec: float | None = None):
+        self._base_dir = Path(base_dir) if base_dir is not None else None
+        self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._cache: dict[str, dict] | None = None
+        self._cache_path: Path | None = None
+        self._dirty: bool = False
+        self._closed: bool = False
+        self._flush_timer: threading.Timer | None = None
+        if flush_delay_sec is None:
+            self._flush_delay_sec = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else _PLAYBACK_FLUSH_DELAY_SEC
+        else:
+            self._flush_delay_sec = max(0.0, float(flush_delay_sec))
+        with _PLAYBACK_STORES_LOCK:
+            _PLAYBACK_STORES.add(self)
+
+    @property
+    def path(self) -> Path:
+        root = self._base_dir if self._base_dir is not None else app_dir()
+        return root / LIBRARY_PLAYBACK_FILENAME
+
+    @staticmethod
+    def normalize_key(file_path: str) -> str:
+        return os.path.normcase(os.path.abspath(str(file_path or "")))
+
+    @staticmethod
+    def _read_disk_file(p: Path) -> dict[str, dict]:
+        if not p.is_file():
+            return {}
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        items = raw.get("items") if isinstance(raw.get("items"), dict) else raw
+        out: dict[str, dict] = {}
+        for k, v in items.items():
+            if isinstance(v, dict) and "position_ms" in v:
+                out[str(k)] = dict(v)
+        return out
+
+    def _ensure_loaded_locked(self) -> dict[str, dict]:
+        cur_path = self.path
+        if self._cache is None or self._cache_path != cur_path:
+            self._cache = self._read_disk_file(cur_path)
+            self._cache_path = cur_path
+        return self._cache
+
+    def load_all(self) -> dict[str, dict]:
+        with self._lock:
+            cache = self._ensure_loaded_locked()
+            return {k: dict(v) for k, v in cache.items()}
+
+    def _schedule_flush(self) -> None:
+        if self._flush_delay_sec <= 0.0:
+            self.flush()
+            return
+        with self._lock:
+            if self._closed:
+                return
+            old = self._flush_timer
+            if old is not None:
+                try:
+                    old.cancel()
+                except Exception:
+                    pass
+            timer = threading.Timer(self._flush_delay_sec, self.flush)
+            timer.daemon = True
+            self._flush_timer = timer
+            timer.start()
+
+    def flush(self) -> None:
+        with self._io_lock:
+            with self._lock:
+                timer = self._flush_timer
+                self._flush_timer = None
+                if timer is not None:
+                    try:
+                        timer.cancel()
+                    except Exception:
+                        pass
+                if not self._dirty or self._cache is None:
+                    return
+                items_snapshot = {k: dict(v) for k, v in self._cache.items()}
+                target = self._cache_path or self.path
+                self._dirty = False
+            ordered = sorted(
+                items_snapshot.items(),
+                key=lambda kv: float(kv[1].get("updated_at") or 0.0),
+                reverse=True,
+            )[:_MAX_PLAYBACK_RECORDS]
+            payload = {"version": 1, "items": {k: v for k, v in ordered}}
+            tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, target)
+            except OSError:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+        self.flush()
+
+    def __del__(self) -> None:
+        try:
+            self.flush()
+        except Exception:
+            pass
+
+    def _persist(self, items: dict[str, dict]) -> None:
+        with self._lock:
+            self._cache = {str(k): dict(v) for k, v in items.items()}
+            self._cache_path = self.path
+            self._dirty = True
+        self._schedule_flush()
+
+    def save_position(self, file_path: str, position_ms: int, duration_ms: int = 0) -> dict | None:
+        raw = str(file_path or "").strip()
+        if not raw:
+            return None
+        pos = max(0, int(position_ms or 0))
+        dur = max(0, int(duration_ms or 0))
+        completed = bool(dur > 0 and pos >= max(dur - 3000, int(dur * 0.95)))
+        if completed:
+            pos = 0
+        key = self.normalize_key(raw)
+        rec = {
+            "path": os.path.abspath(raw),
+            "position_ms": pos,
+            "duration_ms": dur,
+            "completed": completed,
+            "updated_at": time.time(),
+        }
+        with self._lock:
+            cache = self._ensure_loaded_locked()
+            cache[key] = rec
+            if len(cache) > _MAX_PLAYBACK_RECORDS:
+                ordered = sorted(
+                    cache.items(),
+                    key=lambda kv: float(kv[1].get("updated_at") or 0.0),
+                    reverse=True,
+                )[:_MAX_PLAYBACK_RECORDS]
+                self._cache = {k: v for k, v in ordered}
+            self._dirty = True
+        self._schedule_flush()
+        return dict(rec)
+
+    def get_resume_ms(self, file_path: str) -> int:
+        raw = str(file_path or "").strip()
+        if not raw:
+            return 0
+        with self._lock:
+            cache = self._ensure_loaded_locked()
+            rec = cache.get(self.normalize_key(raw))
+        if not isinstance(rec, dict) or rec.get("completed"):
+            return 0
+        pos = int(rec.get("position_ms") or 0)
+        dur = int(rec.get("duration_ms") or 0)
+        if pos < _RESUME_MIN_MS:
+            return 0
+        if dur > 0 and pos >= max(dur - 3000, int(dur * 0.95)):
+            return 0
+        return pos
+
+    def clear_position(self, file_path: str) -> None:
+        raw = str(file_path or "").strip()
+        if not raw:
+            return
+        key = self.normalize_key(raw)
+        changed = False
+        with self._lock:
+            cache = self._ensure_loaded_locked()
+            if key in cache:
+                cache.pop(key, None)
+                self._dirty = True
+                changed = True
+        if changed:
+            self._schedule_flush()
+
+
+class LibraryPage(QWidget):
+    """Single-window Studio Library Gallery with filters, Toolbox, Recovery & Embedded Lightbox."""
+
+    def __init__(self, host_obj, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._host = host_obj
+        self._shut = False
+        self._op: OpWorker | None = None
+        self._viewer: ViewerDialog | None = None
+        self._organize_dlg: LibraryOrganizeDialog | None = None
+        self._src_filter: str | None = None
+        self._total = 0
+        self._current_index = -1
+        self._playback_store = LibraryPlaybackStore()
+        self._active_media_path: str = ""
+        self._media_hooked_player = None
+        self._last_saved_pos_ms: int = 0
+        self._last_saved_ts: float = 0.0
+        self._pending_resume_ms: int = 0
+        self._pending_autoplay: bool = False
+
+        self._thumbs = ThumbLoader(parent=self, long_side=220)
+        self.model = StudioLibraryModel(self._thumbs, self)
+        self.model.more_requested.connect(self._load_more)
+        self._fading_keys: set[str] = set()
+        self._thumb_fade_clock = bind_frame_clock(self, self._on_thumb_fade_frame)
+        self._thumbs.ready.connect(self._on_thumb_fade_kick)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.stage_stack = FadeSlideStack(self)
+        outer.addWidget(self.stage_stack, 1)
+
+        # Page 0: Gallery workspace
+        gallery = QWidget(self.stage_stack)
+        root = QVBoxLayout(gallery)
+        root.setContentsMargins(24, 18, 24, 18)
+        root.setSpacing(12)
+
+        # Damaged library recovery banner (only shown when host._lib_problem set)
+        self.restore_banner = StudioCard(gallery, padding=(12, 10, 12, 10), spacing=6)
+        rlay = self.restore_banner.body_layout()
+        rrow = QHBoxLayout()
+        self.restore_lbl = QLabel("索引可能损坏。恢复会保留作品文件和收藏快照", self.restore_banner)
+        self.restore_lbl.setWordWrap(True)
+        self.restore_btn = QPushButton("恢复索引", self.restore_banner)
+        self.restore_btn.setProperty("tier", "primary")
+        self.restore_btn.clicked.connect(self._open_restore)
+        rrow.addWidget(self.restore_lbl, 1)
+        rrow.addWidget(self.restore_btn)
+        rlay.addLayout(rrow)
+        self.restore_banner.hide()
+        root.addWidget(self.restore_banner)
+
+        # Unified Studio 3.5 Page Header
+        self.stats_badge = StatusBadge("加载中", "muted", gallery)
+        self.view_mode_seg = PillSegment([("grid", "网格"), ("list", "列表")], gallery)
+        self.view_mode_seg.changed.connect(self._set_view_mode)
+
+        self.page_header = StudioPageHeader(
+            "作品库",
+            badge=self.stats_badge,
+            segment=self.view_mode_seg,
+            parent=gallery,
+        )
+        self.tile_slider = QSlider(Qt.Horizontal, gallery)
+        self.tile_slider.setRange(150, 260)
+        self.tile_slider.setValue(_TILE_W)
+        self.tile_slider.setFixedWidth(72)
+        self.tile_slider.setToolTip("调整缩略图大小")
+        self.tile_slider.valueChanged.connect(self._set_tile_width)
+        self.page_header.add_action(self.tile_slider)
+
+        self.multi_select_btn = QPushButton("多选", gallery)
+        self.multi_select_btn.setProperty("pill", True)
+        self.multi_select_btn.setCheckable(True)
+        self.multi_select_btn.setCursor(Qt.PointingHandCursor)
+        self.multi_select_btn.setToolTip("点击作品或复选框选择")
+        self.multi_select_btn.toggled.connect(self._toggle_multi_select)
+        self.page_header.add_action(self.multi_select_btn)
+
+        # Compatibility buttons consolidated into "工具 ▾" menu to avoid 8-button header clutter
+        self.select_all_btn = QPushButton("全选", gallery)
+        self.select_all_btn.clicked.connect(self._toggle_select_all)
+        self.select_all_btn.hide()
+
+        self.seen_all_btn = QPushButton("标为已看", gallery)
+        self.seen_all_btn.clicked.connect(self._mark_all_seen)
+        self.seen_all_btn.hide()
+
+        self.scan_btn = QPushButton("重建索引", gallery)
+        self.scan_btn.clicked.connect(self._rescan)
+        self.scan_btn.hide()
+
+        self.toolbox_btn = QPushButton("工具箱", gallery)
+        self.toolbox_btn.setCheckable(True)
+        self.toolbox_btn.clicked.connect(self._toggle_toolbox)
+        self.toolbox_btn.hide()
+
+        self.tools_menu_btn = QPushButton("工具", gallery)
+        self.tools_menu_btn.setProperty("tier", "primary")
+        self.tools_menu_btn.setCursor(Qt.PointingHandCursor)
+        self.tools_menu_btn.setToolTip("批量操作、索引和收藏快照")
+        tools_menu = QMenu(self.tools_menu_btn)
+        tools_menu.addAction("全选 / 取消全选", self._toggle_select_all)
+        tools_menu.addAction("全部标为已看", self._mark_all_seen)
+        tools_menu.addAction("重建作品库索引", self._rescan)
+        tools_menu.addSeparator()
+        tools_menu.addAction("整理范围与标签…", lambda: self.open_organize("filtered"))
+        tools_menu.addAction("导出所选 / 全部…", self._export_selected)
+        tools_menu.addAction("重命名目录…", self._rename_folder_current)
+        tools_menu.addAction("元数据去重…", self._show_duplicates)
+        tools_menu.addAction("已删除记录…", self._show_deleted_records)
+        tools_menu.addSeparator()
+        tools_menu.addAction("导出收藏快照…", self._export_userdata)
+        tools_menu.addAction("导入收藏快照…", self._import_userdata)
+        self.tools_menu_btn.setMenu(tools_menu)
+        self.page_header.add_action(self.tools_menu_btn)
+        root.addWidget(self.page_header)
+
+        # Search + Filters
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        self.search_edit = QLineEdit(gallery)
+        self.search_edit.setAccessibleName("搜索作品库")
+        self.search_edit.addAction(studio_theme.icon("search", "subtle", 14), QLineEdit.LeadingPosition)
+        self._search_timer = QTimer(self, singleShot=True, interval=160, timeout=self.refresh)
+        self.search_edit.textChanged.connect(lambda _t: self._search_timer.start())
+        filter_row.addWidget(self.search_edit, 1)
+
+        self.plat_cb = QComboBox(gallery)
+        self.plat_cb.addItem("全部平台", None)
+        self.plat_cb.currentIndexChanged.connect(self.refresh)
+        filter_row.addWidget(self.plat_cb)
+
+        self.kind_cb = QComboBox(gallery)
+        self.kind_cb.addItem("全部类型", None)
+        for k in FILE_KINDS:
+            self.kind_cb.addItem(KIND_LABELS[k], k)
+        self.kind_cb.currentIndexChanged.connect(self.refresh)
+        filter_row.addWidget(self.kind_cb)
+
+        self.tag_cb = QComboBox(gallery)
+        self.tag_cb.addItem("全部标签", None)
+        self.tag_cb.currentIndexChanged.connect(self.refresh)
+        filter_row.addWidget(self.tag_cb)
+
+        self.sort_cb = QComboBox(gallery)
+        self.sort_cb.addItem("发布时间", None)
+        self.sort_cb.addItem("下载时间", "added")
+        self.sort_cb.addItem("文件大小", "size")
+        self.sort_cb.addItem("作者名称", "author")
+        self.sort_cb.currentIndexChanged.connect(self.refresh)
+        filter_row.addWidget(self.sort_cb)
+
+        self.fav_btn = QPushButton("只看收藏", gallery)
+        self.fav_btn.setProperty("pill", True)
+        self.fav_btn.setIcon(studio_theme.icon("star", "warn", 13))
+        self.fav_btn.setCheckable(True)
+        self.fav_btn.clicked.connect(self.refresh)
+        filter_row.addWidget(self.fav_btn)
+
+        self.new_btn = QPushButton("新内容 (0)", gallery)
+        self.new_btn.setProperty("pill", True)
+        self.new_btn.setCheckable(True)
+        self.new_btn.clicked.connect(self.refresh)
+        filter_row.addWidget(self.new_btn)
+
+        self.src_chip = QPushButton("", gallery)
+        self.src_chip.setProperty("pill", True)
+        self.src_chip.clicked.connect(self._clear_src_filter)
+        self.src_chip.hide()
+        filter_row.addWidget(self.src_chip)
+        root.addLayout(filter_row)
+
+        # Hidden compatibility shell kept for FlowLayout structure contract;
+        # batch actions are exclusively surfaced through self.tools_menu_btn ("工具 ▾").
+        self.toolbox_card = StudioCard(gallery, padding=(12, 10, 12, 10), spacing=8)
+        tb_host = QWidget(self.toolbox_card)
+        FlowLayout(tb_host, margin=0, spacing=8)
+        self.toolbox_card.body_layout().addWidget(tb_host)
+        self.toolbox_section = CollapsibleSection(self.toolbox_card, gallery, expanded=False)
+        self.toolbox_card.hide()
+        self.toolbox_section.hide()
+
+        # Op progress bar (export / trash / scan)
+        self.op_bar = StudioCard(gallery, padding=(12, 8, 12, 8), spacing=6)
+        olay = self.op_bar.body_layout()
+        orow = QHBoxLayout()
+        self.op_lbl = QLabel("", self.op_bar)
+        self.op_prog = QProgressBar(self.op_bar)
+        self.op_prog.setRange(0, 1000)
+        self.op_cancel = QPushButton("取消", self.op_bar)
+        self.op_cancel.clicked.connect(self._cancel_op)
+        orow.addWidget(self.op_lbl, 1)
+        orow.addWidget(self.op_prog, 1)
+        orow.addWidget(self.op_cancel)
+        olay.addLayout(orow)
+        self.op_bar.hide()
+        root.addWidget(self.op_bar)
+
+        # Gallery list view + Calm EmptyState stack
+        self.gallery_stack = QStackedWidget(gallery)
+        self.view = QListView(self.gallery_stack)
+        self.view.setViewMode(QListView.IconMode)
+        self.view.setResizeMode(QListView.Adjust)
+        self.view.setMovement(QListView.Static)
+        self.view.setUniformItemSizes(True)
+        self.view.setSpacing(8)
+        self.view.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.view.setModel(self.model)
+        self.delegate = StudioLibraryDelegate(self.view)
+        self.delegate.star_clicked.connect(self._on_star_clicked)
+        self.delegate.folder_clicked.connect(self._on_folder_clicked)
+        self.delegate.toggle_select_triggered.connect(self._toggle_index_selection)
+        self.view.setItemDelegate(self.delegate)
+        self.view.setMouseTracking(True)
+        self.view.doubleClicked.connect(lambda idx: self.open_lightbox(idx.row()))
+        self.view.activated.connect(lambda idx: self.open_lightbox(idx.row()))
+        self.view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(self._on_context_menu)
+        self.gallery_stack.addWidget(self.view)
+
+        self.empty_state = EmptyState(
+            "作品库暂无匹配作品",
+            "下载完成后会显示在这里",
+            icon_name="grid",
+            action_text="重建索引",
+            on_action=self._rescan,
+            secondary_text="重置筛选条件",
+            on_secondary=self._reset_filters,
+            parent=self.gallery_stack,
+        )
+        self.gallery_stack.addWidget(self.empty_state)
+        root.addWidget(self.gallery_stack, 1)
+
+        # Multi-select floating action bar
+        self.bulk_bar = QFrame(gallery)
+        self.bulk_bar.setObjectName("studioBulkBar")
+        lbb = QHBoxLayout(self.bulk_bar)
+        lbb.setContentsMargins(14, 8, 14, 8)
+        lbb.setSpacing(8)
+        self.sel_count_lbl = QLabel("", self.bulk_bar)
+        lbb.addWidget(self.sel_count_lbl)
+        lbb.addStretch(1)
+        for lbl, fn, tier in (
+            ("全选已加载", self._select_all_items, "ghost"),
+            ("取消选择", self._clear_selection, "ghost"),
+            ("收藏", self._toggle_selected_favorite, ""),
+            ("编辑标签…", lambda: self.edit_tags(), ""),
+            ("整理所选…", lambda: self.open_organize("selected"), ""),
+            ("移入回收站", lambda: self.delete_selected(), "danger"),
+        ):
+            b = QPushButton(lbl, self.bulk_bar)
+            if tier:
+                b.setProperty("tier", tier)
+            b.clicked.connect(fn)
+            lbb.addWidget(b)
+        self.bulk_bar.hide()
+        root.addWidget(self.bulk_bar)
+
+        self.stage_stack.addWidget(gallery)
+
+        # Page 1: Embedded Lightbox Overlay
+        self.lightbox = LightboxOverlay(self.stage_stack)
+        _orig_ensure_player = getattr(self.lightbox, "_ensure_player", None)
+        if callable(_orig_ensure_player):
+            def _wrapped_ensure_player():
+                mp_obj = _orig_ensure_player()
+                if mp_obj is not None:
+                    self._hook_lightbox_player(mp_obj)
+                return mp_obj
+
+            self.lightbox._ensure_player = _wrapped_ensure_player
+        self.lightbox.closed.connect(self._close_lightbox)
+        self.lightbox.prev_requested.connect(self._lightbox_prev)
+        self.lightbox.next_requested.connect(self._lightbox_next)
+        self.lightbox.favorite_toggled.connect(lambda row: self.set_favorite([row], not bool(row.get("favorite"))))
+        self.lightbox.tag_added.connect(self._lightbox_add_tag)
+        self.lightbox.tag_removed.connect(self._lightbox_remove_tag)
+        self.lightbox.reveal_requested.connect(lambda row, f: self.open_folders([row], select=f))
+        self.lightbox.trash_requested.connect(lambda row: self.delete_selected([row]))
+        self.lightbox.popout_viewer_requested.connect(self.open_external_viewer)
+        self.stage_stack.addWidget(self.lightbox)
+
+        sc_f = QShortcut(QKeySequence(Qt.Key_F), self.view, lambda: self._toggle_selected_favorite())
+        sc_f.setContext(Qt.WidgetWithChildrenShortcut)
+        sc_space = QShortcut(QKeySequence(Qt.Key_Space), self.view, self._open_selected_lightbox)
+        sc_space.setContext(Qt.WidgetWithChildrenShortcut)
+        sc_del = QShortcut(QKeySequence(Qt.Key_Delete), self.view, lambda: self.delete_selected())
+        sc_del.setContext(Qt.WidgetWithChildrenShortcut)
+        sc_all = QShortcut(QKeySequence.SelectAll, self.view, self._select_all_items)
+        sc_all.setContext(Qt.WidgetWithChildrenShortcut)
+        self.view.selectionModel().selectionChanged.connect(self._update_bulk_bar)
+
+        host_obj.library_changed.connect(self._on_library_changed)
+        self._populate_filter_combos()
+        self.refresh()
+
+    def _open_selected_lightbox(self) -> None:
+        sm = self.view.selectionModel()
+        cur = sm.currentIndex() if sm is not None else QModelIndex()
+        row = cur.row() if cur.isValid() else 0
+        if self.model.rowCount() > row >= 0:
+            self.open_lightbox(row)
+
+    @property
+    def lib(self):
+        return self._host.library
+
+    def op_running(self) -> bool:
+        return self._op is not None
+
+    def show_new(self, src: str | None = None) -> None:
+        self._src_filter = src or None
+        if self._src_filter:
+            self.src_chip.setText(f"订阅：{src_label(self._src_filter)} ×")
+            self.src_chip.show()
+            self.new_btn.setChecked(True)
+        else:
+            self.src_chip.hide()
+            self.new_btn.setChecked(True)
+        self.stage_stack.setCurrentIndex(0)
+        self.refresh()
+
+    def _set_view_mode(self, mode: str) -> None:
+        is_list = mode == "list"
+        self.delegate.set_view_mode("list" if is_list else "grid")
+        self.view.setViewMode(QListView.ListMode if is_list else QListView.IconMode)
+        self.view.setSpacing(2 if is_list else 8)
+        self.tile_slider.setVisible(not is_list)
+        self.view.doItemsLayout()
+        self.view.viewport().update()
+
+    def _set_tile_width(self, width: int) -> None:
+        self.delegate.set_tile_width(int(width))
+        self.view.doItemsLayout()
+        self.view.viewport().update()
+
+    def _reset_filters(self) -> None:
+        self.search_edit.clear()
+        self.plat_cb.setCurrentIndex(0)
+        self.kind_cb.setCurrentIndex(0)
+        self.tag_cb.setCurrentIndex(0)
+        self.fav_btn.setChecked(False)
+        self.new_btn.setChecked(False)
+        self._src_filter = None
+        self.src_chip.hide()
+        self.refresh()
+
+    def _clear_src_filter(self) -> None:
+        self._src_filter = None
+        self.src_chip.hide()
+        self.refresh()
+
+    def _populate_filter_combos(self) -> None:
+        if self.lib is None:
+            return
+        cur_p = self.plat_cb.currentData()
+        cur_t = self.tag_cb.currentData()
+        self.plat_cb.blockSignals(True)
+        self.plat_cb.clear()
+        self.plat_cb.addItem("全部平台", None)
+        try:
+            for p, cnt in self.lib.platform_options():
+                self.plat_cb.addItem(f"{_label_platform(p)} ({cnt})", p)
+        except Exception:
+            pass
+        pi = self.plat_cb.findData(cur_p)
+        self.plat_cb.setCurrentIndex(max(0, pi))
+        self.plat_cb.blockSignals(False)
+
+        self.tag_cb.blockSignals(True)
+        self.tag_cb.clear()
+        self.tag_cb.addItem("全部标签", None)
+        try:
+            for tag_name, cnt in self.lib.all_tags(limit=200):
+                self.tag_cb.addItem(f"#{tag_name} ({cnt})", tag_name)
+        except Exception:
+            pass
+        ti = self.tag_cb.findData(cur_t)
+        self.tag_cb.setCurrentIndex(max(0, ti))
+        self.tag_cb.blockSignals(False)
+
+    def _current_query(self) -> dict:
+        text = self.search_edit.text().strip()
+        tag = self.tag_cb.currentData()
+        if text.startswith("#") and " " not in text and len(text) > 1 and tag is None:
+            tag = text[1:]
+            text = ""
+        return {
+            "text": text,
+            "platform": self.plat_cb.currentData(),
+            "kind": self.kind_cb.currentData(),
+            "tag": tag,
+            "favorite": True if self.fav_btn.isChecked() else None,
+            "new": True if self.new_btn.isChecked() else None,
+            "src": self._src_filter,
+            "sort": self.sort_cb.currentData(),
+        }
+
+    def refresh(self) -> None:
+        if self._shut:
+            return
+        if self.lib is None:
+            has_prob = bool(self._host._lib_problem)
+            self.restore_banner.setVisible(has_prob)
+            self.stats_badge.set_badge("索引待恢复" if has_prob else "未连接", "warn")
+            self.model.reset_rows([], has_more=False)
+            self._update_bulk_bar()
+            return
+        sel_ids = {int(r.get("id") or 0) for r in self._selected_rows()}
+        self.restore_banner.hide()
+        q = self._current_query()
+        try:
+            rows = self.lib.search(**q, limit=_PAGE_SIZE)
+            total = self.lib.count(
+                text=q["text"],
+                platform=q["platform"],
+                kind=q["kind"],
+                tag=q["tag"],
+                favorite=q["favorite"],
+                new=q["new"],
+                src=q["src"],
+            )
+            stats = self.lib.stats()
+            n_new = self.lib.count_new()
+        except Exception:
+            rows, total, stats, n_new = [], 0, {}, 0
+        self._total = int(total)
+        has_more = len(rows) < total and len(rows) == _PAGE_SIZE
+        did_reset = self.model.sync_rows(rows, has_more=has_more)
+        if did_reset and sel_ids and rows:
+            sm = self.view.selectionModel()
+            sm.blockSignals(True)
+            sel = QItemSelection()
+            for r_idx in range(len(rows)):
+                rid = int(rows[r_idx].get("id") or 0)
+                if rid in sel_ids:
+                    mi = self.model.index(r_idx, 0)
+                    sel.select(mi, mi)
+            if not sel.isEmpty():
+                sm.select(sel, QItemSelectionModel.ClearAndSelect)
+            sm.blockSignals(False)
+        self.gallery_stack.setCurrentWidget(self.view if rows else self.empty_state)
+        self.new_btn.setText(f"新内容 ({n_new})")
+        self.seen_all_btn.setEnabled(n_new > 0)
+        tot_bytes = int(stats.get("bytes") or 0)
+        tot_files = int(stats.get("files") or 0)
+        self.stats_badge.set_badge(f"{total} 条作品 · {tot_files} 文件 · {fmt_bytes(tot_bytes)}", "accent")
+        self._update_bulk_bar()
+
+    def _toggle_multi_select(self, checked: bool) -> None:
+        self.delegate.set_multi_select(checked)
+        self.view.viewport().update()
+        self._update_bulk_bar()
+
+    def _toggle_index_selection(self, index: QModelIndex) -> None:
+        if not index.isValid():
+            return
+        sm = self.view.selectionModel()
+        sm.select(index, QItemSelectionModel.Toggle)
+        sm.setCurrentIndex(index, QItemSelectionModel.NoUpdate)
+        self.view.viewport().update()
+
+    def _select_all_items(self) -> None:
+        n = self.model.rowCount()
+        if n <= 0:
+            return
+        sm = self.view.selectionModel()
+        sel = QItemSelection(self.model.index(0, 0), self.model.index(n - 1, 0))
+        sm.select(sel, QItemSelectionModel.ClearAndSelect)
+        self.view.viewport().update()
+
+    def _toggle_select_all(self) -> None:
+        n = self.model.rowCount()
+        if n <= 0:
+            return
+        if len(self._selected_rows()) >= n:
+            self._clear_selection()
+        else:
+            self._select_all_items()
+
+    def _clear_selection(self) -> None:
+        self.view.selectionModel().clearSelection()
+        if hasattr(self, "multi_select_btn") and self.multi_select_btn.isChecked():
+            self.multi_select_btn.setChecked(False)
+        self.view.viewport().update()
+
+    def _update_bulk_bar(self) -> None:
+        sel = self._selected_rows()
+        multi_on = hasattr(self, "multi_select_btn") and self.multi_select_btn.isChecked()
+        show = bool(sel or multi_on)
+        self.bulk_bar.setVisible(show)
+        if show:
+            if sel:
+                self.sel_count_lbl.setText(f"已选中 {len(sel)} 条作品")
+            else:
+                self.sel_count_lbl.setText("点击作品以选择")
+        if hasattr(self, "select_all_btn"):
+            n = self.model.rowCount()
+            self.select_all_btn.setText("取消全选" if n > 0 and len(sel) >= n else "全选")
+
+    def _load_more(self) -> None:
+        if self.lib is None or not self.model.rows:
+            return
+        q = self._current_query()
+        after = page_after(self.model.rows[-1], q["sort"])
+        try:
+            more = self.lib.search(**q, limit=_PAGE_SIZE, after=after)
+        except Exception:
+            return
+        has_more = len(self.model.rows) + len(more) < self._total and len(more) == _PAGE_SIZE
+        self.model.append_rows(more, has_more=has_more)
+
+    def _on_library_changed(self) -> None:
+        self._populate_filter_combos()
+        self.refresh()
+
+    def _selected_rows(self) -> list[dict]:
+        rows: list[dict] = []
+        seen: set[int] = set()
+        for idx in self.view.selectionModel().selectedIndexes():
+            r = self.model.row_at(idx.row())
+            if r is not None:
+                rid = int(r.get("id") or 0)
+                if rid not in seen:
+                    seen.add(rid)
+                    rows.append(r)
+        return rows
+
+    def _on_star_clicked(self, row_idx: int) -> None:
+        r = self.model.row_at(row_idx)
+        if r is not None:
+            self.set_favorite([r], not bool(r.get("favorite")))
+
+    def _on_folder_clicked(self, row_idx: int) -> None:
+        r = self.model.row_at(row_idx)
+        if r is not None:
+            self.open_folders([r])
+
+    def _on_thumb_fade_kick(self, key: str, _image: object) -> None:
+        if key and str(key) in self.model._pix_loaded_at:
+            self._fading_keys.add(str(key))
+        if hasattr(self, "_thumb_fade_clock") and self._thumb_fade_clock is not None:
+            if self.isVisible() and motion_enabled(self) and (self._fading_keys or self.model._pix_loaded_at):
+                self._thumb_fade_clock.set_active(True)
+
+    def _on_thumb_fade_frame(self, _now: float) -> None:
+        if not self.isVisible() or not motion_enabled(self):
+            self._fading_keys.clear()
+            if hasattr(self, "_thumb_fade_clock") and self._thumb_fade_clock is not None:
+                self._thumb_fade_clock.set_active(False)
+            return
+        now = time.perf_counter()
+        loaded_at = self.model._pix_loaded_at
+        if self._fading_keys:
+            candidates = list(self._fading_keys)
+        else:
+            candidates = [k for k, ts in loaded_at.items() if (now - ts) < 0.24]
+
+        still_fading = False
+        repaint_keys: list[str] = []
+        for key in candidates:
+            ts = loaded_at.get(key)
+            if ts is None:
+                self._fading_keys.discard(key)
+                continue
+            repaint_keys.append(key)
+            if (now - ts) < 0.24:
+                still_fading = True
+            else:
+                self._fading_keys.discard(key)
+
+        viewport = self.view.viewport()
+        vp_rect = viewport.rect()
+        dirty = QRegion()
+        for key in repaint_keys:
+            try:
+                row_idx = self.model.index_of_id(int(key))
+            except (TypeError, ValueError):
+                row_idx = -1
+            if row_idx < 0:
+                continue
+            rect = self.view.visualRect(self.model.index(row_idx, 0))
+            if rect.isValid() and not rect.isEmpty() and rect.intersects(vp_rect):
+                dirty += rect.adjusted(-2, -2, 2, 2)
+        if not dirty.isEmpty():
+            viewport.update(dirty)
+
+        if not still_fading and hasattr(self, "_thumb_fade_clock") and self._thumb_fade_clock is not None:
+            self._thumb_fade_clock.set_active(False)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._fading_keys.clear()
+        clk = getattr(self, "_thumb_fade_clock", None)
+        if clk is not None:
+            try:
+                clk.set_active(False)
+            except Exception:
+                pass
+        lb = getattr(self, "lightbox", None)
+        if lb is not None:
+            mp = getattr(lb, "_mp", None)
+            has_media_bar = bool(hasattr(lb, "_media_bar") and lb._media_bar.isVisible())
+            if mp is not None or has_media_bar or self._active_media_path:
+                self.stop_lightbox_playback()
+        super().hideEvent(event)
+
+    def _toggle_selected_favorite(self) -> None:
+        sel = self._selected_rows()
+        if not sel:
+            return
+        all_fav = all(r.get("favorite") for r in sel)
+        self.set_favorite(sel, not all_fav)
+
+    # ------------------------------------------------------------------ ViewerDialog host contract & mutations
+    def mark_seen(self, rows: list[dict]) -> int:
+        if self.lib is None:
+            return 0
+        targets = [r for r in rows if r and r.get("is_new")]
+        if not targets:
+            return 0
+        ids = [int(r["id"]) for r in targets]
+        n = self.lib.mark_seen(ids)
+        for r in targets:
+            r["is_new"] = 0
+        self.model.notify_ids(set(ids))
+        n_new = self.lib.count_new()
+        self.new_btn.setText(f"新内容 ({n_new})")
+        self.seen_all_btn.setEnabled(n_new > 0)
+        return n
+
+    def set_favorite(self, rows: list[dict], on: bool) -> int:
+        if self.lib is None or not rows:
+            return 0
+        ids = [int(r["id"]) for r in rows if r]
+        n = self.lib.set_favorite(ids, on=bool(on))
+        for r in rows:
+            if r:
+                r["favorite"] = 1 if on else 0
+        self.model.notify_ids(set(ids))
+        if self.stage_stack.currentIndex() == 1:
+            self.lightbox.refresh_meta()
+        self._host.toast_requested.emit("已收藏" if on else "已取消收藏")
+        return n
+
+    def edit_tags(self, rows: list[dict] | None = None, text: str | None = None) -> bool:
+        if self.lib is None:
+            return False
+        targets = [r for r in (self._selected_rows() if rows is None else rows) if r]
+        if not targets:
+            return False
+        common = tag_list(targets[0]) if len(targets) == 1 else []
+        if text is None:
+            val, ok = studio_prompt(
+                self,
+                "编辑标签",
+                "输入逗号分隔的标签：",
+                text=", ".join(common),
+                placeholder="例如：4K, 收藏, 教程",
+            )
+            if not ok:
+                return False
+            text = val
+        wanted = normalize_tags(text)
+        ids = [int(r["id"]) for r in targets]
+        old_common = set(t.casefold() for t in common)
+        new_cf = set(t.casefold() for t in wanted)
+        add = [t for t in wanted if t.casefold() not in old_common]
+        rem = [t for t in common if t.casefold() not in new_cf]
+        scope = self.lib.capture_scope(rows=targets)
+        self.lib.organize_scope(scope, add_tags=add, remove_tags=rem)
+        for r in targets:
+            r["tags"] = ",".join(self.lib.tags_of(int(r["id"]))) or None
+        self.model.notify_ids(set(ids))
+        self._populate_filter_combos()
+        if self.stage_stack.currentIndex() == 1:
+            self.lightbox.refresh_meta()
+        return True
+
+    def open_folders(self, rows: list[dict], select: str | None = None) -> int:
+        cnt = 0
+        for r in [x for x in rows if x][:5]:
+            pick = select or r.get("first_file") or r.get("folder") or ""
+            if _reveal_file_or_folder(pick):
+                cnt += 1
+        return cnt
+
+    def delete_selected(self, rows: list[dict] | None = None, confirm: bool = True) -> bool:
+        if self.lib is None or self._op is not None or self._shut:
+            return False
+        targets = [r for r in (self._selected_rows() if rows is None else rows) if r]
+        if not targets:
+            return False
+        if not trash.available():
+            self._host.toast_requested.emit(trash.NO_BIN)
+            return False
+        ids = [int(r["id"]) for r in targets]
+        usage = self.lib.items_usage(ids)
+        if confirm:
+            if not studio_confirm(
+                self,
+                "移入回收站",
+                f"把选中的 {len(ids)} 条作品（{usage['files']} 个文件，共 {fmt_bytes(usage['bytes'])}）移到回收站？\n\n可在系统回收站还原。",
+                ok_text="移入回收站",
+                cancel_text="取消",
+                danger=True,
+                default_ok=False,
+            ):
+                return False
+        if self._viewer is not None:
+            try:
+                self._viewer.release_media(ids)
+            except Exception:
+                pass
+        if self.stage_stack.currentIndex() == 1:
+            self._close_lightbox()
+        lib = self.lib
+        return self._start_op(
+            lambda stop, report: trash.trash_posts(lib, ids, stop, report),
+            f"正在移入回收站（{len(ids)} 条）…",
+        )
+
+    # ------------------------------------------------------------------ Lightbox & Viewer
+    def open_lightbox(self, row_idx: int, *, autoplay: bool = False) -> None:
+        r = self.model.row_at(row_idx)
+        if r is None or self.lib is None:
+            return
+        self._flush_lightbox_playback()
+        self._current_index = row_idx
+        self.mark_seen([r])
+        try:
+            files = self.lib.files_of(int(r["id"]))
+        except Exception:
+            files = []
+        self.lightbox.show_row(
+            r,
+            files,
+            has_prev=row_idx > 0,
+            has_next=(row_idx + 1 < len(self.model.rows)),
+        )
+        self._attach_lightbox_playback(autoplay=autoplay)
+        self.stage_stack.setCurrentIndex(1)
+        self.lightbox.setFocus()
+
+    def _close_lightbox(self) -> None:
+        self.stop_lightbox_playback()
+        self.stage_stack.setCurrentIndex(0)
+
+    def _lightbox_prev(self) -> None:
+        if self._current_index > 0:
+            self.open_lightbox(self._current_index - 1)
+
+    def _lightbox_next(self) -> None:
+        if self._current_index + 1 < len(self.model.rows):
+            self.open_lightbox(self._current_index + 1)
+
+    @staticmethod
+    def _is_playing_state(state) -> bool:
+        name = str(getattr(state, "name", "") or "")
+        if name:
+            return name == "PlayingState"
+        try:
+            from ..music_player import multimedia
+
+            mm = multimedia()
+            if mm is not None:
+                qmp_cls, _ = mm
+                if state == qmp_cls.PlaybackState.PlayingState:
+                    return True
+        except Exception:
+            pass
+        return str(state) in ("PlayingState", "PlaybackState.PlayingState")
+
+    def _hook_lightbox_player(self, mp) -> None:
+        if mp is None or self._media_hooked_player is mp:
+            return
+        self._media_hooked_player = mp
+        for sig_name, slot in (
+            ("positionChanged", self._on_lightbox_media_pos),
+            ("mediaStatusChanged", self._on_lightbox_media_status),
+            ("playbackStateChanged", self._on_lightbox_playback_state_changed),
+        ):
+            sig = getattr(mp, sig_name, None)
+            if sig is not None and hasattr(sig, "connect"):
+                try:
+                    sig.connect(slot)
+                except Exception:
+                    pass
+
+    def _on_lightbox_playback_state_changed(self, state) -> None:
+        if self._is_playing_state(state):
+            claim_media_focus("library", self.pause_lightbox_playback)
+        else:
+            release_media_focus("library")
+
+    def pause_lightbox_playback(self) -> None:
+        """Pause active Lightbox media playback when another surface claims media focus."""
+        self._pending_autoplay = False
+        self._flush_lightbox_playback()
+        lb = getattr(self, "lightbox", None)
+        mp = getattr(lb, "_mp", None) if lb is not None else None
+        if mp is not None and hasattr(mp, "pause"):
+            try:
+                mp.pause()
+            except Exception:
+                pass
+        release_media_focus("library")
+
+    def stop_lightbox_playback(self) -> None:
+        """Stop active Lightbox video/audio playback cleanly and release global media focus."""
+        self._pending_autoplay = False
+        self._pending_resume_ms = 0
+        self._flush_lightbox_playback()
+        lb = getattr(self, "lightbox", None)
+        if lb is not None:
+            if hasattr(lb, "stop_media"):
+                try:
+                    lb.stop_media()
+                except Exception:
+                    pass
+            else:
+                mp = getattr(lb, "_mp", None)
+                if mp is not None:
+                    for fn_name in ("pause", "stop"):
+                        fn = getattr(mp, fn_name, None)
+                        if callable(fn):
+                            try:
+                                fn()
+                                break
+                            except Exception:
+                                pass
+        self._active_media_path = ""
+        release_media_focus("library")
+
+    def _attach_lightbox_playback(self, *, autoplay: bool = False) -> None:
+        cur_path = ""
+        if hasattr(self.lightbox, "_current_file_path"):
+            cur_path = str(self.lightbox._current_file_path() or "")
+        self._active_media_path = cur_path
+        self._last_saved_pos_ms = 0
+        self._last_saved_ts = 0.0
+        self._pending_resume_ms = 0
+        self._pending_autoplay = bool(autoplay)
+
+        mp = getattr(self.lightbox, "_mp", None)
+        if mp is not None:
+            self._hook_lightbox_player(mp)
+
+        if not cur_path:
+            return
+        ext = os.path.splitext(cur_path)[1].lower()
+        if ext not in _VIDEO_EXTS:
+            return
+        resume_ms = self._playback_store.get_resume_ms(cur_path)
+        if resume_ms > 0 and mp is not None:
+            self._pending_resume_ms = resume_ms
+            try:
+                mp.setPosition(resume_ms)
+            except Exception:
+                pass
+            try:
+                self._host.toast_requested.emit(f"已从 {_fmt_media_ms(resume_ms)} 续播")
+            except Exception:
+                pass
+        if autoplay and mp is not None:
+            claim_media_focus("library", self.pause_lightbox_playback)
+            try:
+                mp.play()
+            except Exception:
+                pass
+
+    def _flush_lightbox_playback(self) -> None:
+        cur_path = self._active_media_path
+        if not cur_path:
+            return
+        if os.path.splitext(cur_path)[1].lower() not in _VIDEO_EXTS:
+            return
+        mp = getattr(self.lightbox, "_mp", None)
+        if mp is None:
+            return
+        try:
+            pos = int(mp.position() or 0)
+            dur = int(getattr(self.lightbox, "_media_dur_ms", 0) or mp.duration() or 0)
+        except Exception:
+            return
+        if pos >= _RESUME_MIN_MS:
+            self._playback_store.save_position(cur_path, pos, dur)
+            self._last_saved_pos_ms = pos
+            self._last_saved_ts = time.monotonic()
+
+    def _on_lightbox_media_pos(self, pos: int) -> None:
+        cur_path = self._active_media_path
+        if not cur_path or os.path.splitext(cur_path)[1].lower() not in _VIDEO_EXTS:
+            return
+        pos_ms = max(0, int(pos or 0))
+        if pos_ms < _RESUME_MIN_MS:
+            return
+        now = time.monotonic()
+        if (now - self._last_saved_ts) < 3.0 and abs(pos_ms - self._last_saved_pos_ms) < 5000:
+            return
+        dur = int(getattr(self.lightbox, "_media_dur_ms", 0) or 0)
+        self._playback_store.save_position(cur_path, pos_ms, dur)
+        self._last_saved_pos_ms = pos_ms
+        self._last_saved_ts = now
+
+    def _on_lightbox_media_status(self, status) -> None:
+        mp = getattr(self.lightbox, "_mp", None)
+        status_name = str(getattr(status, "name", status) or "")
+        if status_name in ("LoadedMedia", "BufferedMedia"):
+            if self._pending_resume_ms > 0 and mp is not None:
+                target_ms = self._pending_resume_ms
+                self._pending_resume_ms = 0
+                try:
+                    mp.setPosition(target_ms)
+                except Exception:
+                    pass
+            if self._pending_autoplay and mp is not None:
+                self._pending_autoplay = False
+                claim_media_focus("library", self.pause_lightbox_playback)
+                try:
+                    mp.play()
+                except Exception:
+                    pass
+            return
+        if status_name == "EndOfMedia":
+            cur_path = self._active_media_path
+            if cur_path and os.path.splitext(cur_path)[1].lower() in _VIDEO_EXTS:
+                dur = int(getattr(self.lightbox, "_media_dur_ms", 0) or 0)
+                self._playback_store.save_position(cur_path, dur or _RESUME_MIN_MS, dur or _RESUME_MIN_MS)
+                self.play_next_episode(auto=True)
+
+    def play_next_episode(self, *, auto: bool = False) -> str | None:
+        """Auto-detect and play the next video episode in the same post or folder."""
+        lb = getattr(self, "lightbox", None)
+        if lb is None:
+            return None
+        files = list(getattr(lb, "_files", []) or [])
+        cur_idx = int(getattr(lb, "_file_idx", 0) or 0)
+        for nxt_idx in range(cur_idx + 1, len(files)):
+            cand = str((files[nxt_idx] or {}).get("path") or "")
+            if cand and os.path.splitext(cand)[1].lower() in _VIDEO_EXTS and os.path.isfile(cand):
+                lb._jump_file(nxt_idx)
+                self._attach_lightbox_playback(autoplay=True)
+                msg = f"自动连播下一集：{os.path.basename(cand)}" if auto else f"已切换下一集：{os.path.basename(cand)}"
+                try:
+                    self._host.toast_requested.emit(msg)
+                except Exception:
+                    pass
+                return cand
+
+        cur_path = self._active_media_path or (lb._current_file_path() if hasattr(lb, "_current_file_path") else "")
+        nxt_path = find_next_episode_in_folder(cur_path)
+        if not nxt_path:
+            return None
+
+        target_norm = os.path.normcase(os.path.abspath(nxt_path))
+        for r_idx, row in enumerate(self.model.rows):
+            ff = str(row.get("first_file") or "")
+            if ff and os.path.normcase(os.path.abspath(ff)) == target_norm:
+                self.open_lightbox(r_idx, autoplay=True)
+                msg = f"自动连播下一集：{os.path.basename(nxt_path)}" if auto else f"已切换下一集：{os.path.basename(nxt_path)}"
+                try:
+                    self._host.toast_requested.emit(msg)
+                except Exception:
+                    pass
+                return nxt_path
+
+        fname = os.path.basename(nxt_path)
+        if hasattr(lb, "_load_inline_media") and lb._load_inline_media(nxt_path, is_video=True, fname=fname):
+            lb._files = [{"path": nxt_path}]
+            lb._file_idx = 0
+            if hasattr(lb, "file_info_lbl"):
+                lb.file_info_lbl.setText(f"连播下一集：{fname}")
+            self._attach_lightbox_playback(autoplay=True)
+            msg = f"自动连播下一集：{fname}" if auto else f"已切换下一集：{fname}"
+            try:
+                self._host.toast_requested.emit(msg)
+            except Exception:
+                pass
+            return nxt_path
+        return None
+
+    def _lightbox_add_tag(self, row: dict, text: str) -> None:
+        if self.lib is None:
+            return
+        added = normalize_tags(text)
+        if not added:
+            return
+        rid = int(row["id"])
+        self.lib.add_tags([rid], added)
+        row["tags"] = ",".join(self.lib.tags_of(rid)) or None
+        self.model.notify_ids({rid})
+        self.lightbox.refresh_meta()
+        self._populate_filter_combos()
+
+    def _lightbox_remove_tag(self, row: dict, tag: str) -> None:
+        if self.lib is None:
+            return
+        rid = int(row["id"])
+        self.lib.remove_tags([rid], [tag])
+        row["tags"] = ",".join(self.lib.tags_of(rid)) or None
+        self.model.notify_ids({rid})
+        self.lightbox.refresh_meta()
+        self._populate_filter_combos()
+
+    def open_external_viewer(self, row: dict | None) -> None:
+        if self.lib is None or not self.model.rows:
+            return
+        idx = self.model.index_of_id(int(row["id"])) if row else max(0, self._current_index)
+        if idx < 0:
+            idx = 0
+        if self._viewer is not None:
+            self._viewer.close()
+        v = ViewerDialog(self, self.model.rows, index=idx, query=self._current_query(), total=self._total, parent=self)
+        self._viewer = v
+        v.finished.connect(lambda _res: setattr(self, "_viewer", None))
+        v.show()
+
+    # ------------------------------------------------------------------ Context menu & Toolbox operations
+    def _on_context_menu(self, pos: QPoint) -> None:
+        sel = self._selected_rows()
+        if not sel:
+            idx = self.view.indexAt(pos)
+            r = self.model.row_at(idx.row())
+            if r is not None:
+                sel = [r]
+        if not sel:
+            return
+        first = sel[0]
+        m = QMenu(self)
+        m.addAction("在 Lightbox 舞台查看", lambda: self.open_lightbox(self.model.index_of_id(int(first["id"]))))
+        m.addAction("弹出多媒浏览器 (ViewerDialog)", lambda: self.open_external_viewer(first))
+        m.addAction("定位到文件夹", lambda: self.open_folders(sel))
+        m.addSeparator()
+        all_fav = all(r.get("favorite") for r in sel)
+        m.addAction("取消收藏" if all_fav else "加入收藏", lambda: self.set_favorite(sel, not all_fav))
+        m.addAction("编辑标签…", lambda: self.edit_tags(sel))
+        m.addAction("整理所选范围…", lambda: self.open_organize("selected", rows=sel))
+        if len(sel) == 1:
+            m.addAction("重命名作者目录…", lambda: self._rename_folder_row(first))
+        m.addSeparator()
+        m.addAction("移入回收站…", lambda: self.delete_selected(sel))
+        m.exec(self.view.viewport().mapToGlobal(pos))
+
+    def _toggle_toolbox(self, checked: bool) -> None:
+        self.toolbox_card.hide()
+        if hasattr(self, "toolbox_section"):
+            self.toolbox_section.set_expanded(False, animate=False)
+            self.toolbox_section.hide()
+        if checked and hasattr(self, "toolbox_btn"):
+            self.toolbox_btn.setChecked(False)
+
+    def _mark_all_seen(self) -> None:
+        if self.lib is None:
+            return
+        self.lib.mark_all_seen()
+        self.refresh()
+        self._host.toast_requested.emit("已把全部新作品标为已看")
+
+    def open_organize(self, mode: str = "filtered", *, rows: list[dict] | None = None) -> LibraryOrganizeDialog | None:
+        if self.lib is None:
+            return None
+        captured = list(rows or []) if mode == "selected" else None
+        if mode == "selected" and not captured:
+            captured = self._selected_rows()
+            if not captured:
+                self._host.toast_requested.emit("选择至少一个作品")
+                return None
+        dlg = LibraryOrganizeDialog(
+            self.lib,
+            query=self._current_query(),
+            rows=captured,
+            label="所选作品" if mode == "selected" else "当前筛选作品",
+            parent=self,
+        )
+        self._organize_dlg = dlg
+        dlg.applied.connect(lambda _rec: self.refresh())
+        dlg.finished.connect(lambda _res: setattr(self, "_organize_dlg", None))
+        dlg.show()
+        return dlg
+
+    def _export_selected(self) -> None:
+        if self.lib is None or self._op is not None:
+            return
+        rows = self._selected_rows() or self.model.rows
+        if not rows:
+            self._host.toast_requested.emit("没有可导出的作品")
+            return
+        dest = QFileDialog.getExistingDirectory(self, "选择导出目标文件夹", str(self._host.s.out_dir or ""))
+        if not dest:
+            return
+        ids = [int(r["id"]) for r in rows]
+        lib = self.lib
+        self._start_op(
+            lambda stop, report: export_posts(lib, ids, dest, keep_tree=True, stop=stop, progress=report),
+            f"正在导出 {len(ids)} 条作品…",
+        )
+
+    def _rename_folder_current(self) -> None:
+        sel = self._selected_rows()
+        if not sel:
+            self._host.toast_requested.emit("选择一个作品")
+            return
+        self._rename_folder_row(sel[0])
+
+    def _rename_folder_row(self, row: dict) -> None:
+        if self.lib is None:
+            return
+        old = str(row.get("folder") or "").rstrip("\\/")
+        if not old:
+            return
+        cur = os.path.basename(old)
+        new_name, ok = studio_prompt(
+            self,
+            "重命名目录",
+            f"将「{cur}」改名为：",
+            text=cur,
+            placeholder="输入新的文件夹名称…",
+        )
+        if not ok or not new_name.strip() or new_name.strip() == cur:
+            return
+        new_dir = os.path.join(os.path.dirname(old), new_name.strip())
+        ok_rn, msg = relocate.rename_folder(self.lib, old, new_dir, root=self._host.s.out_dir)
+        if ok_rn:
+            try:
+                rename_cached(old, new_dir)
+            except Exception:
+                pass
+            self.refresh()
+            self._host.toast_requested.emit(msg or "目录已重命名")
+        else:
+            studio_alert(self, "重命名失败", msg or "无法重命名该目录", level="warn")
+
+    def _show_duplicates(self) -> None:
+        if self.lib is None or self._op is not None:
+            return
+        from ..library_dialog import _DuplicatesDialog
+
+        groups = self.lib.duplicate_groups(names=True)
+        if not groups:
+            self._host.toast_requested.emit("当前作品库未发现重复文件组")
+            return
+        dlg = _DuplicatesDialog(groups, str(self._host.s.out_dir or ""), self)
+        def _trash_dups(ids):
+            if not ids or self._op is not None or not trash.available():
+                return
+            pairs = [(x, k) for x, k in dlg.extra_pairs() if x in set(ids)]
+            lib = self.lib
+            u = lib.items_usage(ids)
+            if not studio_confirm(
+                self,
+                "移走重复作品",
+                f"把 {u['posts']} 份多余副本（{u['files']} 个文件，共 {fmt_bytes(u['bytes'])}）移到回收站？\n\n"
+                "保留的一份会自动继承被移走副本的收藏 / 标签 / 新 状态。",
+                ok_text="移入回收站",
+                cancel_text="取消",
+                danger=True,
+                default_ok=False,
+            ):
+                return
+            dlg.accept()
+            def _work(stop, report):
+                if pairs:
+                    lib.hand_over(pairs)
+                return trash.trash_posts(lib, ids, stop, report)
+            self._start_op(_work, f"正在清理 {len(ids)} 份重复副本…")
+
+        dlg.trash_requested.connect(_trash_dups)
+        dlg.exec()
+        dlg.deleteLater()
+
+    def _show_deleted_records(self) -> None:
+        if self.lib is None:
+            return
+        recs = trash.deleted_records(self.lib.folders())
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"已删除记录（更新时自动跳过：{len(recs)} 条）")
+        dlg.resize(680, 440)
+        lay = QVBoxLayout(dlg)
+        polish_studio_dialog(
+            dlg,
+            lay,
+            f"已删除记录（{len(recs)} 条）",
+            "曾移入回收站的作品会在订阅增量更新时自动跳过；清除后将允许重新下载",
+        )
+        txt = QPlainTextEdit(dlg)
+        txt.setReadOnly(True)
+        txt.setPlainText("\n".join(f"{r.get('folder', '')}  |  {r.get('name', '')}" for r in recs[:500]) or "暂无记录")
+        lay.addWidget(txt, 1)
+        row = QHBoxLayout()
+        allow_btn = QPushButton("全部允许重新下载", dlg)
+        allow_btn.setEnabled(bool(recs))
+
+        def _allow_all():
+            by_folder: dict[str, list[str]] = {}
+            for r in recs:
+                by_folder.setdefault(str(r.get("folder") or ""), []).append(str(r.get("name") or ""))
+            for folder, names in by_folder.items():
+                if folder:
+                    trash.forget_deleted(folder, names=names)
+            self._host.toast_requested.emit("已清除已删除屏蔽记录")
+            dlg.accept()
+
+        allow_btn.clicked.connect(_allow_all)
+        close_btn = QPushButton("关闭", dlg)
+        close_btn.clicked.connect(dlg.reject)
+        style_dialog_buttons(primary=(allow_btn,), pill=(close_btn,))
+        row.addStretch(1)
+        row.addWidget(allow_btn)
+        row.addWidget(close_btn)
+        lay.addLayout(row)
+        dlg.exec()
+        dlg.deleteLater()
+
+    def _export_userdata(self) -> None:
+        if self.lib is None:
+            return
+        dest, _ = QFileDialog.getSaveFileName(self, "导出收藏与标签快照", "cozone-userdata.json", "JSON (*.json)")
+        if not dest:
+            return
+        try:
+            res = userdata.export(self.lib, dest, root=str(self._host.s.out_dir or ""))
+            self._host.toast_requested.emit(f"已导出 {res.get('posts', 0)} 条收藏与标签")
+        except Exception as exc:
+            studio_alert(self, "导出失败", str(exc), level="error")
+
+    def _import_userdata(self) -> None:
+        if self.lib is None:
+            return
+        src, _ = QFileDialog.getOpenFileName(self, "导入收藏与标签快照", "", "JSON (*.json)")
+        if not src:
+            return
+        try:
+            data = userdata.load(src)
+            res = userdata.apply(self.lib, data)
+            self.refresh()
+            self._host.toast_requested.emit(f"已匹配接回 {res.get('matched', 0)} 条收藏/标签")
+        except Exception as exc:
+            studio_alert(self, "导入失败", str(exc), level="error")
+
+    def _rescan(self) -> None:
+        if self.lib is None or self._op is not None:
+            return
+        out_dir = str(self._host.s.out_dir or "")
+        skip = self._host.s.bt_skip_dirs()
+        lib = self.lib
+
+        def _work(stop, report):
+            return lib.scan(out_dir, progress_cb=lambda n, msg: report(n, 0, msg), stop=stop, skip=skip)
+
+        self._start_op(_work, "正在扫描下载目录重建索引…")
+
+    def _open_restore(self) -> None:
+        win = self.window()
+        open_library_restore(win)
+
+    # ------------------------------------------------------------------ Async Operation runner
+    def _start_op(self, fn: Callable, title: str) -> bool:
+        if self._op is not None or self._shut:
+            return False
+        w = OpWorker(fn)
+        self._op = w
+        self.op_lbl.setText(title)
+        self.op_prog.setRange(0, 0)
+        self.op_bar.show()
+        w.progress.connect(self._on_op_progress)
+        w.done.connect(self._on_op_done)
+        w.start()
+        return True
+
+    def _on_op_progress(self, cur: int, total: int, msg: str) -> None:
+        if total > 0:
+            self.op_prog.setRange(0, total)
+            self.op_prog.setValue(min(cur, total))
+        else:
+            self.op_prog.setRange(0, 0)
+        if msg:
+            self.op_lbl.setText(msg)
+
+    def _on_op_done(self, result: object, err: str) -> None:
+        w = self._op
+        self._op = None
+        if w is not None:
+            release(w)
+        self.op_bar.hide()
+        if err:
+            self._host.toast_requested.emit(f"操作失败：{err}")
+        elif isinstance(result, dict):
+            if "files" in result and "items" in result:
+                self._host.toast_requested.emit(
+                    f"索引完成：扫描 {result.get('files', 0)} 文件，新增 {result.get('items', 0)} 条，清理 {result.get('removed', 0)} 条"
+                )
+            else:
+                self._host.toast_requested.emit("操作已完成")
+        self.refresh()
+
+    def _cancel_op(self) -> None:
+        if self._op is not None:
+            self._op.cancel()
+
+    def shutdown(self) -> None:
+        self._shut = True
+        self._fading_keys.clear()
+        try:
+            self.stop_lightbox_playback()
+        except Exception:
+            pass
+        try:
+            self._playback_store.close()
+        except Exception:
+            pass
+        clk = getattr(self, "_thumb_fade_clock", None)
+        if clk is not None:
+            try:
+                clk.close()
+            except Exception:
+                pass
+            self._thumb_fade_clock = None
+        self._search_timer.stop()
+        if self._viewer is not None:
+            try:
+                self._viewer.close()
+            except Exception:
+                pass
+            self._viewer = None
+        if self._organize_dlg is not None:
+            try:
+                self._organize_dlg.close()
+            except Exception:
+                pass
+            self._organize_dlg = None
+        if self._op is not None:
+            try:
+                self._op.cancel()
+                release(self._op)
+            except Exception:
+                pass
+            self._op = None
+        try:
+            self._thumbs.shutdown(wait_ms=400)
+        except Exception:
+            pass

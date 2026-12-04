@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "status": "completed_failed_not_release_gate",
+  "selected": 205,
+  "passed": 193,
+  "failed": 11,
+  "skipped": 1,
+  "failures": [
+    "tests/test_v014_e2e_bt.py::test_t1_a_pasted_magnet_from_the_notice_to_its_folder",
+    "tests/test_v014_e2e_bt.py::test_t2_a_dropped_hybrid_torrent_asks_for_its_files_first",
+    "tests/test_v014_e2e_upgrade.py::test_u2_rollback_to_v013_keeps_the_old_data_and_pins_what_it_does_with_v014s",
+    "tests/test_v016_e2e_bulk.py::test_m1_a_mixed_batch_keeps_every_platform_within_its_cap_and_a_stuck_one_holds_up_nobody",
+    "tests/test_v016_e2e_bulk.py::test_m2_pausing_instagram_from_the_chip_menu_starts_no_instagram_worker",
+    "tests/test_v016_e2e_bulk.py::test_m3_delete_asks_with_counts_undo_restores_and_bulk_rows_wait_held",
+    "tests/test_v016_e2e_bulk.py::test_m4_a_restart_holds_the_batch_with_a_notice_and_instagram_waits_out_its_cooldown",
+    "tests/test_v016_e2e_upgrade.py::test_u1_upgrade_from_real_v015_data",
+    "tests/test_v016_e2e_upgrade.py::test_u2_rollback_to_v015_keeps_the_old_data_and_pins_what_it_does_with_v016s",
+    "tests/test_v016_e2e_upgrade.py::test_u3_forward_again_downloads_nothing_twice_and_takes_over_what_v015_wrote",
+    "tests/test_v016_e2e_upgrade.py::test_u3_a_batch_paused_by_hand_in_v015_stays_paused"
+  ],
+  "source_files": 591,
+  "head": "3e16934af51cece07e9d6d71301c52e068de73e2",
+  "source_changed": [],
+  "dependencies_changed": false,
+  "seconds": 635.2960000000021,
+  "all_nodes_finished": true,
+  "unconfigure": true,
+  "empty_trace": true,
+  "original_150_220ms_node_passed": true,
+  "all_38_pixel_nodes_passed": true,
+  "raw_event_sha256": "407d1c486c1f0f6779bf48bbe51c37e5af377594eea014f6736b818b8a800879"
+}

@@ -1,0 +1,224 @@
+{
+  "status": "main_explicit_EOL_alignment_and_content_identical_index_renormalization_verified",
+  "at": "2026-11-13T16:34:33.038240+00:00",
+  "head": "402c64d94e411419b6a2ffbda641c2f11fdef45c",
+  "candidate": "6335204efcae60a8412e4e8e4fe116fa78f976e8",
+  "source_files": 733,
+  "actual_map_sha256": "86406a2ed33322227209a9c618f1875c355f4b7b7a9b022958b5df0bdf8540e3",
+  "candidate_map_sha256": "86406a2ed33322227209a9c618f1875c355f4b7b7a9b022958b5df0bdf8540e3",
+  "paths": [
+    {
+      "path": "examples/public_engine_kit/fixtures/one_pixel.png.b64",
+      "original_F4_raw_sha256": "1e626c8a04002cd5ac1e4ca80deb79da565407b2ccaf6ceff031dde995abac14",
+      "normalized_main_and_candidate_sha256": "9ee1b8c824556600d28c8a581223679c5dac7b5171f618aecb3b64e194a17df0"
+    },
+    {
+      "path": "requirements.txt",
+      "original_F4_raw_sha256": "3277b0f6ed4569340a10ccc29f51709d51d5fb55a76e76c82c0a213b5f7bdf12",
+      "normalized_main_and_candidate_sha256": "c7931ce87c5d20ab918aa344cefd5f7a0eeb2bee541df4c6d7b246729dbc6c52"
+    },
+    {
+      "path": "tests/fixtures/bilibili/card.json",
+      "original_F4_raw_sha256": "c239c75f7b58140bcd04e156e76486a2c3691cf3b31b436fe0dd4d664b4048e5",
+      "normalized_main_and_candidate_sha256": "c2e36872a02f952ad3e80f68f99ecb14dc69c904d514f52717c387cbc989d50c"
+    },
+    {
+      "path": "tests/fixtures/bilibili/gen_web_ticket.json",
+      "original_F4_raw_sha256": "77baab71c66a6b37328b3db9af28c9db062e19be5ef87eaf0eba5f9bf2c04ff4",
+      "normalized_main_and_candidate_sha256": "28b8d7be70fc326876dc16234e7decf25ca9880a931f7d439bb93c0048edf529"
+    },
+    {
+      "path": "tests/fixtures/bilibili/medialist_page1.json",
+      "original_F4_raw_sha256": "303d038d8adda1ddcaba822d591d56a964cfb59afe40754d2d5a497350566e6b",
+      "normalized_main_and_candidate_sha256": "f4d2c6be7f13ee296c53223ac15a58a78cac8e8ddca3725012a59d7cfe9af717"
+    },
+    {
+      "path": "tests/fixtures/bilibili/opus_detail.json",
+      "original_F4_raw_sha256": "21cb030970cb953d2bfd4d5ed597be251a9812fd8f96956f87d8f6f04769ded6",
+      "normalized_main_and_candidate_sha256": "60b5ecf5f2d7562547e13758b1cde9f09e735b279fda34ce546ca489edb1b5ef"
+    },
+    {
+      "path": "tests/fixtures/bilibili/opus_feed_page1.json",
+      "original_F4_raw_sha256": "0a6155803428ce838caa267b3137ce85da707ff8f68a2454b44c071d3bb31169",
+      "normalized_main_and_candidate_sha256": "67301e4207487b467ac438cbbeddd110d89787a4516a94c6789ba126e96cd430"
+    },
+    {
+      "path": "tests/fixtures/bilibili/opus_page_state.json",
+      "original_F4_raw_sha256": "bee9089d55fc86b9c10a91bbe95398db0f96079efb77dca4d1ec21c23c675e11",
+      "normalized_main_and_candidate_sha256": "3c393d8cf1a2012805c54e21cef3997b7090bdd4ee1eef90971bfef0379bb148"
+    },
+    {
+      "path": "tests/fixtures/bilibili/space_archives_page1.json",
+      "original_F4_raw_sha256": "80de4d0eca4c9ee3e2b3a10bf39e1f25a6498645919dd6f9081684f8622458c0",
+      "normalized_main_and_candidate_sha256": "edf31b95a69ebd4d472127c9ca032e1b6320fc55b046368bf752f60080199dac"
+    },
+    {
+      "path": "tests/fixtures/bilibili/view.json",
+      "original_F4_raw_sha256": "f6a6e933e792251fe973cf02e2d2e4392eb91ccb8def2077d54a10d494f729e1",
+      "normalized_main_and_candidate_sha256": "d8c697caf76e7111644a80eddaeff610970609c1ef13666e7c568b68297921a6"
+    },
+    {
+      "path": "tests/fixtures/bilibili/ytdlp_formats.json",
+      "original_F4_raw_sha256": "04abda612ec9e16ebcc7c96ca41071bc0aea26b61f56f9f360e96c8ce8176a1d",
+      "normalized_main_and_candidate_sha256": "cffdd4fbc22a93abc5c5a6a66460d99f558efffc7c4ccb209623ebdc52028787"
+    },
+    {
+      "path": "tests/fixtures/douyin/aweme_detail.json",
+      "original_F4_raw_sha256": "fec9b110236eb15ea0cdbdd4ce538624e30e075261487c6a82516afa0e7184f0",
+      "normalized_main_and_candidate_sha256": "03e93afddaa14877ceb32727c9e48bfbd366ea4e5ec04a8236bc2023bdd589fe"
+    },
+    {
+      "path": "tests/fixtures/douyin/video_gears.json",
+      "original_F4_raw_sha256": "e615b403c12bb9122e8a548931872c5fc06341c1de7942e4ad9dee94b9bd3fa6",
+      "normalized_main_and_candidate_sha256": "357ac414df73b3f9531b670475dd494617e31ffd4d7418dbb2b48af3da9d583c"
+    },
+    {
+      "path": "tests/fixtures/instagram/dash_ladder.json",
+      "original_F4_raw_sha256": "c1c037f9d9467cd5d521d58d2819d46f210ee3150d7938c320fad1e7c75ef46c",
+      "normalized_main_and_candidate_sha256": "512baffbc7fecfdb590dafb91884099556fd997b54090c28f3f3bf3468e15900"
+    },
+    {
+      "path": "tests/fixtures/instagram/post.json",
+      "original_F4_raw_sha256": "d45e0448ef1a30da032c6b361f5c288ff9da002b02f1b589f7c9da7a1f92db8f",
+      "normalized_main_and_candidate_sha256": "d412bd11a4acb91f2e5b8c987a3458b3a2882db54536007d3768afb531a09467"
+    },
+    {
+      "path": "tests/fixtures/instagram/profile_page_markers.json",
+      "original_F4_raw_sha256": "112409fc0cbea9097bf45d2dbf28472ac5209db7b85232553d88174416ba6fe3",
+      "normalized_main_and_candidate_sha256": "99ae67fab276f3844854511ea0acdb7c22492d25126c741a037f76af55806ef0"
+    },
+    {
+      "path": "tests/fixtures/instagram/timeline_page1.json",
+      "original_F4_raw_sha256": "151b55ad7ad430f526f425c13881faed31e02e69c2d07bf1bd2f5a3aaad9273d",
+      "normalized_main_and_candidate_sha256": "dbf10a0d5db95c284e8b8ddd8c8d2c22095375f61c42b83ed684fc257bdbc6af"
+    },
+    {
+      "path": "tests/fixtures/instagram/user_info.json",
+      "original_F4_raw_sha256": "20caacd6f42e423bd03850b06803060453784314b21611cf869e112f00949d90",
+      "normalized_main_and_candidate_sha256": "8ad71d7e618ffbb74e129743bd0c089def46f0e75d2f6babfcc788aa531668ee"
+    },
+    {
+      "path": "tests/fixtures/soak2/appdata/OmniGrab/subscriptions.json",
+      "original_F4_raw_sha256": "c9504c1d8ac20ca6384ca85e68cb6eb19b27bde18ca5779f4e0ca7d67d0da392",
+      "normalized_main_and_candidate_sha256": "1689022c52fd25a784c2c3a000a53e9432357842bba5d978a772ffd8836b2d51"
+    },
+    {
+      "path": "tests/fixtures/threads/post.json",
+      "original_F4_raw_sha256": "18e4be49f9a22afd375f3ad98fd990b2ac28e633aeb5e7011d4674c0a79f410a",
+      "normalized_main_and_candidate_sha256": "05fc49599a3e97d20a9c4e7195500218a7a40dd98b05a0aadf5b2735bc8146bb"
+    },
+    {
+      "path": "tests/fixtures/threads/profile_page.json",
+      "original_F4_raw_sha256": "ba9fc69e8a294e534b02f821c5ae19b4fd190bed408e656dc0f5cfccc74904dd",
+      "normalized_main_and_candidate_sha256": "f2997452b806855e61e99ecfd9ed4656f1acf3b46a0a322c3f24a6609105a7fd"
+    },
+    {
+      "path": "tests/fixtures/threads/profile_page2.json",
+      "original_F4_raw_sha256": "e0503c650f64a0b2d0b0c9403fb438a2c1c6b8975edb1754d52bb0c8d73f022c",
+      "normalized_main_and_candidate_sha256": "2f5d0d4370a315e08385ae22c34bdda218b58c6c78b275a2476e7af781048c43"
+    },
+    {
+      "path": "tests/fixtures/tiktok/gdl_messages.json",
+      "original_F4_raw_sha256": "db2adb150fc12fecc45bb657140591ea316a17a8c8d283fd6663fa37d4caab5b",
+      "normalized_main_and_candidate_sha256": "d6bddf5d6618dcd004d6521992f1fd47c9dc2e1a3c6e8805b69ae48ef42f6aeb"
+    },
+    {
+      "path": "tests/fixtures/tiktok/oembed_item.json",
+      "original_F4_raw_sha256": "5dd6f8e435459697fb4bf067abdb0882503cded42260a34d81fa7f7cae5dbe8d",
+      "normalized_main_and_candidate_sha256": "558efb0649a83b5bef03cb1d4f91ad2d1b542f654e701e66e8b949f967c99879"
+    },
+    {
+      "path": "tests/fixtures/v018/registry-help.json",
+      "original_F4_raw_sha256": "899a9ef9064370f7ec3a8d5accae381090708100f1568f398d45bec95986ddba",
+      "normalized_main_and_candidate_sha256": "051e9c2a40f778f6101d0730d417ad128aacff9c22cb1ef4091d3f1681af0553"
+    },
+    {
+      "path": "tests/fixtures/weibo/imagewall_page1.json",
+      "original_F4_raw_sha256": "054e4e790128065f6937021752168e2210ee5a561a7032d1a6654aa189ccc967",
+      "normalized_main_and_candidate_sha256": "874e57ee368f4956b3d5df88c43ea8d73311ecd74191dc813f4a096fb8df49d3"
+    },
+    {
+      "path": "tests/fixtures/weibo/profile_info.json",
+      "original_F4_raw_sha256": "46dacbed46f92c0effb7980819408aeb8a97865dee60a30c131f126298e8bd53",
+      "normalized_main_and_candidate_sha256": "cf70110ac40e055536ea5fd1cd0e4f359f919335afc22ce207b293389643d96d"
+    },
+    {
+      "path": "tests/fixtures/weibo/status_show.json",
+      "original_F4_raw_sha256": "ef6748aee0157d05938e2c4a68ae9663e090a8aee6cb84e858b3ed5e29f305f8",
+      "normalized_main_and_candidate_sha256": "bb704534770000076fbc0384d9d7e57cbfdff1c548da28dd59b27019152827bd"
+    },
+    {
+      "path": "tests/fixtures/weibo/waterfall_page1.json",
+      "original_F4_raw_sha256": "08ef772314abab260298871152700669a38bbb22c991a6165c3666aa823cf3eb",
+      "normalized_main_and_candidate_sha256": "ca1765db1ea0a1e63b15abd11f1e0d08c2c7c72b60f7bf134d2c7b67019eb1ef"
+    },
+    {
+      "path": "tests/fixtures/x/fxtwitter_status.json",
+      "original_F4_raw_sha256": "b9bbae876e9c9d214eab065e3d36831869fdb0ccc9abc1c2db102330eae1e76d",
+      "normalized_main_and_candidate_sha256": "801953ba336f22ceef50c90d235b6b9c9699fd0ea5f4d6a19dc8b56c9fc88cd3"
+    },
+    {
+      "path": "tests/fixtures/x/gdl_messages.json",
+      "original_F4_raw_sha256": "52b769a3093fef1fccc5e9999e82f945bae4b4e33cc7218724cf3786f3b7e698",
+      "normalized_main_and_candidate_sha256": "cc717a1e23b9f80d8bf2c4e618e9e3b3da8c071a121e7449983d8e64e9cc4ceb"
+    },
+    {
+      "path": "tests/fixtures/x/syndication_tweet.json",
+      "original_F4_raw_sha256": "23663e4aecf0e63df4d6df2cc25227cf281ce04bf65ffe3c4afd0790375dff17",
+      "normalized_main_and_candidate_sha256": "d601ee12a406cf568c80f2a69885547ec6c468d3e6bc6d2d018eef084b7edc68"
+    },
+    {
+      "path": "tests/fixtures/x/video_variants.json",
+      "original_F4_raw_sha256": "beb646bca7cb10b04148d95f634f526121bffc269c7c3243210d8bfa828b343c",
+      "normalized_main_and_candidate_sha256": "28a99c19fb7c65d30e88131d3657c8141c7a50edf757e352e89a998094ebc4e0"
+    },
+    {
+      "path": "tests/fixtures/x/vxtwitter_status.json",
+      "original_F4_raw_sha256": "0e732d129fe9a9fa81003408e00c93b47b2734f3120419b0048f4b7e5bd9a469",
+      "normalized_main_and_candidate_sha256": "df4dcd0035b74b4c9b5e7a8e48f5d93642996960e19dc2b313b0b4a4399ed099"
+    },
+    {
+      "path": "tests/fixtures/xiaohongshu/h5_note_images.json",
+      "original_F4_raw_sha256": "3ccf0894d4921b1cb8d9584c87b367f4a6f2acb42b6ce377333ef46932b4b886",
+      "normalized_main_and_candidate_sha256": "1539055d7addf181c7962cc9bbf538b782712e4f14ff4e458b673ac4fce0b109"
+    },
+    {
+      "path": "tests/fixtures/xiaohongshu/h5_note_live.json",
+      "original_F4_raw_sha256": "0aac190d3168458e2ff632b9ad33963516ad8c154effc6f7f714c8f68d064f30",
+      "normalized_main_and_candidate_sha256": "7fceb3c5d47303f5c14417e4c82deac6035d6ab6b9ed6bd663f1ffbbdb622d6b"
+    },
+    {
+      "path": "tests/fixtures/xiaohongshu/h5_note_video.json",
+      "original_F4_raw_sha256": "a44f720c7a7a8bcda24b2e353895826d3c0f7d5df2eb1da0a91e5bf061f74018",
+      "normalized_main_and_candidate_sha256": "6101f9e9369322af5a8475898fe793bf56f0c70a15e4b418e2c09b7cf9df8697"
+    },
+    {
+      "path": "tests/fixtures/xiaohongshu/web_note_video.json",
+      "original_F4_raw_sha256": "4766278f828db8548bb854fbcad0be873724ad93f606be74a2e1250b3d9bd708",
+      "normalized_main_and_candidate_sha256": "e0202908003774d73ace2b98e092d83877d9fd63f90e5c626fed152c84405575"
+    },
+    {
+      "path": "tests/fixtures/xiaohongshu/web_profile_masked.json",
+      "original_F4_raw_sha256": "2dbd14f1be2851eb633d81800fb5048ad3aa2912211628a56914919c5fa8b762",
+      "normalized_main_and_candidate_sha256": "a59235c5b2047c9916753f236c611134a0cfe1ad2174fe32a39cb39eed7b888b"
+    },
+    {
+      "path": "tests/test_v016_g4_subs.py",
+      "original_F4_raw_sha256": "2eed66ab73b1824a3bdbfd83c5adfff45881f8d78b49b851ef9778f0c5cfe1ae",
+      "normalized_main_and_candidate_sha256": "4356dddbdd862f3b198e2f817c06a11bb4968d375046a6871b35fa7b2fc078d2"
+    },
+    {
+      "path": "tests/test_v018_g4_controls.py",
+      "original_F4_raw_sha256": "c327d67de66ea491592589d34c8a9de082d2b3f4f4321b94f0088eaf22567d00",
+      "normalized_main_and_candidate_sha256": "6314c4ea531c234b07a6b230a36e4100167b4ea682f30d21fe429055394f00e0"
+    },
+    {
+      "path": "tests/test_v018_input_whitespace_cost.py",
+      "original_F4_raw_sha256": "04dfc95e47f1aa50fdcc25ce690812f3ec6193f5540acd1e47709a9ac15155cd",
+      "normalized_main_and_candidate_sha256": "f5f795ac3c1a758ee5b8db27c448496784c67f1d39a8912ef83d55ab16ea12ab"
+    }
+  ],
+  "original_alignment_issue": "42 genuine CRLF/mixedEOL->LF paths matched candidate but gitstatus initially M while gitdiff empty; checkout-index did not clear status; attempted restore did not mutate files and rejected incomplete mixedEOL reconstruction",
+  "resolution": "git add --renormalize of only guarded42paths; zero staged content changes; all733 file hashes unchanged by this index operation and finalstatus clean",
+  "not_accepted_validation": "633F has12callfailures+2watchdogworkercrashes, so no full gate acceptance; future repairs must get actual full new collection/F/T."
+}

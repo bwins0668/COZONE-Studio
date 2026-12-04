@@ -1,0 +1,106 @@
+{
+  "status": "delivered_offline_functional_release_with_disclosed_limits",
+  "source_commit": "842d793768d9ca88fc64f877dfd4dd62a21079bd",
+  "source_tag": "v0.20.0",
+  "tag_object": "3ee0bfc5197b7aa9876d3b0240c53bc95e4f3c7e",
+  "validated_head": "b99c3a11db723a64df09d7204d7b15f7930afd13",
+  "validated_files": 614,
+  "dependencies": 17,
+  "source_only_difference": "12 documentation/evidence files between validation HEAD and release source; all 614 validated files mapped independently.",
+  "source_map_sha256": "83ccb6a39a68a763a785062faf02aad3be2209b04bb26d078255d546da5fc475",
+  "source_suite": {
+    "total": 6810,
+    "passed": 6741,
+    "skipped": 63,
+    "known_xfailed": 6
+  },
+  "frozen_smoke": {
+    "collected": 17,
+    "passed": 16,
+    "network_skipped": 1
+  },
+  "helper_cases": 10,
+  "build_seconds": [
+    57.73399999999674,
+    42.20299999999406
+  ],
+  "exe_sha256": {
+    "full": "2228c542d9e57865cf6a76f7b616e1544328dc53e2d26a1e804da3ab97d61256",
+    "lite": "7857d238089aa8a9f20538de6c4707e84ad63963f105c045e7ce0e6f86d635ec"
+  },
+  "zip_checks": {
+    "full": {
+      "status": "all_zip_files_match_built_and_current_tree",
+      "files": 173,
+      "uncompressed_bytes": 570208530,
+      "archive": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-build-842d793-a\\release\\OmniGrab-win64-v0.20.0.zip",
+        "bytes": 239789309,
+        "sha256": "36d6ad427e969fb091e52a717931a054a84df249c042da66f5483d8efba71b8a"
+      }
+    },
+    "lite": {
+      "status": "all_zip_files_match_built_and_current_tree",
+      "files": 139,
+      "uncompressed_bytes": 306290366,
+      "archive": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-build-842d793-a\\release\\OmniGrab-win64-lite-v0.20.0.zip",
+        "bytes": 130032926,
+        "sha256": "ec32b1c5d4fb80d0226457ffaaa9c1b731f608ac1a4a2f10a4ee2ca7ae635ae8"
+      }
+    }
+  },
+  "preflight": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-release-preflight-842d793.json",
+    "sha256": "2569b0c2fc75c1c0c7482c89fd3c683bfbc9eb77af2819a3282ecaf69ea06f03"
+  },
+  "checker_sha256": "ed8f1b1f79f765808470a1c85367fb9ba7c383a1669ff4314b1d6bb61b251715",
+  "delivery": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.20.0-delivery-20261113",
+  "release_manifest_sha256": "7502e0399c3e2f8c6b72fcb58e158972861fd4a4ba0e43b16c8a146446eadc0a",
+  "installed": false,
+  "pushed": false,
+  "all_original_performance_passed": false,
+  "evidence": {
+    "source_gates": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-complete-frozen-b99c3a1.json",
+      "bytes": 41436,
+      "sha256": "44b04cdabe16014e9f0a8abd998825efb3e316148c46de77ae45632f8d0110ff"
+    },
+    "source_archive": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-clean-source-independent-842d793.json",
+      "bytes": 10902,
+      "sha256": "0dbe51e1b40dac2da1229ca334e8f00c6cf3955820c14f20d9c7cc0f10d4c0f6"
+    },
+    "build": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-build-842d793-a\\launcher-evidence\\result.json",
+      "bytes": 64951,
+      "sha256": "92fade910f559918cace25bd46df9ace247da2b9a8cec31cde3271caf374026e"
+    },
+    "native_gui": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-native-gui-842d793-a\\result.json",
+      "bytes": 27208,
+      "sha256": "03f5fa684ae8eddf6ef69f26131e34db208a11cf70ae1ff75729dc57c57b17a5"
+    },
+    "frozen_smoke": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-frozen-smoke-842d793-a\\result.json",
+      "bytes": 7380,
+      "sha256": "502e35955797c9917938149efe545613845b8155c9e6988acb10682231b9a05f"
+    },
+    "helper": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-frozen-helper-842d793-a\\result.json",
+      "bytes": 31786,
+      "sha256": "deeccfdebb96fa9f1d1ce47aec62173b5efe8bf120f013de78da218c72ac963c"
+    }
+  },
+  "limits": [
+    "Offline fixtures and loopback do not establish real-platform or real-account availability.",
+    "Six exact pre-existing model xfails remain; 63 source-suite skips preserve their original rules.",
+    "Original HTTP four-chunk 90 MiB/s, BT 114 MiB/s and first-row 1ms limits remain unresolved; v0.20 does not claim a new throughput or 100-cycle soak pass.",
+    "GUI smoke uses offscreen QPA; native Windows interaction, screen readers and real-account Run changes were not tested.",
+    "Helper EXE checks protocol and profile file manifests, not packet-level native-network observations.",
+    "A file unreadable before a receipt batch is created has only the current-run failure result; restart recovery is not promised.",
+    "Hidden-window global key filters are detached in this release; source-suite completion does not establish complete native Qt lifecycle or performance."
+  ],
+  "root_review_scope": "Source gates, archive, products and ZIP audits executed by root. No fresh independent-agent sign-off: agents are quota-limited.",
+  "preparation_correction": "Only the prepared preflight filename suffix was corrected from old 2eed to 842d793 before any checker execution; original preparation receipt retained plus v2 hash receipt."
+}

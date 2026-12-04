@@ -1,0 +1,69 @@
+{
+  "at": "2026-11-13T14:34:00.125751+00:00",
+  "actual_source_head": "f088fbd58b81c9dacd013772059482224b4166da",
+  "files": [
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-frozen-f088fbd.json",
+      "archived_relative": "docs/progress/evidence/v024-complete-source-gates.json",
+      "original_sha256": "bc1daa16d5fb26b1e0bedea16310be9ffdfa6ccbaf257039ac7775e620d2ae2e",
+      "archived_sha256": "bc1daa16d5fb26b1e0bedea16310be9ffdfa6ccbaf257039ac7775e620d2ae2e",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-joint-independent-f088fbd.json",
+      "archived_relative": "docs/progress/evidence/v024-joint-independent.json",
+      "original_sha256": "c06564a46465e90aa56425fc1766f08f6c0c9e5086c7224533646bd26b6a8c09",
+      "archived_sha256": "c06564a46465e90aa56425fc1766f08f6c0c9e5086c7224533646bd26b6a8c09",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final3\\verified.json",
+      "archived_relative": "docs/progress/evidence/v024-collection-summary.json",
+      "original_sha256": "8e7f814f2a513f9d5891c1ca8fd8fff9830dc7768f2f6a24f65ca6170f005086",
+      "archived_sha256": "8e7f814f2a513f9d5891c1ca8fd8fff9830dc7768f2f6a24f65ca6170f005086",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-independent-final3.json",
+      "archived_relative": "docs/progress/evidence/v024-collection-independent-final3.json",
+      "original_sha256": "1c958b87de092522db99f40f2e0c069848c67942c64e12c132fc9a0ae181badc",
+      "archived_sha256": "1c958b87de092522db99f40f2e0c069848c67942c64e12c132fc9a0ae181badc",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-functional-independent-final3-f088fbd.json",
+      "archived_relative": "docs/progress/evidence/v024-functional-independent-final3-f088fbd.json",
+      "original_sha256": "11be3119ab750e4dabad03a1b375885bd7090f542aa0ff391e67ca8b515d7d03",
+      "archived_sha256": "11be3119ab750e4dabad03a1b375885bd7090f542aa0ff391e67ca8b515d7d03",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-digest-perf-implementation-report.json",
+      "archived_relative": "docs/progress/evidence/v024-kernel-digest-perf-implementation-report.json",
+      "original_sha256": "5ff902cc184c9ed7bac8e4edf1749b5cc8643a565a5dbe2f1a26badbb9d2a054",
+      "archived_sha256": "ac10231e53c7313bce091ff1fdf6662dfac58bd6f74ad9ca68d20a89f436c112",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-perf-root-independent.json",
+      "archived_relative": "docs/progress/evidence/v024-kernel-perf-root-independent.json",
+      "original_sha256": "7f538331c64fc8d35bcbbc3bc6aa03ab7140b91dfef3bda454d46c955e583a1b",
+      "archived_sha256": "7f538331c64fc8d35bcbbc3bc6aa03ab7140b91dfef3bda454d46c955e583a1b",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-release-tools-v3.static-preparation.json",
+      "archived_relative": "docs/progress/evidence/v024-release-tools-v3.static-preparation.json",
+      "original_sha256": "de12cc4b3edc3735f2b5ffea996579d9e56a92aac15e7ade8b7de2edadab128a",
+      "archived_sha256": "de12cc4b3edc3735f2b5ffea996579d9e56a92aac15e7ade8b7de2edadab128a",
+      "transformation": "CRLF_to_LF_only"
+    },
+    {
+      "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-checkpoint-independent-v3.json",
+      "archived_relative": "docs/progress/evidence/v024-v025-checkpoint-independent-v3.json",
+      "original_sha256": "2a8a894e00f6f4528da0f9b50c8902817f80accec009c7c7703a54bf20473970",
+      "archived_sha256": "2a8a894e00f6f4528da0f9b50c8902817f80accec009c7c7703a54bf20473970",
+      "transformation": "CRLF_to_LF_only"
+    }
+  ]
+}

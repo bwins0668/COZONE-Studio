@@ -1,0 +1,303 @@
+{
+  "schema": 1,
+  "status": "independent_exact_optional_settings_projection_and_actual52_verified",
+  "at_utc": "2026-11-13T16:39:31.001325+00:00",
+  "commit": "9d907c5bf5b88a98c51ba7d32de92b3ace29511a",
+  "changed_paths": [
+    "tests/test_v025_legacy_settings_projection.py",
+    "tests/tools/v019_settings_rules.py",
+    "tests/tools/v025_settings_rules.py"
+  ],
+  "author_report": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-9d907c5-report.json",
+    "bytes": 8745,
+    "sha256": "045858ee5d36441852bd9ad1e51706308e6a954ab0b6eff8c4e34df420260e82"
+  },
+  "old_test_oracle_whole_AST": {
+    "tests/test_v018_pins.py": {
+      "base_blob_SHA": "866cbad7b6d67d5c55819849569f956c437393ffb2cc57db166913777de549ee",
+      "actual": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-402c64d\\tests\\test_v018_pins.py",
+        "bytes": 23106,
+        "sha256": "866cbad7b6d67d5c55819849569f956c437393ffb2cc57db166913777de549ee"
+      },
+      "all_AST_equal": true
+    },
+    "tests/test_v016_pins.py": {
+      "base_blob_SHA": "db36498606ea6ae5a11e6a959639929009b5b4294d28f30243057ed62fcf7ee4",
+      "actual": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-402c64d\\tests\\test_v016_pins.py",
+        "bytes": 42104,
+        "sha256": "db36498606ea6ae5a11e6a959639929009b5b4294d28f30243057ed62fcf7ee4"
+      },
+      "all_AST_equal": true
+    },
+    "tests/test_v019_settings_format.py": {
+      "base_blob_SHA": "0afbc9592c6cf5417b5770933c796b4468a79195d6ab8c3988ad659f4984ac8c",
+      "actual": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-402c64d\\tests\\test_v019_settings_format.py",
+        "bytes": 3298,
+        "sha256": "0afbc9592c6cf5417b5770933c796b4468a79195d6ab8c3988ad659f4984ac8c"
+      },
+      "all_AST_equal": true
+    },
+    "tests/test_contracts_v018_formats.py": {
+      "base_blob_SHA": "d39f4c700f98377b0dff23da06585cd153f86dabc0c7d5351f9eb90b77d23010",
+      "actual": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-402c64d\\tests\\test_contracts_v018_formats.py",
+        "bytes": 23478,
+        "sha256": "d39f4c700f98377b0dff23da06585cd153f86dabc0c7d5351f9eb90b77d23010"
+      },
+      "all_AST_equal": true
+    },
+    "tests/test_contracts_v017_formats.py": {
+      "base_blob_SHA": "c2577aba3ce8a1642b9f17fd92344cd80184b82e40728cd54cea929c2b8955db",
+      "actual": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-402c64d\\tests\\test_contracts_v017_formats.py",
+        "bytes": 21521,
+        "sha256": "c2577aba3ce8a1642b9f17fd92344cd80184b82e40728cd54cea929c2b8955db"
+      },
+      "all_AST_equal": true
+    }
+  },
+  "v019_inverse_only_import_and_two_composition_calls_AST_equal": true,
+  "pure_isolated_declaration_checks": [
+    {
+      "kind": "old_or_all_three_default_document",
+      "accepted": true
+    },
+    {
+      "kind": "old_or_all_three_default_document",
+      "accepted": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "global_download_kb",
+      "value_repr": "True",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "global_download_kb",
+      "value_repr": "False",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "global_download_kb",
+      "value_repr": "1",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "global_download_kb",
+      "value_repr": "-1",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "global_download_kb",
+      "value_repr": "0.0",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "global_download_kb",
+      "value_repr": "None",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "global_download_kb",
+      "value_repr": "'0'",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "fair_platform_start",
+      "value_repr": "0",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "fair_platform_start",
+      "value_repr": "1",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "fair_platform_start",
+      "value_repr": "True",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "fair_platform_start",
+      "value_repr": "None",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "fair_platform_start",
+      "value_repr": "'false'",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "yield_long_waits",
+      "value_repr": "0",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "yield_long_waits",
+      "value_repr": "1",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "yield_long_waits",
+      "value_repr": "True",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "yield_long_waits",
+      "value_repr": "None",
+      "rejected": true
+    },
+    {
+      "kind": "exact_type_or_nondeclared_default",
+      "field": "yield_long_waits",
+      "value_repr": "'false'",
+      "rejected": true
+    },
+    {
+      "kind": "partial_block",
+      "field": "global_download_kb",
+      "rejected": true
+    },
+    {
+      "kind": "partial_block",
+      "field": "fair_platform_start",
+      "rejected": true
+    },
+    {
+      "kind": "partial_block",
+      "field": "yield_long_waits",
+      "rejected": true
+    },
+    {
+      "kind": "unrelated_change_remains_visible",
+      "field": "out_dir",
+      "retained": true
+    },
+    {
+      "kind": "unrelated_change_remains_visible",
+      "field": "restore_tasks",
+      "retained": true
+    },
+    {
+      "kind": "unrelated_change_remains_visible",
+      "field": "unknown_extra",
+      "retained": true
+    }
+  ],
+  "original_52_nodes": [
+    "tests/test_v018_pins.py::test_settings_roundtrip_only_appends_new_platform_table_keys",
+    "tests/test_v016_pins.py::test_registry_lists_and_old_setting_defaults_are_v015s",
+    "tests/test_v016_pins.py::test_settings_both_ways",
+    "tests/test_v019_settings_format.py::test_complete_settings_write_and_both_readers_have_only_the_declared_help_addition",
+    "tests/test_v019_settings_format.py::test_help_declaration_rejects_every_unrelated_or_wrong_difference[missing]",
+    "tests/test_v019_settings_format.py::test_help_declaration_rejects_every_unrelated_or_wrong_difference[wrong_default]",
+    "tests/test_v019_settings_format.py::test_help_declaration_rejects_every_unrelated_or_wrong_difference[wrong_type]",
+    "tests/test_v019_settings_format.py::test_help_declaration_rejects_every_unrelated_or_wrong_difference[unknown_key]",
+    "tests/test_v019_settings_format.py::test_help_declaration_rejects_every_unrelated_or_wrong_difference[old_value]",
+    "tests/test_v019_settings_format.py::test_help_declaration_rejects_every_unrelated_or_wrong_difference[old_type]",
+    "tests/test_v019_settings_format.py::test_help_declaration_rejects_every_unrelated_or_wrong_difference[runtime_key]",
+    "tests/test_v019_settings_format.py::test_field_projection_requires_exact_append_and_never_filters_an_unknown_field",
+    "tests/test_v019_settings_format.py::test_reader_comparison_rejects_bool_integer_drift_that_plain_equality_hides",
+    "tests/test_contracts_v018_formats.py::test_settings_json_gains_no_key_this_round_either",
+    "tests/test_contracts_v018_formats.py::test_only_unconfirmed_default_recovery_adds_the_explicit_safety_marker",
+    "tests/test_contracts_v017_formats.py::test_settings_json_gains_no_key_this_round",
+    "tests/test_v025_legacy_settings_projection.py::test_actual_settings_only_declares_three_disabled_optional_defaults",
+    "tests/test_v025_legacy_settings_projection.py::test_projection_refuses_nondeclared_value_or_bool_integer_drift[global_download_kb-True]",
+    "tests/test_v025_legacy_settings_projection.py::test_projection_refuses_nondeclared_value_or_bool_integer_drift[global_download_kb-False]",
+    "tests/test_v025_legacy_settings_projection.py::test_projection_refuses_nondeclared_value_or_bool_integer_drift[global_download_kb-1]",
+    "tests/test_v025_legacy_settings_projection.py::test_projection_refuses_nondeclared_value_or_bool_integer_drift[global_download_kb--1]",
+    "tests/test_v025_legacy_settings_projection.py::test_projection_refuses_nondeclared_value_or_bool_integer_drift[global_download_kb-0.0]",
+    "tests/test_v025_legacy_settings_projection.py::test_projection_refuses_nondeclared_value_or_bool_integer_drift[fair_platform_start-0]",
+    "tests/test_v025_legacy_settings_projection.py::test_projection_refuses_nondeclared_value_or_bool_integer_drift[fair_platform_start-True]",
+    "tests/test_v025_legacy_settings_projection.py::test_projection_refuses_nondeclared_value_or_bool_integer_drift[yield_long_waits-0]",
+    "tests/test_v025_legacy_settings_projection.py::test_projection_refuses_nondeclared_value_or_bool_integer_drift[yield_long_waits-True]",
+    "tests/test_v025_legacy_settings_projection.py::test_projection_refuses_partial_new_declaration[global_download_kb]",
+    "tests/test_v025_legacy_settings_projection.py::test_projection_refuses_partial_new_declaration[fair_platform_start]",
+    "tests/test_v025_legacy_settings_projection.py::test_projection_refuses_partial_new_declaration[yield_long_waits]",
+    "tests/test_v025_legacy_settings_projection.py::test_exact_projection_still_exposes_every_unrelated_difference[old_value]",
+    "tests/test_v025_legacy_settings_projection.py::test_exact_projection_still_exposes_every_unrelated_difference[old_type]",
+    "tests/test_v025_legacy_settings_projection.py::test_exact_projection_still_exposes_every_unrelated_difference[unknown]",
+    "tests/test_v025_legacy_settings_projection.py::test_exact_projection_still_exposes_every_unrelated_difference[runtime]",
+    "tests/test_v025_legacy_settings_projection.py::test_fields_only_project_exact_new_block_without_hiding_legacy_order[swap]",
+    "tests/test_v025_legacy_settings_projection.py::test_fields_only_project_exact_new_block_without_hiding_legacy_order[duplicate]",
+    "tests/test_v025_legacy_settings_projection.py::test_fields_only_project_exact_new_block_without_hiding_legacy_order[missing]",
+    "tests/test_v025_legacy_settings_projection.py::test_fields_only_project_exact_new_block_without_hiding_legacy_order[moved_block]",
+    "tests/test_v025_bandwidth_pool.py::test_real_total_shares_never_exceed_cap_and_zero_is_never_finite_unlimited",
+    "tests/test_v025_bandwidth_pool.py::test_enabling_budget_blocks_admission_until_original_unrestricted_child_reaped",
+    "tests/test_v025_bandwidth_pool.py::test_limit_or_width_changes_are_pending_and_stale_release_cannot_free_new_worker[target0]",
+    "tests/test_v025_bandwidth_pool.py::test_limit_or_width_changes_are_pending_and_stale_release_cannot_free_new_worker[target1]",
+    "tests/test_v025_bandwidth_pool.py::test_limit_or_width_changes_are_pending_and_stale_release_cannot_free_new_worker[target2]",
+    "tests/test_v025_bandwidth_pool.py::test_runtime_env_does_not_change_original_task_options_cookies_or_persistence",
+    "tests/test_v025_bandwidth_pool.py::test_invalid_finite_environment_fails_closed[share_bps-0]",
+    "tests/test_v025_bandwidth_pool.py::test_invalid_finite_environment_fails_closed[share_bps-True]",
+    "tests/test_v025_bandwidth_pool.py::test_invalid_finite_environment_fails_closed[epoch-False]",
+    "tests/test_v025_bandwidth_pool.py::test_invalid_finite_environment_fails_closed[version-True]",
+    "tests/test_v025_bandwidth_pool.py::test_fair_admission_preserves_priority_and_fifo_and_advances_only_after_actual_start",
+    "tests/test_v025_bandwidth_pool.py::test_bandwidth_wait_wire_is_independent_and_invalid_events_cannot_create_platform_wait",
+    "tests/test_v025_bandwidth_pool.py::test_old_settings_json_omitting_new_policy_loads_defaults_then_new_values_survive_reload",
+    "tests/test_v025_bandwidth_pool.py::test_confirmed_store_policy_owns_cap_flags_and_both_widths_even_when_live_limits_change",
+    "tests/test_v025_bandwidth_settings_flow.py::test_actual_settings_budget_save_cancel_write_failure_and_runtime_commit_boundary"
+  ],
+  "stages": 156,
+  "all_hard_passed": true,
+  "source735_dependencies17_HEAD_stable": true,
+  "launcher_pid": 5960,
+  "actual_master_pid": 58460,
+  "raw_pins": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-green-9d907c5-a\\result.json",
+      "bytes": 1267,
+      "sha256": "943997faed14a0275974fd39c1d0b6805ce552e76348d22fa8d1a5474381f7f5"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-green-9d907c5-a\\pytest.log",
+      "bytes": 101,
+      "sha256": "20c7b5f3952d36c9adad4527ce6d17d5ac5a2d459f634ecd1344a4913a4ce41d"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-green-9d907c5-a\\source-before.json",
+      "bytes": 80219,
+      "sha256": "d0a4a0a820f7abe7a0790c03225a52e4b31294f852e2923aceef2aa7c9c7aa41"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-green-9d907c5-a\\source-after.json",
+      "bytes": 80219,
+      "sha256": "7267be65462978ee364684fafbf331507bbb4857322f7d83e232d56532a43f7d"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-green-9d907c5-a\\workers\\master-58460.jsonl",
+      "bytes": 72559,
+      "sha256": "c9d9357d9ec97451970bbdf8e346c06aae7fb96c5c930bc184213c3d8dc22af6"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-green-9d907c5-a\\workers\\master-58460.trace.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "scope": [
+    "Only exact int0/boolFalse/boolFalse all-or-none optional fields are projected; unknown/legacy/nondefault/type drift remain visible or rejected.",
+    "Original settings ordering preserved by removing exactly one contiguous3field block after window_end and before speed_limit_kb; old v019 onboarding contract retained.",
+    "Read-only Git/AST/pure stdlib declarations and completed actual52 raw records only; no pytest/Qt/product invocation or source changes.",
+    "Original fullF633 failures remain preserved, targeted52 is not completeF/T/release green."
+  ]
+}

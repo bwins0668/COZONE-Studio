@@ -1,0 +1,16 @@
+{
+  "status": "independent_root_exact_delta_and_actual_checkpoint_blob_verified",
+  "at": "2026-11-13T16:20:18.244282+00:00",
+  "v4_sha256": "b294029be97ee4fda041dbaa7f6869a7293740d39bb6cecd74585fcd817a6318",
+  "executable_AST_exact_after_reversing_only_three_reviewed_changes": true,
+  "changes": [
+    "checkpoint_blob_guard",
+    "archived_git_blob_commit",
+    "source_blob_scope"
+  ],
+  "actual_checkpoint_head": "1d4d9f41729beaba12caea39140fe8fd3d9f6453",
+  "actual_blob_sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23",
+  "wrong_release_commit_rejected_actual_git_exit": 128,
+  "onebyte_changed_archived_blob_rejected": true,
+  "bundle_or_checkpoint_not_executed_by_this_proof": true
+}

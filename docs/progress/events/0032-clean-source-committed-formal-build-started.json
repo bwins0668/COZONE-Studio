@@ -1,0 +1,24 @@
+{
+  "id": "0032-clean-source-committed-formal-build-started",
+  "title": "952文件干净提交归档完成，正式双ZIP构建启动",
+  "at": "2026-11-12T18:49:47Z",
+  "status": "正式session93729运行中，尚无完成结论",
+  "summary": "提交15e686db364319b1b6383dc3fe6941a7288007e0已完成并确认clean；precommit-b的952文件全部纳入。Git archive逐路径/blob/属性/行尾/BOM映射通过，从v018-clean-20261113-c/src向新r018-15e686d-a顺序正式构建full/lite双ZIP及原生/GUI/冻结pytest。",
+  "changes": [
+    "正式源码commit固定15e686d，不推送。precommit-b952文件与提交集合精确相同，候选和当前旧用户安装均不复用。",
+    "Temp归档校验器先错误假设archive必须逐字节等同blob，A在build.ps1停止；修正blob显式CRLF后B在旧LF的run_soak3.ps1停止。原始两目录/ZIP保留，不当作成功源。当前C只接受可逆显式eol=crlf与声明文本行尾转换，不容许内容/BOM变化。根源是校验器假设，未改仓库代码/属性。",
+    "正式源与构建来源仅为C，源码ZIP SHA559db97bdef64cb0df0d10a52eef2703e25eef33c4b325936cebdde19d54fb2d；manifest SHAe2c3d802120262b0c4a892bcc81562f94782e32946a2674cd698e7baea6a00f0。G3进行独立Git原始blob复核。",
+    "工作树此后只补交付证据；它们不混入已固定源码commit。正式build以独立archive完整manifest前后比较，不伪造.git，也不拿后续文档commit当作二进制构建commit。"
+  ],
+  "validation": [
+    "Git commit实际exit0，随后status空；精确952文件映射完成，工作树→archive841 exact、110 CRLF→LF、1按显式eol=crlf转CRLF。",
+    "Git blob→archive946 exact、6只允许显式text/eol=crlf的LF→CRLF且逆变换内容OID严格匹配；ship.ps1 UTF8 BOM保留。没有把文件缺失、正文或编码差异当作行尾。",
+    "当前559最终源映射b351d399d211275fc8788c49ad22c67ec2097d34e97c399d09c1892e5905bb58；相对852e仅build+专门测试两文件，以及9测试各1LF清理，117产品/17依赖不变，证据v018-final-source-provenance.json。",
+    "session93729已实际开始full PyInstaller；后续步骤按非零停止，尚不提前计正式产物或安装成功。"
+  ],
+  "remaining": [
+    "等待正式full/lite双ZIP及native/GUI/17精确冻结项实际完成；独立核对source/products/依赖和日志，失败保留。",
+    "验证ZIP内容与已验dist目录全SHA相同、源码ZIP/构建commit链完整；生成交付清单和公开原性能限制。",
+    "仅在目标不存在时交付新版本目录/快捷方式，旧版保留且不自动真实profile启动；之后自动推进0.19。"
+  ]
+}

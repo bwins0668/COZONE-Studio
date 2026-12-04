@@ -1,0 +1,27 @@
+{
+  "id": "0025-bootstrap-independent-validation-restarted",
+  "title": "补齐独立worker入口与启动环境，再排两完整轮次",
+  "at": "2026-11-12T17:32:05Z",
+  "status": "原D失败链停止；bootstrap13P/runner2P，当前G→E→H→F运行中",
+  "summary": "92843在timing-D真实5F132P1skip后停止。协调代理新启动命令遗漏此前要求的PYTHONPATH，暴露测试file-worker对外部环境的依赖；一次最小启动完整复现ModuleNotFoundError，只修测试入口/环境与验证工具，不改产品。当前统一链71172已从全新输出开始。",
+  "changes": [
+    "tests/v018_e2e_worker.py显式定位源码ROOT及ROOT/tests；World清除PYTHONPATH并以-I启动，证明file-worker自足，父测试环境不能掩盖问题。相关断言/网络保护保持。",
+    "tools/run_validation_phase.py的execute只加可选env参数、保留默认行为；main明确给pytest设置PYTHONPATH=ROOT并在开始/结果JSON记录路径，避免后续靠调用者记忆。",
+    "当前重新收集6368=6230功能+138串行，交集0遗漏0，559文件compact映射852e7f80ee1bf10faffa05854e753df5e70a1ab67c2abcdd339c91768e03bf4c。G/E/H/F仅前一步成功才启动，失败保留且不会跳过。",
+    "已明确0.18交付范围决定：完成必须的当前回归、资源浸泡、双变体/原生/冻结与归档后，可附已知性能限制交付；HTTP/BT S2及七列strict失败保持开放，绝不称all_gates_pass。依据和责任见v018-delivery-decision.md，尚未发布。"
+  ],
+  "validation": [
+    "D原始完整5F132P1skip513.83秒/外层514.203 exit1，无timeout，138项全部teardown、master完整exit1/unconfigure、trace读空；G/E原链未启动。D rawSHA ca30d5161dbc7e6378d711a985a569e19ce7430e61c655998d9147b3e8c0d944。",
+    "F/D及collector六份存档559文件/17依赖/HEAD同；F真实6162P62skip6xf412.59秒仍保留为其当时成功，不能把D或整轮记绿。原失败日志仅任务最后5行repr截断，没有完整ImportError末行，不倒写后续证据。",
+    "G1另一次file-script最小启动真实exit1/0.406秒，完整stderr为ModuleNotFoundError: No module named 'omnigrab'，未进入config/worker/router；stderrSHA2e8cf6dac675e7d1192d4785f3660ba861325ba3b0c6840d34920eb5407126b1。",
+    "只修两测试文件后，原13相关节点从D的5F8P变为13P19.00秒/外层19.438，setup/call/teardown全P、exit0/unconfigure、trace空；对应node集完全相同，产品全SHA不变。",
+    "root工具环境窄修后现有deadline/failure两项2P1.60秒，限定Ruff及全diffcheck通过；source/test/tool再次冻结。",
+    "新collection三实际exit0，source/deps/HEAD前后同；71172已启动functional-G且输出pytest_environment.PYTHONPATH=当前ROOT，其余阶段尚未完成。"
+  ],
+  "remaining": [
+    "等待G→timingE→H→timingF两个当前同源完整轮次，并逐项核对，不延用旧版本快照的同源结论。",
+    "100轮审计soak尚未运行；Temp父runner/driver/verify均prepared，保持原周期/资源门槛、显式offscreen、真实IG节奏及假profile代理/剪贴板隔离，启动前核对最终hash。",
+    "当前量化性能开放项不以单次诊断/统计转换清除；0.25/0.26继续承接。",
+    "完成双变体候选/干净archive/native/GUI/frozen、提交和交付，保持旧程序/快捷方式与真实账号数据不动；0.19仍未实施，目标继续0.30。"
+  ]
+}

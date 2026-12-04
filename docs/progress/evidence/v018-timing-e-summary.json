@@ -1,0 +1,469 @@
+{
+  "schema": 1,
+  "phase": "timing-e",
+  "verification": "Read-only original artifacts and exact stored source comparison; no tests, project imports, new load, new snapshots or polling H. Hash-verified source excerpts only.",
+  "raw_directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e",
+  "collection_proof": {
+    "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\progress\\evidence\\v018-release6-collection.json",
+    "bytes": 1329273,
+    "sha256": "693d17e4357277ab34d23298eba6e4912c1919a93170b281752f6370160a3c13",
+    "counts": {
+      "all": 6368,
+      "functional": 6230,
+      "timing": 138
+    },
+    "selected_unique_and_equals_timing_set": true,
+    "partition_disjoint_and_complete": true,
+    "nodeid_normalization": "none"
+  },
+  "selected": 138,
+  "completed_setup": 138,
+  "completed_call": 137,
+  "completed_teardown": 138,
+  "each_selected_setup_and_teardown_exactly_once": true,
+  "all_teardown_reports_passed": true,
+  "report_counts": {
+    "setup": {
+      "passed": 137,
+      "skipped": 1
+    },
+    "call": {
+      "passed": 137
+    },
+    "teardown": {
+      "passed": 138
+    }
+  },
+  "failed": 0,
+  "passed": 137,
+  "skipped": 1,
+  "xfailed": 0,
+  "setup_skipped_nodeids": [
+    "tests/test_youtube_speed.py::test_throughput_on_an_emulated_1_gbps_line"
+  ],
+  "original_five_failure_recovery": {
+    "prior_summary": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\progress\\evidence\\v018-timing-d-summary.json",
+      "bytes": 23495,
+      "sha256": "3268752352579fd4a6039e37ff649eb4ededb7951ab7090b7e8e291a0d84d0e2"
+    },
+    "five_original_call_failures_now_setup_call_teardown_passed": true,
+    "nodes": [
+      {
+        "nodeid": "tests/test_v018_e2e.py::test_e1_preview_targets_instagram_safely_but_wrong_identity_worker_is_refused",
+        "prior_timing_d_call": "failed",
+        "timing_e_reports": {
+          "setup": {
+            "at": 1794505467.4921696,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e1_preview_targets_instagram_safely_but_wrong_identity_worker_is_refused",
+            "when": "setup",
+            "outcome": "passed",
+            "duration": 0.7328090000082739
+          },
+          "call": {
+            "at": 1794505469.307489,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e1_preview_targets_instagram_safely_but_wrong_identity_worker_is_refused",
+            "when": "call",
+            "outcome": "passed",
+            "duration": 1.815227600003709
+          },
+          "teardown": {
+            "at": 1794505469.7706244,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e1_preview_targets_instagram_safely_but_wrong_identity_worker_is_refused",
+            "when": "teardown",
+            "outcome": "passed",
+            "duration": 0.4633605999988504
+          }
+        }
+      },
+      {
+        "nodeid": "tests/test_v018_e2e.py::test_e2_preview_to_real_niconico_and_pinterest_downloads",
+        "prior_timing_d_call": "failed",
+        "timing_e_reports": {
+          "setup": {
+            "at": 1794505469.775665,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e2_preview_to_real_niconico_and_pinterest_downloads",
+            "when": "setup",
+            "outcome": "passed",
+            "duration": 0.004867399999056943
+          },
+          "call": {
+            "at": 1794505470.822875,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e2_preview_to_real_niconico_and_pinterest_downloads",
+            "when": "call",
+            "outcome": "passed",
+            "duration": 1.046598399989307
+          },
+          "teardown": {
+            "at": 1794505471.3755565,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e2_preview_to_real_niconico_and_pinterest_downloads",
+            "when": "teardown",
+            "outcome": "passed",
+            "duration": 0.5522892000008142
+          }
+        }
+      },
+      {
+        "nodeid": "tests/test_v018_e2e.py::test_e3_one_site_waits_yields_its_slot_and_keeps_cooldown_after_restart",
+        "prior_timing_d_call": "failed",
+        "timing_e_reports": {
+          "setup": {
+            "at": 1794505471.3836083,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e3_one_site_waits_yields_its_slot_and_keeps_cooldown_after_restart",
+            "when": "setup",
+            "outcome": "passed",
+            "duration": 0.007779799998388626
+          },
+          "call": {
+            "at": 1794505473.63968,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e3_one_site_waits_yields_its_slot_and_keeps_cooldown_after_restart",
+            "when": "call",
+            "outcome": "passed",
+            "duration": 2.255917899994529
+          },
+          "teardown": {
+            "at": 1794505474.013481,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e3_one_site_waits_yields_its_slot_and_keeps_cooldown_after_restart",
+            "when": "teardown",
+            "outcome": "passed",
+            "duration": 0.3733790999976918
+          }
+        }
+      },
+      {
+        "nodeid": "tests/test_v018_e2e.py::test_e4_old_sites_task_promotes_and_downloads_without_moving_old_files",
+        "prior_timing_d_call": "failed",
+        "timing_e_reports": {
+          "setup": {
+            "at": 1794505474.018948,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e4_old_sites_task_promotes_and_downloads_without_moving_old_files",
+            "when": "setup",
+            "outcome": "passed",
+            "duration": 0.005408900004113093
+          },
+          "call": {
+            "at": 1794505474.6290002,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e4_old_sites_task_promotes_and_downloads_without_moving_old_files",
+            "when": "call",
+            "outcome": "passed",
+            "duration": 0.6099373000033665
+          },
+          "teardown": {
+            "at": 1794505475.150014,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e4_old_sites_task_promotes_and_downloads_without_moving_old_files",
+            "when": "teardown",
+            "outcome": "passed",
+            "duration": 0.5204033000045456
+          }
+        }
+      },
+      {
+        "nodeid": "tests/test_v018_e2e.py::test_e7_finish_exception_marks_failure_and_next_same_platform_task_runs",
+        "prior_timing_d_call": "failed",
+        "timing_e_reports": {
+          "setup": {
+            "at": 1794505480.368363,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e7_finish_exception_marks_failure_and_next_same_platform_task_runs",
+            "when": "setup",
+            "outcome": "passed",
+            "duration": 0.00462340000376571
+          },
+          "call": {
+            "at": 1794505482.3268917,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e7_finish_exception_marks_failure_and_next_same_platform_task_runs",
+            "when": "call",
+            "outcome": "passed",
+            "duration": 1.9582935999933397
+          },
+          "teardown": {
+            "at": 1794505482.7378473,
+            "event": "report",
+            "nodeid": "tests/test_v018_e2e.py::test_e7_finish_exception_marks_failure_and_next_same_platform_task_runs",
+            "when": "teardown",
+            "outcome": "passed",
+            "duration": 0.41029460000572726
+          }
+        }
+      }
+    ],
+    "old_D_failure_and_truncated_original_trace_retained": true
+  },
+  "lifecycle": {
+    "event_counts": {
+      "configure": 1,
+      "collection": 1,
+      "setup": 138,
+      "report": 413,
+      "call": 137,
+      "teardown": 138,
+      "session_finish": 1,
+      "unconfigure": 1
+    },
+    "configure": {
+      "at": 1794505093.768101,
+      "event": "configure",
+      "pid": 63536,
+      "worker": "master",
+      "native_log": null
+    },
+    "session_finish": {
+      "at": 1794505515.9687536,
+      "event": "session_finish",
+      "exitstatus": 0
+    },
+    "unconfigure": {
+      "at": 1794505516.018927,
+      "event": "unconfigure"
+    },
+    "terminal_event_order_correct": true,
+    "launcher_recorded_pid": 50668,
+    "pytest_configure_pid": 63536,
+    "trace_directly_read_empty": true,
+    "trace": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\workers\\master-63536.trace.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "native_log_field": null,
+    "max_report_duration_seconds": 26.03569740000239,
+    "all_selected_teardown_before_session_finish": true
+  },
+  "source": {
+    "files": 559,
+    "dependencies": 17,
+    "head": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+    "python": "3.12.10",
+    "six_stored_files_objects_identical": true,
+    "six_stored_dependencies_objects_identical": true,
+    "six_stored_head_identical": true,
+    "all_installed_match_locked_required": true,
+    "source_map_compact_sha256": "852e7f80ee1bf10faffa05854e753df5e70a1ab67c2abcdd339c91768e03bf4c",
+    "source_map_default_sha256": "be185ef46728e4026f7c7d98e99598daeddd3d05a5ab5bfb0cbf1ea96da353de",
+    "source_map_compact_serialization": "json.dumps(files, sort_keys=True, separators=(\",\", \":\")); ensure_ascii=True",
+    "source_map_default_serialization": "json.dumps(files, sort_keys=True); default separators, ensure_ascii=True",
+    "snapshot_artifacts": {
+      "timing_before": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\source-before.json",
+        "bytes": 61278,
+        "sha256": "0fc16a2f56818f6b1eb7ebda5295a18bff05dbf0ffd626285472e13ff137ff54"
+      },
+      "timing_after": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\source-after.json",
+        "bytes": 61278,
+        "sha256": "06edd5780ad575cde1819f3be19680886f5b0f1ff9506e0700d9404ae6118016"
+      },
+      "functional_before": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\source-before.json",
+        "bytes": 61278,
+        "sha256": "01d37b22cd371cc64ee337488766515e25949816e564fde3eb8f6a53f2ff0970"
+      },
+      "functional_after": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-g\\source-after.json",
+        "bytes": 61278,
+        "sha256": "6dee7f9e81658900c6a9e9aab33f4617577b6de1911b7e4b537156aceb22d88c"
+      },
+      "collection_before": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release6-collection\\source-before.json",
+        "bytes": 61276,
+        "sha256": "03dac65a1ff0bb3d562591e576ad26c5d2ea9d11fa8c4bc5d2a6ab42f26c651c"
+      },
+      "collection_after": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release6-collection\\source-after.json",
+        "bytes": 61276,
+        "sha256": "8ed48032e479ce4cfbd03a480d19cdac14291104cdeef637183e0a210a49c7ee"
+      }
+    },
+    "dependencies_object": {
+      "gallery_dl": {
+        "required": "1.32.18",
+        "installed": "1.32.18"
+      },
+      "yt-dlp": {
+        "required": "2026.10.26",
+        "installed": "2026.10.26"
+      },
+      "requests": {
+        "required": "2.34.2",
+        "installed": "2.34.2"
+      },
+      "urllib3": {
+        "required": "2.8.0",
+        "installed": "2.8.0"
+      },
+      "certifi": {
+        "required": "2026.10.23",
+        "installed": "2026.10.23"
+      },
+      "charset-normalizer": {
+        "required": "3.5.2",
+        "installed": "3.5.2"
+      },
+      "idna": {
+        "required": "3.20",
+        "installed": "3.20"
+      },
+      "PySide6": {
+        "required": "6.12.0",
+        "installed": "6.12.0"
+      },
+      "PySide6_Essentials": {
+        "required": "6.12.0",
+        "installed": "6.12.0"
+      },
+      "PySide6_Addons": {
+        "required": "6.12.0",
+        "installed": "6.12.0"
+      },
+      "shiboken6": {
+        "required": "6.12.0",
+        "installed": "6.12.0"
+      },
+      "imageio-ffmpeg": {
+        "required": "0.7.0",
+        "installed": "0.7.0"
+      },
+      "pyinstaller": {
+        "required": "6.22.3",
+        "installed": "6.22.3"
+      },
+      "pyinstaller-hooks-contrib": {
+        "required": "2026.9",
+        "installed": "2026.9"
+      },
+      "deno": {
+        "required": "2.9.8",
+        "installed": "2.9.8"
+      },
+      "yt-dlp-ejs": {
+        "required": "0.8.0",
+        "installed": "0.8.0"
+      },
+      "libtorrent": {
+        "required": "2.0.15",
+        "installed": "2.0.15"
+      }
+    },
+    "changed_files_from_old_D_F_snapshot": [
+      "tests/test_v018_e2e.py",
+      "tests/v018_e2e_worker.py",
+      "tools/run_validation_phase.py"
+    ],
+    "all_product_omnigrab_file_hashes_unchanged_from_D": true
+  },
+  "bootstrap_world_capture": {
+    "source": {
+      "tests/test_v018_e2e.py": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v018_e2e.py",
+        "bytes": 14576,
+        "sha256": "de4c85f1af156ee6a3987a723d2b022ba063fee3418cb6f779488a880fc56236",
+        "matches_all_six_stored_file_maps": true,
+        "excerpt_first_line": 48,
+        "excerpt_last_line": 63,
+        "excerpt": "@pytest.fixture\ndef world(fresh_appdata, og_tmp, monkeypatch):\n    sites._reset_for_tests()\n    monkeypatch.delenv(\"PYTHONPATH\", raising=False)\n    with SS.SiteServer() as server:\n        hosts = (\"www.nicovideo.jp\", \"nvapi.nicovideo.jp\", \"www.pinterest.com\", \"cdn.example.test\",\n                 \"slow.example\", \"fast.example\", \"gallery.example\", \"t.cn\", \"www.instagram.com\")\n        origins = {host: server.url(host, \"/\").rstrip(\"/\") for host in hosts}\n        config = og_tmp / \"worker-http.json\"\n        network_attempts = og_tmp / \"worker-network-attempts.txt\"\n        config.write_text(json.dumps({\"origins\": origins, \"network_attempts\": str(network_attempts)}), encoding=\"utf-8\")\n        monkeypatch.setenv(\"OG_V018_E2E_CONFIG\", str(config))\n        monkeypatch.setattr(S, \"worker_command\", lambda: ([sys.executable, \"-I\", \"-X\", \"utf8\",\n                            str(ROOT / \"tests/v018_e2e_worker.py\")], str(ROOT)))\n        monkeypatch.setattr(S, \"net_reachable\", lambda target: True)\n        monkeypatch.setattr(MainWindow, \"_tray_available\", staticmethod(lambda: True))"
+      },
+      "tests/v018_e2e_worker.py": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\v018_e2e_worker.py",
+        "bytes": 3438,
+        "sha256": "353059032e816504afb108683179ce145fff7afb732ecbd2a91610bd777a4233",
+        "matches_all_six_stored_file_maps": true,
+        "excerpt_first_line": 1,
+        "excerpt_last_line": 24,
+        "excerpt": "\"\"\"Real worker subprocess bootstrap: only external HTTP/extractor fixtures are replaced.\"\"\"\nfrom __future__ import annotations\n\nimport json\nimport os\nimport re\nimport sys\nimport time\nfrom pathlib import Path\nfrom urllib.parse import urlsplit, urlunsplit\n\n# File-script and -I entry points must not depend on pytest's ambient import path.\nROOT = Path(__file__).resolve().parents[1]\nsys.path[:0] = [str(ROOT), str(ROOT / \"tests\")]\n\n\ndef main():\n    import pytest\n    import site_server as SS\n    from gallery_dl import extractor\n    from gallery_dl.extractor.common import Extractor, Message\n    from omnigrab.core.models import TaskSpec\n    from omnigrab.core.worker import run_worker\n    from omnigrab.core.worker_proc import read_spec"
+      }
+    },
+    "world_clears_PYTHONPATH": true,
+    "worker_command_uses_I": true,
+    "bootstrap_ROOT_and_tests_inserted_before_project_import": true,
+    "evidence_boundary": "Runner result records PYTHONPATH for pytest; hash-matching World source explicitly removes it and invokes file worker with -I. These are separate contracts. JSONL does not separately serialize each child command; source capture plus executed E1-E8 covers the active fixture, not an invented independent child-command log.",
+    "parent_pytest_environment": {
+      "PYTHONPATH": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab"
+    }
+  },
+  "result": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-validation-phase=timing",
+      "-n",
+      "0",
+      "--max-worker-restart=0",
+      "--durations=20",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\workers",
+      "--og-case-timeout=180"
+    ],
+    "pid": 50668,
+    "deadline_seconds": 1800,
+    "seconds": 422.625,
+    "exit_code": 0,
+    "timed_out": false,
+    "pytest_environment": {
+      "PYTHONPATH": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab"
+    },
+    "changed_files": [],
+    "dependencies_changed": false
+  },
+  "console_summary": "137 passed, 1 skipped, 6230 deselected in 422.24s (0:07:02)",
+  "pytest_seconds": 422.24,
+  "outer_seconds": 422.625,
+  "raw_log_sha256": "715de0d3028f5038db0d3b0a20418311ce7d6bd78bee18338cce0c71eda9c67a",
+  "raw_log_bytes": 2486,
+  "warnings": {
+    "pytest_warning_summary_present": false,
+    "console_warning_count_reported": 0
+  },
+  "artifact_hashes": {
+    "pytest.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\pytest.log",
+      "bytes": 2486,
+      "sha256": "715de0d3028f5038db0d3b0a20418311ce7d6bd78bee18338cce0c71eda9c67a"
+    },
+    "result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\result.json",
+      "bytes": 786,
+      "sha256": "dfc812e2721757159e997ed32cc9132a8cc736e6e27d9a832db3a4e7c33f2ed0"
+    },
+    "source-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\source-after.json",
+      "bytes": 61278,
+      "sha256": "06edd5780ad575cde1819f3be19680886f5b0f1ff9506e0700d9404ae6118016"
+    },
+    "source-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\source-before.json",
+      "bytes": 61278,
+      "sha256": "0fc16a2f56818f6b1eb7ebda5295a18bff05dbf0ffd626285472e13ff137ff54"
+    },
+    "workers\\master-63536.jsonl": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\workers\\master-63536.jsonl",
+      "bytes": 161348,
+      "sha256": "d647585318564ff9e58d569d29509ec76e8568d34f34fba313d0b96e97c5dd7f"
+    },
+    "workers\\master-63536.trace.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-e\\workers\\master-63536.trace.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "scope": "Only first current-source round G/E verified. No H/timing-F artifacts read or success claimed. Existing bandwidth and GUI strict performance failures are unchanged."
+}

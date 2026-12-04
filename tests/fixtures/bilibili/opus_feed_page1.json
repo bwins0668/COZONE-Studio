@@ -1,0 +1,65 @@
+{
+ "_meta": {
+  "source": "api.bilibili.com/x/polymer/web-dynamic/v1/opus/feed/space?host_mid=528182630 (page 1; scrub keeps its first 4 items, offset is the page's own)",
+  "recorded": "2026-11-05",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "items": [
+   {
+    "jump_url": "//www.bilibili.com/opus/1265617486509768711",
+    "opus_id": "1265617486509768711",
+    "content": "本周二，11月3日晚7:00，我将在纽约大学（NYU）举办讲座。据说场地座位有限，如果有在附近的朋友，欢迎来参与！",
+    "badge": null,
+    "author": null,
+    "cover": {
+     "url": "http://i0.hdslb.com/bfs/new_dyn/b9ed081a7ce7f39da65ab22c13621d9b528182630.png",
+     "width": 1086,
+     "height": 1448
+    },
+    "pub_time": ""
+   },
+   {
+    "jump_url": "//www.bilibili.com/opus/1173578987354456068",
+    "opus_id": "1173578987354456068",
+    "content": "活动分享！本周末我们会在University of Delaware举办一年一度的打击乐节，每节大师课都会邀请大家一起参与，演奏。如果有在附近的朋友，欢迎来找我们玩！今年主咖是我的老师之一，马友友丝绸之路的创始成员，Shane Shanahan!",
+    "badge": null,
+    "author": null,
+    "cover": {
+     "url": "http://i0.hdslb.com/bfs/new_dyn/e8e2e70c925ca77720d82ab5632e93fc528182630.jpg",
+     "width": 1440,
+     "height": 1800
+    },
+    "pub_time": ""
+   },
+   {
+    "jump_url": "//www.bilibili.com/opus/1172471727629795348",
+    "opus_id": "1172471727629795348",
+    "content": "大过年的，发个成就！文明6终于都解锁了！！",
+    "badge": null,
+    "author": null,
+    "cover": {
+     "url": "http://i0.hdslb.com/bfs/new_dyn/97043d5a1351d7b2d0bd2d60355a4c50528182630.jpg",
+     "width": 1516,
+     "height": 268
+    },
+    "pub_time": ""
+   },
+   {
+    "jump_url": "//www.bilibili.com/opus/1128254700008767494",
+    "opus_id": "1128254700008767494",
+    "content": "北京时间10月28日，周二早8点，我校打击乐系在线答疑。欢迎所有想考本科/硕士的同学找我们在线免费聊天！",
+    "badge": null,
+    "author": null,
+    "cover": {
+     "url": "http://i0.hdslb.com/bfs/new_dyn/54d9a3c68f01cb874ca0d6232cc8ecf0528182630.jpg",
+     "width": 1440,
+     "height": 1885
+    },
+    "pub_time": ""
+   }
+  ],
+  "offset": "600609012654080295",
+  "has_more": true
+ }
+}

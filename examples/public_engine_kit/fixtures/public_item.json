@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "visibility": "public",
+  "id": "Post-1",
+  "author": "demo_author",
+  "date": "20260101",
+  "title": "手写的公开示例",
+  "text": "这是虚构 .example 的公开元数据，不来自真实平台或账号。",
+  "media": [
+    {"kind": "image", "url": "https://media.gallery.example/assets/Post-1.png"}
+  ]
+}

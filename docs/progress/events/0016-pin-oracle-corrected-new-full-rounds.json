@@ -1,0 +1,22 @@
+{
+  "id": "0016-pin-oracle-corrected-new-full-rounds",
+  "title": "纠正新增pin的错误备份假设，重启完整D/B与E/C两轮",
+  "at": "2026-11-12T15:53:56Z",
+  "status": "functional-D运行，尚未发布",
+  "summary": "functional-C完整结束为1F6127P62skip6xfail／333.69秒，唯一失败是新增pin仍期待已撤回的普通保存滚动备份，不是产品备份回归。旧链10443因非零停在C，后续未启动。",
+  "changes": [
+    "只改v018_pin_rules、v018_g3类别说明与test_v018_pins三文件；probe和产品未改，旧GOLDEN/MUTANTS保持。普通save的old/new backup严格False，old save True，new只允许readonly拒写三字段变化，rows等其余全字段严等。",
+    "主pin增6类new及2类old错误负例；没有通过忽略backup字段或接受任意布尔值扩大声明。显式remove/undo备份由现有正式反证及完整旧升级继续覆盖。",
+    "新本地链session43736顺序functional-D→timing-B→functional-E→timing-C，任一失败停止；四个目录均独立，不覆盖历史日志。"
+  ],
+  "validation": [
+    "C的10份collection相同、6196项全部有teardown，源码/锁依赖未变，无外层超时；evidence/v018-functional-c-summary.json。",
+    "G1完整新pin37 passed21.03秒，12个真实单行mutants全被杀死，readonly加行护栏mutant仍实际拒绝；probe SHA不变，558源文件/依赖/HEAD前后一致。",
+    "修正规则的新重收集仍6334=functional6196+timing138、交集0遗漏0，evidence/v018-release4-collection.json；全Ruff/diffcheck通过。",
+    "G2独立只读审查两处产品修复与raw6P/1F4P/5P轨迹，无已证实产品阻塞；有限未覆盖边界列v018-timing-independent-review.md，不把猜测升格漏洞。"
+  ],
+  "remaining": [
+    "等待D/B与E/C同源两轮全部实际完成并对账；当前仅D在运行。",
+    "构建双变体/原生与GUI探针、性能/容量/带宽、100批离线浸泡、正式文档/提交尚未完成。0.19仍仅规划。"
+  ]
+}

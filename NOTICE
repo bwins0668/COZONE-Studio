@@ -1,0 +1,70 @@
+OmniGrab v0.26 native and vendored component notice
+=================================================
+
+Keep this notice together with LICENSE and THIRD_PARTY_NOTICES.md. Individual
+third-party components retain their own copyrights, notices and license terms;
+this notice does not replace those terms or certify their legal compatibility.
+
+Mihomo runtime and corresponding materials
+-----------------------------------------
+The bundled runtime is the clean-source OmniGrab rebuild of Mihomo v1.19.34,
+version v1.19.34-omnigrab, not the upstream dirty release executable:
+
+  assets/native/mihomo/mihomo-windows-amd64-compatible.exe
+  61,025,792 bytes
+  SHA-256 8a8f434f4f37d75d871645f51e62eca042e4fd76da470cc81f4c4705eac44905
+
+The Mihomo authors' complete GPL version 3 text is retained at
+assets/native/mihomo/GPL-3.0-LICENSE. Its 119 recorded module sources have mixed
+licenses, including GPL, LGPL, MPL, Apache, MIT, BSD and ISC notices. Preserve all
+159 identified notice files, their original source archives and their origin
+index; do not describe the whole dependency set as MIT/BSD.
+assets/native/mihomo/THIRD-PARTY-NOTICES.txt contains the assembled notices;
+notice-index.json maps each copy to its module, original path and SHA-256.
+
+Every distribution of a portable package containing this runtime must include
+this unchanged source companion alongside the portable ZIP (one shared copy can
+accompany both full and lite packages):
+
+  OmniGrab-native-sources-v0.26.0.zip
+  336,198,773 bytes
+  SHA-256 f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b
+
+This companion has 648 members: MANIFEST.json and 647 hash-pinned payloads. It
+contains the clean Mihomo source, Go 1.26.11 compiler source, all 119 module
+source ZIPs, 357 local Go proxy files, all 159 notice copies with their index,
+and recorded build inputs and observations. It is required distribution
+material, rather than a link to an ephemeral developer cache. The exact Go
+1.26.11 Windows amd64 binary toolchain archive used for the recorded build is
+not embedded; its official URL and SHA-256, the offline rebuild procedure and
+the distinction between original observations and later checks are documented
+in assets/native/mihomo/README.md and selfbuild-lock.json.
+
+The original upstream executable with SHA-256
+5a0231811a80b27477ebdee15684b41946d01afbd2114534e9a4b256125ca147
+is a reference artifact only. Its embedded build information says
+vcs.modified=true; its unknown changes are not claimed to be the inputs of the
+clean rebuild. Historical locks retain evidence of their own stage; current
+runtime/distribution checks are recorded separately in distribution.json.
+
+The go-lzo module retains its original LICENSE.gpl and README.md in
+modules/088/source.zip in the companion. That pinned README describes a direct
+LZO port under GPLv2. The original LZO author's official page describes LZO as
+GPL v2+ (https://www.oberhumer.com/opensource/lzo/). Both facts are retained;
+neither the generic GPL appendix nor the LICENSE.gpl filename is treated as a
+project-specific grant or a finding of GPLv2-only status. These records are
+provenance, not a legal certification.
+
+Python vendor provenance and original bytes
+------------------------------------------
+omnigrab/_vendor/SOURCES.json records PyYAML 6.0.2 and Project Nayuki's QR Code
+generator source origins, versions/commit, archive hashes and 21 original file
+SHA-256 values. Preserve PyYAML-LICENSE, Nayuki-LICENSE and upstream source
+headers. Their MIT permissions do not replace other components' licenses.
+
+The 21-file manifest hashes the original acquired bytes, including CRLF in
+_vendor/__init__.py and Nayuki-LICENSE. Narrow .gitattributes -text entries keep
+hash-pinned vendor files, dependency-lock.json and extracted notice/index data
+from Git line-ending conversion. Ordinary project source keeps the repository's
+normal text policy. Preserve upstream whitespace and EOL bytes; do not normalize
+upstream files and substitute new hashes for their source identities.

@@ -1,0 +1,91 @@
+{
+ "_meta": {
+  "source": "H5 page /discovery/item/6ae715930000000025019d76 (public wallpaper note of an illustrator account, shared 2026-11-01)",
+  "recorded": "2026-11-02",
+  "note": "window.__INITIAL_STATE__ (noteData.data.noteData only; interaction counts, avatar and comments dropped)"
+ },
+ "data": {
+  "noteData": {
+   "data": {
+    "noteData": {
+     "noteId": "6ae715930000000025019d76",
+     "type": "normal",
+     "title": "咪秋日常🍂",
+     "desc": "11月壁纸请享用~\n\t\n#呆猫八条[话题]# #淑熊[话题]# #萌物[话题]# #壁纸[话题]#",
+     "time": 1793529236000,
+     "lastUpdateTime": 1793529236000,
+     "tagList": [
+      {
+       "id": "66dc8c13000000002403dd8b",
+       "name": "呆猫八条",
+       "type": "topic"
+      },
+      {
+       "name": "淑熊",
+       "type": "topic",
+       "id": "63f32645000000000101d222"
+      },
+      {
+       "name": "萌物",
+       "type": "topic",
+       "id": "53fb53b0b4c4d67cb3f3de6c"
+      },
+      {
+       "id": "5a011b85e39faf49b57de00d",
+       "name": "壁纸",
+       "type": "topic"
+      }
+     ],
+     "cover": {
+      "fileId": "notes_pre_post/1040g3k03271bisd76g205p9nntjh1aa8ndc6f5o"
+     },
+     "user": {
+      "userId": "6537bf67000000000400a948",
+      "nickName": "呆猫八条"
+     },
+     "imageList": [
+      {
+       "fileId": "notes_pre_post/1040g3k03271bisd76g205p9nntjh1aa8ndc6f5o",
+       "width": 2500,
+       "height": 1837,
+       "url": "http://sns-webpic-qc.xhscdn.com/202611021541/090dc5f2c0ee65195ac7e506234b854e/notes_pre_post/1040g3k03271bisd76g205p9nntjh1aa8ndc6f5o!h5_1080jpg",
+       "infoList": [
+        {
+         "imageScene": "H5_DTL",
+         "url": "http://sns-webpic-qc.xhscdn.com/202611021541/090dc5f2c0ee65195ac7e506234b854e/notes_pre_post/1040g3k03271bisd76g205p9nntjh1aa8ndc6f5o!h5_1080jpg"
+        },
+        {
+         "imageScene": "H5_PRV",
+         "url": "http://sns-webpic-qc.xhscdn.com/202611021541/9bdac7428ff10725dc8eddcb0d45b0fe/notes_pre_post/1040g3k03271bisd76g205p9nntjh1aa8ndc6f5o!style_d4c824bab532bfe9"
+        }
+       ],
+       "livePhoto": false,
+       "stream": {},
+       "traceId": ""
+      },
+      {
+       "fileId": "notes_pre_post/1040g3k03271bisd76g2g5p9nntjh1aa84job9b8",
+       "width": 1221,
+       "height": 2501,
+       "url": "http://sns-webpic-qc.xhscdn.com/202611021541/94f5a5ce1ab90dd782e509d4ba7927a3/notes_pre_post/1040g3k03271bisd76g2g5p9nntjh1aa84job9b8!h5_1080jpg",
+       "infoList": [
+        {
+         "imageScene": "H5_DTL",
+         "url": "http://sns-webpic-qc.xhscdn.com/202611021541/94f5a5ce1ab90dd782e509d4ba7927a3/notes_pre_post/1040g3k03271bisd76g2g5p9nntjh1aa84job9b8!h5_1080jpg"
+        },
+        {
+         "imageScene": "H5_PRV",
+         "url": "http://sns-webpic-qc.xhscdn.com/202611021541/1033bba22c87af906186edf5e3f03d58/notes_pre_post/1040g3k03271bisd76g2g5p9nntjh1aa84job9b8!style_d4c824bab532bfe9"
+        }
+       ],
+       "livePhoto": false,
+       "stream": {},
+       "traceId": ""
+      }
+     ]
+    }
+   },
+   "hasError": false
+  }
+ }
+}

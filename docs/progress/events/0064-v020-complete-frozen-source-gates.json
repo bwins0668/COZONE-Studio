@@ -1,0 +1,23 @@
+{
+  "id": "0064-v020-complete-frozen-source-gates",
+  "title": "0.20同源6810节点双阶段完整通过，保存发行源码文档与归档准备",
+  "at": "2026-11-13T03:02:37.256942+00:00",
+  "status": "v020_complete_frozen_source_gates_passed_packaging_pending",
+  "summary": "冻结b99c3a11db723a64df09d7204d7b15f7930afd13的功能D6438P/62skip/6既有xfail、串行A303P/1skip完整通过。联合严格逐节点审计6810=6506+304，无交叠遗漏重复，合计6741P/63skip/6既有xfail；614验证文件、17依赖和HEAD一致。源码回归完成，包尚未验收或交付。",
+  "changes": [
+    "README、0.20变更笔记和路线按实际同源双阶段结果更新，包验收仍单列。默认表行数、固定操作范围、后台停机事实、批量数据库提交、通知快照与运行期兼容边界明确。",
+    "此前完整A失败、B不完整及超时、C旧候选通过和全部新反例/定向记录保留，当前D+A不拼接其他候选。旧probe producer唯一声明例外、原精确断言与超时、所有旧节点/分组和6个known xfail保持。"
+  ],
+  "validation": [
+    "功能D205.13秒/外层205.578，20旧类型warnings；串行A765.37秒/外层765.750，4旧Qt弃用warnings。12个进程正常session_finish/unconfigure、全部trace为空、master/worker报告与三阶段数量一致。",
+    "严格联合v019-verify-complete-phases.py原工具SHA3ad6c7f05943f36cea237330112bf7f2b309aabf7e549659eee5fbed3e661510；当前combined SHA44b04cdabe16014e9f0a8abd998825efb3e316148c46de77ae45632f8d0110ff。",
+    "repo evidence/v020-complete-frozen-b99c3a1.json与Temp原审计逐字节相同；v020-final5-collection-summary.json绑定独立三收集原件、120新增分组及SHA。",
+    "map SHA83ccb6a39a68a763a785062faf02aad3be2209b04bb26d078255d546da5fc475。当前快照再次与D-before全部614文件及17依赖相等，只追加文档。"
+  ],
+  "remaining": [
+    "保存docs-only发行源码提交，逐文件证明614验证源相等；干净git archive/EOL/BOM/完整Git blob纯审计之后再构建，不从dirty目录打包。",
+    "现有venv、SkipDependencies顺序full/lite；原生BT/JS、自检、临时GUI启停、原冻结17项和10辅助协议案例、每个ZIP文件/CRC/SHA、阶段源/产品/依赖一致后，才打tag并本地交付，不安装/推送。",
+    "旧六模型问题、HTTP/BT吞吐、首次表格取数及原始百轮资源趋势限制保持，没有全性能或native读屏器通过声明；代理额度仍不可用，本轮root执行。",
+    "0.21–0.30目标继续，无真实用户数据、账号、平台或现有安装变化。"
+  ]
+}

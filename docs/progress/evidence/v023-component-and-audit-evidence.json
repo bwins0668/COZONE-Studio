@@ -1,0 +1,166 @@
+{
+  "schema": 1,
+  "status": "component_green_then_independent_audit_red_not_release_complete",
+  "runs": {
+    "v023-library-components-green-attempt-01": {
+      "result": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-components-green-attempt-01\\result.json",
+        "bytes": 858,
+        "sha256": "9dcd7836dfe97731283a66d3d32b011af97e5edc8760f758132bb451cd7ef9cd"
+      },
+      "raw_log": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-components-green-attempt-01\\pytest.log",
+        "bytes": 101,
+        "sha256": "1a3a6b2cb406a3d0fc3a5dc1279bb1cd8f05ba2ab4e269ca20f9e395a1e718a4"
+      },
+      "master": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-components-green-attempt-01\\workers\\master-31436.jsonl",
+        "bytes": 90947,
+        "sha256": "82077c3d611f91f151d46de28c16d9c68f2c06784e7ecaf50918d117da0564db"
+      },
+      "trace": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-components-green-attempt-01\\workers\\master-31436.trace.log",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "head": "f64818648a94d9cd329deea076ed13d9911edf51",
+      "validation_files": 668,
+      "source_map_sha256": "4b396af6b908a0c751ca628573d1cda894f0ad2fae89edf514aeee56601579e5",
+      "dependencies": 17,
+      "call_outcome": "passed",
+      "nodeids": [
+        "tests/test_v023_library_scope.py::test_edit_tags_delete_failure_rolls_back_the_whole_edit[fts]",
+        "tests/test_v023_library_scope.py::test_edit_tags_delete_failure_rolls_back_the_whole_edit[like]",
+        "tests/test_v023_library_query.py::test_real_write_after_search_cannot_label_old_rows_with_the_new_revision_or_suppress_poll",
+        "tests/test_v023_library_query.py::test_refresh_burst_starts_one_real_query_and_only_the_latest_pending_search",
+        "tests/test_v023_library_preview.py::test_refresh_replaces_memory_thumbnail_when_real_png_changes[reset]",
+        "tests/test_v023_library_preview.py::test_refresh_replaces_memory_thumbnail_when_real_png_changes[quiet]",
+        "tests/test_v023_library_preview.py::test_refresh_recovers_after_broken_png_is_repaired[reset]",
+        "tests/test_v023_library_preview.py::test_refresh_recovers_after_broken_png_is_repaired[quiet]",
+        "tests/test_v023_library_preview.py::test_cancelled_old_decode_cannot_take_over_replaced_source",
+        "tests/test_v023_library_lifecycle.py::test_queued_autofetch_after_original_window_deletion_is_harmless",
+        "tests/test_v023_library_organize.py::test_full_combination_matches_search_without_paging_and_keeps_query_fixed[fts]",
+        "tests/test_v023_library_organize.py::test_full_combination_matches_search_without_paging_and_keeps_query_fixed[like]",
+        "tests/test_v023_library_organize.py::test_size_sort_cannot_expand_the_kind_membership[fts-image]",
+        "tests/test_v023_library_organize.py::test_size_sort_cannot_expand_the_kind_membership[fts-video]",
+        "tests/test_v023_library_organize.py::test_size_sort_cannot_expand_the_kind_membership[fts-other]",
+        "tests/test_v023_library_organize.py::test_size_sort_cannot_expand_the_kind_membership[like-image]",
+        "tests/test_v023_library_organize.py::test_size_sort_cannot_expand_the_kind_membership[like-video]",
+        "tests/test_v023_library_organize.py::test_size_sort_cannot_expand_the_kind_membership[like-other]",
+        "tests/test_v023_library_organize.py::test_capture_all_matches_over_a_page_then_new_matches_do_not_join[fts]",
+        "tests/test_v023_library_organize.py::test_capture_all_matches_over_a_page_then_new_matches_do_not_join[like]",
+        "tests/test_v023_library_organize.py::test_receipt_counts_members_not_tag_pairs_and_noop_does_not_bump_revision[fts]",
+        "tests/test_v023_library_organize.py::test_receipt_counts_members_not_tag_pairs_and_noop_does_not_bump_revision[like]",
+        "tests/test_v023_library_organize.py::test_real_delete_failure_rolls_back_add_favorite_and_seen[fts]",
+        "tests/test_v023_library_organize.py::test_real_delete_failure_rolls_back_add_favorite_and_seen[like]",
+        "tests/test_v023_library_organize.py::test_real_deferred_commit_failure_rolls_back_and_keeps_revision[fts]",
+        "tests/test_v023_library_organize.py::test_real_deferred_commit_failure_rolls_back_and_keeps_revision[like]",
+        "tests/test_v023_library_organize.py::test_cancel_after_actual_in_transaction_writes_rolls_back[fts]",
+        "tests/test_v023_library_organize.py::test_cancel_after_actual_in_transaction_writes_rolls_back[like]",
+        "tests/test_v023_library_organize.py::test_cancel_winning_before_start_and_readback_does_not_write[fts]",
+        "tests/test_v023_library_organize.py::test_cancel_winning_before_start_and_readback_does_not_write[like]",
+        "tests/test_v023_library_organize.py::test_cancel_is_never_polled_after_the_real_commit[fts]",
+        "tests/test_v023_library_organize.py::test_cancel_is_never_polled_after_the_real_commit[like]",
+        "tests/test_v023_library_organize.py::test_original_member_removal_refuses_the_whole_scope[fts]",
+        "tests/test_v023_library_organize.py::test_original_member_removal_refuses_the_whole_scope[like]",
+        "tests/test_v023_library_organize.py::test_old_displayed_rows_and_existing_scope_cannot_adopt_reused_id[fts]",
+        "tests/test_v023_library_organize.py::test_old_displayed_rows_and_existing_scope_cannot_adopt_reused_id[like]",
+        "tests/test_v023_library_organize.py::test_other_library_instance_refuses_a_scope_even_at_same_file[fts]",
+        "tests/test_v023_library_organize.py::test_other_library_instance_refuses_a_scope_even_at_same_file[like]",
+        "tests/test_v023_library_organize.py::test_file_database_scope_survives_worker_connection_close[fts]",
+        "tests/test_v023_library_organize.py::test_file_database_scope_survives_worker_connection_close[like]",
+        "tests/test_v023_library_organize.py::test_actual_database_file_replacement_invalidates_original_library[fts]",
+        "tests/test_v023_library_organize.py::test_actual_database_file_replacement_invalidates_original_library[like]",
+        "tests/test_v023_library_organize.py::test_unsupported_capability_refuses_all_other_changes[fts-favorite]",
+        "tests/test_v023_library_organize.py::test_unsupported_capability_refuses_all_other_changes[fts-new]",
+        "tests/test_v023_library_organize.py::test_unsupported_capability_refuses_all_other_changes[fts-tags]",
+        "tests/test_v023_library_organize.py::test_unsupported_capability_refuses_all_other_changes[like-favorite]",
+        "tests/test_v023_library_organize.py::test_unsupported_capability_refuses_all_other_changes[like-new]",
+        "tests/test_v023_library_organize.py::test_unsupported_capability_refuses_all_other_changes[like-tags]",
+        "tests/test_v023_library_organize.py::test_real_write_lock_has_no_partial_effect[fts]",
+        "tests/test_v023_library_organize.py::test_real_write_lock_has_no_partial_effect[like]",
+        "tests/test_v023_library_organize.py::test_existing_caller_transaction_is_not_committed_or_rolled_back[fts]",
+        "tests/test_v023_library_organize.py::test_existing_caller_transaction_is_not_committed_or_rolled_back[like]",
+        "tests/test_v023_library_organize.py::test_missing_media_readback_is_non_destructive_and_returns_detached_rows[fts]",
+        "tests/test_v023_library_organize.py::test_missing_media_readback_is_non_destructive_and_returns_detached_rows[like]",
+        "tests/test_v023_library_organize.py::test_empty_scope_is_valid_without_changes[fts]",
+        "tests/test_v023_library_organize.py::test_empty_scope_is_valid_without_changes[like]",
+        "tests/test_v023_library_organize.py::test_memory_scope_is_bound_to_actual_thread_local_connection",
+        "tests/test_v023_library_query_edges.py::test_close_then_reopen_waits_for_the_original_physical_worker_and_rejects_its_result",
+        "tests/test_v023_library_query_edges.py::test_factory_reentry_replaces_the_request_before_the_unstarted_worker_can_run",
+        "tests/test_v023_library_query_edges.py::test_start_failure_preserves_a_started_physical_slot_and_admits_the_next_request_once[unstarted]",
+        "tests/test_v023_library_query_edges.py::test_start_failure_preserves_a_started_physical_slot_and_admits_the_next_request_once[already-running]",
+        "tests/test_v023_library_query_edges.py::test_result_callback_exception_does_not_strand_its_newer_pending_query",
+        "tests/test_v023_library_query_edges.py::test_worker_closes_its_real_thread_local_connection_and_keeps_preview_data_out_of_rows",
+        "tests/test_v023_library_preview_edges.py::test_known_unchanged_version_reuses_the_real_in_flight_decode",
+        "tests/test_v023_library_preview_edges.py::test_explicit_retry_bypasses_a_valid_but_wrong_disk_thumbnail",
+        "tests/test_v023_library_preview_edges.py::test_failed_preview_memory_is_bounded_after_real_decode_failures",
+        "tests/test_v023_library_preview_edges.py::test_one_continuous_worker_prunes_actual_disk_cache_after_more_generations",
+        "tests/test_v023_library_preview_edges.py::test_inspection_decodes_images_but_only_claims_readability_for_video",
+        "tests/test_v023_library_preview_edges.py::test_inspection_cancellation_and_issue_detail_limit_are_explicit"
+      ],
+      "setup_passed": 69,
+      "call_count": 69,
+      "teardown_passed": 69,
+      "seconds": 3.7039999999979045,
+      "source_unchanged": true,
+      "normal_complete_exit": true,
+      "test_file_sha256": {
+        "tests/test_v023_library_scope.py": "6154e15343e2d45f4ad2e0c4e38bbf4f1a1dcf28799521150d8d0d685b7c0635",
+        "tests/test_v023_library_query.py": "db1f1c5b1618d4b7fe2e61cc350dbf622ba2ebd00d49de2849145c1b7657b6e4",
+        "tests/test_v023_library_preview.py": "c6b490ba956f2be87b11bec6148351f9ad2020d137d8e3dc80db40d06d6c8ef1",
+        "tests/test_v023_library_lifecycle.py": "742e3b19c2264b0c4c2fd5ed7b2d80adc1f1173ec64e36eb1eb6474c3b0eb1b9",
+        "tests/test_v023_library_organize.py": "598b1c2dffe1c032fd58cecb66354d209c65e4f4cb121ccc20800003cceade9c",
+        "tests/test_v023_library_query_edges.py": "7a7d41c720db6004816c1e96bfb82b642075078953e6998be54ff4eb335bf895",
+        "tests/test_v023_library_preview_edges.py": "b135a606276dd303ae281f31b9e5a550249d6f07bdbb66e51d2b687cb7769118"
+      }
+    },
+    "v023-library-ownership-cache-audit-red-03": {
+      "result": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-ownership-cache-audit-red-03\\result.json",
+        "bytes": 652,
+        "sha256": "018d3fa76253c191d964b5888751de9a742cfbb3dac4f29688810d5c1e32224e"
+      },
+      "raw_log": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-ownership-cache-audit-red-03\\pytest.log",
+        "bytes": 22499,
+        "sha256": "8268712254e78ddf82d564df3d93b53009a6d453a5880ba30ab2e6eeaf0dfcc6"
+      },
+      "master": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-ownership-cache-audit-red-03\\workers\\master-42800.jsonl",
+        "bytes": 32550,
+        "sha256": "7b1211551f937e03e23df2f8cb2e9396ec03d1e1c5211eb92a1534e6d815e8fc"
+      },
+      "trace": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-library-ownership-cache-audit-red-03\\workers\\master-42800.trace.log",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "head": "1eb9cea437dec02f43d7ffc64bc9857ab1eb59c3",
+      "validation_files": 670,
+      "source_map_sha256": "bb76def54dc4b14c7f5c3ea0e6502a819a058a6971251a6a7f6fa6d503582eb8",
+      "dependencies": 17,
+      "call_outcome": "failed",
+      "nodeids": [
+        "tests/test_v023_library_scope_ownership.py::test_missing_original_database_is_not_recreated_before_scope_rejection[capture]",
+        "tests/test_v023_library_scope_ownership.py::test_missing_original_database_is_not_recreated_before_scope_rejection[organize]",
+        "tests/test_v023_library_scope_ownership.py::test_missing_original_database_is_not_recreated_before_scope_rejection[files]",
+        "tests/test_v023_library_scope_ownership.py::test_raw_delete_mode_replacement_bytes_and_sidecars_are_untouched[capture]",
+        "tests/test_v023_library_scope_ownership.py::test_raw_delete_mode_replacement_bytes_and_sidecars_are_untouched[organize]",
+        "tests/test_v023_library_scope_ownership.py::test_raw_delete_mode_replacement_bytes_and_sidecars_are_untouched[files]",
+        "tests/test_v023_library_cache_audit.py::test_legacy_cache_cannot_be_relabelled_as_a_new_source_version",
+        "tests/test_v023_library_cache_audit.py::test_single_generation_idle_tail_converges_to_the_disk_cache_limit"
+      ],
+      "setup_passed": 8,
+      "call_count": 8,
+      "teardown_passed": 8,
+      "seconds": 3.2189999999827705,
+      "source_unchanged": true,
+      "normal_complete_exit": true,
+      "test_file_sha256": {
+        "tests/test_v023_library_scope_ownership.py": "2063c78433d4de3cda39dacdf1ae4a40fb240e7bab101568e471ad161f3c972d",
+        "tests/test_v023_library_cache_audit.py": "0d8838cd36c0284da3b990b170ae7cb2427f3357abec8abc94b756d739022a0c"
+      }
+    }
+  }
+}

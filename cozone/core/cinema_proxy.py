@@ -1,0 +1,3379 @@
+"""Loopback-only local HLS (.m3u8) & Range (.mp4) streaming proxy for COZONE Cinema.
+
+FFmpeg 6/7 compatibility & security guarantees:
+- Binds strictly to 127.0.0.1:0 (OS-assigned ephemeral port, zero LAN exposure).
+- Every registered stream uses a random URL token; sub-segment URLs are HMAC-SHA256 signed.
+- Every proxied sub-playlist, AES-128 key, and media segment URL includes a real FFmpeg-allowed
+  path extension (`.m3u8`, `.key`, `.ts`, `.m4s`, `.mp4`, `.aac`, `.vtt`) before `?` so FFmpeg's
+  `allowed_segment_extensions` check in `libavformat/hls.c` always succeeds.
+- Strips bogus PNG/GIF wrapper headers prepended to disguised `.ts` segments when detected.
+- Commercial DRM manifests (Widevine / FairPlay / PlayReady) are rejected cleanly with HTTP 422.
+"""
+from __future__ import annotations
+
+from collections import Counter, OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import logging
+import math
+from pathlib import Path
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from typing import Iterator
+from urllib.parse import parse_qs, quote, urljoin, urlsplit
+import weakref
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import (
+    ConnectTimeoutError,
+    LocationParseError,
+    NameResolutionError,
+    NewConnectionError,
+)
+from urllib3.util.connection import (
+    _DEFAULT_TIMEOUT,
+    _set_socket_options,
+    allowed_gai_family,
+    create_connection as _urllib3_create_connection,
+)
+from urllib3.util.ssl_ import create_urllib3_context
+
+from . import live_catalog
+
+_log = logging.getLogger("cozone.cinema_proxy")
+
+# Optional thread-local wall-clock deadline for the whole connect attempt chain (probe fast-fail).
+_EGRESS_DEADLINE = threading.local()
+# Thread-local active LocalCinemaProxy / stream token / connection for pre-header socket tracking.
+_UPSTREAM_CTX = threading.local()
+_TRACKED_SSL_CTX_LOCK = threading.Lock()
+_TRACKED_SSL_CTX: ssl.SSLContext | None = None
+
+_DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+)
+_DRM_KEYFORMAT_RE = re.compile(
+    r'KEYFORMAT="?(?:urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed|com\.apple\.streamingkeydelivery|com\.microsoft\.playready)',
+    re.I,
+)
+_URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
+_TARGETDURATION_RE = re.compile(r"#EXT-X-TARGETDURATION:(\d+(?:\.\d+)?)")
+_MEDIA_SEQ_RE = re.compile(r"#EXT-X-MEDIA-SEQUENCE:(\d+)")
+_MAP_URI_RE = re.compile(r'#EXT-X-MAP:[^\n]*URI="([^"]+)"')
+_MAX_M3U8_BYTES = 4 * 1024 * 1024
+_ALLOWED_DIRECT_EXTS: tuple[str, ...] = (
+    ".ts",
+    ".m4s",
+    ".mp4",
+    ".m4v",
+    ".m4a",
+    ".aac",
+    ".vtt",
+    ".webvtt",
+    ".key",
+    ".m3u8",
+)
+
+
+def create_connection(
+    address: tuple[str, int],
+    timeout=_DEFAULT_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+    socket_options=None,
+) -> socket.socket:
+    """Create a TCP socket and register it with the active LocalCinemaProxy BEFORE connect()."""
+    proxy = getattr(_UPSTREAM_CTX, "proxy", None)
+    if proxy is None:
+        return _urllib3_create_connection(
+            address,
+            timeout,
+            source_address=source_address,
+            socket_options=socket_options,
+        )
+    token = str(getattr(_UPSTREAM_CTX, "token", "") or "")
+    conn = getattr(_UPSTREAM_CTX, "conn", None)
+    host, port = address
+    if host.startswith("["):
+        host = host.strip("[]")
+    try:
+        host.encode("idna")
+    except UnicodeError:
+        raise LocationParseError(f"'{host}', label empty or too long") from None
+
+    err: OSError | None = None
+    family = allowed_gai_family()
+    for res in socket.getaddrinfo(host, port, family, socket.SOCK_STREAM):
+        af, socktype, proto, _canonname, sa = res
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            _set_socket_options(sock, socket_options)
+            if timeout is not _DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            if not proxy._register_inflight_upstream_socket(sock, token):
+                sock.close()
+                raise OSError("Stream cancelled before connect")
+            if conn is not None and hasattr(conn, "_remember_tracked_sock"):
+                conn._remember_tracked_sock(sock)
+            sock.connect(sa)
+            err = None
+            return sock
+        except OSError as exc:
+            err = exc
+            if sock is not None:
+                proxy._unregister_inflight_upstream_socket(sock, token)
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if proxy._is_token_or_proxy_cancelled(token):
+                raise
+        except BaseException:
+            if sock is not None:
+                proxy._unregister_inflight_upstream_socket(sock, token)
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            raise
+    if err is not None:
+        try:
+            raise err
+        finally:
+            err = None
+    raise OSError("getaddrinfo returns an empty list")
+
+
+class _TrackedSSLSocket(ssl.SSLSocket):
+    """SSLSocket registered into LocalCinemaProxy._inflight_upstream_sockets before TLS handshake."""
+
+    def do_handshake(self, *args, **kwargs):
+        proxy = getattr(_UPSTREAM_CTX, "proxy", None)
+        if proxy is not None:
+            token = str(getattr(_UPSTREAM_CTX, "token", "") or "")
+            if not proxy._register_inflight_upstream_socket(self, token):
+                LocalCinemaProxy._abort_socket(self)
+                raise OSError("Stream cancelled before TLS handshake")
+            conn = getattr(_UPSTREAM_CTX, "conn", None)
+            if conn is not None and hasattr(conn, "_remember_tracked_sock"):
+                conn._remember_tracked_sock(self)
+        return super().do_handshake(*args, **kwargs)
+
+
+class _TrackedSSLContext(ssl.SSLContext):
+    """Thread-safe SSLContext subclass using _TrackedSSLSocket with idempotent CA/ALPN setup."""
+
+    sslsocket_class = _TrackedSSLSocket
+
+    def __init__(self, *args, **kwargs) -> None:
+        self._cfg_lock = threading.Lock()
+        self._loaded_ca: set[tuple[object, object]] = set()
+        self._alpn_set: tuple[str, ...] | None = None
+
+    def load_verify_locations(self, cafile=None, capath=None, cadata=None) -> None:
+        if cadata is not None:
+            with self._cfg_lock:
+                super().load_verify_locations(cafile=cafile, capath=capath, cadata=cadata)
+            return
+        key = (cafile, capath)
+        with self._cfg_lock:
+            if key in self._loaded_ca:
+                return
+            super().load_verify_locations(cafile=cafile, capath=capath, cadata=None)
+            self._loaded_ca.add(key)
+
+    def set_alpn_protocols(self, alpn_protocols) -> None:
+        key = tuple(alpn_protocols)
+        with self._cfg_lock:
+            if self._alpn_set == key:
+                return
+            super().set_alpn_protocols(alpn_protocols)
+            self._alpn_set = key
+
+
+def _get_tracked_ssl_context() -> ssl.SSLContext | None:
+    global _TRACKED_SSL_CTX
+    if _TRACKED_SSL_CTX is not None:
+        return _TRACKED_SSL_CTX
+    with _TRACKED_SSL_CTX_LOCK:
+        if _TRACKED_SSL_CTX is None:
+            try:
+                base = create_urllib3_context()
+                ctx = _TrackedSSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.minimum_version = base.minimum_version
+                ctx.maximum_version = base.maximum_version
+                ctx.options |= base.options
+                ctx.verify_flags |= base.verify_flags
+                if getattr(ctx, "post_handshake_auth", None) is not None:
+                    ctx.post_handshake_auth = bool(getattr(base, "post_handshake_auth", True))
+                ctx.verify_mode = base.verify_mode
+                ctx.check_hostname = base.check_hostname
+                ctx.hostname_checks_common_name = getattr(base, "hostname_checks_common_name", False)
+                if getattr(base, "keylog_filename", None):
+                    ctx.keylog_filename = base.keylog_filename
+                ca_path = requests.certs.where()
+                if ca_path:
+                    ctx.load_verify_locations(cafile=ca_path)
+                _TRACKED_SSL_CTX = ctx
+            except (OSError, ssl.SSLError, AttributeError, TypeError):
+                _log.debug("tracked ssl context init skipped", exc_info=True)
+                return None
+    return _TRACKED_SSL_CTX
+
+
+class _TrackedConnectionMixin:
+    """Register raw sockets & SSLSockets before connect/TLS/getresponse and unregister on close/release."""
+
+    _proxy_ref: weakref.ReferenceType[LocalCinemaProxy] | None = None
+
+    def _get_proxy(self) -> LocalCinemaProxy | None:
+        ref = getattr(self, "_proxy_ref", None)
+        if ref is not None:
+            proxy = ref()
+            if proxy is not None:
+                return proxy
+        return getattr(_UPSTREAM_CTX, "proxy", None)
+
+    def _remember_tracked_sock(self, sock: object | None) -> None:
+        if sock is None:
+            return
+        tracked = getattr(self, "_tracked_socks", None)
+        if tracked is None:
+            tracked = set()
+            self._tracked_socks = tracked
+        tracked.add(sock)
+
+    def _track_sock(self, sock: object | None) -> bool:
+        if sock is None:
+            return True
+        proxy = self._get_proxy()
+        if proxy is None:
+            return True
+        token = str(getattr(_UPSTREAM_CTX, "token", "") or "")
+        if not proxy._register_inflight_upstream_socket(sock, token):
+            LocalCinemaProxy._abort_socket(sock)
+            return False
+        self._remember_tracked_sock(sock)
+        return True
+
+    def _prune_detached_socks(self) -> None:
+        tracked = getattr(self, "_tracked_socks", None)
+        if not tracked:
+            return
+        cur_sock = getattr(self, "sock", None)
+        proxy = self._get_proxy()
+        for s in list(tracked):
+            if s is cur_sock:
+                continue
+            try:
+                if hasattr(s, "fileno") and s.fileno() == -1:
+                    tracked.discard(s)
+                    if proxy is not None:
+                        proxy._unregister_inflight_upstream_socket(s)
+            except OSError:
+                tracked.discard(s)
+                if proxy is not None:
+                    proxy._unregister_inflight_upstream_socket(s)
+
+    def _untrack_all_socks(self) -> None:
+        tracked = getattr(self, "_tracked_socks", None)
+        if not tracked:
+            return
+        socks = list(tracked)
+        tracked.clear()
+        proxy = self._get_proxy()
+        if proxy is not None:
+            for s in socks:
+                proxy._unregister_inflight_upstream_socket(s)
+
+    def _new_conn(self) -> socket.socket:
+        proxy = self._get_proxy()
+        prev_proxy = getattr(_UPSTREAM_CTX, "proxy", None)
+        prev_conn = getattr(_UPSTREAM_CTX, "conn", None)
+        if proxy is not None:
+            _UPSTREAM_CTX.proxy = proxy
+        _UPSTREAM_CTX.conn = self
+        try:
+            sock = create_connection(
+                (self._dns_host, self.port),
+                self.timeout,
+                source_address=self.source_address,
+                socket_options=self.socket_options,
+            )
+        except socket.gaierror as e:
+            raise NameResolutionError(self.host, self, e) from e
+        except socket.timeout as e:
+            raise ConnectTimeoutError(
+                self,
+                f"Connection to {self.host} timed out. (connect timeout={self.timeout})",
+            ) from e
+        except OSError as e:
+            raise NewConnectionError(
+                self,
+                f"Failed to establish a new connection: {e}",
+            ) from e
+        finally:
+            _UPSTREAM_CTX.proxy = prev_proxy
+            _UPSTREAM_CTX.conn = prev_conn
+        sys.audit("http.client.connect", self, self.host, self.port)
+        self._remember_tracked_sock(sock)
+        return sock
+
+    def connect(self) -> None:
+        proxy = self._get_proxy()
+        prev_proxy = getattr(_UPSTREAM_CTX, "proxy", None)
+        prev_conn = getattr(_UPSTREAM_CTX, "conn", None)
+        if proxy is not None:
+            _UPSTREAM_CTX.proxy = proxy
+        _UPSTREAM_CTX.conn = self
+        try:
+            super().connect()
+        except BaseException:
+            self._untrack_all_socks()
+            raise
+        finally:
+            _UPSTREAM_CTX.proxy = prev_proxy
+            _UPSTREAM_CTX.conn = prev_conn
+        if self.sock is not None:
+            if not self._track_sock(self.sock):
+                self._untrack_all_socks()
+                raise NewConnectionError(self, "Stream cancelled during connect")
+            self._prune_detached_socks()
+
+    def request(self, *args, **kwargs) -> None:
+        if self.sock is not None and not self._track_sock(self.sock):
+            raise OSError("Stream cancelled before request")
+        super().request(*args, **kwargs)
+
+    def getresponse(self):
+        if self.sock is not None and not self._track_sock(self.sock):
+            raise OSError("Stream cancelled before getresponse")
+        return super().getresponse()
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._untrack_all_socks()
+
+
+class _TrackedHTTPConnection(_TrackedConnectionMixin, HTTPConnection):
+    pass
+
+
+class _TrackedHTTPSConnection(_TrackedConnectionMixin, HTTPSConnection):
+    pass
+
+
+class _PublicConnectionMixin:
+    """Connect only to numeric addresses authorized during this socket creation."""
+
+    def _new_conn(self) -> socket.socket:
+        host = self._dns_host or self.host
+        deadline = getattr(_EGRESS_DEADLINE, "value", None)
+        try:
+            if deadline is not None:
+                addresses = live_catalog.resolve_public_addresses(host, self.port, deadline=deadline)
+            else:
+                addresses = live_catalog.resolve_public_addresses(host, self.port)
+        except (OSError, ValueError) as error:
+            raise NewConnectionError(self, "Public egress denied") from error
+        proxy = self._get_proxy()
+        prev_proxy = getattr(_UPSTREAM_CTX, "proxy", None)
+        prev_conn = getattr(_UPSTREAM_CTX, "conn", None)
+        if proxy is not None:
+            _UPSTREAM_CTX.proxy = proxy
+        _UPSTREAM_CTX.conn = self
+        last_error = None
+        try:
+            for _family, _kind, _proto, address in addresses:
+                attempt_timeout = self.timeout
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.2:
+                        break
+                    attempt_timeout = min(attempt_timeout, remaining) if attempt_timeout else remaining
+                try:
+                    # create_connection receives a numeric IP, so it cannot perform a
+                    # second DNS lookup. HTTPS still wraps this socket using self.host
+                    # for certificate verification and SNI.
+                    sock = create_connection(
+                        (address[0], self.port),
+                        attempt_timeout,
+                        source_address=self.source_address,
+                        socket_options=self.socket_options,
+                    )
+                except socket.gaierror as error:
+                    last_error = error
+                    continue
+                except socket.timeout as error:
+                    last_error = error
+                    continue
+                except OSError as error:
+                    last_error = error
+                    if proxy is not None and proxy._is_token_or_proxy_cancelled(
+                        str(getattr(_UPSTREAM_CTX, "token", "") or "")
+                    ):
+                        break
+                    continue
+                sys.audit("http.client.connect", self, self.host, self.port)
+                self._remember_tracked_sock(sock)
+                return sock
+        finally:
+            _UPSTREAM_CTX.proxy = prev_proxy
+            _UPSTREAM_CTX.conn = prev_conn
+        raise NewConnectionError(self, f"Public connection failed: {last_error}")
+
+
+class _PublicHTTPConnection(_PublicConnectionMixin, _TrackedHTTPConnection):
+    pass
+
+
+class _PublicHTTPSConnection(_PublicConnectionMixin, _TrackedHTTPSConnection):
+    pass
+
+
+class _TrackedHTTPConnectionPool(HTTPConnectionPool):
+    ConnectionCls = _TrackedHTTPConnection
+
+    def _put_conn(self, conn) -> None:
+        if conn is not None and hasattr(conn, "_untrack_all_socks"):
+            conn._untrack_all_socks()
+        super()._put_conn(conn)
+
+
+class _TrackedHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _TrackedHTTPSConnection
+
+    def _put_conn(self, conn) -> None:
+        if conn is not None and hasattr(conn, "_untrack_all_socks"):
+            conn._untrack_all_socks()
+        super()._put_conn(conn)
+
+
+class _PublicHTTPConnectionPool(_TrackedHTTPConnectionPool):
+    ConnectionCls = _PublicHTTPConnection
+
+
+class _PublicHTTPSConnectionPool(_TrackedHTTPSConnectionPool):
+    ConnectionCls = _PublicHTTPSConnection
+
+
+def _make_tracked_pool_classes(
+    proxy_ref: weakref.ReferenceType[LocalCinemaProxy] | None,
+    *,
+    public_only: bool = False,
+) -> dict[str, type[HTTPConnectionPool]]:
+    if public_only:
+        class _BoundPublicHTTPConn(_PublicHTTPConnection):
+            _proxy_ref = proxy_ref
+
+        class _BoundPublicHTTPSConn(_PublicHTTPSConnection):
+            _proxy_ref = proxy_ref
+
+        class _BoundPublicHTTPPool(_PublicHTTPConnectionPool):
+            ConnectionCls = _BoundPublicHTTPConn
+
+        class _BoundPublicHTTPSPool(_PublicHTTPSConnectionPool):
+            ConnectionCls = _BoundPublicHTTPSConn
+
+        return {"http": _BoundPublicHTTPPool, "https": _BoundPublicHTTPSPool}
+
+    class _BoundTrackedHTTPConn(_TrackedHTTPConnection):
+        _proxy_ref = proxy_ref
+
+    class _BoundTrackedHTTPSConn(_TrackedHTTPSConnection):
+        _proxy_ref = proxy_ref
+
+    class _BoundTrackedHTTPPool(_TrackedHTTPConnectionPool):
+        ConnectionCls = _BoundTrackedHTTPConn
+
+    class _BoundTrackedHTTPSPool(_TrackedHTTPSConnectionPool):
+        ConnectionCls = _BoundTrackedHTTPSConn
+
+    return {"http": _BoundTrackedHTTPPool, "https": _BoundTrackedHTTPSPool}
+
+
+class _TrackedHTTPAdapter(HTTPAdapter):
+    """HTTPAdapter binding per-proxy pre-header socket tracking onto HTTP/HTTPS pools."""
+
+    def __init__(
+        self,
+        *args,
+        proxy_ref: weakref.ReferenceType[LocalCinemaProxy] | None = None,
+        **kwargs,
+    ) -> None:
+        self._proxy_ref = proxy_ref
+        super().__init__(*args, **kwargs)
+
+    def _tracked_pool_classes(self) -> dict[str, type[HTTPConnectionPool]]:
+        return _make_tracked_pool_classes(self._proxy_ref, public_only=False)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        self.poolmanager.pool_classes_by_scheme = self._tracked_pool_classes()
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        manager = super().proxy_manager_for(proxy, **proxy_kwargs)
+        if not str(proxy or "").lower().startswith("socks"):
+            manager.pool_classes_by_scheme = self._tracked_pool_classes()
+        return manager
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(request, verify, cert=cert)
+        if host_params.get("scheme") == "https" and verify is True and cert is None:
+            existing_ctx = pool_kwargs.get("ssl_context")
+            if existing_ctx is None or (
+                isinstance(existing_ctx, ssl.SSLContext)
+                and getattr(existing_ctx, "sslsocket_class", None) is not _TrackedSSLSocket
+            ):
+                tracked_ctx = _get_tracked_ssl_context()
+                if tracked_ctx is not None:
+                    pool_kwargs = dict(pool_kwargs)
+                    pool_kwargs["ssl_context"] = tracked_ctx
+        return host_params, pool_kwargs
+
+
+class _PublicHTTPAdapter(_TrackedHTTPAdapter):
+    def _tracked_pool_classes(self) -> dict[str, type[HTTPConnectionPool]]:
+        return _make_tracked_pool_classes(self._proxy_ref, public_only=True)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        raise ValueError("public_only streams do not support proxy URLs")
+
+
+class _PublicSession(requests.Session):
+    """Validate each request and redirect target before Requests can send it."""
+
+    def request(self, method, url, **kwargs):
+        if kwargs.get("proxies") or self.proxies:
+            raise ValueError("public_only streams do not support proxy URLs")
+        live_catalog.validate_public_http_url(url)
+        return super().request(method, url, **kwargs)
+
+    def rebuild_auth(self, prepared_request, response):
+        # Requests calls this for every redirect before sending the next hop.
+        live_catalog.validate_public_http_url(prepared_request.url)
+        return super().rebuild_auth(prepared_request, response)
+
+
+class _PublicProxiedSession(requests.Session):
+    """Public-target SSRF validation on every hop, egress via a user-trusted proxy.
+
+    A remote proxy performs its own DNS so socket-level pinning is impossible;
+    instead every request URL and redirect target must resolve exclusively to
+    public addresses before the hop is sent (v0.81 opt-in live proxy mode).
+    """
+
+    def __init__(self, proxy_url: str) -> None:
+        super().__init__()
+        self.proxies = {"http": proxy_url, "https": proxy_url}
+
+    def request(self, method, url, **kwargs):
+        if kwargs.get("proxies"):
+            raise ValueError("public_only streams do not support per-request proxy overrides")
+        live_catalog.validate_public_http_url(url)
+        return super().request(method, url, **kwargs)
+
+    def rebuild_auth(self, prepared_request, response):
+        live_catalog.validate_public_http_url(prepared_request.url)
+        return super().rebuild_auth(prepared_request, response)
+
+
+def _classify_hls_playlist(text: str) -> str:
+    """master (multi-variant) / vod (finite) / live (sliding window, must never be cached)."""
+    if "#EXT-X-STREAM-INF" in text:
+        return "master"
+    if "#EXT-X-ENDLIST" in text or "#EXT-X-PLAYLIST-TYPE:VOD" in text:
+        return "vod"
+    return "live"
+
+
+@dataclass
+class _RegisteredStream:
+    token: str
+    url: str
+    headers: dict[str, str] = field(default_factory=dict)
+    proxy: str | None = None
+    filter_ads: bool = True
+    ad_strip: bool = True
+    public_only: bool = False
+    segments: list[str] = field(default_factory=list)
+    seg_index: dict[str, int] = field(default_factory=dict)
+    last_seg_idx: int = -1
+    prefetch_gen: int = 0
+    trusted_proxy: str | None = None
+    is_live: bool = False
+    is_audio: bool = False
+    force_ffmpeg_wav: bool = False
+    audio_ext: str = ""
+    target_duration: float = 0.0
+    last_media_seq: int = -1
+    seq_rollbacks: int = 0
+    consecutive_seg_errors: int = 0
+    init_map_url: str = ""
+    selected_bandwidth_bps: int = 0
+    measured_bitrate_bps: int = 0
+    last_manifest_error: str = ""
+    manifest_http_status: int = 0
+    ads_stripped_segments: int = 0
+    ads_stripped_seconds: float = 0.0
+    timeshift_ring: OrderedDict[str, dict[str, object]] = field(default_factory=OrderedDict)
+    timeshift_ram_bytes: int = 0
+    _bw_window: deque[tuple[float, int]] = field(default_factory=deque)
+    cancelled: bool = False
+    root_token: str = ""
+    _child_tokens: dict[str, str] = field(default_factory=dict)
+
+
+_TIMESHIFT_MAX_SEGMENTS = 48
+_TIMESHIFT_MAX_BYTES = 64 * 1024 * 1024
+
+_AD_PATH_RE = re.compile(
+    r"(?:^|/)(?:adjump|ads?|ad[-_]?insert|ad[-_]?break|advert|guanggao|promo|sponsor|commercial|preroll|midroll|postroll|ssai)(?:/|[._-])",
+    re.I,
+)
+
+_AUDIO_MIME_BY_EXT: dict[str, str] = {
+    "flac": "audio/flac",
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "m4a": "audio/mp4",
+    "aac": "audio/aac",
+    "ogg": "audio/ogg",
+    "opus": "audio/opus",
+    "aiff": "audio/aiff",
+    "aif": "audio/aiff",
+    "wma": "audio/x-ms-wma",
+    "alac": "audio/mp4",
+    "dsf": "audio/x-dsf",
+    "dff": "audio/x-dff",
+    "ape": "audio/x-ape",
+}
+
+
+def _url_dir_signature(abs_url: str) -> tuple[str, str]:
+    sp = urlsplit(abs_url)
+    host = (sp.hostname or "").lower()
+    path = sp.path or ""
+    parent = path.rsplit("/", 1)[0] if "/" in path else ""
+    return host, parent
+
+
+class _BoundedByteCache:
+    """Thread-safe bounded LRU byte cache for HLS manifests, keys, and prefetched TS chunks."""
+
+    def __init__(self, *, max_entries: int = 12, max_bytes: int = 24 * 1024 * 1024):
+        self._lock = threading.Lock()
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._total = 0
+        self._data: OrderedDict[str, tuple[float, bytes, str]] = OrderedDict()
+
+    def get(self, key: str, *, ttl: float = 300.0) -> tuple[bytes, str] | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is None:
+                return None
+            ts, payload, ctype = entry
+            if now - ts > ttl:
+                self._data.pop(key, None)
+                self._total = max(0, self._total - len(payload))
+                return None
+            self._data.move_to_end(key)
+            return payload, ctype
+
+    def put(self, key: str, payload: bytes, ctype: str = "") -> None:
+        sz = len(payload)
+        if sz == 0 or sz > 8 * 1024 * 1024:
+            return
+        now = time.monotonic()
+        with self._lock:
+            old = self._data.pop(key, None)
+            if old is not None:
+                self._total = max(0, self._total - len(old[1]))
+            while (len(self._data) >= self._max_entries or self._total + sz > self._max_bytes) and self._data:
+                _k, (_t, p, _c) = self._data.popitem(last=False)
+                self._total = max(0, self._total - len(p))
+            self._data[key] = (now, payload, ctype)
+            self._total += sz
+
+    def discard(self, key: str) -> None:
+        with self._lock:
+            old = self._data.pop(key, None)
+            if old is not None:
+                self._total = max(0, self._total - len(old[1]))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+            self._total = 0
+
+
+def _proxy_filename(abs_url: str, *, is_key: bool = False, is_playlist: bool = False) -> str:
+    """Choose a real FFmpeg-allowed filename extension for the local proxy path."""
+    if is_key:
+        return "enc.key"
+    sp = urlsplit(abs_url)
+    path_low = (sp.path or "").lower()
+    query_low = (sp.query or "").lower()
+    if is_playlist or path_low.endswith(".m3u8") or ".m3u8" in path_low or "m3u8" in query_low:
+        return "playlist.m3u8"
+    for ext in _ALLOWED_DIRECT_EXTS:
+        if path_low.endswith(ext):
+            return f"media{ext}"
+    # Disguised extensions (.png/.jpg/.js) or extensionless TS chunks -> .ts for FFmpeg hls.c
+    return "chunk.ts"
+
+
+def _strip_fake_image_ts_header(chunk: bytes) -> bytes:
+    """If a CDN prepends a fake PNG/GIF/BMP header before MPEG-TS sync bytes (0x47 at 188-byte stride), strip it."""
+    if not chunk or chunk[0] == 0x47 or len(chunk) < 400:
+        return chunk
+    if not (chunk.startswith(b"\x89PNG") or chunk.startswith(b"GIF8") or chunk.startswith(b"\xff\xd8\xff") or chunk.startswith(b"BM")):
+        return chunk
+    limit = min(512, len(chunk) - 376)
+    for off in range(1, limit):
+        if chunk[off] == 0x47 and chunk[off + 188] == 0x47 and chunk[off + 376] == 0x47:
+            return chunk[off:]
+    return chunk
+
+
+_ATTR_PAIR_RE = re.compile(r'([A-Za-z0-9_-]+)=("([^"]*)"|([^,\s]+))')
+
+
+def _parse_hls_attrs(tag_line: str) -> dict[str, str]:
+    body = tag_line.split(":", 1)[1] if ":" in tag_line else ""
+    out: dict[str, str] = {}
+    for m in _ATTR_PAIR_RE.finditer(body):
+        out[m.group(1).upper()] = m.group(3) if m.group(3) is not None else (m.group(4) or "")
+    return out
+
+
+def _extract_selected_bandwidth_bps(text: str) -> int:
+    """Return the highest declared BANDWIDTH/AVERAGE-BANDWIDTH (bits/sec) in a master playlist."""
+    best_bw = 0
+    for ln in (text or "").splitlines():
+        st = ln.strip()
+        if st.startswith("#EXT-X-STREAM-INF:"):
+            attrs = _parse_hls_attrs(st)
+            raw = attrs.get("AVERAGE-BANDWIDTH") or attrs.get("BANDWIDTH") or ""
+            try:
+                bw = int(float(raw))
+            except ValueError:
+                bw = 0
+            if bw > best_bw:
+                best_bw = bw
+    return best_bw
+
+
+def _prune_live_master_playlist(text: str) -> str:
+    """Keep only the single best playable HD H.264 variant (plus its audio group) for fast live startup."""
+    lines = (text or "").splitlines()
+    variants: list[tuple[int, int, dict[str, str]]] = []
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if stripped.startswith("#EXT-X-STREAM-INF:"):
+            attrs = _parse_hls_attrs(stripped)
+            uri_idx = idx + 1
+            while uri_idx < len(lines) and (not lines[uri_idx].strip() or lines[uri_idx].strip().startswith("#")):
+                uri_idx += 1
+            if uri_idx < len(lines):
+                variants.append((idx, uri_idx, attrs))
+                idx = uri_idx + 1
+                continue
+        idx += 1
+    if len(variants) < 2:
+        return text
+
+    def _score(entry: tuple[int, int, dict[str, str]]) -> tuple[int, int, int, int, int]:
+        attrs = entry[2]
+        res = attrs.get("RESOLUTION", "")
+        height = 0
+        if "x" in res.lower():
+            try:
+                height = int(res.lower().split("x", 1)[1])
+            except ValueError:
+                height = 0
+        try:
+            bw = int(attrs.get("AVERAGE-BANDWIDTH") or attrs.get("BANDWIDTH") or 0)
+        except ValueError:
+            bw = 0
+        codecs = attrs.get("CODECS", "").lower()
+        is_video = (height > 0) or ("avc1" in codecs) or ("hvc1" in codecs) or ("hev1" in codecs) or (not codecs and bw >= 300_000)
+        is_h264 = ("avc1" in codecs) or (not codecs)
+        under_1080 = height <= 1080
+        return (1 if is_video else 0, 1 if under_1080 else 0, 1 if is_h264 else 0, height if under_1080 else 0, bw)
+
+    best = max(variants, key=_score)
+    keep_variant_lines = {best[0], best[1]}
+    drop_variant_lines = {i for s, u, _ in variants for i in (s, u)} - keep_variant_lines
+    wanted_audio = best[2].get("AUDIO", "")
+    wanted_subs = best[2].get("SUBTITLES", "")
+
+    audio_kept = 0
+    out: list[str] = []
+    for i, ln in enumerate(lines):
+        if i in drop_variant_lines:
+            continue
+        stripped = ln.strip()
+        if stripped.startswith("#EXT-X-MEDIA:"):
+            attrs = _parse_hls_attrs(stripped)
+            mtype = attrs.get("TYPE", "").upper()
+            gid = attrs.get("GROUP-ID", "")
+            if mtype == "AUDIO":
+                if wanted_audio and gid != wanted_audio:
+                    continue
+                if audio_kept >= 2 and attrs.get("DEFAULT", "").upper() != "YES":
+                    continue
+                audio_kept += 1
+            elif mtype == "SUBTITLES" and wanted_subs and gid != wanted_subs:
+                continue
+        out.append(ln)
+    return "\n".join(out) + "\n"
+
+
+def rewrite_m3u8_manifest(
+    text: str,
+    base_url: str,
+    *,
+    sign_url_fn,
+    filter_discontinuity_ads: bool = False,
+    stats_out: dict[str, int | float] | None = None,
+    validate_public: bool = False,
+) -> tuple[str, bool]:
+    """Rewrite an HLS manifest so child playlists, keys, and segments flow through FFmpeg-safe local proxy URLs.
+
+    ``sign_url_fn`` is called as ``sign_url_fn(abs_url, is_key=..., is_playlist=...)`` (or legacy 1-arg ``sign_url_fn(abs_url)``).
+    When ``validate_public=True``, ``live_catalog.validate_public_http_url`` is memoized per ``(scheme, host, port)``
+    within this single rewrite call so multi-hundred-segment manifests perform one DNS check per unique origin.
+    Returns ``(rewritten_text, has_commercial_drm)``.
+    """
+    if _DRM_KEYFORMAT_RE.search(text or ""):
+        return "", True
+
+    if stats_out is not None:
+        stats_out["ads_stripped_segments"] = 0
+        stats_out["ads_stripped_seconds"] = 0.0
+
+    validated_origins: set[tuple[str, str, int]] = set()
+
+    def _validate_public_once(abs_u: str) -> None:
+        if not validate_public:
+            return
+        text_u = str(abs_u or "").strip()
+        if (
+            len(text_u) > 8192
+            or "\\" in text_u
+            or any(ord(ch) <= 32 or ord(ch) == 127 for ch in text_u)
+        ):
+            live_catalog.validate_public_http_url(abs_u)
+            return
+        try:
+            sp = urlsplit(text_u)
+            scheme = (sp.scheme or "").lower()
+            host = (sp.hostname or "").rstrip(".").lower()
+            port = sp.port
+            if port is None:
+                port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
+        except ValueError:
+            live_catalog.validate_public_http_url(abs_u)
+            return
+        if (
+            scheme not in ("http", "https")
+            or not host
+            or sp.username is not None
+            or sp.password is not None
+            or port <= 0
+        ):
+            live_catalog.validate_public_http_url(abs_u)
+            return
+        origin = (scheme, host, int(port))
+        if origin in validated_origins:
+            return
+        live_catalog.validate_public_http_url(abs_u)
+        validated_origins.add(origin)
+
+    def _call_sign(abs_u: str, *, is_key: bool = False, is_playlist: bool = False) -> str:
+        _validate_public_once(abs_u)
+        try:
+            return sign_url_fn(abs_u, is_key=is_key, is_playlist=is_playlist)
+        except TypeError:
+            return sign_url_fn(abs_u)
+
+    raw_lines = (text or "").splitlines()
+    had_endlist = any(ln.strip() == "#EXT-X-ENDLIST" for ln in raw_lines)
+
+    # Smart VOD discontinuity ad-block filter:
+    # (a) segment URL host or directory prefix diverges from majority feature segments AND block duration <= 120s
+    # (b) block matches ad-insertion path markers OR short anomalous duration (<= 45s between two discontinuities
+    #     while main feature blocks >= 180s)
+    # Safety guard: NEVER strip if doing so removes > 35% of total playlist segments.
+    if filter_discontinuity_ads and "#EXT-X-DISCONTINUITY" in text:
+        header_lines: list[str] = []
+        body_lines: list[str] = []
+        in_body = False
+        for ln in raw_lines:
+            st = ln.strip()
+            if st == "#EXT-X-ENDLIST":
+                continue
+            if not in_body:
+                if (
+                    st == "#EXT-X-DISCONTINUITY"
+                    or st.startswith("#EXTINF:")
+                    or st.startswith("#EXT-X-KEY:")
+                    or st.startswith("#EXT-X-MAP:")
+                    or (st and not st.startswith("#"))
+                ):
+                    in_body = True
+                    body_lines.append(ln)
+                else:
+                    header_lines.append(ln)
+            else:
+                body_lines.append(ln)
+
+        blocks: list[list[str]] = [[]]
+        for ln in body_lines:
+            if ln.strip() == "#EXT-X-DISCONTINUITY":
+                if blocks[-1]:
+                    blocks.append([ln])
+                else:
+                    blocks[-1].append(ln)
+            else:
+                blocks[-1].append(ln)
+        blocks = [b for b in blocks if b]
+
+        all_seg_hosts: list[str] = []
+        all_seg_sigs: list[tuple[str, str]] = []
+        block_segs: list[list[str]] = []
+        block_durs: list[float] = []
+        for blk in blocks:
+            s_urls: list[str] = []
+            dur = 0.0
+            for x in blk:
+                sx = x.strip()
+                if sx.startswith("#EXTINF:"):
+                    try:
+                        dur += float(sx.split(":", 1)[1].split(",", 1)[0])
+                    except ValueError:
+                        pass
+                elif sx and not sx.startswith("#"):
+                    abs_u = urljoin(base_url, sx)
+                    s_urls.append(abs_u)
+                    h, pdir = _url_dir_signature(abs_u)
+                    if h:
+                        all_seg_hosts.append(h)
+                        all_seg_sigs.append((h, pdir))
+            block_segs.append(s_urls)
+            block_durs.append(dur)
+
+        total_segs = len(all_seg_sigs)
+        dominant_host = Counter(all_seg_hosts).most_common(1)[0][0] if all_seg_hosts else ""
+        dominant_sig = Counter(all_seg_sigs).most_common(1)[0][0] if all_seg_sigs else ("", "")
+        dominant_sig_count = Counter(all_seg_sigs)[dominant_sig] if all_seg_sigs else 0
+        has_strong_dominant_dir = dominant_sig_count >= max(3, int(total_segs * 0.50))
+        max_block_dur = max(block_durs, default=0.0)
+
+        if len(blocks) >= 2 and total_segs > 0:
+            strip_indices: set[int] = set()
+            for blk_idx, (seg_urls, dur) in enumerate(zip(block_segs, block_durs)):
+                if not seg_urls:
+                    continue
+                sigs = [_url_dir_signature(u) for u in seg_urls]
+                hosts = {h for h, _d in sigs}
+                is_foreign_host = bool(dominant_host) and all(h and h != dominant_host for h in hosts)
+                is_divergent_dir = has_strong_dominant_dir and all(sig != dominant_sig for sig in sigs)
+                cond_a = (is_foreign_host or is_divergent_dir) and dur <= 120.0
+                is_ad_path = all(bool(_AD_PATH_RE.search(urlsplit(u).path or "")) for u in seg_urls)
+                is_short_sandwiched = (0 < blk_idx < len(blocks) - 1) and (dur <= 45.0) and (max_block_dur >= 180.0)
+                cond_b = is_ad_path or is_short_sandwiched
+                if cond_a or cond_b:
+                    strip_indices.add(blk_idx)
+
+            if strip_indices:
+                stripped_segs = sum(len(block_segs[i]) for i in strip_indices)
+                stripped_secs = sum(block_durs[i] for i in strip_indices)
+                # Safety guard: NEVER strip if doing so removes > 35% of total playlist segments
+                # (for tiny <6-segment playlists, allow stripping only when feature segments remain)
+                within_safety_guard = (
+                    ((stripped_segs / total_segs) <= 0.35)
+                    if total_segs >= 6
+                    else (stripped_segs < total_segs)
+                )
+                if within_safety_guard:
+                    kept_body: list[str] = []
+                    for blk_idx, blk in enumerate(blocks):
+                        if blk_idx in strip_indices:
+                            continue
+                        if not kept_body and blk and blk[0].strip() == "#EXT-X-DISCONTINUITY":
+                            kept_body.extend(blk[1:])
+                        else:
+                            kept_body.extend(blk)
+                    raw_lines = header_lines + kept_body
+                    if had_endlist:
+                        raw_lines.append("#EXT-X-ENDLIST")
+                    if stats_out is not None:
+                        stats_out["ads_stripped_segments"] = int(stripped_segs)
+                        stats_out["ads_stripped_seconds"] = round(float(stripped_secs), 2)
+
+    is_master = "#EXT-X-STREAM-INF" in text
+    out_lines: list[str] = []
+    prev_was_stream_inf = False
+    for ln in raw_lines:
+        stripped = ln.strip()
+        if not stripped:
+            out_lines.append("")
+            continue
+        if stripped.startswith("#"):
+            prev_was_stream_inf = stripped.startswith("#EXT-X-STREAM-INF")
+            if 'URI="' in stripped:
+                is_key_tag = stripped.startswith("#EXT-X-KEY")
+                is_media_pl = stripped.startswith("#EXT-X-MEDIA")
+
+                def _repl(m, _k=is_key_tag, _pl=is_media_pl):
+                    abs_u = urljoin(base_url, m.group(1).strip())
+                    return f'URI="{_call_sign(abs_u, is_key=_k, is_playlist=_pl)}"'
+
+                out_lines.append(_URI_ATTR_RE.sub(_repl, ln))
+            else:
+                out_lines.append(ln)
+            continue
+        abs_seg = urljoin(base_url, stripped)
+        is_pl = is_master or prev_was_stream_inf or ".m3u8" in stripped.lower()
+        prev_was_stream_inf = False
+        out_lines.append(_call_sign(abs_seg, is_key=False, is_playlist=is_pl))
+    return "\n".join(out_lines) + "\n", False
+
+
+def _validate_trusted_proxy(value: str | None) -> str | None:
+    """Normalize an opt-in egress proxy from user settings (never from channel data)."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    scheme = urlsplit(text).scheme.lower()
+    if scheme not in {"http", "https", "socks5", "socks5h"}:
+        raise ValueError("直播代理仅支持 http(s):// 或 socks5(h):// 地址")
+    if any(ch in text for ch in "\r\n"):
+        raise ValueError("直播代理地址无效")
+    if scheme.startswith("socks"):
+        try:
+            import socks  # noqa: F401  (PySocks backs requests' SOCKS transport)
+        except ImportError as exc:
+            raise ValueError("SOCKS 代理需要 PySocks 组件，请改用 HTTP 代理或安装完整版") from exc
+    return text
+
+
+class _AudioWavTranscodeSession:
+    """Real-time lossless 24-bit PCM WAV streaming pipe via bundled FFmpeg (for .dsf/.dff/.ape etc.)."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        http_proxy: str | None = None,
+        ffmpeg_exe: str | None = None,
+    ) -> None:
+        from .live_ffmpeg_bridge import _kill_proc, _track_proc, resolve_ffmpeg_exe
+
+        self._kill_proc = _kill_proc
+        exe = ffmpeg_exe or resolve_ffmpeg_exe()
+        if not exe:
+            raise RuntimeError("未找到内置 FFmpeg 组件")
+        self._closed = False
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+
+        src = str(url or "").strip()
+        is_http = src.lower().startswith(("http://", "https://"))
+        hdr_args: list[str] = []
+        proxy_args: list[str] = []
+        if is_http:
+            hdr_lines: list[str] = []
+            for k, v in (headers or {}).items():
+                ks = str(k or "").strip()
+                vs = str(v or "").strip()
+                if not ks or not vs or "\r" in ks or "\n" in ks or "\r" in vs or "\n" in vs:
+                    continue
+                if ks.lower() in {"cookie", "referer", "user-agent", "origin", "authorization"}:
+                    hdr_lines.append(f"{ks}: {vs}")
+            if hdr_lines:
+                hdr_args = ["-headers", "\r\n".join(hdr_lines) + "\r\n"]
+            p_txt = str(http_proxy or "").strip()
+            if p_txt and p_txt.startswith(("http://", "https://")) and not any(c in p_txt for c in "\r\n"):
+                proxy_args = ["-http_proxy", p_txt]
+
+        cmd = [
+            exe,
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            *(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3"] if is_http else []),
+            *proxy_args,
+            *hdr_args,
+            "-i",
+            src,
+            "-vn",
+            "-c:a",
+            "pcm_s24le",
+            "-f",
+            "wav",
+            "pipe:1",
+        ]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+        self._proc = proc
+        try:
+            _track_proc(proc)
+        except BaseException:
+            self.close()
+            raise
+
+    def iter_chunks(self, chunk_size: int = 32768) -> Iterator[bytes]:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            while not self._closed:
+                data = proc.stdout.read(chunk_size)
+                if not data:
+                    break
+                yield data
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            proc = self._proc
+            self._proc = None
+        self._kill_proc(proc)
+
+
+class LocalCinemaProxy:
+    """Loopback HTTP server proxying HLS manifests, AES-128 keys, TS chunks & Range MP4 streams."""
+
+    def __init__(self) -> None:
+        self._secret = secrets.token_bytes(32)
+        self._lock = threading.Lock()
+        self._streams: dict[str, _RegisteredStream] = {}
+        self._remux_sessions: set[object] = set()
+        self._active_client_sockets: dict[str, set[socket.socket]] = {}
+        self._all_client_sockets: set[socket.socket] = set()
+        self._active_upstream_resps: dict[str, set[object]] = {}
+        self._inflight_upstream_sockets: set[object] = set()
+        self._inflight_upstream_by_token: dict[str, set[object]] = {}
+        self._active_remux_by_token: dict[str, set[object]] = {}
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._stopping: bool = False
+        self.port: int = 0
+        # Pooled sessions are separated by proxy URL and egress policy to preserve TLS connections safely.
+        self._sessions: dict[tuple[str, bool, bool], requests.Session] = {}
+        # Manifest/key cache + lookahead TS segment prefetcher for zero-stutter HLS playback & instant seek
+        self._meta_cache = _BoundedByteCache(max_entries=32, max_bytes=4 * 1024 * 1024)
+        self._seg_cache = _BoundedByteCache(max_entries=12, max_bytes=32 * 1024 * 1024)
+        # Live sliding-window manifests must NEVER be served from RAM: remember their keys
+        # so a URL that once returned a live media playlist can never hit the meta cache again.
+        self._live_meta_keys: OrderedDict[str, None] = OrderedDict()
+        self._prefetch_inflight: set[str] = set()
+        self._prefetch_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="og-hls-prefetch")
+        self._prefetch_pool_shutdown: bool = False
+        self._seg_hits = 0
+        self._seg_misses = 0
+        self._meta_hits = 0
+        self._bw_samples: deque[tuple[float, int]] = deque()
+
+    def _record_bytes(self, nbytes: int, reg: _RegisteredStream | None = None) -> None:
+        if nbytes <= 0:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._bw_samples.append((now, int(nbytes)))
+            cutoff = now - 3.5
+            while self._bw_samples and self._bw_samples[0][0] < cutoff:
+                self._bw_samples.popleft()
+            if reg is not None:
+                reg._bw_window.append((now, int(nbytes)))
+                win_cutoff = now - 8.0
+                while reg._bw_window and reg._bw_window[0][0] < win_cutoff:
+                    reg._bw_window.popleft()
+                tot_b = sum(b for _t, b in reg._bw_window)
+                if len(reg._bw_window) >= 2:
+                    span = max(1.0, now - reg._bw_window[0][0])
+                elif reg.target_duration > 0:
+                    span = max(1.0, float(reg.target_duration))
+                else:
+                    span = 2.0
+                if tot_b > 0:
+                    bps = int((tot_b * 8) / span)
+                    reg.measured_bitrate_bps = bps
+                    if reg.root_token:
+                        root_reg = self._streams.get(reg.root_token)
+                        if root_reg is not None:
+                            root_reg.measured_bitrate_bps = bps
+
+    def stats(self) -> dict[str, int]:
+        now = time.monotonic()
+        with self._lock:
+            cutoff = now - 3.5
+            while self._bw_samples and self._bw_samples[0][0] < cutoff:
+                self._bw_samples.popleft()
+            tot_b = sum(b for _t, b in self._bw_samples)
+            span = max(0.5, (now - self._bw_samples[0][0]) if self._bw_samples else 1.0)
+            speed_bps = int(tot_b / span) if tot_b > 0 else 0
+            return {
+                "seg_hits": self._seg_hits,
+                "seg_misses": self._seg_misses,
+                "meta_hits": self._meta_hits,
+                "speed_bps": speed_bps,
+            }
+
+    def trim_caches(self) -> None:
+        """Release prefetched TS segment memory when Cinema playback is paused or backgrounded."""
+        with self._lock:
+            self._prefetch_inflight.clear()
+        self._seg_cache.clear()
+
+    @property
+    def running(self) -> bool:
+        return self._server is not None and self.port > 0
+
+    @contextmanager
+    def _upstream_request_ctx(self, token: str):
+        prev_proxy = getattr(_UPSTREAM_CTX, "proxy", None)
+        prev_token = getattr(_UPSTREAM_CTX, "token", "")
+        _UPSTREAM_CTX.proxy = self
+        _UPSTREAM_CTX.token = str(token or "")
+        try:
+            yield
+        finally:
+            _UPSTREAM_CTX.proxy = prev_proxy
+            _UPSTREAM_CTX.token = prev_token
+
+    def _get_http_session(
+        self,
+        proxy_url: str | None,
+        *,
+        public_only: bool = False,
+        trusted_proxy: str | None = None,
+    ) -> requests.Session:
+        if public_only and proxy_url:
+            # A remote proxy performs its own DNS and cannot be pinned here.
+            raise ValueError("public_only streams do not support proxy URLs")
+        key = (str(proxy_url or trusted_proxy or ""), bool(public_only), bool(trusted_proxy))
+        with self._lock:
+            sess = self._sessions.get(key)
+            if sess is None:
+                pref = weakref.ref(self)
+                if public_only and trusted_proxy:
+                    sess = _PublicProxiedSession(trusted_proxy)
+                    adapter = _TrackedHTTPAdapter(proxy_ref=pref, pool_connections=24, pool_maxsize=48)
+                elif public_only:
+                    sess = _PublicSession()
+                    adapter = _PublicHTTPAdapter(proxy_ref=pref, pool_connections=24, pool_maxsize=48)
+                else:
+                    sess = requests.Session()
+                    adapter = _TrackedHTTPAdapter(proxy_ref=pref, pool_connections=24, pool_maxsize=48)
+                sess.trust_env = False
+                sess.mount("http://", adapter)
+                sess.mount("https://", adapter)
+                if proxy_url:
+                    sess.proxies = {"http": proxy_url, "https": proxy_url}
+                self._sessions[key] = sess
+            return sess
+
+    def _mark_live_manifest(self, reg: _RegisteredStream, ckey: str) -> None:
+        """A live sliding-window manifest was served: ban this key from the meta cache forever."""
+        reg.is_live = True
+        self._meta_cache.discard(ckey)
+        root_ckey = ""
+        if reg.root_token and "|" in ckey:
+            root_ckey = f"{reg.root_token}|{ckey.split('|', 1)[1]}"
+            self._meta_cache.discard(root_ckey)
+        with self._lock:
+            if reg.root_token:
+                root_reg = self._streams.get(reg.root_token)
+                if root_reg is not None:
+                    root_reg.is_live = True
+            self._live_meta_keys[ckey] = None
+            self._live_meta_keys.move_to_end(ckey)
+            if root_ckey and root_ckey != ckey:
+                self._live_meta_keys[root_ckey] = None
+                self._live_meta_keys.move_to_end(root_ckey)
+            while len(self._live_meta_keys) > 512:
+                self._live_meta_keys.popitem(last=False)
+
+    @staticmethod
+    def _abort_socket(sock: object | None) -> None:
+        if sock is None:
+            return
+        inner = getattr(sock, "socket", None)
+        if inner is not None and inner is not sock and hasattr(inner, "close"):
+            LocalCinemaProxy._abort_socket(inner)
+        is_ssl = isinstance(sock, ssl.SSLSocket)
+        try:
+            if is_ssl:
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            else:
+                sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        except Exception:
+            pass
+        try:
+            if not is_ssl:
+                sock.close()
+        except OSError:
+            pass
+        except Exception:
+            pass
+        try:
+            if hasattr(sock, "fileno") and sock.fileno() != -1:
+                if is_ssl:
+                    socket.socket._real_close(sock)
+                elif hasattr(sock, "_real_close"):
+                    sock._real_close()
+        except OSError:
+            pass
+        except Exception:
+            pass
+
+    @classmethod
+    def _abort_unique_sockets(cls, socks: list[object]) -> None:
+        seen: set[int] = set()
+        for s in socks:
+            if s is None:
+                continue
+            sid = id(s)
+            if sid in seen:
+                continue
+            seen.add(sid)
+            cls._abort_socket(s)
+
+    @classmethod
+    def _abort_upstream_response(cls, resp: object | None) -> None:
+        if resp is None:
+            return
+        socks: list[object] = []
+        raw = getattr(resp, "raw", None)
+        if raw is not None:
+            fp = getattr(raw, "_fp", None)
+            if fp is not None:
+                inner_fp = getattr(fp, "fp", None)
+                raw_io = getattr(inner_fp, "raw", None) if inner_fp is not None else getattr(fp, "raw", None)
+                s = getattr(raw_io, "_sock", None)
+                if s is not None:
+                    socks.append(s)
+            conn = getattr(raw, "_connection", None) or getattr(raw, "connection", None)
+            cs = getattr(conn, "sock", None) if conn is not None else None
+            if cs is not None and cs not in socks:
+                socks.append(cs)
+        for s in socks:
+            cls._abort_socket(s)
+        if not socks:
+            try:
+                resp.close()
+            except (OSError, ValueError, requests.RequestException, AttributeError):
+                pass
+
+    def _is_token_or_proxy_cancelled(self, token: str = "") -> bool:
+        with self._lock:
+            if self._stopping:
+                return True
+            if token:
+                reg = self._streams.get(token)
+                if reg is None or reg.cancelled:
+                    return True
+                if reg.root_token:
+                    root_reg = self._streams.get(reg.root_token)
+                    if root_reg is not None and root_reg.cancelled:
+                        return True
+            return False
+
+    def _register_inflight_upstream_socket(self, sock: object | None, token: str = "") -> bool:
+        if sock is None:
+            return False
+        tok = str(token or getattr(_UPSTREAM_CTX, "token", "") or "")
+        with self._lock:
+            if self._stopping:
+                return False
+            if tok:
+                reg = self._streams.get(tok)
+                if reg is None or reg.cancelled:
+                    return False
+                if reg.root_token:
+                    root_reg = self._streams.get(reg.root_token)
+                    if root_reg is not None and root_reg.cancelled:
+                        return False
+                self._inflight_upstream_by_token.setdefault(tok, set()).add(sock)
+            self._inflight_upstream_sockets.add(sock)
+            return True
+
+    def _unregister_inflight_upstream_socket(self, sock: object | None, token: str = "") -> None:
+        if sock is None:
+            return
+        with self._lock:
+            self._inflight_upstream_sockets.discard(sock)
+            if token:
+                bucket = self._inflight_upstream_by_token.get(token)
+                if bucket is not None:
+                    bucket.discard(sock)
+                    if not bucket:
+                        self._inflight_upstream_by_token.pop(token, None)
+            for tok_k, bucket in list(self._inflight_upstream_by_token.items()):
+                if sock in bucket:
+                    bucket.discard(sock)
+                    if not bucket:
+                        self._inflight_upstream_by_token.pop(tok_k, None)
+
+    def _is_handler_server_active(self, handler: object | None) -> bool:
+        srv = getattr(handler, "server", None)
+        if srv is not None:
+            return self._server is srv and not self._stopping
+        return self._server is not None and not self._stopping
+
+    def _register_handler_socket(self, sock: socket.socket | None, server: object | None = None) -> bool:
+        if sock is None:
+            return False
+        with self._lock:
+            if self._server is None or self._stopping:
+                return False
+            if server is not None and self._server is not server:
+                return False
+            self._all_client_sockets.add(sock)
+            return True
+
+    def _unregister_handler_socket(self, sock: socket.socket | None) -> None:
+        if sock is None:
+            return
+        with self._lock:
+            self._all_client_sockets.discard(sock)
+
+    def _register_client_socket(
+        self,
+        token: str,
+        sock: socket.socket | None,
+        server: object | None = None,
+    ) -> bool:
+        if not token or sock is None:
+            return False
+        with self._lock:
+            if self._server is None or self._stopping:
+                return False
+            if server is not None and self._server is not server:
+                return False
+            reg = self._streams.get(token)
+            if reg is None or reg.cancelled:
+                return False
+            if reg.root_token:
+                root_reg = self._streams.get(reg.root_token)
+                if root_reg is not None and root_reg.cancelled:
+                    return False
+            self._active_client_sockets.setdefault(token, set()).add(sock)
+            return True
+
+    def _unregister_client_socket(self, token: str, sock: socket.socket | None) -> None:
+        if not token or sock is None:
+            return
+        with self._lock:
+            bucket = self._active_client_sockets.get(token)
+            if bucket is not None:
+                bucket.discard(sock)
+                if not bucket:
+                    self._active_client_sockets.pop(token, None)
+
+    def _register_upstream_resp(self, token: str, resp: object | None) -> bool:
+        if not token or resp is None:
+            return False
+        with self._lock:
+            if self._stopping:
+                return False
+            reg = self._streams.get(token)
+            if reg is None or reg.cancelled:
+                return False
+            if reg.root_token:
+                root_reg = self._streams.get(reg.root_token)
+                if root_reg is not None and root_reg.cancelled:
+                    return False
+            self._active_upstream_resps.setdefault(token, set()).add(resp)
+            return True
+
+    def _unregister_upstream_resp(self, token: str, resp: object | None) -> None:
+        if not token or resp is None:
+            return
+        with self._lock:
+            bucket = self._active_upstream_resps.get(token)
+            if bucket is not None:
+                bucket.discard(resp)
+                if not bucket:
+                    self._active_upstream_resps.pop(token, None)
+
+    def _register_remux_session(self, token: str, session: object) -> bool:
+        with self._lock:
+            if self._stopping:
+                return False
+            reg = self._streams.get(token)
+            if reg is None or reg.cancelled:
+                return False
+            if reg.root_token:
+                root_reg = self._streams.get(reg.root_token)
+                if root_reg is not None and root_reg.cancelled:
+                    return False
+            self._remux_sessions.add(session)
+            self._active_remux_by_token.setdefault(token, set()).add(session)
+            return True
+
+    def _unregister_remux_session(self, token: str, session: object) -> None:
+        with self._lock:
+            self._remux_sessions.discard(session)
+            bucket = self._active_remux_by_token.get(token)
+            if bucket is not None:
+                bucket.discard(session)
+                if not bucket:
+                    self._active_remux_by_token.pop(token, None)
+
+    def _resolve_tree_tokens_locked(self, token: str) -> set[str]:
+        target_reg = self._streams.get(token)
+        root = (target_reg.root_token or token) if target_reg is not None else token
+        tree = {token, root}
+        for tok, reg in self._streams.items():
+            if tok == root or reg.root_token == root:
+                tree.add(tok)
+        return tree
+
+    def cancel_stream(self, token_or_url: str = "") -> None:
+        """Mark stream root & all child tokens cancelled and immediately abort active sockets (<1ms)."""
+        raw = str(token_or_url or "").strip()
+        if not raw:
+            self.cancel_all_streams()
+            return
+        token = self._extract_token(raw)
+        if not token:
+            return
+        with self._lock:
+            tree = self._resolve_tree_tokens_locked(token)
+            client_socks: list[object] = []
+            inflight_socks: list[object] = []
+            up_resps: list[object] = []
+            remux_list: list[object] = []
+            for tok in tree:
+                reg = self._streams.get(tok)
+                if reg is not None:
+                    reg.cancelled = True
+                    reg.prefetch_gen += 1
+                client_socks.extend(self._active_client_sockets.pop(tok, ()))
+                up_resps.extend(self._active_upstream_resps.pop(tok, ()))
+                tok_inflight = self._inflight_upstream_by_token.pop(tok, ())
+                for s in tok_inflight:
+                    self._inflight_upstream_sockets.discard(s)
+                    inflight_socks.append(s)
+                tok_remux = self._active_remux_by_token.pop(tok, ())
+                for rmx in tok_remux:
+                    self._remux_sessions.discard(rmx)
+                    remux_list.append(rmx)
+        self._abort_unique_sockets(client_socks + inflight_socks)
+        for resp in up_resps:
+            self._abort_upstream_response(resp)
+        for rmx in remux_list:
+            try:
+                rmx.close()
+            except (OSError, RuntimeError, ValueError):
+                _log.debug("close remux session failed during cancel_stream", exc_info=True)
+
+    def abort_stream_sockets(self, token_or_url: str) -> None:
+        """Abort active sockets & remux sessions across the root_token tree."""
+        token = self._extract_token(token_or_url)
+        if not token:
+            return
+        with self._lock:
+            tree = self._resolve_tree_tokens_locked(token)
+            client_socks: list[object] = []
+            inflight_socks: list[object] = []
+            up_resps: list[object] = []
+            remux_list: list[object] = []
+            for tok in tree:
+                reg = self._streams.get(tok)
+                if reg is not None:
+                    reg.cancelled = True
+                    reg.prefetch_gen += 1
+                client_socks.extend(self._active_client_sockets.pop(tok, ()))
+                up_resps.extend(self._active_upstream_resps.pop(tok, ()))
+                tok_inflight = self._inflight_upstream_by_token.pop(tok, ())
+                for s in tok_inflight:
+                    self._inflight_upstream_sockets.discard(s)
+                    inflight_socks.append(s)
+                tok_remux = self._active_remux_by_token.pop(tok, ())
+                for rmx in tok_remux:
+                    self._remux_sessions.discard(rmx)
+                    remux_list.append(rmx)
+        self._abort_unique_sockets(client_socks + inflight_socks)
+        for resp in up_resps:
+            self._abort_upstream_response(resp)
+        for rmx in remux_list:
+            try:
+                rmx.close()
+            except (OSError, RuntimeError, ValueError):
+                _log.debug("close remux session failed during abort_stream_sockets", exc_info=True)
+
+    def cancel_all_streams(self) -> None:
+        """Cancel all registered streams and abort every active loopback, keep-alive & upstream socket."""
+        with self._lock:
+            for reg in self._streams.values():
+                reg.cancelled = True
+                reg.prefetch_gen += 1
+            client_socks: list[object] = [s for bucket in self._active_client_sockets.values() for s in bucket]
+            self._active_client_sockets.clear()
+            client_socks.extend(self._all_client_sockets)
+            self._all_client_sockets.clear()
+            inflight_socks = list(self._inflight_upstream_sockets)
+            self._inflight_upstream_sockets.clear()
+            self._inflight_upstream_by_token.clear()
+            up_resps = [r for bucket in self._active_upstream_resps.values() for r in bucket]
+            self._active_upstream_resps.clear()
+            remux_list = list(self._remux_sessions)
+            self._remux_sessions.clear()
+            self._active_remux_by_token.clear()
+        self._abort_unique_sockets(client_socks + inflight_socks)
+        for resp in up_resps:
+            self._abort_upstream_response(resp)
+        for rmx in remux_list:
+            try:
+                rmx.close()
+            except (OSError, RuntimeError, ValueError):
+                _log.debug("close remux session failed during cancel_all_streams", exc_info=True)
+
+    def start(self) -> int:
+        with self._lock:
+            if self._server is not None:
+                return self.port
+            self._stopping = False
+            if (
+                self._prefetch_pool is None
+                or self._prefetch_pool_shutdown
+                or getattr(self._prefetch_pool, "_shutdown", False)
+            ):
+                self._prefetch_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="og-hls-prefetch")
+                self._prefetch_pool_shutdown = False
+            proxy_ref = self
+
+            class _Handler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, format, *args):  # noqa: A002
+                    return
+
+                def handle(self) -> None:
+                    sock = getattr(self, "connection", None)
+                    if not proxy_ref._register_handler_socket(sock, server=self.server):
+                        self.close_connection = True
+                        return
+                    try:
+                        super().handle()
+                    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError, ValueError):
+                        self.close_connection = True
+                    finally:
+                        proxy_ref._unregister_handler_socket(sock)
+
+                def finish(self) -> None:
+                    try:
+                        super().finish()
+                    except (OSError, ValueError):
+                        pass
+
+                def handle_one_request(self) -> None:
+                    if not proxy_ref._is_handler_server_active(self):
+                        self.close_connection = True
+                        return
+                    try:
+                        super().handle_one_request()
+                    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                        self.close_connection = True
+                    except (OSError, ValueError):
+                        _log.debug("local proxy request socket error", exc_info=True)
+                        self.close_connection = True
+                    if not proxy_ref._is_handler_server_active(self):
+                        self.close_connection = True
+
+                def _is_loopback(self) -> bool:
+                    return str(self.client_address[0]) in ("127.0.0.1", "::1")
+
+                def do_HEAD(self) -> None:  # noqa: N802
+                    self._handle(head_only=True)
+
+                def do_GET(self) -> None:  # noqa: N802
+                    self._handle(head_only=False)
+
+                def _handle(self, *, head_only: bool) -> None:
+                    if not proxy_ref._is_handler_server_active(self):
+                        self.close_connection = True
+                        return
+                    if not self._is_loopback():
+                        self.send_error(403, "Loopback only")
+                        return
+                    sp = urlsplit(self.path)
+                    parts = [p for p in sp.path.split("/") if p]
+                    if len(parts) < 2:
+                        self.send_error(404)
+                        return
+                    route, token = parts[0], parts[1]
+                    reg = proxy_ref._get_stream(token)
+                    if reg is None:
+                        self.send_error(404, "Unknown stream")
+                        return
+                    if (
+                        reg.cancelled
+                        or not proxy_ref._is_handler_server_active(self)
+                        or not proxy_ref._register_client_socket(token, self.connection, server=self.server)
+                    ):
+                        self.close_connection = True
+                        try:
+                            self.send_error(410, "Stream cancelled")
+                        except OSError:
+                            pass
+                        return
+                    try:
+                        if route == "stream":
+                            qs = parse_qs(sp.query)
+                            raw_ts = (qs.get("timeshift") or [""])[0].strip()
+                            if raw_ts and not head_only and (reg.public_only or reg.is_live):
+                                try:
+                                    ts_sec = int(float(raw_ts))
+                                except ValueError:
+                                    ts_sec = 0
+                                if 15 <= ts_sec <= 180:
+                                    synth = proxy_ref._synthesize_timeshift_playlist(reg, ts_sec)
+                                    if synth is not None:
+                                        body = synth.encode("utf-8")
+                                        keep_alive = (
+                                            not reg.cancelled and proxy_ref._is_handler_server_active(self)
+                                        )
+                                        self.send_response(200)
+                                        self.send_header("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+                                        self.send_header("Content-Length", str(len(body)))
+                                        self.send_header("Cache-Control", "no-store, no-cache")
+                                        self.send_header("Connection", "keep-alive" if keep_alive else "close")
+                                        if not keep_alive:
+                                            self.close_connection = True
+                                        self.end_headers()
+                                        try:
+                                            self.wfile.write(body)
+                                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                                            self.close_connection = True
+                                        return
+                            target_url = reg.url
+                            req_fname = parts[2] if len(parts) >= 3 else ""
+                        elif route == "seg":
+                            qs = parse_qs(sp.query)
+                            raw_u = (qs.get("u") or [""])[0]
+                            sig = (qs.get("sig") or [""])[0]
+                            if not raw_u or not proxy_ref._verify_sig(token, raw_u, sig):
+                                self.send_error(403, "Invalid segment signature")
+                                return
+                            target_url = raw_u
+                            req_fname = parts[2] if len(parts) >= 3 else ""
+                        elif route == "remux":
+                            proxy_ref._serve_remux(self, reg, head_only=head_only)
+                            return
+                        elif route == "audio":
+                            proxy_ref._serve_audio(self, reg, head_only=head_only)
+                            return
+                        else:
+                            self.send_error(404)
+                            return
+
+                        proxy_ref._proxy_request(self, reg, target_url, req_fname=req_fname, head_only=head_only)
+                    finally:
+                        if reg.cancelled or not proxy_ref._is_handler_server_active(self):
+                            self.close_connection = True
+                        proxy_ref._unregister_client_socket(token, self.connection)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            srv.daemon_threads = True
+            self.port = int(srv.server_address[1])
+            self._server = srv
+            th = threading.Thread(
+                target=srv.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                name="og-cinema-proxy",
+                daemon=True,
+            )
+            th.start()
+            self._thread = th
+            return self.port
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopping = True
+            srv = self._server
+            self._server = None
+            self.port = 0
+            self._thread = None
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+            pool = self._prefetch_pool
+            self._prefetch_pool_shutdown = True
+            for reg in self._streams.values():
+                reg.cancelled = True
+                reg.prefetch_gen += 1
+            self._streams.clear()
+            self._prefetch_inflight.clear()
+            self._live_meta_keys.clear()
+            client_socks: list[object] = [
+                s for bucket in self._active_client_sockets.values() for s in bucket
+            ]
+            self._active_client_sockets.clear()
+            client_socks.extend(self._all_client_sockets)
+            self._all_client_sockets.clear()
+            inflight_socks = list(self._inflight_upstream_sockets)
+            self._inflight_upstream_sockets.clear()
+            self._inflight_upstream_by_token.clear()
+            up_resps = [r for bucket in self._active_upstream_resps.values() for r in bucket]
+            self._active_upstream_resps.clear()
+            remux_list = list(self._remux_sessions)
+            self._remux_sessions.clear()
+            self._active_remux_by_token.clear()
+            self._meta_cache.clear()
+            self._seg_cache.clear()
+        self._abort_unique_sockets(client_socks + inflight_socks)
+        for resp in up_resps:
+            self._abort_upstream_response(resp)
+        try:
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+        except (RuntimeError, OSError):
+            _log.debug("prefetch pool shutdown failed", exc_info=True)
+        if srv is not None or sessions or remux_list:
+            def _reap(_srv=srv, _sessions=sessions, _remux=remux_list) -> None:
+                for rmx in _remux:
+                    try:
+                        rmx.close()
+                    except (OSError, RuntimeError, ValueError):
+                        _log.debug("close remux session failed during stop reaper", exc_info=True)
+                if _srv is not None:
+                    try:
+                        _srv.shutdown()
+                    except (OSError, RuntimeError):
+                        _log.debug("local proxy server shutdown failed", exc_info=True)
+                    finally:
+                        try:
+                            _srv.server_close()
+                        except (OSError, RuntimeError):
+                            _log.debug("local proxy server_close failed", exc_info=True)
+                for s in _sessions:
+                    try:
+                        s.close()
+                    except (OSError, requests.RequestException, RuntimeError):
+                        _log.debug("close pooled http session failed", exc_info=True)
+
+            threading.Thread(
+                target=_reap,
+                name="og-cinema-proxy-reaper",
+                daemon=True,
+            ).start()
+
+    def _evict_oldest_stream_locked(self, *, protect_root: str = "") -> None:
+        while len(self._streams) >= 64:
+            evict_key = None
+            for k, reg in self._streams.items():
+                if protect_root and (k == protect_root or reg.root_token == protect_root):
+                    continue
+                evict_key = k
+                break
+            if evict_key is None:
+                break
+            self._streams.pop(evict_key, None)
+
+    def _register_child_stream(self, parent_reg: _RegisteredStream, child_url: str) -> _RegisteredStream:
+        root = parent_reg.root_token or parent_reg.token
+        clean_url = str(child_url or "").strip()
+        with self._lock:
+            root_reg = self._streams.get(root) or parent_reg
+            existing_tok = root_reg._child_tokens.get(clean_url)
+            if existing_tok:
+                existing = self._streams.get(existing_tok)
+                if existing is not None:
+                    return existing
+            child_token = secrets.token_urlsafe(18)
+            child_reg = _RegisteredStream(
+                token=child_token,
+                url=clean_url,
+                headers=dict(parent_reg.headers),
+                proxy=parent_reg.proxy,
+                filter_ads=parent_reg.filter_ads,
+                ad_strip=parent_reg.ad_strip,
+                public_only=parent_reg.public_only,
+                trusted_proxy=parent_reg.trusted_proxy,
+                is_live=parent_reg.is_live or root_reg.is_live,
+                timeshift_ring=root_reg.timeshift_ring,
+                cancelled=bool(parent_reg.cancelled or root_reg.cancelled),
+                root_token=root,
+            )
+            self._evict_oldest_stream_locked(protect_root=root)
+            self._streams[child_token] = child_reg
+            root_reg._child_tokens[clean_url] = child_token
+            return child_reg
+
+    def register_stream(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        proxy: str | None = None,
+        filter_ads: bool = True,
+        ad_strip: bool | None = None,
+        clear_seg_cache: bool = True,
+        public_only: bool = False,
+        trusted_proxy: str | None = None,
+        root_token: str = "",
+    ) -> str:
+        if public_only:
+            if proxy:
+                raise ValueError("public_only streams do not support proxy URLs")
+            live_catalog.validate_public_http_url(url)
+        trusted = _validate_trusted_proxy(trusted_proxy)
+        if not self.running:
+            self.start()
+        token = secrets.token_urlsafe(18)
+        clean_hdrs = {str(k): str(v) for k, v in (headers or {}).items() if str(k).strip() and str(v).strip()}
+        eff_ad_strip = (bool(ad_strip) if ad_strip is not None else bool(filter_ads)) and not bool(public_only)
+        reg = _RegisteredStream(
+            token=token,
+            url=str(url or "").strip(),
+            headers=clean_hdrs,
+            proxy=proxy or None,
+            filter_ads=bool(filter_ads) if ad_strip is None else bool(ad_strip),
+            ad_strip=eff_ad_strip,
+            public_only=bool(public_only),
+            trusted_proxy=trusted,
+            root_token=str(root_token or ""),
+        )
+        with self._lock:
+            self._evict_oldest_stream_locked(protect_root=reg.root_token or token)
+            self._streams[token] = reg
+            if clear_seg_cache:
+                self._prefetch_inflight.clear()
+        if clear_seg_cache:
+            self._seg_cache.clear()
+            self._close_all_remux()
+        fname = _proxy_filename(reg.url)
+        if fname == "chunk.ts" and ".mp4" in reg.url.lower():
+            fname = "video.mp4"
+        return f"http://127.0.0.1:{self.port}/stream/{token}/{fname}"
+
+    def register_audio_stream(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        force_ffmpeg_wav: bool = False,
+        proxy: str | None = None,
+        ext: str = "",
+    ) -> str:
+        """Register a Hi-Res lossless audio stream at /audio/<id>/track.<ext> (with optional 24-bit WAV FFmpeg pipe)."""
+        if not self.running:
+            self.start()
+        token = secrets.token_urlsafe(18)
+        clean_hdrs = {str(k): str(v) for k, v in (headers or {}).items() if str(k).strip() and str(v).strip()}
+        src = str(url or "").strip()
+        hint_ext = str(ext or "").strip().lstrip(".").lower()
+        if not (hint_ext.isalnum() and 1 <= len(hint_ext) <= 6):
+            hint_ext = ""
+        if force_ffmpeg_wav:
+            resolved_ext = "wav"
+        elif hint_ext:
+            resolved_ext = hint_ext
+        else:
+            raw_ext = Path(urlsplit(src).path).suffix.lstrip(".").lower()
+            resolved_ext = raw_ext if (raw_ext.isalnum() and 1 <= len(raw_ext) <= 6) else "flac"
+        reg = _RegisteredStream(
+            token=token,
+            url=src,
+            headers=clean_hdrs,
+            proxy=proxy or None,
+            filter_ads=False,
+            ad_strip=False,
+            public_only=False,
+            is_audio=True,
+            force_ffmpeg_wav=bool(force_ffmpeg_wav),
+            audio_ext=resolved_ext,
+        )
+        with self._lock:
+            if len(self._streams) >= 32:
+                oldest = next(iter(self._streams))
+                self._streams.pop(oldest, None)
+            self._streams[token] = reg
+        return f"http://127.0.0.1:{self.port}/audio/{token}/track.{resolved_ext}"
+
+    def _serve_audio(self, handler: BaseHTTPRequestHandler, reg: _RegisteredStream, *, head_only: bool) -> None:
+        if reg.force_ffmpeg_wav:
+            if head_only:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "audio/wav")
+                handler.send_header("Cache-Control", "no-store")
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                return
+            audio_proxy = reg.proxy if (reg.proxy or "").startswith(("http://", "https://")) else None
+            try:
+                session = _AudioWavTranscodeSession(
+                    reg.url,
+                    headers=reg.headers,
+                    http_proxy=audio_proxy,
+                )
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                _log.debug("audio wav transcode start failed", exc_info=True)
+                try:
+                    handler.send_error(502, f"Audio WAV transcode unavailable: {exc}")
+                except OSError:
+                    handler.close_connection = True
+                return
+            if not self._register_remux_session(reg.token, session):
+                session.close()
+                handler.close_connection = True
+                return
+            try:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "audio/wav")
+                handler.send_header("Cache-Control", "no-store")
+                handler.send_header("Connection", "close")
+                handler.close_connection = True
+                handler.end_headers()
+                for chunk in session.iter_chunks(32768):
+                    if reg.cancelled:
+                        break
+                    try:
+                        handler.wfile.write(chunk)
+                        self._record_bytes(len(chunk), reg)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        break
+                    except OSError:
+                        _log.debug("audio wav client write error", exc_info=True)
+                        break
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                handler.close_connection = True
+            except OSError:
+                _log.debug("audio wav stream interrupted", exc_info=True)
+                handler.close_connection = True
+            finally:
+                session.close()
+                self._unregister_remux_session(reg.token, session)
+            return
+
+        if reg.cancelled:
+            handler.close_connection = True
+            return
+        req_hdrs = {"User-Agent": _DEFAULT_UA, **reg.headers}
+        rng = handler.headers.get("Range")
+        if rng:
+            req_hdrs["Range"] = rng
+        sess = self._get_http_session(reg.proxy, public_only=False)
+        method = "HEAD" if head_only else "GET"
+        try:
+            with self._upstream_request_ctx(reg.token):
+                resp = sess.request(
+                    method,
+                    reg.url,
+                    headers=req_hdrs,
+                    stream=True,
+                    timeout=(8.0, 25.0),
+                    allow_redirects=True,
+                )
+        except (OSError, ValueError, requests.RequestException) as exc:
+            if reg.cancelled:
+                handler.close_connection = True
+                return
+            _log.debug("audio upstream fetch failed: %s", reg.url, exc_info=True)
+            try:
+                handler.send_error(502, f"Audio upstream fetch failed: {exc}")
+            except OSError:
+                handler.close_connection = True
+            return
+        if not self._register_upstream_resp(reg.token, resp):
+            try:
+                resp.close()
+            except (OSError, ValueError, requests.RequestException):
+                pass
+            handler.close_connection = True
+            return
+        try:
+            synthesized_head_cl: int | None = None
+            status_to_send = resp.status_code
+            if head_only and resp.status_code in (400, 403, 405, 501) and not reg.cancelled:
+                probe_hdrs = {**req_hdrs, "Range": "bytes=0-0"}
+                try:
+                    with self._upstream_request_ctx(reg.token):
+                        probe_resp = sess.request(
+                            "GET",
+                            reg.url,
+                            headers=probe_hdrs,
+                            stream=True,
+                            timeout=(8.0, 25.0),
+                            allow_redirects=True,
+                        )
+                except (OSError, ValueError, requests.RequestException):
+                    probe_resp = None
+                if probe_resp is not None:
+                    self._unregister_upstream_resp(reg.token, resp)
+                    try:
+                        resp.close()
+                    except (OSError, ValueError, requests.RequestException):
+                        pass
+                    resp = probe_resp
+                    if not self._register_upstream_resp(reg.token, resp):
+                        handler.close_connection = True
+                        return
+                    if resp.status_code in (200, 206):
+                        status_to_send = 200
+                        cr = (resp.headers.get("Content-Range") or "").strip()
+                        m_tot = re.search(r"/(\d+)\s*$", cr)
+                        if m_tot:
+                            synthesized_head_cl = max(0, int(m_tot.group(1)))
+                        elif resp.status_code == 200 and resp.headers.get("Content-Length"):
+                            try:
+                                synthesized_head_cl = max(0, int(resp.headers["Content-Length"]))
+                            except ValueError:
+                                synthesized_head_cl = None
+            ext = reg.audio_ext or Path(urlsplit(reg.url).path).suffix.lstrip(".").lower()
+            up_ctype = (resp.headers.get("Content-Type") or "").strip()
+            if not up_ctype or up_ctype.lower() == "application/octet-stream":
+                up_ctype = _AUDIO_MIME_BY_EXT.get(ext, up_ctype or "application/octet-stream")
+            handler.send_response(status_to_send)
+            handler.send_header("Content-Type", up_ctype)
+            raw_cl = str(synthesized_head_cl) if synthesized_head_cl is not None else resp.headers.get("Content-Length")
+            has_known_cl = False
+            expected_cl = -1
+            if raw_cl is not None:
+                try:
+                    cl_val = max(0, int(raw_cl))
+                    handler.send_header("Content-Length", str(cl_val))
+                    has_known_cl = True
+                    expected_cl = cl_val
+                except ValueError:
+                    pass
+            content_range = None if (head_only and status_to_send == 200 and synthesized_head_cl is not None) else resp.headers.get("Content-Range")
+            if content_range is not None:
+                handler.send_header("Content-Range", content_range)
+            accept_ranges = resp.headers.get("Accept-Ranges") or "bytes"
+            handler.send_header("Accept-Ranges", accept_ranges)
+            handler.send_header("Cache-Control", "no-store")
+            keep_alive = has_known_cl and not head_only and not reg.cancelled and self._is_handler_server_active(handler)
+            handler.send_header("Connection", "keep-alive" if keep_alive else "close")
+            if not keep_alive:
+                handler.close_connection = True
+            handler.end_headers()
+            if head_only:
+                return
+            written = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if reg.cancelled:
+                    handler.close_connection = True
+                    return
+                if not chunk:
+                    continue
+                try:
+                    handler.wfile.write(chunk)
+                    written += len(chunk)
+                    self._record_bytes(len(chunk), reg)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    handler.close_connection = True
+                    return
+                except OSError:
+                    _log.debug("audio client write error", exc_info=True)
+                    handler.close_connection = True
+                    return
+            if has_known_cl and written != expected_cl:
+                handler.close_connection = True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            handler.close_connection = True
+        except (OSError, ValueError, requests.RequestException):
+            _log.debug("audio upstream stream interrupted: %s", reg.url, exc_info=True)
+            handler.close_connection = True
+        finally:
+            self._unregister_upstream_resp(reg.token, resp)
+            try:
+                resp.close()
+            except (OSError, ValueError, requests.RequestException):
+                _log.debug("close audio upstream response failed", exc_info=True)
+
+    def _close_all_remux(self) -> None:
+        with self._lock:
+            remux_list = list(self._remux_sessions)
+            self._remux_sessions.clear()
+            self._active_remux_by_token.clear()
+        for rmx in remux_list:
+            try:
+                rmx.close()
+            except (OSError, RuntimeError, ValueError):
+                _log.debug("close remux session failed", exc_info=True)
+
+    def register_remux_stream(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        public_only: bool = True,
+        trusted_proxy: str | None = None,
+    ) -> str:
+        """Register a stream to be transparently remuxed via bundled FFmpeg MPEG-TS pipe."""
+        if public_only:
+            live_catalog.validate_public_http_url(url)
+        trusted = _validate_trusted_proxy(trusted_proxy)
+        if not self.running:
+            self.start()
+        self._close_all_remux()
+        token = secrets.token_urlsafe(18)
+        clean_hdrs = {str(k): str(v) for k, v in (headers or {}).items() if str(k).strip() and str(v).strip()}
+        reg = _RegisteredStream(
+            token=token,
+            url=str(url or "").strip(),
+            headers=clean_hdrs,
+            proxy=None,
+            filter_ads=False,
+            public_only=bool(public_only),
+            trusted_proxy=trusted,
+        )
+        with self._lock:
+            if len(self._streams) >= 32:
+                oldest = next(iter(self._streams))
+                self._streams.pop(oldest, None)
+            self._streams[token] = reg
+        return f"http://127.0.0.1:{self.port}/remux/{token}/live.ts"
+
+    def _serve_remux(self, handler: BaseHTTPRequestHandler, reg: _RegisteredStream, *, head_only: bool) -> None:
+        if head_only:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "video/mp2t")
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            return
+        from .live_ffmpeg_bridge import LiveFFmpegRemuxSession
+
+        # FFmpeg's HTTP protocol only understands http(s) proxies; SOCKS egress stays direct here.
+        remux_proxy = reg.trusted_proxy if (reg.trusted_proxy or "").startswith(("http://", "https://")) else None
+        try:
+            session = LiveFFmpegRemuxSession(
+                reg.url,
+                headers=reg.headers,
+                public_only=reg.public_only,
+                http_proxy=remux_proxy,
+            )
+        except live_catalog.PublicHTTPURLError:
+            try:
+                handler.send_error(403, "Public stream URL rejected")
+            except OSError:
+                handler.close_connection = True
+            return
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            _log.debug("remux session start failed", exc_info=True)
+            try:
+                handler.send_error(502, f"Remux unavailable: {exc}")
+            except OSError:
+                handler.close_connection = True
+            return
+        if not self._register_remux_session(reg.token, session):
+            session.close()
+            handler.close_connection = True
+            return
+        try:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "video/mp2t")
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Connection", "close")
+            handler.close_connection = True
+            handler.end_headers()
+            for chunk in session.iter_chunks(32768):
+                if reg.cancelled:
+                    break
+                try:
+                    handler.wfile.write(chunk)
+                    self._record_bytes(len(chunk), reg)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    break
+                except OSError:
+                    _log.debug("remux client write error", exc_info=True)
+                    break
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            handler.close_connection = True
+        except OSError:
+            _log.debug("remux stream interrupted", exc_info=True)
+            handler.close_connection = True
+        finally:
+            session.close()
+            self._unregister_remux_session(reg.token, session)
+
+    def prewarm_next_stream(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        proxy: str | None = None,
+        filter_ads: bool = True,
+        ad_strip: bool | None = None,
+        public_only: bool = False,
+        trusted_proxy: str | None = None,
+    ) -> str:
+        """Register & asynchronously prewarm an upcoming episode's manifest + head TS chunks for seamless autoplay."""
+        proxy_url = self.register_stream(
+            url,
+            headers=headers,
+            proxy=proxy,
+            filter_ads=filter_ads,
+            ad_strip=ad_strip,
+            clear_seg_cache=False,
+            public_only=public_only,
+            trusted_proxy=trusted_proxy,
+        )
+        parts = [p for p in urlsplit(proxy_url).path.split("/") if p]
+        token = parts[1] if len(parts) >= 2 else ""
+        reg = self._get_stream(token)
+        if reg is None or not self.running:
+            return proxy_url
+
+        def _prewarm_job(r_obj: _RegisteredStream = reg) -> None:
+            try:
+                if r_obj.cancelled:
+                    return
+                sess = self._get_http_session(
+                    r_obj.proxy, public_only=r_obj.public_only, trusted_proxy=r_obj.trusted_proxy
+                )
+                hdrs = {"User-Agent": _DEFAULT_UA, **r_obj.headers}
+                cur_u = r_obj.url
+                for _hop in range(2):
+                    if r_obj.cancelled:
+                        return
+                    with self._upstream_request_ctx(r_obj.token):
+                        resp = sess.get(cur_u, headers=hdrs, timeout=(6.0, 12.0), stream=True, allow_redirects=True)
+                    if not self._register_upstream_resp(r_obj.token, resp):
+                        try:
+                            resp.close()
+                        except (OSError, ValueError, requests.RequestException):
+                            pass
+                        return
+                    try:
+                        if resp.status_code not in (200, 206):
+                            with self._lock:
+                                r_obj.manifest_http_status = int(resp.status_code)
+                                r_obj.last_manifest_error = f"HTTP {resp.status_code}"
+                            return
+                        with self._lock:
+                            r_obj.manifest_http_status = int(resp.status_code)
+                            r_obj.last_manifest_error = ""
+                        ctype = (resp.headers.get("Content-Type") or "").lower()
+                        final_u = resp.url or cur_u
+                        if ".m3u8" not in urlsplit(final_u).path.lower() and "mpegurl" not in ctype:
+                            return
+                        buf = bytearray()
+                        for ch in resp.iter_content(chunk_size=32768):
+                            if r_obj.cancelled:
+                                return
+                            if ch:
+                                buf.extend(ch)
+                                if len(buf) >= _MAX_M3U8_BYTES:
+                                    break
+                        text = buf.decode("utf-8", errors="replace")
+                    finally:
+                        self._unregister_upstream_resp(r_obj.token, resp)
+                        try:
+                            resp.close()
+                        except (OSError, ValueError, requests.RequestException):
+                            _log.debug("close prewarm response failed", exc_info=True)
+                    if r_obj.cancelled:
+                        return
+                    if (r_obj.public_only or r_obj.is_live) and "#EXT-X-STREAM-INF" in text:
+                        text = _prune_live_master_playlist(text)
+                    if "#EXT-X-STREAM-INF" in text:
+                        bw = _extract_selected_bandwidth_bps(text)
+                        if bw > 0:
+                            with self._lock:
+                                r_obj.selected_bandwidth_bps = bw
+                    m_td = _TARGETDURATION_RE.search(text)
+                    if m_td:
+                        try:
+                            td_val = float(m_td.group(1))
+                            r_obj.target_duration = td_val
+                            if r_obj.root_token:
+                                with self._lock:
+                                    root_reg = self._streams.get(r_obj.root_token)
+                                    if root_reg is not None:
+                                        root_reg.target_duration = td_val
+                        except ValueError:
+                            pass
+                    segs: list[str] = []
+                    child_pl: list[str] = []
+                    seen_uris: set[str] = set()
+
+                    def _sign_track(
+                        u: str,
+                        is_key: bool = False,
+                        is_playlist: bool = False,
+                        _segs: list[str] = segs,
+                        _child_pl: list[str] = child_pl,
+                        _seen: set[str] = seen_uris,
+                    ) -> str:
+                        _seen.add(u)
+                        if is_playlist:
+                            _child_pl.append(u)
+                        elif not is_key:
+                            _segs.append(u)
+                        return self._seg_proxy_url(r_obj.token, u, is_key=is_key, is_playlist=is_playlist)
+
+                    ad_stats: dict[str, int | float] = {}
+                    raw_kind = _classify_hls_playlist(text)
+                    do_ad_strip = bool(r_obj.ad_strip and r_obj.filter_ads and not r_obj.public_only and raw_kind == "vod")
+                    rewritten, has_drm = rewrite_m3u8_manifest(
+                        text,
+                        final_u,
+                        sign_url_fn=_sign_track,
+                        filter_discontinuity_ads=do_ad_strip,
+                        stats_out=ad_stats,
+                        validate_public=r_obj.public_only,
+                    )
+                    if has_drm:
+                        return
+                    m_map = _MAP_URI_RE.search(text)
+                    if m_map:
+                        map_u = urljoin(final_u, m_map.group(1).strip())
+                        if r_obj.public_only and map_u not in seen_uris:
+                            live_catalog.validate_public_http_url(map_u)
+                        r_obj.init_map_url = map_u
+                        if r_obj.root_token:
+                            with self._lock:
+                                root_reg = self._streams.get(r_obj.root_token)
+                                if root_reg is not None:
+                                    root_reg.init_map_url = map_u
+                    if int(ad_stats.get("ads_stripped_segments") or 0) > 0:
+                        with self._lock:
+                            r_obj.ads_stripped_segments = int(ad_stats["ads_stripped_segments"])
+                            r_obj.ads_stripped_seconds = float(ad_stats.get("ads_stripped_seconds") or 0.0)
+                            if r_obj.root_token:
+                                root_reg = self._streams.get(r_obj.root_token)
+                                if root_reg is not None:
+                                    root_reg.ads_stripped_segments = r_obj.ads_stripped_segments
+                                    root_reg.ads_stripped_seconds = r_obj.ads_stripped_seconds
+                    kind = _classify_hls_playlist(rewritten)
+                    if kind == "live":
+                        self._mark_live_manifest(r_obj, f"{r_obj.token}|{cur_u}")
+                        self._record_live_playlist_segments(r_obj, text, final_u)
+                        if r_obj.root_token:
+                            root_reg = self._get_stream(r_obj.root_token)
+                            if root_reg is not None and root_reg.timeshift_ring is not r_obj.timeshift_ring:
+                                self._record_live_playlist_segments(root_reg, text, final_u)
+                    elif not r_obj.public_only:
+                        self._meta_cache.put(
+                            f"{r_obj.token}|{cur_u}",
+                            rewritten.encode("utf-8"),
+                            "application/vnd.apple.mpegurl; charset=utf-8",
+                        )
+                    if segs:
+                        r_obj.segments = segs
+                        r_obj.seg_index = {u: i for i, u in enumerate(segs)}
+                        if r_obj.root_token:
+                            with self._lock:
+                                root_reg = self._streams.get(r_obj.root_token)
+                                if root_reg is not None:
+                                    root_reg.segments = list(segs)
+                                    root_reg.seg_index = dict(r_obj.seg_index)
+                        if kind == "live":
+                            with self._lock:
+                                r_obj.prefetch_gen += 1
+                                gen = r_obj.prefetch_gen
+                            targets = ([r_obj.init_map_url] if r_obj.init_map_url else []) + segs[-2:]
+                            self._schedule_prefetch_urls(r_obj, targets, gen)
+                        else:
+                            self._prewarm_head_segments(r_obj)
+                        return
+                    if child_pl:
+                        cur_u = child_pl[0]
+                        child_reg = self._register_child_stream(r_obj, cur_u)
+                        r_obj = child_reg
+                    else:
+                        return
+            except (OSError, ValueError, requests.RequestException) as exc:
+                _log.debug("prewarm stream failed: %s", r_obj.url, exc_info=True)
+                with self._lock:
+                    if not r_obj.last_manifest_error:
+                        r_obj.last_manifest_error = str(exc)[:240]
+
+        try:
+            self._prefetch_pool.submit(_prewarm_job)
+        except RuntimeError:
+            _log.debug("prewarm submit skipped after pool shutdown", exc_info=True)
+        return proxy_url
+
+    def _schedule_prefetch_urls(self, reg: _RegisteredStream, targets: list[str], gen: int) -> None:
+        if not targets or not self.running:
+            return
+        for next_u in targets:
+            ckey = f"{reg.token}|{next_u}"
+            if self._seg_cache.get(ckey, ttl=120.0) is not None:
+                continue
+            with self._lock:
+                if ckey in self._prefetch_inflight or reg.token not in self._streams or reg.prefetch_gen != gen:
+                    continue
+                self._prefetch_inflight.add(ckey)
+
+            def _fetch_job(u=next_u, k=ckey, r_obj=reg, g=gen) -> None:
+                try:
+                    if r_obj.cancelled or r_obj.prefetch_gen != g:
+                        return
+                    sess = self._get_http_session(
+                        r_obj.proxy, public_only=r_obj.public_only, trusted_proxy=r_obj.trusted_proxy
+                    )
+                    hdrs = {"User-Agent": _DEFAULT_UA, **r_obj.headers}
+                    live_edge = r_obj.is_live or r_obj.public_only
+                    with self._upstream_request_ctx(r_obj.token):
+                        resp = sess.get(
+                            u, headers=hdrs, timeout=(4.0, 10.0) if live_edge else (6.0, 15.0),
+                            stream=True, allow_redirects=True,
+                        )
+                    if not self._register_upstream_resp(r_obj.token, resp):
+                        try:
+                            resp.close()
+                        except (OSError, ValueError, requests.RequestException):
+                            pass
+                        return
+                    try:
+                        if resp.status_code == 200:
+                            buf = bytearray()
+                            for ch in resp.iter_content(chunk_size=65536):
+                                if r_obj.cancelled or r_obj.prefetch_gen != g:
+                                    return
+                                if ch:
+                                    buf.extend(ch)
+                                    if len(buf) > 8 * 1024 * 1024:
+                                        return
+                            data = _strip_fake_image_ts_header(bytes(buf))
+                            seg_ctype = resp.headers.get("Content-Type") or "video/mp2t"
+                            if urlsplit(u).path.lower().endswith(".ts"):
+                                seg_ctype = "video/mp2t"
+                            if not r_obj.cancelled and r_obj.prefetch_gen == g:
+                                self._seg_cache.put(k, data, seg_ctype)
+                                if r_obj.is_live or r_obj.public_only:
+                                    self._store_timeshift_segment_bytes(r_obj, u, data, seg_ctype)
+                    finally:
+                        self._unregister_upstream_resp(r_obj.token, resp)
+                        try:
+                            resp.close()
+                        except (OSError, ValueError, requests.RequestException):
+                            _log.debug("close prefetched segment response failed", exc_info=True)
+                except (OSError, ValueError, requests.RequestException):
+                    _log.debug("prefetch segment failed: %s", u, exc_info=True)
+                finally:
+                    with self._lock:
+                        self._prefetch_inflight.discard(k)
+
+            try:
+                self._prefetch_pool.submit(_fetch_job)
+            except RuntimeError:
+                _log.debug("prefetch submit skipped after pool shutdown", exc_info=True)
+                with self._lock:
+                    self._prefetch_inflight.discard(ckey)
+
+    def _schedule_prefetch(self, reg: _RegisteredStream, current_seg_url: str) -> None:
+        """Seek-aware lookahead prefetcher so FFmpeg reads upcoming chunks from RAM in <1ms.
+
+        VOD warms 4 segments ahead; live only the next 2 unplayed chunks of the current window.
+        """
+        idx = reg.seg_index.get(current_seg_url)
+        if idx is None or not self.running:
+            return
+        with self._lock:
+            # If user seeked far from previous segment, bump generation so stale prefetch jobs abort cleanly
+            if reg.last_seg_idx >= 0 and abs(idx - reg.last_seg_idx) > 3:
+                reg.prefetch_gen += 1
+            reg.last_seg_idx = idx
+            gen = reg.prefetch_gen
+        targets = reg.segments[idx + 1 : idx + 3] if reg.is_live else reg.segments[idx + 1 : idx + 5]
+        self._schedule_prefetch_urls(reg, targets, gen)
+
+    def _prewarm_head_segments(self, reg: _RegisteredStream) -> None:
+        """Immediately prewarm the first 3 head segments upon manifest parse to cut time-to-first-frame."""
+        if not reg.segments or not self.running:
+            return
+        with self._lock:
+            gen = reg.prefetch_gen
+        self._schedule_prefetch_urls(reg, reg.segments[:3], gen)
+
+    def _record_live_playlist_segments(self, reg: _RegisteredStream, text: str, base_url: str) -> None:
+        """Append seen live media segments into the bounded 48-segment / 64 MB RAM timeshift ring."""
+        m_seq = _MEDIA_SEQ_RE.search(text or "")
+        base_seq = 0
+        if m_seq:
+            try:
+                base_seq = int(m_seq.group(1))
+            except ValueError:
+                base_seq = 0
+        default_dur = float(reg.target_duration or 4.0)
+        pending_dur = default_dur
+        parsed: list[tuple[str, float, int]] = []
+        seg_idx = 0
+        for raw_ln in (text or "").splitlines():
+            st = raw_ln.strip()
+            if not st:
+                continue
+            if st.startswith("#EXTINF:"):
+                try:
+                    pending_dur = max(0.5, float(st.split(":", 1)[1].split(",", 1)[0]))
+                except ValueError:
+                    pending_dur = default_dur
+                continue
+            if st.startswith("#"):
+                continue
+            abs_u = urljoin(base_url, st)
+            parsed.append((abs_u, pending_dur, base_seq + seg_idx))
+            seg_idx += 1
+            pending_dur = default_dur
+        if not parsed:
+            return
+        with self._lock:
+            for seg_u, dur, seq_num in parsed:
+                existing = reg.timeshift_ring.get(seg_u)
+                if existing is None:
+                    reg.timeshift_ring[seg_u] = {
+                        "dur": float(dur),
+                        "seq": int(seq_num),
+                        "data": None,
+                        "ctype": "video/mp2t",
+                        "size": 0,
+                    }
+                    while len(reg.timeshift_ring) > _TIMESHIFT_MAX_SEGMENTS:
+                        _old_u, old_e = reg.timeshift_ring.popitem(last=False)
+                        reg.timeshift_ram_bytes = max(0, reg.timeshift_ram_bytes - int(old_e.get("size") or 0))
+                else:
+                    existing["dur"] = float(dur)
+                    if int(existing.get("seq") or 0) == 0 and seq_num > 0:
+                        existing["seq"] = int(seq_num)
+
+    def _store_timeshift_segment_bytes(
+        self,
+        reg: _RegisteredStream,
+        seg_url: str,
+        data: bytes,
+        ctype: str = "video/mp2t",
+    ) -> None:
+        sz = len(data)
+        if sz <= 0 or sz > 8 * 1024 * 1024:
+            return
+        with self._lock:
+            entry = reg.timeshift_ring.get(seg_url)
+            if entry is None:
+                entry = {
+                    "dur": float(reg.target_duration or 4.0),
+                    "seq": max(0, int(reg.last_media_seq)),
+                    "data": None,
+                    "ctype": ctype or "video/mp2t",
+                    "size": 0,
+                }
+                reg.timeshift_ring[seg_url] = entry
+            old_sz = int(entry.get("size") or 0)
+            entry["data"] = data
+            entry["ctype"] = ctype or "video/mp2t"
+            entry["size"] = sz
+            reg.timeshift_ram_bytes = max(0, reg.timeshift_ram_bytes - old_sz) + sz
+            while len(reg.timeshift_ring) > _TIMESHIFT_MAX_SEGMENTS:
+                _old_u, old_e = reg.timeshift_ring.popitem(last=False)
+                reg.timeshift_ram_bytes = max(0, reg.timeshift_ram_bytes - int(old_e.get("size") or 0))
+            if reg.timeshift_ram_bytes > _TIMESHIFT_MAX_BYTES:
+                for k_u, k_e in list(reg.timeshift_ring.items()):
+                    if k_u == seg_url:
+                        continue
+                    k_sz = int(k_e.get("size") or 0)
+                    if k_sz > 0:
+                        k_e["data"] = None
+                        k_e["size"] = 0
+                        reg.timeshift_ram_bytes = max(0, reg.timeshift_ram_bytes - k_sz)
+                    if reg.timeshift_ram_bytes <= _TIMESHIFT_MAX_BYTES:
+                        break
+
+    def _synthesize_timeshift_playlist(self, reg: _RegisteredStream, offset_sec: int) -> str | None:
+        """Synthesize a sliding HLS media playlist offset backwards by `offset_sec` (15..180) from RAM ring."""
+        clamped = max(15, min(180, int(offset_sec)))
+        with self._lock:
+            items = list(reg.timeshift_ring.items())
+            init_map = reg.init_map_url
+            td = float(reg.target_duration or 4.0)
+        if not items:
+            return None
+        acc = 0.0
+        start_idx = len(items) - 1
+        for i in range(len(items) - 1, -1, -1):
+            start_idx = i
+            acc += float(items[i][1].get("dur") or td or 4.0)
+            if acc >= clamped:
+                break
+        window = items[start_idx : start_idx + 6]
+        if len(window) < 3 and len(items) >= 3:
+            window = items[max(0, start_idx - (3 - len(window))) : start_idx + 6]
+        max_dur = max((float(e.get("dur") or td or 4.0) for _u, e in window), default=td or 4.0)
+        target_dur = max(1, int(math.ceil(max_dur)))
+        first_seq = int(window[0][1].get("seq") or 0)
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            f"#EXT-X-TARGETDURATION:{target_dur}",
+            f"#EXT-X-MEDIA-SEQUENCE:{first_seq}",
+        ]
+        if init_map:
+            lines.append(f'#EXT-X-MAP:URI="{self._seg_proxy_url(reg.token, init_map, is_key=False, is_playlist=False)}"')
+        for seg_u, entry in window:
+            dur = float(entry.get("dur") or td or 4.0)
+            lines.append(f"#EXTINF:{dur:.3f},")
+            lines.append(self._seg_proxy_url(reg.token, seg_u, is_key=False, is_playlist=False))
+        return "\n".join(lines) + "\n"
+
+    def _get_stream(self, token: str) -> _RegisteredStream | None:
+        with self._lock:
+            return self._streams.get(token)
+
+    def _extract_token(self, proxy_url_or_token: str) -> str:
+        raw = str(proxy_url_or_token or "").strip()
+        if not raw:
+            return ""
+        if "://" in raw or "/" in raw:
+            parts = [p for p in urlsplit(raw).path.split("/") if p]
+            if len(parts) >= 2 and parts[0] in ("stream", "seg", "remux", "audio"):
+                return parts[1]
+            return ""
+        return raw
+
+    def stream_target_duration(self, proxy_url: str) -> float:
+        token = self._extract_token(proxy_url)
+        reg = self._get_stream(token) if token else None
+        return float(reg.target_duration) if reg is not None else 0.0
+
+    def stream_health_hint(self, proxy_url: str) -> dict[str, float | int | str]:
+        token = self._extract_token(proxy_url)
+        reg = self._get_stream(token) if token else None
+        if reg is None:
+            return {
+                "target_duration": 0.0,
+                "consecutive_seg_errors": 0,
+                "seq_rollbacks": 0,
+                "last_media_seq": -1,
+                "selected_bandwidth_bps": 0,
+                "measured_bitrate_bps": 0,
+                "last_manifest_error": "",
+                "manifest_http_status": 0,
+                "ads_stripped_segments": 0,
+                "ads_stripped_seconds": 0.0,
+                "timeshift_buffered_seconds": 0.0,
+            }
+        with self._lock:
+            ts_secs = sum(float(e.get("dur") or reg.target_duration or 4.0) for e in reg.timeshift_ring.values())
+            return {
+                "target_duration": float(reg.target_duration),
+                "consecutive_seg_errors": int(reg.consecutive_seg_errors),
+                "seq_rollbacks": int(reg.seq_rollbacks),
+                "last_media_seq": int(reg.last_media_seq),
+                "selected_bandwidth_bps": int(reg.selected_bandwidth_bps),
+                "measured_bitrate_bps": int(reg.measured_bitrate_bps),
+                "last_manifest_error": str(reg.last_manifest_error),
+                "manifest_http_status": int(reg.manifest_http_status),
+                "ads_stripped_segments": int(reg.ads_stripped_segments),
+                "ads_stripped_seconds": float(reg.ads_stripped_seconds),
+                "timeshift_buffered_seconds": round(float(ts_secs), 1),
+            }
+
+    def _sign(self, token: str, target_url: str) -> str:
+        msg = f"{token}|{target_url}".encode("utf-8")
+        return hmac.new(self._secret, msg, hashlib.sha256).hexdigest()[:24]
+
+    def _verify_sig(self, token: str, target_url: str, sig: str) -> bool:
+        expected = self._sign(token, target_url)
+        return hmac.compare_digest(expected, str(sig or ""))
+
+    def _seg_proxy_url(self, token: str, abs_url: str, *, is_key: bool = False, is_playlist: bool = False) -> str:
+        eff_token = token
+        if is_playlist:
+            parent_reg = self._get_stream(token)
+            if parent_reg is not None:
+                child_reg = self._register_child_stream(parent_reg, abs_url)
+                eff_token = child_reg.token
+        sig = self._sign(eff_token, abs_url)
+        fname = _proxy_filename(abs_url, is_key=is_key, is_playlist=is_playlist)
+        return f"http://127.0.0.1:{self.port}/seg/{eff_token}/{fname}?u={quote(abs_url, safe='')}&sig={sig}"
+
+    def _proxy_request(
+        self,
+        handler: BaseHTTPRequestHandler,
+        reg: _RegisteredStream,
+        target_url: str,
+        *,
+        req_fname: str,
+        head_only: bool,
+    ) -> None:
+        if reg.cancelled:
+            handler.close_connection = True
+            return
+        is_m3u8_hint = (
+            req_fname.endswith(".m3u8")
+            or ".m3u8" in urlsplit(target_url).path.lower()
+            or "m3u8" in urlsplit(target_url).query.lower()
+        )
+        is_key_req = req_fname.endswith(".key")
+        is_ts_chunk = req_fname.endswith(".ts")
+        is_media_seg = (
+            not is_m3u8_hint
+            and not is_key_req
+            and any(req_fname.endswith(ext) for ext in (".ts", ".m4s", ".mp4", ".m4v", ".m4a", ".aac"))
+            and target_url != reg.url
+        )
+        ckey = f"{reg.token}|{target_url}"
+
+        # Fast-path RAM hit for cached manifests, AES-128 keys, and prefetched media segments!
+        if not head_only:
+            if is_m3u8_hint or is_key_req:
+                if is_key_req:
+                    hit = self._meta_cache.get(ckey, ttl=600.0)
+                elif reg.public_only or ckey in self._live_meta_keys:
+                    # Live sliding-window manifests must ALWAYS revalidate upstream, never RAM.
+                    hit = None
+                else:
+                    hit = self._meta_cache.get(ckey, ttl=120.0)
+                if hit is not None:
+                    with self._lock:
+                        self._meta_hits += 1
+                    payload, ctype = hit
+                    handler.send_response(200)
+                    handler.send_header("Content-Type", ctype)
+                    handler.send_header("Content-Length", str(len(payload)))
+                    handler.send_header("Cache-Control", "no-store")
+                    keep_alive = not reg.cancelled and self._is_handler_server_active(handler)
+                    handler.send_header("Connection", "keep-alive" if keep_alive else "close")
+                    if not keep_alive:
+                        handler.close_connection = True
+                    handler.end_headers()
+                    try:
+                        handler.wfile.write(payload)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        handler.close_connection = True
+                    return
+            elif is_ts_chunk or is_media_seg:
+                hit = self._seg_cache.get(ckey, ttl=120.0)
+                if hit is None and (reg.is_live or reg.public_only):
+                    with self._lock:
+                        ts_entry = reg.timeshift_ring.get(target_url)
+                        if ts_entry is not None and ts_entry.get("data"):
+                            hit = (ts_entry["data"], str(ts_entry.get("ctype") or "video/mp2t"))
+                if hit is not None:
+                    with self._lock:
+                        self._seg_hits += 1
+                        reg.consecutive_seg_errors = 0
+                    payload, ctype = hit
+                    self._schedule_prefetch(reg, target_url)
+                    rng_hdr = (handler.headers.get("Range") or "").strip()
+                    total_len = len(payload)
+                    start_b = 0
+                    end_b = total_len - 1
+                    send_206 = False
+                    if rng_hdr.lower().startswith("bytes=") and total_len > 0:
+                        spec = rng_hdr[6:].split(",", 1)[0].strip()
+                        if "-" in spec:
+                            s_part, e_part = spec.split("-", 1)
+                            try:
+                                if s_part:
+                                    start_b = max(0, min(total_len - 1, int(s_part)))
+                                    end_b = min(total_len - 1, int(e_part)) if e_part else (total_len - 1)
+                                elif e_part:
+                                    suffix = max(1, int(e_part))
+                                    start_b = max(0, total_len - suffix)
+                                    end_b = total_len - 1
+                                if start_b <= end_b:
+                                    send_206 = True
+                            except ValueError:
+                                send_206 = False
+                    body_out = payload[start_b : end_b + 1] if send_206 else payload
+                    handler.send_response(206 if send_206 else 200)
+                    handler.send_header("Content-Type", ctype or "video/mp2t")
+                    handler.send_header("Accept-Ranges", "bytes")
+                    if send_206:
+                        handler.send_header("Content-Range", f"bytes {start_b}-{end_b}/{total_len}")
+                    handler.send_header("Content-Length", str(len(body_out)))
+                    handler.send_header("Cache-Control", "no-store")
+                    keep_alive = not reg.cancelled and self._is_handler_server_active(handler)
+                    handler.send_header("Connection", "keep-alive" if keep_alive else "close")
+                    if not keep_alive:
+                        handler.close_connection = True
+                    handler.end_headers()
+                    try:
+                        handler.wfile.write(body_out)
+                        self._record_bytes(len(body_out), reg)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        handler.close_connection = True
+                    return
+                with self._lock:
+                    self._seg_misses += 1
+
+        req_hdrs = {"User-Agent": _DEFAULT_UA, **reg.headers}
+        rng = handler.headers.get("Range")
+        # Never forward Range when fetching an HLS playlist: CDNs returning 206 would break manifest rewriting!
+        if rng and not is_m3u8_hint:
+            req_hdrs["Range"] = rng
+        sess = self._get_http_session(reg.proxy, public_only=reg.public_only, trusted_proxy=reg.trusted_proxy)
+        method = "HEAD" if head_only else "GET"
+        resp = None
+        last_exc: Exception | None = None
+        # Live edge: tight timeouts so one dead segment/playlist cannot stall the sliding window.
+        live_edge = reg.is_live or reg.public_only
+        if live_edge:
+            up_timeout = (2.5, 5.0) if is_m3u8_hint else (4.0, 10.0)
+        else:
+            up_timeout = (8.0, 20.0)
+        is_manifest_req = is_m3u8_hint or target_url == reg.url
+        # Retry once transparently on transient upstream disconnect/timeout or 5xx (never retry 404/410)
+        for _attempt in range(2):
+            if reg.cancelled:
+                handler.close_connection = True
+                return
+            try:
+                with self._upstream_request_ctx(reg.token):
+                    resp = sess.request(
+                        method,
+                        target_url,
+                        headers=req_hdrs,
+                        stream=True,
+                        timeout=up_timeout,
+                        allow_redirects=True,
+                    )
+                if reg.cancelled:
+                    try:
+                        resp.close()
+                    except (OSError, ValueError, requests.RequestException):
+                        pass
+                    handler.close_connection = True
+                    return
+                if resp.status_code in (404, 410):
+                    break
+                if resp.status_code >= 500 and _attempt == 0:
+                    try:
+                        resp.close()
+                    except (OSError, ValueError, requests.RequestException):
+                        _log.debug("close 5xx upstream response failed", exc_info=True)
+                    resp = None
+                    continue
+                break
+            except live_catalog.PublicHTTPURLError:
+                if reg.cancelled:
+                    handler.close_connection = True
+                    return
+                if is_manifest_req:
+                    with self._lock:
+                        reg.manifest_http_status = 403
+                        reg.last_manifest_error = "Public stream URL rejected"
+                try:
+                    handler.send_error(403, "Public stream URL rejected")
+                except OSError:
+                    handler.close_connection = True
+                return
+            except (OSError, ValueError, requests.RequestException) as exc:
+                last_exc = exc
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except (OSError, ValueError, requests.RequestException):
+                        _log.debug("close failed upstream response failed", exc_info=True)
+                resp = None
+                if reg.cancelled:
+                    handler.close_connection = True
+                    return
+                if "Public egress denied" in str(exc):
+                    break
+                _log.debug("upstream proxy request failed: %s", target_url, exc_info=True)
+        if reg.cancelled:
+            if resp is not None:
+                try:
+                    resp.close()
+                except (OSError, ValueError, requests.RequestException):
+                    pass
+            handler.close_connection = True
+            return
+        if resp is None:
+            with self._lock:
+                reg.consecutive_seg_errors += 1
+                if is_manifest_req:
+                    reg.manifest_http_status = 502
+                    reg.last_manifest_error = str(last_exc or "Upstream fetch failed")[:240]
+            try:
+                handler.send_error(502, f"Upstream fetch failed: {last_exc}")
+            except OSError:
+                handler.close_connection = True
+            return
+
+        if not self._register_upstream_resp(reg.token, resp):
+            try:
+                resp.close()
+            except (OSError, ValueError, requests.RequestException):
+                pass
+            handler.close_connection = True
+            return
+        try:
+            if resp.status_code >= 400:
+                with self._lock:
+                    reg.consecutive_seg_errors += 1
+                    if is_manifest_req:
+                        reg.manifest_http_status = int(resp.status_code)
+                        reg.last_manifest_error = f"HTTP {resp.status_code}"
+            elif resp.status_code in (200, 206):
+                with self._lock:
+                    reg.consecutive_seg_errors = 0
+                    if is_manifest_req:
+                        reg.manifest_http_status = int(resp.status_code)
+                        reg.last_manifest_error = ""
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            is_m3u8 = (
+                is_m3u8_hint
+                or ".m3u8" in urlsplit(resp.url or target_url).path.lower()
+                or "mpegurl" in ctype
+                or "m3u8" in ctype
+                or "m3u" in ctype
+            )
+
+            def _serve_rewritten_manifest(buf: bytearray) -> None:
+                if reg.cancelled:
+                    handler.close_connection = True
+                    return
+                text = buf.decode("utf-8", errors="replace")
+                base_u = resp.url or target_url
+                m_td = _TARGETDURATION_RE.search(text)
+                if m_td:
+                    try:
+                        td_val = float(m_td.group(1))
+                        reg.target_duration = td_val
+                        if reg.root_token:
+                            with self._lock:
+                                root_reg = self._streams.get(reg.root_token)
+                                if root_reg is not None:
+                                    root_reg.target_duration = td_val
+                    except ValueError:
+                        pass
+                seg_urls_ordered: list[str] = []
+                seen_uris: set[str] = set()
+
+                def _sign_and_track(u: str, is_key: bool = False, is_playlist: bool = False) -> str:
+                    seen_uris.add(u)
+                    if not is_key and not is_playlist:
+                        seg_urls_ordered.append(u)
+                    return self._seg_proxy_url(reg.token, u, is_key=is_key, is_playlist=is_playlist)
+
+                ad_stats: dict[str, int | float] = {}
+                raw_kind = _classify_hls_playlist(text)
+                do_ad_strip = bool(reg.ad_strip and reg.filter_ads and not reg.public_only and raw_kind == "vod")
+                try:
+                    rewritten, has_drm = rewrite_m3u8_manifest(
+                        text,
+                        base_u,
+                        sign_url_fn=_sign_and_track,
+                        filter_discontinuity_ads=do_ad_strip,
+                        stats_out=ad_stats,
+                        validate_public=reg.public_only,
+                    )
+                    m_map = _MAP_URI_RE.search(text)
+                    if m_map:
+                        map_u = urljoin(base_u, m_map.group(1).strip())
+                        if reg.public_only and map_u not in seen_uris:
+                            live_catalog.validate_public_http_url(map_u)
+                        reg.init_map_url = map_u
+                        if reg.root_token:
+                            with self._lock:
+                                root_reg = self._streams.get(reg.root_token)
+                                if root_reg is not None:
+                                    root_reg.init_map_url = map_u
+                except live_catalog.PublicHTTPURLError:
+                    with self._lock:
+                        reg.manifest_http_status = 403
+                        reg.last_manifest_error = "Public stream child URL rejected"
+                    handler.send_error(403, "Public stream child URL rejected")
+                    return
+                if has_drm:
+                    with self._lock:
+                        reg.manifest_http_status = 422
+                        reg.last_manifest_error = "DRM-protected stream is not supported"
+                    handler.send_error(422, "DRM-protected stream is not supported")
+                    return
+                if int(ad_stats.get("ads_stripped_segments") or 0) > 0:
+                    with self._lock:
+                        reg.ads_stripped_segments = int(ad_stats["ads_stripped_segments"])
+                        reg.ads_stripped_seconds = float(ad_stats.get("ads_stripped_seconds") or 0.0)
+                        if reg.root_token:
+                            root_reg = self._streams.get(reg.root_token)
+                            if root_reg is not None:
+                                root_reg.ads_stripped_segments = reg.ads_stripped_segments
+                                root_reg.ads_stripped_seconds = reg.ads_stripped_seconds
+                if reg.public_only and "#EXT-X-STREAM-INF" in rewritten:
+                    rewritten = _prune_live_master_playlist(rewritten)
+                if "#EXT-X-STREAM-INF" in rewritten:
+                    bw = _extract_selected_bandwidth_bps(rewritten)
+                    if bw > 0:
+                        with self._lock:
+                            reg.selected_bandwidth_bps = bw
+                kind = _classify_hls_playlist(rewritten)
+                if kind == "live":
+                    m_seq = _MEDIA_SEQ_RE.search(text)
+                    if m_seq:
+                        try:
+                            seq = int(m_seq.group(1))
+                        except ValueError:
+                            seq = -1
+                        if seq >= 0:
+                            with self._lock:
+                                if reg.last_media_seq >= 0 and seq < reg.last_media_seq:
+                                    reg.seq_rollbacks += 1
+                                    reg.prefetch_gen += 1
+                                    if "#EXT-X-DISCONTINUITY" not in rewritten:
+                                        idx_inf = rewritten.find("#EXTINF:")
+                                        if idx_inf >= 0:
+                                            rewritten = (
+                                                rewritten[:idx_inf]
+                                                + "#EXT-X-DISCONTINUITY\n"
+                                                + rewritten[idx_inf:]
+                                            )
+                                reg.last_media_seq = seq
+                if seg_urls_ordered and not reg.cancelled:
+                    reg.segments = seg_urls_ordered
+                    reg.seg_index = {u: i for i, u in enumerate(seg_urls_ordered)}
+                    if kind == "live":
+                        # Sliding window advanced: abort stale-window prefetch jobs and only
+                        # warm the newest 1~2 segments (plus init map if fMP4) so old chunks never flood the pool.
+                        with self._lock:
+                            reg.prefetch_gen += 1
+                            gen = reg.prefetch_gen
+                        targets = ([reg.init_map_url] if reg.init_map_url else []) + seg_urls_ordered[-2:]
+                        self._schedule_prefetch_urls(reg, targets, gen)
+                    else:
+                        self._prewarm_head_segments(reg)
+                body = rewritten.encode("utf-8")
+                if kind == "live":
+                    self._mark_live_manifest(reg, ckey)
+                    self._record_live_playlist_segments(reg, text, base_u)
+                elif not reg.public_only:
+                    self._meta_cache.put(ckey, body, "application/vnd.apple.mpegurl; charset=utf-8")
+                if reg.cancelled or not self._is_handler_server_active(handler):
+                    handler.close_connection = True
+                    return
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.send_header("Cache-Control", "no-store, no-cache" if kind == "live" else "no-store")
+                keep_alive = not reg.cancelled and self._is_handler_server_active(handler)
+                handler.send_header("Connection", "keep-alive" if keep_alive else "close")
+                if not keep_alive:
+                    handler.close_connection = True
+                handler.end_headers()
+                try:
+                    handler.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    handler.close_connection = True
+                except OSError:
+                    _log.debug("manifest client write error", exc_info=True)
+                    handler.close_connection = True
+
+            if is_m3u8 and not head_only and resp.status_code in (200, 206):
+                buf = bytearray()
+                for ch in resp.iter_content(chunk_size=32768):
+                    if reg.cancelled:
+                        handler.close_connection = True
+                        return
+                    if ch:
+                        buf.extend(ch)
+                        if len(buf) >= _MAX_M3U8_BYTES:
+                            break
+                _serve_rewritten_manifest(buf)
+                return
+
+            if is_key_req and not head_only and resp.status_code == 200:
+                key_buf = bytearray()
+                for ch in resp.iter_content(chunk_size=4096):
+                    if reg.cancelled:
+                        handler.close_connection = True
+                        return
+                    if ch:
+                        key_buf.extend(ch)
+                        if len(key_buf) >= 4096:
+                            break
+                key_bytes = bytes(key_buf[:4096])
+                self._meta_cache.put(ckey, key_bytes, "application/octet-stream")
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/octet-stream")
+                handler.send_header("Content-Length", str(len(key_bytes)))
+                handler.send_header("Cache-Control", "no-store")
+                keep_alive = not reg.cancelled and self._is_handler_server_active(handler)
+                handler.send_header("Connection", "keep-alive" if keep_alive else "close")
+                if not keep_alive:
+                    handler.close_connection = True
+                handler.end_headers()
+                try:
+                    handler.wfile.write(key_bytes)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    handler.close_connection = True
+                except OSError:
+                    _log.debug("key client write error", exc_info=True)
+                    handler.close_connection = True
+                return
+
+            if (is_ts_chunk or is_media_seg) and not head_only and not reg.cancelled:
+                self._schedule_prefetch(reg, target_url)
+
+            if head_only:
+                handler.send_response(resp.status_code)
+                for hname in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                    val = resp.headers.get(hname)
+                    if val is not None:
+                        handler.send_header(hname, val)
+                handler.send_header("Cache-Control", "no-store")
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                return
+
+            is_ts_chunk = req_fname.endswith(".ts")
+            it = resp.iter_content(chunk_size=65536)
+            first = next(it, b"")
+            if reg.cancelled:
+                handler.close_connection = True
+                return
+            if first and first.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"#EXTM3U"):
+                if reg.public_only and resp.status_code == 206:
+                    handler.send_error(403, "Partial HLS manifest rejected")
+                    return
+                buf = bytearray(first[:_MAX_M3U8_BYTES])
+                if len(buf) < _MAX_M3U8_BYTES:
+                    for ch in it:
+                        if reg.cancelled:
+                            handler.close_connection = True
+                            return
+                        if ch:
+                            buf.extend(ch)
+                            if len(buf) >= _MAX_M3U8_BYTES:
+                                del buf[_MAX_M3U8_BYTES:]
+                                break
+                _serve_rewritten_manifest(buf)
+                return
+            stripped_delta = 0
+            if is_ts_chunk and first:
+                cleaned = _strip_fake_image_ts_header(first)
+                stripped_delta = len(first) - len(cleaned)
+                first = cleaned
+
+            handler.send_response(resp.status_code)
+            if is_ts_chunk:
+                handler.send_header("Content-Type", "video/mp2t")
+            elif req_fname.endswith(".key"):
+                handler.send_header("Content-Type", "application/octet-stream")
+            elif resp.headers.get("Content-Type"):
+                handler.send_header("Content-Type", resp.headers["Content-Type"])
+
+            raw_cl = resp.headers.get("Content-Length")
+            has_known_cl = False
+            expected_cl = -1
+            if raw_cl is not None:
+                try:
+                    cl_val = max(0, int(raw_cl) - stripped_delta)
+                    handler.send_header("Content-Length", str(cl_val))
+                    has_known_cl = True
+                    expected_cl = cl_val
+                except ValueError:
+                    pass
+            for hname in ("Content-Range", "Accept-Ranges"):
+                val = resp.headers.get(hname)
+                if val is not None:
+                    handler.send_header(hname, val)
+            handler.send_header("Cache-Control", "no-store")
+            keep_alive = has_known_cl and not reg.cancelled and self._is_handler_server_active(handler)
+            handler.send_header("Connection", "keep-alive" if keep_alive else "close")
+            if not keep_alive:
+                handler.close_connection = True
+            handler.end_headers()
+
+            capture_ts_ring = (
+                (is_ts_chunk or is_media_seg)
+                and (reg.is_live or reg.public_only)
+                and resp.status_code == 200
+                and not rng
+            )
+            ring_buf = bytearray() if capture_ts_ring else None
+            ring_ctype = "video/mp2t" if is_ts_chunk else (resp.headers.get("Content-Type") or "video/mp2t")
+
+            written = 0
+            if first:
+                try:
+                    handler.wfile.write(first)
+                    written += len(first)
+                    self._record_bytes(len(first), reg)
+                    if ring_buf is not None:
+                        if len(ring_buf) + len(first) <= 8 * 1024 * 1024:
+                            ring_buf.extend(first)
+                        else:
+                            ring_buf = None
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    handler.close_connection = True
+                    return
+                except OSError:
+                    _log.debug("proxy first chunk client write error", exc_info=True)
+                    handler.close_connection = True
+                    return
+            for chunk in it:
+                if reg.cancelled:
+                    handler.close_connection = True
+                    return
+                if not chunk:
+                    continue
+                try:
+                    handler.wfile.write(chunk)
+                    written += len(chunk)
+                    self._record_bytes(len(chunk), reg)
+                    if ring_buf is not None:
+                        if len(ring_buf) + len(chunk) <= 8 * 1024 * 1024:
+                            ring_buf.extend(chunk)
+                        else:
+                            ring_buf = None
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    handler.close_connection = True
+                    return
+                except OSError:
+                    _log.debug("proxy chunk client write error", exc_info=True)
+                    handler.close_connection = True
+                    return
+            if ring_buf is not None and len(ring_buf) > 0 and (not has_known_cl or written == expected_cl):
+                self._store_timeshift_segment_bytes(reg, target_url, bytes(ring_buf), ring_ctype)
+            # Guard HTTP/1.1 Keep-Alive framing if upstream ended short of declared Content-Length
+            if has_known_cl and written != expected_cl:
+                handler.close_connection = True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            handler.close_connection = True
+        except (OSError, ValueError, requests.RequestException):
+            _log.debug("upstream proxy stream interrupted: %s", target_url, exc_info=True)
+            handler.close_connection = True
+        finally:
+            self._unregister_upstream_resp(reg.token, resp)
+            try:
+                resp.close()
+            except (OSError, ValueError, requests.RequestException):
+                _log.debug("close upstream response failed", exc_info=True)

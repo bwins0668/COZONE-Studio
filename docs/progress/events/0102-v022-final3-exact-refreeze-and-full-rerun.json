@@ -1,0 +1,23 @@
+{
+  "id": "0102-v022-final3-exact-refreeze-and-full-rerun",
+  "title": "0.22线程安全fixture修复后正式7173节点重收，全旧节点/分区保留，开始d965d6c普通完整重跑",
+  "at": "2026-11-13T08:52:31.462564+00:00",
+  "status": "v022_final3_frozen_standard_full_gates_starting",
+  "summary": "正式final3=7173=6676F497T，新增88=14F74T，656文件/17依赖冻结d965d6c。额外核.21及本轮final1/final2所有节点与分区全保留，final2只新增2个永久HTTP并发时序例。重新跑普通完整F/T，无外部observer，不用旧F/T拼接。",
+  "changes": [
+    "冻结HEAD d965d6c3c1b5cb5415676f696818f56d912bcaec；map 8c51d1653d481581ba8b4a3e024a40c4f7819af157dcbaaa05f448a7d33db63d。",
+    "598 tracked Python/spec AST、21改动Python Ruff通过；producer/collector只增第10预声明timing模块，旧7085pin/schema3/固定guard保持。",
+    "实际普通5P证明新增fixture锁/快照修复兼容原BT模块，不承诺解释历史一次metadata失败；保留该未确认原因与所有红证据。"
+  ],
+  "validation": [
+    "final3 verified SHA 3f2cdd9aa4cfdd9735956a38f5abc8f6bb9c2f68b7eae3b334549afaac69c50b，实际all/F/T三次collect-only正常exit0、无执行阶段、emptytrace、源/HEAD/17锁定依赖稳定。",
+    "额外保留对账 C:/Users/lvgua/AppData/Local/Temp/og/v022-final3-preserves-final2.json：旧.21原7085及原分区、final1原7167及原分区、final2原7171及原分区全部保留；final2 F完全同，T仅新2个tracker case。",
+    "新增真实88节点来自提前固定1个Store functional+9模块timing，不硬造ID，不增加skip/xfail或挪旧节点。",
+    "完整执行结果仍待新的functional-c/timing-b原始报告；此前已过功能或观察对子集均非最终同源联合通过。"
+  ],
+  "remaining": [
+    "依次标准完整functional-c 10worker和timing-b串行，保持原case180/whole1800边界，无额外BT observer插件。",
+    "真实双阶段正常通过后才严格联合verifier，独立审核归档、双构建、原17+10+28+42冻结协议与ZIP逐entry完整性。",
+    "交付/bundle后继续.23至.30，保留原T7历史原因未知及既有TAIL/舍入/吞吐/RSS等限制，不动真实用户配置、账号、平台、安装/注册表/推送。"
+  ]
+}

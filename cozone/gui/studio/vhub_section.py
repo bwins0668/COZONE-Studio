@@ -1,0 +1,2117 @@
+"""聚合视频 (vhub) portal section (v0.95): active multi-source bar, HiDPI 16:9 card wall,
+two-tier ad-free stream resolution, and standalone native player playback.
+
+Key architectural invariants:
+* ``has_native_surface()`` returns ``False`` — zero embedded ``QWebEngineView``
+  in the section stack, restoring ``DbPortalOverlay`` 215ms veil and
+  ``DbSectionStack`` 190ms ``FadeSlideStack`` transitions.
+* Zero top-level ``PySide6.QtWebEngine*`` imports — 100% Lite-safe.
+* Nothing is requested over the network until ``on_enter`` / explicit user action.
+"""
+from __future__ import annotations
+
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
+import logging
+import os
+import threading
+import time
+from typing import TYPE_CHECKING, Any, Callable
+from urllib.parse import urlsplit, urlunsplit
+import weakref
+
+from PySide6.QtCore import QModelIndex, QSize, Qt, QTimer, Signal
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLineEdit,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core import vhub_registry
+from ...core.vhub_models import (
+    DEFAULT_DESKTOP_UA,
+    VhubCatalogPage,
+    VhubCategory,
+    VhubSiteAdapter,
+    VhubStreamResult,
+    VhubVideoItem,
+    filter_compliant_catalog_page,
+    is_compliant_vhub_text,
+)
+from ...core.vhub_resolver import VhubCatalogLoader, VhubStreamResolver
+from ..qthreads import FnWorker, disconnect_all, release
+from .db_section import DbSectionPage
+from .motion import motion_enabled
+from .section_kit import Pager, PictureQueue, StateLine
+from .theme import studio_theme
+from .vhub_browser import VhubCookieJar, VhubGateDialog, make_vhub_profile, webengine_available
+from .vhub_player_bridge import VhubPlayerBridge
+from .vhub_widgets import (
+    HOVER_PREVIEW_DELAY_MS,
+    VhubCardDelegate,
+    VhubCardModel,
+    VhubCardView,
+    VhubGridSkeleton,
+    VhubSourceBar,
+    VhubSourceDrawer,
+    _VhubHoverPreviewOverlay,
+)
+from .widgets import EmptyState, PillSegment
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from PySide6.QtWebEngineCore import QWebEngineProfile
+
+logger = logging.getLogger(__name__)
+
+KEY = "vhub"
+_MAX_INLINE_CATS = 6
+_STREAM_CACHE_MAX = 48
+_STREAM_CACHE_TTL_S = 600.0
+_CATALOG_CACHE_MAX = 64
+_CATALOG_CACHE_TTL_S = 300.0
+_SCROLL_COVER_THROTTLE_MS = 60
+_SCROLL_OVERSCAN_COUNT = 8
+_INFINITE_SCROLL_THRESHOLD = 0.78
+_HOVER_PRERESOLVE_DELAY_MS = 400
+_FEDERATED_MAX_WORKERS = 8
+_VERIFY_COOKIE_NAMES = frozenset({"cf_clearance", "__cf_bm", "cf_chl_2", "age_verified", "over18"})
+
+
+def _normalize_dedup_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        sp = urlsplit(raw)
+        scheme = (sp.scheme or "").lower()
+        netloc = (sp.netloc or "").lower()
+        path = (sp.path or "").rstrip("/")
+        return urlunsplit((scheme, netloc, path, sp.query, ""))
+    except ValueError:
+        return raw.rstrip("/").lower()
+
+
+def mount_vhub_section(portal) -> "VhubSection":
+    """DbSectionProvider factory: portal overlay -> section page."""
+    return VhubSection(host=getattr(portal, "_studio", None))
+
+
+class VhubSection(DbSectionPage):
+    """The 聚合视频 portal section page (v0.95 native-player workflow)."""
+
+    section_key = KEY
+    HOVER_PREVIEW_DELAY_MS = HOVER_PREVIEW_DELAY_MS
+    _fed_site_result = Signal(str, str, str, object, int, int)  # req_id, site_key, site_title, items|None, done, total
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        host: QWidget | None = None,
+        catalog_loader: VhubCatalogLoader | None = None,
+        stream_resolver: VhubStreamResolver | None = None,
+        player_bridge: VhubPlayerBridge | None = None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("dbVhubSection")
+        self._host = host
+        self._profile: "QWebEngineProfile | None" = None
+        self._cookie_jar: VhubCookieJar | None = None
+        self._cookie_store_hooked: Any = None
+        self._source_drawer: VhubSourceDrawer | None = None
+        self._gate_dialog: VhubGateDialog | None = None
+        self._stream_cache: OrderedDict[tuple[str, str], tuple[float, VhubStreamResult]] = OrderedDict()
+        self._catalog_cache: OrderedDict[tuple[str, str, int, str], tuple[float, VhubCatalogPage]] = OrderedDict()
+        self._swr_active_key: tuple[str, str, int, str] | None = None
+
+        self._sources: list[Any] = []
+        self._current_key: str = ""
+        self._categories: list[VhubCategory] = []
+        self._category: str = ""
+        self._query: str = ""
+        self._page: int = 1
+        self._has_next: bool = False
+        self._first_enter: bool = True
+
+        self._catalog_seq: int = 0
+        self._catalog_req_id: str = ""
+        self._append_gen: int = 0
+        self._append_worker: FnWorker | None = None
+        self._append_loader: VhubCatalogLoader | None = None
+        self._append_req_id: str = ""
+        self._append_target_page: int = 0
+        self._append_target_site: str = ""
+        self._fed_worker: FnWorker | None = None
+        self._fed_cancel_ev: threading.Event | None = None
+        self._federated_active: bool = False
+        self._fed_items: list[VhubVideoItem] = []
+        self._fed_seen_urls: set[str] = set()
+        self._fed_seen_keys: set[tuple[str, str]] = set()
+        self._fed_site_titles: dict[str, str] = {}
+        self._stream_req_id: str = ""
+        self._resolving_item: VhubVideoItem | None = None
+        self._hover_preresolve_row: int = -1
+        self._hover_preresolve_worker: FnWorker | None = None
+        self._retry_action: Callable[[], None] = self._load_catalog
+        self._empty_action: Callable[[], None] = self._load_catalog
+        self._pending_challenge_url: str = ""
+        self._pending_challenge_kind: str = "cloudflare"
+        self._pending_challenge_retry: Callable[[], None] | None = None
+
+        self._scroll_cover_timer = QTimer(self)
+        self._scroll_cover_timer.setSingleShot(True)
+        self._scroll_cover_timer.setInterval(_SCROLL_COVER_THROTTLE_MS)
+        self._scroll_cover_timer.timeout.connect(self._on_scroll_cover_timeout)
+
+        self._hover_preresolve_timer = QTimer(self)
+        self._hover_preresolve_timer.setSingleShot(True)
+        self._hover_preresolve_timer.setInterval(_HOVER_PRERESOLVE_DELAY_MS)
+        self._hover_preresolve_timer.timeout.connect(self._on_hover_preresolve_timeout)
+
+        self._fed_site_result.connect(self._on_fed_site_result, Qt.QueuedConnection)
+
+        # Core async controllers
+        self.catalog_loader = catalog_loader if catalog_loader is not None else VhubCatalogLoader(self)
+        self.catalog_loader.loaded.connect(self._on_catalog_loaded)
+        self.catalog_loader.challenge_required.connect(self._on_catalog_challenge)
+        self.catalog_loader.failed.connect(self._on_catalog_failed)
+
+        self.stream_resolver = stream_resolver if stream_resolver is not None else VhubStreamResolver(self)
+        self.stream_resolver.resolved.connect(self._on_stream_resolved)
+        self.stream_resolver.challenge_required.connect(self._on_stream_challenge)
+        self.stream_resolver.failed.connect(self._on_stream_failed)
+
+        self.player_bridge = player_bridge if player_bridge is not None else VhubPlayerBridge(host=host, parent=self)
+        self.player_bridge.resolve_item_requested.connect(self._on_player_resolve_next)
+        if hasattr(self.player_bridge, "player_closed"):
+            self.player_bridge.player_closed.connect(self._cancel_stream_resolution)
+
+        # DPR-aware cover queue (12-thread bounded pool, 2x of 320x180 for crisp HiDPI supersampling)
+        self.covers = PictureQueue(
+            self._fetch_cover,
+            limit=12,
+            budget=48 << 20,
+            size=(640, 360),
+            parent=self,
+        )
+        self.covers.ready.connect(self._on_cover_ready)
+
+        self._build_ui()
+        self._bind_theme()
+        self._refresh_sources(preserve_current=False)
+
+    # ------------------------------------------------------------------ UI construction
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(8)
+
+        # Row 1: Single-row active source strip + pinned 「源管理」 trigger
+        self.source_bar = VhubSourceBar(self)
+        self.source_bar.source_selected.connect(self._on_source_selected)
+        self.source_bar.manage_requested.connect(self.open_source_drawer)
+        root.addWidget(self.source_bar)
+
+        # Row 2: Dynamic category pills (+ overflow combo) + unified 32px search bar + preview toggle + refresh
+        toolbar = QHBoxLayout()
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        toolbar.setSpacing(8)
+
+        self._cat_host = QWidget(self)
+        self._cat_host.setFixedHeight(32)
+        self._cat_lay = QHBoxLayout(self._cat_host)
+        self._cat_lay.setContentsMargins(0, 0, 0, 0)
+        self._cat_lay.setSpacing(6)
+        self._seg: PillSegment | None = None
+        self._more_cat: QComboBox | None = None
+        toolbar.addWidget(self._cat_host, 0, Qt.AlignVCenter)
+        toolbar.addStretch(1)
+
+        # Unified 32px search bar with integrated borderless scope segment
+        self._search_box = QFrame(self)
+        self._search_box.setObjectName("cinemaSearchBox")
+        self._search_box.setFixedHeight(32)
+        self._search_box.setMinimumWidth(250)
+        self._search_box.setMaximumWidth(400)
+        s_lay = QHBoxLayout(self._search_box)
+        s_lay.setContentsMargins(2, 1, 2, 1)
+        s_lay.setSpacing(2)
+
+        self.search_edit = QLineEdit(self._search_box)
+        self.search_edit.setObjectName("vhubSearchInput")
+        self.search_edit.setAccessibleName("搜索视频")
+        self.search_edit.setPlaceholderText("")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setFixedHeight(28)
+        self.search_edit.setStyleSheet("QLineEdit { background: transparent; border: none; padding: 0 4px 0 6px; }")
+        self._search_icon_action = self.search_edit.addAction(
+            studio_theme.icon("search", "subtle", 14),
+            QLineEdit.LeadingPosition,
+        )
+        self.search_edit.returnPressed.connect(self._on_search)
+        s_lay.addWidget(self.search_edit, 1)
+
+        self.search_scope_btn = QPushButton("本站", self._search_box)
+        self.search_scope_btn.setObjectName("vhubSearchScopeBtn")
+        self.search_scope_btn.setCheckable(True)
+        self.search_scope_btn.setChecked(False)
+        self.search_scope_btn.setAutoDefault(False)
+        self.search_scope_btn.setMinimumWidth(52)
+        self.search_scope_btn.setFixedHeight(28)
+        self.search_scope_btn.setCursor(Qt.PointingHandCursor)
+        self.search_scope_btn.setToolTip("切换本站或全源搜索")
+        self.search_scope_btn.setAccessibleName("切换搜索范围")
+        self.search_scope_btn.toggled.connect(self._on_search_scope_toggled)
+        s_lay.addWidget(self.search_scope_btn)
+
+        self.search_btn = QPushButton("搜索", self._search_box)
+        self.search_btn.setObjectName("vhubSearchBtn")
+        self.search_btn.setProperty("tier", "primary")
+        self.search_btn.setAutoDefault(False)
+        self.search_btn.setFixedSize(56, 26)
+        self.search_btn.setStyleSheet("QPushButton { padding: 0px 10px; border-radius: 7px; }")
+        self.search_btn.setCursor(Qt.PointingHandCursor)
+        self.search_btn.setAccessibleName("搜索")
+        self.search_btn.clicked.connect(self._on_search)
+        s_lay.addWidget(self.search_btn)
+        toolbar.addWidget(self._search_box, 0, Qt.AlignVCenter)
+
+        # Optional muted hover preview toggle (default OFF to avoid unsolicited bandwidth)
+        self.preview_btn = QPushButton("预览", self)
+        self.preview_btn.setObjectName("vhubPreviewToggleBtn")
+        self.preview_btn.setProperty("tier", "subtle")
+        self.preview_btn.setCheckable(True)
+        self.preview_btn.setChecked(False)
+        self.preview_btn.setAutoDefault(False)
+        self.preview_btn.setFixedHeight(32)
+        self.preview_btn.setIconSize(QSize(13, 13))
+        self.preview_btn.setCursor(Qt.PointingHandCursor)
+        self.preview_btn.setToolTip("悬停静音预览")
+        self.preview_btn.setAccessibleName("悬停静音预览")
+        self.preview_btn.toggled.connect(self._on_preview_toggled)
+        toolbar.addWidget(self.preview_btn, 0, Qt.AlignVCenter)
+
+        # Refresh button
+        self.refresh_btn = QPushButton(self)
+        self.refresh_btn.setObjectName("vhubRefreshBtn")
+        self.refresh_btn.setProperty("tier", "ghost")
+        self.refresh_btn.setAutoDefault(False)
+        self.refresh_btn.setFixedSize(32, 32)
+        self.refresh_btn.setIconSize(QSize(15, 15))
+        self.refresh_btn.setCursor(Qt.PointingHandCursor)
+        self.refresh_btn.setToolTip("刷新当前目录")
+        self.refresh_btn.setAccessibleName("刷新目录")
+        self.refresh_btn.clicked.connect(self._on_refresh)
+        toolbar.addWidget(self.refresh_btn, 0, Qt.AlignVCenter)
+
+        root.addLayout(toolbar)
+
+        # Row 3: StateLine with retry + inline on-demand 「站点验证」 button
+        self.state = StateLine(self)
+        self.state.retry.connect(self._on_retry)
+        self.verify_btn = QPushButton("站点验证", self.state)
+        self.verify_btn.setObjectName("vhubVerifyBtn")
+        self.verify_btn.setProperty("pill", True)
+        self.verify_btn.setAutoDefault(False)
+        self.verify_btn.setCursor(Qt.PointingHandCursor)
+        self.verify_btn.setToolTip("打开站点验证窗口")
+        self.verify_btn.setAccessibleName("站点验证")
+        self.verify_btn.clicked.connect(self._reopen_gate_dialog)
+        self.verify_btn.hide()
+        state_lay = self.state.layout()
+        if state_lay is not None:
+            state_lay.insertWidget(max(1, state_lay.count() - 1), self.verify_btn)
+        root.addWidget(self.state)
+
+        # Row 4: Content switcher (VhubGridSkeleton / VhubCardView / EmptyState)
+        self.body_stack = QStackedWidget(self)
+        self.body_stack.setObjectName("vhubBodyStack")
+
+        self.skeleton = VhubGridSkeleton(self.body_stack, rows=3)
+        self.card_model = VhubCardModel(self)
+        self.card_delegate = VhubCardDelegate(self.body_stack)
+        self.card_delegate.set_providers(site_label_provider=self._card_site_label)
+        self.card_view = VhubCardView(self.card_model, self.card_delegate, self.body_stack)
+        self._hover_preview = _VhubHoverPreviewOverlay(
+            self.card_view,
+            self,
+            is_enabled_fn=lambda: bool(self.preview_btn.isChecked()),
+            headers_fn=self._preview_headers_for_item,
+            upstream_proxy_fn=self._resolve_upstream_proxy,
+        )
+        self.card_view.hovered_row_changed.connect(self._hover_preview.on_hover_changed)
+        self.card_view.hovered_row_changed.connect(self._on_card_hovered_for_preresolve)
+        self.card_view.clicked.connect(self._on_card_clicked)
+        self.card_view.verticalScrollBar().valueChanged.connect(self._on_cards_scrolled)
+        self.card_view.metrics_changed.connect(self._on_card_metrics_changed)
+        self.card_model.modelReset.connect(self.stop_hover_preview)
+
+        self.empty_state = EmptyState(
+            "暂无视频",
+            "选择上方视频源或打开源管理添加可用源",
+            icon_name="tv",
+            action_text="重试",
+            on_action=self._on_empty_primary,
+            parent=self.body_stack,
+        )
+        self.empty_state.title_lbl.setTextFormat(Qt.PlainText)
+        self.empty_state.sub_lbl.setTextFormat(Qt.PlainText)
+
+        self.body_stack.addWidget(self.skeleton)
+        self.body_stack.addWidget(self.card_view)
+        self.body_stack.addWidget(self.empty_state)
+        self.body_stack.setCurrentWidget(self.card_view)
+        root.addWidget(self.body_stack, 1)
+
+        # Row 5: Pager
+        self.pager = Pager(self)
+        self.pager.changed.connect(self._on_page)
+        root.addWidget(self.pager)
+
+        self._apply_icons()
+
+    def _bind_theme(self) -> None:
+        ref = weakref.ref(self)
+        bound = [True]
+
+        def _unbind(*_args) -> None:
+            if not bound[0]:
+                return
+            bound[0] = False
+            try:
+                studio_theme.theme_changed.disconnect(_on_theme)
+            except (RuntimeError, TypeError):
+                pass
+
+        def _on_theme(_name: str = "") -> None:
+            w = ref()
+            if w is None:
+                _unbind()
+                return
+            try:
+                _ = w.objectName()
+                w._apply_icons()
+                w.card_view.viewport().update()
+                w.skeleton.update()
+            except RuntimeError:
+                _unbind()
+
+        studio_theme.theme_changed.connect(_on_theme)
+        try:
+            self.destroyed.connect(_unbind)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+    def _apply_icons(self) -> None:
+        self._search_icon_action.setIcon(studio_theme.icon("search", "subtle", 14))
+        self.refresh_btn.setIcon(studio_theme.icon("sync", "muted", 15))
+        self.verify_btn.setIcon(studio_theme.icon("shield", "muted", 13))
+        if self.preview_btn.isChecked():
+            self.preview_btn.setIcon(studio_theme.icon("play", "accent", 13))
+        else:
+            self.preview_btn.setIcon(studio_theme.icon("volume_mute", "muted", 13))
+        div = studio_theme.token("divider")
+        muted = studio_theme.token("muted")
+        text = studio_theme.token("text")
+        hover = studio_theme.token("hover")
+        accent = studio_theme.token("accent")
+        accent_bg = studio_theme.token("accent_bg")
+        self.search_scope_btn.setStyleSheet(
+            "QPushButton#vhubSearchScopeBtn {"
+            " background: transparent;"
+            " border: none;"
+            f" border-left: 1px solid {div};"
+            " border-radius: 0px;"
+            " padding: 0px 10px;"
+            f" color: {muted};"
+            " font-weight: 500;"
+            " }"
+            "QPushButton#vhubSearchScopeBtn:hover {"
+            f" background: {hover};"
+            f" color: {text};"
+            " }"
+            "QPushButton#vhubSearchScopeBtn:checked {"
+            f" background: {accent_bg};"
+            f" color: {accent};"
+            " font-weight: 600;"
+            " }"
+        )
+
+    # ------------------------------------------------------------------ properties
+    @property
+    def preview_enabled(self) -> bool:
+        return bool(self.preview_btn.isChecked())
+
+    @preview_enabled.setter
+    def preview_enabled(self, enabled: bool) -> None:
+        self.preview_btn.setChecked(bool(enabled))
+
+    @property
+    def current_source_key(self) -> str:
+        return self._current_key
+
+    @property
+    def is_preview_active(self) -> bool:
+        return self._hover_preview.is_preview_active
+
+    @property
+    def active_preview_row(self) -> int:
+        return self._hover_preview.active_preview_row
+
+    @property
+    def active_preview_url(self) -> str:
+        return self._hover_preview.active_preview_url
+
+    def stop_hover_preview(self) -> None:
+        """Immediately stop any pending or running muted hover video preview (0 ms)."""
+        hp = getattr(self, "_hover_preview", None)
+        if hp is not None:
+            hp.stop()
+
+    def _resolve_upstream_proxy(self) -> str | None:
+        host = self._host
+        if host is None:
+            return None
+        try:
+            settings = getattr(host, "s", None)
+            if settings is None:
+                return None
+            proxy_for = getattr(settings, "proxy_for", None)
+            if callable(proxy_for):
+                val = proxy_for("sites")
+                return str(val).strip() or None if val else None
+            effective = getattr(settings, "effective_proxy", None)
+            if callable(effective):
+                val = effective()
+                return str(val).strip() or None if val else None
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _adapter_for_item(self, item: Any) -> VhubSiteAdapter | None:
+        site_key = str(getattr(item, "site_key", "") or "").strip()
+        if site_key:
+            return vhub_registry.get_adapter(site_key)
+        return self._current_adapter()
+
+    def _preview_headers_for_item(self, item: Any) -> tuple[dict[str, str], bool]:
+        preview_url = str(getattr(item, "preview_url", "") or "").strip()
+        item_url = str(getattr(item, "url", "") or "").strip()
+        adapter = self._adapter_for_item(item)
+        headers: dict[str, str] = {"User-Agent": DEFAULT_DESKTOP_UA}
+        cover_hdrs = getattr(item, "cover_headers_dict", None)
+        if callable(cover_hdrs):
+            for k, v in cover_hdrs().items():
+                if k and v:
+                    headers[str(k)] = str(v)
+        if adapter is not None:
+            try:
+                for k, v in (adapter.stream_headers(preview_url, referer_url=item_url) or {}).items():
+                    if k and v:
+                        headers[str(k)] = str(v)
+            except Exception:  # noqa: BLE001
+                pass
+        cookies = self._cookies_for(preview_url) or self._cookies_for(item_url)
+        if cookies and not any(k.lower() == "cookie" for k in headers):
+            cookie_header = "; ".join(f"{k}={v}" for k, v in cookies.items() if k and v is not None)
+            if cookie_header:
+                headers["Cookie"] = cookie_header
+        allow_lb = bool(getattr(adapter, "_allow_loopback_for_tests", False))
+        return headers, allow_lb
+
+    def _site_title_for(self, site_key: str) -> str:
+        key = str(site_key or "").strip()
+        if not key:
+            return ""
+        cached = self._fed_site_titles.get(key)
+        if cached:
+            return cached
+        for src in self._sources:
+            if getattr(src, "key", "") == key:
+                title = str(getattr(src, "title", "") or "").strip()
+                if title:
+                    return title
+        adapter = vhub_registry.get_adapter(key)
+        if adapter is not None and getattr(adapter, "title", ""):
+            return str(adapter.title).strip()
+        return key
+
+    def _card_site_label(self, item: Any) -> str:
+        site_key = str(getattr(item, "site_key", "") or "").strip()
+        if not site_key:
+            return ""
+        if self._federated_active or (self._current_key and site_key != self._current_key):
+            return self._site_title_for(site_key)
+        return ""
+
+    def _on_cards_scrolled(self, *_args) -> None:
+        self.stop_hover_preview()
+        self._cancel_hover_preresolve()
+        if not self._db_section_shut:
+            self._scroll_cover_timer.start(_SCROLL_COVER_THROTTLE_MS)
+            self._maybe_trigger_infinite_scroll()
+
+    def _on_scroll_cover_timeout(self) -> None:
+        if self._db_section_shut or not self.isVisible():
+            return
+        self._want_covers()
+
+    def _on_card_metrics_changed(self, *_args) -> None:
+        self.stop_hover_preview()
+        if not self._db_section_shut and self.isVisible():
+            self._scroll_cover_timer.start(0)
+
+    # ------------------------------------------------------------------ DbSectionPage lifecycle
+    def has_native_surface(self) -> bool:
+        """Strictly False: no embedded QWebEngineView, restoring 215ms veil & 190ms transitions."""
+        return False
+
+    def on_enter(self, params: dict | None = None) -> None:
+        params = dict(params or {})
+        self._refresh_sources(preserve_current=True)
+        want = str(params.get("source") or params.get("module") or "").strip()
+        if want and want in self.source_bar.source_keys():
+            self._first_enter = False
+            self._select_source(want, force_reload=True)
+            return
+        if self._first_enter:
+            self._first_enter = False
+            first_key = self._pick_initial_source()
+            if first_key:
+                self._select_source(first_key, force_reload=True)
+            else:
+                self._show_no_sources_empty()
+        elif not self._current_key and self.source_bar.source_keys():
+            self._select_source(self._pick_initial_source(), force_reload=True)
+
+    def _close_gate_dialog(self) -> None:
+        dlg = self._gate_dialog
+        if dlg is None:
+            return
+        try:
+            if dlg.isVisible():
+                dlg.reject()
+            else:
+                stop_page = getattr(dlg, "_stop_active_page", None)
+                if callable(stop_page):
+                    stop_page()
+                poll = getattr(dlg, "_poll_timer", None)
+                if poll is not None and hasattr(poll, "stop"):
+                    poll.stop()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def on_leave(self) -> None:
+        self.stop_hover_preview()
+        self._scroll_cover_timer.stop()
+        self._cancel_hover_preresolve()
+        self._cancel_catalog_load()
+        self._cancel_stream_resolve(silent=True)
+        bridge = self.player_bridge
+        if bridge is not None:
+            stop_close = getattr(bridge, "stop_and_close", None)
+            if callable(stop_close):
+                stop_close()
+            else:
+                stop_fn = getattr(bridge, "stop", None)
+                if callable(stop_fn):
+                    stop_fn()
+        if self._source_drawer is not None and self._source_drawer.isVisible():
+            self._source_drawer.close()
+        self._close_gate_dialog()
+        self.skeleton.hide()
+        self.card_view.sync_animation_state()
+
+    def handle_escape(self) -> bool:
+        if self._stream_req_id or self.card_model.resolving_url():
+            self._cancel_stream_resolve()
+            return True
+        if self._source_drawer is not None and self._source_drawer.isVisible():
+            self._source_drawer.close()
+            return True
+        if self._gate_dialog is not None and self._gate_dialog.isVisible():
+            self._gate_dialog.reject()
+            return True
+        return False
+
+    def shutdown(self) -> None:
+        if self._db_section_shut:
+            return
+        super().shutdown()
+        self.stop_hover_preview()
+        self._scroll_cover_timer.stop()
+        self._cancel_hover_preresolve()
+        self._cancel_catalog_load()
+        self._cancel_stream_resolve(silent=True)
+        self._clear_stream_cache()
+        self._clear_catalog_cache()
+        store = self._cookie_store_hooked
+        self._cookie_store_hooked = None
+        if store is not None:
+            try:
+                store.cookieAdded.disconnect(self._on_profile_cookie_added)
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+        for obj in (
+            self._hover_preview,
+            self.catalog_loader,
+            self._append_loader,
+            self.stream_resolver,
+            self.player_bridge,
+            self._gate_dialog,
+            self._source_drawer,
+            self._cookie_jar,
+            self.source_bar,
+            self.card_view,
+            self.skeleton,
+        ):
+            fn = getattr(obj, "shutdown", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._append_loader = None
+        if self._gate_dialog is not None:
+            try:
+                self._gate_dialog.close()
+                self._gate_dialog.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+            self._gate_dialog = None
+        if self._source_drawer is not None:
+            try:
+                self._source_drawer.close()
+                self._source_drawer.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+            self._source_drawer = None
+        close_covers = getattr(self.covers, "shutdown", None) or getattr(self.covers, "close", None)
+        if callable(close_covers):
+            try:
+                close_covers()
+            except Exception:  # noqa: BLE001
+                pass
+        # Destroy all tracked WebEngine pages BEFORE releasing self._profile so zero QWebEnginePage outlives it.
+        try:
+            from . import vhub_browser as _vb
+
+            cleanup_pages = getattr(_vb, "cleanup_vhub_webengine_pages", None)
+            if callable(cleanup_pages):
+                cleanup_pages()
+        except Exception:  # noqa: BLE001
+            pass
+        if self._profile is not None:
+            try:
+                self._profile.setUrlRequestInterceptor(None)
+            except Exception:  # noqa: BLE001
+                pass
+            self._profile = None
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self.stop_hover_preview()
+        self._scroll_cover_timer.stop()
+        self._cancel_hover_preresolve()
+        self._close_gate_dialog()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(event)
+
+    # ------------------------------------------------------------------ sources & categories
+    def _ensure_web_context(self) -> tuple["QWebEngineProfile | None", VhubCookieJar | None]:
+        if not webengine_available():
+            return None, None
+        if self._profile is None:
+            self._profile = make_vhub_profile(self)
+        if self._profile is not None and self._cookie_jar is None:
+            self._cookie_jar = VhubCookieJar(self._profile, self)
+        if self._profile is not None and self._cookie_store_hooked is None:
+            try:
+                store = self._profile.cookieStore()
+                if store is not None:
+                    store.cookieAdded.connect(self._on_profile_cookie_added)
+                    self._cookie_store_hooked = store
+            except Exception:  # noqa: BLE001
+                pass
+        return self._profile, self._cookie_jar
+
+    def _on_profile_cookie_added(self, cookie: Any) -> None:
+        if self._db_section_shut:
+            return
+        if self._gate_dialog is not None and self._gate_dialog.isVisible():
+            self._clear_stream_cache()
+            return
+        try:
+            raw_name = cookie.name() if cookie is not None and callable(getattr(cookie, "name", None)) else ""
+            if isinstance(raw_name, str):
+                cname = raw_name.strip().lower()
+            else:
+                cname = bytes(raw_name).decode("utf-8", errors="ignore").strip().lower()
+        except Exception:  # noqa: BLE001
+            cname = ""
+        if cname in _VERIFY_COOKIE_NAMES:
+            self._clear_stream_cache()
+
+    def _has_visible_cards(self) -> bool:
+        return self.body_stack.currentWidget() is self.card_view and self.card_model.rowCount() > 0
+
+    def _stream_cache_key(self, item: Any) -> tuple[str, str] | None:
+        if item is None:
+            return None
+        site_key = str(getattr(item, "site_key", "") or self._current_key or "").strip()
+        url = str(getattr(item, "url", "") or "").strip()
+        if not site_key or not url:
+            return None
+        return (site_key, url)
+
+    def _get_cached_stream(self, item: Any) -> VhubStreamResult | None:
+        key = self._stream_cache_key(item)
+        if key is None:
+            return None
+        entry = self._stream_cache.get(key)
+        if entry is None:
+            return None
+        ts, stream = entry
+        if (time.monotonic() - ts) > _STREAM_CACHE_TTL_S:
+            self._stream_cache.pop(key, None)
+            return None
+        self._stream_cache.move_to_end(key)
+        return stream
+
+    def _put_cached_stream(self, item: Any, stream: Any) -> None:
+        if self._db_section_shut or stream is None or not getattr(stream, "url", ""):
+            return
+        key = self._stream_cache_key(item)
+        if key is None:
+            return
+        self._stream_cache[key] = (time.monotonic(), stream)
+        self._stream_cache.move_to_end(key)
+        while len(self._stream_cache) > _STREAM_CACHE_MAX:
+            self._stream_cache.popitem(last=False)
+
+    def _clear_stream_cache(self) -> None:
+        self._stream_cache.clear()
+
+    @staticmethod
+    def _catalog_cache_key(site_key: str, category: str, page: int, query: str) -> tuple[str, str, int, str]:
+        return (str(site_key or "").strip(), str(category or ""), max(1, int(page or 1)), str(query or "").strip())
+
+    def _get_cached_catalog(self, key: tuple[str, str, int, str]) -> VhubCatalogPage | None:
+        if not key[0]:
+            return None
+        entry = self._catalog_cache.get(key)
+        if entry is None:
+            return None
+        ts, page_obj = entry
+        if (time.monotonic() - ts) > _CATALOG_CACHE_TTL_S:
+            self._catalog_cache.pop(key, None)
+            return None
+        self._catalog_cache.move_to_end(key)
+        return page_obj
+
+    def _put_cached_catalog(self, key: tuple[str, str, int, str], page_obj: VhubCatalogPage) -> None:
+        if self._db_section_shut or not key[0] or not page_obj.items:
+            return
+        self._catalog_cache[key] = (time.monotonic(), page_obj)
+        self._catalog_cache.move_to_end(key)
+        while len(self._catalog_cache) > _CATALOG_CACHE_MAX:
+            self._catalog_cache.popitem(last=False)
+
+    def _clear_catalog_cache(self) -> None:
+        self._catalog_cache.clear()
+        self._swr_active_key = None
+
+    def _cookies_for(self, url: str) -> dict[str, str]:
+        if self._cookie_jar is None or not url:
+            return {}
+        return self._cookie_jar.cookies_for_url(url)
+
+    def _refresh_sources(self, *, preserve_current: bool = True) -> None:
+        # Show all enabled active sources; Lite-incompatible ones render a clear fallback notice if selected.
+        entries = list(vhub_registry.active_sources(lite_mode=False) or [])
+        self._sources = entries
+        want = self._current_key if (preserve_current and any(e.key == self._current_key for e in entries)) else ""
+        self.source_bar.set_sources(entries, current_key=want)
+        if want:
+            self._current_key = want
+        elif not entries:
+            self._current_key = ""
+
+    def _pick_initial_source(self) -> str:
+        if not self._sources:
+            return ""
+        if not webengine_available():
+            static_first = next((s.key for s in self._sources if not getattr(s, "requires_webengine", False)), "")
+            if static_first:
+                return static_first
+        return str(self._sources[0].key)
+
+    def _current_entry(self) -> Any | None:
+        return next((s for s in self._sources if s.key == self._current_key), None)
+
+    def _current_adapter(self) -> VhubSiteAdapter | None:
+        if not self._current_key:
+            return None
+        return vhub_registry.get_adapter(self._current_key)
+
+    def _on_source_selected(self, key: str) -> None:
+        self._select_source(key, force_reload=True)
+
+    def _select_source(self, key: str, *, force_reload: bool = True) -> None:
+        if key not in self.source_bar.source_keys():
+            return
+        self.stop_hover_preview()
+        self._federated_active = False
+        self._current_key = key
+        self.source_bar.select(key, emit=False, animate=True)
+        self._page = 1
+        self._query = ""
+        self.search_edit.blockSignals(True)
+        self.search_edit.clear()
+        self.search_edit.blockSignals(False)
+        self.verify_btn.hide()
+
+        adapter = self._current_adapter()
+        cats = list(adapter.categories()) if adapter is not None else []
+        self._rebuild_categories(cats, select_key=cats[0].key if cats else "")
+        if force_reload:
+            self._load_catalog()
+
+    def _rebuild_categories(self, categories: list[VhubCategory], *, select_key: str = "") -> None:
+        categories = [c for c in (categories or ()) if is_compliant_vhub_text(getattr(c, "label", ""), is_category=True)]
+        new_keys = [c.key for c in categories]
+        old_keys = [c.key for c in self._categories]
+        if new_keys == old_keys and self._seg is not None:
+            if select_key and select_key != self._category:
+                self._set_category_ui(select_key)
+            return
+
+        self._categories = list(categories)
+        while self._cat_lay.count():
+            it = self._cat_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._seg = None
+        self._more_cat = None
+
+        if not self._categories:
+            self._category = ""
+            self._cat_host.hide()
+            return
+
+        self._cat_host.show()
+        primary = self._categories[:_MAX_INLINE_CATS]
+        overflow = self._categories[_MAX_INLINE_CATS:]
+
+        self._seg = PillSegment([(c.key, c.label) for c in primary], self._cat_host)
+        self._seg.setProperty("vhubRole", "category")
+        self._seg.setFixedHeight(32)
+        self._seg.setStyleSheet("QFrame#studioSegmentBox QPushButton { padding: 0px 11px; }")
+        for seg_btn in self._seg._buttons.values():
+            seg_btn.setMinimumHeight(24)
+            seg_btn.setFixedHeight(26)
+        self._seg.changed.connect(self._on_category_changed)
+        self._cat_lay.addWidget(self._seg)
+
+        if overflow:
+            combo = QComboBox(self._cat_host)
+            combo.setObjectName("vhubMoreCatCombo")
+            combo.setAccessibleName("更多分类")
+            combo.setFixedHeight(32)
+            combo.setMinimumWidth(96)
+            combo.setStyleSheet("QComboBox { padding-top: 0px; padding-bottom: 0px; }")
+            combo.addItem("更多分类", "")
+            for c in overflow:
+                combo.addItem(c.label, c.key)
+            combo.activated.connect(self._on_more_category_activated)
+            self._more_cat = combo
+            self._cat_lay.addWidget(combo)
+
+        chosen = select_key if any(c.key == select_key for c in self._categories) else self._categories[0].key
+        self._set_category_ui(chosen)
+
+    def _set_category_ui(self, key: str) -> None:
+        self._category = key
+        if self._seg is not None and key in self._seg._buttons:
+            self._seg.set_current(key, emit=False)
+            if self._more_cat is not None:
+                self._more_cat.setCurrentIndex(0)
+        elif self._more_cat is not None:
+            idx = self._more_cat.findData(key)
+            if idx > 0:
+                self._more_cat.setCurrentIndex(idx)
+
+    def _on_category_changed(self, key: str) -> None:
+        self.stop_hover_preview()
+        self._federated_active = False
+        self._category = str(key or "")
+        if self._more_cat is not None:
+            self._more_cat.setCurrentIndex(0)
+        self._query = ""
+        self.search_edit.clear()
+        self._page = 1
+        self._load_catalog()
+
+    def _on_more_category_activated(self, idx: int) -> None:
+        if self._more_cat is None:
+            return
+        key = str(self._more_cat.itemData(idx) or "")
+        if not key:
+            return
+        self.stop_hover_preview()
+        self._federated_active = False
+        self._category = key
+        self._query = ""
+        self.search_edit.clear()
+        self._page = 1
+        self._load_catalog()
+
+    def _on_search_scope_toggled(self, checked: bool) -> None:
+        self.search_scope_btn.setText("全源" if checked else "本站")
+        self.stop_hover_preview()
+
+    def _switch_to_federated_search(self) -> None:
+        self.search_scope_btn.setChecked(True)
+        self._page = 1
+        self._load_catalog()
+
+    def _on_search(self) -> None:
+        self.stop_hover_preview()
+        self._query = self.search_edit.text().strip()
+        self._page = 1
+        self._load_catalog()
+
+    def _on_refresh(self) -> None:
+        self.stop_hover_preview()
+        self._load_catalog(force_refresh=True)
+
+    def _on_page(self, page: int) -> None:
+        self.stop_hover_preview()
+        self._page = max(1, int(page or 1))
+        self._load_catalog()
+
+    def _on_preview_toggled(self, checked: bool) -> None:
+        enabled = bool(checked)
+        self.card_view.set_preview_enabled(enabled)
+        if not enabled:
+            self.stop_hover_preview()
+        elif self.card_view.hovered_row() >= 0:
+            self._hover_preview.on_hover_changed(self.card_view.hovered_row())
+        self._apply_icons()
+
+    def _on_retry(self) -> None:
+        if callable(self._retry_action):
+            self._retry_action()
+
+    def _on_empty_primary(self) -> None:
+        if callable(self._empty_action):
+            self._empty_action()
+
+    # ------------------------------------------------------------------ catalog loading
+    def _cancel_federated_search(self) -> None:
+        ev = self._fed_cancel_ev
+        self._fed_cancel_ev = None
+        if ev is not None:
+            ev.set()
+        wk = self._fed_worker
+        self._fed_worker = None
+        if wk is not None:
+            disconnect_all(wk.done)
+            wk.cancel()
+            release(wk)
+
+    def _cancel_append_load(self) -> None:
+        self._append_gen += 1
+        self._append_target_page = 0
+        self._append_target_site = ""
+        wk = self._append_worker
+        self._append_worker = None
+        if wk is not None:
+            disconnect_all(wk.done)
+            wk.cancel()
+            release(wk)
+        if self._append_req_id:
+            req = self._append_req_id
+            self._append_req_id = ""
+            if self._append_loader is not None:
+                try:
+                    self._append_loader.cancel(req)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _cancel_catalog_load(self) -> None:
+        self._cancel_federated_search()
+        self._cancel_append_load()
+        self._swr_active_key = None
+        if self._catalog_req_id:
+            req = self._catalog_req_id
+            self._catalog_req_id = ""
+            try:
+                self.catalog_loader.cancel(req)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _show_no_sources_empty(self) -> None:
+        self._empty_action = self.open_source_drawer
+        self.empty_state.set_content(
+            "未启用可用视频源",
+            "点击下方「源管理」启用内置源或添加公开 MacCMS VOD JSON / 网页源。",
+            icon_name="sliders",
+            action_text="打开源管理",
+        )
+        self.pager.set(1, False)
+        self.state.set("")
+        self.body_stack.setCurrentWidget(self.empty_state)
+
+    def _show_lite_source_notice(self, title: str) -> None:
+        static_alt = next((s.key for s in self._sources if not getattr(s, "requires_webengine", False)), "")
+        if static_alt:
+            self._empty_action = lambda k=static_alt: self._select_source(k, force_reload=True)
+            act_text = "切换到直连源"
+        else:
+            self._empty_action = self.open_source_drawer
+            act_text = "打开源管理"
+        self.empty_state.set_content(
+            f"{title} 需要完整版组件",
+            "当前 Lite 构建不含内置页面引擎；请切换其他直连视频源，或在源管理中添加公开 MacCMS VOD JSON 源。",
+            icon_name="shield",
+            action_text=act_text,
+        )
+        self.pager.set(1, False)
+        self.state.set("")
+        self.body_stack.setCurrentWidget(self.empty_state)
+
+    def _push_live_latency(self, site_key: str) -> None:
+        key = str(site_key or "").strip()
+        if not key:
+            return
+        lat = vhub_registry.health_tracker().latency_ms(key)
+        if lat is not None and lat > 0:
+            self.source_bar.set_latency(key, True, int(round(lat)))
+
+    def _load_catalog(self, *, force_refresh: bool = False) -> None:
+        self.stop_hover_preview()
+        self._cancel_hover_preresolve()
+        self._cancel_catalog_load()
+        self._cancel_stream_resolve(silent=True)
+        self.verify_btn.hide()
+        self._retry_action = self._load_catalog
+
+        if self.search_scope_btn.isChecked() and self._query:
+            self._load_federated_search()
+            return
+
+        self._federated_active = False
+        adapter = self._current_adapter()
+        entry = self._current_entry()
+        if adapter is None:
+            if not self._sources:
+                self._show_no_sources_empty()
+            elif self.card_model.rowCount() > 0:
+                self.body_stack.setCurrentWidget(self.card_view)
+                self.state.set("未找到该视频源适配器", retry=True)
+            else:
+                self._empty_action = self._load_catalog
+                self.empty_state.set_content(
+                    "视频源不可用",
+                    "未找到该视频源适配器",
+                    icon_name="alert",
+                    action_text="重试",
+                )
+                self.body_stack.setCurrentWidget(self.empty_state)
+                self.state.set("未找到该视频源适配器", retry=False)
+                self.state.hide()
+            return
+
+        if getattr(adapter, "requires_webengine_catalog", False) and not webengine_available():
+            self._show_lite_source_notice(getattr(entry, "title", None) or adapter.title)
+            return
+
+        cache_key = self._catalog_cache_key(self._current_key, self._category, self._page, self._query)
+        if force_refresh:
+            self._catalog_cache.pop(cache_key, None)
+            inv = getattr(self.catalog_loader, "invalidate_cache", None)
+            if callable(inv):
+                try:
+                    inv(self._current_key, self._category, self._page, self._query)
+                except Exception:  # noqa: BLE001
+                    pass
+            cached_page = None
+        else:
+            cached_page = self._get_cached_catalog(cache_key)
+
+        if cached_page is not None and cached_page.items:
+            # Stale-While-Revalidate: populate cached cards in 0ms with ZERO skeleton flash,
+            # while still revalidating silently through self.catalog_loader.load_async(...) below.
+            self._swr_active_key = cache_key
+            if cached_page.categories:
+                self._rebuild_categories(list(cached_page.categories), select_key=self._category)
+            self._has_next = bool(cached_page.has_next)
+            self.card_model.set_items(list(cached_page.items))
+            self.pager.set(cached_page.page, cached_page.has_next)
+            self.body_stack.setCurrentWidget(self.card_view)
+            self.card_view.scrollToTop()
+            self.state.set(f"{len(cached_page.items)} 条 · 第 {cached_page.page} 页", retry=False)
+            self._want_covers()
+        else:
+            # Cache miss: show 16:9 loading skeleton immediately during source/category/page load
+            self._swr_active_key = None
+            self._has_next = False
+            self.body_stack.setCurrentWidget(self.skeleton)
+            label = f"正在搜索「{self._query}」…" if self._query else "正在载入目录…"
+            self.state.set(label, retry=False)
+
+        profile: Any = None
+        if getattr(adapter, "requires_webengine_catalog", False) or getattr(adapter, "requires_webengine_stream", False):
+            profile, _ = self._ensure_web_context()
+        elif self._profile is not None:
+            profile = self._profile
+
+        base_url = (
+            adapter.build_search_url(self._query, page=self._page)
+            if self._query
+            else adapter.build_list_url(category=self._category, page=self._page)
+        )
+        cookies = self._cookies_for(base_url)
+
+        self._catalog_seq += 1
+        self._catalog_req_id = self.catalog_loader.load_async(
+            adapter,
+            category=self._category,
+            page=self._page,
+            query=self._query,
+            profile=profile,
+            cookies=cookies or None,
+        )
+
+    def _collect_federated_targets(self, query: str) -> list[tuple[str, str, VhubSiteAdapter, dict[str, str] | None]]:
+        lite_mode = not webengine_available()
+        entries = list(vhub_registry.active_sources(lite_mode=lite_mode) or [])
+        targets: list[tuple[str, str, VhubSiteAdapter, dict[str, str] | None]] = []
+        seen_keys: set[str] = set()
+        for entry in entries:
+            key = str(getattr(entry, "key", "") or "").strip()
+            if not key or key in seen_keys or not getattr(entry, "enabled", True):
+                continue
+            adapter = vhub_registry.get_adapter(key)
+            if adapter is None:
+                continue
+            if lite_mode and (
+                getattr(entry, "requires_webengine", False)
+                or getattr(adapter, "requires_webengine_catalog", False)
+                or getattr(adapter, "requires_webengine_stream", False)
+                or not getattr(adapter, "lite_compatible", True)
+            ):
+                continue
+            seen_keys.add(key)
+            title = str(getattr(entry, "title", "") or getattr(adapter, "title", "") or key).strip()
+            try:
+                search_url = adapter.build_search_url(query, page=1)
+            except Exception:  # noqa: BLE001
+                search_url = getattr(adapter, "active_base", "")
+            cookies = self._cookies_for(search_url)
+            targets.append((key, title, adapter, cookies or None))
+        return targets
+
+    def _load_federated_search(self) -> None:
+        query = self._query
+        targets = self._collect_federated_targets(query)
+        if not targets:
+            self._federated_active = False
+            self._show_no_sources_empty()
+            return
+
+        self._federated_active = True
+        self._fed_items = []
+        self._fed_seen_urls = set()
+        self._fed_seen_keys = set()
+        self._fed_site_titles = {key: title for key, title, _a, _c in targets}
+
+        self._catalog_seq += 1
+        req_id = f"vhub-fed-{self._catalog_seq}"
+        self._catalog_req_id = req_id
+        cancel_ev = threading.Event()
+        self._fed_cancel_ev = cancel_ev
+
+        self.card_model.set_items(())
+        self.pager.set(1, False)
+        self.body_stack.setCurrentWidget(self.skeleton)
+        self.state.set(f"正在全源搜索「{query}」…", retry=False)
+
+        def _work(stop: Callable[[], bool]) -> dict[str, int]:
+            total = len(targets)
+            done_count = 0
+            ok_sites = 0
+            failed_sites = 0
+            lock = threading.Lock()
+
+            def _stopped() -> bool:
+                return bool(cancel_ev.is_set() or stop())
+
+            def _query_one(
+                site_key: str,
+                site_title: str,
+                adapter: VhubSiteAdapter,
+                cookies: dict[str, str] | None,
+            ) -> tuple[str, str, tuple[VhubVideoItem, ...] | None]:
+                if _stopped():
+                    return (site_key, site_title, None)
+                tracker = vhub_registry.health_tracker()
+                mirrors = tuple(getattr(adapter, "mirrors", ()) or ())
+                best_base = (
+                    tracker.best_mirror(site_key, mirrors)
+                    if (mirrors and hasattr(tracker, "best_mirror"))
+                    else ""
+                ) or str(getattr(adapter, "active_base", "") or "")
+                prev_ok = tracker.success_count(site_key) if hasattr(tracker, "success_count") else -1
+                prev_fails = (
+                    tracker.failure_count(site_key, best_base)
+                    if (best_base and hasattr(tracker, "failure_count"))
+                    else -1
+                )
+                t0 = time.perf_counter()
+                try:
+                    page_obj = adapter.fetch_catalog(
+                        category="",
+                        page=1,
+                        query=query,
+                        cookies=cookies,
+                        stop=_stopped,
+                    )
+                    if (
+                        prev_ok >= 0
+                        and hasattr(tracker, "success_count")
+                        and tracker.success_count(site_key) == prev_ok
+                    ):
+                        elapsed_ms = max(1, int(round((time.perf_counter() - t0) * 1000.0)))
+                        tracker.record_success(site_key, best_base, elapsed_ms)
+                    items_tuple = tuple(getattr(page_obj, "items", ()) or ())
+                    return (site_key, site_title, items_tuple)
+                except Exception as exc:  # noqa: BLE001 - isolate failing site from peers
+                    if (
+                        not _stopped()
+                        and best_base
+                        and prev_fails >= 0
+                        and hasattr(tracker, "failure_count")
+                        and tracker.failure_count(site_key, best_base) == prev_fails
+                    ):
+                        tracker.record_failure(site_key, best_base, str(exc)[:120])
+                    return (site_key, site_title, None)
+
+            max_workers = max(1, min(_FEDERATED_MAX_WORKERS, total))
+            pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="vhub-fed")
+            try:
+                futs = [pool.submit(_query_one, k, t, a, c) for k, t, a, c in targets]
+                for fut in as_completed(futs):
+                    if _stopped():
+                        for pending in futs:
+                            pending.cancel()
+                        break
+                    try:
+                        s_key, s_title, raw_items = fut.result()
+                    except Exception:  # noqa: BLE001
+                        s_key, s_title, raw_items = "", "", None
+                    if _stopped():
+                        break
+                    with lock:
+                        done_count += 1
+                        cur_done = done_count
+                        if raw_items is not None:
+                            ok_sites += 1
+                        else:
+                            failed_sites += 1
+                    if s_key:
+                        self._fed_site_result.emit(req_id, s_key, s_title, raw_items, cur_done, total)
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+            return {"ok_sites": ok_sites, "failed_sites": failed_sites, "total": total}
+
+        worker = FnWorker(_work, abandon=True)
+        self._fed_worker = worker
+        worker.done.connect(
+            lambda res, err, rid=req_id, wk=worker: self._on_fed_search_done(rid, wk, res, err),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def _on_fed_site_result(
+        self,
+        req_id: str,
+        site_key: str,
+        site_title: str,
+        raw_items: Any,
+        done_count: int,
+        total_count: int,
+    ) -> None:
+        if req_id != self._catalog_req_id or self._db_section_shut:
+            return
+        if site_key and site_title:
+            self._fed_site_titles[site_key] = site_title
+        if raw_items is not None:
+            self._push_live_latency(site_key)
+            added: list[VhubVideoItem] = []
+            for item in raw_items:
+                if item is None:
+                    continue
+                if not is_compliant_vhub_text(getattr(item, "title", "")) or not is_compliant_vhub_text(
+                    getattr(item, "badge", "")
+                ):
+                    continue
+                item_sk = str(getattr(item, "site_key", "") or "").strip()
+                if not item_sk:
+                    try:
+                        item = replace(item, site_key=site_key)
+                        item_sk = site_key
+                    except Exception:  # noqa: BLE001
+                        item_sk = site_key
+                norm_url = _normalize_dedup_url(str(getattr(item, "url", "") or ""))
+                vid = str(getattr(item, "video_id", "") or "").strip()
+                pair_key = (item_sk, vid) if (item_sk and vid) else None
+                if norm_url and norm_url in self._fed_seen_urls:
+                    continue
+                if pair_key is not None and pair_key in self._fed_seen_keys:
+                    continue
+                if norm_url:
+                    self._fed_seen_urls.add(norm_url)
+                if pair_key is not None:
+                    self._fed_seen_keys.add(pair_key)
+                added.append(item)
+
+            if added:
+                had_items = bool(self._fed_items)
+                self._fed_items.extend(added)
+                if not had_items:
+                    self.card_model.set_items(added)
+                    self.body_stack.setCurrentWidget(self.card_view)
+                    self.card_view.scrollToTop()
+                else:
+                    self.card_model.append_items(added)
+                QTimer.singleShot(0, self, self._want_covers)
+
+        self.state.set(
+            f"全源搜索「{self._query}」：{len(self._fed_items)} 条（{done_count}/{total_count} 源）",
+            retry=False,
+        )
+
+    def _on_fed_search_done(self, req_id: str, worker: FnWorker, result: Any, _err: Any) -> None:
+        if self._fed_worker is worker:
+            self._fed_worker = None
+            disconnect_all(worker.done)
+            release(worker)
+        if req_id != self._catalog_req_id or self._db_section_shut:
+            return
+        self._catalog_req_id = ""
+        self._fed_cancel_ev = None
+        self.pager.set(1, False)
+
+        ok_sites = int(result.get("ok_sites", 0)) if isinstance(result, dict) else 0
+        total = int(result.get("total", 0)) if isinstance(result, dict) else 0
+
+        if not self._fed_items:
+            self._empty_action = self._load_catalog
+            self.empty_state.set_content(
+                "没有找到视频",
+                "已搜索全部可用源，换个关键词试试。",
+                icon_name="search",
+                action_text="重新搜索",
+            )
+            self.body_stack.setCurrentWidget(self.empty_state)
+            self.state.set("")
+            return
+
+        self.body_stack.setCurrentWidget(self.card_view)
+        self.state.set(f"全源共 {len(self._fed_items)} 条（{ok_sites}/{total} 源）", retry=False)
+        QTimer.singleShot(0, self, self._want_covers)
+
+    def _on_catalog_loaded(self, req_id: str, page_obj: Any) -> None:
+        if req_id != self._catalog_req_id or self._db_section_shut:
+            return
+        self._catalog_req_id = ""
+        self.verify_btn.hide()
+
+        if not isinstance(page_obj, VhubCatalogPage):
+            raw_page = VhubCatalogPage(
+                site_key=str(getattr(page_obj, "site_key", "") or self._current_key or "").strip(),
+                items=tuple(getattr(page_obj, "items", ()) or ()),
+                page=int(getattr(page_obj, "page", self._page) or self._page),
+                has_next=bool(getattr(page_obj, "has_next", False)),
+                categories=tuple(getattr(page_obj, "categories", ()) or ()),
+            )
+        else:
+            raw_page = page_obj
+
+        filtered_page = filter_compliant_catalog_page(raw_page)
+        items = list(filtered_page.items)
+        page_num = int(filtered_page.page or self._page)
+        has_next = bool(filtered_page.has_next)
+        dyn_cats = list(filtered_page.categories)
+        loaded_site = str(filtered_page.site_key or self._current_key or "").strip()
+
+        cache_key = self._catalog_cache_key(loaded_site, self._category, page_num, self._query)
+        was_swr = self._swr_active_key == cache_key
+        self._swr_active_key = None
+
+        self._push_live_latency(loaded_site)
+
+        if dyn_cats:
+            self._rebuild_categories(dyn_cats, select_key=self._category)
+
+        self._page = page_num
+        self._has_next = has_next
+        if items:
+            self._put_cached_catalog(cache_key, filtered_page)
+
+        self.pager.set(page_num, has_next)
+
+        if not items:
+            self.card_model.set_items(())
+            if self._query and not self.search_scope_btn.isChecked() and len(self._sources) > 1:
+                self._empty_action = self._switch_to_federated_search
+                self.empty_state.set_content(
+                    "没有找到视频",
+                    "当前站点无匹配结果，可改搜全部已启用源。",
+                    icon_name="search",
+                    action_text="改搜全源",
+                )
+            else:
+                self._empty_action = self._load_catalog
+                self.empty_state.set_content(
+                    "没有找到视频",
+                    "换个关键词、分类或切换到其他视频源试试。",
+                    icon_name="search" if self._query else "tv",
+                    action_text="重新加载",
+                )
+            self.body_stack.setCurrentWidget(self.empty_state)
+            self.state.set("")
+            return
+
+        existing_sig = [
+            (str(getattr(it, "site_key", "")), str(getattr(it, "video_id", "")), str(getattr(it, "url", "")))
+            for it in self.card_model.items()
+        ]
+        incoming_sig = [
+            (str(getattr(it, "site_key", "")), str(getattr(it, "video_id", "")), str(getattr(it, "url", "")))
+            for it in items
+        ]
+        if not (was_swr and existing_sig == incoming_sig):
+            self.card_model.set_items(items)
+            if not was_swr:
+                self.card_view.scrollToTop()
+        self.body_stack.setCurrentWidget(self.card_view)
+        self.state.set(f"{len(items)} 条 · 第 {page_num} 页", retry=False)
+        self._want_covers()
+
+    # ------------------------------------------------------------------ automatic infinite scroll
+    def _maybe_trigger_infinite_scroll(self) -> None:
+        if (
+            self._db_section_shut
+            or not self.isVisible()
+            or self._federated_active
+            or not self._has_next
+            or self._catalog_req_id
+            or self._append_worker is not None
+            or self._append_req_id
+            or self.body_stack.currentWidget() is not self.card_view
+            or self.card_model.rowCount() <= 0
+        ):
+            return
+        sb = self.card_view.verticalScrollBar()
+        maximum = int(sb.maximum())
+        if maximum <= 0:
+            return
+        if float(sb.value()) < float(maximum) * _INFINITE_SCROLL_THRESHOLD:
+            return
+
+        adapter = self._current_adapter()
+        if adapter is None:
+            return
+        next_page = self._page + 1
+        site_key = self._current_key
+        cat = self._category
+        qry = self._query
+        cache_key = self._catalog_cache_key(site_key, cat, next_page, qry)
+        cached = self._get_cached_catalog(cache_key)
+        if cached is not None and cached.items:
+            self._apply_appended_page(site_key, next_page, cached)
+            return
+
+        if getattr(adapter, "requires_webengine_catalog", False) and not webengine_available():
+            return
+
+        base_url = (
+            adapter.build_search_url(qry, page=next_page)
+            if qry
+            else adapter.build_list_url(category=cat, page=next_page)
+        )
+        cookies = self._cookies_for(base_url) or None
+
+        self._append_gen += 1
+        gen = self._append_gen
+        self._append_target_page = next_page
+        self._append_target_site = site_key
+
+        if getattr(adapter, "requires_webengine_catalog", False) and not cookies:
+            if self._append_loader is None:
+                loader = VhubCatalogLoader(self)
+                loader.loaded.connect(self._on_append_loader_loaded)
+                loader.failed.connect(self._on_append_loader_failed)
+                loader.challenge_required.connect(self._on_append_loader_failed)
+                self._append_loader = loader
+            profile, _ = self._ensure_web_context()
+            self._append_req_id = self._append_loader.load_async(
+                adapter,
+                category=cat,
+                page=next_page,
+                query=qry,
+                profile=profile,
+                cookies=cookies,
+            )
+            return
+
+        def _work(stop: Callable[[], bool]) -> VhubCatalogPage | None:
+            if stop():
+                return None
+            return adapter.fetch_catalog(category=cat, page=next_page, query=qry, cookies=cookies, stop=stop)
+
+        worker = FnWorker(_work, abandon=True)
+        self._append_worker = worker
+        worker.done.connect(
+            lambda res, err, g=gen, wk=worker, sk=site_key, pg=next_page: self._on_append_worker_done(
+                g, wk, sk, pg, res, err
+            ),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def _on_append_worker_done(
+        self,
+        gen: int,
+        worker: FnWorker,
+        site_key: str,
+        expected_page: int,
+        result: Any,
+        error: Any,
+    ) -> None:
+        if self._append_worker is worker:
+            self._append_worker = None
+            disconnect_all(worker.done)
+            release(worker)
+        if gen != self._append_gen or self._db_section_shut or error is not None or result is None:
+            return
+        self._apply_appended_page(site_key, expected_page, result)
+
+    def _on_append_loader_loaded(self, req_id: str, page_obj: Any) -> None:
+        if req_id != self._append_req_id or self._db_section_shut:
+            return
+        self._append_req_id = ""
+        self._apply_appended_page(self._append_target_site, self._append_target_page, page_obj)
+
+    def _on_append_loader_failed(self, req_id: str, *_args) -> None:
+        if req_id == self._append_req_id:
+            self._append_req_id = ""
+
+    def _apply_appended_page(self, site_key: str, expected_page: int, page_obj: Any) -> None:
+        if self._db_section_shut or self._federated_active or site_key != self._current_key:
+            return
+        if not isinstance(page_obj, VhubCatalogPage):
+            raw_page = VhubCatalogPage(
+                site_key=str(getattr(page_obj, "site_key", "") or site_key).strip(),
+                items=tuple(getattr(page_obj, "items", ()) or ()),
+                page=int(getattr(page_obj, "page", expected_page) or expected_page),
+                has_next=bool(getattr(page_obj, "has_next", False)),
+                categories=tuple(getattr(page_obj, "categories", ()) or ()),
+            )
+        else:
+            raw_page = page_obj
+
+        filtered_page = filter_compliant_catalog_page(raw_page)
+        actual_page = max(self._page + 1, int(filtered_page.page or expected_page))
+        cache_key = self._catalog_cache_key(site_key, self._category, actual_page, self._query)
+        if filtered_page.items:
+            self._put_cached_catalog(cache_key, filtered_page)
+
+        existing_items = self.card_model.items()
+        seen_urls = {_normalize_dedup_url(str(getattr(it, "url", "") or "")) for it in existing_items}
+        seen_urls.discard("")
+        seen_keys = {
+            (str(getattr(it, "site_key", "") or ""), str(getattr(it, "video_id", "") or ""))
+            for it in existing_items
+            if getattr(it, "video_id", "")
+        }
+
+        added: list[VhubVideoItem] = []
+        for item in filtered_page.items:
+            if item is None:
+                continue
+            norm_u = _normalize_dedup_url(str(getattr(item, "url", "") or ""))
+            pk = (str(getattr(item, "site_key", "") or site_key), str(getattr(item, "video_id", "") or ""))
+            if norm_u and norm_u in seen_urls:
+                continue
+            if pk[1] and pk in seen_keys:
+                continue
+            if norm_u:
+                seen_urls.add(norm_u)
+            if pk[1]:
+                seen_keys.add(pk)
+            added.append(item)
+
+        if added:
+            self.card_model.append_items(added)
+        self._page = actual_page
+        self._has_next = bool(filtered_page.has_next and bool(added))
+        self.pager.set(self._page, self._has_next)
+        self.state.set(f"{self.card_model.rowCount()} 条 · 第 {self._page} 页", retry=False)
+        self._want_covers()
+
+    def _on_catalog_challenge(self, req_id: str, url: str, kind: str) -> None:
+        if req_id != self._catalog_req_id or self._db_section_shut:
+            return
+        self._catalog_req_id = ""
+        self._pending_challenge_url = str(url or "")
+        self._pending_challenge_kind = str(kind or "cloudflare")
+        self._pending_challenge_retry = self._load_catalog
+        self._retry_action = self._load_catalog
+        if self.card_model.rowCount() > 0:
+            self.body_stack.setCurrentWidget(self.card_view)
+            self.verify_btn.show()
+            self.state.set("该站点需要人工验证，通过后自动继续载入目录", retry=True)
+        else:
+            self.verify_btn.hide()
+            self._empty_action = self._reopen_gate_dialog
+            self.empty_state.set_content(
+                "需要完成站点验证",
+                "请点击下方按钮打开验证窗口，通过后自动继续。",
+                icon_name="shield",
+                action_text="站点验证",
+            )
+            self.body_stack.setCurrentWidget(self.empty_state)
+            self.state.set("该站点需要人工验证，通过后自动继续载入目录", retry=False)
+            self.state.hide()
+        self._open_gate_dialog(self._pending_challenge_url, self._pending_challenge_kind)
+
+    def _on_catalog_failed(self, req_id: str, error_text: str) -> None:
+        if req_id != self._catalog_req_id or self._db_section_shut:
+            return
+        self._catalog_req_id = ""
+        msg = str(error_text or "目录加载失败")
+        self._retry_action = self._load_catalog
+        if self.card_model.rowCount() > 0:
+            self.body_stack.setCurrentWidget(self.card_view)
+            self.state.set(msg, retry=True)
+        else:
+            self._empty_action = self._load_catalog
+            self.empty_state.set_content(
+                "目录加载失败",
+                msg,
+                icon_name="alert",
+                action_text="重试",
+            )
+            self.body_stack.setCurrentWidget(self.empty_state)
+            self.state.set(msg, retry=True)
+            self.state.hide()
+
+    # ------------------------------------------------------------------ DPR-aware cover queue
+    def _fetch_cover(self, key: Any, stop: Callable[[], bool]) -> bytes:
+        if isinstance(key, tuple) and len(key) == 2:
+            url, hdr_pairs = key
+            headers = {str(k): str(v) for k, v in hdr_pairs} if hdr_pairs else None
+        else:
+            url, headers = str(key), None
+        return vhub_registry.fetch_cover_bytes(url, headers=headers, stop=stop)
+
+    def _cover_key_for(self, item: Any) -> tuple[str, tuple[tuple[str, str], ...]] | None:
+        curl = str(getattr(item, "cover_url", "") or "").strip()
+        if not curl:
+            return None
+        hdrs = getattr(item, "cover_headers", ()) or ()
+        if isinstance(hdrs, dict):
+            hdr_tuple = tuple(sorted((str(k), str(v)) for k, v in hdrs.items()))
+        else:
+            hdr_tuple = tuple((str(k), str(v)) for k, v in hdrs)
+        return (curl, hdr_tuple)
+
+    def _want_covers(self, *_args) -> None:
+        row_count = self.card_model.rowCount()
+        if self._db_section_shut or row_count <= 0:
+            return
+        vis_rows = self.card_view.visible_rows()
+        if not vis_rows:
+            vis_rows = list(range(min(12, row_count)))
+        vis_set = set(vis_rows)
+
+        # Prioritize visible rows first, then 8 overscan items immediately ahead (or above), then the rest
+        overscan_rows: list[int] = []
+        if vis_rows:
+            tail = max(vis_rows)
+            for r in range(tail + 1, min(row_count, tail + 1 + _SCROLL_OVERSCAN_COUNT)):
+                if r not in vis_set:
+                    overscan_rows.append(r)
+            if len(overscan_rows) < _SCROLL_OVERSCAN_COUNT:
+                head = min(vis_rows)
+                need = _SCROLL_OVERSCAN_COUNT - len(overscan_rows)
+                for r in range(head - 1, max(-1, head - 1 - need), -1):
+                    if r not in vis_set:
+                        overscan_rows.append(r)
+
+        prioritized_set = vis_set | set(overscan_rows)
+        keys: list[Any] = []
+        keep: set[Any] = set()
+        for r in vis_rows:
+            it = self.card_model.item_at(r)
+            ck = self._cover_key_for(it) if it is not None else None
+            if ck is not None:
+                keys.append(ck)
+                keep.add(ck)
+        for r in overscan_rows:
+            it = self.card_model.item_at(r)
+            ck = self._cover_key_for(it) if it is not None else None
+            if ck is not None:
+                keys.append(ck)
+        for r in range(row_count):
+            if r in prioritized_set:
+                continue
+            it = self.card_model.item_at(r)
+            ck = self._cover_key_for(it) if it is not None else None
+            if ck is not None:
+                keys.append(ck)
+        if not keys:
+            return
+        self.covers.want(keys, keep=keep)
+        for ck in keys:
+            img = self.covers.image(ck)
+            if img is not None:
+                self.card_model.set_cover_image(ck[0], img, animate=False)
+
+    # ------------------------------------------------------------------ hover Tier-1 stream pre-resolve
+    def _on_card_hovered_for_preresolve(self, row: int) -> None:
+        self._hover_preresolve_timer.stop()
+        self._hover_preresolve_row = -1
+        if (
+            row < 0
+            or self._db_section_shut
+            or not self.isVisible()
+            or os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            self._cancel_hover_preresolve()
+            return
+        if self._stream_req_id or self._resolving_item is not None:
+            return
+        item = self.card_model.item_at(row)
+        if item is None or self._get_cached_stream(item) is not None:
+            return
+        adapter = self._adapter_for_item(item)
+        if (
+            adapter is None
+            or (
+                getattr(adapter, "requires_webengine_stream", False)
+                and not getattr(item, "direct_play_url", "")
+            )
+        ):
+            return
+        self._hover_preresolve_row = row
+        self._hover_preresolve_timer.start(_HOVER_PRERESOLVE_DELAY_MS)
+
+    def _on_hover_preresolve_timeout(self) -> None:
+        row = self._hover_preresolve_row
+        self._hover_preresolve_row = -1
+        if self._db_section_shut or row < 0 or not self.isVisible():
+            return
+        if self.card_view.hovered_row() != row:
+            return
+        item = self.card_model.item_at(row)
+        if item is not None:
+            self._start_hover_preresolve_item(item)
+
+    def _start_hover_preresolve_item(self, item: VhubVideoItem) -> None:
+        if self._db_section_shut or item is None or self._get_cached_stream(item) is not None:
+            return
+        adapter = self._adapter_for_item(item)
+        if adapter is None or (
+            getattr(adapter, "requires_webengine_stream", False)
+            and not getattr(item, "direct_play_url", "")
+        ):
+            return
+        self._cancel_hover_preresolve()
+        cookies = self._cookies_for(item.url) or None
+
+        def _work(stop: Callable[[], bool]) -> VhubStreamResult | None:
+            if stop():
+                return None
+            return adapter.resolve_stream_static(item, cookies=cookies, stop=stop)
+
+        worker = FnWorker(_work, abandon=True)
+        self._hover_preresolve_worker = worker
+        worker.done.connect(
+            lambda res, err, wk=worker, it=item: self._on_hover_preresolve_done(wk, it, res, err),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def _on_hover_preresolve_done(
+        self,
+        worker: FnWorker,
+        item: VhubVideoItem,
+        result: Any,
+        error: Any,
+    ) -> None:
+        if self._hover_preresolve_worker is worker:
+            self._hover_preresolve_worker = None
+            disconnect_all(worker.done)
+            release(worker)
+        if self._db_section_shut or error is not None:
+            return
+        if isinstance(result, VhubStreamResult) and result.url:
+            self._put_cached_stream(item, result)
+
+    def _cancel_hover_preresolve(self) -> None:
+        self._hover_preresolve_timer.stop()
+        self._hover_preresolve_row = -1
+        wk = self._hover_preresolve_worker
+        self._hover_preresolve_worker = None
+        if wk is not None:
+            disconnect_all(wk.done)
+            wk.cancel()
+            release(wk)
+
+    def _on_cover_ready(self, key: Any) -> None:
+        if self._db_section_shut:
+            return
+        img = self.covers.image(key)
+        if img is None:
+            return
+        cover_url = key[0] if isinstance(key, tuple) else str(key)
+        self.card_model.set_cover_image(cover_url, img, animate=motion_enabled(self.card_view))
+        self.card_view.notify_cover_arrived()
+
+    # ------------------------------------------------------------------ card click & native player
+    def _on_card_clicked(self, index: QModelIndex) -> None:
+        self.stop_hover_preview()
+        if not index.isValid():
+            return
+        item = self.card_model.item_at(index.row())
+        if item is None:
+            return
+        item_url = str(getattr(item, "url", "") or "")
+        if item_url and self.card_model.resolving_url() == item_url:
+            self._cancel_stream_resolve()
+            return
+        self._resolve_and_play(item)
+
+    def _cancel_stream_resolution(self) -> None:
+        """Cancel active stream resolution cleanly when the standalone player closes."""
+        self._cancel_stream_resolve(silent=True)
+
+    def _cancel_stream_resolve(self, *, silent: bool = False) -> None:
+        had_active = bool(self._stream_req_id or self.card_model.resolving_url())
+        if self._stream_req_id:
+            req = self._stream_req_id
+            self._stream_req_id = ""
+            try:
+                self.stream_resolver.cancel(req)
+            except Exception:  # noqa: BLE001
+                pass
+        self._resolving_item = None
+        self.card_model.set_resolving_url("")
+        self.card_view.sync_animation_state()
+        if had_active and not silent:
+            self.state.set("已取消流解析", retry=False)
+
+    def _resolve_and_play(self, item: VhubVideoItem, *, bypass_cache: bool = False) -> None:
+        self.stop_hover_preview()
+        self._cancel_hover_preresolve()
+        self._cancel_stream_resolve(silent=True)
+        self.verify_btn.hide()
+        if not bypass_cache:
+            cached = self._get_cached_stream(item)
+            if cached is not None:
+                started = self.player_bridge.play_stream(item, cached, queue=self.card_model.items())
+                if started:
+                    short_title = (item.title or item.code or item.video_id)[:36]
+                    self.state.set(f"正在原生播放器中播放：{short_title}", retry=False)
+                    return
+                key = self._stream_cache_key(item)
+                if key is not None:
+                    self._stream_cache.pop(key, None)
+
+        adapter = self._adapter_for_item(item)
+        if (
+            adapter is not None
+            and getattr(adapter, "requires_webengine_stream", False)
+            and not getattr(item, "direct_play_url", "")
+            and not webengine_available()
+        ):
+            self.state.set("当前 Lite 构建无法解析该动态站点流，请切换直连源", retry=False)
+            return
+
+        self._resolving_item = item
+        self._retry_action = lambda it=item: self._resolve_and_play(it, bypass_cache=True)
+        self.card_model.set_resolving_url(item.url)
+        self.card_view.sync_animation_state()
+        short_title = (item.title or item.code or item.video_id)[:30]
+        self.state.set(f"正在解析「{short_title}」…", retry=False)
+
+        profile: Any = None
+        if adapter is not None and getattr(adapter, "requires_webengine_stream", False):
+            profile, _ = self._ensure_web_context()
+        elif self._profile is not None:
+            profile = self._profile
+
+        cookies = self._cookies_for(item.url)
+        self._stream_req_id = self.stream_resolver.resolve_async(
+            item,
+            adapter=adapter,
+            profile=profile,
+            cookies=cookies or None,
+        )
+
+    def _on_stream_resolved(self, req_id: str, stream: Any) -> None:
+        if req_id != self._stream_req_id or self._db_section_shut:
+            return
+        self._stream_req_id = ""
+        item = self._resolving_item
+        self._resolving_item = None
+        self.card_model.set_resolving_url("")
+        self.card_view.sync_animation_state()
+        if item is None or not isinstance(stream, VhubStreamResult) and not getattr(stream, "url", ""):
+            self.state.set("未解析到可播放的媒体流", retry=self._has_visible_cards())
+            return
+
+        started = self.player_bridge.play_stream(item, stream, queue=self.card_model.items())
+        if started:
+            self._put_cached_stream(item, stream)
+            short_title = (item.title or item.code or item.video_id)[:36]
+            self.state.set(f"正在原生播放器中播放：{short_title}", retry=False)
+        else:
+            self.state.set("播放器未能启动该媒体流，可重试", retry=self._has_visible_cards())
+
+    def _on_stream_challenge(self, req_id: str, url: str, kind: str) -> None:
+        if req_id != self._stream_req_id or self._db_section_shut:
+            return
+        self._stream_req_id = ""
+        item = self._resolving_item
+        self._resolving_item = None
+        self.card_model.set_resolving_url("")
+        self.card_view.sync_animation_state()
+
+        self._pending_challenge_url = str(url or (item.url if item is not None else ""))
+        self._pending_challenge_kind = str(kind or "cloudflare")
+        if item is not None:
+            self._pending_challenge_retry = lambda it=item: self._resolve_and_play(it, bypass_cache=True)
+            self._retry_action = self._pending_challenge_retry
+        if self._has_visible_cards():
+            self.verify_btn.show()
+            self.state.set("播放前需完成站点验证，通过后自动继续", retry=True)
+        else:
+            self.verify_btn.hide()
+            self.state.set("播放前需完成站点验证，通过后自动继续", retry=False)
+            self.state.hide()
+        site_title = self._site_title_for(getattr(item, "site_key", "")) if item is not None else ""
+        self._open_gate_dialog(self._pending_challenge_url, self._pending_challenge_kind, site_title=site_title)
+
+    def _on_stream_failed(self, req_id: str, error_text: str) -> None:
+        if req_id != self._stream_req_id or self._db_section_shut:
+            return
+        self._stream_req_id = ""
+        item = self._resolving_item
+        self._resolving_item = None
+        self.card_model.set_resolving_url("")
+        self.card_view.sync_animation_state()
+        if item is not None:
+            self._retry_action = lambda it=item: self._resolve_and_play(it, bypass_cache=True)
+        msg = str(error_text or "媒体流解析失败")
+        self.state.set(f"解析失败：{msg}", retry=self._has_visible_cards())
+
+    def _on_player_resolve_next(self, item: Any) -> None:
+        if self._db_section_shut or item is None:
+            return
+        self._resolve_and_play(item)
+
+    # ------------------------------------------------------------------ verification gate dialog
+    def _reopen_gate_dialog(self) -> None:
+        if self._pending_challenge_url:
+            self._open_gate_dialog(self._pending_challenge_url, self._pending_challenge_kind)
+
+    def _open_gate_dialog(self, url: str, kind: str = "cloudflare", *, site_title: str = "") -> None:
+        if self._db_section_shut or not url:
+            return
+        profile, _ = self._ensure_web_context()
+        if not site_title:
+            entry = self._current_entry()
+            site_title = str(getattr(entry, "title", "") or self._current_key)
+        if self._gate_dialog is None:
+            dlg = VhubGateDialog(
+                "",
+                kind=kind,
+                profile=profile,
+                site_title=site_title,
+                parent=self,
+            )
+            dlg.verified.connect(self._on_gate_verified)
+            dlg.cancelled.connect(self._on_gate_cancelled)
+            self._gate_dialog = dlg
+        self._gate_dialog.load(url, kind=kind, site_title=site_title)
+        self._gate_dialog.show()
+        self._gate_dialog.raise_()
+        self._gate_dialog.activateWindow()
+
+    def _on_gate_verified(self, _url: str) -> None:
+        if self._db_section_shut:
+            return
+        self._clear_stream_cache()
+        self._clear_catalog_cache()
+        clr = getattr(self.catalog_loader, "clear_cache", None)
+        if callable(clr):
+            try:
+                clr()
+            except Exception:  # noqa: BLE001
+                pass
+        self.verify_btn.hide()
+        retry = self._pending_challenge_retry
+        self._pending_challenge_retry = None
+        self._pending_challenge_url = ""
+        if callable(retry):
+            retry()
+
+    def _on_gate_cancelled(self) -> None:
+        if self._db_section_shut:
+            return
+        if self._pending_challenge_url and self._has_visible_cards():
+            self.verify_btn.show()
+        else:
+            self.verify_btn.hide()
+
+    # ------------------------------------------------------------------ source management drawer
+    def open_source_drawer(self) -> VhubSourceDrawer:
+        if self._source_drawer is None:
+            drawer = VhubSourceDrawer(self)
+            drawer.sources_changed.connect(self._on_sources_changed)
+            drawer.latency_updated.connect(self.source_bar.set_latency)
+            self._source_drawer = drawer
+        else:
+            self._source_drawer.reload()
+        self._source_drawer.show()
+        self._source_drawer.raise_()
+        self._source_drawer.activateWindow()
+        return self._source_drawer
+
+    def _on_sources_changed(self) -> None:
+        prev = self._current_key
+        self._refresh_sources(preserve_current=True)
+        keys = self.source_bar.source_keys()
+        if not keys:
+            self._current_key = ""
+            self._show_no_sources_empty()
+            return
+        if prev not in keys:
+            self._select_source(self._pick_initial_source(), force_reload=True)

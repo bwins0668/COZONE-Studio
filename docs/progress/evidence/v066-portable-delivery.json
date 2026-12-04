@@ -1,0 +1,152 @@
+{
+    "version":  "0.66.0",
+    "packaged_at":  "2026-11-28 18:26:21 +09:00",
+    "package_dir":  "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 便携测试包\\v0.66.0",
+    "files":  [
+                  "OmniGrab-native-sources-v0.26.0.zip",
+                  "OmniGrab-win64-lite-v0.66.0.zip",
+                  "OmniGrab-win64-v0.66.0.zip",
+                  "SHA256SUMS.txt",
+                  "外测说明.md",
+                  "测试说明.txt"
+              ],
+    "archives":  [
+                     {
+                         "file":  "OmniGrab-native-sources-v0.26.0.zip",
+                         "sha256":  "f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b",
+                         "zip_entries":  null
+                     },
+                     {
+                         "file":  "OmniGrab-win64-lite-v0.66.0.zip",
+                         "sha256":  "5e5ac07b0c0b83bb60c9be908c3793ec9e3cf76e3183a950063d82b3c59dc00d",
+                         "zip_entries":  164
+                     },
+                     {
+                         "file":  "OmniGrab-win64-v0.66.0.zip",
+                         "sha256":  "9d128df48a599c644da18eae4ef1133525efd88180366040421fca62095308fe",
+                         "zip_entries":  205
+                     }
+                 ],
+    "installed":  true,
+    "shortcuts":  [
+                      {
+                          "path":  "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab v0.66.0.lnk",
+                          "target":  "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.66.0\\OmniGrab\\OmniGrab.exe",
+                          "working_directory":  "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.66.0\\OmniGrab"
+                      },
+                      {
+                          "path":  "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 最新版.lnk",
+                          "target":  "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.66.0\\OmniGrab\\OmniGrab.exe",
+                          "working_directory":  "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.66.0\\OmniGrab"
+                      }
+                  ],
+    "selfcheck":  {
+                      "version":  "0.66.0",
+                      "variant":  "full",
+                      "webengine":  true,
+                      "multimedia":  "ffmpeg",
+                      "qt":  "6.12.0",
+                      "ffmpeg":  true,
+                      "gallery_dl":  "1.32.18",
+                      "yt_dlp":  "2026.10.26",
+                      "python":  "3.12.10",
+                      "built_in_bt_download":  false,
+                      "resource_search":  true,
+                      "yt_dlp_ejs":  "0.8.0",
+                      "js_runtime":  {
+                                         "runtime":  "deno",
+                                         "version":  "2.9.8",
+                                         "exe":  true,
+                                         "scripts":  true,
+                                         "ok":  true
+                                     },
+                      "static_media_discovery":  true,
+                      "browser_media_capture":  true,
+                      "media_types":  [
+                                          "image",
+                                          "video",
+                                          "audio",
+                                          "subtitle",
+                                          "document",
+                                          "hls",
+                                          "dash"
+                                      ],
+                      "media_discovery":  {
+                                              "assets":  {
+                                                             "media_observer.js":  {
+                                                                                       "bytes":  34414,
+                                                                                       "sha256":  "6147b14e6f08132ba942ece901b3d960d77ec5fa1d8d666273dd00a67d48baca",
+                                                                                       "valid":  true
+                                                                                   },
+                                                             "platform-capabilities.json":  {
+                                                                                                "bytes":  56280,
+                                                                                                "sha256":  "f3c5e6ab97903caeef7bd8c29a9ec6dd475438b59ba6c273e9552d9d00f9ad0c",
+                                                                                                "valid":  true
+                                                                                            }
+                                                         },
+                                              "checks":  {
+                                                             "observer_protocol":  true,
+                                                             "static_parsers":  true,
+                                                             "capability_catalog":  true,
+                                                             "browser_api":  true
+                                                         },
+                                              "issues":  [
+
+                                                         ],
+                                              "scope":  "Local pure-parser fixtures and packaged browser API/assets only; not a live-service, account, DRM or download verification."
+                                          },
+                      "music_aggregation":  true,
+                      "ebook_aggregation":  true,
+                      "lossless_selection":  true,
+                      "collection_capabilities":  {
+                                                      "checks":  {
+                                                                     "quality_rules":  true,
+                                                                     "models":  true,
+                                                                     "lossless_selection":  true,
+                                                                     "music_registry":  true,
+                                                                     "ebooks_registry":  true,
+                                                                     "music_admission":  true,
+                                                                     "ebooks_admission":  true,
+                                                                     "explicit_selection_required":  true,
+                                                                     "restricted_options_refused":  true
+                                                                 },
+                                                      "provider_ids":  {
+                                                                           "music":  [
+                                                                                         "qing_kg",
+                                                                                         "qing_tx",
+                                                                                         "qing_wy",
+                                                                                         "qing_kw",
+                                                                                         "commons_music",
+                                                                                         "archive_music",
+                                                                                         "incompetech_music",
+                                                                                         "bilibili_music",
+                                                                                         "netease_music",
+                                                                                         "ccmixter_music",
+                                                                                         "podcast_rss",
+                                                                                         "cnhifi_music"
+                                                                                     ],
+                                                                           "ebooks":  [
+                                                                                          "gutenberg",
+                                                                                          "standard_ebooks",
+                                                                                          "archive_books",
+                                                                                          "wikisource",
+                                                                                          "openstax_books",
+                                                                                          "openalex_books",
+                                                                                          "doab_books",
+                                                                                          "arxiv_books",
+                                                                                          "zlibrary"
+                                                                                      ]
+                                                                       },
+                                                      "quality":  {
+                                                                      "header_inspection_api_present":  true,
+                                                                      "file_header_fixture":  "not_run",
+                                                                      "full_decode":  "not_run",
+                                                                      "master_source_verified":  false
+                                                                  },
+                                                      "issues":  [
+
+                                                                 ],
+                                                      "scope":  "Pure local models, built-in provider interfaces and explicit admission only; not public service availability, file/header/decode or master verification."
+                                                  }
+                  }
+}

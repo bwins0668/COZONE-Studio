@@ -1,0 +1,690 @@
+{
+  "schema": 1,
+  "status": "actual_independent_v025_candidate_targeted99_passed_not_formal_collection_or_fullgates",
+  "head": "6335204efcae60a8412e4e8e4fe116fa78f976e8",
+  "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-ca1562-fdb461a",
+  "source_files": 733,
+  "dependencies": 17,
+  "map_sha256": "86406a2ed33322227209a9c618f1875c355f4b7b7a9b022958b5df0bdf8540e3",
+  "clean": true,
+  "candidate_preparation": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-6335204.preparation.json",
+    "sha256": "3def38cf6f4c2415e119edd5b86940188eed16671fd6bfb31a64cbd117e2376a"
+  },
+  "result": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-B",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests/test_v025_bandwidth_pool.py",
+      "tests/test_v025_bandwidth_bt.py",
+      "tests/test_v025_bandwidth_display.py",
+      "tests/test_v025_bandwidth_fragment_ledger.py",
+      "tests/test_v025_bandwidth_fragments.py",
+      "tests/test_v025_bandwidth_lifecycle.py",
+      "tests/test_v025_bandwidth_row_feedback.py",
+      "tests/test_v025_bandwidth_runtime.py",
+      "tests/test_v025_bandwidth_scheduler.py",
+      "tests/test_v025_bandwidth_settings_flow.py",
+      "tests/test_v025_download_policy_behavior.py",
+      "tests/test_v025_rate_debt.py",
+      "tests/test_v025_subtitle_budget.py",
+      "tests/test_v025_subtitle_normal_ui.py",
+      "tests/test_v025_tail_runner.py",
+      "tests/test_v025_youtube_subtitles.py",
+      "tests/test_v025_youtube_subtitles_ui.py",
+      "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+      "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]",
+      "-q",
+      "-n0",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\workers",
+      "--og-case-timeout=180"
+    ],
+    "deadline": 1800.0,
+    "pid": 13388,
+    "exit_code": 0,
+    "seconds": 65.32800000000861,
+    "changed_files": [],
+    "dependencies_unchanged": true,
+    "head_unchanged": true
+  },
+  "tests": {
+    "collected_targeted": 99,
+    "new_modules": 17,
+    "new_module_cases": 97,
+    "legacy_TAIL_cases": 2,
+    "setup_passed": 99,
+    "call_passed": 99,
+    "teardown_passed": 99,
+    "skipped": 0,
+    "xfail": 0,
+    "formal_all_F_T_collection_generated": false,
+    "nodes": [
+      "tests/test_v025_bandwidth_pool.py::test_real_total_shares_never_exceed_cap_and_zero_is_never_finite_unlimited",
+      "tests/test_v025_bandwidth_pool.py::test_enabling_budget_blocks_admission_until_original_unrestricted_child_reaped",
+      "tests/test_v025_bandwidth_pool.py::test_limit_or_width_changes_are_pending_and_stale_release_cannot_free_new_worker[target0]",
+      "tests/test_v025_bandwidth_pool.py::test_limit_or_width_changes_are_pending_and_stale_release_cannot_free_new_worker[target1]",
+      "tests/test_v025_bandwidth_pool.py::test_limit_or_width_changes_are_pending_and_stale_release_cannot_free_new_worker[target2]",
+      "tests/test_v025_bandwidth_pool.py::test_runtime_env_does_not_change_original_task_options_cookies_or_persistence",
+      "tests/test_v025_bandwidth_pool.py::test_invalid_finite_environment_fails_closed[share_bps-0]",
+      "tests/test_v025_bandwidth_pool.py::test_invalid_finite_environment_fails_closed[share_bps-True]",
+      "tests/test_v025_bandwidth_pool.py::test_invalid_finite_environment_fails_closed[epoch-False]",
+      "tests/test_v025_bandwidth_pool.py::test_invalid_finite_environment_fails_closed[version-True]",
+      "tests/test_v025_bandwidth_pool.py::test_fair_admission_preserves_priority_and_fifo_and_advances_only_after_actual_start",
+      "tests/test_v025_bandwidth_pool.py::test_bandwidth_wait_wire_is_independent_and_invalid_events_cannot_create_platform_wait",
+      "tests/test_v025_bandwidth_pool.py::test_old_settings_json_omitting_new_policy_loads_defaults_then_new_values_survive_reload",
+      "tests/test_v025_bandwidth_pool.py::test_confirmed_store_policy_owns_cap_flags_and_both_widths_even_when_live_limits_change",
+      "tests/test_v025_bandwidth_bt.py::test_actual_bt_session_and_payload_obey_the_finite_worker_share",
+      "tests/test_v025_bandwidth_display.py::test_pending_never_claims_target_applied_or_changes_snapshot",
+      "tests/test_v025_bandwidth_display.py::test_unconfirmed_or_inconsistent_status_cannot_look_applied[None]",
+      "tests/test_v025_bandwidth_display.py::test_unconfirmed_or_inconsistent_status_cannot_look_applied[state1]",
+      "tests/test_v025_bandwidth_display.py::test_unconfirmed_or_inconsistent_status_cannot_look_applied[state2]",
+      "tests/test_v025_bandwidth_display.py::test_unconfirmed_or_inconsistent_status_cannot_look_applied[state3]",
+      "tests/test_v025_bandwidth_display.py::test_unconfirmed_or_inconsistent_status_cannot_look_applied[state4]",
+      "tests/test_v025_bandwidth_display.py::test_unconfirmed_or_inconsistent_status_cannot_look_applied[state5]",
+      "tests/test_v025_bandwidth_display.py::test_zero_is_unlimited_but_positive_sub_kib_share_is_visible",
+      "tests/test_v025_bandwidth_display.py::test_invalid_wait_cannot_turn_into_a_countdown[nan]",
+      "tests/test_v025_bandwidth_display.py::test_invalid_wait_cannot_turn_into_a_countdown[inf]",
+      "tests/test_v025_bandwidth_display.py::test_invalid_wait_cannot_turn_into_a_countdown[-1]",
+      "tests/test_v025_bandwidth_display.py::test_invalid_wait_cannot_turn_into_a_countdown[True]",
+      "tests/test_v025_bandwidth_display.py::test_invalid_wait_cannot_turn_into_a_countdown[5]",
+      "tests/test_v025_bandwidth_display.py::test_local_wait_is_not_platform_rate_limit_or_unknown_zero",
+      "tests/test_v025_bandwidth_display.py::test_bt_unknown_remaining_wait_never_claims_zero_seconds_or_completion",
+      "tests/test_v025_bandwidth_display.py::test_applied_budget_still_exposes_global_wait_reason_separately",
+      "tests/test_v025_bandwidth_fragment_ledger.py::test_real_concurrent_native_fragments_pay_exact_bytes_with_equal_sdk_start_times[m3u8]",
+      "tests/test_v025_bandwidth_fragment_ledger.py::test_real_concurrent_native_fragments_pay_exact_bytes_with_equal_sdk_start_times[mpd]",
+      "tests/test_v025_bandwidth_fragment_ledger.py::test_real_concurrent_fragment_control_cancel_joins_callers_and_never_finalizes",
+      "tests/test_v025_bandwidth_fragments.py::test_real_two_segment_native_manifest_is_controlled_and_downloads_all_bytes[m3u8-ts]",
+      "tests/test_v025_bandwidth_fragments.py::test_real_two_segment_native_manifest_is_controlled_and_downloads_all_bytes[mpd-m4s]",
+      "tests/test_v025_bandwidth_fragments.py::test_same_name_http_subclass_with_uncontrolled_implementation_is_refused",
+      "tests/test_v025_bandwidth_lifecycle.py::test_actual_startup_callback_fault_retires_the_never_spawned_attempt",
+      "tests/test_v025_bandwidth_lifecycle.py::test_actual_event_pipe_fault_stops_and_reaps_its_original_child_before_releasing_budget",
+      "tests/test_v025_bandwidth_row_feedback.py::test_active_budget_wait_is_visible_in_actual_model_cell_and_tooltip_without_changing_original[bilibili]",
+      "tests/test_v025_bandwidth_row_feedback.py::test_active_budget_wait_is_visible_in_actual_model_cell_and_tooltip_without_changing_original[bt]",
+      "tests/test_v025_bandwidth_row_feedback.py::test_stale_wait_never_hides_completed_or_explicit_user_stop[status-paused]",
+      "tests/test_v025_bandwidth_row_feedback.py::test_stale_wait_never_hides_completed_or_explicit_user_stop[status-done]",
+      "tests/test_v025_bandwidth_row_feedback.py::test_stale_wait_never_hides_completed_or_explicit_user_stop[canceled-True]",
+      "tests/test_v025_bandwidth_row_feedback.py::test_stale_wait_never_hides_completed_or_explicit_user_stop[pausing-True]",
+      "tests/test_v025_bandwidth_row_feedback.py::test_stale_wait_never_hides_completed_or_explicit_user_stop[stopping-pause]",
+      "tests/test_v025_bandwidth_row_feedback.py::test_unlimited_old_workers_can_outnumber_new_width_while_finite_budget_is_pending",
+      "tests/test_v025_bandwidth_runtime.py::test_large_debt_is_not_forgiven_and_local_cancel_has_priority",
+      "tests/test_v025_bandwidth_runtime.py::test_actual_sdk_hooks_restore_even_when_engine_attribute_error_is_not_reclassified",
+      "tests/test_v025_bandwidth_runtime.py::test_actual_ytdlp_native_http_is_limited_not_only_its_option",
+      "tests/test_v025_bandwidth_runtime.py::test_two_real_children_and_multiple_downloaders_obey_one_total_cap",
+      "tests/test_v025_bandwidth_runtime.py::test_real_gallery_dl_own_http_cannot_bypass_total_wallet",
+      "tests/test_v025_bandwidth_scheduler.py::test_running_old_unlimited_child_keeps_new_budget_pending_and_never_mutates_spec",
+      "tests/test_v025_bandwidth_scheduler.py::test_opt_in_long_wait_yields_ordinary_platform_without_shortening_real_cooldown",
+      "tests/test_v025_bandwidth_scheduler.py::test_cut_waits_and_protected_account_error_never_auto_yield",
+      "tests/test_v025_bandwidth_settings_flow.py::test_actual_settings_budget_save_cancel_write_failure_and_runtime_commit_boundary",
+      "tests/test_v025_download_policy_behavior.py::test_two_real_workers_and_four_real_downloads_obey_the_total_media_cap",
+      "tests/test_v025_download_policy_behavior.py::test_opt_in_platform_rotation_changes_real_next_worker_admission",
+      "tests/test_v025_download_policy_behavior.py::test_opt_in_ordinary_platform_long_wait_releases_real_process_slot_and_preserves_cooldown",
+      "tests/test_v025_rate_debt.py::test_real_limiter_pays_all_32_seconds_and_keeps_the_next_block_in_debt",
+      "tests/test_v025_rate_debt.py::test_two_real_threads_share_one_budget_without_releasing_both_after_five_seconds",
+      "tests/test_v025_rate_debt.py::test_real_loopback_downloader_64kib_requires_64_virtual_seconds_not_ten",
+      "tests/test_v025_rate_debt.py::test_real_control_interrupts_debt_without_finalizing_or_starting_another_request",
+      "tests/test_v025_subtitle_budget.py::test_real_selected_vtt_is_charged_without_redownloading_existing_video[existing-mp4-only-large-vtt]",
+      "tests/test_v025_subtitle_budget.py::test_real_selected_vtt_is_charged_without_redownloading_existing_video[real-control-cancel]",
+      "tests/test_v025_subtitle_normal_ui.py::test_actual_small_window_subtitle_entry_and_normal_lifecycle[1]",
+      "tests/test_v025_subtitle_normal_ui.py::test_actual_small_window_subtitle_entry_and_normal_lifecycle[1.5]",
+      "tests/test_v025_tail_runner.py::test_tiktok_real_runner_repeated_same_cut_rests_without_claiming_complete[429]",
+      "tests/test_v025_tail_runner.py::test_tiktok_real_runner_repeated_same_cut_rests_without_claiming_complete[bad-list-page]",
+      "tests/test_v025_tail_runner.py::test_tiktok_seen_but_date_excluded_cut_records_depth_and_keeps_error[429]",
+      "tests/test_v025_tail_runner.py::test_tiktok_seen_but_date_excluded_cut_records_depth_and_keeps_error[bad-list-page]",
+      "tests/test_v025_tail_runner.py::test_instagram_real_http_seen_posts_without_files_keep_cut_depth_and_error[date-excluded]",
+      "tests/test_v025_tail_runner.py::test_instagram_real_http_seen_posts_without_files_keep_cut_depth_and_error[no-address]",
+      "tests/test_v025_youtube_subtitles.py::test_serialized_explicit_subtitle_choice_survives_without_signed_urls",
+      "tests/test_v025_youtube_subtitles.py::test_real_worker_can_add_two_missing_subtitles_without_downloading_existing_video_again",
+      "tests/test_v025_youtube_subtitles.py::test_default_off_keeps_original_optional_serialization_and_captions_meaning",
+      "tests/test_v025_youtube_subtitles.py::test_catalog_keeps_all_returned_languages_sources_and_non_vtt_but_excludes_chat",
+      "tests/test_v025_youtube_subtitles.py::test_real_metadata_sdk_returns_catalog_only_and_rejects_cancel_before_any_request",
+      "tests/test_v025_youtube_subtitles.py::test_stale_video_intent_and_playlist_are_refused_before_extraction",
+      "tests/test_v025_youtube_subtitles.py::test_requested_language_missing_is_explicit_error_not_complete_success",
+      "tests/test_v025_youtube_subtitles.py::test_youtube_never_reads_owned_cookie_file_even_for_subtitle_backfill",
+      "tests/test_v025_youtube_subtitles.py::test_actual_control_cancels_real_subtitle_transfer_and_never_requests_second_language",
+      "tests/test_v025_youtube_subtitles.py::test_bad_vtt_body_is_not_finalized_and_requested_missing_vtt_does_not_silently_convert",
+      "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[manual-fr-only]",
+      "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[explicit-none]",
+      "tests/test_v025_youtube_subtitles.py::test_retry_reextracts_fresh_signed_subtitle_url_and_keeps_existing_video",
+      "tests/test_v025_youtube_subtitles.py::test_manual_and_automatic_same_language_save_distinct_content_and_skip_existing_sidecars",
+      "tests/test_v025_youtube_subtitles.py::test_subtitle_429_stops_next_language_and_keeps_structured_rate_limit",
+      "tests/test_v025_youtube_subtitles.py::test_youtube_does_not_extract_browser_cookies_from_original_task",
+      "tests/test_v025_youtube_subtitles.py::test_invalid_vtt_header_cannot_be_reported_as_complete_subtitles[invalid-header-token]",
+      "tests/test_v025_youtube_subtitles.py::test_invalid_vtt_header_cannot_be_reported_as_complete_subtitles[partial-utf8-bom]",
+      "tests/test_v025_youtube_subtitles.py::test_valid_vtt_header_variants_preserve_original_bytes[complete-utf8-bom-crlf]",
+      "tests/test_v025_youtube_subtitles.py::test_valid_vtt_header_variants_preserve_original_bytes[valid-header-title]",
+      "tests/test_v025_youtube_subtitles_ui.py::test_explicit_read_shows_all_literal_languages_search_multiselect_and_none",
+      "tests/test_v025_youtube_subtitles_ui.py::test_owner_change_and_cancel_drop_late_background_results_without_new_choice",
+      "tests/test_v025_youtube_subtitles_ui.py::test_empty_error_warning_and_timeout_feedback_are_distinct",
+      "tests/test_v025_youtube_subtitles_ui.py::test_real_main_input_admission_binds_only_its_original_video_and_serializes_choice",
+      "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+      "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]"
+    ],
+    "observed_module_case_counts": {
+      "tests/test_v025_bandwidth_pool.py": 14,
+      "tests/test_v025_bandwidth_bt.py": 1,
+      "tests/test_v025_bandwidth_display.py": 16,
+      "tests/test_v025_bandwidth_fragment_ledger.py": 3,
+      "tests/test_v025_bandwidth_fragments.py": 3,
+      "tests/test_v025_bandwidth_lifecycle.py": 2,
+      "tests/test_v025_bandwidth_row_feedback.py": 8,
+      "tests/test_v025_bandwidth_runtime.py": 5,
+      "tests/test_v025_bandwidth_scheduler.py": 3,
+      "tests/test_v025_bandwidth_settings_flow.py": 1,
+      "tests/test_v025_download_policy_behavior.py": 3,
+      "tests/test_v025_rate_debt.py": 4,
+      "tests/test_v025_subtitle_budget.py": 2,
+      "tests/test_v025_subtitle_normal_ui.py": 2,
+      "tests/test_v025_tail_runner.py": 6,
+      "tests/test_v025_youtube_subtitles.py": 20,
+      "tests/test_v025_youtube_subtitles_ui.py": 4,
+      "tests/test_marker_model.py": 2
+    }
+  },
+  "TAIL_exact_hard_pass_reports": {
+    "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]": [
+      {
+        "at": 1794585025.8736315,
+        "event": "report",
+        "nodeid": "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+        "when": "setup",
+        "outcome": "passed",
+        "duration": 0.0008301999769173563
+      },
+      {
+        "at": 1794585025.938531,
+        "event": "report",
+        "nodeid": "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+        "when": "call",
+        "outcome": "passed",
+        "duration": 0.06487460000789724
+      },
+      {
+        "at": 1794585025.938531,
+        "event": "report",
+        "nodeid": "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+        "when": "teardown",
+        "outcome": "passed",
+        "duration": 0.0006649999995715916
+      }
+    ],
+    "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]": [
+      {
+        "at": 1794585025.939545,
+        "event": "report",
+        "nodeid": "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]",
+        "when": "setup",
+        "outcome": "passed",
+        "duration": 0.0006932000105734915
+      },
+      {
+        "at": 1794585025.9720461,
+        "event": "report",
+        "nodeid": "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]",
+        "when": "call",
+        "outcome": "passed",
+        "duration": 0.031754399999044836
+      },
+      {
+        "at": 1794585026.1167233,
+        "event": "report",
+        "nodeid": "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]",
+        "when": "teardown",
+        "outcome": "passed",
+        "duration": 0.14526239997940138
+      }
+    ]
+  },
+  "ten_instrumented_original_handles": [
+    {
+      "start": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\media-13144-start.json",
+        "sha256": "a3ce8418e3564afc3e05735fec2b2567f8dc8da0c885742a94ba5ab1a7a5dec8",
+        "record": {
+          "pid": 13144,
+          "original_handle": 1044,
+          "handle_closed": false,
+          "args": [
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
+            "\nfrom pathlib import Path\nimport io,json,socket,sys,time\nsys.path.insert(0,sys.argv[1])\nfrom omnigrab.core import worker\nfrom omnigrab.core.events import Emitter\nfrom omnigrab.core.models import TaskSpec\nfrom omnigrab import engines\nfrom omnigrab.engines.base import MediaDownloader\nout=Path(sys.argv[2]); gate=Path(sys.argv[4]); url=sys.argv[3]\ndef audit(event,args):\n    if event=='socket.connect' and args[1][0]!='127.0.0.1': raise AssertionError('non-loopback connect')\n    if event=='socket.getaddrinfo' and str(args[0]) not in ('127.0.0.1','localhost'): raise AssertionError('non-loopback DNS')\n    if event=='subprocess.Popen': raise AssertionError('unexpected nested process')\nsys.addaudithook(audit)\nclass LocalEngine:\n    def run(self,spec,em):\n        (out/'ready').write_text('ready')\n        end=time.monotonic()+15\n        while not gate.exists():\n            if time.monotonic()>end: raise TimeoutError('own parent barrier')\n            time.sleep(.01)\n        first,second=MediaDownloader(spec,em),MediaDownloader(spec,em)\n        try:\n            first.add(url,out/'a.bin');second.add(url,out/'b.bin')\n        finally:\n            try: first.wait()\n            finally: second.wait()\nengines.get_engine=lambda platform:LocalEngine()\nspec=TaskSpec.from_json(sys.stdin.buffer.readline().decode('utf-8'))\nstream=io.StringIO();em=worker.run_worker(spec,Emitter(stream))\nprint(json.dumps(dict(ok=em.ok,fail=em.fail,events=stream.getvalue())),flush=True)\nassert em.ok==2 and em.fail==0\n",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-ca1562-fdb461a",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_4mrzodpm\\profile-0",
+            "http://127.0.0.1:65428/payload",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_4mrzodpm\\go"
+          ]
+        }
+      },
+      "finish": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\media-13144-finish.json",
+        "sha256": "2e0ef15f75b401cb14c152a663dbad3f35b6a5e61328e7986de5e32021682ed2",
+        "record": {
+          "pid": 13144,
+          "original_handle": 1044,
+          "exit_code": 0,
+          "cleanup_killed": false,
+          "reaped": true,
+          "original_handle_closed": true
+        }
+      }
+    },
+    {
+      "start": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\media-61972-start.json",
+        "sha256": "d1e6dc78400d69a4dfde9ebc05bedc1870d4ed2e4823c56d8bd88851912cb78d",
+        "record": {
+          "pid": 61972,
+          "original_handle": 1152,
+          "handle_closed": false,
+          "args": [
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
+            "\nfrom pathlib import Path\nimport io,json,socket,sys,time\nsys.path.insert(0,sys.argv[1])\nfrom omnigrab.core import worker\nfrom omnigrab.core.events import Emitter\nfrom omnigrab.core.models import TaskSpec\nfrom omnigrab import engines\nfrom omnigrab.engines.base import MediaDownloader\nout=Path(sys.argv[2]); gate=Path(sys.argv[4]); url=sys.argv[3]\ndef audit(event,args):\n    if event=='socket.connect' and args[1][0]!='127.0.0.1': raise AssertionError('non-loopback connect')\n    if event=='socket.getaddrinfo' and str(args[0]) not in ('127.0.0.1','localhost'): raise AssertionError('non-loopback DNS')\n    if event=='subprocess.Popen': raise AssertionError('unexpected nested process')\nsys.addaudithook(audit)\nclass LocalEngine:\n    def run(self,spec,em):\n        (out/'ready').write_text('ready')\n        end=time.monotonic()+15\n        while not gate.exists():\n            if time.monotonic()>end: raise TimeoutError('own parent barrier')\n            time.sleep(.01)\n        first,second=MediaDownloader(spec,em),MediaDownloader(spec,em)\n        try:\n            first.add(url,out/'a.bin');second.add(url,out/'b.bin')\n        finally:\n            try: first.wait()\n            finally: second.wait()\nengines.get_engine=lambda platform:LocalEngine()\nspec=TaskSpec.from_json(sys.stdin.buffer.readline().decode('utf-8'))\nstream=io.StringIO();em=worker.run_worker(spec,Emitter(stream))\nprint(json.dumps(dict(ok=em.ok,fail=em.fail,events=stream.getvalue())),flush=True)\nassert em.ok==2 and em.fail==0\n",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-ca1562-fdb461a",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_4mrzodpm\\profile-1",
+            "http://127.0.0.1:65428/payload",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_4mrzodpm\\go"
+          ]
+        }
+      },
+      "finish": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\media-61972-finish.json",
+        "sha256": "3be729fa9bc8229137bd8fd2f5ba977ecb79194a1d82bb1ceeea4ba463670ab5",
+        "record": {
+          "pid": 61972,
+          "original_handle": 1152,
+          "exit_code": 0,
+          "cleanup_killed": false,
+          "reaped": true,
+          "original_handle_closed": true
+        }
+      }
+    },
+    {
+      "start": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\policy-41060-start.json",
+        "sha256": "ed0204e88c7402c40b503be3e4f4040c6d618473b559102bd1656e01962ac9b3",
+        "record": {
+          "pid": 41060,
+          "original_handle": 1348,
+          "handle_closed": false,
+          "args": [
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_ikr7wod1\\protocol\\worker.py",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-ca1562-fdb461a",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_ikr7wod1\\protocol"
+          ]
+        }
+      },
+      "finish": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\policy-41060-finish.json",
+        "sha256": "1dacae1400888b5f9528fd18885e6524788ab8d42f75a39004ee835871949271",
+        "record": {
+          "pid": 41060,
+          "original_handle": 1348,
+          "exit_code": 0,
+          "cleanup_killed": false,
+          "reaped": true,
+          "original_handle_closed": true
+        }
+      }
+    },
+    {
+      "start": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\policy-46568-start.json",
+        "sha256": "d1c7e23b2e0cc2cfbd36b6cf2e8757c9f31843f18a431272b9e042c81d1bc615",
+        "record": {
+          "pid": 46568,
+          "original_handle": 1712,
+          "handle_closed": false,
+          "args": [
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_80ss8_92\\protocol\\worker.py",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-ca1562-fdb461a",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_80ss8_92\\protocol"
+          ]
+        }
+      },
+      "finish": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\policy-46568-finish.json",
+        "sha256": "f6561fdc5a81883a216781ed7f5389d14ff4df0eaafa2b6890b1f3c882fb7eaf",
+        "record": {
+          "pid": 46568,
+          "original_handle": 1712,
+          "exit_code": 0,
+          "cleanup_killed": false,
+          "reaped": true,
+          "original_handle_closed": true
+        }
+      }
+    },
+    {
+      "start": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\policy-57144-start.json",
+        "sha256": "9c977f3dcc67d394bacefc67a452e1231aa6023d8461c010f6ef9fe3311692b5",
+        "record": {
+          "pid": 57144,
+          "original_handle": 1904,
+          "handle_closed": false,
+          "args": [
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_80ss8_92\\protocol\\worker.py",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-ca1562-fdb461a",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_80ss8_92\\protocol"
+          ]
+        }
+      },
+      "finish": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\policy-57144-finish.json",
+        "sha256": "45de9d9b2fa4e0ba03f30b1eb39c4860a81a01107f90f5c9c887d3c946ff4446",
+        "record": {
+          "pid": 57144,
+          "original_handle": 1904,
+          "exit_code": 1,
+          "cleanup_killed": false,
+          "reaped": true,
+          "original_handle_closed": true
+        }
+      }
+    },
+    {
+      "start": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\policy-65628-start.json",
+        "sha256": "0ef8af0dd6ca8b5c4b82256533d4f556108898178d11c70814b96f0717346a56",
+        "record": {
+          "pid": 65628,
+          "original_handle": 1680,
+          "handle_closed": false,
+          "args": [
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_47tbezy4\\protocol\\worker.py",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-ca1562-fdb461a",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_47tbezy4\\protocol"
+          ]
+        }
+      },
+      "finish": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\policy-65628-finish.json",
+        "sha256": "214cf6962efc979f6b9df6b4ac06d2570484f02ce9f026801a577c42823fd707",
+        "record": {
+          "pid": 65628,
+          "original_handle": 1680,
+          "exit_code": 1,
+          "cleanup_killed": false,
+          "reaped": true,
+          "original_handle_closed": true
+        }
+      }
+    },
+    {
+      "start": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\policy-66496-start.json",
+        "sha256": "6cbbb3448226cff8582f19d7267ed2b6ba7bb346a1cdf93692424926460c5777",
+        "record": {
+          "pid": 66496,
+          "original_handle": 1968,
+          "handle_closed": false,
+          "args": [
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_ikr7wod1\\protocol\\worker.py",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-ca1562-fdb461a",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_ikr7wod1\\protocol"
+          ]
+        }
+      },
+      "finish": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\policy-66496-finish.json",
+        "sha256": "455ded90429492f2d3b5acdceee6f4b2a5c6335e34b46b3e6682dffb352b7f65",
+        "record": {
+          "pid": 66496,
+          "original_handle": 1968,
+          "exit_code": 0,
+          "cleanup_killed": false,
+          "reaped": true,
+          "original_handle_closed": true
+        }
+      }
+    },
+    {
+      "start": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\settings-flow-start.json",
+        "sha256": "668b32a350e8544cd686dc44271b2b0d869f01d05c9629a17447d9e79689ba4c",
+        "record": {
+          "pid": 10716,
+          "original_handle": 1832,
+          "handle_closed": false,
+          "args": [
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+            "-B",
+            "-X",
+            "utf8",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-ca1562-fdb461a\\tests\\gui_scripts\\v025_bandwidth_settings_flow.py",
+            "--home",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_kp1j47v5\\profile",
+            "--out",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\settings-flow"
+          ]
+        }
+      },
+      "finish": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\settings-flow-finish.json",
+        "sha256": "1adbcab7ea54f5597e2eb196bb07d4553b3cbeec7c7cceb4078ab2f84fb83d4e",
+        "record": {
+          "pid": 10716,
+          "original_handle": 1832,
+          "exit_code": 0,
+          "cleanup_killed": false,
+          "reaped": true,
+          "original_handle_closed": true
+        }
+      }
+    },
+    {
+      "start": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\subtitle-ui-1-start.json",
+        "sha256": "4b9716ec21eee5be8e7df70398e52b47da1835350b6eddb5e31c8e4a20c98ca8",
+        "record": {
+          "pid": 27588,
+          "original_handle": 1884,
+          "handle_closed": false,
+          "args": [
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+            "-B",
+            "-X",
+            "utf8",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-ca1562-fdb461a\\tests\\gui_scripts\\v025_subtitles_lifecycle.py",
+            "--home",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_x2smxtis\\home",
+            "--out",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\subtitle-ui-1",
+            "--scale",
+            "1"
+          ]
+        }
+      },
+      "finish": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\subtitle-ui-1-finish.json",
+        "sha256": "6b161e661251cae3a2b24cbaaa6fc42f519e2463d65ae825527ebc625bf5cd22",
+        "record": {
+          "pid": 27588,
+          "original_handle": 1884,
+          "exit_code": 0,
+          "cleanup_killed": false,
+          "reaped": true,
+          "original_handle_closed": true
+        }
+      }
+    },
+    {
+      "start": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\subtitle-ui-1.5-start.json",
+        "sha256": "72d31eec0965e7a597948e0e7c47f8080263bd0354ccc8898f356c3dcb3bcde6",
+        "record": {
+          "pid": 23292,
+          "original_handle": 1292,
+          "handle_closed": false,
+          "args": [
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+            "-B",
+            "-X",
+            "utf8",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-ca1562-fdb461a\\tests\\gui_scripts\\v025_subtitles_lifecycle.py",
+            "--home",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_bwgxxr2f\\home",
+            "--out",
+            "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\subtitle-ui-1.5",
+            "--scale",
+            "1.5"
+          ]
+        }
+      },
+      "finish": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\runtime\\bandwidth\\45968\\subtitle-ui-1.5-finish.json",
+        "sha256": "8e29d56a2093ef7fa1d9f8a7296dc4707663407e093482f91eeaaa3fd640aa53",
+        "record": {
+          "pid": 23292,
+          "original_handle": 1292,
+          "exit_code": 0,
+          "cleanup_killed": false,
+          "reaped": true,
+          "original_handle_closed": true
+        }
+      }
+    }
+  ],
+  "all_ten_original_handles_reaped_closed_without_cleanup_kill": true,
+  "child_exit1_scope": "Two policy negative-fixture children exited1 by design; parent test expectations passed. No cleanup-kill or hidden retry occurred.",
+  "BT_epoch_overlap_check": {
+    "targeted_BT_events": [
+      {
+        "at": 1794584963.6766844,
+        "event": "setup",
+        "nodeid": "tests/test_v025_bandwidth_bt.py::test_actual_bt_session_and_payload_obey_the_finite_worker_share"
+      },
+      {
+        "at": 1794584963.6799417,
+        "event": "report",
+        "nodeid": "tests/test_v025_bandwidth_bt.py::test_actual_bt_session_and_payload_obey_the_finite_worker_share",
+        "when": "setup",
+        "outcome": "passed",
+        "duration": 0.0017979000112973154
+      },
+      {
+        "at": 1794584963.6799417,
+        "event": "call",
+        "nodeid": "tests/test_v025_bandwidth_bt.py::test_actual_bt_session_and_payload_obey_the_finite_worker_share"
+      },
+      {
+        "at": 1794584973.9184449,
+        "event": "report",
+        "nodeid": "tests/test_v025_bandwidth_bt.py::test_actual_bt_session_and_payload_obey_the_finite_worker_share",
+        "when": "call",
+        "outcome": "passed",
+        "duration": 10.23836780001875
+      },
+      {
+        "at": 1794584973.9184449,
+        "event": "teardown",
+        "nodeid": "tests/test_v025_bandwidth_bt.py::test_actual_bt_session_and_payload_obey_the_finite_worker_share"
+      },
+      {
+        "at": 1794584973.9388068,
+        "event": "report",
+        "nodeid": "tests/test_v025_bandwidth_bt.py::test_actual_bt_session_and_payload_obey_the_finite_worker_share",
+        "when": "teardown",
+        "outcome": "passed",
+        "duration": 0.020612599997548386
+      }
+    ],
+    "targeted_BT_setup": 1794584963.6766844,
+    "targeted_BT_teardown_passed": 1794584973.9388068,
+    "main_T5_T7_call_start_as_reported_by_root": 1794584578.9494133,
+    "main_T5_T7_call_passed_as_reported_by_root": 1794584592.9484024,
+    "main_T5_T7_teardown_passed_as_reported_by_root": 1794584595.2228334,
+    "gap_seconds_after_main_T7_teardown_until_targeted_BT_setup": 368.45385098457336,
+    "no_overlap_of_these_observed_intervals": true,
+    "not_a_causal_explanation_for_T4_failure": true
+  },
+  "raw": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\result.json",
+      "sha256": "085a71e7ddb22ff76b977a00809d5ee27550ec09ba487f1640b4ca78a6482607",
+      "bytes": 1466
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\pytest.log",
+      "sha256": "5df8e767b57f8584488b896cd37ae6d865411bba763a9a60c9b669f492db071f",
+      "bytes": 440
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\source-before.json",
+      "sha256": "e7f2c91dbbbc4de2e63eb7f11126add747f1585e8d49b17da870652cdd94c9fd",
+      "bytes": 79988
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\source-after.json",
+      "sha256": "a8f58fb65acb16294853f71a362b0a8e4189851a90485100dd41b7f8f294dfbf",
+      "bytes": 79988
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\workers\\master-45968.jsonl",
+      "sha256": "89ee73827356ac6ba173c5484bd41adf122d506aeba7dad8bde73181b571e12a",
+      "bytes": 135705
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-final-candidate-targeted-a\\workers\\master-45968.trace.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    }
+  ],
+  "guard_evidence": {
+    "original180_case_guard": true,
+    "original1800_whole_guard": true,
+    "source_HEAD_dependencies_before_after_stable": true,
+    "normalfinish_unconfigure": true,
+    "trace_directly_read_empty": true,
+    "only_runtime_test_artifacts_outside_repo": true
+  },
+  "limits": [
+    "Targeted -n0 execution is partial acceptance; actual future all/F/T normal collection is still required.",
+    "No actual future complete .24 baseline,formal.25tools/gates/archive/build/tag/newportable/delivery generated or asserted.",
+    "All97 new test IDs here are real targeted collection IDs; this is not an invented final partition or total.",
+    "Existing strictTAIL declarations were removed only via fixed751 all80/nonprose AST proof; final functional10-worker hard-pass evidence remains mandatory.",
+    "No main/ca/archive/dist/CUA/desktop change. Candidate sources and refs remain frozen after the authorized commits.",
+    "Only10 instrumented test children have original handle receipts; no all-process/nativehandle audit is claimed."
+  ]
+}

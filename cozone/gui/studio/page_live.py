@@ -1,0 +1,3475 @@
+"""Live channel catalogue and playback."""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import replace
+from datetime import datetime
+import os
+from pathlib import Path
+import re
+import threading
+from time import monotonic, time
+
+from PySide6.QtCore import QEvent, QModelIndex, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QPainter
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidgetItem,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSplitter,
+    QStackedWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core import live_catalog as _live_catalog_mod
+from ...core.cinema_models import CinemaItem, PlayEpisode, PlayRoute, make_item_key
+from ...core.live_catalog import (
+    FEATURED_LIVE_CHANNELS,
+    GLOBAL_PUBLIC_SOURCES,
+    JAPAN_OFFICIAL_CHANNELS,
+    MACAU_OFFICIAL_CHANNELS,
+    MAINLAND_VERIFIED_CHANNELS,
+    RADIO_COMPANION_CHANNELS,
+    REGIONAL_VERIFIED_CHANNELS,
+    LiveCatalogError,
+    LiveChannel,
+    LiveSource,
+    load_local_playlist,
+    load_m3u,
+    load_source as load_source_channels,
+)
+from ...core.live_epg import LiveEpgService, NO_EPG_TEXT
+from ...core.live_health import (
+    LiveHealth,
+    LiveHealthStatus,
+    LiveHealthStore,
+    load_live_prefs,
+    save_live_prefs,
+)
+from ...core.live_probe import MAX_PROBE_CHANNELS, classify_live_failure, probe_channels
+from ...core.live_sources_store import LiveCustomSourceStore
+from ..qthreads import FnWorker, disconnect_all, release
+from .live_list_view import (
+    ROLE_TOOLTIP,
+    LiveChannelListModel,
+    VirtualChannelListView,
+    VirtualChannelRow,
+)
+from .media_focus import claim_media_focus, release_media_focus
+from .theme import mono_font, studio_theme
+from .widgets import StudioPageHeader
+
+_DEFAULT_LOAD_M3U = load_m3u
+DEFAULT_LIVE_SOURCE_KEY = "jp"
+_SOURCE_REGION_ORDER: tuple[str, ...] = (
+    "jp",
+    "tw",
+    "hk",
+    "mo",
+    "cn",
+    "kr",
+    "sg",
+    "featured",
+    "us",
+    "gb",
+    "eu",
+    "ca_au",
+    "zho",
+    "news",
+    "sports",
+    "documentary",
+    "music",
+    "radio",
+    "world-all",
+    "sea",
+)
+_SOURCE_REGION_LABELS: dict[str, str] = {
+    "jp": "日本",
+    "tw": "台湾",
+    "hk": "香港",
+    "mo": "澳门",
+    "cn": "中国大陆 · 卫视",
+    "kr": "韩国",
+    "sg": "新加坡 · 马来西亚",
+    "featured": "推荐频道",
+    "us": "美国",
+    "gb": "英国",
+    "eu": "欧洲",
+    "ca_au": "加澳",
+    "zho": "全球华语",
+    "news": "国际新闻",
+    "sports": "全球体育",
+    "documentary": "纪录片",
+    "music": "音乐",
+    "radio": "电台",
+    "world-all": "全球频道",
+    "sea": "泰国 · 越南",
+}
+_FALLBACK_STANDARD_LIVE_CATEGORIES: tuple[str, ...] = (
+    "新闻资讯",
+    "综合频道",
+    "影视剧场",
+    "综艺娱乐",
+    "体育赛事",
+    "动漫少儿",
+    "纪录科教",
+    "财经商业",
+    "音乐生活",
+    "广播电台",
+    "购物其他",
+)
+# v0.83: smart priority first-screen auto probe covers 72 channels at 24 concurrency / 2.5s timeout;
+# a manual "测速刷新" forces a full re-probe. Results flush to the list every 400ms.
+AUTO_PROBE_CHANNELS = 72
+PROBE_CONCURRENCY = 24
+PROBE_TIMEOUT_SEC = 2.5
+VIEWPORT_PROBE_MAX = 20
+MAX_AUTO_SWITCH_HOPS = 4
+PROBE_FLUSH_MS = 400
+BG_HEALTH_REFRESH_MS = 180_000
+BG_HEALTH_BATCH = 8
+_FEATURED_KEYS = frozenset(ch.key for ch in FEATURED_LIVE_CHANNELS)
+_PRIORITY_CHANNEL_RE = re.compile(
+    r"(?:cctv|cgtn|央视|卫视|翡翠|明珠|港台|凤凰|tvbs|民视|民視|台视|台視|中视|中視|华视|華視|东森|東森|三立|中天|澳视|澳視|nhk|cna|bbc|cnn)",
+    re.I,
+)
+_RES_TOKEN_RE = re.compile(r"\b(?:4k|2160[pi]?|1440[pi]?|1080[pi]?|720[pi]?|576[pi]?|480[pi]?|360[pi]?|\d{3,4}x\d{3,4})\b", re.I)
+_CODEC_TOKEN_RE = re.compile(r"\b(?:h\.?264|avc1?|h\.?265|hevc|hvc1|vp9|av1|av01)\b", re.I)
+_NOISE_METRIC_RE = re.compile(r"(?:预取|%|kb/s|mb/s|b/s)", re.I)
+_CHANNEL_SUFFIX_RE = re.compile(
+    r"(?:\s*(?:\(\s*\d{3,4}[pi]\s*\)|\[\s*[^\]]+\s*\]|线路\s*\d+|备用\s*\d*|\d{3,4}[pPiI]|4[kK]|F?HD|SD))+\s*$"
+)
+_STATUS_SORT_RANK = {
+    LiveHealthStatus.VERIFIED: 0,
+    LiveHealthStatus.REACHABLE: 1,
+    LiveHealthStatus.UNKNOWN: 2,
+    LiveHealthStatus.CHECKING: 2,
+    LiveHealthStatus.UNSTABLE: 3,
+    LiveHealthStatus.FAILED: 4,
+    LiveHealthStatus.RESTRICTED: 5,
+    LiveHealthStatus.AUTH_REQUIRED: 6,
+}
+
+
+def _standard_live_categories() -> tuple[str, ...]:
+    cats = getattr(_live_catalog_mod, "STANDARD_LIVE_CATEGORIES", None)
+    if cats:
+        return tuple(cats)
+    return _FALLBACK_STANDARD_LIVE_CATEGORIES
+
+
+def _normalize_category(raw_category: str, channel_name: str = "") -> str:
+    fn = getattr(_live_catalog_mod, "normalize_live_category", None)
+    if callable(fn):
+        try:
+            res = str(fn(raw_category, channel_name) or "").strip()
+            if res:
+                return res
+        except Exception:
+            pass
+    text = f"{raw_category or ''} {channel_name or ''}".casefold()
+    if any(k in text for k in ("radio", "电台", "广播", "fm", "am ", "audio", "podcast", "lo-fi")):
+        return "广播电台"
+    if any(k in text for k in ("news", "新闻", "資訊", "资讯", "时事", "weather", "气象", "氣象", "nhk", "cnn", "bbc news", "fnn", "ann", "tvbs", "cna", "euronews", "jazeera", "france 24", "dw ")):
+        return "新闻资讯"
+    if any(k in text for k in ("business", "finance", "财经", "財經", "商业", "商業", "bloomberg", "cnbc", "biz", "股市")):
+        return "财经商业"
+    if any(k in text for k in ("sport", "体育", "體育", "足球", "篮球", "賽事", "赛事", "espn", "nba", "nfl", "golf", "racing")):
+        return "体育赛事"
+    if any(k in text for k in ("movie", "film", "cinema", "drama", "series", "影视", "影視", "电影", "電影", "剧场", "劇場", "戏剧", "戲劇", "axn", "hbo")):
+        return "影视剧场"
+    if any(k in text for k in ("anime", "animation", "cartoon", "kids", "child", "动漫", "動漫", "少儿", "少兒", "儿童", "兒童", "卡通", "animax")):
+        return "动漫少儿"
+    if any(k in text for k in ("doc", "science", "education", "history", "nature", "culture", "纪录", "紀錄", "科教", "教育", "文化", "探索", "人文", "地理", "ebs")):
+        return "纪录科教"
+    if any(k in text for k in ("entertainment", "variety", "comedy", "show", "综艺", "綜藝", "娱乐", "娛樂", "abema", "tver")):
+        return "综艺娱乐"
+    if any(k in text for k in ("music", "lifestyle", "travel", "food", "cooking", "fashion", "pet", "音乐", "音樂", "生活", "旅游", "美食", "时尚", "宠物", "古典", "爵士")):
+        return "音乐生活"
+    if any(k in text for k in ("shop", "qvc", "gstv", "购物", "購物", "religious", "宗教", "other", "其他", "undefined")):
+        return "购物其他"
+    if any(k in text for k in ("general", "classic", "public", "national", "regional", "local", "综合", "綜合", "卫视", "衛視", "公共", "央视", "央視", "翡翠", "明珠", "港台", "直播")):
+        return "综合频道"
+    return "综合频道"
+
+
+class _CategoryComboBox(QComboBox):
+    """QComboBox whose findData accepts normalized Chinese categories and legacy aliases."""
+
+    def findData(self, data, role=Qt.UserRole, flags=Qt.MatchExactly | Qt.MatchCaseSensitive):  # noqa: N802
+        idx = super().findData(data, role, flags)
+        if idx >= 0 or role != Qt.UserRole or not isinstance(data, str) or not data.strip():
+            return idx
+        norm = _normalize_category(data, "")
+        if norm and norm != data:
+            return super().findData(norm, role, flags)
+        return -1
+
+
+def _theme_icon(name: str, role: str = "text", size: int = 14, *, fallback: str = "globe"):
+    from . import theme as _theme_mod
+
+    paths = getattr(_theme_mod, "_SVG_PATHS", {})
+    chosen = name if name in paths else fallback
+    return studio_theme.icon(chosen, role, size)
+
+
+def _normalize_res_label(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if not txt or _NOISE_METRIC_RE.search(txt):
+        return ""
+    low = txt.lower()
+    if "2160" in low or low == "4k":
+        return "4K"
+    if "1080" in low:
+        return "1080P"
+    if "720" in low:
+        return "720P"
+    if "576" in low:
+        return "576P"
+    if "480" in low:
+        return "480P"
+    if "360" in low:
+        return "360P"
+    m = _RES_TOKEN_RE.search(txt)
+    return m.group(0).upper() if m else ""
+
+
+def _normalize_codec_label(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if not txt or _NOISE_METRIC_RE.search(txt):
+        return ""
+    low = txt.lower()
+    if "264" in low or "avc" in low:
+        return "H.264"
+    if "265" in low or "hevc" in low or "hvc" in low:
+        return "H.265"
+    if "vp9" in low:
+        return "VP9"
+    if "av1" in low or "av01" in low:
+        return "AV1"
+    return ""
+
+
+def _parse_clean_res_codec(media_info: str) -> tuple[str, str]:
+    res = ""
+    codec = ""
+    for part in re.split(r"[·|,/]+", str(media_info or "")):
+        p = part.strip()
+        if not p or _NOISE_METRIC_RE.search(p):
+            continue
+        if not res:
+            cand_r = _normalize_res_label(p)
+            if cand_r:
+                res = cand_r
+                continue
+        if not codec:
+            cand_c = _normalize_codec_label(p)
+            if cand_c:
+                codec = cand_c
+    return res, codec
+
+
+def _format_bitrate_bps(bps: int) -> str:
+    val = int(bps or 0)
+    if val <= 0:
+        return "--"
+    if val >= 1_000_000:
+        return f"{val / 1_000_000:.1f} Mbps"
+    if val >= 1000:
+        return f"{val // 1000} kbps"
+    return f"{val} bps"
+
+
+class _EpgProgressBar(QFrame):
+    """Monochrome 3px hairline EPG progress bar with Brushed Pearl fill."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._progress: float = -1.0
+        self.setFixedHeight(3)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_progress(self, ratio: float) -> None:
+        val = float(ratio)
+        if val != self._progress:
+            self._progress = val
+            self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        track = studio_theme.color("track")
+        fill = studio_theme.color("accent")
+        w = self.width()
+        h = self.height()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(track)
+        painter.drawRoundedRect(0, 0, w, h, 1.5, 1.5)
+        if 0.0 <= self._progress <= 1.0 and w > 0:
+            fw = int(round(w * self._progress))
+            if fw > 0:
+                painter.setBrush(fill)
+                painter.drawRoundedRect(0, 0, max(2, fw), h, 1.5, 1.5)
+        painter.end()
+
+
+class _LazyChannelRow(VirtualChannelRow):
+    """VirtualChannelRow computing tooltips lazily on Qt.ToolTipRole access."""
+
+    def __init__(
+        self,
+        *,
+        channel: object,
+        status_key: str,
+        status_label: str,
+        resolution: str,
+        is_favorite: bool,
+        is_active: bool,
+        tooltip_fn,
+        epg_now: str = "",
+        epg_progress: float = -1.0,
+        logo_bytes: bytes | None = None,
+        logo_url: str = "",
+        requires_proxy: bool = False,
+        line_count: int = 1,
+        category_label: str = "",
+    ) -> None:
+        object.__setattr__(self, "channel", channel)
+        object.__setattr__(self, "status_key", status_key)
+        object.__setattr__(self, "status_label", status_label)
+        object.__setattr__(self, "resolution", resolution)
+        object.__setattr__(self, "is_favorite", is_favorite)
+        object.__setattr__(self, "is_active", is_active)
+        object.__setattr__(self, "_tooltip_fn", tooltip_fn)
+        object.__setattr__(self, "_tooltip_cache", None)
+        object.__setattr__(self, "epg_now", epg_now)
+        object.__setattr__(self, "epg_progress", epg_progress)
+        object.__setattr__(self, "logo_bytes", logo_bytes)
+        object.__setattr__(self, "logo_url", logo_url)
+        object.__setattr__(self, "requires_proxy", requires_proxy)
+        object.__setattr__(self, "line_count", line_count)
+        object.__setattr__(self, "category_label", category_label)
+
+    @property
+    def tooltip(self) -> str:
+        cached = object.__getattribute__(self, "_tooltip_cache")
+        if cached is None:
+            fn = object.__getattribute__(self, "_tooltip_fn")
+            cached = fn(self.channel) if callable(fn) else ""
+            object.__setattr__(self, "_tooltip_cache", cached)
+        return cached
+
+
+class _LazyChannelListModel(LiveChannelListModel):
+    """Shared channel model supporting targeted logo dataChanged updates without model reset."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._logo_url_to_rows: dict[str, list[int]] = {}
+
+    def set_rows(self, rows: list[VirtualChannelRow]) -> None:
+        url_map: dict[str, list[int]] = {}
+        for idx, row in enumerate(rows):
+            logo_url = str(getattr(row, "logo_url", "") or "")
+            if logo_url:
+                url_map.setdefault(logo_url, []).append(idx)
+        self._logo_url_to_rows = url_map
+        super().set_rows(rows)
+
+    def data(self, index: QModelIndex, role: int = Qt.DisplayRole):
+        if not index.isValid() or not (0 <= index.row() < len(self._rows)):
+            return None
+        if role == Qt.ToolTipRole or role == ROLE_TOOLTIP:
+            return self._rows[index.row()].tooltip
+        return super().data(index, role)
+
+    def update_logo_for_url(self, logo_url: str, logo_bytes: bytes) -> list[str]:
+        if not logo_url or not logo_bytes:
+            return []
+        indices = self._logo_url_to_rows.get(logo_url)
+        if not indices:
+            return []
+        updated_keys: list[str] = []
+        for row_idx in indices:
+            if 0 <= row_idx < len(self._rows):
+                row = self._rows[row_idx]
+                if row.logo_bytes == logo_bytes:
+                    continue
+                if isinstance(row, _LazyChannelRow):
+                    object.__setattr__(row, "logo_bytes", logo_bytes)
+                else:
+                    self._rows[row_idx] = replace(row, logo_bytes=logo_bytes)
+                model_idx = self.index(row_idx, 0)
+                self.dataChanged.emit(model_idx, model_idx, [Qt.DecorationRole, Qt.DisplayRole])
+                ch_key = str(getattr(row.channel, "key", "") or "")
+                if ch_key:
+                    updated_keys.append(ch_key)
+        return updated_keys
+
+
+class LiveHubPage(QWidget):
+    status_changed = Signal(str)
+    fullscreen_requested = Signal(bool)
+    pip_requested = Signal()
+    live_nav_mode_changed = Signal(str)
+    _epg_refresh_sig = Signal()
+    _logo_ready_sig = Signal(str)
+
+    def __init__(
+        self,
+        host_obj,
+        parent: QWidget | None = None,
+        *,
+        health_store=None,
+        custom_source_store=None,
+        epg_service=None,
+        auto_probe: bool = True,
+    ):
+        super().__init__(parent)
+        self._host = host_obj
+        self._channels: list[LiveChannel] = []
+        self._visible_channels: list[LiveChannel] = []
+        self._load_workers: list[FnWorker] = []
+        self._probe_workers: list[FnWorker] = []
+        self._load_generation = 0
+        self._probe_generation = 0
+        self._probe_total = 0
+        self._probe_progress = [0]
+        self._probe_pending: list = []
+        self._probe_pending_lock = threading.Lock()
+        self._probe_flushed_keys: set[str] = set()
+        self._probe_timer = QTimer(self)
+        self._probe_timer.setInterval(PROBE_FLUSH_MS)
+        self._probe_timer.timeout.connect(self._refresh_probe_progress)
+        self._hover_prewarm_target: LiveChannel | None = None
+        self._hover_prewarm_timer = QTimer(self)
+        self._hover_prewarm_timer.setSingleShot(True)
+        self._hover_prewarm_timer.setInterval(180)
+        self._hover_prewarm_timer.timeout.connect(self._fire_hover_prewarm)
+        self._bg_health_timer = QTimer(self)
+        self._bg_health_timer.setInterval(BG_HEALTH_REFRESH_MS)
+        self._bg_health_timer.timeout.connect(self._run_bg_health_refresh)
+        self._viewport_probe_timer = QTimer(self)
+        self._viewport_probe_timer.setSingleShot(True)
+        self._viewport_probe_timer.setInterval(250)
+        self._viewport_probe_timer.timeout.connect(self._probe_viewport_unknowns)
+        self._current_channel: LiveChannel | None = None
+        self._previous_played_channel: LiveChannel | None = None
+        self._focused_channel: LiveChannel | None = None
+        self._keypad_buffer: str = ""
+        self._keypad_timer = QTimer(self)
+        self._keypad_timer.setSingleShot(True)
+        self._keypad_timer.setInterval(900)
+        self._keypad_timer.timeout.connect(self._commit_keypad_jump)
+        self._epg_reminders: dict[str, dict] = {}
+        self._scheduled_recorders: list = []
+        self._player_generation = -1
+        self._player = None
+        self._hooked_mp = None
+        self._browser = None
+        self._closed = False
+        self._fullscreen = False
+        self._fullscreen_exit_emitted = False
+        self._auto_probe = bool(auto_probe)
+        self._seed_loaded = False
+        self._in_source_load_callback = False
+        self._active_source_key = DEFAULT_LIVE_SOURCE_KEY
+        self._auto_switch_hops = 0
+        self._tried_keys_in_chain: set[str] = set()
+        self._play_started_at = 0.0
+        self._startup_latency = 0.0
+        self._media_info = ""
+        self._failure_message = ""
+        self._pip_keep_alive = False
+        self._syncing_nav_mode = False
+        self._epg_refresh_timer = QTimer(self)
+        self._epg_refresh_timer.setSingleShot(True)
+        self._epg_refresh_timer.setInterval(120)
+        self._epg_refresh_timer.timeout.connect(self._flush_epg_refresh)
+        self.health_store = health_store if health_store is not None else LiveHealthStore()
+        self.custom_source_store = (
+            custom_source_store if custom_source_store is not None else LiveCustomSourceStore()
+        )
+        self.epg_service = epg_service if epg_service is not None else LiveEpgService()
+        self._epg_refresh_sig.connect(self._on_epg_refreshed, Qt.QueuedConnection)
+        self._logo_ready_sig.connect(self._on_logo_ready, Qt.QueuedConnection)
+        self.setObjectName("studioPage")
+        self.setAcceptDrops(True)
+
+        root = QVBoxLayout(self)
+        self._root_layout = root
+        root.setContentsMargins(14, 6, 14, 8)
+        root.setSpacing(5)
+
+        # ---- Compact single-line header (maximizes EPG list & player height) ----
+        self._header = StudioPageHeader("全球电视直播", "", eyebrow="")
+        self._header.title_lbl.setProperty("role", "section")
+        self._header.setFixedHeight(26)
+        root.addWidget(self._header)
+
+        self._notice = QLabel(
+            "公开源取决于发布方和网络。同台可自动换源，不绕过付费墙或 DRM。",
+            self,
+        )
+        self._notice.setWordWrap(True)
+        self._notice.setProperty("role", "muted")
+        self._notice.hide()  # keep attribute & text available without crowding the viewport
+
+        # Lightweight hidden compatibility stub (replaced by primary source_region_combo)
+        self._region_bar = QFrame(self)
+        self._region_bar.hide()
+        self._region_chips: dict[str, QPushButton] = {}
+        self._sources_tab_chip: QPushButton | None = None
+
+        # ---- Main 2-column TV Studio splitter: Left Full-Height EPG Dock | Right Theater Stage ----
+        splitter = QSplitter(Qt.Horizontal, self)
+        splitter.setChildrenCollapsible(False)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        root.addWidget(splitter, 1)
+
+        # Left Dock: Tab 0 = Channel EPG List (default), Tab 1 = Official Pilot & Directory Cards + M3U Import
+        self._directory = QWidget(splitter)
+        self._directory.setMinimumWidth(320)
+        self._directory.setMaximumWidth(450)
+        left_lay = QVBoxLayout(self._directory)
+        left_lay.setContentsMargins(0, 0, 8, 0)
+        left_lay.setSpacing(8)
+
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(6)
+        self._epg_tab_btn = self._button("频道列表", primary=True, parent=self._directory)
+        self._epg_tab_btn.setFixedHeight(30)
+        self._epg_tab_btn.setIconSize(QSize(14, 14))
+        self._epg_tab_btn.clicked.connect(lambda: self._switch_side_tab(0))
+        self._dir_tab_btn = self._button("来源与官方台", parent=self._directory)
+        self._dir_tab_btn.setFixedHeight(30)
+        self._dir_tab_btn.setIconSize(QSize(14, 14))
+        self._dir_tab_btn.clicked.connect(lambda: self._switch_side_tab(1))
+        tab_row.addWidget(self._epg_tab_btn, 1)
+        tab_row.addWidget(self._dir_tab_btn, 1)
+        left_lay.addLayout(tab_row)
+
+        self._side_stack = QStackedWidget(self._directory)
+        left_lay.addWidget(self._side_stack, 1)
+
+        # -- Left Tab 0: Full-height EPG Channel List --
+        epg_page = QWidget(self._side_stack)
+        epg_lay = QVBoxLayout(epg_page)
+        epg_lay.setContentsMargins(0, 0, 0, 0)
+        epg_lay.setSpacing(6)
+
+        region_row = QHBoxLayout()
+        region_row.setContentsMargins(0, 0, 0, 0)
+        region_row.setSpacing(6)
+        self._source_region_lbl = QLabel("地区源", epg_page)
+        self._source_region_lbl.setProperty("role", "muted")
+        region_row.addWidget(self._source_region_lbl, 0)
+        self.source_region_combo = QComboBox(epg_page)
+        self.source_region_combo.setMinimumHeight(30)
+        self.source_region_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self._populate_source_region_combo()
+        self.source_region_combo.currentIndexChanged.connect(self._on_source_region_changed)
+        region_row.addWidget(self.source_region_combo, 1)
+        epg_lay.addLayout(region_row)
+
+        search_row = QHBoxLayout()
+        search_row.setSpacing(6)
+        self.search_edit = QLineEdit(epg_page)
+        self.search_edit.setAccessibleName("搜索频道")
+        self.search_edit.setAccessibleDescription("按频道名、地区、语言或分类搜索")
+        self._search_icon = self.search_edit.addAction(_theme_icon("search"), QLineEdit.LeadingPosition)
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self._apply_filters)
+        self.search_edit.returnPressed.connect(self.search_all_catalogs)
+        search_row.addWidget(self.search_edit, 1)
+        self.global_search_btn = self._button("搜全库", parent=epg_page)
+        self.global_search_btn.setFixedHeight(30)
+        self.global_search_btn.clicked.connect(self.search_all_catalogs)
+        search_row.addWidget(self.global_search_btn)
+        epg_lay.addLayout(search_row)
+
+        self._filter_row = QHBoxLayout()
+        self._filter_row.setSpacing(6)
+        self.country_combo = QComboBox(epg_page)
+        self.country_combo.setMinimumWidth(84)
+        self.country_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.country_combo.currentIndexChanged.connect(self._apply_filters)
+        self._filter_row.addWidget(self.country_combo, 1)
+        self.category_combo = _CategoryComboBox(epg_page)
+        self.category_combo.setMinimumWidth(84)
+        self.category_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.category_combo.currentIndexChanged.connect(self._apply_filters)
+        self._filter_row.addWidget(self.category_combo, 1)
+        self.availability_combo = QComboBox(epg_page)
+        self.availability_combo.setMinimumWidth(92)
+        self.availability_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        for text, value in (
+            ("全部状态", "all"),
+            ("仅看可用", "available"),
+            ("未检测", "unknown"),
+            ("不可用", "unavailable"),
+            ("我的收藏", "favorite"),
+        ):
+            self.availability_combo.addItem(text, value)
+        self.availability_combo.setCurrentIndex(self.availability_combo.findData("all"))
+        self.availability_combo.currentIndexChanged.connect(self._on_availability_changed)
+        self._filter_row.addWidget(self.availability_combo, 1)
+        epg_lay.addLayout(self._filter_row)
+
+        self._channel_model = _LazyChannelListModel(self)
+        self.channel_list = VirtualChannelListView(epg_page, shared_model=self._channel_model)
+        self.channel_list.setMinimumHeight(240)
+        self.channel_list.itemClicked.connect(self._play_list_item)
+        self.channel_list.itemDoubleClicked.connect(self._play_list_item)
+        self.channel_list.favorite_toggled.connect(self._toggle_row_favorite)
+        self.channel_list.channel_hovered.connect(self._on_channel_hovered)
+        self.channel_list.channel_focused.connect(self._on_channel_focused)
+        self.channel_list.verticalScrollBar().valueChanged.connect(self._schedule_viewport_probe)
+        self.channel_list.installEventFilter(self)
+        epg_lay.addWidget(self.channel_list, 1)
+
+        self._policy_panel = QFrame(epg_page)
+        self._policy_panel.setObjectName("studioLivePolicyPanel")
+        policy_grid = QGridLayout(self._policy_panel)
+        policy_grid.setContentsMargins(8, 6, 8, 6)
+        policy_grid.setHorizontalSpacing(10)
+        policy_grid.setVerticalSpacing(4)
+        self.auto_failover_check = QCheckBox("自动换台", self._policy_panel)
+        self.auto_failover_check.setToolTip("失败时换源或换台，最多试4路")
+        self.auto_failover_check.setChecked(True)
+        policy_grid.addWidget(self.auto_failover_check, 0, 0)
+        self.hide_dead_check = QCheckBox("隐藏失效", self._policy_panel)
+        self.hide_dead_check.setToolTip("隐藏不可用、受限或需登录的频道")
+        self.hide_dead_check.toggled.connect(self._on_hide_dead_toggled)
+        policy_grid.addWidget(self.hide_dead_check, 0, 1)
+        self.live_proxy_check = QCheckBox("直播代理", self._policy_panel)
+        self.live_proxy_check.setToolTip("直播与探活走代理，仅限公网")
+        self.live_proxy_check.toggled.connect(self._on_live_proxy_toggled)
+        policy_grid.addWidget(self.live_proxy_check, 1, 0)
+        self.audio_only_check = QCheckBox("仅音频", self._policy_panel)
+        self.audio_only_check.setToolTip("隐藏画面，继续播放声音")
+        self.audio_only_check.toggled.connect(self._on_audio_only_toggled)
+        policy_grid.addWidget(self.audio_only_check, 1, 1)
+        self._policy_panel.hide()
+        epg_lay.addWidget(self._policy_panel)
+
+        play_row = QHBoxLayout()
+        play_row.setSpacing(6)
+        self._policy_toggle_btn = self._button("播放策略", parent=epg_page)
+        self._policy_toggle_btn.setProperty("pill", True)
+        self._policy_toggle_btn.setCheckable(True)
+        self._policy_toggle_btn.setFixedHeight(30)
+        self._policy_toggle_btn.setIconSize(QSize(13, 13))
+        self._policy_toggle_btn.setToolTip("展开或收起播放策略")
+        self._policy_toggle_btn.toggled.connect(self._toggle_policy_panel)
+        play_row.addWidget(self._policy_toggle_btn)
+        play_row.addStretch(1)
+        self.play_btn = self._button("播放", primary=True, parent=epg_page)
+        self.play_btn.setFixedHeight(30)
+        self.play_btn.clicked.connect(self.play_selected)
+        play_row.addWidget(self.play_btn)
+        self.stop_btn = self._button("停止", parent=epg_page)
+        self.stop_btn.setFixedHeight(30)
+        self.stop_btn.clicked.connect(self.stop_playback)
+        play_row.addWidget(self.stop_btn)
+        epg_lay.addLayout(play_row)
+        self._side_stack.addWidget(epg_page)
+
+        # -- Left Tab 1: M3U Import + Official Pilot + Global Directory Cards --
+        dir_page = QWidget(self._side_stack)
+        dir_lay = QVBoxLayout(dir_page)
+        dir_lay.setContentsMargins(0, 0, 0, 0)
+        dir_lay.setSpacing(8)
+
+        self.import_name_edit = QLineEdit(dir_page)
+        self.import_name_edit.setPlaceholderText("订阅名称（可选）")
+        self.import_name_edit.setClearButtonEnabled(True)
+        dir_lay.addWidget(self.import_name_edit)
+        self.import_edit = QLineEdit(dir_page)
+        self.import_edit.setAccessibleName("粘贴公开播放列表地址")
+        self.import_edit.setAccessibleDescription("支持 M3U、M3U8 和 TVBox TXT 地址")
+        self.import_edit.setToolTip("粘贴公开播放列表地址")
+        self._paste_icon = self.import_edit.addAction(_theme_icon("paste"), QLineEdit.LeadingPosition)
+        self.import_edit.setClearButtonEnabled(True)
+        self.import_edit.returnPressed.connect(self.import_playlist)
+        dir_lay.addWidget(self.import_edit)
+        import_btn_row = QHBoxLayout()
+        import_btn_row.setSpacing(6)
+        self.import_btn = self._button("保存订阅源", primary=True, parent=dir_page)
+        self.import_btn.clicked.connect(self.import_playlist)
+        import_btn_row.addWidget(self.import_btn, 1)
+        self.import_local_btn = self._button("导入本地源", parent=dir_page)
+        self.import_local_btn.setToolTip("支持M3U/M3U8/TXT，可拖入")
+        self.import_local_btn.setAccessibleDescription("支持本地 M3U、M3U8 及 TVBox TXT（#genre#）；可拖入页面导入")
+        self.import_local_btn.clicked.connect(self.choose_local_playlist)
+        import_btn_row.addWidget(self.import_local_btn)
+        dir_lay.addLayout(import_btn_row)
+
+        scroll = QScrollArea(dir_page)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll_content = QWidget(scroll)
+        scroll_layout = QVBoxLayout(scroll_content)
+        scroll_layout.setContentsMargins(0, 0, 4, 0)
+        scroll_layout.setSpacing(8)
+        scroll.setWidget(scroll_content)
+        dir_lay.addWidget(scroll, 1)
+
+        self._custom_sources_header = self._section_title("已保存的订阅源", scroll_content)
+        scroll_layout.addWidget(self._custom_sources_header)
+        self._custom_sources_wrap = QWidget(scroll_content)
+        self._custom_sources_lay = QVBoxLayout(self._custom_sources_wrap)
+        self._custom_sources_lay.setContentsMargins(0, 0, 0, 0)
+        self._custom_sources_lay.setSpacing(6)
+        scroll_layout.addWidget(self._custom_sources_wrap)
+        self._refresh_custom_sources_ui()
+
+        scroll_layout.addWidget(self._section_title("日本官方直播", scroll_content))
+        self._official_cards: dict[str, QFrame] = {}
+        for channel in JAPAN_OFFICIAL_CHANNELS:
+            card = self._official_card(channel, scroll_content)
+            self._official_cards[channel.key] = card
+            scroll_layout.addWidget(card)
+
+        scroll_layout.addWidget(self._section_title("澳门官方直播", scroll_content))
+        self._macau_official_cards: dict[str, QFrame] = {}
+        for channel in MACAU_OFFICIAL_CHANNELS:
+            card = self._official_card(channel, scroll_content)
+            self._macau_official_cards[channel.key] = card
+            scroll_layout.addWidget(card)
+
+        scroll_layout.addWidget(self._section_title("全球公开源目录", scroll_content))
+        self._source_cards: dict[str, QFrame] = {}
+        for source in GLOBAL_PUBLIC_SOURCES:
+            card = self._source_card(source, scroll_content)
+            self._source_cards[source.key] = card
+            scroll_layout.addWidget(card)
+        scroll_layout.addStretch(1)
+        self._side_stack.addWidget(dir_page)
+
+        # ---- Right Theater Stage (Video Player dominates viewport) ----
+        player_panel = QWidget(splitter)
+        player_panel.setMinimumWidth(460)
+        player_layout = QVBoxLayout(player_panel)
+        player_layout.setContentsMargins(0, 0, 0, 0)
+        player_layout.setSpacing(8)
+
+        self.stage = QStackedWidget(player_panel)
+        self.stage.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.stage.setMinimumHeight(260)
+        self.placeholder = QLabel("选择左侧频道播放", self.stage)
+        self.placeholder.setAlignment(Qt.AlignCenter)
+        self.placeholder.setProperty("role", "muted")
+        self.stage.addWidget(self.placeholder)
+
+        # Audio-only companion surface (hides video while keeping audio playing)
+        self._audio_only_card = QFrame(self.stage)
+        self._audio_only_card.setObjectName("studioLiveAudioOnlyCard")
+        ao_lay = QVBoxLayout(self._audio_only_card)
+        ao_lay.setContentsMargins(24, 24, 24, 24)
+        ao_lay.setSpacing(8)
+        ao_lay.addStretch(1)
+        self._audio_only_badge = QLabel("仅音频", self._audio_only_card)
+        self._audio_only_badge.setAlignment(Qt.AlignCenter)
+        self._audio_only_badge.setProperty("role", "eyebrow")
+        ao_lay.addWidget(self._audio_only_badge)
+        self._audio_only_title = QLabel("正在收听", self._audio_only_card)
+        self._audio_only_title.setAlignment(Qt.AlignCenter)
+        self._audio_only_title.setProperty("role", "strong")
+        ao_lay.addWidget(self._audio_only_title)
+        self._audio_only_sub = QLabel(self._audio_only_card)
+        self._audio_only_sub.hide()
+        self._audio_only_sub.setAlignment(Qt.AlignCenter)
+        self._audio_only_sub.setWordWrap(True)
+        self._audio_only_sub.setProperty("role", "muted")
+        ao_lay.addWidget(self._audio_only_sub)
+        ao_lay.addStretch(1)
+        self.stage.addWidget(self._audio_only_card)
+        player_layout.addWidget(self.stage, 1)
+
+        # TV numeric keypad floating OSD badge ("008")
+        self._keypad_osd = QLabel(self.stage)
+        self._keypad_osd.setObjectName("studioLiveKeypadOsd")
+        self._keypad_osd.setFont(mono_font(22.0))
+        self._keypad_osd.setAlignment(Qt.AlignCenter)
+        self._keypad_osd.setStyleSheet(
+            "#studioLiveKeypadOsd { background: rgba(9, 9, 11, 224); color: #F4F4F6; "
+            "border: 1px solid rgba(244, 244, 246, 0.45); border-radius: 10px; "
+            "padding: 6px 16px; font-weight: 700; }"
+        )
+        self._keypad_osd.hide()
+
+        # Fullscreen translucent OSD channel drawer (slides over stage without leaving fullscreen!)
+        self._fs_drawer = QFrame(self.stage)
+        self._fs_drawer.setObjectName("studioLiveFsDrawer")
+        self._fs_drawer.setStyleSheet(
+            "#studioLiveFsDrawer { background: rgba(10, 10, 12, 232); "
+            "border-right: 1px solid rgba(255, 255, 255, 0.14); }"
+        )
+        fsd_lay = QVBoxLayout(self._fs_drawer)
+        fsd_lay.setContentsMargins(10, 10, 10, 10)
+        fsd_lay.setSpacing(6)
+        fsd_hdr = QHBoxLayout()
+        fsd_title = QLabel("频道列表", self._fs_drawer)
+        fsd_title.setProperty("role", "strong")
+        fsd_title.setStyleSheet("color: #ffffff;")
+        fsd_hdr.addWidget(fsd_title, 1)
+        self._fs_close_btn = self._button("", parent=self._fs_drawer)
+        self._fs_close_btn.setFixedSize(26, 24)
+        self._fs_close_btn.setIcon(_theme_icon("x", "text", 13, fallback="x"))
+        self._fs_close_btn.setIconSize(QSize(13, 13))
+        self._fs_close_btn.setStyleSheet("padding: 0px;")
+        self._fs_close_btn.setAccessibleName("关闭频道列表")
+        self._fs_close_btn.setToolTip("关闭频道列表")
+        self._fs_close_btn.clicked.connect(self._fs_drawer.hide)
+        fsd_hdr.addWidget(self._fs_close_btn)
+        fsd_lay.addLayout(fsd_hdr)
+        self._fs_search_edit = QLineEdit(self._fs_drawer)
+        self._fs_search_edit.setAccessibleName("筛选频道")
+        self._fs_search_icon = self._fs_search_edit.addAction(_theme_icon("search"), QLineEdit.LeadingPosition)
+        self._fs_search_edit.textChanged.connect(self.search_edit.setText)
+        fsd_lay.addWidget(self._fs_search_edit)
+        self._fs_channel_list = VirtualChannelListView(
+            self._fs_drawer, shared_model=self.channel_list.channel_model
+        )
+        self._fs_channel_list.itemClicked.connect(self._play_list_item)
+        self._fs_channel_list.favorite_toggled.connect(self._toggle_row_favorite)
+        self._fs_channel_list.channel_hovered.connect(self._on_channel_hovered)
+        fsd_lay.addWidget(self._fs_channel_list, 1)
+        self._fs_drawer.hide()
+
+        # Compact broadcast info & quick actions bar underneath the player
+        self.stage_panel = QFrame(player_panel)
+        self.stage_panel.setObjectName("studioSurfaceCard")
+        panel_layout = QVBoxLayout(self.stage_panel)
+        panel_layout.setContentsMargins(12, 8, 12, 8)
+        panel_layout.setSpacing(5)
+
+        head_row = QHBoxLayout()
+        head_row.setSpacing(8)
+        self.stop_back_btn = self._button("‹ 停止返回", parent=self.stage_panel)
+        self.stop_back_btn.setObjectName("liveStopBackBtn")
+        self.stop_back_btn.setFixedHeight(26)
+        self.stop_back_btn.setToolTip("停止直播并返回")
+        self.stop_back_btn.clicked.connect(self.stop_playback)
+        self.stop_back_btn.hide()
+        head_row.addWidget(self.stop_back_btn)
+        self.stage_title = QLabel(self.stage_panel)
+        self.stage_title.setProperty("role", "strong")
+        head_row.addWidget(self.stage_title)
+        head_row.addStretch(1)
+        self.status_lbl = QLabel(self.stage_panel)
+        self.status_lbl.setProperty("role", "muted")
+        self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.status_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        head_row.addWidget(self.status_lbl, 2)
+        panel_layout.addLayout(head_row)
+
+        self.stage_detail = QLabel(self.stage_panel)
+        self.stage_detail.setWordWrap(True)
+        self.stage_detail.setProperty("role", "muted")
+        panel_layout.addWidget(self.stage_detail)
+
+        # Flat tonal EPG section separated by 1px hairline divider (zero nested borders)
+        self.epg_panel = QFrame(self.stage_panel)
+        self.epg_panel.setObjectName("studioLiveEpgPanel")
+        epg_panel_lay = QVBoxLayout(self.epg_panel)
+        epg_panel_lay.setContentsMargins(0, 6, 0, 2)
+        epg_panel_lay.setSpacing(4)
+        self.epg_now_lbl = QLabel(f"正在播出 · {NO_EPG_TEXT}", self.epg_panel)
+        self.epg_now_lbl.setProperty("role", "strong")
+        epg_panel_lay.addWidget(self.epg_now_lbl)
+        self.epg_progress_bar = _EpgProgressBar(self.epg_panel)
+        epg_panel_lay.addWidget(self.epg_progress_bar)
+        epg_next_row = QHBoxLayout()
+        epg_next_row.setContentsMargins(0, 0, 0, 0)
+        epg_next_row.setSpacing(8)
+        self.epg_next_lbl = QLabel("接下来 · 暂无后续节目", self.epg_panel)
+        self.epg_next_lbl.setProperty("role", "muted")
+        epg_next_row.addWidget(self.epg_next_lbl, 1)
+        self.epg_remind_btn = self._button("预约提醒 / 录制", parent=self.epg_panel)
+        self.epg_remind_btn.setProperty("pill", True)
+        self.epg_remind_btn.setFixedHeight(24)
+        self.epg_remind_btn.setToolTip("提醒或录制下一档节目")
+        self.epg_remind_btn.clicked.connect(self._on_epg_remind_clicked)
+        epg_next_row.addWidget(self.epg_remind_btn, 0)
+        epg_panel_lay.addLayout(epg_next_row)
+        panel_layout.addWidget(self.epg_panel)
+
+        # Flat tonal 4-metric channel detail strip separated by 1px hairline divider
+        self.channel_detail_card = QFrame(self.stage_panel)
+        self.channel_detail_card.setObjectName("studioLiveDetailCard")
+        detail_lay = QHBoxLayout(self.channel_detail_card)
+        detail_lay.setContentsMargins(0, 5, 0, 2)
+        detail_lay.setSpacing(12)
+        metric_font = mono_font(8.5)
+        self.detail_res_lbl = QLabel("分辨率：--", self.channel_detail_card)
+        self.detail_bitrate_lbl = QLabel("码率：--", self.channel_detail_card)
+        self.detail_latency_lbl = QLabel("延迟：--", self.channel_detail_card)
+        self.detail_route_lbl = QLabel("线路：--", self.channel_detail_card)
+        for lbl in (
+            self.detail_res_lbl,
+            self.detail_bitrate_lbl,
+            self.detail_latency_lbl,
+            self.detail_route_lbl,
+        ):
+            lbl.setFont(metric_font)
+            lbl.setProperty("role", "muted")
+            detail_lay.addWidget(lbl)
+        detail_lay.addStretch(1)
+        panel_layout.addWidget(self.channel_detail_card)
+
+        self.stage_actions = QHBoxLayout()
+        self.stage_actions.setSpacing(6)
+        self.first_available_btn = self._button("播放首个可用", primary=True, parent=self.stage_panel)
+        self.first_available_btn.setFixedHeight(28)
+        self.first_available_btn.clicked.connect(self.play_first_available)
+        self.reprobe_btn = self._button("测速刷新", parent=self.stage_panel)
+        self.reprobe_btn.setProperty("pill", True)
+        self.reprobe_btn.setFixedHeight(28)
+        self.reprobe_btn.clicked.connect(self.reprobe_channels)
+        self.show_all_btn = self._button("显示全部", parent=self.stage_panel)
+        self.show_all_btn.setFixedHeight(28)
+        self.show_all_btn.clicked.connect(self.show_all_channels)
+        self.next_available_btn = self._button("换源或换台", primary=True, parent=self.stage_panel)
+        self.next_available_btn.setFixedHeight(28)
+        self.next_available_btn.clicked.connect(self.play_next_available)
+        self.retry_btn = self._button("重试", parent=self.stage_panel)
+        self.retry_btn.setProperty("pill", True)
+        self.retry_btn.setFixedHeight(28)
+        self.retry_btn.clicked.connect(self.retry_current)
+        self.favorite_btn = self._button("收藏频道", parent=self.stage_panel)
+        self.favorite_btn.setProperty("pill", True)
+        self.favorite_btn.setFixedHeight(28)
+        self.favorite_btn.clicked.connect(self.toggle_current_favorite)
+        self.diagnostic_btn = self._button("复制诊断", parent=self.stage_panel)
+        self.diagnostic_btn.setFixedHeight(28)
+        self.diagnostic_btn.clicked.connect(self.copy_diagnostics)
+        for button in (
+            self.first_available_btn, self.reprobe_btn, self.show_all_btn,
+            self.next_available_btn, self.retry_btn, self.favorite_btn,
+        ):
+            self.stage_actions.addWidget(button)
+        self.stage_actions.addStretch(1)
+        self.stage_actions.addWidget(self.diagnostic_btn)
+        panel_layout.addLayout(self.stage_actions)
+        player_layout.addWidget(self.stage_panel, 0)
+
+        self._splitter = splitter
+        splitter.setSizes((370, 820))
+        self._sync_region_chips(DEFAULT_LIVE_SOURCE_KEY)
+        prefs = load_live_prefs()
+        self.live_proxy_check.blockSignals(True)
+        self.live_proxy_check.setChecked(bool(prefs.get("use_live_proxy", False)))
+        self.live_proxy_check.blockSignals(False)
+        self.hide_dead_check.blockSignals(True)
+        self.hide_dead_check.setChecked(bool(prefs.get("hide_dead_channels", False)) if self._auto_probe else False)
+        self.hide_dead_check.blockSignals(False)
+        self.audio_only_check.blockSignals(True)
+        self.audio_only_check.setChecked(bool(prefs.get("audio_only_mode", False)) if self._auto_probe else False)
+        self.audio_only_check.blockSignals(False)
+        self._sync_live_proxy_ui()
+        studio_theme.theme_changed.connect(self._refresh_theme_icons)
+        self._refresh_theme_icons()
+        self._update_stage_panel()
+
+    @property
+    def _auto_switched(self) -> bool:
+        return self._auto_switch_hops > 0
+
+    @_auto_switched.setter
+    def _auto_switched(self, value: bool) -> None:
+        self._auto_switch_hops = 1 if value else 0
+
+    def _toggle_policy_panel(self, checked: bool) -> None:
+        if hasattr(self, "_policy_panel"):
+            self._policy_panel.setVisible(bool(checked) and not self._fullscreen)
+        if hasattr(self, "_policy_toggle_btn"):
+            role = "accent_fg" if checked else "muted"
+            self._policy_toggle_btn.setIcon(_theme_icon("sliders", role, 13, fallback="settings"))
+
+    def _apply_stage_theme_styles(self) -> None:
+        div = studio_theme.token("divider")
+        card2 = studio_theme.token("card2")
+        if hasattr(self, "epg_panel"):
+            self.epg_panel.setStyleSheet(
+                f"#studioLiveEpgPanel {{ background: transparent; border: none; "
+                f"border-top: 1px solid {div}; border-radius: 0px; }}"
+            )
+        if hasattr(self, "channel_detail_card"):
+            self.channel_detail_card.setStyleSheet(
+                f"#studioLiveDetailCard {{ background: transparent; border: none; "
+                f"border-top: 1px solid {div}; border-radius: 0px; }}"
+            )
+        if hasattr(self, "_policy_panel"):
+            self._policy_panel.setStyleSheet(
+                f"#studioLivePolicyPanel {{ background: {card2}; border: 1px solid {div}; border-radius: 8px; }}"
+            )
+
+    def _refresh_theme_icons(self, *_args) -> None:
+        if self._closed:
+            return
+        self._search_icon.setIcon(_theme_icon("search"))
+        self._fs_search_icon.setIcon(_theme_icon("search"))
+        self._paste_icon.setIcon(_theme_icon("paste"))
+        idx = self._side_stack.currentIndex() if hasattr(self, "_side_stack") else 0
+        if hasattr(self, "_epg_tab_btn"):
+            self._epg_tab_btn.setIcon(_theme_icon("tv", "accent_fg" if idx == 0 else "text", 14, fallback="list"))
+        if hasattr(self, "_dir_tab_btn"):
+            self._dir_tab_btn.setIcon(_theme_icon("layers", "accent_fg" if idx == 1 else "text", 14, fallback="globe"))
+        if hasattr(self, "_policy_toggle_btn"):
+            pol_role = "accent_fg" if self._policy_toggle_btn.isChecked() else "muted"
+            self._policy_toggle_btn.setIcon(_theme_icon("sliders", pol_role, 13, fallback="settings"))
+        if hasattr(self, "_fs_close_btn"):
+            self._fs_close_btn.setIcon(_theme_icon("x", "text", 13, fallback="x"))
+        feat_chip = self._region_chips.get("featured") if hasattr(self, "_region_chips") else None
+        if feat_chip is not None:
+            feat_chip.setIcon(_theme_icon("bolt", "accent", 14, fallback="globe"))
+        if getattr(self, "_sources_tab_chip", None) is not None:
+            self._sources_tab_chip.setIcon(_theme_icon("globe", "text", 14))
+        self._apply_stage_theme_styles()
+        if hasattr(self, "epg_progress_bar"):
+            self.epg_progress_bar.update()
+        for lv in (getattr(self, "channel_list", None), getattr(self, "_fs_channel_list", None)):
+            if lv is not None:
+                lv.viewport().update()
+
+    def _on_hide_dead_toggled(self, checked: bool) -> None:
+        try:
+            save_live_prefs({"hide_dead_channels": bool(checked)})
+        except Exception:
+            pass
+        self._apply_filters()
+
+    def _current_live_nav_mode(self) -> str:
+        if hasattr(self, "_side_stack") and self._side_stack.currentIndex() == 1:
+            return "live_sources"
+        if hasattr(self, "availability_combo") and self.availability_combo.currentData() == "favorite":
+            return "live_fav"
+        return "live_home"
+
+    def _emit_live_nav_mode(self) -> None:
+        if getattr(self, "_closed", False) or getattr(self, "_syncing_nav_mode", False):
+            return
+        self.live_nav_mode_changed.emit(self._current_live_nav_mode())
+
+    def _on_availability_changed(self, _index: int = -1) -> None:
+        self._apply_filters()
+        self._emit_live_nav_mode()
+
+    def _switch_side_tab(self, index: int) -> None:
+        idx = 1 if index else 0
+        self._side_stack.setCurrentIndex(idx)
+        self._epg_tab_btn.setProperty("tier", "primary" if idx == 0 else "ghost")
+        self._dir_tab_btn.setProperty("tier", "primary" if idx == 1 else "ghost")
+        if getattr(self, "_sources_tab_chip", None) is not None:
+            self._sources_tab_chip.setChecked(idx == 1)
+        for btn in (self._epg_tab_btn, self._dir_tab_btn):
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        self._refresh_theme_icons()
+        self._emit_live_nav_mode()
+
+    def _populate_source_region_combo(self) -> None:
+        by_key = {src.key: src for src in GLOBAL_PUBLIC_SOURCES}
+        ordered_keys: list[str] = [k for k in _SOURCE_REGION_ORDER if k in by_key]
+        for src in GLOBAL_PUBLIC_SOURCES:
+            if src.key not in ordered_keys:
+                ordered_keys.append(src.key)
+        self.source_region_combo.blockSignals(True)
+        self.source_region_combo.clear()
+        for key in ordered_keys:
+            src = by_key[key]
+            label = _SOURCE_REGION_LABELS.get(key, src.name)
+            self.source_region_combo.addItem(label, key)
+        idx = self.source_region_combo.findData(DEFAULT_LIVE_SOURCE_KEY)
+        self.source_region_combo.setCurrentIndex(max(0, idx))
+        self.source_region_combo.blockSignals(False)
+
+    @staticmethod
+    def _source_by_key(key: str) -> LiveSource | None:
+        return next((src for src in GLOBAL_PUBLIC_SOURCES if src.key == key), None)
+
+    def _on_source_region_changed(self, _index: int) -> None:
+        key = str(self.source_region_combo.currentData() or "").strip()
+        if not key:
+            return
+        src = self._source_by_key(key)
+        if src is not None:
+            self.load_source(src)
+
+    def _builtin_channels_for_source(self, source_key: str) -> tuple[LiveChannel, ...]:
+        if source_key == "featured":
+            return FEATURED_LIVE_CHANNELS
+        if source_key == "radio":
+            return RADIO_COMPANION_CHANNELS
+        regional_map = getattr(_live_catalog_mod, "REGIONAL_VERIFIED_CHANNELS", REGIONAL_VERIFIED_CHANNELS)
+        mainland = getattr(_live_catalog_mod, "MAINLAND_VERIFIED_CHANNELS", MAINLAND_VERIFIED_CHANNELS)
+        macau_official = getattr(_live_catalog_mod, "MACAU_OFFICIAL_CHANNELS", MACAU_OFFICIAL_CHANNELS)
+        merged: list[LiveChannel] = []
+        seen_urls: set[str] = set()
+
+        def _add_many(items) -> None:
+            for ch in items:
+                if ch.url and ch.url not in seen_urls:
+                    seen_urls.add(ch.url)
+                    merged.append(ch)
+
+        if source_key == "mo":
+            _add_many(macau_official)
+        if source_key == "cn":
+            _add_many(mainland)
+        _add_many(regional_map.get(source_key, ()))
+        if source_key == "sg":
+            _add_many(regional_map.get("my", ()))
+        src = self._source_by_key(source_key)
+        country_map = {
+            "tw": ("台湾",),
+            "hk": ("香港",),
+            "mo": ("澳门",),
+            "cn": ("中国大陆",),
+            "sg": ("新加坡",),
+            "jp": ("日本",),
+            "kr": ("韩国",),
+            "us": ("美国",),
+            "gb": ("英国",),
+            "news": ("国际",),
+        }
+        wanted = country_map.get(source_key) or ((src.default_country,) if src and src.default_country else ())
+        if wanted:
+            _add_many(ch for ch in FEATURED_LIVE_CHANNELS if ch.country in wanted)
+        if source_key == "jp":
+            _add_many(JAPAN_OFFICIAL_CHANNELS)
+        return tuple(merged)
+
+    def _sync_region_chips(self, active_key: str) -> None:
+        self._active_source_key = active_key
+        for key, chip in self._region_chips.items():
+            chip.setChecked(key == active_key)
+        if hasattr(self, "source_region_combo") and active_key:
+            idx = self.source_region_combo.findData(active_key)
+            if idx >= 0 and self.source_region_combo.currentIndex() != idx:
+                self.source_region_combo.blockSignals(True)
+                self.source_region_combo.setCurrentIndex(idx)
+                self.source_region_combo.blockSignals(False)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._auto_probe and not self._closed:
+            if not self._bg_health_timer.isActive():
+                self._bg_health_timer.start()
+            if not self._seed_loaded and not self._channels:
+                self._seed_loaded = True
+                prefs = load_live_prefs()
+                saved_key = str(prefs.get("last_source_key") or "").strip()
+                valid_keys = {s.key for s in GLOBAL_PUBLIC_SOURCES}
+                target_key = saved_key if saved_key in valid_keys else DEFAULT_LIVE_SOURCE_KEY
+                target_source = self._source_by_key(target_key)
+                self._sync_region_chips(target_key)
+                seed_channels = self._builtin_channels_for_source(target_key) or FEATURED_LIVE_CHANNELS
+                label = _SOURCE_REGION_LABELS.get(target_key, target_source.name if target_source else target_key)
+                self.set_channels(
+                    seed_channels,
+                    f"已载入「{label}」{len(seed_channels)} 个频道",
+                )
+                if (
+                    target_source is not None
+                    and target_key not in {"featured", "radio"}
+                    and not (os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("OG_LIVE_REMOTE_AUTO") != "1")
+                ):
+                    self._start_source_merge(target_source)
+
+    @staticmethod
+    def _button(text: str, *, primary: bool = False, parent=None) -> QPushButton:
+        button = QPushButton(text, parent)
+        button.setProperty("tier", "primary" if primary else "ghost")
+        button.setCursor(Qt.PointingHandCursor)
+        return button
+
+    def _section_title(self, text: str, parent) -> QLabel:
+        label = QLabel(text, parent)
+        label.setProperty("role", "eyebrow")
+        return label
+
+    def _card(self, parent) -> QFrame:
+        card = QFrame(parent)
+        card.setObjectName("studioSurfaceCard")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(4)
+        return card
+
+    def _official_card(self, channel: LiveChannel, parent) -> QFrame:
+        card = self._card(parent)
+        layout = card.layout()
+        title = QLabel(channel.name, card)
+        title.setProperty("role", "strong")
+        layout.addWidget(title)
+        availability = {
+            "global": "官方支持海外观看",
+            "japan_only": "日本国内 · 需符合官方条件",
+            "region_restricted": "存在地区限制",
+        }.get(channel.availability, channel.availability)
+        meta = QLabel(f"{availability} · {channel.category}", card)
+        meta.setWordWrap(True)
+        meta.setProperty("role", "muted")
+        layout.addWidget(meta)
+        notes = QLabel(channel.notes, card)
+        notes.setWordWrap(True)
+        notes.setProperty("role", "subtle")
+        layout.addWidget(notes)
+        open_btn = self._button("打开官方页面", parent=card)
+        open_btn.clicked.connect(lambda _checked=False, item=channel: self.open_official(item))
+        layout.addWidget(open_btn)
+        return card
+
+    def _source_card(self, source: LiveSource, parent) -> QFrame:
+        card = self._card(parent)
+        layout = card.layout()
+        title = QLabel(f"{source.name} · {source.region}", card)
+        title.setProperty("role", "strong")
+        layout.addWidget(title)
+        description = QLabel(source.description, card)
+        description.setWordWrap(True)
+        description.setProperty("role", "muted")
+        layout.addWidget(description)
+        load_btn = self._button("加载频道", primary=True, parent=card)
+        load_btn.clicked.connect(lambda _checked=False, item=source: self.load_source(item))
+        layout.addWidget(load_btn)
+        return card
+
+    def _set_status(self, text: str) -> None:
+        text = self._safe_text(text)
+        self.status_lbl.setText(text)
+        self.status_lbl.setToolTip(text)
+        self.status_changed.emit(text)
+
+    @staticmethod
+    def _safe_text(value, limit=300) -> str:
+        text = " ".join(str(value or "").split())
+        text = re.sub(r"https?://\S+", "[链接已隐藏]", text, flags=re.IGNORECASE)
+        text = re.sub(r"(?i)\b(cookie|set-cookie|authorization)\s*[:=]\s*\S+", r"\1=[已隐藏]", text)
+        return text[:limit]
+
+    @staticmethod
+    def _format_time(value) -> str:
+        try:
+            return datetime.fromtimestamp(float(value)).astimezone().strftime("%Y-%m-%d %H:%M:%S") if value else "未检测"
+        except (TypeError, ValueError, OverflowError, OSError):
+            return "未检测"
+
+    @staticmethod
+    def _now() -> float:
+        return time()
+
+    @property
+    def _workers(self) -> list[FnWorker]:
+        return [*self._load_workers, *self._probe_workers]
+
+    def _health(self, channel: LiveChannel):
+        return self.health_store.get(channel.key)
+
+    def _active_health(self, channel: LiveChannel | None):
+        if channel is None:
+            return None
+        record = self._health(channel)
+        if record is None or record.checked_at <= 0 or record.is_expired():
+            return None
+        return record
+
+    def _is_available(self, channel: LiveChannel) -> bool:
+        if channel.source_type == "official_web":
+            return True
+        record = self._health(channel)
+        return bool(record and record.is_candidate())
+
+    def _channel_status(self, channel: LiveChannel):
+        record = self._active_health(channel)
+        if record is None:
+            return LiveHealthStatus.UNKNOWN
+        return record.status
+
+    @staticmethod
+    def _status_label(status) -> str:
+        value = getattr(status, "value", status)
+        return {
+            "unknown": "未检测", "checking": "未检测", "reachable": "可尝试",
+            "verified": "可用", "unstable": "不稳定", "failed": "不可用",
+            "restricted": "受限", "auth_required": "需登录",
+        }.get(str(value), "未检测")
+
+    def _channel_tooltip(self, channel: LiveChannel) -> str:
+        if channel.source_type == "official_web":
+            return f"{channel.name}\n来源：{channel.provider}\n打开官方网页"
+        record = self._active_health(channel)
+        if record is None:
+            return "\n".join(filter(None, (channel.name, f"来源：{channel.provider}", "状态：未检测", channel.notes)))
+        lines = [channel.name, f"来源：{channel.provider}", f"状态：{self._status_label(record.status)}"]
+        lines.append(f"最近检测：{self._format_time(record.checked_at)}")
+        if record.latency_ms and record.latency_ms > 0:
+            lines.append(f"延迟：{record.latency_ms} ms")
+        if record.resolution or record.codec:
+            lines.append(f"画面：{record.resolution or '未知'} {record.codec or ''}".strip())
+        if record.last_error:
+            lines.append(f"错误：{self._safe_text(record.last_error)}")
+        if record.bitrate:
+            lines.append(f"码率：{record.bitrate}")
+        if record.verified_at:
+            lines.append(f"最近验证：{self._format_time(record.verified_at)}")
+        return "\n".join(lines)
+
+    def load_source(self, source: LiveSource) -> None:
+        self._seed_loaded = True
+        self._sync_region_chips(source.key)
+        self._switch_side_tab(0)
+        if self._auto_probe and source.key:
+            try:
+                save_live_prefs({"last_source_key": str(source.key)})
+            except Exception:
+                pass
+        if source.key == "featured" and load_m3u is _DEFAULT_LOAD_M3U:
+            self._cancel_load()
+            self._cancel_probe()
+            self.set_channels(
+                FEATURED_LIVE_CHANNELS,
+                f"「{source.name}」已载入 {len(FEATURED_LIVE_CHANNELS)} 个直连频道",
+            )
+            return
+        if source.key == "radio" and load_m3u is _DEFAULT_LOAD_M3U:
+            self._cancel_load()
+            self._cancel_probe()
+            self.set_channels(
+                RADIO_COMPANION_CHANNELS,
+                f"「{source.name}」已载入 {len(RADIO_COMPANION_CHANNELS)} 个电台频道",
+            )
+            return
+        self._start_source_load(source)
+
+    def _refresh_custom_sources_ui(self) -> None:
+        if not hasattr(self, "_custom_sources_lay"):
+            return
+        while self._custom_sources_lay.count():
+            it = self._custom_sources_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        items = self.custom_source_store.list_sources()
+        self._custom_sources_header.setVisible(bool(items))
+        self._custom_sources_wrap.setVisible(bool(items))
+        for item in items:
+            card = self._card(self._custom_sources_wrap)
+            cl = card.layout()
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            lbl = QLabel(item.name, card)
+            lbl.setProperty("role", "strong")
+            row.addWidget(lbl, 1)
+            load_b = self._button("加载", primary=True, parent=card)
+            load_b.setFixedHeight(26)
+            load_b.clicked.connect(lambda _c=False, src=item.to_live_source(): self.load_source(src))
+            row.addWidget(load_b)
+            del_b = self._button("删除", parent=card)
+            del_b.setFixedHeight(26)
+            del_b.clicked.connect(lambda _c=False, k=item.key: self._remove_custom_source(k))
+            row.addWidget(del_b)
+            cl.addLayout(row)
+            self._custom_sources_lay.addWidget(card)
+
+    def _remove_custom_source(self, key: str) -> None:
+        if self.custom_source_store.remove_source(key):
+            self._refresh_custom_sources_ui()
+            self._set_status("已删除订阅源")
+
+    def show_home_view(self) -> None:
+        self._syncing_nav_mode = True
+        try:
+            self._switch_side_tab(0)
+            if self.availability_combo.currentData() == "favorite":
+                self.availability_combo.setCurrentIndex(0)
+        finally:
+            self._syncing_nav_mode = False
+        self._emit_live_nav_mode()
+
+    def show_favorites_view(self) -> None:
+        self._syncing_nav_mode = True
+        try:
+            self._switch_side_tab(0)
+            idx = self.availability_combo.findData("favorite")
+            if idx >= 0:
+                self.availability_combo.setCurrentIndex(idx)
+        finally:
+            self._syncing_nav_mode = False
+        self._emit_live_nav_mode()
+
+    def show_sources_view(self) -> None:
+        self._syncing_nav_mode = True
+        try:
+            self._switch_side_tab(1)
+        finally:
+            self._syncing_nav_mode = False
+        self._emit_live_nav_mode()
+
+    def search_all_catalogs(self) -> None:
+        kw = self.search_edit.text().strip().casefold()
+        if not kw:
+            return
+        pool: list[LiveChannel] = []
+        seen: set[str] = set()
+
+        def _append_channels(items) -> None:
+            for ch in items:
+                if isinstance(ch, LiveChannel) and ch.url and ch.url not in seen:
+                    seen.add(ch.url)
+                    pool.append(ch)
+
+        _append_channels(self._channels)
+        _append_channels(FEATURED_LIVE_CHANNELS)
+        _append_channels(getattr(_live_catalog_mod, "MAINLAND_VERIFIED_CHANNELS", MAINLAND_VERIFIED_CHANNELS))
+        regional_map = getattr(_live_catalog_mod, "REGIONAL_VERIFIED_CHANNELS", REGIONAL_VERIFIED_CHANNELS)
+        for region_channels in regional_map.values():
+            _append_channels(region_channels)
+        _append_channels(JAPAN_OFFICIAL_CHANNELS)
+        _append_channels(getattr(_live_catalog_mod, "MACAU_OFFICIAL_CHANNELS", MACAU_OFFICIAL_CHANNELS))
+        _append_channels(RADIO_COMPANION_CHANNELS)
+
+        custom_loader = getattr(self.custom_source_store, "load", None)
+        if callable(custom_loader):
+            try:
+                loaded_custom = custom_loader()
+                if isinstance(loaded_custom, (list, tuple)):
+                    _append_channels(loaded_custom)
+            except Exception:
+                pass
+        elif hasattr(self.custom_source_store, "list_sources"):
+            try:
+                _append_channels(self.custom_source_store.list_sources())
+            except Exception:
+                pass
+
+        matched = [
+            ch for ch in pool
+            if kw in " ".join((
+                ch.name,
+                ch.country,
+                ch.language,
+                ch.category,
+                _normalize_category(ch.category, ch.name),
+                ch.provider,
+                ch.notes,
+            )).casefold()
+        ]
+        if matched:
+            self._channels = pool
+            self._repopulate_filter_combos(pool, reset_selection=True)
+            self._apply_filters()
+            self._set_status(f"全库搜索「{kw}」命中 {len(self._visible_channels)} 个频道")
+        else:
+            self._set_status(f"未在全库频道中找到「{kw}」，可切换地区源或导入自定义 M3U。")
+
+    def import_playlist(self) -> None:
+        self._seed_loaded = True
+        self._sync_region_chips("")
+        self._switch_side_tab(0)
+        url = self.import_edit.text().strip()
+        name = self.import_name_edit.text().strip() if hasattr(self, "import_name_edit") else ""
+        self._start_load(url, name or "自定义 M3U", save_custom=True)
+
+    def choose_local_playlist(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入本地直播源 (.m3u / .m3u8 / .txt)",
+            "",
+            "直播源文件 (*.m3u *.m3u8 *.txt);;所有文件 (*.*)",
+        )
+        if file_path:
+            self.import_local_file(file_path)
+
+    def import_local_file(self, file_path: str | Path) -> int:
+        path = Path(file_path)
+        self._seed_loaded = True
+        self._sync_region_chips("")
+        self._switch_side_tab(0)
+        name = self.import_name_edit.text().strip() if hasattr(self, "import_name_edit") else ""
+        provider = name or path.stem or "本地直播源"
+        try:
+            channels = load_local_playlist(path, provider=provider)
+        except (LiveCatalogError, OSError) as exc:
+            self._set_status(f"本地源导入失败：{exc}")
+            return 0
+        self._cancel_load()
+        self._cancel_probe()
+        self.set_channels(channels, f"已从本地文件「{path.name}」导入 {len(channels)} 个公开频道")
+        return len(channels)
+
+    @staticmethod
+    def _extract_local_playlist_path(mime_data) -> str:
+        if mime_data is None or not mime_data.hasUrls():
+            return ""
+        for url in mime_data.urls():
+            if not url.isLocalFile():
+                continue
+            local = url.toLocalFile()
+            if local and os.path.splitext(local)[1].lower() in {".m3u", ".m3u8", ".txt"}:
+                return local
+        return ""
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self._extract_local_playlist_path(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        local = self._extract_local_playlist_path(event.mimeData())
+        if local:
+            event.acceptProposedAction()
+            self.import_local_file(local)
+            return
+        super().dropEvent(event)
+
+    def _cancel_load(self) -> None:
+        self._load_generation += 1
+        for worker in list(self._load_workers):
+            disconnect_all(worker.done)
+            worker.cancel()
+            release(worker)
+        self._load_workers.clear()
+        self.play_btn.setEnabled(True)
+
+    def _cancel_probe(self) -> None:
+        self._probe_generation += 1
+        self._probe_total = 0
+        self._probe_progress = [0]
+        with self._probe_pending_lock:
+            self._probe_pending.clear()
+        self._probe_flushed_keys.clear()
+        self._probe_timer.stop()
+        for worker in list(self._probe_workers):
+            disconnect_all(worker.done)
+            worker.cancel()
+            release(worker)
+        self._probe_workers.clear()
+
+    def _start_source_load(self, source: LiveSource) -> None:
+        self._cancel_load()
+        generation = self._load_generation
+        self._cancel_probe()
+        self._set_status(f"正在加载「{source.name}」频道目录…")
+        self.play_btn.setEnabled(False)
+        if load_m3u is not _DEFAULT_LOAD_M3U:
+            def fn(stop):
+                return load_m3u(
+                    source.playlist_url, provider=source.name, default_country=source.default_country, cancel=stop
+                )
+        else:
+            def fn(stop):
+                return load_source_channels(source, cancel=stop)
+        worker = FnWorker(fn, abandon=True)
+        self._load_workers.append(worker)
+
+        def done(channels, error, current=worker):
+            if current in self._load_workers:
+                self._load_workers.remove(current)
+            release(current)
+            if generation != self._load_generation or self._closed:
+                return
+            self.play_btn.setEnabled(True)
+            if error or channels is None:
+                self._set_status(f"目录加载失败：{error or '未知错误'}")
+                return
+            self._in_source_load_callback = True
+            try:
+                self.set_channels(channels, f"「{source.name}」已加载 {len(channels)} 个频道")
+            finally:
+                self._in_source_load_callback = False
+
+        worker.done.connect(done, Qt.QueuedConnection)
+        worker.start()
+
+    def _start_source_merge(self, source: LiveSource) -> None:
+        """Asynchronously merge the full remote catalog into already-rendered built-in channels."""
+        self._cancel_load()
+        generation = self._load_generation
+        if load_m3u is not _DEFAULT_LOAD_M3U:
+            def fn(stop):
+                return load_m3u(
+                    source.playlist_url, provider=source.name, default_country=source.default_country, cancel=stop
+                )
+        else:
+            def fn(stop):
+                return load_source_channels(source, cancel=stop)
+        worker = FnWorker(fn, abandon=True)
+        self._load_workers.append(worker)
+
+        def done(channels, error, current=worker):
+            if current in self._load_workers:
+                self._load_workers.remove(current)
+            release(current)
+            if generation != self._load_generation or self._closed or error or not channels:
+                return
+            merged = list(self._channels)
+            seen = {ch.url for ch in merged}
+            added = 0
+            for ch in channels:
+                if ch.url and ch.url not in seen:
+                    seen.add(ch.url)
+                    merged.append(ch)
+                    added += 1
+            if added <= 0:
+                return
+            label = _SOURCE_REGION_LABELS.get(source.key, source.name)
+            self._in_source_load_callback = True
+            try:
+                self.set_channels(merged, f"「{label}」已合并 {len(merged)} 个频道")
+            finally:
+                self._in_source_load_callback = False
+
+        worker.done.connect(done, Qt.QueuedConnection)
+        worker.start()
+
+    def _start_load(self, url: str, name: str, default_country: str = "国际", *, save_custom: bool = False) -> None:
+        self._cancel_load()
+        generation = self._load_generation
+        self._cancel_probe()
+        self._set_status(f"正在加载「{name}」公开目录…")
+        self.play_btn.setEnabled(False)
+        worker = FnWorker(
+            lambda stop: load_m3u(url, provider=name, default_country=default_country, cancel=stop),
+            abandon=True,
+        )
+        self._load_workers.append(worker)
+
+        def done(channels, error, current=worker):
+            if current in self._load_workers:
+                self._load_workers.remove(current)
+            release(current)
+            if generation != self._load_generation or self._closed:
+                return
+            self.play_btn.setEnabled(True)
+            if error or channels is None:
+                self._set_status(f"目录加载失败：{error or '未知错误'}")
+                return
+            if save_custom and url:
+                try:
+                    self.custom_source_store.add_source(name, url)
+                    self._refresh_custom_sources_ui()
+                except Exception:
+                    pass
+            self._in_source_load_callback = True
+            try:
+                self.set_channels(channels, f"「{name}」已加载 {len(channels)} 个频道")
+            finally:
+                self._in_source_load_callback = False
+
+        worker.done.connect(done, Qt.QueuedConnection)
+        worker.start()
+
+    def _repopulate_filter_combos(self, values, *, reset_selection: bool = False) -> None:
+        previous_country = "" if reset_selection else self.country_combo.currentData()
+        previous_category = "" if reset_selection else self.category_combo.currentData()
+        countries = sorted({item.country for item in values})
+        std_order = {cat: idx for idx, cat in enumerate(_standard_live_categories())}
+        raw_norm_cats = {_normalize_category(item.category, item.name) for item in values}
+        categories = sorted(raw_norm_cats, key=lambda c: (std_order.get(c, 999), c))
+        for combo, all_label, entries, previous in (
+            (self.country_combo, "全部地区", countries, previous_country),
+            (self.category_combo, "全部分类", categories, previous_category),
+        ):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem(all_label, "")
+            for entry in entries:
+                combo.addItem(entry, entry)
+            index = combo.findData(previous)
+            combo.setCurrentIndex(max(0, index))
+            combo.blockSignals(False)
+
+    def set_channels(self, channels, message: str = "") -> None:
+        if not self._in_source_load_callback:
+            self._cancel_load()
+        values = tuple(channels)
+        self._channels = list(values)
+        self._repopulate_filter_combos(values, reset_selection=False)
+        if not self._current_channel or self._current_channel not in self._channels:
+            self._current_channel = None
+        self._apply_filters()
+        self.placeholder.setText(
+            f"已加载 {len(self._channels)} 个频道\n选择左侧频道播放"
+            if self._channels else "选择左侧地区源加载频道"
+        )
+        if message:
+            self._set_status(message)
+        self._update_stage_panel()
+        if self._auto_probe:
+            self._start_probe()
+            if self._epg_auto_refresh_allowed():
+                self.epg_service.refresh_async(
+                    extra_regions=self._infer_epg_regions(),
+                    proxy=self._live_proxy_url(),
+                    on_updated=lambda: self._epg_refresh_sig.emit(),
+                )
+
+    def _epg_auto_refresh_allowed(self) -> bool:
+        if not self._auto_probe or self._closed:
+            return False
+        if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("OG_LIVE_EPG_AUTO") != "1":
+            return False
+        return True
+
+    def _infer_epg_regions(self) -> tuple[str, ...]:
+        regions: list[str] = []
+        key = self._active_source_key
+        if key in {"cn", "gb", "us", "ca_au"}:
+            regions.append(key)
+        countries = {ch.country for ch in self._channels}
+        if any(c in countries for c in ("中国", "中国大陆", "内地")) and "cn" not in regions:
+            regions.append("cn")
+        if "英国" in countries and "gb" not in regions:
+            regions.append("gb")
+        if "美国" in countries and "us" not in regions:
+            regions.append("us")
+        if any(c in countries for c in ("澳大利亚", "加拿大", "新西兰")) and "ca_au" not in regions:
+            regions.append("ca_au")
+        return tuple(regions)
+
+    def _on_epg_refreshed(self) -> None:
+        if self._closed or not self._channels:
+            return
+        self._epg_refresh_timer.start()
+
+    def _flush_epg_refresh(self) -> None:
+        if self._closed or not self._channels:
+            return
+        self._apply_filters()
+
+    def _on_logo_ready(self, logo_url: str) -> None:
+        if self._closed or not logo_url:
+            return
+        logos = getattr(self.epg_service, "logos", None)
+        if logos is None:
+            return
+        getter = getattr(logos, "get_mem_bytes", logos.get_cached_bytes)
+        logo_bytes = getter(logo_url)
+        if not logo_bytes:
+            return
+        model = getattr(self, "_channel_model", None)
+        if model is None or not hasattr(model, "update_logo_for_url"):
+            return
+        updated_keys = model.update_logo_for_url(logo_url, logo_bytes)
+        if updated_keys:
+            for list_view in (getattr(self, "channel_list", None), getattr(self, "_fs_channel_list", None)):
+                delegate = getattr(list_view, "_delegate", None)
+                cache = getattr(delegate, "_logo_cache", None)
+                if isinstance(cache, dict):
+                    for key in updated_keys:
+                        pm = cache.get(key)
+                        if pm is not None and pm.isNull():
+                            cache.pop(key, None)
+
+    def _matches_availability(self, channel: LiveChannel) -> bool:
+        mode = self.availability_combo.currentData() or "all"
+        status = self._channel_status(channel)
+        if (
+            hasattr(self, "hide_dead_check")
+            and self.hide_dead_check.isChecked()
+            and mode not in {"unavailable", "favorite"}
+            and channel.source_type != "official_web"
+            and status in {
+                LiveHealthStatus.FAILED,
+                LiveHealthStatus.RESTRICTED,
+                LiveHealthStatus.AUTH_REQUIRED,
+            }
+        ):
+            return False
+        if mode == "all":
+            return True
+        if mode == "favorite":
+            return self.health_store.is_favorite(channel.key)
+        if mode == "unknown":
+            return status in {LiveHealthStatus.UNKNOWN, LiveHealthStatus.CHECKING}
+        if mode == "unavailable":
+            return status in {
+                LiveHealthStatus.UNSTABLE, LiveHealthStatus.FAILED,
+                LiveHealthStatus.RESTRICTED, LiveHealthStatus.AUTH_REQUIRED,
+            }
+        return self._is_available(channel)
+
+    def _channel_sort_key(self, channel: LiveChannel) -> tuple[int, int, int, int]:
+        is_fav = 0 if self.health_store.is_favorite(channel.key) else 1
+        if channel.source_type == "official_web":
+            return (is_fav, 2, 0, 0)
+        status = self._channel_status(channel)
+        rank = _STATUS_SORT_RANK.get(status, 2)
+        record = self._active_health(channel)
+        fail_count = record.fail_count if record is not None else 0
+        latency = record.latency_ms if (record is not None and record.latency_ms > 0) else 99_999
+        return (is_fav, rank, fail_count, latency)
+
+    def _apply_filters(self, *_args) -> None:
+        keyword = self.search_edit.text().strip().casefold()
+        country = self.country_combo.currentData() or ""
+        category = self.category_combo.currentData() or ""
+        filtered = [
+            item for item in self._channels
+            if (not country or item.country == country)
+            and (not category or _normalize_category(item.category, item.name) == category)
+            and (
+                not keyword
+                or keyword in " ".join((
+                    item.name,
+                    item.language,
+                    item.category,
+                    _normalize_category(item.category, item.name),
+                    item.country,
+                )).casefold()
+            )
+            and self._matches_availability(item)
+        ]
+        # Smart availability-first ordering while preserving relative order inside same rank
+        filtered.sort(key=self._channel_sort_key)
+        self._visible_channels = filtered
+        selected_key = self._current_channel.key if self._current_channel is not None else ""
+        proxy_url = self._live_proxy_url() if self._auto_probe else None
+        group_counts = Counter(
+            self._channel_group(ch) for ch in self._channels if ch.source_type in {"hls", "stream"}
+        )
+        rows: list[VirtualChannelRow] = []
+        logos = getattr(self.epg_service, "logos", None)
+        logo_getter = (
+            getattr(logos, "get_mem_bytes", logos.get_cached_bytes)
+            if logos is not None
+            else (lambda _u: None)
+        )
+        for idx, channel in enumerate(self._visible_channels):
+            is_web = channel.source_type == "official_web"
+            status_obj = self._channel_status(channel)
+            status_key = "web" if is_web else str(getattr(status_obj, "value", status_obj))
+            tag = "网页" if is_web else self._status_label(status_obj)
+            rec = self._active_health(channel)
+            res = rec.resolution if rec is not None else ""
+            snap = self.epg_service.get_snapshot(channel)
+            epg_now = snap.now_playing.title if snap.now_playing is not None else ""
+            epg_progress = snap.now_playing.progress_at() if snap.now_playing is not None else -1.0
+            logo_url = str(snap.logo_url or "")
+            logo_bytes = logo_getter(logo_url) if logo_url else None
+            if (
+                self._epg_auto_refresh_allowed()
+                and idx < 40
+                and logo_url
+                and logo_bytes is None
+                and logos is not None
+            ):
+                logos.prefetch(
+                    logo_url,
+                    proxy=proxy_url,
+                    on_ready=lambda u: self._logo_ready_sig.emit(str(u or "")),
+                )
+            needs_proxy = bool(
+                getattr(channel, "requires_proxy", False)
+                or channel.availability == "proxy_recommended"
+                or "需代理" in (channel.notes or "")
+            )
+            line_cnt = 1 if is_web else max(1, int(group_counts.get(self._channel_group(channel), 1)))
+            rows.append(
+                _LazyChannelRow(
+                    channel=channel,
+                    status_key=status_key,
+                    status_label=tag,
+                    resolution=res,
+                    is_favorite=self.health_store.is_favorite(channel.key),
+                    is_active=(channel.key == selected_key),
+                    tooltip_fn=self._channel_tooltip,
+                    epg_now=epg_now,
+                    epg_progress=epg_progress,
+                    logo_bytes=logo_bytes,
+                    logo_url=logo_url,
+                    requires_proxy=needs_proxy,
+                    line_count=line_cnt,
+                    category_label=_normalize_category(channel.category, channel.name),
+                )
+            )
+        self.channel_list.set_rows(rows, selected_key=selected_key)
+        if self._channels:
+            self._set_status(f"显示 {len(self._visible_channels)} / {len(self._channels)} 个频道")
+        else:
+            self._set_status("选择左侧地区源")
+        self._update_stage_panel()
+
+    def selected_channel(self) -> LiveChannel | None:
+        item = self.channel_list.currentItem()
+        if item is None:
+            return None
+        return next((channel for channel in self._visible_channels if channel.key == item.data(Qt.UserRole)), None)
+
+    def play_selected(self) -> None:
+        channel = self.selected_channel()
+        if channel is None:
+            self._set_status("选择一个频道")
+            return
+        self.play_channel(channel)
+
+    def _play_list_item(self, item: QListWidgetItem) -> None:
+        channel = next((value for value in self._visible_channels if value.key == item.data(Qt.UserRole)), None)
+        if channel is not None:
+            self.play_channel(channel)
+
+    def _connect_player(self) -> None:
+        for name, slot in (
+            ("live_playback_failed", self._on_live_playback_failed),
+            ("status_message", self._set_status),
+            ("playback_generation_changed", self._on_player_generation_changed),
+            ("live_playback_started", self._on_live_playback_started),
+            ("live_media_info_changed", self._on_live_media_info_changed),
+            ("previous_channel_requested", self.play_previous_channel),
+            ("next_channel_requested", self.play_next_channel),
+            ("channel_list_requested", self.show_channel_list),
+            ("fullscreen_drawer_requested", self.show_channel_list),
+            ("fullscreen_toggled", self._on_player_fullscreen_toggled),
+            ("back_to_discover_requested", self.stop_playback),
+            ("pip_requested", self.pip_requested.emit),
+            ("live_line_selected", self._play_channel_by_key),
+        ):
+            signal = getattr(self._player, name, None)
+            if signal is not None:
+                signal.connect(slot)
+        self._hook_player_media_state()
+        top_back = getattr(self._player, "top_back_btn", None)
+        if top_back is not None:
+            top_back.setVisible(bool(self._fullscreen))
+
+    def _unhook_player_media_state(self) -> None:
+        mp = getattr(self, "_hooked_mp", None)
+        self._hooked_mp = None
+        if mp is not None:
+            try:
+                mp.playbackStateChanged.disconnect(self._on_live_mp_state_changed)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _hook_player_media_state(self) -> None:
+        if getattr(self, "_closed", False) or self._player is None:
+            return
+        mp = getattr(self._player, "_mp", None)
+        if mp is self._hooked_mp:
+            return
+        self._unhook_player_media_state()
+        if mp is not None and hasattr(mp, "playbackStateChanged"):
+            try:
+                mp.playbackStateChanged.connect(self._on_live_mp_state_changed)
+                self._hooked_mp = mp
+            except (RuntimeError, TypeError):
+                self._hooked_mp = None
+
+    def _on_live_mp_state_changed(self, state) -> None:
+        if getattr(self, "_closed", False) or self._player is None:
+            return
+        try:
+            is_playing_fn = getattr(self._player, "is_playing", None)
+            playing = (
+                bool(is_playing_fn()) if callable(is_playing_fn) else False
+            ) or getattr(state, "name", "") == "PlayingState"
+        except RuntimeError:
+            return
+        if playing:
+            claim_media_focus("live", self.pause_if_playing)
+
+    def _live_proxy_url(self) -> str | None:
+        if not self.live_proxy_check.isChecked():
+            return None
+        if self._host is None or not hasattr(self._host, "s"):
+            return None
+        try:
+            return self._host.s.proxy_for("live") or None
+        except Exception:
+            return None
+
+    def _sync_live_proxy_ui(self) -> None:
+        enabled = self.live_proxy_check.isChecked()
+        proxy = self._live_proxy_url() if enabled else ""
+        if not enabled:
+            tip = "已关闭，直连公网源"
+        elif proxy:
+            tip = "已启用，仅公网，不绕过付费或DRM"
+        else:
+            tip = "尚未配置代理，当前直连，可在设置配置"
+        self.live_proxy_check.setToolTip(tip)
+        self.live_proxy_check.setAccessibleDescription(
+            "直播与探活使用软件代理，仅允许公网目标，不绕过付费墙或 DRM。"
+            if enabled and proxy else tip
+        )
+
+    def _on_live_proxy_toggled(self, checked: bool) -> None:
+        try:
+            save_live_prefs({"use_live_proxy": bool(checked)})
+        except Exception:
+            pass
+        self._sync_live_proxy_ui()
+        if self._player is not None and hasattr(self._player, "set_live_proxy"):
+            self._player.set_live_proxy(self._live_proxy_url())
+        if self._channels and not self._closed:
+            self._start_probe(force=True)
+
+    def _on_audio_only_toggled(self, checked: bool) -> None:
+        if self._auto_probe:
+            try:
+                save_live_prefs({"audio_only_mode": bool(checked)})
+            except Exception:
+                pass
+        self._sync_audio_only_surface()
+        if checked:
+            self._set_status("已隐藏画面，继续播放声音")
+        else:
+            self._set_status("已恢复画面")
+
+    def _sync_audio_only_surface(self) -> None:
+        if not hasattr(self, "_audio_only_card"):
+            return
+        audio_only = hasattr(self, "audio_only_check") and self.audio_only_check.isChecked()
+        channel = self._current_channel
+        if channel is not None and channel.source_type in {"hls", "stream"} and self._player is not None:
+            if audio_only:
+                self._audio_only_title.setText(f"正在收听 · {channel.name}")
+                snap = self.epg_service.get_snapshot(channel)
+                sub = snap.now_detail_text if snap.now_playing is not None else channel.notes
+                self._audio_only_sub.setText(sub)
+                self._audio_only_sub.setVisible(bool(sub))
+                self.stage.setCurrentWidget(self._audio_only_card)
+            else:
+                self.stage.setCurrentWidget(self._player)
+        elif not audio_only and self.stage.currentWidget() is self._audio_only_card:
+            self.stage.setCurrentWidget(self.placeholder)
+
+    def _ensure_player(self):
+        if self._player is None:
+            from .cinema_player import CinemaPlayerWidget
+
+            self._player = CinemaPlayerWidget(self._host, self.stage, live_mode=True)
+            self.stage.addWidget(self._player)
+            self._connect_player()
+        top_back = getattr(self._player, "top_back_btn", None)
+        if top_back is not None:
+            top_back.setVisible(bool(self._fullscreen))
+        if hasattr(self._player, "set_live_proxy"):
+            self._player.set_live_proxy(self._live_proxy_url())
+        return self._player
+
+    def play_channel(self, channel: LiveChannel) -> None:
+        if channel.source_type == "official_web":
+            self.open_official(channel)
+            return
+        self._play_channel(channel, reset_auto=True)
+
+    def _play_channel(self, channel: LiveChannel, *, reset_auto: bool) -> None:
+        if channel.auth_required or channel.premium or channel.availability in {"protected", "needs_auth"}:
+            self._set_status(f"「{channel.name}」需要官方登录、合约或付费，可打开官方页面。")
+            return
+        if channel.source_type not in {"hls", "stream"} or not channel.url:
+            self._set_status("该来源不提供公开直播放流，可打开来源页面。")
+            return
+        if reset_auto:
+            self._auto_switch_hops = 0
+            self._tried_keys_in_chain.clear()
+        self._tried_keys_in_chain.add(channel.key)
+        if self._auto_probe and channel.key:
+            try:
+                save_live_prefs({"last_channel_key": str(channel.key)})
+            except Exception:
+                pass
+        previous_active = self._current_channel
+        if previous_active is not None and previous_active.key != channel.key:
+            self._previous_played_channel = previous_active
+        self.stop_playback(keep_fullscreen=True, _switching=True)
+        self._current_channel = channel
+        self._failure_message = ""
+        self._media_info = ""
+        self._play_started_at = monotonic()
+        self._startup_latency = 0.0
+        player = self._ensure_player()
+        if hasattr(player, "set_live_mode"):
+            player.set_live_mode(True)
+        if hasattr(player, "set_live_channel"):
+            player.set_live_channel(channel.name)
+        if hasattr(player, "set_live_lines"):
+            group = self._channel_group(channel)
+            same_station = [
+                ch for ch in self._channels
+                if ch.source_type in {"hls", "stream"} and self._channel_group(ch) == group
+            ]
+            player.set_live_lines(
+                [(ch.key, f"线路{i + 1}") for i, ch in enumerate(same_station)],
+                active_key=channel.key,
+            )
+        episode = PlayEpisode(name="直播", url=channel.url, index=0)
+        route = PlayRoute(name=channel.provider, source_id="live", source_name=channel.provider, episodes=(episode,))
+        item = CinemaItem(
+            key=make_item_key(channel.name, channel.country, channel.url),
+            title=channel.name,
+            source_id="live",
+            source_name=channel.provider,
+            routes=(route,),
+        )
+        headers = {}
+        if channel.referrer:
+            headers["Referer"] = channel.referrer
+        if channel.user_agent:
+            headers["User-Agent"] = channel.user_agent
+        if hasattr(self, "audio_only_check") and self.audio_only_check.isChecked() and hasattr(self, "_audio_only_card"):
+            self._sync_audio_only_surface()
+        else:
+            self.stage.setCurrentWidget(player)
+        started = player.play_episode(item, route, episode, headers=headers)
+        self._set_status(
+            f"正在连接「{channel.name}」…" if started else f"无法启动「{channel.name}」播放。"
+        )
+        if started:
+            self._hook_player_media_state()
+            claim_media_focus("live", self.pause_if_playing)
+        else:
+            self._on_playback_failed("播放器无法启动")
+        self._update_stage_panel()
+
+    def _ensure_browser(self):
+        if self._browser is None:
+            from ..media_capture_dialog import MediaCapturePanel
+
+            self._browser = MediaCapturePanel(
+                self,
+                initial_url="",
+                proxy=self._host.s.proxy_for("sites"),
+                embedded_in_sniff=True,
+            )
+            self.stage.addWidget(self._browser)
+        return self._browser
+
+    def open_official(self, channel: LiveChannel) -> None:
+        if channel.source_type != "official_web":
+            return
+        self.stop_playback()
+        self._current_channel = channel
+        try:
+            browser = self._ensure_browser()
+            browser.url_edit.setText(channel.url)
+            browser.open_in_browser()
+            if getattr(browser, "_browser_supported", True) is False:
+                raise RuntimeError("WebEngineUnavailable")
+            self.stage.setCurrentWidget(browser)
+        except Exception:
+            self._current_channel = None
+            self.stage.setCurrentWidget(self.placeholder)
+            self._set_status("无法打开内嵌官方页面，可用完整版或外部浏览器。")
+            self._update_stage_panel()
+            return
+        self._set_status(f"已打开「{channel.name}」官方页面，登录、合约、付费和地区限制以官方说明为准。")
+        self._update_stage_panel()
+
+    def _on_player_generation_changed(self, generation: int) -> None:
+        self._player_generation = int(generation)
+        if not getattr(self, "_closed", False):
+            QTimer.singleShot(0, self, self._hook_player_media_state)
+
+    def _is_current_playback(self, generation: int | None = None) -> bool:
+        channel = self._current_channel
+        if channel is None or self._player is None:
+            return False
+        cur_w = self.stage.currentWidget()
+        if cur_w is not self._player and (not hasattr(self, "_audio_only_card") or cur_w is not self._audio_only_card):
+            return False
+        if channel.source_type not in {"hls", "stream"}:
+            return False
+        return generation is None or int(generation) == self._player_generation
+
+    def _on_live_playback_started(self, generation: int) -> None:
+        if self._is_current_playback(generation):
+            self._on_playback_started()
+
+    def _on_live_playback_failed(self, generation: int, message: str) -> None:
+        if self._is_current_playback(generation):
+            self._on_playback_failed(message)
+
+    def _on_live_media_info_changed(self, generation: int, text: str) -> None:
+        if self._is_current_playback(generation):
+            self._on_media_info_changed(text)
+
+    def prewarm_channel(self, channel: LiveChannel | None) -> str:
+        if (
+            channel is None
+            or self._closed
+            or channel.source_type not in {"hls", "stream"}
+            or channel.auth_required
+            or channel.premium
+            or channel.availability in {"protected", "needs_auth"}
+            or not channel.url
+        ):
+            return ""
+        player = self._player
+        if player is None or not hasattr(player, "prewarm_live_channel"):
+            return ""
+        headers: dict[str, str] = {}
+        if channel.referrer:
+            headers["Referer"] = channel.referrer
+        if channel.user_agent:
+            headers["User-Agent"] = channel.user_agent
+        try:
+            result = player.prewarm_live_channel(channel.url, headers=headers)
+            return str(result or "")
+        except Exception:
+            return ""
+
+    def _on_channel_hovered(self, channel: LiveChannel | None) -> None:
+        if self._closed or channel is None:
+            return
+        self._hover_prewarm_target = channel
+        self._hover_prewarm_timer.start()
+
+    def _fire_hover_prewarm(self) -> None:
+        target = self._hover_prewarm_target
+        self._hover_prewarm_target = None
+        if target is not None and target is not self._current_channel:
+            self.prewarm_channel(target)
+
+    def _on_channel_focused(self, channel: LiveChannel | None) -> None:
+        if self._closed or channel is None:
+            return
+        self._focused_channel = channel
+        if self._current_channel is None:
+            self._update_epg_and_detail_cards()
+        if self._player is not None and channel is not self._current_channel:
+            self.prewarm_channel(channel)
+
+    def _collect_live_player_metrics(self) -> tuple[str, str, int]:
+        res = ""
+        codec = ""
+        bitrate_bps = 0
+        player = self._player
+        if player is not None and hasattr(player, "current_stream_metrics"):
+            try:
+                metrics = player.current_stream_metrics() or {}
+                res = str(metrics.get("resolution") or metrics.get("resolution_label") or "").strip()
+                codec = _normalize_codec_label(str(metrics.get("codec") or ""))
+                bitrate_bps = int(
+                    metrics.get("bitrate_bps")
+                    or metrics.get("selected_bandwidth_bps")
+                    or metrics.get("measured_bitrate_bps")
+                    or 0
+                )
+            except Exception:
+                pass
+        if not res or not codec:
+            parsed_res, parsed_codec = _parse_clean_res_codec(self._media_info)
+            if not res and parsed_res:
+                res = parsed_res
+            if not codec and parsed_codec:
+                codec = parsed_codec
+        return res, codec, bitrate_bps
+
+    def _sync_live_metrics_to_health(self, channel: LiveChannel, *, refresh_list: bool = False) -> None:
+        res, codec, bitrate_bps = self._collect_live_player_metrics()
+        if not res and not codec and bitrate_bps <= 0:
+            return
+        previous = self._health(channel)
+        if previous is None or previous.checked_at <= 0:
+            return
+        new_res = res or previous.resolution
+        new_codec = codec or previous.codec
+        new_bitrate = bitrate_bps if bitrate_bps > 0 else previous.bitrate
+        if new_res == previous.resolution and new_codec == previous.codec and new_bitrate == previous.bitrate:
+            return
+        res_changed = _normalize_res_label(new_res) != _normalize_res_label(previous.resolution)
+        self.health_store.update(
+            replace(previous, resolution=new_res, codec=new_codec, bitrate=new_bitrate)
+        )
+        if refresh_list and res_changed:
+            self._apply_filters()
+
+    def _on_playback_started(self) -> None:
+        if not self._is_current_playback():
+            return
+        channel = self._current_channel
+        if channel is None:
+            return
+        claim_media_focus("live", self.pause_if_playing)
+        now = self._now()
+        previous = self._health(channel)
+        live_res, live_codec, live_bitrate = self._collect_live_player_metrics()
+        values = {
+            "latency_ms": previous.latency_ms if previous is not None else 0,
+            "fail_count": 0,
+            "last_error": "",
+            "resolution": live_res or (previous.resolution if previous is not None else ""),
+            "codec": live_codec or (previous.codec if previous is not None else ""),
+            "bitrate": live_bitrate or (previous.bitrate if previous is not None else 0),
+        }
+        self.health_store.update(LiveHealth(
+            key=channel.key, status=LiveHealthStatus.VERIFIED, checked_at=now,
+            expires_at=now + 600, verified_at=now, **values,
+        ))
+        self._failure_message = ""
+        self._startup_latency = monotonic() - self._play_started_at if self._play_started_at else 0.0
+        self._apply_filters()
+        self._set_status(f"已开始播放「{channel.name}」 · 起播 {self._startup_latency:.1f} 秒")
+        # Auto-prewarm 1) first same-station backup and 2) next visible direct channel
+        group = self._channel_group(channel)
+        backup = next(
+            (
+                ch for ch in self._channels
+                if ch.key != channel.key
+                and ch.url != channel.url
+                and ch.source_type in {"hls", "stream"}
+                and self._channel_group(ch) == group
+                and self._channel_status(ch) not in {
+                    LiveHealthStatus.FAILED,
+                    LiveHealthStatus.RESTRICTED,
+                    LiveHealthStatus.AUTH_REQUIRED,
+                }
+            ),
+            None,
+        )
+        if backup is not None:
+            self.prewarm_channel(backup)
+        visible = self._visible_channels
+        if visible:
+            start = (visible.index(channel) + 1) if channel in visible else 0
+            for offset in range(len(visible)):
+                cand = visible[(start + offset) % len(visible)]
+                if (
+                    cand.key != channel.key
+                    and (backup is None or cand.key != backup.key)
+                    and cand.source_type in {"hls", "stream"}
+                ):
+                    self.prewarm_channel(cand)
+                    break
+
+    def _on_media_info_changed(self, text: str) -> None:
+        if not self._is_current_playback():
+            return
+        self._media_info = self._safe_text(text)
+        if self._current_channel is not None:
+            self._sync_live_metrics_to_health(self._current_channel, refresh_list=True)
+        self._update_stage_panel()
+
+    def _on_playback_failed(self, message: str) -> None:
+        if not self._is_current_playback():
+            return
+        channel = self._current_channel
+        if channel is None:
+            self._set_status(f"播放失败：{self._safe_text(message)}。")
+            return
+        raw_message = str(message or "").strip()
+        status, reason = classify_live_failure(error=raw_message)
+        if reason == "频道连接失败" and raw_message in {"播放器无法启动", "直播流已结束", "当前频道地址不受支持"}:
+            message = raw_message
+        else:
+            message = reason or raw_message
+        if status not in {LiveHealthStatus.RESTRICTED, LiveHealthStatus.AUTH_REQUIRED}:
+            status = LiveHealthStatus.FAILED
+        now = self._now()
+        previous = self._health(channel)
+        prev_fails = previous.fail_count if (previous is not None and not previous.is_expired(now)) else 0
+        cooldown = 12 * 60 * 60 if status in {LiveHealthStatus.RESTRICTED, LiveHealthStatus.AUTH_REQUIRED} else 30 * 60
+        record = replace(
+            previous,
+            status=status,
+            checked_at=now,
+            expires_at=now + cooldown,
+            last_error=self._safe_text(message),
+            fail_count=prev_fails + 1,
+        ) if previous is not None else LiveHealth(
+            key=channel.key, status=status, checked_at=now, expires_at=now + cooldown,
+            last_error=self._safe_text(message), fail_count=1,
+        )
+        self.health_store.update(record)
+        self._failure_message = self._safe_text(message)
+        self._tried_keys_in_chain.add(channel.key)
+        self._apply_filters()
+        if self.auto_failover_check.isChecked() and self._auto_switch_hops < MAX_AUTO_SWITCH_HOPS:
+            alternative = self._find_alternative(channel)
+            if alternative is not None:
+                self._auto_switch_hops += 1
+                self._tried_keys_in_chain.add(alternative.key)
+                self._set_status(
+                    f"「{channel.name}」播放失败，正在自动换源"
+                    f"（{self._auto_switch_hops}/{MAX_AUTO_SWITCH_HOPS}）「{alternative.name}」…"
+                )
+                self._play_channel(alternative, reset_auto=False)
+                return
+        self._set_status(f"播放失败：{self._safe_text(message)}，可重试或换源。")
+
+    @staticmethod
+    def _channel_group(channel: LiveChannel) -> tuple[str, str]:
+        cleaned = _CHANNEL_SUFFIX_RE.sub("", channel.name or "")
+        name = re.sub(r"\s+", "", cleaned).casefold()
+        return name, channel.country.casefold()
+
+    def _find_alternative(self, failed: LiveChannel) -> LiveChannel | None:
+        failed_group = self._channel_group(failed)
+
+        def _eligible_direct(channel: LiveChannel) -> bool:
+            if (
+                channel.key == failed.key
+                or channel.key in self._tried_keys_in_chain
+                or channel.auth_required
+                or channel.premium
+            ):
+                return False
+            if channel.availability in {"protected", "needs_auth"} or channel.source_type not in {"hls", "stream"}:
+                return False
+            return bool(channel.url)
+
+        # Priority 1: same-station available (VERIFIED / REACHABLE)
+        for channel in self._channels:
+            if (
+                _eligible_direct(channel)
+                and channel.url != failed.url
+                and self._channel_group(channel) == failed_group
+                and self._is_available(channel)
+            ):
+                return channel
+        # Priority 2: same-station UNKNOWN (not failed/restricted/auth_required/unstable)
+        for channel in self._channels:
+            if (
+                _eligible_direct(channel)
+                and channel.url != failed.url
+                and self._channel_group(channel) == failed_group
+                and self._channel_status(channel) == LiveHealthStatus.UNKNOWN
+            ):
+                return channel
+        # Priority 3: same-country available
+        for channel in self._channels:
+            if (
+                _eligible_direct(channel)
+                and channel.country == failed.country
+                and self._is_available(channel)
+            ):
+                return channel
+        # Priority 4: same-category available
+        for channel in self._channels:
+            if (
+                _eligible_direct(channel)
+                and channel.category == failed.category
+                and self._is_available(channel)
+            ):
+                return channel
+        # Priority 5: any verified/reachable channel
+        for channel in self._channels:
+            if _eligible_direct(channel) and self._is_available(channel):
+                return channel
+        return None
+
+    def play_first_available(self) -> None:
+        channel = next(
+            (item for item in self._channels if item.source_type in {"hls", "stream"} and self._is_available(item)),
+            None,
+        )
+        if channel is None:
+            self._set_status("暂无已确认可用的频道，可测速或选择频道试播。")
+            return
+        self.play_channel(channel)
+
+    def play_next_available(self) -> None:
+        if self._current_channel is not None:
+            same_station = next(
+                (
+                    item for item in self._channels
+                    if item is not self._current_channel
+                    and item.url != self._current_channel.url
+                    and item.source_type in {"hls", "stream"}
+                    and self._channel_group(item) == self._channel_group(self._current_channel)
+                    and self._channel_status(item) not in {LiveHealthStatus.FAILED, LiveHealthStatus.RESTRICTED}
+                ),
+                None,
+            )
+            if same_station is not None:
+                self.play_channel(same_station)
+                return
+        channel = self._next_available(self._current_channel)
+        if channel is None:
+            self._set_status("没有更多已确认可用的频道。")
+            return
+        self.play_channel(channel)
+
+    def _next_available(self, current: LiveChannel | None) -> LiveChannel | None:
+        channels = self._channels
+        start = channels.index(current) + 1 if current in channels else 0
+        for offset in range(len(channels)):
+            channel = channels[(start + offset) % len(channels)]
+            if channel is not current and channel.source_type in {"hls", "stream"} and self._is_available(channel):
+                return channel
+        return None
+
+    def play_previous_channel(self) -> None:
+        channels = self._visible_channels or self._channels
+        if not channels:
+            return
+        start = channels.index(self._current_channel) - 1 if self._current_channel in channels else len(channels) - 1
+        for offset in range(len(channels)):
+            channel = channels[(start - offset) % len(channels)]
+            if channel is not self._current_channel:
+                self.play_channel(channel)
+                return
+
+    def play_next_channel(self) -> None:
+        channels = self._visible_channels or self._channels
+        if not channels:
+            return
+        start = channels.index(self._current_channel) + 1 if self._current_channel in channels else 0
+        self.play_channel(channels[start % len(channels)])
+
+    def _play_channel_by_key(self, key: str) -> None:
+        target = next((ch for ch in self._channels if ch.key == key), None)
+        if target is not None:
+            self.play_channel(target)
+
+    def recall_previous_channel(self) -> bool:
+        """Ping-pong recall between the current channel and _previous_played_channel ('回看上一台')."""
+        prev = self._previous_played_channel
+        if prev is None or (self._current_channel is not None and prev.key == self._current_channel.key):
+            self._set_status("暂无可回看的上一台记录。")
+            return False
+        self._set_status(f"回看上一台 · 「{prev.name}」")
+        self.play_channel(prev)
+        return True
+
+    def jump_to_channel_number(self, number: int) -> bool:
+        """Jump to 1-based channel number in the visible (or full) channel list."""
+        channels = self._visible_channels or self._channels
+        idx = int(number) - 1
+        if 0 <= idx < len(channels):
+            target = channels[idx]
+            self.play_channel(target)
+            self._set_status(f"数字选台 {int(number):03d} · 「{target.name}」")
+            return True
+        self._set_status(f"未找到 {int(number):03d} 号频道（当前共 {len(channels)} 台）。")
+        return False
+
+    def _place_keypad_osd(self) -> None:
+        if not hasattr(self, "_keypad_osd"):
+            return
+        self._keypad_osd.adjustSize()
+        w = max(86, self._keypad_osd.width())
+        h = max(44, self._keypad_osd.height())
+        x = max(12, self.stage.width() - w - 18)
+        self._keypad_osd.setGeometry(x, 16, w, h)
+
+    def _commit_keypad_jump(self) -> None:
+        buf = self._keypad_buffer
+        self._keypad_buffer = ""
+        self._keypad_timer.stop()
+        if hasattr(self, "_keypad_osd"):
+            self._keypad_osd.hide()
+        if buf.isdigit():
+            self.jump_to_channel_number(int(buf))
+
+    @staticmethod
+    def _is_text_input_focused() -> bool:
+        w = QApplication.focusWidget()
+        return isinstance(w, (QLineEdit, QTextEdit, QPlainTextEdit))
+
+    def _can_escape_stop_playback(self) -> bool:
+        if self._fullscreen or self._closed:
+            return False
+        if QApplication.activePopupWidget() is not None:
+            return False
+        if hasattr(self, "_fs_drawer") and self._fs_drawer.isVisible():
+            return False
+        if self._is_text_input_focused():
+            return False
+        try:
+            win = self.window()
+        except RuntimeError:
+            win = None
+        if win is not None and win is not self:
+            for attr in ("_quick_help", "_cmd_palette", "_workspace_popover", "popover", "drawer", "_db_portal"):
+                ov = getattr(win, attr, None)
+                if ov is not None:
+                    try:
+                        if ov.isVisible():
+                            return False
+                    except RuntimeError:
+                        pass
+        if self._current_channel is not None:
+            return True
+        player = self._player
+        if player is not None and callable(getattr(player, "is_playing", None)):
+            try:
+                if player.is_playing():
+                    return True
+            except RuntimeError:
+                pass
+        return self.stage.currentWidget() is not self.placeholder
+
+    def event(self, ev) -> bool:  # noqa: N802
+        if (
+            ev is not None
+            and ev.type() == QEvent.ShortcutOverride
+            and ev.key() == Qt.Key_Escape
+            and not (ev.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
+            and (bool(self._keypad_buffer) or self._can_escape_stop_playback())
+        ):
+            ev.accept()
+            return True
+        return super().event(ev)
+
+    def _handle_keypad_key(self, event) -> bool:
+        if self._is_text_input_focused():
+            return False
+        if event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
+            return False
+        key = event.key()
+        if Qt.Key_0 <= key <= Qt.Key_9:
+            digit = chr(ord("0") + (key - Qt.Key_0))
+            if len(self._keypad_buffer) >= 3:
+                self._keypad_buffer = digit
+            else:
+                self._keypad_buffer += digit
+            if hasattr(self, "_keypad_osd"):
+                self._keypad_osd.setText(self._keypad_buffer.zfill(3))
+                self._place_keypad_osd()
+                self._keypad_osd.show()
+                self._keypad_osd.raise_()
+            self._keypad_timer.start()
+            event.accept()
+            return True
+        if key in (Qt.Key_Return, Qt.Key_Enter) and self._keypad_buffer:
+            self._commit_keypad_jump()
+            event.accept()
+            return True
+        if key == Qt.Key_Escape:
+            if self._keypad_buffer:
+                self._keypad_buffer = ""
+                self._keypad_timer.stop()
+                if hasattr(self, "_keypad_osd"):
+                    self._keypad_osd.hide()
+                event.accept()
+                return True
+            if self._can_escape_stop_playback():
+                self.stop_playback()
+                event.accept()
+                return True
+        if key == Qt.Key_Backspace:
+            if self._keypad_buffer:
+                self._keypad_buffer = self._keypad_buffer[:-1]
+                if self._keypad_buffer and hasattr(self, "_keypad_osd"):
+                    self._keypad_osd.setText(self._keypad_buffer.zfill(3))
+                    self._place_keypad_osd()
+                    self._keypad_timer.start()
+                else:
+                    self._keypad_timer.stop()
+                    if hasattr(self, "_keypad_osd"):
+                        self._keypad_osd.hide()
+                event.accept()
+                return True
+            if self._previous_played_channel is not None:
+                self.recall_previous_channel()
+                event.accept()
+                return True
+        return False
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is getattr(self, "channel_list", None) and event.type() == QEvent.KeyPress:
+            if self._handle_keypad_key(event):
+                return True
+        return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._handle_keypad_key(event):
+            return
+        super().keyPressEvent(event)
+
+    def _epg_target_channel(self) -> LiveChannel | None:
+        if self._current_channel is not None:
+            return self._current_channel
+        if self._focused_channel is not None and self._focused_channel in self._visible_channels:
+            return self._focused_channel
+        return self.selected_channel()
+
+    def _on_epg_remind_clicked(self) -> None:
+        target = self._epg_target_channel()
+        if target is None:
+            self._set_status("选择频道后预约下一档节目。")
+            return
+        snap = self.epg_service.get_snapshot(target)
+        if snap.next_playing is None:
+            self._set_status(f"「{target.name}」暂无后续节目单，无法预约。")
+            return
+        prog = snap.next_playing
+        rem_key = f"{target.key}:{int(prog.start_ts)}"
+        menu = QMenu(self)
+        act_remind = menu.addAction(f"到点提醒：{prog.title}")
+        act_record = menu.addAction(f"到点自动录制 MP4：{prog.title}")
+        act_record.setEnabled(target.source_type in {"hls", "stream"} and bool(target.url))
+        act_cancel = None
+        if rem_key in self._epg_reminders:
+            menu.addSeparator()
+            act_cancel = menu.addAction("取消当前预约")
+        chosen = menu.exec(self.epg_remind_btn.mapToGlobal(QPoint(0, self.epg_remind_btn.height())))
+        if chosen is None:
+            return
+        if chosen is act_cancel:
+            self._cancel_epg_reminder(rem_key)
+        elif chosen is act_record:
+            self.schedule_next_program(target, record=True)
+        elif chosen is act_remind:
+            self.schedule_next_program(target, record=False)
+
+    def schedule_next_program(self, channel: LiveChannel | None = None, *, record: bool = False) -> bool:
+        """Schedule a QTimer at next_program.start_ts to notify or auto-start LiveMP4Recorder."""
+        target = channel if channel is not None else self._epg_target_channel()
+        if target is None:
+            self._set_status("选择一个频道。")
+            return False
+        snap = self.epg_service.get_snapshot(target)
+        prog = snap.next_playing
+        if prog is None:
+            self._set_status(f"「{target.name}」暂无后续节目单，无法预约。")
+            return False
+        rem_key = f"{target.key}:{int(prog.start_ts)}"
+        self._cancel_epg_reminder(rem_key, silent=True)
+        delay_ms = max(0, min(2_147_483_647, int(round((float(prog.start_ts) - self._now()) * 1000))))
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda k=rem_key: self._on_epg_reminder_fired(k))
+        self._epg_reminders[rem_key] = {
+            "timer": timer,
+            "channel": target,
+            "program": prog,
+            "record": bool(record),
+        }
+        timer.start(delay_ms)
+        mode_txt = "预约自动录制" if record else "预约提醒"
+        slot = prog.format_slot()
+        self._set_status(f"已设置{mode_txt}：「{target.name}」{slot} {prog.title}".strip())
+        self._update_epg_and_detail_cards()
+        return True
+
+    def _cancel_epg_reminder(self, rem_key: str, *, silent: bool = False) -> None:
+        entry = self._epg_reminders.pop(rem_key, None)
+        if entry is not None:
+            timer = entry.get("timer")
+            if timer is not None:
+                timer.stop()
+                timer.deleteLater()
+            if not silent:
+                self._set_status("已取消节目预约。")
+                self._update_epg_and_detail_cards()
+
+    def _on_epg_reminder_fired(self, rem_key: str) -> None:
+        entry = self._epg_reminders.pop(rem_key, None)
+        if entry is None or self._closed:
+            return
+        timer = entry.get("timer")
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+        channel: LiveChannel = entry["channel"]
+        prog = entry["program"]
+        record = bool(entry.get("record", False))
+        if not record:
+            self._set_status(f"预约节目已开始：「{channel.name}」{prog.title}")
+            self._update_epg_and_detail_cards()
+            return
+        try:
+            from ...core.live_ffmpeg_bridge import LiveMP4Recorder, make_live_recording_path
+
+            base_out_dir = getattr(getattr(self._host, "s", None), "out_dir", "") or ""
+            out_path = make_live_recording_path(base_out_dir, f"{channel.name}_{prog.title}")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            headers = {}
+            if channel.referrer:
+                headers["Referer"] = channel.referrer
+            if channel.user_agent:
+                headers["User-Agent"] = channel.user_agent
+            recorder = LiveMP4Recorder(channel.url, out_path, headers=headers or None)
+            recorder.start()
+            self._scheduled_recorders.append(recorder)
+            self._set_status(f"预约录制已启动：「{channel.name}」{prog.title} -> {out_path.name}")
+            if prog.stop_ts > self._now():
+                stop_ms = max(1000, min(2_147_483_647, int(round((float(prog.stop_ts) - self._now()) * 1000))))
+                QTimer.singleShot(stop_ms, lambda r=recorder: self._finish_scheduled_recorder(r))
+        except Exception as exc:
+            self._set_status(f"预约录制启动失败：{self._safe_text(exc)}")
+        self._update_epg_and_detail_cards()
+
+    def _finish_scheduled_recorder(self, recorder) -> None:
+        if recorder in self._scheduled_recorders:
+            self._scheduled_recorders.remove(recorder)
+        try:
+            recorder.stop()
+            if not self._closed:
+                self._set_status(f"预约录制已完成：{recorder.output_path.name}")
+        except Exception:
+            pass
+
+    def _stop_scheduled_recorders(self) -> None:
+        for rem_key in list(self._epg_reminders):
+            self._cancel_epg_reminder(rem_key, silent=True)
+        for rec in list(self._scheduled_recorders):
+            try:
+                rec.stop()
+            except Exception:
+                pass
+        self._scheduled_recorders.clear()
+
+    def _place_fs_drawer(self) -> None:
+        if not hasattr(self, "_fs_drawer"):
+            return
+        w = min(330, max(240, self.stage.width() // 3))
+        self._fs_drawer.setGeometry(0, 0, w, self.stage.height())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "_fs_drawer") and self._fs_drawer.isVisible():
+            self._place_fs_drawer()
+        if hasattr(self, "_keypad_osd") and self._keypad_osd.isVisible():
+            self._place_keypad_osd()
+
+    def show_channel_list(self) -> None:
+        if self._fullscreen:
+            if self._fs_drawer.isVisible():
+                self._fs_drawer.hide()
+            else:
+                self._place_fs_drawer()
+                self._fs_drawer.show()
+                self._fs_drawer.raise_()
+                self._fs_search_edit.setFocus()
+            return
+        self._switch_side_tab(0)
+        self.search_edit.setFocus()
+
+    def retry_current(self) -> None:
+        if self._current_channel is None:
+            return
+        if self._current_channel.source_type == "official_web":
+            self.open_official(self._current_channel)
+        else:
+            self.play_channel(self._current_channel)
+
+    def _has_fresh_health(self, channel: LiveChannel) -> bool:
+        record = self.health_store.get(channel.key)
+        return bool(record.checked_at > 0 and not record.is_expired())
+
+    def _start_probe(self, *, force: bool = False) -> None:
+        self._cancel_probe()
+        direct_channels = [ch for ch in self._channels if ch.source_type in {"hls", "stream"}]
+        if not direct_channels or self._closed:
+            return
+        if not force:
+            # Never re-probe channels whose cached verdict is still valid.
+            direct_channels = [ch for ch in direct_channels if not self._has_fresh_health(ch)]
+            if not direct_channels:
+                self._set_status("现有频道检测结果仍有效。")
+                return
+        visible = {channel.key for channel in self._visible_channels}
+        country = self.country_combo.currentData() or ""
+        category = self.category_combo.currentData() or ""
+        ordered = sorted(direct_channels, key=lambda item: (
+            item.key not in visible,
+            bool(country) and item.country != country,
+            bool(category) and _normalize_category(item.category, item.name) != category,
+            0 if (item.key in _FEATURED_KEYS or "精选" in (item.provider or "")) else 1,
+            0 if _PRIORITY_CHANNEL_RE.search(item.name or "") else 1,
+            item.name.casefold(),
+        ))
+        limit = MAX_PROBE_CHANNELS if force else AUTO_PROBE_CHANNELS
+        selected = ordered[:limit]
+        self._probe_total = len(selected)
+        generation = self._probe_generation
+        progress = [0]
+        self._probe_progress = progress
+        pending = self._probe_pending
+        pending_lock = self._probe_pending_lock
+
+        def on_result(result):
+            progress[0] += 1
+            with pending_lock:
+                pending.append(result)
+
+        worker = FnWorker(
+            lambda stop: probe_channels(
+                selected, concurrency=PROBE_CONCURRENCY, timeout=PROBE_TIMEOUT_SEC,
+                cancel=stop, on_result=on_result, proxy=self._live_proxy_url(),
+            ),
+            abandon=True,
+        )
+        self._probe_workers.append(worker)
+        self._set_status(f"正在检测频道可用性：0 / {len(selected)}")
+        self._probe_timer.start()
+        self._update_stage_panel()
+
+        def done(results, error, current=worker):
+            if current in self._probe_workers:
+                self._probe_workers.remove(current)
+            release(current)
+            if generation != self._probe_generation or self._closed:
+                return
+            self._probe_timer.stop()
+            self._flush_probe_results()
+            if error or results is None:
+                self._probe_total = 0
+                self._set_status(f"可用性检测失败：{self._safe_text(error or '未知错误')}")
+                self._update_stage_panel()
+                return
+            # Apply any results that were not already streamed to the store mid-probe.
+            remaining = [r for r in results if r.key not in self._probe_flushed_keys]
+            if remaining:
+                updates = [r.to_health(self.health_store.get(r.key)) for r in remaining]
+                if hasattr(self.health_store, "update_many"):
+                    self.health_store.update_many(updates)
+                else:
+                    for item in updates:
+                        self.health_store.update(item)
+            self._probe_total = 0
+            self._apply_filters()
+            available = sum(
+                1 for channel in self._channels
+                if channel.source_type in {"hls", "stream"} and self._is_available(channel)
+            )
+            self._set_status(f"检测完成：{len(results)} / {len(selected)}；当前可用 {available} 个频道。")
+
+        worker.done.connect(done, Qt.QueuedConnection)
+        worker.start()
+
+    def _flush_probe_results(self) -> None:
+        """Batch-apply finished probes to the health store and re-sort the list (every 400ms)."""
+        with self._probe_pending_lock:
+            batch = self._probe_pending[:]
+            self._probe_pending.clear()
+        if not batch:
+            return
+        updates = [result.to_health(self.health_store.get(result.key)) for result in batch]
+        if hasattr(self.health_store, "update_many"):
+            self.health_store.update_many(updates)
+        else:
+            for item in updates:
+                self.health_store.update(item)
+        self._probe_flushed_keys.update(result.key for result in batch)
+        self._apply_filters()
+
+    def _refresh_probe_progress(self) -> None:
+        self._flush_probe_results()
+        if not self._probe_total:
+            return
+        text = f"正在检测频道可用性：{min(self._probe_progress[0], self._probe_total)} / {self._probe_total}"
+        self._set_status(text)
+        self._update_stage_panel()
+
+    def _run_bg_health_refresh(self) -> None:
+        if (
+            not self._auto_probe
+            or not self.isVisible()
+            or self._closed
+            or self._probe_workers
+            or not self._channels
+        ):
+            return
+        candidates = [
+            ch for ch in self._channels
+            if ch.source_type in {"hls", "stream"}
+            and ch is not self._current_channel
+            and not self._has_fresh_health(ch)
+        ]
+        if not candidates:
+            return
+        selected = candidates[:BG_HEALTH_BATCH]
+        generation = self._probe_generation
+        worker = FnWorker(
+            lambda stop: probe_channels(
+                selected, concurrency=4, timeout=2.5, cancel=stop,
+                proxy=self._live_proxy_url(),
+            ),
+            abandon=True,
+        )
+        self._probe_workers.append(worker)
+
+        def done(results, error, current=worker):
+            if current in self._probe_workers:
+                self._probe_workers.remove(current)
+            release(current)
+            if generation != self._probe_generation or self._closed or error or not results:
+                return
+            updates = [r.to_health(self.health_store.get(r.key)) for r in results]
+            if hasattr(self.health_store, "update_many"):
+                self.health_store.update_many(updates)
+            else:
+                for item in updates:
+                    self.health_store.update(item)
+            self._apply_filters()
+
+        worker.done.connect(done, Qt.QueuedConnection)
+        worker.start()
+
+    def _schedule_viewport_probe(self, *_args) -> None:
+        if not self._auto_probe or self._closed or self._probe_workers or not self._visible_channels:
+            return
+        self._viewport_probe_timer.start()
+
+    def _probe_viewport_unknowns(self) -> None:
+        if not self._auto_probe or self._closed or self._probe_workers or not self._visible_channels:
+            return
+        total = len(self._visible_channels)
+        vp = self.channel_list.viewport()
+        first_idx = self.channel_list.indexAt(QPoint(4, 4))
+        last_idx = self.channel_list.indexAt(QPoint(4, max(4, vp.height() - 4)))
+        start_row = first_idx.row() if first_idx.isValid() else 0
+        if last_idx.isValid():
+            end_row = last_idx.row()
+        else:
+            est_rows = max(12, vp.height() // 48 + 2) if vp.height() > 0 else VIEWPORT_PROBE_MAX
+            end_row = min(total - 1, start_row + est_rows)
+        targets: list[LiveChannel] = []
+        for idx in range(max(0, start_row), min(total, end_row + 1)):
+            ch = self._visible_channels[idx]
+            if (
+                ch.source_type in {"hls", "stream"}
+                and self._channel_status(ch) == LiveHealthStatus.UNKNOWN
+                and not self._has_fresh_health(ch)
+            ):
+                targets.append(ch)
+                if len(targets) >= VIEWPORT_PROBE_MAX:
+                    break
+        if not targets:
+            return
+        self._probe_total = len(targets)
+        generation = self._probe_generation
+        progress = [0]
+        self._probe_progress = progress
+        pending = self._probe_pending
+        pending_lock = self._probe_pending_lock
+
+        def on_result(result):
+            progress[0] += 1
+            with pending_lock:
+                pending.append(result)
+
+        worker = FnWorker(
+            lambda stop: probe_channels(
+                targets,
+                concurrency=min(PROBE_CONCURRENCY, len(targets)),
+                timeout=PROBE_TIMEOUT_SEC,
+                cancel=stop,
+                on_result=on_result,
+                proxy=self._live_proxy_url(),
+            ),
+            abandon=True,
+        )
+        self._probe_workers.append(worker)
+        self._probe_timer.start()
+
+        def done(results, error, current=worker):
+            if current in self._probe_workers:
+                self._probe_workers.remove(current)
+            release(current)
+            if generation != self._probe_generation or self._closed:
+                return
+            self._probe_timer.stop()
+            self._flush_probe_results()
+            if not error and results:
+                remaining = [r for r in results if r.key not in self._probe_flushed_keys]
+                if remaining:
+                    updates = [r.to_health(self.health_store.get(r.key)) for r in remaining]
+                    if hasattr(self.health_store, "update_many"):
+                        self.health_store.update_many(updates)
+                    else:
+                        for item in updates:
+                            self.health_store.update(item)
+            self._probe_total = 0
+            self._apply_filters()
+
+        worker.done.connect(done, Qt.QueuedConnection)
+        worker.start()
+
+    def reprobe_channels(self) -> None:
+        self._start_probe(force=True)
+
+    def show_all_channels(self) -> None:
+        if hasattr(self, "hide_dead_check") and self.hide_dead_check.isChecked():
+            self.hide_dead_check.blockSignals(True)
+            self.hide_dead_check.setChecked(False)
+            self.hide_dead_check.blockSignals(False)
+        self.availability_combo.setCurrentIndex(self.availability_combo.findData("all"))
+        self.search_edit.clear()
+        self.country_combo.setCurrentIndex(0)
+        self.category_combo.setCurrentIndex(0)
+        self._apply_filters()
+
+    def _toggle_row_favorite(self, channel: LiveChannel) -> None:
+        for index in range(self.channel_list.count()):
+            entry = self.channel_list.item(index)
+            if entry.data(Qt.UserRole) == channel.key:
+                self.channel_list.setCurrentItem(entry)
+                break
+        self.toggle_favorite(channel)
+
+    def toggle_favorite(self, channel: LiveChannel) -> None:
+        active = self.health_store.toggle_favorite(channel.key)
+        self._set_status(f"已{'收藏' if active else '取消收藏'}「{channel.name}」。")
+        self._apply_filters()
+
+    def toggle_current_favorite(self) -> None:
+        if self._current_channel is not None:
+            self.toggle_favorite(self._current_channel)
+
+    def copy_diagnostics(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        channel = self._current_channel
+        if channel is None:
+            return
+        record = self._active_health(channel)
+        status = self._channel_status(channel)
+        latency = f"{record.latency_ms} ms" if (record is not None and record.latency_ms > 0) else "未知"
+        lines = [
+            f"频道：{channel.name}", f"来源：{channel.provider}",
+            f"状态：{self._status_label(status)}",
+            f"错误：{self._safe_text(self._failure_message or (record.last_error if record else '') or '无')}",
+            f"检测时间：{self._format_time(record.checked_at if record else 0)}",
+            f"延迟：{latency}",
+        ]
+        QApplication.clipboard().setText("\n".join(lines))
+
+    def _update_stage_panel(self) -> None:
+        if not hasattr(self, "stage_title"):
+            return
+        channels = self._channels
+        available = sum(
+            1 for channel in channels
+            if channel.source_type in {"hls", "stream"} and self._is_available(channel)
+        )
+        unknown = sum(self._channel_status(channel) in {LiveHealthStatus.UNKNOWN, LiveHealthStatus.CHECKING}
+                      for channel in channels)
+        unavailable = sum(self._channel_status(channel) in {
+            LiveHealthStatus.UNSTABLE, LiveHealthStatus.FAILED,
+            LiveHealthStatus.RESTRICTED, LiveHealthStatus.AUTH_REQUIRED,
+        } for channel in channels)
+        current = self._current_channel
+        record = self._active_health(current)
+        probing = bool(self._probe_workers) and self._probe_total > 0
+        if probing:
+            self.stage_title.setText("正在后台测速")
+            self.stage_detail.setText(
+                f"进度 {min(self._probe_progress[0], self._probe_total)} / {self._probe_total} · "
+                f"可选择频道播放，可用台将在测速后置顶。"
+            )
+        elif current is not None:
+            self.stage_title.setText(f"{current.name}  ·  {current.country}")
+            bits = [f"状态：{self._status_label(self._channel_status(current))}"]
+            if self._startup_latency:
+                bits.append(f"起播 {self._startup_latency:.1f}s")
+            if record is not None:
+                if record.resolution or record.codec:
+                    bits.append(f"{record.resolution or ''} {record.codec or ''}".strip())
+                if record.bitrate:
+                    bits.append(f"{record.bitrate // 1000} kbps" if record.bitrate >= 1000 else f"{record.bitrate}")
+                if record.verified_at:
+                    bits.append(f"最近验证：{self._format_time(record.verified_at)}")
+                if record.last_error:
+                    bits.append(f"原因：{self._safe_text(record.last_error)}")
+            if self._media_info:
+                bits.append(self._media_info)
+            self.stage_detail.setText(" · ".join(bits))
+        elif channels:
+            self.stage_title.setText(f"已加载 {len(channels)} 个频道")
+            self.stage_detail.setText(f"可用 {available} · 未检测 {unknown} · 不可用 {unavailable}")
+        else:
+            self.stage_title.setText("尚未加载频道")
+            self.stage_detail.setText("选择左侧地区源")
+        for button in (self.first_available_btn, self.reprobe_btn, self.show_all_btn):
+            button.setVisible(not probing and current is None)
+        for button in (self.retry_btn, self.next_available_btn, self.diagnostic_btn):
+            button.setVisible(current is not None)
+        self.favorite_btn.setVisible(current is not None)
+        if hasattr(self, "stop_back_btn"):
+            self.stop_back_btn.setVisible(
+                current is not None or self.stage.currentWidget() is not self.placeholder
+            )
+        if current is not None:
+            self.favorite_btn.setText("取消收藏" if self.health_store.is_favorite(current.key) else "收藏频道")
+        self.reprobe_btn.setEnabled(bool(channels))
+        self.first_available_btn.setEnabled(available > 0)
+        self.next_available_btn.setEnabled(bool(channels))
+        self._update_epg_and_detail_cards()
+
+    def _update_epg_and_detail_cards(self) -> None:
+        if not hasattr(self, "epg_now_lbl"):
+            return
+        target = self._current_channel
+        if target is None:
+            focused = self._focused_channel
+            if focused is not None and focused in self._visible_channels:
+                target = focused
+            else:
+                target = self.selected_channel()
+        if target is None:
+            self.epg_now_lbl.setText(f"正在播出 · {NO_EPG_TEXT}")
+            self.epg_progress_bar.set_progress(-1.0)
+            self.epg_next_lbl.setText("接下来 · 暂无后续节目")
+            if hasattr(self, "epg_remind_btn"):
+                self.epg_remind_btn.setEnabled(False)
+                self.epg_remind_btn.setText("预约提醒 / 录制")
+            self.detail_res_lbl.setText("分辨率：--")
+            self.detail_bitrate_lbl.setText("码率：--")
+            self.detail_latency_lbl.setText("延迟：--")
+            self.detail_route_lbl.setText("线路：--")
+            return
+        snap = self.epg_service.get_snapshot(target)
+        self.epg_now_lbl.setText(f"正在播出 · {snap.now_detail_text}")
+        prog = snap.now_playing.progress_at() if snap.now_playing is not None else -1.0
+        self.epg_progress_bar.set_progress(prog)
+        self.epg_next_lbl.setText(f"接下来 · {snap.next_detail_text}")
+        if hasattr(self, "epg_remind_btn"):
+            if snap.next_playing is not None:
+                rem_key = f"{target.key}:{int(snap.next_playing.start_ts)}"
+                scheduled = rem_key in self._epg_reminders
+                self.epg_remind_btn.setEnabled(True)
+                self.epg_remind_btn.setText("已预约 ✓" if scheduled else "预约提醒 / 录制")
+            else:
+                self.epg_remind_btn.setEnabled(False)
+                self.epg_remind_btn.setText("预约提醒 / 录制")
+
+        rec = self._active_health(target)
+        # Resolution + codec (strictly clean resolution & codec, never prefetch % or throughput)
+        norm_res = _normalize_res_label(rec.resolution) if rec is not None else ""
+        codec_txt = _normalize_codec_label(rec.codec) if rec is not None else ""
+        live_bitrate_bps = 0
+        if target is self._current_channel:
+            live_res, live_codec, live_bitrate_bps = self._collect_live_player_metrics()
+            if not norm_res and live_res:
+                norm_res = _normalize_res_label(live_res)
+            if not codec_txt and live_codec:
+                codec_txt = _normalize_codec_label(live_codec)
+        res_txt = " · ".join(part for part in (norm_res, codec_txt) if part) or "--"
+        self.detail_res_lbl.setText(f"分辨率：{res_txt}")
+
+        # Bitrate (rec.bitrate or proxy selected_bandwidth_bps / measured_bitrate_bps)
+        bitrate_bps = int(rec.bitrate or 0) if rec is not None else 0
+        if bitrate_bps <= 0 and live_bitrate_bps > 0:
+            bitrate_bps = live_bitrate_bps
+        self.detail_bitrate_lbl.setText(f"码率：{_format_bitrate_bps(bitrate_bps)}")
+
+        # Latency + startup
+        lat_bits: list[str] = []
+        if rec is not None and rec.latency_ms > 0:
+            lat_bits.append(f"{rec.latency_ms} ms")
+        if target is self._current_channel and self._startup_latency > 0:
+            lat_bits.append(f"起播 {self._startup_latency:.1f}s")
+        self.detail_latency_lbl.setText(f"延迟：{' · '.join(lat_bits) if lat_bits else '--'}")
+
+        # Route / line + transport
+        if target.source_type == "official_web":
+            self.detail_route_lbl.setText("线路：官方网页")
+        else:
+            group = self._channel_group(target)
+            same_station = [
+                ch for ch in self._channels
+                if ch.source_type in {"hls", "stream"} and self._channel_group(ch) == group
+            ]
+            total_lines = max(1, len(same_station))
+            line_idx = 1
+            for i, ch in enumerate(same_station, start=1):
+                if ch.key == target.key:
+                    line_idx = i
+                    break
+            transport = (
+                "需代理" if getattr(target, "requires_proxy", False)
+                else ("代理" if self._live_proxy_url() else "直连")
+            )
+            self.detail_route_lbl.setText(f"线路：{line_idx}/{total_lines} · {transport}")
+
+    def set_fullscreen_mode(self, active: bool) -> None:
+        active = bool(active)
+        self._fullscreen = active
+        if not active and hasattr(self, "_fs_drawer"):
+            self._fs_drawer.hide()
+        for widget in (
+            self._header, self._directory, self.channel_list,
+            self.source_region_combo, self.search_edit, self.country_combo, self.category_combo, self.availability_combo,
+            self.auto_failover_check, self.hide_dead_check, self.live_proxy_check, self.audio_only_check,
+            self.play_btn, self.stop_btn,
+        ):
+            widget.setVisible(not active)
+        if hasattr(self, "_policy_toggle_btn"):
+            self._policy_toggle_btn.setVisible(not active)
+        if hasattr(self, "_policy_panel"):
+            pol_open = bool(getattr(self, "_policy_toggle_btn", None) and self._policy_toggle_btn.isChecked())
+            self._policy_panel.setVisible((not active) and pol_open)
+        self._region_bar.hide()
+        self.status_lbl.setVisible(not active)
+        self.stage_panel.setVisible(not active)
+        self._root_layout.setContentsMargins(0, 0, 0, 0) if active else self._root_layout.setContentsMargins(14, 6, 14, 8)
+        self._root_layout.setSpacing(0 if active else 5)
+        player = self._player
+        if player is not None:
+            if hasattr(player, "set_fullscreen_state") and player.is_fullscreen != active:
+                player.set_fullscreen_state(active)
+            top_back = getattr(player, "top_back_btn", None)
+            if top_back is not None:
+                top_back.setVisible(active)
+        if active and player is not None:
+            self.stage.setCurrentWidget(player)
+
+    def _on_player_fullscreen_toggled(self, active: bool) -> None:
+        if not active:
+            self._fullscreen_exit_emitted = True
+        self.set_fullscreen_mode(active)
+        self.fullscreen_requested.emit(bool(active))
+
+    def exit_fullscreen(self) -> None:
+        was_fullscreen = self._fullscreen
+        self._fullscreen_exit_emitted = False
+        if self._player is not None and hasattr(self._player, "exit_fullscreen"):
+            self._player.exit_fullscreen()
+        self.set_fullscreen_mode(False)
+        if was_fullscreen and not self._fullscreen_exit_emitted:
+            self.fullscreen_requested.emit(False)
+
+    def stop_playback(self, *, keep_fullscreen: bool = False, _switching: bool = False) -> None:
+        release_media_focus("live")
+        self._hover_prewarm_timer.stop()
+        self._hover_prewarm_target = None
+        if self._player is not None:
+            try:
+                self._player.stop_playback(keep_fullscreen=keep_fullscreen)
+            except TypeError:
+                self._player.stop_playback()
+        if self._browser is not None:
+            cancel = getattr(self._browser, "cancel_capture", None)
+            if callable(cancel):
+                cancel()
+        stage_changed = False
+        if not keep_fullscreen and self.stage.currentWidget() is not self.placeholder:
+            self.stage.setCurrentWidget(self.placeholder)
+            stage_changed = True
+        elif (
+            self.stage.currentWidget() is self._browser
+            or (hasattr(self, "_audio_only_card") and self.stage.currentWidget() is self._audio_only_card)
+        ):
+            self.stage.setCurrentWidget(self.placeholder)
+            stage_changed = True
+        was_active = (
+            self._current_channel is not None
+            or self._player_generation != -1
+            or bool(self._failure_message)
+            or stage_changed
+        )
+        self._player_generation = -1
+        self._current_channel = None
+        self._failure_message = ""
+        if _switching:
+            return
+        if was_active:
+            self._set_status("直播已停止。")
+            self._update_stage_panel()
+
+    def pause_if_playing(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self._hover_prewarm_timer.stop()
+        self._hover_prewarm_target = None
+        self._auto_switch_hops = MAX_AUTO_SWITCH_HOPS
+        player = getattr(self, "_player", None)
+        if player is None:
+            return
+        for tname in ("_load_watchdog", "_stall_timer", "_save_timer", "_fs_hide_timer", "_boost_hold_timer"):
+            tmr = getattr(player, tname, None)
+            if tmr is not None:
+                try:
+                    tmr.stop()
+                except Exception:
+                    pass
+        try:
+            is_playing_fn = getattr(player, "is_playing", None)
+            was_playing = bool(callable(is_playing_fn) and is_playing_fn())
+            pause_fn = getattr(player, "pause_if_playing", None)
+            if callable(pause_fn):
+                pause_fn()
+                if was_playing:
+                    self._set_status("直播已暂停")
+            elif was_playing:
+                toggle_fn = getattr(player, "toggle_play", None)
+                if callable(toggle_fn):
+                    toggle_fn()
+                self._set_status("直播已暂停")
+        except RuntimeError:
+            pass
+
+    def _has_active_pip(self) -> bool:
+        if not self._pip_keep_alive:
+            return False
+        try:
+            win = self.window()
+        except RuntimeError:
+            return False
+        if win is not None and win is not self:
+            fn = getattr(win, "_is_pip_keeping", None)
+            if callable(fn):
+                try:
+                    return bool(fn("live"))
+                except Exception:
+                    return False
+        return bool(self._pip_keep_alive)
+
+    def search_keyword(self, keyword: str) -> None:
+        self._switch_side_tab(0)
+        self.search_edit.setText(keyword)
+        self.search_edit.setFocus()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._hover_prewarm_timer.stop()
+        self._hover_prewarm_target = None
+        self._epg_refresh_timer.stop()
+        self._bg_health_timer.stop()
+        self._viewport_probe_timer.stop()
+        self._cancel_load()
+        if not self._has_active_pip():
+            self.stop_playback()
+        self._cancel_probe()
+        self._update_stage_panel()
+        super().hideEvent(event)
+
+    def shutdown(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._unhook_player_media_state()
+        release_media_focus("live")
+        self._keypad_timer.stop()
+        self._epg_refresh_timer.stop()
+        self._stop_scheduled_recorders()
+        self._hover_prewarm_timer.stop()
+        self._hover_prewarm_target = None
+        self._bg_health_timer.stop()
+        self._viewport_probe_timer.stop()
+        try:
+            studio_theme.theme_changed.disconnect(self._refresh_theme_icons)
+        except Exception:
+            pass
+        self._cancel_load()
+        self._cancel_probe()
+        self.stop_playback()
+        try:
+            self.epg_service.shutdown()
+        except Exception:
+            pass
+        if self._player is not None:
+            shutdown = getattr(self._player, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
+        if self._browser is not None:
+            self._browser.close_capture()

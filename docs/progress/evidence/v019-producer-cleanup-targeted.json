@@ -1,0 +1,21 @@
+{
+  "status": "targeted_cleanup_passed_not_full_gate",
+  "nodeids": [
+    "tests/test_v019_receipt_gui.py::test_receipt_keyboard_tab_and_shift_tab_reach_actions_without_mutating_or_submitting",
+    "tests/test_sub_run_options.py::test_subscription_tasks_ignore_the_input_box_options",
+    "tests/test_sub_run_options.py::test_override_max_items_and_captions",
+    "tests/test_sub_run_options.py::test_override_dialog_and_download_column",
+    "tests/test_sub_run_options.py::test_update_all_in_the_window_marks_new_at_manual_priority",
+    "tests/test_v019_subscription_review.py::test_selected_update_after_cancel_reports_real_selection_callback_and_owners"
+  ],
+  "passed": 6,
+  "seconds": 1.76,
+  "producer_original_try_body_ast_unchanged": true,
+  "all_12_call_boundary_modifiers_zero": true,
+  "original_subscription_sha256": "cc51b105c82cf308d38da67e90ba8538e6e5ce047a5cc3ff78d31b7352d34e0b",
+  "source_evidence": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-sub-update-cleanup-green-evidence\\master-63376.jsonl",
+  "source_evidence_sha256": "abe89e31267d3c38fa195e15e284a6b29c74c1ec24acda6664bc63c9a9579c2b",
+  "observation_sha256": "520797fdfbd1771986f9965ad4d80401892d6899f3eebb69c8e262e63440369c",
+  "raw_log_sha256": "7be827201a8263ad399eed8fe6a77af594c71e9fa633527ef1d882f3731db80d",
+  "limitation": "Targeted six-case sequence, not rerun of 226 prefix or complete suite; complete same-source gates remain required."
+}

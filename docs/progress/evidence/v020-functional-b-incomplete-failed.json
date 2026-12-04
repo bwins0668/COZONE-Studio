@@ -1,0 +1,419 @@
+{
+  "status": "incomplete_failed_functional_b_case_timeout_no_full_pass",
+  "candidate": "8c8c88b9484c617fbe054a713f1ea8266db14dc2",
+  "selected": 6504,
+  "started": 6474,
+  "completed_three_phase_nodes": 6473,
+  "never_started": [
+    "tests/test_contracts_v016_gui.py::test_a_bar_deleted_before_its_model_never_raises",
+    "tests/test_contracts_v016_gui.py::test_app_keeps_the_old_names",
+    "tests/test_contracts_v016_gui.py::test_bootstrap_sets_fusion_palette_sheet_and_wheel_guard",
+    "tests/test_contracts_v016_gui.py::test_bulk_owns_asks_the_dispatcher",
+    "tests/test_contracts_v016_gui.py::test_bulk_release_stub_keeps_v015_behaviour",
+    "tests/test_contracts_v016_gui.py::test_bulk_summary_and_hook_stubs",
+    "tests/test_contracts_v016_gui.py::test_busy_phase_wraps_with_the_period",
+    "tests/test_contracts_v016_gui.py::test_confirm_defaults_to_cancel",
+    "tests/test_contracts_v016_gui.py::test_every_hook_has_one_owner",
+    "tests/test_contracts_v016_gui.py::test_facet_bar_single_select_ignores_ctrl",
+    "tests/test_contracts_v016_gui.py::test_facet_bar_title_counts_and_clicks",
+    "tests/test_contracts_v016_gui.py::test_facet_bar_trailing_badges_and_state",
+    "tests/test_contracts_v016_gui.py::test_facet_bar_wraps_and_overflows_into_a_menu",
+    "tests/test_contracts_v016_gui.py::test_facet_model_keeps_order_while_frozen",
+    "tests/test_contracts_v016_gui.py::test_facet_model_selection_rules",
+    "tests/test_contracts_v016_gui.py::test_gui_tests_run_on_the_bootstrapped_theme",
+    "tests/test_contracts_v016_gui.py::test_hook_call_points_in_the_task_list",
+    "tests/test_contracts_v016_gui.py::test_icons_glyph_table_and_fallback",
+    "tests/test_contracts_v016_gui.py::test_proxy_platform_sets_display_statuses_and_bulk_source",
+    "tests/test_contracts_v016_gui.py::test_register_qss_adds_scoped_rules_only",
+    "tests/test_contracts_v016_gui.py::test_set_tier_marks_the_button",
+    "tests/test_contracts_v016_gui.py::test_settle_default_leaves_one_default_button",
+    "tests/test_contracts_v016_gui.py::test_status_roles_cover_every_display_status",
+    "tests/test_contracts_v016_gui.py::test_style_sheet_is_large_and_parses_without_a_warning",
+    "tests/test_contracts_v016_gui.py::test_style_sheet_parse_errors_are_caught",
+    "tests/test_contracts_v016_gui.py::test_style_table_rows_grid_header",
+    "tests/test_contracts_v016_gui.py::test_task_display_mode_texts_are_reachable_from_the_gui",
+    "tests/test_contracts_v016_gui.py::test_tiers_tips_sources_and_platform_colours",
+    "tests/test_contracts_v016_gui.py::test_update_badge_uses_the_kernel_glyph",
+    "tests/test_contracts_v016_gui.py::test_wheel_guard_unfocused_controls_ignore_the_wheel"
+  ],
+  "unfinished_node": {
+    "tests/test_contracts_v016_gui.py::test_token_lookup_follows_the_applied_theme": {
+      "setup": {
+        "at": 1794536051.5593355,
+        "event": "report",
+        "nodeid": "tests/test_contracts_v016_gui.py::test_token_lookup_follows_the_applied_theme",
+        "when": "setup",
+        "outcome": "passed",
+        "duration": 0.000814300001366064
+      }
+    }
+  },
+  "worker_assertion_failures": [
+    {
+      "at": 1794536052.3562498,
+      "event": "report",
+      "nodeid": "tests/test_v016_g2_scheduler.py::test_a_challenge_is_need_verify_never_retried_and_holds_the_logged_in_tasks",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.003792899995460175,
+      "failure": "sched = <omnigrab.core.scheduler.Scheduler object at 0x0000025FC76ADFA0>\nog_tmp = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw3_7_bdzzkr')\n\n    def test_a_challenge_is_need_verify_never_retried_and_holds_the_logged_in_tasks(sched, og_tmp):\n        s = sched\n        st = s.add(spec(str(og_tmp)))\n        s.run(st, [err_ev(NeedVerifyError(\"Instagram 要求验证这个账号\")), DONE_EV])\n        assert (st.status, st.error_kind, st.error_reason, st.retries) == (S.NEED_VERIFY, \"need_verify\", \"challenge\", 0)\n        assert s.cooldown_until == {} and s._failures == {} and s.updates == [], \"no cooldown, no platform change\"\n        assert S.TaskState.from_dict(st.to_dict()).error_reason == \"challenge\", \"tasks.json keeps the reason\"\n        assert login_guard.held(\"instagram\"), \"the platform's logged-in tasks are held\"\n        assert s.notices and s.notices[0][1] == S.IG_VERIFY_NOTICE\n        held = s.add(spec(str(og_tmp), \"acct_b\"))\n        anon = s.add(spec(str(og_tmp), \"acct_c\", login=False))\n        started = []\n        s._start_task_thread = lambda ids, target, args=(), name=None: started.extend(ids)   # (one pass, nothing runs)\n        s._tick()\n        assert held.status == S.QUEUED and held.message == S.VERIFY_GATE, \"a logged-in task waits for the verification\"\n>       assert anon.id in started and held.id not in started, \"an anonymous one is not held\"\nE       AssertionError: an anonymous one is not held\nE       assert ('a50d71ebf3' in [])\nE        +  where 'a50d71ebf3' = TaskState(spec=TaskSpec(url='https://www.instagram.com/acct_c/', platform='instagram', kind='profile', out_dir='C:\\\\Us...one, xfer_files=0, xfer_hint='', xfer_at=0.0, xfer_got=0, xfer={}, stopping='', error_reason='', listing_settled=False).id\n\ntests\\test_v016_g2_scheduler.py:124: AssertionError"
+    },
+    {
+      "at": 1794535883.4325008,
+      "event": "report",
+      "nodeid": "tests/test_integ_app.py::test_switching_a_held_platform_login_off_releases_its_waiting_tasks",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.025067499998840503,
+      "failure": "win = <omnigrab.gui.main_window.MainWindow(0x25039c9b790) at 0x0000025032C60780>\nmonkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x0000025032975910>\n\n    def test_switching_a_held_platform_login_off_releases_its_waiting_tasks(win, monkeypatch):\n        \"\"\"A queued task keeps the login it had when it was added; the hold gate is decided from it.  Turning the\n        platform's login off in 设置 (not 退出登录) refreshes the waiting tasks at once (lifecycle-4): the task is no\n        longer gated and an automatic batch is not blocked by it.\"\"\"\n        from omnigrab.core import login_guard\n        from omnigrab.gui import mw_dialogs\n    \n        w = win\n        monkeypatch.setattr(S.Scheduler, \"_run\", lambda self, st: None)       # a start is only a status change\n        w.s.max_tasks = 2\n        _cookie_export(\"xiaohongshu\")\n        w.subs.add(XHS)\n        w.update_subscriptions(list(w.subs.items))                    # manual 更新: carries the login\n        st = next(iter(w.sched.tasks.values()))\n        login_guard.hold(\"xiaohongshu\", \"滑块验证\", url=XHS)\n        try:\n            w.sched._tick()\n            assert st.message == S.VERIFY_GATE and st.status == S.QUEUED\n            w.s.cookies[\"xiaohongshu\"] = {\"mode\": \"none\", \"browser\": \"\", \"file\": \"\"}\n    \n            class _Dlg:                                                 # 设置 → 登录 / Cookie: 不使用, then OK\n                def __init__(self, *a, **k):\n                    pass\n    \n                def exec(self):\n                    return 1\n    \n                def deleteLater(self):\n                    pass\n            monkeypatch.setattr(mw_dialogs, \"SettingsDialog\", _Dlg)\n            w._open_settings()\n            assert st.spec.cookies is None\n            w.sched._tick()\n>           assert st.status == S.RUNNING and st.message != S.VERIFY_GATE, \"no longer gated: it starts\"\nE           AssertionError: no longer gated: it starts\nE           assert ('queued' == 'running'\nE             \nE             - running\nE             + queued)\n\ntests\\test_integ_app.py:753: AssertionError"
+    },
+    {
+      "at": 1794536026.464856,
+      "event": "report",
+      "nodeid": "tests/test_login_guard.py::test_need_verify_holds_the_platform_across_a_restart_until_released",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.002445099991746247,
+      "failure": "workers = (<module 'omnigrab.core.scheduler' from 'C:\\\\Users\\\\lvgua\\\\OneDrive\\\\Desktop\\\\视频全平台\\\\OmniGrab\\\\omnigrab\\\\core\\\\schedul... workers.<locals>.tick at 0x00000212C52328E0>, WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_bl67691s'))\nguard = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_bl67691s/appdata/OmniGrab/login_guard.json')\n\n    def test_need_verify_holds_the_platform_across_a_restart_until_released(workers, guard):\n        S, script, make, tick, og_tmp = workers\n        s1 = make()\n        first = _spec(XHS_PROFILE + \"?first\", og_tmp)\n        script[first.url] = _verify_events\n        t1 = s1.add(first)\n        tick(s1)\n        # files were seen (skip) -> DONE, but the attempt ended with need_verify: the platform is held\n>       assert (t1.status, t1.error_kind, t1.incomplete) == (S.DONE, \"need_verify\", True), t1.message\nE       AssertionError: \nE       assert ('queued', '', False) == ('done', 'need_verify', True)\nE         \nE         At index 0 diff: 'queued' != 'done'\nE         Use -v to get more diff\n\ntests\\test_login_guard.py:269: AssertionError"
+    },
+    {
+      "at": 1794536026.5145092,
+      "event": "report",
+      "nodeid": "tests/test_login_guard.py::test_tick_sees_a_hold_set_after_its_snapshot",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.002318400001968257,
+      "failure": "workers = (<module 'omnigrab.core.scheduler' from 'C:\\\\Users\\\\lvgua\\\\OneDrive\\\\Desktop\\\\视频全平台\\\\OmniGrab\\\\omnigrab\\\\core\\\\schedul... workers.<locals>.tick at 0x00000212C5233240>, WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_z_q5epxx'))\nguard = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_z_q5epxx/appdata/OmniGrab/login_guard.json')\nmonkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x00000212D62223C0>\n\n    def test_tick_sees_a_hold_set_after_its_snapshot(workers, guard, monkeypatch):\n        \"\"\"_finish may mark a hold (``_holding``) after _tick took its snapshot of the holds and before it locks, or\n        while it refreshes the chosen tasks: the logged-in task must still wait (review fix).\"\"\"\n        S, script, make, tick, og_tmp = workers\n        s = make()\n        monkeypatch.setattr(s, \"held_platforms\", lambda: {})          # the snapshot was taken just before the hold\n        st = s.add(_spec(XHS_PROFILE, og_tmp))\n        s._holding.add(\"xiaohongshu\")                                  # _finish, between the snapshot and the lock\n        tick(s)\n        assert st.status == S.QUEUED and st.message == S.VERIFY_GATE\n        s._holding.clear()\n        # the hold arrives while the chosen task is being refreshed (outside the lock)\n        s.refresh_spec = lambda spec: s._holding.add(\"xiaohongshu\")\n        tick(s)\n>       assert st.status == S.QUEUED and st.message == S.VERIFY_GATE\nE       AssertionError: assert ('queued' == 'queued'\nE         \nE           queued and '' == '需要人工验证：右键任务「...在窗口里完成验证后自动继续'\nE         \nE         - 需要人工验证：右键任务「处理验证」，在窗口里完成验证后自动继续)\n\ntests\\test_login_guard.py:333: AssertionError"
+    },
+    {
+      "at": 1794536026.5445936,
+      "event": "report",
+      "nodeid": "tests/test_login_guard.py::test_anonymous_captcha_stays_a_rate_limit_retry",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.0022361000010278076,
+      "failure": "workers = (<module 'omnigrab.core.scheduler' from 'C:\\\\Users\\\\lvgua\\\\OneDrive\\\\Desktop\\\\视频全平台\\\\OmniGrab\\\\omnigrab\\\\core\\\\schedul... workers.<locals>.tick at 0x00000212C4935F80>, WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_h_houffi'))\nguard = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_h_houffi/appdata/OmniGrab/login_guard.json')\n\n    def test_anonymous_captcha_stays_a_rate_limit_retry(workers, guard):\n        from omnigrab.core.worker import error_event_for\n        from omnigrab.engines import xiaohongshu_engine as XE\n        from omnigrab.engines import xiaohongshu_parse as X\n    \n        S, script, make, tick, og_tmp = workers\n        s = make()\n        err = XE.browse_error(X.PageIssue(\"captcha\", \"461\"), None, logged_in=False)\n        sp = _spec(XHS_PROFILE, og_tmp, login=False)\n        script[sp.url] = [{\"t\": \"error\", **error_event_for(err)}, DONE_EV]\n        st = s.add(sp)\n        tick(s)\n>       assert st.status == S.QUEUED and st.retries == 1 and \"平台限流\" in st.message\nE       AssertionError: assert ('queued' == 'queued'\nE         \nE           queued and 0 == 1)\nE        +  where 0 = TaskState(spec=TaskSpec(url='https://www.xiaohongshu.com/user/profile/5f3c1a2b0000000001001234', platform='xiaohongshu...one, xfer_files=0, xfer_hint='', xfer_at=0.0, xfer_got=0, xfer={}, stopping='', error_reason='', listing_settled=False).retries\n\ntests\\test_login_guard.py:359: AssertionError"
+    },
+    {
+      "at": 1794536026.5743706,
+      "event": "report",
+      "nodeid": "tests/test_login_guard.py::test_skip_then_need_login_counts_as_need_login",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.00212910000118427,
+      "failure": "workers = (<module 'omnigrab.core.scheduler' from 'C:\\\\Users\\\\lvgua\\\\OneDrive\\\\Desktop\\\\视频全平台\\\\OmniGrab\\\\omnigrab\\\\core\\\\schedul... workers.<locals>.tick at 0x00000212C4936DE0>, WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_ga87w5dg'))\nguard = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_ga87w5dg/appdata/OmniGrab/login_guard.json')\n\n    def test_skip_then_need_login_counts_as_need_login(workers, guard):\n        from omnigrab.gui.mw_tasks import need_counts\n    \n        S, script, make, tick, og_tmp = workers\n        s = make()\n        sp = _spec(XHS_PROFILE, og_tmp)\n        msg = \"小红书登录状态无效（网页把当前登录当成游客，可能已过期或在别处退出）：请在「登录管理」里重新登录小红书后重试\"\n        script[sp.url] = [_ok_file(sp.out_dir, \"x.jpg\", \"skip\"),\n                          {\"t\": \"error\", \"msg\": msg, \"kind\": \"need_login\", \"need_login\": True, \"need_verify\": False},\n                          {\"t\": \"done\", \"ok\": 0, \"skip\": 1, \"fail\": 0, \"incomplete\": True}]\n        st = s.add(sp)\n        tick(s)\n>       assert (st.status, st.error_kind, st.incomplete) == (S.DONE, \"need_login\", True)\nE       AssertionError: assert ('queued', '', False) == ('done', 'need_login', True)\nE         \nE         At index 0 diff: 'queued' != 'done'\nE         Use -v to get more diff\n\ntests\\test_login_guard.py:375: AssertionError"
+    }
+  ],
+  "master_failures_including_crash": [
+    {
+      "at": 1794535883.4335008,
+      "event": "report",
+      "nodeid": "tests/test_integ_app.py::test_switching_a_held_platform_login_off_releases_its_waiting_tasks",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.025067499998840503,
+      "failure": "win = <omnigrab.gui.main_window.MainWindow(0x25039c9b790) at 0x0000025032C60780>\nmonkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x0000025032975910>\n\n    def test_switching_a_held_platform_login_off_releases_its_waiting_tasks(win, monkeypatch):\n        \"\"\"A queued task keeps the login it had when it was added; the hold gate is decided from it.  Turning the\n        platform's login off in 设置 (not 退出登录) refreshes the waiting tasks at once (lifecycle-4): the task is no\n        longer gated and an automatic batch is not blocked by it.\"\"\"\n        from omnigrab.core import login_guard\n        from omnigrab.gui import mw_dialogs\n    \n        w = win\n        monkeypatch.setattr(S.Scheduler, \"_run\", lambda self, st: None)       # a start is only a status change\n        w.s.max_tasks = 2\n        _cookie_export(\"xiaohongshu\")\n        w.subs.add(XHS)\n        w.update_subscriptions(list(w.subs.items))                    # manual 更新: carries the login\n        st = next(iter(w.sched.tasks.values()))\n        login_guard.hold(\"xiaohongshu\", \"滑块验证\", url=XHS)\n        try:\n            w.sched._tick()\n            assert st.message == S.VERIFY_GATE and st.status == S.QUEUED\n            w.s.cookies[\"xiaohongshu\"] = {\"mode\": \"none\", \"browser\": \"\", \"file\": \"\"}\n    \n            class _Dlg:                                                 # 设置 → 登录 / Cookie: 不使用, then OK\n                def __init__(self, *a, **k):\n                    pass\n    \n                def exec(self):\n                    return 1\n    \n                def deleteLater(self):\n                    pass\n            monkeypatch.setattr(mw_dialogs, \"SettingsDialog\", _Dlg)\n            w._open_settings()\n            assert st.spec.cookies is None\n            w.sched._tick()\n>           assert st.status == S.RUNNING and st.message != S.VERIFY_GATE, \"no longer gated: it starts\"\nE           AssertionError: no longer gated: it starts\nE           assert ('queued' == 'running'\nE             \nE             - running\nE             + queued)\n\ntests\\test_integ_app.py:753: AssertionError"
+    },
+    {
+      "at": 1794536026.464856,
+      "event": "report",
+      "nodeid": "tests/test_login_guard.py::test_need_verify_holds_the_platform_across_a_restart_until_released",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.002445099991746247,
+      "failure": "workers = (<module 'omnigrab.core.scheduler' from 'C:\\\\Users\\\\lvgua\\\\OneDrive\\\\Desktop\\\\视频全平台\\\\OmniGrab\\\\omnigrab\\\\core\\\\schedul... workers.<locals>.tick at 0x00000212C52328E0>, WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_bl67691s'))\nguard = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_bl67691s/appdata/OmniGrab/login_guard.json')\n\n    def test_need_verify_holds_the_platform_across_a_restart_until_released(workers, guard):\n        S, script, make, tick, og_tmp = workers\n        s1 = make()\n        first = _spec(XHS_PROFILE + \"?first\", og_tmp)\n        script[first.url] = _verify_events\n        t1 = s1.add(first)\n        tick(s1)\n        # files were seen (skip) -> DONE, but the attempt ended with need_verify: the platform is held\n>       assert (t1.status, t1.error_kind, t1.incomplete) == (S.DONE, \"need_verify\", True), t1.message\nE       AssertionError: \nE       assert ('queued', '', False) == ('done', 'need_verify', True)\nE         \nE         At index 0 diff: 'queued' != 'done'\nE         Use -v to get more diff\n\ntests\\test_login_guard.py:269: AssertionError"
+    },
+    {
+      "at": 1794536026.5160115,
+      "event": "report",
+      "nodeid": "tests/test_login_guard.py::test_tick_sees_a_hold_set_after_its_snapshot",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.002318400001968257,
+      "failure": "workers = (<module 'omnigrab.core.scheduler' from 'C:\\\\Users\\\\lvgua\\\\OneDrive\\\\Desktop\\\\视频全平台\\\\OmniGrab\\\\omnigrab\\\\core\\\\schedul... workers.<locals>.tick at 0x00000212C5233240>, WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_z_q5epxx'))\nguard = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_z_q5epxx/appdata/OmniGrab/login_guard.json')\nmonkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x00000212D62223C0>\n\n    def test_tick_sees_a_hold_set_after_its_snapshot(workers, guard, monkeypatch):\n        \"\"\"_finish may mark a hold (``_holding``) after _tick took its snapshot of the holds and before it locks, or\n        while it refreshes the chosen tasks: the logged-in task must still wait (review fix).\"\"\"\n        S, script, make, tick, og_tmp = workers\n        s = make()\n        monkeypatch.setattr(s, \"held_platforms\", lambda: {})          # the snapshot was taken just before the hold\n        st = s.add(_spec(XHS_PROFILE, og_tmp))\n        s._holding.add(\"xiaohongshu\")                                  # _finish, between the snapshot and the lock\n        tick(s)\n        assert st.status == S.QUEUED and st.message == S.VERIFY_GATE\n        s._holding.clear()\n        # the hold arrives while the chosen task is being refreshed (outside the lock)\n        s.refresh_spec = lambda spec: s._holding.add(\"xiaohongshu\")\n        tick(s)\n>       assert st.status == S.QUEUED and st.message == S.VERIFY_GATE\nE       AssertionError: assert ('queued' == 'queued'\nE         \nE           queued and '' == '需要人工验证：右键任务「...在窗口里完成验证后自动继续'\nE         \nE         - 需要人工验证：右键任务「处理验证」，在窗口里完成验证后自动继续)\n\ntests\\test_login_guard.py:333: AssertionError"
+    },
+    {
+      "at": 1794536026.5445936,
+      "event": "report",
+      "nodeid": "tests/test_login_guard.py::test_anonymous_captcha_stays_a_rate_limit_retry",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.0022361000010278076,
+      "failure": "workers = (<module 'omnigrab.core.scheduler' from 'C:\\\\Users\\\\lvgua\\\\OneDrive\\\\Desktop\\\\视频全平台\\\\OmniGrab\\\\omnigrab\\\\core\\\\schedul... workers.<locals>.tick at 0x00000212C4935F80>, WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_h_houffi'))\nguard = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_h_houffi/appdata/OmniGrab/login_guard.json')\n\n    def test_anonymous_captcha_stays_a_rate_limit_retry(workers, guard):\n        from omnigrab.core.worker import error_event_for\n        from omnigrab.engines import xiaohongshu_engine as XE\n        from omnigrab.engines import xiaohongshu_parse as X\n    \n        S, script, make, tick, og_tmp = workers\n        s = make()\n        err = XE.browse_error(X.PageIssue(\"captcha\", \"461\"), None, logged_in=False)\n        sp = _spec(XHS_PROFILE, og_tmp, login=False)\n        script[sp.url] = [{\"t\": \"error\", **error_event_for(err)}, DONE_EV]\n        st = s.add(sp)\n        tick(s)\n>       assert st.status == S.QUEUED and st.retries == 1 and \"平台限流\" in st.message\nE       AssertionError: assert ('queued' == 'queued'\nE         \nE           queued and 0 == 1)\nE        +  where 0 = TaskState(spec=TaskSpec(url='https://www.xiaohongshu.com/user/profile/5f3c1a2b0000000001001234', platform='xiaohongshu...one, xfer_files=0, xfer_hint='', xfer_at=0.0, xfer_got=0, xfer={}, stopping='', error_reason='', listing_settled=False).retries\n\ntests\\test_login_guard.py:359: AssertionError"
+    },
+    {
+      "at": 1794536026.57537,
+      "event": "report",
+      "nodeid": "tests/test_login_guard.py::test_skip_then_need_login_counts_as_need_login",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.00212910000118427,
+      "failure": "workers = (<module 'omnigrab.core.scheduler' from 'C:\\\\Users\\\\lvgua\\\\OneDrive\\\\Desktop\\\\视频全平台\\\\OmniGrab\\\\omnigrab\\\\core\\\\schedul... workers.<locals>.tick at 0x00000212C4936DE0>, WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_ga87w5dg'))\nguard = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw7_ga87w5dg/appdata/OmniGrab/login_guard.json')\n\n    def test_skip_then_need_login_counts_as_need_login(workers, guard):\n        from omnigrab.gui.mw_tasks import need_counts\n    \n        S, script, make, tick, og_tmp = workers\n        s = make()\n        sp = _spec(XHS_PROFILE, og_tmp)\n        msg = \"小红书登录状态无效（网页把当前登录当成游客，可能已过期或在别处退出）：请在「登录管理」里重新登录小红书后重试\"\n        script[sp.url] = [_ok_file(sp.out_dir, \"x.jpg\", \"skip\"),\n                          {\"t\": \"error\", \"msg\": msg, \"kind\": \"need_login\", \"need_login\": True, \"need_verify\": False},\n                          {\"t\": \"done\", \"ok\": 0, \"skip\": 1, \"fail\": 0, \"incomplete\": True}]\n        st = s.add(sp)\n        tick(s)\n>       assert (st.status, st.error_kind, st.incomplete) == (S.DONE, \"need_login\", True)\nE       AssertionError: assert ('queued', '', False) == ('done', 'need_login', True)\nE         \nE         At index 0 diff: 'queued' != 'done'\nE         Use -v to get more diff\n\ntests\\test_login_guard.py:375: AssertionError"
+    },
+    {
+      "at": 1794536052.3572497,
+      "event": "report",
+      "nodeid": "tests/test_v016_g2_scheduler.py::test_a_challenge_is_need_verify_never_retried_and_holds_the_logged_in_tasks",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 0.003792899995460175,
+      "failure": "sched = <omnigrab.core.scheduler.Scheduler object at 0x0000025FC76ADFA0>\nog_tmp = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_gw3_7_bdzzkr')\n\n    def test_a_challenge_is_need_verify_never_retried_and_holds_the_logged_in_tasks(sched, og_tmp):\n        s = sched\n        st = s.add(spec(str(og_tmp)))\n        s.run(st, [err_ev(NeedVerifyError(\"Instagram 要求验证这个账号\")), DONE_EV])\n        assert (st.status, st.error_kind, st.error_reason, st.retries) == (S.NEED_VERIFY, \"need_verify\", \"challenge\", 0)\n        assert s.cooldown_until == {} and s._failures == {} and s.updates == [], \"no cooldown, no platform change\"\n        assert S.TaskState.from_dict(st.to_dict()).error_reason == \"challenge\", \"tasks.json keeps the reason\"\n        assert login_guard.held(\"instagram\"), \"the platform's logged-in tasks are held\"\n        assert s.notices and s.notices[0][1] == S.IG_VERIFY_NOTICE\n        held = s.add(spec(str(og_tmp), \"acct_b\"))\n        anon = s.add(spec(str(og_tmp), \"acct_c\", login=False))\n        started = []\n        s._start_task_thread = lambda ids, target, args=(), name=None: started.extend(ids)   # (one pass, nothing runs)\n        s._tick()\n        assert held.status == S.QUEUED and held.message == S.VERIFY_GATE, \"a logged-in task waits for the verification\"\n>       assert anon.id in started and held.id not in started, \"an anonymous one is not held\"\nE       AssertionError: an anonymous one is not held\nE       assert ('a50d71ebf3' in [])\nE        +  where 'a50d71ebf3' = TaskState(spec=TaskSpec(url='https://www.instagram.com/acct_c/', platform='instagram', kind='profile', out_dir='C:\\\\Us...one, xfer_files=0, xfer_hint='', xfer_at=0.0, xfer_got=0, xfer={}, stopping='', error_reason='', listing_settled=False).id\n\ntests\\test_v016_g2_scheduler.py:124: AssertionError"
+    },
+    {
+      "at": 1794536234.5744445,
+      "event": "report",
+      "nodeid": "tests/test_contracts_v016_gui.py::test_token_lookup_follows_the_applied_theme",
+      "when": "???",
+      "outcome": "failed",
+      "duration": 0,
+      "failure": "worker 'gw9' crashed while running 'tests/test_contracts_v016_gui.py::test_token_lookup_follows_the_applied_theme'"
+    }
+  ],
+  "reported_summary": "7 failed, 6399 passed, 62 skipped, 6 xfailed, 20 warnings in 436.13s",
+  "parent_seconds": 436.5630000000092,
+  "parent_timed_out": false,
+  "case_timeout_seconds": 180,
+  "source_files": 614,
+  "dependencies": 17,
+  "source_dependencies_head_unchanged": true,
+  "processes": [
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\workers\\gw0-55704.jsonl",
+      "sha256": "459cfef1cbff81d75b5b42a2f7ed06b91a5bdea15d2129fce4d23f4ba37d6fe7",
+      "worker": "gw0",
+      "pid": 55704,
+      "last_event": {
+        "at": 1794536059.9747128,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794536059.972713,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigured": true,
+      "trace_bytes": 0,
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\workers\\gw1-57388.jsonl",
+      "sha256": "1de71e53e31e181b0b0a70ddd99b308f7b3619b1bc4aa748759f2695f49aa28b",
+      "worker": "gw1",
+      "pid": 57388,
+      "last_event": {
+        "at": 1794536060.2180707,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794536060.2160704,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigured": true,
+      "trace_bytes": 0,
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\workers\\gw2-27804.jsonl",
+      "sha256": "4297ed15a9fc717a3595e4ce58bb1dd6f3edaa7f4a8860c5848bc8ff58092eae",
+      "worker": "gw2",
+      "pid": 27804,
+      "last_event": {
+        "at": 1794536062.301808,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794536062.3008013,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigured": true,
+      "trace_bytes": 0,
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\workers\\gw3-55240.jsonl",
+      "sha256": "2b8e400b53106a07e190122fbe86513b06da480b278212f665c72045947597ee",
+      "worker": "gw3",
+      "pid": 55240,
+      "last_event": {
+        "at": 1794536060.1860707,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794536060.1830702,
+          "event": "session_finish",
+          "exitstatus": 1
+        }
+      ],
+      "unconfigured": true,
+      "trace_bytes": 0,
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\workers\\gw4-64124.jsonl",
+      "sha256": "409005f427a03b00eb53f99664cfe451c1ff9883a5d1cac8cd51905e65737c07",
+      "worker": "gw4",
+      "pid": 64124,
+      "last_event": {
+        "at": 1794536060.0553517,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794536060.0533514,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigured": true,
+      "trace_bytes": 0,
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\workers\\gw5-65152.jsonl",
+      "sha256": "c6c07907b836c25d120ef48e48e86cedd047e403cdbada846f54b87fbbeb57aa",
+      "worker": "gw5",
+      "pid": 65152,
+      "last_event": {
+        "at": 1794536060.1870706,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794536060.18407,
+          "event": "session_finish",
+          "exitstatus": 1
+        }
+      ],
+      "unconfigured": true,
+      "trace_bytes": 0,
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\workers\\gw6-46308.jsonl",
+      "sha256": "889ea7aeb778c939a684a74d19c0f4b697fc7786267512053419cbe9c98c3b4d",
+      "worker": "gw6",
+      "pid": 46308,
+      "last_event": {
+        "at": 1794536060.0413513,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794536060.0193515,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigured": true,
+      "trace_bytes": 0,
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\workers\\gw7-46076.jsonl",
+      "sha256": "65ea181c5efd4b137f60d2dfb30465d96a0c8f46b8a667d7cbc95ec8c06224d5",
+      "worker": "gw7",
+      "pid": 46076,
+      "last_event": {
+        "at": 1794536059.9893515,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794536059.9860978,
+          "event": "session_finish",
+          "exitstatus": 1
+        }
+      ],
+      "unconfigured": true,
+      "trace_bytes": 0,
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\workers\\gw8-37444.jsonl",
+      "sha256": "5e8f7f7913b4e98cc06695849df640b8ddec84fddf5e9058f48c933d9c4da6c8",
+      "worker": "gw8",
+      "pid": 37444,
+      "last_event": {
+        "at": 1794536060.0413513,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794536060.001351,
+          "event": "session_finish",
+          "exitstatus": 0
+        }
+      ],
+      "unconfigured": true,
+      "trace_bytes": 0,
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\workers\\gw9-43044.jsonl",
+      "sha256": "8bf08fdee90e2151a9f208deb4bb8486d7090a3508000859ab76dd8ae43d101b",
+      "worker": "gw9",
+      "pid": 43044,
+      "last_event": {
+        "at": 1794536051.5593355,
+        "event": "call",
+        "nodeid": "tests/test_contracts_v016_gui.py::test_token_lookup_follows_the_applied_theme"
+      },
+      "session_finish": [],
+      "unconfigured": false,
+      "trace_bytes": 2901,
+      "trace_sha256": "a97c74d685742fcf702b5fd10d54b940c09c17ce68b31ca1cd67b9a5f244dbba"
+    },
+    {
+      "file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\workers\\master-56232.jsonl",
+      "sha256": "1675552f604b61a8fa7031b9c0c799fc06e7eac30c621853d5a7916ae3b368d3",
+      "worker": "master",
+      "pid": 56232,
+      "last_event": {
+        "at": 1794536234.603074,
+        "event": "unconfigure"
+      },
+      "session_finish": [
+        {
+          "at": 1794536234.575445,
+          "event": "session_finish",
+          "exitstatus": 1
+        }
+      ],
+      "unconfigured": true,
+      "trace_bytes": 0,
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "raw_files": {
+    "result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\result.json",
+      "sha256": "642351090180c8ff1ccd99f012a889b6c600704c40633081a371396d5330d241"
+    },
+    "pytest.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\pytest.log",
+      "sha256": "9a82af12019b5f495d5d6d4561c54e01df2e4936391b9bb14875e0ca5bede816"
+    },
+    "source-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\source-before.json",
+      "sha256": "23290d857a450ce36f963af382a70535d1759f623758ed2d58c42294defff5dd"
+    },
+    "source-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b\\source-after.json",
+      "sha256": "cf3ed51dfcc2de3a2d6d9fabb09c0b9e2156460b16361540bc5f78902e22d147"
+    }
+  },
+  "limits": [
+    "The parent overall deadline did not fire, but the per-case faulthandler terminated gw9 at 180 seconds.",
+    "Thirty selected nodes never began. A synthetic master crash failure does not replace the unfinished call/teardown.",
+    "This run cannot be combined with targeted passes or used as a complete functional gate."
+  ]
+}

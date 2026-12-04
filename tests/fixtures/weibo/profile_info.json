@@ -1,0 +1,64 @@
+{
+ "_meta": {
+  "source": "weibo.com/ajax/profile/info?uid=2803301701",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "ok": 1,
+  "data": {
+   "user": {
+    "id": 2803301701,
+    "idstr": "2803301701",
+    "pc_new": 7,
+    "screen_name": "人民日报",
+    "profile_url": "/u/2803301701",
+    "verified": true,
+    "verified_type": 3,
+    "domain": "rmrb",
+    "weihao": "",
+    "verified_type_ext": 53,
+    "mbrank": 4,
+    "mbtype": 12,
+    "v_plus": 0,
+    "user_ability": -2135620852,
+    "planet_video": false,
+    "verified_reason": "《人民日报》法人微博",
+    "gender": "m",
+    "followers_count": 158130916,
+    "followers_count_str": "1.58亿",
+    "friends_count": 3096,
+    "statuses_count": 154834,
+    "url": "",
+    "svip": 1,
+    "vvip": 1,
+    "cover_image_phone": "https://wx1.sinaimg.cn/crop.0.0.640.640.640/0033ImPzly1gs64jwa7uyj60v90v9n1r02.jpg",
+    "top_user": 1,
+    "user_type": 0,
+    "is_star": "0",
+    "is_muteuser": false,
+    "special_follow": false
+   },
+   "tabList": [
+    {
+     "name": "feed",
+     "tabName": "微博"
+    },
+    {
+     "name": "newVideo",
+     "tabName": "视频"
+    },
+    {
+     "name": "article",
+     "tabName": "文章"
+    },
+    {
+     "name": "album",
+     "tabName": "相册"
+    }
+   ],
+   "blockText": ""
+  },
+  "_status": 200
+ }
+}

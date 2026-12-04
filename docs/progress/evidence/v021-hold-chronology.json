@@ -1,0 +1,175 @@
+{
+  "rounds": [
+    {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-hold-chronology-red-01",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_hold_order.py",
+          "tests/test_v016_g3_queue.py::test_hold_arguments_are_checked",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-hold-chronology-red-01\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 48272,
+        "exit_code": 1,
+        "seconds": 1.562999999994645,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "outcomes": {
+        "failed": 7,
+        "passed": 2
+      },
+      "nodes": 9,
+      "worker_sha256": "aae578bc305f4ff25eae4e6944de5198e573b20dacf8a9b41a8e1acd3172f0c2",
+      "log_sha256": "92448bba430c8e2c07d39eff4c424df2b866002644a1cbdc5b1b75e93ec9c46e",
+      "all_stages_complete": true,
+      "empty_native_trace": true,
+      "bulk_queue_source_sha256": "bdb7410bf4c445b23be91041cd4a0a5d2c8034849bae835d2a6b365e4b4108b4"
+    },
+    {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-hold-chronology-two-entries-red-02",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_hold_order.py",
+          "tests/test_v016_g3_queue.py::test_hold_arguments_are_checked",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-hold-chronology-two-entries-red-02\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 43044,
+        "exit_code": 1,
+        "seconds": 1.4690000000118744,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "outcomes": {
+        "failed": 10,
+        "passed": 3
+      },
+      "nodes": 13,
+      "worker_sha256": "bc1ad7dd981269fd9274fabeb553daef1db4dd41e49722577c16528edfe5bb23",
+      "log_sha256": "993f7553ae5f004662e1bef93933f10b1d4c89e4db915e7b33402989d840ae5d",
+      "all_stages_complete": true,
+      "empty_native_trace": true,
+      "bulk_queue_source_sha256": "bdb7410bf4c445b23be91041cd4a0a5d2c8034849bae835d2a6b365e4b4108b4"
+    },
+    {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-hold-chronology-green-01",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_hold_order.py",
+          "tests/test_v016_g3_queue.py",
+          "tests/test_v016_pins.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-hold-chronology-green-01\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300,
+        "pid": 47124,
+        "exit_code": 0,
+        "seconds": 14.687999999994645,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "outcomes": {
+        "passed": 44
+      },
+      "nodes": 44,
+      "worker_sha256": "8dfb2d9bcd5c139b1123264da21701cff08a760fc6be9555c93a0750696c5b20",
+      "log_sha256": "787135acdf7bd120028bfc046f0f129b18e9f5cd80ae45b308dcd948b9da7801",
+      "all_stages_complete": true,
+      "empty_native_trace": true,
+      "bulk_queue_source_sha256": "8f02d8683b95469fdb78ecccfdb987c40a2e914c22dc6b5b0915fd52bb7a93e1"
+    },
+    {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-hold-chronology-regression-02",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v021_hold_order.py",
+          "tests/test_bulk_queue.py",
+          "tests/test_bulk_dispatch.py",
+          "tests/test_v016_g3_dispatch.py",
+          "tests/test_v016_g3_gui.py",
+          "tests/test_v016_g3_rollback.py",
+          "tests/test_v020_bulk_controls_core.py",
+          "tests/test_v020_bulk_controls_ui.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-hold-chronology-regression-02\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 600.0,
+        "pid": 64440,
+        "exit_code": 0,
+        "seconds": 35.64100000000326,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "outcomes": {
+        "passed": 117
+      },
+      "nodes": 117,
+      "worker_sha256": "7af803037775583e8430b7103c24864c81b4bb5cf6bad287176bb04f603f976b",
+      "log_sha256": "5e5fdc999c9c2e238934db3d94b900f2723e9c851000da32c1a7e7375fed71e2",
+      "all_stages_complete": true,
+      "empty_native_trace": true,
+      "bulk_queue_source_sha256": "8f02d8683b95469fdb78ecccfdb987c40a2e914c22dc6b5b0915fd52bb7a93e1"
+    }
+  ],
+  "baseline_bulk_queue_sha256": "bdb7410bf4c445b23be91041cd4a0a5d2c8034849bae835d2a6b365e4b4108b4",
+  "pre_fix_identical_to_v020": true,
+  "original_test_file_unchanged": true,
+  "original_test_file_sha256": "34214f7d6bbf183f7c1097b96a360001ad2059f91e1cdc347f45661e0b5bbb0d",
+  "independent_review": "architecture read-only: two writers, transaction/return semantics, first-reason UI, no DDL, old provenance verified",
+  "limits": [
+    "Normal finite clock values only.",
+    "Existing tied stamps cannot recover original insertion order.",
+    "Old versions may create new ties if used again."
+  ]
+}

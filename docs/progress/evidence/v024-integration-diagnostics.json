@@ -1,0 +1,510 @@
+{
+  "status": "partial_integration_failures_and_narrow_recovery_evidence",
+  "rounds": [
+    {
+      "name": "v024-first-integrated-a",
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-first-integrated-a",
+      "head": "18f2a7a2fb3142d17d084e1930c0168f7dc5b5c8",
+      "source_files": 706,
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_disabled_task_ui.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_disabled_task.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_kernel_audit.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_local_kernel_check.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_local_kernel_controller.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_local_kernel_frozen.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_matcher_audit.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_matcher_faults.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_platform_support_ui.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_public_engine_kit.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_support_cases.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_support_details.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_support_distribution.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_support_engine_boundaries.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_support_provider.py",
+          "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v024_support_visual.py",
+          "tests/test_sites_match.py",
+          "tests/test_sites_engine.py",
+          "tests/test_sites_children.py",
+          "tests/test_v018_sites_engine_flags.py",
+          "tests/test_contracts_v018_platforms.py",
+          "tests/test_contracts_v018_router.py",
+          "tests/test_v019_input_flow.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-first-integrated-a\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 600.0,
+        "pid": 22488,
+        "exit_code": 3,
+        "seconds": 25.64100000000326,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "call_counts": {
+        "failed": 3,
+        "passed": 25
+      },
+      "failed_nodes": [
+        "tests/test_v024_disabled_task_ui.py::test_real_context_action_returns_url_for_local_preview_and_keeps_original_task[False]",
+        "tests/test_v024_kernel_audit.py::test_unknown_actual_version_cannot_enter_a_passed_wire_response",
+        "tests/test_v024_local_kernel_check.py::test_real_helper_calls_installed_kernel_without_network_or_account_access[kernels1]"
+      ],
+      "session_finish": false,
+      "unconfigure": false,
+      "native_abort": true,
+      "traces": {
+        "master-14752.trace.log": {
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "raw_sha256": {
+        "pytest.log": "c1fad565c640e2fa028a68585c812c90db990856be955cad28bc9b69a4cf661a",
+        "result.json": "a71118edbbc25b1f86e53fc41ab748357060f93ff96b06e83aab8021af9f99b9",
+        "source-after.json": "4f99218216e34202526417a90dee18b0ac5114bc8c1411676866d042d0b88e67",
+        "source-before.json": "66af66f2e4cbe9b041969dc1ef5c44f04ed8ff618c17610ff208c5b3c40e68fd",
+        "workers/master-14752.jsonl": "56de5adb585fbb2006efe743ad8ed808cc319276fbb0c869f7916e158cfd1230",
+        "workers/master-14752.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "name": "v024-kernel-diagnostic-a",
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-diagnostic-a",
+      "head": "cfb8ca693df0726f65f234e7ad22f8c5c902413d",
+      "source_files": 706,
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v024_local_kernel_check.py::test_real_helper_calls_installed_kernel_without_network_or_account_access[kernels1]",
+          "tests/test_v024_local_kernel_controller.py::test_click_binding_uses_real_transport_and_keeps_passive_unknown",
+          "tests/test_v024_kernel_audit.py::test_unknown_actual_version_cannot_enter_a_passed_wire_response",
+          "tests/test_v024_public_engine_kit.py::test_first_media_429_stops_before_requesting_second_media",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-diagnostic-a\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300.0,
+        "pid": 58812,
+        "exit_code": 3,
+        "seconds": 13.812000000005355,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "call_counts": {
+        "failed": 1,
+        "passed": 1
+      },
+      "failed_nodes": [
+        "tests/test_v024_local_kernel_check.py::test_real_helper_calls_installed_kernel_without_network_or_account_access[kernels1]"
+      ],
+      "session_finish": false,
+      "unconfigure": false,
+      "native_abort": true,
+      "traces": {
+        "master-23852.trace.log": {
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "raw_sha256": {
+        "pytest.log": "677283ca8f1c9ce3d89dbd40ab4043842bda4801d54d1aa0a5cd74febafd1a70",
+        "result.json": "88f5e4d5e0283cae65a206b43f5bbd01f508dcf0f0d01408d3a6e551c2dcd52d",
+        "source-after.json": "de9fcef81152199b3ee95ba0f557b08fe55fcc540b3cc33f81b064e6545e0a32",
+        "source-before.json": "29a93771747ddd90846092d7189aa7fa9c98ae17da065c41c6e19edc30d48057",
+        "workers/master-23852.jsonl": "7a85f27a0ae8ab02ebce30375cd19168870c1841a3117f94662b64ba813ff337",
+        "workers/master-23852.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_135t_330/qt-lifecycle.jsonl": "831e23876a95d0b2ec812c441d6fa3a980489434788b7ae03da519568ace30df",
+        "helper-records/pytest_3_0047rp/check/process.json": "fec900eed3d0ed00d7c1f95310fbffcf9374ec9465f300ac41f80249f9a663e5",
+        "helper-records/pytest_3_0047rp/check/request.json": "3f682a47fc119144b94be73adb69ad0bd04dfe1fdf4453a908c9c41e3a3bb8ec",
+        "helper-records/pytest_3_0047rp/check/response.json": "07ff67dd5287bdf9d3971b2b92ad4db3176d75f5196de993866cae074364d42e",
+        "helper-records/pytest_3_0047rp/check/stderr.log": "07758f3cb448d70a9a2660e5c872602a9a1038741f9f78d2e86c7689873ff7e5",
+        "helper-records/pytest_3_0047rp/check/stdout.bin": "8a16ea7853aa317876097f6d23ae01dc34c1f6e3068383666520ecab3d88ce4e",
+        "helper-records/pytest_3_0047rp/snapshot/process.json": "887842bb44551e7a7ef8cd2c5f2b51bdd3f12daaae0035af19b50c8a4d734bcc",
+        "helper-records/pytest_3_0047rp/snapshot/request.json": "d8c942193da09b3f7f104082c41677bb670de6b9220673cb8e21a53cd7d26a1b",
+        "helper-records/pytest_3_0047rp/snapshot/response.json": "fecb76451950160378753a301a022abbe4a0650c859a1b8fbc82aaba2434a02a",
+        "helper-records/pytest_3_0047rp/snapshot/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_3_0047rp/snapshot/stdout.bin": "1428be517a95097813a8aa4c9d8570e4e1bab429c0f6146dd4f78631a55b5f37"
+      }
+    },
+    {
+      "name": "v024-kernel-diagnostic-b",
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-diagnostic-b",
+      "head": "c984b02456513659acc855223afd503a6ab66939",
+      "source_files": 706,
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v024_local_kernel_check.py::test_real_helper_calls_installed_kernel_without_network_or_account_access[kernels1]",
+          "tests/test_v024_local_kernel_controller.py::test_click_binding_uses_real_transport_and_keeps_passive_unknown",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-kernel-diagnostic-b\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300.0,
+        "pid": 13512,
+        "exit_code": 3,
+        "seconds": 14.172000000020489,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "call_counts": {
+        "passed": 2
+      },
+      "failed_nodes": [],
+      "session_finish": false,
+      "unconfigure": false,
+      "native_abort": true,
+      "traces": {
+        "master-23096.trace.log": {
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "raw_sha256": {
+        "pytest.log": "dae419796f8cbeaf41918af41e06b5e102263ddd8cf77d98ca0df644b9206048",
+        "result.json": "3c96230f7804cb6c4a3558e036a9d5e93041dd908eb5e879163b7643d018a74e",
+        "source-after.json": "6489d35093b45293cd6ab16ad4470bb2f25f62b2cf20238d841c55af10d2a936",
+        "source-before.json": "7bb99d9c9ffb19754399a1df65061081235ba20b82823c869f7334952bb60def",
+        "workers/master-23096.jsonl": "ebf4f40d8ecfcb9a1da1dc8fedc544c16ebd414aff84edb92278338f49ebd436",
+        "workers/master-23096.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_4qyehfhq/qt-lifecycle.jsonl": "1af9cd0cb35a51739e6a4853910514310925d7398231f90e2b178c3d6b4d8fb8",
+        "helper-records/pytest_4qyehfhq/qt-messages.jsonl": "3a33513489a369044a00a300ef6e5471840d163909ba2a627ed7acd1bc2c5b44",
+        "helper-records/pytest_gup_ws0q/check/process.json": "c232d82c88bf7db2974600dc3ea53eb01bb536da1d826e7528083f4ea2be5c16",
+        "helper-records/pytest_gup_ws0q/check/request.json": "86938afaeda8b7f38b52833678752998e9183a04bef863fa30990972061762e4",
+        "helper-records/pytest_gup_ws0q/check/response.json": "ea3cf032b4ee19614ab71d5f6a09a4611fb6aad9b62a1a01f107f829b8e709ec",
+        "helper-records/pytest_gup_ws0q/check/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_gup_ws0q/check/stdout.bin": "3d9bdc1bee388b20d50ec636f6be45bf17fb28eeb73adcecc8a6882aa9c8c262",
+        "helper-records/pytest_gup_ws0q/snapshot/process.json": "2fa9d67af6402fca24c8ae6fa8e85f79a03199dadd74b045ab71f90c1cccac93",
+        "helper-records/pytest_gup_ws0q/snapshot/request.json": "3096c6ebe274b0aad48c70605155958bb2425871e01139f2982f2c02ce5e6360",
+        "helper-records/pytest_gup_ws0q/snapshot/response.json": "7199b42bcc5ac808e3b9733ce157e56e1aa8c45924e3727009fda1862c2f5c99",
+        "helper-records/pytest_gup_ws0q/snapshot/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_gup_ws0q/snapshot/stdout.bin": "3f0142677d8cec99fdffeb800330a8aa87bc4544a454d5002edd0276f4e6cdfb"
+      }
+    },
+    {
+      "name": "v024-minimal-qt-lifecycle-a",
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-minimal-qt-lifecycle-a",
+      "head": "d301b5ea1a2e5d0a28a0b9c7ee6edbb0ec5bfbb2",
+      "source_files": 707,
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v024_local_kernel_check.py::test_minimal_hidden_support_only_closes_and_pumps_in_normal_child",
+          "tests/test_v024_local_kernel_check.py::test_minimal_idle_binding_without_request_closes_and_pumps_in_normal_child",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-minimal-qt-lifecycle-a\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300.0,
+        "pid": 49480,
+        "exit_code": 0,
+        "seconds": 1.7030000000086147,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "call_counts": {
+        "passed": 2
+      },
+      "failed_nodes": [],
+      "session_finish": true,
+      "unconfigure": true,
+      "native_abort": false,
+      "traces": {
+        "master-62804.trace.log": {
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "raw_sha256": {
+        "pytest.log": "c27d5bd3a950f5c58c4dc6ede77173f3e653b9d215e4b157ad85765831b5fecc",
+        "result.json": "d85e6b097f00057b7cd85d1135170b3187be71b691685f0e4711032b048f4c5b",
+        "source-after.json": "02e36ea61acb2fd49f273224787ade66aa05648df810e26fa9207f9e773a95c0",
+        "source-before.json": "b89525668355bbc8a1baef63f0a2de08bfb051ba9b3d1cdb48a70cbcafae440c",
+        "workers/master-62804.jsonl": "8ff9b6e72a37e7b4c3c3cb18e1fadbb3f1c4518954c76ef356623b480e899803",
+        "workers/master-62804.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_og8dwpx7/minimal-support-only/child-report.json": "a26c4b3f15e9c7ef8fafaa7919bf2e0b2031cc42676e6c13761855f07bfb70a0",
+        "helper-records/pytest_og8dwpx7/minimal-support-only/lifecycle.jsonl": "21ac113401b7708006297324b8ea56a50fbf7ecf0dc4bc5e487f2a7a2913f002",
+        "helper-records/pytest_og8dwpx7/minimal-support-only/process.json": "7175b7cc5947593330529042409f5fa37f9c48749639c267975812cadaa84411",
+        "helper-records/pytest_og8dwpx7/minimal-support-only/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_og8dwpx7/minimal-support-only/stdout.log": "76b56befcce8c20417092169f510e1224ee323c1d91cc19f1542877cc2fb330d",
+        "helper-records/pytest_unkexkga/minimal-binding-idle/child-report.json": "315dc4dcff0adb8a58e6f9d4df009cf62697b7abf57ca3cbf4629d5ef0e9fd20",
+        "helper-records/pytest_unkexkga/minimal-binding-idle/lifecycle.jsonl": "90ebf0bca9a21371eb0fcdd822b6c24e6a76a0849544bd9031ff63dc5c35f485",
+        "helper-records/pytest_unkexkga/minimal-binding-idle/process.json": "ecfc7e35dc1b25ee005b04b89f5e354633c4cf5568a6ae218d06c4cab4eede1b",
+        "helper-records/pytest_unkexkga/minimal-binding-idle/stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "helper-records/pytest_unkexkga/minimal-binding-idle/stdout.log": "3b00f4554cffcaf4ea4eae0cef04ba6bd2de7cd014a16cdc6a7199f379cb2eda"
+      }
+    },
+    {
+      "name": "v024-isolated-media-and-wire-a",
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-isolated-media-and-wire-a",
+      "head": "cfb8ca693df0726f65f234e7ad22f8c5c902413d",
+      "source_files": 706,
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v024_public_engine_kit.py::test_first_media_429_stops_before_requesting_second_media",
+          "tests/test_v024_kernel_audit.py::test_unknown_actual_version_cannot_enter_a_passed_wire_response",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-isolated-media-and-wire-a\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300.0,
+        "pid": 3768,
+        "exit_code": 1,
+        "seconds": 2.8589999999967404,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "call_counts": {
+        "failed": 1,
+        "passed": 1
+      },
+      "failed_nodes": [
+        "tests/test_v024_public_engine_kit.py::test_first_media_429_stops_before_requesting_second_media"
+      ],
+      "session_finish": true,
+      "unconfigure": true,
+      "native_abort": false,
+      "traces": {
+        "master-64432.trace.log": {
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "raw_sha256": {
+        "pytest.log": "a2d9c9621ffbbaf9b2f1f00b3dad656ae7080091507722fcf235b67e3de98088",
+        "result.json": "89b4018cf0c7cc7d4c922eba5cdd2a95f91751d4ebb786f16a397b1e0d3c5c58",
+        "source-after.json": "80870c2bba4ac6b33735b761ca37ded06d20310c2341ab25304d78294012bcec",
+        "source-before.json": "5713f2a79add4d8bf57332b667a3b7beab934f29714e95453c5d41eef360636c",
+        "workers/master-64432.jsonl": "4a96689a9ba9f867bc6db19bc751c3aea88b0161a0c2a21fe53d07c258e36c5a",
+        "workers/master-64432.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "name": "v024-isolated-kit-fixed-a",
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-isolated-kit-fixed-a",
+      "head": "9b11405d22ce8e15d601d607a199f5f327e6c09d",
+      "source_files": 706,
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v024_public_engine_kit.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-isolated-kit-fixed-a\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300.0,
+        "pid": 25340,
+        "exit_code": 0,
+        "seconds": 4.6710000000020955,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "call_counts": {
+        "passed": 19
+      },
+      "failed_nodes": [],
+      "session_finish": true,
+      "unconfigure": true,
+      "native_abort": false,
+      "traces": {
+        "master-32552.trace.log": {
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "raw_sha256": {
+        "pytest.log": "aace91de95f79e264398ce7177ff6711d7ac6c8fd13ae8e17cb8e0ca93a80c7a",
+        "result.json": "24e457be939482c6fa42ebd1f65f2a28f0d8287ea0ac6a3593ae95610c2d6ee9",
+        "source-after.json": "74c159db1dd1b410bf2c984ad8ac5aa17e5031ad3baeac74c96a6654a040ad79",
+        "source-before.json": "fb08b891056b4c00a4cfc06ea70a96d45629b823f3f99a268709a6e804b7211b",
+        "workers/master-32552.jsonl": "b1d63c01a6f5cdb49ae653fa8decb3b95eabc50423db8939b92b739ee472cca1",
+        "workers/master-32552.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "name": "v024-isolated-backend-a",
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-isolated-backend-a",
+      "head": "ec9ce02ee98733a3d53555651075f1ea76fe624b",
+      "source_files": 706,
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v024_matcher_faults.py",
+          "tests/test_v024_matcher_audit.py",
+          "tests/test_v024_disabled_task.py",
+          "tests/test_v024_support_details.py",
+          "tests/test_v024_support_cases.py",
+          "tests/test_v024_support_distribution.py",
+          "tests/test_v024_support_engine_boundaries.py",
+          "tests/test_v024_kernel_audit.py",
+          "tests/test_sites_match.py",
+          "tests/test_sites_engine.py",
+          "tests/test_sites_children.py",
+          "tests/test_v018_sites_engine_flags.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-isolated-backend-a\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 600.0,
+        "pid": 35296,
+        "exit_code": 1,
+        "seconds": 26.219000000011874,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "call_counts": {
+        "passed": 354,
+        "failed": 4
+      },
+      "failed_nodes": [
+        "tests/test_v024_support_engine_boundaries.py::test_niconico_worker_refuses_live_before_engine",
+        "tests/test_v024_support_engine_boundaries.py::test_pinterest_worker_refuses_search_before_engine",
+        "tests/test_v024_support_engine_boundaries.py::test_twitch_worker_refuses_live_before_engine",
+        "tests/test_v024_support_engine_boundaries.py::test_tumblr_worker_refuses_likes_before_engine"
+      ],
+      "session_finish": true,
+      "unconfigure": true,
+      "native_abort": false,
+      "traces": {
+        "master-36192.trace.log": {
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "raw_sha256": {
+        "pytest.log": "c26420b8329ef76056d4cd46c896273c9a37aede2829e76769ce2b86f5a8c212",
+        "result.json": "f5fa6d3dcb28b8357a1d3141b8401e4edd5a33d6f543403ef90f03671d5c2ca4",
+        "source-after.json": "83569598f2a43f59b8c3982def7466795c6164b0ff6c2b308b4f65bceb1fea36",
+        "source-before.json": "0985721857d077ed93895b6b89ff7a6fbc4f2f5794c9feb952c12e4009249d8f",
+        "workers/master-36192.jsonl": "3af1452f6e1cc65ccc7156b02cf8d22edbc66b5acbcfda53ef6a3ecc3363c47c",
+        "workers/master-36192.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "name": "v024-isolated-engine-boundaries-b",
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-isolated-engine-boundaries-b",
+      "head": "78f940e1b1c5109935c32a798d3f28807d109be2",
+      "source_files": 706,
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v024_support_engine_boundaries.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-isolated-engine-boundaries-b\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300.0,
+        "pid": 38516,
+        "exit_code": 0,
+        "seconds": 0.8280000000086147,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "call_counts": {
+        "passed": 4
+      },
+      "failed_nodes": [],
+      "session_finish": true,
+      "unconfigure": true,
+      "native_abort": false,
+      "traces": {
+        "master-1044.trace.log": {
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "raw_sha256": {
+        "pytest.log": "1591b71dc003d4e209e5612b428180c6122bbf2345b5b2c7e02096bb1bc45f98",
+        "result.json": "0fb5c7f863ed5c439f919484c10e7d02f1856226f2a11b9c84df31b8c3b84bb1",
+        "source-after.json": "85b5f38954757d52a028381950d611a1285008cce331def8741b48983678a949",
+        "source-before.json": "e8d1a1e72281d47c37b886c74a5ad5788dc88e3dda04c2b6a6d12db1b8083cef",
+        "workers/master-1044.jsonl": "53aad4786f1d55d51faf277a286df588db86dc91ba146648f31f0e49c627cc0d",
+        "workers/master-1044.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  ]
+}

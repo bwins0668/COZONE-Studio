@@ -1,0 +1,31 @@
+{
+  "status": "predeclared_exact_outcome_change_not_final_execution",
+  "version": "0.25.0",
+  "previous_version": "0.24.0",
+  "node_identity_and_phase": "unchanged",
+  "resolved_TAIL_hard_pass_exact_ids": [
+    "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]",
+    "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]"
+  ],
+  "transition": {"from": "strict_xfailed", "to": "passed"},
+  "requirements": [
+    "keep_original_case_vectors_and_test_function_body_and_assertions",
+    "keep_original_execute_and_all_other_oracle_functions",
+    "preserve_original_node_ids_and_functional_phase_membership",
+    "no_new_setup_or_call_skip",
+    "both_exact_ids_must_have_real_setup_call_teardown_passed_in_final_functional_phase",
+    "all_other_previous_outcome_classifications_unchanged",
+    "preserve_original_strict_XPASS_failure_evidence"
+  ],
+  "proven_repair_source": "7513076b7331869079ceff5390103f7a8970df69",
+  "strict_XPASS_evidence": "C:/Users/lvgua/AppData/Local/Temp/og/v025-tail-original-strict-xpass-a",
+  "actual_runner_independent_report": {
+    "path": "C:/Users/lvgua/AppData/Local/Temp/og/v025-tail-execution-independent-7513076.json",
+    "sha256": "1aa4bd7aaca02374d4ee94b48075461f7d5969f04308c0d6a404147deea1633d"
+  },
+  "legacy_200_pass_independent_report": {
+    "path": "C:/Users/lvgua/AppData/Local/Temp/og/v025-tail-legacy-independent-7513076.json",
+    "sha256": "b3b6e0b483cf45d133bb4d9cebdf948f0479d491fca2fdcb0c457563c2171c31"
+  },
+  "final_source_and_collection_and_functional_run": "not_yet_available_do_not_claim_passed"
+}

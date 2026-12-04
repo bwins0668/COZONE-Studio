@@ -1,0 +1,22 @@
+{
+  "id": "0086-v021-candidate-e-collection-and-gate-start",
+  "title": "0.21候选E干净冻结，精确7073节点与642文件，完整功能E启动",
+  "at": "2026-11-13T06:10:53.047197+00:00",
+  "status": "v021_functional_e_running_not_passed",
+  "summary": "历史producer与真实新旧新链保存为干净0d28c7d，实际precollect及三份完整收集7073=6650功能+423串行，642验证文件。旧阶段及精确四模型迁移保持，新增263=144功能+119串行；功能E运行中，完整最终结论待本轮及同源串行B。",
+  "changes": [
+    "仅测试历史producer范围与新增回退证据/README变动，没有为旧版取消生产结果历史；原两个模块9测试/340断言AST不变。新纯投影28项归功能，真实rollback1项留现有E2E串行模块，原节点/阶段/时限不变。",
+    "正式collection-final5要求干净Git，严格四原tuple AST/模型SHA/旧REG及0.20原节点映射，新旧精确互补、无重叠/重复/遗漏，17锁定依赖匹配。"
+  ],
+  "validation": [
+    "候选HEAD 0d28c7d9a2913ae35bbcccfd9e760e3eb02fcf58；map8ed3a7948755219818f337540d3a319f9b076335421949562b19de6f1c52bfed，642文件。",
+    "precollect仅收263项/19模块；all/F/T独立collect-only无用例执行、全部正常finish/unconfigure、原生trace空，源HEAD依赖不变；证据evidence/v021-candidate-e-collection.json。",
+    "功能E仍10workers/loadgroup/原case180/整轮1800秒，运行中源码/测试/工具/HEAD保持冻结，文档仅追加不提交。既有D功能完整通过及A串行完整失败保留，均不作为新map最终pass。",
+    "外部生成器仅更新实际硬计数7073/642，AST及28原模板锚点通过，新SHA a03e20ec82e1cd11a5f111de318b713bb107253de179b6d23768609a6bf54d1f，未运行生成器/checker。文档事件脚本在CPU忙时返回运行中，首次handoff命令未等待其结束而读不到文件；现已等待原进程exit0后重试，无源码/测试变动。"
+  ],
+  "remaining": [
+    "等待功能E全部完成并严格核验，然后同一HEAD/map跑423项串行B及严格联合基线/skip/四迁移/两TAIL验证。",
+    "外部生成器待按本次实际7073/642更新精确硬事实，仍不得在完整gates与archive不存在时运行生成器或宣称发布。后续doc-only发布、独立归档、双构建/native/17冻结/80helper/ZIP交付待做。",
+    "源代码以当前实际为准，旧事件预测counts作历史保留；两TAIL/细小舍入/吞吐/冷表格/百轮趋势仍开放。0.22-0.30继续待完成，不碰真实用户数据/账号/平台/旧安装。"
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "id": "0072-v021-real-gallery-result-restore",
+  "title": "0.21实际工作进程双目录下载、结果定位与重启缺失链通过",
+  "at": "2026-11-13T04:18:26.668099+00:00",
+  "status": "v021_actual_loopback_result_restore_passed_rename_models_full_gates_pending",
+  "summary": "新增端到端验证使用实际PinterestEngine/gallery-dl、生产调度/CLI工作进程和本机HTTP：一个作者任务下载两个画板文件，结果窗口主动检查、设置根改变、保存重启后准确恢复，删除自己的第二个文件后显示缺失。未访问真实平台或账号。",
+  "changes": [
+    "新增test_v021_result_e2e，只复用旧world夹具，不调用旧测试函数；新模块收集前明确串行。",
+    "固定原事件路径与attempt，检查前助手启动数0；拦截QDesktopServices仅观察真实父目录目标，不执行文件或打开Explorer。"
+  ],
+  "validation": [
+    "v021-result-real-e2e-01：1P/2.55秒，外层2.984秒；逐节点setup/call/teardown、正常finish/unconfigure和空trace核验。",
+    "两个目录下载字节与本机HTTP响应完全相同；修改设置根不创建新目录，重启无下载请求，原TaskSpec根与ResultHistory完整保留，来源转为历史记录。",
+    "自己创建的第二个文件删除后missing、禁用打开、复制原路径；恢复及主动检查均无新平台HTTP。evidence/v021-result-real-e2e.json保存原始文件SHA和运行身份稳定事实。"
+  ],
+  "remaining": [
+    "累计76项新增尚待完整收集；已确认改名映射、去重/删除记忆准确解释、真实长路径和三STALE/LOWER修复仍待。",
+    "完成同源完整双阶段、归档/双构建/原生/旧新helper冻结/ZIP交付才完成0.21；继续推进0.30。代理额度不可用，未宣称新的独立并发审计。"
+  ]
+}

@@ -1,0 +1,175 @@
+{
+ "_meta": {
+  "source": "cdn.syndication.twimg.com/tweet-result?id=2116256206922616862",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "__typename": "Tweet",
+  "lang": "en",
+  "created_at": "2026-10-30T19:49:32.000Z",
+  "display_text_range": [
+   0,
+   228
+  ],
+  "entities": {
+   "media": [
+    {
+     "display_url": "pic.x.com/DYtRTwLt8i",
+     "expanded_url": "https://x.com/NASA/status/2116256206922616862/photo/1",
+     "indices": [
+      229,
+      252
+     ],
+     "url": "https://t.co/DYtRTwLt8i"
+    }
+   ],
+   "urls": [
+    {
+     "display_url": "youtube.com/live/2MONMgAmX…",
+     "expanded_url": "https://www.youtube.com/live/2MONMgAmXNU",
+     "indices": [
+      205,
+      228
+     ],
+     "url": "https://t.co/VBpDUHwPf2"
+    }
+   ]
+  },
+  "id_str": "2116256206922616862",
+  "text": "After more than a year on a simulated Mars mission that will help us better prepare for future long-duration stays on the Moon and Mars, four crew members will \"return\" to Earth. Watch the crew exit live: https://t.co/VBpDUHwPf2 https://t.co/DYtRTwLt8i",
+  "user": {
+   "id_str": "11348282",
+   "name": "NASA",
+   "screen_name": "NASA",
+   "is_blue_verified": true,
+   "profile_image_shape": "Square",
+   "verified": false,
+   "verified_type": "Government"
+  },
+  "mediaDetails": [
+   {
+    "display_url": "pic.x.com/DYtRTwLt8i",
+    "expanded_url": "https://x.com/NASA/status/2116256206922616862/photo/1",
+    "ext_alt_text": "The four members of NASA’s CHAPEA (Crew Health and Performance Exploration Analog) Mission 2 stand in their workspace after spending a year in their isolated and confined habitat. They are wearing black jumpsuits with patches on the arms and chest.",
+    "ext_media_availability": {
+     "status": "Available"
+    },
+    "indices": [
+     229,
+     252
+    ],
+    "media_url_https": "https://pbs.twimg.com/media/HV5zzgvXYAAqPJW.jpg",
+    "original_info": {
+     "focus_rects": [
+      {
+       "h": 1120,
+       "w": 2000,
+       "x": 0,
+       "y": 0
+      },
+      {
+       "h": 1240,
+       "w": 1240,
+       "x": 760,
+       "y": 0
+      },
+      {
+       "h": 1240,
+       "w": 1088,
+       "x": 912,
+       "y": 0
+      },
+      {
+       "h": 1240,
+       "w": 620,
+       "x": 1340,
+       "y": 0
+      },
+      {
+       "h": 1240,
+       "w": 2000,
+       "x": 0,
+       "y": 0
+      }
+     ],
+     "height": 1240,
+     "width": 2000
+    },
+    "sizes": {
+     "large": {
+      "h": 1240,
+      "resize": "fit",
+      "w": 2000
+     },
+     "medium": {
+      "h": 744,
+      "resize": "fit",
+      "w": 1200
+     },
+     "small": {
+      "h": 422,
+      "resize": "fit",
+      "w": 680
+     },
+     "thumb": {
+      "h": 150,
+      "resize": "crop",
+      "w": 150
+     }
+    },
+    "type": "photo",
+    "url": "https://t.co/DYtRTwLt8i"
+   }
+  ],
+  "photos": [
+   {
+    "accessibilityLabel": "The four members of NASA’s CHAPEA (Crew Health and Performance Exploration Analog) Mission 2 stand in their workspace after spending a year in their isolated and confined habitat. They are wearing black jumpsuits with patches on the arms and chest.",
+    "backgroundColor": {
+     "red": 204,
+     "green": 214,
+     "blue": 221
+    },
+    "cropCandidates": [
+     {
+      "h": 1120,
+      "w": 2000,
+      "x": 0,
+      "y": 0
+     },
+     {
+      "h": 1240,
+      "w": 1240,
+      "x": 760,
+      "y": 0
+     },
+     {
+      "h": 1240,
+      "w": 1088,
+      "x": 912,
+      "y": 0
+     },
+     {
+      "h": 1240,
+      "w": 620,
+      "x": 1340,
+      "y": 0
+     },
+     {
+      "h": 1240,
+      "w": 2000,
+      "x": 0,
+      "y": 0
+     }
+    ],
+    "expandedUrl": "https://x.com/NASA/status/2116256206922616862/photo/1",
+    "url": "https://pbs.twimg.com/media/HV5zzgvXYAAqPJW.jpg",
+    "width": 2000,
+    "height": 1240
+   }
+  ],
+  "news_action_type": "conversation",
+  "isEdited": false,
+  "isStaleEdit": false
+ }
+}

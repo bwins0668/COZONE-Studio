@@ -1,0 +1,24 @@
+{
+  "id": "0073-v021-confirmed-result-relocation",
+  "title": "0.21真实改名跟随与原始路径保留，拒绝/回滚及身份竞态验收",
+  "at": "2026-11-13T04:21:17.962786+00:00",
+  "status": "v021_confirmed_rename_targeted_passed_skip_models_full_gates_pending",
+  "summary": "任务结果已跟随应用内已提交的同盘文件夹改名：改名前固定任务归属与原事件对象，仅文件系统及资料库成功后更新；原始下载路径保留并显示。实际下载→收藏/标签→改名→主动检查新位置链通过；冲突/占用/权限/库回滚/捕获失败不更改位置。最终相关71P。",
+  "changes": [
+    "ResultRecord增加可选original_path，旧默认JSON不变；原路径与更新路径共享原32条/8KiB和全队列预算，长路径超限明确计入未保留数。",
+    "Scheduler.prepare_result_relocation在锁内捕获精确记录引用、State/Spec/membership/epoch/URL/intent；后续结构相等但晚到事件不被采纳，重复应用旧计划不再映射。",
+    "LibraryDialog新增可选prepare_result_move，MainWindow传实际Scheduler；捕获失败在文件操作前拒绝，只有relocate返回ok后提交结果映射，后续账号/订阅附属工作不决定已经提交的改名事实。"
+  ],
+  "validation": [
+    "首轮8F为新功能不存在；green-01实际28P/2F，两项是新夹具错误：fresh_appdata本就创建appdata、初始任务尚无_attempt_epoch。调整为比较原目录集合和getattr初始0，未修改旧测试或产品断言。",
+    "green-02 65P/10.77秒；补五类original_path校验和长路径数据预算后green-03 71P/10.49秒（外层10.922秒），逐节点三阶段、正常finish/unconfigure、空trace、源/依赖/HEAD稳定核验。",
+    "14项纯结果映射、5项真实临时文件/SQLite拒绝回滚、新实际gallery改名E2E和旧library_relocate全组、结果UI等包含在最终组；相同ID换对象/成员关系/Spec/epoch/intent/URL均拒绝旧映射。",
+    "实际loopback下载字节改名后保持，收藏/标签/item ID保持，另一画板不被移动；旧打开结果快照保持原记录，显式刷新后说明原路径并只打开确认的新父目录。QDesktopServices是观察器，未执行Explorer。",
+    "evidence/v021-confirmed-result-relocation.json保留全部四轮日志/三阶段/源快照SHA与完整节点；Ruff/diff通过。上轮handoff render实际写完后cp932终端print失败，本次-X utf8重新渲染，不把终端错误隐瞒为成功命令。"
+  ],
+  "remaining": [
+    "累计96新增当前44功能/52串行，待完整collect；去重/删除记忆准确解释、实际长路径落盘与三STALE/LOWER strict案例仍待。",
+    "默认结果窗口与旧目录打开约定不混同；只跟随应用内确认改名，不扫描或猜测外部移动，回滚失败返回未知时不假称同步成功。",
+    "同源完整双阶段、归档/双构建/原生/旧新helper冻结/ZIP验收后才交付0.21，继续至0.30；未访问真实账号/用户数据/平台、未安装或推送，代理额度仍不可用。"
+  ]
+}

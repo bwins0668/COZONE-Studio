@@ -1,0 +1,50 @@
+{
+ "_meta": {
+  "source": "weibo.com/ajax/profile/getImageWall?uid=2803301701&sinceid=0",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "data": {
+   "list": [
+    {
+     "mid": "5360458519284686",
+     "is_paid": false,
+     "timeline_month": "11",
+     "timeline_year": "2026",
+     "object_id": null,
+     "type": "pic"
+    },
+    {
+     "mid": "5360453632656597",
+     "is_paid": false,
+     "timeline_month": "11",
+     "timeline_year": "2026",
+     "object_id": null,
+     "type": "pic"
+    },
+    {
+     "mid": "5360448012815676",
+     "is_paid": false,
+     "timeline_month": "11",
+     "timeline_year": "2026",
+     "object_id": null,
+     "type": "pic"
+    },
+    {
+     "pid": "0033ImPzly1iimk749hlij61hc0u01kx02",
+     "mid": "5360421037932845",
+     "is_paid": false,
+     "timeline_month": "",
+     "timeline_year": "",
+     "object_id": "1042018:03952287be4991cb1b324ff0ee3e70f3",
+     "type": "pic"
+    }
+   ]
+  },
+  "bottom_tips_visible": false,
+  "bottom_tips_text": "",
+  "ok": 1,
+  "_status": 200
+ }
+}

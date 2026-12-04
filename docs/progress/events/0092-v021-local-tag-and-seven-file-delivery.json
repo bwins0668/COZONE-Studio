@@ -1,0 +1,24 @@
+{
+  "id": "0092-v021-local-tag-and-seven-file-delivery",
+  "title": "0.21本地tag及7文件交付完成，独立SHA复验通过，继续保存断点至0.22",
+  "at": "2026-11-13T07:00:13.510613+00:00",
+  "status": "v021_delivered_offline_not_installed_v022_next",
+  "summary": "v0.21.0 annotated tag精确指向f13284e，全部发布输入预检及独立复核通过后实际deliver成功。full/lite/source、源码manifest、发布manifest、receipt和SHA256SUMS共7文件再次独立逐SHA复验；未安装/推送，旧程序与真实用户配置保持不触及。总目标v0.30仍未完成。",
+  "changes": [
+    "tag对象9b0f0e7cca3129be4c18b68fbe5f366971a752c9，source f13284ed947c65c3df9f68436db9e21552e0cf65，validated500c367；实际doc-only差11文件，643验证map同源。",
+    "交付目录C:/Users/lvgua/AppData/Local/Temp/og/OmniGrab-v0.21.0-delivery-20261113；保存真实manifest/receipt/独立审计到repo evidence，README和实施记录追加真实交付状态，后续文档提交不改变已构建源码tag。",
+    "先保存完整断点及bundle，再依据v022-intent-contract-preparation做真实反例/修复，不重算此前添加审查/队列控制/文件定位，不碰真实账号或数据。"
+  ],
+  "validation": [
+    "deliver重做所有预检并要求tag精确commit，status=delivered_offline_functional_release_with_disclosed_limits。7文件实际存在，6条SHA256SUMS逐条校验，四artifact与manifest bytes/SHA吻合，manifest与receipt关联SHA05d01e1e8bb40b9e402c020643628fb7d353fd8d3b62971737eb68bc0413bdbc。",
+    "root另独立audit文件集合/标签/7085=7020P63skip2xf/17冻结/80helper，原件Temp/og/v021-delivery-independent-f13284e.json SHA6700e513b001e9a5d8d18d7720084e7592064a3ca830a40616314eec9311f21d；repo副本evidence/v021-delivery-independent.json。",
+    "独立安全代理最后只读核180报告/stream引用、1195实际Git blob及sourceZIP条目、643验证rawmap、跨stage源/产物map、80helper身份/原handle/profile/noAppData、两真实64MiB BT/JS及GUI退出、304程序ZIP entries CRC/SHA/大小，未发现可证实阻断；未执行应用/pytest/checker或改文件。",
+    "full239798500字节SHAf413ee9dd4b85406c4443e1439c287baa08d1bab8d798bd17f5ad99c53df6885；lite130041147字节SHA298b0a32611058ab40582e563ca18038122e8ce6b9a94f92647de67ad1469d87；source30601906字节SHAfd2e23d2f78222542b48a7359b3a0d6e0e2d114d336f6d9a8966a3c8325263cb。",
+    "tag创建成功后首次读取peel指向的PowerShell命令未给大括号表达式加引号而解析报错；改用quoted rev-parse及Python argv再次确认tag/HEAD均f13284e，未改标签指向。此为读取命令转义错误，不是tag或产品失败。"
+  ],
+  "remaining": [
+    "保存交付文档提交，验证643源码map仍同；创建全refs bundle、实际verify/list-heads/SHA及外部checkpoint，完整记录后再开始0.22源码。",
+    "0.22针对固定更新意图/冷sites迟回包/同URL删重加、逐项真实回执、完成事实只记一次与写盘可重试、readonly入口一致性先红后修，保旧tuple/优先级/暂停/登录门语义，继续完整同源门禁与归档交付。",
+    "两TAIL/细小舍入及既有HTTP/BT吞吐/首次取数/百轮原始趋势开放项保留；真实平台/账号/Explorer正向/原生读屏和新soak不因交付变成通过。全局目标继续到0.30，不标已完成。"
+  ]
+}

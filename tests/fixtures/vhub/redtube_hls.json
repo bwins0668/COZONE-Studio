@@ -1,0 +1,29 @@
+[
+  {
+    "defaultQuality": true,
+    "format": "hls",
+    "height": 404,
+    "width": 720,
+    "isVault": false,
+    "videoUrl": "https://iv-h-ph.rdtcdn.com/SANITIZED_SIG,1893456000/hls/videos/202404/25/451553981/720P_4000K_451553981.mp4/master.m3u8",
+    "quality": "720"
+  },
+  {
+    "defaultQuality": false,
+    "format": "hls",
+    "height": 404,
+    "width": 720,
+    "isVault": false,
+    "videoUrl": "https://iv-h-ph.rdtcdn.com/SANITIZED_SIG,1893456000/hls/videos/202404/25/451553981/480P_2000K_451553981.mp4/master.m3u8",
+    "quality": "480"
+  },
+  {
+    "defaultQuality": false,
+    "format": "hls",
+    "height": 404,
+    "width": 720,
+    "isVault": false,
+    "videoUrl": "https://iv-h-ph.rdtcdn.com/SANITIZED_SIG,1893456000/hls/videos/202404/25/451553981/240P_1000K_451553981.mp4/master.m3u8",
+    "quality": "240"
+  }
+]

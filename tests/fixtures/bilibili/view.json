@@ -1,0 +1,2219 @@
+{
+ "_meta": {
+  "source": "api.bilibili.com/x/web-interface/view?bvid=BV1wP4y1P72h",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "bvid": "BV1wP4y1P72h",
+  "aid": 893839363,
+  "videos": 1,
+  "tid": 59,
+  "tid_v2": 2021,
+  "tname": "",
+  "tname_v2": "",
+  "copyright": 1,
+  "pic": "http://i0.hdslb.com/bfs/archive/2e9d46485729833b571a302ceafc9dc5818586f4.jpg",
+  "title": "牛虎年相交之际，一首传统民族打击乐《牛斗虎》祝大家新春快乐，虎年大吉！【bilibili音乐虎闹新春】",
+  "pubdate": 1643947497,
+  "ctime": 1643947497,
+  "desc": "B站叨叨冯零基础乐理课程：\nhttps://www.bilibili.com/cheese/play/ep10106?spm_id_from=333.999.0.0\n\n会员频道简介及加入方式，请戳：BV1jK411F7Nh",
+  "desc_v2": [
+   {
+    "raw_text": "B站叨叨冯零基础乐理课程：\nhttps://www.bilibili.com/cheese/play/ep10106?spm_id_from=333.999.0.0\n\n会员频道简介及加入方式，请戳：BV1jK411F7Nh",
+    "type": 1,
+    "biz_id": 0
+   }
+  ],
+  "state": 0,
+  "duration": 247,
+  "rights": {
+   "bp": 0,
+   "elec": 0,
+   "download": 1,
+   "movie": 0,
+   "pay": 0,
+   "hd5": 1,
+   "no_reprint": 1,
+   "autoplay": 1,
+   "ugc_pay": 0,
+   "is_cooperation": 0,
+   "ugc_pay_preview": 0,
+   "no_background": 0,
+   "clean_mode": 0,
+   "is_stein_gate": 0,
+   "is_360": 0,
+   "no_share": 0,
+   "arc_pay": 0,
+   "free_watch": 0
+  },
+  "owner": {
+   "mid": 528182630,
+   "name": "叨叨冯聊音乐"
+  },
+  "dynamic": "一首《牛斗虎》给大家拜年啦！祝大家虎虎生风，虎年大吉！",
+  "cid": 500945113,
+  "dimension": {
+   "width": 1920,
+   "height": 1080,
+   "rotate": 0
+  },
+  "season_id": 158647,
+  "festival_jump_url": "https://www.bilibili.com/festival/musicgala2022?bvid=BV1wP4y1P72h",
+  "premiere": null,
+  "teenage_mode": 0,
+  "is_chargeable_season": false,
+  "is_story": false,
+  "is_upower_exclusive": false,
+  "is_upower_play": false,
+  "is_upower_preview": false,
+  "enable_vt": 0,
+  "vt_display": "",
+  "is_upower_exclusive_with_qa": false,
+  "is_hua_sheng": false,
+  "no_cache": false,
+  "pages": [
+   {
+    "cid": 500945113,
+    "page": 1,
+    "from": "vupload",
+    "part": "牛斗虎更新",
+    "duration": 247,
+    "vid": "",
+    "weblink": "",
+    "dimension": {
+     "width": 1920,
+     "height": 1080,
+     "rotate": 0
+    },
+    "first_frame": "http://i1.hdslb.com/bfs/storyff/n220204qn2wixz4rzszxow26shg9x5n2_firsti.jpg",
+    "ctime": 1643947497
+   }
+  ],
+  "ugc_season": {
+   "id": 158647,
+   "title": "虎闹新春-哔哩哔哩音乐贺岁纪2022",
+   "cover": "https://archive.biliimg.com/bfs/archive/7829ecf481082303b68c81a253d2a933f53abcbc.jpg",
+   "mid": 32708543,
+   "intro": "2022大年初三晚上，一场热火朝天的音乐贺岁纪在B站上演……",
+   "sign_state": 0,
+   "attribute": 2,
+   "ep_count": 24,
+   "season_type": 0,
+   "is_pay_season": false,
+   "enable_vt": 0,
+   "sections": [
+    {
+     "season_id": 158647,
+     "id": 193561,
+     "title": "单品",
+     "type": 1,
+     "episodes": [
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2023202,
+       "aid": 636232201,
+       "cid": 500409089,
+       "title": "浑元：财 神 来 撬 你 家 门",
+       "attribute": 0,
+       "arc": {
+        "aid": 636232201,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/152741ddb27ed39a02a08eb25a8890f966120ec2.jpg",
+        "title": "浑元：财 神 来 撬 你 家 门",
+        "pubdate": 1643882106,
+        "ctime": 1643882106,
+        "desc": "",
+        "state": 0,
+        "duration": 157,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 42561463,
+         "name": "浑元Rysn"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500409089,
+        "page": 1,
+        "from": "vupload",
+        "part": "555555555",
+        "duration": 157,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1zb4y1j7vz",
+       "pages": [
+        {
+         "cid": 500409089,
+         "page": 1,
+         "from": "vupload",
+         "part": "555555555",
+         "duration": 157,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2032820,
+       "aid": 508799374,
+       "cid": 500770437,
+       "title": "曾轶可：烛光现场《守望星》",
+       "attribute": 0,
+       "arc": {
+        "aid": 508799374,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i0.hdslb.com/bfs/archive/44fd4b2f108c3bb043e8252b71de24440aecbe5f.jpg",
+        "title": "曾轶可：烛光现场《守望星》",
+        "pubdate": 1643940017,
+        "ctime": 1643940017,
+        "desc": "",
+        "state": 0,
+        "duration": 154,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 472832454,
+         "name": "曾轶可YicoTseng"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500770437,
+        "page": 1,
+        "from": "vupload",
+        "part": "《守望星》横版2.0",
+        "duration": 154,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1Bu411d7Ra",
+       "pages": [
+        {
+         "cid": 500770437,
+         "page": 1,
+         "from": "vupload",
+         "part": "《守望星》横版2.0",
+         "duration": 154,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2050794,
+       "aid": 508786888,
+       "cid": 501038328,
+       "title": "周兴哲：新歌抢先看《想知道你在想什么》",
+       "attribute": 0,
+       "arc": {
+        "aid": 508786888,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/660fd78b216c9ec528ced9fbbe42195ba0e43f75.jpg",
+        "title": "周兴哲：新歌抢先看《想知道你在想什么》",
+        "pubdate": 1643956843,
+        "ctime": 1643956843,
+        "desc": "",
+        "state": 0,
+        "duration": 48,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 1378423914,
+         "name": "周兴哲EricChou"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 501038328,
+        "page": 1,
+        "from": "vupload",
+        "part": "eric2",
+        "duration": 48,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1su411d7xu",
+       "pages": [
+        {
+         "cid": 501038328,
+         "page": 1,
+         "from": "vupload",
+         "part": "eric2",
+         "duration": 48,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2050782,
+       "aid": 593771917,
+       "cid": 500829351,
+       "title": "何屹繁：春节说唱《全部都给你》",
+       "attribute": 0,
+       "arc": {
+        "aid": 593771917,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/038359af78355d7a5497249ac402cdaa8ae311a1.jpg",
+        "title": "何屹繁：春节说唱《全部都给你》",
+        "pubdate": 1643950803,
+        "ctime": 1643950803,
+        "desc": "",
+        "state": 0,
+        "duration": 90,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 1854074255,
+         "name": "何屹繁Leo_"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500829351,
+        "page": 1,
+        "from": "vupload",
+        "part": "【bilibili音乐虎闹新春】我何屹繁，要把虎年份的虎虎生威《全部都给你》！",
+        "duration": 90,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1jq4y1b7rK",
+       "pages": [
+        {
+         "cid": 500829351,
+         "page": 1,
+         "from": "vupload",
+         "part": "【bilibili音乐虎闹新春】我何屹繁，要把虎年份的虎虎生威《全部都给你》！",
+         "duration": 90,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2034412,
+       "aid": 338867353,
+       "cid": 500637893,
+       "title": "斑鸠：《let me down slowly》",
+       "attribute": 0,
+       "arc": {
+        "aid": 338867353,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/d44ac6ea259ab23f78e2b599cf92c4325d7785db.jpg",
+        "title": "斑鸠：《let me down slowly》",
+        "pubdate": 1643947214,
+        "ctime": 1643947214,
+        "desc": "",
+        "state": 0,
+        "duration": 222,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 1139904738,
+         "name": "AlecBenjamin_CN"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500637893,
+        "page": 1,
+        "from": "vupload",
+        "part": "ImportVideo_438923.643943",
+        "duration": 222,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1GR4y177tb",
+       "pages": [
+        {
+         "cid": 500637893,
+         "page": 1,
+         "from": "vupload",
+         "part": "ImportVideo_438923.643943",
+         "duration": 222,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2034378,
+       "aid": 936340606,
+       "cid": 500792183,
+       "title": "饭卡：24小时极限创作《Warm & Safe》",
+       "attribute": 0,
+       "arc": {
+        "aid": 936340606,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/9c71c293b323eededb1b1ee6934dd0afb823f34c.jpg",
+        "title": "饭卡：24小时极限创作《Warm & Safe》",
+        "pubdate": 1643943612,
+        "ctime": 1643943612,
+        "desc": "",
+        "state": 0,
+        "duration": 132,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 153553355,
+         "name": "饭卡不能买酒"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500792183,
+        "page": 1,
+        "from": "vupload",
+        "part": "饭卡-Warm&Safe",
+        "duration": 132,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1bT4y1C7YH",
+       "pages": [
+        {
+         "cid": 500792183,
+         "page": 1,
+         "from": "vupload",
+         "part": "饭卡-Warm&Safe",
+         "duration": 132,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2033986,
+       "aid": 381074791,
+       "cid": 495360551,
+       "title": "TheMix多语种乐团：九种语言版《星辰大海》",
+       "attribute": 0,
+       "arc": {
+        "aid": 381074791,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i0.hdslb.com/bfs/archive/cd457f05585541cb955566cf7dbf51c81642ad2a.jpg",
+        "title": "TheMix多语种乐团：九种语言版《星辰大海》",
+        "pubdate": 1643947214,
+        "ctime": 1643947214,
+        "desc": "",
+        "state": 0,
+        "duration": 209,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 1836322665,
+         "name": "TheMix多语种乐团"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 495360551,
+        "page": 1,
+        "from": "vupload",
+        "part": "星辰大海（最终版+音频替换）",
+        "duration": 209,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1SZ4y1Z75S",
+       "pages": [
+        {
+         "cid": 495360551,
+         "page": 1,
+         "from": "vupload",
+         "part": "星辰大海（最终版+音频替换）",
+         "duration": 209,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2032856,
+       "aid": 681360503,
+       "cid": 500708223,
+       "title": "阿公天团：过年如何应对七大姑八大姨的连环催！",
+       "attribute": 0,
+       "arc": {
+        "aid": 681360503,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i0.hdslb.com/bfs/archive/81d3740d76e47c5dd24a8fc7ccac3e8482485137.jpg",
+        "title": "阿公天团：过年如何应对七大姑八大姨的连环催！",
+        "pubdate": 1643940017,
+        "ctime": 1643940017,
+        "desc": "",
+        "state": 0,
+        "duration": 113,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 1611987606,
+         "name": "阿公天团"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500708223,
+        "page": 1,
+        "from": "vupload",
+        "part": "2022-1-30【欢喜就好MV】07",
+        "duration": 113,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV17S4y1G7PY",
+       "pages": [
+        {
+         "cid": 500708223,
+         "page": 1,
+         "from": "vupload",
+         "part": "2022-1-30【欢喜就好MV】07",
+         "duration": 113,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2034340,
+       "aid": 296351708,
+       "cid": 500715340,
+       "title": "孟慧圆搞快点：暖心翻唱《爱我久久》",
+       "attribute": 0,
+       "arc": {
+        "aid": 296351708,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i1.hdslb.com/bfs/archive/7fdc6b10bcb8601504b3a42ab6093d9e539cefaf.jpg",
+        "title": "孟慧圆搞快点：暖心翻唱《爱我久久》",
+        "pubdate": 1643943612,
+        "ctime": 1643943612,
+        "desc": "",
+        "state": 0,
+        "duration": 152,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 374683032,
+         "name": "孟慧圆搞快点"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500715340,
+        "page": 1,
+        "from": "vupload",
+        "part": "【bilibili音乐虎闹新春】翻唱 - 爱我久久 •︠3•︡",
+        "duration": 152,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1rF411J7Lu",
+       "pages": [
+        {
+         "cid": 500715340,
+         "page": 1,
+         "from": "vupload",
+         "part": "【bilibili音乐虎闹新春】翻唱 - 爱我久久 •︠3•︡",
+         "duration": 152,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2035493,
+       "aid": 508841327,
+       "cid": 500581912,
+       "title": "Viola曦芫：精分演绎9首新年组曲",
+       "attribute": 0,
+       "arc": {
+        "aid": 508841327,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/4d6f51d5a11a53076d895920fe359bcc855b3f4d.jpg",
+        "title": "Viola曦芫：精分演绎9首新年组曲",
+        "pubdate": 1643947214,
+        "ctime": 1643947214,
+        "desc": "",
+        "state": 0,
+        "duration": 271,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 43560994,
+         "name": "Viola曦芫"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500581912,
+        "page": 1,
+        "from": "vupload",
+        "part": "闹新春",
+        "duration": 271,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 3840,
+         "height": 2160,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1Fu41197VE",
+       "pages": [
+        {
+         "cid": 500581912,
+         "page": 1,
+         "from": "vupload",
+         "part": "闹新春",
+         "duration": 271,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 3840,
+          "height": 2160,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2050778,
+       "aid": 338799334,
+       "cid": 500797234,
+       "title": "小缘：过年打算改行卖鸡蛋《土鸡蛋》》",
+       "attribute": 0,
+       "arc": {
+        "aid": 338799334,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/c6f799d813c4260b32d38a059b743d88f5005448.jpg",
+        "title": "小缘：过年打算改行卖鸡蛋《土鸡蛋》》",
+        "pubdate": 1643958014,
+        "ctime": 1643958014,
+        "desc": "",
+        "state": 0,
+        "duration": 249,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 5055,
+         "name": "小缘"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500797234,
+        "page": 1,
+        "from": "vupload",
+        "part": "土鸡蛋4",
+        "duration": 249,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1DR4y1j7qc",
+       "pages": [
+        {
+         "cid": 500797234,
+         "page": 1,
+         "from": "vupload",
+         "part": "土鸡蛋4",
+         "duration": 249,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2050751,
+       "aid": 253631919,
+       "cid": 500357881,
+       "title": "九三的耳朵不是特别好：《知足》如果你快乐不是为我",
+       "attribute": 0,
+       "arc": {
+        "aid": 253631919,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/e07aa4d3b52e48a4720422d04f2422668dfa0a79.jpg",
+        "title": "九三的耳朵不是特别好：《知足》如果你快乐不是为我",
+        "pubdate": 1643940017,
+        "ctime": 1643940017,
+        "desc": "",
+        "state": 0,
+        "duration": 157,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 313580179,
+         "name": "九三的耳朵不是特别好"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500357881,
+        "page": 1,
+        "from": "vupload",
+        "part": "【bilibili音乐虎闹新春】《知足》如果你快乐 不是为我",
+        "duration": 157,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1WY411t74b",
+       "pages": [
+        {
+         "cid": 500357881,
+         "page": 1,
+         "from": "vupload",
+         "part": "【bilibili音乐虎闹新春】《知足》如果你快乐 不是为我",
+         "duration": 157,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2050728,
+       "aid": 423564038,
+       "cid": 500694853,
+       "title": "樱萍Apple：MV复刻《好运来》",
+       "attribute": 0,
+       "arc": {
+        "aid": 423564038,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/e46a66039f6716027e9a41599f022d872be44d99.jpg",
+        "title": "樱萍Apple：MV复刻《好运来》",
+        "pubdate": 1643947509,
+        "ctime": 1643947509,
+        "desc": "",
+        "state": 0,
+        "duration": 127,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 1723817,
+         "name": "樱萍Apple"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500694853,
+        "page": 1,
+        "from": "vupload",
+        "part": "樱萍Apple 好运来mv复刻2",
+        "duration": 127,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1g3411a76W",
+       "pages": [
+        {
+         "cid": 500694853,
+         "page": 1,
+         "from": "vupload",
+         "part": "樱萍Apple 好运来mv复刻2",
+         "duration": 127,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2023239,
+       "aid": 936246436,
+       "cid": 499500470,
+       "title": "litterzy：电音蝌蚪《恭喜恭喜》",
+       "attribute": 0,
+       "arc": {
+        "aid": 936246436,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i1.hdslb.com/bfs/archive/5c4ef02b6629295d0b557b35d70b0cbc733d1084.jpg",
+        "title": "litterzy：电音蝌蚪《恭喜恭喜》",
+        "pubdate": 1643893208,
+        "ctime": 1643893208,
+        "desc": "",
+        "state": 0,
+        "duration": 109,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 43855,
+         "name": "litterzy"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 499500470,
+        "page": 1,
+        "from": "vupload",
+        "part": "恭喜恭喜",
+        "duration": 109,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1FT4y1C7ax",
+       "pages": [
+        {
+         "cid": 499500470,
+         "page": 1,
+         "from": "vupload",
+         "part": "恭喜恭喜",
+         "duration": 109,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2050727,
+       "aid": 508867744,
+       "cid": 500866929,
+       "title": "碰碰彭碰彭：国外街头古筝演奏《好运来》",
+       "attribute": 0,
+       "arc": {
+        "aid": 508867744,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i0.hdslb.com/bfs/archive/c34873168b6daa4d2e3f98950fbb3ef69b40be88.jpg",
+        "title": "碰碰彭碰彭：国外街头古筝演奏《好运来》",
+        "pubdate": 1643968812,
+        "ctime": 1643968812,
+        "desc": "",
+        "state": 0,
+        "duration": 107,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 15960317,
+         "name": "碰碰彭碰彭"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500866929,
+        "page": 1,
+        "from": "vupload",
+        "part": "好运来3",
+        "duration": 107,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 3840,
+         "height": 2160,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1Ju41197Fa",
+       "pages": [
+        {
+         "cid": 500866929,
+         "page": 1,
+         "from": "vupload",
+         "part": "好运来3",
+         "duration": 107,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 3840,
+          "height": 2160,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2050742,
+       "aid": 211305259,
+       "cid": 500807336,
+       "title": "绾绾Akari：会唱戏的小提琴《神女劈观》",
+       "attribute": 0,
+       "arc": {
+        "aid": 211305259,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/80902fb8095fed3401c68173bd973bc9b3df67c5.jpg",
+        "title": "绾绾Akari：会唱戏的小提琴《神女劈观》",
+        "pubdate": 1643947214,
+        "ctime": 1643947214,
+        "desc": "",
+        "state": 0,
+        "duration": 158,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 8892937,
+         "name": "绾绾Akari"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500807336,
+        "page": 1,
+        "from": "vupload",
+        "part": "绾绾Akari-小提琴演奏《神女劈观》",
+        "duration": 158,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1fa411C7mF",
+       "pages": [
+        {
+         "cid": 500807336,
+         "page": 1,
+         "from": "vupload",
+         "part": "绾绾Akari-小提琴演奏《神女劈观》",
+         "duration": 158,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2050802,
+       "aid": 466316930,
+       "cid": 500922883,
+       "title": "咻咻满：变装翻唱《铃儿铛铛》",
+       "attribute": 0,
+       "arc": {
+        "aid": 466316930,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i0.hdslb.com/bfs/archive/0cdf6cf5996aca24a356c34f364a765aaa2f155f.jpg",
+        "title": "咻咻满：变装翻唱《铃儿铛铛》",
+        "pubdate": 1643946066,
+        "ctime": 1643946066,
+        "desc": "",
+        "state": 0,
+        "duration": 274,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 37754047,
+         "name": "咻咻满"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500922883,
+        "page": 1,
+        "from": "vupload",
+        "part": "有字幕",
+        "duration": 274,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV175411f7F2",
+       "pages": [
+        {
+         "cid": 500922883,
+         "page": 1,
+         "from": "vupload",
+         "part": "有字幕",
+         "duration": 274,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2034362,
+       "aid": 381311250,
+       "cid": 500798535,
+       "title": "Vaniah维：社死教室《恭喜发财》",
+       "attribute": 0,
+       "arc": {
+        "aid": 381311250,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i1.hdslb.com/bfs/archive/da63e4a1631f86227cebfd056b96ace075bdc9ae.jpg",
+        "title": "Vaniah维：社死教室《恭喜发财》",
+        "pubdate": 1643946302,
+        "ctime": 1643946302,
+        "desc": "",
+        "state": 0,
+        "duration": 111,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 21621895,
+         "name": "Vaniah维"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500798535,
+        "page": 1,
+        "from": "vupload",
+        "part": "IMG_6747",
+        "duration": 111,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV13Z4y1o7v7",
+       "pages": [
+        {
+         "cid": 500798535,
+         "page": 1,
+         "from": "vupload",
+         "part": "IMG_6747",
+         "duration": 111,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2050749,
+       "aid": 678847571,
+       "cid": 501230460,
+       "title": "黄鲲：一个人两只猫等烟花「花海」",
+       "attribute": 0,
+       "arc": {
+        "aid": 678847571,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/dcc9abdd24eccb1afcbf9d68da77df00898675c1.png",
+        "title": "黄鲲：一个人两只猫等烟花「花海」",
+        "pubdate": 1643974571,
+        "ctime": 1643974571,
+        "desc": "",
+        "state": 0,
+        "duration": 121,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 188588068,
+         "name": "黄鲲"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 501230460,
+        "page": 1,
+        "from": "vupload",
+        "part": "一个人两只猫等烟花「花海」不插电版-黄鲲",
+        "duration": 121,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1Mm4y1Z72d",
+       "pages": [
+        {
+         "cid": 501230460,
+         "page": 1,
+         "from": "vupload",
+         "part": "一个人两只猫等烟花「花海」不插电版-黄鲲",
+         "duration": 121,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2050745,
+       "aid": 296202100,
+       "cid": 500419417,
+       "title": "器乐工匠逸飞：2022最【花样拜年】 真诚祝福",
+       "attribute": 0,
+       "arc": {
+        "aid": 296202100,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i0.hdslb.com/bfs/archive/d2c3132235cb936230c6a9ca6932f8474ae1736b.jpg",
+        "title": "器乐工匠逸飞：2022最【花样拜年】 真诚祝福",
+        "pubdate": 1643895007,
+        "ctime": 1643895007,
+        "desc": "",
+        "state": 0,
+        "duration": 104,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 444896109,
+         "name": "器乐工匠逸飞"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500419417,
+        "page": 1,
+        "from": "vupload",
+        "part": "新年好",
+        "duration": 104,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV11F411H753",
+       "pages": [
+        {
+         "cid": 500419417,
+         "page": 1,
+         "from": "vupload",
+         "part": "新年好",
+         "duration": 104,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2023449,
+       "aid": 636212199,
+       "cid": 497861309,
+       "title": "非歪：当《Bad Guy》遇上3个民乐小哥哥",
+       "attribute": 0,
+       "arc": {
+        "aid": 636212199,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/570b1ec62eb388a40e81a54173eaad4f469fb846.jpg",
+        "title": "非歪：当《Bad Guy》遇上3个民乐小哥哥",
+        "pubdate": 1643893981,
+        "ctime": 1643893981,
+        "desc": "",
+        "state": 0,
+        "duration": 156,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 1590317373,
+         "name": "非歪"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 497861309,
+        "page": 1,
+        "from": "vupload",
+        "part": "bad guy_B站_定稿",
+        "duration": 156,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1Pb4y1J7BQ",
+       "pages": [
+        {
+         "cid": 497861309,
+         "page": 1,
+         "from": "vupload",
+         "part": "bad guy_B站_定稿",
+         "duration": 156,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 193561,
+       "id": 2033971,
+       "aid": 893839363,
+       "cid": 500945113,
+       "title": "叨叨冯：传统民族打击乐《牛斗虎》",
+       "attribute": 0,
+       "arc": {
+        "aid": 893839363,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i0.hdslb.com/bfs/archive/2e9d46485729833b571a302ceafc9dc5818586f4.jpg",
+        "title": "叨叨冯：传统民族打击乐《牛斗虎》",
+        "pubdate": 1643947497,
+        "ctime": 1643947497,
+        "desc": "",
+        "state": 0,
+        "duration": 247,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 528182630,
+         "name": "叨叨冯聊音乐"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 500945113,
+        "page": 1,
+        "from": "vupload",
+        "part": "牛斗虎更新",
+        "duration": 247,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1wP4y1P72h",
+       "pages": [
+        {
+         "cid": 500945113,
+         "page": 1,
+         "from": "vupload",
+         "part": "牛斗虎更新",
+         "duration": 247,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "season_id": 158647,
+     "id": 182790,
+     "title": "预告",
+     "type": 0,
+     "episodes": [
+      {
+       "season_id": 158647,
+       "section_id": 182790,
+       "id": 1977587,
+       "aid": 296029140,
+       "cid": 496552811,
+       "title": "预告",
+       "attribute": 0,
+       "arc": {
+        "aid": 296029140,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/b4ee19b3c149fdd469fa5aeec68eea36f2625b73.jpg",
+        "title": "预告",
+        "pubdate": 1643451617,
+        "ctime": 1643451617,
+        "desc": "",
+        "state": 0,
+        "duration": 80,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 32708543,
+         "name": "大家的音乐机"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 496552811,
+        "page": 1,
+        "from": "vupload",
+        "part": "虎闹春晚",
+        "duration": 80,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1XF411n7Hc",
+       "pages": [
+        {
+         "cid": 496552811,
+         "page": 1,
+         "from": "vupload",
+         "part": "虎闹春晚",
+         "duration": 80,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      },
+      {
+       "season_id": 158647,
+       "section_id": 182790,
+       "id": 1977598,
+       "aid": 636131884,
+       "cid": 497720801,
+       "title": "明星拜年",
+       "attribute": 0,
+       "arc": {
+        "aid": 636131884,
+        "videos": 0,
+        "type_id": 0,
+        "type_name": "",
+        "copyright": 0,
+        "pic": "http://i2.hdslb.com/bfs/archive/3c526763fa75adc7daa3e165ac68961050a679e9.jpg",
+        "title": "明星拜年",
+        "pubdate": 1643540407,
+        "ctime": 1643540407,
+        "desc": "",
+        "state": 0,
+        "duration": 152,
+        "rights": {
+         "bp": 0,
+         "elec": 0,
+         "download": 0,
+         "movie": 0,
+         "pay": 0,
+         "hd5": 0,
+         "no_reprint": 0,
+         "autoplay": 0,
+         "ugc_pay": 0,
+         "is_cooperation": 0,
+         "ugc_pay_preview": 0,
+         "arc_pay": 0,
+         "free_watch": 0
+        },
+        "author": {
+         "mid": 32708543,
+         "name": "大家的音乐机"
+        },
+        "dynamic": "",
+        "dimension": {
+         "width": 0,
+         "height": 0,
+         "rotate": 0
+        },
+        "desc_v2": null,
+        "is_chargeable_season": false,
+        "is_blooper": false,
+        "enable_vt": 0,
+        "vt_display": "",
+        "type_id_v2": 0,
+        "type_name_v2": "",
+        "is_lesson_video": 0
+       },
+       "page": {
+        "cid": 497720801,
+        "page": 1,
+        "from": "vupload",
+        "part": "b站视频",
+        "duration": 152,
+        "vid": "",
+        "weblink": "",
+        "dimension": {
+         "width": 1920,
+         "height": 1080,
+         "rotate": 0
+        }
+       },
+       "bvid": "BV1Ub4y1E7WR",
+       "pages": [
+        {
+         "cid": 497720801,
+         "page": 1,
+         "from": "vupload",
+         "part": "b站视频",
+         "duration": 152,
+         "vid": "",
+         "weblink": "",
+         "dimension": {
+          "width": 1920,
+          "height": 1080,
+          "rotate": 0
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "is_season_display": false,
+  "like_icon": "",
+  "need_jump_bv": false,
+  "disable_show_up_info": false,
+  "is_story_play": 1,
+  "is_view_self": false
+ }
+}

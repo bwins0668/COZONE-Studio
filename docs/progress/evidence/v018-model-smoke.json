@@ -1,0 +1,83 @@
+{
+ "old": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\diff_trees\\a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+ "new": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab",
+ "allow": [],
+ "ok": true,
+ "undeclared": 0,
+ "compared": 300,
+ "wall": 9.4,
+ "parts": [
+  {
+   "name": "disk/mix",
+   "cases": 20,
+   "same": 20,
+   "allowed": {},
+   "undeclared": 0,
+   "unstable": [],
+   "wall": 1.6,
+   "secs_old": 0.7,
+   "secs_new": 0.9,
+   "groups": {}
+  },
+  {
+   "name": "disk/many",
+   "cases": 20,
+   "same": 20,
+   "allowed": {},
+   "undeclared": 0,
+   "unstable": [],
+   "wall": 0.7,
+   "secs_old": 0.7,
+   "secs_new": 0.7,
+   "groups": {}
+  },
+  {
+   "name": "disk/fill",
+   "cases": 20,
+   "same": 20,
+   "allowed": {},
+   "undeclared": 0,
+   "unstable": [],
+   "wall": 1.0,
+   "secs_old": 0.9,
+   "secs_new": 0.9,
+   "groups": {}
+  },
+  {
+   "name": "disk/mix2",
+   "cases": 20,
+   "same": 20,
+   "allowed": {},
+   "undeclared": 0,
+   "unstable": [],
+   "wall": 0.6,
+   "secs_old": 0.6,
+   "secs_new": 0.6,
+   "groups": {}
+  },
+  {
+   "name": "marker",
+   "cases": 20,
+   "same": 20,
+   "allowed": {},
+   "undeclared": 0,
+   "unstable": [],
+   "wall": 4.4,
+   "secs_old": 3.9,
+   "secs_new": 4.3,
+   "groups": {}
+  },
+  {
+   "name": "finish",
+   "cases": 200,
+   "same": 200,
+   "allowed": {},
+   "undeclared": 0,
+   "unstable": [],
+   "wall": 0.5,
+   "secs_old": 0.4,
+   "secs_new": 0.4,
+   "groups": {}
+  }
+ ]
+}

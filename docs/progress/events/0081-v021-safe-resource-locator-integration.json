@@ -1,0 +1,24 @@
+{
+  "id": "0081-v021-safe-resource-locator-integration",
+  "title": "0.21目录替换分派风险实证拦截，后台专用定位172项及28张视觉图通过",
+  "at": "2026-11-13T05:42:43.612918+00:00",
+  "status": "v021_safe_reveal_targeted_passed_candidate_d_pending",
+  "summary": "独立安全复核确认新结果入口通用默认处理器存在目录检查后同名exe替换分派风险。仅用无效临时字节文件与观察器复现2F，未执行文件。改独立helper内Windows专用选中接口，相关172P；两缩放各23P，28张图已逐张实际查看。尚非完整0.21或冻结程序验收。",
+  "changes": [
+    "安全代理编写严格Reveal协议/Windows helper；架构代理编写latest-only Qt控制器及视觉扩充。代理仅AST检查，root统一实际执行验证。MainWindow复用单实例，回包核对原记录身份，切换/关闭/重开取消并忽略迟回包。",
+    "SHOpenFolderAndSelectItems使用原项PIDL及cidl=0，在上级目录选中原文件或目录；移除新入口通用默认处理器。System32-only DLL绑定，COM成功才配对释放，PIDL finally释放，重新检查文件和Shell属性。",
+    "默认不操作路径；显式操作在后台进程。GUI请求截止覆盖Popen阻塞；超时不声称系统请求已撤回或进程已清理，失败清旧存在确认，复制原路径保留。新增native-probe reveal仅绑定实际DLL/export，不初始化COM、不解析路径、不请求Explorer。旧默认native探针集合不改。",
+    "新按钮在资源管理器中显示；同一位置只显示一种状态。新未发布.21测试改为原始路径的安全观察器，旧版断言/节点/阶段/时限未改。视觉新增pending/timeout，禁止Popen/default handler/startfile；原5种状态及键盘/行预算保留。"
+  ],
+  "validation": [
+    "red正常2F/1.22秒，初步122P/19.15秒，最终172P/23.50秒（外层24.094）；完整三阶段、正常finish/unconfigure、空trace、源/HEAD/依赖不变，原件SHA见evidence/v021-safe-result-reveal.json。",
+    "最终覆盖源码早期入口/实际DLL绑定位宽与导出、严格wire、无动作拒绝子进程、FakeAPI成功/失败/释放、身份错配/截止/原handle回收、目录同名替换、换记录/重开迟回包、原UI和实际gallery本机HTTP下载/重启/改名/长路径链。未实际正向调用Explorer，不证明窗口已显示。",
+    "两主题DPR1 23P/6.87秒、DPR1.5 23P/7.25秒；28个PNG全部实际查看，IHDR尺寸与逻辑尺寸×DPR相符。720×480正常/pending/timeout/empty、420×480过期窄窗、1000×480主窗及面板，无新裁切；旧14/13/8行原样通过，两控制器默认启动数0。",
+    "Ruff相关源/测试通过；Qt及Microsoft官方契约已查阅。证据仅是默认处理器分派与专用接口行为，不夸大成实际恶意文件执行、远程代码执行、native桌面或读屏器验收。"
+  ],
+  "remaining": [
+    "安全代理已完成独立冻结脚本v021-frozen-reveal-helper-check.py，SHA256 74836a05701bfb49d1d24ffb94792d2880b2d7edb5a15886f6ff4a415d4596da；full/lite各21例共42例，AST通过但尚未执行，正向Explorer成功不在其范围。",
+    "保存干净候选，实际收集新增节点/阶段，完整功能D与同源串行、严格联合审计及归档/双构建/原生/旧volume及两种新helper冻结/ZIP交付待完成。A/B/C失败和两TAIL/舍入/性能开放项保留。",
+    "本次首次长内联文档生成命令被执行策略拒绝，未运行；改独立文件生成。证据脚本首次误比较包含时间戳的整份快照，断言失败且未写事件；改为精确比较head/files/dependencies后通过，无产品测试失败。继续不碰真实用户数据/账号/平台/旧安装，不安装新依赖或推送；目标0.30未完成。"
+  ]
+}

@@ -1,0 +1,152 @@
+name: Build macOS DMG (arm64 & x86_64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Bundle variants to build (all, full, or lite)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - full
+          - lite
+  push:
+    tags:
+      - "v*"
+  release:
+    types:
+      - published
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-dmg-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos-dmg:
+    name: macOS DMG (${{ matrix.arch }} / ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            arch: arm64
+          # Intel x86_64 runner: GitHub-hosted Intel macOS uses macos-15-intel
+          # (note: switch os to macos-13 if running on an older enterprise runner pool).
+          - os: macos-15-intel
+            arch: x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip wheels
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/pip
+            ~/.cache/pip
+          key: pip-macos-${{ matrix.arch }}-py312-${{ hashFiles('requirements.lock.txt', 'requirements.macos.native.txt', 'requirements-dev.txt') }}
+          restore-keys: |
+            pip-macos-${{ matrix.arch }}-py312-
+
+      - name: Install offline lint & test runner tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.lock.txt pytest==9.2.0 ruff==0.17.3
+
+      - name: Verify packaging contracts & privacy gate before build
+        env:
+          QT_QPA_PLATFORM: offscreen
+          USERNAME: github-actions-runner
+        run: |
+          ruff check tools/make_icns.py tests/test_v100_macos_packaging.py COZONE-macos.spec
+          pytest tests/test_v100_macos_packaging.py -v -n 0
+          python tools/privacy_gate.py --tree scripts
+
+      - name: Build signed COZONE .app & UDZO .dmg (${{ matrix.arch }})
+        env:
+          OG_MACOS_OUT_ROOT: ${{ runner.temp }}/cozone-macos
+        run: |
+          VARIANT_ARGS=()
+          if [[ "${{ inputs.variant }}" == "full" ]]; then
+            VARIANT_ARGS+=(--full)
+          elif [[ "${{ inputs.variant }}" == "lite" ]]; then
+            VARIANT_ARGS+=(--lite)
+          fi
+          bash scripts/build_macos.sh --arch "${{ matrix.arch }}" "${VARIANT_ARGS[@]}"
+
+      - name: Verify frozen .app --selfcheck, --native-probe js & offline pytest --frozen
+        env:
+          OG_MACOS_OUT_ROOT: ${{ runner.temp }}/cozone-macos
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          OUT_ROOT="${OG_MACOS_OUT_ROOT}"
+          for APP_DIR in "${OUT_ROOT}/dist-full-${{ matrix.arch }}/COZONE.app" "${OUT_ROOT}/dist-lite-${{ matrix.arch }}/COZONE-Lite.app"; do
+            if [[ -d "${APP_DIR}" ]]; then
+              PROBE_TMP="$(mktemp -d)"
+              HOME="${PROBE_TMP}/home" APPDATA="${PROBE_TMP}/appdata" LOCALAPPDATA="${PROBE_TMP}/local" \
+                "${APP_DIR}/Contents/MacOS/COZONE" --selfcheck
+              HOME="${PROBE_TMP}/home" APPDATA="${PROBE_TMP}/appdata" LOCALAPPDATA="${PROBE_TMP}/local" \
+                "${APP_DIR}/Contents/MacOS/COZONE" --native-probe js
+              rm -rf "${PROBE_TMP}"
+            fi
+          done
+          pytest tests/test_v100_macos_packaging.py --frozen -v -n 0
+          ls -lh "${OUT_ROOT}/release/"
+          cat "${OUT_ROOT}/release/SHA256SUMS-macos-${{ matrix.arch }}.txt"
+
+      - name: Upload macOS ${{ matrix.arch }} DMG & SHA256SUMS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: COZONE-macos-${{ matrix.arch }}-dmg
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            ${{ runner.temp }}/cozone-macos/release/COZONE-macos-${{ matrix.arch }}-v*.dmg
+            ${{ runner.temp }}/cozone-macos/release/COZONE-macos-${{ matrix.arch }}-lite-v*.dmg
+            ${{ runner.temp }}/cozone-macos/release/SHA256SUMS-macos-${{ matrix.arch }}.txt
+
+  publish-sha256sums:
+    name: Aggregate macOS SHA256SUMS
+    needs: build-macos-dmg
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download arm64 & x86_64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Combine & verify unified SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist-artifacts
+          cat SHA256SUMS-macos-arm64.txt SHA256SUMS-macos-x86_64.txt | sort -k2 > SHA256SUMS-macos.txt
+          sha256sum -c SHA256SUMS-macos.txt
+          ls -lh COZONE-macos-arm64-v*.dmg COZONE-macos-arm64-lite-v*.dmg \
+                 COZONE-macos-x86_64-v*.dmg COZONE-macos-x86_64-lite-v*.dmg \
+                 SHA256SUMS-macos.txt || true
+
+      - name: Upload unified SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: COZONE-macos-SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            dist-artifacts/SHA256SUMS-macos.txt
+            dist-artifacts/SHA256SUMS-macos-*.txt

@@ -1,0 +1,24 @@
+{
+  "id": "0015-targeted-e2e-green-two-new-rounds-started",
+  "title": "四个完整模块复验通过，开始新源码两轮完整检查",
+  "at": "2026-11-12T15:44:20Z",
+  "status": "functional-C运行，尚未发布",
+  "summary": "真实产品修复、小型矩阵及四个相关完整E2E模块均有实际结果，已重新收集并冻结新源码。session10443顺序C功能→B串行→D功能→C串行，任一步失败即停止。",
+  "changes": [
+    "启动保持按完整snapshot幂等、变化仍更新动作；专用subscriptions.json.bak不再被普通save/undo覆盖，主文件仍durable fsync/replace/retry。新12反证与旧矩阵共88 passed9.23秒。",
+    "G1旧预览与下拉窄迁移保持原下载/文件/升级断言，两个完整模块顺序3 passed34.81秒、4 passed62.57秒。558文件与依赖/HEAD前后同。",
+    "G3完整bulk6 passed68.81秒；完整upgrade先1F4P37.25秒暴露旧固定待处理数与已允许第六行race分支冲突，旧日志保留。只由已验six状态派生精确待处理数后，新目录完整5 passed33.91秒；产品未再修改。",
+    "root补future bulk_dispatch_bench的LOCALAPPDATA/fonts隔离与复用end_process，fast_soak显式关闭auto_update_kernel；新快照已包含这些预检保护，无新包安装或真实账号动作。"
+  ],
+  "validation": [
+    "最新实际收集6334=functional6196+timing138，交集0遗漏0，evidence/v018-release3-collection.json。",
+    "新升级运行明确pending分支，restart_held严格D3/E2、精确通知5，主文件与移除前bak各3项且相同。原失败运行的failed分支raw日志保留，但其完整Flow JSON当时未dump，不称已在新代码上重演两分支。",
+    "fast_soak unit27 passed1.78秒、全项目Ruff与diffcheck通过，实际bench/soak仍未运行。",
+    "四个相关完整模块均完成后才启动新链；旧session93434已因timing-A失败退出，未越过失败继续。新session10443目录functional-c已实际创建并运行，随后三个目录须前步完全成功才创建。"
+  ],
+  "remaining": [
+    "等新源码四阶段实际完成并逐项对账，不继承旧B作为新源码全绿。",
+    "后续双变体/原生和GUI烟测、容量/带宽/性能、100批离线浸泡、正式说明及版本提交尚待执行。",
+    "G2只读独立复核两处产品修复，其他代理空闲待命，不与串行时限检查争用负载。0.19仍为规划。"
+  ]
+}

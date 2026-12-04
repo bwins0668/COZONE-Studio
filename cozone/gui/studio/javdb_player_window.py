@@ -1,0 +1,2058 @@
+"""Standalone player window of the portal (v0.90, layout A): the isolated player host, a tool row and a side panel.
+
+Top-level and parentless on purpose: the video widget is built here and never moves between windows.  The window
+never keeps the application alive, shows the movie number only (no film title, no site name) and forgets queue,
+candidates and context when it closes.  Persisted state: geometry and the on-top flag, nothing else.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+import os
+from pathlib import Path
+import re
+import weakref
+
+from PySide6.QtCore import QEvent, QRect, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QCursor, QFont, QFontMetrics, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core.cinema_models import CinemaItem
+from ...core.db_diag import log_step
+from ...core.javdb_models import JavdbPageState, JavdbStreamCandidate
+from .javdb_player_host import JavdbPlayerHost
+try:
+    from . import media_focus as media_focus_mod
+    from .media_focus import claim_media_focus, release_media_focus
+except ImportError:
+    media_focus_mod = None  # type: ignore[assignment]
+
+    def claim_media_focus(owner_key: str, pause_cb=None) -> None:
+        return None
+
+    def release_media_focus(owner_key: str) -> None:
+        return None
+from .motion import CollapsibleSection
+from .pip_window import MiniPiPWindow
+from .player_tools import AbLoop, BookmarkList, FrameStepper, FrameTransform, ResumeMemory, SleepTimer
+from .theme import mono_font, studio_theme
+from .widgets import FlowLayout, ToastBanner, _BackdropScrim, apply_studio_chrome
+
+MIN_SIZE = QSize(720, 480)
+_DOCKED_MIN_SIZE = QSize(320, 240)
+PANEL_MIN_WIDTH = 960           # narrower windows fold the side panel away
+PANEL_WIDTH = 310
+_CONTROLS_IDLE_MS = 2500
+_QUEUE_SYNC_CAP = 30
+_QUEUE_BATCH_SIZE = 24
+_GEOMETRY_KEY = "db_player/geometry"
+_ONTOP_KEY = "db_player/on_top"
+_NUMBER_RE = re.compile(r"^[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+$")
+_SAFE_WIN_TITLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,23}$")
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9:_.-]{1,80}$")
+_HIDDEN_ACTIONS = frozenset({"online_subtitle", "copy_url", "download", "retry_sources", "record", "widescreen"})
+_LOGIN_STATES = {JavdbPageState.UNAUTHENTICATED.value, JavdbPageState.SESSION_EXPIRED.value}
+_ACTIVE_PORTAL_PLAYERS: weakref.WeakSet[JavdbPlayerWindow] = weakref.WeakSet()
+
+
+def _has_other_active_portal_player(exclude: JavdbPlayerWindow | None = None) -> bool:
+    for player in list(_ACTIVE_PORTAL_PLAYERS):
+        if player is exclude:
+            continue
+        try:
+            if not getattr(player, "_shut", False) and not getattr(player, "_closing", False):
+                return True
+        except RuntimeError:
+            _ACTIVE_PORTAL_PLAYERS.discard(player)
+    return False
+
+
+def claim_portal_playback(owner: JavdbPlayerWindow) -> None:
+    """Register ``owner`` as the sole active portal player, stopping/closing all others."""
+    if not getattr(owner, "_shut", False):
+        _ACTIVE_PORTAL_PLAYERS.add(owner)
+    for other in list(_ACTIVE_PORTAL_PLAYERS):
+        if other is owner:
+            continue
+        try:
+            if getattr(other, "_shut", False):
+                _ACTIVE_PORTAL_PLAYERS.discard(other)
+                continue
+            other.stop_and_close()
+        except RuntimeError:
+            _ACTIVE_PORTAL_PLAYERS.discard(other)
+        except Exception:  # noqa: BLE001
+            pass
+
+SHORTCUTS: tuple[tuple[str, str], ...] = (
+    ("空格", "播放 / 暂停"),
+    ("← / →", "后退 / 前进 10 秒（长按 → 临时 3 倍速）"),
+    ("Shift + ← / →", "后退 / 前进 3 秒"),
+    ("↑ / ↓", "音量"),
+    (", / .", "上一步 / 下一步（暂停后步进）"),
+    ("M", "静音"),
+    ("F / 双击画面", "全屏"),
+    ("Esc", "退出全屏"),
+    ("Alt + P", "置顶小窗"),
+    ("N / P", "队列下一部 / 上一部"),
+    ("S", "截图"),
+    ("I", "技术信息"),
+    ("[ / ]", "字幕提前 / 延后 0.5 秒"),
+    ("Ctrl + L", "AB 循环：设 A → 设 B → 清除"),
+    ("Ctrl + B", "添加书签"),
+    ("Ctrl + E", "切换面板"),
+    ("F1", "快捷键一览"),
+)
+
+
+def movie_number(item: object) -> str:
+    """The number (``ABC-123``) of an item; its id when the texts carry none.  Never the film title."""
+    for text in (getattr(item, "remarks", ""), getattr(item, "title", "")):
+        words = str(text or "").split()
+        if words and _NUMBER_RE.match(words[0]):
+            return words[0]
+    return str(getattr(item, "vod_id", "") or "").strip()
+
+
+def _safe_window_title(item: object | None, fallback: str = "播放窗口") -> str:
+    num = movie_number(item) if item is not None else ""
+    return num if _SAFE_WIN_TITLE_RE.match(num) else fallback
+
+
+def _key(item: object) -> str:
+    vod_id = str(getattr(item, "vod_id", "") or "").strip()
+    if vod_id and _SAFE_KEY_RE.match(vod_id):
+        return vod_id
+    raw_key = str(getattr(item, "key", "") or "").strip()
+    if raw_key and _SAFE_KEY_RE.match(raw_key):
+        return raw_key
+    return vod_id or raw_key
+
+
+def _fmt(ms: int) -> str:
+    sec = max(0, int(ms)) // 1000
+    return f"{sec // 3600:02d}:{sec // 60 % 60:02d}:{sec % 60:02d}"
+
+
+def _clear(layout) -> None:
+    while layout.count():
+        w = layout.takeAt(0).widget()
+        if w is not None:
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
+
+
+def _plain(text: str, parent: QWidget, role: str = "", *, wrap: bool = False) -> QLabel:
+    lbl = QLabel(str(text), parent)
+    lbl.setTextFormat(Qt.PlainText)
+    lbl.setWordWrap(wrap)
+    if role:
+        lbl.setProperty("role", role)
+    return lbl
+
+
+class _ElidedRowButton(QPushButton):
+    """Single-line left-aligned row button that elides long labels without overflowing scroll viewports."""
+
+    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+        super().__init__("", parent)
+        self._full_text = str(text or "")
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setMinimumWidth(0)
+        self.setFixedHeight(30)
+        self._sync_elide()
+
+    def setIcon(self, icon) -> None:  # noqa: N802
+        super().setIcon(icon)
+        self._sync_elide()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(40, 30)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(160, 30)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_elide()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_elide()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.EnabledChange, QEvent.FontChange, QEvent.StyleChange):
+            self._sync_elide()
+
+    def _sync_elide(self) -> None:
+        width = self.width() if self.width() > 36 else 180
+        pad = 24 + (22 if not self.icon().isNull() else 0)
+        budget = max(24, width - pad)
+        measure_font = QFont(self.font())
+        if not self.isEnabled():
+            measure_font.setWeight(QFont.Weight.DemiBold)
+        elided = QFontMetrics(measure_font).elidedText(self._full_text, Qt.ElideRight, budget)
+        if self.text() != elided:
+            super().setText(elided)
+
+
+class _PanelSection(QWidget):
+    """One collapsible row of the side panel: a header button with a summary plus a ``CollapsibleSection``."""
+
+    def __init__(self, title: str, name: str, parent: QWidget, *, expanded: bool = False) -> None:
+        super().__init__(parent)
+        self._title = title
+        self._hint = ""
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        self.header = QPushButton(self)
+        self.header.setObjectName(name)
+        self.header.setProperty("tier", "ghost")
+        self.header.setAutoDefault(False)
+        self.header.setCursor(Qt.PointingHandCursor)
+        self.header.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.header.setMinimumWidth(0)
+        self.header.setFixedHeight(32)
+        self.header.setStyleSheet("QPushButton { text-align: left; padding: 0 6px; }")
+        self.header.clicked.connect(lambda: self.set_expanded(not self.section.is_expanded))
+        lay.addWidget(self.header)
+        self.content = QWidget(self)
+        self.body = QVBoxLayout(self.content)
+        self.body.setContentsMargins(4, 2, 4, 8)
+        self.body.setSpacing(6)
+        self.section = CollapsibleSection(self.content, self, expanded=expanded)
+        lay.addWidget(self.section)
+        self._sync()
+
+    def set_expanded(self, on: bool) -> None:
+        self.section.set_expanded(on)
+        self._sync()
+
+    def set_hint(self, hint: str) -> None:
+        self._hint = str(hint)
+        self._sync()
+
+    def _sync(self) -> None:
+        name = "chevron_down" if self.section.is_expanded else "chevron_right"
+        self.header.setIcon(studio_theme.icon(name, "muted", 13))
+        self.header.setText(f" {self._title}" + (f"　{self._hint}" if self._hint else ""))
+
+
+class _ShortcutCard(QFrame):
+    """Shortcut overview in the look of the studio's quick help card."""
+
+    def __init__(self, host: QWidget) -> None:
+        super().__init__(host)
+        self.setObjectName("studioModalCard")
+        self._scrim = _BackdropScrim(host)
+        self._scrim.clicked.connect(self.dismiss)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 14, 20, 16)
+        root.setSpacing(10)
+        head = QHBoxLayout()
+        head.addWidget(_plain("播放器快捷键", self, "title"), 1)
+        self.close_btn = QPushButton("关闭", self)
+        self.close_btn.setObjectName("dbPlayerHelpClose")
+        self.close_btn.setProperty("tier", "ghost")
+        self.close_btn.clicked.connect(self.dismiss)
+        head.addWidget(self.close_btn)
+        root.addLayout(head)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(4)
+        half = (len(SHORTCUTS) + 1) // 2
+        for i, (keys, what) in enumerate(SHORTCUTS):
+            k = _plain(keys, self, "section")
+            k.setFont(mono_font(9.0, bold=True))
+            grid.addWidget(k, i % half, (i // half) * 2)
+            grid.addWidget(_plain(what, self, "muted"), i % half, (i // half) * 2 + 1)
+        root.addLayout(grid)
+        self.hide()
+
+    def toggle(self) -> None:
+        if self.isVisible():
+            self.dismiss()
+            return
+        self.place()
+        self._scrim.fade_in()
+        self.show()
+        self.raise_()
+
+    def dismiss(self) -> None:
+        self._scrim.fade_out()
+        self.hide()
+
+    def place(self) -> None:
+        p = self.parentWidget()
+        self._scrim.setGeometry(p.rect())
+        size = self.sizeHint().boundedTo(QSize(p.width() - 20, p.height() - 20))
+        self.setGeometry((p.width() - size.width()) // 2, (p.height() - size.height()) // 2, size.width(), size.height())
+
+
+class JavdbPlayerWindow(QWidget):
+    """The one standalone player window.  Owned by the workspace controller (call :meth:`shutdown`)."""
+
+    resolve_requested = Signal(object)     # queue entry that needs its stream addresses
+    closed = Signal()
+    send_magnet_requested = Signal(str)
+    status_message = Signal(str)
+    login_requested = Signal()
+
+    def __init__(self, proxy_getter: Callable[[], str | None], parent_window: QWidget | None = None) -> None:
+        super().__init__(None, Qt.Window)
+        self.setObjectName("dbPlayerWindow")
+        self.setAttribute(Qt.WA_QuitOnClose, False)
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setMinimumSize(MIN_SIZE)
+        self.resize(1120, 680)
+        self.setWindowTitle("播放窗口")
+        self._parent_ref = weakref.ref(parent_window) if parent_window is not None else (lambda: None)
+
+        self._item: CinemaItem | None = None
+        self._candidates: tuple[JavdbStreamCandidate, ...] = ()
+        self._cand_index = 0
+        self._tried_cand_indices: set[int] = set()
+        self._last_pos_ms = 0
+        self._is_preview = False
+        self._headers_for: Callable[[str], dict] = lambda _url: {}
+        self._queue: list[CinemaItem] = []
+        self._queue_pos = -1
+        self._queue_signature: tuple[tuple[tuple[str, str, str], ...], int] | None = None
+        self._queue_render_gen = 0
+        self._placed = False
+        self._closing = False
+        self._shut = False
+        self._fullscreen = False
+        self._was_maximized = False
+        self._panel_wanted = True
+        self._wide = True
+        self._hooked_mp: object | None = None
+        self._filtered_video_widget: object | None = None
+        self._advanced_gen = -1
+        self._shot_confirmed = False
+        self._pip: MiniPiPWindow | None = None
+        self._context_pixmap_for: Callable[[str], object] | None = None
+        self._docked_portal_ref: Callable[[], object | None] = lambda: None
+        self._undocked_geometry: QRect | None = None
+        self._undocked_on_top = False
+        self._controls_auto_hidden = False
+        self._controls_idle_timer = QTimer(self)
+        self._controls_idle_timer.setSingleShot(True)
+        self._controls_idle_timer.setInterval(_CONTROLS_IDLE_MS)
+        self._controls_idle_timer.timeout.connect(self._on_controls_idle_timeout)
+
+        self.setMouseTracking(True)
+
+        self.bookmarks = BookmarkList(self)
+        self.resume = ResumeMemory(self.bookmarks)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self.splitter = QSplitter(Qt.Horizontal, self)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(2)
+        root.addWidget(self.splitter, 1)
+
+        left = QWidget(self.splitter)
+        left.setMouseTracking(True)
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(8, 6, 8, 6)
+        ll.setSpacing(4)
+        self._left_lay = ll
+
+        self._top_strip = QWidget(left)
+        self._top_strip.setObjectName("dbPlayerTopStrip")
+        self._top_strip.setMouseTracking(True)
+        ts_lay = QHBoxLayout(self._top_strip)
+        ts_lay.setContentsMargins(0, 0, 0, 0)
+        ts_lay.setSpacing(4)
+        self.back_btn = QPushButton("← 返回", self._top_strip)
+        self.back_btn.setObjectName("dbPlayerBackBtn")
+        self.back_btn.setProperty("chrome", "tool")
+        self.back_btn.setProperty("tier", "ghost")
+        self.back_btn.setAutoDefault(False)
+        self.back_btn.setFocusPolicy(Qt.NoFocus)
+        self.back_btn.setCursor(Qt.PointingHandCursor)
+        self.back_btn.setFixedHeight(28)
+        self.back_btn.setToolTip("停止并返回")
+        self.back_btn.setAccessibleName("返回")
+        self.back_btn.clicked.connect(self._on_back_clicked)
+        ts_lay.addWidget(self.back_btn)
+        ts_lay.addStretch(1)
+        self.dock_btn = QPushButton("嵌入门户", self._top_strip)
+        self.dock_btn.setObjectName("dbPlayerDockToggle")
+        self.dock_btn.setProperty("chrome", "tool")
+        self.dock_btn.setProperty("tier", "ghost")
+        self.dock_btn.setAutoDefault(False)
+        self.dock_btn.setFocusPolicy(Qt.NoFocus)
+        self.dock_btn.setCursor(Qt.PointingHandCursor)
+        self.dock_btn.setFixedHeight(28)
+        self.dock_btn.setToolTip("切换内嵌或独立窗")
+        self.dock_btn.setAccessibleName("切换内嵌或独立窗")
+        self.dock_btn.clicked.connect(self.toggle_portal_dock)
+        self.dock_btn.hide()
+        ts_lay.addWidget(self.dock_btn)
+
+        self.dock_close_btn = QPushButton("关闭", self._top_strip)
+        self.dock_close_btn.setObjectName("dbPlayerDockClose")
+        self.dock_close_btn.setProperty("chrome", "tool")
+        self.dock_close_btn.setProperty("tier", "ghost")
+        self.dock_close_btn.setAutoDefault(False)
+        self.dock_close_btn.setFocusPolicy(Qt.NoFocus)
+        self.dock_close_btn.setCursor(Qt.PointingHandCursor)
+        self.dock_close_btn.setFixedHeight(28)
+        self.dock_close_btn.setToolTip("关闭播放器")
+        self.dock_close_btn.setAccessibleName("关闭播放器")
+        self.dock_close_btn.clicked.connect(self.close)
+        self.dock_close_btn.hide()
+        ts_lay.addWidget(self.dock_close_btn)
+        ll.addWidget(self._top_strip)
+
+        self.host = JavdbPlayerHost(proxy_getter, left, standalone=True)
+        self.host.setMouseTracking(True)
+        ll.addWidget(self.host, 1)
+        self.tool_row = QWidget(left)
+        self.tool_row.setObjectName("dbPlayerTools")
+        self.tool_row.setMouseTracking(True)
+        ll.addWidget(self.tool_row)
+        self.splitter.addWidget(left)
+        self.player = self.host.player
+        self.player.installEventFilter(self)
+        self.player._stage_stack.installEventFilter(self)
+        self.host.installEventFilter(self)
+
+        self.ab = AbLoop(self._set_position, self)
+        self.stepper = FrameStepper(lambda: self.player)
+        self.transform = FrameTransform(lambda: self.player, self)
+        self.sleep = SleepTimer(self._on_sleep_fired, self)
+
+        self._build_tools()
+        self._build_panel()
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 0)
+        self.toast = ToastBanner(self)
+        self.help_card = _ShortcutCard(self)
+        self._configure_player()
+        self._wire()
+        self._setup_shortcuts()
+        self._theme_bound = True
+        studio_theme.theme_changed.connect(self._apply_theme)
+        self._apply_theme()
+        apply_studio_chrome(self, animate=False)
+        self._load_window_state()
+        self._refresh_queue()
+        self._refresh_bookmarks()
+        self.set_context(None)
+        self._sync_dock_ui()
+        self._sync_panel()
+
+    # ---------------------------------------------------------------- construction
+    def _button(
+        self,
+        text: str,
+        name: str,
+        slot,
+        tip: str = "",
+        *,
+        checkable: bool = False,
+        icon_name: str = "",
+        icon_only: bool = False,
+        accessible: str = "",
+    ) -> QPushButton:
+        btn = QPushButton("" if icon_only else text, self.tool_row)
+        btn.setObjectName(name)
+        btn.setProperty("chrome", "tool")
+        btn.setProperty("tier", "ghost")
+        btn.setAutoDefault(False)
+        btn.setCheckable(checkable)
+        btn.setFocusPolicy(Qt.NoFocus)          # the keys stay with the player
+        btn.setCursor(Qt.PointingHandCursor)
+        if icon_only:
+            btn.setProperty("iconOnly", True)
+            btn.setFixedSize(28, 28)
+        else:
+            btn.setFixedHeight(28)
+        if icon_name:
+            btn.setProperty("_tool_icon", icon_name)
+            btn.setIconSize(QSize(14, 14))
+            btn.setIcon(studio_theme.icon(icon_name, "muted", 14))
+        btn.setToolTip(tip or accessible or text)
+        if accessible or text:
+            btn.setAccessibleName(accessible or text)
+        btn.clicked.connect(slot)
+        if checkable and icon_name:
+            btn.toggled.connect(lambda _c=False: self._refresh_tool_icons())
+        self._flow.addWidget(btn)
+        return btn
+
+    @staticmethod
+    def _repolish_btn(btn: QPushButton) -> None:
+        st = btn.style()
+        if st is not None:
+            st.unpolish(btn)
+            st.polish(btn)
+
+    def _build_tools(self) -> None:
+        self._flow = FlowLayout(self.tool_row, 0, 4)
+        self._flow.setContentsMargins(0, 4, 0, 0)
+        self.line_combo = QComboBox(self.tool_row)
+        self.line_combo.setObjectName("dbPlayerLine")
+        self.line_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.line_combo.setMinimumContentsLength(6)
+        self.line_combo.setMaximumWidth(112)
+        self.quality_combo = QComboBox(self.tool_row)
+        self.quality_combo.setObjectName("dbPlayerQuality")
+        self.quality_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.quality_combo.setMinimumContentsLength(4)
+        self.quality_combo.setMaximumWidth(80)
+        for combo, slot in ((self.line_combo, self._on_line), (self.quality_combo, self._on_quality)):
+            combo.setFixedHeight(28)
+            combo.setFocusPolicy(Qt.NoFocus)
+            combo.hide()
+            combo.activated.connect(slot)
+            self._flow.addWidget(combo)
+        b = self._button
+        self.login_btn = b("登录账号", "dbPlayerLogin", self.login_requested.emit, "登录账号")
+        self.login_btn.hide()
+        self.ab_btn = b(
+            "AB",
+            "dbPlayerAb",
+            self._on_ab,
+            "设 A、B 或清除 (Ctrl+L)",
+            checkable=True,
+            accessible="AB 循环",
+        )
+        self.ab_btn.setFont(mono_font(8.8, bold=True))
+        self.step_back_btn = b(
+            "",
+            "dbPlayerStepBack",
+            lambda: self._step(-1),
+            "上一帧 (,)",
+            icon_name="step_back",
+            icon_only=True,
+            accessible="上一帧",
+        )
+        self.step_btn = b(
+            "",
+            "dbPlayerStep",
+            lambda: self._step(1),
+            "下一帧 (.)",
+            icon_name="step_forward",
+            icon_only=True,
+            accessible="下一帧",
+        )
+        self.rotate_btn = b(
+            "",
+            "dbPlayerRotate",
+            lambda: self.transform.rotate(),
+            "顺时针旋转 90°",
+            icon_name="rotate_cw",
+            accessible="旋转画面",
+        )
+        self.rotate_btn.setProperty("iconOnly", True)
+        self.rotate_btn.setFixedSize(28, 28)
+        self.mirror_btn = b(
+            "",
+            "dbPlayerMirror",
+            lambda: self.transform.toggle_mirror(),
+            "左右镜像",
+            checkable=True,
+            icon_name="flip_h",
+            icon_only=True,
+            accessible="左右镜像",
+        )
+        self.sleep_btn = b(
+            "定时关闭",
+            "dbPlayerSleep",
+            self._open_sleep_menu,
+            "定时关闭",
+            icon_name="timer",
+            accessible="定时关闭",
+        )
+        self.remember_btn = b(
+            "",
+            "dbPlayerRemember",
+            self._on_remember,
+            "记住位置（仅存编号时间）",
+            checkable=True,
+            icon_name="history",
+            icon_only=True,
+            accessible="记住观看位置",
+        )
+        self.remember_btn.setAccessibleDescription(
+            "观看位置和书签只在本机保存编号和时间，关闭即删除。默认关闭。",
+        )
+        self.remember_btn.setChecked(self.remember)
+        self.ontop_btn = b(
+            "",
+            "dbPlayerOnTop",
+            lambda: self.set_on_top(self.ontop_btn.isChecked()),
+            "窗口置顶",
+            checkable=True,
+            icon_name="pin",
+            icon_only=True,
+            accessible="窗口置顶",
+        )
+        self.help_btn = b(
+            "",
+            "dbPlayerHelp",
+            lambda: self.help_card.toggle(),
+            "快捷键一览 (F1)",
+            icon_name="keyboard",
+            icon_only=True,
+            accessible="快捷键一览",
+        )
+        self.panel_btn = b(
+            "",
+            "dbPlayerPanel",
+            self._toggle_panel,
+            "切换面板 (Ctrl+E)",
+            checkable=True,
+            icon_name="sidebar",
+            icon_only=True,
+            accessible="切换面板",
+        )
+        self.sleep_menu = QMenu(self)
+        for label, value in (("关闭定时", 0), ("15 分钟", 15), ("30 分钟", 30), ("60 分钟", 60), ("90 分钟", 90),
+                             ("播完本片", "end")):
+            self.sleep_menu.addAction(label).triggered.connect(lambda _c=False, v=value: self.sleep.set(v))
+
+    def _build_panel(self) -> None:
+        self.panel = QScrollArea(self.splitter)
+        self.panel.setObjectName("dbPlayerPanelArea")
+        self.panel.setWidgetResizable(True)
+        self.panel.setFrameShape(QFrame.NoFrame)
+        self.panel.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.panel.setMinimumWidth(240)
+        inner = QWidget(self.panel)
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(6, 8, 8, 8)
+        lay.setSpacing(4)
+        self.queue_sec = _PanelSection("播放队列", "dbPlayerSecQueue", inner, expanded=True)
+        self.bookmark_sec = _PanelSection("书签", "dbPlayerSecBookmarks", inner)
+        self.preview_sec = _PanelSection("预览图", "dbPlayerSecPreviews", inner)
+        self.review_sec = _PanelSection("评论", "dbPlayerSecReviews", inner)
+        self.magnet_sec = _PanelSection("磁力", "dbPlayerSecMagnets", inner)
+        for sec in (self.queue_sec, self.bookmark_sec, self.preview_sec, self.review_sec, self.magnet_sec):
+            lay.addWidget(sec)
+        lay.addStretch(1)
+        self.add_bookmark_btn = QPushButton("在当前位置加书签", self.bookmark_sec.content)
+        self.add_bookmark_btn.setObjectName("dbPlayerAddBookmark")
+        self.add_bookmark_btn.setProperty("tier", "subtle")
+        self.add_bookmark_btn.setFixedHeight(28)
+        self.add_bookmark_btn.setIconSize(QSize(13, 13))
+        self.add_bookmark_btn.setIcon(studio_theme.icon("bookmark", "muted", 13))
+        self.add_bookmark_btn.setCursor(Qt.PointingHandCursor)
+        self.add_bookmark_btn.setFocusPolicy(Qt.NoFocus)
+        self.add_bookmark_btn.setToolTip("添加书签 (Ctrl+B)")
+        self.add_bookmark_btn.clicked.connect(self.add_bookmark)
+        self.bookmark_sec.body.addWidget(self.add_bookmark_btn)
+        self._rows: dict[_PanelSection, QVBoxLayout] = {}
+        for sec in (self.queue_sec, self.bookmark_sec, self.preview_sec, self.review_sec, self.magnet_sec):
+            rows = QWidget(sec.content)
+            rl = QVBoxLayout(rows)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(2 if sec in (self.queue_sec, self.bookmark_sec) else 6)
+            sec.body.addWidget(rows)
+            self._rows[sec] = rl
+        self.panel.setWidget(inner)
+        self.splitter.addWidget(self.panel)
+
+    def _configure_player(self) -> None:
+        pl = self.player
+        if hasattr(pl, "set_hidden_actions"):
+            pl.set_hidden_actions(set(_HIDDEN_ACTIONS))
+        if not hasattr(pl, "toggle_mute") and hasattr(pl, "mute_btn"):
+            pl.toggle_mute = pl.mute_btn.toggle
+        pl.screenshot_name_for = lambda: (movie_number(self._item) if self._item is not None else "")
+        pl.screenshot_confirm = self._confirm_screenshot
+        pl.fs_drawer_btn.setText("面板")
+        pl.fs_drawer_btn.setToolTip("切换面板")
+        pl.fs_drawer_btn.hide()
+        pl.set_auto_next(True, announce=False)
+
+    def _wire(self) -> None:
+        pl, host = self.player, self.host
+        pl.pip_requested.connect(self.toggle_pip)
+        pl.next_episode_requested.connect(lambda: self._step_queue(1))
+        pl.prev_episode_requested.connect(lambda: self._step_queue(-1))
+        pl.episode_finished.connect(self._on_episode_finished)
+        pl.status_message.connect(self._on_status)
+        pl.back_to_discover_requested.connect(self.close)
+        pl.progress_snapshot.connect(self._on_progress)
+        pl.fullscreen_drawer_requested.connect(self._toggle_panel)
+        pl.playback_generation_changed.connect(lambda _g: QTimer.singleShot(0, self, self._hook_media_player))
+        host.fullscreen_toggled.connect(self._on_fullscreen)
+        host.playback_error_classified.connect(self._on_playback_error)
+        self.ab.changed.connect(self._sync_ab)
+        self.bookmarks.changed.connect(lambda _k: self._refresh_bookmarks())
+        self.transform.transform_changed.connect(self._on_transform)
+        self.sleep.changed.connect(lambda _m: self._sync_sleep())
+        self.sleep.tick.connect(lambda _s: self._sync_sleep())
+
+    def _setup_shortcuts(self) -> None:
+        for seq, fn in (
+            (",", lambda: self._step(-1)),
+            (".", lambda: self._step(1)),
+            ("Ctrl+L", self._on_ab),
+            ("Ctrl+B", self.add_bookmark),
+            ("Ctrl+E", self._toggle_panel),
+            ("F1", lambda: self.help_card.toggle()),
+        ):
+            QShortcut(QKeySequence(seq), self).activated.connect(fn)
+
+    def _refresh_tool_icons(self) -> None:
+        if self._shut:
+            return
+        for btn in self.tool_row.findChildren(QPushButton):
+            icon_name = btn.property("_tool_icon")
+            if not icon_name:
+                continue
+            active = bool(btn.isChecked() or btn.property("active"))
+            btn.setIcon(studio_theme.icon(str(icon_name), "accent" if active else "muted", 14))
+        self.add_bookmark_btn.setIcon(studio_theme.icon("bookmark", "muted", 13))
+        for btn in self.panel.findChildren(QPushButton, "dbPlayerQueueRemove"):
+            btn.setIcon(studio_theme.icon("x", "muted", 13))
+        for btn in self.panel.findChildren(QPushButton, "dbPlayerBookmarkRemove"):
+            btn.setIcon(studio_theme.icon("x", "muted", 13))
+        for btn in self.panel.findChildren(QPushButton, "dbPlayerQueueItem"):
+            if not btn.isEnabled():
+                btn.setIcon(studio_theme.icon("play", "accent", 12))
+
+    def _apply_theme(self, *_args) -> None:
+        t = studio_theme.token
+        self.setStyleSheet(
+            f"QWidget#dbPlayerWindow {{ background: {t('bg')}; }}"
+            f"QWidget#dbPlayerTools {{ border-top: 1px solid {t('divider')}; background: transparent; }}"
+            f'QWidget#dbPlayerWindow QPushButton[chrome="tool"] {{'
+            f"  background: transparent; color: {t('muted')}; border: none; border-radius: 6px;"
+            f"  padding: 0 7px; font-weight: 500;"
+            f"}}"
+            f'QWidget#dbPlayerWindow QPushButton[chrome="tool"][iconOnly="true"] {{ padding: 0px; }}'
+            f'QWidget#dbPlayerWindow QPushButton[chrome="tool"]:hover {{'
+            f"  background: {t('hover')}; color: {t('text')};"
+            f"}}"
+            f'QWidget#dbPlayerWindow QPushButton[chrome="tool"]:pressed {{'
+            f"  background: {t('pressed')}; color: {t('text')};"
+            f"}}"
+            f'QWidget#dbPlayerWindow QPushButton[chrome="tool"]:checked,'
+            f'QWidget#dbPlayerWindow QPushButton[chrome="tool"][active="true"] {{'
+            f"  background: {t('accent_bg')}; color: {t('accent')}; font-weight: 600;"
+            f"}}"
+            f'QWidget#dbPlayerWindow QPushButton[tier="subtle"] {{'
+            f"  background: {t('card2')}; color: {t('text')}; border: 1px solid {t('qss_border')};"
+            f"  border-radius: 6px; padding: 0 10px; font-weight: 500;"
+            f"}}"
+            f'QWidget#dbPlayerWindow QPushButton[tier="subtle"]:hover {{'
+            f"  background: {t('hover')}; border-color: {t('qss_border_strong')};"
+            f"}}"
+            f"QWidget#dbPlayerTools QComboBox {{"
+            f"  background: {t('card')}; color: {t('text')}; border: 1px solid {t('qss_border')};"
+            f"  border-radius: 6px; padding: 1px 6px;"
+            f"}}"
+            f"QWidget#dbPlayerTools QComboBox::drop-down {{ width: 18px; border: none; }}"
+            f"QScrollArea#dbPlayerPanelArea {{"
+            f"  background: {t('surface')}; border: none; border-left: 1px solid {t('divider')};"
+            f"}}"
+            f"QScrollArea#dbPlayerPanelArea > QWidget > QWidget {{ background: {t('surface')}; border: none; }}"
+            f"QPushButton#dbPlayerQueueItem, QPushButton#dbPlayerBookmark {{"
+            f"  background: transparent; color: {t('text')}; border: none; border-radius: 6px;"
+            f"  text-align: left; padding: 0 8px; font-weight: 400;"
+            f"}}"
+            f"QPushButton#dbPlayerQueueItem:hover, QPushButton#dbPlayerBookmark:hover {{"
+            f"  background: {t('hover')}; color: {t('text')};"
+            f"}}"
+            f"QPushButton#dbPlayerQueueItem:disabled {{"
+            f"  background: {t('accent_bg')}; color: {t('accent')}; font-weight: 600;"
+            f"}}"
+            f"QPushButton#dbPlayerQueueRemove, QPushButton#dbPlayerBookmarkRemove {{"
+            f"  background: transparent; border: none; border-radius: 6px; padding: 0px;"
+            f"}}"
+            f"QPushButton#dbPlayerQueueRemove:hover, QPushButton#dbPlayerBookmarkRemove:hover {{"
+            f"  background: {t('hover')};"
+            f"}}"
+        )
+        for sec in (self.queue_sec, self.bookmark_sec, self.preview_sec, self.review_sec, self.magnet_sec):
+            sec._sync()
+        self._refresh_tool_icons()
+
+    # ---------------------------------------------------------------- window state
+    @staticmethod
+    def _ui_settings() -> QSettings:
+        from ...core.settings import app_dir
+        from ..viewer_media import UI_STATE_FILE
+
+        return QSettings(str(app_dir() / UI_STATE_FILE), QSettings.IniFormat)
+
+    def _load_window_state(self) -> None:
+        try:
+            st = self._ui_settings()
+            geo = st.value(_GEOMETRY_KEY)
+            if geo is not None and self.restoreGeometry(geo):
+                self._placed = True
+            if str(st.value(_ONTOP_KEY, "")).lower() in ("1", "true"):
+                self._undocked_on_top = True
+                self.ontop_btn.setChecked(True)
+                self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        except Exception as exc:  # noqa: BLE001 - remembering the size must never break the window
+            log_step("player", "window_state_load", False, type(exc).__name__)
+
+    def _save_window_state(self) -> None:
+        if not self._placed:
+            return
+        try:
+            st = self._ui_settings()
+            if not self._fullscreen and self.isWindow():
+                st.setValue(_GEOMETRY_KEY, self.saveGeometry())
+            on_top_flag = self._undocked_on_top if self.is_docked_in_portal else self.on_top
+            st.setValue(_ONTOP_KEY, "1" if on_top_flag else "0")
+            st.sync()
+        except Exception as exc:  # noqa: BLE001
+            log_step("player", "window_state_save", False, type(exc).__name__)
+
+    def _place(self) -> None:
+        """Centre on the parent window the first time, clamped to its screen."""
+        if self._placed:
+            return
+        self._placed = True
+        parent = self._parent_ref()
+        screen = (parent.screen() if parent is not None else None) or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        size = self.size().boundedTo(avail.size()).expandedTo(MIN_SIZE)
+        center = parent.frameGeometry().center() if parent is not None and parent.isVisible() else avail.center()
+        rect = QRect(0, 0, size.width(), size.height())
+        rect.moveCenter(center)
+        rect.moveLeft(max(avail.left(), min(rect.left(), avail.right() - rect.width())))
+        rect.moveTop(max(avail.top(), min(rect.top(), avail.bottom() - rect.height())))
+        self.setGeometry(rect)
+
+    def _present(self) -> None:
+        if self.is_docked_in_portal:
+            portal = self._docked_portal_ref()
+            if portal is not None:
+                portal.theater_stage.show()
+            self.show()
+            self._sync_dock_ui()
+            self.player.setFocus()
+            return
+        self._place()
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        self._sync_dock_ui()
+        self.player.setFocus()
+
+    @property
+    def on_top(self) -> bool:
+        return bool(self.windowFlags() & Qt.WindowStaysOnTopHint)
+
+    def set_on_top(self, on: bool) -> None:
+        self._undocked_on_top = bool(on)
+        self.ontop_btn.setChecked(bool(on))
+        if self.is_docked_in_portal:
+            self._save_window_state()
+            return
+        visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, bool(on))    # hides the window
+        if visible:
+            self.show()
+        self._save_window_state()
+
+    # ---------------------------------------------------------------- portal split theater dock
+    @property
+    def is_docked_in_portal(self) -> bool:
+        portal = self._docked_portal_ref()
+        if portal is None:
+            return False
+        try:
+            stage = getattr(portal, "theater_stage", None)
+            return stage is not None and self.parentWidget() is stage and not self.isWindow()
+        except RuntimeError:
+            self._docked_portal_ref = lambda: None
+            return False
+
+    @staticmethod
+    def _is_live_portal(obj: object) -> bool:
+        if obj is None or not hasattr(obj, "dock_player_window") or not hasattr(obj, "theater_stage"):
+            return False
+        if getattr(obj, "_closing", False):
+            return False
+        try:
+            return bool(obj.isVisible())
+        except RuntimeError:
+            return False
+
+    def _find_visible_portal(self):
+        docked = self._docked_portal_ref()
+        if self._is_live_portal(docked):
+            return docked
+        parent = self._parent_ref()
+        if parent is not None:
+            try:
+                if self._is_live_portal(parent):
+                    return parent
+                win = parent.window() if isinstance(parent, QWidget) else None
+                if win is not None:
+                    attr = getattr(win, "_db_portal", None)
+                    if self._is_live_portal(attr):
+                        return attr
+                    for candidate in win.findChildren(QWidget, "dbPortal"):
+                        if self._is_live_portal(candidate):
+                            return candidate
+            except RuntimeError:
+                pass
+        for tlw in QApplication.topLevelWidgets():
+            try:
+                if self._is_live_portal(tlw):
+                    return tlw
+                attr = getattr(tlw, "_db_portal", None)
+                if self._is_live_portal(attr):
+                    return attr
+                for candidate in tlw.findChildren(QWidget, "dbPortal"):
+                    if self._is_live_portal(candidate):
+                        return candidate
+            except RuntimeError:
+                continue
+        return None
+
+    def _on_back_clicked(self) -> None:
+        if self.isVisible():
+            self.close()
+        else:
+            self.stop_and_close()
+            self.closed.emit()
+
+    def _sync_dock_ui(self) -> None:
+        if self._shut:
+            return
+        docked = self.is_docked_in_portal
+        portal = self._docked_portal_ref() if docked else self._find_visible_portal()
+        can_dock = docked or portal is not None
+        self.back_btn.setVisible(not self._fullscreen)
+        self.dock_btn.setText("弹出窗口" if docked else "嵌入门户")
+        self.dock_btn.setToolTip("切换内嵌或独立窗")
+        self.dock_btn.setVisible(can_dock)
+        self.dock_close_btn.setVisible(docked)
+        self.ontop_btn.setVisible(not docked)
+        self._top_strip.setVisible(not self._fullscreen and not self._controls_auto_hidden)
+
+    def dock_into_portal(self, portal: object | None = None) -> bool:
+        """Reparent into ``DbPortalOverlay.theater_stage`` without stopping QMediaPlayer."""
+        if self._shut:
+            return False
+        target = portal if portal is not None else self._find_visible_portal()
+        if target is None or getattr(target, "_closing", False) or not hasattr(target, "_attach_docked_widget"):
+            return False
+        if self.is_docked_in_portal:
+            cur_portal = self._docked_portal_ref()
+            if cur_portal is target:
+                target.theater_stage.show()
+                self.show()
+                self._sync_dock_ui()
+                return True
+            self.undock_to_window(restore_window=False)
+        if self._pip is not None and self._pip.is_active:
+            self._pip.detach()
+        if self._fullscreen:
+            self.player.exit_fullscreen()
+        if self.isWindow():
+            self._undocked_on_top = self.on_top
+            if self.isVisible() or self._placed:
+                self._undocked_geometry = QRect(self.geometry())
+            self._save_window_state()
+        self.setMinimumSize(_DOCKED_MIN_SIZE)
+        self.setParent(target.theater_stage, Qt.Widget)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self._docked_portal_ref = weakref.ref(target)
+        target._attach_docked_widget(self)
+        self.ontop_btn.hide()
+        self.show()
+        self._sync_dock_ui()
+        self._sync_panel()
+        self.player.setFocus()
+        return True
+
+    def undock_to_window(self, *, restore_window: bool = True) -> bool:
+        """Pop back out into a standalone top-level window at remembered geometry."""
+        if not self.is_docked_in_portal:
+            return False
+        if self._fullscreen:
+            self.player.exit_fullscreen()
+        portal = self._docked_portal_ref()
+        self._docked_portal_ref = lambda: None
+        try:
+            focus_child = self.focusWidget()
+            if focus_child is not None:
+                focus_child.clearFocus()
+            self.clearFocus()
+        except RuntimeError:
+            pass
+        if portal is not None and hasattr(portal, "_detach_docked_widget"):
+            portal._detach_docked_widget(self)
+        flags = Qt.Window
+        if self._undocked_on_top:
+            flags |= Qt.WindowStaysOnTopHint
+        self.setParent(None, flags)
+        self.setAttribute(Qt.WA_QuitOnClose, False)
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setMinimumSize(MIN_SIZE)
+        self.ontop_btn.show()
+        self.ontop_btn.setChecked(self.on_top)
+        apply_studio_chrome(self, animate=False)
+        if restore_window:
+            if self._undocked_geometry is not None and self._undocked_geometry.isValid():
+                self.setGeometry(self._undocked_geometry)
+                self._placed = True
+            else:
+                self._place()
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            self.player.setFocus()
+        else:
+            self.hide()
+        self._sync_dock_ui()
+        self._sync_panel()
+        return True
+
+    def toggle_portal_dock(self) -> bool:
+        """Toggle between embedded portal theater stage and standalone window."""
+        if self.is_docked_in_portal:
+            return self.undock_to_window()
+        return self.dock_into_portal()
+
+    # ---------------------------------------------------------------- playing
+    def pause_if_playing(self) -> None:
+        """Pause active portal playback when another media surface claims global audio focus."""
+        if self._shut or self._closing:
+            return
+        try:
+            player = self.player
+        except RuntimeError:
+            return
+        if self._pip is not None and self._pip.is_active:
+            pip_pause = getattr(self._pip, "pause_if_playing", None)
+            if callable(pip_pause):
+                try:
+                    pip_pause()
+                except RuntimeError:
+                    pass
+        pause_fn = getattr(player, "pause_if_playing", None)
+        if callable(pause_fn):
+            try:
+                pause_fn()
+            except RuntimeError:
+                pass
+            return
+        try:
+            if player.is_playing():
+                player.toggle_play()
+                return
+            mp = getattr(player, "_mp", None)
+            if mp is not None and not hasattr(mp, "playbackState") and hasattr(mp, "pause"):
+                if not getattr(mp, "paused", False):
+                    mp.pause()
+        except RuntimeError:
+            return
+
+    def _media_focus_pause_cb(self) -> Callable[[], None]:
+        return self.pause_if_playing
+
+    def _is_media_playing(self) -> bool:
+        try:
+            player = self.player
+        except RuntimeError:
+            return False
+        try:
+            if player.is_playing():
+                return True
+            mp = getattr(player, "_mp", None)
+            if mp is not None and not hasattr(mp, "playbackState"):
+                return not bool(getattr(mp, "paused", False))
+        except RuntimeError:
+            return False
+        return False
+
+    def _media_toggle_play(self) -> None:
+        if self._shut or self._closing:
+            return
+        try:
+            player = self.player
+        except RuntimeError:
+            return
+        mp = getattr(player, "_mp", None)
+        if (
+            mp is not None
+            and not hasattr(mp, "playbackState")
+            and "toggle_play" not in getattr(player, "__dict__", {})
+        ):
+            if not getattr(mp, "paused", False) and hasattr(mp, "pause"):
+                mp.pause()
+                return
+        toggle_fn = getattr(player, "toggle_play", None)
+        if callable(toggle_fn):
+            toggle_fn()
+
+    def _media_play(self) -> None:
+        if self._shut or self._closing or self._item is None:
+            return
+        if not self._is_media_playing():
+            self._media_toggle_play()
+
+    def _media_toggle_mute(self) -> None:
+        if self._shut or self._closing:
+            return
+        try:
+            player = self.player
+        except RuntimeError:
+            return
+        toggle_mute_fn = getattr(player, "toggle_mute", None)
+        if callable(toggle_mute_fn):
+            toggle_mute_fn()
+            return
+        mute_btn = getattr(player, "mute_btn", None)
+        if mute_btn is not None:
+            mute_btn.toggle()
+
+    def _portal_media_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "toggle_play": self._media_toggle_play,
+            "play": self._media_play,
+            "pause": self.pause_if_playing,
+            "next": lambda: self._step_queue(1),
+            "previous": lambda: self._step_queue(-1),
+            "toggle_mute": self._media_toggle_mute,
+            "stop": self.stop_and_close,
+        }
+
+    def _register_portal_media_actions(self) -> None:
+        register_fn = getattr(media_focus_mod, "register_media_actions", None)
+        if callable(register_fn):
+            register_fn("portal", self._portal_media_actions())
+
+    def _claim_portal_media_focus(self) -> None:
+        claim_media_focus("portal", self._media_focus_pause_cb())
+        self._register_portal_media_actions()
+
+    def _current_resume_pos_ms(self) -> int:
+        mp = getattr(self.player, "_mp", None)
+        mp_pos = 0
+        if mp is not None:
+            try:
+                mp_pos = max(0, int(mp.position()))
+            except Exception:  # noqa: BLE001
+                mp_pos = 0
+        return max(0, int(self._last_pos_ms), mp_pos)
+
+    def play(
+        self,
+        item: CinemaItem,
+        candidates: Sequence[JavdbStreamCandidate],
+        *,
+        index: int = 0,
+        is_preview: bool = False,
+        headers_for: Callable[[str], dict],
+        resume_ms: int = 0,
+    ) -> bool:
+        """Show the window and play ``candidates[index]``; the current title is replaced, the queue stays."""
+        cands = tuple(candidates)
+        if self._shut or item is None or not cands:
+            return False
+        claim_portal_playback(self)
+        self._claim_portal_media_focus()
+        self._save_progress()
+        if _key(item) != _key(self._item):
+            self.ab.clear()
+            self.set_context(item)
+        self._item = item
+        self._candidates = cands
+        self._cand_index = max(0, min(int(index), len(cands) - 1))
+        self._tried_cand_indices = {self._cand_index}
+        self._is_preview = bool(is_preview)
+        self._headers_for = headers_for
+        self._adopt_into_queue(item)
+        num = movie_number(item)
+        self.setWindowTitle(num if _SAFE_WIN_TITLE_RE.match(num) else "播放窗口")
+        self.login_btn.hide()
+        self._fill_combos()
+        self._refresh_bookmarks()
+        self._present()
+        if not resume_ms and not self._is_preview:
+            resume_ms = self.resume.get(_key(item))
+        self._last_pos_ms = max(0, int(resume_ms or 0))
+        started = self._start(resume_ms)
+        return started
+
+    def _start(self, resume_ms: int) -> bool:
+        cand = self._candidates[self._cand_index]
+        safe = replace(self._item, title=movie_number(self._item) or "播放", poster_url="", summary="", routes=())
+        ok = self.host.play_candidate(
+            safe,
+            cand,
+            headers=self._headers_for(cand.url),
+            is_preview=self._is_preview,
+            resume_ms=max(0, int(resume_ms)),
+        )
+        self._hook_media_player()
+        self.transform.sync()
+        if not self._shut and not self._closing:
+            self._register_portal_media_actions()
+        log_step("player", "start", bool(ok), f"lines={len(self._candidates)} resume={int(resume_ms) > 0}")
+        return bool(ok)
+
+    def _fill_combos(self) -> None:
+        self.line_combo.clear()
+        for i, cand in enumerate(self._candidates):
+            self.line_combo.addItem(cand.label or f"线路 {i + 1}", i)
+        self.line_combo.setCurrentIndex(self._cand_index)
+        self.line_combo.setVisible(len(self._candidates) > 1)
+        self.quality_combo.clear()
+        for q in dict.fromkeys(c.quality for c in self._candidates if c.quality):
+            self.quality_combo.addItem(q, q)
+        current = self._candidates[self._cand_index].quality if self._candidates else ""
+        self.quality_combo.setCurrentIndex(self.quality_combo.findData(current))
+        self.quality_combo.setVisible(self.quality_combo.count() > 1)
+
+    def _on_line(self, row: int) -> None:
+        self._switch(int(row))
+
+    def _on_quality(self, row: int) -> None:
+        want = self.quality_combo.itemData(row)
+        for i, cand in enumerate(self._candidates):
+            if cand.quality == want:
+                self._switch(i)
+                return
+
+    def _switch(self, index: int) -> None:
+        if not 0 <= index < len(self._candidates) or index == self._cand_index:
+            return
+        cur_pos = self.player.current_position_ms()
+        pos = cur_pos if cur_pos > 0 else self._current_resume_pos_ms()
+        self._last_pos_ms = pos
+        self._cand_index = index
+        self._tried_cand_indices = {index}
+        active_fn = getattr(media_focus_mod, "active_media_owner", None)
+        if callable(active_fn) and active_fn() not in ("portal", "pip"):
+            self._claim_portal_media_focus()
+        self._fill_combos()
+        self._start(pos)
+
+    def _set_position(self, ms: int) -> None:
+        target = max(0, int(ms))
+        self._last_pos_ms = target
+        mp = self.player._mp
+        if mp is not None:
+            mp.setPosition(target)
+
+    def _hook_media_player(self) -> None:
+        if self._shut:
+            return
+        if not self._closing and self._item is not None:
+            active_fn = getattr(media_focus_mod, "active_media_owner", None)
+            if callable(active_fn) and active_fn() in ("portal", "pip"):
+                self._register_portal_media_actions()
+        vw = getattr(self.player, "_video_widget", None)
+        if vw is not None and vw is not self._filtered_video_widget:
+            try:
+                vw.installEventFilter(self)
+                self._filtered_video_widget = vw
+            except RuntimeError:
+                pass
+        mp = self.player._mp
+        if mp is None or mp is self._hooked_mp:
+            return
+        self._hooked_mp = mp
+        mp.positionChanged.connect(self._on_position)
+        mp.mediaStatusChanged.connect(self._on_media_status)
+        if hasattr(mp, "playbackStateChanged"):
+            mp.playbackStateChanged.connect(self._on_playback_state_changed)
+        self._on_playback_state_changed(None)
+
+    def _is_real_playing(self) -> bool:
+        mp = getattr(self.player, "_mp", None)
+        if mp is None:
+            return False
+        try:
+            from PySide6.QtMultimedia import QMediaPlayer
+        except Exception:  # noqa: BLE001
+            return False
+        if not isinstance(mp, QMediaPlayer):
+            return False
+        try:
+            return mp.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _pointer_over_controls(self) -> bool:
+        if QApplication.activePopupWidget() is not None:
+            return True
+        if self.sleep_menu.isVisible() or self.help_card.isVisible():
+            return True
+        if getattr(self.player, "_dragging", False):
+            return True
+        try:
+            gpos = QCursor.pos()
+            for w in (self.tool_row, self._top_strip, self.player._ctrl_bar, self.panel):
+                if w is not None and w.isVisible() and w.rect().contains(w.mapFromGlobal(gpos)):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _show_controls_chrome(self, *, restart_timer: bool = True) -> None:
+        self._controls_idle_timer.stop()
+        self._controls_auto_hidden = False
+        if not self._fullscreen:
+            if self.tool_row.isHidden():
+                self.tool_row.show()
+            self._sync_dock_ui()
+
+    def _on_controls_idle_timeout(self) -> None:
+        if self._shut or self._closing or not self._fullscreen or not self.isVisible():
+            self._controls_idle_timer.stop()
+            self._controls_auto_hidden = False
+            return
+        if not self._is_real_playing():
+            self._show_controls_chrome(restart_timer=False)
+            return
+        if self._pointer_over_controls():
+            self._controls_idle_timer.start(1500)
+            return
+        self._controls_auto_hidden = True
+        self.tool_row.hide()
+        if self._top_strip.isVisible():
+            self._top_strip.hide()
+
+    def _on_playback_state_changed(self, _state: object) -> None:
+        if self._shut or self._closing:
+            return
+        if self._item is not None and self.player.is_playing():
+            self._claim_portal_media_focus()
+        if not self._fullscreen:
+            self._show_controls_chrome(restart_timer=False)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        etype = event.type()
+        if etype == QEvent.KeyPress and self._handle_portal_media_key(event):
+            return True
+        if etype in (QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.Wheel, QEvent.Enter):
+            if not self._fullscreen and self._controls_auto_hidden:
+                self._show_controls_chrome(restart_timer=False)
+        return super().eventFilter(watched, event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if not self._fullscreen and self._controls_auto_hidden:
+            self._show_controls_chrome(restart_timer=False)
+        super().mouseMoveEvent(event)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        if not self._fullscreen and self._controls_auto_hidden:
+            self._show_controls_chrome(restart_timer=False)
+        super().enterEvent(event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_dock_ui()
+        if not self._fullscreen:
+            self.player.fs_drawer_btn.hide()
+
+    def _on_position(self, ms: int) -> None:
+        pos = int(ms or 0)
+        if pos > 0:
+            self._last_pos_ms = pos
+        self.ab.on_position(ms)
+
+    def _on_media_status(self, status: object) -> None:
+        if getattr(status, "name", "") == "EndOfMedia":
+            self.sleep.notify_finished()
+
+    def _on_progress(self, _item, _route, _idx, _name, _url, pos: int, dur: int) -> None:
+        if int(pos or 0) > 0:
+            self._last_pos_ms = int(pos)
+        if self._item is not None and not self._is_preview:
+            self.resume.put(_key(self._item), pos, dur)
+
+    def _save_progress(self) -> None:
+        if self._item is not None and not self._is_preview and self.player._mp is not None:
+            self.resume.put(_key(self._item), self.player.current_position_ms(), self.player._dur_ms)
+
+    def _on_playback_error(self, state: str, _text: str) -> None:
+        if self._shut or self._closing:
+            return
+        is_login_err = str(state) in _LOGIN_STATES
+        if not is_login_err and self._item is not None and len(self._candidates) > 1:
+            self._tried_cand_indices.add(self._cand_index)
+            next_idx: int | None = None
+            for offset in range(1, len(self._candidates)):
+                cand_idx = (self._cand_index + offset) % len(self._candidates)
+                if cand_idx not in self._tried_cand_indices:
+                    next_idx = cand_idx
+                    break
+            if next_idx is not None:
+                resume_pos = self._current_resume_pos_ms()
+                self._last_pos_ms = resume_pos
+                self._cand_index = next_idx
+                self._tried_cand_indices.add(next_idx)
+                self.login_btn.hide()
+                self._fill_combos()
+                ok = self._start(resume_pos)
+                if ok and self._cand_index == next_idx and not self.host._last_error:
+                    msg = "线路异常，已切备线"
+                    self._flash(msg, level="warn")
+                    self.status_message.emit(msg)
+                return
+        self.login_btn.setVisible(is_login_err)
+
+    def _flash(self, text: str, level: str | None = None) -> None:
+        if self.host.evidence_snapshot().started and self.player.isVisible():
+            self.player.show_osd(str(text), duration_ms=1600)   # over the video, never over the controls
+            return
+        self.toast.flash(text, 1600, level=level)
+
+    def _on_status(self, text: str) -> None:
+        self._flash(text)
+        self.status_message.emit(str(text))
+
+    # ---------------------------------------------------------------- queue
+    def _adopt_into_queue(self, item: CinemaItem) -> None:
+        keys = [_key(q) for q in self._queue]
+        if _key(item) in keys:
+            self._queue_pos = keys.index(_key(item))
+            self._queue[self._queue_pos] = item
+        elif 0 <= self._queue_pos < len(self._queue):
+            self._queue[self._queue_pos] = item
+        else:
+            self._queue.insert(0, item)
+            self._queue_pos = 0
+        self._refresh_queue()
+
+    def enqueue(self, item: CinemaItem) -> bool:
+        if self._shut or item is None or _key(item) in [_key(q) for q in self._queue]:
+            return False
+        self._queue.append(item)
+        self._refresh_queue()
+        self._flash(f"已加入队列：{movie_number(item)}")
+        return True
+
+    def has_queue_next(self) -> bool:
+        return 0 <= self._queue_pos + 1 < len(self._queue)
+
+    def _step_queue(self, delta: int) -> bool:
+        target = self._queue_pos + delta
+        if not 0 <= target < len(self._queue):
+            self._flash("队列里没有下一部" if delta > 0 else "队列里没有上一部", level="info")
+            return False
+        self.play_queue_row(target)
+        return True
+
+    def play_queue_row(self, row: int) -> None:
+        """Ask the owner to resolve the entry (addresses expire, so the queue holds ids only)."""
+        if 0 <= row < len(self._queue):
+            self._flash(f"正在解析：{movie_number(self._queue[row])}", level="info")
+            self.resolve_requested.emit(self._queue[row])
+
+    def remove_queue_row(self, row: int) -> None:
+        if not 0 <= row < len(self._queue) or row == self._queue_pos:
+            return
+        del self._queue[row]
+        if row < self._queue_pos:
+            self._queue_pos -= 1
+        self._refresh_queue()
+
+    def _on_episode_finished(self) -> None:
+        gen = self.player._playback_generation
+        if gen == self._advanced_gen:
+            return
+        self._advanced_gen = gen
+        if self.sleep.notify_finished() or self._is_preview:
+            return
+        if self.has_queue_next():
+            self._step_queue(1)
+
+    def _add_queue_row(self, rows: QVBoxLayout, index: int, item: CinemaItem) -> None:
+        w = QWidget()
+        w.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        w.setMinimumWidth(0)
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(4)
+        label = movie_number(item) or "未知编号"
+        b = _ElidedRowButton(label, w)
+        if index == self._queue_pos:
+            b.setIconSize(QSize(12, 12))
+            b.setIcon(studio_theme.icon("play", "accent", 12))
+        b.setObjectName("dbPlayerQueueItem")
+        b.setAccessibleName(label)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setFocusPolicy(Qt.NoFocus)
+        b.setEnabled(index != self._queue_pos)
+        b.clicked.connect(lambda _c=False, r=index: self.play_queue_row(r))
+        h.addWidget(b, 1)
+        if index != self._queue_pos:
+            x = QPushButton("", w)
+            x.setObjectName("dbPlayerQueueRemove")
+            x.setProperty("chrome", "tool")
+            x.setProperty("tier", "ghost")
+            x.setProperty("iconOnly", True)
+            x.setIcon(studio_theme.icon("x", "muted", 13))
+            x.setIconSize(QSize(13, 13))
+            x.setFixedSize(26, 26)
+            x.setCursor(Qt.PointingHandCursor)
+            x.setToolTip("移除")
+            x.setAccessibleName("移除")
+            x.setFocusPolicy(Qt.NoFocus)
+            x.clicked.connect(lambda _c=False, r=index: self.remove_queue_row(r))
+            h.addWidget(x, 0, Qt.AlignVCenter)
+        rows.addWidget(w)
+
+    def _append_queue_batch(self, gen: int, start: int) -> None:
+        if self._shut or gen != self._queue_render_gen:
+            return
+        rows = self._rows[self.queue_sec]
+        end = min(len(self._queue), start + _QUEUE_BATCH_SIZE)
+        for i in range(start, end):
+            self._add_queue_row(rows, i, self._queue[i])
+        if end < len(self._queue):
+            QTimer.singleShot(0, self, lambda g=gen, nxt=end: self._append_queue_batch(g, nxt))
+
+    def _refresh_queue(self) -> None:
+        sig = (
+            tuple((_key(it), movie_number(it) or "未知编号", str(getattr(it, "title", "") or "")) for it in self._queue),
+            int(self._queue_pos),
+        )
+        self.player.next_ep_btn.setToolTip("队列下一部 (N)")
+        self.player.next_ep_btn.setVisible(self.has_queue_next())
+        if sig == self._queue_signature:
+            return
+        self._queue_signature = sig
+        self._queue_render_gen += 1
+        gen = self._queue_render_gen
+        rows = self._rows[self.queue_sec]
+        _clear(rows)
+        sync_end = min(len(self._queue), _QUEUE_SYNC_CAP)
+        for i in range(sync_end):
+            self._add_queue_row(rows, i, self._queue[i])
+        if sync_end < len(self._queue):
+            QTimer.singleShot(0, self, lambda g=gen, nxt=sync_end: self._append_queue_batch(g, nxt))
+        if not self._queue:
+            rows.addWidget(_plain("队列为空", self, "muted"))
+        self.queue_sec.set_hint(f"{len(self._queue)} 部" if self._queue else "空")
+
+    # ---------------------------------------------------------------- bookmarks
+    def add_bookmark(self) -> bool:
+        if self._item is None or self.player._mp is None:
+            self._flash("当前没有正在播放的影片", level="info")
+            return False
+        ok = self.bookmarks.add(_key(self._item), self.player.current_position_ms())
+        self._flash("已加入书签" if ok else "这里已有书签", level="ok" if ok else "info")
+        if ok:
+            self.bookmark_sec.set_expanded(True)
+        return ok
+
+    def _refresh_bookmarks(self) -> None:
+        rows = self._rows[self.bookmark_sec]
+        _clear(rows)
+        key = _key(self._item)
+        marks = self.bookmarks.list(key)
+        for ms in marks:
+            w = QWidget()
+            w.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            w.setMinimumWidth(0)
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(4)
+            go = QPushButton(_fmt(ms), w)
+            go.setObjectName("dbPlayerBookmark")
+            go.setFont(mono_font(9.0))
+            go.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            go.setMinimumWidth(0)
+            go.setFixedHeight(28)
+            go.setCursor(Qt.PointingHandCursor)
+            go.setFocusPolicy(Qt.NoFocus)
+            go.clicked.connect(lambda _c=False, m=ms: self._set_position(m))
+            x = QPushButton("", w)
+            x.setObjectName("dbPlayerBookmarkRemove")
+            x.setProperty("chrome", "tool")
+            x.setProperty("tier", "ghost")
+            x.setProperty("iconOnly", True)
+            x.setIcon(studio_theme.icon("x", "muted", 13))
+            x.setIconSize(QSize(13, 13))
+            x.setFixedSize(26, 26)
+            x.setCursor(Qt.PointingHandCursor)
+            x.setToolTip("删除")
+            x.setAccessibleName("删除")
+            x.setFocusPolicy(Qt.NoFocus)
+            x.clicked.connect(lambda _c=False, m=ms, k=key: self.bookmarks.remove(k, m))
+            h.addWidget(go, 1)
+            h.addWidget(x, 0, Qt.AlignVCenter)
+            rows.addWidget(w)
+        self.bookmark_sec.set_hint(f"{len(marks)} 个" if marks else "无")
+
+    # ---------------------------------------------------------------- context (reviews, magnets, previews)
+    def set_context(
+        self,
+        item: CinemaItem | None,
+        *,
+        reviews: Sequence = (),
+        magnets: Sequence = (),
+        preview_urls: Sequence[str] = (),
+        pixmap_for: Callable[[str], object] | None = None,
+    ) -> None:
+        """Side panel content of ``item``; ignored when another title is playing.  Empty blocks are hidden."""
+        if item is not None and self._item is not None and _key(item) != _key(self._item) and self.isVisible():
+            return
+        self._context_pixmap_for = pixmap_for
+        rows = self._rows[self.preview_sec]
+        _clear(rows)
+        for url in preview_urls:
+            pix = pixmap_for(url) if pixmap_for is not None else None
+            if pix is None or pix.isNull():
+                continue
+            lbl = QLabel()
+            lbl.setObjectName("dbPlayerPreview")
+            lbl.setPixmap(pix.scaledToWidth(min(pix.width(), PANEL_WIDTH - 50), Qt.SmoothTransformation))
+            rows.addWidget(lbl)
+        self._set_block(self.preview_sec, rows.count(), "张")
+
+        rows = self._rows[self.review_sec]
+        _clear(rows)
+        for r in reviews:
+            rows.addWidget(_plain(getattr(r, "username", "") or "匿名", self, "section"))
+            rows.addWidget(_plain(getattr(r, "content", ""), self, "muted", wrap=True))
+        self._set_block(self.review_sec, len(reviews), "条")
+
+        rows = self._rows[self.magnet_sec]
+        _clear(rows)
+        for m in magnets:
+            uri = str(getattr(m, "magnet_uri", "") or "")
+            if not uri:
+                continue
+            rows.addWidget(_plain(getattr(m, "name", "") or "磁力", self, "section", wrap=True))
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(6)
+            copy = QPushButton("复制", w)
+            copy.setObjectName("dbPlayerMagnetCopy")
+            copy.setProperty("tier", "subtle")
+            copy.setFixedHeight(26)
+            copy.setCursor(Qt.PointingHandCursor)
+            copy.clicked.connect(lambda _c=False, u=uri: self._copy_magnet(u))
+            send = QPushButton("发送到下载", w)
+            send.setObjectName("dbPlayerMagnetSend")
+            send.setProperty("tier", "subtle")
+            send.setFixedHeight(26)
+            send.setCursor(Qt.PointingHandCursor)
+            send.clicked.connect(lambda _c=False, u=uri: self.send_magnet_requested.emit(u))
+            for btn in (copy, send):
+                btn.setFocusPolicy(Qt.NoFocus)
+                h.addWidget(btn)
+            h.addStretch(1)
+            rows.addWidget(w)
+        self._set_block(self.magnet_sec, rows.count() // 2, "条")
+
+    @staticmethod
+    def _set_block(sec: _PanelSection, count: int, unit: str) -> None:
+        sec.set_hint(f"{count} {unit}")
+        sec.setVisible(count > 0)
+
+    def _copy_magnet(self, uri: str) -> None:
+        QApplication.clipboard().setText(uri)
+        self._flash("已复制磁力链接")
+
+    # ---------------------------------------------------------------- tools
+    def _on_ab(self) -> None:
+        if self.player._mp is not None and self._item is not None:
+            before = self.ab.state
+            if self.ab.mark(self.player.current_position_ms()) == before == "a":
+                self._flash("B 点离 A 点太近（至少 0.5 秒）", level="info")
+        self._sync_ab()
+
+    def _sync_ab(self, *_args) -> None:
+        a, b = self.ab.points
+        self.ab_btn.setText("AB" if a is None else (f"A {_fmt(a)}" if b is None else f"{_fmt(a)}–{_fmt(b)}"))
+        self.ab_btn.setChecked(self.ab.state != "none")
+        self.tool_row.updateGeometry()
+
+    def _step(self, direction: int) -> None:
+        pos = self.stepper.step(direction)
+        if pos >= 0:
+            self.player.show_osd(_fmt(pos) + f".{pos % 1000:03d}")
+
+    def _on_transform(self, rotation: int, mirrored: bool) -> None:
+        if rotation:
+            self.rotate_btn.setProperty("iconOnly", False)
+            self.rotate_btn.setProperty("active", True)
+            self.rotate_btn.setMinimumWidth(28)
+            self.rotate_btn.setMaximumWidth(16777215)
+            self.rotate_btn.setFixedHeight(28)
+            self.rotate_btn.setText(f"{rotation}°")
+        else:
+            self.rotate_btn.setProperty("iconOnly", True)
+            self.rotate_btn.setProperty("active", False)
+            self.rotate_btn.setText("")
+            self.rotate_btn.setFixedSize(28, 28)
+        self._repolish_btn(self.rotate_btn)
+        self.mirror_btn.setChecked(mirrored)
+        self._refresh_tool_icons()
+        self.tool_row.updateGeometry()
+        self.host._attach_media_player_hooks(self.player._mp)
+        if self._pip is not None and self._pip.is_active:
+            self._pip.attach("javdb", self.player, _safe_window_title(self._item, "小窗"))
+
+    def _open_sleep_menu(self) -> None:
+        self.sleep_menu.popup(self.sleep_btn.mapToGlobal(self.sleep_btn.rect().topLeft()))
+
+    def _sync_sleep(self) -> None:
+        left = self.sleep.remaining()
+        mode = self.sleep.mode
+        self.sleep_btn.setText(
+            "定时关闭" if mode == "off" else ("播完即停" if mode == "end" else f"剩余 {left // 60:02d}:{left % 60:02d}")
+        )
+        self.sleep_btn.setProperty("active", mode != "off")
+        self._repolish_btn(self.sleep_btn)
+        self._refresh_tool_icons()
+        self.tool_row.updateGeometry()
+
+    def _on_sleep_fired(self) -> None:
+        # leave the signal of the timer / media player first
+        QTimer.singleShot(0, self, self.close)
+
+    @property
+    def remember(self) -> bool:
+        return self.resume.persistent
+
+    def set_remember(self, on: bool) -> bool:
+        res = self.resume.set_persistent(bool(on))
+        self.remember_btn.setChecked(res.enabled)
+        if not res.ok:
+            self._flash("设置失败，未能写入本机", level="err")
+        elif res.enabled:
+            self._flash("已开启：观看位置和书签会存到本机", level="ok")
+        else:
+            self._flash(f"已关闭，并删除 {res.deleted_positions} 条观看位置"
+                             + ("和书签文件" if res.deleted_bookmarks else ""), level="ok")
+        return res.enabled
+
+    def _on_remember(self) -> None:
+        self.set_remember(self.remember_btn.isChecked())
+
+    def _confirm_screenshot(self, path: str) -> bool:
+        if self._shot_confirmed:
+            return True
+        ans = QMessageBox.question(self, "保存截图", f"截图将保存到：\n{Path(path).parent}\n\n继续？本次打开期间不再询问。")
+        self._shot_confirmed = ans == QMessageBox.StandardButton.Yes
+        return self._shot_confirmed
+
+    # ---------------------------------------------------------------- mini window
+    def toggle_pip(self) -> None:
+        if self._pip is not None and self._pip.is_active:
+            self._restore_from_pip()
+            return
+        if self.player.video_sink() is None or self._item is None:
+            self._flash("请先开始播放", level="info")
+            return
+        if self._fullscreen:
+            self.player.exit_fullscreen()
+        if self._pip is None:
+            self._pip = MiniPiPWindow(None)
+            self._pip.setAttribute(Qt.WA_QuitOnClose, False)
+            self._pip.restore_requested.connect(lambda _ws: self._restore_from_pip())
+            self._pip.closed_by_user.connect(lambda _ws: self.close())
+        self._pip.attach("javdb", self.player, _safe_window_title(self._item, "小窗"))
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            self.showMinimized()
+
+    def _restore_from_pip(self) -> None:
+        if self._pip is not None:
+            self._pip.detach()
+        self._present()
+
+    # ---------------------------------------------------------------- side panel / fullscreen
+    @property
+    def panel_shown(self) -> bool:
+        return not self.panel.isHidden()
+
+    def set_panel_wanted(self, wanted: bool) -> None:
+        """Set whether the side panel should open when window width allows."""
+        self._panel_wanted = bool(wanted)
+        self._sync_panel()
+
+    def _toggle_panel(self) -> None:
+        self._panel_wanted = not self.panel_shown
+        self._sync_panel(forced=True)
+
+    def _sync_panel(self, *, forced: bool = False) -> None:
+        if self._fullscreen:
+            show = forced and self._panel_wanted
+        else:
+            show = self._panel_wanted and (forced or self.width() >= PANEL_MIN_WIDTH)
+        self.panel.setVisible(show)
+        self.panel_btn.setChecked(show)
+        self.player.fs_drawer_btn.setVisible(bool(self._fullscreen))
+        if show and (forced or self.panel.width() < 200):
+            # the panel never pushes the player below its minimum: on narrow windows it takes what is left
+            w = min(PANEL_WIDTH, max(self.panel.minimumWidth(), self.width() - 640))
+            self.splitter.setSizes([max(1, self.width() - w), w])
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        wide = event.size().width() >= PANEL_MIN_WIDTH
+        if hasattr(self, "panel") and wide != self._wide:
+            self._wide = wide
+            self._sync_panel()
+        if hasattr(self, "toast"):
+            self.toast.place()
+        if hasattr(self, "help_card") and self.help_card.isVisible():
+            self.help_card.place()
+
+    def _on_fullscreen(self, entering: bool) -> None:
+        entering = bool(entering)
+        if entering == self._fullscreen:
+            return
+        self._fullscreen = entering
+        self._controls_idle_timer.stop()
+        self._controls_auto_hidden = False
+        self.tool_row.setVisible(not entering)
+        self.player.fs_drawer_btn.setVisible(entering)
+        mx, my = (0, 0) if entering else (8, 6)
+        self._left_lay.setContentsMargins(mx, my, mx, my)
+        if self.is_docked_in_portal:
+            portal = self._docked_portal_ref()
+            if portal is not None and hasattr(portal, "_set_docked_fullscreen"):
+                portal._set_docked_fullscreen(entering)
+        elif entering:
+            self._was_maximized = self.isMaximized()
+            self.showFullScreen()
+        elif not self._closing and self.isVisible():
+            self.showMaximized() if self._was_maximized else self.showNormal()
+        self.player.next_ep_btn.setVisible(self.has_queue_next())
+        self._sync_dock_ui()
+        self._sync_panel()
+        if not entering:
+            self._show_controls_chrome(restart_timer=True)
+
+    def _handle_portal_media_key(self, event) -> bool:
+        key = event.key()
+        if key == Qt.Key_MediaTogglePlayPause:
+            action = "toggle_play"
+        elif key == Qt.Key_MediaPlay:
+            action = "toggle_play" if event.nativeVirtualKey() == 0xB3 else "play"
+        elif key == Qt.Key_MediaPause:
+            action = "pause"
+        elif key == Qt.Key_MediaNext:
+            action = "next"
+        elif key == Qt.Key_MediaPrevious:
+            action = "previous"
+        elif key == Qt.Key_MediaStop:
+            action = "stop"
+        elif key == Qt.Key_VolumeMute:
+            action = "toggle_mute"
+        else:
+            return False
+
+        if event.isAutoRepeat():
+            event.accept()
+            return True
+
+        active_fn = getattr(media_focus_mod, "active_media_owner", None)
+        active_owner = active_fn() if callable(active_fn) else None
+        if active_owner is not None and active_owner != "portal":
+            dispatch_fn = getattr(media_focus_mod, "dispatch_media_action", None)
+            if callable(dispatch_fn):
+                dispatch_fn(action)
+            event.accept()
+            return True
+
+        if action == "toggle_play":
+            self._media_toggle_play()
+        elif action == "play":
+            self._media_play()
+        elif action == "pause":
+            self.pause_if_playing()
+        elif action == "next":
+            self._step_queue(1)
+        elif action == "previous":
+            self._step_queue(-1)
+        elif action == "stop":
+            self.stop_and_close()
+        elif action == "toggle_mute":
+            self._media_toggle_mute()
+        event.accept()
+        return True
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        key = event.key()
+        if key == Qt.Key_Escape:
+            if self.help_card.isVisible():
+                self.help_card.dismiss()
+            elif self._fullscreen:
+                self.player.exit_fullscreen()
+            elif self.is_docked_in_portal:
+                self.close()
+            event.accept()                      # never closes standalone window, never reaches the portal
+            return
+        if self._handle_portal_media_key(event):
+            return
+        super().keyPressEvent(event)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        # the window manager left fullscreen on its own
+        if (
+            event.type() == QEvent.WindowStateChange
+            and getattr(self, "_fullscreen", False)
+            and not self._closing
+            and not self.is_docked_in_portal
+            and not self.isFullScreen()
+            and not self.isMinimized()
+        ):
+            QTimer.singleShot(0, self, lambda: self.player.exit_fullscreen() if not self.isFullScreen() else None)
+
+    # ---------------------------------------------------------------- closing
+    def _clear_toasts(self) -> None:
+        toast = getattr(self, "toast", None)
+        if toast is None:
+            return
+        clear_fn = getattr(toast, "clear", None)
+        if callable(clear_fn):
+            try:
+                clear_fn()
+            except RuntimeError:
+                return
+        try:
+            bar_clock = getattr(toast, "_bar_clock", None)
+            if bar_clock is not None:
+                bar_clock.set_active(False)
+            for item in list(getattr(toast, "_items", ())):
+                timer = getattr(item, "_timer", None)
+                if timer is not None:
+                    timer.stop()
+                item.hide()
+                item.setParent(None)
+                item.deleteLater()
+            items = getattr(toast, "_items", None)
+            if isinstance(items, list):
+                items.clear()
+            toast.hide()
+        except RuntimeError:
+            pass
+
+    def stop_and_close(self) -> None:
+        """Stop, forget everything about the session and hide.  Idempotent; does not emit ``closed``."""
+        if self._closing:
+            return
+        self._closing = True
+        try:
+            _ACTIVE_PORTAL_PLAYERS.discard(self)
+            if not _has_other_active_portal_player(self):
+                release_media_focus("portal")
+            self._controls_idle_timer.stop()
+            self._controls_auto_hidden = False
+            self._clear_toasts()
+            self._save_progress()
+            if self._fullscreen:
+                self.player.exit_fullscreen()
+            self._save_window_state()
+            if self.is_docked_in_portal:
+                self.undock_to_window(restore_window=False)
+            if self._pip is not None:
+                self._pip.detach()
+            self.host.stop_playback()
+            self.sleep.set(0)
+            self.ab.clear()
+            self.transform.reset()
+            self.help_card.dismiss()
+            self._item = None
+            self._candidates = ()
+            self._cand_index = 0
+            self._tried_cand_indices.clear()
+            self._last_pos_ms = 0
+            self._headers_for = lambda _url: {}
+            self._queue.clear()
+            self._queue_pos = -1
+            self._queue_render_gen += 1
+            self._shot_confirmed = False
+            self.player._cur_item = self.player._cur_route = self.player._cur_episode = None
+            self.player._cur_headers = None
+            self.player._cur_proxy_url = ""
+            self._fill_combos()
+            self.login_btn.hide()
+            self.tool_row.show()
+            self.setWindowTitle("播放窗口")
+            self.hide()
+            self.set_context(None)
+            self._refresh_queue()
+            self._refresh_bookmarks()
+        finally:
+            self._closing = False
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.stop_and_close()
+        if not _has_other_active_portal_player(self):
+            release_media_focus("portal")
+        event.accept()
+        self.closed.emit()
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self.stop_and_close()
+        self._clear_toasts()
+        _ACTIVE_PORTAL_PLAYERS.discard(self)
+        if not _has_other_active_portal_player(self):
+            release_media_focus("portal")
+        self._shut = True
+        if self._theme_bound:
+            self._theme_bound = False
+            try:
+                studio_theme.theme_changed.disconnect(self._apply_theme)
+            except (RuntimeError, TypeError):
+                pass
+        self.transform.shutdown()
+        self.host.shutdown()
+        self.ab.shutdown()
+        self.sleep.shutdown()
+        self.resume.shutdown()
+        self.bookmarks.shutdown()
+        if self._pip is not None:
+            self._pip.close()
+            self._pip.deleteLater()
+            self._pip = None
+        self.deleteLater()
+
+
+__all__ = [
+    "JavdbPlayerWindow",
+    "claim_portal_playback",
+    "movie_number",
+    "SHORTCUTS",
+    "MIN_SIZE",
+    "PANEL_MIN_WIDTH",
+]

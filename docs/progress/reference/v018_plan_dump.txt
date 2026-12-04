@@ -1,0 +1,524 @@
+
+=== THEME ===
+v0.18「平台随手加、链接贴得准、网站各管各、多了也看得清」
+
+=== RATIONALE ===
+一、依据
+六个侦察者都在 og\v018_tree（v0.16.0 + v0.17 契约）上离线复现了问题。我逐条对过代码：wc -l、grep 调用点、读了关键函数。另外只读看了仓库工作区里 v0.17 四组的进度（18:11）。
+- 已经在写：托盘单击和菜单（mw_tray.py:243）、表格的 Enter / Ctrl+F / Esc（mw_layout.py:964-968）、调度循环健康（scheduler.LOOP_HEALTH_AFTER = 20）、往暂停的平台加链接时的提示（PAUSED_ADDED）、焦点不在框里时按 Ctrl+V、Bluesky 引擎（109 行，还在写）。
+- 还没开始：批量库损坏恢复、重贴已完成的链接改为重排原行、Instagram 节奏预估、scheduler_state.json 和 subscriptions.json 的可靠读取。
+- 窗口迁移已经写了，但条件是「ui_state.ini 里没有 table/header_ver」（mw_layout.py:531）。桌面上已有「OmniGrab v0.16.0」的快捷方式，而 v0.16 每次保存都会写这个键：用户只要开一次 v0.16.0，迁移就永远不会发生。
+所以凡是依赖 v0.17 P1 的项，都写了「v0.17 没落地时」的退路。契约开始前，在 v0.17.0 的提交上重新定位行号；已经落地的，退路条目直接删掉。
+
+二、本轮是最后一个实现轮
+用户 2026-11-12 约 18:00 说「完成0.18就停，全面审计修复并收尾，多路并行」，记忆和交接文件.md 第 0 节都记着。所以 v0.18 的 P1 挪不到 v0.19，只能进收尾清单。
+P0 只放两类：用户每天会碰到的问题，以及「加平台变成常规操作」本身。每个新平台都有开关：没做完的由合并代理关掉，它的链接照 v0.17 走「其他网站」。
+
+三、各方向最要紧的问题（都已复现）
+1. 平台扩展。
+- 只加一个 since=18 的平台，现有测试就新增 28 个失败，分布在 14 个文件里，原因是 NEW_IN_V017 被当成了「所有新平台」。
+- LinkRule 只看路径、只取一组，4 个候选平台都表达不了。
+- 旧 10 个平台的 if 链（router.py:508-646）改成按描述符的主机分派，在 22,060 条链接上 0 差异。但必须用 router._host；用 platforms.host_owner 会差 1,519 条。
+- 打包的 gallery-dl 1.32.18 里，NotFoundError 的状态位是 4。照旧规矩写的新引擎，会把已删除的内容当成临时失败反复重试。
+2. 其他网站。
+- 冷却、节流、名额都按平台 'sites' 记：一个网站被限流，所有网站一起停。实测另一个网站被拖住 119 秒和 898 秒。
+- 判定器在 75 条样本上错了 37 条：直播 5、搜索 / 标签 8、要登录 7、要浏览器指纹 5、类型判错 12。
+- 通用 yt-dlp 路径不拒绝直播。
+3. 输入。
+- resolve_short 用 allow_redirects=True 一直跟到最终页（router.py:692-706）。微博 t.cn 指向 Instagram 时，预览会匿名请求 Instagram。
+- 下载时，worker 把任务换成 Instagram 引擎（worker.py:336-348），带的却是微博的 Cookie，也不受 Instagram 节奏管。
+- Instagram App 分享链接以 igsh=…== 结尾，两条粘在一起时第二条被吞：25,200 段里丢了 280 段。
+4. 稳定。
+- _finish 在 _run 的 try 外面（scheduler.py:2977）：抛一个异常，任务就永远停在「下载中」，还占着平台的名额。
+- subscriptions.json 读取时，任何异常都算损坏（subscriptions.py:572-596）。文件被占用时点「重新开始」，会永久覆盖真实订阅。
+- scheduler_state.json 只读一次、读坏就删（mw_tasks.py:1981-1996）。被占用一瞬间，Instagram 的冷却和软封阶梯就丢了。
+- 坏掉的提取器可以无限翻页，只有 30 分钟无输出的看门狗兜着；每页重复同一个文件时，看门狗永远不会触发。
+- 等待行解析认不出「1h 0min」和「(429 Too Many Requests)」（task_state.py:648-676）。
+- 新平台连续失败会触发内核自动更新，连带改变 Instagram 用的 gallery-dl。
+5. 看得清。
+- FacetBar._plan 把「+N」写进芯片，当成副作用（facets.py:452-489）。heightForWidth 换个宽度一算，数字就错：150 % 的半屏下只收起 1 个，却显示 +7。
+- 平台芯片只有一行，按注册表顺序收起，收起的正好是新平台，它们的暂停 / 冷却角标也看不到。
+- 「色相差 ≥ 18°」的规则只剩 5 个色相可用，其中 3 个绿色肉眼分不开。Instagram 和 Bluesky 现在的色差只有 8.9。
+
+四、分组
+按文件切，主文件互不重叠。行数已按 v0.17 工作区（18:11）核对。
+- 契约分四块并行：
+  - K1 平台描述与枚举：platforms 336 行、models 228 行、accounts 697 行。
+  - K2 路由分派与零差异语料：router 738 行。
+  - K3 新平台引擎套件：新文件，另外给 gdl_runner / ytdl_runner 加不做事的参数。
+  - K4 调度、存储与界面接缝：sites、scheduler、bulk_queue、subscriptions、mw_selfcheck、mw_tasks 的 _load_waits、theme 的 SEMANTIC_COLORS。
+  - 合并代理最后接线，写出各组的文件归属。
+- G1 链接贴得准：router 的 extract_urls / resolve_short、sites 506、sites_engine 174、mw_input 1,019、bulk_input 257、worker 405（一处）、x_engine 613（一处）。
+- G2 平台随手加：4 个新引擎（建在契约的两个基类上）、gdl_runner 1,712、ytdl_runner 506；P1 加 bluesky_engine 和 youtube_engine 的一处。
+- G3 网站各管各、出错不卡死：scheduler 3,749、bulk_queue 1,531、bulk_dispatch 933、mw_bulk 416、bulk_dialog 838、task_state 742、subscriptions 1,036、mw_subscriptions 2,189、mw_selfcheck 229；P1 加 relocate / trash / bt_storage / torrent_meta / cleanup / th_api。
+- G4 多了也看得清：facets 556、theme 1,046、mw_layout 1,111、mw_tasks 2,410、mw_tray 609、status_strip 208、task_model 907、task_display 287、settings_dialog 1,131、platform_rows 117、health_dialog 273、mw_health 231，加上新的 platform_matrix（core + gui）；P1 加 cookie_dialog / maintenance_dialog / task_archive / library / library_dialog / subscriptions_dialog。
+为什么这样分：
+- 判定器归 G1，因为粘贴时说「能不能下」的就是它。
+- 按站点冷却和几项稳定性改动都落在 scheduler / bulk / subscriptions 里，所以归同一个组 G3。
+- 新平台的两个内核基类和离线服务器放进契约，G2 只写引擎和夹具。
+
+五、本轮不做的
+- Reddit、Misskey、Lofter 不做内置平台：Reddit 用共享 client-id，容易被限流；yt-dlp 的 Reddit 回退要浏览器指纹。
+- 要登录的平台、要 curl_cffi 的平台、Facebook，一律不做。
+- 登录相关的表不搬进描述符。
+- 平台升格时，不移动已下载的文件。
+- 对话框不做全面改版，只让这次新做和要碰到的界面用组件层。
+
+=== USER_OUTCOMES_CN ===
+* 新增内置平台：niconico 和 Pinterest（本轮必做），Twitch 录像 / 片段和 Tumblr（做完就上，做不完的这一版仍走「其他网站」）。粘贴链接就能下，不用登录，只下公开内容，存到 下载目录\<平台>\<作者>，主页和画板可以「只补新内容」。新平台默认隐藏，用过一次才出现在各个平台列表里。
+* 「其他网站」各管各：一个网站被限流，只有它自己等，别的网站照常下。下载进程在限流里等 5 分钟以上的任务会先让出名额，冷却结束后自动接着下。
+* 直播、搜索页、标签页、要登录的页面、需要浏览器指纹组件的网站，粘贴时就说明原因，不发请求。
+* 短链接不再乱跑：微博 t.cn、X t.co 这类短链接指向 Instagram 时，预览和下载都不会去请求 Instagram。预览直接显示「微博短链接 → Instagram·单个」；开始下载就建成 Instagram 任务，照常走节奏和首次登录把关。
+* 粘贴更准：两条粘在一起的 Instagram App 分享链接（以 igsh=…== 结尾）也能拆开。Markdown 的 [链接](链接)、链接后面紧跟的中文 / 日文、不带 https:// 的 bsky.app、nicovideo.jp、pin.it 等链接，都能正确识别。
+* X 的首页时间线、书签、搜索这类不能下载的页面，粘贴时就留在输入框里并说明原因；带着登录时也不会被顺手下载。
+* 平台多了也看得清：主窗口的平台芯片放不下时，被暂停、冷却、选中的平台永远不会被收进「+N」。「+N」的数字永远等于收起的个数，还会带上最要紧的状态。在「+N」菜单里也能右键暂停或继续本平台。
+* 设置里新增只读的「平台」页，一页看完每个平台的下载方式、要不要登录、同时几个、请求间隔、批量节奏、冷却、存在哪、现在好不好；点「去修改」直接跳到对应的设置。
+* 「其他网站」的任务直接写网站名（如 tumblr.com）；芯片提示里能看到是哪个网站在冷却。
+* 更稳：订阅列表被别的程序占着时，不会被当成损坏，也不会被「重新开始」覆盖；每次保存都留备份。调度状态文件读不出来时，Instagram 先保守地冷却 30 分钟，可以一键继续。
+* 某个任务收尾时出错，不会再永远停在「下载中」、占着名额；调度循环卡住超过一分钟会提示。
+* 新平台出问题时：不会去自动更新 Instagram 每天在用的下载内核；坏掉的提取器原地打转时会自己停下并说明。
+* 窗口第一次会自动放大到屏幕的 80 %。中间开过一次 v0.16.0 也照样会放大。
+* 平台被暂停时，状态栏会写「Instagram 已暂停 · 13 个任务等「继续本平台」」，点一下就继续。
+* （P1）批量导入也收「其他网站」的链接，按网站分别控制节奏。批量队列文件损坏后会另存、新建，并能一键重新导入。「其他网站」的用户主页可以订阅；sites 下的作者文件夹可以改名。
+* （P1）重贴一个以前下完的主页时，把原来那一行重新排队，不再多出一行。Instagram 主页多时，预览提示节奏要多用多少时间。从网页复制的「带链接的文字」、拖进来的 .url 快捷方式也能识别。
+* （P1）Cookie 状态、维护、任务归档里的平台颜色和主窗口一致。已下载内容和订阅的平台下拉按同一顺序排，并带数量。升级后提示一次「这一版新增了哪些平台」。
+* 装好后，桌面上有「OmniGrab v0.18.0」的快捷方式；旧版本和旧快捷方式都保留。
+
+=== CONTRACTS ===
+C-item 1. C1 平台描述 v0.18（core/platforms.py，K1；契约之后冻结）。PlatformInfo 在 failure_notice 之后追加 9 个带默认值的字段：short_profiles: bool = False（分享短链接可能指向主页 / 合集，预览要解析；subscriptions.PROFILE_SHORT_PLATFORMS 由它派生）；ascii_links: bool = True（链接只含 ASCII，结尾的非 ASCII 词可以截掉）；case_keys: bool = False（Route.key 保留 ident 的大小写）；account_id: str = ''（folders='account' 时账号 ID 的正则）；eta: bool = False（信息列显示预计剩余时间）；auto_update: bool = False（连续失败可以触发内核自动更新）；naming: str = ''（保存路径示例，给「平台」页用）；links: str = ''（能下哪些链接，给「平台」页用）；engine_text: str = ''（下载方式的显示文字，空串 = 由 kernel 推出）。旧 10 条显式写出 v0.17 的行为：auto_update=True；ascii_links 除 weibo / youtube / bt 外都为 True；case_keys 只有 youtube；eta 为 youtube、bilibili；short_profiles 为 douyin / tiktok / xiaohongshu / bilibili / weibo（= 现在的 PROFILE_SHORT_PLATFORMS）。bluesky 的颜色改为 (#019bc2, #016883)，auto_update False；sites 的 ascii_links False、limit 仍为 1。LinkRule 末尾追加三个字段：host: str = ''（对 router._host 做 fullmatch 的正则，命名组并入路径的组）；ident_template: str = ''（如 '{user}/{board}'，空串 = 用 ident_group）；section: str = ''（Route.section）。kind 可以是 'short'（交给 resolve_short）。新条目排在 bluesky 之后、sites 之前，sites 永远最后：(1) niconico：niconico / NC，yt-dlp，domains nicovideo.jp，short_hosts nico.ms，sleep 3.0，bulk (10, 20, 0)，net_host www.nicovideo.jp，folders account，account_id 为 \\d+，eta True，颜色 (#a98b4b, #6a4d01)，ytdl_modules niconico。(2) pinterest：Pinterest / PI，gallery-dl，domains pinterest.com 加常见国别域名（.jp / .co.uk / .ca / .de / .fr / .es / .it / .com.au / .com.mx / .ch / .at / .nz / .ie / .co.kr / .ru / .pt / .se / .dk / .cl / .ph），short_hosts pin.it，sleep 2.0，bulk (5, 10, 300)，folders handle，short_profiles True，颜色 (#fdb1ab, #7d3c3a)，gdl / ytdl_modules 都是 pinterest。(3) twitch：Twitch / TW，yt-dlp，domains twitch.tv，sleep 1.0，bulk (10, 20, 0)，folders handle，case_keys True，eta True，颜色 (#ecc3fd, #664274)，gdl / ytdl_modules 都是 twitch。(4) tumblr：Tumblr / TB，gallery-dl，domains tumblr.com，short_hosts tmblr.co，sleep 2.0，bulk (5, 10, 200)，folders handle，颜色 (#46a511, #335825)，gdl / ytdl_modules 都是 tumblr。四个都是 login / probe / auto_probe / anon_risky False、limit 1、library True、web True、since 18，engine 为 '<key>_engine:<Name>Engine'。规则照 og\\v018_platforms\\rules_proto.py 的 NICO / PIN / TW / TUM_RULES；Pinterest 另加 /url_shortener/<id>/redirect/ 为 short。开关：V018_KEYS；V018_ON（合并代理把引擎没落地的平台设为 False）；环境变量 OG_V018_OFF（逗号分隔或 all，只给测试用）；builtin(key) -> bool；NEW_IN_V018；ADDED（since ≥ 17 的键，按注册表顺序）；new_in(minor) -> tuple。NEW_IN_V017 不变。被关掉的平台在注册表、枚举、规则、令牌、归属表、引擎表里都没有，它的链接走「其他网站」。规则：任何代码都不得无条件引用 Platform.NICONICO / PINTEREST / TWITCH / TUMBLR / BLUESKY，一律用注册表键，或在 builtin(key) 判断之后用 Platform(key)。
+C-item 2. C2 枚举（core/models.py，K1；之后冻结）。Platform = Enum('Platform', [(p.key.upper(), p.key) for p in REGISTRY] + [('UNKNOWN', 'unknown')], type=str, module='omnigrab.core.models', qualname='Platform')。旧 10 个和 bluesky / sites 的名字、值、相对顺序都不变；新成员 NICONICO / PINTEREST / TWITCH / TUMBLR 排在 SITES 之前。契约测试拿一个手写的参考类逐项比较：str / format / f-string / repr / json / pickle / hash / 与字符串相等。有任何不同，就退回手写的条件成员（写法同 v0.17 的 BLUESKY），并写进报告。LIBRARY_PLATFORMS / NEW_FOLDERS / platform_folder_of(root=) 沿用 v0.17 规则：since ≥ 17 的平台文件夹只在下载目录下第一层算。
+C-item 3. C3 路由分派（core/router.py，K2）。契约之后 classify / Route / ROUTES / _by_rules 冻结；extract_urls / resolve_short / _trim_link / _trim_magnet / _GLUE_RE 一族归 G1。ROUTES: dict[str, Callable[[str, str, list, dict], Route]]：旧 9 个网页平台的分支原样搬成 _route_<key>(url, host, parts, q)，YouTube 用现有的 _youtube。classify(url) 的顺序：磁力最先 → 没有 :// 就补 https:// → host = router._host(u) → _owner(host)：按 REGISTRY 顺序找第一个平台，它的 hosts / short_hosts 精确包含 host，或 domains 含 host 或 host 的上级域名（只用 _host 和 _is，不用 platforms.host_owner）→ ROUTES[owner] 或 _by_rules → 都不中就是 UNKNOWN。_by_rules：带 host 的规则只在 host 正则 fullmatch 时才试，主机和路径的命名组合并；url_template 和 ident_template 都接受位置组和命名组；section 写进 Route.section；kind 'short' 给 LinkKind.SHORT。Route.legacy_key：youtube 照旧保留大小写，另外 case_keys 为真的平台也保留。router.py 里 X_RESERVED = {"i", "home", 这一行的原文和位置不动，因为固定项按原文植入变异。safe_classify / unsupported_tab 的签名不变。
+C-item 4. C4 新平台引擎套件（K3）。engines/site_gdl.py 和 engines/site_ytdl.py 写好后归 G2；tests/site_server.py 接口冻结。(1) GdlSiteEngine(Engine)：类属性 category；directory（list，或 callable(route, spec)）；filename；caption；date_field='date'；post_keys=('id',)；texts（not_found / login / rate / challenge / nothing / unknown_page 的中文）。可覆盖 normalize(route) -> str、opts(spec) -> dict、incremental_folder(spec, route) -> Path | None。run()：kind 为 'unknown' 时，在任何请求之前 PermanentError(texts['unknown_page'])；调用 run_gallery_dl(..., guard=True, report=rep)，按 rep 里的布尔判断，不看状态位：not_found → PermanentError；challenge → RateLimitedError；auth → NeedLogin（login=False 的平台由 worker 的 no_login 规则变成 PERMANENT）；rate_limited → RateLimitedError。(2) YtdlSiteEngine(Engine)：outtmpl；folder_of(info)（文件夹用投稿者名，账号 ID 经 engines.accounts 记进 .og_account）；平铺列表（process=False）加 yt_listing.Ledger 做增量；条目之间的间隔 gap=(lo, hi)；needs_ffmpeg（AES-128 HLS 没有 FFmpeg 时 PermanentError(FFMPEG_MISSING)）；errors（[(正则, 错误类, 中文)]）；一律用 YtdlRunner(..., refuse_live=True, guard=True)。(3) engines/gdl_runner.run_gallery_dl 加 guard: bool = False（False 时与 v0.17 逐字节相同；实现归 G2），report 多三个布尔 not_found / challenge / auth。YtdlRunner 加关键字参数 refuse_live: bool = False 和 guard: bool = False（实现归 G2）。(4) 桩：engines/niconico_engine.NiconicoEngine、pinterest_engine.PinterestEngine、twitch_engine.TwitchEngine、tumblr_engine.TumblrEngine，先抛 PermanentError(IN_DEVELOPMENT)。(5) tests/site_server.py：SiteServer(fixtures_root)：在 127.0.0.1 上按 (主机, 路径, 查询子集) 回夹具，记下请求次数；rewrite_transport(monkeypatch, server, hosts)：改写 gallery_dl.extractor.common.Extractor.request 和 yt_dlp.YoutubeDL.urlopen，把 https://<主机>/… 发到本机；local_only()：任何非 127.0.0.1 的连接都让测试失败。媒体字节用 imageio-ffmpeg 的 lavfi 生成，做法同 tests/yt_local.py。规则：新平台引擎只配置 run_gallery_dl / YtdlRunner，不给 gallery-dl / yt-dlp 打补丁，gdl_compat.TABLES 不变；ID 里的下划线换成「-」。
+C-item 5. C5 「其他网站」与输入接缝（core/sites.py 由 K4 改，实现归 G1）。SiteMatch 末尾加 extractor: str = ''，取值为 'gdl:<类别>:<子类别>' 或 'ytdl:<ie_key>'。subscribable(url) -> str：空串 = 可以订阅的其他网站用户页；桩返回 SITES_NO_SUBSCRIBE「其他网站的这个链接暂不支持订阅」，G1 的 P1 换成白名单。rate_key(platform: str, url: str) -> str：'sites' 返回 'sites:' + registrable_domain(主机)，其余返回平台键；K4 完整实现，是纯函数。VERDICTS 和 match / match_cached / route / child_reason / ytdl_allowed / ytdl_match_filter 的签名都不变。bulk_queue.accepts_sites() -> bool：模块常量 SITES_IMPORT = False，G3 的 P1 落地时改为 True。G1 的 _add_tasks 只在它为真时，才把其他网站的链接交给批量导入。
+C-item 6. C6 调度与批量接缝（core/scheduler.py、core/bulk_queue.py 由 K4 改，实现归 G3）。(1) SITE_COOLDOWN_KEY = 'site_cooldown'：scheduler_state.json 的新顶层键，内容为 {可注册域名: 到期的墙钟时间}；只存没到期的，只在非空时写。cooldown_until 里永远没有 'sites:' 键，因为 v0.16 / v0.17 的 import_waits 会照单全收 cooldown_until 里的键。(2) Scheduler.import_waits(d, *, source='main')：source 取 durable.SOURCES 里的值；'main' / 'bak' 照旧，'locked' / 'none' 的保守规则由 G3 加。(3) Scheduler.site_states(now=None) -> dict[str, dict]：{域名: {'state': 'cooldown' | 'running' | '', 'until': 墙钟时间, 'queued': N}}，桩返回 {}。(4) BulkQueue.ensure_v018_schema() -> tuple：ALTER TABLE bulk_items ADD COLUMN site TEXT（非 sites 的行为 NULL），再建索引 bulk_items_site(batch_id, platform, site, status)。契约不调用它，由 G3 在批量线程上接线；ensure_v016_schema / ensure_v017_schema 不变；v0.17 按列名读行，会忽略新列。(5) 批次清单 bulk_queue_sources\\<批次 id>.json：SOURCES_MANIFEST_KEYS = ('v', 'name', 'kind', 'source_path', 'size', 'mtime_ns', 'encoding', 'template', 'created')，路径由 sources_manifest(batch_id) -> Path 给出，经 durable.atomic_write_text 写入（G3 P1）。(6) 不新增任何 status 取值。
+C-item 7. C7 界面接缝（gui/mw_selfcheck.py、gui/mw_tasks.py、gui/theme.py，K4）。(1) SelfCheckMixin._waits_unread(source: str) -> None：桩只记日志，G3 填上提示和 [立即继续]；「每个钩子只有一个主人」的表加上它。(2) TasksMixin._load_waits()：rr = durable.read_json(scheduler_state_file(), expect=dict)；只有 source 为 'main' 时才像 v0.17 那样删文件；然后 self.sched.import_waits(rr.data or {}, source=rr.source)；source 为 'locked' / 'none' 时调用 self._waits_unread(rr.source)；返回 dict。_save_waits 用 keep_bak=0。(3) theme.SEMANTIC_COLORS：旧 10 个平台改用各自的 'platform:<key>' 令牌，格式为 (light, dark)，声明为 v018-semantic-colors。(4) 沿用 v0.17：只有 InputMixin 可以重写 keyPressEvent，表格的快捷键用 QShortcut。
+C-item 8. C8 文件格式（检查函数由 K4 写）。settings.json：本轮不加任何键；各平台表里多出新平台的键，属于声明差异。ui_state.ini：只新增 subs/geometry、subs/header、platform/geometry（G4）；窗口迁移继续用 window/migrated_v017。scheduler_state.json：多一个 site_cooldown。subscriptions.json：格式不变，每次保存都留 subscriptions.json.bak，坏文件另存为 .bad / .bad-<时间>。bulk_queue.db：多一个 bulk_items.site 列。另有 bulk_queue_sources\\<批次>.json 清单。tasks.json：格式不变，新平台只是新的平台值。检查函数都在 tests/test_contracts_v018_formats.py：waits_problems_v018、bulk_schema_v018_problems、manifest_problems。
+C-item 9. C9 测试辅助与声明类别（K1 / K2 写，之后冻结）。辅助：tests/test_contracts_v018_platforms.py 的 is_v018_host(host)；v0.17 的 declared_append 默认参数改为 platforms.ADDED；tests/tools/router_v017_ref.py 是 v0.17.0 router.py 的原样拷贝，只把相对导入改成绝对导入。G1 在自己的 tests/test_v018_link_ends.py 里写 link_ends_declared_v018(old, new)；旧固定项的 routes 只按它和 is_v018_host 放行。声明类别共 15 个：v018-new-platforms、v018-new-hosts、v018-link-ends、v018-bare-hosts、v018-short-hops、v018-short-guard、v018-unknown-pages、v018-site-cooldown、v018-waits-fail-safe、v018-subs-durable、v018-bulk-site、v018-wait-hours、v018-semantic-colors、v018-bluesky-colour、v018-no-kernel-update。
+C-item 10. C10 归属与规则（契约合并代理写进 og\\v018_for_groups.txt，并用 grep 核对）。(1) 每个组只改自己的文件。要改冻结文件或别组的文件时，把精确的 diff 写进报告的 integration_notes，由最后的合并代理应用；在自己的文件里加一行调用冻结接口，总是可以的。(2) 新测试只用 127.0.0.1 上的假服务和手写夹具，数请求和事件，不断言墙钟预算；每个平台的引擎测试模块不超过 10 秒；要起真实下载进程的测试，只放进现有的 timing_proc / bulk_procs 分组。(3) 界面线程永远不导入 gallery_dl / yt_dlp。(4) tests/test_v017_paste.py 是常驻固定项，必须一直全绿。
+
+=== CONTRACT_PARTS ===
+* K1 平台描述、枚举与四个新条目 | files: omnigrab/core/platforms.py; omnigrab/core/models.py; omnigrab/engines/accounts.py（只改 subscription_keys / id_named 里 since ≥ 17 平台的 account_id 一处）; 新 tests/test_contracts_v018_platforms.py; 窄改 tests/test_contracts_v017_platforms.py、tests/test_contracts_v017_core.py、tests/test_contracts_v017_merge.py、tests/test_v017_settings_rows.py | items: (1) PlatformInfo 末尾追加 9 个字段，LinkRule 末尾追加 3 个字段（C1）。旧 12 条的每个新字段都显式写出 v0.17 的行为值；_p() 的新默认值偏保守（auto_update False）。
+(2) 四个新条目 niconico / pinterest / twitch / tumblr，值照 C1。规则照 og\v018_platforms\rules_proto.py 的 NICO_RULES / PIN_RULES / TW_RULES / TUM_RULES（侦察已在 48 条样本上全对），Pinterest 另加 /url_shortener/<id>/redirect/ 为 short。全部 16 条都写上 naming / links / engine_text：旧平台照各引擎现在的模板写，新平台照 G2 计划里的文件名写。
+(3) Bluesky 颜色改为 (#019bc2, #016883)，auto_update False；'sites' 仍是 limit 1、ascii_links False，order 永远最后。
+(4) 开关 V018_KEYS / V018_ON / OG_V018_OFF / builtin()，以及 NEW_IN_V018、ADDED、new_in()。关掉的平台从注册表里消失，派生项全部跟着消失，与 v0.17 的 BLUESKY_BUILTIN 同一套写法。
+(5) models.Platform 由注册表生成（C2）。和手写参考类逐项比较，有任何不同，就退回手写的条件成员。
+(6) engines/accounts.py：since ≥ 17、folders='account' 的平台按 account_id 给 subscription_keys（kind 为 profile、ident 全匹配时给出账号键）和 id_named；旧平台一字不改。
+(7) tests/test_contracts_v018_platforms.py 覆盖：字段齐全、类型对；徽标唯一；任何主机不被两个描述符认领；引擎可导入（桩也算）；新平台默认值保守（login / probe / auto_probe / anon_risky False，limit 1，auto_update False）；颜色规则——按公式自写 CIEDE2000、不抄外部代码，since ≥ 17 的平台参与的每一对在两种主题下 ΔE ≥ 14，令牌在 bg / surface 上对比度 ≥ 4.5:1；子进程里分别设 OG_V018_OFF=all、OG_V018_OFF=twitch,tumblr、再加 OG_V017_NO_BLUESKY=1，注册表 / 枚举 / 令牌 / 归属表 / 引擎表的自检都通过；「我使用的平台」是 auto、又用过别的平台时，不显示新平台；is_v018_host(host)；「加一个平台」清单测试（描述、引擎可导入、归属模块、颜色、默认隐藏，一项都不能少）。
+(8) 窄改旧契约测试：test_contracts_v017_platforms.py 里把 NEW_IN_V017 当成「所有新平台」的地方改用 ADDED，declared_append 的默认参数改为 platforms.ADDED；:421 的 since 判断改成 13 ≤ since ≤ 18；:536-557 的「HSV 色相差 ≥ 18°」和「Bluesky 在 270–288°」改成上面的 ΔE 规则（声明 v018-bluesky-colour）；test_contracts_v017_core / merge 里同类的地方；test_v017_settings_rows.py 改成「≤11 行时不滚动；更多时可以滚动，表头固定，行高和边距不变」，G4 再按新的默认视图加自己的测试。
+(9) 先在 30 分钟内交出 platforms.py 和 models.py，其余部分在它们之上并行。
+* K2 路由分派与零差异语料 | files: omnigrab/core/router.py（只动 classify / Route / ROUTES / _by_rules；extract_urls 和 resolve_short 一字不改）; 新 tests/tools/router_v017_ref.py; 新 tests/test_v018_route_corpus.py; 新 tests/test_contracts_v018_router.py; 窄改 tests/test_contracts_v017_k1_router.py，以及 tests/test_v016_pins.py、tests/test_v014_pins.py 的 routes（只多放行 is_v018_host） | items: (1) router.ROUTES 与分派（C3）：旧 9 个网页平台的分支原样搬成函数；_owner(host) 只用 router._host 和 _is，按 REGISTRY 顺序找；磁力最先；都不中时是 UNKNOWN。
+(2) _by_rules 支持 LinkRule.host / ident_template / section / kind 'short' 和命名组；Bluesky 的路由逐字不变。
+(3) Route.legacy_key：case_keys 为真的平台保留 ident 的大小写，YouTube 照旧。
+(4) router.py 里 X_RESERVED = {"i", "home", 这一行的原文和所在文件都不动；extract_urls / resolve_short / _trim_link / safe_classify / unsupported_tab 一字不改，之后归 G1。
+(5) tests/tools/router_v017_ref.py：v0.17.0 router.py 的原样拷贝（本项目自己的代码），只把相对导入改成 omnigrab.core.*。
+(6) tests/test_v018_route_corpus.py：语料 = tests 下用 test_v014_pins 同一个正则收集的链接 + probe_urls.PROBE_OFFLINE + 主机写法变体（http、大写、www. / m.、:443、user@、结尾点、结尾斜杠、evil 前后缀、www.www.），约 2.2 万条。逐条比较 url / platform / kind / ident / tab / list_id / section / key / legacy_key，以及 subscriptions.sub_key / legacy_key、task_state._url_key、worker.tab_error 的文案。只允许 is_v018_host 的主机不同；整个测试 ≤ 3 秒。
+(7) tests/test_contracts_v018_router.py：4 个新平台的路由表（rules_proto.py 的 48 条样本，覆盖单个 / 主页 / 合集 / 短链接 / 按名拒绝，tab 文字逐字核对）；key 不撞（mylist/678 ≠ series/678）；同一内容不同写法得到同一个 key（nico.ms/sm9 ≡ www.nicovideo.jp/watch/sm9，pinterest.jp/pin/1 ≡ www.pinterest.com/pin/1）；Twitch 片段的 slug 保留大小写；子进程里关掉开关时，这些主机判为 UNKNOWN，旧主机一条不变。
+(8) 窄改：test_contracts_v017_k1_router.py 的「带规则的平台 == ['bluesky']」改为「注册表里带 rules 的平台」；test_v016_pins.py / test_v014_pins.py 的 routes 只多放行 is_v018_host 的主机，MUTANTS 表不动，植入的变异仍要被看见。
+* K3 新平台引擎套件与离线服务器 | files: 新 omnigrab/engines/site_gdl.py、site_ytdl.py、niconico_engine.py、pinterest_engine.py、twitch_engine.py、tumblr_engine.py; omnigrab/engines/gdl_runner.py（只加 guard 参数和 report 的三个键）; omnigrab/engines/ytdl_runner.py（只加两个关键字参数）; 新 tests/site_server.py; 新 tests/test_contracts_v018_engines.py | items: (1) engines/site_gdl.py 的 GdlSiteEngine 和 engines/site_ytdl.py 的 YtdlSiteEngine（C4）。两个文件都写模块文档，写清：新平台引擎只配置、不打补丁；ID 里的下划线换成「-」。
+(2) 4 个引擎桩；engines.REGISTRY 按描述符的 engine 字段自动带上它们。
+(3) gdl_runner.run_gallery_dl 加 guard: bool = False（只写文档，不实现），report 加 not_found / challenge / auth 三个布尔；不传 report 时，事件流逐字节不变。
+(4) ytdl_runner.YtdlRunner 加 refuse_live / guard 两个关键字参数（只写文档，不实现）。
+(5) tests/site_server.py（C4）：SiteServer、rewrite_transport、local_only，另加用 lavfi 生成 mp4 / HLS / AES-128 HLS 的辅助函数，做法照 tests/yt_local.py。
+(6) tests/test_contracts_v018_engines.py：用假 gallery-dl 提取器（照 test_gdl_media.install_fake_extractor）跑 GdlSiteEngine——文件夹、文件名、文案，kind unknown 不发请求就拒绝，按 report 的布尔映射错误（NotFoundError 走 PERMANENT，不看状态位）；用假 InfoExtractor 跑 YtdlSiteEngine——outtmpl、.og_account、Ledger 增量、条目之间的间隔（假 sleep 计次）、缺 FFmpeg 的文案；rewrite_transport 之后，假提取器对 https://example.test/… 的请求落在 127.0.0.1，非本机连接 0 次；现有的 gdl / yt 测试照常全绿。
+* K4 调度、存储与界面接缝 | files: omnigrab/core/sites.py（只加 SiteMatch.extractor、subscribable 桩、rate_key）; omnigrab/core/scheduler.py（只加 SITE_COOLDOWN_KEY、import_waits 的 source 参数、site_states 桩）; omnigrab/core/bulk_queue.py（只加 v0.18 表结构、accepts_sites、清单常量）; omnigrab/core/subscriptions.py（只改 PROFILE_SHORT_PLATFORMS 一行）; omnigrab/gui/mw_selfcheck.py（_waits_unread 桩）; omnigrab/gui/mw_tasks.py（只改 _load_waits / _save_waits）; omnigrab/gui/theme.py（只改 SEMANTIC_COLORS）; 新 tests/test_contracts_v018_formats.py、tests/test_contracts_v018_seams.py; 窄改 tests/test_contracts_v017_formats.py（ui_state 白名单）、tests/test_contracts_v014.py（只改 :1553）、tests/test_contracts_v017_k2_theme.py、tests/test_contracts_v016_gui.py、tests/test_contracts_v017_gui.py | items: (1) core/sites.py：SiteMatch.extractor、subscribable(url) 桩、SITES_NO_SUBSCRIBE，以及 rate_key(platform, url)（完整实现，纯函数）。
+(2) core/scheduler.py：SITE_COOLDOWN_KEY；import_waits(d, *, source='main')，所有 source 暂时都照旧处理；site_states(now=None) 桩。
+(3) core/bulk_queue.py：ensure_v018_schema()（site 列 + 索引；产品不调用，由 G3 接线）、V018_COLUMNS、accepts_sites()（SITES_IMPORT = False）、SOURCES_MANIFEST_KEYS、sources_manifest(batch_id)。
+(4) core/subscriptions.py：PROFILE_SHORT_PLATFORMS 改成由 short_profiles 派生的 Platform 元组，旧值和顺序逐项相同。
+(5) gui/mw_selfcheck.py 加 _waits_unread(source) 桩；gui/mw_tasks.py 的 _load_waits / _save_waits 按 C7 改。
+(6) gui/theme.py：旧 10 个平台的 SEMANTIC_COLORS 改成各自的令牌 (light, dark)。窄改相关测试：test_contracts_v014.py:1553 和 test_contracts_v017_k2_theme.py（V016_PLATFORM_TINTS 那条按声明改，NEW_IN_V017 改为 ADDED）；test_contracts_v016_gui.py:75-80 的 HSV 色相规则改成「只比较 since ≥ 17 平台参与的对，用 ΔE」，与 K1 的规则一致，同时更新它的钩子主人表；test_contracts_v017_gui.py 的钩子主人表。
+(7) tests/test_contracts_v018_formats.py：waits_problems_v018（site_cooldown 里只有未到期的域名键和数值；cooldown_until 里没有 'sites:' 键）、bulk_schema_v018_problems、manifest_problems；ui_state.ini 只多 subs/geometry、subs/header、platform/geometry 三个键；settings.json 不加键。tests/test_contracts_v018_seams.py：_load_waits 的 main / bak / locked / none / missing 五种情况（假调度器记下 source；只有 main 删文件；locked / none 调用 _waits_unread）；SEMANTIC_COLORS 等于令牌；rate_key 的例子（sites 加 tumblr.com 的子域 → 'sites:tumblr.com'；co.jp 取三段）；accepts_sites() 默认为 False；subscribable 桩的文案。
+(8) 窄改 test_contracts_v017_formats.py 的 ui_state 白名单，加上这三个键。
+
+=== GROUP G1: 链接贴得准：输入、短链接与「其他网站」的判定 (size L) ===
+user value: 粘贴时就知道能不能下、会存成什么。短链接不再顺带去请求 Instagram，也不再用别的平台的身份去跑 Instagram。Instagram App 分享的链接、Markdown 链接、后面紧跟中日文的链接、不带 https:// 的新平台链接，都能拆对。首页、书签、搜索、直播、要登录或要浏览器指纹的网站，粘贴时就说明原因，不发请求。
+deliverables:
+* [P0] 跨平台短链接不乱跑（IN18-01，core/router.py 的 resolve_short）：改成逐跳解析——allow_redirects=False，最多 8 跳，stream 读完响应头就关。只请求两类地址：(1) 描述符 short_hosts 里的短链主机（小红书仍走 _follow_until）；(2) classify 判为 SHORT 的地址，包括 Instagram 的 /share/…、TikTok 的 /t/…、Pinterest 的 /url_shortener/…/redirect/。Location 一旦不再是短链接，就直接返回它、不再请求；落在别的平台、Meta 系或未知站点上时也一样。另外支持「200 + <meta http-equiv=refresh>」，只读前 4 KB。同平台的短链接，结果与 v0.17 指向同一内容，只是少走几跳（声明 v018-short-hops）。
+* [P0] 预览与建任务（gui/mw_input.py）：解析出的目标平台与短链接平台不同时，预览标「微博短链接 → Instagram·单个」，计数算在目标平台下。开始下载时，已解析的短链接直接用目标链接建任务，平台、Cookie、代理、选项都按目标平台；Instagram 照常走节奏、首次登录把关和登录检测。目标是未知站点时，链接留在框里并写明原因。预览解析哪些短链接，由描述符的 short_profiles 决定（契约已把 PROFILE_SHORT_PLATFORMS 改成派生）。
+* [P0] 下载进程兜底（core/worker.py 一处）：短链接解析出的平台与任务的平台不同、而任务不是 sites / unknown 时，在任何引擎运行之前 PermanentError「这个短链接指向 {平台} 的内容，请直接粘贴展开后的链接：{链接}」。t.co、超过 6 条时预览没解析的短链接、批量行、旧任务，都靠这一条拦住。
+* [P0] 链接结尾 v0.18（core/router.py 的 extract_urls / _trim_link / _trim_magnet；声明 v018-link-ends 和 v018-bare-hosts；对应 IN18-02 / 06 / 07 / 10）：(a) http(s):// 或 magnet:? 紧贴在 '=' 后面、而当前查询参数里已经出现过 '=' 时拆开（这是 base64 填充，例如 igsh=…==）；参数里的第一个 '=' 照旧不拆。(b) 磁力链接遇到「全角标点 / emoji / 零宽字符 + http(s):// 或 magnet:?」时结束；_trim_magnet 再去掉结尾的 |、零宽字符、emoji 和未配对的【。(c) _trim_link 另外去掉结尾的 ( [ { & +，再按原规则去掉未配对的 ] ) }；Markdown 的 [链接](链接) 只剩一条。(d) 对 ascii_links 为真的平台主机，截掉链接结尾那段非 ASCII 文字（截掉的部分里不再有 / ? # & =），再修一次结尾；微博、YouTube、其他网站不截。(e) 不带 https:// 的词：主机属于某个描述符的 hosts、domains（含子域）或 short_hosts 时，补上 https://，结束位置按带协议的规则定；原来的整行规则保留。(f) 6 个必须保持整体的例子不变：?url=、google /url?q=、redirect_after_login=、磁力 &tr=http://、l.facebook.com ?u=、web.archive.org。返回的每条链接，再拆一遍结果不变。
+* [P0] 不能下载的页面（IN18-05）：平台已知、kind 为 unknown、又没有 tab 的链接，预览标「⚠ X / Twitter·这个页面不能下载（不是主页、作品或合集链接）」，并计入「N 个不支持」。开始下载时，这些链接留在框里，列进「部分链接无法识别」，与批量导入一致。engines/x_engine.py：kind 为 unknown 时，在调用 gallery-dl 之前 PermanentError；X 的列表 / 合集照旧交给 gallery-dl。
+* [P0] 「其他网站」判定补上拒绝规则（P18-12，core/sites.py）：(1) 直播：ie_key / IE_NAME 含 Live、Stream 的，判「暂不支持下载直播」；ytdl_match_filter 再拦一道 is_live / is_upcoming。(2) 搜索 / 标签：gallery-dl 子类别 search、tag，以及 IE 名含 Search、Tag 的，判「暂不支持下载搜索结果 / 标签页」。(3) 要登录：GDL_LOGIN 加 seiga、nijie，再加一个测试，扫描打包的 gallery-dl 源码里「没有账号时 login() 就抛错」的模块。(4) 要浏览器指纹：新表 IMPERSONATE_IES（只放名字），判「这个网站需要浏览器指纹组件（curl_cffi），本程序没有附带，暂时无法下载」；测试扫描打包的 yt-dlp 源码里的 impersonate=True，表不全就失败。SiteMatch.extractor 填上。判定得到的 kind 只用于预览显示。
+* [P0] SitesEngine（engines/sites_engine.py）：调 run_gallery_dl 时传 guard=True，调 YtdlRunner 时传 refuse_live=True、guard=True。签名由契约定，实现在 G2；G2 没落地时，这两个参数什么都不做。运行时 yt-dlp 报「TLS fingerprint / impersonat」一类错误，映射成上面那句话，PERMANENT。
+* [P0] 大段粘贴里的其他网站链接（IN18-03 的输入一半）：≥200 个链接转批量导入时，如果 bulk_queue.accepts_sites() 为假，就把其他网站的链接从交给批量的文字里拿出来、留在框里，提示「N 个其他网站的链接批量导入暂不收，已留在输入框里」；为真时（G3 的 P1 落地后）才一起交给批量。文字 ≤64 KB 时，预览补一句「（其中 N 个不会转入批量）」。
+* [P1] 重贴以前下完的链接（IN18-08、LF-09，只做 v0.17 没落地的部分）：(1) 预览标「以前下过（只补新内容）」，计数加「N 个以前下过」。(2) 开始下载默认调用 sched.retry(id, options=本次的选项, priority=手动档)，再 move_to_back，把原来那一行重新排队、不新增行，提示「3 个以前下过的主页重新排队」；同一链接有多行时，取最近的一行。(3) 旧测试里有 3 处以上依赖「新增第二行」时，退回为只在预览里说明。(4) Instagram 主页 ≥20 个、节奏又开着时，预览末尾补一句预计多用的时间，按 ig_pacing 现值计算，例如「每个主页之后休息 30–90 秒，30 个主页至少多用约 15–44 分钟」。
+* [P1] 网页复制和拖入快捷方式（IN18-11）：text/plain 里一个链接都没有、而剪贴板里有 HTML 时，取 <a href> 里的 http(s) / 磁力链接（HTML ≤1 MB，最多 200 条，只要内置平台和其他网站的），交给 place_links；剪贴板监听不走这条路。_dropped_files 接受 .url（取 [InternetShortcut] 段的 URL=，读 ≤4 KB）和 .webloc，可以一次拖多个。
+* [P1] 剪贴板监听只收「我使用的平台」里可见的平台（IN18-09），与主窗口平台列表同一来源 platforms.visible。设置窗口里开关旁的说明写成 integration_note，因为 settings_dialog 是 G4 的。
+* [P1] sites.subscribable(url) 换成白名单：gallery-dl 的 user / blog / posts 一类子类别，yt-dlp 的 *User / *Channel / *Playlist 一类 IE。G3 的「订阅其他网站用户页」要用它；换之前，其他网站的链接一律不能订阅。
+* [P1] 小处：同一行里完全相同的重复链接，也计入去重提示。
+audit_items: IN18-01; IN18-02; IN18-03（输入一半）; IN18-04（预览一半，short_profiles 的使用）; IN18-05; IN18-06; IN18-07; IN18-10; P18-03（裸链接一半）; P18-12; STB-05（其他网站一半）; P1：IN18-08、IN18-09、IN18-11、LF-09、P18-13b（subscribable）
+main_files:
+* omnigrab/core/router.py（738 行。只改 extract_urls / _trim_link / _trim_magnet / _GLUE_RE 一族和 resolve_short；classify 的分派是契约 K2 的，之后冻结）
+* omnigrab/core/sites.py（v0.17 G4 实现后约 500 行；契约 K4 加的 extractor / subscribable / rate_key 接口冻结）
+* omnigrab/engines/sites_engine.py（约 175 行）
+* omnigrab/gui/mw_input.py（v0.17 G1 之后约 1,020 行）
+* omnigrab/gui/bulk_input.py（257 行）
+* omnigrab/core/worker.py（405 行，只改短链接兜底一处）
+* omnigrab/engines/x_engine.py（613 行，只改 kind unknown 一处）
+* tests/fixtures/sites/（urls.json 补上拒绝规则的期望）
+* tests/gui_scripts/scenes/input.py
+* 旧测试（都按声明窄改）：tests/test_v016_pins.py、tests/test_v014_pins.py 的 routes（只多放行 link_ends_declared_v018 和裸链接类别）；test_router.py、test_router_hosts.py、test_xhs_parse.py；test_worker_watchdog.py 里的短链接用例（其余归 G3）；test_sites_match.py、test_sites_engine.py；test_v017_input.py、test_gui_v014_input.py
+contracts:
+* C1（short_profiles、ascii_links，以及 hosts / domains / short_hosts）
+* C3（classify 不变；LinkRule 的 kind 'short'）
+* C4（guard / refuse_live 参数，实现在 G2）
+* C5（SiteMatch.extractor、subscribable、accepts_sites）
+* C9（link_ends_declared_v018 由本组写）
+* C10
+verification:
+* tests/test_v018_short_links.py：在 127.0.0.1 上起假短链服务（302 链、meta refresh、循环、9 跳），记下每个被请求的主机。断言：(1) t.cn → Instagram 时，对 Instagram 主机 0 次请求，返回值就是 Location。(2) b23.tv / vm.tiktok.com / v.douyin.com 停在第一个内容地址，key 与 v0.17 相同。(3) pin.it → /url_shortener/…/redirect/ 会继续跟。(4) xhslink 仍按 _follow_until，test_xhs_parse 的用例照常通过。worker 部分：用假 resolve_short 加记录用的 get_engine，微博短链接解析成 Instagram 时，引擎从未被构造，文案逐字相同。预览部分：用假解析器，标签和建出的任务的平台、链接、选项都按目标平台；超过 6 条时不解析。
+* tests/test_v018_link_ends.py（并在这里定义 link_ends_declared_v018）：(1) r7 的成对语料：36 种真实形状的链接两两相接 × 20 种分隔符，共 25,200 段，0 段丢链接。(2) 6 个必须保持整体的例子不变。(3) Markdown 的两种写法；& / + 分隔。(4) 非 ASCII 截断的正例，以及微博 / YouTube 的反例。(5) 裸主机的正例（bsky.app、nicovideo.jp、nico.ms、pin.it、clips.twitch.tv、staff.tumblr.com、space.bilibili.com、v.douyin.com、vm.tiktok.com、t.co）和反例（file.txt/abc、readme.md/x）。(6) 每条返回的链接再拆一遍，结果不变。
+* tests/test_v018_unknown_pages.py：预览文字钉死；_add_tasks 之后框里的文字和「部分链接无法识别」；X 引擎换上假 run_gallery_dl：x.com/home 不调用，x.com/i/lists/1 照常调用。
+* tests/test_sites_match.py 和 tests/fixtures/sites/urls.json 补用例：直播、搜索 / 标签、seiga / nijie、需要浏览器指纹的站点各几条，判定、原因、extractor 逐字相同。加两个源码扫描测试：impersonate=True 的 IE ⊆ IMPERSONATE_IES；没有账号就抛错的 login() 模块 ⊆ GDL_LOGIN。测试拦截网络，连接非 127.0.0.1 的地址就失败。
+* tests/test_v018_sites_engine_flags.py：用记录用的假 run_gallery_dl / YtdlRunner，确认 SitesEngine 把 guard / refuse_live 传了下去；假 IE 抛「TLS fingerprint」时，任务以 PERMANENT 结束，文案正确。
+* tests/test_v018_big_box.py：250 个链接里有 2 个其他网站链接。accepts_sites 为假时，这 2 个留在框里并有提示，批量只收到其余的；打桩为真时，一起交给批量。
+* P1：tests/test_v018_repaste.py（在暂停的真 Scheduler 上：行数不变，选项和档位被替换，排到最后；20 / 30 个主页 × 三种节奏模式的预览文字）、tests/test_v018_html_paste.py（QMimeData 的 setHtml / setText 组合；临时目录里的 .url / .webloc 分别拖给 viewport 和主窗口）、剪贴板监听只收可见平台的用例（ownsClipboard 打桩为 False，my_platforms 分别为 auto 和显式列表）。
+* 必须照常全绿：tests/test_v017_paste.py（常驻固定项）、tests/test_v017_input.py、test_router*.py、test_contracts_v017_k1_router.py，以及 K2 的 test_v018_route_corpus.py。
+not_verifiable_here:
+* 真实短链服务今天的跳转方式（t.cn、t.co、b23.tv、v.douyin.com、vm.tiktok.com、pin.it、nico.ms）：这里只能用 127.0.0.1 上按已知形状写的假服务。
+* 从 Chrome / Notion / 微信复制时剪贴板里的真实 HTML；从资源管理器拖 .url 文件。
+* 判定器的拒绝是否和网站现在的状态一致：只钉住了打包的 gallery-dl / yt-dlp。
+* 写进真机核对清单：贴一条指向 Instagram 的 t.cn 链接，预期不请求 Instagram、建成 Instagram 任务；贴两条粘在一起的 Instagram App 分享链接。
+risks:
+* 旧测试：约 8–14 处断言、8 个文件要窄改：短链接的预览标签 3–5 处；worker 的短链接用例 1–2 处；两个旧固定项的 routes（按声明类别放行）；test_sites_match 里 nicovideo / pinterest / tumblr / twitch 的期望（契约合并已改成内置平台）；拖放 / 监听之后框里的全文 1–2 处。
+* 行为：resolve_short 是所有旧平台短链接共用的。同平台的结果只是少走几跳（声明），由 test_v018_short_links 和小红书的用例守着。
+* 行为：ascii_links 截断和 base64 拆分会改变旧平台链接的结尾（都是修正）。固定项 routes 只放行 link_ends_declared_v018 能从旧结果推出来的差异。
+* 行为：X 的 kind unknown 改为在请求前拒绝，以前带登录下首页时间线 / 书签的用法没有了（声明 v018-unknown-pages）。用户日常下的是主页，影响很小。
+* 判定器依赖 gallery-dl / yt-dlp 的内部名字，由 gdl_compat.SITES_NAMES 守着，缺名字时降级为「判断中」。两个源码扫描测试只钉打包版本，内核自动更新以后可能变红。
+
+=== GROUP G2: 平台随手加：niconico、Pinterest（P1：Twitch、Tumblr） (size L) ===
+user value: niconico 和 Pinterest 粘贴就能下，P1 再加 Twitch 录像 / 片段和 Tumblr。不用登录，存到各自的平台文件夹，可以只补新内容。新平台出了问题会自己停下并说明：不会无限翻页，不录直播，也不会去改动 Instagram 在用的下载内核。
+deliverables:
+* [P0] niconico（engines/niconico_engine.py，基于 YtdlSiteEngine）：(1) 能下：单个视频（watch / shorts / sp.nicovideo.jp，nico.ms 由规则离线改写成 watch 链接）、投稿者的全部视频（user/<id>/video，新的在前，每页 100）、公开的 mylist 和系列；直播、标签、搜索、我的页面、静画由契约的规则按名拒绝。(2) 保存：下载目录\\niconico\\<投稿者>\\<日期>_<sm号>_<标题前 60 字>.mp4，投稿者 ID 记进 .og_account，投稿者改名后仍找得到这个文件夹；每个视频一个文案 .txt，写标题、简介、标签、投稿者、日期、链接。(3) 列表增量：平铺列表加 yt_listing.Ledger 的「连续已有」提前停；列表里两个视频之间等 10–20 秒（同 YouTube 稳妥档）。(4) 加密视频：domand 的 AES-128 HLS 必须交给 FFmpeg（纯 Python 解密实测只有 0.08 MiB/s）；没有 FFmpeg 时直接 PERMANENT「缺少 FFmpeg，无法下载 niconico 的加密视频」。(5) 错误中文化：地区限制「这个视频只能在日本观看」；会员 / 付费 / 频道会员「这个视频要 niconico（付费）会员才能看，OmniGrab 只下载公开视频」；已删除「视频不存在或已删除」；HTTP 429 算限流；敏感内容「这个视频需要登录并修改显示设置，OmniGrab 不登录」。
+* [P0] Pinterest（engines/pinterest_engine.py，基于 GdlSiteEngine）：(1) 能下：单个 pin、画板、画板分区、用户主页（用户的全部画板，每个画板一个子文件夹）、/_created/（用户自己发的 pin）；pin.it 短链接先解析再判；搜索、ideas、today 等由规则按名拒绝。(2) 保存：画板存到 下载目录\\pinterest\\<画板主人>\\<画板名>\\<日期>_<pin号>_<序号>.<扩展名>，单个 pin 存到 下载目录\\pinterest\\<发布者>\\…；文案写标题、描述、来源链接、画板。(3) 视频 pin 照旧由 gallery-dl 交给打包的 yt-dlp（'ytdl:' 的 HLS）。(4) 错误：NotFound 按 report 判断、不看状态位，PERMANENT「Pin / 画板不存在、已删除或不公开」；429 算限流；其余算临时失败。
+* [P0] 失控保护（engines/gdl_runner.py，STB-02）：run_gallery_dl(guard=True) 时，按任务给 job.extractor.request 包一层，做法照 quality_patches；这个方法不存在时就不保护、只记一行，也不进 gdl_compat.TABLES。三条任一命中，就 StopExtraction，记「已停止：这个网站的列表在原地打转（第 N 个请求没有新内容）」，任务记为不完整：(1) 同一个 URL（含参数）第 3 次被请求；(2) 连续 50 个请求没有带来新文件或新作品；(3) 每个任务 5,000 个请求。guard 开着时，handler.errors 只留最后 200 条。guard=False（Instagram 和旧平台）逐字节照旧。
+* [P0] yt-dlp 侧（engines/ytdl_runner.py，STB-05 和 STB-02 的 yt-dlp 一半）：(1) refuse_live=True 时，live_status 为 is_live / is_upcoming、或 is_live 为真的条目跳过，提示「正在直播：直播结束、有回放后再下载」；算跳过不算失败，列表继续；从不设 wait_for_video。(2) guard=True 时，同一个视频 id 出现第 3 次就停；没设「最多 N 条」时，playlistend 默认 2,000。(3) refuse_live=False / guard=False 时照旧，YouTube / B站 不受影响。
+* [P1] Twitch（engines/twitch_engine.py，基于 YtdlSiteEngine）：(1) 能下：录像（/videos/<id>）、片段（clips.twitch.tv/<slug> 和 /<频道>/clip/<slug>，slug 区分大小写）、频道的录像列表、片段列表、合集；twitch.tv/<频道>（直播页）和播放器链接由规则按名拒绝。(2) 保存：下载目录\\twitch\\<频道>\\<日期>_<v号或 slug>_<标题前 60 字>.mp4。(3) 录像按大小上限检查，信息列显示预计剩余时间；片段列表逐个按 ID 跳过已有的，不做「连续已有」提前停。(4) 订阅者专享 PERMANENT「这个录像只给订阅者看」。
+* [P1] Tumblr（engines/tumblr_engine.py，基于 GdlSiteEngine）：(1) 能下：博客（<博客>.tumblr.com 和 tumblr.com/<博客>）和单帖；不下转发、不跟外链（reblogs False、external False）。(2) 限流：每日额度用完，按重置时间冷却；日志里认出每小时额度用完（Hourly API rate limit exceeded）时，把任务结束为 RATE_LIMITED、冷却 1 小时，不在下载进程里干等。(3) 已知限制写明「Tumblr 用的是 gallery-dl 的共享接口，容易被限流」。
+* [P1] Bluesky（只在 v0.17.0 发布时 BLUESKY_BUILTIN 是关的情况下做）：照 v0.17 计划 G4 P1 补上 BlueskyEngine（改为基于 GdlSiteEngine）和 tests/test_bluesky_engine.py，再由合并代理把开关打开；v0.17 期间存成 sites 的 bsky.app 任务，由 G4 的升格接过来。
+* [P1] 子任务释放（STB-11，gdl_runner）：只有用了访客身份时，才保留子任务的 Cookie（抄进一个列表）；子任务结束时关闭它的 session。Instagram 没有子任务，行为不变。
+* [P1] YouTube 任务结束时，删掉空的 .ogtmp 文件夹（LF-14，youtube_engine.py 一处）。
+audit_items: P18-04; P18-05; P18-10（新平台一半）; P18-11; P18-15（用契约的基类）; STB-02; STB-05（yt-dlp 一半）; P1：P18-07、P18-08、P18-06 / LF-03（退路）、STB-11、LF-14（.ogtmp）
+main_files:
+* omnigrab/engines/niconico_engine.py、omnigrab/engines/pinterest_engine.py（新，契约先放桩）
+* P1：omnigrab/engines/twitch_engine.py、omnigrab/engines/tumblr_engine.py（新，契约先放桩）
+* omnigrab/engines/site_gdl.py、omnigrab/engines/site_ytdl.py（契约 K3 写好，之后归本组，可以修）
+* omnigrab/engines/gdl_runner.py（v0.17 之后约 1,710 行：实现 guard；P1 做子任务释放）
+* omnigrab/engines/ytdl_runner.py（506 行：实现 refuse_live / guard）
+* P1 退路：omnigrab/engines/bluesky_engine.py；P1：omnigrab/engines/youtube_engine.py（只改 .ogtmp 一处）
+* tests/fixtures/niconico/、pinterest/、twitch/、tumblr/（新）；P1 退路 tests/fixtures/bluesky/
+* tests/site_server.py（契约写好，接口冻结；本组只能加辅助函数）
+* 旧测试：test_gdl_*.py、test_engines*.py、test_v017_gdl_bytes.py、YouTube / B站 的 yt 测试。只在断言被默认值以外的改动打破时窄改，预计 0–2 处。
+contracts:
+* C1（新条目的 kernel / folders / account_id / eta / case_keys / rules）
+* C4（两个基类；guard / refuse_live / report 的键；site_server；新平台引擎只配置、不打补丁）
+* C10
+verification:
+* tests/test_niconico_engine.py 和 tests/fixtures/niconico/：手写 v3_guest 的 watch 应答、access-rights、users/<id>/videos 两页、mylist、series；127.0.0.1 上放 lavfi 生成的普通 HLS 和 AES-128 HLS，密钥也由本机提供。用真的 NiconicoIE 经 rewrite_transport 跑，核对：文件名、文件夹、.og_account、文案；增量提前停；试运行不写文件；视频之间的间隔（假 sleep 计次）；各类错误的类型和文案；缺 FFmpeg 时的文案。非本机连接 0 次，整个模块 < 10 秒。
+* tests/test_pinterest_engine.py 和 tests/fixtures/pinterest/：手写 PinResource、BoardResource、两页 BoardFeedResource、BoardSectionsResource、UserBoards。用真的 gallery-dl Pinterest 提取器，配置 domain 指到 127.0.0.1，图片放在本机 CDN。核对：画板 / 分区 / 用户主页的文件夹和文件名；视频 pin；NotFound / 429 / 其他错误的映射；试运行。
+* tests/test_v018_runaway_guard.py（做法照 og\\v018_stability\\scripts\\e2_loop_extractor.py）：在 gallery-dl 自己的 Extractor 基类上写假提取器，用 self.request 请求 127.0.0.1 上会计数的服务器。「空页翻不完」和「每页同一个文件」两种模式，都在 N 个请求内停下、给出文案，任务记为不完整。guard=False 时事件流与 v0.17 逐字节相同：现有的 gdl 测试和 test_v016_pins 的 gdl_* 固定项照常全绿。yt-dlp 侧：同一 id 第 3 次就停；playlistend 默认 2,000。
+* tests/test_v018_live_refusal.py：假 InfoExtractor 分别返回 live_status 为 is_live / is_upcoming 和 is_live=True。refuse_live=True 时跳过、给出文案、列表继续；refuse_live=False（YouTube / B站 的路径）照旧。
+* P1：tests/test_twitch_engine.py（手写 GQL 的 VideoMetadata / clip / PlaybackAccessToken、usher 的 m3u8，本机放 HLS 和 mp4）；tests/test_tumblr_engine.py（两页 posts；每小时额度那一行 → RATE_LIMITED 1 小时；每日额度 → 冷却到重置时间）；tests/test_bluesky_engine.py（退路）；tests/test_v018_child_release.py（1,200 个子任务时，句柄峰值 ≤ 基线 + 300）。
+* 必须照常全绿：test_gdl_*.py、test_v017_gdl_bytes.py、YouTube / B站 的 yt 测试、test_v016_pins 的 gdl_* / ig_429。
+not_verifiable_here:
+* 这些网站今天从日本网络匿名访问时还能不能用：niconico 的 guest API、Pinterest 的 resource API、Twitch 的 GQL 哈希、Tumblr 共享 key 的额度。这里只验证打包版本的解析代码；每个平台一条公开链接写进真机核对清单。
+* 真实 niconico 加密视频的下载速度和 CPU 占用。
+* 内核自动更新以后提取器会变；测试只钉打包版本。
+risks:
+* 旧测试：预计 0–2 处，因为改动只是 report 多了三个键、加了两个默认关闭的参数。
+* 行为：gdl_runner 是 Instagram 每天都走的文件。guard 默认关，report 只是多键，由 gdl_* / ig_429 固定项守着。ytdl_runner 也被 YouTube / B站 用，两个新参数默认关。
+* niconico 的 domand 要先 POST access-rights，夹具得照提取器代码手写；写错了可能测试通过、真机失败，由真机核对清单兜底。
+* Twitch 的 persisted query 哈希写死在 yt-dlp 里，Twitch 一换就失效，只能等内核更新：写进已知限制。
+* P0 超时就先砍 P1 整块；没落地的平台由合并代理关掉开关，它的链接照 v0.17 走「其他网站」。
+
+=== GROUP G3: 网站各管各、出错不卡死：按站点冷却与写盘稳定 (size L) ===
+user value: 「其他网站」里一个网站被限流，只有它自己等，别的网站照常下。某个任务收尾时出错、调度循环卡住、订阅列表或调度状态文件被别的程序占着，都不会再悄悄停住、丢数据或覆盖你的订阅。新平台出问题，不会去改动 Instagram 每天在用的下载内核。
+deliverables:
+* [P0] 按站点冷却（STB-01、P18-13a，core/scheduler.py）：(1) 冷却、节流（含 _throttle_ok / _throttle_raised）、_last_start、看门狗宽限、RATE_MIN_COOLDOWN，都按节奏键 sites.rate_key(platform, url) 记：内置平台就是平台键，「其他网站」是 'sites:<可注册域名>'。一个网站被限流，只有它冷却，别的网站照常开始。(2) limits['sites'] 仍是其他网站合计的名额（默认 1，设置不改）；用户调大后，同一个网站同时也只跑 1 个。过期条目清掉，最多记 500 个网站。(3) 持久化写进 scheduler_state.json 的 site_cooldown（只在非空时写），导入规则同平台冷却。(4) 任务行写「其他网站·example.com 限流，等待 N 秒」；实现 site_states()，给 G4 的芯片提示和角标用；platform_states() 里的 'sites' 不再因为一个网站整体变成冷却。
+* [P0] 让位（STB-01 的第二半）：其他网站的下载进程报告 ≥5 分钟的限流等待时，结束这个进程，把任务排到该网站冷却结束之后（not_before），像暂停后继续一样保留进度；不算失败，不占重试次数，名额立刻空出来。日志写「tumblr.com 限流 15 分钟：先让出名额，14:32 后接着下」。
+* [P0] 收尾出错不再卡死（STB-04）：(1) 在 _run 里给 _finish 包一层。出异常时：写 scheduler.log；在锁内把任务设为 FAILED，类型 TRANSIENT，像「下载进程意外退出」那样自动重试一次；文案「内部错误：<最后一行>（详情见 logs\\scheduler.log）」；清掉 proc，调 on_change，唤醒调度。(2) 看门狗加一项清扫：任务是 RUNNING、但它的线程已经结束超过 10 秒，就按 PROCESS_LOST 结束它。(3) 心跳：调度器记 last_pass_at（monotonic）；mw_selfcheck 的 1 秒定时器发现超过 60 秒没走完一轮，就给常驻提示「下载队列调度没有响应，可能已经停止（详情见 logs\\scheduler.log）」，恢复后撤下。
+* [P0] 等待行（STB-03，core/task_state.py）：parse_rate_limit_wait 认得 gallery-dl 1.32.18 的「Xh Ymin」写法（≥1 小时），上限仍是 RATE_WAIT_MAX。括号里是「429 Too Many Requests」或「Too Many Requests」的重试等待，只对 Instagram 以外的平台算等待，Instagram 本轮不变。test_audit2_core.py:280 钉着的「1.5 hours」写法照样能认。
+* [P0] 新平台不碰内核（STB-09）：_may_auto_update 只对描述符 auto_update 为真的平台生效。auto_update 为假的平台（v0.17 起新加的全部平台）连续失败时，照样提示「平台多次失败」，但不启动内核更新。
+* [P0] 订阅列表可靠读写（STB-07，core/subscriptions.py、gui/mw_subscriptions.py）：(1) 读改用 durable.read_json(expect=list)，保留逐条容错。(2) 'locked' 时本次只读：不用空列表顶替，提示「订阅列表被其他程序占用：本次只读，关闭占用它的程序后重启 OmniGrab」，不给「重新开始」。(3) 内容损坏时，坏文件另存为 .bad / .bad-<时间>，自动从 .bak 恢复并提示，做法同设置文件。「重新开始」只在文件真的损坏、并且已经另存一份之后才出现。(4) 写改用 durable.atomic_write_text(keep_bak=0)，每次保存都留 .bak（v0.16 只在删除前才留）。
+* [P0] 调度状态文件读不出（STB-08；契约已把 _load_waits 改成 read_json）：import_waits 的 source 是 'locked' 或 'none'、又没有可用的 .bak 数据时，Instagram 先冷却 30 分钟（SOFT_BLOCK_WAITS[0]）；_waits_unread 给提示「调度状态文件暂时读不了：Instagram 先冷却 30 分钟，免得在不知道上次冷却的情况下连着请求」，带 [立即继续]，点了就清掉这次冷却。'missing' 时什么都不做。
+* [P1] 批量导入收其他网站链接（STB-10、IN18-03、P18-13c）：(1) 导入时不判定、不加载内核：未知的 http(s) 链接记为平台 'sites'，site 列填可注册域名，导入统计里叫「待判定」；在批量线程上调用 ensure_v018_schema。(2) 领取时，在批量线程上逐行判定一次；判不出的交给下载进程，在发请求之前判定。这时链接已经归内置平台的行，先改成那个平台再建任务。(3) 间隔、每日上限、熔断、挂起都按 (平台, 网站) 记；bulk_runtime 等表用 'sites:<域名>' 作键，v0.17 读到也无害。(4) 批次 JSON 加 invalid_reasons，批量窗口写「其中 3 个不支持的网站、1 个 Meta」。(5) 最后把 bulk_queue.SITES_IMPORT 设为 True。
+* [P1] 批量库损坏恢复（STB-06、LF-12）：(1) 打开时、在批量线程上做 quick_check(1) 时、或者运行中遇到 malformed / not a database，都关掉所有连接，把坏库连同 -wal / -shm 改名为 bulk_queue.damaged-<时间>.db，新建空队列，给常驻提示，带 [重新导入 N 批]。(2) 每次导入都写清单 bulk_queue_sources\\<批次>.json（C6），重新导入时同时列出粘贴的批次和文件导入的批次。(3) 文件批次先检查原文件还在、大小没变，否则说明「原文件已移动或改动」。(4) 重新导入的行走「以前下过就跳过」，照常受节奏限制。(5) 没有清单的旧批次，以只读方式试着从坏库副本里读 bulk_batches。
+* [P1] 订阅其他网站的用户页（P18-13b）：sites.subscribable(url) 返回空串的链接可以订阅，键为 sites:<规范化链接>，更新按连续已有计数做增量；mw_subscriptions 不再一律跳过 sites 订阅；载入时，链接已经归内置平台的 sites 订阅改成那个平台的键（升格）。
+* [P1] 其他网站的作者文件夹可以改名（P18-13d，core/relocate.py）：允许改名 sites\\<域名>\\<作者>，经 rename_folder(root=)，同时更新资料库。
+* [P1] 其余写盘点（STB-12）：.og_deleted.txt 的重写（core/trash.py）、BT 续传文件（engines/bt_storage.py）、种子状态（core/torrent_meta.py）改走 durable.fsync_replace；维护窗口的「配置文件夹」类别清理 1 天以上的 *.tmp、列出 .bad-<时间>、永远不碰 .bak（core/cleanup.py；v0.17 已经做了的跳过）。
+* [P1] 小处，只做 v0.17 没落地的：BT 进程丢失也写 process_lost（LF-14）；平台休息 / 暂停 / 冷却结束后，清掉排队行上过期的「平台限流，等待 N 秒」（LF-07）；熔断提示的 key 带上批次，「继续批量下载（N）」只数会继续的行；Threads 的 doc-id 缓存挪到 %LOCALAPPDATA%\\OmniGrab\\cache 并改成原子写（LF-12）。
+audit_items: STB-01; STB-03; STB-04; STB-07; STB-08; STB-09; P18-13a; IN18-03（节奏一半）; P1：STB-06、STB-10、STB-12、P18-13b / c / d、LF-07、LF-12、LF-14（BT）
+main_files:
+* omnigrab/core/scheduler.py（v0.17 之后约 3,750 行）
+* omnigrab/core/task_state.py（742 行，只改等待行解析）
+* omnigrab/core/subscriptions.py（1,036 行）、omnigrab/gui/mw_subscriptions.py（2,189 行，只改读写提示、sites 订阅的跳过和升格）
+* omnigrab/gui/mw_selfcheck.py（229 行：心跳、_waits_unread、订阅 / 批量库的提示）
+* omnigrab/core/bulk_queue.py（v0.17 之后约 1,530 行，契约的 v0.18 表结构部分冻结）、omnigrab/core/bulk_dispatch.py（约 930 行）、omnigrab/gui/mw_bulk.py（416 行）、omnigrab/gui/bulk_dialog.py（838 行）
+* omnigrab/core/settings.py（977 行，预计不改，归本组以防需要）
+* P1：omnigrab/core/relocate.py（381 行）、omnigrab/core/trash.py（572 行）、omnigrab/engines/bt_storage.py（482 行）、omnigrab/core/torrent_meta.py（696 行）、omnigrab/core/cleanup.py（509 行）、omnigrab/engines/th_api.py（383 行）
+* tests/gui_scripts/scenes/bulk.py
+* 旧测试：test_scheduler*.py；test_worker_watchdog.py（短链接用例除外，那几条归 G1）；test_bulk_*.py；test_subscriptions.py（只改订阅文件读写的用例）；test_v016_g3_*.py；test_v017_g3_*.py；test_v017_damage.py；test_audit2_core.py；test_maintenance.py；P1 加 test_relocate*.py
+contracts:
+* C1（auto_update；描述符的 limit / sleep / bulk）
+* C5（sites.rate_key；sites.subscribable 给 P1 用；accepts_sites 由本组置真）
+* C6（SITE_COOLDOWN_KEY、import_waits(source=)、site_states、ensure_v018_schema、清单）
+* C7（_waits_unread 由本组实现；契约的 _load_waits 接缝不动）
+* C8
+* C10
+verification:
+* tests/test_v018_site_cooldown.py（做法照 og\\v018_stability\\scripts\\e1_site_cooldown.py：真 Scheduler、假 Popen、假时钟）：(1) a 网站 429 → 只有 a 冷却，b 网站立刻开始，a 的第二个任务要等。(2) a 的下载进程报「Waiting for 15 minutes (rate limit)」→ 进程被结束，任务排到冷却之后，不算失败，b 开始。(3) export → JSON → import 之后站点冷却还在；cooldown_until 里没有 'sites:' 键；没有站点冷却时不写 site_cooldown。(4) limits['sites']=3 时，同一网站同时只跑 1 个。(5) site_states() 的内容和任务行文案逐字核对。
+* tests/test_v018_finish_guard.py（做法照 e7_finish_raises.py）：在 _finish 会调用的 _net_down 里注入异常 → A 变成 FAILED、带文案、自动重试一次；同平台的 B 能开始；loop 计数不受影响。用已经结束的线程替身测清扫。心跳：用假 monotonic 让 last_pass_at 落后 61 秒 → 出现常驻提示，恢复后撤下。
+* tests/test_v018_wait_lines.py（做法照 e6_wait_parser.py）：测试行不手写，用 gallery-dl 自己的格式生成——写一个假 Extractor 调 wait()，捕获它的日志。「1h 0min」「5h 12min」得到秒数；「(429 Too Many Requests)」对 Pinterest 得到秒数，对 Instagram 仍是 None；「9 minutes」「30 seconds」照旧。
+* tests/test_v018_kernel_update.py：since ≥ 17 的平台同类失败 3 次 → 有「平台多次失败」提示，apply_updates 一次都没被调用；旧平台照旧。
+* tests/test_v018_subs_durable.py（做法照 e8 / e8b，用 C13 的 fault_inject）：独占 / 零填充 / 截断 / 乱码 × 有无 .bak 的矩阵。被占用时 0 次写入、没有「重新开始」；损坏时另存、从 .bak 恢复、提示正确；「重新开始」永远不覆盖被占用的文件；每次保存后 .bak 都在。
+* tests/test_v018_waits_read.py（做法照 e11_waits_read.py）：正常 / 被占用 / 零填充 / 有 .bak 四种。正常时照旧接手；被占用时文件不删、Instagram 冷却 30 分钟、提示带 [立即继续]，点了就清掉；有 .bak 时用 .bak。
+* P1：tests/test_v018_bulk_sites.py（导入 10 万行其他网站链接：计为「待判定」，sys.modules 里没有 gallery_dl / yt_dlp；领取时才判定；三个网站其中一个被挂起时，另外两个照常领取；按站点的间隔和每日上限）、tests/test_v018_bulk_recovery.py（用 fault_inject.damage 弄坏库再启动：另存、新建、提示、重新导入粘贴批次和文件批次、原文件改过时的说明、计数）、tests/test_v018_sites_subs.py（假判定器；订阅键；升格）、tests/test_v018_sites_rename.py、tests/test_v018_fsync_points.py。
+* 必须照常全绿：test_scheduler*.py、test_worker_watchdog.py、test_bulk_dispatch*.py、test_bulk_queue.py、test_v017_g3_*.py、test_v017_damage.py、test_login_guard.py。
+not_verifiable_here:
+* 真的被杀毒或同步软件占住 subscriptions.json、scheduler_state.json。
+* 真实网站的 429 文案和等待时长：这里用 gallery-dl 自己的格式生成日志行。
+* 百万行批次在空闲机器上的真实耗时：机器常年满载，只能看相对值。
+* 写进真机核对清单：两个其他网站同时排队，其中一个被限流时，另一个照常下。
+risks:
+* 旧测试：约 6–12 处断言、6 个文件：(1) 精确比对 export_waits 的测试（test_worker_watchdog:580 / :607、test_v016_g2_scheduler:188 / :435）预计不变，因为 site_cooldown 只在非空时写；(2) 订阅坏文件的文案和「重新开始」，在 test_subscriptions 和 test_v016_g3_* 里约 4–8 处；(3) _finish 包装后的日志 1–2 处。
+* 行为：'sites' 的冷却、节流、批量节奏改为按站点（声明 v018-site-cooldown）。Instagram 的冷却路径一字不改，只在调度状态读不出时多一次保守冷却（声明 v018-waits-fail-safe）。
+* scheduler.py 是 3,700 多行的核心文件，rate key 的读写点很多，漏改一处，某个网站的冷却就不生效。测试按读写点逐个覆盖：cooldown_until / throttle / _last_start / 看门狗宽限 / RATE_MIN_COOLDOWN / export / import。
+* 让位要复用暂停的进度规则；做错了，被让位的任务会从头扫一遍。测试核对第二次尝试仍是增量。
+
+=== GROUP G4: 多了也看得清：平台页、芯片与迁移 (size L) ===
+user value: 平台多到 16 个也一眼看得清：有问题的平台永远不会被收进「+N」，「+N」的数字和角标都对。设置里一页就能看清每个平台怎么下、要不要登录、节奏、存在哪、现在好不好。其他网站的任务直接写网站名。窗口第一次自动放大到屏幕的 80 %。平台被暂停时，状态栏会说。
+deliverables:
+* [P0] 平台芯片（look18-1、look18-2、CV18-02，gui/facets.py）：(a) 修「+N」：_plan 改成纯函数，只计算位置、收起的键和「+N」的文字，返回给 _relayout 统一设置；量「+N」的宽度改用字体度量，不再借用 more_chip.set_content。主窗口和批量管理一起修好。(b) 收起按优先级挑：先收没有角标、没被选中、任务少、注册表里靠后的；已选中、已暂停、冷却、休息、需登录、需验证的平台，在放得下 2 个芯片时永远可见；留下来的芯片仍按注册表顺序，位置不跳。(c) 「+N」带上被收起平台里最要紧的角标和颜色，例如「+3 · 已暂停」；选中的平台在极窄时也被收起的话，写成「Tumblr +7 ▾」并用选中样式；提示逐个列出平台、数量和角标。(d) 「+N」菜单的每一行用平台标记作图标，数量用次要色、角标用警告色，选中的行末尾画 ✓。在菜单里右键某一行，发出 context_requested(key, pos)，打开和芯片右键相同的平台菜单：只看它 / 暂停或继续本平台 / 重试失败 / 清除已完成。
+* [P0] 平台标记（look18-3 的界面一半，gui/theme.py）：paint_mark(p, rect, key)，以及按主题 × DPR × key 缓存的 mark_icon(key, size=16)。样式：1.0 倍下 16 px、圆角 4 的实心色块，上面是描述符的 short；两个拉丁字母用 7 pt 半粗，一个字母或汉字用 8 pt。字用白色或近黑色，取对比度高的那个；浅色主题下必要时把色块压暗不超过 8 %，保证对比度 ≥ 4.5:1。「其他网站」用「其」，未知链接用「?」。用在「+N」菜单、「平台」页、「我使用的平台」勾选格、其他网站的任务行；有文字的地方照旧用圆点。
+* [P0] 「平台」页（CV18-06、look18-4、P18-16）：(1) 新建 core/platform_matrix.py 的纯函数 rows(settings, health, states, *, login_files=None, versions=None) -> list[MatrixRow]，以及 gui/platform_matrix.py 的只读控件；设置窗口追加第 8 个标签「平台」（TABS['platforms'] = 7）。(2) 样子照预览 A：标题加一行次要色说明，卡片里一张 style_table 表，32 px 行高、无网格、表头左对齐、不能编辑。宽度不到 940 逻辑像素时用 5 列（平台 / 登录 / 节奏 / 文件夹 / 状态），≥940 时用 10 列（平台 / 显示 / 下载方式 / 登录 / 同时 / 请求间隔 / 批量节奏 / 冷却 / 文件夹 / 状态）。(3) 单元格：平台列是标记加名称；不在「我使用的平台」里的平台，整行用次要色。登录列和状态列用胶囊，只用 ok / warn / error / muted 四种：登录写「需要 · 已登录」「7 天内过期」「已过期」「不需要（只下载公开内容）」；状态写「正常」「限流」「冷却至 14:32」「已暂停」「不探测」，Instagram 写「不自动探测」，新平台加一句「不会自动更新内核」。(4) 选中一行，表下显示完整说明（下载方式和内核版本、登录、节奏、保存到 naming、能下的链接 links、状态）和「去修改」：切到对应的设置页并选中那一行。(5) 数据只来自描述符、设置、health.json、scheduler.platform_states() / site_states()，以及登录文件在不在（只看大小，不打开）；内核版本用 importlib.metadata 读，取不到写「?」。平台状态窗口加一个「平台总览…」按钮，打开这一页。
+* [P0] 其他网站的显示（look18-5、CV18-08 的主窗口部分；gui/task_model.py、core/task_display.py、gui/mw_tasks.py）：(1) 其他网站任务的平台列写可注册域名（如「tumblr.com」），带「其」标记，提示写「其他网站：tumblr.com」。(2) 还没有文件夹时，目标列写域名后面的路径尾部（如「/staff」），不写整条链接。(3) 不加新列，TABLE_HEADER_VER 保持 1。(4) 「其他网站」芯片的提示逐个列出网站和任务数；site_states() 里有冷却时，角标写「tumblr.com 冷却」或「2 个网站冷却」，排队的行写「tumblr.com 冷却至 14:32」。
+* [P0] 旧的其他网站任务升格（CV18-01，LF-02 的任务部分；gui/mw_tasks.py 的 _restore_tasks）：恢复任务时，platform='sites'、而链接现在由内置平台识别的行，原地改成那个平台；状态、选项、日志都保留，kind 按新路由。任务日志记一行「这个链接现在由「niconico」下载（以前按其他网站下载）」，提示一次「2 个其他网站任务已改为 niconico 任务」。文件原地不动。平台被开关关掉时，什么都不改。
+* [P0] 窗口迁移（LF-01、CV18-03，gui/mw_layout.py）：去掉「没有 table/header_ver」这个条件——v0.16.0 每次保存都写它，而桌面上已经有 v0.16.0 的快捷方式。改为三条同时满足：没有 window/migrated_v017；保存的正常大小在 1180×760 ±10 之内；可用屏幕至少大 25 %。满足时一次性摆成可用区域的 80 %、居中，写入 window/migrated_v017。最大化的窗口、用户自己调过大小的窗口，都不动。
+* [P0] 设置里的平台表（look18-7、CV18-09、LF-06；gui/settings_dialog.py、gui/platform_rows.py）：并发 / 网络 / 画质三张平台表，默认只列「我使用的平台」和值被改过的平台，这时在默认大小下不滚动；「显示全部平台」超过 11 行时允许滚动，表头固定。「我使用的平台」的勾选格每格前加平台标记，新平台按注册表顺序排在后面。
+* [P0] 平台暂停时状态栏说清楚（CV18-07；gui/status_strip.py、gui/mw_tasks.py）：只要有平台被暂停、而且它有已暂停或排队的任务，状态栏就写「Instagram 已暂停 · 13 个任务等「继续本平台」」，排队数是 0 时也写。这句可以点，效果等于芯片右键「继续本平台」；托盘提示用同一句。
+* [P1] Cookie 状态、维护、任务归档的平台格（look18-6；gui/cookie_dialog.py、gui/maintenance_dialog.py、gui/task_archive.py、gui/task_model.py）：平台名不再用平台色当文字色，改成「标记或圆点 + 正文色名称」；做一个通用的平台单元格画法，读 Qt.UserRole 里的平台键。契约已把 SEMANTIC_COLORS 改成令牌色，维护窗口的占比条相邻段 ΔE ≥ 14。
+* [P1] 已下载内容和订阅（CV18-08 的资料库部分、CV18-11、LF-13；core/library.py、gui/library_dialog.py、gui/subscriptions_dialog.py）：(1) sites 下的条目，作者记为「alice（tumblr.com）」；平台下拉在「其他网站」下面列出各个网站。(2) 两个平台下拉都按注册表顺序、带数量，例如「Instagram（1,234）」；订阅窗口的下拉只列有订阅的平台。(3) v0.17 没落地时补上：作者下拉框可以输入（QCompleter 包含匹配）、带数量、记住上次的选择（library/author）。
+* [P1] 订阅窗口和平台窗口记住大小（CV18-13）：subs/geometry、subs/header（列宽）、platform/geometry；v0.17 的 settings/tab、settings/geometry 没落地的话一起补上。
+* [P1] 一次性「这一版新增」通知（CV18-10，gui/mw_safety.py；复用 last_seen_version 的做法，进通知历史）：「这一版新增：niconico、Pinterest……粘贴链接就能下，不需要登录」，带 [查看平台]，打开「平台」页并选中第一个新平台；只列开关开着的平台。
+* [P1] 工具栏「状态」改名「平台」（CV18-15；gui/mw_layout.py、gui/mw_health.py、gui/mw_tray.py）：提示改为「平台：各平台的下载方式、登录、节奏和健康状态；可以探测一次」；托盘菜单的「平台状态…」同步改名；钉住工具栏文字的旧测试同步改。
+* [P1] v0.17 没落地时的退路：溢出按钮的 ⋯ 和内核更新的红点、150 % 下的缩略图、数字框按内容定宽（look18-8）；托盘单击和菜单、表格键、启动后空列表的提示（CV18-04 / 05 / 14）。
+* [P1] 截图场景（look18-9，只写场景、不跑门禁）：scenes/main.py 加 main_platforms——全部注册表平台各 1–3 个任务、YouTube 冷却、一个其他网站任务、选中一个被收起的平台；scenes/dialogs.py 加 settings_platforms 和 settings_platforms_wide；各场景把 platform_chips 的 visible_keys、hidden_keys、more_chip.label 写进 checks.json。
+audit_items: look18-1; look18-2; look18-3（界面一半）; look18-4; look18-5; look18-7; CV18-01（任务一半）; CV18-02; CV18-03; CV18-06; CV18-07; CV18-08（主窗口一半）; CV18-09; LF-01; LF-02（任务一半）; LF-06; P18-16; P1：look18-6、look18-8、look18-9、CV18-04、CV18-05、CV18-10（通知一半）、CV18-11、CV18-13、CV18-14、CV18-15、LF-13
+main_files:
+* omnigrab/gui/facets.py（556 行）
+* omnigrab/gui/theme.py（1,046 行；契约已改 SEMANTIC_COLORS）
+* 新 omnigrab/core/platform_matrix.py、新 omnigrab/gui/platform_matrix.py
+* omnigrab/gui/settings_dialog.py（v0.17 G1 之后约 1,130 行）、omnigrab/gui/platform_rows.py（117 行）
+* omnigrab/gui/mw_tasks.py（v0.17 G2 之后约 2,410 行；契约的 _load_waits 接缝保持契约定下的行为）、omnigrab/gui/mw_layout.py（约 1,110 行）、omnigrab/gui/status_strip.py（约 210 行）、omnigrab/gui/mw_tray.py（约 610 行）、omnigrab/gui/main_window.py（389 行）、omnigrab/gui/mw_safety.py（641 行）、omnigrab/gui/mw_dialogs.py（541 行）、omnigrab/gui/mw_health.py（231 行）、omnigrab/gui/health_dialog.py（273 行）
+* omnigrab/gui/task_model.py（907 行）、omnigrab/core/task_display.py（287 行）
+* P1：omnigrab/gui/cookie_dialog.py（275 行）、omnigrab/gui/maintenance_dialog.py（985 行）、omnigrab/gui/task_archive.py（342 行）、omnigrab/core/library.py（1,827 行）、omnigrab/gui/library_dialog.py（3,697 行）、omnigrab/gui/subscriptions_dialog.py（约 1,410 行）
+* tests/gui_scripts/scenes/main.py、dialogs.py、safety.py
+* 旧测试：test_v016_g1_filters.py、test_v016_g1_layout.py、test_gui_tray_filter.py、test_v017_statusbar.py、test_v017_settings_rows.py（契约已窄改）、test_gui_v014_settings.py、test_settings_dialog_validation.py、test_health.py、test_task_archive.py；P1 加 test_maintenance.py 的平台格几条和 test_library_*.py
+contracts:
+* C1（naming / links / engine_text / eta / colors / short）
+* C2
+* C6（site_states、platform_states）
+* C7（_load_waits 接缝的行为不变；SEMANTIC_COLORS 已是令牌；只有 InputMixin 重写 keyPressEvent）
+* C8（ui_state 只多三个键）
+* C10
+verification:
+* tests/test_v018_facets.py：FacetBar 用 12 / 17 个芯片，宽度从 300 到 1,700 每 37 px 取一档；_relayout 之后再调 heightForWidth(w/3) 和 heightForWidth(2w)，断言 more_chip 的文字等于 f'+{len(hidden_keys)}'，accessibleName 一致。暂停 / 冷却 / 选中的芯片，在放得下 2 个时永远可见；可见的芯片按注册表顺序。菜单动作带平台键和非空图标；菜单行上右键发出 context_requested。QMenu 换成只 grab 的子类，绝不在桌面上 exec。批量管理的 FacetBar 在它自己的宽度下行为不变。
+* tests/test_v018_platform_marks.py：每个平台在 1.0 / 1.5 倍、两种主题下各画一次：字的墨迹在色块内，对比度 ≥ 4.5，short 唯一；mark_icon 按主题 × DPR 缓存。像素测试：853×1019@150、有 12 个平台、YouTube 冷却、选中 Bluesky 时，芯片条里找得到 YouTube 和 Bluesky 的颜色（ΔE < 5）。
+* tests/test_v018_matrix.py：(1) rows() 的文字逐字钉住，例如 Instagram 一行是「gallery-dl · 需要 · 1 个 · 3 秒 · 20–40 秒 · 每天 300 · 按用户名 · 不自动探测」。(2) 打开页面时 0 次网络请求（socket 守卫），0 次打开 Cookie 文件（open 打桩），sys.modules 里没有 gallery_dl / yt_dlp。(3) 720 和 1100 宽、1.0 / 1.5 倍、两种主题下：horizontalScrollBar().maximum() == 0，格内文字不省略，胶囊都在格内，页内没有 QAbstractSpinBox / QComboBox / QLineEdit。(4) 「去修改」切到对应的页并选中那一行。(5) 新平台的 naming 与 G2 引擎试运行出的路径形状一致；只读描述符，不导入引擎。
+* tests/test_v018_sites_display.py：其他网站任务的 DisplayRole / ToolTipRole 逐字核对；芯片的提示和角标用假的 site_states；常见域名在 112 px 的平台列里不省略，长域名的省略号在右边。
+* tests/test_v018_promote.py：一份 v0.17 样子的 tasks.json，里面有 nicovideo.jp / pinterest.com 链接的 sites 任务和一个真正的其他网站任务。恢复后，前两个改成 niconico / pinterest（状态、选项、日志都保留，提示一次），第三个不变；OG_V018_OFF=all 时什么都不改。
+* tests/test_v018_window_migration.py：QSettings 夹具覆盖五种情况——v0.15 的样子、v0.16 写过 header_ver 的 1180×760、已经迁移过、用户自己调过的 1400×900、1366×768 的小屏；availableGeometry 打桩。
+* tests/test_v018_settings_platform_rows.py：16 个网页平台时，默认视图只列「我使用的平台」和改过值的，在默认大小下不滚动；「显示全部平台」可以滚动，表头一直可见；勾选格里标记的颜色等于令牌。
+* tests/test_v018_statusbar_paused.py：一个平台暂停、排队为 0 时，状态栏和托盘提示的文字；点击等于「继续本平台」。
+* P1：tests/test_v018_platform_cells.py（Cookie / 维护 / 归档的平台格：圆点等于令牌，文字用正文色，两种主题下对比度 ≥ 4.5；维护占比条相邻段 ΔE ≥ 14）、tests/test_v018_library_sites.py、tests/test_v018_dialog_sizes.py、tests/test_v018_new_platforms_notice.py；场景只写不跑，用 screenshots.py --only main_platforms --scale 1.5 --themes dark 看一眼即可。
+* 必须照常全绿：test_v016_g1_filters、test_gui_tray_filter、test_v017_statusbar、test_v017_settings_rows、test_v017_run_summary、test_health、test_contracts_v016_gui / v017_gui。
+not_verifiable_here:
+* 150 % 真屏上芯片行、「平台」页和设置窗口的观感：这里只有离屏截图和像素检查。
+* 色觉差异：只能做 deutan 模拟。平台标记是对策，它对用户眼睛的实际效果核实不了。
+* 真托盘，以及 Windows 通知中心怎么处理提示。
+* 用户真实 ui_state.ini 上的迁移（只读看过键名和尺寸：1180×760，三个键）：写进真机核对清单。
+risks:
+* 旧测试：约 8–14 处断言、8 个文件：窄宽度下哪些芯片可见、「+N」的文字（test_v016_g1_filters、test_v016_g1_layout、test_gui_tray_filter 约 3–6 处）；设置窗口默认视图的行数（test_gui_v014_settings、test_settings_dialog_validation 约 2–4 处）；状态栏文字（test_v017_statusbar 约 1–2 处）；P1 的平台格和下拉顺序（test_task_archive、test_maintenance、test_library_* 约 2–4 处）。
+* 行为：窄窗口里被收起的芯片集合会变；设置的平台表默认把值没改过的平台藏起来，要看全部得点「显示全部平台」。
+* 行为：升格会改写 tasks.json 里的 platform 值。回到 v0.17 时，这些任务以「不支持的平台」失败、不碰文件；回退测试在复查待办里。
+* FacetBar 是主窗口和批量管理共用的；_plan 改成纯函数会改变布局的时序，要用两边的测试一起守。
+* mw_tasks.py 很大（约 2,400 行）：升格只在 _restore_tasks 里加一段，契约的 _load_waits 接缝不能动。
+
+=== HARNESS ===
+只需要一项测试设施：由契约 K3 新建 tests/site_server.py。它是共享的测试辅助，契约之后接口冻结；G2 可以给它加辅助函数，G1 可以导入。它包括三样：
+- 127.0.0.1 上的夹具服务器，按（主机、路径、查询子集）回放夹具，并记下请求次数；
+- rewrite_transport：把 gallery-dl 的 Extractor.request 和 yt-dlp 的 YoutubeDL.urlopen 改写到本机，这样写死了地址的真提取器也能离线跑；
+- local_only：任何非 127.0.0.1 的连接都让测试失败；另附用 lavfi 生成 mp4 / HLS / AES-128 HLS 的函数。
+tests/conftest.py、tests/qt_helpers.py、pytest.ini 本轮不改。本轮也不设测试框架代理：基线重测、护栏、所有权测试、过夜模拟、偶发失败，都列在复查待办里。
+
+=== GATE_AND_PINS ===
+本轮什么门禁都不跑，下面全部留给之后的复查。
+
+（1）行为对比门禁：tests/tools/behaviour_diff.py 的 RELEASE_REF 从 6c76890 移到 v0.17.0 的提交，新建 diff_categories/v018_g1…g4.py。规模为 disk 4×20,000、marker 2,000、finish 17,820，对 v0.17.0 必须 0 条未声明差异；另对 6c76890 和 64574b0 各做一遍旁证。
+
+（2）新固定项 tests/test_v018_pins.py + tests/tools/v018_pin_probe.py：对 git archive 出的 v0.17.0，每项起两个子解释器，比较输出的 JSON。逐项要求和声明如下。
+- registry：旧 12 条的每个字段都不变。声明 v018-new-platforms：4 条新平台插在 bluesky 和 sites 之间，sites 的 order 随之后移，但永远最后；声明 v018-bluesky-colour；9 个新字段的默认值；声明 v018-semantic-colors：旧 10 个平台的 SEMANTIC_COLORS 改成令牌；声明 v018-no-kernel-update：bluesky 和新平台的 auto_update 关闭。
+- routes：对旧主机，classify 的每个 Route 字段、key、legacy_key、_url_key、sub_key 都 0 差异，只允许 v018-new-hosts。extract_urls 只允许 v018-link-ends（每处差异都能由 G1 的参考拆分器从旧结果推出来）和 v018-bare-hosts。resolve_short 只允许 v018-short-hops：同平台的短链接少走几跳，跨平台的目标不请求。
+- folders：新平台文件夹只在下载目录下第一层才算，沿用 v0.17 的规则。
+- settings_roundtrip：各平台表只追加新平台的键。
+- scheduler_state：声明 v018-site-cooldown（新顶层键，v0.17 会忽略）；声明 v018-waits-fail-safe（读不出时 Instagram 保守冷却）。
+- subscriptions：声明 v018-subs-durable（被占用时只读，每次保存留 .bak）。
+- bulk_db：声明 v018-bulk-site（bulk_items.site 列和清单文件）。
+- worker：声明 v018-short-guard，以及 v018-unknown-pages（X 的 kind unknown 不再交给 gallery-dl）。
+- wait parser：声明 v018-wait-hours：「Xh Ymin」对所有平台生效；「(429 Too Many Requests)」只对 Instagram 以外的平台生效。
+- gdl_hints / gdl_x_tt / ig_429 / progress：guard 关着时逐字节相同。
+- paste 和 notices 探针：v0.17 声明的新功能，本轮起对 v0.17.0 严格比较，只放行 v018-link-ends。
+
+（3）旧固定项 test_v014_pins（对 64574b0）和 test_v016_pins（对 6c76890）照常在全套测试里跑。契约和 G1 只通过 is_v018_host、link_ends_declared_v018、declared_append(ADDED) 三个口子窄改，MUTANTS 表不动。
+
+（4）截图门禁：新场景如下，都在 1.0 / 1.5 倍、深浅两种主题下拍：
+- main_platforms：16 个平台、YouTube 冷却、一个其他网站任务、选中一个被收起的平台；拍 1280×800、1000×640、853×1019@150、1707×1019@150 四种尺寸；
+- settings_platforms：紧凑版和完整版各一；
+- 批量管理的 17 个芯片。
+检查 (a)–(i)，另加 (j)：「+N」的数字必须等于收起的个数。最后对照预览 A 逐张看。
+
+（5）升级 / 回退：先让 v0.17.0 读 v0.18 写的数据，要求新平台任务以「不支持的平台」失败且不碰文件，site_cooldown、bulk_items.site、清单、.bak 都被忽略，sites 订阅被跳过；再升回 v0.18。
+
+=== NETWORK_BUDGET ===
+无。本轮 0 次网络请求，所有验证都离线完成：
+- 127.0.0.1 上的夹具服务器（tests/site_server.py），把真提取器的请求改写到本机；
+- 假短链服务、假 gallery-dl 提取器、假 InfoExtractor；
+- 真提取器只做离线的 find() / suitable() 判定；
+- 媒体字节由 imageio-ffmpeg 的 lavfi 在本机生成。
+测试里任何非 127.0.0.1 的连接都直接让测试失败；短链接和失控保护的测试还要断言对外部主机的请求次数为 0。
+永远不请求 Instagram，不登录，不读本机真实浏览器的 Cookie；测试一律用临时的 APPDATA / LOCALAPPDATA / USERPROFILE / OG_TEST_HOME；真实的 %APPDATA%\OmniGrab 不碰。打包时惯例的匿名 network-dry 探测本轮也跳过。新平台对真实网站的表现，写进真机核对清单，由用户在真机上试。
+
+=== REVIEW_LATER ===
+* 契约四部分与契约合并的独立评审；四组各自的独立评审和突变测试。突变点：router 的分派表；LinkRule 的 host / ident_template；resolve_short 的停止条件；extract_urls 的 base64 拆分；rate_key；site_cooldown 的导入；_finish 的包装；guard 的阈值；refuse_live；FacetBar 的收起优先级。
+* 行为对比门禁：tests/tools/behaviour_diff.py 的 RELEASE_REF 移到 v0.17.0 的提交（v0.17 的 C1 也还没做，一并做）；新建 diff_categories/v018_g1…g4.py；规模为 disk 4×20,000、marker 2,000、finish 17,820，对 v0.17.0 0 条未声明差异；另对 6c76890 / 64574b0 跑旁证。
+* 新固定项 tests/test_v018_pins.py + tests/tools/v018_pin_probe.py，对 git archive 出的 v0.17.0 比较：registry、routes（含 extract_urls 和 resolve_short）、folders、settings_roundtrip、scheduler_state、subscriptions、bulk_db、worker、wait parser、gdl_* / ig_429 / progress，以及 paste / notices 两个探针。只放行 gate_and_pins 里声明的类别。
+* 跨组端到端 tests/test_v018_e2e.py，共 8 条：E1 贴 t.cn → Instagram：0 次请求 Instagram，建成 Instagram 任务并受节奏；E2 niconico 和 Pinterest 链接从预览一路在 127.0.0.1 上下完；E3 两个其他网站，一个限流、另一个照常，重启后冷却还在，≥5 分钟的等待会让位；E4 v0.17 tasks.json 里的 sites 任务升格后能下载；E5 subscriptions.json 启动时被独占：只读，不出「重新开始」，不覆盖；E6 scheduler_state.json 被占用：Instagram 保守冷却，提示带 [立即继续]；E7 _finish 抛错：任务失败并带文案，同平台下一个任务开始；E8 平台页打开时 0 次网络请求、0 次读 Cookie 文件、不导入内核。
+* 升级 / 回退 tests/test_v018_e2e_upgrade.py，对 git archive 出的 v0.17.0：(1) v0.17.0 读 v0.18 写的数据：新平台任务以「不支持的平台」失败且不碰文件，site_cooldown / bulk_items.site / 清单 / .bak 都被忽略，sites 订阅被跳过；(2) 再升回 v0.18，数据照读。
+* 截图门禁：新场景 main_platforms、settings_platforms（紧凑和完整两种），以及批量管理 17 个芯片的场景，在 1.0 / 1.5 倍和两种主题下拍；跑检查 (a)–(i)，另加新检查 (j)「+N 的数字 = 收起的个数」；并对照预览 A 逐张看。
+* 基准，在基准锁下跑：路由语料用时；extract_urls 处理 300 行分享文案；判定器冷启动；批量导入 10 万行其他网站链接、不加载内核；guard 每个请求的开销；「平台」页的打开用时。
+* 旧平台的 NotFoundError（状态位 4）映射修正，涉及 TikTok / X / Instagram 的 gdl 通用分支（P18-10）：带声明类别和固定项的改法一起做。
+* Instagram 分享短链接（instagram.com/share/…）改用任务自己的 Cookie 解析，去掉那一次匿名请求：碰 Instagram 路径，要带评审做。
+* 测试框架：xdist 分组权重改为最近几次运行的中位数（STB-13）。偶发失败（LF-15）：test_library_relocate 的省略号、test_health 的探测线程取消等待、test_v014_e2e_bt_stop::t3、SettingsDialog 保存时与运行中的调度器赛跑、silence_message_boxes 泄漏到同一 worker 的后续模块。
+* 真机核对清单 v0.18 部分：每个新平台各一条公开链接（niconico 视频和投稿者、Pinterest pin 和画板、Twitch 录像和片段、Tumblr 博客）；一条指向 Instagram 的 t.cn 链接；两条粘在一起的 Instagram App 分享链接；150 % 下的芯片行和「平台」页；日本网络下 niconico 的加密视频。
+* 完整文档：README 的 v0.18 正式小节；已知限制（Tumblr 的共享接口容易限流、Twitch 的 GQL 哈希会过期、niconico 加密视频需要 FFmpeg、其他网站默认合计 1 个名额、新平台不自动更新内核）；回退到 v0.17 的说明；tests/README.md；截图。
+* 打包两种变体的完整检查、在临时 APPDATA 里测 exe、快速浸泡。ship.ps1 在本轮只装完整版、建快捷方式。
+* 发布前多维审查，每个维度配一个怀疑者：账号安全、平台扩展、其他网站、输入、界面。修复后再做一次回归。
+
+=== DOWNLOADS_NEEDED ===
+* 无。不加任何新包，也不下载、不安装。只用已经打包的 gallery-dl 1.32.18、yt-dlp 2026.10.26（含 yt-dlp-ejs、deno）、libtorrent 2.0.15、PySide6 6.12、requests、imageio-ffmpeg；niconico 的加密 HLS 用 imageio-ffmpeg 自带的 FFmpeg。需要 curl_cffi 的站点一律拒绝，不为它们加包。测试工具（pytest、pytest-xdist、ruff）已在 og\venv-test 里。
+
+=== SAFETY_DEFAULTS ===
+* 粘贴从不自动开始下载，这一点不变：按 Ctrl+Enter 或点「开始下载」才开始。
+* 短链接解析只请求短链主机和同平台的跳转地址，永不请求别的平台、Meta 系或未知站点。跨平台的目标在预览里按目标平台建任务：Instagram 照常受节奏、首次登录把关和登录检测；下载进程里才发现跨平台时，在任何引擎运行之前失败。
+* 新平台：匿名，只下公开内容，不带 Cookie，不登录，不探测，同时 1 个，默认隐藏。连续失败不触发内核自动更新，失控保护开着，直播一律拒绝。
+* 每个新平台都有开关：没做完的由合并代理关掉，它的链接照 v0.17 走「其他网站」。半成品平台不会让本来能下的链接变成「开发中」。
+* 「其他网站」：合计名额仍默认 1；冷却、节流、批量节奏按站点算；下载进程在限流里等 5 分钟以上就让出名额；不带 Cookie。直播、搜索 / 标签、要登录、要浏览器指纹的站点在粘贴时就拒绝。子链接拦截照旧：指向内置平台和 Meta 系的一律跳过。
+* 失控保护：同一请求被发第 3 次、连续 50 个请求没有新内容、每任务满 5,000 个请求，三者任一就停，任务记为不完整。只对新平台和「其他网站」生效，Instagram 和旧平台逐字节不变。
+* 内置平台上不能下载的页面，在任何请求之前就拒绝：X 带着登录时，不会顺手下首页时间线、书签或搜索结果。
+* 写盘：subscriptions.json 被占用时，本次只读，永不覆盖，不出「重新开始」；每次保存都留 .bak；坏文件只另存、不删除。scheduler_state.json 被占用时不删。
+* 调度状态文件读不出、又没有可用备份时：Instagram 先冷却 30 分钟，可以一键继续；文件缺失时什么都不做。
+* 收尾出错的任务记为失败、自动重试一次，名额立刻放开；调度循环超过 60 秒没走完一轮时提示。
+* 旧「其他网站」任务升格时，只改任务的平台，不移动、不删除任何文件。
+* 「平台」页只读本地数据：不联网，不打开 Cookie 文件，界面线程不导入 gallery-dl / yt-dlp。
+* 开发期的规矩照旧：不登录、不建号、不读本机浏览器的 Cookie、从不请求 Instagram；测试只连 127.0.0.1，用临时的 APPDATA / LOCALAPPDATA / USERPROFILE / OG_TEST_HOME；不碰真实的 %APPDATA%\OmniGrab；不抄 GPL 代码；删除只进回收站；在 main 上只做一次提交，不推送。
+* 发布：提交后用仓库根目录的 ship.ps1，从干净的 git archive 打完整版（PIP_NO_INDEX=1，不联网），装到 %LOCALAPPDATA%\Programs\OmniGrab-v0.18.0，并在桌面建「OmniGrab v0.18.0」的快捷方式。从不启动 exe（启动会升级用户的真实数据），不删旧版本和旧快捷方式。
+
+=== DECISIONS_MADE ===
+* 本轮是最后一个实现轮：用户 2026-11-12 约 18:00 说「完成0.18就停，全面审计修复并收尾」，记忆和交接文件.md 都记着。P1 没落地就整块进收尾清单，不拆；做完提交后进入全面审计和收尾，不再开 v0.19。
+* 新内置平台：niconico 和 Pinterest 为 P0；Twitch 和 Tumblr 为 P1；Bluesky 只做退路。选 niconico 和 Pinterest，是因为用户在日本网络、下的以图片为主；Twitch 的 GQL 哈希写死在 yt-dlp 里，会过期；Tumblr 用共享 key，容易被限流。Reddit / Misskey / Lofter 继续走「其他网站」。
+* 每个新平台有开关 V018_ON：引擎没落地的，由合并代理改一行关掉，它的链接照 v0.17 走「其他网站」。这样一组的半成品不会拖累别的组，也不会让本来能下的链接变成「开发中」。
+* 新平台的默认值：匿名，只下公开内容；不登录、不探测、不自动探测；同时 1 个；请求间隔 niconico 3 秒、Pinterest 2 秒、Twitch 1 秒、Tumblr 2 秒；批量间隔见 C1。按「我使用的平台」默认隐藏，用过才出现。连续失败不触发内核自动更新，Bluesky 也一起关掉。
+* 注册表顺序：旧 10 个不动；新内置平台排在 bluesky 之后、sites 之前；「其他网站」永远最后，sites 的 order 随之后移，属于声明差异。
+* 徽标用 NC / PI / TW / TB。颜色按 CIEDE2000 ≥ 14 挑，不用品牌色：品牌色会和小红书、YouTube、Threads、B站 撞色。Bluesky 改成天蓝，因为 v0.17 还没发布，改了不影响用户。旧 10 个平台的令牌不动。
+* 枚举改为由注册表生成，加一个平台不再要手改枚举。契约测试要求它与手写的参考类逐项相等；有任何不同，就退回手写的条件成员。
+* 路由分派用 router._host 加上描述符的 hosts / short_hosts / domains，不用 host_owner（用它会差 1,519 条）。旧分支原样搬进函数。X_RESERVED 那一行的原文不动，因为固定项按原文植入变异。
+* LinkRule 只加 host / ident_template / section 三个字段和 kind 'short'，不做查询串分组，本轮用不上。Pinterest 的国别域名逐个列出，不做主机正则，host_owner 保持精确匹配。
+* 「其他网站」的合计名额仍默认 1，不改设置；冷却、节流、批量节奏改为按站点算；同一网站同时只跑 1 个；下载进程在网站限流里等 5 分钟以上就让位。理由：要修好「一个网站拖住全部网站」，按站点记冷却就够了；多开名额对用户的 IP 没有好处。
+* 站点冷却放在 scheduler_state.json 的新顶层键 site_cooldown，只在非空时写，绝不写进 cooldown_until：v0.16 / v0.17 会照单全收 cooldown_until 里的键，而精确比对 export_waits 的旧测试在没有站点冷却时也不变。
+* 等待行：「Xh Ymin」对所有平台生效，这样 Instagram 的长时间等待不会再被看门狗当成无响应、杀掉重来，更安全。「(429 Too Many Requests)」本轮只对 Instagram 以外的平台算等待，Instagram 保持不变，受 ig_429 固定项约束。
+* 失控保护只给新平台和「其他网站」：同一请求被发第 3 次、连续 50 个请求没有新东西、每任务满 5,000 个请求，任一就停。它包的是 extractor.request；这个方法不存在时只记一行、不保护，也不进 gdl_compat.TABLES，所以不会因为它拒绝内核更新。
+* 直播：新的 yt-dlp 平台和「其他网站」默认拒绝，由引擎选择打开 YtdlRunner 的 refuse_live。YouTube 保留自己的「稍后」逻辑，B站 不变；从不设 wait_for_video。
+* 跨平台短链接：逐跳解析，Location 一旦不再是短链接，就直接返回、不去请求；落在别的平台、Meta 系或未知站点上，都不请求。预览已经解析的，用目标平台建任务；下载进程里才发现跨平台的，直接失败，并在文案里给出展开后的链接。Instagram 自己的分享短链接（instagram.com/share/…）仍由下载进程匿名请求一次：v0.16 起就是这样，现在从两次减为一次；改用任务的 Cookie 解析，放到收尾阶段带评审做。
+* 内置平台上「不是主页、作品或合集」的页面：粘贴时留在框里并说明。X 引擎遇到 kind unknown，在调 gallery-dl 之前就拒绝，带登录时不再顺手下首页时间线 / 书签 / 搜索；X 的列表和合集照旧。路由本身不改，免得和零差异的证明混在一起。
+* 链接结尾 v0.18：igsh 这类 base64 的 '==' 后面紧接 http 时拆开；磁力链接遇到全角标点就结束；去掉结尾的 ( [ { & +；只对 ascii_links 平台截掉结尾的非 ASCII 词，微博昵称和 YouTube 的日文 handle 不受影响；不带 https:// 的链接按描述符的主机认；6 个必须保持整体的例子不变。不认纯 ID（BV 号、sm 号）：在普通中文里误判太多。
+* 「其他网站」判定新增四类拒绝：直播、搜索 / 标签、要登录（seiga、nijie）、要浏览器指纹（需要 curl_cffi，不加包）。判定得到的类型只用于预览显示，订阅另走白名单。
+* 大段粘贴（≥200 个链接）里的其他网站链接：批量导入不收时，留在框里并说明，不再随整个框一起被清掉。
+* 旧「其他网站」任务的升格：启动恢复时，链接现在属于内置平台的 'sites' 任务，原地改成那个平台；状态、选项、日志都保留，记一行日志，提示一次。已下载的文件原地不动，显示为「其他网站·<域名>」，不自动搬家；v0.17 到 v0.18 之间几乎不会有这样的数据。
+* subscriptions.json 被占用 = 本次只读：永不出「重新开始」，永不覆盖；每次保存都留 .bak；损坏时另存（不删）并自动从 .bak 恢复，做法同 settings.json。
+* scheduler_state.json 读不出（被占用或损坏）、又没有可用备份时，Instagram 先冷却 30 分钟，提示带 [立即继续]；文件缺失时什么都不做。理由：宁可让 Instagram 多歇半小时，也不在丢了冷却和软封阶梯的情况下马上连着发请求。
+* 「平台」页放在设置的第 8 个标签：TABS 只能往后加，所以是 'platforms': 7。页面只读，没有编辑控件。在 720 px 宽的设置窗口里用 5 列紧凑表，宽到 940 逻辑像素时自动换成完整的 10 列；选中一行，在下方显示完整说明和「去修改」。不联网、不打开 Cookie 文件、不在界面线程导入内核，版本号从包元数据读。
+* 芯片收起按优先级挑，留下的芯片仍按注册表顺序，位置不跳；有问题的平台永远可见。批量管理共用同一个控件，一起受益。
+* 其他网站的任务行：平台列写可注册域名，加「其」标记；不加新列，TABLE_HEADER_VER 保持 1，用户调过的列宽不会被重置。
+* 设置里的平台表：默认只列「我使用的平台」和改过值的平台；「显示全部平台」超过 11 行时允许滚动，表头固定；test_v017_settings_rows 按这个规则窄改。
+* 窗口迁移：去掉「没有 table/header_ver」这个条件（v0.16.0 启动一次就会写它），改为三条：没有 window/migrated_v017、保存的大小是 1180×760 ±10、屏幕至少大 25 %。沿用 window/migrated_v017 这个键，不加新键。
+* 不加任何 settings.json 新键；ui_state.ini 只多 subs/geometry、subs/header、platform/geometry 三个键。
+* 旧 10 个平台的 SEMANTIC_COLORS 改用各自的令牌，由契约做，属于声明差异：同一个平台在所有窗口都是同一个颜色；浅色主题下文字的对比度，5 个低于 4.5:1 的平台里有 4 个反而变好。三个旧窗口的平台格改成「标记 + 正文色名称」，是 G4 的 P1。
+* 新平台引擎写成两个数据驱动的基类，放在契约里：每个新引擎只配置 run_gallery_dl / YtdlRunner，不给内核打补丁，所以 gdl_compat.TABLES 不变，内核更新不会因为新平台被拒。
+* 新测试的规矩：只用 127.0.0.1 上的假服务和手写夹具（照提取器的代码写，不录制）；数请求和事件，不断言墙钟；每个平台的引擎测试模块 < 10 秒。
+* 契约分四块并行：K1 平台描述与枚举、K2 路由、K3 引擎套件、K4 调度 / 存储 / 界面接缝；测试文件也按块分开，互不重叠。契约合并代理负责接线，按 ADDED 窄改其余被新条目打破的旧测试（包括 test_sites_* 里 nicovideo / pinterest / tumblr / twitch 的期望），跑一次全量，写 og\v018_for_groups.txt 和交接文件。
+* 收尾：最后的合并代理最多跑两次全量；改版本号到 0.18.0；写 docs/notes/v0.18-变更笔记.md、README 的简短小节、docs/复查待办.md 的 v0.18 一节和交接文件.md；在 main 上做一次提交，不推送。然后后台运行 ship.ps1 -Version 0.18.0 -Commit <sha>，装到 Programs\OmniGrab-v0.18.0，并建桌面快捷方式「OmniGrab v0.18.0」——这是用户的固定要求，已经记在记忆里。从不启动 exe。
+
+=== DEFERRED ===
+* Reddit、Misskey、Lofter、Imgur、Flickr、DeviantArt、ArtStation 等不做内置平台，继续走「其他网站」。原因：Reddit 用共享 client-id，接近限额时在进程里原地等，而 yt-dlp 的 Reddit 回退要浏览器指纹；Misskey 各实例是否允许匿名访问，本机核实不了。
+* 以下平台不做：Pixiv、Fanbox、Fantia（要登录）；Vimeo、SoundCloud、Kick、Bandcamp、Dailymotion（要 curl_cffi，不能加包）；Facebook（Meta 整族拒绝）；快手、Weverse（两个内核都没有提取器）；TVer、Abema、NHK（电视补看，没有主页和订阅的价值）。
+* 登录表搬进描述符：本轮没有新的可登录平台；等真有可登录的新平台时再搬，并用固定项逐字核对。
+* 平台升格时，把 sites\<域名>\<作者> 合并进新平台的文件夹、把已下载内容改成新平台：v0.17 到 v0.18 之间几乎没有这样的数据，文件原地不动、显示为「其他网站·<域名>」。留到收尾阶段，或以后恢复按轮推进时再做。
+* 旧平台的 NotFoundError 映射修正：要门禁和固定项一起改，放收尾阶段。Instagram 分享短链接改用任务 Cookie 解析：碰 Instagram 路径，放收尾阶段带评审做。
+* Twitch、Tumblr 如果 P1 没落地：开关关掉，链接走「其他网站」，写进已知限制，在收尾阶段决定做不做。
+* 把判定器移出界面进程（可省约 47 MB 内存），以及「批量管理 2.0」里按站点节奏以外的部分：以后再做。
+* 对话框组件层的全面改版（批量、已下载内容、订阅、设置的左侧导航）：本轮只要求新做的和这次要碰到的界面用组件层。
+* tasks.json 被占用的那次运行里新加的任务，在文件可写之后合并回去（LF-11）：很少见，放收尾阶段。
+* BT 只选部分文件时断开节点（LF-14）：动 BT 引擎风险高。浅色主题下旧平台令牌的对比度：用户用深色主题。都放以后。
+* LinkRule 的查询串分组、t.umblr.com 外链的解包、国别域名以外的主机正则：本轮用不上。
+* 登录管理窗口底部加一行说明、登录管理窗口记住大小（CV18-10 / 13 的一部分）：login_dialog 是 Instagram 的登录界面，本轮不碰。
+* 测试框架代理的工作（基线重测、护栏、所有权测试、过夜模拟）和所有门禁、评审、打包检查、浸泡：按用户「先写、复查门禁马克好以后再做」的要求，全部记进 docs/复查待办.md。
+
+=== NEXT_ROUND_PREVIEW ===
+用户 2026-11-12 约 18:00 要求「完成0.18就停，全面审计修复并收尾，多路并行」，这条要求记在记忆 stop-at-v018-then-audit 和交接文件.md 第 0 节里。所以 v0.18 提交、用 ship.ps1 装好并建好桌面快捷方式之后，不再开新一轮实现，而是进入全面审计、修复和收尾：
+- 把 docs/复查待办.md 里 v0.16–v0.18 的待办按维度分给并行的审计代理：独立评审与突变测试、行为对比门禁与固定项、跨组端到端、升级 / 回退、截图门禁、基准、发布前多维审查、完整文档、打包与浸泡、偶发失败。修复单独提交。
+- v0.18 没落地的 P1 整块（Twitch / Tumblr、批量收其他网站链接、批量库恢复、订阅其他网站等），以及 deferred 里标为「收尾」的项，在这一阶段决定做，还是写进已知限制。
+如果以后恢复按轮推进，按路线图下一轮是 v0.19「批量管理 2.0」：批次卡片、速度和预计时间、失败按原因分组并可导出、可调节奏、限流退避阶梯、「以前下过就跳过」、导入质量（CSV 选列、坏行行号），再加上本轮按站点节奏的批量部分。
+
+=== ESTIMATED_HOURS ===
+约 6 小时墙钟：
+- 契约 1.5 小时：K1–K4 并行约 1.25 小时，K1 在前 30 分钟内先交出 platforms.py / models.py；契约合并约 0.25–0.5 小时，含一次全量测试。
+- 四组并行 3 小时：各组的 P0 约 2.5 小时，余下时间做 P1。
+- 最后合并 1 小时：应用 integration_notes、关掉没落地的平台开关、最多两次全量测试、改版本号、写变更笔记 / README 小节 / 复查待办 / 交接文件，然后做一次提交。
+- 发布约 0.25 小时：ship.ps1 在后台跑约 3 分钟，再更新交接文件。
+哪个组的 P0 超时，先砍它的 P1 整块；P0 不拆。
+
+=== CRITIQUE - NOT APPLIED YET: this file is the FIRST draft; every agent applies the fixes below that concern its own part, and a fix wins over the draft text it corrects ===
+* [G1] IN18-05 breaks links that download today. The deliverable refuses every built-in-platform link with kind 'unknown' and no tab at paste time and in x_engine, but several such shapes work in v0.17.0 (a1f8978). Offline probes (og\v018_critic\c1_x_unknown.py, c3_real_unknown.py): x.com/i/user/<id> and twitter.com/intent/user?user_id=<id> classify as X 'unknown', yet gallery-dl takes them as twitter:user, and x_engine.py:330 sends 'anything else' to gallery-dl. Twitter's own data export lists followings in exactly this intent/user form, a natural bulk or paste source. x.com/i/communities/<id> is twitter:community. tiktok.com/share/video|photo/<id> classifies as TikTok 'unknown', but TikTokEngine._normalize (tiktok_engine.py:73) maps it, and test_engine_parsers.py:1409 tests that mapping. The planned test only checks x.com/home against x.com/i/lists/1, and lists/1 is COLLECTION, not unknown, so the regression would pass the test. 'Consistent with bulk import' copies an existing gap: bulk_queue.py:464 already counts every kind-unknown link as invalid.  FIX: Refuse only an explicit per-platform deny-list of pages that cannot be downloaded: the root, home, explore, search, hashtag, notifications, messages, settings, compose and i/bookmarks for X; foryou/discover; accounts/login/passport pages; explore/tags. Use the same predicate in the preview label, in _add_tasks and in x_engine. Keep the gallery-dl fallback for i/user, intent/user and i/communities. Optionally let K2 route TikTok share/video|photo as SINGLE as a declared change (v018-route-fixes) so that bulk import accepts it too. Add a regression test for each shape above, and require that the preview does not call them 「不能下载」.
+* [G1] With ascii_links True, Pinterest's trailing non-ASCII cut can turn a board into a whole profile. In C1 every new platform gets ascii_links True. In the K1 rules (rules_proto PIN_RULES) a board is /<user>/<board>/, and board/section slugs come from the board name, so they can be Japanese for this user. Under rule (d), 'https://www.pinterest.jp/hanako/お気に入り' (no trailing slash) is cut to '/hanako/', which is a PROFILE: the user's every board gets downloaded instead of one.  FIX: Set ascii_links=False for pinterest in C1 (pin.it is ASCII anyway). Add a negative test in test_v018_link_ends.py: a board link with a Japanese slug, with and without the trailing slash, keeps its slug and routes as a COLLECTION.
+* [G1] Bare-host rule (e) has no path requirement. As written, a word whose host is any descriptor's host gains https://. So a sentence such as 「我在 x.com 上看到的」, an e-mail like abc@x.com, or 'douyin.com' inside prose becomes a link. place_links then drops the words and inserts 'https://x.com' on its own line, which the preview marks as unknown. In v0.17 such a paste is Qt's own paste, because the whole-line rule needs the line to be only the link. This degrades the round's top theme (paste).  FIX: Recognise a bare host mid-text only when a non-empty path follows ('/' plus at least one character) and it is not preceded by '@', a word character, '.', '/' or '='. Never extract one inside a span that already belongs to an http(s) link (for example google /url?q=x.com/a). Add negative tests: the CJK sentence, the e-mail, a bare domain alone, a bare host inside another link's query. Add a LinkInput test that such a paste stays Qt's own (text unchanged, no PasteResult).
+* [G1] The user's top theme (a pasted link lands alone on a fresh line) is guarded only by the v0.17 pin and by extract_urls-level tests. The new shapes and the P1 inputs (HTML clipboard, .url/.webloc drops) are never checked at the LinkInput level, where the auto-newline actually happens (place_links via links_per_line, bulk_input.py:226).  FIX: Add tests/test_v018_paste_shapes.py in the style of test_v017_paste.py: real clipboard, Ctrl+V. Cover the glued igsh== pair, a Markdown [link](link), a link glued to CJK text, a bare nicovideo.jp/watch/sm9 and a bare pin.it/abc. P1: setHtml-only mime data, and a .url drop on the viewport and on the window. Assert links alone, one per line, the cursor at the start of a fresh line, exactly one undo step. Route the HTML and .url paths through place_links / paste_at_end.
+* [G1] The big-box split (IN18-03, input half) sits in another group's file and has no size bound. The ≥200-link handoff is mw_input._add_tasks → mw_bulk._bulk_add_text (G3's file), which clears the whole box (input.clear()) once the import is accepted. Keeping the 其他网站 links in the box means changing that flow. Also, the box holds up to 100,000 lines / 32 MB (bulk_input.py:17-18). Running extract_urls plus classify over all of it on the GUI thread at click time would freeze the window for seconds. v0.17's goes_to_bulk deliberately short-circuits above 64 KB.  FIX: G1 does it entirely in mw_input: filter, call _bulk_add_text(rest, force=True), and put the kept links back only when the import was accepted (box cleared). If G3's code has to change, send an integration note instead. Do the split only for texts ≤64 KB. Above that, leave the sites links to the bulk import's invalid count (G3 P1 adds invalid_reasons).
+* [G1] IN18-09 (the clipboard watch takes only links of visible platforms) hides the round's new platforms. New platforms are hidden until used once (C1 / 「我使用的平台」 auto), so the watch would never pick up a niconico or Pinterest link. It also silently narrows v0.17's watch (mw_input._on_clipboard keeps every built-in platform via is_builtin_link) for a user who will not be asked.  FIX: Drop IN18-09. Or filter only when the user picked an explicit my_platforms list (not 'auto'), and always accept the platforms NEW_IN_V018. Add a test: in 'auto' mode, a copied nicovideo.jp link is added.
+* [Contract (K1/K4) + G4] The new descriptor field `eta` has no owner for its consumer. The time-left text of the 信息 column is decided by the literal ETA_PLATFORMS = ("youtube", "bilibili") at gui/task_model.py:54 (G4's file). K1/K4 do not touch task_model, and G4's deliverables do not mention it. So G2's promise (Twitch/niconico 「信息列显示预计剩余时间」) does not happen, and C1's eta=True does nothing.  FIX: In K4 (or K1), make task_model.ETA_PLATFORMS = platforms.keys(eta=True) or the equivalent, the same contents for the old platforms. Add a contract test: the old value is unchanged, and niconico/twitch are included when built in.
+* [Contract (K4) + G3/G4] The site gate text breaks the gate-text contract between two groups. The scheduler writes gate messages starting with COOL_TEXT_PREFIX '平台限流，等待' (scheduler.py:364, stale-clear at :2820). G4's mw_tasks._refresh_waits only replaces messages that start with GATE_PREFIXES (mw_tasks.py:250, 1895). G3's new row text 「其他网站·example.com 限流，等待 N 秒」 starts with neither. G4 would treat it as the row's own text (never replaced by 「tumblr.com 冷却至 14:32」), and the stale-clear would miss it. The two groups also specify different texts for the same row.  FIX: In K4, fix one shared constant, e.g. scheduler.SITE_GATE_PREFIX, or keep the '平台限流，等待 ' prefix: 「平台限流，等待 N 秒（tumblr.com）」. Add it to GATE_PREFIXES in the contract step, and choose one display text: G4's wait_text via site_states. Add a contract test that a site gate message is recognised by mw_tasks._refresh_waits.
+* [G2] Two of the runaway-guard rules give false stops, and the yt-dlp cap is silent. (1) 'Same URL a 3rd time': gallery-dl extractors that wait and then re-request the same URL trip it. tumblr.py _call is `while True: self.request(url) … wait(); continue`, and 9 bundled extractor modules have that wait-then-continue shape, which 其他网站 reaches. (2) '50 requests with no new file or work': if 'new' means new on disk, a full scan over more than about 1,000 already-downloaded but distinct pins/posts (只补新内容 off, or 补齐不完整) stops 不完整 for good. (3) The yt-dlp default playlistend 2,000 silently caps big niconico uploaders.  FIX: Count a repeat only for a 2xx response that yielded no item not seen before in this run. Define progress as a post id or file URL not seen earlier in this run, so skips of distinct existing files count as progress. Raise rule (1) to at least 5. When the default 2,000 cap is hit, end 不完整 with 「列表超过 2,000 条，只下载了最新的 2,000 条」. Tests: wait-then-retry of the same URL passes; 60 pages of distinct existing posts pass; the cap message.
+* [G2] A known v0.17 review item collides with G2's tests. docs/复查待办.md v0.17 says YtdlRunner dry-runs with the bundled yt-dlp 2026.10.26 may report videos as 下载失败 (skip_download runs only MoveFilesAfterDownloadPP). G2's niconico/Twitch verification requires 「试运行不写文件」, so this will surface late at merge.  FIX: G2 owns ytdl_runner: reproduce first with the fake IE, fix it there, and pin it in test_v018_live_refusal or the engine tests. Or explicitly list the dry-run check as excluded.
+* [G2 (tests)] The zero-network guarantee has a hole. local_only() is an in-process socket guard, but AES-128 HLS goes to the FFmpeg subprocess (the plan's own choice), which fetches the m3u8, key and segments itself. Those connections are invisible to the guard and to rewrite_transport.  FIX: In site_server, wrap yt-dlp's FFmpegFD command or downloader call and assert that every URL handed to ffmpeg is http://127.0.0.1; fixtures put HLS URLs on 127.0.0.1 directly.
+* [All groups + final merge] The platform switches will invalidate tests that hard-code the platform count. V018_ON is designed to switch off platforms whose engine did not land, and Twitch/Tumblr P1 is likely to slip. The verification texts hard-code 16 platforms / 12 / 17 chips, and G1's bare-host positives include clips.twitch.tv and staff.tumblr.com. v0.17 had the same trap: test_v017_settings_rows hard-coded 11 rows, and the OG_V017_NO_BLUESKY whole suite never ran (复查待办).  FIX: Add to C10: tests derive counts from the registry and branch or skip on platforms.builtin(key), the same rule as for product code. The final merge runs the v018 test files and the count-sensitive old files with the final V018_ON, plus once with OG_V018_OFF=twitch,tumblr.
+* [C10 (contract merge)] Only the X_RESERVED pin anchor is protected. The pin MUTANTS anchor on exact text in several files this round edits: platforms.py `_p(3, "weibo", "微博", "微",` (K1); scheduler.py `return sorted(queued, key=lambda t: (t.priority, t.order or 0,` and task_state.py `SHARE_MAX = 0.999` (G3); gdl_runner.py `RATE_HINTS = re.compile(r"(?<![\w/])429(?![\w/])|` and ytdl_runner.py `"trim_file_name": 120,` (G2); worker.py `识别为 {PLATFORM_LABELS[route.platform]}` (G1); library.py `return parts[0], parts[1] or stem` (G4 P1). Reformatting any of them breaks test_v016_pins / test_v014_pins.  FIX: List all anchors in og\v018_for_groups.txt with the rule 'keep this line verbatim', and grep for them in the contract merge.
+* [G4] The 平台 page can show the wrong kernel version. Reading it with importlib.metadata gives the bundled version even after an automatic kernel update. What new tasks actually use is recorded in current.json (updater.recorded_dirs / active_versions). updater.bundled_version may import gallery_dl.version as a last resort, which the GUI must not do.  FIX: In core/platform_matrix, read the updated version from updater's current.json record (no import) and fall back to importlib.metadata, then to '?'. Add a test with a fake current.json.
+* [G3] STB-08 puts Instagram on a 30-minute cooldown the first moment scheduler_state.json is 'locked', for example while antivirus is scanning at start-up. v0.17 already waits about 2 s on a locked settings.json. The 暂停队列 state also lives in this file and is lost silently.  FIX: Retry the read in the background (for example 3 times over about 10 s) before applying the conservative cooldown, and replace it if a later read succeeds. Mention in the notice that 暂停队列 from the last run is unknown.
+* [Plan text / decisions] Parts of the plan are stale after v0.17.0. The Bluesky colour decision says 「v0.17 还没发布，改了不影响用户」, but v0.17.0 was committed (a1f8978) and installed with the desktop shortcut 「OmniGrab v0.17.0」 at 19:09. Fallbacks for items that landed in a1f8978 are still listed: the G2 P1 Bluesky engine (BLUESKY_BUILTIN is on), and in G4 P1 the tray single click and menu and the table keys (QShortcut at mw_layout.py:964). The G4 P1 toolbar rename 「状态」→「平台」 is churn with little value and needs pinned-test edits.  FIX: Restate the Bluesky change as a declared visual change of a shipped version. Delete the landed fallbacks. Drop CV18-15 (the rename) or move it to the wrap-up list.
+* [G3] ensure_v018_schema builds a full index bulk_items_site(batch_id, platform, site, status) over every row. On a queue of a million rows that is a long write-locked build at the first v0.18 start, although only 'sites' rows need it.  FIX: Use a partial index (… WHERE site IS NOT NULL), or create it lazily at the first sites import.
+
+File overlaps the critic found (resolve them in the contract step: the shared part lands in the contract, or the file is split):
+* tests/test_worker_watchdog.py is split between G1 (its short-link cases) and G3 (the rest): one file, two groups. Give it to G3. G1 puts new worker cases in its own tests/test_v018_short_links.py, and any narrow edit to the old file goes in as an integration note.
+* gui/task_model.py ETA_PLATFORMS (line 54, G4's file) has to be derived from the new descriptor field `eta`, or G2's Twitch/niconico time-left never shows. No contract part or group owns this edit.
+* gui/mw_bulk.py _bulk_add_text (G3's file) clears the whole input box after an accepted import. G1's P0 「其他网站的链接留在框里」 for ≥200-link pastes has to wrap it from mw_input or send an integration note.
+* core/scheduler.py COOL_TEXT_PREFIX (G3) and gui/mw_tasks.py GATE_PREFIXES (G4) are one shared gate-text contract. G3's new site gate text needs a constant fixed in K4, or the two groups' code disagree about the same row.
+* G4's test_v018_matrix item (5) compares the naming text with G2's engine dry-run paths: a cross-group test in G4's file that depends on G2's engines, which are still being written. Move it to the final merge / e2e list.
+* K1 (test_contracts_v018_platforms) and K4 (test_contracts_v016_gui:75-80) both implement the CIEDE2000 ΔE rule in parallel. Put one helper in a shared tests/tools module owned by K1 and delivered in its first 30 minutes.
+* G3's scheduler heartbeat: mw_selfcheck.py has no timer today. The 1-second _status_timer is in main_window.py:228 → mw_tasks._update_status, and the exit timer list is mw_tray.py:396, all G4's files. G3 should create its own QTimer in _selfcheck_startup, and send an integration note so it is stopped at exit.
+* Not a file overlap but a hidden dependency: G3's P1 「订阅其他网站的用户页」 is dead until G1's P1 subscribable() whitelist lands, and the stub refuses everything. State it so the merge does not report it as done.
+
+High-value items the critic says are missing (the contract merge assigns each to a group, or defers it with why):
+* Rollback should also be checked against v0.16.0 and v0.15.0, not only v0.17.0. The user's daily program is the installed v0.15.0, and desktop shortcuts for v0.16.0 and v0.17.0 sit beside the coming v0.18.0. The likely accident is reopening an older shortcut on data v0.18 wrote: new platform values, site_cooldown, bulk_items.site, 'sites' subscriptions. Add it to review_later, and write in the change notes which older versions are safe to reopen.
+* A short docs/加平台.md. This round's theme is 「加平台变成常规操作」, and other AI tools continue this project. One page: the descriptor fields, the two engine base classes, fixtures and site_server, the V018_ON-style switch, the 加一个平台 checklist test, and the pin anchors. The final merge can write it cheaply.
+* Preview debounce, a v0.17 P1 that slipped and is in no v0.18 group. G1 makes extract_urls and the preview heavier: base64 split, non-ASCII cut, bare hosts, short-link labels, unknown pages. The preview runs on every keystroke over up to 64 KB, and the 复查待办 item says that cost was never timed. A 150 ms single-shot QTimer in mw_input is cheap insurance for typing on a loaded 150 % machine.
+* A minimal bulk-queue damage recovery as P0, since v0.18 is the last implementation round: detect 'malformed' / 'not a database', close the connections, set the db aside together with its -wal/-shm, start an empty queue, show a persistent notice. Today damage only gives a notice (bulk_dispatch.py:105) and the durable bulk queue stops. The source manifest and 重新导入 can stay P1.
+* Unwrap the weibo.cn/sinaurl?u=<external> interstitial in resolve_short, offline and without a request, then apply the cross-platform rule. Today that URL classifies as a Weibo PROFILE named 'sinaurl' (router._weibo, one path segment), so a t.cn link wrapped this way becomes a bogus Weibo task, not the headline 「微博短链接 → Instagram」 case.
+* Handoff procedure for the final merge: append to og\handoff_log.md and run og\workflows\make_handoff.py rather than editing 交接文件.md by hand. Carry the working tree's uncommitted ship.ps1 / 交接文件.md / docs/复查待办.md changes into the v0.18 commit. Then run ship.ps1 for 0.18.0 (desktop shortcut 「OmniGrab v0.18.0」, old ones kept), as the user's rule in memory says.

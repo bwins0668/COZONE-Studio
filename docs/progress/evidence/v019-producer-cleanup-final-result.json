@@ -1,0 +1,25 @@
+{
+  "exit_code": 0,
+  "seconds": 2.1719999999913853,
+  "source_unchanged": true,
+  "dependencies_unchanged": true,
+  "head_unchanged": true,
+  "command": [
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+    "-B",
+    "-X",
+    "utf8",
+    "-m",
+    "pytest",
+    "tests/test_v019_receipt_gui.py::test_receipt_keyboard_tab_and_shift_tab_reach_actions_without_mutating_or_submitting",
+    "tests/test_sub_run_options.py",
+    "tests/test_v019_subscription_review.py",
+    "-q",
+    "-n0",
+    "-p",
+    "no:cacheprovider",
+    "--capture=sys",
+    "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-sub-cleanup-final\\workers",
+    "--og-case-timeout=180"
+  ]
+}

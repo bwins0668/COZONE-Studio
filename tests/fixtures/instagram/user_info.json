@@ -1,0 +1,12 @@
+{
+ "_meta": {
+  "source": "IGClient.user_info('nasa')",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "username": "nasa",
+  "id": "528817151",
+  "is_private": false
+ }
+}

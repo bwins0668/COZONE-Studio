@@ -1,0 +1,23 @@
+{
+  "id": "0114-v023-complete-recovery-checkpoint",
+  "title": "v0.23 完整 refs 恢复断点已保存，进入 v0.24 实测",
+  "at": "2026-11-13T11:11:56.532549+00:00",
+  "status": "v023_delivery_and_complete_checkpoint_verified_v024_next",
+  "summary": "完整 Git bundle 与 checkpoint 已保存并通过实际校验。断点包含交付、独立复核及用户要求的安装和桌面快捷方式记录，接续点为 f95fde5168be8f23d34108221125541c63871104。",
+  "changes": [
+    "恢复目录 C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-delivered-checkpoint-20261113-2011-b。repository.bundle 为 44053378 字节，SHA-256 98edb9a537e143e4cb64149b4ea041a0b3fd07e78b3b58b4e41b03b9e32c73a0。",
+    "checkpoint.json 为 39879 字节，SHA-256 c1c97aad87275d432ac6f16f744b3767e8248606ffc35cdd7de195f35f89b190。本事件记录先前已验证的断点，不把本事件声称包含在该 bundle 内。",
+    "三路外部草案已就绪，先冻结 v0.24 的 matcher/关闭平台真实边界用例，再分派互不冲突的能力声明、UI/内核检查和公开引擎模板集成。"
+  ],
+  "validation": [
+    "实际 v3 checkpoint 工具 SHA 59196708427e17bfc8b51ef7303587cdfb2126914ad790df25717b7a48c5dca8；真实运行正常 exit0。全部 12 个 refs/HEAD 与 bundle 完整对应，含经 Git 工作树管理信息核对的既有审计工作树 HEAD。",
+    "工作树前后干净，当前 674 个验证文件与 17 个依赖同冻结验收，交付七文件前后重新逐项核对。bundle verify 正常、包含完整历史，没有前置依赖。",
+    "独立聚合复核报告已存 evidence/v023-packaging-build-independent.json，原 SHA 9c269563a65f06f97af4fd748b54798c9791b653eebd9759992383055b0bfcde，覆盖 Git blob、归档、双构建、原生组件、冻结与辅助协议原件和预检。",
+    "首次失败仍保存在 v023-delivered-checkpoint-20261113-2007-a。v3 针对 linked-worktree HEAD 补精确枚举与前后复核，9 项隔离 Git 正负向检查通过。未知额外记录继续拒绝。",
+    "用户要求的 v0.23 版本目录和桌面快捷方式已验证，事件 0113 有实际路径。原交付清单的 installed=False 表示先前交付时点，后续安装由单独记录说明。"
+  ],
+  "remaining": [
+    "v0.24 草案仍待真实红例、实现、交叉审计、两主题与缩放、同源全套及双变体发行验收。按 40 项独立任务计划持续推进至 v0.30。",
+    "原 TAIL、带宽舍入、吞吐与资源趋势开放项继续对账。完整目标仍在进行。"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "0035-v019-four-flows-implementation-started",
+  "title": "0.19四流程并发实施启动",
+  "at": "2026-11-12T19:09:48Z",
+  "status": "0.19开发候选，尚未整体验收或发布",
+  "summary": "0.18交付后以源/tag15e686d/v0.18.0及文档f3482e5为明确断点，verified bundle已保存。当前源码候选标识0.19.0；按最新brief四个完整流程实施，旧五流程建议文档不扩大本轮为订阅/开机许可全改版。",
+  "changes": [
+    "G1独占共享纯本地分析DTO、显式意图控制器、mw_input/bulk_input和必要router取消接缝；预览零网络零Cookie，generation防晚到/ABA，旧身份/保护不变。共享SourceRef/InputAnalysis/AdmissionReceipt及三信号合同已发布。",
+    "G3独占结构化source_records、三辅助receipt表、问题分页/导出/精确修正提交、bulk_queue/mw_bulk/bulk_dialog。精确DDL与预算/API已先公开；保留旧records/cursor、主表/JSON/manifest1合同，默认接收paused，显式start才启动。",
+    "G2独占保守词法路径与有界子进程预检、纯内存等待投影、scheduler必要snapshot/recheck/安全withdraw及早期frozen helper入口；root独占主窗/布局/设置/快捷键/共享详情与首次使用，避免多人改共享文件。",
+    "root新增onboarding_state为本地帮助偏好（空=旧配置，pending/done），load_origin为非持久运行属性；损坏默认/只读/备份恢复不冒称新安装，关闭帮助不操作任务/账号。准确格式声明与新流程测试后续补齐。"
+  ],
+  "validation": [
+    "0.18断点bundle Temp/og/v018-delivered-20261113-0403.bundle实际verify okay并含完整history，HEADf3482e50f7839ac0585db4fb26b55122aa14fcda；不改旧程序或账号。",
+    "G1旧低项定向11例在原15e行为7F4P，窄修后11P；这些归旧问题修复，不充当新四流程成果，原.18交付证据不回写。",
+    "G3来源framer首批13P0.52秒，覆盖TXT/CSV五类编码、跨行/坏引号回放/CRLF/超长行与实际raw切片hash；不是整条文件流程完成。",
+    "路径/输入/回执共享合同已沟通；当前只是分组实施早期，尚无.19整体测试/截图/冻结包/交付结论。"
+  ],
+  "remaining": [
+    "完成四个用户流程全链和取消/失败/重启，root接入controller三信号、wait/path DTO、真实结果目录与原子撤销；不能只DAO或标签即宣布完成。",
+    "补main12状态栏边距与新设置失败queued/running路径不漂移的精确证据，保存失败旧保护不重复算新成果。",
+    "定向反证、独立交叉审计/修复、两主题两DPI/窄屏键盘截图，再同源整体与串行/构建适当验收；所有数据临时隔离/loopback，不真实账号、不新包、不push。"
+  ]
+}

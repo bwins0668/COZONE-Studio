@@ -1,0 +1,390 @@
+{
+  "schema": 1,
+  "status": "passed",
+  "scope": "Independent combination acceptance; not a complete release gate",
+  "code_head": "fdb461a46f3a7f7f656025dc6f1f51ec697c1b6b",
+  "evidence_dir": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a",
+  "command": [
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+    "-B",
+    "-X",
+    "utf8",
+    "-m",
+    "pytest",
+    "tests/test_v025_subtitle_budget.py",
+    "tests/test_v025_subtitle_normal_ui.py",
+    "tests/test_v025_youtube_subtitles.py",
+    "-q",
+    "-n0",
+    "-p",
+    "no:cacheprovider",
+    "--capture=sys",
+    "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\workers",
+    "--og-case-timeout=180"
+  ],
+  "runner_result": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-B",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests/test_v025_subtitle_budget.py",
+      "tests/test_v025_subtitle_normal_ui.py",
+      "tests/test_v025_youtube_subtitles.py",
+      "-q",
+      "-n0",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\workers",
+      "--og-case-timeout=180"
+    ],
+    "deadline": 180.0,
+    "pid": 1960,
+    "exit_code": 0,
+    "seconds": 24.639999999984866,
+    "changed_files": [],
+    "dependencies_unchanged": true,
+    "head_unchanged": true
+  },
+  "source_files": 733,
+  "dependencies": 17,
+  "source_unchanged": true,
+  "dependencies_unchanged": true,
+  "head_unchanged": true,
+  "tests": {
+    "collected": 24,
+    "setup_passed": 24,
+    "call_passed": 24,
+    "teardown_passed": 24,
+    "session_exit": 0,
+    "unconfigure": true,
+    "trace_directly_read_empty": true,
+    "nodes": [
+      "tests/test_v025_subtitle_budget.py::test_real_selected_vtt_is_charged_without_redownloading_existing_video[existing-mp4-only-large-vtt]",
+      "tests/test_v025_subtitle_budget.py::test_real_selected_vtt_is_charged_without_redownloading_existing_video[real-control-cancel]",
+      "tests/test_v025_subtitle_normal_ui.py::test_actual_small_window_subtitle_entry_and_normal_lifecycle[1]",
+      "tests/test_v025_subtitle_normal_ui.py::test_actual_small_window_subtitle_entry_and_normal_lifecycle[1.5]",
+      "tests/test_v025_youtube_subtitles.py::test_serialized_explicit_subtitle_choice_survives_without_signed_urls",
+      "tests/test_v025_youtube_subtitles.py::test_real_worker_can_add_two_missing_subtitles_without_downloading_existing_video_again",
+      "tests/test_v025_youtube_subtitles.py::test_default_off_keeps_original_optional_serialization_and_captions_meaning",
+      "tests/test_v025_youtube_subtitles.py::test_catalog_keeps_all_returned_languages_sources_and_non_vtt_but_excludes_chat",
+      "tests/test_v025_youtube_subtitles.py::test_real_metadata_sdk_returns_catalog_only_and_rejects_cancel_before_any_request",
+      "tests/test_v025_youtube_subtitles.py::test_stale_video_intent_and_playlist_are_refused_before_extraction",
+      "tests/test_v025_youtube_subtitles.py::test_requested_language_missing_is_explicit_error_not_complete_success",
+      "tests/test_v025_youtube_subtitles.py::test_youtube_never_reads_owned_cookie_file_even_for_subtitle_backfill",
+      "tests/test_v025_youtube_subtitles.py::test_actual_control_cancels_real_subtitle_transfer_and_never_requests_second_language",
+      "tests/test_v025_youtube_subtitles.py::test_bad_vtt_body_is_not_finalized_and_requested_missing_vtt_does_not_silently_convert",
+      "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[manual-fr-only]",
+      "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[explicit-none]",
+      "tests/test_v025_youtube_subtitles.py::test_retry_reextracts_fresh_signed_subtitle_url_and_keeps_existing_video",
+      "tests/test_v025_youtube_subtitles.py::test_manual_and_automatic_same_language_save_distinct_content_and_skip_existing_sidecars",
+      "tests/test_v025_youtube_subtitles.py::test_subtitle_429_stops_next_language_and_keeps_structured_rate_limit",
+      "tests/test_v025_youtube_subtitles.py::test_youtube_does_not_extract_browser_cookies_from_original_task",
+      "tests/test_v025_youtube_subtitles.py::test_invalid_vtt_header_cannot_be_reported_as_complete_subtitles[invalid-header-token]",
+      "tests/test_v025_youtube_subtitles.py::test_invalid_vtt_header_cannot_be_reported_as_complete_subtitles[partial-utf8-bom]",
+      "tests/test_v025_youtube_subtitles.py::test_valid_vtt_header_variants_preserve_original_bytes[complete-utf8-bom-crlf]",
+      "tests/test_v025_youtube_subtitles.py::test_valid_vtt_header_variants_preserve_original_bytes[valid-header-title]"
+    ]
+  },
+  "wallet_receipts": [
+    {
+      "seconds": 4.0,
+      "charged_bytes": 131072,
+      "body_bytes": 131072,
+      "wallets": 1,
+      "requests": [
+        [
+          "GET",
+          "budget-vtt",
+          0,
+          131071,
+          206,
+          "",
+          "0"
+        ]
+      ],
+      "cancel": false,
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\bandwidth\\51448\\subtitle-budget-False.json",
+      "sha256": "87265b5db8262a4204eecd313d313dbeac4881e2583bb7733485c56c474ddf72"
+    },
+    {
+      "seconds": 0.03200000000651926,
+      "charged_bytes": 512,
+      "body_bytes": 131072,
+      "wallets": 1,
+      "requests": [
+        [
+          "GET",
+          "budget-vtt",
+          0,
+          131071,
+          206,
+          "",
+          "0"
+        ]
+      ],
+      "cancel": true,
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\bandwidth\\51448\\subtitle-budget-True.json",
+      "sha256": "fd0e5b31f17e153981c35136f6781964b04d50e407195ea60916a2c0bcaf4204"
+    }
+  ],
+  "original_child_handles": [
+    {
+      "scale": "1",
+      "start": {
+        "pid": 38644,
+        "original_handle": 1400,
+        "handle_closed": false,
+        "args": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-bandwidth-subtitles-9a48593\\tests\\gui_scripts\\v025_subtitles_lifecycle.py",
+          "--home",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_8hmai_ij\\home",
+          "--out",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1",
+          "--scale",
+          "1"
+        ]
+      },
+      "finish": {
+        "pid": 38644,
+        "original_handle": 1400,
+        "exit_code": 0,
+        "cleanup_killed": false,
+        "reaped": true,
+        "original_handle_closed": true
+      }
+    },
+    {
+      "scale": "1.5",
+      "start": {
+        "pid": 66252,
+        "original_handle": 1316,
+        "handle_closed": false,
+        "args": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-bandwidth-subtitles-9a48593\\tests\\gui_scripts\\v025_subtitles_lifecycle.py",
+          "--home",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_y_lu6zyh\\home",
+          "--out",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1.5",
+          "--scale",
+          "1.5"
+        ]
+      },
+      "finish": {
+        "pid": 66252,
+        "original_handle": 1316,
+        "exit_code": 0,
+        "cleanup_killed": false,
+        "reaped": true,
+        "original_handle_closed": true
+      }
+    }
+  ],
+  "children": [
+    {
+      "scale": "1",
+      "report": {
+        "ok": true,
+        "cleanup": true,
+        "forbidden": [],
+        "states": [
+          "actual-entry-explicit-read-all-languages-apply-and-owner-reset",
+          "cancel-real-FnWorker-late-result-rejected",
+          "owner-change-real-FnWorker-late-result-rejected",
+          "close-delete-real-FnWorker-late-result-rejected"
+        ],
+        "home_guard": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_8hmai_ij\\home",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_8hmai_ij\\home\\OmniGrab",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_8hmai_ij\\home\\AppData\\Roaming\\python",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_8hmai_ij\\home\\AppData\\Local\\python",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_8hmai_ij\\home\\AppData\\Local\\python\\cache"
+        ],
+        "entry": {
+          "window": [
+            720,
+            480
+          ],
+          "host": [
+            720,
+            413
+          ],
+          "flyout": [
+            420,
+            351
+          ],
+          "button": [
+            314,
+            321,
+            146,
+            28
+          ],
+          "visible": true,
+          "clickable": true,
+          "dpr": 1.0
+        },
+        "orphans": 0,
+        "app_exec_return": 0
+      },
+      "report_sha256": "771cdd18061460cea145112c1d18599a77701538bb13176a2bf208b3f918db37",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "scale": "1.5",
+      "report": {
+        "ok": true,
+        "cleanup": true,
+        "forbidden": [],
+        "states": [
+          "actual-entry-explicit-read-all-languages-apply-and-owner-reset",
+          "cancel-real-FnWorker-late-result-rejected",
+          "owner-change-real-FnWorker-late-result-rejected",
+          "close-delete-real-FnWorker-late-result-rejected"
+        ],
+        "home_guard": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_y_lu6zyh\\home",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_y_lu6zyh\\home\\OmniGrab",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_y_lu6zyh\\home\\AppData\\Roaming\\python",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_y_lu6zyh\\home\\AppData\\Local\\python",
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_y_lu6zyh\\home\\AppData\\Local\\python\\cache"
+        ],
+        "entry": {
+          "window": [
+            720,
+            480
+          ],
+          "host": [
+            720,
+            413
+          ],
+          "flyout": [
+            420,
+            351
+          ],
+          "button": [
+            314,
+            321,
+            146,
+            28
+          ],
+          "visible": true,
+          "clickable": true,
+          "dpr": 1.5
+        },
+        "orphans": 0,
+        "app_exec_return": 0
+      },
+      "report_sha256": "104ccc607d458f5421663fdbc5284a1a5dcff4a37901bbc26cab9e2004d29050",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "images": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1\\entry-720x480.png",
+      "sha256": "6da113993586a4d590e41e5314cd70ed1067ada4678f167edd19ced3662ec1b5",
+      "physical_dimensions": [
+        720,
+        480
+      ],
+      "dpr": 1.0,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1\\all-languages.png",
+      "sha256": "edb81856a0966613e26d7f8f3f641027a872b446c32a698ae23dbc22e9bb5e48",
+      "physical_dimensions": [
+        740,
+        540
+      ],
+      "dpr": 1.0,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1.5\\entry-720x480.png",
+      "sha256": "d28c656b0fd03dd473beddc0ed2db94960103283e39f1aa0bf002c6f00d59412",
+      "physical_dimensions": [
+        1080,
+        720
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1.5\\all-languages.png",
+      "sha256": "a52c5fe88c29e45707169f18c09544fb05fc6990979aed1f259328fc3449450e",
+      "physical_dimensions": [
+        1110,
+        810
+      ],
+      "dpr": 1.5,
+      "actually_viewed": true
+    }
+  ],
+  "raw_files": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\result.json",
+      "sha256": "2c29ac27bc6f2858b5068ef1f73b7cab7007244aa61ff3a9c7340379556d77da",
+      "bytes": 681
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\source-before.json",
+      "sha256": "54df27f2232f71f3fff06bdddca2c040be7ff3f17616b2ca8d256eb3a0217dcb",
+      "bytes": 79988
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\source-after.json",
+      "sha256": "952e1191e9e6757fd25b64ea8344458ff3c3e55a5a28fdfaf60df26b75b0b02d",
+      "bytes": 79988
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\pytest.log",
+      "sha256": "f024bfe4af7e28ccbb82bee55e12ece8bb6ce26a899abe15c9584a3bd5988af9",
+      "bytes": 102
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\workers\\master-51448.jsonl",
+      "sha256": "9fbbbd7d1e2cfc0bff0e2b2cec7cad94294b17fe36d6375c3709c08430f1adff",
+      "bytes": 33873
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\workers\\master-51448.trace.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    }
+  ],
+  "visual_scope": {
+    "actual_entry_window": [
+      720,
+      480
+    ],
+    "dprs": [
+      1,
+      1.5
+    ],
+    "themes": [
+      "light"
+    ],
+    "subtitle_button_wholly_visible_and_clicked": true,
+    "product_flyout_changed": false,
+    "all_images_viewed": true
+  },
+  "limitations": [
+    "Offscreen Qt child only; native desktop and other themes not covered by this acceptance.",
+    "Metadata language listing uses isolated simulated catalog through the real FnWorker, not a real online platform.",
+    "Actual subtitle media transfer uses a real loopback server and MediaDownloader; no platform accounts or real platform traffic.",
+    "This 24-node run does not replace original separate 302-pass budget acceptance, 258-pass subtitle-author regression, or final combined full gates."
+  ]
+}

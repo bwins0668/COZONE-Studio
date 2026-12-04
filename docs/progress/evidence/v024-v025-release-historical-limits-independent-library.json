@@ -1,0 +1,169 @@
+{
+  "schema": 1,
+  "status": "independent_fresh_release_historical_limits_delta_and_namespaces_verified_not_release_execution",
+  "at_utc": "2026-11-13T16:01:00.226451+00:00",
+  "preparation": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-release-historical-limits.static-preparation.json",
+    "bytes": 4425,
+    "sha256": "574494f7e31d14619dbc20e6611c7873267c6837c7550a35e271b61a8a6c955f"
+  },
+  "tools": [
+    {
+      "old": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-prepare-release-helper-v5.py",
+        "bytes": 60819,
+        "sha256": "b3f324fe0fad78d35cc06fcbbec0d1fc48190f5b90d8f698f853d384fc89d224"
+      },
+      "new": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-prepare-release-helper-v6.py",
+        "bytes": 62030,
+        "sha256": "1541e64c492d66c4e7c9ea24601210f14973191253ed9cb208e2841bbf128053"
+      },
+      "role": "generator",
+      "only_added_history_constant_and_statement_count": 2,
+      "removing_just_allowed_delta_restores_entire_old_AST": true,
+      "definition_namespace_materialized_no_main_or_renderer": true
+    },
+    {
+      "old": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-delivered-audit-v4.py",
+        "bytes": 32253,
+        "sha256": "b96690a90ba45d2355ae47c917bbeeed678fde8640f2093abba211c2a86490fe"
+      },
+      "new": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-delivered-audit-v6.py",
+        "bytes": 33418,
+        "sha256": "2e62d1dedda4b7ae33ae973f0bd5544411fdea8d370f2502a9d67d6cfc900b16"
+      },
+      "role": "auditor",
+      "only_added_history_constant_and_statement_count": 1,
+      "removing_just_allowed_delta_restores_entire_old_AST": true,
+      "definition_namespace_materialized_no_main_or_renderer": true
+    },
+    {
+      "old": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-prepare-release-helper.py",
+        "bytes": 59321,
+        "sha256": "a36057a5ec6786430e58064ed76b82d1163132181a98c2a778418f204128ab41"
+      },
+      "new": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-prepare-release-helper-v2.py",
+        "bytes": 60532,
+        "sha256": "bec1d50282c4c4355c39a06f4cfea417e1b6e5c333a460dd762cf525eeac7dd3"
+      },
+      "role": "generator",
+      "only_added_history_constant_and_statement_count": 2,
+      "removing_just_allowed_delta_restores_entire_old_AST": true,
+      "definition_namespace_materialized_no_main_or_renderer": true
+    },
+    {
+      "old": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-delivered-audit.py",
+        "bytes": 47261,
+        "sha256": "5a0317d1aaa629096a9d08c2171a9d20744cf490dab3429eb796b9ab57e3539c"
+      },
+      "new": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-delivered-audit-v2.py",
+        "bytes": 48426,
+        "sha256": "df1c503654df2b217f5f0907df158d6a1ae39200005bd22cb9a1d67badad91f7"
+      },
+      "role": "auditor",
+      "only_added_history_constant_and_statement_count": 1,
+      "removing_just_allowed_delta_restores_entire_old_AST": true,
+      "definition_namespace_materialized_no_main_or_renderer": true
+    }
+  ],
+  "required_historical_limits_exact_in_all4": [
+    "The ca1562d3f629009c298a6d272659932d83149ed5 source timing-final4 phase ended with 1 failed, 609 passed and 5 skipped: after X paused, T7's Y remained in metadata through its 120-second completion wait. Later bounded diagnostics were 1 passed for the singleton and 3 passed for the original BT module; neither explains or overwrites that failed phase. Any later complete timing phase retains separate evidence.",
+    "Normal compiled application startup/quit and the original frozen17 (16 passed, 1 network skip), helper80 and local-kernel4 gates retain their separate recorded scopes. The compiled support-summary reader and native Settings support-details/local-check interaction were not completed as UI validation; the supplementary attempt was stopped by physical Esc. Bundled resource bytes and helper calls do not establish those unverified reader/UI flows."
+  ],
+  "literal_notes_roundtrip_AST_safe": true,
+  "auditor_guard_negatives": [
+    {
+      "tool": "v024-delivered-audit-v6.py",
+      "document": "manifest",
+      "case": "missing_one",
+      "rejected": true
+    },
+    {
+      "tool": "v024-delivered-audit-v6.py",
+      "document": "manifest",
+      "case": "empty",
+      "rejected": true
+    },
+    {
+      "tool": "v024-delivered-audit-v6.py",
+      "document": "manifest",
+      "case": "wrong_type",
+      "rejected": true
+    },
+    {
+      "tool": "v024-delivered-audit-v6.py",
+      "document": "receipt",
+      "case": "missing_one",
+      "rejected": true
+    },
+    {
+      "tool": "v024-delivered-audit-v6.py",
+      "document": "receipt",
+      "case": "empty",
+      "rejected": true
+    },
+    {
+      "tool": "v024-delivered-audit-v6.py",
+      "document": "receipt",
+      "case": "wrong_type",
+      "rejected": true
+    },
+    {
+      "tool": "v025-delivered-audit-v2.py",
+      "document": "manifest",
+      "case": "missing_one",
+      "rejected": true
+    },
+    {
+      "tool": "v025-delivered-audit-v2.py",
+      "document": "manifest",
+      "case": "empty",
+      "rejected": true
+    },
+    {
+      "tool": "v025-delivered-audit-v2.py",
+      "document": "manifest",
+      "case": "wrong_type",
+      "rejected": true
+    },
+    {
+      "tool": "v025-delivered-audit-v2.py",
+      "document": "receipt",
+      "case": "missing_one",
+      "rejected": true
+    },
+    {
+      "tool": "v025-delivered-audit-v2.py",
+      "document": "receipt",
+      "case": "empty",
+      "rejected": true
+    },
+    {
+      "tool": "v025-delivered-audit-v2.py",
+      "document": "receipt",
+      "case": "wrong_type",
+      "rejected": true
+    }
+  ],
+  "guard_count": 12,
+  "prior025_review": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-release-tools-independent-library.json",
+    "bytes": 10259,
+    "sha256": "4400f0a0cf85476cdd78db91544e350633153fc95f70655b18890fe53bfbe0ba"
+  },
+  "source_tail_kernel17_80_4_ZIP7_tag_O_STOP_guards_preserved_by_entire_AST_restoration": true,
+  "only_generator_change_is_literal_history_list_insertion": "No new runtime globals added to generated prelude. Historical notes become repr-escaped literal list items during a future real renderer call. REQUIRED_HISTORICAL_RELEASE_LIMITS is bound at each generator/auditor module scope.",
+  "scope": [
+    "No main/render_checker/construction/fullfuturechecker executed or written. Only definitions and isolated literal/require statements materialized.",
+    "No old or future complete.25 input fabricated and no actual release verification/tag/deliver implied.",
+    "No product/Qt/pytest/CUA/desktop/source/ref modification. Old4tools preserved.",
+    "New v024 v6 should supersede oldv5 for actual release so T4 unknown cause and unverified compiled support reader/UI limits remain visible."
+  ]
+}

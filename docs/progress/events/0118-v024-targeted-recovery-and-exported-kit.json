@@ -1,0 +1,29 @@
+{
+  "id": "0118-v024-targeted-recovery-and-exported-kit",
+  "title": "v0.24 主动绑定正常收尾、完整定向及导出模板通过，进入完整发行验收",
+  "at": "2026-11-13T12:12:31.294448+00:00",
+  "status": "v024_targeted_and_exported_kit_verified_full_gates_pending",
+  "summary": "已定位并修复主动 Qt 绑定的原生收尾崩溃，完成 582P/4 精确冻结跳过的同源定向回归、八张真实截图逐张审查及独立原件复核。导出的公开引擎模板在全新目录从真实 CLI 入口完成 19P。完整 F/T、编译产物和发行尚待执行。",
+  "changes": [
+    "相同实际两阶段 helper 的主动 QObject 绑定对照为 1F1P，绑定子进程真实 exit3、无绑定 exit0。绑定改为显式关闭和断开信号的普通 Python 对象，保留请求身份、代际及迟到结果保护。",
+    "修复 Tab 键被表格单元格导航截留的实际产品问题。首次视觉检查还暴露 10 秒内实际两阶段未完成；缓存可信根路径解析，仍保留快照、检查前和检查后三轮文件哈希与每个目标边界校验，期限仍为原 10 秒。",
+    "窗口标题明确区分未核实的离线证据与实际本地检查；列表中文标签改善短窗口阅读。复制和原始证据仍保留原身份、原值与具体来源。",
+    "菜单测试原 monkeypatch 未拦截 Qt 原生 exec，真实触发菜单循环及 Windows access violation。仅按仓库原有方式改为模块内 QMenu 子类，原行为断言保留，四个 UI 用例随后正常通过。",
+    "导出模板首次真实检查实际 19P，却被 launcher PID 与 Windows venv pytest master PID 必须相同的错误要求拒绝。修正为记录两者、校验真实 master 生命周期及流文件名；全部原节点、阶段、哈希、trace 和依赖要求保留。重新导出至新 ZIP、新目录后真实 CLI 检查 19P，4.36 秒。",
+    "v0.23 的完整 Git bundle、恢复清单和七文件交付复制到桌面 OmniGrab 开发断点/v0.23.0，九个原件逐项重哈希。既有便携测试包和最新版快捷方式保留。每版完成同步便携包、校验说明和快捷方式已写入全局 AGENTS.md。"
+  ],
+  "validation": [
+    "active-qt-lifecycle-b 1F1P；binding-lifecycle-check-a 12 个 call 通过后在测试菜单的原生 exec 崩溃；disabled-task-ui-check-b 4P。原失败保留，不把提前终止当完整通过。",
+    "integrated-regression-b 577P4F4skip，四个失败全是原 Tab 路径；keyboard-a 与 wire-b 各 1F，真实超时及原 stdout/stderr 已记录。路径修复后 paths-c 1P，four-d 4P。",
+    "integrated-final-c 在冻结 081f70d 上 582P、4 个新增编译包专用 setup skip、1 个既有 urllib3 弃用警告，85.30 秒；707 文件与 17 锁定依赖、HEAD 前后稳定。原六个红例函数 AST 和 46 个断言完整保留。",
+    "独立报告 4b3cdedd 核对 181 原件、586 节点逐阶段顺序及正常 master 收尾。四个视觉 child 正常 Qt exit0；16 个原 helper 句柄为 8 个正常阶段和 8 个已取消快照，无孤儿。四次实际 yt-dlp 版本 2026.10.26，本地 API 通过；两阶段耗时 6.08–6.44 秒。",
+    "八张 PNG 覆盖深浅主题、100%/150% 和 420/720×480，主代理全部逐张查看，独立复核逐 chunk CRC、真实像素及按键/滚动/按钮回执。此为 offscreen 证据，不扩大为原生桌面或读屏器验收。",
+    "导出包 b SHA256 ecb8da8fa2f89c34b0d44a0f5e06dd6251d509e50e9c15f0c69e05cfd58a5c22；clean-b 报告 SHA256 4ab45666cd76f05dd054e0534315e04dd5ae31ba1c634654e159304fa9c1249d，明确 whole_application_verified=false。",
+    "最终定向证据绑定 081f70d；之后 eca4802 只改变 public_engine_kit.py 检查器。后续完整门禁将重新冻结当前全部 707 文件，不将旧通过外推为当前完整通过。"
+  ],
+  "remaining": [
+    "从当前冻结候选实际收集 additions/all/F/T，独立重核与 7268 个 v0.23 原节点精确互补；运行完整 F10/Tn0，保留原 63 skip、两项严格 TAIL，新增四项编译专用 source skip。",
+    "归档清洁源码、full/lite 构建、原 17 编译检查和 80 helper 以及新增四项真实编译内核检查；独立核验 ZIP 后建立本地标签、七文件交付、桌面版本快捷方式、便携测试 ZIP 和完整恢复断点。",
+    "v0.25 TAIL 与低速限流债务已有外部红例及最小补丁草案；完成本版交付后继续。历史小数带宽、吞吐与原始 RSS 趋势开放项未被本轮代替或宣称修复。"
+  ]
+}

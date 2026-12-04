@@ -1,0 +1,26 @@
+{
+  "id": "0040-v019-complete-serial-diagnosis",
+  "title": "0.19完整串行回归发现旧流程接缝，保留失败并分工修复",
+  "at": "2026-11-12T21:09:03.615888+00:00",
+  "status": "completed_failed_pending_fixes",
+  "summary": "候选3e16934完整205项串行测试正常退出1：193 passed、11 failed、1 skipped，635.296秒。并非发布通过。591验证文件、17依赖、HEAD前后一致；205项setup/teardown各一次，call事件与报告对账，session_finish/unconfigure完整，trace为空。原150/220ms防抖与38项像素全部通过。功能D尚未启动。",
+  "changes": [
+    "冻结期间三组仅只读诊断；串行结束并保存source-after后按owner解除定点修复。",
+    "G1负责恢复全部候选已消费时清空分享文案、纯已排队重复的旧notice，mixed问题原文继续保留；先做轻量反例红绿。",
+    "G3负责v016 bulk/upgrade测试助手：真实接收回执、精确数量、默认paused、实际点击继续、真实ready；保原限流/恢复/用户暂停断言。",
+    "root负责v014降级断言仅以严格legacy_document(expected=空字符串)移除已声明帮助偏好，原17个bt/yt丢失及旧键断言保留；G3同样迁移v016具体位置。",
+    "G2只审查/修复Temp验收脚本：明确skip/xfail节点、call事件、worker/PID，冻结helper失败证据和本地卷拒绝原因。"
+  ],
+  "validation": [
+    "完整原始证据：Temp/og/v019-timing-final-a；派生摘要docs/progress/evidence/v019-timing-a-diagnostic.json，未覆盖A/B/C功能失败。",
+    "BT t1/t2实际任务/须知/身份通过，失败分别是分享空壳文字残留和缺纯重复提示，属产品行为回归。",
+    "bulk M1即时清框断言、M2/M3等待启动、M4暂停按钮失败；真实默认paused与旧助手未表达继续意图吻合，修订需真实操作证明，不能仅延迟清框。",
+    "v016升级U2导入后paused导致原30秒失败，后两个U3为同一先前阶段失败级联；U1和v014 U2精确key集合未计已声明onboarding_state。",
+    "190余项通过不替代完整门禁；本轮结果明确标记failed，后续必须重新冻结完整serial与functional。"
+  ],
+  "remaining": [
+    "完成上述反证、修复、定向端到端和独立审查。",
+    "重新精确收集所有节点并执行同源完整串行与功能门禁，再做clean archive/full+lite/frozen helper。",
+    "0.19仍未发布；0.20仅规划，最终目标0.30保持active。"
+  ]
+}

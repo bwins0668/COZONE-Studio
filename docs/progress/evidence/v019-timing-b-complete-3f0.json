@@ -1,0 +1,57 @@
+{
+  "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-b",
+  "selected": 205,
+  "raw_summary": "204 passed, 1 skipped, 6481 deselected, 4 warnings in 566.22s (0:09:26)",
+  "raw_counts": {
+    "passed": 204,
+    "skipped": 1,
+    "deselected": 6481,
+    "warning": 4
+  },
+  "expected_deselected": 6481,
+  "status": "complete_serial_passed_for_3f0_not_release_or_future_source",
+  "setup_skip_ids": [
+    "tests/test_youtube_speed.py::test_throughput_on_an_emulated_1_gbps_line"
+  ],
+  "call_skip_ids": [],
+  "known_xfailed_ids": [],
+  "seconds": 566.6720000000059,
+  "exit_code": 0,
+  "processes": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-b\\workers\\master-65680.jsonl",
+      "sha256": "07a6e537d0dcb410700b9f459ba1578195a0fc5c13dbe95ca0e4ec86801cfe6c",
+      "pid": 65680,
+      "worker": "master",
+      "trace_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-b\\workers\\master-65680.trace.log",
+      "trace_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "trace_bytes": 0,
+      "reports": 614,
+      "session_exitstatus": 0,
+      "unconfigured": true
+    }
+  ],
+  "source_files": 595,
+  "dependencies": 17,
+  "head": "3f0f9d23a3cbae52a5accd732e476e077ad8083b",
+  "map_sha256": "b0e62250f7111fc5c553c59dbfeea925f28debd9b3edae1b11bc0097b23db241",
+  "raw_files": {
+    "result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-b\\result.json",
+      "sha256": "4b9faf262b7a63d3cb852c9c79ba10a9e20a840073d3551e5e34e83d9d10c22f"
+    },
+    "source-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-b\\source-before.json",
+      "sha256": "09adbe717b9baefb2af25eba6337da1a9d0db5f30dff91663d24093fe4822629"
+    },
+    "source-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-b\\source-after.json",
+      "sha256": "fa51015de40258c273403012ca08859aeb55020879e529aad5afd77fb8578c5e"
+    },
+    "pytest.log": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-timing-final-b\\pytest.log",
+      "sha256": "afc150d8be306c191e503f1607a103743ef08ccd1865c0a58ca27ed48bd9f6d0"
+    }
+  },
+  "pending_issue": "Independent static review found windowed stdin BufferedReader vs helper .buffer mismatch; formal reproduction and minimal fix still required, then full frozen gates on final source."
+}

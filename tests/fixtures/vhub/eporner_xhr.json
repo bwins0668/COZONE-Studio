@@ -1,0 +1,103 @@
+{
+  "vid": "MLzSE1mYmkS",
+  "videoFID": 18927046,
+  "duration": 770,
+  "watchId": "DSN6WgdbX9XUiLsK6NaPTtcK2kw74w8B",
+  "available" : true,
+  "fallback" : false,
+  "code": 0,
+  "message" : "",
+  "sources": {
+    "mp4": {
+
+      "1080p HD": {
+      "labelShort": "1080p",
+      "src": "https://vid-s3-c50-ca-cdn.eporner.com/v3/SjX1ccuA81YwnDdqg3452Q/1796137400_126.227.222.86_1158/18927046-1080p.mp4",
+        "type": "video/mp4",
+        "default": false
+      },
+      "720p HD": {
+      "labelShort": "720p",
+      "src": "https://vid-s3-c50-ca-cdn.eporner.com/v3/SjX1ccuA81YwnDdqg3452Q/1796137400_126.227.222.86_1158/18927046-720p.mp4",
+        "type": "video/mp4",
+        "default": true
+      },
+      "480p": {
+      "labelShort": "480p",
+      "src": "https://vid-s3-c50-ca-cdn.eporner.com/v3/SjX1ccuA81YwnDdqg3452Q/1796137400_126.227.222.86_1158/18927046-480p.mp4",
+        "type": "video/mp4",
+        "default": false
+      },
+      "360p": {
+      "labelShort": "360p",
+      "src": "https://vid-s3-c50-ca-cdn.eporner.com/v3/SjX1ccuA81YwnDdqg3452Q/1796137400_126.227.222.86_1158/18927046-360p.mp4",
+        "type": "video/mp4",
+        "default": false
+      },
+      "240p": {
+      "labelShort": "240p",
+      "src": "https://vid-s3-c50-ca-cdn.eporner.com/v3/SjX1ccuA81YwnDdqg3452Q/1796137400_126.227.222.86_1158/18927046-240p.mp4",
+        "type": "video/mp4",
+        "default": false
+      }    }
+            ,"hls": {
+      "auto": {
+        "src": "https://dash-s3-c50-ca-cdn.eporner.com/hls/v3/18927046-,240p,360p,480p,720p,1080p,.mp4.urlset/master.m3u8?hash=Augwtnw2-Yv5F9oV9Z6bow&expires=1796216600&ip=0.0.0.0",
+                "type": "application/x-mpegURL",
+        "default": false
+      }
+    }
+          },
+  "backupServers": [null],
+  "backupServersHls": [null],
+  "volPrefixes": [],
+  "volPrefixesHls": [],
+    "lastSpeed": 1200000,
+    "vtt": "https://static-sg-cdn.eporner.com/thumbs/static4/1/18/189/18927046/tiles.vtt",
+  "activeLimits": 0,
+  "dashReport": "minimal",   "hlsReport": "minimal",   "heatmap": {
+    "collect": true,
+    "show": true,
+    "bucketCount": 200,
+    "url": "/xhr/video-heatmap/18927046/",
+    "token": "1796130200.3a012c467b6574d89b3d14f26060354b66bc388fa2a77ef0eb344f51a7ab73b8",
+    "fetchDelay": 0,
+    "sampleInterval": 1000
+  },
+  "volume": 1,
+  "inplayer": {
+    "desktop": {
+        "active": true,
+        "src": "/dot/inplayer.php",
+        "width": 300,
+        "height": 250
+    },
+        "mobile": {
+        "active": false,
+        "src": "/dot/inplayer.php?mobile=1",
+        "width": 300,
+        "height": 100
+    }
+  },
+  "inplayerLink": {
+    "active": true,
+    "endpointURL": "/dot/dot.php?v=2"
+  },
+  "vast": {
+    "active": true,
+    "tag": "https:\/\/www.eporner.com\/xhr\/vast\/?rev=13616406.18927046.1796130200.fb45df1704",
+    "timeout": 5000,
+    "maxSkipOffset": 10,
+    "postroll": {
+      "active": true,
+      "tag": "https:\/\/www.eporner.com\/xhr\/vast\/?roll=postroll\u0026rev=13616406.18927046.1796130200.fb45df1704",
+      "timeout": 5000,
+      "maxSkipOffset": 10
+    }
+  },
+  "netblock": null,
+  "speedtest": {
+    "speed": 0,
+    "avgspeed": 0    }
+
+}

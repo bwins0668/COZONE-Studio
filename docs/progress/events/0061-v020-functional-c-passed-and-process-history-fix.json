@@ -1,0 +1,24 @@
+{
+  "id": "0061-v020-functional-c-passed-and-process-history-fix",
+  "title": "0.20功能C完整通过，真实历史子进程保留反例修复后重新冻结",
+  "at": "2026-11-13T02:44:21.579832+00:00",
+  "status": "v020_functional_c_passed_lifetime_fix_targeted_passed_refreeze_pending",
+  "summary": "功能C完整6438P/62skip/6既有xfail/21warnings，335.15秒（外层335.594秒）。独立严格阶段审计确认6506节点完整、旧skip/xfail集合一致、614文件/17依赖/HEAD稳定和11进程正常收尾；仍非0.20发行完成。随后的资源审计用8个真实临时进程复现历史记录持有Popen/管道，新增1F反例后修复，相关65P、全部新增120P。",
+  "changes": [
+    "新增控制记录每个attempt均创建，普通下载完成后仍持有record.proc，抵消旧_finish清空st.proc的资源释放。真实子进程通过生产spawn/feed/iter_events/wait写入8个临时文件并全部DONE，保留8行历史后Popen弱引用仍活，构成实际反例。",
+    "仅在输出读取/收尾finished且实际观察exited后释放record.proc，保留退出码/停止确认/强杀/最终状态事实。stop helper先退出但done尚未被读取时继续持有，避免吞掉最后确认；结束早于确认时由helper/observe路径释放。",
+    "poll_control将真正未spawn与已释放的已退出进程分开；不增加GUI poll或I/O。异常_finish清理后补实际退出观察，未确认退出仍保留并阻止误报settled。",
+    "新测试处于既有真实进程串行模块，收集前已明确新增分组120=110功能+10串行，旧119节点及原阶段保持。没有改变旧断言、超时、known xfail或阶段。"
+  ],
+  "validation": [
+    "evidence/v020-functional-c-complete.json保存严格C阶段核验；此前A完整失败、B不完整失败及trace原样保留，不混合结果。",
+    "process-lifetime-red-01 1F/0.80秒；green-01 65P/20.24秒（外层20.703秒），包含原37控制/进度、2真实边界、3下载E2E和旧收尾/取消。",
+    "refreeze-targeted-04 120P/18.15秒（外层18.562秒）；8个DPR1 PNG与先前实际查看图逐字节SHA一致，当前修复未改UI。",
+    "evidence/v020-process-history-lifetime.json逐节点核验三阶段、正常退出、空trace、原始SHA与前后源/依赖/HEAD稳定；Ruff及git diff --check通过。"
+  ],
+  "remaining": [
+    "提交当前代码及完整证据后重新独立collect all/F/T，预期6810=6506功能+304串行，以实际收集为准。C仅适用于原4a8d665，不能算新修复的门禁。",
+    "新冻结候选重跑完整功能及串行并严格联合核验；通过后再干净源码归档、独立纯审计、full+lite构建、原生/GUI/冻结/辅助协议验收及本地交付。",
+    "总目标继续至0.30；六项旧known xfail与既有吞吐/冷表格性能开放项仍未消除。root继续，代理额度未恢复；无真实账号/平台/用户数据或安装变化。"
+  ]
+}

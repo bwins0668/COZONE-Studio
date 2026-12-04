@@ -1,0 +1,94 @@
+{
+ "_meta": {
+  "source": "hand-made in the shape of the web API aweme detail video.bit_rate list",
+  "recorded": "2026-11-02",
+  "note": "the recorded aweme_detail.json comes from the share page (no gear list); the web API that lists gears needs the signing service, so the gears here follow its documented fields (gear_name / is_h265 / play_addr.width / height / data_size / url_list)"
+ },
+ "data": {
+  "aweme_id": "7400000000000000001",
+  "create_time": 1761757200,
+  "desc": "gear ladder",
+  "author": {
+   "nickname": "测试作者",
+   "uid": "1"
+  },
+  "video": {
+   "width": 1080,
+   "height": 1920,
+   "bit_rate": [
+    {
+     "gear_name": "normal_1080_0",
+     "quality_type": 0,
+     "bit_rate": 2400000,
+     "is_h265": 0,
+     "format": "mp4",
+     "play_addr": {
+      "width": 1080,
+      "height": 1920,
+      "data_size": 12500000,
+      "file_hash": "REDACTED",
+      "url_list": [
+       "https://v26-web.douyinvod.com/normal_1080_0/video.mp4?a=6383&br=2400000&REDACTED",
+       "https://v3-web.douyinvod.com/normal_1080_0/video.mp4?a=6383&br=2400000&REDACTED",
+       "https://www.douyin.com/aweme/v1/play/?video_id=v0&line=0&gear=normal_1080_0"
+      ]
+     }
+    },
+    {
+     "gear_name": "normal_1080_1",
+     "quality_type": 0,
+     "bit_rate": 1700000,
+     "is_h265": 1,
+     "format": "mp4",
+     "play_addr": {
+      "width": 1080,
+      "height": 1920,
+      "data_size": 8900000,
+      "file_hash": "REDACTED",
+      "url_list": [
+       "https://v26-web.douyinvod.com/normal_1080_1/video.mp4?a=6383&br=1700000&REDACTED",
+       "https://v3-web.douyinvod.com/normal_1080_1/video.mp4?a=6383&br=1700000&REDACTED",
+       "https://www.douyin.com/aweme/v1/play/?video_id=v0&line=0&gear=normal_1080_1"
+      ]
+     }
+    },
+    {
+     "gear_name": "normal_720_0",
+     "quality_type": 0,
+     "bit_rate": 1300000,
+     "is_h265": 0,
+     "format": "mp4",
+     "play_addr": {
+      "width": 720,
+      "height": 1280,
+      "data_size": 6800000,
+      "file_hash": "REDACTED",
+      "url_list": [
+       "https://v26-web.douyinvod.com/normal_720_0/video.mp4?a=6383&br=1300000&REDACTED",
+       "https://v3-web.douyinvod.com/normal_720_0/video.mp4?a=6383&br=1300000&REDACTED",
+       "https://www.douyin.com/aweme/v1/play/?video_id=v0&line=0&gear=normal_720_0"
+      ]
+     }
+    },
+    {
+     "gear_name": "adapt_540_1",
+     "quality_type": 0,
+     "bit_rate": 700000,
+     "is_h265": 1,
+     "format": "mp4",
+     "play_addr": {
+      "width": 576,
+      "height": 1024,
+      "data_size": 3600000,
+      "file_hash": "REDACTED",
+      "url_list": [
+       "https://v26-web.douyinvod.com/adapt_540_1/video.mp4?a=6383&br=700000&REDACTED",
+       "https://v3-web.douyinvod.com/adapt_540_1/video.mp4?a=6383&br=700000&REDACTED",
+       "https://www.douyin.com/aweme/v1/play/?video_id=v0&line=0&gear=adapt_540_1"
+      ]
+     }
+    }
+   ]
+  }
+ }
+}

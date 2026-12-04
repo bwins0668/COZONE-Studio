@@ -1,0 +1,156 @@
+{
+  "code": 1,
+  "msg": "数据列表",
+  "page": 1,
+  "pagecount": 200,
+  "limit": "20",
+  "total": 4000,
+  "class": [
+    {
+      "type_id": 10,
+      "type_name": "日本AV"
+    },
+    {
+      "type_id": 11,
+      "type_name": "中文传媒"
+    },
+    {
+      "type_id": 12,
+      "type_name": "欧美AV"
+    }
+  ],
+  "list": [
+    {
+      "vod_id": 66001,
+      "vod_name": "ABF-121 搜AV高清剧场 1",
+      "type_id": 10,
+      "type_name": "日本AV",
+      "vod_pic": "https://img1.souavzyw.vip/upload/vod/20261202/cover_01.jpg",
+      "vod_remarks": "HD",
+      "vod_duration": "4120",
+      "vod_play_from": "souavm3u8",
+      "vod_play_url": "高清$https://bf3.qrtuv.com/smv1/202612/02/Clip01/video/index.m3u8"
+    },
+    {
+      "vod_id": 66002,
+      "vod_name": "ABF-122 搜AV高清剧场 2",
+      "type_id": 10,
+      "type_name": "日本AV",
+      "vod_pic": "https://img1.souavzyw.vip/upload/vod/20261202/cover_02.jpg",
+      "vod_remarks": "HD",
+      "vod_duration": "4120",
+      "vod_play_from": "souavm3u8",
+      "vod_play_url": "高清$https://bf3.qrtuv.com/smv1/202612/02/Clip02/video/index.m3u8"
+    },
+    {
+      "vod_id": 66003,
+      "vod_name": "ABF-123 搜AV高清剧场 3",
+      "type_id": 10,
+      "type_name": "日本AV",
+      "vod_pic": "https://img1.souavzyw.vip/upload/vod/20261202/cover_03.jpg",
+      "vod_remarks": "HD",
+      "vod_duration": "4120",
+      "vod_play_from": "souavm3u8",
+      "vod_play_url": "高清$https://bf3.qrtuv.com/smv1/202612/02/Clip03/video/index.m3u8"
+    },
+    {
+      "vod_id": 66004,
+      "vod_name": "ABF-124 搜AV高清剧场 4",
+      "type_id": 10,
+      "type_name": "日本AV",
+      "vod_pic": "https://img1.souavzyw.vip/upload/vod/20261202/cover_04.jpg",
+      "vod_remarks": "HD",
+      "vod_duration": "4120",
+      "vod_play_from": "souavm3u8",
+      "vod_play_url": "高清$https://bf3.qrtuv.com/smv1/202612/02/Clip04/video/index.m3u8"
+    },
+    {
+      "vod_id": 66005,
+      "vod_name": "ABF-125 搜AV高清剧场 5",
+      "type_id": 10,
+      "type_name": "日本AV",
+      "vod_pic": "https://img1.souavzyw.vip/upload/vod/20261202/cover_05.jpg",
+      "vod_remarks": "HD",
+      "vod_duration": "4120",
+      "vod_play_from": "souavm3u8",
+      "vod_play_url": "高清$https://bf3.qrtuv.com/smv1/202612/02/Clip05/video/index.m3u8"
+    },
+    {
+      "vod_id": 66006,
+      "vod_name": "ABF-126 搜AV高清剧场 6",
+      "type_id": 10,
+      "type_name": "日本AV",
+      "vod_pic": "https://img1.souavzyw.vip/upload/vod/20261202/cover_06.jpg",
+      "vod_remarks": "HD",
+      "vod_duration": "4120",
+      "vod_play_from": "souavm3u8",
+      "vod_play_url": "高清$https://bf3.qrtuv.com/smv1/202612/02/Clip06/video/index.m3u8"
+    },
+    {
+      "vod_id": 66007,
+      "vod_name": "ABF-127 搜AV高清剧场 7",
+      "type_id": 10,
+      "type_name": "日本AV",
+      "vod_pic": "https://img1.souavzyw.vip/upload/vod/20261202/cover_07.jpg",
+      "vod_remarks": "HD",
+      "vod_duration": "4120",
+      "vod_play_from": "souavm3u8",
+      "vod_play_url": "高清$https://bf3.qrtuv.com/smv1/202612/02/Clip07/video/index.m3u8"
+    },
+    {
+      "vod_id": 66008,
+      "vod_name": "ABF-128 搜AV高清剧场 8",
+      "type_id": 10,
+      "type_name": "日本AV",
+      "vod_pic": "https://img1.souavzyw.vip/upload/vod/20261202/cover_08.jpg",
+      "vod_remarks": "HD",
+      "vod_duration": "4120",
+      "vod_play_from": "souavm3u8",
+      "vod_play_url": "高清$https://bf3.qrtuv.com/smv1/202612/02/Clip08/video/index.m3u8"
+    },
+    {
+      "vod_id": 66009,
+      "vod_name": "ABF-129 搜AV高清剧场 9",
+      "type_id": 10,
+      "type_name": "日本AV",
+      "vod_pic": "https://img1.souavzyw.vip/upload/vod/20261202/cover_09.jpg",
+      "vod_remarks": "HD",
+      "vod_duration": "4120",
+      "vod_play_from": "souavm3u8",
+      "vod_play_url": "高清$https://bf3.qrtuv.com/smv1/202612/02/Clip09/video/index.m3u8"
+    },
+    {
+      "vod_id": 66010,
+      "vod_name": "ABF-130 搜AV高清剧场 10",
+      "type_id": 10,
+      "type_name": "日本AV",
+      "vod_pic": "https://img1.souavzyw.vip/upload/vod/20261202/cover_10.jpg",
+      "vod_remarks": "HD",
+      "vod_duration": "4120",
+      "vod_play_from": "souavm3u8",
+      "vod_play_url": "高清$https://bf3.qrtuv.com/smv1/202612/02/Clip10/video/index.m3u8"
+    },
+    {
+      "vod_id": 66011,
+      "vod_name": "ABF-131 搜AV高清剧场 11",
+      "type_id": 10,
+      "type_name": "日本AV",
+      "vod_pic": "https://img1.souavzyw.vip/upload/vod/20261202/cover_11.jpg",
+      "vod_remarks": "HD",
+      "vod_duration": "4120",
+      "vod_play_from": "souavm3u8",
+      "vod_play_url": "高清$https://bf3.qrtuv.com/smv1/202612/02/Clip11/video/index.m3u8"
+    },
+    {
+      "vod_id": 66012,
+      "vod_name": "ABF-132 搜AV高清剧场 12",
+      "type_id": 10,
+      "type_name": "日本AV",
+      "vod_pic": "https://img1.souavzyw.vip/upload/vod/20261202/cover_12.jpg",
+      "vod_remarks": "HD",
+      "vod_duration": "4120",
+      "vod_play_from": "souavm3u8",
+      "vod_play_url": "高清$https://bf3.qrtuv.com/smv1/202612/02/Clip12/video/index.m3u8"
+    }
+  ]
+}

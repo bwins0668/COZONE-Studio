@@ -1,0 +1,1 @@
+{"id":"123","title":"离线 Pin","description":"手写的 Pinterest 夹具","created_at":"Fri, 02 Jan 2026 20:00:00 +0000","pinner":{"username":"alice"},"board":{"id":"10","name":"画板","owner":{"username":"alice"},"url":"/alice/board/","section_count":0},"link":"https://source.example.test/item","images":{"orig":{"url":"@@cdn.example.test@@/pin.jpg","width":64,"height":64}}}

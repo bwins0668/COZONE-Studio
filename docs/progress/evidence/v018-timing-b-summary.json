@@ -1,0 +1,39 @@
+{
+  "selected": 138,
+  "completed_teardown": 138,
+  "matches_proof": true,
+  "failed": 0,
+  "source_matches_functional_d": true,
+  "result": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-validation-phase=timing",
+      "-n",
+      "0",
+      "--max-worker-restart=0",
+      "--durations=20",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-b\\workers",
+      "--og-case-timeout=180"
+    ],
+    "pid": 55588,
+    "deadline_seconds": 1800.0,
+    "seconds": 425.82799999999406,
+    "exit_code": 0,
+    "timed_out": false,
+    "changed_files": [],
+    "dependencies_changed": false
+  },
+  "console_summary": "137 passed, 1 skipped, 6196 deselected in 425.44s",
+  "skips": [
+    "tests/test_youtube_speed.py::test_throughput_on_an_emulated_1_gbps_line"
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "scope": "omnigrab Python/JSON files only; GUI03 product bytes match current release6; later test/tool changes are not claimed byte-identical",
+  "proof": [
+    {
+      "matrix": "dark-1.0",
+      "current_application_files": 117,
+      "missing": [],
+      "changed": [],
+      "report_sha256": "c8676c88d1decec7090a00cb35d7a9b5bbabf80b5895dd6dbce30cc084bee871"
+    },
+    {
+      "matrix": "dark-1.5",
+      "current_application_files": 117,
+      "missing": [],
+      "changed": [],
+      "report_sha256": "dfa4dba0f875ed8361d56d86cc6953d9e547deb4485559add4c655f77d6e39a7"
+    },
+    {
+      "matrix": "light-1.0",
+      "current_application_files": 117,
+      "missing": [],
+      "changed": [],
+      "report_sha256": "08a9a9fa623fc1d5b6d724ec7789f6e0e2a89da0cc39ad18e8236734715a3bba"
+    },
+    {
+      "matrix": "light-1.5",
+      "current_application_files": 117,
+      "missing": [],
+      "changed": [],
+      "report_sha256": "5c02023031c3d4a31492f7151391fbfd966fb275562636b8d134c8536c948ee3"
+    }
+  ]
+}

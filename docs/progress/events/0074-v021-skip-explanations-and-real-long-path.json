@@ -1,0 +1,25 @@
+{
+  "id": "0074-v021-skip-explanations-and-real-long-path",
+  "title": "0.21真实删除记忆解释、同标题不覆盖及超长路径检查修复",
+  "at": "2026-11-13T04:27:03.888689+00:00",
+  "status": "v021_skip_long_path_targeted_passed_original_disk_models_full_gates_pending",
+  "summary": "实际gallery工作进程复现删除记忆跳过被提示为已存在，现使用原决策生成准确原因；已存在/零字节/删除保护/单作品恢复的布尔及副作用合同保持。真实同日同标题作品保留不同ID路径和各自字节，无凭空宣称通用碰撞漏洞。实际超过260字符文件已落盘却检查不到的问题，经原助手请求修复并通过。",
+  "changes": [
+    "base.existing_reason保留旧exists/stat/skip_deleted检查及revival副作用，file_exists继续返回bool；MediaDownloader、gallery原生及fallback、DASH和yt-dlp普通结果区分删除记录或未知来源跳过。",
+    "明确原因的skip消息仍是原file事件，计数/接口/删除记忆不改变；原dry-run和部分既有统计文案未整体改写，不夸称每个历史跳过都已具备精确原因。",
+    "result-path-helper对Windows≥260字符的已校验普通绝对路径，只在后台stat调用内部使用规范化扩展写法；界面/协议/复制路径不变，无额外resolve/目录创建/读内容/注册表变更。"
+  ],
+  "validation": [
+    "首个真实删除记忆反例1F→相关45P/1原skip；较大组116P/1F/1skip，唯一失败为新长路径测试自身普通Path读取；改用扩展写法核实实际字节后，进一步在真实GUI检查断言1F，证明产品助手确未正确确认该已存在长路径。",
+    "助手修复后相关102P/1原skip/25.62秒（外层26.078），含5条实际CLI/gallery结果E2E、43助手契约/进程/控制器及旧gallery/增量/字节/删除保护；全部正常收尾、空trace。",
+    "现有下载/分块完整性模块在较大组中完整通过，原73.98秒组仅新长路径测试自身read失败；没有把失败轮计为通过。另六类原语义矩阵及旧引擎套件44P/2原skip/3.18秒，真实平台联网未执行。",
+    "实际gallery删除记忆场景两次skip但媒体CDN请求0，现存字节和原删除标记不变；主动检查分别present/missing，缺失禁用打开。原IGNORE_DELETED恢复记录行为及零字节不当完成的语义保持。",
+    "实际相同标题/日期/作者/画板的两个作品ID输出各自不同响应字节；无需修改已有含作品ID命名规则。长路径完整事件/字节/显式助手present/复制一致；这不是UNC或原生Explorer长路径打开验证。",
+    "evidence/v021-file-outcomes-and-long-path.json核验六轮原始节点与SHA、正常finish/unconfigure、源/依赖/HEAD稳定；Ruff/diff通过。"
+  ],
+  "remaining": [
+    "当前累计105新增，预期50功能/55串行待完整collect；原三STALE与LOWER strict模型仍未修，两个TAIL也保持。",
+    "仍需磁盘模型实际修复、原轨迹strict XPASS与精确KNOWN迁移、同源完整双阶段、干净归档/双构建/原生/旧新助手冻结/ZIP交付。",
+    "0.21未交付，继续至0.30；无真实平台/账号/用户下载数据/旧安装改动、无依赖安装或推送，代理额度不可用，root执行。"
+  ]
+}

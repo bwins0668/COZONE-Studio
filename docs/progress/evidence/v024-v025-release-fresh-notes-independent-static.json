@@ -1,0 +1,475 @@
+{
+  "schema": 1,
+  "status": "independent_runtime_wiring_and_metadata_static_review_prepared_not_rendered",
+  "tools": {
+    "v024-prepare-release-helper-v6.py": {
+      "file": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-prepare-release-helper-v6.py",
+        "sha256": "1541e64c492d66c4e7c9ea24601210f14973191253ed9cb208e2841bbf128053",
+        "bytes": 62030
+      },
+      "source_preserved": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-prepare-release-helper-v5.py",
+        "sha256": "b3f324fe0fad78d35cc06fcbbec0d1fc48190f5b90d8f698f853d384fc89d224",
+        "bytes": 60819
+      },
+      "changed_function_only": "render_checker",
+      "all_other_functions_AST_identical": true,
+      "all_declared_function_globals_resolved": true,
+      "CLI_actions": {
+        "help": {
+          "options": [
+            "-h",
+            "--help"
+          ],
+          "required": false
+        },
+        "repo": {
+          "options": [
+            "--repo"
+          ],
+          "required": true
+        },
+        "commit": {
+          "options": [
+            "--commit"
+          ],
+          "required": true
+        },
+        "gates_path": {
+          "options": [
+            "--gates-path"
+          ],
+          "required": true
+        },
+        "gates_sha256": {
+          "options": [
+            "--gates-sha256"
+          ],
+          "required": true
+        },
+        "archive_path": {
+          "options": [
+            "--archive-path"
+          ],
+          "required": true
+        },
+        "archive_sha256": {
+          "options": [
+            "--archive-sha256"
+          ],
+          "required": true
+        },
+        "output": {
+          "options": [
+            "--output"
+          ],
+          "required": true
+        }
+      },
+      "pure_notes_predicate_negatives": null,
+      "emitted_guard_globals_against_real_template_and_prelude_resolved": true,
+      "BASE_alias_before_functions_and_source_proof": true
+    },
+    "v024-delivered-audit-v6.py": {
+      "file": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-delivered-audit-v6.py",
+        "sha256": "2e62d1dedda4b7ae33ae973f0bd5544411fdea8d370f2502a9d67d6cfc900b16",
+        "bytes": 33418
+      },
+      "source_preserved": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-delivered-audit-v4.py",
+        "sha256": "b96690a90ba45d2355ae47c917bbeeed678fde8640f2093abba211c2a86490fe",
+        "bytes": 32253
+      },
+      "changed_function_only": "main",
+      "all_other_functions_AST_identical": true,
+      "all_declared_function_globals_resolved": true,
+      "CLI_actions": {
+        "help": {
+          "options": [
+            "-h",
+            "--help"
+          ],
+          "required": false
+        },
+        "repo": {
+          "options": [
+            "--repo"
+          ],
+          "required": true
+        },
+        "delivery": {
+          "options": [
+            "--delivery"
+          ],
+          "required": true
+        },
+        "preflight": {
+          "options": [
+            "--preflight"
+          ],
+          "required": true
+        },
+        "output": {
+          "options": [
+            "--output"
+          ],
+          "required": true
+        },
+        "preflight_sha256": {
+          "options": [
+            "--preflight-sha256"
+          ],
+          "required": true
+        },
+        "source_commit": {
+          "options": [
+            "--source-commit"
+          ],
+          "required": true
+        }
+      },
+      "pure_notes_predicate_negatives": 8
+    },
+    "v025-prepare-release-helper-v2.py": {
+      "file": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-prepare-release-helper-v2.py",
+        "sha256": "bec1d50282c4c4355c39a06f4cfea417e1b6e5c333a460dd762cf525eeac7dd3",
+        "bytes": 60532
+      },
+      "source_preserved": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-prepare-release-helper.py",
+        "sha256": "a36057a5ec6786430e58064ed76b82d1163132181a98c2a778418f204128ab41",
+        "bytes": 59321
+      },
+      "changed_function_only": "render_checker",
+      "all_other_functions_AST_identical": true,
+      "all_declared_function_globals_resolved": true,
+      "CLI_actions": {
+        "help": {
+          "options": [
+            "-h",
+            "--help"
+          ],
+          "required": false
+        },
+        "repo": {
+          "options": [
+            "--repo"
+          ],
+          "required": true
+        },
+        "commit": {
+          "options": [
+            "--commit"
+          ],
+          "required": true
+        },
+        "gates_path": {
+          "options": [
+            "--gates-path"
+          ],
+          "required": true
+        },
+        "gates_sha256": {
+          "options": [
+            "--gates-sha256"
+          ],
+          "required": true
+        },
+        "archive_path": {
+          "options": [
+            "--archive-path"
+          ],
+          "required": true
+        },
+        "archive_sha256": {
+          "options": [
+            "--archive-sha256"
+          ],
+          "required": true
+        },
+        "output": {
+          "options": [
+            "--output"
+          ],
+          "required": true
+        },
+        "collection": {
+          "options": [
+            "--collection"
+          ],
+          "required": true
+        },
+        "collection_sha256": {
+          "options": [
+            "--collection-sha256"
+          ],
+          "required": true
+        },
+        "baseline_gates": {
+          "options": [
+            "--baseline-gates"
+          ],
+          "required": true
+        },
+        "baseline_gates_sha256": {
+          "options": [
+            "--baseline-gates-sha256"
+          ],
+          "required": true
+        },
+        "baseline_collection": {
+          "options": [
+            "--baseline-collection"
+          ],
+          "required": true
+        },
+        "baseline_collection_sha256": {
+          "options": [
+            "--baseline-collection-sha256"
+          ],
+          "required": true
+        },
+        "modules_policy": {
+          "options": [
+            "--modules-policy"
+          ],
+          "required": true
+        },
+        "modules_policy_sha256": {
+          "options": [
+            "--modules-policy-sha256"
+          ],
+          "required": true
+        },
+        "tail_policy": {
+          "options": [
+            "--tail-policy"
+          ],
+          "required": true
+        },
+        "tail_policy_sha256": {
+          "options": [
+            "--tail-policy-sha256"
+          ],
+          "required": true
+        }
+      },
+      "pure_notes_predicate_negatives": null,
+      "emitted_guard_globals_against_real_template_and_prelude_resolved": true,
+      "BASE_alias_before_functions_and_source_proof": true
+    },
+    "v025-delivered-audit-v2.py": {
+      "file": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-delivered-audit-v2.py",
+        "sha256": "df1c503654df2b217f5f0907df158d6a1ae39200005bd22cb9a1d67badad91f7",
+        "bytes": 48426
+      },
+      "source_preserved": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-delivered-audit.py",
+        "sha256": "5a0317d1aaa629096a9d08c2171a9d20744cf490dab3429eb796b9ab57e3539c",
+        "bytes": 47261
+      },
+      "changed_function_only": "main",
+      "all_other_functions_AST_identical": true,
+      "all_declared_function_globals_resolved": true,
+      "CLI_actions": {
+        "help": {
+          "options": [
+            "-h",
+            "--help"
+          ],
+          "required": false
+        },
+        "repo": {
+          "options": [
+            "--repo"
+          ],
+          "required": true
+        },
+        "delivery": {
+          "options": [
+            "--delivery"
+          ],
+          "required": true
+        },
+        "preflight": {
+          "options": [
+            "--preflight"
+          ],
+          "required": true
+        },
+        "output": {
+          "options": [
+            "--output"
+          ],
+          "required": true
+        },
+        "preflight_sha256": {
+          "options": [
+            "--preflight-sha256"
+          ],
+          "required": true
+        },
+        "source_commit": {
+          "options": [
+            "--source-commit"
+          ],
+          "required": true
+        },
+        "gates_path": {
+          "options": [
+            "--gates-path"
+          ],
+          "required": true
+        },
+        "gates_sha256": {
+          "options": [
+            "--gates-sha256"
+          ],
+          "required": true
+        },
+        "collection": {
+          "options": [
+            "--collection"
+          ],
+          "required": true
+        },
+        "collection_sha256": {
+          "options": [
+            "--collection-sha256"
+          ],
+          "required": true
+        },
+        "baseline_gates": {
+          "options": [
+            "--baseline-gates"
+          ],
+          "required": true
+        },
+        "baseline_gates_sha256": {
+          "options": [
+            "--baseline-gates-sha256"
+          ],
+          "required": true
+        },
+        "baseline_collection": {
+          "options": [
+            "--baseline-collection"
+          ],
+          "required": true
+        },
+        "baseline_collection_sha256": {
+          "options": [
+            "--baseline-collection-sha256"
+          ],
+          "required": true
+        },
+        "modules_policy": {
+          "options": [
+            "--modules-policy"
+          ],
+          "required": true
+        },
+        "modules_policy_sha256": {
+          "options": [
+            "--modules-policy-sha256"
+          ],
+          "required": true
+        },
+        "tail_policy": {
+          "options": [
+            "--tail-policy"
+          ],
+          "required": true
+        },
+        "tail_policy_sha256": {
+          "options": [
+            "--tail-policy-sha256"
+          ],
+          "required": true
+        },
+        "archive_path": {
+          "options": [
+            "--archive-path"
+          ],
+          "required": true
+        },
+        "archive_sha256": {
+          "options": [
+            "--archive-sha256"
+          ],
+          "required": true
+        }
+      },
+      "pure_notes_predicate_negatives": 8
+    }
+  },
+  "required_limits": [
+    "The ca1562d3f629009c298a6d272659932d83149ed5 source timing-final4 phase ended with 1 failed, 609 passed and 5 skipped: after X paused, T7's Y remained in metadata through its 120-second completion wait. Later bounded diagnostics were 1 passed for the singleton and 3 passed for the original BT module; neither explains or overwrites that failed phase. Any later complete timing phase retains separate evidence.",
+    "Normal compiled application startup/quit and the original frozen17 (16 passed, 1 network skip), helper80 and local-kernel4 gates retain their separate recorded scopes. The compiled support-summary reader and native Settings support-details/local-check interaction were not completed as UI validation; the supplementary attempt was stopped by physical Esc. Bundled resource bytes and helper calls do not establish those unverified reader/UI flows."
+  ],
+  "true_template": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-release-checkpoint.py",
+    "sha256": "ed8f1b1f79f765808470a1c85367fb9ba7c383a1669ff4314b1d6bb61b251715",
+    "bytes": 9919
+  },
+  "existing_old_checker_notes_parse_only": {
+    "file": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-release-checkpoint-2644ade.py",
+      "sha256": "954470c54449968a2268ee341daccf0072b873372e2d753f1732cbb73a9780a3",
+      "bytes": 60117
+    },
+    "all_function_AST_identical_after_in_memory_notes_insertion": true,
+    "checker_executed": false
+  },
+  "copied_readers": {
+    "adapter": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-prepare-gates-v2.py",
+      "sha256": "729720711972a26ae0488833e9488308f5c8250cfba80674e6c9ad9965a941a5",
+      "bytes": 48661
+    },
+    "original8": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-verify-complete-phases.py",
+      "sha256": "ac27f17b396fecd8bfe472cf73e61c1b1630c9e81bc838f33d40c04ca8a59d07",
+      "bytes": 29929
+    },
+    "actual_stdlib_definition_namespace_constructed": true,
+    "source_or_baseline_or_candidate_validator_invoked": false,
+    "original8_and16_adapter_definitions_available": true,
+    "only_dynamic_pin_globals": [
+      "BASELINE_PIN",
+      "MODULE_POLICY_PIN",
+      "TAIL_POLICY_PIN"
+    ],
+    "all3_pins_assigned_by_caller_before_use": true
+  },
+  "CLI_contract": "All7 actual source evidence paths and each SHA mandatory for .25 generator/auditor; generated checker uses serialized exact contract PIN rather than ambient defaults.",
+  "older_baselines_rejected_by_exact_real_predicate": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-complete-frozen-578b02c.json",
+      "sha256": "5309d1d9d73de1665bad372eac0e43c1a377742410153c51abadad794e8cc737",
+      "bytes": 49580
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-frozen-f088fbd.json",
+      "sha256": "bc1daa16d5fb26b1e0bedea16310be9ffdfa6ccbaf257039ac7775e620d2ae2e",
+      "bytes": 51500
+    }
+  ],
+  "preserved": "HELPER_CHECKS80 literal exact; original17/4 scope and budget; frozen4 function only expected0.25 version differs; ZIP audit function exact; all original guard functions unchanged by notes; -O first main guard; annotated tag/verify-deliver separation/7files/nextNone remain.",
+  "scope_false_fields": "Original kernel validator directly indexes explicit resource reader/UI False fields and propagates them; new notes checks add no get(default=False), no synthetic new field requirement, and do not erase normal application startup/quit or17/80/4 acceptance.",
+  "notes_predicate_metaverification": "For each new auditor: actual metadata-only two-note fragments accepted; 8 missing-note/wrongtype/missing-limits negatives rejected. No fabricated future gates/manifests/releases.",
+  "not_executed": [
+    "tool main",
+    "render_checker",
+    "future checker creation or execution",
+    "current .25 source/gate or archive validator",
+    "actual collection/test/Qt/SDK/build/network/tag/delivery",
+    "live T5 or root product/source mutation"
+  ],
+  "remaining": "Actual future completed .24 baseline and .25 full F/T/source/archive/native/frozen proofs required before generation. Static symbols and metadata predicates are not release acceptance.",
+  "scope_stop_after_version": "0.25.0"
+}

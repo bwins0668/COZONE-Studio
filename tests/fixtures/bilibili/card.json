@@ -1,0 +1,29 @@
+{
+ "_meta": {
+  "source": "api.bilibili.com/x/web-interface/card?mid=528182630",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "mid": "528182630",
+  "name": "叨叨冯聊音乐",
+  "approve": false,
+  "sex": "男",
+  "rank": "10000",
+  "DisplayRank": "0",
+  "regtime": 0,
+  "spacesta": 0,
+  "article": 0,
+  "Official": {
+   "role": 1,
+   "title": "bilibili 知名音乐UP主、bilibili课堂优质讲师",
+   "desc": "",
+   "type": 0
+  },
+  "official_verify": {
+   "type": 0,
+   "desc": "bilibili 知名音乐UP主、bilibili课堂优质讲师"
+  },
+  "name_render": null
+ }
+}

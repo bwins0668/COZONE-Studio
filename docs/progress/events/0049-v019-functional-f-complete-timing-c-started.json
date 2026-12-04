@@ -1,0 +1,22 @@
+{
+  "id": "0049-v019-functional-f-complete-timing-c-started",
+  "title": "0.19新候选精确收集6690节点，完整功能F通过，串行C运行中",
+  "at": "2026-11-12T22:53:08.272377+00:00",
+  "status": "functional_complete_passed_serial_running_not_release",
+  "summary": "206055a候选完整functional F正常exit0：6328P、62skip、6既有xfail，6396项，pytest456.50秒/runner456.984秒。10worker及master生命周期、每项setup/call/teardown、原skip/xfail节点、空trace及596文件/17依赖前后同均独立解析核实。同一HEAD已启动294项串行C，尚未得到其最终结果。",
+  "changes": [
+    "三个独立collect进程实证6690=6396 functional+294 timing，集合互补无漏无重；6689旧节点全保留，仅新增订阅真实取消/更新review，原串行294节点未改。",
+    "本轮Qt全局换肤在最后worker中较慢但持续推进，完整F自然退出；没有扩大180秒case或1800秒phase上限，没有改断言/重分类/中止后拼通过。后续可调查具体fixture资源留存，不能把静态机制猜测称已解决。",
+    "为持续保存断点，root仅追加docs/progress事件、证据及交接；验证源码omnigrab/tests/tools与构建配置/依赖及HEAD继续冻结，不在串行运行中commit。"
+  ],
+  "validation": [
+    "Temp/og/v019-collection-final6/verified.json；HEAD206055a7d8646e027528e40185af1aa00752cc9d，源Map857d9d7f19432686e7cad24dfd80b304942cab52c3b3ba0603740aed90b4f71a，596验证文件/17锁定依赖。",
+    "Temp/og/v019-functional-f/verified-complete.json SHA256 f629d35c0833731d460567a4a66cd0ae1d55cd11137e8e7012c6a690df3b1508；repo副本evidence/v019-functional-f-complete-206055a.json。此前A-E诊断/失败保留，不覆盖。",
+    "串行C原始目录Temp/og/v019-timing-final-c，runner使用-n0，保持原测试/断言/像素/等待参数，root独占Qt/pytest，无并行构建或探针。"
+  ],
+  "remaining": [
+    "等待完整serial C并与functional F同源严格联合验证；若失败保存原始失败再定位，不提前称6690全过。",
+    "源完整门禁通过后docs发布准备、干净archive/full+lite构建/native+GUI/原17 frozen smoke/两实际EXE helper协议，才建0.19本地发布断点。",
+    "0.19尚未发布，0.18既有性能限制与6个模型known xfail未宣告解决；0.20仅规划，最终0.30目标active。"
+  ]
+}

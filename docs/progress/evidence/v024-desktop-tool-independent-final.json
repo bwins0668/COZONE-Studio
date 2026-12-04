@@ -1,0 +1,413 @@
+{
+  "schema": 1,
+  "status": "independent_v3_Temp_27_oracles_and_Unicode_COM_reviewed_not_real_release_placement",
+  "tools": {
+    "original_draft": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\omnigrab-place-versioned-release-draft.py",
+      "bytes": 23722,
+      "sha256": "109dee5ed42673e740047e78440fab5ed88fba6bb7a5c7a5652c7c22a98625b6"
+    },
+    "ascii_transport_v2": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\omnigrab-place-versioned-release-v2.py",
+      "bytes": 23721,
+      "sha256": "9134e2dd0861108a429baeeed69b48e2bbe7dd8902f8cc56af42a41f0f153403"
+    },
+    "Unicode_COM_v3": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\omnigrab-place-versioned-release-v3.py",
+      "bytes": 26449,
+      "sha256": "4467bd06f3900b74449ad9762e85f578b80b27051f57d714ae3340362b9b04f5"
+    }
+  },
+  "static_assessment": {
+    "accepted_input_chain": "Actual manifest/receipt/independent-audit SHA pins, matching7 file inventory and6 SUMS entries, exact source/version/tag-object/ZIP extent/artifact fields. Byte-identical copied delivery remains allowed with original audited location retained.",
+    "gate_authority": "Original17 smoke+80 helper counts are explicit. New4 frozen acceptance remains the responsibility of the independently approved .24 audit; caller must supply its reviewed pin. Placement is not another source/build/frozen execution verifier and cannot authorize its own audit SHA.",
+    "zip_safety": [
+      "Exact OmniGrab root, canonical forward slashes, no traversal/ADS/UNC/absolute/backslashes/control/Windows-device/trailing-dot-space names or NFC/case collision",
+      "No symlink/reparse/encrypted ZIP members, file-directory collision, missing main EXE, directory byte data",
+      "Bounded file count/expanded size; actual member bytes/CRC/SHA; full archive SHA stable after inspection and each staged extracted file exact before rename"
+    ],
+    "write_scope": [
+      "Default plan has no placement mutation; --apply separate invocation",
+      "Known Folder paths, full ancestor reparse checks, no assumed Desktop fallback",
+      "New version-specific Programs directory and fixed Desktop portable version directory; existing exact file-content maps required for reuse",
+      "Portable package exactly3 files: full ZIP, instructions, SHA256SUMS",
+      "Owned UUID staging siblings; same-parent Windows os.rename only if target absent; no replace/delete old versions",
+      "Failure retains staging and reports partial new outputs rather than deleting existing paths"
+    ],
+    "shortcut": [
+      "Pinned system PowerShell NoProfile/NonInteractive/STA fixed encoded script; JSON input data only",
+      "20s communicate original handle, no process-name kill; timeout failure not accepted; raw stdin/stdout/stderr and handle closure captured",
+      "Create then separate original-handle COM read process verifies target/workdir/empty arguments; existing link mismatch aborts",
+      "v3 uses fixed IShellLinkW/IPersistFile wide Unicode declarations, no Resolve or target invocation"
+    ],
+    "profile_scope": "No application settings/cookies/profile discovery or application startup. Known Folder metadata and intended version/delivery files are read by placement; isolated tests here never call main/KnownFolder/Desktop/Programs placement."
+  },
+  "confirmed_original_defect": {
+    "description": "ASCII transfer v2 did not fix WScript path corruption; input q.path UTF16 is correct, but WScript.CreateShortcut.FullName has ?? before Save on this ACP932 host. This is the observed boundary; no locale/root-cause overclaim beyond it.",
+    "a_b_failures_retained": [
+      {
+        "record": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-a\\COM-8091fafb5e674b2199f39b908264be88.json",
+          "bytes": 521,
+          "sha256": "d834582a4f2c707f8906186ab4a39d0327b7519aa7332c355762bc1421c6a8a1"
+        },
+        "stdin": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-a\\COM-8091fafb5e674b2199f39b908264be88.stdin",
+          "bytes": 350,
+          "sha256": "884fb8ae5dfdd96aff16efbc87838db7319c773fe01c530999f34b06ca141c81"
+        },
+        "stderr": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-a\\COM-8091fafb5e674b2199f39b908264be88.stderr",
+          "bytes": 1133,
+          "sha256": "744387ff85bd0c7305d0c2803ecf8ce8c3e876357dd8ac33694690faa505a7a0"
+        },
+        "pid": 58436,
+        "exit_code": 1,
+        "reaped": true,
+        "handle_closed": true,
+        "timed_out": false,
+        "requested_unicode_link": "测试 shortcut.lnk",
+        "stdin_ascii": false
+      },
+      {
+        "record": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-b\\COM-741ebb4563414ac5868b9b86c57e7723.json",
+          "bytes": 521,
+          "sha256": "2194d21519b6baa33c22122b8465d223b790ad216f8c0a4273fa443682990365"
+        },
+        "stdin": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-b\\COM-741ebb4563414ac5868b9b86c57e7723.stdin",
+          "bytes": 356,
+          "sha256": "1e3c78c753d083e5cd3f42a7956e529455a109a70c0d334a033a86d2f8b9a96e"
+        },
+        "stderr": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-b\\COM-741ebb4563414ac5868b9b86c57e7723.stderr",
+          "bytes": 1133,
+          "sha256": "b0ff897c2dc31be9728ba6fcee3bfdc77e99b32c88c649a2dd8cd114e5a628eb"
+        },
+        "pid": 14900,
+        "exit_code": 1,
+        "reaped": true,
+        "handle_closed": true,
+        "timed_out": false,
+        "requested_unicode_link": "测试 shortcut.lnk",
+        "stdin_ascii": true
+      }
+    ],
+    "codepoint_diagnostic": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-shortcut-unicode-diagnostic-a\\result.json",
+      "bytes": 21647,
+      "sha256": "fd764562e015ff09b4ab0f2d46e770d47163d032e160e737c401eb3432c6f1c9"
+    },
+    "ascii_WSH_saved": true,
+    "unicode_WSH_saved": false,
+    "input_UTF16_correct_both": true,
+    "unicode_COM_FullName_changes_before_Save": true,
+    "observed_system_default_codepage": 932
+  },
+  "minimal_fixes": {
+    "v2": "Only JSON ensure_ascii False->True in link_command; all guards preserved; actual Unicode failure persisted.",
+    "v3": "Only LINK_SCRIPT literal changes relative v2. All14 function ASTs, input/ZIP/CRC/SHA/reuse/mutation/timeout/owned-handle/independent-readback logic identical.",
+    "all_assert_and_require_guards_preserved": true,
+    "new_PowerShell_script_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-shortcut-wide-script.ps1"
+  },
+  "authorized_actual_Temp_Wide_COM": {
+    "report": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-shortcut-unicode-wide-a\\result.json",
+      "bytes": 4505,
+      "sha256": "9ded827fe15ad90c95ea0d1752b06f04e2e98969e9ac3cd9cc0fb7e38d625269"
+    },
+    "cases": [
+      "ASCII path/target/workdir create+independent read",
+      "Chinese directory+Chinese txt target+Chinese shortcut create+independent read"
+    ],
+    "processes": 4,
+    "pids": [
+      64836,
+      64176,
+      45784,
+      65544
+    ],
+    "all_original_handles_exit0_reaped_closed_no_timeout": true,
+    "Unicode_output_target_workdir_and_empty_arguments_match": true,
+    "Desktop_Programs_or_application_profile_mutated": false,
+    "application_started": false,
+    "main_or_actual_release_placement_executed": false,
+    "system_locale_or_registry_modified_by_tool": false
+  },
+  "static_AST_ruff_passed": true,
+  "limits": [
+    "Actual main/verify_inputs against a real delivered .24 release, KnownFolder Programs/Desktop placement and same-version reuse through main remain future and unexecuted.",
+    "27 isolated ZIP/path/CRC/duplicate/rename/Temp-COM checks do not establish full release-placement flow or authorize installation.",
+    "Source full gates, new4 real frozen acceptance, original17smoke/80helpers, native/build/archive/tag/delivery remain separate required evidence, not supplied by these27 checks.",
+    "COM stderr616bytes is preserved PowerShell module-init progress, not empty; original guards do not require empty stderr, and were not relaxed.",
+    "Old a/b real failures and original109dee/v2 files remain unchanged.",
+    "Only .24/.25 work continues; .26+ is outside current authorization."
+  ],
+  "next_GUI_task": "Wait for final global-cap backend contract; keep existing per-task cap distinct, show pending until old owned workers drain/reap, and never describe0KiB/s as a finite assigned share. External draft only.",
+  "repo_modified": false,
+  "prior_static_report": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-independent-static-review.json",
+    "bytes": 8629,
+    "sha256": "47a3cc7443bc5952261c746f63e9ce99c25891db5d857f3b97683fd8dcc8fe95"
+  },
+  "root_same_oracle_c": {
+    "result": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-c\\result.json",
+      "bytes": 6799,
+      "sha256": "5740b2827bf1d0aa5994c0fa7b66d29662372cee539214f3b7f882dcb7381858"
+    },
+    "script": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-check-c.py",
+      "bytes": 5381,
+      "sha256": "8c0a816b310b86b02496ab8397b7c21e40a7e909d09d708fb487a48863489961"
+    },
+    "script_AST_diff_only": [
+      "TOOL",
+      "PIN",
+      "OUT"
+    ],
+    "all_original_assertions_preserved": true,
+    "checks": [
+      {
+        "name": "unsafe_name_0",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "zip_root_or_noncanonical_path"
+      },
+      {
+        "name": "unsafe_name_1",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "zip_root_or_noncanonical_path"
+      },
+      {
+        "name": "unsafe_name_2",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "zip_root_or_noncanonical_path"
+      },
+      {
+        "name": "unsafe_name_3",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "Windows_unsafe_zip_name"
+      },
+      {
+        "name": "unsafe_name_4",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "zip_root_or_noncanonical_path"
+      },
+      {
+        "name": "unsafe_name_5",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "zip_root_or_noncanonical_path"
+      },
+      {
+        "name": "unsafe_name_6",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "Windows_unsafe_zip_name"
+      },
+      {
+        "name": "unsafe_name_7",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "zip_path"
+      },
+      {
+        "name": "unsafe_name_8",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "Windows_reserved_zip_name"
+      },
+      {
+        "name": "unsafe_name_9",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "Windows_reserved_zip_name"
+      },
+      {
+        "name": "unsafe_name_10",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "Windows_reserved_zip_name"
+      },
+      {
+        "name": "unsafe_name_11",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "Windows_unsafe_zip_name"
+      },
+      {
+        "name": "unsafe_name_12",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "Windows_unsafe_zip_name"
+      },
+      {
+        "name": "unsafe_name_13",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "zip_path"
+      },
+      {
+        "name": "unsafe_name_14",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "Windows_unsafe_zip_name"
+      },
+      {
+        "name": "actual_valid_zip_CRC_size_SHA",
+        "passed": true
+      },
+      {
+        "name": "duplicate",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "duplicate_or_case_colliding_zip_member"
+      },
+      {
+        "name": "case_collision",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "zip_root_or_noncanonical_path"
+      },
+      {
+        "name": "traversal",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "Windows_unsafe_zip_name"
+      },
+      {
+        "name": "ADS",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "Windows_unsafe_zip_name"
+      },
+      {
+        "name": "file_directory_collision",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "file_directory_collision"
+      },
+      {
+        "name": "missing_main",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "main_EXE_missing"
+      },
+      {
+        "name": "symlink",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "zip_link_or_encryption"
+      },
+      {
+        "name": "false_extent",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "ZIP_extent"
+      },
+      {
+        "name": "actual_corrupt_CRC",
+        "passed": true,
+        "rejected": "BadZipFile",
+        "reason": "Bad CRC-32 for file 'OmniGrab/_internal/data.bin'"
+      },
+      {
+        "name": "actual_Windows_COM_create_and_independent_readback_in_Temp",
+        "passed": true,
+        "target": {
+          "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-c",
+          "arguments": "",
+          "target": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-c\\own fixture.txt"
+        },
+        "link_sha256": "ca282fe769b74acd488e22820712ffd607a1c0311e450dd51fc2128d9ab133fc"
+      },
+      {
+        "name": "existing_target_never_replaced",
+        "passed": true,
+        "rejected": "ValueError",
+        "reason": "same_parent_fresh_Windows_rename_required"
+      }
+    ],
+    "raw_sha256": {
+      "ADS.zip": "48ed0855db15b528aa0146d35301e3d0b54365dd9c772e19020f811ceb88cf29",
+      "bad_crc.zip": "76754f872afd6cd73aedb1a38c12fa620d7b8572d4a29198ce5d43758c4435be",
+      "case_collision.zip": "4d7bcc788ce9ab238f4b3e0d6228a7c4e1a6d812ab112f5a0b837604b85b481a",
+      "COM-7d483f347625442f81fb2512e30f87e5.json": "16201073442a97c07427c6712d0459629e4987699bc08e721995a4ea25e01b75",
+      "COM-7d483f347625442f81fb2512e30f87e5.stderr": "2ce70d6c8c9ad6726c794690c8b14a2b83673648cac88edf4ff1acc50ec46348",
+      "COM-7d483f347625442f81fb2512e30f87e5.stdin": "5fc92ce4f7bc9415ef2143d5567a53ac671c790c74daa9ba5b8c0084aa904c69",
+      "COM-7d483f347625442f81fb2512e30f87e5.stdout": "3ee7d4cb9d6f1db3f5f45881da12d8bd7a3512d0eda74d6410205d732e0796da",
+      "COM-a51c2df6ff97420ca71db874a27065cf.json": "f636bb71877598fa4d2d3a86c4123b5df32882db7773ef24342d5b8e5b721663",
+      "COM-a51c2df6ff97420ca71db874a27065cf.stderr": "2ce70d6c8c9ad6726c794690c8b14a2b83673648cac88edf4ff1acc50ec46348",
+      "COM-a51c2df6ff97420ca71db874a27065cf.stdin": "c6d5322e6b7885a2a43e5ccc8f2fc8d3962772b7e27dd1caa879f8a78e7c00f3",
+      "COM-a51c2df6ff97420ca71db874a27065cf.stdout": "3ee7d4cb9d6f1db3f5f45881da12d8bd7a3512d0eda74d6410205d732e0796da",
+      "duplicate.zip": "1b6544e66cd135fcedd79bb2034092eb77a32e887662bdfdebd0f4810b42239c",
+      "file_directory_collision.zip": "78630f64d61daf2973f7975fcb3f3c065ff0056d896f7b8e78820dc6a1dd28bf",
+      "missing_main.zip": "b3209814bab3a362381270e21cee332a9fcbbb1d1f0058862e366c84dced9d89",
+      "own fixture.txt": "80d8348f50968d0c87075692c614a291370c34f30ffd9d6a3501ecc700222b3b",
+      "renamed-owned.txt": "8064364674825dee07ff97192a6f7d2e886f1009533c0ffac48d3a135860fc47",
+      "stage-owned.txt": "ec92e15f39e7ef3e45c5a84494c82df0e78e233f41e3c60a0aa9a0f07aa62a86",
+      "symlink.zip": "0d5d3afaff5a8c91778764573fe5ee572b4e6f28cf7bbbc19ed44162e70b7526",
+      "traversal.zip": "7049abd0aa9f5e167490fe0b12bf506947406af27b91eabd8b3b368ea3faac8b",
+      "valid.zip": "ccd8f085ce26fe2dc6c2294737a16550531ddb62824259c1fc006dd5b126a5e2",
+      "测试 shortcut.lnk": "ca282fe769b74acd488e22820712ffd607a1c0311e450dd51fc2128d9ab133fc"
+    },
+    "original_COM_processes": [
+      {
+        "action": "read",
+        "pid": 40204,
+        "original_handle": 476,
+        "exit_code": 0,
+        "reaped": true,
+        "handle_closed": true,
+        "record": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-c\\COM-7d483f347625442f81fb2512e30f87e5.json",
+          "bytes": 520,
+          "sha256": "16201073442a97c07427c6712d0459629e4987699bc08e721995a4ea25e01b75"
+        },
+        "stderr": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-c\\COM-7d483f347625442f81fb2512e30f87e5.stderr",
+          "bytes": 616,
+          "sha256": "2ce70d6c8c9ad6726c794690c8b14a2b83673648cac88edf4ff1acc50ec46348"
+        },
+        "stderr_CLIXML_streams": [
+          "progress",
+          "progress"
+        ],
+        "stderr_note": "Nonempty PowerShell module-initialization progress; retained raw, no Error stream and no empty-stderr claim."
+      },
+      {
+        "action": "create",
+        "pid": 61356,
+        "original_handle": 484,
+        "exit_code": 0,
+        "reaped": true,
+        "handle_closed": true,
+        "record": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-c\\COM-a51c2df6ff97420ca71db874a27065cf.json",
+          "bytes": 522,
+          "sha256": "f636bb71877598fa4d2d3a86c4123b5df32882db7773ef24342d5b8e5b721663"
+        },
+        "stderr": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-tool-isolated-c\\COM-a51c2df6ff97420ca71db874a27065cf.stderr",
+          "bytes": 616,
+          "sha256": "2ce70d6c8c9ad6726c794690c8b14a2b83673648cac88edf4ff1acc50ec46348"
+        },
+        "stderr_CLIXML_streams": [
+          "progress",
+          "progress"
+        ],
+        "stderr_note": "Nonempty PowerShell module-initialization progress; retained raw, no Error stream and no empty-stderr claim."
+      }
+    ],
+    "case_count": 27,
+    "Desktop_Programs_profile_mutated": false,
+    "application_started": false,
+    "scope": "Synthetic archive guards and two real owned PowerShell COM handles only; main/verify_inputs/full install reuse not executed"
+  }
+}

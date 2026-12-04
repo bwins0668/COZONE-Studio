@@ -1,0 +1,23 @@
+{
+  "id": "0096-v022-policy-regression-and-ui-freeze",
+  "title": "0.22扩展策略回归221通过，字面tooltip红转绿及四张界面截图核验，进入候选冻结",
+  "at": "2026-11-13T07:46:01.445218+00:00",
+  "status": "v022_candidate_freeze_collection_and_complete_gates_next",
+  "summary": "既有订阅/登录gate/站点/生命周期/托盘加当时80新增共221通过。另两条提示富文本反例先红再修，仅显示边界转义，23界面用例通过。已保存候选说明和详细原始证据来源；将生成严格新旧节点/分区清单后跑同源完整门禁。",
+  "changes": [
+    "新增候选变更笔记、更新实施记录/README，明确本次会话引用/逐项历史/待保存事实不新增持久格式，旧任务恢复仍按原URL规则；不声称0.22已交付。",
+    "Qt tooltip显示边界改可信容器+escape+显式换行，保留原始表格/详情/复制/缓存文本；新2例Qt真实渲染反例不变。",
+    "82个新增节点预期为Store14 functional与其余68 timing，真实数量和保留关系仍待严格collect确认；既有7085不迁移、不删改节点，不新增豁免。"
+  ],
+  "validation": [
+    "v022-subscription-policy-lifecycle-regression-a：221P108.00s（外层108.547），源/HEAD/17依赖稳定；完成于7a65256候选提交。",
+    "v022-tooltip-literal-red-01：2F0.58s；v022-ui-tooltip-refresh-green-01：23P1.26s。正常完整结束、源HEAD依赖稳定，前置raw item/details/copy断言均过，失败仅实际Qt富文本渲染字面不等。",
+    "最后green生成四张light/dark×420/720宽×480高offscreen PNG，Root实际逐张查看，按钮/提示完整可见、表格/详情可滚动；真实键盘与几何断言通过，DPR1。",
+    "安全组准备仅归档读取的完整阶段验证器、界面组准备仅collection的工具；均不得把AST准备算未来门禁通过。"
+  ],
+  "remaining": [
+    "新collector严格核.21final6原7085及旧分区全保留，new partition提前固定，冻结HEAD/文件map/17锁定依赖。",
+    "运行完整functional/timing，逐进程及逐节点原始阶段与正常结束核验，再做源码归档、双构建、冻结协议和ZIP交付。",
+    "交付后完整bundle断点继续.23至.30。保留既有TAIL/舍入/吞吐/RSS等开放项；不真实用户数据/账号/平台/Explorer/注册表，不安装或推送。"
+  ]
+}

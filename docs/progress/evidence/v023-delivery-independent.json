@@ -1,0 +1,61 @@
+{
+  "status": "independent_seven_files_tag_and_all_delivered_zip_members_verified",
+  "source_commit": "5fd0b8a6916ee61e8a58d923a34921230755051a",
+  "validated_head": "578b02cc7310d5973372d844fd5f588dd16c0f6b",
+  "tag_object": "038c783555ec6e234158647139e8d20ab4ad0889",
+  "delivery": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.23.0-delivery-20261113",
+  "files": {
+    "OmniGrab-source-v0.23.0.zip": {
+      "bytes": 30936501,
+      "sha256": "03d9d2963806ed8d6731f5f946b7a5462fa5dec143a1cb5dd736e9edbe69f89a"
+    },
+    "OmniGrab-win64-lite-v0.23.0.zip": {
+      "bytes": 130123182,
+      "sha256": "7926697c0af33dadeac1fa41c1330ee9e5317801b222e8aab5264de6de6d31a0"
+    },
+    "OmniGrab-win64-v0.23.0.zip": {
+      "bytes": 239876498,
+      "sha256": "0a78893bff8cd44033a9e4acc6ab29e334c32392f8e11f3627b3a87e3ab7aa8f"
+    },
+    "SHA256SUMS.txt": {
+      "bytes": 554,
+      "sha256": "98093d78ac6b700ed9fe96063f9468ccd2cfd8f669d98777ea7e7ba480f8b107"
+    },
+    "delivery-receipt.json": {
+      "bytes": 3232,
+      "sha256": "9c3acbe22326cb044cebc8f1a02afa049c80863c3b61a480ba23efa62df9704c"
+    },
+    "release-manifest.json": {
+      "bytes": 8042,
+      "sha256": "41f30fbb0c631a4256f8d2c72033dcdb58176b91583d862484107aae54d981cb"
+    },
+    "source-manifest.json": {
+      "bytes": 902725,
+      "sha256": "f26861a4e07e6fc50375699881e19635cecccad9dde9974d851d86055f82a629"
+    }
+  },
+  "source_suite": {
+    "passed": 7203,
+    "skipped": 63,
+    "known_xfailed": 2,
+    "total": 7268
+  },
+  "helper_cases": 80,
+  "installed": false,
+  "pushed": false,
+  "zip_members": {
+    "source": {
+      "files": 1279,
+      "uncompressed_bytes": 56976399
+    },
+    "full": {
+      "files": 171,
+      "uncompressed_bytes": 570306038
+    },
+    "lite": {
+      "files": 137,
+      "uncompressed_bytes": 306387874
+    }
+  },
+  "preflight_sha256": "6ab668e306bb48b3ad0e3e5c49e24572a58e5d062a95ec5b3f60630ecffd6fcc"
+}

@@ -1,0 +1,2991 @@
+{
+  "schema": 1,
+  "status": "actual_legacy_tail_regressions_200_passed_independently_verified",
+  "at_utc": "2026-11-13T12:54:15.903450+00:00",
+  "worktree": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-independent-red-2202f62",
+  "head": "7513076b7331869079ceff5390103f7a8970df69",
+  "clean": true,
+  "source_files_current_raw_rehashed": 709,
+  "dependencies_current_metadata_versions_verified": {
+    "gallery_dl": {
+      "required": "1.32.18",
+      "installed": "1.32.18",
+      "current_installed": "1.32.18"
+    },
+    "yt-dlp": {
+      "required": "2026.10.26",
+      "installed": "2026.10.26",
+      "current_installed": "2026.10.26"
+    },
+    "requests": {
+      "required": "2.34.2",
+      "installed": "2.34.2",
+      "current_installed": "2.34.2"
+    },
+    "urllib3": {
+      "required": "2.8.0",
+      "installed": "2.8.0",
+      "current_installed": "2.8.0"
+    },
+    "certifi": {
+      "required": "2026.10.23",
+      "installed": "2026.10.23",
+      "current_installed": "2026.10.23"
+    },
+    "charset-normalizer": {
+      "required": "3.5.2",
+      "installed": "3.5.2",
+      "current_installed": "3.5.2"
+    },
+    "idna": {
+      "required": "3.20",
+      "installed": "3.20",
+      "current_installed": "3.20"
+    },
+    "PySide6": {
+      "required": "6.12.0",
+      "installed": "6.12.0",
+      "current_installed": "6.12.0"
+    },
+    "PySide6_Essentials": {
+      "required": "6.12.0",
+      "installed": "6.12.0",
+      "current_installed": "6.12.0"
+    },
+    "PySide6_Addons": {
+      "required": "6.12.0",
+      "installed": "6.12.0",
+      "current_installed": "6.12.0"
+    },
+    "shiboken6": {
+      "required": "6.12.0",
+      "installed": "6.12.0",
+      "current_installed": "6.12.0"
+    },
+    "imageio-ffmpeg": {
+      "required": "0.7.0",
+      "installed": "0.7.0",
+      "current_installed": "0.7.0"
+    },
+    "pyinstaller": {
+      "required": "6.22.3",
+      "installed": "6.22.3",
+      "current_installed": "6.22.3"
+    },
+    "pyinstaller-hooks-contrib": {
+      "required": "2026.9",
+      "installed": "2026.9",
+      "current_installed": "2026.9"
+    },
+    "deno": {
+      "required": "2.9.8",
+      "installed": "2.9.8",
+      "current_installed": "2.9.8"
+    },
+    "yt-dlp-ejs": {
+      "required": "0.8.0",
+      "installed": "0.8.0",
+      "current_installed": "0.8.0"
+    },
+    "libtorrent": {
+      "required": "2.0.15",
+      "installed": "2.0.15",
+      "current_installed": "2.0.15"
+    }
+  },
+  "before_after_head_files_dependencies_equal": true,
+  "sealed_selector_report": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-tail-execution-independent-7513076.json",
+    "sha256": "1aa4bd7aaca02374d4ee94b48075461f7d5969f04308c0d6a404147deea1633d",
+    "function_selectors": 125,
+    "expanded_real_collection_nodes": 200,
+    "all_selector_families_present_exactly": true,
+    "known_strict_xpass_excluded": true
+  },
+  "process": {
+    "launcher_pid": 49172,
+    "actual_pytest_master_pid": 4776,
+    "normal_master_session_finish_exit": 0,
+    "normal_outer_runner_exit": 0,
+    "deadline": 900,
+    "case_timeout": 180,
+    "timed_out": false,
+    "seconds": 51.53200000000652,
+    "log_pytest_seconds": 50.79,
+    "handle_receipt_limit": "Original unchanged v020 runner records original Popen wait result but no explicit closed-handle receipt; none invented."
+  },
+  "raw_lifecycle": {
+    "events": {
+      "configure": 1,
+      "collection": 1,
+      "setup": 200,
+      "report": 600,
+      "call": 200,
+      "teardown": 200,
+      "session_finish": 1,
+      "unconfigure": 1
+    },
+    "exact_collection_equals_setup_call_teardown_membership_and_order": true,
+    "all_600_reports_passed": true,
+    "trace_empty": true,
+    "module_counts": {
+      "tests/test_incremental_tiktok.py": 21,
+      "tests/test_gdl_incremental.py": 9,
+      "tests/test_gdl_media.py": 23,
+      "tests/test_gdl_compat.py": 6,
+      "tests/test_gdl_visitor.py": 6,
+      "tests/test_ig_profile_recovery.py": 34,
+      "tests/test_v016_g2_instagram.py": 4,
+      "tests/test_v018_g2_instagram_safety.py": 14,
+      "tests/test_marker_ranges.py": 16,
+      "tests/test_marker_model.py": 67
+    }
+  },
+  "node_stages": {
+    "tests/test_incremental_tiktok.py::test_pending_and_boundary_judge_at_the_next_posts_directory": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.1465926000091713
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0002646000066306442
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00023159998818300664
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_boundary_with_a_new_file_resets_and_never_stops": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00041790000977925956
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0003216999757569283
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0002786999975796789
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_first_full_download_requests_every_post_page": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.008957999991253018
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.3003253000206314
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.000821699999505654
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_full_scan_lists_every_page_but_requests_no_page_of_a_complete_post": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0007925000099930912
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.07511949999025092
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00785399999585934
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_nothing_new_needs_one_listing_page_and_no_post_page": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0007808000082150102
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.04934139997931197
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.007729000004474074
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_new_and_partial_posts_are_requested_and_named_from_the_post_page": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0008917000086512417
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.05234339999151416
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.008332900004461408
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_streak_completed_by_the_last_entry_of_a_page_fetches_the_next_page": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0014367999974638224
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.05429680002271198
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0102795000129845
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_listing_goes_exactly_as_far_as_the_streak_needs[new0-2-True]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0014787999971304089
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.06298340001376346
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.007465200003935024
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_listing_goes_exactly_as_far_as_the_streak_needs[new1-3-False]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0008475999929942191
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.06878549998509698
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.008249400008935481
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_real_download_of_a_new_post_uses_the_post_page_urls": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0012518000148702413
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0596670999948401
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00886579998768866
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_date_range_keeps_the_full_listing_but_skips_post_pages": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010114999895449728
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.055719600000884384
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00894289999268949
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_undecidable_listing_entry_is_requested_quietly": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010830999817699194
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.05545189999975264
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.010001299990108237
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_patches_are_removed_after_the_run": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001159599982202053
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.056818700017174706
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.008740800025407225
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_incomplete_marker_forces_a_full_listing_without_post_pages": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0007708999910391867
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.08087820000946522
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.008655899990117177
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_stop_happens_before_the_next_post_is_touched": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0009507999930065125
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0051595999975688756
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0010777999996207654
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_post_page_403_is_a_failed_file_and_keeps_the_marker_until_given_up": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0009771999903023243
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.14001909998478368
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00771180001902394
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_post_failure_with_gallery_dl_status_0_does_not_clear_the_marker": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011666000063996762
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.03933770000003278
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0014221000019460917
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_listing_page_that_keeps_failing_marks_the_listing_incomplete": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0008901999972295016
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.06683479997445829
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0009329000022262335
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_listing_shorter_than_the_video_count_is_capped": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0013706000172533095
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.13849199999822304
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.008940900006564334
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_a_listing_cut_by_its_limit_or_dates_is_never_judged_by_the_count": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0013288999907672405
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.06949860000167973
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0012215000169817358
+      }
+    },
+    "tests/test_incremental_tiktok.py::test_users_cookies_txt_is_never_rewritten": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0007936000183690339
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.022987899981671944
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0008349000127054751
+      }
+    },
+    "tests/test_gdl_incremental.py::test_disabled_limit_never_stops": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00046549999387934804
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00014869999722577631
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00019130000146105886
+      }
+    },
+    "tests/test_gdl_incremental.py::test_one_ten_image_post_is_one_post_not_ten_files": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003918000147677958
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00011070002801716328
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.000142700009746477
+      }
+    },
+    "tests/test_gdl_incremental.py::test_three_fully_existing_posts_stop_at_the_next_post_boundary": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003381999849807471
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00013830000534653664
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00024320001830346882
+      }
+    },
+    "tests/test_gdl_incremental.py::test_count_info_stops_immediately_on_the_last_file": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.000467699981527403
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00014739998732693493
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00018430000636726618
+      }
+    },
+    "tests/test_gdl_incremental.py::test_a_new_file_inside_a_post_resets_the_streak": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00043349998304620385
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00012290000449866056
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00029979998362250626
+      }
+    },
+    "tests/test_gdl_incremental.py::test_finish_judges_last_post_without_aborting": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00035979997483082116
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00010790000669658184
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0001592000189702958
+      }
+    },
+    "tests/test_gdl_incremental.py::test_files_without_post_key_are_each_their_own_post": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00032649998320266604
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00010609999299049377
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.000129400024889037
+      }
+    },
+    "tests/test_gdl_incremental.py::test_post_key_fallback_order": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00041310000233352184
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00012939999578520656
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00018130001262761652
+      }
+    },
+    "tests/test_gdl_incremental.py::test_run_gallery_dl_configures_per_post_skip": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0013855999859515578
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0037606999976560473
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0016659999964758754
+      }
+    },
+    "tests/test_gdl_media.py::test_x_tweet_is_downloaded_by_media_downloader_with_gdl_headers": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.007492400007322431
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.016589900013059378
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5000374999945052
+      }
+    },
+    "tests/test_gdl_media.py::test_x_engine_single_tweet_via_gallery_dl_path": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0017979000112973154
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.007163100002799183
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5082525000034366
+      }
+    },
+    "tests/test_gdl_media.py::test_fallback_urls_rotate_inside_media_downloader": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0019079000048805028
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.02752229999168776
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5014510999899358
+      }
+    },
+    "tests/test_gdl_media.py::test_403_for_media_downloader_falls_back_to_gallery_dl_downloader": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0016540999931748956
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.14419760002056137
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5086045000061858
+      }
+    },
+    "tests/test_gdl_media.py::test_403_everywhere_is_one_failure": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0019520000205375254
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.13887749999412335
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.48334130001603626
+      }
+    },
+    "tests/test_gdl_media.py::test_ytdl_urls_and_files_without_extension_stay_with_gallery_dl": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0033888999896589667
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0013750999933108687
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5077329000050668
+      }
+    },
+    "tests/test_gdl_media.py::test_speed_limit_reaches_media_downloader": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00170829999842681
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 1.3652278999798
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.17099339998094365
+      }
+    },
+    "tests/test_gdl_media.py::test_per_post_streak_through_native_path": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0015524999762419611
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.004987500025890768
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.49667890000273474
+      }
+    },
+    "tests/test_gdl_media.py::test_gallery_dl_own_download_failure_is_not_hidden_by_a_parallel_native_download": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0018810000037774444
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.03818380000302568
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.4878024999925401
+      }
+    },
+    "tests/test_gdl_media.py::test_a_listing_cut_by_a_rate_limit_cools_the_platform": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.002139899996109307
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.02045630000066012
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5098428000055719
+      }
+    },
+    "tests/test_gdl_media.py::test_a_rate_limit_before_any_file_is_the_schedulers": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0018162000051233917
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0014002999814692885
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5120121000218205
+      }
+    },
+    "tests/test_gdl_media.py::test_gallery_dl_own_downloader_with_the_network_down_stops_the_task": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0037438000144902617
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.005289499997161329
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5074540000059642
+      }
+    },
+    "tests/test_gdl_media.py::test_the_deferred_fallback_with_the_network_down[this file]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0016325000033248216
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.11951279998174869
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.45548790000611916
+      }
+    },
+    "tests/test_gdl_media.py::test_the_deferred_fallback_with_the_network_down[another thread]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001616200024727732
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.12045669998042285
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.4507181000080891
+      }
+    },
+    "tests/test_gdl_media.py::test_gallery_dl_own_downloader_on_a_vanished_drive_waits_for_the_drive[logged]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0024840999976731837
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.003366400022059679
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5107854999951087
+      }
+    },
+    "tests/test_gdl_media.py::test_gallery_dl_own_downloader_on_a_vanished_drive_waits_for_the_drive[raised]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0019529999990481883
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0012858999834861606
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5130477000202518
+      }
+    },
+    "tests/test_gdl_media.py::test_tiktok_engine_video_via_native_download": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0022717999818269163
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.02047719998518005
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.49404049999429844
+      }
+    },
+    "tests/test_gdl_media.py::test_tiktok_photo_post_files_count_as_one_post": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0017992000211961567
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.01592110001365654
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.49770050001097843
+      }
+    },
+    "tests/test_gdl_media.py::test_native_download_can_be_disabled": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0015730000159237534
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.005090199992991984
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5073677999898791
+      }
+    },
+    "tests/test_gdl_media.py::test_http_status_helper": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00048389998846687376
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00015659999917261302
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0002198000147473067
+      }
+    },
+    "tests/test_gdl_media.py::test_tiktok_size_cap_through_native_path": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0015801999834366143
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.006344200024614111
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5053809999953955
+      }
+    },
+    "tests/test_gdl_media.py::test_tiktok_size_cap_dry_run_same_decision": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0015144000062718987
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.007088999991538003
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5053167000005487
+      }
+    },
+    "tests/test_gdl_media.py::test_size_cap_in_gallery_dl_fallback_downloader": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.003347499994561076
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.13795109998318367
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.49689899999066256
+      }
+    },
+    "tests/test_gdl_compat.py::test_the_table_matches_the_installed_packages": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0006443000165745616
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.2192675000114832
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00043840002035722136
+      }
+    },
+    "tests/test_gdl_compat.py::test_names_are_checked_on_the_job_instance_too": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0004985000123269856
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.000767299992730841
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00017750001279637218
+      }
+    },
+    "tests/test_gdl_compat.py::test_native_download_path_when_every_name_is_there": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0012795000220648944
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.005115500011015683
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5023193999950308
+      }
+    },
+    "tests/test_gdl_compat.py::test_other_platforms_extractor_names_do_not_matter_at_run_time": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0005333000153768808
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0008197999850381166
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00021459997515194118
+      }
+    },
+    "tests/test_gdl_compat.py::test_a_missing_job_attribute_falls_back_to_gallery_dls_own_download": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0016494000155944377
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0033565000048838556
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5069250999949872
+      }
+    },
+    "tests/test_gdl_compat.py::test_a_name_missing_in_the_running_gallery_dl_is_found_and_falls_back": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0018946999916806817
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0067977999860886484
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.5030889999761712
+      }
+    },
+    "tests/test_gdl_visitor.py::test_stored_identity_goes_to_every_session_and_is_kept": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0036276000028010458
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.025438800017582253
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0010173000046052039
+      }
+    },
+    "tests/test_gdl_visitor.py::test_fresh_identity_is_saved_and_reused": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0037758999969810247
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.03523879998829216
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.001211499999044463
+      }
+    },
+    "tests/test_gdl_visitor.py::test_user_cookies_never_mix_with_a_visitor_identity": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0041591000044718385
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.02178260000073351
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0011020999809261411
+      }
+    },
+    "tests/test_gdl_visitor.py::test_identity_that_gets_nothing_but_errors_is_forgotten": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.002662300015799701
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.07311930001014844
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00106969999615103
+      }
+    },
+    "tests/test_gdl_visitor.py::test_switched_off_means_nothing_loaded_or_saved": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.003191800002241507
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.019711800006916746
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0010024000075645745
+      }
+    },
+    "tests/test_gdl_visitor.py::test_anonymous_rule_matches_make_session": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001114500017138198
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0007186000002548099
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0004940999788232148
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_field_exception_stays_transient_instead_of_claiming_the_doc_id_changed[False-PolarisOwnerToTimelineMediaLoggedOutQuery_connection]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00045900000259280205
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00041599999531172216
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00015089998487383127
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_field_exception_stays_transient_instead_of_claiming_the_doc_id_changed[False-PolarisLoggedOutDesktopWWWPostRootContentQuery]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003907000063918531
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0002643000043462962
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00022319998242892325
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_field_exception_stays_transient_instead_of_claiming_the_doc_id_changed[True-PolarisOwnerToTimelineMediaLoggedOutQuery_connection]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00038139999378472567
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.000603299995418638
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00018159998580813408
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_field_exception_stays_transient_instead_of_claiming_the_doc_id_changed[True-PolarisLoggedOutDesktopWWWPostRootContentQuery]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003657999914139509
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00016080000204965472
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00015249999705702066
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_complete_data_with_a_server_note_elsewhere_is_used[path0]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003986000083386898
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0003344000142533332
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00017370001296512783
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_complete_data_with_a_server_note_elsewhere_is_used[path1]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0004288000054657459
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0005818999779876322
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00017139999545179307
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_a_field_exception_on_the_listing_itself_still_fails[path0]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003749000024981797
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00017029998707585037
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00012599999899975955
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_a_field_exception_on_the_listing_itself_still_fails[path1]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003141000051982701
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00017240000306628644
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0003471999953035265
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_a_field_exception_on_the_listing_itself_still_fails[path2]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00039190001552924514
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00022250000620260835
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0004118999931961298
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_a_field_exception_on_the_listing_itself_still_fails[None]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003699999942909926
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00019459999748505652
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00014119999832473695
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_a_field_exception_that_took_a_post_away_still_fails[path0]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00037739999243058264
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00018930001533590257
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00014970000484026968
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_a_field_exception_that_took_a_post_away_still_fails[path1]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0004917999904137105
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0002476000227034092
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00017350001144222915
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_a_field_exception_that_took_a_post_away_still_fails[path2]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0015396999951917678
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00037300001713447273
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0001362999901175499
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_a_field_exception_that_took_the_post_away_is_no_gated_post": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00044559998787008226
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00033999999868683517
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00013200001558288932
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_invalid_doc_ids_still_use_discovery_and_report_the_operation_failure": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0006996000010985881
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0003164999943692237
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00015720000374130905
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_explicit_rate_limits_keep_bounded_backoff_without_a_doc_or_anonymous_fallback[401-body0]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003907000063918531
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00020849998691119254
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0001601999974809587
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_explicit_rate_limits_keep_bounded_backoff_without_a_doc_or_anonymous_fallback[429-body1]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0005224999913480133
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0005068999889772385
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00019540000357665122
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_explicit_rate_limits_keep_bounded_backoff_without_a_doc_or_anonymous_fallback[200-body2]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0005679999885614961
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0002875999780371785
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0001908999984152615
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_explicit_rate_limits_keep_bounded_backoff_without_a_doc_or_anonymous_fallback[200-for(;;);{\"require_login\":true}]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003806999884545803
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0002429999876767397
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0001416000013705343
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_explicit_rate_limits_keep_bounded_backoff_without_a_doc_or_anonymous_fallback[200-body4]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0004382000188343227
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00041429998236708343
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0001841000048443675
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_explicit_rate_limits_keep_bounded_backoff_without_a_doc_or_anonymous_fallback[200-body5]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0005551000067498535
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00023289999808184803
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0001619999820832163
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_missing_or_unrelated_connections_are_not_a_completed_empty_profile[data0]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0005058999813627452
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0003126000228803605
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0001438999897800386
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_missing_or_unrelated_connections_are_not_a_completed_empty_profile[data1]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0005807999987155199
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0002705999941099435
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0003265000123064965
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_missing_or_unrelated_connections_are_not_a_completed_empty_profile[data2]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0004042999935336411
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00042210001265630126
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0001925000105984509
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_missing_or_unrelated_connections_are_not_a_completed_empty_profile[data3]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0004504999960772693
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00021019999985583127
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00016689999029040337
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_a_real_empty_profile_is_still_a_successful_empty_listing": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0004961999948136508
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00023669999791309237
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00017670000670477748
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_successful_pages_keep_their_nodes_and_pass_the_actual_cursor": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003404000017326325
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0016370000084862113
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00018790000467561185
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_a_missing_or_repeated_next_cursor_never_claims_the_profile_ended[None]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0004345000197645277
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00034100000630132854
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0004267999902367592
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_a_missing_or_repeated_next_cursor_never_claims_the_profile_ended[]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0004293000092729926
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0005073999927844852
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00017579999985173345
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_a_missing_or_repeated_next_cursor_never_claims_the_profile_ended[same]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003350999904796481
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0001908999984152615
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00012290000449866056
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_profile_field_errors_fail_first_page_or_keep_downloaded_files_and_the_gap[1-False]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0007742999878246337
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0011402000091038644
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007841000042390078
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_profile_field_errors_fail_first_page_or_keep_downloaded_files_and_the_gap[1-True]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0006342999986372888
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.000818600005004555
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006793000211473554
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_profile_field_errors_fail_first_page_or_keep_downloaded_files_and_the_gap[2-False]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0008530000050086528
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.011981100018601865
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0017162000003736466
+      }
+    },
+    "tests/test_ig_profile_recovery.py::test_profile_field_errors_fail_first_page_or_keep_downloaded_files_and_the_gap[2-True]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010678000107873231
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.007412599981762469
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.001831799978390336
+      }
+    },
+    "tests/test_v016_g2_instagram.py::test_a_challenged_account_stops_at_once_and_goes_on_after_the_verification": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.004361500003142282
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 1.5228681000007782
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.49212169999373145
+      }
+    },
+    "tests/test_v016_g2_instagram.py::test_a_soft_block_in_the_reels_section_cools_instagram_down_at_once": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.005709799996111542
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 10.45925359998364
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.46315019999747165
+      }
+    },
+    "tests/test_v016_g2_instagram.py::test_a_logged_in_profile_with_nothing_says_so_without_an_anonymous_request": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.006881600013002753
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.02078540000366047
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.48719089999212883
+      }
+    },
+    "tests/test_v016_g2_instagram.py::test_an_anonymous_profile_refused_on_the_first_page_is_anon_refused": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0040726000152062625
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.5194157999940217
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0026021999947261065
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_real_gallery_dl_stops_at_the_first_refused_api_answer[401-body0-rate_limited]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.002447399980155751
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.11185210000257939
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.04041090002283454
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_real_gallery_dl_stops_at_the_first_refused_api_answer[429-body1-rate_limited]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0028457000153139234
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.029200399992987514
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.09283639999921434
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_real_gallery_dl_stops_at_the_first_refused_api_answer[200-body2-rate_limited]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.003208099980838597
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.005286200001137331
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.115740499983076
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_real_gallery_dl_stops_at_the_first_refused_api_answer[400-body3-rate_limited]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.004137899988563731
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.007594900002004579
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.11021000001346692
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_real_gallery_dl_stops_at_the_first_refused_api_answer[400-body4-need_verify]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.002441499993437901
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.005372000014176592
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.11720959999365732
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_refusal_reaches_scheduler_cooldown_or_verification_hold[401-body0-rate_limited]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.007775199977913871
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.020757900027092546
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.09359219999169
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_refusal_reaches_scheduler_cooldown_or_verification_hold[400-body1-need_verify]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.005111100006615743
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.022283600002992898
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.09632219999912195
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_known_dead_login_fallback_receives_no_cookie_and_does_not_mutate_original": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0008505000150762498
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0003533000126481056
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00035429999115876853
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_fallback_protection_reason_wins_over_expired_cookie[err0]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003693999897222966
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00010309999925084412
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.000538699998287484
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_fallback_protection_reason_wins_over_expired_cookie[err1]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0005353999731596559
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00010609999299049377
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0001824999926611781
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_instagram_uses_at_least_its_native_jitter_and_respects_a_higher_throttle": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0006353000062517822
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0019614000048022717
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007445999945048243
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_ig_client_with_a_login_never_retries_a_refusal": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0004333999822847545
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00045380002120509744
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00018450000789016485
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_successful_api_media_text_is_not_a_refusal": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0003415999817661941
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0002455000067129731
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00013600001693703234
+      }
+    },
+    "tests/test_v018_g2_instagram_safety.py::test_api_rate_limit_after_saving_a_file_is_not_hidden_as_a_success": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0005689999961759895
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0009572999842930585
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0003786000015679747
+      }
+    },
+    "tests/test_marker_ranges.py::test_range_covers_is_a_newest_first_prefix": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011069000174757093
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00024120000307448208
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00015400000847876072
+      }
+    },
+    "tests/test_marker_ranges.py::test_a_limited_run_scans_its_range_once_and_the_marker_waits_for_a_run_without_limits": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.000758999987738207
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.04867809999268502
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0009484000038355589
+      }
+    },
+    "tests/test_marker_ranges.py::test_an_interrupted_limited_run_records_no_range": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0008461999823339283
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.017952100024558604
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0010192999907303602
+      }
+    },
+    "tests/test_marker_ranges.py::test_a_limited_subscription_after_a_cut_short_run_scans_its_range_once": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010260000126436353
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0314055000199005
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0014625000185333192
+      }
+    },
+    "tests/test_marker_ranges.py::test_a_cut_short_dated_run_is_closed_by_the_next_run_with_that_range": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0018377999949734658
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.03699239998240955
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0025388000067323446
+      }
+    },
+    "tests/test_marker_ranges.py::test_limited_weibo_updates_after_a_cut_short_run_need_no_statuses_show": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011196999985259026
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.03377129998989403
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0034422000171616673
+      }
+    },
+    "tests/test_marker_ranges.py::test_a_limit_the_tiktok_profile_never_reaches_is_a_complete_listing": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0016197999939322472
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.10761750000528991
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.01227370000560768
+      }
+    },
+    "tests/test_marker_ranges.py::test_a_limited_anonymous_run_on_a_capped_folder_records_its_failed_file": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0012694000033661723
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.019261499983258545
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0010042999929282814
+      }
+    },
+    "tests/test_marker_ranges.py::test_cut_short_and_allowed_markers_on_a_capped_folder_force_the_anonymous_run[cut_short-v011]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0015217000036500394
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.012348199990810826
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.001334800006588921
+      }
+    },
+    "tests/test_marker_ranges.py::test_cut_short_and_allowed_markers_on_a_capped_folder_force_the_anonymous_run[cut_short-v010]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0008891999896150082
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.012647399998968467
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0010026000090874732
+      }
+    },
+    "tests/test_marker_ranges.py::test_cut_short_and_allowed_markers_on_a_capped_folder_force_the_anonymous_run[allowed-v011]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0016233999922405928
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.013406600017333403
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007927000115159899
+      }
+    },
+    "tests/test_marker_ranges.py::test_cut_short_and_allowed_markers_on_a_capped_folder_force_the_anonymous_run[allowed-v010]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0009276999917346984
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.007839900004910305
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007984999974723905
+      }
+    },
+    "tests/test_marker_ranges.py::test_a_logged_in_run_names_the_real_reason_of_a_cut_short_marker_on_a_capped_folder": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010857000015676022
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.004500100010773167
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.001395599974785
+      }
+    },
+    "tests/test_marker_ranges.py::test_allow_on_a_failed_marker_keeps_its_files_and_a_limited_run_keeps_the_intent": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0008236000139731914
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.02519159999792464
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0009232000156771392
+      }
+    },
+    "tests/test_marker_ranges.py::test_cut_short_on_a_given_up_marker_keeps_the_give_up_count": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0009156999876722693
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.021105899999383837
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.001763499982189387
+      }
+    },
+    "tests/test_marker_ranges.py::test_a_marker_written_while_a_task_runs_survives_that_task": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0009275999909732491
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.04043999998248182
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0009460999863222241
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[G-kill-before-settle-allowed]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001944500021636486
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.02586449999944307
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.001320000010309741
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GLIM-kill-before-settle-range]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0009072000102605671
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.022568699991097674
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006155000010039657
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GIVEUP_MSG-kill-before-settle]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010479999764356762
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.02172749998862855
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0011394999746698886
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GIVEUP_MSG-interim-dy]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010932000004686415
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.022694399987813085
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0010241999989375472
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GIVEUP-unretried-ig]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001056799985235557
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.026913000008789822
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007637999951839447
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GIVEUP-unretried-tt]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001245500025106594
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.02313099999446422
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006194000015966594
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GIVEUP-unretried-dy]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0017257999861612916
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.037632200022926554
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006280000088736415
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GIVEUP_MSG-kept-marker-ig]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0013963999808765948
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.054664399998728186
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007901000208221376
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GIVEUP_MSG-kept-marker-tt]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011081999982707202
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.049304300016956404
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006796999950893223
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-gaveup-cap-dy]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010146000131499022
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.091963000013493
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006347000016830862
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-gaveup-cap-tt]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010258999827783555
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.10233860000153072
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006292000180110335
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GLIM-anon-range-cap]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010833999840542674
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.02324490001774393
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006596000166609883
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GLIM-anon-range-failed]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011505000002216548
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0239988999965135
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007966999837663025
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GLIM-anon-range-tt]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010646999871823937
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.031841999996686354
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006990999972913414
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GLIM-anon-limited-cap]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001022200012812391
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0448986999981571
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006407999899238348
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[guard-TAIL-anon-dated-hidden-tt]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010746000043582171
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.03458370000589639
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006225999968592077
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[GLIM-cap-new-works-past-the-cap]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001379199995426461
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0438434999960009
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007674999942537397
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[G-kept-marker-loses-cap]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0008596999978180975
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.03674939999473281
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006138999888207763
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[G-cut-short-count-scope]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0012082000030204654
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.025192699977196753
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007793999975547194
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[G-tt-max-above-cap]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010556000052019954
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.017074700008379295
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007200999825727195
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[G-tt-dated-cap]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011103000142611563
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.010104799992404878
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0008312000136356801
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[G-tt-all-failed]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010386000212747604
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.027727799984859303
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006910000229254365
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[G-tt-dated-nothing]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010698999976739287
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.015936700016027316
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006886999763082713
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[guard-G-error-saved-nothing]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0009170000266749412
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.00509670001338236
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0005892000044696033
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-dy-wall-update-cut-failing-top]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010517000046093017
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.1444740000006277
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0005401000089477748
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-dy-wall-update-cut-failing-single]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0009221000073011965
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.144672399997944
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006896999839227647
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-dy-wall-update-cut-dated]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0012621000059880316
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.14197949998197146
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007184999994933605
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-dy-wall-update-cut-anon]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010009000252466649
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.12011509999865666
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006916999991517514
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-dy-wall-failing-top-never-counts]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0009492000099271536
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.07327249998343177
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0008930999902077019
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-dy-wall-top-all-failing]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0013648000021930784
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.11212469998281449
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006581000052392483
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[guard-TAIL-recheck-ends-tail-cap]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010167000000365078
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.060002700018230826
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007615000067744404
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[guard-TAIL-recheck-ends-tail-limited]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.00170240001170896
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.07160349999321625
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007111000013537705
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-ig-wall]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001002399978460744
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.05259700000169687
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006527999939862639
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-ig-wall-anon]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0014272000116761774
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.05230229999870062
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007407999946735799
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-ig-wall-update-cut-failing-top]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0013465999800246209
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.12345289997756481
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006940000166650862
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-ig-field-wall]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0009790000040084124
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.058713700011139736
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0006536000000778586
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-ig-field-wall-anon]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010070999851450324
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.050173600000562146
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0007205999863799661
+      }
+    },
+    "tests/test_marker_model.py::test_regression_examples[TAIL-ig-field-wall-update-cut-failing-top]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011616999981924891
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.11924090000684373
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.000766699988162145
+      }
+    },
+    "tests/test_marker_model.py::test_the_gate_cases_have_no_instagram_wall": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.000612299976637587
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.013880199985578656
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0003391999925952405
+      }
+    },
+    "tests/test_marker_model.py::test_ig_walls_were_tail_violations_at_v012": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001130599994212389
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 1.2079844000109006
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0011180000146850944
+      }
+    },
+    "tests/test_marker_model.py::test_finish_listing_waits_for_the_downloads_still_running": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0012365999864414334
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.009015799994813278
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0014030000020284206
+      }
+    },
+    "tests/test_marker_model.py::test_a_post_that_fails_to_parse_does_not_hide_a_running_download": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0008677000005263835
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.022151099983602762
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0011517999810166657
+      }
+    },
+    "tests/test_marker_model.py::test_a_limited_run_never_revives_given_up_files[ig]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.000970599998254329
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.08815930000855587
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0021821000264026225
+      }
+    },
+    "tests/test_marker_model.py::test_a_limited_run_never_revives_given_up_files[dy]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011678999871946871
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.062437199987471104
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00243130000308156
+      }
+    },
+    "tests/test_marker_model.py::test_a_limited_run_never_revives_given_up_files[tt]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0012229999992996454
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.06050530000356957
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.002281199995195493
+      }
+    },
+    "tests/test_marker_model.py::test_a_limited_run_that_gives_up_what_it_retried_says_so": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010792000102810562
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.042847299977438524
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.002089799992972985
+      }
+    },
+    "tests/test_marker_model.py::test_dy_update_stopped_before_the_cap_keeps_the_logged_in_ranges": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011245000059716403
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.026089299994055182
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.00206389999948442
+      }
+    },
+    "tests/test_marker_model.py::test_gallery_dl_files_that_all_failed_keep_the_marker": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0015533000114373863
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.013835399993695319
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0016859000024851412
+      }
+    },
+    "tests/test_marker_model.py::test_tiktok_dated_run_that_ended_before_its_range_reports_the_cap": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011857000063173473
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.026718099979916587
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.001436399994418025
+      }
+    },
+    "tests/test_marker_model.py::test_new_works_on_top_are_no_progress": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001260000019101426
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.02869119998649694
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0011450000165496022
+      }
+    },
+    "tests/test_marker_model.py::test_retries_of_one_update_are_one_round_then_a_full_scan_every_seven_days": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001253900001756847
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.052132700016954914
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0011258999875281006
+      }
+    },
+    "tests/test_marker_model.py::test_getting_deeper_starts_over": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001070300000719726
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0357642000017222
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0010392999975010753
+      }
+    },
+    "tests/test_marker_model.py::test_a_fetched_failed_post_on_top_is_no_progress": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0023646999907214195
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.021211799990851432
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0014287000230979174
+      }
+    },
+    "tests/test_marker_model.py::test_depth_zero_and_cuts_without_depth_never_count": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.001021900010528043
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.021546500007389113
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0011109000188298523
+      }
+    },
+    "tests/test_marker_model.py::test_cut_short_markers_force_the_next_scan_but_count_and_reset_nothing[\\u4e0a\\u6b21\\u8fd0\\u884c\\u88ab\\u4e2d\\u65ad\\uff08\\u53d6\\u6d88 / \\u6682\\u505c / \\u4e0b\\u8f7d\\u8fdb\\u7a0b\\u65e0\\u54cd\\u5e94 / \\u9000\\u51fa\\u7a0b\\u5e8f\\uff09]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011972000065725297
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.027651899988995865
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0016276999958790839
+      }
+    },
+    "tests/test_marker_model.py::test_cut_short_markers_force_the_next_scan_but_count_and_reset_nothing[\\u4e0a\\u6b21\\u8fd0\\u884c\\u56e0\\u672c\\u673a\\u95ee\\u9898\\u4e2d\\u65ad\\uff08\\u78c1\\u76d8\\u7a7a\\u95f4\\u4e0d\\u8db3 / \\u4e0b\\u8f7d\\u76ee\\u5f55\\u4e0d\\u53ef\\u7528 / \\u7f51\\u7edc\\u4e0d\\u53ef\\u7528\\uff09]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0012796999944839627
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.01503079998656176
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0015913000097498298
+      }
+    },
+    "tests/test_marker_model.py::test_an_incremental_run_cut_above_the_recorded_depth_forces_the_next_run": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0012951000244356692
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.040109399997163564
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0010507999977562577
+      }
+    },
+    "tests/test_marker_model.py::test_an_update_cut_where_the_full_scans_are_keeps_the_rest": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011144000163767487
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0742339999997057
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.001117900013923645
+      }
+    },
+    "tests/test_marker_model.py::test_new_works_between_updates_keep_a_resting_marker[new-works]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011905999854207039
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.13863929998478852
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.002729300002101809
+      }
+    },
+    "tests/test_marker_model.py::test_new_works_between_updates_keep_a_resting_marker[new-works-failing]": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010310999932698905
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.15470109999296255
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0019351000082679093
+      }
+    },
+    "tests/test_marker_model.py::test_a_work_whose_files_failed_before_is_no_new_work_on_top": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010199999960605055
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.006911800010129809
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0010568000143393874
+      }
+    },
+    "tests/test_marker_model.py::test_an_incremental_run_keeps_a_gaveup_marker": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011184000177308917
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.02236919998540543
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0012989999959245324
+      }
+    },
+    "tests/test_marker_model.py::test_failures_of_a_cut_run_stay_on_record": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0010231999913230538
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.028444600000511855
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0009788000024855137
+      }
+    },
+    "tests/test_marker_model.py::test_round_fields_survive_a_marker_rewrite_and_a_set_back_clock": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0013470999838318676
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.010439599980600178
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0009327000007033348
+      }
+    },
+    "tests/test_marker_model.py::test_listing_interrupted_raises_this_machines_problems_without_a_marker": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0011931000044569373
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.0010448999819345772
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0008022999973036349
+      }
+    },
+    "tests/test_marker_model.py::test_guard_raises_this_machines_problems": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0006806000019423664
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 0.000208800018299371
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.0008809000137262046
+      }
+    },
+    "tests/test_marker_model.py::test_random_sequences": {
+      "setup": {
+        "outcome": "passed",
+        "duration": 0.0008071000047493726
+      },
+      "call": {
+        "outcome": "passed",
+        "duration": 10.731487699988065
+      },
+      "teardown": {
+        "outcome": "passed",
+        "duration": 0.17456529999617487
+      }
+    }
+  },
+  "warning": {
+    "count": 1,
+    "type": "DeprecationWarning",
+    "message": "ssl.OP_NO_SSL*/ssl.OP_NO_TLS* options are deprecated",
+    "source": "urllib3/util/ssl_.py:288"
+  },
+  "raw_inputs": {
+    "result.json": {
+      "bytes": 12365,
+      "sha256": "be5d311526f7e9a2938519f68ea18690cc46916e04a632e17bdc459a0df9be88"
+    },
+    "pytest.log": {
+      "bytes": 740,
+      "sha256": "c1f663e38ad6b6b9ffe5602b312003939d5ad097d5cb49e408c1bf87aebe2c33"
+    },
+    "source-before.json": {
+      "bytes": 77268,
+      "sha256": "42fe942cc352da499f84c677e98919d19f8cb14ee4e13d5a49852fd99293d566"
+    },
+    "source-after.json": {
+      "bytes": 77268,
+      "sha256": "80835f084736b8c9997a896e9a3327602fcd19e314e770e6b69506fe03f21f37"
+    },
+    "workers\\master-4776.jsonl": {
+      "bytes": 249119,
+      "sha256": "cf7d2cbf747f0fc5dfdab3e9e5b7c544d5a28ca588ec8ebb3a6cd548d690f0aa"
+    },
+    "workers\\master-4776.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "launcher": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-run-targeted.py",
+    "sha256": "6e0340d4d851eb00519b4a4f467567f78488483f0e3c199e56707b79c262f1c7"
+  },
+  "repo_or_test_edits_performed": false,
+  "strict_xfail_migration_performed": false,
+  "audit_harness_note": "First read-only report attempt rejected a wrong local argv offset before writing any report. Correct selector start is index6 after python -B -X utf8 -m pytest; this corrected audit did not rerun tests or alter any raw evidence.",
+  "scope_limits": [
+    "Exact 200 selected legacy TT/GDL/IG/marker cases, not full project gate.",
+    "Original six real new regressions and two deliberate strict XPASS receipts separately preserved.",
+    "No real-platform/account or throughput claim; original assertions/case budgets kept.",
+    "Stop at .25."
+  ]
+}

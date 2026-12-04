@@ -1,0 +1,39 @@
+# build output
+COZONE-win64/
+COZONE-win64-lite/
+*.zip
+build/
+dist/
+
+# python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+.pytest_cache/
+
+# test downloads
+downloads/
+dl_test/
+
+# editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# coverage / lint / logs
+.coverage
+.coverage.*
+htmlcov/
+.ruff_cache/
+*.log
+*.egg-info/
+# build output outside the repo is in %LOCALAPPDATA%\Temp\og\release; old in-repo artefacts:
+COZONE-win64-*.zip
+scratch/
+
+# local cache / handoff / non-source
+Microsoft/
+交接文件.md
+docs/handoff/

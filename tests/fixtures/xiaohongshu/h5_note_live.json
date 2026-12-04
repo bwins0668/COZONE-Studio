@@ -1,0 +1,116 @@
+{
+ "_meta": {
+  "source": "H5 page /discovery/item/6ac36e1d000000001802d834 (public 实况图 note shared in a GitHub issue, 2026-10-17)",
+  "recorded": "2026-11-02",
+  "note": "author replaced by a placeholder; 2 of 4 images kept; stream sign / t parameters redacted"
+ },
+ "data": {
+  "noteData": {
+   "data": {
+    "noteData": {
+     "noteId": "6ac36e1d000000001802d834",
+     "type": "normal",
+     "title": "秋天的上海很舒适",
+     "desc": "上海很时尚，今天天气很舒服\n春夏冬都来过上海了，这一次是秋天，感觉最舒服\n秋风起，秋阳媚",
+     "time": 1791192605000,
+     "lastUpdateTime": 1791192605000,
+     "tagList": [],
+     "cover": {
+      "fileId": "note_pre_post_uhdr/1040g3r8325uh0kb54c405o1idju09dm22e2so6o"
+     },
+     "user": {
+      "userId": "5f0000000000000000000001",
+      "nickName": "测试作者"
+     },
+     "imageList": [
+      {
+       "fileId": "note_pre_post_uhdr/1040g3r8325uh0kb54c405o1idju09dm22e2so6o",
+       "width": 3072,
+       "height": 4096,
+       "url": "http://sns-webpic-qc.xhscdn.com/202611021535/eeb90477a266e6ed7904f8db8ccea2aa/note_pre_post_uhdr/1040g3r8325uh0kb54c405o1idju09dm22e2so6o!h5_1080jpg",
+       "infoList": [
+        {
+         "imageScene": "H5_DTL",
+         "url": "http://sns-webpic-qc.xhscdn.com/202611021535/eeb90477a266e6ed7904f8db8ccea2aa/note_pre_post_uhdr/1040g3r8325uh0kb54c405o1idju09dm22e2so6o!h5_1080jpg"
+        },
+        {
+         "url": "http://sns-webpic-qc.xhscdn.com/202611021535/b69bab3c8adf1f710a1849d61a04ba84/note_pre_post_uhdr/1040g3r8325uh0kb54c405o1idju09dm22e2so6o!style_d4c824bab532bfe9",
+         "imageScene": "H5_PRV"
+        }
+       ],
+       "livePhoto": true,
+       "stream": {
+        "h264": [
+         {
+          "width": 1080,
+          "height": 1440,
+          "size": 597965,
+          "avgBitrate": 2562249,
+          "videoBitrate": 2556077,
+          "videoCodec": "h264",
+          "streamDesc": "WEB_LIVEPHOTO_19",
+          "qualityType": "HD",
+          "fps": 30,
+          "duration": 1867,
+          "format": "mp4",
+          "masterUrl": "http://sns-video-zl.xhscdn.com/stream/1/10/19/01eac36af64976aa01005003a10b666bcb_19.mp4?sign=REDACTED&t=REDACTED",
+          "backupUrls": [
+           "http://sns-bak-v10.xhscdn.com/stream/1/10/19/01eac36af64976aa01005003a10b666bcb_19.mp4"
+          ]
+         }
+        ],
+        "h265": [],
+        "av1": [],
+        "h266": []
+       },
+       "traceId": ""
+      },
+      {
+       "fileId": "note_pre_post_uhdr/1040g3r8325uh0kb54c005o1idju09dm2n5arlq8",
+       "width": 4096,
+       "height": 3072,
+       "url": "http://sns-webpic-qc.xhscdn.com/202611021535/ca8151490f39b480ac10f8335a0ba2e7/note_pre_post_uhdr/1040g3r8325uh0kb54c005o1idju09dm2n5arlq8!h5_1080jpg",
+       "infoList": [
+        {
+         "imageScene": "H5_DTL",
+         "url": "http://sns-webpic-qc.xhscdn.com/202611021535/ca8151490f39b480ac10f8335a0ba2e7/note_pre_post_uhdr/1040g3r8325uh0kb54c005o1idju09dm2n5arlq8!h5_1080jpg"
+        },
+        {
+         "imageScene": "H5_PRV",
+         "url": "http://sns-webpic-qc.xhscdn.com/202611021535/ffc3ec887e5a158beed1a5e0514eeeb6/note_pre_post_uhdr/1040g3r8325uh0kb54c005o1idju09dm2n5arlq8!style_d4c824bab532bfe9"
+        }
+       ],
+       "livePhoto": true,
+       "stream": {
+        "h264": [
+         {
+          "width": 1440,
+          "height": 1080,
+          "size": 814851,
+          "avgBitrate": 2273738,
+          "videoBitrate": 2268725,
+          "videoCodec": "h264",
+          "streamDesc": "WEB_LIVEPHOTO_19",
+          "qualityType": "HD",
+          "fps": 30,
+          "duration": 2867,
+          "format": "mp4",
+          "masterUrl": "http://sns-video-zl.xhscdn.com/stream/1/10/19/01eac36af7150d8101005003a10b666ece_19.mp4?sign=REDACTED&t=REDACTED",
+          "backupUrls": [
+           "http://sns-bak-v10.xhscdn.com/stream/1/10/19/01eac36af7150d8101005003a10b666ece_19.mp4"
+          ]
+         }
+        ],
+        "h265": [],
+        "av1": [],
+        "h266": []
+       },
+       "traceId": ""
+      }
+     ]
+    }
+   },
+   "hasError": false
+  }
+ }
+}

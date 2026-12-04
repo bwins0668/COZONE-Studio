@@ -1,0 +1,20 @@
+{
+  "id": "0132-v026-stabilize-gzip-collection-identities",
+  "title": "保留首轮真实收集失败并固定gzip测试参数时间戳",
+  "at": "2026-11-14T13:14:35.164893+09:00",
+  "status": "已修复测试producer，尚未进入完整F/T执行",
+  "summary": "实际冻结7207c363的all/F/T三次收集均exit0，得到8242/6939/1303且相位无交集，但3个gzip字节参数默认mtime导致节点ID在收集间变化，严格互补审计按原规则拒绝。未执行任何用例、未宣称通过，固定测试fixture时间戳后重新冻结再收集。",
+  "changes": [
+    "只给本版新transport参数中的gzip.compress明确mtime=0；压缩有效/截断/重复成员语义与所有原assert保留。",
+    "没有归一化节点文字、放宽互补检查、删除用例或添加skip。",
+    "根提交归档时另核到59个.log原被全局.gitignore忽略，已在7207c363前逐个forceadd；319份归档文件现全部在Git tree且raw blob逐项一致。"
+  ],
+  "validation": [
+    "失败原件Temp/og/v026-collection-7207c363-a/failed.json SHA bf6bf18f0a5b02c283b67dded5c730483d45d40e2a2743d456cd2bc9e3187bfb。",
+    "3个collection owned Job/Popen均正常退出回收、活动进程0；824文件与17依赖METADATA、HEAD/clean状态前后不变，executed_cases=0。"
+  ],
+  "remaining": [
+    "新实际HEAD重新all/F/T收集，成功后F10再T0；原case180/phase1800/restart0和所有旧合同不变。",
+    "随后实际编译、发行/桌面快捷方式与测试包、恢复断点及最终交接依旧待完成。"
+  ]
+}

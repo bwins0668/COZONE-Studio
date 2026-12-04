@@ -1,0 +1,22 @@
+{
+  "id": "0029-candidate-a-preflight-quoting-failure",
+  "title": "候选预检暴露PS5引号问题，窄修后单独验证",
+  "at": "2026-11-12T18:35:31Z",
+  "status": "候选A预检exit1；窄修与定向验证进行中，未构建产物",
+  "summary": "候选full实际在0.516秒依赖校验源码解析失败，链按非零停止。Windows PowerShell5传原生-c多行Python时剥去双引号；不是依赖版本冲突，没有安装包，PyInstaller/lite/native/GUI均未开始。",
+  "changes": [
+    "原始日志/结果/源清单保留于Temp/og/c018-20261113-a，旧build.ps1另完整保全SHA84855897cb83fb09e4c07760ee44c4cecd4c12f99c0872be96d27f9f944bdbbb。",
+    "build.ps1仅把checkDependencies的-c调用改为ASCII源码stdin，两个锁路径仍独立argv，不更改校验内容、不安装依赖。G1独占test_build_environment.py增加实际PS5分支的含空格/中文路径、匹配与错误版本反证；尚未完成。",
+    "新增v018-packaging-results.md保留失败与范围。所有117产品Python/JSON未变；最后两完整轮和soak映射仍真实保留，不把新构建脚本/测试字节冒充852e完全同源。"
+  ],
+  "validation": [
+    "候选A父exit1，full子exit1/0.516秒，raw记录SyntaxError及Existing dependency validation failed; no packages installed。rawSHA8b4681c6f85d0961c11f2963fcaf2f487c860acee37a8ed18c0cc5d6e67e825b。",
+    "前一步soak后的559源码比较timing-F存档changed=[]；本次构建期source manifest前后未变，失败来自原已冻结构建入口的真实执行。",
+    "当前窄修尚待实际PS5定向与新的候选完整构建，不提前记绿。"
+  ],
+  "remaining": [
+    "完成原PS5调用red→stdin green及错误版本拒绝，现有build环境测试通过后，用新OutRoot候选B执行完整链。",
+    "保留既有双轮与soak对相同产品的证据，新增构建脚本/专门测试差异精确对账；不重写旧快照或无关产品测试结果。",
+    "干净Git归档/正式双ZIP/原生GUI烟测/新目录交付均待执行；已知吞吐与严格首次绘制限制保持公开。"
+  ]
+}

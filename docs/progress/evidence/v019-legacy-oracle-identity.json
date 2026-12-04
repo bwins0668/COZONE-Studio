@@ -1,0 +1,21 @@
+{
+  "status": "original_oracles_refs_and_mutant_anchors_preserved",
+  "base_head": "3e16934af51cece07e9d6d71301c52e068de73e2",
+  "frozen_normalized_bytes_sha256": {
+    "tests/tools/v018_pin_rules.py": "87609295ee1016aade7e61a62998ce7486f7658706cf12733d56fc242d62f912",
+    "tests/test_v018_link_ends.py": "cf7524bae940b081f1c0e3388e24b75ee927f4c9c3f7a8603da95d807b645514",
+    "tests/tools/router_v017_ref.py": "f2dcea508b3bea9877d603bcadab31ed69eba94a3527ae72b69b5da41fcdaa28",
+    "tests/test_contracts_v017_platforms.py": "a39f8e0cceee4b5a778aa9f934e29c7d7470c35bcf5c2be7413a097d46c90bab",
+    "tests/tools/diff_categories/v018_g1.py": "2edb2aea1bd69bed4be14b9c661a7f67d8ccf9f44621ac90a3d7679e0d5161f0",
+    "tests/tools/v014_pin_probe.py": "9d25d5c1db6934b84ad1085f09bf61d0b7079fdbe6f81a234ba64f7c928a596e",
+    "tests/tools/v016_pin_probe.py": "1979eb6d3ba6030bb38d2ef769a34daca0fbc6ffe797d01906c1ec9bffd6c77c",
+    "tests/tools/v018_pin_probe.py": "9bc750baa5bf7995933b68a27516eba59cf5d2ee591dc5e32399cfe86272b113"
+  },
+  "v018_pin_ast_anchors": [
+    "MUTANTS",
+    "old_tree"
+  ],
+  "limits": [
+    "Current callsites add an explicitly separate strict whole-line composition after the original rule refuses; this proof does not execute its tests."
+  ]
+}

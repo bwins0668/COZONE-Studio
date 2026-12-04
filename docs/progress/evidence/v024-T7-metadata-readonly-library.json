@@ -1,0 +1,144 @@
+{
+  "schema": 1,
+  "status": "readonly_T7_metadata_wait_path_review_hypotheses_not_causal_proof",
+  "at_utc": "2026-11-13T15:37:37.480768+00:00",
+  "head": "ca1562d3f629009c298a6d272659932d83149ed5",
+  "case": "tests/test_v014_e2e_bt.py::test_t7_a_started_torrent_keeps_its_folder_a_queued_one_follows_the_new_one",
+  "raw_result": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\result.json",
+    "bytes": 785,
+    "sha256": "f9d621f731cb66655f4295102d65bc9a4c115d6dcffd12568c9be8ecdad7855d"
+  },
+  "original_master": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-final4\\workers\\master-51128.jsonl",
+    "bytes": 814454,
+    "sha256": "3f24dee56f7e17337974504a5cc7735ff4083d50f0001aa3a568e8ebd0457f9f"
+  },
+  "original_case_reports": [
+    {
+      "at": 1794582713.337611,
+      "event": "report",
+      "nodeid": "tests/test_v014_e2e_bt.py::test_t7_a_started_torrent_keeps_its_folder_a_queued_one_follows_the_new_one",
+      "when": "setup",
+      "outcome": "passed",
+      "duration": 0.007162499998230487
+    },
+    {
+      "at": 1794582838.9551644,
+      "event": "report",
+      "nodeid": "tests/test_v014_e2e_bt.py::test_t7_a_started_torrent_keeps_its_folder_a_queued_one_follows_the_new_one",
+      "when": "call",
+      "outcome": "failed",
+      "duration": 125.4351297999965,
+      "failure": "world = <test_v014_e2e_bt.BtWorld object at 0x000001FC12C88F50>\nmonkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001FC12C73950>\n\n    def test_t7_a_started_torrent_keeps_its_folder_a_queued_one_follows_the_new_one(world, monkeypatch):\n        wd = world\n        first, second = wd.tmp / \"btA\", wd.tmp / \"btB\"\n        data_x, src_x = wd.swarm.torrent({\"xx/x.bin\": 8 * MB}, \"xx\", up_kb=1024, seed=3)\n        data_y, src_y = wd.swarm.torrent({\"yy/y.bin\": 2 * MB}, \"yy\", up_kb=4096, seed=4)\n        ix, iy = TM.read_torrent(data_x).ident, TM.read_torrent(data_y).ident\n        w = wd.start(bt_dir=str(first), bt_limit=1)\n        assert w.s.bt_root() == str(first)\n        x, y = wd.add(wd.swarm.magnet(data_x) + \"\\n\" + wd.swarm.magnet(data_y))\n        assert {x.spec.out_dir, y.spec.out_dir} == {str(first)}\n        assert pump(lambda: x.status == RUNNING and x.xfer_done >= 2 * MB, 60), (x.status, x.message)\n        assert y.status == QUEUED, \"同时下载的种子数 1\"\n        assert TM.load_state(ix)[\"root\"] == str(first) and not TM.load_state(iy).get(\"root\")\n        # 设置 → BT 下载 → 保存位置 while X downloads (the real dialog; its exec types the folder and saves)\n    \n        def settings_exec(dlg):\n            dlg.bt_dir.setText(str(second))\n            dlg._save()\n            return dlg.result()\n    \n        monkeypatch.setattr(SD.SettingsDialog, \"exec\", settings_exec)\n        w._open_settings_tab(\"bt\")\n        assert w.s.bt_dir == str(second) and Settings.load().bt_dir == str(second)\n        assert y.status == QUEUED and y.spec.out_dir == str(second), \"a torrent that never started follows the new folder\"\n        assert x.status == RUNNING and x.spec.out_dir == str(first)\n        # X stops (its slot goes to Y, which starts in the new folder) and goes on later in its own\n        w._pause_tasks([x])\n        assert pump(lambda: x.status == PAUSED, 15), (x.status, x.message)\n>       wait_done(y)\n\ntests\\test_v014_e2e_bt.py:503: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _\n\nst = TaskState(spec=TaskSpec(url='magnet:?xt=urn:btih:e44711b776104a13faf005aab53f9fe0be5c816b&dn=yy&tr=http%3A%2F%2F127.0....e': 'metadata', 'done': 0, 'total': 0, 'uploaded': 0, 'files': 0}, stopping='', error_reason='', listing_settled=False)\ntimeout = 120.0\n\n    def wait_done(st, timeout: float = 120.0) -> None:\n>       assert pump(lambda: st.status == DONE, timeout), (st.status, st.message, logs(st)[-2500:])\nE       AssertionError: ('running', '正在获取种子信息…（yy）', '识别为 BT / 磁力 · 单个 · e44711b776104a13faf005aab53f9fe0be5c816b\nE         正在获取种子信息…（yy）')\nE       assert False\nE        +  where False = pump(<function wait_done.<locals>.<lambda> at 0x000001FC1607D800>, 120.0)\n\ntests\\test_v014_e2e_bt.py:330: AssertionError"
+    },
+    {
+      "at": 1794582841.6168804,
+      "event": "report",
+      "nodeid": "tests/test_v014_e2e_bt.py::test_t7_a_started_torrent_keeps_its_folder_a_queued_one_follows_the_new_one",
+      "when": "teardown",
+      "outcome": "passed",
+      "duration": 2.6613063999975566
+    }
+  ],
+  "original_case_call_seconds": 125.4351297999965,
+  "source": {
+    "tests/test_v014_e2e_bt.py": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\test_v014_e2e_bt.py",
+      "bytes": 25649,
+      "sha256": "fea895b98f35953e120a1848170fcdd30ce77f9a051d1bba022237de7420c7f8"
+    },
+    "tests/bt_local.py": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\tests\\bt_local.py",
+      "bytes": 18401,
+      "sha256": "a3cd10fd396d6e08fcd2ec58e04e33c2e271d05bd59073c7cbf5c428c7ef8b19"
+    },
+    "omnigrab/engines/bt_engine.py": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\omnigrab\\engines\\bt_engine.py",
+      "bytes": 46146,
+      "sha256": "12499268b910e629531252225b79f50762b6788f4382f02a1bc1a858f3783908"
+    },
+    "omnigrab/engines/bt_session.py": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\omnigrab\\engines\\bt_session.py",
+      "bytes": 27091,
+      "sha256": "3a03a02c453fd1314eddc6e44b7bccac8b390643c9a75b60eb59877e797f5e4d"
+    },
+    "omnigrab/core/scheduler.py": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\omnigrab\\core\\scheduler.py",
+      "bytes": 283579,
+      "sha256": "36ad3cf3cc92eba249c23806b24eff79b90e2f041dbf7888761a2e13df37206c"
+    },
+    "omnigrab/gui/mw_dialogs.py": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\omnigrab\\gui\\mw_dialogs.py",
+      "bytes": 29372,
+      "sha256": "64983a150f138aef682c4dd460178ae334247e297372a764fc4ac1b2f52890c6"
+    },
+    "omnigrab/gui/mw_tasks.py": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\omnigrab\\gui\\mw_tasks.py",
+      "bytes": 162108,
+      "sha256": "86e89094c9970423ecb7a53bd2be72a179f7dac24cc7a0cfb499ab28c0de7888"
+    }
+  },
+  "confirmed_from_original_case_and_source": [
+    "Original setup/teardown passed, call failed125.4351298s at wait_done(y,120), running/message metadata yy. X>=2MiB, Y originally queued, root-change assertions and X paused assertion were already passed.",
+    "Y emitted metadata wait only after bt_session.open_session and Session.add_torrent returned; therefore original evidence rules out Y never reaching engine admission, unlike a distinct earlier X startup60 case.",
+    "Swarm creates xx and yy via separate BL.Seeder objects, each with its own native session. Parent Swarm.seeders retains them until fixture close. X/Y workers are separate scheduler subprocesses with their own _Run.session.",
+    "Scheduler.pause targets X original proc/control; BtEngine.teardown pauses its own handle and closes its own session. No source path traverses parent Swarm.seeders to close Y in response to pauseX.",
+    "MiniTracker uses peers[infohash][port]; stopped removes only that hash/port. Registry insertion, deletion and reply snapshot share registry_lock. This is already the post-race fixture; old dictionary-race root cause cannot be reused here.",
+    "Swarm.torrent waits _wait_ready(port>0,is_seeding) and announces[ih]>=1. That proves initial readiness and an HTTP announce count, not live reachability/registry content when Y actually starts.",
+    "This Y magnet includes the single loopback tracker and no x.pe direct peers; DHT/LSD disabled. Metadata discovery depends on tracker peers then native ut_metadata.",
+    "Engine metadata timeout is default30min; test wait_done uses original120s and case180. A test failing before product30min is not itself evidence that the metadata timeout logic is broken.",
+    "Ordinary tracker_reply/error, peer connection/disconnect and metadata_failed alerts are not included in task logs by BtEngine.on_alert. Sparse original logs cannot distinguish those native failure paths."
+  ],
+  "hypotheses": [
+    {
+      "id": "tracker_discovery_at_Y_start",
+      "status": "unproven",
+      "mechanism": "Tracker registry or reply may not supply a usable Y seeder endpoint when queued Y starts; initial readiness does not prove this later state.",
+      "minimum_observations": [
+        "actual yy info_hash/event/port query per announce",
+        "registry before/after and exact compact reply endpoint tuple",
+        "seedY listen_port/is_seeding/handle.valid/native session state at Y start",
+        "Y worker tracker_reply/error with peer count and actual endpoint"
+      ],
+      "discriminator": "Empty/missing wrong-port Y compact reply implicates discovery; reply containing current live seed port moves investigation to native connect/metadata."
+    },
+    {
+      "id": "initial_announce_counter_overstates_registration",
+      "status": "specific_static_counterexample_possible_not_executed",
+      "mechanism": "MiniTracker increments announces before checking port/event. A port0 or stopped announce increases count but adds no active peer. If first actual seeder announce races listen binding with port0, Swarm announced assertion could pass without registration. No evidence yet that this happened.",
+      "minimum_observations": [
+        "first Y-seeder actual query port and current actual listen_port",
+        "all yy requests with event values",
+        "ses.get_settings min_announce_interval and handle next_announce; do not assume tracker response interval30 forces a30s client retry"
+      ],
+      "discriminator": "Nonzero initial seed-port registration present before Y starts falsifies this specific candidate."
+    },
+    {
+      "id": "native_peer_or_ut_metadata_failure",
+      "status": "unproven",
+      "mechanism": "If correct Y seed endpoint was returned, native peer connection, handshake, metadata extension or retry may stall independently of queue/root change.",
+      "minimum_observations": [
+        "Y peer_connect/error/disconnected and metadata_received/metadata_failed alerts",
+        "Y status num_peers/connect candidates/has_metadata over original120 window",
+        "seedY peer list/alerts and live port at corresponding times",
+        "bounded full native alert messages in owned evidence with no platform connection"
+      ],
+      "discriminator": "Tracker response correct + peer attempts/errors isolates downstream; no peer attempt despite correct response is distinct from successful peer handshake without metadata."
+    }
+  ],
+  "lower_priority_or_excluded_inferences": [
+    "PauseX directly erases trackerY peers: source keys and process ownership oppose this; needs concrete contrary raw observation.",
+    "GC alone drops Y seeder: Swarm.seeders + Seeder.handle/session strong references oppose this before fixture finally.",
+    "Build/native64MiB/original80/newcompiled4 passing means this queue-follow/root-change BT scenario passed: invalid inference.",
+    "Same historical T7/T22 label implies same startup60 cause: invalid; this actual site is Y metadata120 after X start/pause.",
+    "No seed, tracker native reply, worker peer alert or wire-timeline was stored in original case failure, so root cause cannot be identified from existing sparse task logs."
+  ],
+  "coordination": "Sent process/hash-key findings and specific port0/counter observation candidate to architecture before any additional probe; G2 owns full raw/concurrency timeline. No duplicate actual probe run here.",
+  "actions": {
+    "source_or_original_assertions_or_deadlines_changed": false,
+    "new_test_Qt_native_or_network_process_executed": false,
+    "CUse_or_real_profile_access": false,
+    "only_owned_external_JSON_written": true
+  }
+}

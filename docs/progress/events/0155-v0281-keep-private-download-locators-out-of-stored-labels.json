@@ -1,0 +1,23 @@
+{
+  "id": "0155-v0281-keep-private-download-locators-out-of-stored-labels",
+  "title": "实际任务持久化验证修复下载地址混入标题，D候选重新验收",
+  "at": "2026-11-15T07:15:29.915185+09:00",
+  "status": "privacy_boundary_source_repaired_D_build_pending_not_distributed",
+  "summary": "交付前限定实测确认：账号来源anchor标题本身为完整／相对带参数下载地址时，旧逻辑会把地址当title写入DTO、TaskSpec和tasks.json。全程只用虚构地址和标记，没有真实账号或公网。局部安全标题选择已修、真实持久化回归通过；A／B／C未分发，最终D重新构建验收后才更新桌面和便携包。",
+  "changes": [
+    "Manager仅新增局部安全标题选择helper并在显式offer生成selection时调用；保普通中文友好标题和安全suggested filename，拒绝完整／编码／混入文本／已知相对query定位符及不安全filename回退，无法取得安全标题时显示固定来源文件。",
+    "完整选中GET定位符仍仅在RAM供浏览器重放／opaqueSHA，不改变option身份、授权允许域、MainStore、worker或schema。没有用写出secret预像来迎合独立验收器。",
+    "README只将两段临时待交付状态换为稳定运行／校验指引，避免未交付文字永久随最终ZIP分发；详细实际交付结果仍由后置清单和外部恢复回执作准。"
+  ],
+  "validation": [
+    "旧3bb真实Manager→原MainYes→pausedScheduler→原_save_tasks(force=True)限定RED2F／1P，报告36409B／SHA 5309a255bebdd568c00b906ca23600be8c9211f9670895cb98751b382598809a；其后无leading slash相对query又实际RED1，原件保留。没有worker／公网／真实账号。",
+    "最终同d481源新21项与原65项86P／0skip，报告183358B／SHA 8757ee2b8bf77521727ec85ca67b3a59cb872c89b58e85cf1ff0b779bb8d08ff；四个实际Main／真实存档case的URL／虚构query标记在DTO、Spec、tasks.json均不再出现，普通中文与安全文件名保留。",
+    "同head另有真实受控浏览器／原Main／两标准CLI原创PDF回归1P，报告24596B／SHA 234b9d26ccc5b7a102d0e9e586a702e5a06d5cf80a5e80dbc1ef2d4ecb85557b，两个原始410B文件正确且第一文件stat／SHA未变。独审33577B／SHA b6983ce7506da0a23f4b08920a0f29374843fa2ce93c46cbc385adb0a15d298f。",
+    "C构建及19=18P＋原公网1skip通过；C32前15及第16helper本身通过，但旧reader还独算已废path身份而拒绝，原C不完整结果保。新reader独审仅更新opaque64全链绑定并独立拒旧path digest；不伪写C2通过或暴露随机RAM query来重算预像。"
+  ],
+  "remaining": [
+    "新Root D clean HEAD实际执行受影响标题／query／ACK／Main持久化／resource helper，typed去重新增并精确承接原C93与旧3892，不相加冒全部同head。",
+    "fresh D完整／精简build、19／32及实体核验，8角色接受与noapply预检通过后执行真实双COM快捷方式／便携四件／详尽交接与恢复断点。",
+    "完成基础版后继续0.29至0.38已并行的功能集成、全部现行测试及全面审计自动修复；本事件不表示0.38产品完成。"
+  ]
+}

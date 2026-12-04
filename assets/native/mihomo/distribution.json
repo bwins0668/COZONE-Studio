@@ -1,0 +1,137 @@
+{
+  "schema": 1,
+  "name": "mihomo",
+  "version": "v1.19.34-omnigrab",
+  "executable": {
+    "path": "assets/native/mihomo/mihomo-windows-amd64-compatible.exe",
+    "bytes": 61025792,
+    "sha256": "8a8f434f4f37d75d871645f51e62eca042e4fd76da470cc81f4c4705eac44905"
+  },
+  "source_companion": {
+    "filename": "OmniGrab-native-sources-v0.26.0.zip",
+    "bytes": 336198773,
+    "sha256": "f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b",
+    "archive_members": 648,
+    "payload_members": 647,
+    "embedded_modules": 119,
+    "notice_files": 159
+  },
+  "source_identity": {
+    "tag": "v1.19.34",
+    "commit": "0455d0d28c4526937380505153e65a843d8612e8",
+    "Go": "go1.26.11",
+    "CGO_ENABLED": "0",
+    "tags": "with_gvisor",
+    "GOAMD64": "v1",
+    "source_changed_after_build": false
+  },
+  "functional_ready": true,
+  "distribution_ready": true,
+  "readiness_scope": "Verified immutable source companion, complete recorded notices and actual loopback checks within the stated scope; not a legal certification or live provider acceptance.",
+  "runtime_files": {
+    "assets/native/mihomo/mihomo-windows-amd64-compatible.exe": {
+      "sha256": "8a8f434f4f37d75d871645f51e62eca042e4fd76da470cc81f4c4705eac44905",
+      "bytes": 61025792,
+      "destination": "assets/native/mihomo",
+      "role": "runtime-native"
+    },
+    "cozone/resources/resource-catalog.json": {
+      "sha256": "9ec74ac3a7cdab961d78161db21390203fd40c053cdb397cb621e3efaceacc7d",
+      "bytes": 6307,
+      "destination": "cozone/resources",
+      "role": "runtime-catalog"
+    },
+    "cozone/_vendor/SOURCES.json": {
+      "sha256": "e9350a61611108da225cb981beec9e04dc91ae21c970b1962349e4a96aee7502",
+      "bytes": 3060,
+      "destination": "cozone/_vendor",
+      "role": "license-source-provenance"
+    },
+    "cozone/_vendor/Nayuki-LICENSE": {
+      "sha256": "14fa8f193d149dfa87959613c178b097c83e410088ed92b1e8ab54358fc6c53f",
+      "bytes": 1199,
+      "destination": "cozone/_vendor",
+      "role": "license-source-provenance"
+    },
+    "cozone/_vendor/PyYAML-LICENSE": {
+      "sha256": "8d3928f9dc4490fd635707cb88eb26bd764102a7282954307d3e5167a577e8a4",
+      "bytes": 1101,
+      "destination": "cozone/_vendor",
+      "role": "license-source-provenance"
+    },
+    "assets/native/mihomo/GPL-3.0-LICENSE": {
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+      "bytes": 35149,
+      "destination": "assets/native/mihomo",
+      "role": "license-source-provenance"
+    },
+    "assets/native/mihomo/THIRD-PARTY-NOTICES.txt": {
+      "sha256": "3e3416d7c54b4afdca4628dc21362b6f6d86efa8105b41903703460fdc7948cc",
+      "bytes": 610886,
+      "destination": "assets/native/mihomo",
+      "role": "license-source-provenance"
+    },
+    "assets/native/mihomo/notice-index.json": {
+      "sha256": "8b299d996efe0ece84b93b32fa7487a64046c9c9e0f2e0c10f3c4d18818a2df1",
+      "bytes": 41362,
+      "destination": "assets/native/mihomo",
+      "role": "license-source-provenance"
+    },
+    "assets/native/mihomo/dependency-lock.json": {
+      "sha256": "af3c4dc0b7bfcf8e41cee0704039e71f1219afef65983834112124557d233479",
+      "bytes": 96242,
+      "destination": "assets/native/mihomo",
+      "role": "license-source-provenance"
+    },
+    "assets/native/mihomo/README.md": {
+      "sha256": "1ad9e59ed7c2c7939aa274b44456a89c4596a012d7c99fe919988b037ea60bb2",
+      "bytes": 10481,
+      "destination": "assets/native/mihomo",
+      "role": "license-source-provenance"
+    },
+    "NOTICE": {
+      "sha256": "1041f17161eb868de3fb6bf92b76a0e290f4b3b409e9ab2eecdeb4e7e0c4ffe5",
+      "bytes": 4021,
+      "destination": "licenses",
+      "role": "license-source-provenance"
+    },
+    "LICENSE": {
+      "sha256": "a208138cbd4635d7f9a455bbec77fe0512801bbd7c93f92049f13278af0068a9",
+      "bytes": 18340,
+      "destination": "licenses",
+      "role": "license-source-provenance"
+    },
+    "cozone/resources/resource-catalog-extra.json": {
+      "sha256": "e52a68fffbfa32dd173d1725dd2719d62f11694421716b90b08849e310f94a97",
+      "bytes": 13418,
+      "destination": "cozone/resources",
+      "role": "runtime-catalog"
+    },
+    "cozone/resources/media_observer.js": {
+      "sha256": "c9e4685533998c73d706c59c74bc08d77c31b22f55323dc8ce952a9a96992a63",
+      "bytes": 34406,
+      "destination": "cozone/resources",
+      "role": "runtime-media-observer"
+    },
+    "cozone/resources/platform-capabilities.json": {
+      "sha256": "f3c5e6ab97903caeef7bd8c29a9ec6dd475438b59ba6c273e9552d9d00f9ad0c",
+      "bytes": 56280,
+      "destination": "cozone/resources",
+      "role": "runtime-platform-capabilities"
+    },
+    "cozone/resources/mse_observer.js": {
+      "sha256": "e1ed6bd5a2f8f51cf8e78f10ad19252d245530820e04ea179f1240a2d67a9815",
+      "bytes": 5985,
+      "destination": "cozone/resources",
+      "role": "runtime-mse-observer"
+    }
+  },
+  "functional_evidence": {
+    "report_sha256": "a7ad0f0fff202c63be41bc2c4da0db16388a48297c248c4f5fab43ab7853b4c9",
+    "report_bytes": 25601,
+    "source_commit": "7829bc49d3b3f05209c34b52a17f354b0f010dad",
+    "selected_cases": 2,
+    "scope": "Actual pinned self-built 8a native -t on supported node shapes plus authenticated loopback HTTP start/request/stop; no real subscriptions, accounts or external endpoint. Strict owned Job and original handles reaped/closed; no orphan verified.",
+    "case_timeout_seconds": 180
+  }
+}

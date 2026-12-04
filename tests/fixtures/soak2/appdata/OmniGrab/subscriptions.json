@@ -1,0 +1,26 @@
+[
+ {
+  "url": "https://x.com/NASA",
+  "platform": "x",
+  "ident": "NASA",
+  "name": "soak-x",
+  "kind": "profile",
+  "last_run": 1793553382.2460384,
+  "last_ok": true,
+  "fail_streak": 0,
+  "last_error_kind": "",
+  "last_error": ""
+ },
+ {
+  "url": "https://space.bilibili.com/528182630",
+  "platform": "bilibili",
+  "ident": "528182630",
+  "name": "soak-bilibili",
+  "kind": "profile",
+  "last_run": 1793551690.2494364,
+  "last_ok": false,
+  "fail_streak": 4,
+  "last_error_kind": "rate_limited",
+  "last_error": "B站风控拦截了投稿列表请求（HTTP 412）。请稍后再试、降低频率，或在设置中提供 B站 Cookie。"
+ }
+]

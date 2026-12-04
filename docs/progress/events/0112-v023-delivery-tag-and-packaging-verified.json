@@ -1,0 +1,25 @@
+{
+  "id": "0112-v023-delivery-tag-and-packaging-verified",
+  "title": "v0.23 双变体七文件交付和注释标签已独立核验",
+  "at": "2026-11-13T11:06:44.321305+00:00",
+  "status": "v023_local_delivery_verified_full_checkpoint_next",
+  "summary": "发布源码 5fd0b8a 的完整包、精简包和源码已完成本地交付。源码归档、双构建、本机原生组件、隔离 GUI、17 项冻结用例及 80 项辅助检查通过对应验收，全部交付 ZIP 成员经独立核对。",
+  "changes": [
+    "本地标签 v0.23.0 指向发布源码，标签对象 038c783555ec6e234158647139e8d20ab4ad0889。交付路径 C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\OmniGrab-v0.23.0-delivery-20261113。",
+    "40 项独立任务已列入 v024-v030-parallel-work.md，三席子代理持续分派，依赖就绪后接续集成。v0.24 外部草案尚待实测和源码集成。",
+    "发布工具经独立审查补齐优化模式拒绝、交付前注释标签校验、空差异及重命名列表和跨阶段 PID 复用边界。23 项隔离 Git/ZIP 检查通过，原工具原件保留。"
+  ],
+  "validation": [
+    "同源完整 7268 节点为 7203P、63skip、2 既有 TAIL。674 验证文件和 17 依赖保持原始映射。源码归档 1279 文件、56976399 字节，615 Python 和 1 spec AST；1273 Git blob 原字节及 6 显式 EOL 转换独立核验。",
+    "full 171 文件、570306038 字节，lite 137 文件、306387874 字节。两版 selfcheck 版本均为 0.23.0，各完成 67108864 字节 BT 和 JS 检查，GUI 正常 exit0，库 quick_check=ok。",
+    "冻结用例 17=16P+1 既有联网 skip。10 路径、28 文件状态、42 定位协议检查全部通过。定位检查覆盖绑定和拒绝分支。源与程序产物前后相同。",
+    "full ZIP SHA 0a78893bff8cd44033a9e4acc6ab29e334c32392f8e11f3627b3a87e3ab7aa8f；lite ZIP SHA 7926697c0af33dadeac1fa41c1330ee9e5317801b222e8aab5264de6de6d31a0。",
+    "发布预检 SHA 6ab668e306bb48b3ad0e3e5c49e24572a58e5d062a95ec5b3f60630ecffd6fcc，交付独立审计 SHA 5f108fac93b93b6975d8f53ae5a01084a2cd11efee8ce778ce79d8a5eb77bb82。全部七文件的大小与 SHA、三个 ZIP 的成员/CRC/大小、来源和标签均对应。",
+    "联合独立审计原件 CRLF SHA 7995088cfb096f8451bd4352db674b5fc878b107b505b47c0eeb54e0da9a080d，归档 LF SHA 2dcc65dd10337205ec742d58e5eb360a3a99f7193abf2d28da2c31f185d754b4。JSON 内容相同，变化仅为 Git 声明的行尾转换。"
+  ],
+  "remaining": [
+    "提交交付记录后，保存完整 refs 的 Git bundle、七文件和源映射恢复清单，再开始 v0.24 实测集成。",
+    "两个 TAIL、带宽舍入及旧吞吐/RSS/首行问题继续跟踪；旧 T7 超时具体原因仍未知。完整限制随交付清单保留。",
+    "按用户要求自动推进至 v0.30，每轮完成用户流程、独立审计、修复与实际验证。"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "0027-two-current-rounds-complete-before-soak",
+  "title": "当前源码两完整轮通过，冻结百轮浸泡输入",
+  "at": "2026-11-12T18:06:11Z",
+  "status": "6368项两轮全部完成；严格soak即将执行，尚未通过",
+  "summary": "session71172四阶段G/E/H/F全部实际exit0，最终标记TWO_COMPLETE_BOOTSTRAP_INDEPENDENT_ROUNDS_FINISHED。root实际执行独立stdlib验证器成功，确认每完整轮6299 passed、63 skipped、6既有xfail；无失败、超时或来源漂移。",
+  "changes": [
+    "新增v018-timing-f-summary.json与v018-two-current-rounds-summary.json，原始日志/逐节点事件/退出/回溯/十份存档源码快照独立对账；历史D失败和此前旧版本结果原样保留。",
+    "百轮soak使用既有100/12/20/10/BT2×16MiB参数，当前工作树复制、三临时profile、本机合成平台与BT；冻结所有源码及交接文档直到实际退出。Temp审计driver/verifier/parent已核对既定SHA，尚未运行。"
+  ],
+  "validation": [
+    "G=6162P62skip6xf/409.22秒；E=137P1skip/422.24秒；H=6162P62skip6xf/621.91秒；F=137P1skip/422.91秒。每轮实际集合6368=6230+138，重叠0遗漏0，逐项teardown全部P。",
+    "四阶段全部进程finish0/unconfigure，trace逐个实际读空；worker/master含duration的报告多重集完全相等。六xfail精确旧ID，不添加豁免。",
+    "十份存档559文件映射完全相同，compact SHA852e7f80ee1bf10faffa05854e753df5e70a1ab67c2abcdd339c91768e03bf4c；17项锁定依赖installed=required，Python3.12.10，HEADa1f89784f86aab6a3675fb69f6bad96ea1e85bfd。各result显式PYTHONPATH=ROOT，E2E World仍主动清空并用-I隔离。",
+    "root实际运行Temp最终验证器exit0。新F摘要SHAa8065fb2f854ecb17575c242e751287e45a80c71738b0ef9770c43b3cdd6e597；两轮摘要SHA94e05f317aa31b47a59dccae744cf65e5bc039c064f69f4259e992841e09daff。F原日志2486字节SHAb7f105521bf10e0b918256137cb887693249a81ae36827fb88fdff2b5f4f267e。",
+    "git diff --check通过，仅既有CRLF正规化提示。基准合作锁在启动前检查free；没有运行产品真实账号或真实用户配置。"
+  ],
+  "remaining": [
+    "执行并逐项复核百轮soak的原始资源门槛、两份内存快照、实际worker覆盖、BT结果、干净退出、来源与隔离收据；不以原脚本PASS字样代替严格证据。",
+    "候选/干净Git归档双变体构建、原生/冻结GUI烟测、完整提交和新目录交付均待执行；不得把两轮测试通过当作已发布。",
+    "原HTTP87.4<90、BT S2 104.6<114及严格七列首次/max目标未达继续公开保留；0.18范围为带已知性能限制的功能修复版，不声称all_gates_pass。0.18交付后自动推进0.19–0.30，现尚无0.19实现。"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "0087-v021-bulk-hold-chronology-repair",
+  "title": "0.21完整功能E发现旧同刻原因反序，双入口事务时间序修复及117项回归通过",
+  "at": "2026-11-13T06:21:18.710208+00:00",
+  "status": "v021_hold_chronology_targeted_passed_candidate_f_pending",
+  "summary": "功能E完整6650项6585P/1F/62skip/2xf，旧hold_arguments用例原因反序。修前bulk_queue全文件与v0.20字节相同；固定/倒退时钟及独立SQLite writer稳定红复现。两个写入口共用同事务MAX+nextafter插入，原schema/重复记录/返回语义保持，44P再扩展117P。新完整候选仍待跑。",
+  "changes": [
+    "bulk_platform_holds是WITHOUT ROWID，原ORDER BY since在同刻不能代表加入顺序，且UI首原因决定徽标/说明。不是以重跑掩盖旧测试失败，也不是.21新引入；根线程SHA与独立架构Git blob共同确认旧来源。",
+    "hold_platform及control_user_hold在原BEGIN IMMEDIATE内共用插入helper，按batch/platform取MAX(since)，新reason时间不大于已有时取下一可表示浮点；同事务查询/插入，跨独立SQLite writer序列化。INSERT OR IGNORE保重复原因原戳，release不变；普通返回剩余条数，control返回新增行数/失效None仍保。",
+    "无DDL/旧reader/旧测试改动；新增12个功能用例覆盖正反序/固定和倒退时钟、重复原值、释放重加、重开、两个写入者及用户/验证双入口混合。since生产仅用排序，不影响冷却/TTL/调度时间。"
+  ],
+  "validation": [
+    "功能E完整6585P/1F/62skip/2xf/21warnings/243.31秒，外层243.781，正常全部阶段/11进程finish/unconfigure/空trace、642文件/依赖/HEAD稳定；严格审计evidence/v021-functional-e-audit.json。",
+    "red01 7F/2P/1.00秒（原case自然再次失败），新增第二入口后red02 10F/3P/1.07秒（原case当次通过），用固定时钟稳定说明真实tie根因。修后new12+旧g3 queue+旧pins共44P/14.16秒；扩展bulk queue/dispatch、旧g3 dispatch/GUI/rollback和v020 controls core/UI共117P/35.18秒。",
+    "四target轮每节点三阶段、正常结束/空trace及源HEAD依赖不变，原g3测试整文件SHA不变，修前BQ SHA256 bdb7410bf4c445b23be91041cd4a0a5d2c8034849bae835d2a6b365e4b4108b4与v0.20同源。Ruff通过，详evidence/v021-hold-chronology.json。",
+    "独立架构只读确认事务、两入口全部语义、原schema/pins及用户显示消费；未运行测试/改文件。原已存在同刻记录先后不可恢复，人为无穷时间戳与旧版本后续重新写入不在此保证内。"
+  ],
+  "remaining": [
+    "保存干净候选F，重新实际收集新增节点/阶段、完整功能F和同源串行B，不能复用D/E的map；T_B尚未启动。",
+    "外部生成器已按上一实际收集改为7073/642，SHA a03e20ec82e1cd11a5f111de318b713bb107253de179b6d23768609a6bf54d1f，仍未运行；须按下一实际收集精确更新。第86条remaining生成器待更新已由其validation更新记录解决，之后又有本轮新增，当前以本条为准。",
+    "完整gates、归档/双构建/native/17冻结/10volume/28metadata/42reveal/ZIP交付和0.22-0.30继续待做；旧两TAIL/细小舍入及既有吞吐/冷表格/百轮趋势保留。不碰真实用户数据/账号/平台/旧安装，不安装依赖或推送。"
+  ]
+}

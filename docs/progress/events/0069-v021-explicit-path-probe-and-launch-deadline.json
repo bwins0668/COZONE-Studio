@@ -1,0 +1,27 @@
+{
+  "id": "0069-v021-explicit-path-probe-and-launch-deadline",
+  "title": "0.21独立路径检查协议/早期CLI/后台控制器，启动期限反例修复后109P",
+  "at": "2026-11-13T03:40:09.151484+00:00",
+  "status": "v021_result_probe_targeted_passed_result_ui_and_full_gates_pending",
+  "summary": "独立result-path-helper和严格DTO已实现，显式检查一条记录路径；默认不stat、不创建/打开目录或读取内容。后台服务复用原有界进程传输而保旧卷根协议。初始83P、控制器93P；新增Popen返回延迟1F，补GUI层整请求期限与晚结果封口后相关109P。新增累计58项当前30功能/28串行，仍未完整collect或0.21验收。",
+  "changes": [
+    "新协议固定request id/generation/path/期待类型与显式inspect标记，65,536字节线协议上限，严格bool/整数/有限时间与状态一致性校验；空文件present不等于内容完整，类型改变单列，错误/权限/超时不伪称缺失。",
+    "新CLI分支早于updater/settings/Qt bootstrap，stdlib-only worker只stat当前路径；默认unchecked和不支持路径无I/O。Python审计阻止socket客户端、子进程和startfile，但不伪称阻止OS层UNC访问；真实UNC未访问。",
+    "原_ProcessService仅增可选失败/解码/匹配/分配hook，默认旧协议逻辑不变。新Controller一活动进程+一最新待查，支持按原句柄停止、最新请求/路径/类型匹配、Qt排队结果、取消/关闭不等待，并可使用现有Scheduler Job Object。",
+    "实际出生子进程但Popen包装返回延迟时，原服务期限尚未开始，新增真实子进程屏障1F。新控制器精确定时器从提交起结束UI请求并取消服务；后台仍等原handle返回后终止回收，不把timeout说成已退出，迟到结果不替换未知。",
+    "仅新0.21 deadline测试把“收到timeout”和“观察清理退出”分开等待，表达上述真实两阶段；原0.19测试/断言/时限完全未改。新controller销毁/取消停止计时器，未知响应不携带伪造checked_at/size。"
+  ],
+  "validation": [
+    "v021-explicit-result-probe.json核验4轮三阶段、正常退出、空trace和每轮源/依赖/HEAD前后相同；base HEAD6ec4fc，当前新代码仍待提交，不混作冻结全套。",
+    "core/CLI初始83P/5.87秒；控制器93P/6.81秒；launch deadline 1F/1.18秒；修后合组109P/7.53秒（外层7.969秒），含原0.19三模块51项、结果核心15项及新检查43项。",
+    "源CLI8例阻止settings/updater/PySide6导入，三重临时profile目录前后完全相同；明确文件/缺失/类型改变/未检查，以及bool generation/额外字段/超大请求/额外argv拒绝exit2无stdout/stderr。",
+    "Qt检查测试限定Python stat不得在GUI线程调用，实际助手读取临时已知6字节文件，事件循环继续；另覆盖超时清原子进程、60次请求合并、错路径/类型/伪造/超大响应、分配hook异常可恢复及Popen期间关闭/超时。",
+    "Ruff及diff检查通过；未安装依赖、未触真实平台/账号/用户数据或现有安装。"
+  ],
+  "remaining": [
+    "保存此节点后接MainWindow持有的单一Controller与懒ResultDialog：关闭面板只cancel、主窗退出close，重开不得增加后台服务；提供sched._job，实际按钮/键盘/窄屏/DPI验收。",
+    "结果列表固定任务/原attempt与记录快照，显式刷新、主动检查、复制和准确打开既有位置；不能fallback当前根、mkdir或执行下载文件。空记录/超限/重启/不同尝试须说明覆盖边界。",
+    "实际已提交改名跟随要捕获原记录引用/任务归属，避免改名中晚到新文件被旧映射接管；原路径与更新位置明确。实际引擎删除记忆解释、真实长路径和原三STALE/LOWER模型仍待做。",
+    "然后完整同源双阶段、精确KNOWN迁移证明、归档/双构建/旧新helper冻结/原生/ZIP验收与交付，继续至0.30；当前不是0.21完成。"
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "kind": "synthetic-offline-additional-source-contracts",
+  "online_availability_verified_by_this_fixture": false,
+  "keyword": "ubuntu",
+  "cases": [
+    {
+      "source": "Bitsearch API",
+      "body": "{\"success\":true,\"results\":[{\"title\":\"Synthetic Ubuntu ISO\",\"infohash\":\"0123456789abcdef0123456789abcdef01234567\",\"size\":4096,\"createdAt\":null}],\"pagination\":{\"page\":1,\"perPage\":20,\"total\":1}}",
+      "downloadable": true
+    },
+    {
+      "source": "Nyaa",
+      "body": "<table><tr><td><a href=\"/?c=6_2\">Category</a></td><td colspan=\"2\"><a href=\"/view/123\" title=\"Synthetic Ubuntu ISO\">Synthetic Ubuntu ISO</a></td><td><a href=\"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\">Magnet</a></td><td>4 KiB</td></tr></table>",
+      "downloadable": true
+    },
+    {
+      "source": "LinuxTracker",
+      "body": "<table><tr><td>Name</td></tr><tr><td><a href=\"/torrents/0123456789abcdef0123456789abcdef01234567/\">Synthetic Ubuntu ISO</a></td><td>4 KiB</td></tr></table>",
+      "downloadable": false,
+      "detail": "<h1>Synthetic Ubuntu ISO</h1><p>Info hash: 0123456789abcdef0123456789abcdef01234567</p><a href=\"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\">Magnet</a>"
+    },
+    {
+      "source": "TorrentsCSV",
+      "body": "{\"torrents\":[{\"name\":\"Synthetic Ubuntu ISO\",\"infohash\":\"0123456789abcdef0123456789abcdef01234567\",\"size_bytes\":4096,\"created_unix\":1790000000}],\"next\":12345}",
+      "downloadable": true
+    },
+    {
+      "source": "APIbay",
+      "body": "[{\"id\":\"12345\",\"name\":\"Synthetic Ubuntu ISO\",\"info_hash\":\"0123456789abcdef0123456789abcdef01234567\",\"size\":\"4096\",\"added\":\"1790000000\"}]",
+      "downloadable": true
+    },
+    {
+      "source": "Torlock",
+      "body": "<a class=\"tl-name\" href=\"https://advert.invalid/\">Advert</a><table><tr><td><a class=\"tl-name\" href=\"/torrent/12345/synthetic-ubuntu.html\">Synthetic Ubuntu ISO</a></td><td>4 KiB</td></tr></table>",
+      "downloadable": false,
+      "detail": "<h1>Synthetic Ubuntu ISO</h1><a href=\"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\">Magnet</a>"
+    },
+    {
+      "source": "nekoBT",
+      "body": "{\"error\":false,\"data\":{\"results\":[{\"id\":\"12345\",\"title\":\"Synthetic Ubuntu ISO\",\"magnet\":\"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\",\"infohash\":\"0123456789abcdef0123456789abcdef01234567\",\"filesize\":\"4096\",\"uploaded_at\":1790000000000}],\"more\":true}}",
+      "downloadable": true
+    }
+  ]
+}

@@ -1,0 +1,58 @@
+{
+  "status": "v020_second_frozen_candidate_collection_verified_execution_running",
+  "candidate": "8c8c88b9484c617fbe054a713f1ea8266db14dc2",
+  "counts": {
+    "all": 6807,
+    "functional": 6504,
+    "timing": 303
+  },
+  "validation_files": 614,
+  "dependencies": 17,
+  "map_sha256": "c41e910518e7c6b2e2cd26a5b9470ee3c0b6b15625161465e2ccf50858532964",
+  "collection": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-collection-final3\\verified.json",
+    "sha256": "37f9e5467c9ee52c4c4fcd9e2c89acf58d8a93958a976e9b20d863194ad24d48"
+  },
+  "unchanged_old_blobs": 471,
+  "changed_old_blobs": {
+    "tests/conftest.py": {
+      "old": "f012da4e76092aa939b5a7f4d62b8452561ea13d",
+      "new": "f37fd0f49f40b0d818058db493cc2477e80020e8"
+    },
+    "tests/test_v016_e2e_safety.py": {
+      "old": "2aca745c972900f512fbc7440592a5741a61a556",
+      "new": "04cf1ef5217fce7559b10e8293b3447821c31797"
+    }
+  },
+  "new_files": [
+    "tests/test_v020_bulk_controls_core.py",
+    "tests/test_v020_bulk_controls_ui.py",
+    "tests/test_v020_control_audit.py",
+    "tests/test_v020_control_e2e.py",
+    "tests/test_v020_control_process_edges.py",
+    "tests/test_v020_notice_details.py",
+    "tests/test_v020_probe_observation.py",
+    "tests/test_v020_queue_ui.py",
+    "tests/test_v020_run_scope.py",
+    "tests/test_v020_scheduler_control.py",
+    "tests/test_v020_scheduler_control_progress.py",
+    "tests/test_v020_start_gate.py",
+    "tests/test_v020_visual.py",
+    "tests/v020_control_worker.py"
+  ],
+  "old_scope_assertions_preserved_by_ast": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\progress\\evidence\\v020-probe-observation-oracle.json",
+  "tooling_recovery": {
+    "first_add_session": 4878,
+    "premature_commit_succeeded": false,
+    "aborted_collection": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-collection-final2",
+    "aborted_before_snapshot_and_cases": true,
+    "reason": "The parent did not wait for the yielded staging session before requesting commit. It later confirmed the same session completed, committed, and collected into a fresh directory.",
+    "record_scope": "Tool outputs in the chat record the rejection; this paragraph is a derived explanation, not a raw stderr capture."
+  },
+  "running_functional": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v020-functional-b",
+  "serial_run": "Not started; wait for functional result.",
+  "freeze": "No product/test/tools/HEAD mutation until the complete same-source phases finish. Docs-only evidence may be appended without committing.",
+  "limits": [
+    "Collection and Git identity are not passing execution. No v0.20 tag/build/delivery exists."
+  ]
+}

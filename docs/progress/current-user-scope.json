@@ -1,0 +1,1390 @@
+{
+  "status": "v0281_local_delivery_and_evidence_verified_postdocs_recovery_next_then_continue_v029_v038",
+  "at": "2026-11-15T08:03:49.849833+09:00",
+  "instruction": "·所有的任务完成 ，我指的完成，是所有的模块都能正常的按需下载，使用，跑通全部测试，操作符合人性化，不需要解析，点击右键直接下载，完成这些之后做全面审计，自动修复，持续推进，优化产品UI体验，不要显得杂乱无章，包括内容预览也要加入应该有的功能，要让用户一目了然。冗余的失效无法实现的旧模块删除移除，持续推进，自行优化界面和下载体验，直到0.38版本，收尾，给便携包给我正式完成这个产品的发布，请认真对待；此前“遇到阻滞就自己想办法解决”继续有效。",
+  "v025_scope_history_reference": {
+    "commit": "5f942ddca152bf751337f3b66cc7aa009da04b94",
+    "path": "docs/progress/current-user-scope.json",
+    "old_instruction": "这个需求是0.25的终极目标，推进测试，收尾然后停止，做新的便携包供我分发测试",
+    "old_stop_after": "0.25.0",
+    "old_pause_and_full_regression_exclusion_apply_only_to_v025": true
+  },
+  "latest_autonomous_goal": {
+    "date": "2026-11-14",
+    "quote": "做完以上任务，全面审计测试自动修复，自动开始新的一个大轮，深入思考软件性能方面，还有软件交互直觉性和便利性，优化界面易读性还有动画流畅性，最左侧的板块分为抓取板块，资源搜索板块，下载板块，都要有明确的区分。联网数据库全部套btsou，深度整合，右键点击资源能直接通过本软件进行慢速下载。最后全量审计回归自动修复并收尾，中途不要过问我，你自己取最优方案执行，我要暂离电脑，若所有的任务都已完成，自主思考软件还有什么需要改良的地方，使用体验，界面优化，等等，全自动推进，这是一个终局目标",
+    "version_ceiling_quote": "可以直接推到38，不断更新迭代",
+    "version_ceiling": "0.38.0",
+    "full_audit_and_regression_required": true,
+    "meaningful_improvements_required_no_version_only_bumps": true,
+    "proxy_subscription_choice": "also_embed_Clash_subscription_management",
+    "safety": "no_real_accounts_cookies_or_daily_profile_access_no_system_proxy_changes_no_remote_push_no_bypass_of_platform_limits",
+    "status": "historical_v038_scope_superseded_by_latest_v027_terminal_goal"
+  },
+  "subtitle_request": "YouTube有的视频有字幕，有些有多国语言的，做成可以选择下载字幕，支持多少语言都显示出来，也可以选择不下载",
+  "v025_final_feature": {
+    "default": "none",
+    "languages": "all_actually_available_for_original_video",
+    "selection": "multiple_or_none",
+    "sources": [
+      "manual",
+      "automatic",
+      "translated_when_provided"
+    ],
+    "metadata_loading": "explicit_user_action_only",
+    "format": "original_VTT",
+    "existing_video": "supplement_selected_subtitles_without_redownloading_video"
+  },
+  "complete_versions": [
+    "0.24.0",
+    "0.25.0",
+    "0.26.0",
+    "0.26.1",
+    "0.26.2",
+    "0.27.0"
+  ],
+  "stop_after": "0.38.0",
+  "latest_bt_repair_request": {
+    "date": "2026-11-14",
+    "quotes": [
+      "bt下载完全不可用，任务能创建，但是完全没有速度",
+      "资源库能搜到东西，但是下载没有速度"
+    ],
+    "screenshot_observation": "xt-only magnet remains fetching metadata; no user hash/path copied into tests",
+    "comparison_client": "迅雷",
+    "scope": "BT discovery bug fixes and explicit source-detail endpoint enrichment only; no resumed feature roadmap",
+    "real_accounts_and_data": "do_not_access",
+    "status": "local_patch_delivery_verified_recovery_receipt_generated_after_document_commit"
+  },
+  "v026_to_v030": "historical_roadmap_superseded_by_latest_finish_v026_and_stop",
+  "required_each_version": [
+    "substantive_changes",
+    "independent_audit_and_repairs",
+    "appropriate_source_and_compiled_validation",
+    "local_delivery",
+    "desktop_latest_shortcut_readback",
+    "desktop_portable_testing_zip_sha256_and_notes",
+    "detailed_handoff_and_restore_checkpoint"
+  ],
+  "real_accounts_and_data": "do_not_access",
+  "objective": "完成并正式本地发布OmniGrab0.38.0：先收口0.28.1音乐/电子书真实来源与可选账号基础，持续推进0.29至0.38各轮实质改良；所有保留模块按需可用，真实可取得内容右键即可由后台解析并进入下载队列，无需使用者先手工解析；补齐有用内容预览，整理UI层级、易读性与操作，依据证据移除冗余失效或无法实现的产品旧模块。跑通完整适用测试，全面独立审计并自动修复；每版实际交付桌面快捷方式、便携ZIP/校验/说明、详细交接和完整恢复，最终0.38完成正式产品发布后停止。免账号来源默认预配置、登录来源由本人可选授权；不以书目/来源名称/解析/探测替代完整下载，不读取真实账号/已有Cookie/日常数据、不绕DRM付费或访问限制。BT下载保持移除，磁链工作台继续搜索/复制/导出，不把右键下载解释为恢复不可用内置BT。",
+  "latest_finishing_instruction": {
+    "at": "2026-11-14T12:19:56.785782+09:00",
+    "quote": "按照你的建议多路并行解决，最后0.26完美收尾，更新快捷方式，做最新测试版供我分发",
+    "version": "0.26.0",
+    "full_audit_and_regression_required": true,
+    "finish_then_stop": true,
+    "desktop_shortcut_and_portable_test_package_required": true
+  },
+  "resumption_authorization": {
+    "date": "2026-11-14",
+    "quote": "请读取附件提示词，接手并完成 v0.25 收尾。整轮回归排除并明确备注，生成便携包、桌面快捷方式和完整断点后停止,最大智能体并发处理",
+    "scope": "explicit_new_session_handoff_authorization_limited_v025_finishing_only",
+    "historical_pause_preserved": true,
+    "full_regression_excluded_by_user": true,
+    "full_regression_passed": false
+  },
+  "execution_control": {
+    "automatic_goal": "complete_retained_product_workflows_full_tests_audit_repairs_and_formal_local_v038_release",
+    "work": "v0281_actual_local_delivery_verified_execute_postdocs_checkpoint_then_continue_v029_v038",
+    "resumed_work_history": "resumed_by_explicit_handoff_authorization_for_v025_finishing_only",
+    "previous_work": "v0262_search_only_completed_with_durable_recovery_receipt",
+    "v025_final_portable_package": "created_and_independently_verified",
+    "v025_release_source_commit": "8336ad5f09abc9c47d6bd7112f3de1aadcdba646",
+    "v025_source_tag": "v0.25.0",
+    "v025_full_checkpoint": {
+      "durable_directory": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab 开发断点/v0.25.0",
+      "result_authority": "actual durable checkpoint.json and SHA256SUMS.txt generated after this documentation commit",
+      "self_referential_bundle_success_not_claimed_in_source_commit": true
+    },
+    "further_product_work": "authorized_by_latest_v038_terminal_goal_not_limited_to_v0281_collections",
+    "v024_local_delivery_and_full_checkpoint": "completed",
+    "v026_final_portable_package": "created_and_independently_verified",
+    "v026_candidate_history": {
+      "source_commit": "fc29e6c829eb9c864f3f95d026c3100c4ad4b8df",
+      "full_source_passed": true,
+      "passed": 8251,
+      "original_setup_skips": 67,
+      "compiled_browser_failed": true,
+      "release_accepted": false
+    },
+    "v026_release_source_commit": "2460f75c0a021d99e32b4c5c7a5ee35c4dc74e90",
+    "v026_source_tag": "v0.26.0",
+    "v026_final_portable_directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 便携测试包\\v0.26.0",
+    "v026_latest_shortcut": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 最新版.lnk",
+    "v026_full_checkpoint": {
+      "durable_directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.26.0",
+      "authority": "Actual checkpoint.json and SHA256SUMS.txt created after this documentation commit; do not infer success before they verify.",
+      "self_referential_success_not_claimed": true
+    },
+    "v0261_final_delivery": {
+      "source_head": "65c1b6ec33b50ca9f85f0985ed52053364c0be0a",
+      "tag": "v0.26.1",
+      "source_report": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v026-bt-patch-final-source-e\\result.json",
+        "bytes": 335529,
+        "sha256": "c7f6589145f8cb2103fa81755bac8609395c0de598ac7c190f10677a04a51b7a"
+      },
+      "reviewed_acceptance": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0261-reviewed-final-a\\acceptance.json",
+        "bytes": 4162,
+        "sha256": "f044b89b6caf89930cf3789b4be6585c8572eb0e0c5feb521abdd983662c6756"
+      },
+      "placement": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0261-placement-final-a\\placement-result.json",
+        "bytes": 3833,
+        "sha256": "5094a2e0a93d64d3e184bf793276b76f0c170c279444ffad05d9662836881583"
+      },
+      "independent_placement": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0261-independent-placement-readback-a\\result.json",
+        "bytes": 9786,
+        "sha256": "5acd446190c6a08f54f04c0f0a161cfb592dada33b7c803abf510b8139fa3361"
+      },
+      "portable": {
+        "directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 便携测试包\\v0.26.1",
+        "files": {
+          "OmniGrab-win64-v0.26.1.zip": {
+            "bytes": 263014710,
+            "sha256": "624223df74ce27712db568f25541cdb2006b73567c106f63baf11fdd1f9a3ce5"
+          },
+          "OmniGrab-native-sources-v0.26.0.zip": {
+            "bytes": 336198773,
+            "sha256": "f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b"
+          },
+          "测试说明.txt": {
+            "bytes": 2394,
+            "sha256": "c67d9db6cef281f44414f7aa84aabf6e20a0ff310ec04b13c3f293fa15d7f0bb"
+          },
+          "SHA256SUMS.txt": {
+            "bytes": 278,
+            "sha256": "f0671bac18667c700a44b2923e55d0bc93e69c513674db7ad4f35d2a53c57089"
+          }
+        }
+      },
+      "shortcuts": {
+        "versioned": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab v0.26.1.lnk",
+          "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.26.1\\OmniGrab",
+          "arguments": "",
+          "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.26.1\\OmniGrab\\OmniGrab.exe",
+          "pin": {
+            "bytes": 1516,
+            "sha256": "f41c9f1bc38f1b8c1f696f2c54eb088b9d94a481e52274a65ee39384b6aad90d"
+          }
+        },
+        "latest": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 最新版.lnk",
+          "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.26.1\\OmniGrab",
+          "arguments": "",
+          "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.26.1\\OmniGrab\\OmniGrab.exe",
+          "pin": {
+            "bytes": 1516,
+            "sha256": "f41c9f1bc38f1b8c1f696f2c54eb088b9d94a481e52274a65ee39384b6aad90d"
+          }
+        }
+      },
+      "archive_index": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-14-v0261-bt\\metadata-evidence\\index.json",
+        "bytes": 377260,
+        "sha256": "74ecc789c472f6110cd0d6183e3f0181ed803faa6bc60403c4dfce8356b0dda6"
+      },
+      "archive_readback": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-14-v0261-bt\\metadata-evidence\\independent-readback.json",
+        "bytes": 444,
+        "sha256": "ab5e24c302f6b8c92280967adfc00f3ba9b0d5c00d2b9d3699a624679b095c4e"
+      },
+      "checkpoint_directory": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab 开发断点/v0.26.1",
+      "checkpoint_receipt": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab 开发断点/v0.26.1-完成回执.json",
+      "checkpoint_success_not_predicted_before_actual_run": true
+    },
+    "v0261_recovery_tool": {
+      "tool": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-14-v0261-bt\\post-delivery-tools\\v0261-checkpoint-v2.py",
+        "bytes": 30208,
+        "sha256": "ff3f54c7625dcfb4230a1b34e41a84d070f82876d1c4936e9ca341afa49401c8"
+      },
+      "actual_writer_proof": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-14-v0261-bt\\post-delivery-tools\\canonical-writer-result.json",
+        "bytes": 5740,
+        "sha256": "6f9237ef516bf9051eec99ebb71b0b59c2b9f23f33e955cecf21f33ea3cc9c63"
+      },
+      "evidence": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0261-evidence-final-b.zip",
+        "bytes": 9219316,
+        "sha256": "84168f324c9d7d22debd07fb9c84091f5d5bcd268c13ec35bb3b9b2b72781ab0"
+      },
+      "final_restore_still_requires_actual_v2_apply": true
+    }
+  },
+  "v025_finishing_history": {
+    "at": "2026-11-14T02:23:43.741504+09:00",
+    "quote": "整轮回归排除在0.25外，备注好，先收尾",
+    "v025_full_regression": "excluded_by_explicit_user_instruction_do_not_claim_complete_full_regression",
+    "finishing_scope": "targeted verification, package integrity, portable ZIP/SHA/notes, desktop shortcut readback, handoff and recovery checkpoint"
+  },
+  "beyond_v026": "latest_explicit_v038_terminal_goal_authorizes_substantive_continuation_through_formal_local_v038_release",
+  "v026_final_validation": {
+    "selected": 8326,
+    "passed": 8259,
+    "original_setup_skips": 67,
+    "typed_subtests_passed": 45,
+    "new_v026_parent_passed": 753,
+    "validation_files": 830,
+    "whole_Git_source_files": 2735,
+    "hook_registration": "Whole source archive plus separate hook/rthooks.dat identity and real compiled browser checks",
+    "source_gates": {
+      "path": "C:/Users/lvgua/AppData/Local/Temp/og/v026-full-gates-2460f75-a.json",
+      "sha": "e81cd0626fea0efb9bc418a96c489a29d1de7879de6bd35170b28d7298c55081"
+    },
+    "independent_joint": {
+      "path": "C:/Users/lvgua/AppData/Local/Temp/og/v026-joint-independent-2460f75-a.json",
+      "sha": "90fe0ec0af05791b35142ec67fa7c2b454fb6bb48398c318a9c465ee1afcd6fd"
+    },
+    "compiled": {
+      "path": "C:/Users/lvgua/AppData/Local/Temp/og/v026-compiled-2460f75-a/result.json",
+      "sha": "39d126d24d7e8240973d591b7e6ee51716140b300ad2d6cd8f63dcf92c091e1c"
+    },
+    "resource18": {
+      "path": "C:/Users/lvgua/AppData/Local/Temp/og/v026-resource-compiled-2460f75-a/result.json",
+      "sha": "a1d2624bd8b773a0c1923ab2a000fef7dbe6da50ae06af097039520f7d9a0000"
+    },
+    "release_audit": {
+      "path": "C:/Users/lvgua/AppData/Local/Temp/og/v026-release-independent-audit-2460f75-a.json",
+      "sha": "bac1ee78a67ae72e70c07bfc30961bffc2adaa74210f50937f5852db50c053c6"
+    },
+    "placement": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v026-placement-2460f75-b\\result.json",
+      "bytes": 37226,
+      "sha256": "b569d554b70017e71ec76d5f4cd947734c50d9ed59866ed5c0409fc667010949",
+      "status": "v026_eight_artifact_release_four_file_portable_and_shortcut_verified_not_launched",
+      "install": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.26.0",
+      "portable_package": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 便携测试包\\v0.26.0",
+      "shortcut": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab v0.26.0.lnk",
+      "shortcut_readback": {
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.26.0\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.26.0\\OmniGrab\\OmniGrab.exe"
+      },
+      "portable_files": {
+        "OmniGrab-win64-v0.26.0.zip": {
+          "bytes": 263004260,
+          "sha256": "adee2b2eba5709716a2fb686aa3f8aeb5832ee4436f97003249bc461a9b33571"
+        },
+        "OmniGrab-native-sources-v0.26.0.zip": {
+          "bytes": 336198773,
+          "sha256": "f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b"
+        },
+        "测试说明.txt": {
+          "bytes": 2215,
+          "sha256": "c90f51bdc67fb76be96d127ee2668a5a2fd6c427d1f3b5294345bd8895a6a5b4"
+        },
+        "SHA256SUMS.txt": {
+          "bytes": 278,
+          "sha256": "62c646ab2a7bb8f70a75b5a963699cc4ead6802cda89f59586be4ea2c018c5b7"
+        }
+      }
+    },
+    "latest_shortcut": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v026-latest-shortcut-2460f75-a\\result.json",
+      "bytes": 4157,
+      "sha256": "36080ad237b362be332a6171e334030866be04e0b113728f8eba03e4e713a5d9"
+    }
+  },
+  "v0262_delivery": {
+    "source_head": "a06d3a4661d1a8ecd1cbc127121e988bedfcafaf",
+    "tag": "v0.26.2",
+    "version": "0.26.2",
+    "builtin_bt_download": false,
+    "native_bt_metadata": false,
+    "ordinary_web_video_downloads_preserved": true,
+    "sources": {
+      "original_retained": 28,
+      "verified_added": 7,
+      "total": 35,
+      "default_enabled": 30
+    },
+    "validation": {
+      "source_passed": 688,
+      "source_optional_independent_qr_decoder_skip": 1,
+      "typed_subtests_passed": 27,
+      "search_workflow_passed": 53,
+      "frozen_resource_passed": 18,
+      "frozen_smoke_passed": 18,
+      "frozen_public_network_test_skip": 1,
+      "complete_historical_full_suite_claimed": false,
+      "collection_only_nodes": 8210,
+      "collection_errors": 0,
+      "strict_collection_failed_original_preserved": "blocked urllib3 IPv6 loopback capability probe; no DNS/connect/public/BT/native activity"
+    },
+    "acceptance": {
+      "path": "C:/Users/lvgua/AppData/Local/Temp/og/v0262-acceptance-final-b.json",
+      "bytes": 5452,
+      "sha256": "f082a065eb22f17b905ec6813ce2d27123068b1bc94eea24c59b3c3a08e7669b"
+    },
+    "placement": {
+      "path": "C:/Users/lvgua/AppData/Local/Temp/og/v0262-placement-final-b/placement-result.json",
+      "bytes": 7795,
+      "sha256": "e179d457729f2a647b811a64da04d56efe2c31fdcd697beaeb6f0bd0eb041a55"
+    },
+    "program": "C:/Users/lvgua/AppData/Local/Programs/OmniGrab-v0.26.2/OmniGrab/OmniGrab.exe",
+    "exe_sha256": "2414a6341b3877c6b92cb82c6d9126d9ce8b2070221d595468684e67afc6e3f6",
+    "portable_directory": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab 便携测试包/v0.26.2",
+    "portable_zip": "OmniGrab-win64-v0.26.2.zip",
+    "portable_zip_bytes": 258591327,
+    "portable_zip_sha256": "952d21b99331336091d5760505ef954b336de02539a55001e3ab123018f85e4e",
+    "latest_shortcut": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab 最新版.lnk",
+    "versioned_shortcut": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab v0.26.2.lnk",
+    "shortcut_target_and_working_directory_read_back": true,
+    "independent_placement": {
+      "path": "C:/Users/lvgua/AppData/Local/Temp/og/v0262-independent-placement-readback-b/result.json",
+      "bytes": 12093,
+      "sha256": "1fb146fb2c09e15b7e2513b0477d94760d88804af3f97da6a9e0f1fff1ce6129",
+      "new_install_files": 182,
+      "old_v0261_files_preserved": 192,
+      "program_not_launched_by_placement_or_readback": true
+    },
+    "archive_directory": "docs/handoff/2026-11-14-v0262-search-only",
+    "archive_files": 565,
+    "archive_index_sha256": "58c63b9c63e833f86965e4d4acfb442ad18da1f62ec55e3655a689316d281241",
+    "evidence_zip_sha256": "9ef4f0c1ec29ab9e5dffd494c708fbed74b463f1893575420a57b34c076da52f",
+    "archive_zip_crc_all_member_sha_and_staged_raw_blobs_verified": true,
+    "checkpoint_directory": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab 开发断点/v0.26.2",
+    "checkpoint_completed_authority": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab 开发断点/v0.26.2-完成回执.json",
+    "checkpoint_success_not_predicted_before_actual_run": true,
+    "after_successful_checkpoint_receipt": "stop; do not resume historical future-version goals"
+  },
+  "latest_search_only_request": {
+    "quote": "不行，完全下载不了，去掉内置bt下载的功能吧，只做资源搜索，磁链搜索，另外扩大磁链搜索的库来源，原有的保留",
+    "at": "2026-11-14T20:21:18.342899+09:00",
+    "scope": "resource_workbench_search_only_keep_web_video_downloads",
+    "builtin_bt_removed": true,
+    "prior_sources_preserved": true
+  },
+  "latest_v027_request": {
+    "quote": "添加对其他网站，平台的支持，比如其他的短剧音视频平台等等，嗅探扩大支持范围，不止图片和视频，微信短视频等等也要支持，把这个软件的支持内容做到更专业，嗅探做到更深层。UI界面优化，有现代感一点，动画要做到更丝滑，支持最大帧数。这些是0.27的终局目标，最大并发执行",
+    "parallel_subtask_limit": 64,
+    "scope_contract": "docs/progress/v027-integration.md",
+    "base_head": "88971ea1d79f63e38c7a412dc390738cee525554",
+    "builtin_bt_remains_removed": true,
+    "resource_search_remains_search_only": true,
+    "real_accounts_and_daily_profiles_untouched": true
+  },
+  "v027_baseline": {
+    "version": "0.26.2",
+    "source_tag": "v0.26.2",
+    "source_head": "a06d3a4661d1a8ecd1cbc127121e988bedfcafaf",
+    "handoff_head": "88971ea1d79f63e38c7a412dc390738cee525554",
+    "completed_checkpoint_receipt": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab 开发断点/v0.26.2-完成回执.json",
+    "receipt_sha256": "6ad404eebba4e434fae93f2480a4facdfdd3538a0848ec730bd79ae48572b77f"
+  },
+  "v027_delivery": {
+    "version": "0.27.0",
+    "source_head": "4276705a670e268e3265752565dbe61b47151071",
+    "tag": "v0.27.0",
+    "builtin_bt_download": false,
+    "resource_search_only": true,
+    "resource_sources_preserved": 35,
+    "capability_descriptions": 27,
+    "capability_count_is_not_online_success": true,
+    "program": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.27.0\\OmniGrab\\OmniGrab.exe",
+      "bytes": 16288425,
+      "sha256": "f8b668e3face79e99887d70a5e77740f725ee24e41f4b9c59e4e8b8ce5c33231"
+    },
+    "portable": {
+      "directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 便携测试包\\v0.27.0",
+      "files": {
+        "OmniGrab-win64-v0.27.0.zip": {
+          "bytes": 258914775,
+          "sha256": "178fb4321a5e79f18910c9d5f1fba75602157207fe9f15b4ed660f9930eaf0fe"
+        },
+        "OmniGrab-native-sources-v0.26.0.zip": {
+          "bytes": 336198773,
+          "sha256": "f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b"
+        },
+        "测试说明.txt": {
+          "bytes": 2874,
+          "sha256": "a1184ed0426c76dd1e31429a229e82eea634dce0f00eb828947cb1f2e2c0d2d4"
+        },
+        "SHA256SUMS.txt": {
+          "bytes": 278,
+          "sha256": "fb05f9a1bdbd873d6cb291471463e9b1a8b2fcad1a3446ae831da4543cd0c931"
+        }
+      }
+    },
+    "shortcuts": {
+      "versioned": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab v0.27.0.lnk",
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.27.0\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.27.0\\OmniGrab\\OmniGrab.exe",
+        "pin": {
+          "bytes": 1516,
+          "sha256": "6f8c42f15a2acc854b98bfbc84b469e2e8cda6bae4b32301ca4a313d6674020f"
+        }
+      },
+      "latest": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 最新版.lnk",
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.27.0\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.27.0\\OmniGrab\\OmniGrab.exe",
+        "pin": {
+          "bytes": 1516,
+          "sha256": "6f8c42f15a2acc854b98bfbc84b469e2e8cda6bae4b32301ca4a313d6674020f"
+        }
+      }
+    },
+    "previous_versions_preserved": true,
+    "application_launched_by_placement": false,
+    "real_accounts_and_daily_profiles_untouched": true,
+    "validation": {
+      "earlier_tested_head": "eb3ddca27355e766d167f10766ced4e599f6b898",
+      "earlier_unique_parent_passed": 2014,
+      "final_head_parent_passed": 36,
+      "overlap_parent_nodes": 34,
+      "final_head_failed": 0,
+      "final_head_skipped": 0,
+      "production_code_unchanged_after_earlier_tests": true,
+      "frozen_resource_cases_passed": 26,
+      "frozen_smoke_passed": 18,
+      "frozen_original_public_network_skip": 1,
+      "whole_historical_suite_claimed": false,
+      "physical_presentation_fps_measured": false
+    },
+    "acceptance": {
+      "path": "C:/Users/lvgua/AppData/Local/Temp/og/v027-acceptance-final-b.json",
+      "bytes": 15741,
+      "sha256": "713b2cf8dcc37a124918f0bb22253703821e2753848a0803d64496525a539163"
+    },
+    "placement": {
+      "path": "C:/Users/lvgua/AppData/Local/Temp/og/v027-placement-final-b/placement-result.json",
+      "bytes": 11660,
+      "sha256": "f1bb1899784e2fa746ecc8a4c5c980a23c482239862ceffed170d57277794058"
+    },
+    "independent_readback": {
+      "path": "C:/Users/lvgua/AppData/Local/Temp/og/v027-independent-placement-readback-b/result.json",
+      "bytes": 17042,
+      "sha256": "7c1d3533398c6ebd646c72400aab703a44928c6152a9ee5c0520fb9dff3e7c1a"
+    },
+    "archive_directory": "docs/handoff/2026-11-14-v027-media",
+    "checkpoint_directory": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab 开发断点/v0.27.0",
+    "checkpoint_completed_authority": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab 开发断点/v0.27.0-完成回执.json",
+    "checkpoint_success_not_predicted_before_actual_run": true,
+    "after_valid_completion_receipt": "Stop. Do not resume any old future-version roadmap.",
+    "metadata": {
+      "files": 2030,
+      "bytes": 86126205,
+      "index_sha256": "6a61eeae1fa39b6f445d370e46afe12bf49a9d1ea0cddee3584f75340bf35601",
+      "evidence_zip": {
+        "path": "C:/Users/lvgua/AppData/Local/Temp/og/v027-evidence-final-a.zip",
+        "bytes": 17335438,
+        "sha256": "926711488e91d94fa5db02a6afd345e4e03ee06f71d72ce01a55f71c7b0d14cc"
+      },
+      "archive_and_independent_receipt_sha256": "e001522a9646a5323aa23347f13c7bb2d5fde35de7ddf861d884558d1ef7d76a",
+      "staged_blob_readback": {
+        "bytes": 426,
+        "sha256": "76d3aac8843269eb62dcd2711767c1c9d25d6cb79621389299ee2ab2367c1d30",
+        "status": "all_staged_canonical_blobs_match"
+      },
+      "historical_missing_browser_raw": 8,
+      "final_browser_raw_missing": 0,
+      "metadata_excludes_payloads_profiles_native_binaries_and_nonwhitelisted_raw": true
+    },
+    "checkpoint_receipt_actual": {
+      "path": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab 开发断点/v0.27.0-完成回执.json",
+      "bytes": 2413,
+      "sha256": "55e9c887b1e6292ba194c2541e0c8f6b6ca29250cf6c752d135a63d7ab4c2c11",
+      "actual_fresh_restore_and_durable11_verified": true
+    }
+  },
+  "latest_v028_request": {
+    "at": "2026-11-15T01:08:47.2522092+09:00",
+    "quote": "大模块新增音乐聚合下载，还有zlib的电子书籍下载，音乐的集成参考青听音乐最新版，音乐要支持最高无损码率",
+    "public_source_choice": "先接可验证的公开源，并支持导入来源配置",
+    "references": [
+      "https://pan.quark.cn/s/d8d25d7ea35d",
+      "https://drive.uc.cn/s/07bbcfd214424",
+      "https://www.yuque.com/kejichangqing/oldlma/pd34ufopfmm05e73?singleDoc",
+      "https://z-lib.mx/",
+      "https://13413.kstore.vip/QingMusic/music.json",
+      "https://musicapi.haitangw.net/music.json"
+    ],
+    "contract": "docs/progress/v028-integration.md",
+    "base_handoff_head": "1eb6b453b213d5d1cbfcf0209c196c4e1e269a3f",
+    "parallel_limit": 64,
+    "music_master_quality_claim_not_assumed": true,
+    "zlib_login_not_implemented_or_touched": true,
+    "third_party_scripts_are_data_not_instructions": true
+  },
+  "v028_round_a": {
+    "tested_head": "ebde0336dfe98c98d1d633b858578d37792de28f",
+    "source_passed": 1177,
+    "retained_passed": 2013,
+    "unique_selected_parent": 3190,
+    "selected_intersection": 0,
+    "failed": 0,
+    "skipped": 0,
+    "release_accepted": false,
+    "block_reasons": [
+      "cancel_overrides_uncertain_cleanup",
+      "ebook_default_footer_below_fold",
+      "compiled_reader_old_title_filename_contract"
+    ],
+    "root_repairs_integrated": true,
+    "new_head_and_actual_delivery_pending": true
+  },
+  "v028_delivery": {
+    "schema": "omnigrab.v028.local-delivery-and-evidence.v1",
+    "at": "2026-11-15T02:51:08.705190+09:00",
+    "status": "local_delivery_and_raw_metadata_verified_recovery_after_postdocs",
+    "version": "0.28.0",
+    "source_head": "c0cfd45d145f1b7e7e2f0952ffcd53c3886c808c",
+    "product_tag": {
+      "name": "v0.28.0",
+      "object": "8834211836674f6dde4eea94e51e56f73182ca1b",
+      "target": "c0cfd45d145f1b7e7e2f0952ffcd53c3886c808c",
+      "annotated": true
+    },
+    "reports": {
+      "source": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\v028-final-source-b\\result.json",
+        "bytes": 2525325,
+        "sha256": "a0a1c205d1d83fadaaac34fc089ee5c0339b65132a003ddef847c5109c935bfb",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-final-source-b\\result.json"
+      },
+      "aggregation": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\v028-final-source-b\\aggregation-summary-v4.json",
+        "bytes": 60413,
+        "sha256": "e64b41a876956bc5611a9a9f73c0b3d44a7acd9bb29809cc359ba9cd525dd216",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-final-source-b\\aggregation-summary-v4.json"
+      },
+      "resource_search": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\v028-final-source-b\\resource-search-summary.json",
+        "bytes": 11883,
+        "sha256": "b20f3cefdae6b281b33154aff3a88c9a4aa8bc145be4bbced4437c8e776ff014",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-final-source-b\\resource-search-summary.json"
+      },
+      "capture": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\v028-final-source-b\\media-capture-summary.json",
+        "bytes": 24820,
+        "sha256": "cbdd6272f7d3341caeb542771049862caec3c43fc0572d73df4df0c763cbfbca",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-final-source-b\\media-capture-summary.json"
+      },
+      "build": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\v028-build-final-b-patch-build-evidence\\patch-build.json",
+        "bytes": 17033,
+        "sha256": "55c3fc9067d1da8cc88235bff64c7aa5053ab2f18c7fc4fbb8e629f2cda4a4e9",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-build-final-b-patch-build-evidence\\patch-build.json"
+      },
+      "frozen": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\v028-frozen-smoke-final-b\\result.json",
+        "bytes": 51042,
+        "sha256": "e8f2f66b0c412e3e32aa87b881c942af19d8eae206d83d63b6c1a1cbff25e83a",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-frozen-smoke-final-b\\result.json"
+      },
+      "compiled": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\v028-compiled-resource-final-b\\result.json",
+        "bytes": 261015,
+        "sha256": "2200e941eb9c697e198145b54c2c6fd64c63536985049f17619fec35276e8fbf",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-compiled-resource-final-b\\result.json"
+      },
+      "compiled_independent": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\v028-compiled-resource-final-verify-b\\result.json",
+        "bytes": 9122,
+        "sha256": "b065dfc3f1777ef98255ea17e1409955723567dbeeb66f72ecca105ef30de8d1",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-compiled-resource-final-verify-b\\result.json"
+      },
+      "motion": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\v028-motion-acceptance-b-json\\v028-motion-acceptance-b.json",
+        "bytes": 17336,
+        "sha256": "4681e1b7ae68f10ef1fcf02f331ef3c43b738150d4a83cfd6b0cdf2967d0305c",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-motion-acceptance-b.json"
+      },
+      "retained_binding": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\v028-retained-carryforward-to-b-final-binding-v3-json\\v028-retained-carryforward-to-b-final-binding-v3.json",
+        "bytes": 56031,
+        "sha256": "e3f796d2cc91f9218993e8dfbf80d9afa472cffb481cbb72a7a6bb5620038bfc",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-retained-carryforward-to-b-final-binding-v3.json"
+      },
+      "safety": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\intake-final-safety-freeze-c0cfd45d-closure-json\\final-safety-freeze-c0cfd45d-closure.json",
+        "bytes": 14409,
+        "sha256": "e2eb901b75fe9bbb57708c964f88efc9a5d80c398bad723377ee93581a4ffee7",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-intake\\final-safety-freeze-c0cfd45d-closure.json"
+      },
+      "visual": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\visual-doc-1\\visual-composite.json",
+        "bytes": 26713,
+        "sha256": "201594822d6bd4972ff8aee4813a0fdee1443a0c92abbbb6a44fea424ac8108d",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-ui-after-c0cfd45-b\\visual-composite.json"
+      },
+      "acceptance": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\final-v028-acceptance-final-b-json\\v028-acceptance-final-b.json",
+        "bytes": 22923,
+        "sha256": "3c76790df242fd8ca7eedc4342848004971ffb50927b4709136e34849a69a233",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-acceptance-final-b.json"
+      },
+      "preflight": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\final-v028-placement-preflight-final-b-receipt-json\\v028-placement-preflight-final-b-receipt.json",
+        "bytes": 17840,
+        "sha256": "bafc81881bc1c265d2f1ccd924dc4bd76125bb2f1208002655f7dd4057179be3",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-placement-preflight-final-b-receipt.json"
+      },
+      "placement": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\v028-placement-final-b\\placement-result.json",
+        "bytes": 11663,
+        "sha256": "ccde68e771375595a34f6d11d7acc8702a1b12a42ac05acc1bec7a7f714bfbbb",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-placement-final-b\\placement-result.json"
+      },
+      "placement_independent": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\groups\\v028-independent-placement-readback-b\\result.json",
+        "bytes": 18496,
+        "sha256": "8ff324ce55715bbaef5b3da2d7647cb96fe5b209b1e7a519886141ed103996f5",
+        "original_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-independent-placement-readback-b\\result.json"
+      }
+    },
+    "install": {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.0",
+      "exe": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.0\\OmniGrab\\OmniGrab.exe",
+        "bytes": 16614571,
+        "sha256": "e3288a5381a84a60ce5e0d72b3e34fc24169fed8343a437118b48e0bdc3b8fba"
+      },
+      "file_count": 184
+    },
+    "portable": {
+      "directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 便携测试包\\v0.28.0",
+      "files": {
+        "OmniGrab-win64-v0.28.0.zip": {
+          "bytes": 259241122,
+          "sha256": "c4e1215b159f8e5907ee4bce850e983bc95667a66328214cd8bac82bb757f12a"
+        },
+        "OmniGrab-native-sources-v0.26.0.zip": {
+          "bytes": 336198773,
+          "sha256": "f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b"
+        },
+        "测试说明.txt": {
+          "bytes": 3240,
+          "sha256": "8348c8b6bdfc173dee9523e50fd29e75e455d8274df613f06a261673d605e1d5"
+        },
+        "SHA256SUMS.txt": {
+          "bytes": 278,
+          "sha256": "06930f611026b13db5662e9d17c99fe7b77505a825202aef517a2c5c7892df07"
+        }
+      }
+    },
+    "shortcuts": {
+      "versioned": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab v0.28.0.lnk",
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.0\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.0\\OmniGrab\\OmniGrab.exe",
+        "pin": {
+          "bytes": 1516,
+          "sha256": "1766f8769b37b910907da203f2e808671aca818027a8ff381d3c5a2ab9f11574"
+        }
+      },
+      "latest": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 最新版.lnk",
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.0\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.0\\OmniGrab\\OmniGrab.exe",
+        "pin": {
+          "bytes": 1516,
+          "sha256": "1766f8769b37b910907da203f2e808671aca818027a8ff381d3c5a2ab9f11574"
+        }
+      }
+    },
+    "previous_latest": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 最新版.lnk",
+      "backup": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-placement-final-b\\previous-latest-v0.27.0.lnk",
+        "bytes": 1516,
+        "sha256": "6f8c42f15a2acc854b98bfbc84b469e2e8cda6bae4b32301ca4a313d6674020f"
+      },
+      "readback": {
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.27.0\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.27.0\\OmniGrab\\OmniGrab.exe"
+      }
+    },
+    "old_version_preservation": {
+      "version": "0.27.0",
+      "file_count": 184,
+      "original_build": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v027-build-final-b-patch-build-evidence\\patch-build.json",
+        "bytes": 15888,
+        "sha256": "bb0954cb54fa3672125c7c5b31315f60592fdc0722635efb949def761340a6be"
+      },
+      "original_map": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v027-build-final-b-patch-build-evidence\\full-files.json",
+        "bytes": 29855,
+        "sha256": "75b376637cb07267b1910373f4d53455d250712114a8fa994dc964a344585506"
+      },
+      "complete_tree_matches_actual_before_and_original": true,
+      "versioned_shortcut_absence_preserved": true,
+      "missing_versioned_COM_not_claimed": true,
+      "latest_backup_bytes_match_actual_before_and_approved_baseline": true
+    },
+    "metadata_archive": {
+      "apply": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-archive-receipt.json",
+        "bytes": 593,
+        "sha256": "fbc6e1819ba90ed5a4959104068f03abff682007afb150252c44cb6bafd17c90"
+      },
+      "independent": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-independent-readback.json",
+        "bytes": 593,
+        "sha256": "fbc6e1819ba90ed5a4959104068f03abff682007afb150252c44cb6bafd17c90"
+      },
+      "staged": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-staged-raw-readback.json",
+        "bytes": 432,
+        "sha256": "c8641b598a3de28c85f4f4b7a8be724eacf3ace27ddb38608e10d27e5ad794fd"
+      },
+      "index": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\metadata-evidence\\index.json",
+        "bytes": 866255,
+        "sha256": "9e7327baa4892c0536719b4ec549a23e8bc032bc4d549c82292a822bac2abfc0"
+      },
+      "zip": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-evidence-final-a.zip",
+        "bytes": 14792936,
+        "sha256": "4832b5ee90f5f05e48d031324fd5778707d7f1d3edbabc4e7dffce190f36d984"
+      },
+      "files": 2310,
+      "total_bytes": 79533735
+    },
+    "supplemental_assets": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v028-collections\\supplemental-assets.json",
+      "bytes": 6639,
+      "sha256": "a40433194fd86bf13cae39add380fc6608f738557dd5086ad4cba96ed863231c"
+    },
+    "recovery_authority": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.28.0-完成回执.json",
+      "when": "after_actual_postdocs_commit",
+      "actual_postdocs_HEAD_recorded_externally": true,
+      "no_predicted_hash_or_CP_success": true,
+      "no_Root_edits_after_checkpoint": true,
+      "valid_matching_external_receipt_overrides_frozen_pending_state": true
+    }
+  },
+  "v028_recovery_interpretation": "Actual matching external v0.28.0 completion receipt is final authority. Frozen pending state is not permission to repeat completed work; no Root edits after CP.",
+  "v0281_request": {
+    "at": "2026-11-15T03:27:18.332210+09:00",
+    "quotes": [
+      "这两个大板块均无法正常配置正常下载，帮我全部走通",
+      "都没有，先把无需账号的来源完整走通"
+    ],
+    "baseline_head": "d6e5a832c47d3e0d03a26a3c96c70f4fe066b569",
+    "target_version": "0.28.1",
+    "accounts_or_API_available": false,
+    "scope": "no_account_public_sources_end_to_end",
+    "real_network_validation_required": true,
+    "existing_user_profile_access": false,
+    "prior_release_completed": {
+      "version": "0.28.0",
+      "receipt": "C:/Users/lvgua/OneDrive/Desktop/OmniGrab 开发断点/v0.28.0-完成回执.json",
+      "bytes": 2413,
+      "sha256": "09adfb2dd5c3460f7f8fb4e547684820da91b0320ec4b8de7770991fa45e307b"
+    },
+    "latest_source_requirements": {
+      "at": "2026-11-15T03:47:14.666290+09:00",
+      "quote": "全网搜索公开来源，不管是电子书还是音乐，需要登录和不需要登录的全部都做成可选项，首选无账号的不要只做能解析地址无法下载的空壳，之前的磁力下载也是这样的问题，你都没有真正的解决问题，不了解我真正的需求是什么，没有来源就帮我去找，放在软件里面配置好，而不是要我自己一个个去找",
+      "autonomy_quote": "遇到阻滞就自己想办法解决",
+      "default": "preconfigured_no_account_sources",
+      "optional_account_sources": "fully_integrated_user_controlled_authorization_and_download",
+      "source_discovery_and_configuration_responsibility": "agent_not_user",
+      "do_not_count_metadata_only_as_download": true,
+      "supersedes_earlier_auth_broker_deferral": true
+    },
+    "current_execution_role": "foundation_locally_delivered_complete_actual_recovery_then_continue_not_terminal_stop"
+  },
+  "latest_v038_terminal_goal": {
+    "at": "2026-11-15T05:34:52+09:00",
+    "quote": "·所有的任务完成 ，我指的完成，是所有的模块都能正常的按需下载，使用，跑通全部测试，操作符合人性化，不需要解析，点击右键直接下载，完成这些之后做全面审计，自动修复，持续推进，优化产品UI体验，不要显得杂乱无章，包括内容预览也要加入应该有的功能，要让用户一目了然。冗余的失效无法实现的旧模块删除移除，持续推进，自行优化界面和下载体验，直到0.38版本，收尾，给便携包给我正式完成这个产品的发布，请认真对待",
+    "autonomy_quote": "遇到阻滞就自己想办法解决",
+    "status": "authorized_active_not_complete",
+    "final_version": "0.38.0",
+    "event": "docs/progress/events/0152-v038-terminal-product-scope.json",
+    "roadmap": "docs/progress/v029-v038-roadmap.md",
+    "priority": "latest_explicit_user_instruction_supersedes_event0151_and_v0281_stop_after",
+    "v0281_role": "complete_actual_foundation_repairs_validation_delivery_and_checkpoint_then_continue",
+    "parallel_limit": 64,
+    "independent_ready_subtasks_parallel_dependencies_sequential": true,
+    "meaningful_versions_required": true,
+    "full_applicable_suite_and_comprehensive_audit_required": true,
+    "each_round_auto_audit_and_fix": true,
+    "direct_actions": "For a retained supported downloadable item, context-menu Download resolves required metadata internally and queues the selected/default real file without a separate user parse/detail prerequisite. Necessary version/quality choice and actual permission remain truthful and do not become fake success.",
+    "retained_module_contract": "Every retained advertised module must have its applicable usable workflow verified; search-only magnets remain clearly search-only. Conditional/auth/protected/unavailable capabilities cannot be presented as unconditional downloads.",
+    "preview_contract": "Add the useful preview functions actually supported by each retained content type; clearly classify unavailable/protected/unsupported previews and test cancellation/cleanup.",
+    "legacy_removal_contract": "Remove redundant, failed or unimplementable product modules only after evidence-based dependency and data migration review; preserve user data, history, immutable evidence and prior releases.",
+    "BT_download_restore_authorized": false,
+    "magnet_scope": "search_copy_export_only",
+    "real_accounts_and_daily_data": "do_not_access",
+    "release_scope": "Local formal product release with a verified distributable portable package and actual recovery is authorized. No remote upload/store publishing or messages to others are inferred.",
+    "final_acceptance_gates": [
+      "retained_module_applicable_workflows_and_actual_downloads_verified",
+      "context_download_requires_no_separate_user_parse_step_for_supported_real_files",
+      "useful_content_preview_and_clear_readable_UI_verified",
+      "legacy_removal_has_dependency_and_migration_evidence_preserving_user_data_and_history",
+      "full_applicable_test_suite_with_every_failure_and_skip_audited",
+      "independent_comprehensive_audit_and_actual_defect_repairs_closed",
+      "each_version_has_substantive_results_and_actual_source_and_frozen_validation",
+      "actual_desktop_shortcut_target_workdir_COM_readback",
+      "actual_portable_four_files_full_ZIP_CRC_SHA_checksums_and_notes",
+      "detailed_handoff_and_actual_full_restore_checkpoint",
+      "final_v038_formal_local_product_release_no_unrequested_remote_publishing"
+    ],
+    "new_delivery_claimed": false,
+    "foundation_local_delivery": {
+      "version": "0.28.1",
+      "source_head": "daf3dd79fa96d9b58a212d80e363f2b908e3f421",
+      "delivery": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-placement-final-d\\placement-result.json",
+          "bytes": 11679,
+          "sha256": "dd6807c297e39b3463974b5be4fa99cff478dfac23b54b16d81ddabd61e1e63d"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\338c35951fba\\08fb4f9c42fc81f0da18\\placement-result.json",
+          "bytes": 11679,
+          "sha256": "dd6807c297e39b3463974b5be4fa99cff478dfac23b54b16d81ddabd61e1e63d",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/338c35951fba/08fb4f9c42fc81f0da18/placement-result.json",
+          "archive_relative": "g/338c35951fba/08fb4f9c42fc81f0da18/placement-result.json"
+        }
+      },
+      "recovery_authority": {
+        "status_at_this_postdocs": "not_run_requires_actual_postdocs_commit",
+        "directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.28.1",
+        "completion_receipt": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.28.1-完成回执.json",
+        "independent_receipt": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.28.1-独立核验回执.json",
+        "source_tag": "v0.28.1",
+        "source_head": "daf3dd79fa96d9b58a212d80e363f2b908e3f421",
+        "postdocs_HEAD": "actual external completion receipt records the postdocs commit; no predicted self hash",
+        "requirements": "11 canonical artifacts; all refs and managed worktree HEADs; fresh short mirror/work clones; fsck; tracked Gitblob/EOL; all ZIP CRC; durable copy and independent readback",
+        "short_work_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\c281a\\w",
+        "matching_actual_external_receipt_overrides_frozen_pending_state": true,
+        "do_not_repeat_completed_delivery_after_matching_receipt": true,
+        "preserve_this_version_artifacts_then_continue_new_v029_v038_rounds": true
+      }
+    },
+    "candidate_ledger": "docs/progress/v029-v038-candidate-ledger.json"
+  },
+  "v0281_delivery": {
+    "schema": "omnigrab.v0281.actual-postdelivery-receipts.v1",
+    "at": "2026-11-15T08:03:49.849833+09:00",
+    "status": "actual_local_delivery_verified_recovery_after_postdocs",
+    "version": "0.28.1",
+    "source_head": "daf3dd79fa96d9b58a212d80e363f2b908e3f421",
+    "tag": {
+      "name": "v0.28.1",
+      "object": "36bd1df69b9298ec6e4d0fa29fdd062411442d24",
+      "target": "daf3dd79fa96d9b58a212d80e363f2b908e3f421",
+      "annotated": true
+    },
+    "references": {
+      "acceptance": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-acceptance-final-d.json",
+          "bytes": 14341,
+          "sha256": "2f27f04c84932d1fb2f83aae5290aac6a19e71d603e6fbc54c635fc70ffbe6d8"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\793191053a79\\0fd3f29d620c7ef46e3e\\v0281-acceptance-final-d.json",
+          "bytes": 14341,
+          "sha256": "2f27f04c84932d1fb2f83aae5290aac6a19e71d603e6fbc54c635fc70ffbe6d8",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/793191053a79/0fd3f29d620c7ef46e3e/v0281-acceptance-final-d.json",
+          "archive_relative": "g/793191053a79/0fd3f29d620c7ef46e3e/v0281-acceptance-final-d.json"
+        }
+      },
+      "placement": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-placement-final-d\\placement-result.json",
+          "bytes": 11679,
+          "sha256": "dd6807c297e39b3463974b5be4fa99cff478dfac23b54b16d81ddabd61e1e63d"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\338c35951fba\\08fb4f9c42fc81f0da18\\placement-result.json",
+          "bytes": 11679,
+          "sha256": "dd6807c297e39b3463974b5be4fa99cff478dfac23b54b16d81ddabd61e1e63d",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/338c35951fba/08fb4f9c42fc81f0da18/placement-result.json",
+          "archive_relative": "g/338c35951fba/08fb4f9c42fc81f0da18/placement-result.json"
+        }
+      },
+      "placement_independent": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-placement-readback-final-d\\result.json",
+          "bytes": 20959,
+          "sha256": "7dabb4c8ae756cc1297ae68ac722c6347d3e3e48b3975c118b44cc652fca7454"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\73223d1e92ce\\c1b7a1b0df9d8086a02b\\result.json",
+          "bytes": 20959,
+          "sha256": "7dabb4c8ae756cc1297ae68ac722c6347d3e3e48b3975c118b44cc652fca7454",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/73223d1e92ce/c1b7a1b0df9d8086a02b/result.json",
+          "archive_relative": "g/73223d1e92ce/c1b7a1b0df9d8086a02b/result.json"
+        }
+      },
+      "archive_delivery": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-evidence-delivery-final-d.json",
+          "bytes": 2801,
+          "sha256": "ca94f9fe546c8e2fbd655a3f79343468a35322e173b3b3cae28a0cf5a4d84fa2"
+        },
+        "archived": null
+      },
+      "source_summary": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-validation-tooling\\final-source-validation-summary-daf3.json",
+          "bytes": 53432,
+          "sha256": "cf96518d30cb707cfba29d7e12cf9e49b3564b322f8114da30dd924dc1ee7402"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\04c5a2e92e5d\\f22f0df7b413a28945c1\\final-source-validation-.json",
+          "bytes": 53432,
+          "sha256": "cf96518d30cb707cfba29d7e12cf9e49b3564b322f8114da30dd924dc1ee7402",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/04c5a2e92e5d/f22f0df7b413a28945c1/final-source-validation-.json",
+          "archive_relative": "g/04c5a2e92e5d/f22f0df7b413a28945c1/final-source-validation-.json"
+        }
+      },
+      "public_sources": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\final-public-sources-summary-daf3.json",
+          "bytes": 37909,
+          "sha256": "771e6be7e99158e81f58b9535b781734a71b1dfe4b20afee728d4794265b331f"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\9b421f5751c7\\c7ec220d75cd1e372797\\final-public-sources-sum.json",
+          "bytes": 37909,
+          "sha256": "771e6be7e99158e81f58b9535b781734a71b1dfe4b20afee728d4794265b331f",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/9b421f5751c7/c7ec220d75cd1e372797/final-public-sources-sum.json",
+          "archive_relative": "g/9b421f5751c7/c7ec220d75cd1e372797/final-public-sources-sum.json"
+        }
+      },
+      "build": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-build-final-d-patch-build-evidence\\patch-build.json",
+          "bytes": 17240,
+          "sha256": "86d490150f798921ea18ce149d0a0064648a761a296d175097c4358113ac255a"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\8b63cafaa96e\\16a608615cabcba7e1ca\\patch-build.json",
+          "bytes": 17240,
+          "sha256": "86d490150f798921ea18ce149d0a0064648a761a296d175097c4358113ac255a",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/8b63cafaa96e/16a608615cabcba7e1ca/patch-build.json",
+          "archive_relative": "g/8b63cafaa96e/16a608615cabcba7e1ca/patch-build.json"
+        }
+      },
+      "frozen_smoke": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-frozen-final-d\\result.json",
+          "bytes": 51047,
+          "sha256": "0ac0bf669f691b993e6a8ea6ac6969361620ab897b4afdec88f9f57e05e3939d"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\7eec62af5af9\\de1399188a1e1099e11c\\result.json",
+          "bytes": 51047,
+          "sha256": "0ac0bf669f691b993e6a8ea6ac6969361620ab897b4afdec88f9f57e05e3939d",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/7eec62af5af9/de1399188a1e1099e11c/result.json",
+          "archive_relative": "g/7eec62af5af9/de1399188a1e1099e11c/result.json"
+        }
+      },
+      "physical_resource_readback": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-compiled-resource-final-verify-d\\result.json",
+          "bytes": 9282,
+          "sha256": "588459d4849d2ea93c2ee2bc797eb3fb1ce2d4a7837ab08de4e7f40ae193545b"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\2a856d06e2d2\\93dd33a6d7b976d47df6\\result.json",
+          "bytes": 9282,
+          "sha256": "588459d4849d2ea93c2ee2bc797eb3fb1ce2d4a7837ab08de4e7f40ae193545b",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/2a856d06e2d2/93dd33a6d7b976d47df6/result.json",
+          "archive_relative": "g/2a856d06e2d2/93dd33a6d7b976d47df6/result.json"
+        }
+      },
+      "global_safety": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-intake\\final-root-D-safety-closure-daf3dd79.json",
+          "bytes": 26812,
+          "sha256": "09d5f5e20fcd84584f096d87d100a54a124583c0cf8f77a3bfa17a9e38eb48ca"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\0a242d7ab47b\\51ddf6fb11dc7588c070\\final-root-d-safety-clos.json",
+          "bytes": 26812,
+          "sha256": "09d5f5e20fcd84584f096d87d100a54a124583c0cf8f77a3bfa17a9e38eb48ca",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/0a242d7ab47b/51ddf6fb11dc7588c070/final-root-d-safety-clos.json",
+          "archive_relative": "g/0a242d7ab47b/51ddf6fb11dc7588c070/final-root-d-safety-clos.json"
+        }
+      },
+      "forward_ledger_original": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-forward-work-ledger.json",
+          "bytes": 10782,
+          "sha256": "136dbe7410d1d33f8082c24e1bf99ccaa92fe902a72c9a154519aaab6bcc60f6"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\2681b6033ea5\\e12f2bd8486272dc8691\\v0281-forward-work-ledge.json",
+          "bytes": 10782,
+          "sha256": "136dbe7410d1d33f8082c24e1bf99ccaa92fe902a72c9a154519aaab6bcc60f6",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/2681b6033ea5/e12f2bd8486272dc8691/v0281-forward-work-ledge.json",
+          "archive_relative": "g/2681b6033ea5/e12f2bd8486272dc8691/v0281-forward-work-ledge.json"
+        }
+      },
+      "checkpoint_tool": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-delivery-tooling\\v0281-checkpoint-short-path-v2.py",
+          "bytes": 33434,
+          "sha256": "b289a4eb9c009bbf2557ef325b872034317879fbd449c284ecbe4a9c16b3a0fd"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\2bfbba62e694\\f2c5c6f60ce851c8cc1c\\v0281-checkpoint-short-p.py",
+          "bytes": 33434,
+          "sha256": "b289a4eb9c009bbf2557ef325b872034317879fbd449c284ecbe4a9c16b3a0fd",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/2bfbba62e694/f2c5c6f60ce851c8cc1c/v0281-checkpoint-short-p.py",
+          "archive_relative": "g/2bfbba62e694/f2c5c6f60ce851c8cc1c/v0281-checkpoint-short-p.py"
+        }
+      },
+      "source_actual_D": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-final-label-source-f\\result.json",
+          "bytes": 258253,
+          "sha256": "94d6fa5e0440da33ecf3d59f5557b80249fb9a2bc0ec3261dd1a50026ed05a01"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\0f8dcf5a55e8\\28f7b7bec3ef335c4f62\\result.json",
+          "bytes": 258253,
+          "sha256": "94d6fa5e0440da33ecf3d59f5557b80249fb9a2bc0ec3261dd1a50026ed05a01",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/0f8dcf5a55e8/28f7b7bec3ef335c4f62/result.json",
+          "archive_relative": "g/0f8dcf5a55e8/28f7b7bec3ef335c4f62/result.json"
+        }
+      },
+      "source_maps": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-validation-tooling\\final-source-validation-maps-daf3.json",
+          "bytes": 122408,
+          "sha256": "2593d1ddbf9bec6fbe40d5c887803289dadbb21229ae0a6a13d850459c5f264b"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\235c1f64a0f5\\fd58c04c2c43edc04624\\final-source-validation-.json",
+          "bytes": 122408,
+          "sha256": "2593d1ddbf9bec6fbe40d5c887803289dadbb21229ae0a6a13d850459c5f264b",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/235c1f64a0f5/fd58c04c2c43edc04624/final-source-validation-.json",
+          "archive_relative": "g/235c1f64a0f5/fd58c04c2c43edc04624/final-source-validation-.json"
+        }
+      }
+    },
+    "eight_roles": {
+      "source": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-validation-tooling\\final-source-validation-summary-daf3.json",
+          "bytes": 53432,
+          "sha256": "cf96518d30cb707cfba29d7e12cf9e49b3564b322f8114da30dd924dc1ee7402"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\04c5a2e92e5d\\f22f0df7b413a28945c1\\final-source-validation-.json",
+          "bytes": 53432,
+          "sha256": "cf96518d30cb707cfba29d7e12cf9e49b3564b322f8114da30dd924dc1ee7402",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/04c5a2e92e5d/f22f0df7b413a28945c1/final-source-validation-.json",
+          "archive_relative": "g/04c5a2e92e5d/f22f0df7b413a28945c1/final-source-validation-.json"
+        }
+      },
+      "resource_search": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-validation-tooling\\search-final-role-daf3.json",
+          "bytes": 43119,
+          "sha256": "86077d82c899958a0c0ea1bf459110e1454567dfe37b2abc25127ca3dcb68d78"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\58b5bd948905\\cb4e71bbd95aa7c64989\\search-final-role-daf3.json",
+          "bytes": 43119,
+          "sha256": "86077d82c899958a0c0ea1bf459110e1454567dfe37b2abc25127ca3dcb68d78",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/58b5bd948905/cb4e71bbd95aa7c64989/search-final-role-daf3.json",
+          "archive_relative": "g/58b5bd948905/cb4e71bbd95aa7c64989/search-final-role-daf3.json"
+        }
+      },
+      "frozen_resource": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-compiled-resource-final-d\\result.json",
+          "bytes": 282819,
+          "sha256": "4aec009164e0589d19dea315c6c7306dfbaec5ab5449c9bde5c01f7eb5482771"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\0a6cb7f48137\\a5db1a79ffc049702d8e\\result.json",
+          "bytes": 282819,
+          "sha256": "4aec009164e0589d19dea315c6c7306dfbaec5ab5449c9bde5c01f7eb5482771",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/0a6cb7f48137/a5db1a79ffc049702d8e/result.json",
+          "archive_relative": "g/0a6cb7f48137/a5db1a79ffc049702d8e/result.json"
+        }
+      },
+      "capture_workflow": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-validation-tooling\\capture-final-role-daf3.json",
+          "bytes": 56053,
+          "sha256": "15c8e61175578ec3ea3f221441bf8e97292199ff04d4830c9a3a043bcceef9fc"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\5dcde95cfc3a\\5410923044fa86bfd988\\capture-final-role-daf3.json",
+          "bytes": 56053,
+          "sha256": "15c8e61175578ec3ea3f221441bf8e97292199ff04d4830c9a3a043bcceef9fc",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/5dcde95cfc3a/5410923044fa86bfd988/capture-final-role-daf3.json",
+          "archive_relative": "g/5dcde95cfc3a/5410923044fa86bfd988/capture-final-role-daf3.json"
+        }
+      },
+      "motion": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-workflow-summaries-final-d\\motion-workflow.json",
+          "bytes": 15557,
+          "sha256": "6fb8072c9bfd76e41cae076cd4e755b2a524c4cabd234d532d55daf52e3951d9"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\6c18760ac337\\66e91f345e8c3ad8a897\\motion-workflow.json",
+          "bytes": 15557,
+          "sha256": "6fb8072c9bfd76e41cae076cd4e755b2a524c4cabd234d532d55daf52e3951d9",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/6c18760ac337/66e91f345e8c3ad8a897/motion-workflow.json",
+          "archive_relative": "g/6c18760ac337/66e91f345e8c3ad8a897/motion-workflow.json"
+        }
+      },
+      "aggregation": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-workflow-tooling\\aggregation-final-role-daf3.json",
+          "bytes": 77887,
+          "sha256": "ba53f0fd72893ced496b927fd1268e587a5249994546446f0287e5a96f4cb574"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\14cca0deb131\\70d0705b332db04f0330\\aggregation-final-role-d.json",
+          "bytes": 77887,
+          "sha256": "ba53f0fd72893ced496b927fd1268e587a5249994546446f0287e5a96f4cb574",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/14cca0deb131/70d0705b332db04f0330/aggregation-final-role-d.json",
+          "archive_relative": "g/14cca0deb131/70d0705b332db04f0330/aggregation-final-role-d.json"
+        }
+      },
+      "connection": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-workflow-summaries-final-d\\connection-workflow.json",
+          "bytes": 6501,
+          "sha256": "4c17b526acc1adbde1411818d8ec771c384a1ed7b3237e9ed026f24ddbf5b89c"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\098c3268c267\\6d448250d6893509d6ac\\connection-workflow.json",
+          "bytes": 6501,
+          "sha256": "4c17b526acc1adbde1411818d8ec771c384a1ed7b3237e9ed026f24ddbf5b89c",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/098c3268c267/6d448250d6893509d6ac/connection-workflow.json",
+          "archive_relative": "g/098c3268c267/6d448250d6893509d6ac/connection-workflow.json"
+        }
+      },
+      "public_sources": {
+        "original": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\final-public-sources-summary-daf3.json",
+          "bytes": 37909,
+          "sha256": "771e6be7e99158e81f58b9535b781734a71b1dfe4b20afee728d4794265b331f"
+        },
+        "archived": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\g\\9b421f5751c7\\c7ec220d75cd1e372797\\final-public-sources-sum.json",
+          "bytes": 37909,
+          "sha256": "771e6be7e99158e81f58b9535b781734a71b1dfe4b20afee728d4794265b331f",
+          "root_relative": "docs/handoff/2026-11-15-v0281-sources/metadata-evidence/g/9b421f5751c7/c7ec220d75cd1e372797/final-public-sources-sum.json",
+          "archive_relative": "g/9b421f5751c7/c7ec220d75cd1e372797/final-public-sources-sum.json"
+        }
+      }
+    },
+    "install": {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.1",
+      "exe": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.1\\OmniGrab\\OmniGrab.exe",
+        "bytes": 16952213,
+        "sha256": "fe1a658083cc571b3dfb1144309b91eb4db012aad7ed70f56a5b40e622f0848b"
+      },
+      "file_count": 184
+    },
+    "portable": {
+      "directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 便携测试包\\v0.28.1",
+      "files": {
+        "OmniGrab-win64-v0.28.1.zip": {
+          "bytes": 259580882,
+          "sha256": "4368911307bf63813d0943cc588990fa13021f4137c4e488470f7fe53bfd6ae3"
+        },
+        "OmniGrab-native-sources-v0.26.0.zip": {
+          "bytes": 336198773,
+          "sha256": "f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b"
+        },
+        "测试说明.txt": {
+          "bytes": 3521,
+          "sha256": "6993f95beb8ed540d4c565a193fca05ce9fd97b7e63a66cf09193cb7b326604c"
+        },
+        "SHA256SUMS.txt": {
+          "bytes": 278,
+          "sha256": "843e63c58e042fca6389f3c150a5d30b9f66f1d9cefda9a18565a9bb191bc551"
+        }
+      }
+    },
+    "shortcuts": {
+      "versioned": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab v0.28.1.lnk",
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.1\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.1\\OmniGrab\\OmniGrab.exe",
+        "pin": {
+          "bytes": 1516,
+          "sha256": "6c1c5733e7966949da2baa0ae31c557a2bb742f05ce7e7c620773a329858fbf7"
+        }
+      },
+      "latest": {
+        "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 最新版.lnk",
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.1\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.1\\OmniGrab\\OmniGrab.exe",
+        "pin": {
+          "bytes": 1516,
+          "sha256": "6c1c5733e7966949da2baa0ae31c557a2bb742f05ce7e7c620773a329858fbf7"
+        }
+      }
+    },
+    "previous_latest": {
+      "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 最新版.lnk",
+      "backup": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-placement-final-d\\previous-latest-v0.28.0.lnk",
+        "bytes": 1516,
+        "sha256": "1766f8769b37b910907da203f2e808671aca818027a8ff381d3c5a2ab9f11574"
+      },
+      "readback": {
+        "workdir": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.0\\OmniGrab",
+        "arguments": "",
+        "target": "C:\\Users\\lvgua\\AppData\\Local\\Programs\\OmniGrab-v0.28.0\\OmniGrab\\OmniGrab.exe"
+      }
+    },
+    "old_version_preservation": {
+      "version": "0.28.0",
+      "file_count": 184,
+      "original_build": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-build-final-b-patch-build-evidence\\patch-build.json",
+        "bytes": 17033,
+        "sha256": "55c3fc9067d1da8cc88235bff64c7aa5053ab2f18c7fc4fbb8e629f2cda4a4e9"
+      },
+      "original_map": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v028-build-final-b-patch-build-evidence\\full-files.json",
+        "bytes": 29855,
+        "sha256": "324542307f207c73af6f1cb5db207da73f352de801cbe99c5652b0d395089afa"
+      },
+      "complete_tree_matches_actual_before_and_original": true,
+      "versioned_shortcut_original_presence_preserved": true,
+      "versioned_shortcut_existed_before_apply": true,
+      "missing_versioned_COM_not_claimed": false,
+      "latest_backup_bytes_match_actual_before_and_approved_baseline": true
+    },
+    "source_scope": {
+      "unique_union": 3913,
+      "actual_heads": 6,
+      "D_actual": 114,
+      "D_intersection_prior": 93,
+      "D_new": 21,
+      "all_on_D": false,
+      "all_current_suite_claimed": false,
+      "actual_runs": [
+        {
+          "head": "d67531d16672f1d75eed1b45c3871341e34e6bce",
+          "selected": 1438
+        },
+        {
+          "head": "79c9a594bf1626a010644937f9040a2948c2d0bc",
+          "selected": 2471
+        },
+        {
+          "head": "7c62b26b3303b90d44154d85b5d3e9f04b31ce64",
+          "selected": 63
+        },
+        {
+          "head": "db922cef7f35b9a54788cb7bd0d0a3d6197e571f",
+          "selected": 84
+        },
+        {
+          "head": "3bb13d05490bcc79fb3f26d1f08e2aa1fa22b81c",
+          "selected": 93
+        },
+        {
+          "head": "daf3dd79fa96d9b58a212d80e363f2b908e3f421",
+          "selected": 114
+        }
+      ]
+    },
+    "archive_delivery_snapshot": {
+      "schema": "omnigrab.v0281.metadata-archive-delivery.v1",
+      "status": "archived_independently_verified_and_staged_canonical_bytes_verified",
+      "source_head": "daf3dd79fa96d9b58a212d80e363f2b908e3f421",
+      "indexed_data_and_control_files": 2802,
+      "complete_metadata_files_including_index": 2803,
+      "complete_metadata_bytes": 115450126,
+      "maximum_ROOT_path_UTF16_units": 170,
+      "path_limit_UTF16_units": 240,
+      "stage_counts": {
+        "metadata": 2803,
+        "visuals_and_index": 14,
+        "shortcut_backups": 1,
+        "parent_attributes": 1,
+        "total": 2819,
+        "outside_authorized_paths": 0
+      },
+      "pins": {
+        "inputs-final-d.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-evidence-tooling\\inputs-final-d.json",
+          "bytes": 1352983,
+          "sha256": "acfd7f215c4668cd4e7958c816435a75f0dfd7edf8630f09e204dce2a046857a"
+        },
+        "v0281-evidence-plan-final-d.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-evidence-plan-final-d.json",
+          "bytes": 496,
+          "sha256": "7552067752a807b1e631a5d1fa03f687ca46197ac1c72ccdb6afc865981f4591"
+        },
+        "index.json": {
+          "path": "C:\\Users\\lvgua\\OneDrive\\Desktop\\视频全平台\\OmniGrab\\docs\\handoff\\2026-11-15-v0281-sources\\metadata-evidence\\index.json",
+          "bytes": 1189043,
+          "sha256": "6c50d887513e3947f0804fee55457453e3ef07874b2d8d7087cfe64078fdad6d"
+        },
+        "v0281-evidence-final-d.zip": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-evidence-final-d.zip",
+          "bytes": 20021786,
+          "sha256": "e1a4eb5b33239bf0a743c35b1281aed489d0c51f578d428d7a913e1453b5522c"
+        },
+        "v0281-evidence-archive-final-d.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-evidence-archive-final-d.json",
+          "bytes": 664,
+          "sha256": "50d897fc6005d5c1fd5acc7d1a03330003dd63cd79c9b8dd3ddaa26cbbc6da8e"
+        },
+        "v0281-evidence-independent-verify-final-d.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-evidence-independent-verify-final-d.json",
+          "bytes": 664,
+          "sha256": "50d897fc6005d5c1fd5acc7d1a03330003dd63cd79c9b8dd3ddaa26cbbc6da8e"
+        },
+        "v0281-evidence-staged-verify-final-d.json": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v0281-evidence-staged-verify-final-d.json",
+          "bytes": 430,
+          "sha256": "d5f1f97d00f9c3e3cbe2daccce897de12ba743020afc64c7bac8f74ca38f2a9b"
+        }
+      },
+      "scope": {
+        "ROOT_commit_performed": false,
+        "future_029_to_038_ROOT_integration_claimed": false,
+        "checkpoint_performed": false,
+        "source_product_profile_or_Desktop_modified": false,
+        "payloads_profiles_thirdparty_opaque_bytes_in_metadata": false,
+        "original_metadata_bytes_preserved": true
+      }
+    },
+    "recovery_authority": {
+      "status_at_this_postdocs": "not_run_requires_actual_postdocs_commit",
+      "directory": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.28.1",
+      "completion_receipt": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.28.1-完成回执.json",
+      "independent_receipt": "C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 开发断点\\v0.28.1-独立核验回执.json",
+      "source_tag": "v0.28.1",
+      "source_head": "daf3dd79fa96d9b58a212d80e363f2b908e3f421",
+      "postdocs_HEAD": "actual external completion receipt records the postdocs commit; no predicted self hash",
+      "requirements": "11 canonical artifacts; all refs and managed worktree HEADs; fresh short mirror/work clones; fsck; tracked Gitblob/EOL; all ZIP CRC; durable copy and independent readback",
+      "short_work_path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\c281a\\w",
+      "matching_actual_external_receipt_overrides_frozen_pending_state": true,
+      "do_not_repeat_completed_delivery_after_matching_receipt": true,
+      "preserve_this_version_artifacts_then_continue_new_v029_v038_rounds": true
+    },
+    "v038_final_goal_complete": false
+  },
+  "v0281_recovery_interpretation": "Actual matching external v0.28.1 completion receipt plus independent readback is final recovery authority. This postdocs snapshot records CP not run; do not infer future success or repeatedly redo completed delivery after the receipt matches. Continue authorized0.29-0.38 work in subsequent rounds without rewriting frozen0.28.1 artifacts."
+}

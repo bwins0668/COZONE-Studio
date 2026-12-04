@@ -1,0 +1,25 @@
+{
+  "id": "0001-checkpoint",
+  "title": "保存完整断点并隔离未完成平台",
+  "at": "2026-11-12 JST",
+  "status": "已完成",
+  "summary": "用户授权持续推进到 v0.30；先保存 Claude 中断现场，关闭未完成平台，启动原 G1–G4 并行实现。",
+  "changes": [
+    "在仓库同级 OmniGrab-checkpoints/before-codex-20261112-213400 保存主工作树与 audit017_wt 工作树 ZIP，包含所有已跟踪及未跟踪源码；逐个文件 SHA256 对照原树校验。",
+    "history.bundle 保存全部已提交历史并通过 git bundle verify；initial-main/audit-*.patch 和 status 保存备份时原始差异与索引状态。CHECKPOINT_COMPLETE.json 是已完成断点清单。",
+    "resume-evidence.zip 保存 1130 份计划、契约、审计、代理笔记、脚本、日志及原 Claude 工作流 journal，逐文件读回校验。附加大型原始测试/构建材料 ZIP 仍由后台备份进程继续归档。",
+    "创建 codex/v018-through-v030 分支；四个 V018_ON 开关先全部关闭，避免占位引擎截走其他网站链接；逐个真实引擎实现和验证后再开放。",
+    "将原交接历史、v0.18 计划/绑定契约和审计 JSON 保留到 docs/progress；新增 tools/handoff_update.py，以仓库内的不可覆盖步骤事件与分组明细生成交接文件，不依赖 Claude Workflow。",
+    "G1、Instagram 安全/G2、G3 三路代理开始实现；协调代理负责 G4、集成、文档与后续审计。各组仅修改所属文件，定向测试，避免并行全套争用。"
+  ],
+  "validation": [
+    "备份校验脚本退出码 0：两个源码 ZIP 均与未修改现场逐文件匹配、1130 个证据文件读回 SHA256 一致、history.bundle 验证通过。",
+    "接手调查的现树全套：5768 passed / 1 failed / 61 skipped / 6 xfailed，498.95 秒；唯一失败为 test_v016_e2e_upgrade 的批量熔断通知剩余数时序断言，单独复跑 1 passed，29.73 秒。仍作为未解决的时序问题跟踪。",
+    "现有环境 pip check 与 Ruff 项目配置检查通过；没有安装新依赖，没有访问真实用户数据或账号。"
+  ],
+  "remaining": [
+    "完成 Instagram ig-1 完整身份/限流/验证保护与 ig-2 请求间隔修复及假站点回归。",
+    "G1–G4 全部 P0/P1、旁支补丁整合、78 条历史审计对账、正式行为门禁/端到端/升级回退/截图/双变体打包和浸泡尚未完成。",
+    "v0.19–v0.30 需在 v0.18 收口后逐轮做有实质内容的规划、实现、审计、修复和验证；不能仅递增版本号。"
+  ]
+}

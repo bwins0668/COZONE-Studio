@@ -1,0 +1,23 @@
+{
+  "id": "0053-v019-bundle-and-v020-interrupted-resume",
+  "title": "0.19完整备份完成，保存0.20并发中断断点并由root接管",
+  "at": "2026-11-13T00:58:15.998886+00:00",
+  "status": "v020_in_progress_backend_targeted_passed_not_release",
+  "summary": "0.19交付记录已提交4002e93，完整git bundle含8refs且verify通过，43,236,593字节SHA501d2d539456d3e932a8505641031ebcfd8be2b4322206d7e4ab15af617e39ac。0.20已开始实现，但三个并行代理均返回额度限制终态。root核实无在途v020 Python测试后，将18个当前改动文件和tracked.patch完整另存，再对三组已落盘后端测试复核：51P/1.83秒（外层2.25秒）、无源/依赖/HEAD漂移。仅定向通过，非0.20完成。",
+  "changes": [
+    "0.19源码tag仍v0.19.0→2eed80a、交付manifest SHAce8ca224ff1b0cc201bcde7a09cc0da4ae48063fc1424ab35897b798424c0f1e；bundle覆盖含交付记录的HEAD4002e9369ebd18e31461243a5c7b631883bf0129，完整历史、未推送。",
+    "0.20原分工：G2原子控制/运行期DTO/停止证据，G1固定所选/当前列表/驻留范围与后台controller，G3本批平台user hold与可停止长retry，root本次总结身份范围/长通知/布局。代理中断后root统一接管，不称仍有多路实现运行。",
+    "新增控制scope绑定owner、membership、attempt、intent与实际State/Spec；prepare/apply/poll分离、accepted事实与StopProgress分离，普通旧默认接口保持。后端51项含内存进程事件/等待路径与SQLite事务，但尚未证明真实worker/GUI全链。",
+    "root已落RunScope/按身份过滤的proxy、本次问题/未完成入口、scope提示条及控制条布局/shutdown接缝；未取得其UI验证，长通知详情仍未实现。版本号0.20.0仅开发候选，README发行仍0.19。"
+  ],
+  "validation": [
+    "Temp/og/v020-interrupted-20261113-005637包含18文件原字节副本/manifest及tracked.patch；状态明确interrupted_unvalidated，未覆盖0.19源包或已有交付。",
+    "Temp/og/v020-resume-backends-01完整source-before/after、51项setup/call/teardown各passed、正常session_finish0/unconfigure；repo派生evidence/v020-resume-backends-51.json。全部现有602验证源/17依赖/HEAD前后相同，不等于已经跑完整集合。",
+    "既有G2 v020-control-*红绿日志与G3代码/测试原样保留；历史代理口头结果不替代root本轮实际记录。未新增包、访问账号/真实平台或用户数据。"
+  ],
+  "remaining": [
+    "审查并补原子控制owner冲突、后台准备与旧worker收尾、真实进程停止/退出确认等边界；保原断言，先反例后修。",
+    "补长通知全文/动作、固定本次范围、G1/G3界面回归及真实loopback进程E2E；480逻辑高度、明暗/DPR1/1.5实际截图与键盘验证。",
+    "稳定后兼容/pin/完整同源功能与串行门禁、独立审计修复、干净归档和构建检查点，之后继续0.21–0.30。当前目标active，没有将0.20或总目标标完成。"
+  ]
+}

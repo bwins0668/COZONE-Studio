@@ -1,0 +1,119 @@
+{
+  "status": "actual_source_runtime_and_local_delivery_evidence_archived",
+  "at": "2026-11-13T16:05:59.196239+00:00",
+  "source_commit": "ca1562d3f629009c298a6d272659932d83149ed5",
+  "validation_pair": "F4_T5",
+  "historical_failed_timing": "T4_preserved_unexplained",
+  "JSON_semantics_all_equal": true,
+  "files": {
+    "v024-collection-summary.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-final4\\verified.json",
+      "original_sha256": "956dc2db456c714c1e0b343a07e2b4cd533c0398dc462c90418c1facfd57cec0",
+      "archived_sha256": "956dc2db456c714c1e0b343a07e2b4cd533c0398dc462c90418c1facfd57cec0",
+      "mapping": "exact"
+    },
+    "v024-collection-independent-final4.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-collection-independent-final4.json",
+      "original_sha256": "ba1e7f483a234a320d98611cd140b2651bf58732bcb84204089ae72acbdd077e",
+      "archived_sha256": "ba1e7f483a234a320d98611cd140b2651bf58732bcb84204089ae72acbdd077e",
+      "mapping": "exact"
+    },
+    "v024-functional-independent-final4-ca1562d.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-functional-independent-final4-ca1562d.json",
+      "original_sha256": "f23c51384daa25d95fe760a900aec0e73274e3e41bcc60a97b9ffbce2721e360",
+      "archived_sha256": "f23c51384daa25d95fe760a900aec0e73274e3e41bcc60a97b9ffbce2721e360",
+      "mapping": "exact"
+    },
+    "v024-timing-independent-final4-failed-ca1562d.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-independent-final4-failed-ca1562d.json",
+      "original_sha256": "afc672b73d5434f1de966e257454e3fe82c839d463e78703168b100df2bf7a58",
+      "archived_sha256": "afc672b73d5434f1de966e257454e3fe82c839d463e78703168b100df2bf7a58",
+      "mapping": "exact"
+    },
+    "v024-timing-independent-final5-ca1562d.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-timing-independent-final5-ca1562d.json",
+      "original_sha256": "c5efb8dd976b1f6b3fb45cac53309d9970ac1eb8b23a519cb80f33416cb6527f",
+      "archived_sha256": "c5efb8dd976b1f6b3fb45cac53309d9970ac1eb8b23a519cb80f33416cb6527f",
+      "mapping": "exact"
+    },
+    "v024-t7-diagnostics-ca1562-summary.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-t7-diagnostics-ca1562-summary.json",
+      "original_sha256": "1b782a1cbe8c7106c33f84a722361bc4ba72be4d15913dd5a5ae700a8ef1cacd",
+      "archived_sha256": "1b782a1cbe8c7106c33f84a722361bc4ba72be4d15913dd5a5ae700a8ef1cacd",
+      "mapping": "exact"
+    },
+    "v024-T7-metadata-readonly-library.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-T7-metadata-readonly-library.json",
+      "original_sha256": "fef1f555b962fc5099b6963e6de3fdccee2e50a58c706f13e9e75bcbd550f414",
+      "archived_sha256": "fef1f555b962fc5099b6963e6de3fdccee2e50a58c706f13e9e75bcbd550f414",
+      "mapping": "exact"
+    },
+    "v024-complete-source-gates.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-complete-frozen-ca1562-final5.json",
+      "original_sha256": "cca732489fddbdf501c411b9c800715be28f649345a6f37802278fb7f1fa2c0a",
+      "archived_sha256": "cca732489fddbdf501c411b9c800715be28f649345a6f37802278fb7f1fa2c0a",
+      "mapping": "exact"
+    },
+    "v024-joint-independent-ca1562-final5.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-joint-independent-ca1562-final5.json",
+      "original_sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23",
+      "archived_sha256": "e8cfb34fff5adbdba36524c319a8088b2529aa7881cfdd941a6c7d2e4e542c23",
+      "mapping": "exact"
+    },
+    "v024-build-final4-independent-ca1562d-v2.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-final4-independent-ca1562d-v2.json",
+      "original_sha256": "ebd5ff2b95a8b97ab57355de92ddc11f3bd7b196eda1fc28dba9f7fab429e584",
+      "archived_sha256": "ebd5ff2b95a8b97ab57355de92ddc11f3bd7b196eda1fc28dba9f7fab429e584",
+      "mapping": "exact"
+    },
+    "v024-runtime-independent-final4-complete.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-runtime-independent-final4-complete.json",
+      "original_sha256": "dc4328c9d2498290e0245e70646ea067aac61c58fea66ce2ba1bcb158ef3bbc7",
+      "archived_sha256": "dc4328c9d2498290e0245e70646ea067aac61c58fea66ce2ba1bcb158ef3bbc7",
+      "mapping": "exact"
+    },
+    "v024-clean-final4-formal-independent-ca1562.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-clean-final4-formal-independent-ca1562.json",
+      "original_sha256": "596b7eaaf18b11acb6eaf6e677344fbb32f7a67eec81b281c606280f0fe15b88",
+      "archived_sha256": "0deeb412ba9284b8a3b5f409f2270f3db45eaa797634d9ed43e9eeae470eeacb",
+      "mapping": "CRLF_to_LF_only"
+    },
+    "v024-preflight-ca1562-final5.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-preflight-ca1562-final5.json",
+      "original_sha256": "b897ed3f964fd50d046d5a070a403dc7afa88eb4215d4a4e1c304f98b8d75a53",
+      "archived_sha256": "d61a0e5b41cb48f770d50f166ea8c2fe8ce1594a2fea0d300f5301b0dab82074",
+      "mapping": "CRLF_to_LF_only"
+    },
+    "v024-delivery-independent-ca1562-final5.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-delivery-independent-ca1562-final5.json",
+      "original_sha256": "5a5e32aa68ff2c0f663c89b516bb294e613326a75009c20da828327569896a7c",
+      "archived_sha256": "5a5e32aa68ff2c0f663c89b516bb294e613326a75009c20da828327569896a7c",
+      "mapping": "exact"
+    },
+    "v024-desktop-placement-final5.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-final5-a\\result.json",
+      "original_sha256": "c3b86a93e7d953e58869c82b39b04574a841d65d1b44d3e6adb50211ea096529",
+      "archived_sha256": "c3b86a93e7d953e58869c82b39b04574a841d65d1b44d3e6adb50211ea096529",
+      "mapping": "exact"
+    },
+    "v024-v025-release-historical-limits-independent-library.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-release-historical-limits-independent-library.json",
+      "original_sha256": "d866d42c0e8060070c14500de2d87e580e738730f5996248b108c7c47b5f003f",
+      "archived_sha256": "d866d42c0e8060070c14500de2d87e580e738730f5996248b108c7c47b5f003f",
+      "mapping": "exact"
+    },
+    "v024-v025-release-fresh-notes-independent-static.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-v025-release-fresh-notes-independent-static.json",
+      "original_sha256": "efa8d2256643388fd7d4628cff7f2ebc0f3105b989292068715590bf2c40da6a",
+      "archived_sha256": "efa8d2256643388fd7d4628cff7f2ebc0f3105b989292068715590bf2c40da6a",
+      "mapping": "exact"
+    },
+    "v024-desktop-placement-independent-final5.json": {
+      "original": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-desktop-placement-independent-final5-a\\result.json",
+      "original_sha256": "c7085691abdb24ac205021eafd4e6eaf5de8c16893cd5d33e412c2d9a34b72ee",
+      "archived_sha256": "c7085691abdb24ac205021eafd4e6eaf5de8c16893cd5d33e412c2d9a34b72ee",
+      "mapping": "exact"
+    }
+  },
+  "new_checkpoint_actual_result_pending": true
+}

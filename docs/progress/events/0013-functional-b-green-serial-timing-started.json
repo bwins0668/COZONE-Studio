@@ -1,0 +1,22 @@
+{
+  "id": "0013-functional-b-green-serial-timing-started",
+  "title": "功能B完整通过并完成逐worker对账，进入串行检查",
+  "at": "2026-11-12T15:20:21Z",
+  "status": "首个功能阶段通过，timing-A运行中，尚未发布",
+  "summary": "首个当前源码完整功能绿：6116 passed、62 skipped、6 xfailed、6 warnings／884.86秒，外层exit0。不是仅看百分比；逐worker收集、每项teardown、退出与来源均已核对。",
+  "changes": [
+    "产品/测试/工具继续冻结，无新实现。串行timing-A由B的完整成功结果自动触发，不与功能负载并跑。",
+    "本地执行链session93434仍运行：timing-A成功才进入functional-C，再成功进入timing-B；任一步失败停止后续。两完整轮次尚未完成。"
+  ],
+  "validation": [
+    "功能B选中6184项，10个worker collection完全相同并等于evidence/v018-release2-collection.json中的功能集。6184项全部有teardown，failed0。",
+    "每个worker均记录session_finish exit0和unconfigure，master exit0；所有trace文件直接读取为空。来源与17项锁定依赖前后完全不变，无外层或phase超时。",
+    "外层885.484秒、pytest884.86秒。主题fixture准备/清理形成长尾，不能把此时间当成实际用户界面基准；原绘制断言与生命周期边界均未放宽。",
+    "结构化汇总evidence/v018-functional-b-summary.json，完整日志和native输出保留Temp/og/v018-release-functional-b。timing-A新目录v018-release-timing-a已实际开始。"
+  ],
+  "remaining": [
+    "等待timing-A及第二轮functional-C+timing-B全部完成，核对同源并集和全部实际执行。",
+    "双变体构建/原生与GUI烟测、容量/带宽/性能、100批离线浸泡、正式文档与版本提交仍待执行。",
+    "0.19依然只有规划，0.18未发布。"
+  ]
+}

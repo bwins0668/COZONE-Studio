@@ -1,0 +1,25 @@
+{
+  "id": "0042-v019-done-readmission-and-commit-races",
+  "title": "0.19复用历史任务的双活动缺陷及提交竞态反证，受保护API完成待界面收口",
+  "at": "2026-11-12T21:31:22.386228+00:00",
+  "status": "guarded_api_targeted_passed_gui_integration_pending",
+  "summary": "原子admit接GUI后两真实race2 passed/0.89秒，相关137 passed/44.57秒；独立审查随即发现DONE历史分支仍走旧retry。新增same/other两真实GUI反例2 failed/0.99秒，首断言明确旧DONE变QUEUED与winner两活动对象，不靠Cookie或偏好stub提前失败。新增readmit_done及受保护副本刷新，API最终四文件121 passed/0.94秒；GUI正在接入，完整门禁未重跑。",
+  "changes": [
+    "TaskAdmission同页返回真实winner ID；异页busy保留原文，已有owner不会被本次撤销/取消夺权；137项测试7文件前后scope一致。随后仅测试helper参数win改window解决F811，alpha-normalized AST一致，未冒称该后改字节已跑137。",
+    "新增DoneReadmission(requeued/existing/stale)与readmit_done：锁内查实际active owner及DONE对象/URL，同ID复用和队尾调整；refresh副本在锁外，保TaskState和TaskSpec原对象身份。旧retry默认返回/序列化/通知不改。",
+    "预约和_refreshing同锁建立防提前启动；对象/spec/id/liveURL/intent/attempt epoch/membership episode/预约同时校验。_attempt_epoch只在运行期推进，不写tasks JSON。",
+    "提交前失效丢副本且原文保留；最终提交、历史结果快照和释放hold同锁。提交后发生取消或移除可抑制旧通知/wake，不能把已受理requeued事实改成stale。",
+    "G1正在接DONE分支、实际forget候选产生stale的GUI反证，尚未声明完成；G3只读审计新API与bulk卸载/暂停交互，不运行测试或改文件。"
+  ],
+  "validation": [
+    "此前bulk完整6 passed/66.25秒、v016 upgrade完整5 passed/37.19秒；两scope和各轮产品字节/依赖/HEAD一致，bulk仅允许新增未执行flow测试造成test文件delta。证据Temp/og/v019-g3-v016-recheck-1；不是最终readmit源码的完整通过证据。",
+    "DONE原缺API纯测试23 failed/1 passed/8.74秒，不冒充GUI根因。root交叉审查commit/membership三项精确Event反例3 failed/0.44秒，liveURL反例1 failed/0.40秒，修后最终四文件121 passed/0.94秒；raw Temp/og/v019-done-readmission-*分开保留。",
+    "最终API测试为32个新DONE节点加此前89节点；最终保存posthash，不能冒称有未保存的完整before/after零漂移证据。scheduler SHA256 AB00F2E62231B54083C65567D8C0C70B79DE5752B9AA05CEB50AE4DD650939FB；新DONE测试 D672C907F63055EDD800A0462C37CE53AEBF6E47C8916E0C997F8E3FDEBB1935。",
+    "G2曾消息误写230项旧scheduler已过，已明确纠正为不存在此轮；没有相应命令/日志/证据，禁止纳入通过统计。实际最终只有上述121项，89为更早独立轮。"
+  ],
+  "remaining": [
+    "完成GUI DONE两race+实际stale与轻量严格pin、独立只读审查、静态检查后再冻结源码。",
+    "重新精确收集所有旧节点和新增节点、不重不漏，同源完整serial与functional；此前失败记录永久保留失败状态。",
+    "0.19 clean archive/full+lite/真实冻结helper/本地发布断点仍未做，README维持已交付0.18。0.20仅规划，最终目标0.30继续active。"
+  ]
+}

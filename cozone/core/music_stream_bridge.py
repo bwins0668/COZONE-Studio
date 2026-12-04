@@ -1,0 +1,1921 @@
+"""1-click auto-code netdisk download bundle & direct Hi-Res lossless audio stream bridge.
+
+Bridges HiResAlbumDetail (from cnhires / HiResSiteTemplate) into:
+1. ``prepare_auto_download(...)``: selects the best netdisk mirror (preferring logged-in
+   accounts or login-free platforms) and builds a ready-to-queue ``admit_line`` carrying
+   both access code (提取码) and archive unpack password (解压密码).
+2. ``resolve_direct_hires_stream(...)``: resolves unpacked lossless tracks (.flac/.wav/
+   .dsf/.dff/.ape/.m4a/.mp3) directly through netdisk CDN + optional LocalCinemaProxy
+   (``mode="direct_lossless"``), or inspects remote .zip EOCD via HTTP Range and
+   progressively unpacks the first track into ``%LOCALAPPDATA%\\Temp\\og\\hires_cache\\``
+   (``mode="cached_lossless"``), falling back cleanly to ``detail.audition_url``
+   (``mode="audition_fallback"``) with a ``login_hint`` when netdisk auth is missing.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import struct
+import tempfile
+import threading
+import time
+from typing import Callable, Iterable, Sequence
+from urllib.parse import urlsplit
+
+import requests
+
+from ..engines.netdisk import NetdiskFile, NetdiskHttp, pwd_from_query, text_unpack_pwd
+from . import archive_extract, netdisk_preview, router
+from .audio_quality import AudioQuality
+from .hires_site_template import HiResAlbumDetail, HiResNetdiskMirror
+
+LOSSLESS_AUDIO_EXTS: frozenset[str] = frozenset(("dsf", "dff", "flac", "wav", "ape", "alac", "aiff", "aif"))
+LOSSY_AUDIO_EXTS: frozenset[str] = frozenset(("m4a", "mp3", "aac", "ogg", "opus"))
+ALL_AUDIO_EXTS: frozenset[str] = LOSSLESS_AUDIO_EXTS | LOSSY_AUDIO_EXTS
+FFMPEG_WAV_TRANSCODE_EXTS: frozenset[str] = frozenset(("dsf", "dff", "ape"))
+ARCHIVE_EXTS: frozenset[str] = frozenset(("zip", "rar", "7z"))
+
+DEFAULT_PLATFORM_ORDER: tuple[str, ...] = (
+    "pan123",
+    "quark",
+    "baidu",
+    "aliyun",
+    "uc",
+    "xunlei",
+    "cloud189",
+    "cloud139",
+    "lanzou",
+    "ctfile",
+)
+LOGIN_FREE_PLATFORMS: frozenset[str] = frozenset(("pan123", "lanzou", "ctfile"))
+_DOMESTIC_NETDISK_PLATFORMS: frozenset[str] = frozenset((
+    "baidu",
+    "quark",
+    "pan123",
+    "aliyun",
+    "uc",
+    "xunlei",
+    "cloud189",
+    "cloud139",
+    "lanzou",
+    "ctfile",
+))
+
+_EOCD_SIG = b"PK\x05\x06"
+_CDFH_SIG = b"PK\x01\x02"
+_LFH_SIG = b"PK\x03\x04"
+_MAX_EOCD_TAIL = 65536
+_MAX_CD_BYTES = 4 * 1024 * 1024
+_MAX_ARCHIVE_BYTES = 2 * 1024 ** 3
+_MAX_SLICE_BYTES = 512 * 1024 * 1024
+MAX_ROLLING_CACHE_BYTES = 384 * 1024 * 1024
+MAX_ROLLING_CACHE_TRACKS = 12
+_DEFAULT_UNPACK_PASSWORDS: tuple[str, ...] = ("cndsd.com", "cnhires.com", "cnhifi.net", "cnhifi")
+_NAT_SPLIT_RE = re.compile(r"(\d+)")
+_CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.I)
+_LEADING_TRACK_NO_RE = re.compile(r"^\s*(?:(?:cd|disc)\s*\d+\s*[-_.]?\s*)?0*\d{1,3}\s*(?:[\.、:：\)\]\-_]+|\s+)", re.I)
+_NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
+
+
+def default_hires_cache_dir() -> Path:
+    """Return %LOCALAPPDATA%\\Temp\\og\\hires_cache\\ (created lazily on write)."""
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        return Path(local_app) / "Temp" / "og" / "hires_cache"
+    return Path(tempfile.gettempdir()) / "og" / "hires_cache"
+
+
+def _natural_key(text: str) -> list[object]:
+    return [int(part) if part.isdigit() else part.lower() for part in _NAT_SPLIT_RE.split(str(text or ""))]
+
+
+def _ext_of(name: str) -> str:
+    return Path(str(name or "")).suffix.lower().lstrip(".")
+
+
+def _audio_quality_rank(ext: str) -> int:
+    order = {
+        "dsf": 100,
+        "dff": 99,
+        "flac": 95,
+        "wav": 94,
+        "aiff": 92,
+        "aif": 91,
+        "alac": 90,
+        "ape": 88,
+        "m4a": 50,
+        "opus": 45,
+        "ogg": 42,
+        "aac": 40,
+        "mp3": 35,
+    }
+    return order.get(ext.lower(), 0)
+
+
+def _quality_for_ext(ext: str, *, fallback: AudioQuality | None = None) -> AudioQuality:
+    clean = ext.lower().lstrip(".")
+    if fallback is not None:
+        return fallback
+    lossless = clean in LOSSLESS_AUDIO_EXTS
+    codec = "dsd" if clean in ("dsf", "dff") else (clean or "flac")
+    label = f"{codec.upper()} 无损原盘" if lossless else f"{codec.upper()} 音频"
+    return AudioQuality(
+        codec=codec,
+        container=clean or codec,
+        lossless=lossless,
+        label=label,
+        verified=False,
+    )
+
+
+def _safe_cookie_spec(settings, platform: str):
+    if settings is None:
+        return None
+    fn = getattr(settings, "cookie_spec", None)
+    if callable(fn):
+        try:
+            return fn(platform)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _safe_proxy_for(settings, platform: str) -> str | None:
+    if settings is None:
+        return None
+    fn = getattr(settings, "proxy_for", None)
+    if callable(fn):
+        try:
+            return fn(platform)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _candidate_proxies_for(settings, platform: str) -> list[str | None]:
+    """Return ordered proxy candidates; domestic netdisks prefer direct first under 'global' policy."""
+    plat = str(platform or "").strip().lower()
+    configured = _safe_proxy_for(settings, plat)
+    policy_map = getattr(settings, "proxy_policy", None) if settings is not None else None
+    policy = str(policy_map.get(plat, "global") if isinstance(policy_map, dict) else "global").strip().lower()
+    if policy == "direct":
+        return [None]
+    if policy == "custom":
+        return [configured, None] if configured else [None]
+    if plat in _DOMESTIC_NETDISK_PLATFORMS:
+        return [None, configured] if configured else [None]
+    return [configured]
+
+
+def _make_http_session(proxy: str | None = None) -> requests.Session:
+    """Build an isolated requests.Session with trust_env=False (never leaks to system proxy)."""
+    sess = requests.Session()
+    sess.trust_env = False
+    if proxy:
+        sess.proxies = {"http": proxy, "https": proxy}
+    return sess
+
+
+def _fmt_speed(bps: float) -> str:
+    val = max(0.0, float(bps or 0.0))
+    if val >= 1024.0 * 1024.0:
+        return f"{val / (1024.0 * 1024.0):.1f} MB/s"
+    if val >= 1024.0:
+        return f"{val / 1024.0:.0f} KB/s"
+    return f"{val:.0f} B/s"
+
+
+def _emit_status(on_status: Callable[[str], None] | None, message: str) -> None:
+    if not callable(on_status) or not message:
+        return
+    try:
+        on_status(message)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def has_netdisk_auth(settings, platform: str) -> bool:
+    """Return True if *platform* has a configured cookie login or saved token login."""
+    plat = str(platform or "").strip().lower()
+    if not plat:
+        return False
+    if _safe_cookie_spec(settings, plat) is not None:
+        return True
+    try:
+        from . import cookies as _ck
+
+        if _ck.has_token_login(plat):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _rank_mirrors(
+    mirrors: Iterable[HiResNetdiskMirror],
+    *,
+    preferred_platforms: Iterable[str] = (),
+    settings=None,
+) -> list[HiResNetdiskMirror]:
+    pref = [str(p).strip().lower() for p in preferred_platforms if str(p).strip()]
+    pref_idx = {p: i for i, p in enumerate(pref)}
+    default_idx = {p: i for i, p in enumerate(DEFAULT_PLATFORM_ORDER)}
+
+    def _score(m: HiResNetdiskMirror) -> tuple[int, int, int, int]:
+        plat = m.platform.lower()
+        # 1. Explicit caller preference
+        p_rank = pref_idx.get(plat, 999)
+        # 2. Logged-in netdisk in settings (0 = has cookie/token, 1 = login-free, 2 = needs login)
+        has_auth = has_netdisk_auth(settings, plat)
+        if has_auth:
+            auth_rank = 0
+        elif plat in LOGIN_FREE_PLATFORMS:
+            auth_rank = 1
+        else:
+            auth_rank = 2
+        # 3. Built-in platform preference order
+        d_rank = default_idx.get(plat, 999)
+        # 4. Prefer mirrors that already carry an access_code when available
+        code_rank = 0 if m.access_code else 1
+        return (p_rank, auth_rank, d_rank, code_rank)
+
+    return sorted(mirrors, key=_score)
+
+
+def prepare_auto_download(
+    detail: HiResAlbumDetail,
+    *,
+    preferred_platforms: Iterable[str] = (),
+    settings=None,
+) -> dict[str, object]:
+    """Pick the best netdisk mirror and construct a ready-to-queue admit_line with access & unpack codes."""
+    if not isinstance(detail, HiResAlbumDetail):
+        raise ValueError("detail 必须为 HiResAlbumDetail 实例")
+    ranked = _rank_mirrors(detail.mirrors, preferred_platforms=preferred_platforms, settings=settings)
+    if not ranked:
+        raise ValueError("该专辑暂无可用的网盘原盘下载镜像")
+
+    mirror = ranked[0]
+    access_code = str(mirror.access_code or "").strip() or pwd_from_query(mirror.url)
+    unzip_password = str(mirror.unzip_password or "").strip()
+
+    parts = [mirror.url.strip()]
+    if access_code:
+        parts.append(f"提取码：{access_code}")
+    if unzip_password:
+        parts.append(f"解压密码：{unzip_password}")
+    admit_line = " ".join(parts)
+
+    return {
+        "ok": True,
+        "admit_line": admit_line,
+        "access_code": access_code,
+        "unzip_password": unzip_password,
+        "auto_unpack_password": unzip_password,
+        "platform": mirror.platform,
+        "platform_label": mirror.platform_label,
+        "url": mirror.url,
+        "title": detail.title,
+        "spec_badge": detail.spec_badge,
+        "mirror": mirror,
+    }
+
+
+def _decode_zip_filename(raw_name: bytes, flags: int) -> str:
+    if flags & 0x800:
+        return raw_name.decode("utf-8", "replace")
+    try:
+        return raw_name.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw_name.decode("gb18030")
+    except UnicodeDecodeError:
+        return raw_name.decode("cp437", "replace")
+
+
+def _parse_central_directory(cd_bytes: bytes, *, cd_offset: int = 0) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    all_offsets: list[int] = []
+    pos = 0
+    total = len(cd_bytes)
+    while pos + 46 <= total:
+        if cd_bytes[pos : pos + 4] != _CDFH_SIG:
+            break
+        entry_start = pos
+        (
+            _ver_made,
+            _ver_need,
+            flags,
+            method,
+            _mtime,
+            _mdate,
+            _crc32,
+            comp_size,
+            uncomp_size,
+            name_len,
+            extra_len,
+            comment_len,
+            _disk_no,
+            _int_attr,
+            _ext_attr,
+            rel_off,
+        ) = struct.unpack_from("<HHHHHHIIIHHHHHII", cd_bytes, pos + 4)
+        name_start = pos + 46
+        name_end = name_start + name_len
+        entry_end = name_end + extra_len + comment_len
+        if name_end > total or entry_end > total:
+            break
+        raw_name = cd_bytes[name_start:name_end]
+        raw_cdfh = cd_bytes[entry_start:entry_end]
+        name = _decode_zip_filename(raw_name, flags)
+        pos = entry_end
+        rel_off_i = int(rel_off)
+        if rel_off_i != 0xFFFFFFFF:
+            all_offsets.append(rel_off_i)
+        if not name or name.endswith("/"):
+            continue
+        basename = Path(name).name
+        ext = _ext_of(basename)
+        entries.append(
+            {
+                "name": name,
+                "basename": basename,
+                "ext": ext,
+                "size": int(uncomp_size),
+                "compressed_size": int(comp_size),
+                "encrypted": bool(flags & 0x1),
+                "is_audio": ext in ALL_AUDIO_EXTS,
+                "is_lossless": ext in LOSSLESS_AUDIO_EXTS,
+                "method": int(method),
+                "flags": int(flags),
+                "local_header_offset": rel_off_i,
+                "end_offset": 0,
+                "raw_cdfh": raw_cdfh,
+            }
+        )
+    uniq_offsets = sorted(set(all_offsets))
+    for entry in entries:
+        start = int(entry["local_header_offset"])
+        if start == 0xFFFFFFFF:
+            continue
+        next_off = 0
+        for cand in uniq_offsets:
+            if cand > start:
+                next_off = cand
+                break
+        if next_off == 0 and cd_offset > start:
+            next_off = int(cd_offset)
+        entry["end_offset"] = next_off
+    entries.sort(key=lambda e: (not e["is_lossless"], not e["is_audio"], _natural_key(str(e["name"]))))
+    return entries
+
+
+def _default_range_get(
+    url: str,
+    range_header: str,
+    headers: dict[str, str],
+    *,
+    timeout: float = 10.0,
+    proxy: str | None = None,
+    stop=None,
+    max_bytes: int = _MAX_CD_BYTES,
+) -> tuple[bytes, dict[str, str]]:
+    req_headers = dict(headers)
+    req_headers["Range"] = range_header
+    read_to = max(2.0, min(float(timeout or 10.0), 10.0))
+    deadline = time.monotonic() + max(4.0, min(read_to + 4.0, 14.0))
+    cap = max(1024, int(max_bytes or _MAX_CD_BYTES))
+    sess = _make_http_session(proxy)
+    try:
+        with sess.get(url, headers=req_headers, stream=True, timeout=(5.0, read_to)) as resp:
+            if resp.status_code not in (200, 206):
+                raise RuntimeError(f"HTTP {resp.status_code} while reading remote ZIP range")
+            norm_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            if resp.status_code == 200:
+                try:
+                    cl = int(norm_hdrs.get("content-length") or 0)
+                except ValueError:
+                    cl = 0
+                if cl > cap:
+                    raise ValueError("上游服务器忽略 Range 且返回整包体积过大")
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=64 * 1024):
+                _check_stop(stop)
+                if time.monotonic() > deadline:
+                    raise TimeoutError("读取远程 ZIP 索引超时")
+                if not chunk:
+                    continue
+                if len(buf) + len(chunk) > cap:
+                    raise ValueError("远程 ZIP Range 响应体积超过安全上限")
+                buf.extend(chunk)
+            return bytes(buf), norm_hdrs
+    finally:
+        sess.close()
+
+
+def _call_range_get(
+    http_range_get: Callable | None,
+    url: str,
+    range_header: str,
+    headers: dict[str, str],
+    *,
+    timeout: float = 10.0,
+    proxy: str | None = None,
+    stop=None,
+    max_bytes: int = _MAX_CD_BYTES,
+) -> tuple[bytes, dict[str, str]]:
+    if http_range_get is None:
+        return _default_range_get(
+            url,
+            range_header,
+            headers,
+            timeout=timeout,
+            proxy=proxy,
+            stop=stop,
+            max_bytes=max_bytes,
+        )
+    res = http_range_get(url, range_header, headers)
+    if isinstance(res, tuple) and len(res) == 2:
+        data, resp_headers = res
+        norm_headers = {str(k).lower(): str(v) for k, v in (resp_headers or {}).items()}
+        return bytes(data), norm_headers
+    return bytes(res), {}
+
+
+def inspect_remote_zip_tracks(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    http_range_get: Callable | None = None,
+    timeout: float = 10.0,
+    proxy: str | None = None,
+    file_size: int = 0,
+    stop=None,
+) -> list[dict[str, object]]:
+    """Inspect a remote .zip archive's contents via HTTP Range tail without full download."""
+    req_headers = dict(headers or {})
+    known_size = max(0, int(file_size or 0))
+    if known_size > 0:
+        req_start = max(0, known_size - _MAX_EOCD_TAIL)
+        primary_range = f"bytes={req_start}-{known_size - 1}"
+        try:
+            tail, resp_headers = _call_range_get(
+                http_range_get,
+                url,
+                primary_range,
+                req_headers,
+                timeout=timeout,
+                proxy=proxy,
+                stop=stop,
+            )
+        except (RuntimeError, requests.RequestException):
+            tail, resp_headers = _call_range_get(
+                http_range_get,
+                url,
+                f"bytes=-{_MAX_EOCD_TAIL}",
+                req_headers,
+                timeout=timeout,
+                proxy=proxy,
+                stop=stop,
+            )
+    else:
+        tail, resp_headers = _call_range_get(
+            http_range_get,
+            url,
+            f"bytes=-{_MAX_EOCD_TAIL}",
+            req_headers,
+            timeout=timeout,
+            proxy=proxy,
+            stop=stop,
+        )
+    eocd_pos = tail.rfind(_EOCD_SIG)
+    if eocd_pos < 0 or eocd_pos + 22 > len(tail):
+        return []
+
+    _disk, _cd_disk, _entries_disk, _entries_total, cd_size, cd_offset, _comment_len = struct.unpack_from(
+        "<HHHHIIH", tail, eocd_pos + 4
+    )
+    if cd_size == 0 or cd_size > _MAX_CD_BYTES:
+        return []
+
+    # Determine where `tail` starts in the remote file
+    tail_start: int | None = None
+    content_range = resp_headers.get("content-range", "")
+    m_cr = _CONTENT_RANGE_RE.search(content_range)
+    if m_cr:
+        tail_start = int(m_cr.group(1))
+    elif known_size > 0 and len(tail) <= known_size:
+        tail_start = known_size - len(tail)
+    elif cd_offset + cd_size <= eocd_pos:
+        # Whole archive fit inside the single tail buffer
+        tail_start = 0
+
+    if tail_start is not None and cd_offset >= tail_start and (cd_offset - tail_start + cd_size) <= len(tail):
+        rel = cd_offset - tail_start
+        return _parse_central_directory(tail[rel : rel + cd_size], cd_offset=cd_offset)
+
+    # Fetch the exact Central Directory byte range in a second small request
+    cd_bytes, _ = _call_range_get(
+        http_range_get,
+        url,
+        f"bytes={cd_offset}-{cd_offset + cd_size - 1}",
+        req_headers,
+        timeout=timeout,
+        proxy=proxy,
+        stop=stop,
+        max_bytes=max(_MAX_CD_BYTES, cd_size + 1024),
+    )
+    return _parse_central_directory(cd_bytes, cd_offset=cd_offset)
+
+
+def _check_stop(stop) -> None:
+    if stop is not None and (stop() if callable(stop) else stop.is_set()):
+        raise RuntimeError("已取消音频流解析")
+
+
+def _scan_extracted_audio(root: Path) -> list[Path]:
+    found: list[Path] = []
+    if not root.is_dir():
+        return found
+    for entry in root.rglob("*"):
+        if not entry.is_file():
+            continue
+        if _ext_of(entry.name) in ALL_AUDIO_EXTS:
+            found.append(entry)
+    found.sort(key=lambda p: (_ext_of(p.name) not in LOSSLESS_AUDIO_EXTS, _natural_key(str(p.relative_to(root)))))
+    return found
+
+
+def _normalize_track_key(text: str) -> str:
+    """Normalize track titles/filenames so punctuation differences like '23:59' vs '23_59' match."""
+    cleaned = _LEADING_TRACK_NO_RE.sub("", str(text or "").strip())
+    return _NON_WORD_RE.sub("", cleaned).casefold()
+
+
+def _candidate_passwords(unzip_password: str = "", filename: str = "") -> tuple[str, ...]:
+    out: list[str] = []
+    for raw in (unzip_password, text_unpack_pwd(filename), *_DEFAULT_UNPACK_PASSWORDS):
+        val = str(raw or "").strip()
+        if val and val not in out:
+            out.append(val)
+    return tuple(out)
+
+
+def _stable_cache_key(url: str, filename: str, cache_identity: str = "") -> str:
+    if cache_identity and str(cache_identity).strip():
+        ident = str(cache_identity).strip()
+    else:
+        sp = urlsplit(str(url or ""))
+        ident = f"{(sp.hostname or '').lower()}{sp.path}|{filename}"
+    return hashlib.sha256(ident.encode("utf-8", "ignore")).hexdigest()[:16]
+
+
+def _detail_track_title(detail, track_index: int) -> str:
+    tracks = getattr(detail, "tracks", None) or ()
+    if 0 <= track_index < len(tracks):
+        return str(getattr(tracks[track_index], "title", "") or "").strip()
+    return ""
+
+
+def _title_matches(want_raw: str, candidate_stem: str) -> bool:
+    if not want_raw:
+        return False
+    low_want = want_raw.strip().casefold()
+    low_stem = candidate_stem.strip().casefold()
+    if low_want and low_want in low_stem:
+        return True
+    nw = _normalize_track_key(want_raw)
+    ns = _normalize_track_key(candidate_stem)
+    if len(nw) >= 3 and len(ns) >= 3 and (nw == ns or nw in ns or ns in nw):
+        return True
+    return False
+
+
+def _select_zip_audio_entry(
+    zip_tracks: list[dict[str, object]],
+    detail,
+    track_index: int,
+) -> tuple[int, dict[str, object]]:
+    audio_entries = [e for e in zip_tracks if e.get("is_audio")]
+    if not audio_entries:
+        raise ValueError("压缩包中央目录中未发现可播放音频条目")
+    lossless = [e for e in audio_entries if e.get("is_lossless")]
+    pool = list(lossless if lossless else audio_entries)
+    pool.sort(
+        key=lambda e: (
+            _natural_key(str(e.get("name") or "")),
+            -_audio_quality_rank(str(e.get("ext") or "")),
+            -int(e.get("size") or 0),
+        )
+    )
+    want_title = _detail_track_title(detail, track_index)
+    if want_title:
+        for idx, entry in enumerate(pool):
+            stem = Path(str(entry.get("basename") or entry.get("name") or "")).stem
+            if _title_matches(want_title, stem):
+                return idx, entry
+    idx = min(max(0, int(track_index)), len(pool) - 1)
+    return idx, pool[idx]
+
+
+def _select_extracted_path(paths: list[Path], detail, track_index: int, *, want_basename: str = "") -> tuple[int, Path]:
+    if want_basename:
+        wb = want_basename.casefold()
+        for idx, p in enumerate(paths):
+            if p.name.casefold() == wb:
+                return idx, p
+    want_title = _detail_track_title(detail, track_index)
+    if want_title:
+        for idx, p in enumerate(paths):
+            if _title_matches(want_title, p.stem):
+                return idx, p
+    idx = min(max(0, int(track_index)), len(paths) - 1)
+    return idx, paths[idx]
+
+
+def prune_hires_rolling_cache(
+    base_dir: Path | None = None,
+    *,
+    keep_paths: Iterable[Path | str] = (),
+    max_bytes: int = MAX_ROLLING_CACHE_BYTES,
+    max_tracks: int = MAX_ROLLING_CACHE_TRACKS,
+) -> int:
+    """Enforce bounded LRU rolling disk cache for unpacked Hi-Res tracks (zero leftover temp slices)."""
+    root = Path(base_dir) if base_dir is not None else default_hires_cache_dir()
+    if not root.is_dir():
+        return 0
+    keep: set[Path] = set()
+    for kp in keep_paths:
+        try:
+            keep.add(Path(kp).resolve())
+        except OSError:
+            continue
+
+    removed = 0
+    audio_items: list[tuple[float, int, Path]] = []
+    try:
+        for entry in list(root.rglob("*")):
+            if not entry.is_file():
+                continue
+            name_low = entry.name.lower()
+            if name_low.endswith((".slice.zip", ".tmp", ".part")):
+                try:
+                    entry.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+                continue
+            if _ext_of(entry.name) in ALL_AUDIO_EXTS:
+                try:
+                    st = entry.stat()
+                    audio_items.append((float(st.st_mtime), int(st.st_size), entry))
+                except OSError:
+                    continue
+    except OSError:
+        return removed
+
+    # Newest first so oldest unpinned tracks get evicted first
+    audio_items.sort(key=lambda row: row[0], reverse=True)
+    kept_count = 0
+    kept_bytes = 0
+    for _mtime, size, path in audio_items:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        is_pinned = resolved in keep
+        over_tracks = max_tracks >= 0 and kept_count >= max_tracks
+        over_bytes = max_bytes >= 0 and (kept_bytes + size) > max_bytes
+        if not is_pinned and (over_tracks or over_bytes):
+            try:
+                path.unlink(missing_ok=True)
+                removed += 1
+                continue
+            except OSError:
+                pass
+        kept_count += 1
+        kept_bytes += size
+
+    # Reclaim empty nested cache folders without deleting root itself
+    try:
+        dirs = sorted(
+            (p for p in root.rglob("*") if p.is_dir()),
+            key=lambda p: len(p.parts),
+            reverse=True,
+        )
+        for d in dirs:
+            try:
+                if not any(d.iterdir()):
+                    d.rmdir()
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return removed
+
+
+def _save_zip_manifest(job_dir: Path, zip_tracks: list[dict[str, object]]) -> None:
+    try:
+        audio_names = [
+            {
+                "name": str(e.get("name") or ""),
+                "basename": str(e.get("basename") or ""),
+                "ext": str(e.get("ext") or ""),
+                "size": int(e.get("size") or 0),
+                "is_audio": bool(e.get("is_audio")),
+                "is_lossless": bool(e.get("is_lossless")),
+            }
+            for e in zip_tracks
+            if e.get("is_audio")
+        ]
+        if audio_names:
+            (job_dir / "tracks_manifest.json").write_text(
+                json.dumps(audio_names, ensure_ascii=False), encoding="utf-8",
+            )
+    except OSError:
+        pass
+
+
+def _load_cached_track_hit(
+    base_dir: Path,
+    cache_identity: str,
+    filename: str,
+    detail,
+    track_index: int,
+    *,
+    cinema_proxy=None,
+) -> dict[str, object] | None:
+    key = _stable_cache_key("", filename, cache_identity=cache_identity)
+    job_dir = base_dir / key
+    extract_dir = job_dir / "extracted"
+    existing = _scan_extracted_audio(extract_dir)
+    if not existing:
+        return None
+    want_basename = ""
+    manifest_path = job_dir / "tracks_manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest, list) and manifest:
+                _mi, me = _select_zip_audio_entry(manifest, detail, track_index)
+                want_basename = str(me.get("basename") or "")
+        except (OSError, ValueError):
+            want_basename = ""
+    matched: Path | None = None
+    if want_basename:
+        wb = want_basename.casefold()
+        matched = next((p for p in existing if p.name.casefold() == wb), None)
+    if matched is None:
+        want_title = _detail_track_title(detail, track_index)
+        if want_title:
+            matched = next((p for p in existing if _title_matches(want_title, p.stem)), None)
+    if matched is None or not matched.is_file() or matched.stat().st_size <= 0:
+        return None
+    try:
+        os.utime(matched, None)
+    except OSError:
+        pass
+    prune_hires_rolling_cache(base_dir, keep_paths={matched})
+    ext = _ext_of(matched.name)
+    force_wav = ext in FFMPEG_WAV_TRANSCODE_EXTS
+    stream_url = (
+        _register_with_cinema_proxy(cinema_proxy, str(matched), headers={}, force_ffmpeg_wav=True, ext=ext)
+        if (force_wav and cinema_proxy is not None)
+        else matched.resolve().as_uri()
+    )
+    tr_title = _detail_track_title(detail, track_index) or matched.stem
+    return {
+        "mode": "cached_lossless",
+        "rolling": True,
+        "cache_hit": True,
+        "local_path": str(matched),
+        "stream_url": stream_url,
+        "headers": {},
+        "track": {
+            "index": max(1, int(track_index) + 1),
+            "title": tr_title,
+            "name": matched.name,
+            "ext": ext,
+            "size": matched.stat().st_size,
+        },
+        "quality": _quality_for_ext(ext, fallback=getattr(detail, "quality", None)),
+        "cache_dir": str(extract_dir),
+        "force_ffmpeg_wav": force_wav,
+    }
+
+
+_DEFAULT_PARALLEL_WORKERS = 16
+_FIRST_PROBE_BYTES = 256 * 1024
+_MIN_SEG_BYTES = 512 * 1024
+_MAX_SEG_BYTES = 2 * 1024 * 1024
+
+
+def _download_range_parallel(
+    urls: Sequence[str],
+    start: int,
+    end: int,
+    out_path: Path,
+    *,
+    headers: dict[str, str] | None = None,
+    proxy: str | None = None,
+    stop=None,
+    on_status: Callable[[str], None] | None = None,
+    status_prefix: str = "正在高速并发切片",
+    expect_sig: bytes = b"",
+    timeout: float = 15.0,
+    max_workers: int = _DEFAULT_PARALLEL_WORKERS,
+    max_wait_s: float = 240.0,
+    eta_probe_delay_s: float = 12.0,
+    min_stall_bps: float = 32 * 1024.0,
+    slow_reason_fn: Callable[[float, float, int], str] | None = None,
+    max_total_bytes: int = _MAX_SLICE_BYTES,
+) -> int:
+    """Download ``[start, end)`` using up to 16 parallel HTTP Range workers striped across mirrors.
+
+    If ``end <= 0`` (unknown total size for whole-archive downloads), sends an initial
+    ``bytes=0-262143`` request: a ``206`` with total length unlocks 16-way parallel fetching
+    (up to 600 MiB), while a ``200`` seamlessly streams sequentially from the same response.
+    """
+    clean_urls = list(dict.fromkeys(str(u or "").strip() for u in urls if str(u or "").strip()))
+    if not clean_urls:
+        raise ValueError("缺少可用的网盘直链地址")
+    base_hdrs = dict(headers or {})
+    read_to = max(3.0, min(float(timeout or 15.0), 20.0))
+    budget = max(2.0, float(max_wait_s or 240.0))
+    probe_delay = max(0.05, float(eta_probe_delay_s))
+    known_slice = max(0, int(end) - int(start)) if end > start else 0
+    first_len = min(known_slice, _FIRST_PROBE_BYTES) if known_slice > 0 else _FIRST_PROBE_BYTES
+    first_end = start + first_len - 1
+
+    started_at = time.monotonic()
+    last_emit_box = [started_at]
+    written_box = [0]
+    state_lock = threading.Lock()
+    write_lock = threading.Lock()
+    cancel_ev = threading.Event()
+    fatal_err: list[BaseException] = []
+
+    def _is_stopped() -> bool:
+        if cancel_ev.is_set():
+            return True
+        if stop is not None and (stop() if callable(stop) else stop.is_set()):
+            cancel_ev.set()
+            return True
+        return False
+
+    def _check_budget(total_bytes: int, done: int, label: str, *, force_emit: bool = False) -> None:
+        now = time.monotonic()
+        elapsed = now - started_at
+        bps = done / max(0.05, elapsed)
+        if force_emit or (now - last_emit_box[0]) >= 0.2:
+            last_emit_box[0] = now
+            if total_bytes > 0:
+                tot_txt = f" / {total_bytes / 1048576.0:.1f} MB"
+            else:
+                tot_txt = " MB"
+            _emit_status(
+                on_status,
+                f"{status_prefix}：{done / 1048576.0:.1f}{tot_txt}（{_fmt_speed(bps)}{label}）…",
+            )
+        if total_bytes > 0 and elapsed >= probe_delay and done < total_bytes:
+            eta = (total_bytes - done) / max(1.0, bps)
+            stalled = bps < min_stall_bps and eta > budget
+            if stalled or eta > budget or elapsed > (budget + 15.0):
+                if callable(slow_reason_fn):
+                    msg = slow_reason_fn(bps, eta, total_bytes)
+                else:
+                    msg = (
+                        f"网盘当前速度较慢（{_fmt_speed(bps)}，单曲预计还需 {int(eta)} 秒），"
+                        "请点右侧「取码下载」加入后台队列"
+                    )
+                err = TimeoutError(msg)
+                cancel_ev.set()
+                raise err
+
+    # Step 1: Initial Range request validates 206 support, optional signature, and total size
+    probe_hdrs = {**base_hdrs, "Range": f"bytes={start}-{first_end}"}
+    total_len = known_slice
+    sess0 = _make_http_session(proxy)
+    try:
+        with sess0.get(clean_urls[0], headers=probe_hdrs, stream=True, timeout=(6.0, read_to)) as resp:
+            if resp.status_code == 200 and start > 0:
+                raise ValueError("上游服务器忽略 Range 请求，无法执行单曲切片")
+            if resp.status_code not in (200, 206):
+                raise RuntimeError(f"HTTP {resp.status_code} while slicing remote track")
+
+            if resp.status_code == 200:
+                # Server ignored Range on start==0 -> stream sequentially on this open response
+                try:
+                    cl = int(resp.headers.get("Content-Length") or 0)
+                except ValueError:
+                    cl = 0
+                seq_total = cl or known_slice
+                first_checked = not expect_sig
+                with out_path.open("wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=32 * 1024):
+                        _check_stop(stop)
+                        if not chunk:
+                            continue
+                        if not first_checked:
+                            first_checked = True
+                            if not chunk.startswith(expect_sig):
+                                raise ValueError("远程 ZIP 单曲切片缺少本地文件头签名")
+                        written_box[0] += len(chunk)
+                        if written_box[0] > max_total_bytes:
+                            raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
+                        fh.write(chunk)
+                        _check_budget(seq_total, written_box[0], "")
+                return written_box[0]
+
+            # HTTP 206 Partial Content
+            if total_len <= 0:
+                cr = resp.headers.get("Content-Range") or ""
+                m_cr = _CONTENT_RANGE_RE.search(cr)
+                if m_cr and m_cr.group(3) != "*":
+                    total_len = max(0, int(m_cr.group(3)) - start)
+            first_buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=32 * 1024):
+                _check_stop(stop)
+                if not chunk:
+                    continue
+                first_buf.extend(chunk)
+                if len(first_buf) > max(first_len + 65536, max_total_bytes):
+                    raise ValueError("远程 Range 分片体积异常")
+            if expect_sig and not bytes(first_buf).startswith(expect_sig):
+                raise ValueError("远程 ZIP 单曲切片缺少本地文件头签名")
+            if known_slice > 0 and len(first_buf) > known_slice:
+                del first_buf[known_slice:]
+            written_box[0] = len(first_buf)
+    finally:
+        sess0.close()
+
+    if total_len <= 0 or written_box[0] >= total_len:
+        out_path.write_bytes(bytes(first_buf))
+        return written_box[0]
+    if total_len > max_total_bytes:
+        raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
+
+    # Step 2: Build remaining segments for up to 16 parallel HTTP Range workers
+    rem_start = start + written_box[0]
+    rem_end = start + total_len - 1
+    rem_bytes = rem_end - rem_start + 1
+    want_workers = max(1, min(int(max_workers or _DEFAULT_PARALLEL_WORKERS), 16))
+    if rem_bytes < _MIN_SEG_BYTES:
+        segments = [(rem_start, rem_end)]
+    else:
+        seg_size = max(_MIN_SEG_BYTES, min(_MAX_SEG_BYTES, (rem_bytes + want_workers - 1) // want_workers))
+        segments = []
+        cur = rem_start
+        while cur <= rem_end:
+            seg_e = min(rem_end, cur + seg_size - 1)
+            segments.append((cur, seg_e))
+            cur = seg_e + 1
+
+    active_workers = min(want_workers, len(segments))
+    worker_tag = f" · {active_workers}线程" if active_workers > 1 else ""
+    _check_budget(total_len, written_box[0], worker_tag, force_emit=True)
+
+    with out_path.open("w+b") as out_fh:
+        out_fh.write(first_buf)
+        out_fh.truncate(total_len)
+
+        def _fetch_segment(seg_idx: int, s_off: int, e_off: int, sess_reuse: requests.Session | None = None) -> tuple[bool, bool]:
+            """Return (ok, concurrency_refused)."""
+            expected = e_off - s_off + 1
+            for attempt in range(3):
+                if _is_stopped():
+                    return False, False
+                target_url = clean_urls[(seg_idx + attempt) % len(clean_urls)]
+                seg_hdrs = {**base_hdrs, "Range": f"bytes={s_off}-{e_off}"}
+                sess = sess_reuse if sess_reuse is not None else _make_http_session(proxy)
+                got = 0
+                try:
+                    with sess.get(target_url, headers=seg_hdrs, stream=True, timeout=(6.0, read_to)) as resp:
+                        if resp.status_code in (429, 503):
+                            return False, True
+                        if resp.status_code != 206:
+                            if attempt == 2:
+                                return False, resp.status_code in (403, 429, 503)
+                            continue
+                        rel_pos = s_off - start
+                        for chunk in resp.iter_content(chunk_size=32 * 1024):
+                            if _is_stopped():
+                                return False, False
+                            if not chunk:
+                                continue
+                            take = chunk[: expected - got]
+                            if not take:
+                                break
+                            with write_lock:
+                                out_fh.seek(rel_pos + got)
+                                out_fh.write(take)
+                            got += len(take)
+                            with state_lock:
+                                written_box[0] += len(take)
+                                try:
+                                    _check_budget(total_len, written_box[0], worker_tag)
+                                except TimeoutError as te:
+                                    fatal_err.append(te)
+                                    return False, False
+                            if got >= expected:
+                                break
+                    if got == expected:
+                        return True, False
+                    # Roll back partial segment count before retry
+                    with state_lock:
+                        written_box[0] = max(0, written_box[0] - got)
+                except (requests.RequestException, OSError):
+                    with state_lock:
+                        written_box[0] = max(0, written_box[0] - got)
+                    if attempt == 2:
+                        return False, False
+                finally:
+                    if sess_reuse is None:
+                        sess.close()
+            return False, False
+
+        unfinished: list[tuple[int, int, int]] = []
+        if active_workers <= 1:
+            sess_seq = _make_http_session(proxy)
+            try:
+                for idx, (s_off, e_off) in enumerate(segments):
+                    ok, _refused = _fetch_segment(idx, s_off, e_off, sess_reuse=sess_seq)
+                    if not ok:
+                        unfinished.append((idx, s_off, e_off))
+                        break
+            finally:
+                sess_seq.close()
+        else:
+            with ThreadPoolExecutor(max_workers=active_workers) as pool:
+                futs = {
+                    pool.submit(_fetch_segment, idx, s_off, e_off): (idx, s_off, e_off)
+                    for idx, (s_off, e_off) in enumerate(segments)
+                }
+                for fut in as_completed(futs):
+                    seg = futs[fut]
+                    try:
+                        ok, _refused = fut.result()
+                    except Exception:  # noqa: BLE001
+                        ok = False
+                    if not ok:
+                        unfinished.append(seg)
+
+        if fatal_err:
+            raise fatal_err[0]
+        _check_stop(stop)
+
+        # Graceful sequential recovery if any segments hit transient/concurrency refusal
+        if unfinished and not cancel_ev.is_set():
+            worker_tag = " · 单线续传"
+            unfinished.sort(key=lambda row: row[1])
+            sess_rec = _make_http_session(proxy)
+            try:
+                for idx, s_off, e_off in unfinished:
+                    _check_stop(stop)
+                    ok, _ = _fetch_segment(idx, s_off, e_off, sess_reuse=sess_rec)
+                    if fatal_err:
+                        raise fatal_err[0]
+                    if not ok:
+                        raise RuntimeError(f"远程 Range 分片 {s_off}-{e_off} 下载失败")
+            finally:
+                sess_rec.close()
+        out_fh.flush()
+    return total_len
+
+
+def unpack_single_zip_track_via_range(
+    url: str,
+    zip_tracks: list[dict[str, object]],
+    *,
+    detail=None,
+    track_index: int = 0,
+    filename: str = "album.zip",
+    headers: dict[str, str] | None = None,
+    mirror_urls: Sequence[str] = (),
+    unzip_password: str = "",
+    cache_identity: str = "",
+    staging_dir: Path | None = None,
+    cinema_proxy=None,
+    stop=None,
+    http_range_get: Callable | None = None,
+    timeout: float = 15.0,
+    proxy: str | None = None,
+    max_cache_bytes: int = MAX_ROLLING_CACHE_BYTES,
+    max_cache_tracks: int = MAX_ROLLING_CACHE_TRACKS,
+    on_status: Callable[[str], None] | None = None,
+    max_wait_s: float = 240.0,
+    max_workers: int = _DEFAULT_PARALLEL_WORKERS,
+) -> dict[str, object]:
+    """Slice and unpack ONLY the requested audio track from a remote .zip using HTTP Range."""
+    _check_stop(stop)
+    base_dir = Path(staging_dir) if staging_dir is not None else default_hires_cache_dir()
+    key = _stable_cache_key(url, filename, cache_identity=cache_identity)
+    job_dir = base_dir / key
+    extract_dir = job_dir / "extracted"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    _save_zip_manifest(job_dir, zip_tracks)
+
+    chosen_idx, entry = _select_zip_audio_entry(zip_tracks, detail, track_index)
+    want_basename = str(entry.get("basename") or Path(str(entry.get("name") or "")).name)
+    display_title = _detail_track_title(detail, track_index) or Path(want_basename).stem
+
+    # Instant hit when this exact track is already in the rolling cache
+    existing = _scan_extracted_audio(extract_dir)
+    cached_match = next(
+        (p for p in existing if p.name.casefold() == want_basename.casefold() and p.stat().st_size > 0),
+        None,
+    )
+    used_pwd = ""
+    cache_hit = cached_match is not None
+    if cached_match is None:
+        start = int(entry.get("local_header_offset", -1))
+        end = int(entry.get("end_offset", 0))
+        comp_size = int(entry.get("compressed_size", 0))
+        uncomp_size = int(entry.get("size", 0))
+        raw_cdfh = entry.get("raw_cdfh")
+        if (
+            start < 0
+            or end <= start
+            or start == 0xFFFFFFFF
+            or comp_size == 0xFFFFFFFF
+            or uncomp_size == 0xFFFFFFFF
+            or not isinstance(raw_cdfh, (bytes, bytearray))
+            or len(raw_cdfh) < 46
+            or raw_cdfh[:4] != _CDFH_SIG
+        ):
+            raise ValueError("远程 ZIP 条目不支持单曲 Range 切片（可能为 ZIP64 或缺少偏移）")
+        slice_len = end - start
+        if slice_len > _MAX_SLICE_BYTES:
+            raise ValueError("单曲切片体积超过 512 MB 安全上限")
+
+        range_header = f"bytes={start}-{end - 1}"
+        req_headers = dict(headers or {})
+        slice_path = job_dir / f".{secrets.token_hex(6)}.slice.zip"
+        short_title = display_title[:22]
+        slice_mb = slice_len / (1024.0 * 1024.0)
+        _emit_status(on_status, f"正在滚动切片《{short_title}》（共 {slice_mb:.1f} MB）…")
+        try:
+            written = 0
+            if http_range_get is not None:
+                data, resp_hdrs = _call_range_get(
+                    http_range_get,
+                    url,
+                    range_header,
+                    req_headers,
+                    timeout=timeout,
+                    proxy=proxy,
+                    stop=stop,
+                    max_bytes=max(_MAX_SLICE_BYTES, slice_len + 1024),
+                )
+                cr = resp_hdrs.get("content-range", "")
+                m_cr = _CONTENT_RANGE_RE.search(cr)
+                if m_cr and int(m_cr.group(1)) == 0 and start > 0 and len(data) >= end:
+                    data = data[start:end]
+                if not data.startswith(_LFH_SIG):
+                    raise ValueError("远程 ZIP 单曲切片缺少本地文件头签名")
+                with slice_path.open("wb") as fh:
+                    fh.write(data)
+                    written = len(data)
+            else:
+                written = _download_range_parallel(
+                    [url, *mirror_urls],
+                    start,
+                    end,
+                    slice_path,
+                    headers=req_headers,
+                    proxy=proxy,
+                    stop=stop,
+                    on_status=on_status,
+                    status_prefix=f"正在高速并发切片《{short_title}》",
+                    expect_sig=_LFH_SIG,
+                    timeout=timeout,
+                    max_workers=max_workers,
+                    max_wait_s=max_wait_s,
+                    eta_probe_delay_s=12.0,
+                    min_stall_bps=32 * 1024.0,
+                    max_total_bytes=_MAX_SLICE_BYTES,
+                )
+            if written < 30:
+                raise ValueError("远程 ZIP 单曲切片数据不完整")
+
+            patched_cdfh = bytearray(raw_cdfh)
+            struct.pack_into("<H", patched_cdfh, 34, 0)  # disk_number_start = 0
+            struct.pack_into("<I", patched_cdfh, 42, 0)  # relative_offset_of_local_header = 0
+            eocd = struct.pack(
+                "<4sHHHHIIH",
+                _EOCD_SIG,
+                0,
+                0,
+                1,
+                1,
+                len(patched_cdfh),
+                written,
+                0,
+            )
+            with slice_path.open("ab") as fh:
+                fh.write(patched_cdfh)
+                fh.write(eocd)
+
+            _check_stop(stop)
+            _emit_status(on_status, f"正在流式解密无损音轨《{short_title}》…")
+            passwords = _candidate_passwords(unzip_password, filename)
+            dest, _count, used_pwd = archive_extract.extract_archive_with_passwords(
+                slice_path, extract_dir, passwords=passwords,
+            )
+            after = _scan_extracted_audio(dest)
+            cached_match = next(
+                (p for p in after if p.name.casefold() == want_basename.casefold()),
+                after[0] if after else None,
+            )
+        finally:
+            try:
+                slice_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if cached_match is None or not cached_match.is_file():
+        raise ValueError("单曲切片解压后未找到可播放音频文件")
+
+    try:
+        os.utime(cached_match, None)
+    except OSError:
+        pass
+    prune_hires_rolling_cache(
+        base_dir,
+        keep_paths={cached_match},
+        max_bytes=max_cache_bytes,
+        max_tracks=max_cache_tracks,
+    )
+    ext = _ext_of(cached_match.name)
+    force_wav = ext in FFMPEG_WAV_TRANSCODE_EXTS
+    stream_url = (
+        _register_with_cinema_proxy(cinema_proxy, str(cached_match), headers={}, force_ffmpeg_wav=True, ext=ext)
+        if (force_wav and cinema_proxy is not None)
+        else cached_match.resolve().as_uri()
+    )
+    return {
+        "mode": "cached_lossless",
+        "rolling": True,
+        "cache_hit": cache_hit,
+        "local_path": str(cached_match),
+        "stream_url": stream_url,
+        "headers": {},
+        "track": {
+            "index": chosen_idx + 1,
+            "title": display_title,
+            "name": cached_match.name,
+            "ext": ext,
+            "size": cached_match.stat().st_size,
+        },
+        "quality": _quality_for_ext(ext, fallback=getattr(detail, "quality", None)),
+        "cache_dir": str(extract_dir),
+        "used_password": used_pwd,
+        "force_ffmpeg_wav": force_wav,
+    }
+
+
+def progressive_unpack_first_track(
+    url: str,
+    *,
+    filename: str = "album.zip",
+    headers: dict[str, str] | None = None,
+    mirror_urls: Sequence[str] = (),
+    unzip_password: str = "",
+    track_index: int = 0,
+    detail=None,
+    cache_identity: str = "",
+    staging_dir: Path | None = None,
+    cinema_proxy=None,
+    stop=None,
+    download_fn: Callable | None = None,
+    timeout: float = 15.0,
+    proxy: str | None = None,
+    max_cache_bytes: int = MAX_ROLLING_CACHE_BYTES,
+    max_cache_tracks: int = MAX_ROLLING_CACHE_TRACKS,
+    known_size: int = 0,
+    on_status: Callable[[str], None] | None = None,
+    online_play_budget_s: float = 60.0,
+    eta_probe_delay_s: float = 4.0,
+    max_workers: int = _DEFAULT_PARALLEL_WORKERS,
+) -> dict[str, object]:
+    """Download an album archive into bounded rolling hires_cache and unpack with candidate passwords."""
+    _check_stop(stop)
+    base_dir = Path(staging_dir) if staging_dir is not None else default_hires_cache_dir()
+    key = _stable_cache_key(url, filename, cache_identity=cache_identity)
+    job_dir = base_dir / key
+    extract_dir = job_dir / "extracted"
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    # Reuse already-extracted lossless tracks when cached
+    existing = _scan_extracted_audio(extract_dir)
+    used_pwd = ""
+    cache_hit = bool(existing)
+    if not existing:
+        safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(filename or "album.zip").name) or "album.zip"
+        archive_path = job_dir / safe_name
+        req_headers = dict(headers or {})
+        try:
+            if callable(download_fn):
+                download_fn(url, archive_path, req_headers)
+            else:
+                ext_up = (_ext_of(filename) or "ZIP").upper()
+                kn = max(0, int(known_size or 0))
+                total_txt = f" / {kn / 1048576.0:.0f} MB" if kn > 0 else " MB"
+                _emit_status(on_status, f"正在缓冲整盘 {ext_up}：0.0{total_txt}…")
+
+                def _slow_archive_msg(bps: float, eta: float, tot: int) -> str:
+                    return (
+                        f"该专辑为整包 {ext_up}（{tot / 1048576.0:.0f} MB，不支持单曲切片），"
+                        f"当前网盘速度 {_fmt_speed(bps)} 预计需 {int(eta)} 秒；请点右侧「取码下载」后台下载解压"
+                    )
+
+                _download_range_parallel(
+                    [url, *mirror_urls],
+                    0,
+                    kn if (0 < kn <= 600 * 1024 * 1024) else 0,
+                    archive_path,
+                    headers=req_headers,
+                    proxy=proxy,
+                    stop=stop,
+                    on_status=on_status,
+                    status_prefix=f"正在缓冲整盘 {ext_up}",
+                    timeout=timeout,
+                    max_workers=max_workers,
+                    max_wait_s=max(2.0, float(online_play_budget_s or 60.0)),
+                    eta_probe_delay_s=max(0.05, float(eta_probe_delay_s)),
+                    min_stall_bps=0.0,
+                    slow_reason_fn=_slow_archive_msg,
+                    max_total_bytes=_MAX_ARCHIVE_BYTES,
+                )
+
+            _check_stop(stop)
+            _emit_status(on_status, "正在流式解密解包无损原盘…")
+            passwords = _candidate_passwords(unzip_password, filename)
+            dest, _count, used_pwd = archive_extract.extract_archive_with_passwords(
+                archive_path,
+                extract_dir,
+                passwords=passwords,
+            )
+            existing = _scan_extracted_audio(dest)
+        finally:
+            try:
+                archive_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if not existing:
+        raise ValueError("压缩包解压后未找到可播放的音频文件")
+
+    chosen_idx, chosen = _select_extracted_path(existing, detail, track_index)
+    try:
+        os.utime(chosen, None)
+    except OSError:
+        pass
+    prune_hires_rolling_cache(
+        base_dir,
+        keep_paths={chosen},
+        max_bytes=max_cache_bytes,
+        max_tracks=max_cache_tracks,
+    )
+    ext = _ext_of(chosen.name)
+    force_wav = ext in FFMPEG_WAV_TRANSCODE_EXTS
+    stream_url = (
+        _register_with_cinema_proxy(cinema_proxy, str(chosen), headers={}, force_ffmpeg_wav=True, ext=ext)
+        if (force_wav and cinema_proxy is not None)
+        else chosen.resolve().as_uri()
+    )
+    display_title = _detail_track_title(detail, track_index) or chosen.stem
+    return {
+        "mode": "cached_lossless",
+        "rolling": True,
+        "cache_hit": cache_hit,
+        "local_path": str(chosen),
+        "stream_url": stream_url,
+        "headers": {},
+        "track": {
+            "index": chosen_idx + 1,
+            "title": display_title,
+            "name": chosen.name,
+            "ext": ext,
+            "size": chosen.stat().st_size,
+        },
+        "tracks": [
+            {
+                "index": i + 1,
+                "title": p.stem,
+                "name": p.name,
+                "ext": _ext_of(p.name),
+                "local_path": str(p),
+                "size": p.stat().st_size,
+            }
+            for i, p in enumerate(existing)
+            if p.is_file()
+        ],
+        "quality": _quality_for_ext(ext, fallback=getattr(detail, "quality", None)),
+        "cache_dir": str(extract_dir),
+        "used_password": used_pwd,
+        "force_ffmpeg_wav": force_wav,
+    }
+
+
+def _select_audio_file(files: list[NetdiskFile], detail: HiResAlbumDetail, track_index: int) -> tuple[int, NetdiskFile]:
+    """Select matching lossless/highest-bitrate audio file from a share listing."""
+    lossless = [f for f in files if _ext_of(f.name) in LOSSLESS_AUDIO_EXTS]
+    pool = lossless if lossless else list(files)
+    # Sort naturally by filename so track_index maps cleanly to album track order;
+    # when multiple files share the same stem/index, prefer higher audio quality rank.
+    pool.sort(key=lambda f: (_natural_key(f.name), -_audio_quality_rank(_ext_of(f.name)), -int(f.size or 0)))
+
+    # If detail.tracks has a title for track_index, try title match first (punctuation-normalized)
+    want_title = _detail_track_title(detail, track_index)
+    if want_title:
+        for idx, f in enumerate(pool):
+            if _title_matches(want_title, Path(f.name).stem):
+                return idx, f
+
+    idx = min(max(0, int(track_index)), len(pool) - 1)
+    return idx, pool[idx]
+
+
+def _resolve_cdn_link_with_mirrors(
+    platform: str,
+    url: str,
+    access_code: str,
+    target_file: NetdiskFile,
+    *,
+    cookie_spec=None,
+    proxy: str | None = None,
+    stop=None,
+    resolver_factory=None,
+    timeout: float = 15.0,
+) -> tuple[str, dict[str, str], tuple[str, ...]]:
+    clean_url = router.unwrap_share_url(str(url or "").strip())
+    sess = requests.Session()
+    sess.trust_env = False
+    if proxy:
+        sess.proxies = {"http": proxy, "https": proxy}
+    if cookie_spec:
+        netdisk_preview.apply_cookie_spec(sess, cookie_spec)
+
+    def _check():
+        _check_stop(stop)
+
+    http = NetdiskHttp(sess, check=_check, timeout=timeout)
+    resolver = (
+        resolver_factory(platform, clean_url, http)
+        if callable(resolver_factory)
+        else netdisk_preview._make_resolver(platform, clean_url, http)
+    )
+    code = str(access_code or "").strip() or pwd_from_query(clean_url)
+    try:
+        share = resolver.open_session(clean_url, code)
+        link = resolver.download_link(share, target_file)
+        if isinstance(link, dict):
+            cdn_url = str(link.get("url") or "")
+            cdn_headers = {str(k): str(v) for k, v in (link.get("headers") or {}).items()}
+            raw_mirrors = link.get("mirrors") or ()
+        else:
+            cdn_url = str(getattr(link, "url", "") or "")
+            cdn_headers = {str(k): str(v) for k, v in (getattr(link, "headers", None) or {}).items()}
+            raw_mirrors = getattr(link, "mirrors", ()) or ()
+        if not cdn_url:
+            raise ValueError("网盘未返回有效直链地址")
+        mirrors = tuple(dict.fromkeys(str(m).strip() for m in raw_mirrors if str(m or "").strip()))
+        return cdn_url, cdn_headers, mirrors
+    finally:
+        sess.close()
+
+
+def _resolve_cdn_link(
+    platform: str,
+    url: str,
+    access_code: str,
+    target_file: NetdiskFile,
+    *,
+    cookie_spec=None,
+    proxy: str | None = None,
+    stop=None,
+    resolver_factory=None,
+    timeout: float = 15.0,
+) -> tuple[str, dict[str, str]]:
+    cdn_url, cdn_headers, _mirrors = _resolve_cdn_link_with_mirrors(
+        platform,
+        url,
+        access_code,
+        target_file,
+        cookie_spec=cookie_spec,
+        proxy=proxy,
+        stop=stop,
+        resolver_factory=resolver_factory,
+        timeout=timeout,
+    )
+    return cdn_url, cdn_headers
+
+
+def _register_with_cinema_proxy(
+    cinema_proxy,
+    cdn_url: str,
+    *,
+    headers: dict[str, str],
+    force_ffmpeg_wav: bool,
+    proxy: str | None = None,
+    ext: str = "",
+) -> str:
+    reg_fn = getattr(cinema_proxy, "register_audio_stream", None)
+    if not callable(reg_fn):
+        return cdn_url
+    kwargs: dict[str, object] = {
+        "headers": headers,
+        "force_ffmpeg_wav": force_ffmpeg_wav,
+    }
+    try:
+        sig = inspect.signature(reg_fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if "proxy" in sig.parameters or has_var_kw:
+            kwargs["proxy"] = proxy
+        if ext and ("ext" in sig.parameters or has_var_kw):
+            kwargs["ext"] = ext
+    except (TypeError, ValueError):
+        pass
+    return str(reg_fn(cdn_url, **kwargs))
+
+
+def _call_list_files(
+    list_files_fn,
+    url: str,
+    access_code: str,
+    *,
+    cookie_spec=None,
+    proxy: str | None = None,
+    stop=None,
+    resolver_factory=None,
+):
+    if not callable(list_files_fn):
+        return netdisk_preview.list_share_files(
+            url,
+            access_code,
+            proxy=proxy,
+            cookie_spec=cookie_spec,
+            stop=stop,
+            resolver_factory=resolver_factory,
+        )
+    all_kwargs = {
+        "cookie_spec": cookie_spec,
+        "proxy": proxy,
+        "stop": stop,
+        "resolver_factory": resolver_factory,
+    }
+    try:
+        sig = inspect.signature(list_files_fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        accepted = all_kwargs if has_var_kw else {k: v for k, v in all_kwargs.items() if k in sig.parameters}
+        return list_files_fn(url, access_code, **accepted)
+    except (TypeError, ValueError):
+        return list_files_fn(url, access_code)
+
+
+def resolve_direct_hires_stream(
+    detail: HiResAlbumDetail,
+    *,
+    track_index: int = 0,
+    preferred_platforms: Iterable[str] = (),
+    allow_audition_fallback: bool = True,
+    settings=None,
+    cinema_proxy=None,
+    staging_dir: Path | None = None,
+    stop=None,
+    list_files_fn=None,
+    resolver_factory=None,
+    http_range_get=None,
+    download_fn=None,
+    on_status: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    """Resolve the highest-bitrate playable stream for a Hi-Res album.
+
+    Path A: Unpacked lossless/audio files inside a netdisk share -> authenticated CDN URL
+            registered via ``cinema_proxy.register_audio_stream`` when available
+            (``mode="direct_lossless"``; rolling single-track transfer-locate-delete on Baidu).
+    Path B: Archive (.zip/.rar/.7z) inside a netdisk share -> Range EOCD inspection +
+            single-track HTTP Range ZIP slice extraction (with rolling LRU disk cap) into
+            ``%LOCALAPPDATA%\\Temp\\og\\hires_cache\\`` (``mode="cached_lossless"``).
+    Fallback: Falls back to ``detail.audition_url`` when ``allow_audition_fallback=True``,
+              otherwise returns ``mode="unavailable"`` with ``login_hint`` and ``reason``.
+    """
+    _check_stop(stop)
+    ranked = _rank_mirrors(detail.mirrors, preferred_platforms=preferred_platforms, settings=settings)
+    base_dir = Path(staging_dir) if staging_dir is not None else default_hires_cache_dir()
+    last_failed_platform = ""
+    last_error = ""
+
+    for mirror in ranked:
+        _check_stop(stop)
+        plat = mirror.platform.lower()
+        plat_label = mirror.platform_label or plat
+        cookie_spec = _safe_cookie_spec(settings, plat)
+        has_auth = has_netdisk_auth(settings, plat)
+        access_code = str(mirror.access_code or "").strip() or pwd_from_query(mirror.url)
+
+        # If a platform requires login and caller explicitly passed settings with no cookie/token
+        # AND no custom offline test hooks are injected, record login hint and try next mirror.
+        if (
+            settings is not None
+            and not has_auth
+            and plat not in LOGIN_FREE_PLATFORMS
+            and list_files_fn is None
+            and resolver_factory is None
+        ):
+            last_failed_platform = plat
+            last_error = f"{plat_label} 尚未登录，无法获取原盘直链"
+            continue
+
+        if list_files_fn is not None or resolver_factory is not None:
+            proxy_candidates: list[str | None] = [_safe_proxy_for(settings, plat)]
+        else:
+            proxy_candidates = _candidate_proxies_for(settings, plat)
+
+        for p_idx, proxy in enumerate(proxy_candidates):
+            _check_stop(stop)
+            try:
+                if p_idx == 0:
+                    _emit_status(on_status, f"正在连接{plat_label}读取原盘目录…")
+                else:
+                    _emit_status(on_status, f"直连受限，正在通过代理重试{plat_label}…")
+                preview = _call_list_files(
+                    list_files_fn,
+                    mirror.url,
+                    access_code,
+                    cookie_spec=cookie_spec,
+                    proxy=proxy,
+                    stop=stop,
+                    resolver_factory=resolver_factory,
+                )
+                files = list(getattr(preview, "files", ()) or ())
+                if not files:
+                    last_failed_platform = plat
+                    last_error = "网盘分享目录为空"
+                    break
+
+                # Path A: Unpacked audio files in share (rolling single-track transfer & direct stream)
+                audio_files = [f for f in files if not getattr(f, "is_dir", False) and _ext_of(f.name) in ALL_AUDIO_EXTS]
+                if audio_files:
+                    chosen_idx, chosen_file = _select_audio_file(audio_files, detail, track_index)
+                    ext = _ext_of(chosen_file.name)
+                    _emit_status(on_status, f"正在获取{plat_label}滚动直链（零占空间自动清理）…")
+                    cdn_url, cdn_headers = _resolve_cdn_link(
+                        plat,
+                        mirror.url,
+                        access_code,
+                        chosen_file,
+                        cookie_spec=cookie_spec,
+                        proxy=proxy,
+                        stop=stop,
+                        resolver_factory=resolver_factory,
+                    )
+                    force_wav = ext in FFMPEG_WAV_TRANSCODE_EXTS
+                    stream_url = (
+                        _register_with_cinema_proxy(
+                            cinema_proxy,
+                            cdn_url,
+                            headers=cdn_headers,
+                            force_ffmpeg_wav=force_wav,
+                            proxy=proxy,
+                            ext=ext,
+                        )
+                        if cinema_proxy is not None
+                        else cdn_url
+                    )
+                    display_title = _detail_track_title(detail, track_index) or Path(chosen_file.name).stem
+                    return {
+                        "mode": "direct_lossless",
+                        "rolling": True,
+                        "stream_url": stream_url,
+                        "upstream_url": cdn_url,
+                        "headers": cdn_headers,
+                        "track": {
+                            "index": chosen_idx + 1,
+                            "title": display_title,
+                            "name": chosen_file.name,
+                            "ext": ext,
+                            "size": int(getattr(chosen_file, "size", 0) or 0),
+                        },
+                        "quality": _quality_for_ext(ext, fallback=detail.quality),
+                        "platform": plat,
+                        "mirror": mirror,
+                        "force_ffmpeg_wav": force_wav,
+                    }
+
+                # Path B: Archive (.zip / .rar / .7z) in share (prefer single-track HTTP Range ZIP slice)
+                archives = [f for f in files if not getattr(f, "is_dir", False) and _ext_of(f.name) in ARCHIVE_EXTS]
+                if archives:
+                    archives.sort(key=lambda f: (_ext_of(f.name) != "zip", -int(getattr(f, "size", 0) or 0)))
+                    arch = archives[0]
+                    share_base = router.unwrap_share_url(str(mirror.url or "").strip()).split("?", 1)[0]
+                    arch_id = str(getattr(arch, "fid", "") or getattr(arch, "token", "") or arch.name)
+                    arch_size = int(getattr(arch, "size", 0) or 0)
+                    cache_ident = f"{plat}|{share_base}|{arch_id}|{arch_size}"
+
+                    cached_hit = _load_cached_track_hit(
+                        base_dir,
+                        cache_ident,
+                        arch.name,
+                        detail,
+                        track_index,
+                        cinema_proxy=cinema_proxy,
+                    )
+                    if cached_hit is not None:
+                        cached_hit["platform"] = plat
+                        cached_hit["mirror"] = mirror
+                        return cached_hit
+
+                    _emit_status(on_status, f"正在获取{plat_label}滚动直链（零占空间自动清理）…")
+                    cdn_url, cdn_headers, cdn_mirrors = _resolve_cdn_link_with_mirrors(
+                        plat,
+                        mirror.url,
+                        access_code,
+                        arch,
+                        cookie_spec=cookie_spec,
+                        proxy=proxy,
+                        stop=stop,
+                        resolver_factory=resolver_factory,
+                    )
+                    zip_tracks: list[dict[str, object]] = []
+                    if _ext_of(arch.name) == "zip":
+                        _emit_status(on_status, "正在读取 ZIP 中央目录曲目偏移…")
+                        try:
+                            zip_tracks = inspect_remote_zip_tracks(
+                                cdn_url,
+                                headers=cdn_headers,
+                                http_range_get=http_range_get,
+                                proxy=proxy,
+                                file_size=arch_size,
+                                stop=stop,
+                            )
+                        except Exception:  # noqa: BLE001
+                            zip_tracks = []
+
+                    unpacked: dict[str, object] | None = None
+                    if _ext_of(arch.name) == "zip" and any(e.get("is_audio") for e in zip_tracks):
+                        try:
+                            unpacked = unpack_single_zip_track_via_range(
+                                cdn_url,
+                                zip_tracks,
+                                detail=detail,
+                                track_index=track_index,
+                                filename=arch.name,
+                                headers=cdn_headers,
+                                mirror_urls=cdn_mirrors,
+                                unzip_password=mirror.unzip_password,
+                                cache_identity=cache_ident,
+                                staging_dir=base_dir,
+                                cinema_proxy=cinema_proxy,
+                                stop=stop,
+                                http_range_get=http_range_get,
+                                proxy=proxy,
+                                on_status=on_status,
+                            )
+                        except TimeoutError:
+                            # Never download the entire ZIP when a single-track slice already hit the speed/ETA cap.
+                            raise
+                        except ValueError as slice_exc:
+                            # Password errors must surface immediately instead of downloading the whole archive.
+                            if "密码" in str(slice_exc):
+                                raise
+                            unpacked = None
+                        except Exception:  # noqa: BLE001
+                            unpacked = None
+
+                    if unpacked is None:
+                        unpacked = progressive_unpack_first_track(
+                            cdn_url,
+                            filename=arch.name,
+                            headers=cdn_headers,
+                            mirror_urls=cdn_mirrors,
+                            unzip_password=mirror.unzip_password,
+                            track_index=track_index,
+                            detail=detail,
+                            cache_identity=cache_ident,
+                            staging_dir=base_dir,
+                            cinema_proxy=cinema_proxy,
+                            stop=stop,
+                            download_fn=download_fn,
+                            proxy=proxy,
+                            known_size=arch_size,
+                            on_status=on_status,
+                        )
+                    unpacked["platform"] = plat
+                    unpacked["mirror"] = mirror
+                    if zip_tracks:
+                        unpacked["zip_tracks"] = zip_tracks
+                    if detail.quality is not None:
+                        unpacked["quality"] = detail.quality
+                    return unpacked
+
+                last_failed_platform = plat
+                last_error = "网盘分享中未发现音频文件或压缩包"
+                break
+            except TimeoutError as exc:
+                last_failed_platform = plat
+                last_error = str(exc)
+                # Speed/ETA cap is terminal for this mirror; do not burn another budget via proxy.
+                if "限速" in last_error or "整包" in last_error:
+                    break
+                continue
+            except Exception as exc:  # noqa: BLE001
+                last_failed_platform = plat
+                last_error = str(exc)
+                err_name = type(exc).__name__
+                if err_name in ("NeedLoginError", "PermanentError", "NetdiskPasswordRequired") or "密码" in last_error or "取消" in last_error:
+                    break
+                continue
+
+    # Clean fallback to audition stream when explicitly permitted
+    if allow_audition_fallback and detail.audition_url:
+        aud_ext = _ext_of(urlsplit(detail.audition_url).path) or "mp3"
+        return {
+            "mode": "audition_fallback",
+            "stream_url": detail.audition_url,
+            "headers": {},
+            "track": {
+                "index": max(1, int(track_index) + 1),
+                "title": _detail_track_title(detail, track_index) or detail.title,
+                "name": f"{detail.title}.{aud_ext}",
+                "ext": aud_ext,
+                "size": 0,
+            },
+            "quality": AudioQuality(codec=aud_ext, container=aud_ext, lossless=False, label="站内试听", verified=False),
+            "login_hint": last_failed_platform or (ranked[0].platform if ranked else ""),
+            "reason": last_error or "网盘未登录或暂不可直连，已自动回退至站内试听流",
+        }
+
+    return {
+        "mode": "unavailable",
+        "stream_url": "",
+        "headers": {},
+        "track": None,
+        "quality": None,
+        "login_hint": last_failed_platform or (ranked[0].platform if ranked else ""),
+        "reason": last_error or "暂无可播放的音频流",
+    }
+
+
+def prefetch_next_hires_track(
+    detail: HiResAlbumDetail,
+    *,
+    next_track_index: int,
+    preferred_platforms: Iterable[str] = (),
+    settings=None,
+    staging_dir: Path | None = None,
+    stop=None,
+    list_files_fn=None,
+    resolver_factory=None,
+    http_range_get=None,
+) -> bool:
+    """Silently warm the next remote ZIP track into the bounded rolling cache window."""
+    try:
+        tracks = getattr(detail, "tracks", ()) or ()
+        if next_track_index < 0 or (tracks and next_track_index >= len(tracks)):
+            return False
+        res = resolve_direct_hires_stream(
+            detail,
+            track_index=int(next_track_index),
+            preferred_platforms=preferred_platforms,
+            allow_audition_fallback=False,
+            settings=settings,
+            cinema_proxy=None,
+            staging_dir=staging_dir,
+            stop=stop,
+            list_files_fn=list_files_fn,
+            resolver_factory=resolver_factory,
+            http_range_get=http_range_get,
+        )
+        return res.get("mode") in ("cached_lossless", "direct_lossless")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+__all__ = [
+    "ALL_AUDIO_EXTS",
+    "ARCHIVE_EXTS",
+    "DEFAULT_PLATFORM_ORDER",
+    "FFMPEG_WAV_TRANSCODE_EXTS",
+    "LOSSLESS_AUDIO_EXTS",
+    "LOSSY_AUDIO_EXTS",
+    "MAX_ROLLING_CACHE_BYTES",
+    "MAX_ROLLING_CACHE_TRACKS",
+    "default_hires_cache_dir",
+    "has_netdisk_auth",
+    "inspect_remote_zip_tracks",
+    "prefetch_next_hires_track",
+    "prepare_auto_download",
+    "progressive_unpack_first_track",
+    "prune_hires_rolling_cache",
+    "resolve_direct_hires_stream",
+    "unpack_single_zip_track_via_range",
+]

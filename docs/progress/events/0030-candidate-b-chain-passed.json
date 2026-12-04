@@ -1,0 +1,23 @@
+{
+  "id": "0030-candidate-b-chain-passed",
+  "title": "候选双变体与全部离线冻结检查通过",
+  "at": "2026-11-12T18:44:35Z",
+  "status": "候选B整链exit0；正式干净归档与交付待执行",
+  "summary": "PS5定向13P后，session34022候选B从现有venv顺序full/lite -SkipDependencies -NoZip构建、独立native/GUI及冻结pytest全部真实通过；最终CANDIDATE_FULL_LITE_NATIVE_GUI_FROZEN_COMPLETE标记后exit0。无新包安装、真实账号请求或用户profile启动。",
+  "changes": [
+    "PS5依赖校验stdin窄修新增2项、原11项保留，全模块13P5.38秒，旧调用match/mismatch均严格判红，新调用17依赖匹配通过/错误requests版本精确拒绝。evidence/v018-build-preflight-summary.json保存原始路径、SHA和两文件变化。",
+    "候选B全链输出Temp/og/c018-20261113-b、其-manual和-frozen目录；A失败目录保留。产品117文件仍与852e回归/soak相同；构建脚本与其测试构成精确两文件delta，当前559映射f2201cebea0d0103d67fb926d8e049bf7653fe0043aae8f9d7ddbca0fc82c27c。",
+    "README与v0.18变更笔记改为发行源码说明，记录候选实测体积、两完整轮/soak/脚本与冻结检查范围，公开原两个吞吐及七列首次限制；正式包校验和与交付结果单列清单，不提前假称正式已验。"
+  ],
+  "validation": [
+    "build full exit0/38.359秒、lite exit0/32.125秒，source manifest前后相同；full目录171文件569999784字节543.594MiB，lite137文件306081620字节291.902MiB。NoZip的release目录为空，尚无正式ZIP。",
+    "build内置两版selfcheck/native均成功；额外manual两版selfcheck/BT/JS各exit0，GUI和同隔离env的quit均exit0，DB quick_check正常且无批次/任务，source/products清单均前后相同。",
+    "冻结pytest实际16P1skip/12.72秒；精确17个collection nodeids、16offline call及唯一network setup skip、全部teardown逐项对账，master session_finish0/unconfigure，trace实际读空。source/products/17依赖METADATA前后相同。rawSHA2a1d79b92502793c463fe309e566b1e27febc1d39dde38b1e2072604d299681e。",
+    "所有构建/烟测输出独立Temp、三profile隔离、明确安全开关False与loopback；旧用户程序/账号/Run/快捷方式未动。git diff --check通过，仅既有CRLF规范化提示。"
+  ],
+  "remaining": [
+    "G2仅Temp独立收口候选原始摘要；此后保存完整非忽略工作树manifest，提交所有已验改动并核对干净Git blob/archive映射，仅接受明确CRLF→LF、BOM保留。",
+    "从该干净archive用新OutRoot正式构建full/lite双ZIP，重新运行原生/GUI/冻结pytest，再核对产物ZIP与目录SHA及来源；候选成功不代替正式成功。",
+    "正式验证完成后才执行新目录/新快捷方式交付，旧版保留且不自动真实profile启动；完成0.18再自动推进0.19–0.30。"
+  ]
+}

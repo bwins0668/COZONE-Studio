@@ -1,0 +1,20 @@
+{
+  "id": "0067-v020-bundle-and-v021-start",
+  "title": "0.20完整历史9引用bundle校验，固定0.21四条用户流程后开始实施",
+  "at": "2026-11-13T03:14:08.630182+00:00",
+  "status": "v020_checkpoint_saved_v021_scope_fixed_implementation_next",
+  "summary": "交付证据文档提交bd2ae0a，完整历史bundle43,550,551字节、9refs verify通过，SHA b9b5e2ecb936b4fa61d68ffb5ebdf0109f72a2bb8559b0aca1bb71bc1b44391c。外部完整checkpoint绑定源码/交付/原始双阶段，没有活动测试或构建。0.21范围已写brief，产品仍0.20.0，未实施或宣称通过。",
+  "changes": [
+    "新增v021-brief明确四链：真实结果与只读打开、实际改名跟随、保存/跳过原因及原四磁盘模型修复；v021-integration标记真实起点，不重复0.19预览或0.20控制作为新成果。",
+    "明确有界记录与覆盖/重启/降级边界、原attempt身份、旧on_file兼容、后台路径检查独立协议、旧卷根helper合同不扩大、默认表行数和键盘/两主题DPI验证。",
+    "原KNOWN若实修须原轨迹strict XPASS后精确迁移，收集和联合审计只认可声明的一对一映射；剩余两个TAIL不改标签。"
+  ],
+  "validation": [
+    "0.20全部证据已写至事件0066和对应发布/交付/打包JSON；bundle含bd2ae0a完整历史与v0.18/v0.19/v0.20注解tag，未推送。",
+    "Temp/og/v020-delivered-checkpoint-20261113-1208.json绑定bundle大小/SHA、验证b99/发行842/docs bd2、6741P/63skip/6xf、614文件/17依赖及全部原始目录；新0.21规划文档和0067不在该bundle内，状态明确。"
+  ],
+  "remaining": [
+    "先实现真实文件事件的有界记录/序列化/owner绑定并保存红绿，再接明确路径后台检查与懒结果面板、改名/跳过解释、本机等待修复；尚无0.21产品变更或测试结果。",
+    "每步更新交接，完成同源完整双阶段及归档/双构建/原生/冻结/ZIP验收才交付0.21，再继续0.22–0.30。旧已交付代码和目录保留；总goal active，代理额度仍不可用，root继续。"
+  ]
+}

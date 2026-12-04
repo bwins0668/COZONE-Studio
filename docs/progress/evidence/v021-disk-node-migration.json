@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "status": "exact_original_four_case_migration_verified",
+  "baseline_head": "fdb34a7c75656954710ccee14dd9649d44df7eda",
+  "baseline_module_sha256": "1dfc90f757927668f71c176dc4b6a02403378e62cd1ed9dca5f20aa786f498d2",
+  "candidate_module_sha256": "0f68b38bb9703e74518792d9c45a4bd86ae9ea029216cb5a0a66e903f512791c",
+  "mappings": [
+    {
+      "label": "STALE_RK-disk-waited-kept-after-an-idle-drop",
+      "old": "tests/test_disk_model.py::test_known_limits[STALE_RK-disk-waited-kept-after-an-idle-drop]",
+      "new": "tests/test_disk_model.py::test_regression_examples[STALE_RK-disk-waited-kept-after-an-idle-drop]",
+      "tuple_ast_sha256": "4bcf1a9396eef282ee161c39a19e055cc6e4315e5a63d4a4d23cb4a171c9344a"
+    },
+    {
+      "label": "STALE_FLAG-disk-waited-kept-after-an-idle-drop",
+      "old": "tests/test_disk_model.py::test_known_limits[STALE_FLAG-disk-waited-kept-after-an-idle-drop]",
+      "new": "tests/test_disk_model.py::test_regression_examples[STALE_FLAG-disk-waited-kept-after-an-idle-drop]",
+      "tuple_ast_sha256": "63ee7902704f9fd36d5ba48f07da18b444df8849256473b29b0560ca5b9dbc50"
+    },
+    {
+      "label": "STALE_FLAG-disk-waited-kept-after-a-pause-and-back-mix2",
+      "old": "tests/test_disk_model.py::test_known_limits[STALE_FLAG-disk-waited-kept-after-a-pause-and-back-mix2]",
+      "new": "tests/test_disk_model.py::test_regression_examples[STALE_FLAG-disk-waited-kept-after-a-pause-and-back-mix2]",
+      "tuple_ast_sha256": "1580dad1d850355765771d76c2572c165c08b711a7d5389acdfdb8ddf54dfd90"
+    },
+    {
+      "label": "LOWER-reserve-off-during-an-hourly-wait",
+      "old": "tests/test_disk_model.py::test_known_limits[LOWER-reserve-off-during-an-hourly-wait]",
+      "new": "tests/test_disk_model.py::test_regression_examples[LOWER-reserve-off-during-an-hourly-wait]",
+      "tuple_ast_sha256": "4149514d3f8fe3a0a4b70b1f52b45ba8f6988803820539ce8f02f55a6d884f7c"
+    }
+  ],
+  "original_regression_tuples_unchanged": true,
+  "all_original_functions_classes_unchanged_except_regression_hardening": true,
+  "original_regression_asserts_unchanged": true,
+  "original_known_strict_function_unchanged": true,
+  "random_generator_and_asserts_unchanged": true,
+  "global_soft_removed": [
+    "STALE_RK"
+  ],
+  "global_soft_retained": [
+    "BAND_HOURLY",
+    "LOWER"
+  ],
+  "new_regression_named_invariant_always_hard": true,
+  "empty_known_has_no_artificial_skip_node": true
+}

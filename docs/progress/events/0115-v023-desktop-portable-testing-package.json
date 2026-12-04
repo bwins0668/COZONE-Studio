@@ -1,0 +1,18 @@
+{
+  "id": "0115-v023-desktop-portable-testing-package",
+  "title": "按用户要求提供可转发的桌面便携测试包",
+  "status": "v023_portable_testing_package_ready_future_versions_require_same",
+  "summary": "用户要求每个完成版本生成便携包供他人测试。v0.23 完整版分享包已放到桌面固定目录，附测试说明与校验值。",
+  "changes": [
+    "目录 C:\\Users\\lvgua\\OneDrive\\Desktop\\OmniGrab 便携测试包\\v0.23.0。ZIP 文件 OmniGrab-win64-v0.23.0.zip。",
+    "该要求已加入全局 AGENTS.md。后续每版交付同步准备桌面快捷方式与便携测试包。"
+  ],
+  "validation": [
+    "分享 ZIP 为 239876498 字节，SHA-256 0a78893bff8cd44033a9e4acc6ab29e334c32392f8e11f3627b3a87e3ab7aa8f，与独立验收的原交付包一致。",
+    "目录含 ZIP、测试说明.txt 与 SHA256SUMS.txt。测试说明面向接收者，给出解压运行方法、本版测试重点和反馈格式。"
+  ],
+  "remaining": [
+    "按本规则继续 v0.24–v0.30 的每版交付。"
+  ],
+  "at": "2026-11-13T11:17:23.582239+00:00"
+}

@@ -1,0 +1,24 @@
+{
+  "id": "0104-v022-archive-build-native-frozen-and-preflight-passed",
+  "title": "0.22独立归档、双构建与17冻结/80辅助检查及ZIP发布预检实际通过",
+  "at": "2026-11-13T09:33:31.364566+00:00",
+  "status": "v022_release_inputs_verified_tag_and_delivery_pending",
+  "summary": "1232文件源码归档及656验证映射通过；full/lite构建、原生组件、本机BT、隔离GUI和原17冻结用例通过；80辅助检查及ZIP逐文件预检通过。此事件尚未创建tag或执行七文件交付。",
+  "changes": [
+    "发布源98443c9相对已验证d965d6c仅10个README/docs/交接文件变化；656验证文件及17依赖一致。",
+    "full170文件570261284字节，lite136文件306343120字节；使用现有venv与SkipDependencies，没有安装或联网。",
+    "源归档1232文件56059184字节，597Python+1spec AST；1226原Git字节精确和6显式EOL转换，独立6纯向量及8边界向量通过。"
+  ],
+  "validation": [
+    "sourceZIP SHA e43f51173b12336981cb89e9dad51c47b8a25e9150a118207923af8115af0ef8；manifest SHA dcdac83625c041aa782409b1b66e0dc04430584b15a7ca7320cc78b87b002235；独立归档报告SHA97afd9bff5d2b120eea83f92b41fb504f00f64b137db3f07f358bad9dda084e4。",
+    "两变体selfcheck版本0.22.0，WebEngine full有/lite无；BT各实际67108864字节自测、JS deno/ejs探针exit0；隔离GUI --tray/--quit观察原handle exit0，无forced cleanup，数据库quick_check=ok。",
+    "冻结17=16P1既有网络skip，逐阶段/正常退出/空trace/17依赖/源码与产物前后不变；volume10、metadata28、reveal42均通过。reveal仅绑定检查或不执行/拒绝分支，未实际请求Explorer。",
+    "冻结checker SHA75052109e109a580e5b05d3e3f9f6441f1303b3f02c65b7f0a635086500090fc实际verify通过。fullZIP239835442字节SHA1e4a3a7869b6536401b588d3f47250fa5d025d7bb0a6e842f8dd28e018c3d1f3；liteZIP130076744字节SHA7b29c0cc04b951188da3ffc1c1a3bff5bf61c18dcefc14b48b29426d81266b8f。全部entry的CRC/SHA/大小/路径/重复项均核对。",
+    "首次独立归档调用由Root传入错误长度commit字符串，参数守卫立即拒绝，原失败目录保留；随后用40位真实commit在新b目录执行通过。没有改守卫、掩盖失败或复用失败报告。"
+  ],
+  "remaining": [
+    "两路只读复核原始运行与80辅助协议证据，创建本地v0.22.0 tag后执行deliver并独立审计七文件；此事件不提前声称交付完成。",
+    "保存交付文档与完整Git bundle/checkpoint，再按只读准备方案为v0.23制造真实反例并实施实质内容，继续至v0.30。",
+    "两既有TAIL、舍入及吞吐/百轮/RSS/首行开放项保留；早前T7 metadata超时原因仍未知，不追认为已修fixture竞态。offscreen验证不证明真实平台/账号/原生桌面/高DPI/读屏/Explorer正向。"
+  ]
+}

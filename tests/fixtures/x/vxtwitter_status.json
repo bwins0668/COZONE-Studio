@@ -1,0 +1,48 @@
+{
+ "_meta": {
+  "source": "api.vxtwitter.com/i/status/2116256206922616862",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "allSameType": true,
+  "article": null,
+  "combinedMediaUrl": null,
+  "communityNote": null,
+  "conversationID": "2116256206922616862",
+  "date": "Fri Oct 30 19:49:32 +0000 2026",
+  "date_epoch": 1793389772,
+  "hasMedia": true,
+  "hashtags": [],
+  "lang": "en",
+  "mediaURLs": [
+   "https://pbs.twimg.com/media/HV5zzgvXYAAqPJW.jpg"
+  ],
+  "media_extended": [
+   {
+    "altText": "The four members of NASA’s CHAPEA (Crew Health and Performance Exploration Analog) Mission 2 stand in their workspace after spending a year in their isolated and confined habitat. They are wearing black jumpsuits with patches on the arms and chest.",
+    "id_str": "2116256203709833216",
+    "size": {
+     "height": 1240,
+     "width": 2000
+    },
+    "thumbnail_url": "https://pbs.twimg.com/media/HV5zzgvXYAAqPJW.jpg",
+    "type": "image",
+    "url": "https://pbs.twimg.com/media/HV5zzgvXYAAqPJW.jpg"
+   }
+  ],
+  "pollData": null,
+  "qrt": null,
+  "qrtURL": null,
+  "replyingTo": null,
+  "replyingToID": null,
+  "retweet": null,
+  "retweetURL": null,
+  "text": "After more than a year on a simulated Mars mission that will help us better prepare for future long-duration stays on the Moon and Mars, four crew members will \"return\" to Earth. Watch the crew exit live: https://www.youtube.com/live/2MONMgAmXNU",
+  "translation": null,
+  "tweetID": "2116256206922616862",
+  "tweetURL": "https://twitter.com/NASA/status/2116256206922616862",
+  "user_name": "NASA",
+  "user_screen_name": "NASA"
+ }
+}

@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "version": "0.19.0",
+  "status": "delivered_offline_functional_release_with_disclosed_limits",
+  "created_at": "2026-11-12T23:13:39.819842+00:00",
+  "source_commit": "2eed80ab836f8dcd23c479a101efe2f67f95e05a",
+  "source_tag": "v0.19.0",
+  "tag_object": "f5a3a1d391b77e1dc55720b5248cb29140c18f74",
+  "validated_head": "206055a7d8646e027528e40185af1aa00752cc9d",
+  "source_only_difference": "13 documentation/evidence files between validation HEAD and release source; all 596 validated files mapped independently.",
+  "source_map_sha256": "857d9d7f19432686e7cad24dfd80b304942cab52c3b3ba0603740aed90b4f71a",
+  "artifacts": {
+    "OmniGrab-win64-v0.19.0.zip": {
+      "bytes": 239724330,
+      "sha256": "7d9e16c82f7cd4fb3104c2aa9b9638dd05815d048080320f11b0353a1dedbd49"
+    },
+    "OmniGrab-win64-lite-v0.19.0.zip": {
+      "bytes": 129968174,
+      "sha256": "0e547edfa6016871f0bea13598ae3fdaebc9b20f79f7159a559f19a727643240"
+    },
+    "OmniGrab-source-v0.19.0.zip": {
+      "bytes": 29994678,
+      "sha256": "1a2e0c70f8eeddbdc51d6803572d4658e27a2499aa94f1c0b7f2a6141d36bd2b"
+    },
+    "source-manifest.json": {
+      "bytes": 737075,
+      "sha256": "14a1ed32edc4c2e3e620d23af99094e3012d7c959f7763752f33d65cf5cd76a4"
+    }
+  },
+  "evidence": {
+    "source_gates": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-complete-frozen-206055a.json",
+      "bytes": 41540,
+      "sha256": "b65a25d86ec4c3b336147f9ebe9111a22040acea9426bf31f9a06e8876f9e378"
+    },
+    "source_archive": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-clean-source-independent-2eed.json",
+      "bytes": 10766,
+      "sha256": "169d1688af686b3210db1590e13e402faf778a3a2dcefce3bcd4f63bf7f9c64f"
+    },
+    "build": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\launcher-evidence\\result.json",
+      "bytes": 64594,
+      "sha256": "6254e587bc1e6fdfd14f8483046fcd17ceec6c9f704da3e82147c8aaecdd3324"
+    },
+    "native_gui": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-native-gui-2eed80a-a\\result.json",
+      "bytes": 27193,
+      "sha256": "f00b0bd8eb83247395e53095000eb7b4b8c79e6f1743fce7b57d6dc54e09b16e"
+    },
+    "frozen_smoke": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-frozen-smoke-2eed80a-a\\result.json",
+      "bytes": 7392,
+      "sha256": "343a831a0979c2f856e0fd4ce02c6fb6b70b5eee23c965bcc6621685f4026597"
+    },
+    "helper": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-frozen-helper-2eed80a-a\\result.json",
+      "bytes": 31781,
+      "sha256": "67f0aa6763c223c90be4e12e23b4c87c080fbdbcdcb93e173d1e25b467849180"
+    }
+  },
+  "zip_checks": {
+    "full": {
+      "status": "all_zip_files_match_built_and_current_tree",
+      "files": 172,
+      "uncompressed_bytes": 570141226,
+      "archive": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\release\\OmniGrab-win64-v0.19.0.zip",
+        "bytes": 239724330,
+        "sha256": "7d9e16c82f7cd4fb3104c2aa9b9638dd05815d048080320f11b0353a1dedbd49"
+      }
+    },
+    "lite": {
+      "status": "all_zip_files_match_built_and_current_tree",
+      "files": 138,
+      "uncompressed_bytes": 306223062,
+      "archive": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-build-2eed80a-a\\release\\OmniGrab-win64-lite-v0.19.0.zip",
+        "bytes": 129968174,
+        "sha256": "0e547edfa6016871f0bea13598ae3fdaebc9b20f79f7159a559f19a727643240"
+      }
+    }
+  },
+  "source_suite": {
+    "total": 6690,
+    "passed": 6621,
+    "skipped": 63,
+    "known_xfailed": 6
+  },
+  "frozen_smoke": {
+    "collected": 17,
+    "passed": 16,
+    "network_skipped": 1
+  },
+  "actual_helper_cases": 10,
+  "all_original_performance_passed": false,
+  "installed": false,
+  "pushed": false,
+  "scope": "Offline temporary profiles and loopback; GUI uses offscreen QPA; helper checks protocol/profile only.",
+  "limits": [
+    "Offline fixtures and loopback do not establish real-platform or real-account availability.",
+    "Six exact pre-existing model xfails remain; 63 source-suite skips preserve their original rules.",
+    "Original HTTP four-chunk 90 MiB/s, BT 114 MiB/s and first-row 1ms limits remain unresolved; v0.19 does not claim a new throughput or 100-cycle soak pass.",
+    "GUI smoke uses offscreen QPA; native Windows interaction, screen readers and real-account Run changes were not tested.",
+    "Helper EXE checks protocol and profile file manifests, not packet-level native-network observations.",
+    "A file unreadable before a receipt batch is created has only the current-run failure result; restart recovery is not promised.",
+    "Retained Qt test windows can make global theme changes slow; source-suite completion does not prove their lifecycle is fully repaired."
+  ]
+}

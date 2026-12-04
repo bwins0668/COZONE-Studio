@@ -1,0 +1,156 @@
+{
+  "schema": 1,
+  "all_selected": 6334,
+  "functional": 6196,
+  "timing": 138,
+  "overlap": 0,
+  "missing": 0,
+  "same_source_files": 558,
+  "same_dependencies": true,
+  "same_head": "a1f89784f86aab6a3675fb69f6bad96ea1e85bfd",
+  "rounds": 2,
+  "each_round_console": {
+    "passed": 6265,
+    "skipped": 63,
+    "xfailed": 6
+  },
+  "phases": [
+    {
+      "name": "functional-d",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-validation-phase=functional",
+          "-n",
+          "10",
+          "--max-worker-restart=0",
+          "--durations=20",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-d\\workers",
+          "--og-case-timeout=180",
+          "--dist",
+          "loadgroup"
+        ],
+        "pid": 35980,
+        "deadline_seconds": 1800.0,
+        "seconds": 294.4689999999973,
+        "exit_code": 0,
+        "timed_out": false,
+        "changed_files": [],
+        "dependencies_changed": false
+      },
+      "log_sha256": "9f74e05d4205be359411b30eff8b22c3b671ab787e03b388f313f4822f8a060c"
+    },
+    {
+      "name": "timing-b",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-validation-phase=timing",
+          "-n",
+          "0",
+          "--max-worker-restart=0",
+          "--durations=20",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-b\\workers",
+          "--og-case-timeout=180"
+        ],
+        "pid": 55588,
+        "deadline_seconds": 1800.0,
+        "seconds": 425.82799999999406,
+        "exit_code": 0,
+        "timed_out": false,
+        "changed_files": [],
+        "dependencies_changed": false
+      },
+      "log_sha256": "9f4366cea9c0c84c6becc947a7a5b5c6d57e88d83c4f756ffa025960e909d93e"
+    },
+    {
+      "name": "functional-e",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-validation-phase=functional",
+          "-n",
+          "10",
+          "--max-worker-restart=0",
+          "--durations=20",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-functional-e\\workers",
+          "--og-case-timeout=180",
+          "--dist",
+          "loadgroup"
+        ],
+        "pid": 63312,
+        "deadline_seconds": 1800.0,
+        "seconds": 395.75,
+        "exit_code": 0,
+        "timed_out": false,
+        "changed_files": [],
+        "dependencies_changed": false
+      },
+      "log_sha256": "450b4268bc3b4808b905a3a6badccffb194d58c8b886ddb98152cbbc7e1453b6"
+    },
+    {
+      "name": "timing-c",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-validation-phase=timing",
+          "-n",
+          "0",
+          "--max-worker-restart=0",
+          "--durations=20",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-release-timing-c\\workers",
+          "--og-case-timeout=180"
+        ],
+        "pid": 56420,
+        "deadline_seconds": 1800.0,
+        "seconds": 426.95299999999406,
+        "exit_code": 0,
+        "timed_out": false,
+        "changed_files": [],
+        "dependencies_changed": false
+      },
+      "log_sha256": "cbb1e6945ac4a3b335172ffc6bb355ee1c7eb2e3ef8621e8cf3dda1a1ddc267d"
+    }
+  ],
+  "limitations": [
+    "Six original strict KNOWN xfails retained",
+    "The opt-in YouTube throughput benchmark will run separately",
+    "No real platform/account requests"
+  ]
+}

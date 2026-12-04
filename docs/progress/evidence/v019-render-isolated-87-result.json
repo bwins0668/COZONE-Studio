@@ -1,0 +1,30 @@
+{
+  "command": [
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+    "-B",
+    "-X",
+    "utf8",
+    "-m",
+    "pytest",
+    "tests/visual/test_main_delegates.py",
+    "tests/test_theme.py",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "-n0",
+    "--capture=sys",
+    "--max-worker-restart=0",
+    "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v019-render-isolated-87\\workers",
+    "--og-case-timeout=180",
+    "--durations=10"
+  ],
+  "pid": 30572,
+  "deadline_seconds": 180,
+  "seconds": 7.85899999999674,
+  "exit_code": 0,
+  "timed_out": false,
+  "changed_files": [],
+  "dependencies_changed": false,
+  "head_before": "0348c2c98568b94e20d3711446bb1da4032d8b43",
+  "head_after": "0348c2c98568b94e20d3711446bb1da4032d8b43"
+}

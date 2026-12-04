@@ -1,0 +1,2424 @@
+{
+  "schema": 1,
+  "status": "implemented_source_user_flow_and_258_targeted_cases_verified_pending_merged_and_frozen_acceptance",
+  "created_utc": "2026-11-13T13:53:37.333768+00:00",
+  "worktree": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-youtube-subtitles-d5f0dfe",
+  "head": "a53751ce01fc1fdd3d68424943faab7214c62c64",
+  "base_head": "d5f0dfeb55493c832191966d13b05b8fd3d4a60c",
+  "clean": true,
+  "commits": [
+    "300ce5d765c00e63f034422fc7a2a2cfd6308b84",
+    "2cb1cf7bdf18b1469c0ad0c65d38fc6b04bb644d",
+    "59842401bfed85f12141942ce79f7b57c232e984",
+    "3fee764549c9a6d0739e4c4244eee32e30b60a49",
+    "e289e2140357327628d149a5928e4ac470f90262",
+    "fb36e7d14a1b7f75dc43091d31b2e87337242c37",
+    "2b4f7f73593829f0077d4161afa885ad0a5b0c86",
+    "de32be62046dc7bd42b2114ae2d9db381b7372a3",
+    "71f9d687172f82b6efc52c051e6299ad294d3b80",
+    "73acf0e2cce6a975458e1d604c76a3b785ce4c35",
+    "a53751ce01fc1fdd3d68424943faab7214c62c64"
+  ],
+  "changed_files": {
+    "docs/YouTube字幕.md": {
+      "raw_sha256": "d0bfa285a65eb0cd3f32cc7e145681bbb06478379bc13b73b0d9ee8e6a35d606",
+      "bytes": 3324
+    },
+    "omnigrab/core/models.py": {
+      "raw_sha256": "0ff6e6feaf7c1e9a6aaf277dc5b5793f30e4e2ec1b2134ecfdb87cf7e08cabca",
+      "bytes": 12453
+    },
+    "omnigrab/core/youtube_subtitles.py": {
+      "raw_sha256": "f60afc2560f0e848dd4be2c846e75523d92413e34d8bda9db99d29f1c93cf089",
+      "bytes": 6271
+    },
+    "omnigrab/engines/youtube_engine.py": {
+      "raw_sha256": "b4ceacd59d7a0f58a5a9952b7f0633136a1eee8ce86969a37d2e6b037a1f0df8",
+      "bytes": 71154
+    },
+    "omnigrab/gui/mw_input.py": {
+      "raw_sha256": "f8f49df86e624ad906fd5d47f299384ed6646fc756afb69bb092c360c8a5e454",
+      "bytes": 78551
+    },
+    "omnigrab/gui/mw_layout.py": {
+      "raw_sha256": "cbd499da6077d807e71d715609da3177d5b5c1f0570b3905be324b0c77602652",
+      "bytes": 62484
+    },
+    "omnigrab/gui/youtube_subtitles_dialog.py": {
+      "raw_sha256": "3693776e61c650c82604ad9c49983231da40551b397349ffe041de3681d85e32",
+      "bytes": 9231
+    },
+    "tests/test_v025_youtube_subtitles.py": {
+      "raw_sha256": "3ba54ebab1ff25d5285bf6c5c0bb14b05e1352844f67a340e5253bfc10eba204",
+      "bytes": 15940
+    },
+    "tests/test_v025_youtube_subtitles_ui.py": {
+      "raw_sha256": "bb4132091b0e9469811f2c944a88da251815ba11a3d3e2920b0283da06422eb6",
+      "bytes": 7132
+    }
+  },
+  "integration_patch": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-youtube-subtitles-a53751c-v2.patch",
+    "sha256": "d14de54e29044faea1e36b6462c055316ccd31e6d2f473a170e33cd4cbd946d3",
+    "scope": "precise git hunks from d5f0dfe; no whole-file overwrites. core/settings, main_window, conftest and version unchanged"
+  },
+  "intent_contract": {
+    "field": "TaskOptions.youtube_subtitles Optional[dict]",
+    "default": null,
+    "None_omitted_preserving_old_serde": true,
+    "shape": {
+      "video_id": "original11-charactervideoID",
+      "tracks": [
+        {
+          "language": "SDK actual language code",
+          "source": "manual|automatic|translated"
+        }
+      ]
+    },
+    "signed_URL_or_Cookie_in_persisted_intent": false,
+    "captions_unchanged": "title/description .txt only",
+    "implicit_channel_playlist_queries": false
+  },
+  "implemented": [
+    "explicit single-video chooser read button, no default metadata or subtitle requests",
+    "actual returned full manual/automatic/translation rows, source-separated same-code choices, literal names, search/multi-select/clear/no download, live_chat excluded, unsupported VTT shown disabled",
+    "honest SDK access warnings, no subtitle/partial/empty/error/cancel/timeout distinctions; sender operation and original input video identity guard stale replies",
+    "admitted task owns serialized preference; URL edits clear pending preference; collapsed options disclose selected subtitle count",
+    "fresh signed links on actual download/retry; existing MP4 only backfills missing VTT next to actual media name, does not request video streams again",
+    "anonymous TaskSpec clone before Runner/session creation; owned Cookie exists/stat/open and browser extraction guards pass, original task identity/cookies unchanged",
+    "real MediaDownloader+Control; 32KiB transfer cancellation stops second language and finalization; malformed header fails, valid BOM/CRLF/title bytes preserved",
+    "one subtitle HTTP attempt; actual429 rate_limited stops later languages; SDK fragment fallback tested [-all] exclusion blocks unselected default English"
+  ],
+  "initial_two_real_red_functions_AST_preserved": [
+    "test_serialized_explicit_subtitle_choice_survives_without_signed_urls",
+    "test_real_worker_can_add_two_missing_subtitles_without_downloading_existing_video_again"
+  ],
+  "runs": {
+    "v025-youtube-subtitles-red-a": {
+      "head": "300ce5d765c00e63f034422fc7a2a2cfd6308b84",
+      "source_files": 710,
+      "dependencies17_stable": true,
+      "head_source_map_stable": true,
+      "exit": 1,
+      "launcher_pid": 62784,
+      "master_pid": 52020,
+      "normal_finish_unconfigure": true,
+      "trace_empty": true,
+      "case_timeout_180_preserved": true,
+      "deadline": 300.0,
+      "seconds": 2.312000000005355,
+      "counts": {
+        "failed": 2
+      },
+      "collected_nodes": 2,
+      "module_counts": {
+        "tests/test_v025_youtube_subtitles.py": 2
+      },
+      "call_outcomes": {
+        "tests/test_v025_youtube_subtitles.py::test_serialized_explicit_subtitle_choice_survives_without_signed_urls": {
+          "outcome": "failed",
+          "failure": "world = <yt_local.World object at 0x0000026EEBED84A0>\n\n    def test_serialized_explicit_subtitle_choice_survives_without_signed_urls(world):\n        spec = world.spec(URL)\n        document = spec.to_dict()\n        document[\"options\"][\"youtube_subtitles\"] = intent()\n        restored = TaskSpec.from_dict(document)\n>       assert getattr(restored.options, \"youtube_subtitles\", None) == intent()\nE       AssertionError: assert None == {'video_id': 'subtitle001', 'tracks': [{'language': 'en', 'source': 'manual'}, {'language': 'zh-Hans', 'source': 'translated'}]}\nE        +  where None = getattr(TaskOptions(max_items=None, images=True, videos=True, file_workers=4, chunks=4, sleep=0.0, timeout=10.0, stop_on_exist...e_to=None, speed_limit_kb=0, dry_run=False, max_height=0, max_file_mb=0, min_free_mb=0, rescan=False, bt=None, yt=None), 'youtube_subtitles', None)\nE        +    where TaskOptions(max_items=None, images=True, videos=True, file_workers=4, chunks=4, sleep=0.0, timeout=10.0, stop_on_exist...e_to=None, speed_limit_kb=0, dry_run=False, max_height=0, max_file_mb=0, min_free_mb=0, rescan=False, bt=None, yt=None) = TaskSpec(url='https://www.youtube.com/watch?v=subtitle001', platform='youtube', kind='single', out_dir='C:\\\\Users\\\\lvg...\\venv-test\\\\Lib\\\\site-packages\\\\imageio_ffmpeg\\\\binaries\\\\ffmpeg-win-x86_64-v7.1.exe', id='t454001803', folder_hint='').options\nE        +  and   {'video_id': 'subtitle001', 'tracks': [{'language': 'en', 'source': 'manual'}, {'language': 'zh-Hans', 'source': 'translated'}]} = intent()\n\ntests\\test_v025_youtube_subtitles.py:31: AssertionError"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_worker_can_add_two_missing_subtitles_without_downloading_existing_video_again": {
+          "outcome": "failed",
+          "failure": "world = <yt_local.World object at 0x0000026EEDE63FE0>\n\n    def test_real_worker_can_add_two_missing_subtitles_without_downloading_existing_video_again(world):\n        info = world.video(VID)\n        world.gv.add(\"subtitle-en\", VTT)\n        world.gv.add(\"subtitle-zh\", VTT.replace(b\"Owned\", b\"Translated\"))\n        info[\"subtitles\"] = {\"en\": [{\"ext\": \"vtt\", \"name\": \"English\", \"url\": world.gv.url(\"subtitle-en\", 0)}]}\n        info[\"automatic_captions\"] = {\"zh-Hans\": [{\"ext\": \"vtt\", \"name\": \"Chinese\",\n            \"url\": world.gv.url(\"subtitle-zh\", 0) + \"&tlang=zh-Hans\"}]}\n        first = world.run(URL)\n        media = Path(first.files(\"ok\")[0][1])\n        assert media.exists() and not list(media.parent.glob(\"*.vtt\"))\n        media_requests = len(world.gv.gets())\n        spec = world.spec(URL)\n        spec.options.youtube_subtitles = intent()\n        result = world.run(spec)\n        assert not result.errors\n>       assert media.with_name(media.stem + \".sub.manual.en.vtt\").read_bytes() == VTT\n               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\ntests\\test_v025_youtube_subtitles.py:50: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _\n..\\..\\..\\Programs\\Python\\Python312\\Lib\\pathlib.py:1019: in read_bytes\n    with self.open(mode='rb') as f:\n         ^^^^^^^^^^^^^^^^^^^^\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _\n\nself = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_qcrite4t/dl/youtube/测试频道/20240530_subtitle001_视频 subtitle001.sub.manual.en.vtt')\nmode = 'rb', buffering = -1, encoding = None, errors = None, newline = None\n\n    def open(self, mode='r', buffering=-1, encoding=None,\n             errors=None, newline=None):\n        \"\"\"\n        Open the file pointed to by this path and return a file object, as\n        the built-in open() function does.\n        \"\"\"\n        if \"b\" not in mode:\n            encoding = io.text_encoding(encoding)\n>       return io.open(self, mode, buffering, encoding, errors, newline)\n               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nE       FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\Users\\\\lvgua\\\\AppData\\\\Local\\\\Temp\\\\og\\\\pytest_qcrite4t\\\\dl\\\\youtube\\\\测试频道\\\\20240530_subtitle001_视频 subtitle001.sub.manual.en.vtt'\n\n..\\..\\..\\Programs\\Python\\Python312\\Lib\\pathlib.py:1013: FileNotFoundError"
+        }
+      },
+      "raw_files": {
+        "result.json": {
+          "sha256": "2cd5d24138fcb5311b6c1b1cdb388fbb5d43b1f69667fd4d8422bf383512923e",
+          "bytes": 586
+        },
+        "pytest.log": {
+          "sha256": "2705cd7989d8ce342f28f3ee9993df8ee3643d36439a12c67f54fe1d227382e3",
+          "bytes": 4743
+        },
+        "source-before.json": {
+          "sha256": "d7a6453b0553a528b09b71997f2ec37e5b2af3ce346129103f42bd549664b3cf",
+          "bytes": 77380
+        },
+        "source-after.json": {
+          "sha256": "017ce7abf1b042479dffb9dd35874e1b07e657f0e40f06991b7be1b336c94ce3",
+          "bytes": 77380
+        },
+        "workers\\master-52020.jsonl": {
+          "sha256": "4d68db6cc4a0b0781d6a97f18e47026b38bb1d92650ef43808f6500a8420c985",
+          "bytes": 7274
+        },
+        "workers\\master-52020.trace.log": {
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        }
+      }
+    },
+    "v025-youtube-subtitles-core-a": {
+      "head": "2cb1cf7bdf18b1469c0ad0c65d38fc6b04bb644d",
+      "source_files": 713,
+      "dependencies17_stable": true,
+      "head_source_map_stable": true,
+      "exit": 0,
+      "launcher_pid": 29240,
+      "master_pid": 51644,
+      "normal_finish_unconfigure": true,
+      "trace_empty": true,
+      "case_timeout_180_preserved": true,
+      "deadline": 600.0,
+      "seconds": 6.014999999984866,
+      "counts": {
+        "passed": 8
+      },
+      "collected_nodes": 8,
+      "module_counts": {
+        "tests/test_v025_youtube_subtitles.py": 8
+      },
+      "call_outcomes": {
+        "tests/test_v025_youtube_subtitles.py::test_serialized_explicit_subtitle_choice_survives_without_signed_urls": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_worker_can_add_two_missing_subtitles_without_downloading_existing_video_again": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_default_off_keeps_original_optional_serialization_and_captions_meaning": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_catalog_keeps_all_returned_languages_sources_and_non_vtt_but_excludes_chat": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_metadata_sdk_returns_catalog_only_and_rejects_cancel_before_any_request": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_stale_video_intent_and_playlist_are_refused_before_extraction": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_requested_language_missing_is_explicit_error_not_complete_success": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_youtube_never_reads_owned_cookie_file_even_for_subtitle_backfill": {
+          "outcome": "passed"
+        }
+      },
+      "raw_files": {
+        "result.json": {
+          "sha256": "f459a069d681fb065c668a1f75cf62027b82139b1d77fc4f6fb77aa4c3b046d4",
+          "bytes": 587
+        },
+        "pytest.log": {
+          "sha256": "841f399a9b2b97fa8bdf347cc77b04a4b1c396dc5cef08fd6d441c79f10c1257",
+          "bytes": 100
+        },
+        "source-before.json": {
+          "sha256": "e2445ab5ca89bb6baaa36398752406c642930636c86d47c6d72177f45ae48521",
+          "bytes": 77721
+        },
+        "source-after.json": {
+          "sha256": "2994362dd5f7e9232d943ba9f08a3c8e8c9c37c2cb0c26a20f2c6004c04d27ee",
+          "bytes": 77721
+        },
+        "workers\\master-51644.jsonl": {
+          "sha256": "58ad63b40da0a1e58dc1d5d6c12fded9b2effa8a586ea9f95237aa193a77e381",
+          "bytes": 11267
+        },
+        "workers\\master-51644.trace.log": {
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        }
+      }
+    },
+    "v025-youtube-subtitles-ui-a": {
+      "head": "2cb1cf7bdf18b1469c0ad0c65d38fc6b04bb644d",
+      "source_files": 713,
+      "dependencies17_stable": true,
+      "head_source_map_stable": true,
+      "exit": 0,
+      "launcher_pid": 31784,
+      "master_pid": 51232,
+      "normal_finish_unconfigure": true,
+      "trace_empty": true,
+      "case_timeout_180_preserved": true,
+      "deadline": 600.0,
+      "seconds": 1.5469999999913853,
+      "counts": {
+        "passed": 3
+      },
+      "collected_nodes": 3,
+      "module_counts": {
+        "tests/test_v025_youtube_subtitles_ui.py": 3
+      },
+      "call_outcomes": {
+        "tests/test_v025_youtube_subtitles_ui.py::test_explicit_read_shows_all_literal_languages_search_multiselect_and_none": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_owner_change_and_cancel_drop_late_background_results_without_new_choice": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_empty_error_warning_and_timeout_feedback_are_distinct": {
+          "outcome": "passed"
+        }
+      },
+      "raw_files": {
+        "result.json": {
+          "sha256": "58ca3955ade69e112705bd2cb576f43820d5f3dc1800cc892bb3eff439f409bc",
+          "bytes": 589
+        },
+        "pytest.log": {
+          "sha256": "1a4d886f38765c20bdcbdb0d8663ed3fe53db4d3dabd6614c90acf840d6d3421",
+          "bytes": 100
+        },
+        "source-before.json": {
+          "sha256": "365d1624825dd18c570381ab0e6ed4d87d099c1cc99080424b24be93adf2fe94",
+          "bytes": 77721
+        },
+        "source-after.json": {
+          "sha256": "9ced1a8938757789f82c4eb226474817d6e0ed83e3f51e3471d44b73925239bf",
+          "bytes": 77721
+        },
+        "workers\\master-51232.jsonl": {
+          "sha256": "b24df427f62d46af46f0176f61c863c6b4f02f28dcca5d02ca95e5bbf11c882a",
+          "bytes": 4361
+        },
+        "workers\\master-51232.trace.log": {
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        }
+      }
+    },
+    "v025-youtube-subtitles-fallback-red-a": {
+      "head": "3fee764549c9a6d0739e4c4244eee32e30b60a49",
+      "source_files": 713,
+      "dependencies17_stable": true,
+      "head_source_map_stable": true,
+      "exit": 1,
+      "launcher_pid": 37480,
+      "master_pid": 48784,
+      "normal_finish_unconfigure": true,
+      "trace_empty": true,
+      "case_timeout_180_preserved": true,
+      "deadline": 300.0,
+      "seconds": 3.26500000001397,
+      "counts": {
+        "failed": 2
+      },
+      "collected_nodes": 2,
+      "module_counts": {
+        "tests/test_v025_youtube_subtitles.py": 2
+      },
+      "call_outcomes": {
+        "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[manual-fr-only]": {
+          "outcome": "failed",
+          "failure": "world = <yt_local.World object at 0x000001EF1F013A10>\ntracks = [{'language': 'fr', 'source': 'manual'}]\n\n    @pytest.mark.parametrize(\"tracks\", [[{\"language\": \"fr\", \"source\": \"manual\"}], []], ids=[\"manual-fr-only\", \"explicit-none\"])\n    def test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english(world, tracks):\n        data = YT.media(\"h264\")\n        world.gv.add(\"subtitle-fragment-video\", data)\n        world.gv.add(\"unselected-auto-en\", VTT)\n        world.gv.add(\"selected-manual-fr\", VTT)\n        half = len(data) // 2\n        fragments = [{\"url\": world.gv.url(\"subtitle-fragment-video\", 18) + f\"&range=0-{half - 1}\"},\n                     {\"url\": world.gv.url(\"subtitle-fragment-video\", 18) + f\"&range={half}-{len(data) - 1}\"}]\n        fmt = {\"format_id\": \"18\", \"url\": fragments[0][\"url\"], \"ext\": \"mp4\", \"vcodec\": \"avc1.42001E\",\n               \"acodec\": \"mp4a.40.2\", \"width\": 320, \"height\": 180, \"protocol\": \"http_dash_segments\",\n               \"fragments\": fragments, \"filesize\": len(data)}\n        info = YT.video_info(VID, [fmt])\n        info[\"subtitles\"] = {\"fr\": [{\"ext\": \"vtt\", \"url\": world.gv.url(\"selected-manual-fr\", 0)}]}\n        info[\"automatic_captions\"] = {\"en\": [{\"ext\": \"vtt\", \"url\": world.gv.url(\"unselected-auto-en\", 0)}]}\n        world.fake.videos[VID] = info\n        spec = world.spec(URL)\n        spec.options.youtube_subtitles = {\"video_id\": VID, \"tracks\": tracks}\n        result = world.run(spec)\n>       assert not result.errors\nE       AssertionError: assert not [{'t': 'error', 'msg': '没有原视频文件可供字幕同目录保存；本次未保存字幕', 'kind': 'permanent', 'need_login': False, ...}]\nE        +  where [{'t': 'error', 'msg': '没有原视频文件可供字幕同目录保存；本次未保存字幕', 'kind': 'permanent', 'need_login': False, ...}] = <yt_local.Result object at 0x000001EF1DEF96D0>.errors\n\ntests\\test_v025_youtube_subtitles.py:207: AssertionError"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[explicit-none]": {
+          "outcome": "failed",
+          "failure": "world = <yt_local.World object at 0x000001EF208E0320>, tracks = []\n\n    @pytest.mark.parametrize(\"tracks\", [[{\"language\": \"fr\", \"source\": \"manual\"}], []], ids=[\"manual-fr-only\", \"explicit-none\"])\n    def test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english(world, tracks):\n        data = YT.media(\"h264\")\n        world.gv.add(\"subtitle-fragment-video\", data)\n        world.gv.add(\"unselected-auto-en\", VTT)\n        world.gv.add(\"selected-manual-fr\", VTT)\n        half = len(data) // 2\n        fragments = [{\"url\": world.gv.url(\"subtitle-fragment-video\", 18) + f\"&range=0-{half - 1}\"},\n                     {\"url\": world.gv.url(\"subtitle-fragment-video\", 18) + f\"&range={half}-{len(data) - 1}\"}]\n        fmt = {\"format_id\": \"18\", \"url\": fragments[0][\"url\"], \"ext\": \"mp4\", \"vcodec\": \"avc1.42001E\",\n               \"acodec\": \"mp4a.40.2\", \"width\": 320, \"height\": 180, \"protocol\": \"http_dash_segments\",\n               \"fragments\": fragments, \"filesize\": len(data)}\n        info = YT.video_info(VID, [fmt])\n        info[\"subtitles\"] = {\"fr\": [{\"ext\": \"vtt\", \"url\": world.gv.url(\"selected-manual-fr\", 0)}]}\n        info[\"automatic_captions\"] = {\"en\": [{\"ext\": \"vtt\", \"url\": world.gv.url(\"unselected-auto-en\", 0)}]}\n        world.fake.videos[VID] = info\n        spec = world.spec(URL)\n        spec.options.youtube_subtitles = {\"video_id\": VID, \"tracks\": tracks}\n        result = world.run(spec)\n        assert not result.errors\n>       assert world.gv.gets(\"unselected-auto-en\") == [], \"SDK fallback must not substitute default English\"\nE       AssertionError: SDK fallback must not substitute default English\nE       assert [('GET', 'uns...200, '', ...)] == []\nE         \nE         Left contains one more item: ('GET', 'unselected-auto-en', 0, 60, 200, '', ...)\nE         Use -v to get more diff\n\ntests\\test_v025_youtube_subtitles.py:208: AssertionError"
+        }
+      },
+      "raw_files": {
+        "result.json": {
+          "sha256": "944f5bc9a444f1c79f9625c1852ce23831148dd606e71fb66ffbf275c8803d37",
+          "bytes": 675
+        },
+        "pytest.log": {
+          "sha256": "965d38f149614f1c9ed96e09cf7e3e794d2d986a231a30a6419fe68c28270d0a",
+          "bytes": 4624
+        },
+        "source-before.json": {
+          "sha256": "5ec90d975d332d10107a05e18ef86925d8acfbba271a7fa787fa9b69dbf13c8d",
+          "bytes": 77721
+        },
+        "source-after.json": {
+          "sha256": "587497dedb76bc46c60bad2d7a431f3a3a3f0e1162056c0eb87abbbc09cfc014",
+          "bytes": 77721
+        },
+        "workers\\master-48784.jsonl": {
+          "sha256": "cb3d45f2cd1f5db80904d675ae55e5180cd949c1a88832955311f526915f6039",
+          "bytes": 7404
+        },
+        "workers\\master-48784.trace.log": {
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        }
+      }
+    },
+    "v025-youtube-subtitles-core-b": {
+      "head": "e289e2140357327628d149a5928e4ac470f90262",
+      "source_files": 713,
+      "dependencies17_stable": true,
+      "head_source_map_stable": true,
+      "exit": 0,
+      "launcher_pid": 21460,
+      "master_pid": 46208,
+      "normal_finish_unconfigure": true,
+      "trace_empty": true,
+      "case_timeout_180_preserved": true,
+      "deadline": 600.0,
+      "seconds": 8.46899999998277,
+      "counts": {
+        "passed": 12
+      },
+      "collected_nodes": 12,
+      "module_counts": {
+        "tests/test_v025_youtube_subtitles.py": 12
+      },
+      "call_outcomes": {
+        "tests/test_v025_youtube_subtitles.py::test_serialized_explicit_subtitle_choice_survives_without_signed_urls": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_worker_can_add_two_missing_subtitles_without_downloading_existing_video_again": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_default_off_keeps_original_optional_serialization_and_captions_meaning": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_catalog_keeps_all_returned_languages_sources_and_non_vtt_but_excludes_chat": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_metadata_sdk_returns_catalog_only_and_rejects_cancel_before_any_request": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_stale_video_intent_and_playlist_are_refused_before_extraction": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_requested_language_missing_is_explicit_error_not_complete_success": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_youtube_never_reads_owned_cookie_file_even_for_subtitle_backfill": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_actual_control_cancels_real_subtitle_transfer_and_never_requests_second_language": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_bad_vtt_body_is_not_finalized_and_requested_missing_vtt_does_not_silently_convert": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[manual-fr-only]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[explicit-none]": {
+          "outcome": "passed"
+        }
+      },
+      "raw_files": {
+        "result.json": {
+          "sha256": "3f3e21804814f8697d672f58c6c9c6645a0ac4394f57b5c7b29f39aaac078c6d",
+          "bytes": 586
+        },
+        "pytest.log": {
+          "sha256": "d8181075560aeb3214730438ab18252a37c2fe4e1d01858e78c1390a35f3746b",
+          "bytes": 101
+        },
+        "source-before.json": {
+          "sha256": "2c72948214863d0b3fef65ed936ea841bd98f746ac7ea2be5326194cdda4efc2",
+          "bytes": 77721
+        },
+        "source-after.json": {
+          "sha256": "db14b7cc02e92b25459685d4cfa61a4ccc7b396d8ef28ccdb9a852def952c28e",
+          "bytes": 77721
+        },
+        "workers\\master-46208.jsonl": {
+          "sha256": "5d1f9dc0b9c6666feca0baad8e0778568463c3b5f5777b014546be4aec0329f2",
+          "bytes": 17178
+        },
+        "workers\\master-46208.trace.log": {
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        }
+      }
+    },
+    "v025-youtube-subtitles-ui-b": {
+      "head": "e289e2140357327628d149a5928e4ac470f90262",
+      "source_files": 713,
+      "dependencies17_stable": true,
+      "head_source_map_stable": true,
+      "exit": 0,
+      "launcher_pid": 51032,
+      "master_pid": 14156,
+      "normal_finish_unconfigure": true,
+      "trace_empty": true,
+      "case_timeout_180_preserved": true,
+      "deadline": 600.0,
+      "seconds": 2.4059999999881256,
+      "counts": {
+        "passed": 4
+      },
+      "collected_nodes": 4,
+      "module_counts": {
+        "tests/test_v025_youtube_subtitles_ui.py": 4
+      },
+      "call_outcomes": {
+        "tests/test_v025_youtube_subtitles_ui.py::test_explicit_read_shows_all_literal_languages_search_multiselect_and_none": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_owner_change_and_cancel_drop_late_background_results_without_new_choice": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_empty_error_warning_and_timeout_feedback_are_distinct": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_real_main_input_admission_binds_only_its_original_video_and_serializes_choice": {
+          "outcome": "passed"
+        }
+      },
+      "raw_files": {
+        "result.json": {
+          "sha256": "d1b3cb358dea12ff6bac1d4328618731c0ab8510ebb5c0839472a732f55fb251",
+          "bytes": 589
+        },
+        "pytest.log": {
+          "sha256": "6acf210863c5e233023bfe39130b64de9e8c218d97978eba05a17e0980c18ebc",
+          "bytes": 100
+        },
+        "source-before.json": {
+          "sha256": "418577044c19d87769c0849d6d52f7ac04f2e21334b2342b0b54f20915ab53cf",
+          "bytes": 77721
+        },
+        "source-after.json": {
+          "sha256": "27601cde5a43472e0924340806cde7c335adbd0f8761c4573151cc69da3f7310",
+          "bytes": 77721
+        },
+        "workers\\master-14156.jsonl": {
+          "sha256": "7d461ace2b6041a556a56446e9669c658631f24ca2a73a5a15ec1ca8daf6165f",
+          "bytes": 5805
+        },
+        "workers\\master-14156.trace.log": {
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        }
+      }
+    },
+    "v025-youtube-subtitles-core-c": {
+      "head": "fb36e7d14a1b7f75dc43091d31b2e87337242c37",
+      "source_files": 713,
+      "dependencies17_stable": true,
+      "head_source_map_stable": true,
+      "exit": 1,
+      "launcher_pid": 65424,
+      "master_pid": 61852,
+      "normal_finish_unconfigure": true,
+      "trace_empty": true,
+      "case_timeout_180_preserved": true,
+      "deadline": 600.0,
+      "seconds": 13.25,
+      "counts": {
+        "passed": 14,
+        "failed": 1
+      },
+      "collected_nodes": 15,
+      "module_counts": {
+        "tests/test_v025_youtube_subtitles.py": 15
+      },
+      "call_outcomes": {
+        "tests/test_v025_youtube_subtitles.py::test_serialized_explicit_subtitle_choice_survives_without_signed_urls": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_worker_can_add_two_missing_subtitles_without_downloading_existing_video_again": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_default_off_keeps_original_optional_serialization_and_captions_meaning": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_catalog_keeps_all_returned_languages_sources_and_non_vtt_but_excludes_chat": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_metadata_sdk_returns_catalog_only_and_rejects_cancel_before_any_request": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_stale_video_intent_and_playlist_are_refused_before_extraction": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_requested_language_missing_is_explicit_error_not_complete_success": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_youtube_never_reads_owned_cookie_file_even_for_subtitle_backfill": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_actual_control_cancels_real_subtitle_transfer_and_never_requests_second_language": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_bad_vtt_body_is_not_finalized_and_requested_missing_vtt_does_not_silently_convert": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[manual-fr-only]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[explicit-none]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_retry_reextracts_fresh_signed_subtitle_url_and_keeps_existing_video": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_manual_and_automatic_same_language_save_distinct_content_and_skip_existing_sidecars": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_subtitle_429_stops_next_language_and_keeps_structured_rate_limit": {
+          "outcome": "failed",
+          "failure": "world = <yt_local.World object at 0x00000190FDA59190>\n\n    def test_subtitle_429_stops_next_language_and_keeps_structured_rate_limit(world):\n        info = world.video(VID)\n        world.gv.add(\"limited-subtitle\", VTT)\n        world.gv.add(\"must-not-request\", VTT)\n        world.gv.deny(\"limited-subtitle\", status=429, times=5)\n        info[\"subtitles\"] = {\"en\": [{\"ext\": \"vtt\", \"url\": world.gv.url(\"limited-subtitle\", 0)}]}\n        info[\"automatic_captions\"] = {\"zh-Hans\": [{\"ext\": \"vtt\", \"url\": world.gv.url(\"must-not-request\", 0) + \"&tlang=zh-Hans\"}]}\n        spec = world.spec(URL)\n        spec.options.youtube_subtitles = intent()\n        result = world.run(spec)\n>       assert result.errors[-1][\"kind\"] == \"rate_limited\" and result.done[\"incomplete\"]\nE       AssertionError: assert ('transient' == 'rate_limited'\nE         \nE         - rate_limited\nE         + transient)\n\ntests\\test_v025_youtube_subtitles.py:264: AssertionError"
+        }
+      },
+      "raw_files": {
+        "result.json": {
+          "sha256": "eee4b05c08410f41c7bb17c463fedd4920afa573fde98d0f95f19d4fb8ff41f6",
+          "bytes": 575
+        },
+        "pytest.log": {
+          "sha256": "d70e97f941e33ae1adaf312bd7dd9cd8c68ea19151ed6545466d3b01bac6ebc1",
+          "bytes": 1429
+        },
+        "source-before.json": {
+          "sha256": "3345d78fedce413b08c46bb32db1a51d1bae09404c7fa23c8aa283a338e54530",
+          "bytes": 77721
+        },
+        "source-after.json": {
+          "sha256": "4e5501bb6fdd42de882b748d4a697ab3ab7b22dbcb728643f5e9594f3ee6a587",
+          "bytes": 77721
+        },
+        "workers\\master-61852.jsonl": {
+          "sha256": "677fc0bda6b8ce287f7e3fe21ed2e79ba95a5d2ae3980d8c8a675c21f53c5120",
+          "bytes": 22322
+        },
+        "workers\\master-61852.trace.log": {
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        }
+      }
+    },
+    "v025-youtube-subtitles-core-d": {
+      "head": "2b4f7f73593829f0077d4161afa885ad0a5b0c86",
+      "source_files": 713,
+      "dependencies17_stable": true,
+      "head_source_map_stable": true,
+      "exit": 0,
+      "launcher_pid": 43788,
+      "master_pid": 43760,
+      "normal_finish_unconfigure": true,
+      "trace_empty": true,
+      "case_timeout_180_preserved": true,
+      "deadline": 600.0,
+      "seconds": 13.15600000001723,
+      "counts": {
+        "passed": 15
+      },
+      "collected_nodes": 15,
+      "module_counts": {
+        "tests/test_v025_youtube_subtitles.py": 15
+      },
+      "call_outcomes": {
+        "tests/test_v025_youtube_subtitles.py::test_serialized_explicit_subtitle_choice_survives_without_signed_urls": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_worker_can_add_two_missing_subtitles_without_downloading_existing_video_again": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_default_off_keeps_original_optional_serialization_and_captions_meaning": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_catalog_keeps_all_returned_languages_sources_and_non_vtt_but_excludes_chat": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_metadata_sdk_returns_catalog_only_and_rejects_cancel_before_any_request": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_stale_video_intent_and_playlist_are_refused_before_extraction": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_requested_language_missing_is_explicit_error_not_complete_success": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_youtube_never_reads_owned_cookie_file_even_for_subtitle_backfill": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_actual_control_cancels_real_subtitle_transfer_and_never_requests_second_language": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_bad_vtt_body_is_not_finalized_and_requested_missing_vtt_does_not_silently_convert": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[manual-fr-only]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[explicit-none]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_retry_reextracts_fresh_signed_subtitle_url_and_keeps_existing_video": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_manual_and_automatic_same_language_save_distinct_content_and_skip_existing_sidecars": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_subtitle_429_stops_next_language_and_keeps_structured_rate_limit": {
+          "outcome": "passed"
+        }
+      },
+      "raw_files": {
+        "result.json": {
+          "sha256": "898c01204a52193a261036a463c222c2fd0d36863788d92e994e66c994ffd67b",
+          "bytes": 587
+        },
+        "pytest.log": {
+          "sha256": "d8ec01390786bfda05cf32a23a609e3c3109d079efeda7c138e2721da104cac8",
+          "bytes": 102
+        },
+        "source-before.json": {
+          "sha256": "e3c60ea25ce9557b39829b3912899e9d0f9ad7fdda17bf3719b8278fa1a32bea",
+          "bytes": 77721
+        },
+        "source-after.json": {
+          "sha256": "aef6dd392a2ff71fbab80482a1894c64ed58bf6e807dd3ea26fc547f689f8b23",
+          "bytes": 77721
+        },
+        "workers\\master-43760.jsonl": {
+          "sha256": "666f3da0067f2bb77695e97f87c7a61ead922d190126bcb58abaeef08ccaf1b6",
+          "bytes": 21322
+        },
+        "workers\\master-43760.trace.log": {
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        }
+      }
+    },
+    "v025-youtube-subtitles-targeted-final-a": {
+      "head": "de32be62046dc7bd42b2114ae2d9db381b7372a3",
+      "source_files": 713,
+      "dependencies17_stable": true,
+      "head_source_map_stable": true,
+      "exit": 0,
+      "launcher_pid": 34080,
+      "master_pid": 21892,
+      "normal_finish_unconfigure": true,
+      "trace_empty": true,
+      "case_timeout_180_preserved": true,
+      "deadline": 900.0,
+      "seconds": 199.15599999998813,
+      "counts": {
+        "passed": 254
+      },
+      "collected_nodes": 254,
+      "module_counts": {
+        "tests/test_v025_youtube_subtitles.py": 16,
+        "tests/test_v025_youtube_subtitles_ui.py": 4,
+        "tests/test_youtube_engine.py": 47,
+        "tests/test_youtube_listing.py": 22,
+        "tests/test_youtube_errors.py": 64,
+        "tests/test_youtube_change.py": 20,
+        "tests/test_youtube_pace.py": 19,
+        "tests/test_v014_review_youtube.py": 42,
+        "tests/test_gui_v014_settings.py": 7,
+        "tests/test_v019_input_experience.py": 13
+      },
+      "call_outcomes": {
+        "tests/test_v025_youtube_subtitles.py::test_serialized_explicit_subtitle_choice_survives_without_signed_urls": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_worker_can_add_two_missing_subtitles_without_downloading_existing_video_again": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_default_off_keeps_original_optional_serialization_and_captions_meaning": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_catalog_keeps_all_returned_languages_sources_and_non_vtt_but_excludes_chat": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_metadata_sdk_returns_catalog_only_and_rejects_cancel_before_any_request": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_stale_video_intent_and_playlist_are_refused_before_extraction": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_requested_language_missing_is_explicit_error_not_complete_success": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_youtube_never_reads_owned_cookie_file_even_for_subtitle_backfill": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_actual_control_cancels_real_subtitle_transfer_and_never_requests_second_language": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_bad_vtt_body_is_not_finalized_and_requested_missing_vtt_does_not_silently_convert": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[manual-fr-only]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[explicit-none]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_retry_reextracts_fresh_signed_subtitle_url_and_keeps_existing_video": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_manual_and_automatic_same_language_save_distinct_content_and_skip_existing_sidecars": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_subtitle_429_stops_next_language_and_keeps_structured_rate_limit": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_youtube_does_not_extract_browser_cookies_from_original_task": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_explicit_read_shows_all_literal_languages_search_multiselect_and_none": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_owner_change_and_cancel_drop_late_background_results_without_new_choice": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_empty_error_warning_and_timeout_feedback_are_distinct": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_real_main_input_admission_binds_only_its_original_video_and_serializes_choice": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_video_end_to_end": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[_00uvwxyzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q-1uvwxyzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q0_uvwxyzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q03-vwxyzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q04u_wxyzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q05uv-xyzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q06uvw_yzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q07uvwx-zAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q08uvwxy_AB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q09uvwxyz-B]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q10uvwxyzA_]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_channel_folder_follows_its_uc_id": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_retitled_video_is_not_fetched_again": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_images_only_saves_the_thumbnail_named_like_the_video": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_compat_and_best_formats_muxed_into_mp4[compat-codecs0-heights0-audio0-want0-streams0]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_compat_and_best_formats_muxed_into_mp4[compat-codecs1-heights1-audio1-want1-streams1]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_compat_and_best_formats_muxed_into_mp4[compat-codecs2-heights2-audio2-want2-streams2]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_compat_and_best_formats_muxed_into_mp4[compat-codecs3-heights3-audio3-want3-streams3]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_compat_and_best_formats_muxed_into_mp4[compat-codecs4-heights4-audio4-want4-streams4]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_compat_and_best_formats_muxed_into_mp4[best-codecs5-heights5-audio5-want5-streams5]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_highest_resolution_wins_and_h264_only_at_the_same_height": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_shorts_and_the_quality_cap": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_size_cap_skips_before_any_stream_request": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_dry_run_writes_nothing": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_dry_run_decides_the_size_cap_like_a_real_run": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_pre_roll_wait_is_honoured": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_watch_link_with_a_list_downloads_that_video_only": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_links_of_no_video_channel_or_playlist_are_refused[https://www.youtube.com/watch?x=1]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_links_of_no_video_channel_or_playlist_are_refused[https://www.youtube.com/premium]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_links_of_no_video_channel_or_playlist_are_refused[https://www.youtube.com/shorts]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_links_of_no_video_channel_or_playlist_are_refused[https://www.youtube.com/playlist?list=%%%]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_links_of_no_video_channel_or_playlist_are_refused[https://youtu.be/]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_deno_environment_is_set_for_the_run_only": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_runner_params": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_rules_on_real_format_lists[jNQXAC9IVRw]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_rules_on_real_format_lists[mN0zPOpADL4]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_recorded_channel_listing_shape": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_refresh_callable_resolves_the_video_once": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_fetch_gets_the_refresh_callable": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_403_halfway_resolves_once_and_resumes_from_the_part": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_streams_that_are_no_plain_file_go_to_yt_dlps_own_download": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_failed_chunked_stream_keeps_its_progress_for_the_next_run": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_images_only_takes_the_best_thumbnail_of_an_unprocessed_result": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_stream_and_merge_temps_are_no_saved_video": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_failed_direct_download_falls_back_once": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_events_carry_no_need_login_ever": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_channel_lists_its_three_tabs_each_with_its_own_limit": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_no_new_videos_costs_one_page_per_tab_and_no_extraction": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_tab_link_lists_that_tab_only": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_channel_without_that_tab": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_429_on_page_k_cuts_and_cools_youtube_down_for_an_hour": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_429_before_anything_was_saved_fails_rate_limited": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_page_without_continuation_data_is_a_cut_and_the_next_run_resumes": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_another_tab_still_lists_when_one_is_cut": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_paging_loop_is_a_cut_once_and_the_end_when_it_repeats": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_loop_somewhere_else_is_a_cut_again": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_live_and_upcoming_wait_for_a_later_update_members_only_is_recorded": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_retitled_and_deleted_videos_are_known_by_their_id": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_date_range_skips_what_is_surely_outside_without_a_request": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_coarse_dates_rule": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_playlist_lives_in_its_owners_folder_by_its_list_id": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_playlist_update_reaches_videos_added_at_its_end": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_images_only_in_a_date_range_goes_by_the_videos_own_date": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_an_album_link_keeps_its_own_id": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_failed_video_goes_into_the_marker_as_its_token": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_the_wait_between_the_videos_of_a_listing[safe-0-10.0-20.0]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_the_wait_between_the_videos_of_a_listing[fast-0-3.0-3.0]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_the_wait_between_the_videos_of_a_listing[fast-25.0-25.0-25.0]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[bot]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[try-later]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[429]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[ip-blocked]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[captcha]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[members]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[members-level]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[age]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[private]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[premium]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[paid]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[drm]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[upcoming]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[premiere]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[removed]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[terminated]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[unavailable]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_geo_text_and_the_change_texts": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[bot]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[try-later]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[429]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[ip-blocked]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[captcha]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[members]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[members-level]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[age]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[private]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[premium]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[paid]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[drm]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[upcoming]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[premiere]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[removed]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[terminated]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[unavailable]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[geo]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_live_video_pasted_now_waits_for_its_end": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_live_stream_that_just_ended_waits_for_its_replay": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_leftover_need_login_is_permanent": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[bot]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[try-later]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[429]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[ip-blocked]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[captcha]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[members]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[members-level]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[age]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[private]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[premium]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[paid]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[drm]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[upcoming]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[premiere]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[removed]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[terminated]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[unavailable]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[geo]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_refused_stream_fails_its_video_only": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_rate_limit_while_resolving_a_refused_link_again_stops_the_listing": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_cut_listing_cools_youtube_down_for_an_hour": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_hit_by_the_bot_check_cools_down_too": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_what_the_scheduler_says_after_a_rate_limit_is_what_happens[single]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_what_the_scheduler_says_after_a_rate_limit_is_what_happens[listing]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_only_youtube_has_a_shortest_cooldown": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[n]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[sig]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[no-format]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[images]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[player]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[initial]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[visionos]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_two_in_a_row_stop_the_listing_nothing_is_saved_or_recorded": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_one_odd_video_fails_by_itself": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_change_with_no_video_left_to_try_ends_the_task": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_known_videos_are_held_back_so_an_update_ends_failed": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_change_on_top_of_known_videos_reports_nothing_else": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_change_seen_while_resolving_a_refused_link_again_saves_nothing": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_images_only_saves_the_covers_when_the_formats_look_changed[n]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_images_only_saves_the_covers_when_the_formats_look_changed[visionos]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_the_error_class_is_one_for_every_video": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_visionos_only_with_refused_player_requests_is_a_block": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_visionos_only_rule": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_three_changed_tasks_within_ten_minutes_update_the_kernel": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_the_probe_link_and_the_dry_run_probe": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_batch_of_updates_keeps_the_pace_across_its_tasks[safe-10.0-20.0]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_batch_of_updates_keeps_the_pace_across_its_tasks[fast-3.0-3.0]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_pasted_video_starts_at_once_and_the_next_update_waits_for_it": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_two_youtube_tasks_at_once_take_turns": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_video_another_task_extracted_during_the_wait_pushes_it_on": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_run_that_extracts_nothing_never_waits": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[junk]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[list]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[string]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[nan]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[missing]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[future]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[empty]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[huge]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[deep]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_recent_record_delays_a_runs_first_video_by_what_is_left": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_record_another_worker_holds_open_is_tried_again[1]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_record_another_worker_holds_open_is_tried_again[3]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_pasted_video_never_waits_and_is_recorded": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_long_album_folder_keeps_date_id_and_title": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_maximum_names_keep_the_longest_temp_path_within_259_characters": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_names_that_were_never_cut_stay_byte_identical": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_folder_too_long_for_any_title_ends_the_task": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_wrong_name_is_never_saved_nor_counted_as_there": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_playlist_in_a_long_folder_saves_every_video_and_the_next_run_extracts_none": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_streams_refused_for_every_video_stop_the_listing_like_a_rate_limit": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_refused_streams_after_saved_videos_keep_them_and_the_depth": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_pasted_video_whose_streams_are_refused_fails_with_the_text": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_one_video_with_refused_streams_fails_alone": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_videos_over_the_size_cap_are_not_extracted_again": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_another_quality_cap_asks_a_capped_video_again": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_videos_blocked_in_this_region_are_not_extracted_on_every_update": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_pasted_video_over_the_cap_or_blocked_is_not_recorded": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_members_only_record_is_asked_again_after_7_days_then_every_30": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_age_premium_drm_and_gone_stay_permanent": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_shorts_cut_after_the_complete_videos_tab_is_progress": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_cut_in_the_first_tab_keeps_its_own_depth": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_shorts_run_keeps_the_gap_a_videos_cut_left": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_another_tabs_gap_does_not_force_every_subscription_update[shorts]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_another_tabs_gap_does_not_force_every_subscription_update[streams]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_global_or_this_tabs_gaps_still_force_a_full_scan[\\u4e0a\\u6b21\\u8fd0\\u884c\\u88ab\\u4e2d\\u65ad\\uff08\\u53d6\\u6d88 / \\u6682\\u505c / \\u4e0b\\u8f7d\\u8fdb\\u7a0b\\u65e0\\u54cd\\u5e94 / \\u9000\\u51fa\\u7a0b\\u5e8f\\uff09--failed0]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_global_or_this_tabs_gaps_still_force_a_full_scan[\\u4e0a\\u6b21\\u8fd0\\u884c\\u56e0\\u672c\\u673a\\u95ee\\u9898\\u4e2d\\u65ad\\uff08\\u78c1\\u76d8\\u7a7a\\u95f4\\u4e0d\\u8db3 / \\u4e0b\\u8f7d\\u76ee\\u5f55\\u4e0d\\u53ef\\u7528 / \\u7f51\\u7edc\\u4e0d\\u53ef\\u7528\\uff09--failed1]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_global_or_this_tabs_gaps_still_force_a_full_scan[\\u300c\\u5141\\u8bb8\\u91cd\\u65b0\\u4e0b\\u8f7d\\u300d\\u4e86\\u4e4b\\u524d\\u5220\\u9664\\u7684\\u4f5c\\u54c1-allowed-failed2]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_global_or_this_tabs_gaps_still_force_a_full_scan[YouTube \\u5217\\u8868\\u83b7\\u53d6\\u4e2d\\u65ad\\uff08\\u89c6\\u9891 \\u7ea6\\u7b2c 8 \\u4e2a\\uff1a\\u4e2d\\u65ad\\uff09--failed3]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_global_or_this_tabs_gaps_still_force_a_full_scan[YouTube \\u5217\\u8868\\u83b7\\u53d6\\u4e2d\\u65ad\\uff08Shorts \\u7ea6\\u7b2c 8 \\u4e2a\\uff1a\\u4e2d\\u65ad\\uff09\\uff1b\\u672a\\u77e5\\u7f3a\\u53e3--failed4]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_global_or_this_tabs_gaps_still_force_a_full_scan[YouTube \\u5217\\u8868\\u83b7\\u53d6\\u4e2d\\u65ad\\uff08Shorts \\u7ea6\\u7b2c 8 \\u4e2a\\uff1a\\u4e2d\\u65ad\\uff09--failed5]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_new_global_marker_during_an_unrelated_tab_scan_is_not_overwritten[allowed]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_new_global_marker_during_an_unrelated_tab_scan_is_not_overwritten[local]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_an_unrelated_tab_does_not_cover_the_other_tabs_limited_range": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_cut_of_the_other_tab_keeps_both_notes_and_counts_no_round": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_two_channels_of_the_same_name_get_folders_of_their_own": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_finished_stream_stays_when_its_sibling_fails_and_is_not_fetched_again": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_failed_mux_is_tried_once_more": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_streams_before_their_merge_are_temp_files": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_real_title_ending_in_a_format_number_is_known_on_the_next_update": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_fallback_streams_stay_hidden_until_the_completed_video_moves_home[False]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_fallback_streams_stay_hidden_until_the_completed_video_moves_home[True]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_the_fallback_temp_directory_fits_inside_the_native_stream_path_budget": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_the_wait_between_videos_is_an_info_line": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_wait_under_half_a_second_is_not_said": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_youtube_probe_that_was_rate_limited_cools_youtube_down": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_tabs_only_grow_at_the_end": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_the_pages_show_the_defaults": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_every_value_is_saved_and_read_back": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_bad_values_load_as_defaults_and_the_pages_show_them": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_the_platform_tables_fit_the_default_size": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_the_solver_line": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_the_real_solver_status_starts_no_process": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_analysis_details_use_supplied_rows_and_emit_scoped_actions": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_unknown_bulk_quantity_is_not_zero_downloadable_or_physical_line_count": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_hidden_direction_characters_are_marked_in_view_but_copy_preserves_original": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_mode_switch_keeps_summary_and_destructive_actions_with_their_receipt": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_partial_file_receipt_keeps_url_and_record_units_separate": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_details_bound_rows_and_keyboard_buttons_remain_in_scroll_area": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_real_missing_settings_offer_help_and_saved_dismissal_survives_restart": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_existing_configuration_is_not_a_new_installation": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_damaged_or_backup_configuration_is_never_first_use[False]": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_damaged_or_backup_configuration_is_never_first_use[True]": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_restored_work_and_readonly_settings_suppress_help_without_changing_guard": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_returning_user_can_keep_manual_help_open_when_a_late_summary_arrives": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_real_mainwindow_dismissal_and_receipt_undo_preserve_the_original_task": {
+          "outcome": "passed"
+        }
+      },
+      "raw_files": {
+        "result.json": {
+          "sha256": "9d2864fc50c3f205623772dda5a1e696aa86bdc6192049516aaf5b4d5a06288d",
+          "bytes": 947
+        },
+        "pytest.log": {
+          "sha256": "3c99fb6757f6db6a35ba9faed0424c2f66bbdf3e6639aba45bcc45113b6b8904",
+          "bytes": 357
+        },
+        "source-before.json": {
+          "sha256": "5229a626de648da535742ba57c2065f86f90970b16f0bf50459cda1aa8d13256",
+          "bytes": 77721
+        },
+        "source-after.json": {
+          "sha256": "a5cabf184b97703cb16a014c98675d63ee6619785ec98b442862b5e837ae744d",
+          "bytes": 77721
+        },
+        "workers\\master-21892.jsonl": {
+          "sha256": "c7d09c04c821df637928af0feaf652ed52521f4179e812bba0e21565f17311a1",
+          "bytes": 309039
+        },
+        "workers\\master-21892.trace.log": {
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        }
+      }
+    },
+    "v025-youtube-subtitles-header-summary-red-a": {
+      "head": "71f9d687172f82b6efc52c051e6299ad294d3b80",
+      "source_files": 713,
+      "dependencies17_stable": true,
+      "head_source_map_stable": true,
+      "exit": 1,
+      "launcher_pid": 34760,
+      "master_pid": 61268,
+      "normal_finish_unconfigure": true,
+      "trace_empty": true,
+      "case_timeout_180_preserved": true,
+      "deadline": 300.0,
+      "seconds": 4.592999999993481,
+      "counts": {
+        "failed": 3
+      },
+      "collected_nodes": 3,
+      "module_counts": {
+        "tests/test_v025_youtube_subtitles.py": 2,
+        "tests/test_v025_youtube_subtitles_ui.py": 1
+      },
+      "call_outcomes": {
+        "tests/test_v025_youtube_subtitles.py::test_invalid_vtt_header_cannot_be_reported_as_complete_subtitles[invalid-header-token]": {
+          "outcome": "failed",
+          "failure": "world = <yt_local.World object at 0x000001DF19045250>\nbody = b'WEBVTTgarbage\\nnot a real header'\n\n    @pytest.mark.parametrize(\"body\", [b\"WEBVTTgarbage\\nnot a real header\", b\"\\xefWEBVTT\\npartial BOM\"],\n                             ids=[\"invalid-header-token\", \"partial-utf8-bom\"])\n    def test_invalid_vtt_header_cannot_be_reported_as_complete_subtitles(world, body):\n        info = world.video(VID)\n        world.gv.add(\"invalid-vtt-header\", body)\n        info[\"subtitles\"] = {\"en\": [{\"ext\": \"vtt\", \"url\": world.gv.url(\"invalid-vtt-header\", 0)}]}\n        spec = world.spec(URL)\n        spec.options.youtube_subtitles = {\"video_id\": VID, \"tracks\": [{\"language\": \"en\", \"source\": \"manual\"}]}\n        result = world.run(spec)\n>       assert result.errors and result.done[\"incomplete\"]\nE       assert ([])\nE        +  where [] = <yt_local.Result object at 0x000001DF150EC230>.errors\n\ntests\\test_v025_youtube_subtitles.py:300: AssertionError"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_invalid_vtt_header_cannot_be_reported_as_complete_subtitles[partial-utf8-bom]": {
+          "outcome": "failed",
+          "failure": "world = <yt_local.World object at 0x000001DF1B578A70>\nbody = b'\\xefWEBVTT\\npartial BOM'\n\n    @pytest.mark.parametrize(\"body\", [b\"WEBVTTgarbage\\nnot a real header\", b\"\\xefWEBVTT\\npartial BOM\"],\n                             ids=[\"invalid-header-token\", \"partial-utf8-bom\"])\n    def test_invalid_vtt_header_cannot_be_reported_as_complete_subtitles(world, body):\n        info = world.video(VID)\n        world.gv.add(\"invalid-vtt-header\", body)\n        info[\"subtitles\"] = {\"en\": [{\"ext\": \"vtt\", \"url\": world.gv.url(\"invalid-vtt-header\", 0)}]}\n        spec = world.spec(URL)\n        spec.options.youtube_subtitles = {\"video_id\": VID, \"tracks\": [{\"language\": \"en\", \"source\": \"manual\"}]}\n        result = world.run(spec)\n>       assert result.errors and result.done[\"incomplete\"]\nE       assert ([])\nE        +  where [] = <yt_local.Result object at 0x000001DF1B222DE0>.errors\n\ntests\\test_v025_youtube_subtitles.py:300: AssertionError"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_real_main_input_admission_binds_only_its_original_video_and_serializes_choice": {
+          "outcome": "failed",
+          "failure": "monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001DF1BBB3620>\nfresh_appdata = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_3kn6lr1_/appdata/OmniGrab')\nog_tmp = WindowsPath('C:/Users/lvgua/AppData/Local/Temp/og/pytest_3kn6lr1_')\n\n    def test_real_main_input_admission_binds_only_its_original_video_and_serializes_choice(monkeypatch, fresh_appdata, og_tmp):\n        from omnigrab.core.settings import Settings\n        from omnigrab.gui.main_window import MainWindow\n        settings = Settings.load()\n        settings.out_dir = str(og_tmp / \"downloads\")\n        settings.check_updates = settings.auto_update_kernel = settings.health_probe = settings.autostart = False\n        settings.restore_tasks = settings.watch_clipboard = False\n        window = MainWindow(settings)\n        window.sched.set_paused(True)\n        try:\n            assert pump(lambda: window._bulk_initial_summary_received)\n            window.input.setPlainText(URL)\n            choice = {\"video_id\": VID, \"tracks\": [{\"language\": \"en\", \"source\": \"manual\"}]}\n            window._youtube_subtitle_choice = choice\n            window._input_options_changed()\n>           assert \"字幕 1 项\" in window._options_summary()\nE           AssertionError: assert '字幕 1 项' in '图片 + 视频 · 只补新内容 · 不限日期'\nE            +  where '图片 + 视频 · 只补新内容 · 不限日期' = _options_summary()\nE            +    where _options_summary = <omnigrab.gui.main_window.MainWindow(0x1df1a0e2300) at 0x000001DF1D3AB080>._options_summary\n\ntests\\test_v025_youtube_subtitles_ui.py:162: AssertionError"
+        }
+      },
+      "raw_files": {
+        "result.json": {
+          "sha256": "828ae2156493222c13cdc7ac6ada917f56530f92667f39cfa3a9f04ad29dd487",
+          "bytes": 798
+        },
+        "pytest.log": {
+          "sha256": "548e7786d8228125b626e100047e403cd746704e0d9ba5a3579c1ea5489ba9cd",
+          "bytes": 4466
+        },
+        "source-before.json": {
+          "sha256": "f00bff22c2494797b8e73794cf3fe1056f5e556b864ed4805554f27f6aaf4e10",
+          "bytes": 77721
+        },
+        "source-after.json": {
+          "sha256": "b7b205d600be7b95111600b0aafd690274fe8a676147274228f44aa269d521a0",
+          "bytes": 77721
+        },
+        "workers\\master-61268.jsonl": {
+          "sha256": "05cde89761c85a426074c08c0c618cb30d6d4d43d1fb70bb749ef8ebf52195b7",
+          "bytes": 8288
+        },
+        "workers\\master-61268.trace.log": {
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        }
+      }
+    },
+    "v025-youtube-subtitles-targeted-final-b": {
+      "head": "a53751ce01fc1fdd3d68424943faab7214c62c64",
+      "source_files": 713,
+      "dependencies17_stable": true,
+      "head_source_map_stable": true,
+      "exit": 0,
+      "launcher_pid": 49172,
+      "master_pid": 64876,
+      "normal_finish_unconfigure": true,
+      "trace_empty": true,
+      "case_timeout_180_preserved": true,
+      "deadline": 900.0,
+      "seconds": 199.82800000000861,
+      "counts": {
+        "passed": 258
+      },
+      "collected_nodes": 258,
+      "module_counts": {
+        "tests/test_v025_youtube_subtitles.py": 20,
+        "tests/test_v025_youtube_subtitles_ui.py": 4,
+        "tests/test_youtube_engine.py": 47,
+        "tests/test_youtube_listing.py": 22,
+        "tests/test_youtube_errors.py": 64,
+        "tests/test_youtube_change.py": 20,
+        "tests/test_youtube_pace.py": 19,
+        "tests/test_v014_review_youtube.py": 42,
+        "tests/test_gui_v014_settings.py": 7,
+        "tests/test_v019_input_experience.py": 13
+      },
+      "call_outcomes": {
+        "tests/test_v025_youtube_subtitles.py::test_serialized_explicit_subtitle_choice_survives_without_signed_urls": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_worker_can_add_two_missing_subtitles_without_downloading_existing_video_again": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_default_off_keeps_original_optional_serialization_and_captions_meaning": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_catalog_keeps_all_returned_languages_sources_and_non_vtt_but_excludes_chat": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_metadata_sdk_returns_catalog_only_and_rejects_cancel_before_any_request": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_stale_video_intent_and_playlist_are_refused_before_extraction": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_requested_language_missing_is_explicit_error_not_complete_success": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_youtube_never_reads_owned_cookie_file_even_for_subtitle_backfill": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_actual_control_cancels_real_subtitle_transfer_and_never_requests_second_language": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_bad_vtt_body_is_not_finalized_and_requested_missing_vtt_does_not_silently_convert": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[manual-fr-only]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_real_sdk_fragment_fallback_never_downloads_unselected_default_auto_english[explicit-none]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_retry_reextracts_fresh_signed_subtitle_url_and_keeps_existing_video": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_manual_and_automatic_same_language_save_distinct_content_and_skip_existing_sidecars": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_subtitle_429_stops_next_language_and_keeps_structured_rate_limit": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_youtube_does_not_extract_browser_cookies_from_original_task": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_invalid_vtt_header_cannot_be_reported_as_complete_subtitles[invalid-header-token]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_invalid_vtt_header_cannot_be_reported_as_complete_subtitles[partial-utf8-bom]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_valid_vtt_header_variants_preserve_original_bytes[complete-utf8-bom-crlf]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles.py::test_valid_vtt_header_variants_preserve_original_bytes[valid-header-title]": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_explicit_read_shows_all_literal_languages_search_multiselect_and_none": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_owner_change_and_cancel_drop_late_background_results_without_new_choice": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_empty_error_warning_and_timeout_feedback_are_distinct": {
+          "outcome": "passed"
+        },
+        "tests/test_v025_youtube_subtitles_ui.py::test_real_main_input_admission_binds_only_its_original_video_and_serializes_choice": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_video_end_to_end": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[_00uvwxyzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q-1uvwxyzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q0_uvwxyzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q03-vwxyzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q04u_wxyzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q05uv-xyzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q06uvw_yzAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q07uvwx-zAB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q08uvwxy_AB]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q09uvwxyz-B]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_ids_with_underscores_and_dashes_anywhere_stay_one_work[q10uvwxyzA_]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_channel_folder_follows_its_uc_id": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_retitled_video_is_not_fetched_again": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_images_only_saves_the_thumbnail_named_like_the_video": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_compat_and_best_formats_muxed_into_mp4[compat-codecs0-heights0-audio0-want0-streams0]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_compat_and_best_formats_muxed_into_mp4[compat-codecs1-heights1-audio1-want1-streams1]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_compat_and_best_formats_muxed_into_mp4[compat-codecs2-heights2-audio2-want2-streams2]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_compat_and_best_formats_muxed_into_mp4[compat-codecs3-heights3-audio3-want3-streams3]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_compat_and_best_formats_muxed_into_mp4[compat-codecs4-heights4-audio4-want4-streams4]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_compat_and_best_formats_muxed_into_mp4[best-codecs5-heights5-audio5-want5-streams5]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_highest_resolution_wins_and_h264_only_at_the_same_height": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_shorts_and_the_quality_cap": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_size_cap_skips_before_any_stream_request": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_dry_run_writes_nothing": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_dry_run_decides_the_size_cap_like_a_real_run": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_pre_roll_wait_is_honoured": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_watch_link_with_a_list_downloads_that_video_only": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_links_of_no_video_channel_or_playlist_are_refused[https://www.youtube.com/watch?x=1]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_links_of_no_video_channel_or_playlist_are_refused[https://www.youtube.com/premium]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_links_of_no_video_channel_or_playlist_are_refused[https://www.youtube.com/shorts]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_links_of_no_video_channel_or_playlist_are_refused[https://www.youtube.com/playlist?list=%%%]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_links_of_no_video_channel_or_playlist_are_refused[https://youtu.be/]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_deno_environment_is_set_for_the_run_only": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_runner_params": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_rules_on_real_format_lists[jNQXAC9IVRw]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_rules_on_real_format_lists[mN0zPOpADL4]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_recorded_channel_listing_shape": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_the_refresh_callable_resolves_the_video_once": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_fetch_gets_the_refresh_callable": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_403_halfway_resolves_once_and_resumes_from_the_part": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_streams_that_are_no_plain_file_go_to_yt_dlps_own_download": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_failed_chunked_stream_keeps_its_progress_for_the_next_run": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_images_only_takes_the_best_thumbnail_of_an_unprocessed_result": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_stream_and_merge_temps_are_no_saved_video": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_a_failed_direct_download_falls_back_once": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_engine.py::test_events_carry_no_need_login_ever": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_channel_lists_its_three_tabs_each_with_its_own_limit": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_no_new_videos_costs_one_page_per_tab_and_no_extraction": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_tab_link_lists_that_tab_only": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_channel_without_that_tab": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_429_on_page_k_cuts_and_cools_youtube_down_for_an_hour": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_429_before_anything_was_saved_fails_rate_limited": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_page_without_continuation_data_is_a_cut_and_the_next_run_resumes": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_another_tab_still_lists_when_one_is_cut": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_paging_loop_is_a_cut_once_and_the_end_when_it_repeats": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_loop_somewhere_else_is_a_cut_again": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_live_and_upcoming_wait_for_a_later_update_members_only_is_recorded": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_retitled_and_deleted_videos_are_known_by_their_id": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_date_range_skips_what_is_surely_outside_without_a_request": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_coarse_dates_rule": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_playlist_lives_in_its_owners_folder_by_its_list_id": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_playlist_update_reaches_videos_added_at_its_end": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_images_only_in_a_date_range_goes_by_the_videos_own_date": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_an_album_link_keeps_its_own_id": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_a_failed_video_goes_into_the_marker_as_its_token": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_the_wait_between_the_videos_of_a_listing[safe-0-10.0-20.0]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_the_wait_between_the_videos_of_a_listing[fast-0-3.0-3.0]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_listing.py::test_the_wait_between_the_videos_of_a_listing[fast-25.0-25.0-25.0]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[bot]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[try-later]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[429]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[ip-blocked]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[captcha]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[members]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[members-level]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[age]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[private]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[premium]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[paid]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[drm]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[upcoming]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[premiere]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[removed]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[terminated]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_table[unavailable]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_the_geo_text_and_the_change_texts": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[bot]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[try-later]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[429]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[ip-blocked]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[captcha]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[members]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[members-level]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[age]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[private]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[premium]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[paid]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[drm]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[upcoming]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[premiere]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[removed]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[terminated]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[unavailable]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_ends_without_need_login[geo]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_live_video_pasted_now_waits_for_its_end": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_live_stream_that_just_ended_waits_for_its_replay": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_leftover_need_login_is_permanent": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[bot]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[try-later]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[429]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[ip-blocked]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[captcha]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[members]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[members-level]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[age]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[private]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[premium]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[paid]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[drm]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[upcoming]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[premiere]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[removed]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[terminated]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[unavailable]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_in_a_listing[geo]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_refused_stream_fails_its_video_only": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_rate_limit_while_resolving_a_refused_link_again_stops_the_listing": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_cut_listing_cools_youtube_down_for_an_hour": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_a_pasted_video_hit_by_the_bot_check_cools_down_too": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_what_the_scheduler_says_after_a_rate_limit_is_what_happens[single]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_what_the_scheduler_says_after_a_rate_limit_is_what_happens[listing]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_errors.py::test_only_youtube_has_a_shortest_cooldown": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[n]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[sig]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[no-format]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[images]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[player]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[initial]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_pasted_video_that_looks_changed_ends_with_the_fixed_error[visionos]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_two_in_a_row_stop_the_listing_nothing_is_saved_or_recorded": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_one_odd_video_fails_by_itself": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_change_with_no_video_left_to_try_ends_the_task": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_known_videos_are_held_back_so_an_update_ends_failed": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_change_on_top_of_known_videos_reports_nothing_else": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_a_change_seen_while_resolving_a_refused_link_again_saves_nothing": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_images_only_saves_the_covers_when_the_formats_look_changed[n]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_images_only_saves_the_covers_when_the_formats_look_changed[visionos]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_the_error_class_is_one_for_every_video": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_visionos_only_with_refused_player_requests_is_a_block": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_visionos_only_rule": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_three_changed_tasks_within_ten_minutes_update_the_kernel": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_change.py::test_the_probe_link_and_the_dry_run_probe": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_batch_of_updates_keeps_the_pace_across_its_tasks[safe-10.0-20.0]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_batch_of_updates_keeps_the_pace_across_its_tasks[fast-3.0-3.0]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_pasted_video_starts_at_once_and_the_next_update_waits_for_it": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_two_youtube_tasks_at_once_take_turns": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_video_another_task_extracted_during_the_wait_pushes_it_on": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_run_that_extracts_nothing_never_waits": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[junk]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[list]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[string]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[nan]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[missing]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[future]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[empty]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[huge]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_damaged_or_future_record_is_ignored[deep]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_recent_record_delays_a_runs_first_video_by_what_is_left": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_record_another_worker_holds_open_is_tried_again[1]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_record_another_worker_holds_open_is_tried_again[3]": {
+          "outcome": "passed"
+        },
+        "tests/test_youtube_pace.py::test_a_pasted_video_never_waits_and_is_recorded": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_long_album_folder_keeps_date_id_and_title": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_maximum_names_keep_the_longest_temp_path_within_259_characters": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_names_that_were_never_cut_stay_byte_identical": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_folder_too_long_for_any_title_ends_the_task": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_wrong_name_is_never_saved_nor_counted_as_there": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_playlist_in_a_long_folder_saves_every_video_and_the_next_run_extracts_none": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_streams_refused_for_every_video_stop_the_listing_like_a_rate_limit": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_refused_streams_after_saved_videos_keep_them_and_the_depth": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_pasted_video_whose_streams_are_refused_fails_with_the_text": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_one_video_with_refused_streams_fails_alone": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_videos_over_the_size_cap_are_not_extracted_again": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_another_quality_cap_asks_a_capped_video_again": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_videos_blocked_in_this_region_are_not_extracted_on_every_update": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_pasted_video_over_the_cap_or_blocked_is_not_recorded": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_members_only_record_is_asked_again_after_7_days_then_every_30": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_age_premium_drm_and_gone_stay_permanent": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_shorts_cut_after_the_complete_videos_tab_is_progress": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_cut_in_the_first_tab_keeps_its_own_depth": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_shorts_run_keeps_the_gap_a_videos_cut_left": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_another_tabs_gap_does_not_force_every_subscription_update[shorts]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_another_tabs_gap_does_not_force_every_subscription_update[streams]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_global_or_this_tabs_gaps_still_force_a_full_scan[\\u4e0a\\u6b21\\u8fd0\\u884c\\u88ab\\u4e2d\\u65ad\\uff08\\u53d6\\u6d88 / \\u6682\\u505c / \\u4e0b\\u8f7d\\u8fdb\\u7a0b\\u65e0\\u54cd\\u5e94 / \\u9000\\u51fa\\u7a0b\\u5e8f\\uff09--failed0]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_global_or_this_tabs_gaps_still_force_a_full_scan[\\u4e0a\\u6b21\\u8fd0\\u884c\\u56e0\\u672c\\u673a\\u95ee\\u9898\\u4e2d\\u65ad\\uff08\\u78c1\\u76d8\\u7a7a\\u95f4\\u4e0d\\u8db3 / \\u4e0b\\u8f7d\\u76ee\\u5f55\\u4e0d\\u53ef\\u7528 / \\u7f51\\u7edc\\u4e0d\\u53ef\\u7528\\uff09--failed1]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_global_or_this_tabs_gaps_still_force_a_full_scan[\\u300c\\u5141\\u8bb8\\u91cd\\u65b0\\u4e0b\\u8f7d\\u300d\\u4e86\\u4e4b\\u524d\\u5220\\u9664\\u7684\\u4f5c\\u54c1-allowed-failed2]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_global_or_this_tabs_gaps_still_force_a_full_scan[YouTube \\u5217\\u8868\\u83b7\\u53d6\\u4e2d\\u65ad\\uff08\\u89c6\\u9891 \\u7ea6\\u7b2c 8 \\u4e2a\\uff1a\\u4e2d\\u65ad\\uff09--failed3]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_global_or_this_tabs_gaps_still_force_a_full_scan[YouTube \\u5217\\u8868\\u83b7\\u53d6\\u4e2d\\u65ad\\uff08Shorts \\u7ea6\\u7b2c 8 \\u4e2a\\uff1a\\u4e2d\\u65ad\\uff09\\uff1b\\u672a\\u77e5\\u7f3a\\u53e3--failed4]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_global_or_this_tabs_gaps_still_force_a_full_scan[YouTube \\u5217\\u8868\\u83b7\\u53d6\\u4e2d\\u65ad\\uff08Shorts \\u7ea6\\u7b2c 8 \\u4e2a\\uff1a\\u4e2d\\u65ad\\uff09--failed5]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_new_global_marker_during_an_unrelated_tab_scan_is_not_overwritten[allowed]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_new_global_marker_during_an_unrelated_tab_scan_is_not_overwritten[local]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_an_unrelated_tab_does_not_cover_the_other_tabs_limited_range": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_cut_of_the_other_tab_keeps_both_notes_and_counts_no_round": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_two_channels_of_the_same_name_get_folders_of_their_own": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_finished_stream_stays_when_its_sibling_fails_and_is_not_fetched_again": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_failed_mux_is_tried_once_more": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_streams_before_their_merge_are_temp_files": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_real_title_ending_in_a_format_number_is_known_on_the_next_update": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_fallback_streams_stay_hidden_until_the_completed_video_moves_home[False]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_fallback_streams_stay_hidden_until_the_completed_video_moves_home[True]": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_the_fallback_temp_directory_fits_inside_the_native_stream_path_budget": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_the_wait_between_videos_is_an_info_line": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_wait_under_half_a_second_is_not_said": {
+          "outcome": "passed"
+        },
+        "tests/test_v014_review_youtube.py::test_a_youtube_probe_that_was_rate_limited_cools_youtube_down": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_tabs_only_grow_at_the_end": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_the_pages_show_the_defaults": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_every_value_is_saved_and_read_back": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_bad_values_load_as_defaults_and_the_pages_show_them": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_the_platform_tables_fit_the_default_size": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_the_solver_line": {
+          "outcome": "passed"
+        },
+        "tests/test_gui_v014_settings.py::test_the_real_solver_status_starts_no_process": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_analysis_details_use_supplied_rows_and_emit_scoped_actions": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_unknown_bulk_quantity_is_not_zero_downloadable_or_physical_line_count": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_hidden_direction_characters_are_marked_in_view_but_copy_preserves_original": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_mode_switch_keeps_summary_and_destructive_actions_with_their_receipt": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_partial_file_receipt_keeps_url_and_record_units_separate": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_details_bound_rows_and_keyboard_buttons_remain_in_scroll_area": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_real_missing_settings_offer_help_and_saved_dismissal_survives_restart": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_existing_configuration_is_not_a_new_installation": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_damaged_or_backup_configuration_is_never_first_use[False]": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_damaged_or_backup_configuration_is_never_first_use[True]": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_restored_work_and_readonly_settings_suppress_help_without_changing_guard": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_returning_user_can_keep_manual_help_open_when_a_late_summary_arrives": {
+          "outcome": "passed"
+        },
+        "tests/test_v019_input_experience.py::test_real_mainwindow_dismissal_and_receipt_undo_preserve_the_original_task": {
+          "outcome": "passed"
+        }
+      },
+      "raw_files": {
+        "result.json": {
+          "sha256": "8f3180e662fcbab09c87eaf076b35de08c0e5e2835fc6ca0b7c8ecebadb15cb4",
+          "bytes": 947
+        },
+        "pytest.log": {
+          "sha256": "f63306a89b75ca2a1b9ad4beda1abf32fddfa7c2e12449940623f907ee8f1c8f",
+          "bytes": 357
+        },
+        "source-before.json": {
+          "sha256": "aa806d78b25dbc6d40f83f78f96e2c07117451ba4ec2130fdc7f2903ca103c2f",
+          "bytes": 77721
+        },
+        "source-after.json": {
+          "sha256": "108a9f4ecd971de6f63dbb03cacb63ed4d8c18ba7bd6c8083db5ada708597763",
+          "bytes": 77721
+        },
+        "workers\\master-64876.jsonl": {
+          "sha256": "36102c5e2ca6dbb2169c21eef350209621d592ce4a6abff5935601dbb931dcc8",
+          "bytes": 314630
+        },
+        "workers\\master-64876.trace.log": {
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0
+        }
+      }
+    }
+  },
+  "final_source_files_current_rehashed": 713,
+  "17_current_metadata_versions_equal": true,
+  "visual": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-youtube-subtitles-targeted-final-b\\runtime\\youtube-subtitles-languages.png",
+    "sha256": "7a43b7985ab47ae7b314b52a38c844ff0d7d6e501fa5dc7133932694fb352101",
+    "reviewed": true,
+    "scope": "own source Qt fixture, not compiled product",
+    "observed": "154 fixture rows; literal <English> & raw, same-code sources separate, no-VTT disabled, search/select/clear/apply visible"
+  },
+  "peer_review_e289": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-youtube-subtitles-independent-e289e21.json",
+    "sha256": "86554c65a9462d7aa1a551e4ebbc09e38a9d3b490bc64c2979de1e4e55e55cc5",
+    "scope": "earlier source/raw audit; does not retroactively certify later changes"
+  },
+  "audit_harness_note": "Initial report attempt used Git quoted CJK path output and failed before report write. Its first external patch draft omitted the quoted doc path and is retained as invalid draft; use only -v2.patch above, generated with NUL-delimited UTF8 paths. Tests/raw evidence/source were not rerun or edited by this correction.",
+  "invalid_patch_draft_not_for_integration": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-youtube-subtitles-a53751c.patch",
+    "sha256": "b82cec1dcaf65770c463b77603796db85fb27b9171649718cb05d1831c35e7bd"
+  },
+  "remaining_final_acceptance": [
+    "Root merged full-project gates and final .25 version/release integration; this child did not bump version.",
+    "Actual merged existing-MP4 + large-VTT finite wallet charging; current isolated source does not contain architecture global backend and no speed-limit option is treated as globalcap proof.",
+    "New full/lite compiled chooser/subtitle flow/module reachability and final portable package; original17smoke+80helpers+4frozen kernel gates remain mandatory."
+  ],
+  "limits": [
+    "No real YouTube/account or external-machine traffic; ownTemp profiles, actualSDK fixture result processing and loopback media.",
+    "Existing FnWorker abandon cancels waiting and rejects late results; an in-flight socket/DNS call can finish later. No metadata-native-process kill/handle proof claimed.",
+    "Source Qt pytest uses inherited harness, not a compiled normal-QApplication.exec acceptance.",
+    "Original targeted runner records original Popen PID and wait exit but no explicit native handle-close receipt; no receipt invented.",
+    "No further .26+ work; stop after .25 subtitle/tests/portable release."
+  ]
+}

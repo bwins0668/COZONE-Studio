@@ -1,0 +1,22 @@
+{
+ "_meta": {
+  "source": "api.bilibili.com/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket (whole answer)",
+  "recorded": "2026-11-02",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "code": 0,
+  "message": "OK",
+  "data": {
+   "ticket": "REDACTED",
+   "created_at": 1793608666,
+   "ttl": 259200,
+   "context": {},
+   "nav": {
+    "img": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+    "sub": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+   }
+  },
+  "ttl": 1
+ }
+}

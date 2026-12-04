@@ -1,0 +1,157 @@
+{
+  "schema": 1,
+  "status": "failed",
+  "source": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-clean-2644ade-a\\src",
+  "dist_root": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a",
+  "venv": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test",
+  "command": [
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+    "-B",
+    "-X",
+    "utf8",
+    "-m",
+    "pytest",
+    "tests/test_v024_local_kernel_frozen.py",
+    "-q",
+    "-n0",
+    "-p",
+    "no:cacheprovider",
+    "-p",
+    "v024_frozen_kernel_observer",
+    "--capture=sys",
+    "--max-worker-restart=0",
+    "--frozen",
+    "--og-validation-phase=all",
+    "--og-case-timeout=180",
+    "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\workers"
+  ],
+  "source_version": "0.24.0",
+  "source_build_equivalence_claimed": false,
+  "expected_executables": {
+    "full": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-full\\OmniGrab\\OmniGrab.exe",
+      "sha256": "81b14e8ba7f02314f43189c28810fd8b0e8d6465a88ece4c3f51e2e58184fd91"
+    },
+    "lite": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-build-2644ade-a\\dist-lite\\OmniGrab\\OmniGrab.exe",
+      "sha256": "270eb612663bd4ab80ef9bc23d92fbdc8800412f8a2f9aec5ddebc9a057531bb"
+    }
+  },
+  "isolation": {
+    "USERPROFILE": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\profile\\home",
+    "HOME": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\profile\\home",
+    "APPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\profile\\home\\AppData\\Roaming",
+    "LOCALAPPDATA": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\profile\\home\\AppData\\Local",
+    "TEMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\profile\\tmp",
+    "TMP": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\profile\\tmp",
+    "DENO_DIR": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\profile\\deno",
+    "DENO_NO_UPDATE_CHECK": "1",
+    "DENO_NO_PACKAGE_JSON": "1",
+    "PIP_NO_INDEX": "1",
+    "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+    "PIP_NO_INPUT": "1",
+    "PIP_CONFIG_FILE": "nul",
+    "PYTHONNOUSERSITE": "1",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONUTF8": "1",
+    "OG_BT_LOOPBACK": "1",
+    "OG_VISITOR": "0",
+    "OG_MEDIA_BACKEND": "ffmpeg",
+    "QT_QPA_PLATFORM": "offscreen",
+    "QT_QPA_FONTDIR": "C:\\WINDOWS\\Fonts",
+    "QTWEBENGINE_CHROMIUM_FLAGS": "--disable-background-networking --disable-component-update",
+    "HTTP_PROXY": "",
+    "HTTPS_PROXY": "",
+    "ALL_PROXY": "",
+    "NO_PROXY": "localhost,127.0.0.1,::1",
+    "HOMEDRIVE": "C:",
+    "HOMEPATH": "\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\profile\\home"
+  },
+  "original_tool_sha256": {
+    "prep_common.py": "5f9383f04b4027ad7e4cbd59b4ea0c07a12331189f4c97b75a738c15a8f68dcc",
+    "frozen_pytest_launcher.py": "9fd697991c099e7f982ff227bc9e4aa3972c442a183ff65ee2c415957c6a6c81"
+  },
+  "launcher_sha256": "ff1f62a6ecff8f3d6fcdac9fad948fd211e1c0c19d713f67e0fb9d3d1f9b10ff",
+  "observer_sha256": "2734ecfa0899386be0cde0999ea964a82a2af7d409259d4c2ba3470027525b4f",
+  "network_enabled": false,
+  "packages_installed": false,
+  "old_17_smoke_or_80_helpers_replaced": false,
+  "manifest_excluded_directories": [
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".venv",
+    "venv",
+    "venv-test"
+  ],
+  "manifest_excluded_suffixes": [
+    ".pyc",
+    ".pyo"
+  ],
+  "helper_phase_timeout_original": 20,
+  "case_guard": 180,
+  "whole_deadline": 300,
+  "expected_nodeids": [
+    "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-full]",
+    "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels0-lite]",
+    "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-full]",
+    "tests/test_v024_local_kernel_frozen.py::test_frozen_variant_actual_local_calls_without_bootstrap_or_account_access[kernels1-lite]"
+  ],
+  "launcher_python": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+  "approved_input_maps": {
+    "source": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-native-gui-2644ade-a\\source-before.json",
+      "sha256": "682403ba34c667a9e91cdb98f40e23a6a616cabe6b274ec433f1387ed9799d25"
+    },
+    "products": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-native-gui-2644ade-a\\products-before.json",
+      "sha256": "4f7f8469d7635542f19470af79d18a544511f008e58b28fd23633020672b9eec"
+    }
+  },
+  "compiled_support_gui_acceptance": "NOT_EXECUTED_BY_THIS_GATE; independent actual GUI required",
+  "process": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-B",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests/test_v024_local_kernel_frozen.py",
+      "-q",
+      "-n0",
+      "-p",
+      "no:cacheprovider",
+      "-p",
+      "v024_frozen_kernel_observer",
+      "--capture=sys",
+      "--max-worker-restart=0",
+      "--frozen",
+      "--og-validation-phase=all",
+      "--og-case-timeout=180",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\workers"
+    ],
+    "cwd": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-clean-2644ade-a\\src",
+    "deadline_seconds": 300,
+    "timed_out": false,
+    "killed": false,
+    "reaped": true,
+    "handle_closed": true,
+    "pid": 44844,
+    "original_handle": 704,
+    "exit_code": 1,
+    "seconds": 6.301723100012168
+  },
+  "error": "RuntimeError('Pytest did not exit successfully on its original handle')",
+  "source_unchanged": true,
+  "products_unchanged": true,
+  "dependencies_unchanged": true,
+  "scripts_unchanged": true,
+  "pytest_process_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\pytest.process.json",
+  "pytest_process_sha256": "c14b1999d10917da06b82c66071e35258c38e287b0460b4774b48438a75155e3",
+  "observer_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\observer.json",
+  "observer_report_sha256": "96a389ba3219a69c26bb8f593e3571912556b66c4fca31ef0fa0d91b302d6327",
+  "raw_log_file": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-frozen-kernel-2644ade-a\\pytest.raw.log",
+  "raw_log_sha256": "a6bb778e92774d6f19d962597621b635d2bdd4ff43f00b9a4621066d75441327"
+}

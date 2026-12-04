@@ -1,0 +1,173 @@
+"""Comic shelf, reading progress and downloaded chapters: ``comic_state.db`` (v0.93).  Pictures are never stored."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import sqlite3
+import time
+
+from . import settings as _settings
+from .comic_models import ComicItem
+
+DB_NAME = "comic_state.db"
+VERSION = 1
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS prefs(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS shelf(source TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, cover TEXT NOT NULL,
+  subtitle TEXT NOT NULL, added REAL NOT NULL, PRIMARY KEY(source, id));
+CREATE TABLE IF NOT EXISTS progress(source TEXT NOT NULL, id TEXT NOT NULL, chapter TEXT NOT NULL,
+  chapter_title TEXT NOT NULL, page INTEGER NOT NULL, pages INTEGER NOT NULL, mode TEXT NOT NULL,
+  rtl INTEGER NOT NULL, at REAL NOT NULL, PRIMARY KEY(source, id));
+CREATE TABLE IF NOT EXISTS downloads(chapter TEXT PRIMARY KEY, comic TEXT NOT NULL, title TEXT NOT NULL,
+  pages INTEGER NOT NULL, root TEXT NOT NULL, at REAL NOT NULL);
+"""
+
+
+@dataclass(frozen=True)
+class Progress:
+    chapter: str
+    chapter_title: str
+    page: int
+    pages: int
+    mode: str
+    rtl: bool
+    at: float
+
+
+@dataclass(frozen=True)
+class Download:
+    chapter: str
+    comic: str
+    title: str
+    pages: int
+    root: str
+
+
+def _set_aside(path: Path) -> None:
+    """A damaged file is renamed, never deleted (an own name: 'library-damaged-' is the library's restore list)."""
+    stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
+    while True:
+        dest = path.with_name(f"comic-damaged-{stamp}{'' if n == 1 else f'-{n}'}.db")
+        if not any(Path(f"{dest}{s}").exists() for s in ("", "-wal", "-shm")):
+            break
+        n += 1
+    os.rename(path, dest)
+    for s in ("-wal", "-shm"):
+        if Path(f"{path}{s}").exists():
+            os.rename(f"{path}{s}", f"{dest}{s}")
+
+
+class ComicStore:
+    """Every call opens and closes its own connection.  ``problem`` != '': nothing is saved, the reader still works."""
+
+    def __init__(self, base: Path | None = None):
+        self.path = Path(base if base is not None else _settings.app_dir()) / DB_NAME
+        self.problem = ""
+        try:
+            self._prepare()
+        except sqlite3.DatabaseError as e:
+            if isinstance(e, sqlite3.OperationalError) and "malformed" not in str(e):
+                self.problem = "漫画记录暂时打不开，这次不保存进度"
+                return
+            try:
+                _set_aside(self.path)
+                self._prepare()
+            except (OSError, sqlite3.Error):
+                self.problem = "漫画记录已损坏，这次不保存进度"
+        except OSError:
+            self.problem = "漫画记录暂时打不开，这次不保存进度"
+
+    @contextmanager
+    def _db(self):
+        c = sqlite3.connect(self.path, timeout=3)
+        try:
+            c.execute("PRAGMA busy_timeout=3000")
+            with c:
+                yield c
+        finally:
+            c.close()
+
+    def _prepare(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._db() as c:
+            version = c.execute("PRAGMA user_version").fetchone()[0]
+            if version > VERSION:
+                self.problem = "漫画记录由更新的版本写入，这次不保存进度"
+                return
+            c.execute("PRAGMA journal_mode=WAL")
+            if c.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("malformed")
+            for statement in _SCHEMA.split(";"):
+                c.execute(statement)
+            c.execute(f"PRAGMA user_version={VERSION}")
+
+    def _write(self, sql: str, values: tuple) -> bool:
+        if self.problem:
+            return False
+        try:
+            with self._db() as c:
+                c.execute(sql, values)
+            return True
+        except sqlite3.Error:
+            return False
+
+    def _read(self, sql: str, values: tuple = ()) -> list[tuple]:
+        if self.problem:
+            return []
+        try:
+            with self._db() as c:
+                return c.execute(sql, values).fetchall()
+        except sqlite3.Error:
+            return []
+
+    def pref(self, key: str, default: str = "") -> str:
+        rows = self._read("SELECT value FROM prefs WHERE key=?", (key,))
+        return rows[0][0] if rows else default
+
+    def set_pref(self, key: str, value: str) -> bool:
+        return self._write("INSERT OR REPLACE INTO prefs VALUES(?,?)", (key, value))
+
+    def add(self, item: ComicItem) -> bool:
+        return self._write("INSERT INTO shelf VALUES(?,?,?,?,?,?) ON CONFLICT(source, id) DO UPDATE SET "
+                           "title=excluded.title, cover=excluded.cover, subtitle=excluded.subtitle",
+                           (item.source, item.id, item.title, item.cover, item.subtitle, time.time()))
+
+    def remove(self, source: str, comic_id: str) -> bool:
+        """Off the shelf; files and progress stay."""
+        return self._write("DELETE FROM shelf WHERE source=? AND id=?", (source, comic_id))
+
+    def on_shelf(self, source: str, comic_id: str) -> bool:
+        return bool(self._read("SELECT 1 FROM shelf WHERE source=? AND id=?", (source, comic_id)))
+
+    def shelf(self) -> list[ComicItem]:
+        rows = self._read("SELECT s.source, s.id, s.title, s.cover, s.subtitle, p.chapter_title, p.page, p.pages FROM shelf s "
+                          "LEFT JOIN progress p ON p.source=s.source AND p.id=s.id "
+                          "ORDER BY COALESCE(p.at, s.added) DESC LIMIT 2000")
+        return [ComicItem(r[0], r[1], r[2], r[3], f"{r[5]}  {r[6] + 1}/{r[7]}" if r[5] is not None else r[4]) for r in rows]
+
+    def save_progress(self, source: str, comic_id: str, chapter: str, chapter_title: str, page: int, pages: int,
+                      mode: str, rtl: bool) -> bool:
+        return self._write("INSERT OR REPLACE INTO progress VALUES(?,?,?,?,?,?,?,?,?)",
+                           (source, comic_id, chapter, chapter_title, page, pages, mode, int(rtl), time.time()))
+
+    def progress(self, source: str, comic_id: str) -> Progress | None:
+        rows = self._read("SELECT chapter, chapter_title, page, pages, mode, rtl, at FROM progress WHERE source=? AND id=?",
+                          (source, comic_id))
+        return Progress(*rows[0][:5], bool(rows[0][5]), rows[0][6]) if rows else None
+
+    def add_download(self, d: Download) -> bool:
+        return self._write("INSERT OR REPLACE INTO downloads VALUES(?,?,?,?,?,?)",
+                           (d.chapter, d.comic, d.title, d.pages, d.root, time.time()))
+
+    def drop_download(self, chapter: str) -> bool:
+        return self._write("DELETE FROM downloads WHERE chapter=?", (chapter,))
+
+    def downloads(self, comic: str) -> list[Download]:
+        return [Download(*r) for r in self._read(
+            "SELECT chapter, comic, title, pages, root FROM downloads WHERE comic=? ORDER BY at", (comic,))]
+
+    def download(self, chapter: str) -> Download | None:
+        rows = self._read("SELECT chapter, comic, title, pages, root FROM downloads WHERE chapter=?", (chapter,))
+        return Download(*rows[0]) if rows else None

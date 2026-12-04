@@ -1,0 +1,1599 @@
+{
+  "schema": 1,
+  "version": "0.27.0",
+  "as_of": "2026-11-14",
+  "semantics": "这是平台/媒体入口的描述目录，不是网站成功数量或下载准入。media_types表示候选目标类型；offline、匿名公开元数据和运行验收分别记录。尚未实现或未实际运行的流程不标ready。",
+  "capabilities": [
+    {
+      "id": "audio_soundcloud",
+      "name": "SoundCloud",
+      "media_types": [
+        "audio"
+      ],
+      "mode": "adapter",
+      "verification_level": "offline_rule_match",
+      "implementation_status": "existing_adapter",
+      "constraints": [
+        "仅适配规则匹配，未验证在线曲目下载。",
+        "公开内容也可能受登录、地区、付费或站点变化限制。",
+        "只处理当前页面提供的可访问音源，不代表可获取全部曲目。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/soundcloud.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "rule_match",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/soundcloud.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/soundcloud.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "尚未验证此入口的实际解析与保存流程。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/soundcloud.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "soundcloud.com"
+      ],
+      "include_subdomains": true,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": "yt-dlp:Soundcloud"
+    },
+    {
+      "id": "audio_bandcamp",
+      "name": "Bandcamp",
+      "media_types": [
+        "audio"
+      ],
+      "mode": "adapter",
+      "verification_level": "offline_rule_match",
+      "implementation_status": "existing_adapter",
+      "constraints": [
+        "仅适配规则匹配，未验证在线曲目下载。",
+        "公开内容也可能受登录、地区、付费或站点变化限制。",
+        "只处理当前页面提供的可访问音源，不代表可获取全部曲目。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/bandcamp.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "rule_match",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/bandcamp.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/bandcamp.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "尚未验证此入口的实际解析与保存流程。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/bandcamp.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "bandcamp.com"
+      ],
+      "include_subdomains": true,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": "yt-dlp:Bandcamp,BandcampAlbum"
+    },
+    {
+      "id": "audio_ximalaya",
+      "name": "喜马拉雅",
+      "media_types": [
+        "audio"
+      ],
+      "mode": "adapter",
+      "verification_level": "offline_rule_match",
+      "implementation_status": "existing_adapter",
+      "constraints": [
+        "仅适配规则匹配，未验证在线曲目下载。",
+        "公开内容也可能受登录、地区、付费或站点变化限制。",
+        "只处理当前页面提供的可访问音源，不代表可获取全部曲目。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/ximalaya.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "rule_match",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/ximalaya.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/ximalaya.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "尚未验证此入口的实际解析与保存流程。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/ximalaya.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "ximalaya.com"
+      ],
+      "include_subdomains": true,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": "yt-dlp:Ximalaya,XimalayaAlbum"
+    },
+    {
+      "id": "audio_qingting",
+      "name": "蜻蜓FM",
+      "media_types": [
+        "audio"
+      ],
+      "mode": "adapter",
+      "verification_level": "offline_rule_match",
+      "implementation_status": "existing_adapter",
+      "constraints": [
+        "仅适配规则匹配，未验证在线曲目下载。",
+        "公开内容也可能受登录、地区、付费或站点变化限制。",
+        "只处理当前页面提供的可访问音源，不代表可获取全部曲目。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/qingting.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "rule_match",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/qingting.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/qingting.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "尚未验证此入口的实际解析与保存流程。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/qingting.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "qingting.fm",
+        "qtfm.cn"
+      ],
+      "include_subdomains": true,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": "yt-dlp:QingTing"
+    },
+    {
+      "id": "audio_netease_music",
+      "name": "网易云音乐",
+      "media_types": [
+        "audio"
+      ],
+      "mode": "adapter",
+      "verification_level": "offline_rule_match",
+      "implementation_status": "existing_adapter",
+      "constraints": [
+        "仅适配规则匹配，未验证在线曲目下载。",
+        "公开内容也可能受登录、地区、付费或站点变化限制。",
+        "只处理当前页面提供的可访问音源，不代表可获取全部曲目。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/neteasemusic.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "rule_match",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/neteasemusic.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/neteasemusic.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "尚未验证此入口的实际解析与保存流程。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/neteasemusic.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "music.163.com"
+      ],
+      "include_subdomains": true,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": "yt-dlp:NetEaseMusic"
+    },
+    {
+      "id": "audio_qq_music",
+      "name": "QQ音乐",
+      "media_types": [
+        "audio"
+      ],
+      "mode": "adapter",
+      "verification_level": "offline_rule_match",
+      "implementation_status": "existing_adapter",
+      "constraints": [
+        "仅适配规则匹配，未验证在线曲目下载。",
+        "公开内容也可能受登录、地区、付费或站点变化限制。",
+        "只处理当前页面提供的可访问音源，不代表可获取全部曲目。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/qqmusic.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "rule_match",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/qqmusic.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/qqmusic.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "尚未验证此入口的实际解析与保存流程。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/qqmusic.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "y.qq.com"
+      ],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": "yt-dlp:QQMusic"
+    },
+    {
+      "id": "audio_apple_podcasts",
+      "name": "Apple Podcasts",
+      "media_types": [
+        "audio"
+      ],
+      "mode": "adapter",
+      "verification_level": "offline_rule_match",
+      "implementation_status": "existing_adapter",
+      "constraints": [
+        "仅适配规则匹配，未验证在线曲目下载。",
+        "公开内容也可能受登录、地区、付费或站点变化限制。",
+        "只处理当前页面提供的可访问音源，不代表可获取全部曲目。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/applepodcasts.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "rule_match",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/applepodcasts.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/applepodcasts.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "尚未验证此入口的实际解析与保存流程。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/applepodcasts.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "podcasts.apple.com"
+      ],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": "yt-dlp:ApplePodcasts"
+    },
+    {
+      "id": "tencent_video",
+      "name": "腾讯视频公开网页",
+      "media_types": [
+        "video",
+        "audio"
+      ],
+      "mode": "adapter",
+      "verification_level": "offline_rule_match",
+      "implementation_status": "existing_adapter",
+      "constraints": [
+        "仅锁定内核的离线规则匹配，不是该链接的在线成功证明。",
+        "仅处理用户有权访问的公开内容；登录、地区及加密限制仍适用。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/tencent.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "rule_match",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/tencent.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/tencent.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "尚未验证此入口的实际解析与保存流程。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/tencent.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "v.qq.com"
+      ],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [
+        "/x/page",
+        "/x/cover"
+      ],
+      "extensions": [],
+      "adapter": "yt-dlp:VQQVideo,VQQSeries"
+    },
+    {
+      "id": "wetv",
+      "name": "WeTV",
+      "media_types": [
+        "video",
+        "audio"
+      ],
+      "mode": "adapter",
+      "verification_level": "offline_rule_match",
+      "implementation_status": "existing_adapter",
+      "constraints": [
+        "仅锁定内核的离线规则匹配，不是该链接的在线成功证明。",
+        "仅处理用户有权访问的公开内容；登录、地区及加密限制仍适用。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/tencent.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "rule_match",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/tencent.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/tencent.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "尚未验证此入口的实际解析与保存流程。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/tencent.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "wetv.vip",
+        "www.wetv.vip"
+      ],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [
+        "/play",
+        "/en/play"
+      ],
+      "extensions": [],
+      "adapter": "yt-dlp:WeTvEpisode,WeTvSeries"
+    },
+    {
+      "id": "ixigua",
+      "name": "西瓜视频",
+      "media_types": [
+        "video",
+        "audio"
+      ],
+      "mode": "adapter",
+      "verification_level": "offline_rule_match",
+      "implementation_status": "existing_adapter",
+      "constraints": [
+        "仅锁定内核的离线规则匹配，不是该链接的在线成功证明。",
+        "仅处理用户有权访问的公开内容；登录、地区及加密限制仍适用。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/ixigua.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "rule_match",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/ixigua.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/ixigua.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "尚未验证此入口的实际解析与保存流程。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/ixigua.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "ixigua.com",
+        "www.ixigua.com"
+      ],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": "yt-dlp:Ixigua"
+    },
+    {
+      "id": "shortdrama_hongguo",
+      "name": "红果短剧 · 公开预览",
+      "media_types": [
+        "video",
+        "image"
+      ],
+      "mode": "public_page",
+      "verification_level": "anonymous_public_metadata",
+      "implementation_status": "implemented",
+      "constraints": [
+        "只分析页面中实际存在的预览媒体，不代表整剧可下载。",
+        "未验证完整剧集、其他画质或App专属内容。",
+        "需显式分析并选择候选，不能把720P按钮文案当作媒体地址。"
+      ],
+      "source_refs": [
+        "https://novelquickapp.com/hongguo",
+        "https://hongguoduanju.com/",
+        "https://hongguoduanju.com/player/7703408432757361688"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://novelquickapp.com/hongguo",
+            "https://hongguoduanju.com/",
+            "https://hongguoduanju.com/player/7703408432757361688"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "public_metadata",
+          "checked_at": "2026-11-14",
+          "note": "匿名公开播放器HTML实际包含一个video[src]候选，观察到360p预览；未请求媒体正文。",
+          "source_refs": [
+            "https://novelquickapp.com/hongguo",
+            "https://hongguoduanju.com/",
+            "https://hongguoduanju.com/player/7703408432757361688"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "公开预览入口已接入，video[src]解析本机夹具通过；对应真实站点的媒体传输端到端未验证。夹具报告SHA256 1450d998a67b796ac7880e030216f6efb72404ff400cd95a2564dd2140ab9fd6。",
+          "source_refs": [
+            "https://novelquickapp.com/hongguo",
+            "https://hongguoduanju.com/",
+            "https://hongguoduanju.com/player/7703408432757361688"
+          ]
+        }
+      ],
+      "hosts": [
+        "hongguoduanju.com",
+        "www.hongguoduanju.com",
+        "novelquickapp.com"
+      ],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": ""
+    },
+    {
+      "id": "wechat_public_article",
+      "name": "微信公众号 · 公开页面媒体",
+      "media_types": [
+        "image",
+        "video",
+        "audio"
+      ],
+      "mode": "public_page",
+      "verification_level": "offline_rule_match",
+      "implementation_status": "implemented",
+      "constraints": [
+        "仅页面实际公开的标准媒体或已观察地址；文章链接识别不等于可下载。",
+        "没有专用微信内核在线下载证明，不读取日常微信账号、缓存或Cookie。"
+      ],
+      "source_refs": [
+        "https://developers.weixin.qq.com/doc/offiaccount/Getting_Started/Overview.html",
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://developers.weixin.qq.com/doc/offiaccount/Getting_Started/Overview.html",
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://developers.weixin.qq.com/doc/offiaccount/Getting_Started/Overview.html",
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "公开页面入口已接入，标准媒体及不猜测不透明ID接口的本机解析夹具通过；真实公众号解析/保存端到端未验证。夹具报告SHA256 1450d998a67b796ac7880e030216f6efb72404ff400cd95a2564dd2140ab9fd6。",
+          "source_refs": [
+            "https://developers.weixin.qq.com/doc/offiaccount/Getting_Started/Overview.html",
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "mp.weixin.qq.com"
+      ],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [
+        "/s",
+        "/mp"
+      ],
+      "extensions": [],
+      "adapter": ""
+    },
+    {
+      "id": "wechat_tencent_embed",
+      "name": "公众号 · 腾讯视频嵌入页",
+      "media_types": [
+        "video"
+      ],
+      "mode": "public_page",
+      "verification_level": "offline_rule_match",
+      "implementation_status": "implemented",
+      "constraints": [
+        "只从实际腾讯iframe提取有效VID并交给腾讯适配器判断。",
+        "不从任意数字猜视频接口；未验证真实公众号播放。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/tencent.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/tencent.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/tencent.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "腾讯iframe规范化入口已接入并通过本机解析夹具；真实公众号到腾讯媒体的端到端传输未验证。夹具报告SHA256 1450d998a67b796ac7880e030216f6efb72404ff400cd95a2564dd2140ab9fd6。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/tencent.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "v.qq.com"
+      ],
+      "include_subdomains": false,
+      "paths": [
+        "/txp/iframe/player.html",
+        "/iframe/player.html"
+      ],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": ""
+    },
+    {
+      "id": "wechat_channels",
+      "name": "微信视频号 · 页面条件嗅探",
+      "media_types": [
+        "video",
+        "audio",
+        "image",
+        "hls",
+        "dash"
+      ],
+      "mode": "conditional_capture",
+      "verification_level": "not_verified",
+      "implementation_status": "implemented",
+      "constraints": [
+        "条件嗅探：只有页面实际公开、未加密的标准媒体候选才能考虑保存。",
+        "分享页识别不等于视频号内容可下载；未验证通用分享解析。",
+        "不支持原生微信客户端流量接管、内存/缓存扫描或加密媒体还原。"
+      ],
+      "source_refs": [
+        "https://channels.weixin.qq.com/",
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://channels.weixin.qq.com/",
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://channels.weixin.qq.com/",
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "共用浏览器条件嗅探入口已接入，本机观测/取消夹具通过；真实视频号解析/保存未验证，原生微信与加密还原仍不支持。夹具报告SHA256 48a9014336f1148d3d98dbc0a61370bd7f7908bd3bfbe56a680382b160e0a4a6。",
+          "source_refs": [
+            "https://channels.weixin.qq.com/",
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "channels.weixin.qq.com"
+      ],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": ""
+    },
+    {
+      "id": "wechat_channels_share",
+      "name": "微信视频号 · 分享页识别",
+      "media_types": [
+        "video",
+        "audio",
+        "image",
+        "hls",
+        "dash"
+      ],
+      "mode": "conditional_capture",
+      "verification_level": "not_verified",
+      "implementation_status": "implemented",
+      "constraints": [
+        "条件嗅探：只有页面实际公开、未加密的标准媒体候选才能考虑保存。",
+        "分享页识别不等于视频号内容可下载；未验证通用分享解析。",
+        "不支持原生微信客户端流量接管、内存/缓存扫描或加密媒体还原。"
+      ],
+      "source_refs": [
+        "https://weixin.qq.com/",
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://weixin.qq.com/",
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://weixin.qq.com/",
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "共用浏览器分享页入口已接入，本机观测/取消夹具通过；真实视频号分享解析/保存未验证，原生微信与加密还原仍不支持。夹具报告SHA256 48a9014336f1148d3d98dbc0a61370bd7f7908bd3bfbe56a680382b160e0a4a6。",
+          "source_refs": [
+            "https://weixin.qq.com/",
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        }
+      ],
+      "hosts": [
+        "weixin.qq.com"
+      ],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [
+        "/sph"
+      ],
+      "extensions": [],
+      "adapter": ""
+    },
+    {
+      "id": "shortdrama_shortmax",
+      "name": "ShortMax · 条件页面嗅探",
+      "media_types": [
+        "video",
+        "image"
+      ],
+      "mode": "conditional_capture",
+      "verification_level": "anonymous_public_metadata",
+      "implementation_status": "implemented",
+      "constraints": [
+        "已验证公开目录元数据，未验证播放流或整集下载。",
+        "没有专用内核适配；只处理实际观察到的公开媒体，不保证每集可访问。",
+        "不访问锁定剧集、订阅内容或绕过登录/付费/加密限制。"
+      ],
+      "source_refs": [
+        "https://www.shorttv.live/",
+        "https://www.shorttv.live/episode/barrenyet-i-gave-the-sea-god-eight-heirs-51767-1"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://www.shorttv.live/",
+            "https://www.shorttv.live/episode/barrenyet-i-gave-the-sea-god-eight-heirs-51767-1"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "public_metadata",
+          "checked_at": "2026-11-14",
+          "note": "匿名官方目录与剧集页可见32项列表及海报/目录元数据，未观察播放器媒体请求。",
+          "source_refs": [
+            "https://www.shorttv.live/",
+            "https://www.shorttv.live/episode/barrenyet-i-gave-the-sea-god-eight-heirs-51767-1"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "共用页面/浏览器入口已接入，本机观测夹具通过；该站仅观察到公开目录元数据，真实剧集媒体抓取未验证。夹具报告SHA256 48a9014336f1148d3d98dbc0a61370bd7f7908bd3bfbe56a680382b160e0a4a6。",
+          "source_refs": [
+            "https://www.shorttv.live/",
+            "https://www.shorttv.live/episode/barrenyet-i-gave-the-sea-god-eight-heirs-51767-1"
+          ]
+        }
+      ],
+      "hosts": [
+        "shorttv.live",
+        "www.shorttv.live"
+      ],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": ""
+    },
+    {
+      "id": "shortdrama_netshort",
+      "name": "NetShort · 条件页面嗅探",
+      "media_types": [
+        "video",
+        "image"
+      ],
+      "mode": "conditional_capture",
+      "verification_level": "anonymous_public_metadata",
+      "implementation_status": "implemented",
+      "constraints": [
+        "已验证公开目录元数据，未验证播放流或整集下载。",
+        "没有专用内核适配；只处理实际观察到的公开媒体，不保证每集可访问。",
+        "不访问锁定剧集、订阅内容或绕过登录/付费/加密限制。"
+      ],
+      "source_refs": [
+        "https://netshort.com/",
+        "https://netshort.com/episode/big-mistake-torturing-the-hidden-billionaire-2114294575007461378"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://netshort.com/",
+            "https://netshort.com/episode/big-mistake-torturing-the-hidden-billionaire-2114294575007461378"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "public_metadata",
+          "checked_at": "2026-11-14",
+          "note": "匿名目录返回200及JSON-LD剧集元数据；该响应未见视频/音频/清单媒体标签。",
+          "source_refs": [
+            "https://netshort.com/",
+            "https://netshort.com/episode/big-mistake-torturing-the-hidden-billionaire-2114294575007461378"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "共用页面/浏览器入口已接入，本机观测夹具通过；该站仅观察到公开目录元数据，真实剧集媒体抓取未验证。夹具报告SHA256 48a9014336f1148d3d98dbc0a61370bd7f7908bd3bfbe56a680382b160e0a4a6。",
+          "source_refs": [
+            "https://netshort.com/",
+            "https://netshort.com/episode/big-mistake-torturing-the-hidden-billionaire-2114294575007461378"
+          ]
+        }
+      ],
+      "hosts": [
+        "netshort.com",
+        "www.netshort.com"
+      ],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": ""
+    },
+    {
+      "id": "shortdrama_reelshort",
+      "name": "ReelShort · 匿名访问受限",
+      "media_types": [
+        "video",
+        "image"
+      ],
+      "mode": "restricted",
+      "verification_level": "anonymous_probe_blocked",
+      "implementation_status": "integration_pending",
+      "constraints": [
+        "研究期匿名请求被拒绝；403不是已支持播放的证据。",
+        "未进行登录、替代访问或反爬绕过。"
+      ],
+      "source_refs": [
+        "https://www.reelshort.com/"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://www.reelshort.com/"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "blocked",
+          "checked_at": "2026-11-14",
+          "note": "本轮匿名官方首页请求返回403；没有播放或媒体成功证明。",
+          "source_refs": [
+            "https://www.reelshort.com/"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "尚未验证此入口的实际解析与保存流程。",
+          "source_refs": [
+            "https://www.reelshort.com/"
+          ]
+        }
+      ],
+      "hosts": [
+        "reelshort.com",
+        "www.reelshort.com"
+      ],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": ""
+    },
+    {
+      "id": "generic_hls",
+      "name": "HLS 流媒体清单",
+      "media_types": [
+        "hls",
+        "video",
+        "audio",
+        "subtitle"
+      ],
+      "mode": "public_page",
+      "verification_level": "local_fixture",
+      "implementation_status": "implemented",
+      "constraints": [
+        "只表示可尝试分析的资源类型；必须观察实际内容后由用户显式选择。",
+        "不接受DRM/加密候选，也不把URL扩展名当成成功下载证据。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "fixture_verified",
+          "checked_at": "2026-11-14",
+          "note": "本机夹具已验证：GUI到worker的HLS传输、合并及视频解码核对；真实公网HLS来源未验证。报告SHA256 d7119f7b081963569498fc603da873802df71f55dc9901a2c874c28e1ec71801。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        }
+      ],
+      "hosts": [],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [
+        ".m3u8"
+      ],
+      "adapter": ""
+    },
+    {
+      "id": "generic_dash",
+      "name": "DASH 流媒体清单",
+      "media_types": [
+        "dash",
+        "video",
+        "audio",
+        "subtitle"
+      ],
+      "mode": "public_page",
+      "verification_level": "local_fixture",
+      "implementation_status": "implemented",
+      "constraints": [
+        "只表示可尝试分析的资源类型；必须观察实际内容后由用户显式选择。",
+        "不接受DRM/加密候选，也不把URL扩展名当成成功下载证据。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "fixture_verified",
+          "checked_at": "2026-11-14",
+          "note": "本机夹具已验证：多段DASH音视频传输、合并与文件核对，属于组件范围；真实公网DASH来源未验证。报告SHA256 a51a36029c5cbf0333587b2fe67a37705d35da26f9260cbd799f378a78281f57。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        }
+      ],
+      "hosts": [],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [
+        ".mpd"
+      ],
+      "adapter": ""
+    },
+    {
+      "id": "generic_rss",
+      "name": "RSS 音频/媒体订阅源",
+      "media_types": [
+        "rss",
+        "audio",
+        "video"
+      ],
+      "mode": "public_page",
+      "verification_level": "local_fixture",
+      "implementation_status": "implemented",
+      "constraints": [
+        "只表示可尝试分析的资源类型；必须观察实际内容后由用户显式选择。",
+        "不接受DRM/加密候选，也不把URL扩展名当成成功下载证据。",
+        "任意XML不能直接视为RSS，必须通过有界格式解析。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "fixture_verified",
+          "checked_at": "2026-11-14",
+          "note": "本机夹具已验证：RSS/Atom有界解析与媒体候选去重；真实公网订阅源及整订阅自动下载未验证。报告SHA256 1450d998a67b796ac7880e030216f6efb72404ff400cd95a2564dd2140ab9fd6。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        }
+      ],
+      "hosts": [],
+      "include_subdomains": false,
+      "paths": [
+        "/feed",
+        "/rss"
+      ],
+      "path_prefixes": [],
+      "extensions": [
+        ".rss",
+        ".xml"
+      ],
+      "adapter": ""
+    },
+    {
+      "id": "generic_audio",
+      "name": "音频直链",
+      "media_types": [
+        "audio"
+      ],
+      "mode": "public_page",
+      "verification_level": "local_fixture",
+      "implementation_status": "implemented",
+      "constraints": [
+        "只表示可尝试分析的资源类型；必须观察实际内容后由用户显式选择。",
+        "不接受DRM/加密候选，也不把URL扩展名当成成功下载证据。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py",
+        "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py",
+            "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py",
+            "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "fixture_verified",
+          "checked_at": "2026-11-14",
+          "note": "本机夹具已验证：GUI显式选择后由worker保存WAV；真实公网音频来源未验证。报告SHA256 d7119f7b081963569498fc603da873802df71f55dc9901a2c874c28e1ec71801。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py",
+            "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+          ]
+        }
+      ],
+      "hosts": [],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [
+        ".mp3",
+        ".m4a",
+        ".aac",
+        ".wav",
+        ".flac",
+        ".ogg",
+        ".oga",
+        ".opus",
+        ".aiff"
+      ],
+      "adapter": ""
+    },
+    {
+      "id": "generic_subtitle",
+      "name": "字幕与歌词直链",
+      "media_types": [
+        "subtitle"
+      ],
+      "mode": "public_page",
+      "verification_level": "local_fixture",
+      "implementation_status": "implemented",
+      "constraints": [
+        "只表示可尝试分析的资源类型；必须观察实际内容后由用户显式选择。",
+        "不接受DRM/加密候选，也不把URL扩展名当成成功下载证据。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "fixture_verified",
+          "checked_at": "2026-11-14",
+          "note": "本机夹具已验证：GUI显式选择后由worker保存VTT；真实公网字幕来源未验证。报告SHA256 d7119f7b081963569498fc603da873802df71f55dc9901a2c874c28e1ec71801。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        }
+      ],
+      "hosts": [],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [
+        ".vtt",
+        ".srt",
+        ".ttml",
+        ".dfxp",
+        ".ass",
+        ".ssa",
+        ".lrc"
+      ],
+      "adapter": ""
+    },
+    {
+      "id": "generic_document",
+      "name": "文档直链",
+      "media_types": [
+        "document"
+      ],
+      "mode": "public_page",
+      "verification_level": "local_fixture",
+      "implementation_status": "implemented",
+      "constraints": [
+        "只表示可尝试分析的资源类型；必须观察实际内容后由用户显式选择。",
+        "不接受DRM/加密候选，也不把URL扩展名当成成功下载证据。"
+      ],
+      "source_refs": [
+        "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "fixture_verified",
+          "checked_at": "2026-11-14",
+          "note": "本机夹具已验证：GUI显式选择后由worker保存PDF；真实公网文档来源未验证。报告SHA256 d7119f7b081963569498fc603da873802df71f55dc9901a2c874c28e1ec71801。",
+          "source_refs": [
+            "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+          ]
+        }
+      ],
+      "hosts": [],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [
+        ".pdf",
+        ".epub",
+        ".txt"
+      ],
+      "adapter": ""
+    },
+    {
+      "id": "generic_video",
+      "name": "视频直链",
+      "media_types": [
+        "video"
+      ],
+      "mode": "public_page",
+      "verification_level": "local_fixture",
+      "implementation_status": "implemented",
+      "constraints": [
+        "只表示可尝试分析的资源类型；必须观察实际内容后由用户显式选择。",
+        "不接受DRM/加密候选，也不把URL扩展名当成成功下载证据。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py",
+        "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py",
+            "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py",
+            "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "fixture_verified",
+          "checked_at": "2026-11-14",
+          "note": "本机夹具已验证：视频直链保存字节/进度，属于组件范围；真实公网视频来源未验证。报告SHA256 34b170f0ef569c9aae525e04e812ac7b8d1acc5d28b72ab12cb90fa4ffb585da。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py",
+            "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+          ]
+        }
+      ],
+      "hosts": [],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [
+        ".mp4",
+        ".webm",
+        ".mov",
+        ".m4v",
+        ".mkv",
+        ".flv"
+      ],
+      "adapter": ""
+    },
+    {
+      "id": "generic_image",
+      "name": "图片直链",
+      "media_types": [
+        "image"
+      ],
+      "mode": "public_page",
+      "verification_level": "local_fixture",
+      "implementation_status": "implemented",
+      "constraints": [
+        "只表示可尝试分析的资源类型；必须观察实际内容后由用户显式选择。",
+        "不接受DRM/加密候选，也不把URL扩展名当成成功下载证据。"
+      ],
+      "source_refs": [
+        "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "fixture_verified",
+          "checked_at": "2026-11-14",
+          "note": "本机夹具已验证：图片候选与直链保存字节/进度，属于组件范围；真实公网图片来源未验证。报告SHA256 34b170f0ef569c9aae525e04e812ac7b8d1acc5d28b72ab12cb90fa4ffb585da。",
+          "source_refs": [
+            "https://github.com/mikf/gallery-dl/blob/v1.32.18/gallery_dl/extractor/directlink.py"
+          ]
+        }
+      ],
+      "hosts": [],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".gif",
+        ".webp",
+        ".avif",
+        ".bmp"
+      ],
+      "adapter": ""
+    },
+    {
+      "id": "generic_page",
+      "name": "通用网页媒体分析",
+      "media_types": [
+        "image",
+        "video",
+        "audio",
+        "subtitle",
+        "document",
+        "hls",
+        "dash",
+        "rss"
+      ],
+      "mode": "conditional_capture",
+      "verification_level": "local_fixture",
+      "implementation_status": "implemented",
+      "constraints": [
+        "未知HTTP(S)页面只可主动分析，不代表平台已适配或存在媒体。",
+        "标准媒体、结构化元数据、公开动态请求才是候选依据；blob/MSE本身不是下载地址。",
+        "不全局开放Generic下载，不绕过原平台所有权、账号或BT拒绝边界。"
+      ],
+      "source_refs": [
+        "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+      ],
+      "evidence": [
+        {
+          "kind": "offline",
+          "status": "source_reviewed",
+          "checked_at": "2026-11-14",
+          "note": "仅核对锁定版本内核或页面结构规则，不等于当前链接可下载。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "anonymous",
+          "status": "not_run",
+          "checked_at": "",
+          "note": "未对真实平台做在线播放或媒体下载验证。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        },
+        {
+          "kind": "runtime",
+          "status": "fixture_verified",
+          "checked_at": "2026-11-14",
+          "note": "本机夹具已验证：页面分析、显式选择到worker保存WAV/PDF/VTT/HLS；真实公网页面未验证。报告SHA256 d7119f7b081963569498fc603da873802df71f55dc9901a2c874c28e1ec71801。",
+          "source_refs": [
+            "https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/yt_dlp/extractor/generic.py"
+          ]
+        }
+      ],
+      "hosts": [],
+      "include_subdomains": false,
+      "paths": [],
+      "path_prefixes": [],
+      "extensions": [],
+      "adapter": ""
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "id": "0107-v023-ten-real-library-boundary-failures-preserved",
+  "title": "0.23三组真实边界9F及关闭迟回1F已复现，保存原断言后开始实现",
+  "at": "2026-11-13T09:44:35.855459+00:00",
+  "status": "v023_real_red_evidence_complete_implementation_next",
+  "summary": "仅新增测试/文档与新模块时序分类，未改产品。aede422下三组9F，1.30秒；6d88446下额外关闭迟回1F，0.73秒。两次进程正常失败结束、完整逐阶段、空faulthandler trace、源/HEAD/17依赖稳定。保存真实红例后开始0.23修复及实质流程。",
+  "changes": [
+    "FTS/LIKE真实GUI标签编辑遇SQLite删除触发器拒绝，新增标签已永久落库，revision8→9；重开及独立连接均证实部分提交。",
+    "真实search返回后写入NEW，再释放旧rows，窗口seen_revision=actual=4但缺NEW；生产poll不再刷新。11次refresh在旧查询受阻时实际创建12线程，非1 active+latest pending。",
+    "真实红PNG缓存后替换蓝PNG，reset/quiet仍红；真实坏PNG修复后两入口仍failed；真实解码屏障返回迟到红图接管蓝图。所有行metadata断言未改变。",
+    "原日志还出现_maybe_autofetch在已删除QStackedWidget上执行的RuntimeError。新增真实窗口deleteLater/DeferredDelete后投递回调的独立红例1F，确认关闭guard缺失。"
+  ],
+  "validation": [
+    "首轮9节点均setup/teardown通过、call真实失败，27report，session_finish1及unconfigure；第二轮1节点3report同样正常结束。完整原件路径/SHA/testSHA/map见evidence/v023-library-red-evidence.json。",
+    "两轮使用原目标runner、现有venv -B -X utf8 -n0、每例180秒/整批300秒，未放宽断言或预算。源码前后raw map、HEAD和17依赖逐项一致；所有屏障释放、真实线程清理通过。",
+    "空trace只表示faulthandler无记录，不掩盖stderr已证实的Qt关闭回调异常；该异常现由新增永久回归承接。"
+  ],
+  "remaining": [
+    "G1核心范围/原子事务、G2有限查询/修正revision、G3预览版本/缓存/恢复分别独立实现；Root持有主library_dialog.py集成及新流程窗口，原10失败oracle保留。",
+    "任何测试/构建前所有组停止源码/测试/工具/HEAD写入，Root串行执行并保存原件；子集过关后继续完整行为/独立审计/源码双阶段/归档双构建交付。",
+    "新版本仍未发布；旧.22标签与交付不动。固定范围不扩大、不冒认替身；非破坏文件检查不能scan清理元数据；继续真实用户数据/账号/平台隔离和全部历史限制。"
+  ]
+}

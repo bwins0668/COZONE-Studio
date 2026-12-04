@@ -1,0 +1,705 @@
+{
+  "schema": 1,
+  "status": "formal_A_build_native_GUI_and_frozen_checks_passed",
+  "session": 93729,
+  "chain_completion": {
+    "source": "root reported actual exit0",
+    "marker": "FORMAL_ARCHIVE_FULL_LITE_NATIVE_GUI_FROZEN_COMPLETE"
+  },
+  "verification": "Independent stdlib stored JSON/raw native JSON/pytest JSONL/trace and source/product/dependency snapshot checks; no test/build/Qt/network/project import, no large ZIP/EXE/DLL/payload rehash, no repository write.",
+  "formal_archive_source": {
+    "commit": "15e686db364319b1b6383dc3fe6941a7288007e0",
+    "source": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-clean-20261113-c\\src",
+    "files": 952,
+    "receipt": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-clean-20261113-c\\manifest.json",
+      "bytes": 668491,
+      "sha256": "e2c3d802120262b0c4a892bcc81562f94782e32946a2674cd698e7baea6a00f0"
+    },
+    "declared_archive_sha256": "559db97bdef64cb0df0d10a52eef2703e25eef33c4b325936cebdde19d54fb2d",
+    "archive_mapping_scope": "LF/CRLF/BOM and Git-blob declaration mapping is G3 independent review, not reimplemented here. No live tree substituted."
+  },
+  "candidate_formal_separate": {
+    "candidate_B_summary": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v018-candidate-b-summary.json",
+      "bytes": 30750,
+      "sha256": "4d1e26afe7c6876a0aa5426b024a29afedbac80bac52521fc093c4c7fe3e5574"
+    },
+    "candidate_map_transition": "852e→f220 only build.ps1 + tests/test_build_environment.py is retained in candidate evidence; not relabeled as formal source byte map.",
+    "NoZip": false,
+    "two_release_ZIPs_present_in_stored_manifest": {
+      "OmniGrab-win64-lite-v0.18.0.zip": {
+        "bytes": 129828446,
+        "sha256": "d0adb36c08ff65aa2c56d2c9368845928fd566497cb802abc6af55ed39ae169d"
+      },
+      "OmniGrab-win64-v0.18.0.zip": {
+        "bytes": 239585480,
+        "sha256": "93842893949e02ef90a35c54497a6ce2c156fe78301622e3d4d01925b56773ad"
+      }
+    },
+    "ZIP_to_dist_content_verification": "Not performed here; G1 separate verifier/evidence required.",
+    "release_approval": false
+  },
+  "build": {
+    "variants": [
+      {
+        "variant": "full",
+        "pid": 23812,
+        "exit": 0,
+        "seconds": 51.34399999999732,
+        "raw": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\full.raw.log",
+          "bytes": 112824,
+          "sha256": "475aaf3883708176e62f633ec8ec9c87b0235aab6ac583aa1a0346e31d3121da"
+        },
+        "host": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\full.host.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      {
+        "variant": "lite",
+        "pid": 57748,
+        "exit": 0,
+        "seconds": 44.09300000000803,
+        "raw": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\lite.raw.log",
+          "bytes": 101222,
+          "sha256": "2704121eff47d8376c9a17b8652df4561abfe89da14c9f86cde41a3c22c88b37"
+        },
+        "host": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\lite.host.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      }
+    ],
+    "SkipDependencies": true,
+    "manifest_counts": {
+      "dist-full": 171,
+      "dist-lite": 137,
+      "release": 2
+    },
+    "native_build_probes": {
+      "full:bt": {
+        "info": {
+          "probe": "bt",
+          "ok": true,
+          "pid": 26320,
+          "version": "2.0.15.0",
+          "dlls": {
+            "msvcp140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-full\\OmniGrab\\_internal\\libtorrent\\MSVCP140.dll",
+            "vcruntime140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-full\\OmniGrab\\_internal\\VCRUNTIME140.dll",
+            "vcruntime140_1.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-full\\OmniGrab\\_internal\\VCRUNTIME140_1.dll"
+          },
+          "dlls_in_bundle": true,
+          "selftest": {
+            "ok": true,
+            "version": "2.0.15.0",
+            "bytes": 67108864,
+            "seconds": 1.016,
+            "note": ""
+          },
+          "pyside6": false,
+          "note": ""
+        },
+        "raw": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\probe-bt-full.json",
+          "bytes": 632,
+          "sha256": "035d788ca74514342a9a863fee828c7fb8d3086a5767dac6a39c08bf46e62648"
+        },
+        "stderr": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\probe-bt-full.err",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "full:js": {
+        "info": {
+          "probe": "js",
+          "pid": 52900,
+          "ok": true,
+          "deno": "2.9.8",
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-full\\OmniGrab\\_internal\\deno\\deno.exe",
+          "ejs": "0.8.0",
+          "source": "python package",
+          "seconds": 0.514,
+          "note": "",
+          "in_bundle": true
+        },
+        "raw": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\probe-js-full.json",
+          "bytes": 271,
+          "sha256": "f5ef188f8bb92e5c66fbe65d18033ccf2a157fc6d61f5d91d743ca543879d672"
+        },
+        "stderr": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\probe-js-full.err",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "lite:bt": {
+        "info": {
+          "probe": "bt",
+          "ok": true,
+          "pid": 64044,
+          "version": "2.0.15.0",
+          "dlls": {
+            "msvcp140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-lite\\OmniGrab\\_internal\\libtorrent\\MSVCP140.dll",
+            "vcruntime140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-lite\\OmniGrab\\_internal\\VCRUNTIME140.dll",
+            "vcruntime140_1.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-lite\\OmniGrab\\_internal\\VCRUNTIME140_1.dll"
+          },
+          "dlls_in_bundle": true,
+          "selftest": {
+            "ok": true,
+            "version": "2.0.15.0",
+            "bytes": 67108864,
+            "seconds": 1.0,
+            "note": ""
+          },
+          "pyside6": false,
+          "note": ""
+        },
+        "raw": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\probe-bt-lite.json",
+          "bytes": 630,
+          "sha256": "b371c98b7939e564a2a6ec2b655cb0d2632c883e626d9081282becfd5f196c09"
+        },
+        "stderr": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\probe-bt-lite.err",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "lite:js": {
+        "info": {
+          "probe": "js",
+          "pid": 28172,
+          "ok": true,
+          "deno": "2.9.8",
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-lite\\OmniGrab\\_internal\\deno\\deno.exe",
+          "ejs": "0.8.0",
+          "source": "python package",
+          "seconds": 0.484,
+          "note": "",
+          "in_bundle": true
+        },
+        "raw": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\probe-js-lite.json",
+          "bytes": 271,
+          "sha256": "ae2febf25531a8944cba0078559a1269044229118824deeb531ff2e4a88d4ee9"
+        },
+        "stderr": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\probe-js-lite.err",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      }
+    }
+  },
+  "manual": {
+    "full": {
+      "exe": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-full\\OmniGrab\\OmniGrab.exe",
+      "exe_sha256_from_stored_maps": "4f6992baea3f5cc4914e0e4370412d8a86296c2ae3ee714c75b80f64e1687d95",
+      "native": [
+        {
+          "part": "selfcheck",
+          "pid": 62012,
+          "exit": 0,
+          "seconds": 0.39100000000325963,
+          "info": {
+            "version": "0.18.0",
+            "variant": "full",
+            "webengine": true,
+            "multimedia": "ffmpeg",
+            "qt": "6.12.0",
+            "ffmpeg": true,
+            "gallery_dl": "1.32.18",
+            "yt_dlp": "2026.10.26",
+            "python": "3.12.10",
+            "libtorrent": "2.0.15",
+            "yt_dlp_ejs": "0.8.0",
+            "js_runtime": {
+              "runtime": "deno",
+              "version": "2.9.8",
+              "exe": true,
+              "scripts": true,
+              "ok": true
+            }
+          },
+          "raw": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\full\\native-selfcheck.raw.log",
+            "bytes": 331,
+            "sha256": "ced480eb254d81b9559f763b3bc80e08a3dcb1c0f58ad1ad3f27151c525e056d"
+          }
+        },
+        {
+          "part": "bt",
+          "pid": 28000,
+          "exit": 0,
+          "seconds": 1.7660000000032596,
+          "info": {
+            "probe": "bt",
+            "ok": true,
+            "pid": 28000,
+            "version": "2.0.15.0",
+            "dlls": {
+              "msvcp140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-full\\OmniGrab\\_internal\\libtorrent\\MSVCP140.dll",
+              "vcruntime140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-full\\OmniGrab\\_internal\\VCRUNTIME140.dll",
+              "vcruntime140_1.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-full\\OmniGrab\\_internal\\VCRUNTIME140_1.dll"
+            },
+            "dlls_in_bundle": true,
+            "selftest": {
+              "ok": true,
+              "version": "2.0.15.0",
+              "bytes": 67108864,
+              "seconds": 1.578,
+              "note": ""
+            },
+            "pyside6": false,
+            "note": ""
+          },
+          "raw": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\full\\native-bt.raw.log",
+            "bytes": 632,
+            "sha256": "fd8f3081f38d0f31c03ab2e7c5d3bb89ebcea86bcc5b187549c1fc9878c193e6"
+          }
+        },
+        {
+          "part": "js",
+          "pid": 64580,
+          "exit": 0,
+          "seconds": 0.42199999999138527,
+          "info": {
+            "probe": "js",
+            "pid": 64580,
+            "ok": true,
+            "deno": "2.9.8",
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-full\\OmniGrab\\_internal\\deno\\deno.exe",
+            "ejs": "0.8.0",
+            "source": "python package",
+            "seconds": 0.238,
+            "note": "",
+            "in_bundle": true
+          },
+          "raw": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\full\\native-js.raw.log",
+            "bytes": 271,
+            "sha256": "289e5f40c495c390f98fab5578b1971bd8af7d9eac80a4b9ba6ea8d49b2cca84"
+          }
+        }
+      ],
+      "gui": {
+        "pid": 64748,
+        "exit": 0,
+        "seconds": 0.875,
+        "database_quick_check": "ok",
+        "quit_pid": 23868,
+        "quit_exit": 0,
+        "gui_raw": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\full\\gui.raw.log",
+          "bytes": 153,
+          "sha256": "94a9662c35dcdc7ebea171f8bde209d56c95bbe07d22acb5e92e806fe96a831e"
+        },
+        "quit_raw": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\full\\quit-000.raw.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      }
+    },
+    "lite": {
+      "exe": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-lite\\OmniGrab\\OmniGrab.exe",
+      "exe_sha256_from_stored_maps": "00d98b2b355827ef13cd4464e579e11d865616b4e53caee4d4433621a84b2608",
+      "native": [
+        {
+          "part": "selfcheck",
+          "pid": 55268,
+          "exit": 0,
+          "seconds": 0.3600000000005821,
+          "info": {
+            "version": "0.18.0",
+            "variant": "lite",
+            "webengine": false,
+            "multimedia": "ffmpeg",
+            "qt": "6.12.0",
+            "ffmpeg": true,
+            "gallery_dl": "1.32.18",
+            "yt_dlp": "2026.10.26",
+            "python": "3.12.10",
+            "libtorrent": "2.0.15",
+            "yt_dlp_ejs": "0.8.0",
+            "js_runtime": {
+              "runtime": "deno",
+              "version": "2.9.8",
+              "exe": true,
+              "scripts": true,
+              "ok": true
+            }
+          },
+          "raw": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\lite\\native-selfcheck.raw.log",
+            "bytes": 332,
+            "sha256": "b071b4697dd1886df34d842aeee4deee79f2e530fc5f9d998b5c004ceea32a37"
+          }
+        },
+        {
+          "part": "bt",
+          "pid": 32376,
+          "exit": 0,
+          "seconds": 1.8439999999973224,
+          "info": {
+            "probe": "bt",
+            "ok": true,
+            "pid": 32376,
+            "version": "2.0.15.0",
+            "dlls": {
+              "msvcp140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-lite\\OmniGrab\\_internal\\libtorrent\\MSVCP140.dll",
+              "vcruntime140.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-lite\\OmniGrab\\_internal\\VCRUNTIME140.dll",
+              "vcruntime140_1.dll": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-lite\\OmniGrab\\_internal\\VCRUNTIME140_1.dll"
+            },
+            "dlls_in_bundle": true,
+            "selftest": {
+              "ok": true,
+              "version": "2.0.15.0",
+              "bytes": 67108864,
+              "seconds": 1.672,
+              "note": ""
+            },
+            "pyside6": false,
+            "note": ""
+          },
+          "raw": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\lite\\native-bt.raw.log",
+            "bytes": 632,
+            "sha256": "d31235958c72192e9d5c56960065f77aee41c8e167165f8b567dc89e40062dc8"
+          }
+        },
+        {
+          "part": "js",
+          "pid": 63160,
+          "exit": 0,
+          "seconds": 0.4370000000053551,
+          "info": {
+            "probe": "js",
+            "pid": 63160,
+            "ok": true,
+            "deno": "2.9.8",
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\dist-lite\\OmniGrab\\_internal\\deno\\deno.exe",
+            "ejs": "0.8.0",
+            "source": "python package",
+            "seconds": 0.239,
+            "note": "",
+            "in_bundle": true
+          },
+          "raw": {
+            "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\lite\\native-js.raw.log",
+            "bytes": 271,
+            "sha256": "73ff8d40b236c13d1e676489a7275ee53d7522b7a5271559c9e26ecb64d3727c"
+          }
+        }
+      ],
+      "gui": {
+        "pid": 20172,
+        "exit": 0,
+        "seconds": 0.6719999999913853,
+        "database_quick_check": "ok",
+        "quit_pid": 51720,
+        "quit_exit": 0,
+        "gui_raw": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\lite\\gui.raw.log",
+          "bytes": 153,
+          "sha256": "94a9662c35dcdc7ebea171f8bde209d56c95bbe07d22acb5e92e806fe96a831e"
+        },
+        "quit_raw": {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\lite\\quit-000.raw.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      }
+    }
+  },
+  "frozen": {
+    "selected": 17,
+    "offline_passed": 16,
+    "network_skipped": 1,
+    "skipped_nodeid": "tests/test_frozen_smoke.py::test_full_exe_cli_dry_run_writes_nothing",
+    "nodeids": [
+      "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[full]",
+      "tests/test_frozen_smoke.py::test_selfcheck_matches_variant[lite]",
+      "tests/test_frozen_smoke.py::test_lite_bundle_has_no_webengine_files",
+      "tests/test_frozen_smoke.py::test_full_bundle_has_webengine_dlls",
+      "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[full]",
+      "tests/test_frozen_smoke.py::test_bundle_keeps_one_media_backend[lite]",
+      "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[full]",
+      "tests/test_frozen_smoke.py::test_bundle_carries_the_native_parts[lite]",
+      "tests/test_frozen_smoke.py::test_native_probe_bt[full]",
+      "tests/test_frozen_smoke.py::test_native_probe_bt[lite]",
+      "tests/test_frozen_smoke.py::test_native_probe_js[full]",
+      "tests/test_frozen_smoke.py::test_native_probe_js[lite]",
+      "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[full]",
+      "tests/test_frozen_smoke.py::test_frozen_import_test_runs_the_solver[lite]",
+      "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[full]",
+      "tests/test_frozen_smoke.py::test_gui_starts_and_quits_with_a_temporary_profile[lite]",
+      "tests/test_frozen_smoke.py::test_full_exe_cli_dry_run_writes_nothing"
+    ],
+    "report_counts": {
+      "setup": {
+        "passed": 16,
+        "skipped": 1
+      },
+      "call": {
+        "passed": 16
+      },
+      "teardown": {
+        "passed": 17
+      }
+    },
+    "each_selected_setup_teardown_exactly_once": true,
+    "all_teardown_passed": true,
+    "session_exitstatus": 0,
+    "unconfigure": true,
+    "configured_pytest_pid": 55388,
+    "outer_Popen_pid": 45932,
+    "PID_boundary": "Configured and Popen PIDs stored separately, no inferred identity.",
+    "outer_exit": 0,
+    "outer_seconds": 11.889999999999418,
+    "console": "................s                                                        [100%]\n16 passed, 1 skipped in 11.59s",
+    "raw": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\pytest.raw.log",
+      "bytes": 113,
+      "sha256": "57dc54ce30c0504438d30a15b86fd685a529f42d9ad83a2ce9c7f62678344cad"
+    },
+    "events": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\workers\\master-55388.jsonl",
+      "bytes": 17890,
+      "sha256": "0d7121383e4a8a99d56af226486d09e2df5c4d404cd68b00258d26718b97104b"
+    },
+    "trace": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\workers\\master-55388.trace.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "trace_directly_read_empty": true,
+    "budget": {
+      "native_probe_and_import_original_seconds": 300,
+      "case_phase_seconds": 330,
+      "case_phase_reason": "180 conflicts with existing native/import 300; 330 leaves 30 for cleanup",
+      "parent_seconds": 3000,
+      "parent_derivation": {
+        "selfcheck_four_calls_at_60": 240,
+        "bt_js_four_calls_at_300": 1200,
+        "import_two_calls_at_300": 600,
+        "gui_two_at_90_plus_60_overshoot_plus_60_wait": 420,
+        "existing_subprocess_upper_sum": 2460,
+        "fixture_and_cleanup_allowance": 540
+      },
+      "fixed_before_execution_no_failure_time_extension": true
+    }
+  },
+  "provenance": {
+    "source": {
+      "six_stored_maps_equal": true,
+      "entries": 952,
+      "canonical_sha256": "7b689c3dc2062a60f7f0e4781082b86d0ad30d4a5cfb872651d9ef5509e17128",
+      "snapshots": [
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\source-before.json",
+          "bytes": 145428,
+          "sha256": "c0f99669f3fd61a13de31a21412203128004226db99a35595112a9ef98e849e3"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\source-after.json",
+          "bytes": 145428,
+          "sha256": "c0f99669f3fd61a13de31a21412203128004226db99a35595112a9ef98e849e3"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\source-before.json",
+          "bytes": 145428,
+          "sha256": "c0f99669f3fd61a13de31a21412203128004226db99a35595112a9ef98e849e3"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\source-after.json",
+          "bytes": 145428,
+          "sha256": "c0f99669f3fd61a13de31a21412203128004226db99a35595112a9ef98e849e3"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\source-before.json",
+          "bytes": 145428,
+          "sha256": "c0f99669f3fd61a13de31a21412203128004226db99a35595112a9ef98e849e3"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\source-after.json",
+          "bytes": 145428,
+          "sha256": "c0f99669f3fd61a13de31a21412203128004226db99a35595112a9ef98e849e3"
+        }
+      ]
+    },
+    "products": {
+      "four_stored_maps_equal": true,
+      "entries": 364,
+      "canonical_sha256": "ec4abc66369f2a5afe6635e7b56e52edbf47ca8e20bd1eec54f15d2a785ad82a",
+      "build_manifest_entries_match_product_snapshots": true,
+      "snapshots": [
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\products-before.json",
+          "bytes": 62614,
+          "sha256": "aaea218c6e01f3d34ff73a1c6018ee22150147ca2a9fe7960c673edfdcd3293d"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\products-after.json",
+          "bytes": 62614,
+          "sha256": "aaea218c6e01f3d34ff73a1c6018ee22150147ca2a9fe7960c673edfdcd3293d"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\products-before.json",
+          "bytes": 62614,
+          "sha256": "aaea218c6e01f3d34ff73a1c6018ee22150147ca2a9fe7960c673edfdcd3293d"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\products-after.json",
+          "bytes": 62614,
+          "sha256": "aaea218c6e01f3d34ff73a1c6018ee22150147ca2a9fe7960c673edfdcd3293d"
+        }
+      ],
+      "large_payloads_not_rehashed": true
+    },
+    "dependencies": {
+      "count": 17,
+      "before_after_metadata_objects_equal": true,
+      "all_required_match_installed": true,
+      "versions": {
+        "certifi": "2026.10.23",
+        "charset-normalizer": "3.5.2",
+        "deno": "2.9.8",
+        "gallery-dl": "1.32.18",
+        "idna": "3.20",
+        "imageio-ffmpeg": "0.7.0",
+        "libtorrent": "2.0.15",
+        "pyinstaller": "6.22.3",
+        "pyinstaller-hooks-contrib": "2026.9",
+        "pyside6": "6.12.0",
+        "pyside6-addons": "6.12.0",
+        "pyside6-essentials": "6.12.0",
+        "requests": "2.34.2",
+        "shiboken6": "6.12.0",
+        "urllib3": "2.8.0",
+        "yt-dlp": "2026.10.26",
+        "yt-dlp-ejs": "0.8.0"
+      },
+      "snapshots": [
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\dependencies-before.json",
+          "bytes": 22118,
+          "sha256": "5820fb8fbabf022c850ea69ce9cd4a3e5d21f1bb3c6c134f9d62ec770e4a1cd2"
+        },
+        {
+          "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\dependencies-after.json",
+          "bytes": 22118,
+          "sha256": "5820fb8fbabf022c850ea69ce9cd4a3e5d21f1bb3c6c134f9d62ec770e4a1cd2"
+        }
+      ]
+    },
+    "live_worktree_not_used": true
+  },
+  "limits": [
+    "Formal source/three-stage evidence only, not publication approval.",
+    "16 offline passed plus one network skip, never claim17 passed or real platform coverage.",
+    "Offscreen isolated GUI launch/quit plus recorded database quick_check, not visual or full descendant-tree proof.",
+    "ZIP/executable hashes are stored producer metadata crosschecks here; no independent large-file content rehash.",
+    "Existing GUI/HTTP/BT performance limits retained; candidate and formal receipts remain separate."
+  ],
+  "artifacts": {
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\full.host.process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\full.host.process.json",
+      "bytes": 1662,
+      "sha256": "eb4c4975391ce238867bc0a4d39137b2b98f6a6bb98cbf40d25f4e1f33ca7e4c"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\lite.host.process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\lite.host.process.json",
+      "bytes": 1662,
+      "sha256": "3df58f98112a5b8745bb91fe0cfab48eedf46bef4ab243bdda92007edee85787"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\result.json",
+      "bytes": 64097,
+      "sha256": "e3eb5586506985858b9b1a8e5ca5f4d342516f9b1ee9ec9b124eed008ecd36a2"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\source-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\source-after.json",
+      "bytes": 145428,
+      "sha256": "c0f99669f3fd61a13de31a21412203128004226db99a35595112a9ef98e849e3"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\source-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a\\launcher-evidence\\source-before.json",
+      "bytes": 145428,
+      "sha256": "c0f99669f3fd61a13de31a21412203128004226db99a35595112a9ef98e849e3"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\products-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\products-after.json",
+      "bytes": 62614,
+      "sha256": "aaea218c6e01f3d34ff73a1c6018ee22150147ca2a9fe7960c673edfdcd3293d"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\products-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\products-before.json",
+      "bytes": 62614,
+      "sha256": "aaea218c6e01f3d34ff73a1c6018ee22150147ca2a9fe7960c673edfdcd3293d"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\result.json",
+      "bytes": 26745,
+      "sha256": "7a65e60c84f43bde204a38126bef489abecd16cacda811043645f877ccebb1bb"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\source-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\source-after.json",
+      "bytes": 145428,
+      "sha256": "c0f99669f3fd61a13de31a21412203128004226db99a35595112a9ef98e849e3"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\source-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-manual\\source-before.json",
+      "bytes": 145428,
+      "sha256": "c0f99669f3fd61a13de31a21412203128004226db99a35595112a9ef98e849e3"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\dependencies-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\dependencies-after.json",
+      "bytes": 22118,
+      "sha256": "5820fb8fbabf022c850ea69ce9cd4a3e5d21f1bb3c6c134f9d62ec770e4a1cd2"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\dependencies-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\dependencies-before.json",
+      "bytes": 22118,
+      "sha256": "5820fb8fbabf022c850ea69ce9cd4a3e5d21f1bb3c6c134f9d62ec770e4a1cd2"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\products-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\products-after.json",
+      "bytes": 62614,
+      "sha256": "aaea218c6e01f3d34ff73a1c6018ee22150147ca2a9fe7960c673edfdcd3293d"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\products-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\products-before.json",
+      "bytes": 62614,
+      "sha256": "aaea218c6e01f3d34ff73a1c6018ee22150147ca2a9fe7960c673edfdcd3293d"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\pytest.raw.process.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\pytest.raw.process.json",
+      "bytes": 844,
+      "sha256": "4e84012584d115147db4df243612a6842e20ff9e56e9610b47a544413b5ded91"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\result.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\result.json",
+      "bytes": 7288,
+      "sha256": "0ebec3d94c5abb743afcac6a607b26bd0437ce788a3b5e06aad0514435c6e7f5"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\source-after.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\source-after.json",
+      "bytes": 145428,
+      "sha256": "c0f99669f3fd61a13de31a21412203128004226db99a35595112a9ef98e849e3"
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\source-before.json": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\r018-15e686d-a-frozen\\source-before.json",
+      "bytes": 145428,
+      "sha256": "c0f99669f3fd61a13de31a21412203128004226db99a35595112a9ef98e849e3"
+    }
+  }
+}

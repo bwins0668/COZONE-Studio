@@ -1,0 +1,1087 @@
+{
+  "schema": 1,
+  "status": "independent_final_budget_and_combination_read_audited_no_new_confirmed_blocker",
+  "at_utc": "2026-11-13T14:43:00.808200+00:00",
+  "inputs": [
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-independent-9750d0f.json",
+      "sha256": "db4a8799f1beb88dc32942579789a1024e7ebca71211ed9057c1a8ee8a674d5d"
+    },
+    {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-audit-fdb461a.json",
+      "sha256": "cbb0bb1162fce4ce5caccb9d6ca141810b2474cd19fdb142573aefc0e557f430"
+    }
+  ],
+  "final_trees": [
+    {
+      "tree": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integration-7513076",
+      "snapshot_head": "9750d0ffe4d176c05d962e0d0f2b655683991c2e",
+      "current_head": "9a485930e749e9d759b20f50e1b34ce01a71728a",
+      "source_files_rehashed": 726,
+      "metadata_versions_rechecked": 17,
+      "clean": true
+    },
+    {
+      "tree": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-bandwidth-subtitles-9a48593",
+      "snapshot_head": "fdb461a46f3a7f7f656025dc6f1f51ec697c1b6b",
+      "current_head": "fdb461a46f3a7f7f656025dc6f1f51ec697c1b6b",
+      "source_files_rehashed": 733,
+      "metadata_versions_rechecked": 17,
+      "clean": true
+    }
+  ],
+  "budget_docs_only_delta": [
+    "docs/progress/v025-bandwidth-implementation.md"
+  ],
+  "raw_rounds": [
+    {
+      "name": "v025-bandwidth-behavior-red-a",
+      "head": "0f552ec769da70f0a9720abbf47629fbb233f7e4",
+      "source_files": 710,
+      "dependencies": 17,
+      "nodes": 3,
+      "reports": 9,
+      "calls": {
+        "failed": 3
+      },
+      "master_pid": 46236,
+      "launcher_pid": 35364,
+      "normal_finish_exit": 1,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 10.875
+    },
+    {
+      "name": "v025-bandwidth-integrated-a",
+      "head": "08915b8d8221b801c69eaa4e458918fd4d26851b",
+      "source_files": 717,
+      "dependencies": 17,
+      "nodes": 29,
+      "reports": 87,
+      "calls": {
+        "passed": 28,
+        "failed": 1
+      },
+      "master_pid": 52376,
+      "launcher_pid": 39528,
+      "normal_finish_exit": 1,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 32.01500000001397
+    },
+    {
+      "name": "v025-bandwidth-fragment-red-b",
+      "head": "1078479b870e8e84ff6c4ca902f73a9de1fa6456",
+      "source_files": 719,
+      "dependencies": 17,
+      "nodes": 3,
+      "reports": 9,
+      "calls": {
+        "failed": 3
+      },
+      "master_pid": 44236,
+      "launcher_pid": 47512,
+      "normal_finish_exit": 1,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 3.639999999984866
+    },
+    {
+      "name": "v025-bandwidth-integrated-b",
+      "head": "1a8c11c24a0d927c49441a8b775d0a3af43bf6e7",
+      "source_files": 719,
+      "dependencies": 17,
+      "nodes": 32,
+      "reports": 96,
+      "calls": {
+        "passed": 32
+      },
+      "master_pid": 31524,
+      "launcher_pid": 58652,
+      "normal_finish_exit": 0,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 35.25
+    },
+    {
+      "name": "v025-bandwidth-ledger-red-c",
+      "head": "41b537a69d7ba9da96ebd50d4307d32c9ca475bb",
+      "source_files": 720,
+      "dependencies": 17,
+      "nodes": 3,
+      "reports": 9,
+      "calls": {
+        "failed": 2,
+        "passed": 1
+      },
+      "master_pid": 47844,
+      "launcher_pid": 59732,
+      "normal_finish_exit": 1,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 11.98399999999674
+    },
+    {
+      "name": "v025-bandwidth-ledger-green-c",
+      "head": "9b2533f12d90620a58df65c515e9be897ec93d0c",
+      "source_files": 720,
+      "dependencies": 17,
+      "nodes": 11,
+      "reports": 33,
+      "calls": {
+        "passed": 11
+      },
+      "master_pid": 43732,
+      "launcher_pid": 17856,
+      "normal_finish_exit": 0,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 21.562999999994645
+    },
+    {
+      "name": "v025-bandwidth-feedback-red-d",
+      "head": "0d9ee4df484bc4a4371c49920067ac6f929af8d5",
+      "source_files": 723,
+      "dependencies": 17,
+      "nodes": 24,
+      "reports": 72,
+      "calls": {
+        "passed": 21,
+        "failed": 3
+      },
+      "master_pid": 57440,
+      "launcher_pid": 41612,
+      "normal_finish_exit": 1,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 1.1410000000032596
+    },
+    {
+      "name": "v025-bandwidth-policy-regression-d",
+      "head": "a1223da006fea82b26046ffca95634a372453b61",
+      "source_files": 723,
+      "dependencies": 17,
+      "nodes": 134,
+      "reports": 402,
+      "calls": {
+        "passed": 134
+      },
+      "master_pid": 3988,
+      "launcher_pid": 28032,
+      "normal_finish_exit": 0,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 25.562000000005355
+    },
+    {
+      "name": "v025-bandwidth-settings-red-e",
+      "head": "860b668cacf0108edef3a8a653b277148501c1e8",
+      "source_files": 725,
+      "dependencies": 17,
+      "nodes": 1,
+      "reports": 3,
+      "calls": {
+        "failed": 1
+      },
+      "master_pid": 42548,
+      "launcher_pid": 43656,
+      "normal_finish_exit": 1,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 4.264999999984866
+    },
+    {
+      "name": "v025-bandwidth-settings-green-e",
+      "head": "8efdeaf837d36015bdd8a97cfeb2d959131bbc66",
+      "source_files": 725,
+      "dependencies": 17,
+      "nodes": 131,
+      "reports": 393,
+      "calls": {
+        "passed": 131
+      },
+      "master_pid": 47752,
+      "launcher_pid": 44488,
+      "normal_finish_exit": 0,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 9.702999999979511
+    },
+    {
+      "name": "v025-bandwidth-lifecycle-red-f",
+      "head": "e168c90ef393e85585c9abb3d94e14f07791678b",
+      "source_files": 726,
+      "dependencies": 17,
+      "nodes": 2,
+      "reports": 6,
+      "calls": {
+        "failed": 2
+      },
+      "master_pid": 49952,
+      "launcher_pid": 43276,
+      "normal_finish_exit": 1,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 1.7960000000020955
+    },
+    {
+      "name": "v025-bandwidth-final-small-g",
+      "head": "9750d0ffe4d176c05d962e0d0f2b655683991c2e",
+      "source_files": 726,
+      "dependencies": 17,
+      "nodes": 302,
+      "reports": 906,
+      "calls": {
+        "passed": 302
+      },
+      "master_pid": 26000,
+      "launcher_pid": 22508,
+      "normal_finish_exit": 0,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 93.79699999999139
+    },
+    {
+      "name": "v025-combined-subtitles-acceptance-a",
+      "head": "fdb461a46f3a7f7f656025dc6f1f51ec697c1b6b",
+      "source_files": 733,
+      "dependencies": 17,
+      "nodes": 24,
+      "reports": 72,
+      "calls": {
+        "passed": 24
+      },
+      "master_pid": 51448,
+      "launcher_pid": 1960,
+      "normal_finish_exit": 0,
+      "trace_empty": true,
+      "source_dependencies_head_stable": true,
+      "outer_seconds": 24.639999999984866
+    }
+  ],
+  "raw_pins_recomputed": {
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-behavior-red-a\\result.json": {
+      "sha256": "90ad6bd30c55404d1219607c97f5a7b67c4c51a1662ebecaf27bce3aa70645ca",
+      "bytes": 583
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-behavior-red-a\\pytest.log": {
+      "sha256": "be878fc92e17e4cfe292d64515e0d33df5e8c63ef15fb5a2423caa55e06bcd6d",
+      "bytes": 7163
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-behavior-red-a\\source-before.json": {
+      "sha256": "e810d2d16d6bc64c28373039971ea701f7417246490dab8b3d8c8e9d7ea4b49f",
+      "bytes": 77387
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-behavior-red-a\\source-after.json": {
+      "sha256": "5255d198236af5784d8f54bc60fa519c12f09a196e360a600baf565c533053f7",
+      "bytes": 77387
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-behavior-red-a\\workers\\master-46236.jsonl": {
+      "sha256": "f89629cddec8b3460e44d37b040b498233256f8d4a76f84a63a72e64312bf410",
+      "bytes": 10315
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-behavior-red-a\\workers\\master-46236.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-a\\result.json": {
+      "sha256": "32256ebf567492cb496b0add30f0156826ee118b480ff93a3fb03f04099424df",
+      "bytes": 798
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-a\\pytest.log": {
+      "sha256": "a9afc30f898d536aa6683dd14adce80390a31db961b2824ff356fe9ee50407c3",
+      "bytes": 2196
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-a\\source-before.json": {
+      "sha256": "1357d3bdd3ff1a90fcd8d72194087cd4e0a0222181da7e89c4157bec878f3bf2",
+      "bytes": 78159
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-a\\source-after.json": {
+      "sha256": "8d46944b53d601062f44775042642ab0db7d90a0d456f506cac5c330bb5b9ac4",
+      "bytes": 78159
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-a\\workers\\master-52376.jsonl": {
+      "sha256": "784d1e7c30080cc7f3cc26ab463379377f0f52c90815fe3e8e00216aaf41b440",
+      "bytes": 41293
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-a\\workers\\master-52376.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-fragment-red-b\\result.json": {
+      "sha256": "a2edfdd23d438a1df956bca0988337d89a73c62d8e968602424803420a746e4a",
+      "bytes": 589
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-fragment-red-b\\pytest.log": {
+      "sha256": "6e5eadde543b1a98b129ffc288bb1fae00eb1f173d2cf355fc5903830d78f02d",
+      "bytes": 15257
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-fragment-red-b\\source-before.json": {
+      "sha256": "8d69885bba5042549036124f5d0d37687bb4b663903e6711adde3212813c1a05",
+      "bytes": 78376
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-fragment-red-b\\source-after.json": {
+      "sha256": "2f8bf1311559651f02af7921b7177b1c4f3c09a52a51b9e4b0b4cd67ac3d1944",
+      "bytes": 78376
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-fragment-red-b\\workers\\master-44236.jsonl": {
+      "sha256": "76255c635a2bfc546e91c9e9aea70b985e779f506ccffc1eea8d29b2f364335a",
+      "bytes": 18821
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-fragment-red-b\\workers\\master-44236.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\result.json": {
+      "sha256": "0a5c89fa0c46991252c1c2c49c21c8de5ac7ee09bc0afe9bd3baef783e867545",
+      "bytes": 832
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\pytest.log": {
+      "sha256": "7ce6f08232555c4c30c89b82e4c62bdde05ab469696cb62ddc26e53d823ea349",
+      "bytes": 349
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\source-before.json": {
+      "sha256": "ad63c35b7e88c863b70489ce8d2b412f80a767fa2fd48b2ae37e74ac87af0fe5",
+      "bytes": 78376
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\source-after.json": {
+      "sha256": "87c141c085430266d20c990f094fd614db24414fa6971b55c2e062caa372afcb",
+      "bytes": 78376
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\workers\\master-31524.jsonl": {
+      "sha256": "0031bb28dc0b0a2987f34d5c2fb4b4812237ab01d2c56635a57e99d830215b76",
+      "bytes": 43757
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\workers\\master-31524.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\runtime\\bandwidth\\31524\\media-13996-finish.json": {
+      "sha256": "8ae9bd70cc4d997a5e62810a56ad07bdd64235e189fb32b88c95c4da36346065",
+      "bytes": 150
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\runtime\\bandwidth\\31524\\media-13996-start.json": {
+      "sha256": "6ce26bbbdc9fde8853d6e384502f08a8c1438b33dcf57c6c26fe174a144e4f03",
+      "bytes": 2050
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\runtime\\bandwidth\\31524\\media-35580-finish.json": {
+      "sha256": "8f287f31087bb7f8e8bb05b6c182c904690e1aeaee46e459fc295d5ac7fdd532",
+      "bytes": 150
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\runtime\\bandwidth\\31524\\media-35580-start.json": {
+      "sha256": "5eecdefb8d89f2fe327b86eb3cb928d2e09ab66c391c10e2c90b22dc766f89b5",
+      "bytes": 2050
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\runtime\\bandwidth\\31524\\policy-28068-finish.json": {
+      "sha256": "1c753a8113dc8cf6b6fcdb63edafa844826bf7cb27af38ec9ccd66d68473e285",
+      "bytes": 151
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\runtime\\bandwidth\\31524\\policy-28068-start.json": {
+      "sha256": "85df5f284a19688bc75fff20fbe9b45e4b0724d2fd3f2e478dfe49ff0676cc65",
+      "bytes": 478
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\runtime\\bandwidth\\31524\\policy-36044-finish.json": {
+      "sha256": "cbfc70eebbb60632a3c845c567cfb060b49dcc99168c7fafb122039d6c0ff976",
+      "bytes": 150
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\runtime\\bandwidth\\31524\\policy-36044-start.json": {
+      "sha256": "a49bb27fa840d81c2e3cba57b59032d2f4ebad45c9620771b7efb4b2460a414c",
+      "bytes": 477
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\runtime\\bandwidth\\31524\\policy-53724-finish.json": {
+      "sha256": "32d4d21ad65b1ddfd851993eb2d860cf96da778050ee7011a1a0ee186cb726c7",
+      "bytes": 150
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\runtime\\bandwidth\\31524\\policy-53724-start.json": {
+      "sha256": "0311ce37fa096a19980fe67b4fda6d65ec45566d6f10bfd5407b6c0c5459645e",
+      "bytes": 477
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\runtime\\bandwidth\\31524\\policy-55384-finish.json": {
+      "sha256": "8b6cf1b4b73360d1e1be8dafcfa3d16eed1e06319dd32e206881dd54f6e5bfcc",
+      "bytes": 150
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-integrated-b\\runtime\\bandwidth\\31524\\policy-55384-start.json": {
+      "sha256": "9db506812fd7a1243d5621af74dc0e9fc5e6619cffca1e9b3bc43b9cea9aef38",
+      "bytes": 477
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-ledger-red-c\\result.json": {
+      "sha256": "9d3cc0328cf64bad11331e5174574fcec59c690ba96150931c2fb76df7a51ad3",
+      "bytes": 593
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-ledger-red-c\\pytest.log": {
+      "sha256": "fad275c5c5ee349d2ff2d565311802688fdd5fbb95a27b90563bb31d45d438b5",
+      "bytes": 9746
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-ledger-red-c\\source-before.json": {
+      "sha256": "080e37503e1da996d078205bd730a6b7a51f446ee68f1fa64ac3218de012929b",
+      "bytes": 78496
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-ledger-red-c\\source-after.json": {
+      "sha256": "590a88a68e66d501b2b7c0aa3b1ff6bdfd5a1ebe76e53946502709857ecff666",
+      "bytes": 78496
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-ledger-red-c\\workers\\master-47844.jsonl": {
+      "sha256": "99a948d1d792db60ece8c489e9c07bcd7d60ccc586ea7be302c932deddf89d57",
+      "bytes": 13699
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-ledger-red-c\\workers\\master-47844.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-ledger-green-c\\result.json": {
+      "sha256": "9dfdfd94d28eecf5542ca6c7c07435cc7544e7d62a0b4fa595804dcc9f1a6682",
+      "bytes": 686
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-ledger-green-c\\pytest.log": {
+      "sha256": "33bd85d2987ca7f54984dc915c7efbc38eab93508fb9adcbc1c54fbdbe32343e",
+      "bytes": 349
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-ledger-green-c\\source-before.json": {
+      "sha256": "b165fec4698e844b34bea5441cec5a1c72d4622e409bf216c1d146ae9f007b42",
+      "bytes": 78496
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-ledger-green-c\\source-after.json": {
+      "sha256": "13729fa23554b1041bdf2a009043869ca32d913ef7376d66e4df7169ae00cdc8",
+      "bytes": 78496
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-ledger-green-c\\workers\\master-43732.jsonl": {
+      "sha256": "49cacf112eec3c7a68b09cbc20404f6d227f782a715808a393922874181c81aa",
+      "bytes": 15555
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-ledger-green-c\\workers\\master-43732.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-feedback-red-d\\result.json": {
+      "sha256": "df1d7b7cc1aedf1660b2404684f718740807ba104cea6d51694f47dc9bba390b",
+      "bytes": 637
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-feedback-red-d\\pytest.log": {
+      "sha256": "1a26e9c217a642c4d248f2f7f4b115f884d3567c8dd2b38b456e813b2bfb08df",
+      "bytes": 4333
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-feedback-red-d\\source-before.json": {
+      "sha256": "0f51cbbf61bc4f448f239e6a53a76335579d954bd22d44a8c7c29f383cfa771f",
+      "bytes": 78834
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-feedback-red-d\\source-after.json": {
+      "sha256": "6cd72c8c71e2f2ad6d8ca3df3cd75dd6fad6e1eb70c5f2120f2efab22ede6c16",
+      "bytes": 78834
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-feedback-red-d\\workers\\master-57440.jsonl": {
+      "sha256": "c14ae693597c628c6985a0e510e62cf344f1a670e66037e25508a0c6a1eacef1",
+      "bytes": 35838
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-feedback-red-d\\workers\\master-57440.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-policy-regression-d\\result.json": {
+      "sha256": "8e845e73abc2fee90509fd29b395a8c5ed7b138a9411ea339d43a15d72a2d4fa",
+      "bytes": 1039
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-policy-regression-d\\pytest.log": {
+      "sha256": "42230779c17d06d1044337f320d6686e14e311af5d6c54aca081b616c6ed83d7",
+      "bytes": 184
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-policy-regression-d\\source-before.json": {
+      "sha256": "3d31b2fdd58cde1be471712417392de3e09e7d6315db88ea544b64921dc8de17",
+      "bytes": 78834
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-policy-regression-d\\source-after.json": {
+      "sha256": "c389c8c2a97f2ff1c2a21c47b3360c3e2a3d836b4e22a5356315fb3ec5cedc96",
+      "bytes": 78834
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-policy-regression-d\\workers\\master-3988.jsonl": {
+      "sha256": "b19b2c3b2756e5dd227a353336a60efd9f08aad21dcb73fe58a42bf490343703",
+      "bytes": 173422
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-policy-regression-d\\workers\\master-3988.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-red-e\\result.json": {
+      "sha256": "ccc3a5389a16820c55d891f45f5f8a69837a8884c627fed37d55384caf64a712",
+      "bytes": 593
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-red-e\\pytest.log": {
+      "sha256": "7d9f37354faa8b47243daddd1ba128a287a853227f4f4d9bd9b7d7cc9becc5b0",
+      "bytes": 2817
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-red-e\\source-before.json": {
+      "sha256": "1c7c0fb20439ada7c33d0d9208ec0de174c7ad87e6f7c5efb02f8d7983d62ea8",
+      "bytes": 79077
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-red-e\\source-after.json": {
+      "sha256": "e85c3b432ef9bcaa8a21231a9dbab35726b591108d0a12ec57bc5c7de80247ae",
+      "bytes": 79077
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-red-e\\workers\\master-42548.jsonl": {
+      "sha256": "5cc1c16556780a46b5d655ae59801915aae7664825a2363e32d9a21662c73fbe",
+      "bytes": 4185
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-red-e\\workers\\master-42548.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-red-e\\runtime\\bandwidth\\42548\\settings-flow-finish.json": {
+      "sha256": "5aaeffa3a54a925666ddd5444c2d149bdc9c479d459f027c64ab4807f3ab17b1",
+      "bytes": 150
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-red-e\\runtime\\bandwidth\\42548\\settings-flow-start.json": {
+      "sha256": "94009f8d744d1d6902b21ad7cdf0da7fea2b45973afbf6f524a0cc0d2228c90b",
+      "bytes": 564
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-green-e\\result.json": {
+      "sha256": "b39871df5d557d2bae9051185ed96e244ce2173a287da3ce1d20d1cec96f89f1",
+      "bytes": 706
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-green-e\\pytest.log": {
+      "sha256": "e17df63af7cfeccb8a010946b30b8e54ae3703306c4bad74951f9052dd7c6fec",
+      "bytes": 183
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-green-e\\source-before.json": {
+      "sha256": "bbb0c16efd84ff215c1372ed7dd1e7fb7d603b3036e3247769a7e913d0c2eee0",
+      "bytes": 79077
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-green-e\\source-after.json": {
+      "sha256": "f3d9f05d3f293a52c046d3a6b1f7527a61408df30bde3840c390b0116e09292d",
+      "bytes": 79077
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-green-e\\workers\\master-47752.jsonl": {
+      "sha256": "bafa8fbad0026882d7896fe6eb6d24698a465adc3171d393a2571cb9a6d69175",
+      "bytes": 168379
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-green-e\\workers\\master-47752.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-green-e\\runtime\\bandwidth\\47752\\settings-flow-finish.json": {
+      "sha256": "16b59a97a14c6a3a90180b247504b05a0659d6d79f53560ed9dd22f98599efc6",
+      "bytes": 151
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-settings-green-e\\runtime\\bandwidth\\47752\\settings-flow-start.json": {
+      "sha256": "d3c429fd359a3b488ec33b88150b659afb3928d0baa57ad67114d5d9eeddf40f",
+      "bytes": 567
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-lifecycle-red-f\\result.json": {
+      "sha256": "a338976c08a6acf6dbcb4b17a1b1498d3b8232a27034dd796ed5e86468dec1cc",
+      "bytes": 591
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-lifecycle-red-f\\pytest.log": {
+      "sha256": "f3330fb702aa609eb934cecd95ab640fb1afc9230d76ce18954ca1d50211017d",
+      "bytes": 5515
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-lifecycle-red-f\\source-before.json": {
+      "sha256": "800eb7cb2355dbd921cbe02d2ea4105d32809033a4b5086c0feef541efb5a7f1",
+      "bytes": 79191
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-lifecycle-red-f\\source-after.json": {
+      "sha256": "650711fc02e763ed59c1eb3c343feda1e03409da747782644001759bafc8e82a",
+      "bytes": 79191
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-lifecycle-red-f\\workers\\master-49952.jsonl": {
+      "sha256": "7d5f38190504f88a8033508b7264432f63081283e25e24a9318e0605de7d668a",
+      "bytes": 6355
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-lifecycle-red-f\\workers\\master-49952.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-lifecycle-red-f\\runtime\\bandwidth\\49952\\policy-59556-finish.json": {
+      "sha256": "fd521e38336d9e6b106ae47eff3a322a277dc5418f6631d53b03463589686c1e",
+      "bytes": 149
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-lifecycle-red-f\\runtime\\bandwidth\\49952\\policy-59556-start.json": {
+      "sha256": "848f04812250aab6550280a67b19e55f900fde56d764eea45d491c11f508cdee",
+      "bytes": 477
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\result.json": {
+      "sha256": "f3ff536336d042c2b403cc0db671a19b57b634a2a5c0d8ba0fe9aeae4c60af0a",
+      "bytes": 1535
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\pytest.log": {
+      "sha256": "0cd2f70fa58baa153e42476465a51e3cfcfd46bfd911d97effbdf8fcb199b818",
+      "bytes": 684
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\source-before.json": {
+      "sha256": "704efe8e953a5afc80afa0c717bb4cba4fafe513ba1159b06e1546a5f3dcbb5a",
+      "bytes": 79191
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\source-after.json": {
+      "sha256": "42e9618c613ed8c71579be4836b20d367af0637097d8dddd3dfd738f5604c8a6",
+      "bytes": 79191
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\workers\\master-26000.jsonl": {
+      "sha256": "8f8871e8912f9ebbae5f486a2047410afa85fca9ffc55284cb1128b0759d7d86",
+      "bytes": 386835
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\workers\\master-26000.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\media-55412-finish.json": {
+      "sha256": "ea65d7c41c1291fd69a9b7e36588ae512c1670e6e4bda35eb65baf37fc5e74a6",
+      "bytes": 151
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\media-55412-start.json": {
+      "sha256": "51119c02357a23a744dc368c6a1e88808dfe5c7c4e6c446f7ebd1735a64d3bf2",
+      "bytes": 2051
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\media-58312-finish.json": {
+      "sha256": "ebb8e4ac407d8a9c4a0f4da485c23cf099e3147f49655506eaa3589304133241",
+      "bytes": 150
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\media-58312-start.json": {
+      "sha256": "580654fad1547dc88075054e75f917889297a86b91f067ef346a215e474381e5",
+      "bytes": 2050
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\policy-28360-finish.json": {
+      "sha256": "8fe81c6af29150152154c00ef8404d0f7478696d2f52207edb599b831aaf715e",
+      "bytes": 151
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\policy-28360-start.json": {
+      "sha256": "e83b21e937784ebefeae933cc2af7711e1bd3dfb91b7670e835b2b41249f95c8",
+      "bytes": 478
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\policy-31584-finish.json": {
+      "sha256": "7b03df536ae206d71e62fb374795a6864426202d5b74ae08dc0d76d15e67ab4c",
+      "bytes": 151
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\policy-31584-start.json": {
+      "sha256": "d2e5e28a560247dd3b71a28cea744176227219c2c9ba991b628176b234d66032",
+      "bytes": 478
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\policy-33872-finish.json": {
+      "sha256": "e48d9df8ef2d594789de05f7a139d9f97e06782ac1b1102e63682fd94a367183",
+      "bytes": 151
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\policy-33872-start.json": {
+      "sha256": "7ee330299019bb0d9b1e539783538db902c77f9567b176197da15f5d0c1b3ce0",
+      "bytes": 478
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\policy-4028-finish.json": {
+      "sha256": "7caa6efa0ae5007e0b128070ab4d69ada960d7536cd35a0132b009956d5b1fca",
+      "bytes": 149
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\policy-4028-start.json": {
+      "sha256": "6e6d2171c92ac1535a81e6da3066e8f7ad41e1589c1de6b3bc4dd2a44dd24bd2",
+      "bytes": 476
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\policy-48452-finish.json": {
+      "sha256": "82d72ca315de9f9e05c3d97da2dcbe18bf523a05d80b4745b2c7e5f60c725974",
+      "bytes": 151
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\policy-48452-start.json": {
+      "sha256": "a6e02cc6643b2797edaecd4f4e426c213b3b0780bac7333509c2bd6871e1254a",
+      "bytes": 478
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\settings-flow-finish.json": {
+      "sha256": "b9996609aeda1def817ee0a368d9d4a8af7d637b2afce8de210c8e85066b9fdb",
+      "bytes": 151
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-bandwidth-final-small-g\\runtime\\bandwidth\\26000\\settings-flow-start.json": {
+      "sha256": "603c954ebdb7e8a9a7ed62e32bddf689bcda7f5c69dd96b46e983fd5f2ef9473",
+      "bytes": 564
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\bandwidth\\51448\\subtitle-budget-False.json": {
+      "sha256": "87265b5db8262a4204eecd313d313dbeac4881e2583bb7733485c56c474ddf72",
+      "bytes": 4278
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\bandwidth\\51448\\subtitle-budget-True.json": {
+      "sha256": "fd0e5b31f17e153981c35136f6781964b04d50e407195ea60916a2c0bcaf4204",
+      "bytes": 1446
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1\\entry-720x480.png": {
+      "sha256": "6da113993586a4d590e41e5314cd70ed1067ada4678f167edd19ced3662ec1b5",
+      "bytes": 79329
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1\\all-languages.png": {
+      "sha256": "edb81856a0966613e26d7f8f3f641027a872b446c32a698ae23dbc22e9bb5e48",
+      "bytes": 80691
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1.5\\entry-720x480.png": {
+      "sha256": "d28c656b0fd03dd473beddc0ed2db94960103283e39f1aa0bf002c6f00d59412",
+      "bytes": 142831
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1.5\\all-languages.png": {
+      "sha256": "a52c5fe88c29e45707169f18c09544fb05fc6990979aed1f259328fc3449450e",
+      "bytes": 144491
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\result.json": {
+      "sha256": "2c29ac27bc6f2858b5068ef1f73b7cab7007244aa61ff3a9c7340379556d77da",
+      "bytes": 681
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\source-before.json": {
+      "sha256": "54df27f2232f71f3fff06bdddca2c040be7ff3f17616b2ca8d256eb3a0217dcb",
+      "bytes": 79988
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\source-after.json": {
+      "sha256": "952e1191e9e6757fd25b64ea8344458ff3c3e55a5a28fdfaf60df26b75b0b02d",
+      "bytes": 79988
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\pytest.log": {
+      "sha256": "f024bfe4af7e28ccbb82bee55e12ece8bb6ce26a899abe15c9584a3bd5988af9",
+      "bytes": 102
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\workers\\master-51448.jsonl": {
+      "sha256": "9fbbbd7d1e2cfc0bff0e2b2cec7cad94294b17fe36d6375c3709c08430f1adff",
+      "bytes": 33873
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\workers\\master-51448.trace.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\bandwidth\\51448\\subtitle-ui-1-start.json": {
+      "sha256": "6bdc31d793ee36b83d979bb4478057e677430fee8e02cc938452454d74cf139f",
+      "bytes": 598
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\bandwidth\\51448\\subtitle-ui-1-finish.json": {
+      "sha256": "32b8b338f2ba339cc9553f0ef3c397882612abf33c43bc1685618c2aaacb175b",
+      "bytes": 151
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1\\child-report.json": {
+      "sha256": "771cdd18061460cea145112c1d18599a77701538bb13176a2bf208b3f918db37",
+      "bytes": 1135
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1\\stdout.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1\\stderr.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\bandwidth\\51448\\subtitle-ui-1.5-start.json": {
+      "sha256": "b94dd8bfef300e30b9b31167384b63dd4f1812685f75d3dc26f271f4d6a5f194",
+      "bytes": 602
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\bandwidth\\51448\\subtitle-ui-1.5-finish.json": {
+      "sha256": "46fc8250ca96f2b0a6768b604350e09581f1f5b808a56b9643ca908eef4c666e",
+      "bytes": 151
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1.5\\child-report.json": {
+      "sha256": "104ccc607d458f5421663fdbc5284a1a5dcff4a37901bbc26cab9e2004d29050",
+      "bytes": 1135
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1.5\\stdout.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-combined-subtitles-acceptance-a\\runtime\\subtitle-ui-1.5\\stderr.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    }
+  },
+  "reviewed_budget_source": {
+    "omnigrab/core/bandwidth_budget.py": "e984299e912e46e8456adcc754cea4d28e21c333c7c58d36699db8da85cb7231",
+    "omnigrab/core/download_policy.py": "e4df824165b3b3afcca1635a742e640507105ca1e287228997eb04c1abad54f0",
+    "omnigrab/core/scheduler.py": "13e709205e4ebc38cd96a2dfe8952fedc462d130080aab5b9b72a2751c7c61b0",
+    "omnigrab/core/settings.py": "48f203dc729e25ba5d472c302a73fe5a5711f0790a84ca7e8a0b93c43dd525b5",
+    "omnigrab/core/worker.py": "080cf516a7af2c89669e61eaabc5bfe4d111a056883aee1a5bcddfc05413eccc",
+    "omnigrab/engines/bandwidth_runtime.py": "21ebf185908093a60251ddc60130b09c3e5929ef07f3da4a6f75c2c3ed283a21",
+    "omnigrab/engines/base.py": "3e478605fba946edc9f6c43e52664746e2fa6d9a9eb58170d8b6740ad13b5f2b",
+    "omnigrab/engines/bt_engine.py": "c1d3e1852260ac76009e9dab650bf50f1f61f36cf8d83f445c61fede500d19de",
+    "omnigrab/engines/bt_session.py": "712a6ba745d9de1f58b3520d5a2c3f80b0e2449dcfa4b1bbc2dd2300bf749ea8",
+    "omnigrab/gui/settings_dialog.py": "32deade54d1a0de05bdfd0c280ac4b3c380dccb41df86131868a1979a1267866",
+    "tests/test_v025_bandwidth_lifecycle.py": "974bdfface8cc16a0b522d79d05307c9d2935a95d66f4a004c7ef2942b5539bc",
+    "tests/test_v025_download_policy_behavior.py": "4d86bf6ec8dbf6f7ca4ca5e13fd1ececea71e875d1db1115914ad2159d4c39b0",
+    "tests/test_v025_bandwidth_runtime.py": "3103e98b5c30dcbf14908104b4992486f954711ad72e6444e4c4dff78f35b0cc",
+    "tests/test_v025_bandwidth_fragment_ledger.py": "faf178eee6cd5fbeeec120c58e39fc737bdcb1383ad256aba2611c4e8ca25225",
+    "tests/test_v025_bandwidth_bt.py": "9a76c3a6fcb3ec9e6c0f14b1e1b26d9b94198c21403424b968c857e258f9c130",
+    "tests/test_v025_bandwidth_scheduler.py": "2b2312e8a0317f6f9e5a6e9da358b09af89d09e9aaa11a2e1fc3312e498e9444",
+    "tests/test_v025_bandwidth_pool.py": "435285e6e11aab2134593cbba2db88e66cf8345585c09f0e6da3ca5236307b7a",
+    "tests/gui_scripts/v025_bandwidth_settings_flow.py": "28c3abd39cab979a1ca22d22fcafa6562810fba1f4a9bdf73c9bbb096b0913ed"
+  },
+  "budget_changed_files_identical_in_combo": [
+    "omnigrab/core/bandwidth_budget.py",
+    "omnigrab/core/download_policy.py",
+    "omnigrab/core/scheduler.py",
+    "omnigrab/core/settings.py",
+    "omnigrab/core/task_state.py",
+    "omnigrab/core/worker.py",
+    "omnigrab/engines/bandwidth_runtime.py",
+    "omnigrab/engines/base.py",
+    "omnigrab/engines/bt_engine.py",
+    "omnigrab/engines/bt_session.py",
+    "omnigrab/gui/bandwidth_display.py",
+    "omnigrab/gui/main_window.py",
+    "omnigrab/gui/mw_tasks.py",
+    "omnigrab/gui/settings_dialog.py",
+    "omnigrab/gui/task_model.py",
+    "tests/bandwidth_evidence.py",
+    "tests/gui_scripts/v025_bandwidth_settings_flow.py",
+    "tests/test_v025_bandwidth_bt.py",
+    "tests/test_v025_bandwidth_display.py",
+    "tests/test_v025_bandwidth_fragment_ledger.py",
+    "tests/test_v025_bandwidth_fragments.py",
+    "tests/test_v025_bandwidth_lifecycle.py",
+    "tests/test_v025_bandwidth_pool.py",
+    "tests/test_v025_bandwidth_row_feedback.py",
+    "tests/test_v025_bandwidth_runtime.py",
+    "tests/test_v025_bandwidth_scheduler.py",
+    "tests/test_v025_bandwidth_settings_flow.py",
+    "tests/test_v025_download_policy_behavior.py"
+  ],
+  "protected_legacy_canonical_bytes_unchanged_from_d5f": [
+    "tests/test_v025_rate_debt.py",
+    "tests/test_v025_tail_runner.py",
+    "tests/test_marker_model.py",
+    "omnigrab/engines/common.py",
+    "omnigrab/engines/gdl_runner.py",
+    "omnigrab/engines/instagram_engine.py"
+  ],
+  "RateLimiter_entire_class_AST_unchanged": true,
+  "combo_child_handles": [
+    {
+      "scale": "1",
+      "original_launcher_pid": 38644,
+      "original_handle": 1400,
+      "normal_exit": 0,
+      "reaped_closed_without_cleanup_kill": true,
+      "owned_child_four_states": [
+        "actual-entry-explicit-read-all-languages-apply-and-owner-reset",
+        "cancel-real-FnWorker-late-result-rejected",
+        "owner-change-real-FnWorker-late-result-rejected",
+        "close-delete-real-FnWorker-late-result-rejected"
+      ],
+      "app_exec_return": 0,
+      "owned_orphans": 0,
+      "forbidden": []
+    },
+    {
+      "scale": "1.5",
+      "original_launcher_pid": 66252,
+      "original_handle": 1316,
+      "normal_exit": 0,
+      "reaped_closed_without_cleanup_kill": true,
+      "owned_child_four_states": [
+        "actual-entry-explicit-read-all-languages-apply-and-owner-reset",
+        "cancel-real-FnWorker-late-result-rejected",
+        "owner-change-real-FnWorker-late-result-rejected",
+        "close-delete-real-FnWorker-late-result-rejected"
+      ],
+      "app_exec_return": 0,
+      "owned_orphans": 0,
+      "forbidden": []
+    }
+  ],
+  "combo_wallet_receipts": [
+    {
+      "cancel": false,
+      "actual_monotonic_seconds": 4.0,
+      "throttle_argument_bytes": 131072,
+      "complete_vtt_body_bytes": 131072,
+      "wallets": 1,
+      "requests": [
+        [
+          "GET",
+          "budget-vtt",
+          0,
+          131071,
+          206,
+          "",
+          "0"
+        ]
+      ],
+      "raw_sha256": "87265b5db8262a4204eecd313d313dbeac4881e2583bb7733485c56c474ddf72"
+    },
+    {
+      "cancel": true,
+      "actual_monotonic_seconds": 0.03200000000651926,
+      "throttle_argument_bytes": 512,
+      "complete_vtt_body_bytes": 131072,
+      "wallets": 1,
+      "requests": [
+        [
+          "GET",
+          "budget-vtt",
+          0,
+          131071,
+          206,
+          "",
+          "0"
+        ]
+      ],
+      "raw_sha256": "fd0e5b31f17e153981c35136f6781964b04d50e407195ea60916a2c0bcaf4204"
+    }
+  ],
+  "static_findings": [],
+  "code_conclusions": [
+    "Finite pool allocates floor(cap/width) fixed positive byte shares; unlimited leases tracked and cap/width changes block new leases pending old original exits and reader finish. Empty slots do not lend quota.",
+    "One worker MediaBudget pays actual native chunks; GDL receive consumes charged iterators; HttpFD/HttpQuiet/HLS/DASH/ISM exact class+method guard, HttpFD threadlocal scope charges Response.read bytes and covers shared concurrent fragment instances. Unsupported external network fallback refuses; local mux remains.",
+    "BT caps final native session download_rate_limit including local network and rejects a second finite session; observed wait derives peer.read_state bw_limit, not zero speed.",
+    "Settings immutable committed five-scalar snapshot published only after original atomic write succeeds; scheduler getter has no disk IO/save-lock wait. Actual normal Settings child tested write failure while scheduler observed old cap/flags/web+BT widths.",
+    "Startup/callback and pipe exceptions stop original proc then observe its exit; release additionally requires finished reader state, original lease object identity. Current bandwidth events require State/Spec/epoch/control record/proc owner and running/noncancelled state.",
+    "Same-priority platform fairness retains _tick_one admission gates and advances only after launch-thread commitment. Long-wait yield retains cooldown max, cut/account/local/pause/cancel guards; BT returns before ordinary platform yield."
+  ],
+  "timing_provenance": {
+    "subtitle_4_seconds": "Actual unchanged builtin time.monotonic() around worker.run_worker, original MediaBudget clock=time.monotonic/sleeper=time.sleep; no virtual clock injected. YT.World only fakes extractor/solver and records YouTube platform _sleep. Exact 4.000 is raw observed value, not independent rate precision guarantee.",
+    "concurrent_fragment_equal_sdk_time": "Only yt_dlp.downloader.http.time.time replaced with constant100; wallet/external monotonic and real waits unchanged. Real two threads share one HttpQuietDownloader and exact32768 bytes paid; physical IO loopback.",
+    "debt_unit_tests": "Some debt-specific unit tests explicitly inject virtual clock/sleeper. Those are arithmetic/control proofs, distinct from actual HTTP/GDL/fragment/BT elapsed tests.",
+    "cancel_512": "512 is argument recorded before original throttle observes cancellation; it is not a claim 512 bytes were finalized/written. Final/tmp absence and next-language-zero verified by actual test oracle."
+  },
+  "scope_limitations": [
+    "12 separate budget runs (including real failures) plus one24-node combo run, not a combined full-source gate or complete release.",
+    "No new pytest/Qt/EXE/network request run during this review; source/product trees unchanged.",
+    "Actual subtitle media is loopback; metadata catalog is isolated fixture through real SDK/FnWorker, never real YouTube/account.",
+    "Combo UI source offscreen light720x480 DPR1/1.5 only; Root must actually inspect the four images, and native/frozen/full/lite validation remains separate.",
+    "Seventeen budget separately observed original child handles and two combo child launcher handles are evidence scope; do not infer equivalent coverage for uninstrumented legacy child processes.",
+    "Final 0.25 source/Tail hard-pass policy/full collection/gates/build/package/actual UI release acceptance are still Root integration work; 0.24 build/native gates not asserted here."
+  ],
+  "budget_original_handles_direct_raw_checked": [
+    {
+      "round": "v025-bandwidth-integrated-b",
+      "pid": 13996,
+      "original_handle": 752,
+      "exit_code": 0,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-integrated-b",
+      "pid": 35580,
+      "original_handle": 944,
+      "exit_code": 0,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-integrated-b",
+      "pid": 28068,
+      "original_handle": 1008,
+      "exit_code": 0,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-integrated-b",
+      "pid": 36044,
+      "original_handle": 888,
+      "exit_code": 1,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-integrated-b",
+      "pid": 53724,
+      "original_handle": 960,
+      "exit_code": 0,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-integrated-b",
+      "pid": 55384,
+      "original_handle": 892,
+      "exit_code": 0,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-settings-red-e",
+      "pid": 43392,
+      "original_handle": 912,
+      "exit_code": 1,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-settings-green-e",
+      "pid": 57596,
+      "original_handle": 1008,
+      "exit_code": 0,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-lifecycle-red-f",
+      "pid": 59556,
+      "original_handle": 876,
+      "exit_code": 1,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": true
+    },
+    {
+      "round": "v025-bandwidth-final-small-g",
+      "pid": 55412,
+      "original_handle": 1124,
+      "exit_code": 0,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-final-small-g",
+      "pid": 58312,
+      "original_handle": 432,
+      "exit_code": 0,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-final-small-g",
+      "pid": 28360,
+      "original_handle": 1240,
+      "exit_code": 1,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-final-small-g",
+      "pid": 31584,
+      "original_handle": 1036,
+      "exit_code": 0,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-final-small-g",
+      "pid": 33872,
+      "original_handle": 1808,
+      "exit_code": 1,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-final-small-g",
+      "pid": 4028,
+      "original_handle": 868,
+      "exit_code": 0,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-final-small-g",
+      "pid": 48452,
+      "original_handle": 1244,
+      "exit_code": 0,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    },
+    {
+      "round": "v025-bandwidth-final-small-g",
+      "pid": 52984,
+      "original_handle": 1648,
+      "exit_code": 0,
+      "reaped": true,
+      "original_handle_closed": true,
+      "cleanup_killed": false
+    }
+  ]
+}

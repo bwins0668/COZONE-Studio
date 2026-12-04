@@ -1,0 +1,239 @@
+{
+  "schema": 1,
+  "status": "exact_optional_v025_settings_projection_fixed_targeted52_passed",
+  "worktree": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-402c64d",
+  "head": "9d907c5bf5b88a98c51ba7d32de92b3ace29511a",
+  "base": "402c64d94e411419b6a2ffbda641c2f11fdef45c",
+  "changed_files": [
+    "tests/test_v025_legacy_settings_projection.py",
+    "tests/tools/v019_settings_rules.py",
+    "tests/tools/v025_settings_rules.py"
+  ],
+  "production_Settings_changed": false,
+  "new_fields": {
+    "global_download_kb": {
+      "type": "int",
+      "default": 0
+    },
+    "fair_platform_start": {
+      "type": "bool",
+      "default": false
+    },
+    "yield_long_waits": {
+      "type": "bool",
+      "default": false
+    }
+  },
+  "projection_guards": [
+    "only exact three declared fields; complete block or no declared fields for pre-v025 synthetic inputs",
+    "strict type and value match disabled defaults; no nondefault option projected away",
+    "field order window_end / exact3 / speed_limit_kb, each once",
+    "old/unknown/runtime fields and nested values remain visible to original strict comparisons",
+    "original onboarding_state append/type/value contract remains in v019 producer"
+  ],
+  "old_oracle_proof": {
+    "tests/test_v018_pins.py": {
+      "original_git_blob_sha256": "866cbad7b6d67d5c55819849569f956c437393ffb2cc57db166913777de549ee",
+      "current_raw_sha256": "866cbad7b6d67d5c55819849569f956c437393ffb2cc57db166913777de549ee",
+      "whole_AST_unchanged": true,
+      "test_function_count": 22
+    },
+    "tests/test_v016_pins.py": {
+      "original_git_blob_sha256": "db36498606ea6ae5a11e6a959639929009b5b4294d28f30243057ed62fcf7ee4",
+      "current_raw_sha256": "db36498606ea6ae5a11e6a959639929009b5b4294d28f30243057ed62fcf7ee4",
+      "whole_AST_unchanged": true,
+      "test_function_count": 17
+    },
+    "tests/test_v019_settings_format.py": {
+      "original_git_blob_sha256": "0afbc9592c6cf5417b5770933c796b4468a79195d6ab8c3988ad659f4984ac8c",
+      "current_raw_sha256": "0afbc9592c6cf5417b5770933c796b4468a79195d6ab8c3988ad659f4984ac8c",
+      "whole_AST_unchanged": true,
+      "test_function_count": 4
+    },
+    "tests/test_contracts_v018_formats.py": {
+      "original_git_blob_sha256": "d39f4c700f98377b0dff23da06585cd153f86dabc0c7d5351f9eb90b77d23010",
+      "current_raw_sha256": "d39f4c700f98377b0dff23da06585cd153f86dabc0c7d5351f9eb90b77d23010",
+      "whole_AST_unchanged": true,
+      "test_function_count": 13
+    },
+    "tests/test_contracts_v017_formats.py": {
+      "original_git_blob_sha256": "c2577aba3ce8a1642b9f17fd92344cd80184b82e40728cd54cea929c2b8955db",
+      "current_raw_sha256": "c2577aba3ce8a1642b9f17fd92344cd80184b82e40728cd54cea929c2b8955db",
+      "whole_AST_unchanged": true,
+      "test_function_count": 8
+    }
+  },
+  "new_module": {
+    "path": "tests/test_v025_legacy_settings_projection.py",
+    "phase": "functional",
+    "nodes": 21,
+    "review": "pure logic/default serde; no Qt/process/real time/network; root to update actual policy/collector F allowlist explicitly"
+  },
+  "actual_targeted": {
+    "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-legacy-settings-projection-green-9d907c5-a",
+    "passed": 52,
+    "pytest_seconds": 5.57,
+    "outer_seconds": 6.0,
+    "actual_pytest_pid": 58460,
+    "original_launcher_pid": 5960,
+    "normal_exit": true,
+    "stages": 156,
+    "trace_empty": true,
+    "all_setup_call_teardown_passed": true,
+    "source_files": 735,
+    "source_map_sha256": "b0159a0527efb54a7d1ee0d10093213630d5abd82b3ed96449b926ded293ebb5",
+    "dependencies": {
+      "gallery_dl": {
+        "required": "1.32.18",
+        "installed": "1.32.18"
+      },
+      "yt-dlp": {
+        "required": "2026.10.26",
+        "installed": "2026.10.26"
+      },
+      "requests": {
+        "required": "2.34.2",
+        "installed": "2.34.2"
+      },
+      "urllib3": {
+        "required": "2.8.0",
+        "installed": "2.8.0"
+      },
+      "certifi": {
+        "required": "2026.10.23",
+        "installed": "2026.10.23"
+      },
+      "charset-normalizer": {
+        "required": "3.5.2",
+        "installed": "3.5.2"
+      },
+      "idna": {
+        "required": "3.20",
+        "installed": "3.20"
+      },
+      "PySide6": {
+        "required": "6.12.0",
+        "installed": "6.12.0"
+      },
+      "PySide6_Essentials": {
+        "required": "6.12.0",
+        "installed": "6.12.0"
+      },
+      "PySide6_Addons": {
+        "required": "6.12.0",
+        "installed": "6.12.0"
+      },
+      "shiboken6": {
+        "required": "6.12.0",
+        "installed": "6.12.0"
+      },
+      "imageio-ffmpeg": {
+        "required": "0.7.0",
+        "installed": "0.7.0"
+      },
+      "pyinstaller": {
+        "required": "6.22.3",
+        "installed": "6.22.3"
+      },
+      "pyinstaller-hooks-contrib": {
+        "required": "2026.9",
+        "installed": "2026.9"
+      },
+      "deno": {
+        "required": "2.9.8",
+        "installed": "2.9.8"
+      },
+      "yt-dlp-ejs": {
+        "required": "0.8.0",
+        "installed": "0.8.0"
+      },
+      "libtorrent": {
+        "required": "2.0.15",
+        "installed": "2.0.15"
+      }
+    },
+    "source_head_dependencies_stable": true
+  },
+  "source_of_red": "original full F633/v025-functional-6335204-a: seven exact existing settings nodes already failed; no redundant red rerun",
+  "actual_settings_flow_child": {
+    "ok": true,
+    "cleanup": true,
+    "forbidden": [],
+    "warnings": [
+      "设置没有保存：存取被拒。"
+    ],
+    "home_guard": {
+      "home": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_jqir3c8w\\profile",
+      "app_dir": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\pytest_jqir3c8w\\profile\\OmniGrab",
+      "AppDataLocation": "C:/Users/lvgua/AppData/Local/Temp/og/pytest_jqir3c8w/profile/AppData/Roaming/OmniGrabBudgetSettingsEvidence",
+      "AppLocalDataLocation": "C:/Users/lvgua/AppData/Local/Temp/og/pytest_jqir3c8w/profile/AppData/Local/OmniGrabBudgetSettingsEvidence",
+      "CacheLocation": "C:/Users/lvgua/AppData/Local/Temp/og/pytest_jqir3c8w/profile/AppData/Local/OmniGrabBudgetSettingsEvidence/cache",
+      "GenericCacheLocation": "C:/Users/lvgua/AppData/Local/Temp/og/pytest_jqir3c8w/profile/AppData/Local/cache"
+    },
+    "saved_and_reloaded": true,
+    "cancel_kept_saved_bytes": true,
+    "write_failed_and_rolled_back": true,
+    "during_failed_save": [
+      {
+        "global_download_kb": 9,
+        "fair_platform_start": true,
+        "yield_long_waits": true,
+        "max_tasks": 6,
+        "bt_slots": 2
+      }
+    ],
+    "orphans": 0,
+    "app_exec_return": 0
+  },
+  "raw_files": {
+    "pytest.log": {
+      "bytes": 101,
+      "sha256": "20c7b5f3952d36c9adad4527ce6d17d5ac5a2d459f634ecd1344a4913a4ce41d"
+    },
+    "result.json": {
+      "bytes": 1267,
+      "sha256": "943997faed14a0275974fd39c1d0b6805ce552e76348d22fa8d1a5474381f7f5"
+    },
+    "runtime\\bandwidth\\58460\\settings-flow-finish.json": {
+      "bytes": 150,
+      "sha256": "3fe766107e7a9639ac2bbc30af0eb9049e99bb370e7f9661096f5d6cde8ec625"
+    },
+    "runtime\\bandwidth\\58460\\settings-flow-start.json": {
+      "bytes": 587,
+      "sha256": "01736104c8e0660b70d2bdc8c7d48d3dd3b4c9df0b2ee80a961a1b761a014094"
+    },
+    "runtime\\settings-flow\\child-report.json": {
+      "bytes": 1199,
+      "sha256": "d73077f9f97664268cc2f7ef3c64dfff1b588e0ba912a4e6d33b4bf4f4cb7427"
+    },
+    "runtime\\settings-flow\\settings-budget.png": {
+      "bytes": 76997,
+      "sha256": "ebaf1c8dd2950fb6057ea5aeba27e28b74a3402e4c102fe9cfb8fd7612b6183a"
+    },
+    "runtime\\settings-flow\\stderr.log": {
+      "bytes": 183,
+      "sha256": "e42808da05f20e39618f19a38d23ec49e23edd3eec6202bb3e624dace77a99df"
+    },
+    "runtime\\settings-flow\\stdout.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "source-after.json": {
+      "bytes": 80219,
+      "sha256": "7267be65462978ee364684fafbf331507bbb4857322f7d83e232d56532a43f7d"
+    },
+    "source-before.json": {
+      "bytes": 80219,
+      "sha256": "d0a4a0a820f7abe7a0790c03225a52e4b31294f852e2923aceef2aa7c9c7aa41"
+    },
+    "workers\\master-58460.jsonl": {
+      "bytes": 72559,
+      "sha256": "c9d9357d9ec97451970bbdf8e346c06aae7fb96c5c930bc184213c3d8dc22af6"
+    },
+    "workers\\master-58460.trace.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "scope": "Original seven failures + all v019 projection negative tests + new21 strict negatives + pool14 original serde/runtime policy cases + actual settings save/cancel/writefail/committed snapshot Qt child1. Not a full project gate; no root/source633 changes."
+}

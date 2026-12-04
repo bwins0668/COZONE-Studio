@@ -1,0 +1,75 @@
+{
+  "schema": 1,
+  "status": "independently_recomputed_342_passes_and_old_oracles_verified_dynamic_corpus_coupling_needs_decoupling",
+  "author_report": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-route-depth-fixed-30d28d3-report.json",
+    "sha256": "09a8fccd2db264fdbb100e5b3836be9493a0825e39eed42b57747acff514b088"
+  },
+  "head": "30d28d3d650f1fc00305dfe0ac4213f5d9812492",
+  "actual_stage_counts": {
+    "nodes": 342,
+    "reports": 1026,
+    "passed": 342
+  },
+  "actual_master_pid": 27788,
+  "original_runner_pid": 45196,
+  "normal_exit": true,
+  "trace_empty": true,
+  "source_files": 734,
+  "dependencies": 17,
+  "source_head_dependencies_stable": true,
+  "source_all734_rehashed": true,
+  "old_three_actual_red_call_seconds": {
+    "tests/test_v016_pins.py::test_routes_of_every_link_and_bulk_line_are_v015s": 3.884886700019706,
+    "tests/test_meta_depth.py::test_instagram_wall_without_a_depth_is_the_v012_behaviour": 0.10226060001878068,
+    "tests/test_v018_g1_pin_texts.py::test_old_release_text_corpora_have_only_declared_link_boundary_changes[16]": 3.4921445999934804
+  },
+  "old_assertion_AST_proof": {
+    "tests/test_meta_depth.py": {
+      "all_old_assertions_AST_same": true
+    },
+    "tests/test_v016_pins.py": {
+      "all_old_assertions_AST_same": true
+    }
+  },
+  "narrow_literal_predicate_independent_of_candidate_parser": true,
+  "new12_oracles": [
+    "tests/test_v025_legacy_route_boundaries.py::test_both_real_bulk_vectors_remain_and_recover_only_the_independent_bt_token[,]",
+    "tests/test_v025_legacy_route_boundaries.py::test_both_real_bulk_vectors_remain_and_recover_only_the_independent_bt_token[;]",
+    "tests/test_v025_legacy_route_boundaries.py::test_projection_cannot_excuse_lost_invented_duplicated_or_nested_links[missing]",
+    "tests/test_v025_legacy_route_boundaries.py::test_projection_cannot_excuse_lost_invented_duplicated_or_nested_links[changed]",
+    "tests/test_v025_legacy_route_boundaries.py::test_projection_cannot_excuse_lost_invented_duplicated_or_nested_links[duplicate]",
+    "tests/test_v025_legacy_route_boundaries.py::test_projection_cannot_excuse_lost_invented_duplicated_or_nested_links[keep_ed2k]",
+    "tests/test_v025_legacy_route_boundaries.py::test_projection_cannot_excuse_lost_invented_duplicated_or_nested_links[changed_old]",
+    "tests/test_v025_legacy_route_boundaries.py::test_projection_cannot_excuse_lost_invented_duplicated_or_nested_links[valid_first]",
+    "tests/test_v025_legacy_route_boundaries.py::test_projection_cannot_excuse_lost_invented_duplicated_or_nested_links[no_header]",
+    "tests/test_v025_legacy_route_boundaries.py::test_projection_cannot_excuse_lost_invented_duplicated_or_nested_links[no_separator]",
+    "tests/test_v025_legacy_route_boundaries.py::test_projection_cannot_excuse_lost_invented_duplicated_or_nested_links[nested_http]",
+    "tests/test_v025_legacy_route_boundaries.py::test_projection_cannot_excuse_lost_invented_duplicated_or_nested_links[third_link]"
+  ],
+  "original_TAIL6_and_hardpass2_included": [
+    "tests/test_v025_tail_runner.py::test_tiktok_real_runner_repeated_same_cut_rests_without_claiming_complete[429]",
+    "tests/test_v025_tail_runner.py::test_tiktok_real_runner_repeated_same_cut_rests_without_claiming_complete[bad-list-page]",
+    "tests/test_v025_tail_runner.py::test_tiktok_seen_but_date_excluded_cut_records_depth_and_keeps_error[429]",
+    "tests/test_v025_tail_runner.py::test_tiktok_seen_but_date_excluded_cut_records_depth_and_keeps_error[bad-list-page]",
+    "tests/test_v025_tail_runner.py::test_instagram_real_http_seen_posts_without_files_keep_cut_depth_and_error[date-excluded]",
+    "tests/test_v025_tail_runner.py::test_instagram_real_http_seen_posts_without_files_keep_cut_depth_and_error[no-address]",
+    "tests/test_marker_model.py::test_known_open_cases[TAIL-tt-wall]",
+    "tests/test_marker_model.py::test_known_open_cases[TAIL-ig-wall-no-file-before-it]"
+  ],
+  "remaining_issue": {
+    "location": "tests/test_v025_legacy_route_boundaries.py::test_both_real_bulk_vectors_remain_and_recover_only_the_independent_bt_token",
+    "finding": "assert text in route_inputs() couples two historical vectors to a corpus harvested from all test files and sorted before bulk pair generation; unrelated new URL literals can change pair offsets. Existing product and literal predicate assertions remain valid.",
+    "recommendation": "Fresh author commit: replace dynamic membership assertion/import/call with two fixed old/new input-output fixtures pinned to original633 red raw provenance; preserve extract_urls and predicate asserts, all10 negatives and old3 functions/assertions. Historical original corpus case remains unchanged.",
+    "status": "author/root notified; reviewer did not modify author tree or rerun tests"
+  },
+  "policy_plan": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v025-module-policy-adapter-v4.preparation-plan.json",
+    "sha256": "487fcf7680be87a02ba8c69ca553ceea31fc745d5fb0fc073856d28b2bbe130f"
+  },
+  "not_executed": [
+    "pytest/Qt/product/collect",
+    "author source or refs mutation",
+    "future policy generation with unknown SHAs"
+  ]
+}

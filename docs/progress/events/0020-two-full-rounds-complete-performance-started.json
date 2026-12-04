@@ -1,0 +1,23 @@
+{
+  "id": "0020-two-full-rounds-complete-performance-started",
+  "title": "两轮完整同源通过，转入实际性能和交付门禁",
+  "at": "2026-11-12T16:23:54Z",
+  "status": "完整测试两轮通过；性能采集脚本排错，仍未发布",
+  "summary": "session43736正常exit0，D/B与E/C两个完整轮次全部成功。每轮6334被选项，6265P63skip6原有xfail；来源、依赖和HEAD全程相同。尚未把此等同于整个0.18发布完成。",
+  "changes": [
+    "建立evidence/v018-two-rounds-summary.json，汇总四阶段真实结果、日志SHA与同源验证。所有产品/测试/工具继续保持已验字节不变。",
+    "已开始Temp外置性能采集，首四矩阵因Qt尾空块计数和过宽Cookie metadata guard而harness exit2；没有把错误当性能失败/成功。G1只获授权修Temp脚本并重测，原始失败全部保留。",
+    "Temp启动器新增CREATE_NO_WINDOW，benchmark锁检查为free后才获取；没有源码、依赖或真实用户数据变更。"
+  ],
+  "validation": [
+    "timing-C实际137 passed1 skipped426.56秒，外层426.953秒、exit0、无超时、138项全teardown、trace为空。",
+    "四阶段source-before/after共8份：558文件、17锁依赖及HEAD完全相同；两阶段收集集6196+138交集0遗漏0，两轮均完整结束。",
+    "功能D/E各6128P62skip6xfail，串行B/C各137P1skip；唯一串行skip为后续单跑的opt-in YouTube吞吐基准，6xfail仍是既有KNOWN限制。",
+    "实际性能首轮产物Temp/og/v018-perf-results-01/gui，4子进程各exit2/source_unchanged=True，无完整性能结论；根目录及所有应用profile都临时隔离。"
+  ],
+  "remaining": [
+    "修正Temp采集口径后实测GUI预算，再顺序运行容量/dispatch、完整bandwidth gates和100批离线soak，严禁与其他重负载并跑。",
+    "执行双变体候选构建、native/GUI烟测、干净Git archive正式构建与源映射、README/变更说明/提交与交付。",
+    "结合完整两轮更新78项账，保留精确证据缺口和本征限制，0.19仍只规划，目标继续到0.30。"
+  ]
+}

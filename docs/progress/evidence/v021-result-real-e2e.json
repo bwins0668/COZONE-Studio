@@ -1,0 +1,38 @@
+{
+  "status": "actual_loopback_gallery_worker_result_restore_targeted_passed_not_full_version",
+  "run": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-real-e2e-01",
+  "result": {
+    "command": [
+      "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+      "-B",
+      "-X",
+      "utf8",
+      "-m",
+      "pytest",
+      "tests/test_v021_result_e2e.py",
+      "-q",
+      "-n0",
+      "-p",
+      "no:cacheprovider",
+      "--capture=sys",
+      "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v021-result-real-e2e-01\\workers",
+      "--og-case-timeout=180"
+    ],
+    "deadline": 300,
+    "pid": 33088,
+    "exit_code": 0,
+    "seconds": 2.9839999999967404,
+    "changed_files": [],
+    "dependencies_unchanged": true,
+    "head_unchanged": true
+  },
+  "nodeid": "tests/test_v021_result_e2e.py::test_real_two_board_download_restores_exact_results_after_settings_change_and_missing_file",
+  "sha256": {
+    "pytest.log": "60f6c2cf12011c588f139749e90e64b1e4bb0edc445e16fec56c411dacc1f2f6",
+    "result.json": "57536d51bbdbd40735bc60fbcca3952b24865328cac37058e1886588afbf3077",
+    "source-after.json": "1507cd0023aad02093531ac108bc6f81302fc9bc74b0abc514651e617c65ac79",
+    "source-before.json": "aa5cb9eb923455344c8cbcd4d6e71b888be0473edfd965e09e186b52d90a7ba8",
+    "workers\\master-63696.jsonl": "313a8b6553a141336a91c35c4843c666bb97afecf3a6054dc2c67b423eba8246",
+    "workers\\master-63696.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "id": "0089-v021-functional-f-complete-timing-b-started",
+  "title": "0.21完整功能F严格通过6598项，同源423项串行B已启动",
+  "at": "2026-11-13T06:26:26+00:00",
+  "status": "v021_functional_f_passed_timing_b_running",
+  "summary": "候选500c367完整功能6662项6598P/62skip/2xf，218.68秒（外层219.219），无失败；严格原始报告审计通过。同源同HEAD的423项串行B已启动，整体完整门禁与交付仍待本轮完成。",
+  "changes": [
+    "功能F回收原外层进程后，不改源/测试/工具/HEAD即启动timing-b：n0、原case180、整轮1800秒。文档仅追加不提交。",
+    "当前实际收集7085=6662+423，643文件，四精确模型迁移与旧阶段保持。功能D/E及串行A等历史通过/失败均保留，不混作本次最终证据。"
+  ],
+  "validation": [
+    "功能F raw summary：6598 passed, 62 skipped, 2 xfailed, 20 warnings in 218.68s；外层exit0且未超时，源/HEAD/依赖不变。",
+    "严格inspect_phase(successful=True)核验全部6662节点/三阶段、11进程master与worker声明、正常finish/unconfigure、直接读取所有native trace为空、精确两TAIL及raw summary。摘要evidence/v021-functional-f-audit.json。",
+    "HEAD始终500c367cdf6eb8d8134dda633aec1d49be829b7e，643文件map2c4308ff1606d1797e00f654573df0ced787879f62441947942bc2c37a75467f，17锁定依赖匹配。",
+    "外部生成器严格硬值已更新7085/643；AST/HELPER_CHECKS及28原模板唯一锚点通过，SHA5169840801e5513422ffdc1eec4395f8edb3f10aba2710b4b01ec8155304b90c，仍未运行生成器/checker。"
+  ],
+  "remaining": [
+    "等待串行B全部结束，联合验证与0.20原skip/四迁移/两TAIL及同源冻结；当前不能宣布整体pass或创建发布tag。",
+    "真正完整gates通过后doc-only发布、独立源码归档、双构建/native/17冻结/10volume/28metadata/42reveal/ZIP交付，随后才推进0.22实施。",
+    "0.22两个独立代理仅只读准备订阅固定意图/结构化回执/持久化失败恢复的接口与安全边界，不改文件或启动测试；静态候选不计缺陷实证。旧TAIL/舍入/性能开放项保留，真实用户数据/账号/平台/旧安装仍不触及。"
+  ]
+}

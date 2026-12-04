@@ -1,0 +1,376 @@
+{
+  "schema": 1,
+  "status": "independent_actual_collection_verified_not_execution",
+  "at": "2026-11-13T10:27:13.644521+00:00",
+  "head": "578b02cc7310d5973372d844fd5f588dd16c0f6b",
+  "version": "0.23.0",
+  "producer": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-additions-final1\\verified.json",
+    "bytes": 38917,
+    "sha256": "97b3b37c89124ae5b3f2f6f1c4733808ec13de277735879a4a4af7de7d8b9c00"
+  },
+  "collection": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\verified.json",
+    "bytes": 1562521,
+    "sha256": "eb6a54f02927d7d1ae1eb13372234d7a5fb59109812e8160d795c60cddaf6f09"
+  },
+  "baseline": {
+    "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v022-collection-final3\\verified.json",
+    "bytes": 1540619,
+    "sha256": "3f2cdd9aa4cfdd9735956a38f5abc8f6bb9c2f68b7eae3b334549afaac69c50b"
+  },
+  "counts": {
+    "all": 7268,
+    "functional": 6729,
+    "timing": 539
+  },
+  "additions": {
+    "all": 95,
+    "functional": 53,
+    "timing": 42
+  },
+  "source_files": 674,
+  "source_map_sha256": "6dfbb7a53d90eb6a9850d6bd80441688bb27de22a2013de74b6bc1a51190dc51",
+  "current_raw_files_exact": true,
+  "dependencies": {
+    "gallery_dl": {
+      "required": "1.32.18",
+      "installed": "1.32.18"
+    },
+    "yt-dlp": {
+      "required": "2026.10.26",
+      "installed": "2026.10.26"
+    },
+    "requests": {
+      "required": "2.34.2",
+      "installed": "2.34.2"
+    },
+    "urllib3": {
+      "required": "2.8.0",
+      "installed": "2.8.0"
+    },
+    "certifi": {
+      "required": "2026.10.23",
+      "installed": "2026.10.23"
+    },
+    "charset-normalizer": {
+      "required": "3.5.2",
+      "installed": "3.5.2"
+    },
+    "idna": {
+      "required": "3.20",
+      "installed": "3.20"
+    },
+    "PySide6": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "PySide6_Essentials": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "PySide6_Addons": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "shiboken6": {
+      "required": "6.12.0",
+      "installed": "6.12.0"
+    },
+    "imageio-ffmpeg": {
+      "required": "0.7.0",
+      "installed": "0.7.0"
+    },
+    "pyinstaller": {
+      "required": "6.22.3",
+      "installed": "6.22.3"
+    },
+    "pyinstaller-hooks-contrib": {
+      "required": "2026.9",
+      "installed": "2026.9"
+    },
+    "deno": {
+      "required": "2.9.8",
+      "installed": "2.9.8"
+    },
+    "yt-dlp-ejs": {
+      "required": "0.8.0",
+      "installed": "0.8.0"
+    },
+    "libtorrent": {
+      "required": "2.0.15",
+      "installed": "2.0.15"
+    }
+  },
+  "current_locked_dependencies_exact": true,
+  "original_marker_bytes_preserved": true,
+  "all_previous_nodes_and_phase_memberships_preserved": true,
+  "new_node_migrations": [],
+  "intersection": [],
+  "missing": [],
+  "case_execution_events": [],
+  "producer_raw_pins_recomputed": true,
+  "ast_inventory_reconstructed": true,
+  "every_collected_new_node_has_declaration": true,
+  "every_new_test_declaration_has_actual_node": true,
+  "partition_sha256": "33247e4ddc2abf71fe4d17f91f07b02900df3c237537a33416b7ea58c8564a23",
+  "tool_provenance": {
+    "producer": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-prepare-additions.py",
+      "bytes": 11548,
+      "sha256": "ecc24de4053e3bf0d0785418648775fe00064c52e4e3ac4d66c9f5938e3a2ab5"
+    },
+    "collector": {
+      "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collect-candidate-v2.py",
+      "bytes": 18765,
+      "sha256": "d79e8b0063443e438dd42e1821edb6521f28a056153ab0b53d130e989d7b1744"
+    }
+  },
+  "raw_evidence": [
+    {
+      "kind": "producer",
+      "phase": "all",
+      "selected": 95,
+      "process": {
+        "phase": "all",
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v023_library_cache_audit.py",
+          "tests/test_v023_library_lifecycle.py",
+          "tests/test_v023_library_organize.py",
+          "tests/test_v023_library_preview.py",
+          "tests/test_v023_library_preview_edges.py",
+          "tests/test_v023_library_query.py",
+          "tests/test_v023_library_query_edges.py",
+          "tests/test_v023_library_scope.py",
+          "tests/test_v023_library_scope_ownership.py",
+          "tests/test_v023_library_tools.py",
+          "tests/test_v023_library_tools_edges.py",
+          "tests/test_v023_library_visual.py",
+          "--collect-only",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-validation-phase=all",
+          "-n0",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-additions-final1\\all\\workers",
+          "--og-case-timeout=180"
+        ],
+        "exit_code": 0,
+        "seconds": 1.75
+      },
+      "master": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-additions-final1\\all\\workers\\master-60040.jsonl",
+        "bytes": 10696,
+        "sha256": "dc337334a4730769f37df77980e2e77e7ee5fefdb6eabab32680d1904f01e931"
+      },
+      "trace": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-additions-final1\\all\\workers\\master-60040.trace.log",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "log": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-additions-final1\\all\\pytest.log",
+        "bytes": 10245,
+        "sha256": "01df9e19a847e7c41f5d96943b95c50f1f5ef09fc870624045dd3efe79da9c1d"
+      },
+      "raw_summary": "95 tests collected in 1.36s",
+      "no_case_execution": true
+    },
+    {
+      "kind": "producer",
+      "raw": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-additions-final1\\verified.json",
+        "bytes": 38917,
+        "sha256": "97b3b37c89124ae5b3f2f6f1c4733808ec13de277735879a4a4af7de7d8b9c00"
+      }
+    },
+    {
+      "kind": "producer",
+      "raw": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-additions-final1\\source-before.json",
+        "bytes": 73305,
+        "sha256": "10bbe789b515453a66ed81be8075c721217ffefdc12c7405b499dcf18fa9fbf8"
+      }
+    },
+    {
+      "kind": "producer",
+      "raw": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-additions-final1\\source-after.json",
+        "bytes": 73305,
+        "sha256": "e471004d92c1b760c58fcd003cfdb274acdc0adbcd341684648960335b2e340b"
+      }
+    },
+    {
+      "kind": "candidate",
+      "phase": "all",
+      "selected": 7268,
+      "process": {
+        "phase": "all",
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests",
+          "--collect-only",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-validation-phase=all",
+          "-n0",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\all\\workers",
+          "--og-case-timeout=180"
+        ],
+        "exit_code": 0,
+        "seconds": 5.14000000001397
+      },
+      "master": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\all\\workers\\master-48084.jsonl",
+        "bytes": 722860,
+        "sha256": "65d08ff0e4c10eb6883bb02d8c5161ba4ea0793c80bf3b3048ca51798969d92f"
+      },
+      "trace": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\all\\workers\\master-48084.trace.log",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "log": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\all\\pytest.log",
+        "bytes": 705209,
+        "sha256": "fe5e4180cab7245d5f6db12e07f04af5f828819dd4648f3489ef1181b3758eba"
+      },
+      "raw_summary": "7268 tests collected in 4.15s",
+      "no_case_execution": true
+    },
+    {
+      "kind": "candidate",
+      "phase": "functional",
+      "selected": 6729,
+      "process": {
+        "phase": "functional",
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests",
+          "--collect-only",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-validation-phase=functional",
+          "-n0",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\functional\\workers",
+          "--og-case-timeout=180"
+        ],
+        "exit_code": 0,
+        "seconds": 4.5939999999827705
+      },
+      "master": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\functional\\workers\\master-37628.jsonl",
+        "bytes": 665087,
+        "sha256": "2e4324525e8d34a2793f315ee87cc022164d1f9034012548c2b33f79451c6fd9"
+      },
+      "trace": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\functional\\workers\\master-37628.trace.log",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "log": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\functional\\pytest.log",
+        "bytes": 648535,
+        "sha256": "abcf122b144b6318072778737d949a7315fec3125a67a476bd347962de2e9823"
+      },
+      "raw_summary": "6729/7268 tests collected (539 deselected) in 3.65s",
+      "no_case_execution": true
+    },
+    {
+      "kind": "candidate",
+      "phase": "timing",
+      "selected": 539,
+      "process": {
+        "phase": "timing",
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests",
+          "--collect-only",
+          "-q",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-validation-phase=timing",
+          "-n0",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\timing\\workers",
+          "--og-case-timeout=180"
+        ],
+        "exit_code": 0,
+        "seconds": 3.8289999999979045
+      },
+      "master": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\timing\\workers\\master-56396.jsonl",
+        "bytes": 58066,
+        "sha256": "8cb9cf9ff019d0d0f5a2d4a73f18a7c30ce0cc5fa62955c6f0dce3a39642ed44"
+      },
+      "trace": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\timing\\workers\\master-56396.trace.log",
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "log": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\timing\\pytest.log",
+        "bytes": 56751,
+        "sha256": "b6b67a5d8aa42dba3b6ff927d5e6a2b65a3197e201f859863f4823546db30994"
+      },
+      "raw_summary": "539/7268 tests collected (6729 deselected) in 2.92s",
+      "no_case_execution": true
+    },
+    {
+      "kind": "candidate",
+      "raw": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\verified.json",
+        "bytes": 1562521,
+        "sha256": "eb6a54f02927d7d1ae1eb13372234d7a5fb59109812e8160d795c60cddaf6f09"
+      }
+    },
+    {
+      "kind": "candidate",
+      "raw": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\source-before.json",
+        "bytes": 73305,
+        "sha256": "dbd2552882fe033a96942707e9d35657befaa8d41104f30904701aee09a25fa2"
+      }
+    },
+    {
+      "kind": "candidate",
+      "raw": {
+        "path": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v023-collection-final1\\source-after.json",
+        "bytes": 73305,
+        "sha256": "8e2618ca6249fca0c7683214c89e64d8a442f9ececdb631a90a10bbe9d0289fb"
+      }
+    }
+  ],
+  "tests_executed_by_auditor": false,
+  "project_imported_by_auditor": false,
+  "limits": [
+    "Actual collection establishes node/phase inventory, not execution success.",
+    "This audit did not read the currently growing functional phase records or run tests/Qt/collect/build."
+  ]
+}

@@ -1,0 +1,12 @@
+{
+ "_meta": {
+  "source": "markers of https://www.instagram.com/nasa/",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "profile_id": "528817151",
+  "is_private": false,
+  "has_lsd": true
+ }
+}

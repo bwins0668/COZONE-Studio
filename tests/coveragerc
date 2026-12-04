@@ -1,0 +1,15 @@
+# coverage.py configuration for the OmniGrab suite (see tests/README.md).
+#   python -m coverage run --rcfile tests\coveragerc -m pytest tests -q
+#   python -m coverage combine --rcfile tests\coveragerc
+#   python -m coverage report --rcfile tests\coveragerc --include="cozone/engines/*"
+# patch = subprocess: worker / GUI child processes are measured too; _exit: the in-process GUI
+# modules end the session with os._exit and would otherwise lose their data.
+[run]
+source = cozone
+parallel = true
+patch = subprocess,_exit
+data_file = .coverage
+
+[report]
+precision = 1
+skip_empty = true

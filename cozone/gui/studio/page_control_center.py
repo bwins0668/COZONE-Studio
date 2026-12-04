@@ -1,0 +1,1885 @@
+"""Unified Control Center page: Settings + Storage Cleanup (with BT partials) + Health Probes + Kernel Updates + Diagnostics."""
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import weakref
+
+from PySide6.QtCore import QRectF, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core import autostart, cleanup as C, diagnostics as D, relocate, settings as _settings_mod, updater
+from ...core.bt_policy import bt_enabled
+from ...core.external_test_profile import external_test_active
+from ...core.models import PLATFORM_LABELS, Platform
+from ...core.platform_groups import builtin_netdisk_source_count
+from ...core.settings import PLATFORMS, QUALITY_HEIGHTS, quality_label
+from ..qthreads import FnWorker, release
+from ..task_model import fmt_bytes
+from .motion import CollapsibleSection, FadeSlideStack
+from .theme import (
+    ACCENT_LABELS,
+    DENSITY_LABELS,
+    THEME_LABELS,
+    UI_SCALES,
+    studio_theme,
+)
+from .widgets import (
+    AccentDotButton,
+    EmptyState,
+    FlowLayout,
+    PillSegment,
+    StatusBadge,
+    StudioCard,
+    StudioPageHeader,
+    ThemeSwatchButton,
+    studio_alert,
+    studio_confirm,
+)
+
+
+def app_dir() -> Path:
+    return _settings_mod.app_dir()
+
+
+class _HealthCell(QFrame):
+    """Flat borderless card2 cell used inside the platform health status grid."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.NoFrame)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(studio_theme.token("card2")))
+        p.drawRoundedRect(QRectF(self.rect()), 8.0, 8.0)
+        p.end()
+
+
+def _make_card_title(text: str, parent: QWidget) -> QLabel:
+    lbl = QLabel(text, parent)
+    f = QFont(lbl.font())
+    f.setWeight(QFont.Weight.DemiBold)
+    lbl.setFont(f)
+    return lbl
+
+
+class ControlCenterPage(QWidget):
+    """Single-window Control Center with top PillSegment (no double sidebar), live card search & dirty save bar."""
+
+    settings_saved = Signal()
+    lan_remote_toggled = Signal(bool)
+    theme_preference_changed = None  # optional hook wired by StudioWindow
+
+    def __init__(self, host_obj, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._host = host_obj
+        self._cleanup_plan = None
+        self._last_storage_report = None
+        self._bt_partials: list = []
+        self._loading_settings: bool = False
+        self._dirty: bool = False
+        self._shut: bool = False
+        self._theme_unbind = None
+        self._section_pages: dict[str, QWidget] = {}
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 18, 24, 14)
+        root.setSpacing(12)
+
+        # Unified Studio 3.5 Header (replaces cramped header + double save CTA)
+        self.sub_seg = PillSegment(
+            [
+                ("general", "常规与外观"),
+                ("network", "网络与策略"),
+                ("engines", "引擎与 BT"),
+                ("health", "清理与健康"),
+            ],
+            self,
+        )
+        self.sub_seg.changed.connect(self.select_tab)
+
+        self.page_header = StudioPageHeader("控制中心", segment=self.sub_seg, parent=self)
+        self.search_box = QLineEdit(self)
+        self.search_box.setAccessibleName("搜索设置")
+        self.search_box.setClearButtonEnabled(True)
+        self.search_box.setFixedWidth(256)
+        self.search_box.addAction(studio_theme.icon("search", "subtle", 14), QLineEdit.LeadingPosition)
+        self.search_box.textChanged.connect(self._on_search)
+        self.page_header.add_action(self.search_box)
+
+        self.reset_defaults_btn = QPushButton("恢复默认", self)
+        self.reset_defaults_btn.setProperty("tier", "ghost")
+        self.reset_defaults_btn.setCursor(Qt.PointingHandCursor)
+        self.reset_defaults_btn.setToolTip("重置常规、网络与引擎，保留账号和登录态")
+        self.reset_defaults_btn.clicked.connect(lambda: self.reset_to_defaults(confirm=True))
+        self.page_header.add_action(self.reset_defaults_btn)
+
+        # Hidden compatibility proxy kept so dirty-state tier checks still pass;
+        # the bottom dirty-state bar's "保存并应用" is the single visible save CTA.
+        self.save_btn = QPushButton("保存设置", self)
+        self.save_btn.setProperty("tier", "ghost")
+        self.save_btn.setCursor(Qt.PointingHandCursor)
+        self.save_btn.clicked.connect(self.save_settings)
+        self.save_btn.hide()
+        root.addWidget(self.page_header)
+
+        self._tabs: dict[str, QPushButton] = dict(self.sub_seg._buttons)
+        self.stack = FadeSlideStack(self)
+        sections = [
+            ("general", self._build_general()),
+            ("network", self._build_network()),
+            ("engines", self._build_engines()),
+            ("health", self._build_health()),
+        ]
+        for key, page in sections:
+            self._section_pages[key] = page
+            outer_page = QWidget()
+            olay = QVBoxLayout(outer_page)
+            olay.setContentsMargins(0, 0, 0, 0)
+            page.setMaximumWidth(880)
+            olay.addWidget(page, 0, Qt.AlignHCenter)
+            olay.addStretch(1)
+            sc = QScrollArea(self.stack)
+            sc.setWidgetResizable(True)
+            sc.setFrameShape(QFrame.NoFrame)
+            sc.setWidget(outer_page)
+            self.stack.addWidget(sc)
+        root.addWidget(self.stack, 1)
+
+        self.search_empty = EmptyState(
+            "未找到匹配的设置项",
+            "试试主题、代理、端口、BT、清理或去重。",
+            icon_name="search",
+            action_text="清空搜索",
+            on_action=lambda: self.search_box.clear(),
+            parent=self,
+        )
+        self.search_empty.hide()
+        root.addWidget(self.search_empty, 1)
+
+        # Floating Dirty-State Save Bar
+        self.dirty_bar = QFrame(self)
+        self.dirty_bar.setObjectName("studioDirtyBar")
+        dl = QHBoxLayout(self.dirty_bar)
+        dl.setContentsMargins(16, 9, 14, 9)
+        dl.setSpacing(10)
+        dl_lbl = QLabel("有未保存的设置", self.dirty_bar)
+        dl_lbl.setProperty("role", "section")
+        dl.addWidget(dl_lbl, 1)
+        discard_btn = QPushButton("放弃更改", self.dirty_bar)
+        discard_btn.setProperty("tier", "ghost")
+        discard_btn.setCursor(Qt.PointingHandCursor)
+        discard_btn.clicked.connect(self._discard_changes)
+        apply_btn = QPushButton("保存并应用", self.dirty_bar)
+        apply_btn.setProperty("tier", "primary")
+        apply_btn.setCursor(Qt.PointingHandCursor)
+        apply_btn.clicked.connect(self.save_settings)
+        dl.addWidget(discard_btn)
+        dl.addWidget(apply_btn)
+        self.dirty_bar.hide()
+        self._dirty_section = CollapsibleSection(self.dirty_bar, self, expanded=False)
+        root.addWidget(self._dirty_section)
+
+        self._load_from_settings()
+        self._connect_dirty_watchers()
+        self._bind_theme()
+
+    def _bind_theme(self) -> None:
+        ref = weakref.ref(self)
+        bound = [True]
+
+        def _unbind(*_args) -> None:
+            if not bound[0]:
+                return
+            bound[0] = False
+            try:
+                studio_theme.theme_changed.disconnect(_on_theme)
+            except (RuntimeError, TypeError):
+                pass
+
+        def _on_theme(resolved: str = "") -> None:
+            w = ref()
+            if w is None or getattr(w, "_shut", False):
+                _unbind()
+                return
+            try:
+                w._on_external_theme_changed(resolved)
+            except RuntimeError:
+                _unbind()
+
+        self._theme_unbind = _unbind
+        studio_theme.theme_changed.connect(_on_theme)
+        try:
+            self.destroyed.connect(_unbind)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+    def shutdown(self) -> None:
+        self._shut = True
+        unbind = getattr(self, "_theme_unbind", None)
+        self._theme_unbind = None
+        if callable(unbind):
+            unbind()
+
+    def _on_external_theme_changed(self, _resolved: str) -> None:
+        if self._shut or self._loading_settings:
+            return
+        raw = str(studio_theme.preference or studio_theme.name).strip().lower()
+        norm = {"obsidian": "dark", "alabaster": "light"}.get(raw, raw)
+        self._loading_settings = True
+        try:
+            ti = self.theme_combo.findData(norm)
+            if ti >= 0 and self.theme_combo.currentIndex() != ti:
+                self.theme_combo.setCurrentIndex(ti)
+            self._sync_visual_swatches(norm, studio_theme.accent_key)
+        finally:
+            self._loading_settings = False
+
+    def select_tab(self, key: str) -> None:
+        order = ("general", "network", "engines", "health")
+        if key not in order:
+            return
+        idx = order.index(key)
+        self.stack.setCurrentIndex(idx)
+        self.sub_seg.set_current(key, emit=False)
+        if key == "health":
+            self.refresh_health_and_updates()
+
+    def _connect_dirty_watchers(self) -> None:
+        for page in self._section_pages.values():
+            for ed in page.findChildren(QLineEdit):
+                ed.textEdited.connect(self._mark_dirty)
+            for cb in page.findChildren(QComboBox):
+                cb.currentIndexChanged.connect(self._mark_dirty)
+            for sp in page.findChildren(QSpinBox):
+                sp.valueChanged.connect(self._mark_dirty)
+            for dsp in page.findChildren(QDoubleSpinBox):
+                dsp.valueChanged.connect(self._mark_dirty)
+            for chk in page.findChildren(QCheckBox):
+                chk.toggled.connect(self._mark_dirty)
+
+    def _mark_dirty(self, *_args) -> None:
+        if self._loading_settings:
+            return
+        self._dirty = True
+        self.dirty_bar.show()
+        if hasattr(self, "_dirty_section"):
+            self._dirty_section.set_expanded(True, animate=True)
+        self.save_btn.setProperty("tier", "primary")
+        self.save_btn.style().unpolish(self.save_btn)
+        self.save_btn.style().polish(self.save_btn)
+
+    def _clear_dirty(self) -> None:
+        self._dirty = False
+        if hasattr(self, "_dirty_section"):
+            self._dirty_section.set_expanded(False, animate=True)
+            if not self._dirty_section.isVisible():
+                self.dirty_bar.hide()
+        else:
+            self.dirty_bar.hide()
+        self.save_btn.setProperty("tier", "ghost")
+        self.save_btn.style().unpolish(self.save_btn)
+        self.save_btn.style().polish(self.save_btn)
+
+    def _discard_changes(self) -> None:
+        self._load_from_settings()
+        self._preview_appearance()
+        self._host.toast_requested.emit("已放弃未保存的更改")
+
+    def reset_to_defaults(self, *, confirm: bool = False) -> bool:
+        """Reset general/network/engine settings to safe factory defaults while preserving credentials & out_dir."""
+        if confirm and not studio_confirm(
+            self,
+            "恢复出厂默认设置",
+            "恢复外观、并发限速、代理和 BT 默认值？下载目录和已登录账号会保留。",
+            ok_text="恢复默认",
+            cancel_text="取消",
+            danger=True,
+            default_ok=False,
+        ):
+            return False
+        from ...core.settings import Settings
+
+        fresh = Settings()
+        s = self._host.s
+        keep_dir = str(getattr(s, "out_dir", "") or "")
+        for field_name in (
+            "theme", "ui_accent", "ui_density", "ui_scale", "motion_mode",
+            "min_free_gb", "sub_auto_hours", "archive_days", "stop_on_existing", "default_max_items",
+            "restore_tasks", "minimize_to_tray", "autostart", "check_updates",
+            "captions", "audios", "documents", "proxy", "use_system_proxy",
+            "global_download_kb", "speed_limit_kb", "max_tasks", "file_workers", "chunks_per_file",
+            "window_enabled", "window_start", "window_end", "proxy_policy", "proxy_custom",
+            "quality_cap", "max_file_mb", "yt_codec", "yt_pace", "ig_pacing",
+            "bt_enabled", "bt_down_kb", "bt_up_kb", "bt_encryption", "bt_dht", "bt_pex", "bt_lsd", "bt_upnp",
+        ):
+            if hasattr(fresh, field_name) and hasattr(s, field_name):
+                setattr(s, field_name, getattr(fresh, field_name))
+        if keep_dir:
+            s.out_dir = keep_dir
+        self._load_from_settings()
+        self._preview_appearance()
+        self._mark_dirty()
+        self._host.toast_requested.emit("已载入默认设置，点击「立即保存并应用」生效")
+        return True
+
+    def _preview_appearance(self, *_args) -> None:
+        if self._loading_settings:
+            return
+        th = str(self.theme_combo.currentData() or "system")
+        acc = str(self.accent_combo.currentData() or "cobalt")
+        den = str(self.density_combo.currentData() or "comfortable")
+        scl = int(self.scale_combo.currentData() or 100)
+        mm = str(self.motion_combo.currentData() or "system")
+        red = (mm == "reduced")
+        mfeel = "reduced" if red else ("snappy" if mm == "snappy" else "fluid")
+        if hasattr(self, "motion_feel_seg"):
+            self.motion_feel_seg.set_current(mfeel, emit=False)
+        self._sync_visual_swatches(th, acc)
+        studio_theme.apply(th, accent=acc, density=den, scale=scl, reduced_motion=red, motion_feel=mfeel)
+
+    def _on_motion_feel_changed(self, feel: str) -> None:
+        key = str(feel or "fluid").strip().lower()
+        target_mm = "reduced" if key == "reduced" else ("snappy" if key == "snappy" else "system")
+        idx = self.motion_combo.findData(target_mm)
+        if idx >= 0 and self.motion_combo.currentIndex() != idx:
+            self.motion_combo.setCurrentIndex(idx)
+        elif not self._loading_settings:
+            self._preview_appearance()
+            self._mark_dirty()
+
+    def _sync_visual_swatches(self, theme_val: str, accent_val: str) -> None:
+        for sw in getattr(self, "_theme_swatches", ()):
+            sw.blockSignals(True)
+            sw.setChecked(sw.theme_val == theme_val)
+            sw.blockSignals(False)
+            sw.update()
+        for dot in getattr(self, "_accent_dots", ()):
+            dot.blockSignals(True)
+            dot.setChecked(dot.accent_key == accent_val)
+            dot.blockSignals(False)
+            dot.update()
+
+    def _pick_theme_swatch(self, theme_val: str) -> None:
+        idx = self.theme_combo.findData(theme_val)
+        if idx >= 0:
+            self.theme_combo.setCurrentIndex(idx)
+
+    def _pick_accent_dot(self, accent_key: str) -> None:
+        idx = self.accent_combo.findData(accent_key)
+        if idx >= 0:
+            self.accent_combo.setCurrentIndex(idx)
+
+    def _card_search_text(self, card: QWidget) -> str:
+        chunks: list[str] = []
+        for cls in (QLabel, QCheckBox, QPushButton):
+            for w in card.findChildren(cls):
+                txt = (w.text() or "").strip()
+                if txt:
+                    chunks.append(txt)
+        return " ".join(chunks).lower()
+
+    def _on_search(self, text: str) -> None:
+        q = (text or "").strip().lower()
+        base_labels = {
+            "general": "常规与外观",
+            "network": "网络与策略",
+            "engines": "引擎与 BT",
+            "health": "清理与健康",
+        }
+        first_match_tab: str | None = None
+        total_hits = 0
+        for key in ("general", "network", "engines", "health"):
+            page = self._section_pages.get(key)
+            if page is None:
+                continue
+            cards = page.findChildren(StudioCard)
+            tab_hits = 0
+            for c in cards:
+                matched = (not q) or (q in self._card_search_text(c))
+                c.setVisible(matched)
+                hit = bool(q) and matched
+                if c.property("search_hit") != hit:
+                    c.setProperty("search_hit", hit)
+                    c.style().unpolish(c)
+                    c.style().polish(c)
+                if matched:
+                    tab_hits += 1
+                    total_hits += 1
+            if q:
+                self.sub_seg.set_label(key, f"{base_labels[key]} ({tab_hits})")
+            else:
+                self.sub_seg.set_label(key, base_labels[key])
+            if q and tab_hits > 0 and first_match_tab is None:
+                first_match_tab = key
+        no_match = bool(q) and total_hits == 0
+        self.stack.setVisible(not no_match)
+        if hasattr(self, "search_empty"):
+            self.search_empty.setVisible(no_match)
+        if first_match_tab is not None:
+            self.select_tab(first_match_tab)
+
+    # ------------------------------------------------------------------ pages
+    def _build_general(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(24, 20, 24, 24)
+        lay.setSpacing(14)
+
+        h = QLabel("外观与个性化", w)
+        h.setProperty("role", "section")
+        lay.addWidget(h)
+
+        # Visual Theme Swatch & Accent Dot Picker Card (Studio 3.5)
+        c_vis = StudioCard(w, padding=(18, 16, 18, 16), spacing=12)
+        cl_vis = c_vis.body_layout()
+        cl_vis.addWidget(_make_card_title("外观主题", c_vis))
+        sw_row = QHBoxLayout()
+        sw_row.setSpacing(10)
+        self._theme_swatches: list[ThemeSwatchButton] = []
+        for val, pkey, short_lbl in (
+            ("system", "obsidian", "跟随系统"),
+            ("dark", "obsidian", "Obsidian 黑曜石"),
+            ("midnight", "midnight", "Midnight 午夜"),
+            ("light", "alabaster", "Alabaster 雪花石"),
+            ("paper", "paper", "Warm Paper 暖纸"),
+        ):
+            sw = ThemeSwatchButton(val, pkey, short_lbl, c_vis)
+            sw.clicked.connect(lambda _c=False, v=val: self._pick_theme_swatch(v))
+            sw_row.addWidget(sw)
+            self._theme_swatches.append(sw)
+        sw_row.addStretch(1)
+        cl_vis.addLayout(sw_row)
+
+        acc_row = QHBoxLayout()
+        acc_row.setSpacing(10)
+        acc_lbl = QLabel("强调色", c_vis)
+        acc_lbl.setProperty("role", "muted")
+        acc_row.addWidget(acc_lbl)
+        self._accent_dots: list[AccentDotButton] = []
+        for akey, albl in ACCENT_LABELS.items():
+            dot = AccentDotButton(akey, albl, c_vis)
+            dot.clicked.connect(lambda _c=False, k=akey: self._pick_accent_dot(k))
+            acc_row.addWidget(dot)
+            self._accent_dots.append(dot)
+        acc_row.addStretch(1)
+        cl_vis.addLayout(acc_row)
+
+        feel_row = QHBoxLayout()
+        feel_row.setSpacing(10)
+        feel_lbl = QLabel("悬停动效", c_vis)
+        feel_lbl.setProperty("role", "muted")
+        feel_row.addWidget(feel_lbl)
+        self.motion_feel_seg = PillSegment(
+            [
+                ("fluid", "流畅动效"),
+                ("snappy", "简短动效"),
+                ("reduced", "减少动效"),
+            ],
+            c_vis,
+        )
+        self.motion_feel_seg.changed.connect(self._on_motion_feel_changed)
+        feel_row.addWidget(self.motion_feel_seg)
+        feel_row.addStretch(1)
+        cl_vis.addLayout(feel_row)
+        lay.addWidget(c_vis)
+
+        h2 = QLabel("常规与保存目录", w)
+        h2.setProperty("role", "section")
+        lay.addWidget(h2)
+
+        c1 = StudioCard(w)
+        cl1 = c1.body_layout()
+        cl1.addWidget(_make_card_title("下载目录", c1))
+        dir_sub = QLabel("目标盘有旧作者目录时，更改后可迁移作品库索引。", c1)
+        dir_sub.setWordWrap(True)
+        dir_sub.setProperty("role", "muted")
+        cl1.addWidget(dir_sub)
+        dir_row = QHBoxLayout()
+        self.out_dir_edit = QLineEdit(c1)
+        browse_btn = QPushButton("选择目录…", c1)
+        browse_btn.clicked.connect(self._browse_dir)
+        open_btn = QPushButton("打开目录", c1)
+        open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.out_dir_edit.text().strip())))
+        dir_row.addWidget(self.out_dir_edit, 1)
+        dir_row.addWidget(browse_btn)
+        dir_row.addWidget(open_btn)
+        cl1.addLayout(dir_row)
+
+        # Hidden state-binding combos kept for programmatic/test compatibility;
+        # visual appearance & motion are exclusively controlled by the visual cards above.
+        self.theme_combo = QComboBox(c1)
+        for val, lbl_key in (
+            ("system", "system"),
+            ("dark", "obsidian"),
+            ("midnight", "midnight"),
+            ("light", "alabaster"),
+            ("paper", "paper"),
+        ):
+            self.theme_combo.addItem(THEME_LABELS[lbl_key], val)
+        self.theme_combo.currentIndexChanged.connect(self._preview_appearance)
+        self.theme_combo.hide()
+
+        self.accent_combo = QComboBox(c1)
+        for val, lbl in ACCENT_LABELS.items():
+            self.accent_combo.addItem(lbl, val)
+        self.accent_combo.currentIndexChanged.connect(self._preview_appearance)
+        self.accent_combo.hide()
+
+        self.motion_combo = QComboBox(c1)
+        for val, lbl in (("system", "流畅动效（推荐）"), ("snappy", "标准克制（敏捷）"), ("reduced", "减弱 / 关闭动效")):
+            self.motion_combo.addItem(lbl, val)
+        self.motion_combo.currentIndexChanged.connect(self._preview_appearance)
+        self.motion_combo.hide()
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 0)
+        grid.addWidget(QLabel("界面密度", c1), 0, 0)
+        self.density_combo = QComboBox(c1)
+        for val, lbl in DENSITY_LABELS.items():
+            self.density_combo.addItem(lbl, val)
+        self.density_combo.currentIndexChanged.connect(self._preview_appearance)
+        self.density_combo.setFixedWidth(200)
+        grid.addWidget(self.density_combo, 0, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("字号缩放", c1), 1, 0)
+        self.scale_combo = QComboBox(c1)
+        for pct in UI_SCALES:
+            self.scale_combo.addItem(f"{pct}%" + ("（标准）" if pct == 100 else ""), pct)
+        self.scale_combo.currentIndexChanged.connect(self._preview_appearance)
+        self.scale_combo.setFixedWidth(200)
+        grid.addWidget(self.scale_combo, 1, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("磁盘保留空间", c1), 2, 0)
+        self.min_free_spin = QDoubleSpinBox(c1)
+        self.min_free_spin.setRange(0.0, 1000.0)
+        self.min_free_spin.setSuffix(" GB")
+        self.min_free_spin.setSpecialValueText("不检查")
+        self.min_free_spin.setFixedWidth(200)
+        grid.addWidget(self.min_free_spin, 2, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("订阅自动检查", c1), 3, 0)
+        self.sub_hours_spin = QSpinBox(c1)
+        self.sub_hours_spin.setRange(0, 168)
+        self.sub_hours_spin.setSuffix(" 小时")
+        self.sub_hours_spin.setSpecialValueText("关闭")
+        self.sub_hours_spin.setFixedWidth(200)
+        grid.addWidget(self.sub_hours_spin, 3, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("任务自动归档", c1), 4, 0)
+        self.archive_days_spin = QSpinBox(c1)
+        self.archive_days_spin.setRange(0, 3650)
+        self.archive_days_spin.setSuffix(" 天")
+        self.archive_days_spin.setSpecialValueText("永不归档")
+        self.archive_days_spin.setFixedWidth(200)
+        grid.addWidget(self.archive_days_spin, 4, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("增量跳过阈值", c1), 5, 0)
+        self.stop_existing_spin = QSpinBox(c1)
+        self.stop_existing_spin.setRange(1, 500)
+        self.stop_existing_spin.setSuffix(" 条")
+        self.stop_existing_spin.setFixedWidth(200)
+        grid.addWidget(self.stop_existing_spin, 5, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("默认采集上限", c1), 6, 0)
+        self.default_max_spin = QSpinBox(c1)
+        self.default_max_spin.setRange(0, 10000)
+        self.default_max_spin.setSuffix(" 条")
+        self.default_max_spin.setSpecialValueText("全部")
+        self.default_max_spin.setFixedWidth(200)
+        grid.addWidget(self.default_max_spin, 6, 1, Qt.AlignRight)
+        cl1.addLayout(grid)
+
+        self.cb_restore = QCheckBox("启动时恢复未完成的排队任务", c1)
+        self.cb_close_tray = QCheckBox("点击窗口关闭按钮时最小化到系统托盘", c1)
+        self.cb_autostart = QCheckBox("随 Windows 开机自启并在托盘运行", c1)
+        if external_test_active():
+            self.cb_autostart.setEnabled(False)
+            self.cb_autostart.setToolTip("外测模式不改 Windows 启动项")
+        self.cb_check_updates = QCheckBox("启动时后台检查 gallery-dl / yt-dlp 内核更新", c1)
+        self.cb_def_captions = QCheckBox("默认保存作品正文文案 (.txt)", c1)
+        self.cb_def_audios = QCheckBox("默认包含音频文件", c1)
+        self.cb_def_documents = QCheckBox("默认包含附件 / 文档文件", c1)
+        for cb in (self.cb_restore, self.cb_close_tray, self.cb_autostart, self.cb_check_updates,
+                   self.cb_def_captions, self.cb_def_audios, self.cb_def_documents):
+            cl1.addWidget(cb)
+        lay.addWidget(c1)
+
+        # Chrome / Edge Companion Extension Bridge Card (v0.60)
+        c_ext = StudioCard(w)
+        cl_ext = c_ext.body_layout()
+        ext_head = QHBoxLayout()
+        ext_head.addWidget(_make_card_title("浏览器扩展", c_ext))
+        ext_head.addStretch(1)
+        self.ext_status_lbl = QLabel("桥接初始化中…", c_ext)
+        self.ext_status_lbl.setProperty("role", "muted")
+        ext_head.addWidget(self.ext_status_lbl)
+        cl_ext.addLayout(ext_head)
+
+        ext_desc = QLabel(
+            "在 Chrome / Edge 加载后仅通过本机端口桥接，支持 4 线程接管并传递登录 Cookie。",
+            c_ext,
+        )
+        ext_desc.setWordWrap(True)
+        ext_desc.setProperty("role", "muted")
+        cl_ext.addWidget(ext_desc)
+
+        ext_row = QHBoxLayout()
+        self.export_ext_btn = QPushButton("导出浏览器扩展…", c_ext)
+        self.export_ext_btn.setProperty("tier", "primary")
+        self.export_ext_btn.clicked.connect(self._export_browser_extension)
+        self.ping_ext_btn = QPushButton("测试本地桥接", c_ext)
+        self.ping_ext_btn.clicked.connect(self._ping_browser_bridge)
+        if external_test_active():
+            self.ext_status_lbl.setText("外测模式已关闭桥接")
+            self.export_ext_btn.setEnabled(False)
+            self.ping_ext_btn.setEnabled(False)
+        ext_row.addWidget(self.export_ext_btn)
+        ext_row.addWidget(self.ping_ext_btn)
+        ext_row.addStretch(1)
+        cl_ext.addLayout(ext_row)
+        lay.addWidget(c_ext)
+
+        # P3-1 Opt-in LAN Phone Remote Companion Card (v0.61)
+        c_lan = StudioCard(w)
+        cl_lan = c_lan.body_layout()
+        lan_head = QHBoxLayout()
+        lan_head.addWidget(_make_card_title("手机遥控", c_lan))
+        lan_head.addStretch(1)
+        self.lan_toggle_btn = QPushButton("开启手机遥控", c_lan)
+        self.lan_toggle_btn.setCheckable(True)
+        self.lan_toggle_btn.setProperty("tier", "primary")
+        self.lan_toggle_btn.toggled.connect(self.lan_remote_toggled.emit)
+        if external_test_active():
+            self.lan_toggle_btn.setEnabled(False)
+            self.lan_toggle_btn.setToolTip("外测模式不占用常规版遥控端口")
+        lan_head.addWidget(self.lan_toggle_btn)
+        cl_lan.addLayout(lan_head)
+
+        lan_body = QHBoxLayout()
+        self.lan_qr_lbl = QLabel("关闭中", c_lan)
+        self.lan_qr_lbl.setFixedSize(112, 112)
+        self.lan_qr_lbl.setAlignment(Qt.AlignCenter)
+        self.lan_qr_lbl.setProperty("role", "muted")
+        self.lan_qr_lbl.hide()
+        lan_body.addWidget(self.lan_qr_lbl)
+        self.lan_info_lbl = QLabel(
+            f"默认关闭并启用 6 位 PIN；同一 Wi-Fi 扫码后可搜索 {builtin_netdisk_source_count()} 个网盘源、提交口令与查看进度。",
+            c_lan,
+        )
+        self.lan_info_lbl.setWordWrap(True)
+        self.lan_info_lbl.setProperty("role", "muted")
+        lan_body.addWidget(self.lan_info_lbl, 1)
+        cl_lan.addLayout(lan_body)
+        lay.addWidget(c_lan)
+
+        lay.addStretch(1)
+        return w
+
+    def _build_network(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(24, 20, 24, 24)
+        lay.setSpacing(14)
+
+        h = QLabel("网络、代理与下载速度", w)
+        h.setProperty("role", "section")
+        lay.addWidget(h)
+
+        c1 = StudioCard(w)
+        cl1 = c1.body_layout()
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 0)
+        grid.addWidget(QLabel("全局代理 URL", c1), 0, 0)
+        self.proxy_edit = QLineEdit(c1)
+        self.proxy_edit.setFixedWidth(260)
+        grid.addWidget(self.proxy_edit, 0, 1, Qt.AlignRight)
+
+        self.cb_sys_proxy = QCheckBox("全局代理留空时自动跟随 Windows 系统代理", c1)
+        grid.addWidget(self.cb_sys_proxy, 1, 0, 1, 2)
+
+        grid.addWidget(QLabel("全局下载限速", c1), 2, 0)
+        self.global_speed_spin = QSpinBox(c1)
+        self.global_speed_spin.setRange(0, 2_000_000)
+        self.global_speed_spin.setSuffix(" KB/s")
+        self.global_speed_spin.setSpecialValueText("不限速")
+        self.global_speed_spin.setFixedWidth(200)
+        grid.addWidget(self.global_speed_spin, 2, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("单任务限速", c1), 3, 0)
+        self.speed_spin = QSpinBox(c1)
+        self.speed_spin.setRange(0, 2_000_000)
+        self.speed_spin.setSuffix(" KB/s")
+        self.speed_spin.setSpecialValueText("不限速")
+        self.speed_spin.setFixedWidth(200)
+        grid.addWidget(self.speed_spin, 3, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("同时运行任务", c1), 4, 0)
+        self.max_tasks_spin = QSpinBox(c1)
+        self.max_tasks_spin.setRange(1, 32)
+        self.max_tasks_spin.setFixedWidth(200)
+        grid.addWidget(self.max_tasks_spin, 4, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("单任务并发与分片", c1), 5, 0)
+        conc_row = QHBoxLayout()
+        conc_row.setContentsMargins(0, 0, 0, 0)
+        conc_row.setSpacing(6)
+        self.workers_spin = QSpinBox(c1)
+        self.workers_spin.setRange(1, 16)
+        self.workers_spin.setFixedWidth(68)
+        self.chunks_spin = QSpinBox(c1)
+        self.chunks_spin.setRange(1, 16)
+        self.chunks_spin.setFixedWidth(68)
+        conc_row.addStretch(1)
+        conc_row.addWidget(QLabel("文件:", c1))
+        conc_row.addWidget(self.workers_spin)
+        conc_row.addWidget(QLabel("分片:", c1))
+        conc_row.addWidget(self.chunks_spin)
+        grid.addLayout(conc_row, 5, 1)
+
+        win_row = QHBoxLayout()
+        self.cb_window = QCheckBox("仅定时段内启动新任务", c1)
+        self.win_start_edit = QLineEdit(c1)
+        self.win_start_edit.setFixedWidth(72)
+        self.win_start_edit.setAccessibleName("任务启动时段开始时间")
+        self.win_start_edit.setPlaceholderText("02:00")
+        self.win_end_edit = QLineEdit(c1)
+        self.win_end_edit.setFixedWidth(72)
+        self.win_end_edit.setAccessibleName("任务启动时段结束时间")
+        self.win_end_edit.setPlaceholderText("07:00")
+        win_row.addWidget(self.cb_window)
+        win_row.addWidget(self.win_start_edit)
+        win_row.addWidget(QLabel("~", c1))
+        win_row.addWidget(self.win_end_edit)
+        win_row.addStretch(1)
+        grid.addLayout(win_row, 6, 0, 1, 2)
+        cl1.addLayout(grid)
+
+        proxy_dlg_btn = QPushButton("管理搜索专用 Clash 订阅代理…", c1)
+        proxy_dlg_btn.clicked.connect(self._open_proxy_dialog)
+        cl1.addWidget(proxy_dlg_btn, alignment=Qt.AlignLeft)
+        lay.addWidget(c1)
+
+        c2 = StudioCard(w)
+        cl2 = c2.body_layout()
+        cl2.addWidget(_make_card_title("分平台代理", c2))
+        self._proxy_combos: dict[str, QComboBox] = {}
+        self._proxy_custom_edits: dict[str, QLineEdit] = {}
+        pgrid = QGridLayout()
+        pgrid.setHorizontalSpacing(14)
+        pgrid.setVerticalSpacing(8)
+        for idx, p in enumerate(PLATFORMS):
+            cell = QWidget(c2)
+            hl = QHBoxLayout(cell)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(6)
+            lbl = QLabel(PLATFORM_LABELS.get(Platform(p), p) if p in Platform._value2member_map_ else p, cell)
+            lbl.setMinimumWidth(68)
+            cb = QComboBox(cell)
+            cb.setFixedWidth(104)
+            for k, t in (("global", "跟随全局"), ("direct", "直连"), ("custom", "自定义")):
+                cb.addItem(t, k)
+            ce = QLineEdit(cell)
+            ce.setAccessibleName(f"{lbl.text()}代理地址")
+            ce.setPlaceholderText("http://地址:端口")
+            ce.setVisible(False)
+            cb.currentIndexChanged.connect(lambda _i, e=ce, cbox=cb: e.setVisible(cbox.currentData() == "custom"))
+            hl.addWidget(lbl)
+            hl.addWidget(cb)
+            hl.addWidget(ce, 1)
+            self._proxy_combos[p] = cb
+            self._proxy_custom_edits[p] = ce
+            pgrid.addWidget(cell, idx // 2, idx % 2)
+        cl2.addLayout(pgrid)
+        lay.addWidget(c2)
+        lay.addStretch(1)
+        return w
+
+    def _build_engines(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(24, 20, 24, 24)
+        lay.setSpacing(14)
+
+        h = QLabel("引擎与 BT", w)
+        h.setProperty("role", "section")
+        lay.addWidget(h)
+
+        c1 = StudioCard(w)
+        cl1 = c1.body_layout()
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 0)
+        grid.addWidget(QLabel("最高视频画质", c1), 0, 0)
+        self.quality_combo = QComboBox(c1)
+        for qh in QUALITY_HEIGHTS:
+            self.quality_combo.addItem(quality_label(qh), qh)
+        self.quality_combo.setFixedWidth(200)
+        grid.addWidget(self.quality_combo, 0, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("单文件体积上限", c1), 1, 0)
+        self.max_mb_spin = QSpinBox(c1)
+        self.max_mb_spin.setRange(0, 1_000_000)
+        self.max_mb_spin.setSuffix(" MB")
+        self.max_mb_spin.setSpecialValueText("不限")
+        self.max_mb_spin.setFixedWidth(200)
+        grid.addWidget(self.max_mb_spin, 1, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("YouTube 编码偏好", c1), 2, 0)
+        self.yt_codec_combo = QComboBox(c1)
+        self.yt_codec_combo.addItem("兼容优先 (H.264)", "compat")
+        self.yt_codec_combo.addItem("画质优先 (VP9 / AV1)", "best")
+        self.yt_codec_combo.setFixedWidth(200)
+        grid.addWidget(self.yt_codec_combo, 2, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("YouTube 合集抓取节奏", c1), 3, 0)
+        self.yt_pace_combo = QComboBox(c1)
+        self.yt_pace_combo.addItem("稳妥间隔（推荐防风控）", "safe")
+        self.yt_pace_combo.addItem("快速连续", "fast")
+        self.yt_pace_combo.setFixedWidth(200)
+        grid.addWidget(self.yt_pace_combo, 3, 1, Qt.AlignRight)
+
+        grid.addWidget(QLabel("Instagram 护号节奏", c1), 4, 0)
+        self.ig_pacing_combo = QComboBox(c1)
+        self.ig_pacing_combo.addItem("开启护号休眠（推荐）", "on")
+        self.ig_pacing_combo.addItem("跳回首页后开启 24 小时", "after_block")
+        self.ig_pacing_combo.addItem("关闭", "off")
+        self.ig_pacing_combo.setFixedWidth(200)
+        grid.addWidget(self.ig_pacing_combo, 4, 1, Qt.AlignRight)
+        cl1.addLayout(grid)
+        lay.addWidget(c1)
+
+        c2 = StudioCard(w)
+        cl2 = c2.body_layout()
+        cl2.addWidget(_make_card_title("BT 引擎", c2))
+        bt_sub = QLabel("基于 libtorrent 的内置 BT 与磁力下载设置。", c2)
+        bt_sub.setProperty("role", "muted")
+        cl2.addWidget(bt_sub)
+        self.cb_bt_enabled = QCheckBox("启用内置 BT 磁力 / 种子直接下载", c2)
+        cl2.addWidget(self.cb_bt_enabled)
+        bt_dir_row = QHBoxLayout()
+        self.bt_dir_edit = QLineEdit(c2)
+        self.bt_dir_edit.setToolTip("留空用下载目录下的 bt")
+        bt_dir_btn = QPushButton("选择目录…", c2)
+        bt_dir_btn.clicked.connect(
+            lambda: (d := QFileDialog.getExistingDirectory(self, "选择 BT 保存目录", self.bt_dir_edit.text().strip()))
+            and self.bt_dir_edit.setText(d)
+        )
+        bt_dir_row.addWidget(QLabel("BT 目录", c2))
+        bt_dir_row.addWidget(self.bt_dir_edit, 1)
+        bt_dir_row.addWidget(bt_dir_btn)
+        cl2.addLayout(bt_dir_row)
+        bt_grid = QGridLayout()
+        bt_grid.setHorizontalSpacing(16)
+        bt_grid.setVerticalSpacing(10)
+        bt_grid.setColumnStretch(0, 1)
+        bt_grid.setColumnStretch(1, 0)
+        bt_grid.addWidget(QLabel("BT 下载限速", c2), 0, 0)
+        self.bt_down_spin = QSpinBox(c2)
+        self.bt_down_spin.setRange(0, 2_000_000)
+        self.bt_down_spin.setSuffix(" KB/s")
+        self.bt_down_spin.setSpecialValueText("全速")
+        self.bt_down_spin.setFixedWidth(200)
+        bt_grid.addWidget(self.bt_down_spin, 0, 1, Qt.AlignRight)
+
+        bt_grid.addWidget(QLabel("BT 上传限速", c2), 1, 0)
+        self.bt_up_spin = QSpinBox(c2)
+        self.bt_up_spin.setRange(0, 2_000_000)
+        self.bt_up_spin.setSuffix(" KB/s")
+        self.bt_up_spin.setSpecialValueText("不限")
+        self.bt_up_spin.setFixedWidth(200)
+        bt_grid.addWidget(self.bt_up_spin, 1, 1, Qt.AlignRight)
+
+        bt_grid.addWidget(QLabel("加密模式", c2), 2, 0)
+        self.bt_enc_combo = QComboBox(c2)
+        self.bt_enc_combo.addItem("允许加密", "enabled")
+        self.bt_enc_combo.addItem("强制加密", "forced")
+        self.bt_enc_combo.addItem("不加密", "disabled")
+        self.bt_enc_combo.setFixedWidth(200)
+        bt_grid.addWidget(self.bt_enc_combo, 2, 1, Qt.AlignRight)
+        cl2.addLayout(bt_grid)
+
+        bt_flags_row = QHBoxLayout()
+        self.cb_bt_dht = QCheckBox("DHT", c2)
+        self.cb_bt_pex = QCheckBox("PEX 交换", c2)
+        self.cb_bt_lsd = QCheckBox("本地发现", c2)
+        self.cb_bt_upnp = QCheckBox("UPnP / NAT-PMP", c2)
+        for cb in (self.cb_bt_dht, self.cb_bt_pex, self.cb_bt_lsd, self.cb_bt_upnp):
+            bt_flags_row.addWidget(cb)
+        bt_flags_row.addStretch(1)
+        cl2.addLayout(bt_flags_row)
+        lay.addWidget(c2)
+
+        # Studio 8.0 Automation Rule Engine & Unpack Password Vault Card
+        c_auto = StudioCard(w)
+        cl_auto = c_auto.body_layout()
+        cl_auto.addWidget(_make_card_title("后处理规则", c_auto))
+        auto_desc = QLabel(
+            "完成后按平台或关键词匹配规则，自动调用密码库解压、无损封装 MP4 或归档。",
+            c_auto,
+        )
+        auto_desc.setWordWrap(True)
+        auto_desc.setProperty("role", "muted")
+        cl_auto.addWidget(auto_desc)
+        auto_row = QHBoxLayout()
+        self.open_automation_btn = QPushButton("管理自动化规则…", c_auto)
+        self.open_automation_btn.setProperty("tier", "primary")
+        self.open_automation_btn.clicked.connect(self._open_automation_dialog)
+        self.open_vault_btn = QPushButton("解压密码库…", c_auto)
+        self.open_vault_btn.clicked.connect(self._open_password_vault_dialog)
+        auto_row.addWidget(self.open_automation_btn)
+        auto_row.addWidget(self.open_vault_btn)
+        auto_row.addStretch(1)
+        cl_auto.addLayout(auto_row)
+        lay.addWidget(c_auto)
+        lay.addStretch(1)
+        return w
+
+    def _open_automation_dialog(self) -> None:
+        from .automation_dialog import AutomationRulesDialog
+
+        dlg = AutomationRulesDialog(self)
+        dlg.exec()
+        dlg.deleteLater()
+
+    def _open_password_vault_dialog(self) -> None:
+        from .automation_dialog import PasswordVaultDialog
+
+        dlg = PasswordVaultDialog(self)
+        dlg.exec()
+        dlg.deleteLater()
+
+    def _build_health(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(24, 20, 24, 24)
+        lay.setSpacing(14)
+
+        h = QLabel("清理与健康", w)
+        h.setProperty("role", "section")
+        lay.addWidget(h)
+
+        # Toolchain Capability Pills Card (Studio 7.0)
+        c_tc = StudioCard(w)
+        cl_tc = c_tc.body_layout()
+        cl_tc.addWidget(_make_card_title("本机工具", c_tc))
+        tc_host = QWidget(c_tc)
+        self._toolchain_flow = FlowLayout(tc_host, margin=0, spacing=8)
+        cl_tc.addWidget(tc_host)
+        lay.addWidget(c_tc)
+        self._refresh_toolchain_pills()
+
+        # Cleanup Card
+        c1 = StudioCard(w)
+        cl1 = c1.body_layout()
+        top1 = QHBoxLayout()
+        top1.addWidget(_make_card_title("空间清理", c1))
+        top1.addStretch(1)
+        self.scan_btn = QPushButton("扫描可清理文件", c1)
+        self.scan_btn.clicked.connect(self.scan_cleanup)
+        self.clean_btn = QPushButton("清理扫描结果", c1)
+        self.clean_btn.setProperty("tier", "primary")
+        self.clean_btn.setEnabled(False)
+        self.clean_btn.clicked.connect(self.apply_cleanup)
+        top1.addWidget(self.scan_btn)
+        top1.addWidget(self.clean_btn)
+        cl1.addLayout(top1)
+        self.clean_summary_lbl = QLabel("扫描临时缓存、旧日志与未完成 BT 文件，清理保留已完成作品和 Cookie。", c1)
+        self.clean_summary_lbl.setProperty("role", "muted")
+        self.clean_summary_lbl.setWordWrap(True)
+        cl1.addWidget(self.clean_summary_lbl)
+        lay.addWidget(c1)
+
+        # App Slimmer & Windows NTFS LZX Disk Optimizer Card (v0.84)
+        c_slim = StudioCard(w)
+        cl_slim = c_slim.body_layout()
+        slim_top = QHBoxLayout()
+        slim_top.addWidget(_make_card_title("磁盘瘦身", c_slim))
+        slim_top.addStretch(1)
+        self.slimmer_scan_btn = QPushButton("扫描占用", c_slim)
+        self.slimmer_scan_btn.setCursor(Qt.PointingHandCursor)
+        self.slimmer_scan_btn.clicked.connect(self._scan_storage_footprint)
+        self.slimmer_purge_btn = QPushButton("清理临时缓存", c_slim)
+        self.slimmer_purge_btn.setCursor(Qt.PointingHandCursor)
+        self.slimmer_purge_btn.clicked.connect(self._purge_ephemeral_caches)
+        self.slimmer_lzx_btn = QPushButton("LZX 压缩运行目录", c_slim)
+        self.slimmer_lzx_btn.setProperty("tier", "primary")
+        self.slimmer_lzx_btn.setCursor(Qt.PointingHandCursor)
+        self.slimmer_lzx_btn.clicked.connect(self._compress_install_lzx)
+        slim_top.addWidget(self.slimmer_scan_btn)
+        slim_top.addWidget(self.slimmer_purge_btn)
+        slim_top.addWidget(self.slimmer_lzx_btn)
+        cl_slim.addLayout(slim_top)
+        self.slimmer_summary_lbl = QLabel(
+            "查看占用与缓存明细并支持 LZX 无损压缩；清理保留下载文件、作品库、Cookie 与设置。",
+            c_slim,
+        )
+        self.slimmer_summary_lbl.setProperty("role", "muted")
+        self.slimmer_summary_lbl.setWordWrap(True)
+        cl_slim.addWidget(self.slimmer_summary_lbl)
+        lay.addWidget(c_slim)
+
+        # P3-3 Exact Duplicate Large-File Scanner Card (v0.61)
+        c_dup = StudioCard(w)
+        cl_dup = c_dup.body_layout()
+        dup_top = QHBoxLayout()
+        dup_top.addWidget(_make_card_title("目录去重", c_dup))
+        dup_top.addStretch(1)
+        self.dup_scan_btn = QPushButton("扫描重复大文件 (>1MB)", c_dup)
+        self.dup_scan_btn.clicked.connect(self._scan_duplicate_files)
+        self.dup_clean_btn = QPushButton("多余副本移入回收站", c_dup)
+        self.dup_clean_btn.setProperty("tier", "primary")
+        self.dup_clean_btn.setEnabled(False)
+        self.dup_clean_btn.clicked.connect(self._recycle_duplicate_files)
+        dup_top.addWidget(self.dup_scan_btn)
+        dup_top.addWidget(self.dup_clean_btn)
+        cl_dup.addLayout(dup_top)
+        self.dup_summary_lbl = QLabel("按内容比对下载目录重复文件，多余副本移入回收站。", c_dup)
+        self.dup_summary_lbl.setProperty("role", "muted")
+        self.dup_summary_lbl.setWordWrap(True)
+        cl_dup.addWidget(self.dup_summary_lbl)
+        self._dup_groups: tuple = ()
+        lay.addWidget(c_dup)
+
+        # Kernel Updates & Diagnostics Card
+        c2 = StudioCard(w)
+        cl2 = c2.body_layout()
+        top2 = QHBoxLayout()
+        top2.addWidget(_make_card_title("版本与诊断", c2))
+        top2.addStretch(1)
+        self.app_update_btn = QPushButton("检查应用更新", c2)
+        self.app_update_btn.setProperty("tier", "primary")
+        self.app_update_btn.setCursor(Qt.PointingHandCursor)
+        self.app_update_btn.setToolTip("从 GitHub 检查更新")
+        self.app_update_btn.clicked.connect(self._open_app_updater)
+        self.check_kernel_btn = QPushButton("检查内核更新", c2)
+        self.check_kernel_btn.clicked.connect(lambda: self._host.check_engine_updates())
+        self.update_dlg_btn = QPushButton("打开版本更新器…", c2)
+        self.update_dlg_btn.clicked.connect(self._open_updater)
+        self.diag_btn = QPushButton("生成脱敏诊断包", c2)
+        self.diag_btn.clicked.connect(self._build_diagnostics)
+        top2.addWidget(self.app_update_btn)
+        top2.addWidget(self.check_kernel_btn)
+        top2.addWidget(self.update_dlg_btn)
+        top2.addWidget(self.diag_btn)
+        cl2.addLayout(top2)
+        self.kernel_lbl = QLabel("正在读取核心组件版本…", c2)
+        self.kernel_lbl.setProperty("role", "muted")
+        cl2.addWidget(self.kernel_lbl)
+        lay.addWidget(c2)
+
+        # Health Probe Card
+        c3 = StudioCard(w)
+        cl3 = c3.body_layout()
+        top3 = QHBoxLayout()
+        top3.addWidget(_make_card_title("平台可用性", c3))
+        top3.addStretch(1)
+        self.probe_btn = QPushButton("立即探测常用平台", c3)
+        self.probe_btn.clicked.connect(self._run_health_probe)
+        top3.addWidget(self.probe_btn)
+        cl3.addLayout(top3)
+        probe_sub = QLabel("探测各平台连通状态；Instagram 需手动检测以避免限流。", c3)
+        probe_sub.setProperty("role", "muted")
+        probe_sub.setWordWrap(True)
+        cl3.addWidget(probe_sub)
+        self.health_grid = QGridLayout()
+        self.health_grid.setSpacing(8)
+        cl3.addLayout(self.health_grid)
+        lay.addWidget(c3)
+        # Config Capsule Backup & Restore Card (v1.0)
+        c4 = StudioCard(w)
+        cl4 = c4.body_layout()
+        top4 = QHBoxLayout()
+        top4.addWidget(_make_card_title("配置备份", c4))
+        top4.addStretch(1)
+        self.export_cfg_btn = QPushButton("导出配置包…", c4)
+        self.export_cfg_btn.clicked.connect(lambda: self.export_config_capsule())
+        self.import_cfg_btn = QPushButton("从配置包恢复…", c4)
+        self.import_cfg_btn.clicked.connect(lambda: self.import_config_capsule())
+        top4.addWidget(self.export_cfg_btn)
+        top4.addWidget(self.import_cfg_btn)
+        cl4.addLayout(top4)
+        cfg_sub = QLabel(
+            "导出或恢复设置、影院、直播、音乐收藏、网盘源、BT 源与订阅追更，不含明文 Cookie 与密钥。",
+            c4,
+        )
+        cfg_sub.setProperty("role", "muted")
+        cfg_sub.setWordWrap(True)
+        cl4.addWidget(cfg_sub)
+        lay.addWidget(c4)
+
+        lay.addStretch(1)
+        return w
+
+    # ------------------------------------------------------------------ wiring
+    def _browse_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择下载根目录", self.out_dir_edit.text().strip())
+        if d:
+            self.out_dir_edit.setText(d)
+
+    def _open_proxy_dialog(self) -> None:
+        from ..proxy_manager_dialog import ProxyManagerDialog
+        dlg = ProxyManagerDialog(self, manager=self._host.proxy_manager())
+        dlg.exec()
+        dlg.deleteLater()
+
+    def _open_app_updater(self) -> None:
+        win = self.window()
+        if win is not None and hasattr(win, "open_app_update_dialog"):
+            win.open_app_update_dialog()
+
+    def _open_updater(self) -> None:
+        from ..update_dialog import UpdateDialog
+        dlg = UpdateDialog(self)
+        dlg.exec()
+        dlg.deleteLater()
+        self.refresh_health_and_updates()
+
+    def set_bridge_info(self, port: int, token: str) -> None:
+        self._bridge_port = int(port or 0)
+        self._bridge_token = str(token or "")
+        if hasattr(self, "ext_status_lbl"):
+            self.ext_status_lbl.setText(
+                f"已监听 127.0.0.1:{self._bridge_port}" if self._bridge_port > 0 else "本地桥接未启动"
+            )
+
+    def set_lan_remote_state(self, running: bool, url: str = "", pin: str = "") -> None:
+        if hasattr(self, "lan_toggle_btn"):
+            self.lan_toggle_btn.blockSignals(True)
+            self.lan_toggle_btn.setChecked(bool(running))
+            self.lan_toggle_btn.setText("关闭手机遥控" if running else "开启手机遥控")
+            self.lan_toggle_btn.blockSignals(False)
+        if not running or not url:
+            self.lan_qr_lbl.hide()
+            self.lan_info_lbl.setText(
+                f"默认关闭并启用 6 位 PIN；同一 Wi-Fi 扫码后可搜索 {builtin_netdisk_source_count()} 个网盘源、提交口令与查看进度。"
+            )
+            return
+        self.lan_info_lbl.setText(f"手机遥控已开启\n局域网地址：{url}\n6 位访问 PIN：{pin}\n手机连接同一 Wi-Fi 后扫码")
+        try:
+            from ...core.resource_qr import make_qr_matrix
+
+            mat = make_qr_matrix(url)
+            n = len(mat)
+            quiet = 4
+            side = n + quiet * 2
+            img = QImage(side, side, QImage.Format_RGB32)
+            img.fill(QColor("#ffffff"))
+            black = QColor("#000000").rgb()
+            for y, row in enumerate(mat):
+                for x, on in enumerate(row):
+                    if on:
+                        img.setPixel(x + quiet, y + quiet, black)
+            pix = QPixmap.fromImage(img).scaled(112, 112, Qt.KeepAspectRatio, Qt.FastTransformation)
+            self.lan_qr_lbl.setPixmap(pix)
+            self.lan_qr_lbl.show()
+        except Exception:
+            self.lan_qr_lbl.hide()
+
+    def _scan_duplicate_files(self) -> None:
+        root = str(self._host.s.out_dir or "").strip()
+        if not root or not os.path.isdir(root):
+            self.dup_summary_lbl.setText("扫描失败：下载目录不存在，可在常规设置更改目录")
+            return
+        self.dup_scan_btn.setEnabled(False)
+        self.dup_clean_btn.setEnabled(False)
+        self.dup_summary_lbl.setText("正在比较文件内容…")
+
+        def _work(stop):
+            from ...core.dedup_scanner import scan_exact_duplicates
+
+            return scan_exact_duplicates(root, stop=stop)
+
+        w = FnWorker(_work)
+        w.done.connect(lambda res, err, wk=w: self._on_dup_scan_done(wk, res, err), Qt.QueuedConnection)
+        w.start()
+
+    def _on_dup_scan_done(self, worker: FnWorker, res, err) -> None:
+        release(worker)
+        try:
+            self.dup_scan_btn.setEnabled(True)
+            if err:
+                self.dup_summary_lbl.setText(f"扫描失败：{err}")
+                return
+            groups = tuple(res or ())
+            self._dup_groups = groups
+            if not groups:
+                self.dup_summary_lbl.setText("未找到内容相同的大文件（>1 MB）。")
+                self.dup_clean_btn.setEnabled(False)
+                return
+            dup_cnt = sum(len(g.redundant_files) for g in groups)
+            reclaim = sum(g.reclaimable_bytes for g in groups)
+            self.dup_summary_lbl.setText(
+                f"发现 {len(groups)} 组完全相同的大文件（共 {dup_cnt} 个多余副本，可释放 {fmt_bytes(reclaim)}，每组保留最新一份）"
+            )
+            self.dup_clean_btn.setEnabled(True)
+        except RuntimeError:
+            pass
+
+    def _recycle_duplicate_files(self) -> None:
+        if not self._dup_groups:
+            return
+        from ...core.dedup_scanner import recycle_redundant_duplicates
+
+        removed, reclaimed = recycle_redundant_duplicates(self._dup_groups)
+        self._dup_groups = ()
+        self.dup_clean_btn.setEnabled(False)
+        self.dup_summary_lbl.setText(f"已移入回收站 {removed} 个重复副本，释放 {fmt_bytes(reclaimed)}")
+        self._host.toast_requested.emit(f"已释放 {fmt_bytes(reclaimed)} 重复大文件空间（已入回收站可找回）")
+
+    def _export_browser_extension(self) -> None:
+        from ...core.browser_bridge import DEFAULT_BRIDGE_PORT, export_companion_extension, load_or_create_bridge_token
+
+        dest = QFileDialog.getExistingDirectory(self, "选择导出 Chrome / Edge 伴侣扩展目录")
+        if not dest:
+            return
+        port = int(getattr(self, "_bridge_port", 0) or DEFAULT_BRIDGE_PORT)
+        token = str(getattr(self, "_bridge_token", "") or load_or_create_bridge_token(app_dir()))
+        try:
+            out_dir = export_companion_extension(Path(dest) / "COZONE-Companion-Extension", port=port, token=token)
+            self._host.toast_requested.emit(f"已导出扩展到：{out_dir}")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(out_dir)))
+        except Exception as exc:
+            studio_alert(self, "导出扩展失败", str(exc), level="error")
+
+    def _ping_browser_bridge(self) -> None:
+        port = int(getattr(self, "_bridge_port", 0) or 0)
+        if port <= 0:
+            self._host.toast_requested.emit("本地桥接服务未启动")
+            return
+        try:
+            import requests as _req
+
+            with _req.Session() as sess:
+                sess.trust_env = False
+                r = sess.get(f"http://127.0.0.1:{port}/api/v1/ping", timeout=2.0)
+                data = r.json()
+            if data.get("ok"):
+                self._host.toast_requested.emit(f"本地桥接正常：v{data.get('version')} (127.0.0.1:{port})")
+            else:
+                self._host.toast_requested.emit("本地桥接响应异常")
+        except Exception as exc:
+            self._host.toast_requested.emit(f"本地桥接不可达：{exc}")
+
+    _BACKUP_SECTION_LABELS: dict[str, str] = {
+        "settings.json": "常规设置",
+        "cinema_state.json": "影院记录",
+        "cinema_sources.json": "影院源",
+        "live-prefs.json": "直播偏好",
+        "live-custom-sources.json": "直播源",
+        "vhub_modules.json": "视频模块",
+        "vhub_sources.json": "自定义视频源",
+        "music_library_state.json": "音乐收藏与歌单",
+        "music_playlist_favorites.json": "收藏歌单",
+        "music_last_session.json": "音乐队列",
+        "keyword_watches.json": "关键词追更",
+        "subscriptions.json": "订阅",
+        "netdisk_sources.json": "网盘源",
+        "resource_sources.json": "磁力源",
+        "aggregation_sources.json": "聚合源",
+        "automation_rules.json": "后处理规则",
+        "library_playback.json": "播放进度",
+    }
+
+    @classmethod
+    def _format_capsule_sections(cls, counts: dict[str, int]) -> str:
+        parts: list[str] = []
+        for key, cnt in counts.items():
+            label = cls._BACKUP_SECTION_LABELS.get(key, key)
+            parts.append(f"{label} {cnt}" if cnt > 0 else label)
+        if len(parts) > 5:
+            return "、".join(parts[:5]) + f" 等 {len(parts)} 项"
+        return "、".join(parts)
+
+    def export_config_capsule(self, target_path: Path | str | None = None) -> Path | None:
+        from ...core.config_backup import export_migration_capsule, inspect_backup_capsule
+
+        if target_path is None:
+            fn, _ = QFileDialog.getSaveFileName(
+                self,
+                "导出脱敏配置备份包",
+                "cozone_config_capsule.zip",
+                "配置备份胶囊 (*.zip);;JSON 备份 (*.json)",
+            )
+            if not fn:
+                return None
+            dest = Path(fn)
+            if not dest.suffix:
+                dest = dest.with_suffix(".zip")
+        else:
+            dest = Path(target_path)
+
+        try:
+            root = app_dir()
+            if not (root / "settings.json").is_file() and getattr(self._host, "s", None) is not None:
+                save_fn = getattr(self._host.s, "save", None)
+                if callable(save_fn):
+                    try:
+                        save_fn()
+                    except Exception:
+                        pass
+            export_migration_capsule(dest, base_dir=root, include_sensitive=False)
+            info = inspect_backup_capsule(dest)
+            sec_map = info.get("sections") or {}
+            summary = self._format_capsule_sections(sec_map)
+            detail = f"：{summary}" if summary else ""
+            self._host.toast_requested.emit(f"已导出脱敏配置包（共 {len(sec_map)} 项{detail}）")
+            return dest
+        except Exception as exc:
+            self._host.toast_requested.emit(f"导出失败：{exc}")
+            studio_alert(self, "导出失败", str(exc), level="error")
+            return None
+
+    def import_config_capsule(self, source_path: Path | str | None = None) -> dict[str, int]:
+        from dataclasses import fields as _dc_fields
+        from ...core.config_backup import _read_json, import_migration_capsule, inspect_backup_capsule
+        from ...core.settings import Settings
+        from ...core.subscriptions import SubscriptionStore
+
+        if source_path is None:
+            fn, _ = QFileDialog.getOpenFileName(
+                self,
+                "选择配置备份包恢复",
+                "",
+                "配置备份 (*.zip *.json);;配置备份胶囊 (*.zip);;JSON 备份 (*.json)",
+            )
+            if not fn:
+                return {}
+            src = Path(fn)
+        else:
+            src = Path(source_path)
+
+        try:
+            inspect_backup_capsule(src)
+            root = app_dir()
+            restored = import_migration_capsule(src, base_dir=root)
+
+            if "settings.json" in restored and getattr(self._host, "s", None) is not None:
+                prev_out_dir = str(getattr(self._host.s, "out_dir", "") or "")
+                disk_cfg = _read_json(root / "settings.json")
+                reloaded = Settings.load()
+                for f in _dc_fields(Settings):
+                    if hasattr(self._host.s, f.name) and hasattr(reloaded, f.name):
+                        setattr(self._host.s, f.name, getattr(reloaded, f.name))
+                if prev_out_dir and not (isinstance(disk_cfg, dict) and disk_cfg.get("out_dir")):
+                    self._host.s.out_dir = prev_out_dir
+                self._load_from_settings()
+                s = self._host.s
+                mfeel = "reduced" if s.motion_mode == "reduced" else ("snappy" if s.motion_mode == "snappy" else "fluid")
+                studio_theme.apply(
+                    s.theme,
+                    accent=s.ui_accent,
+                    density=s.ui_density,
+                    scale=s.ui_scale,
+                    reduced_motion=(s.motion_mode == "reduced"),
+                    motion_feel=mfeel,
+                )
+
+            if "subscriptions.json" in restored and hasattr(self._host, "subs"):
+                try:
+                    self._host.subs = SubscriptionStore.load()
+                    if hasattr(self._host, "subscriptions_changed"):
+                        self._host.subscriptions_changed.emit()
+                except Exception:
+                    pass
+            elif "keyword_watches.json" in restored and hasattr(self._host, "subscriptions_changed"):
+                try:
+                    self._host.subscriptions_changed.emit()
+                except Exception:
+                    pass
+
+            if hasattr(self._host, "refresh_queued_specs"):
+                try:
+                    self._host.refresh_queued_specs()
+                except Exception:
+                    pass
+            self.settings_saved.emit()
+
+            summary = self._format_capsule_sections(restored)
+            self._host.toast_requested.emit(f"已恢复 {len(restored)} 项配置（{summary}），设置与主题已生效")
+            return restored
+        except Exception as exc:
+            self._host.toast_requested.emit(f"恢复失败：{exc}")
+            studio_alert(self, "恢复失败", str(exc), level="error")
+            return {}
+
+    def _export_config_backup(self) -> None:
+        self.export_config_capsule()
+
+    def _import_config_backup(self) -> None:
+        self.import_config_capsule()
+
+    def _load_from_settings(self) -> None:
+        self._loading_settings = True
+        try:
+            s = self._host.s
+            self.out_dir_edit.setText(str(s.out_dir or ""))
+            raw_theme = str(s.theme or "system").strip().lower()
+            norm_theme = {"obsidian": "dark", "alabaster": "light"}.get(raw_theme, raw_theme)
+            ti = self.theme_combo.findData(norm_theme)
+            if ti >= 0:
+                self.theme_combo.setCurrentIndex(ti)
+            acc_val = str(getattr(s, "ui_accent", "cobalt") or "cobalt")
+            ai = self.accent_combo.findData(acc_val)
+            if ai >= 0:
+                self.accent_combo.setCurrentIndex(ai)
+            self._sync_visual_swatches(norm_theme, acc_val)
+            di = self.density_combo.findData(str(getattr(s, "ui_density", "comfortable") or "comfortable"))
+            if di >= 0:
+                self.density_combo.setCurrentIndex(di)
+            si = self.scale_combo.findData(int(getattr(s, "ui_scale", 100) or 100))
+            if si >= 0:
+                self.scale_combo.setCurrentIndex(si)
+            raw_mm = str(getattr(s, "motion_mode", "system") or "system").strip().lower()
+            norm_mm = "system" if raw_mm == "full" else raw_mm
+            mi = self.motion_combo.findData(norm_mm)
+            if mi >= 0:
+                self.motion_combo.setCurrentIndex(mi)
+            if hasattr(self, "motion_feel_seg"):
+                mfeel = "reduced" if norm_mm == "reduced" else ("snappy" if norm_mm == "snappy" else "fluid")
+                self.motion_feel_seg.set_current(mfeel, emit=False)
+            self.min_free_spin.setValue(float(getattr(s, "min_free_gb", 2.0) or 0.0))
+            self.sub_hours_spin.setValue(int(getattr(s, "sub_auto_hours", 0) or 0))
+            self.archive_days_spin.setValue(int(getattr(s, "archive_days", 30) or 0))
+            self.stop_existing_spin.setValue(int(getattr(s, "stop_on_existing", 10) or 10))
+            self.default_max_spin.setValue(int(getattr(s, "default_max_items", 0) or 0))
+            self.cb_restore.setChecked(bool(s.restore_tasks))
+            self.cb_close_tray.setChecked(bool(getattr(s, "minimize_to_tray", False)))
+            self.cb_autostart.setChecked(not external_test_active() and bool(getattr(s, "autostart", False)))
+            self.cb_check_updates.setChecked(bool(s.check_updates))
+            self.cb_def_captions.setChecked(bool(getattr(s, "captions", False)))
+            self.cb_def_audios.setChecked(bool(getattr(s, "audios", True)))
+            self.cb_def_documents.setChecked(bool(getattr(s, "documents", True)))
+
+            self.proxy_edit.setText(str(s.proxy or ""))
+            self.cb_sys_proxy.setChecked(bool(getattr(s, "use_system_proxy", True)))
+            self.global_speed_spin.setValue(int(getattr(s, "global_download_kb", 0) or 0))
+            self.speed_spin.setValue(int(getattr(s, "speed_limit_kb", 0) or 0))
+            self.max_tasks_spin.setValue(int(s.max_tasks or 4))
+            self.workers_spin.setValue(int(getattr(s, "file_workers", 4) or 4))
+            self.chunks_spin.setValue(int(getattr(s, "chunks_per_file", 4) or 4))
+            self.cb_window.setChecked(bool(getattr(s, "window_enabled", False)))
+            self.win_start_edit.setText(str(getattr(s, "window_start", "02:00") or "02:00"))
+            self.win_end_edit.setText(str(getattr(s, "window_end", "07:00") or "07:00"))
+            custom_map = dict(getattr(s, "proxy_custom", {}) or {})
+            for p, cb in self._proxy_combos.items():
+                pol = (s.proxy_policy or {}).get(p, "global")
+                idx = cb.findData(pol)
+                if idx >= 0:
+                    cb.setCurrentIndex(idx)
+                ce = self._proxy_custom_edits.get(p)
+                if ce is not None:
+                    ce.setText(str(custom_map.get(p, "") or ""))
+                    ce.setVisible(pol == "custom")
+
+            qcap = dict(getattr(s, "quality_cap", {}) or {})
+            qvals = [int(v or 0) for v in qcap.values()] if qcap else [0]
+            cur_q = qvals[0] if len(set(qvals)) == 1 else int(s.max_height_for("youtube") or 0)
+            qi = self.quality_combo.findData(cur_q)
+            if qi >= 0:
+                self.quality_combo.setCurrentIndex(qi)
+            self.max_mb_spin.setValue(int(getattr(s, "max_file_mb", 0) or 0))
+            yi = self.yt_codec_combo.findData(str(getattr(s, "yt_codec", "compat")))
+            if yi >= 0:
+                self.yt_codec_combo.setCurrentIndex(yi)
+            ypi = self.yt_pace_combo.findData(str(getattr(s, "yt_pace", "safe")))
+            if ypi >= 0:
+                self.yt_pace_combo.setCurrentIndex(ypi)
+            ig_mode = (getattr(s, "ig_pacing", {}) or {}).get("mode", "on")
+            igi = self.ig_pacing_combo.findData(ig_mode)
+            if igi >= 0:
+                self.ig_pacing_combo.setCurrentIndex(igi)
+
+            self.cb_bt_enabled.setChecked(bool(bt_enabled()))
+            self.bt_dir_edit.setText(str(getattr(s, "bt_dir", "") or ""))
+            self.bt_down_spin.setValue(int(getattr(s, "bt_down_kb", 0) or 0))
+            self.bt_up_spin.setValue(int(getattr(s, "bt_up_kb", 0) or 0))
+            bi = self.bt_enc_combo.findData(str(getattr(s, "bt_encryption", "enabled")))
+            if bi >= 0:
+                self.bt_enc_combo.setCurrentIndex(bi)
+            self.cb_bt_dht.setChecked(bool(getattr(s, "bt_dht", True)))
+            self.cb_bt_pex.setChecked(bool(getattr(s, "bt_pex", True)))
+            self.cb_bt_lsd.setChecked(bool(getattr(s, "bt_lsd", True)))
+            self.cb_bt_upnp.setChecked(bool(getattr(s, "bt_upnp", False)))
+        finally:
+            self._loading_settings = False
+            self._clear_dirty()
+
+    def save_settings(self) -> None:
+        s = self._host.s
+        old_dir = str(s.out_dir or "")
+        old_autostart = bool(getattr(s, "autostart", False))
+        new_dir = self.out_dir_edit.text().strip()
+        if new_dir:
+            s.out_dir = new_dir
+        s.theme = str(self.theme_combo.currentData() or "system")
+        s.ui_accent = str(self.accent_combo.currentData() or "cobalt")
+        s.ui_density = str(self.density_combo.currentData() or "comfortable")
+        s.ui_scale = int(self.scale_combo.currentData() or 100)
+        s.motion_mode = str(self.motion_combo.currentData() or "system")
+        s.min_free_gb = float(self.min_free_spin.value())
+        s.sub_auto_hours = int(self.sub_hours_spin.value())
+        s.archive_days = int(self.archive_days_spin.value())
+        s.stop_on_existing = int(self.stop_existing_spin.value())
+        s.default_max_items = int(self.default_max_spin.value())
+        s.restore_tasks = bool(self.cb_restore.isChecked())
+        s.minimize_to_tray = bool(self.cb_close_tray.isChecked())
+        s.autostart = bool(self.cb_autostart.isChecked())
+        s.check_updates = bool(self.cb_check_updates.isChecked())
+        s.captions = bool(self.cb_def_captions.isChecked())
+        s.audios = bool(self.cb_def_audios.isChecked())
+        s.documents = bool(self.cb_def_documents.isChecked())
+
+        s.proxy = self.proxy_edit.text().strip()
+        s.use_system_proxy = bool(self.cb_sys_proxy.isChecked())
+        s.global_download_kb = int(self.global_speed_spin.value())
+        s.speed_limit_kb = int(self.speed_spin.value())
+        s.max_tasks = int(self.max_tasks_spin.value())
+        s.file_workers = int(self.workers_spin.value())
+        s.chunks_per_file = int(self.chunks_spin.value())
+        s.window_enabled = bool(self.cb_window.isChecked())
+        if self.win_start_edit.text().strip():
+            s.window_start = self.win_start_edit.text().strip()
+        if self.win_end_edit.text().strip():
+            s.window_end = self.win_end_edit.text().strip()
+
+        pol = dict(s.proxy_policy or {})
+        custom_map = dict(getattr(s, "proxy_custom", {}) or {})
+        for p, cb in self._proxy_combos.items():
+            pol[p] = str(cb.currentData() or "global")
+            ce = self._proxy_custom_edits.get(p)
+            if ce is not None:
+                custom_map[p] = ce.text().strip()
+        s.proxy_policy = pol
+        s.proxy_custom = custom_map
+
+        qv = int(self.quality_combo.currentData() or 0)
+        qcap = dict(getattr(s, "quality_cap", {}) or {})
+        for k in PLATFORMS:
+            qcap[k] = qv
+        s.quality_cap = qcap
+        s.max_file_mb = int(self.max_mb_spin.value())
+        s.yt_codec = str(self.yt_codec_combo.currentData() or "compat")
+        s.yt_pace = str(self.yt_pace_combo.currentData() or "safe")
+        pacing = dict(getattr(s, "ig_pacing", {}) or {})
+        pacing["mode"] = str(self.ig_pacing_combo.currentData() or "on")
+        s.ig_pacing = pacing
+
+        s.bt_enabled = bool(self.cb_bt_enabled.isChecked())
+        s.bt_dir = self.bt_dir_edit.text().strip()
+        s.bt_down_kb = int(self.bt_down_spin.value())
+        s.bt_up_kb = int(self.bt_up_spin.value())
+        s.bt_encryption = str(self.bt_enc_combo.currentData() or "enabled")
+        s.bt_dht = bool(self.cb_bt_dht.isChecked())
+        s.bt_pex = bool(self.cb_bt_pex.isChecked())
+        s.bt_lsd = bool(self.cb_bt_lsd.isChecked())
+        s.bt_upnp = bool(self.cb_bt_upnp.isChecked())
+
+        saved_ok = s.save()
+        if saved_ok is not False and (s.autostart or s.autostart != old_autostart):
+            if not autostart.set_enabled(s.autostart):
+                self._host.toast_requested.emit("开机自启注册表项写入失败，开机自启未生效")
+        mfeel = "reduced" if s.motion_mode == "reduced" else ("snappy" if s.motion_mode == "snappy" else "fluid")
+        studio_theme.apply(
+            s.theme,
+            accent=s.ui_accent,
+            density=s.ui_density,
+            scale=s.ui_scale,
+            reduced_motion=(s.motion_mode == "reduced"),
+            motion_feel=mfeel,
+        )
+        self._clear_dirty()
+        self._host.refresh_queued_specs()
+
+        if new_dir and old_dir and os.path.normcase(os.path.abspath(old_dir)) != os.path.normcase(os.path.abspath(new_dir)):
+            lib = self._host.library
+            if lib is not None:
+                try:
+                    plan = relocate.plan_root_move(lib, old_dir, new_dir)
+                    if plan.moves and studio_confirm(
+                        self,
+                        "迁移作品库路径",
+                        relocate.describe_root_move(plan),
+                        ok_text="迁移",
+                        cancel_text="暂不迁移",
+                        default_ok=True,
+                    ):
+                        relocate.apply_root_move(lib, plan)
+                except Exception:
+                    pass
+        if saved_ok is False:
+            self._host.toast_requested.emit("设置只在本次运行生效，保存失败，请检查配置目录的写入权限")
+        else:
+            self._host.toast_requested.emit("设置已保存")
+        self.settings_saved.emit()
+
+    def scan_cleanup(self) -> None:
+        self.scan_btn.setEnabled(False)
+        self.clean_summary_lbl.setText("正在扫描可清理文件…")
+        out_dir = str(self._host.s.out_dir or "")
+        app_root = str(app_dir())
+        bt_dirs = list(self._host.s.bt_skip_dirs()) if hasattr(self._host.s, "bt_skip_dirs") else []
+
+        def work(_stop):
+            return C.scan(out_dir, app_root, bt_dirs=bt_dirs)
+
+        w = FnWorker(work)
+        w.done.connect(self._on_cleanup_scanned, Qt.QueuedConnection)
+        w.start()
+        release(w)
+
+    def _on_cleanup_scanned(self, plan, err) -> None:
+        self.scan_btn.setEnabled(True)
+        if err or plan is None:
+            self.clean_summary_lbl.setText(f"扫描失败：{err}")
+            return
+        self._cleanup_plan = plan
+        total = plan.total_bytes
+        parts = [f"{c.label}：{fmt_bytes(c.bytes)}" for c in plan.categories if c.bytes > 0]
+        self.clean_summary_lbl.setText(
+            f"可清理 {fmt_bytes(total)}（" + ("；".join(parts) if parts else "无可清理项") + "）"
+        )
+        self.clean_btn.setEnabled(total > 0)
+
+    def apply_cleanup(self) -> None:
+        if self._cleanup_plan is None:
+            return
+        keys = [c.key for c in self._cleanup_plan.categories if c.bytes > 0]
+        res = C.apply(self._cleanup_plan, keys)
+        self._cleanup_plan = None
+        self.clean_btn.setEnabled(False)
+        self.clean_summary_lbl.setText(f"清理完成，已释放 {fmt_bytes(getattr(res, 'freed_bytes', 0))}")
+        self._host.toast_requested.emit("清理完成")
+
+    def _scan_storage_footprint(self) -> None:
+        self.slimmer_scan_btn.setEnabled(False)
+        self.slimmer_summary_lbl.setText("正在扫描运行目录与缓存…")
+
+        def _work(_stop):
+            from ...core.app_slimmer import scan_storage_footprint
+
+            return scan_storage_footprint()
+
+        w = FnWorker(_work)
+        w.done.connect(lambda rep, err, wk=w: self._on_slimmer_scan_done(wk, rep, err), Qt.QueuedConnection)
+        w.start()
+
+    def _on_slimmer_scan_done(self, worker: FnWorker, report, err) -> None:
+        release(worker)
+        try:
+            self.slimmer_scan_btn.setEnabled(True)
+            if err or report is None:
+                self.slimmer_summary_lbl.setText(f"扫描占用失败：{err}")
+                return
+            self._last_storage_report = report
+            ephemeral = report.ephemeral_total_bytes
+            saved = report.install_saved_bytes
+            self.slimmer_summary_lbl.setText(
+                f"运行目录：逻辑 {fmt_bytes(report.install_logical_bytes)} / 实占磁盘 {fmt_bytes(report.install_disk_bytes)}"
+                f"（已压缩节省 {fmt_bytes(saved)}）｜"
+                f"可清理缓存 {fmt_bytes(ephemeral)}"
+                f"（海报 {fmt_bytes(report.poster_cache_bytes)} · EPG {fmt_bytes(report.epg_cache_bytes)} · "
+                f"临时 {fmt_bytes(report.media_temp_bytes)} · 更新暂存 {fmt_bytes(report.update_staging_bytes)}）"
+                f"｜WebEngine 缓存 {fmt_bytes(report.webengine_cache_bytes)}"
+            )
+        except RuntimeError:
+            pass
+
+    def _purge_ephemeral_caches(self) -> None:
+        self.slimmer_purge_btn.setEnabled(False)
+        self.slimmer_summary_lbl.setText("正在清理海报、EPG、媒体和更新缓存…")
+
+        def _work(_stop):
+            from ...core.app_slimmer import purge_ephemeral_caches
+
+            return purge_ephemeral_caches()
+
+        w = FnWorker(_work)
+        w.done.connect(lambda res, err, wk=w: self._on_slimmer_purge_done(wk, res, err), Qt.QueuedConnection)
+        w.start()
+
+    def _on_slimmer_purge_done(self, worker: FnWorker, res, err) -> None:
+        release(worker)
+        try:
+            self.slimmer_purge_btn.setEnabled(True)
+            if err or not isinstance(res, dict):
+                self.slimmer_summary_lbl.setText(f"清理冗余缓存失败：{err}")
+                return
+            freed = int(res.get("freed_bytes") or 0)
+            removed = int(res.get("removed_files") or 0)
+            self.slimmer_summary_lbl.setText(f"已清理 {removed} 个临时缓存文件，释放 {fmt_bytes(freed)} 空间。")
+            self._host.toast_requested.emit(f"已释放 {fmt_bytes(freed)} 冗余缓存")
+        except RuntimeError:
+            pass
+
+    def _compress_install_lzx(self) -> None:
+        self.slimmer_lzx_btn.setEnabled(False)
+        self.slimmer_summary_lbl.setText("正在用 NTFS LZX 无损压缩运行目录…")
+
+        def _work(_stop):
+            from ...core.app_slimmer import _resolve_install_dir, compress_install_dir_lzx
+
+            target = (
+                Path(self._last_storage_report.install_dir)
+                if self._last_storage_report is not None and self._last_storage_report.install_dir
+                else _resolve_install_dir()
+            )
+            return compress_install_dir_lzx(target)
+
+        w = FnWorker(_work)
+        w.done.connect(lambda res, err, wk=w: self._on_slimmer_lzx_done(wk, res, err), Qt.QueuedConnection)
+        w.start()
+
+    def _on_slimmer_lzx_done(self, worker: FnWorker, res, err) -> None:
+        release(worker)
+        try:
+            self.slimmer_lzx_btn.setEnabled(True)
+            if err or not isinstance(res, dict):
+                self.slimmer_summary_lbl.setText(f"LZX 压缩失败：{err}")
+                return
+            if not res.get("ok"):
+                self.slimmer_summary_lbl.setText(f"LZX 压缩未完成：{res.get('note') or '未知错误'}")
+                return
+            before_mb = float(res.get("before_disk_mb") or 0.0)
+            after_mb = float(res.get("after_disk_mb") or 0.0)
+            saved_mb = float(res.get("saved_mb") or 0.0)
+            self.slimmer_summary_lbl.setText(
+                f"LZX 无损压缩完成：{before_mb:.1f} MB → {after_mb:.1f} MB，本次节省 {saved_mb:.1f} MB"
+            )
+            self._host.toast_requested.emit(f"LZX 无损压缩完成，节省 {saved_mb:.1f} MB")
+        except RuntimeError:
+            pass
+
+    def _refresh_toolchain_pills(self) -> None:
+        if not hasattr(self, "_toolchain_flow"):
+            return
+        while self._toolchain_flow.count():
+            it = self._toolchain_flow.takeAt(0)
+            tw = it.widget()
+            if tw is not None:
+                tw.hide()
+                tw.setParent(None)
+                tw.deleteLater()
+        vers = updater.recorded_versions()
+        has_webengine = importlib.util.find_spec("PySide6.QtWebEngineWidgets") is not None
+        has_ffmpeg = bool(shutil.which("ffmpeg") or D._ffmpeg_present())
+        has_aria2 = bool(shutil.which("aria2c"))
+        # recorded_versions uses Python package keys and includes bundled kernels.
+        # Their CLI entry points need not be on PATH in the portable application.
+        has_yt = bool(isinstance(vers, dict) and vers.get("yt_dlp", ("?",))[0] not in ("", "?"))
+        has_gd = bool(isinstance(vers, dict) and vers.get("gallery_dl", ("?",))[0] not in ("", "?"))
+        has_bridge = int(getattr(self, "_bridge_port", 0) or 0) > 0
+        checks = (
+            ("yt-dlp", "ok" if has_yt else "warn", "就绪" if has_yt else "未检出"),
+            ("gallery-dl", "ok" if has_gd else "warn", "就绪" if has_gd else "未检出"),
+            ("ffmpeg", "ok" if has_ffmpeg else "warn", "就绪" if has_ffmpeg else "缺失(影响混流)"),
+            ("aria2c", "ok" if has_aria2 else "muted", "就绪" if has_aria2 else "可选"),
+            ("BT 内核", "ok" if bt_enabled() else "muted", "已启用" if bt_enabled() else "已关闭"),
+            ("WebEngine", "ok" if has_webengine else "warn", "可用" if has_webengine else "精简版"),
+            ("浏览器伴侣", "ok" if has_bridge else "muted", f":{self._bridge_port}" if has_bridge else "未启动"),
+        )
+        parent_w = self._toolchain_flow.parentWidget()
+        for name, role, st_txt in checks:
+            badge = StatusBadge(f"{name} · {st_txt}", role, parent_w)
+            self._toolchain_flow.addWidget(badge)
+            badge.show()
+
+    def refresh_health_and_updates(self) -> None:
+        vers = updater.recorded_versions()
+        v_parts = [f"{k}: {v[0]} ({v[1]})" for k, v in vers.items()] if isinstance(vers, dict) else []
+        bt_txt = "libtorrent 已就绪" if bt_enabled() else "内置 BT 未启用"
+        self.kernel_lbl.setText(" · ".join(v_parts + [bt_txt]))
+        self._refresh_toolchain_pills()
+
+        while self.health_grid.count():
+            it = self.health_grid.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        latest = self._host.health.latest()
+        for idx, p in enumerate(PLATFORMS):
+            lbl = PLATFORM_LABELS.get(Platform(p), p) if p in Platform._value2member_map_ else p
+            pr = latest.get(p)
+            row = _HealthCell()
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(10, 6, 10, 6)
+            rl.addWidget(QLabel(lbl, row))
+            rl.addStretch(1)
+            if pr is None:
+                rl.addWidget(StatusBadge("未探测", "muted", row))
+            elif pr.ok:
+                rl.addWidget(StatusBadge("可用", "ok", row))
+            else:
+                rl.addWidget(StatusBadge("异常", "err", row))
+            self.health_grid.addWidget(row, idx // 3, idx % 3)
+            row.show()
+
+    def _run_health_probe(self) -> None:
+        if self._host.start_health_probe():
+            self._host.toast_requested.emit("正在检查平台可用性…")
+            if self._host._health_thread is not None:
+                self._host._health_thread.finished.connect(self.refresh_health_and_updates, Qt.QueuedConnection)
+
+    def _build_diagnostics(self) -> None:
+        if not self.diag_btn.isEnabled():
+            return                                   # a bundle is being written already
+        summary = None
+        try:
+            summary = self._host.sched.snapshot() if hasattr(self._host.sched, "snapshot") else None
+        except Exception:  # noqa: BLE001 - the bundle is still worth building without the snapshot
+            summary = None
+        lib = self._host.library
+        self.diag_btn.setEnabled(False)
+        self.diag_btn.setText("正在生成诊断包…")
+
+        def _work(_stop):
+            return D.build_bundle(lib=lib, sched_summary=summary)
+
+        w = FnWorker(_work)                          # off the GUI thread: a slow disk or a huge log must not freeze it
+        w.done.connect(self._on_diagnostics_built, Qt.QueuedConnection)
+        w.start()
+        release(w)
+
+    def _on_diagnostics_built(self, p, err) -> None:
+        try:
+            self.diag_btn.setEnabled(True)
+            self.diag_btn.setText("生成脱敏诊断包")
+            if err or p is None:
+                self._host.toast_requested.emit(f"生成诊断包失败：{err}")
+                return
+            path = Path(str(p))
+            self._host.toast_requested.emit(f"已生成脱敏诊断包：{path.name}")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+        except RuntimeError:                         # the page was closed while the worker ran
+            pass

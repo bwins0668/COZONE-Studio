@@ -1,0 +1,87 @@
+{
+  "status": "real_failures_preserved_before_product_fixes",
+  "rounds": [
+    {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-matcher-and-disabled-red-01",
+      "head": "6d3e32345fd6fe73fcb649ef90022758b8de33dc",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v024_matcher_faults.py",
+          "tests/test_v024_disabled_task.py",
+          "tests/test_v024_matcher_audit.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-matcher-and-disabled-red-01\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300.0,
+        "pid": 66148,
+        "exit_code": 1,
+        "seconds": 3.7030000000086147,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "summary": "16 failed, 2 passed in 3.09s",
+      "source_files": 677,
+      "raw_sha256": {
+        "pytest.log": "0b14f21a944523084cc3dc97c981b7562f1573b7d9614c03031cdcf23d768368",
+        "result.json": "6874b7dfb007890ebad21b5f01d269011fe24fe3f80f370ea1bdb88999136c91",
+        "source-after.json": "82e040803021d2baa92635a2d0a872fa28362a1a5870058ece57e1bf0dbb612c",
+        "source-before.json": "36a05d51bc5ba605ff83ff49813379eee70f90c011fe8428fb3feead6d5b5979",
+        "workers/master-52664.jsonl": "bea11bdb06594720359ddda64b9c79cdf4b248f8f4d4f5740f2fb98b1ae8c4f2",
+        "workers/master-52664.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "directory": "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-matcher-audit-red-02",
+      "head": "ee5abfb044dc2f2ada213fda8a2a8cbd5454b5eb",
+      "result": {
+        "command": [
+          "C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe",
+          "-B",
+          "-X",
+          "utf8",
+          "-m",
+          "pytest",
+          "tests/test_v024_matcher_audit.py",
+          "-q",
+          "-n0",
+          "-p",
+          "no:cacheprovider",
+          "--capture=sys",
+          "--og-evidence-dir=C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v024-matcher-audit-red-02\\workers",
+          "--og-case-timeout=180"
+        ],
+        "deadline": 300.0,
+        "pid": 30956,
+        "exit_code": 1,
+        "seconds": 1.875,
+        "changed_files": [],
+        "dependencies_unchanged": true,
+        "head_unchanged": true
+      },
+      "summary": "3 failed in 1.36s",
+      "source_files": 677,
+      "raw_sha256": {
+        "pytest.log": "49d43a171b17d12dc997252be8057de86a3ecd0e68900fe73b01a83678f68f9e",
+        "result.json": "76e81bb0606db51d35cf6c7f34d943e61195d945e04a3089efbba91649d0c81c",
+        "source-after.json": "64ec5838419e4805598cf7794e13f178e33efda6648edccd56bb9cc5d8949c09",
+        "source-before.json": "3b376e7ed29a81cb8248e7780df50b748eab1a279f87096018c7ede5a5cf2c43",
+        "workers/master-56664.jsonl": "021808bcd415890c14744fb507f36d39bc6f9449317a7b66e46378197e67be62",
+        "workers/master-56664.trace.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  ],
+  "harness_correction": "Only two event-key name->path reads corrected to real Emitter schema; all assertions retained",
+  "limits": "First run contains one fixture KeyError. Second run confirms all three audit cases fail at actual product behavior."
+}

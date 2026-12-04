@@ -1,0 +1,116 @@
+{
+ "_meta": {
+  "source": "desktop page /user/profile/6537bf67000000000400a948 (illustrator account, anonymous)",
+  "recorded": "2026-11-02",
+  "note": "anonymous visitors get every card with an empty id / noteId (masked); 4 of 31 cards kept; cursor dropped"
+ },
+ "data": {
+  "user": {
+   "loggedIn": false,
+   "userPageData": {
+    "result": {
+     "code": 0,
+     "message": "success",
+     "success": true
+    },
+    "posted": 302,
+    "basicInfo": {
+     "nickname": "呆猫八条",
+     "redId": "9861276720"
+    }
+   },
+   "notes": [
+    [
+     {
+      "id": "",
+      "xsecToken": "ABfixtureUserToken=",
+      "index": 0,
+      "noteCard": {
+       "noteId": "",
+       "type": "normal",
+       "displayTitle": "关于自我介绍 ",
+       "time": 1740569835000,
+       "xsecToken": "ABfixtureUserToken=",
+       "interactInfo": {
+        "sticky": true
+       },
+       "user": {
+        "userId": "6537bf67000000000400a948",
+        "nickname": "呆猫八条"
+       }
+      }
+     },
+     {
+      "id": "",
+      "xsecToken": "ABfixtureUserToken=",
+      "index": 1,
+      "noteCard": {
+       "noteId": "",
+       "type": "normal",
+       "displayTitle": "咪秋日常🍂 ",
+       "time": 1793529236000,
+       "xsecToken": "ABfixtureUserToken=",
+       "interactInfo": {
+        "sticky": false
+       },
+       "user": {
+        "userId": "6537bf67000000000400a948",
+        "nickname": "呆猫八条"
+       }
+      }
+     },
+     {
+      "id": "",
+      "xsecToken": "ABfixtureUserToken=",
+      "index": 2,
+      "noteCard": {
+       "noteId": "",
+       "type": "normal",
+       "displayTitle": "不给糖就捣蛋！ ",
+       "time": 1793182427000,
+       "xsecToken": "ABfixtureUserToken=",
+       "interactInfo": {
+        "sticky": false
+       },
+       "user": {
+        "userId": "6537bf67000000000400a948",
+        "nickname": "呆猫八条"
+       }
+      }
+     },
+     {
+      "id": "",
+      "xsecToken": "ABfixtureUserToken=",
+      "index": 3,
+      "noteCard": {
+       "noteId": "",
+       "type": "normal",
+       "displayTitle": "大惊小咪 ",
+       "time": 1792837976000,
+       "xsecToken": "ABfixtureUserToken=",
+       "interactInfo": {
+        "sticky": false
+       },
+       "user": {
+        "userId": "6537bf67000000000400a948",
+        "nickname": "呆猫八条"
+       }
+      }
+     }
+    ],
+    [],
+    [],
+    [],
+    []
+   ],
+   "noteQueries": [
+    {
+     "num": 30,
+     "userId": "6537bf67000000000400a948",
+     "page": 1,
+     "hasMore": true
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "kind": "selfbuilt-packaged-candidate",
+  "name": "mihomo",
+  "version": "v1.19.34-omnigrab",
+  "architecture": "windows-amd64-compatible",
+  "packaged_executable_relative_path": "assets/native/mihomo/mihomo-windows-amd64-compatible.exe",
+  "executable_sha256": "8a8f434f4f37d75d871645f51e62eca042e4fd76da470cc81f4c4705eac44905",
+  "executable_size": 61025792,
+  "source_bundle_sha256": "f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b",
+  "source_bundle_size": 336198773,
+  "material_ready": true,
+  "functional_ready": true,
+  "distribution_ready": true,
+  "upstream_release_facts": "manifest.json",
+  "build_facts": "selfbuild-lock.json",
+  "limitations": [
+    "The clean-tag self-built executable differs from the official dirty build; original dirty changes remain unknown.",
+    "Source materials are delivered in the separate versioned native companion ZIP; the standard Go toolchain prerequisite is described in README.md.",
+    "Material and functional gates are engineering evidence within the documented scope, not a legal certification."
+  ],
+  "source_bundle_filename": "OmniGrab-native-sources-v0.26.0.zip",
+  "distribution_facts": "distribution.json",
+  "functional_evidence": {
+    "report_sha256": "a7ad0f0fff202c63be41bc2c4da0db16388a48297c248c4f5fab43ab7853b4c9",
+    "report_bytes": 25601,
+    "source_commit": "7829bc49d3b3f05209c34b52a17f354b0f010dad",
+    "selected_cases": 2,
+    "scope": "Actual pinned self-built 8a native -t on supported node shapes plus authenticated loopback HTTP start/request/stop; no real subscriptions, accounts or external endpoint. Strict owned Job and original handles reaped/closed; no orphan verified.",
+    "case_timeout_seconds": 180
+  }
+}

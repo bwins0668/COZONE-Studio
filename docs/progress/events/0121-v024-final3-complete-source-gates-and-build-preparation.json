@@ -1,0 +1,26 @@
+{
+  "id": "0121-v024-final3-complete-source-gates-and-build-preparation",
+  "title": "v0.24 修后完整同源门禁与联合独审通过，进入编译发行",
+  "at": "2026-11-13T14:34:00.125751+00:00",
+  "status": "v024_final3_source_complete_archive_build_frozen_and_desktop_delivery_next",
+  "summary": "冻结f088fbd真实完成7437项：7368P/67setupskip/2原TAIL。独立重算全部原件、逐节点阶段、12个实际进程及707源文件/17依赖一致，原超时10秒预算保留并通过完整复验。当前只证明完整源码，尚未声称full/lite产物或桌面交付完成。",
+  "changes": [
+    "主树从3b436a7精确cherry为f088fbd，仅产品source_digest及原测试模块追加八节点。源文件完整有序哈希使用最多四个读取器，不缓存摘要，不跳过pyc/资源，原路径及open审计守卫保留；异常关闭会join所有本轮读取器。",
+    "原5ad完整T单例及静默单例两次真实10秒超时保留。修后同600秒targeted/180秒case/10秒GUI下原单例1P，全部相关42P；固定2089个SDK文件/20776634字节的指纹仍与原串行golden完全相同。",
+    "v0.25字幕a537与实际预算9a正在独立组合；其测试和程序不修改本版冻结源。用户最终目标及停止边界仍为v0.25。"
+  ],
+  "validation": [
+    "实际收集7437=6824F+613T，169新=95F+74T，原7268节点与分区全保，修后新增8个T节点与final2原7429精确互补。collection SHA8e7f814f，707源mapa3958f91，17锁定版本满足。",
+    "F-final3实际6760P/62skip/2原TAIL/20既有warning，345.99秒（outer347.047）；T-final3实际608P/5skip/4既有warning，1289.19秒（outer1289.906），均正常exit0。没有改动180/1800秒、F10/T0、restart0。",
+    "全部12实际pytest进程configure/collection或master投影、逐node setup/call/teardown、session_finish/unconfigure与空trace重算一致。所有运行前后源码/依赖/HEAD一致；63原setup身份加4原编译专用setup身份，2原TAIL身份精确不变。",
+    "checker55ebea55仅在两个实际阶段终结后由664b7f生成并真实执行；完整joint原SHAbc1daa16。独立joint原SHAc06564a4标准状态independently_recomputed_joint_verified，releaseheld=False；原8个证据reader函数AST保留。",
+    "F-final3比final2少一次原test_sites_children关联的urllib3 SSL弃用warning；无新增种类，原日志不证明具体缓存或宿主原因。本次T7实际call14.3995秒，setup0.0046、teardown2.3446，未宣称所有历史性能目标已达标。",
+    "release-v3只将真实collection/head/count/map更新为本候选并保原17+80+4/67skip/2TAIL/ZIP/tag守卫；尚未生成真实发行checker。checkpoint-v3保留原v2坏SUMS反例，并补完整11文件预期绑定及精确.25两TAIL政策；纯Temp22项检查通过，尚未真实保存本版恢复点。",
+    "原始JSON只做明确CRLF→LF归档，原SHA与归档SHA逐个记录在v024-final3-source-proof-index.json。源码完整通过不替代编译、真实平台、账号、Explorer、读屏器或新吞吐/百轮浸泡结论。"
+  ],
+  "remaining": [
+    "仅更新README/docs/root交接后保存precommit全文件manifest，提交清洁源码，建立Gitblob/行尾独立映射；实际full/lite构建、原17+80及新4冻结检查、两个版本的原生界面补充观察、ZIP逐项核验后交付。",
+    "交付后同步本地版本目录、最新版桌面快捷方式目标/工作目录读回、桌面固定便携测试ZIP/校验说明、全refs含worktree HEAD的完整断点。",
+    "继续已授权的v0.25字幕及预算组合、精确TAIL期望迁移和完整源码/编译发行；v0.25全部收尾后停止，不推进v0.26及以后。"
+  ]
+}

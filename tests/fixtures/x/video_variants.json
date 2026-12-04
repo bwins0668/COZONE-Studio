@@ -1,0 +1,59 @@
+{
+ "_meta": {
+  "source": "hand-made in the shape of cdn.syndication.twimg.com/tweet-result mediaDetails (video + photo)",
+  "recorded": "2026-11-02",
+  "note": "X lists no timeline anonymously, so no public video tweet could be recorded; variant URLs follow video.twimg.com's /vid/avc1/<w>x<h>/ scheme (see record_fixtures.rec_x_video to record a real one)"
+ },
+ "data": {
+  "__typename": "Tweet",
+  "id_str": "2116000000000000001",
+  "created_at": "2026-10-30T19:49:32.000Z",
+  "text": "video tweet https://t.co/v",
+  "entities": {},
+  "user": {
+   "screen_name": "NASA",
+   "name": "NASA"
+  },
+  "mediaDetails": [
+   {
+    "type": "video",
+    "original_info": {
+     "width": 720,
+     "height": 1280
+    },
+    "video_info": {
+     "aspect_ratio": [
+      9,
+      16
+     ],
+     "duration_millis": 30000,
+     "variants": [
+      {
+       "content_type": "application/x-mpegURL",
+       "url": "https://video.twimg.com/amplify_video/2116000000000000000/pl/abc.m3u8?tag=16"
+      },
+      {
+       "bitrate": 632000,
+       "content_type": "video/mp4",
+       "url": "https://video.twimg.com/amplify_video/2116000000000000000/vid/avc1/320x568/aaa.mp4?tag=16"
+      },
+      {
+       "bitrate": 950000,
+       "content_type": "video/mp4",
+       "url": "https://video.twimg.com/amplify_video/2116000000000000000/vid/avc1/480x852/bbb.mp4?tag=16"
+      },
+      {
+       "bitrate": 2176000,
+       "content_type": "video/mp4",
+       "url": "https://video.twimg.com/amplify_video/2116000000000000000/vid/avc1/720x1280/ccc.mp4?tag=16"
+      }
+     ]
+    }
+   },
+   {
+    "type": "photo",
+    "media_url_https": "https://pbs.twimg.com/media/HVphoto.jpg"
+   }
+  ]
+ }
+}

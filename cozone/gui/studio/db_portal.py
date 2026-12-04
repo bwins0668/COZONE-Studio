@@ -1,0 +1,987 @@
+"""DB portal: full-geometry in-window overlay for DB sections (v0.89 Wave B1, A07).
+
+The portal is a *shell takeover* inside ``StudioWindow._central`` (A07 D1), not
+a new OS window: it covers the whole central surface above OmniBar/NavRail and
+routes between lazily-mounted section pages registered through
+``cozone.gui.studio.db_section``. Section navigation is a top ``PillSegment``
+plus reserved placeholder slots for ``enabled=False`` providers; the router is
+a ``FadeSlideStack`` with a protocol-level native-surface guard; enter/exit use
+a 215ms snapshot veil (instant when motion is disabled or offscreen).
+
+Code identifiers are ``db_``/``Db`` prefixed; no visible text carries any
+「DB 模块」phrasing (R4).
+
+Wave C integration points (this file is complete without them):
+
+* ``window.py`` E1/E2 bind ``omnibar.help_clicked`` -> ``open_portal``;
+* E3/E4 call ``close_portal`` from the tray-minimize / ``shutdown()`` hooks;
+* G4 calls ``portal.sync_geometry()`` on resize (the portal also watches the
+  central widget itself, so geometry follows without any host change);
+* the JavDB factory lazily resolves ``javdb_workspace._mount_javdb_section``
+  at call time (the Wave C J1 swap, in place since v0.89 Wave C).
+"""
+from __future__ import annotations
+
+import logging
+import weakref
+from typing import Any
+
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QSettings, Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QColor, QPainter
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .db_section import (
+    DbSectionProvider,
+    call_section_enter,
+    call_section_escape,
+    call_section_leave,
+    call_section_shutdown,
+    get_db_section,
+    iter_db_sections,
+    register_db_section,
+    section_has_native_surface,
+)
+from .motion import FadeSlideStack, WindowThemeVeil, animate_variant, motion_enabled
+from .theme import studio_theme
+from .widgets import PillSegment
+
+logger = logging.getLogger(__name__)
+
+_DB_PORTAL_BAR_H = 48
+_PORTAL_VEIL_MS = 215
+THEATER_VERTICAL_BREAKPOINT = 980
+_THEATER_RATIO_MIN = 0.35
+_THEATER_RATIO_MAX = 0.78
+_JAVDB_SECTION_KEY = "javdb"
+_COMIC_SECTION_KEY = "comic"
+_VHUB_SECTION_KEY = "vhub"
+_LAST_KEY = "db_portal/last_section"
+
+
+def _ui_state() -> QSettings:
+    from ...core import settings
+
+    return QSettings(str(settings.app_dir() / "ui_state.ini"), QSettings.IniFormat)
+
+
+def _remember_section(key: str) -> None:
+    _ui_state().setValue(_LAST_KEY, key)
+
+
+def _last_section() -> str:
+    return str(_ui_state().value(_LAST_KEY, "") or "")
+
+
+# --------------------------------------------------------------------------- reveal veil
+
+
+class _PortalRevealVeil(WindowThemeVeil):
+    """Lightweight translucent surface scrim veil for portal enter/exit (zero CPU grab).
+
+    Runs ``switch_fn`` immediately and fades a translucent theme-surface scrim
+    without synchronous ``host.grab()`` software rasterization. Instant when
+    motion is disabled (offscreen/reduced motion). The veil is a *sibling* of
+    the portal (child of the central surface, raised above the portal while
+    fading), so the exit fade can outlive the portal itself; :meth:`retire_after`
+    deletes it once its animation has settled, keeping the central surface
+    leak-free.
+    """
+
+    def capture_and_run(self, switch_fn, *, duration: int = _PORTAL_VEIL_MS) -> None:
+        host = self.parentWidget()
+        if self.isVisible():
+            self.hide()
+        self._pix = None
+        switch_fn()
+        if host is None or not motion_enabled(host) or host.width() < 80 or host.height() < 80:
+            return
+        self._opacity = 0.52
+        self.setGeometry(0, 0, host.width(), host.height())
+        self.show()
+        self.raise_()
+
+        def _tick(val) -> None:
+            self._opacity = max(0.0, 0.52 * (1.0 - float(val)))
+            self.update()
+
+        def _end() -> None:
+            self._opacity = 0.0
+            self.hide()
+
+        animate_variant(
+            self,
+            "theme_veil",
+            0.0,
+            1.0,
+            _tick,
+            duration=duration,
+            curve=QEasingCurve.OutCubic,
+            on_finished=_end,
+        )
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if self._opacity <= 0.01:
+            return
+        p = QPainter(self)
+        col = QColor(studio_theme.token("bg"))
+        col.setAlphaF(min(1.0, max(0.0, self._opacity)))
+        p.fillRect(self.rect(), col)
+        p.end()
+
+    def retire_after(self, delay_ms: int) -> None:
+        """Hide and delete this veil after its fade had time to settle."""
+        QTimer.singleShot(max(0, int(delay_ms)) + 60, self._retire)
+
+    def _retire(self) -> None:
+        try:
+            self.hide()
+            self.deleteLater()
+        except RuntimeError:  # C++ side already gone
+            pass
+
+
+# --------------------------------------------------------------------------- section stack
+
+
+class DbSectionStack(FadeSlideStack):
+    """Section router: 190ms FadeSlideStack transition with a native-surface gate.
+
+    Protocol-level first gate (A07 §5.3): when either the outgoing or the
+    incoming page answers ``has_native_surface() -> True`` the index change
+    goes straight to ``QStackedWidget``, skipping the snapshot crossfade that
+    would rasterize a native video/web surface. ``motion.py`` is untouched.
+    """
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("dbSectionStack")
+
+    def _blocks_snapshot(self, page: QWidget | None) -> bool:
+        if page is None:
+            return False
+        return section_has_native_surface(page) or self._has_native_web_surface(page)
+
+    def setCurrentIndex(self, index: int) -> None:  # noqa: N802
+        if index != self.currentIndex() and (
+            self._blocks_snapshot(self.currentWidget()) or self._blocks_snapshot(self.widget(index))
+        ):
+            QStackedWidget.setCurrentIndex(self, index)
+            return
+        super().setCurrentIndex(index)
+
+
+class _PortalBodySplitter(QSplitter):
+    """Adaptive splitter pairing collapsible theater stage with section stack."""
+
+    def sync_geometry(self) -> None:
+        parent = self.parentWidget()
+        fn = getattr(parent, "sync_geometry", None)
+        if callable(fn):
+            fn()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        parent = self.parentWidget()
+        fn = getattr(parent, "_sync_theater_layout", None)
+        if callable(fn) and not getattr(parent, "_syncing_splitter", False):
+            fn()
+
+
+# --------------------------------------------------------------------------- portal bar
+
+
+class DbPortalBar(QFrame):
+    """48px portal chrome: section segment, reserved slots, exit button (A07 §5.2)."""
+
+    def __init__(self, providers: list[DbSectionProvider], parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("dbPortalBar")
+        self.setFixedHeight(_DB_PORTAL_BAR_H)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 7, 14, 7)
+        lay.setSpacing(10)
+
+        enabled = [p for p in providers if p.enabled]
+        self.segment = PillSegment([(p.key, p.title or "") for p in enabled], self)
+        self.segment.setObjectName("dbPortalSegment")
+        icons = {p.key: p.icon for p in enabled if p.icon}
+        if icons:
+            self.segment.set_icons(icons)
+        lay.addWidget(self.segment)
+
+        self.placeholder_dots: list[QLabel] = []
+        for provider in providers:
+            if provider.enabled or len(enabled) > 1:     # (v0.93: no empty slots beside real sections)
+                continue
+            dot = QLabel("···", self)
+            dot.setObjectName("dbPortalReserved")
+            dot.setToolTip("预留板块")
+            self.placeholder_dots.append(dot)
+            lay.addWidget(dot)
+
+        lay.addStretch(1)
+
+        self.exit_btn = QPushButton(self)
+        self.exit_btn.setObjectName("dbPortalExit")
+        self.exit_btn.setProperty("tier", "ghost")
+        self.exit_btn.setFixedSize(30, 30)
+        self.exit_btn.setCursor(Qt.PointingHandCursor)
+        self.exit_btn.setIcon(studio_theme.icon("x", "muted", 13))
+        self.exit_btn.setToolTip("返回主界面")
+        self.exit_btn.setAccessibleName("退出门户")
+        lay.addWidget(self.exit_btn)
+
+    def set_active(self, key: str) -> None:
+        """Sync the segment capsule to ``key`` without re-emitting the change."""
+        self.segment.set_current(str(key), emit=False)
+
+    def is_drag_region(self, local_pos: QPoint) -> bool:
+        """True only on empty DbPortalBar background (never on segment pills or exit button)."""
+        if not self.rect().contains(local_pos):
+            return False
+        child = self.childAt(local_pos)
+        return child is None or child in self.placeholder_dots
+
+
+# --------------------------------------------------------------------------- overlay
+
+
+class DbPortalOverlay(QWidget):
+    """Full-geometry portal overlay hosted inside the Studio central surface.
+
+    Exit paths all converge here (A07 §5.5): exit button, Esc, a section's
+    ``exit_requested`` signal -> :meth:`request_exit` (veil-covered); the host's
+    tray/shutdown hooks -> :meth:`close_now` (no veil, immediate teardown).
+    """
+
+    portal_closed = Signal()
+
+    def __init__(self, studio: QWidget):
+        self._studio = studio
+        central = getattr(studio, "_central", None)
+        if not isinstance(central, QWidget):
+            central = studio
+        self._central = central
+        super().__init__(central)
+        self.setObjectName("dbPortal")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self._veil = _PortalRevealVeil(central)
+        self._sections: dict[str, QWidget] = {}
+        self._active_key = ""
+        self._chrome_visible = True
+        self._closing = False
+        self._docked_player: QWidget | None = None
+        self._docked_fullscreen = False
+        self._theater_h_ratio: float = 0.62
+        self._theater_v_ratio: float = 0.52
+        self._syncing_splitter: bool = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.portal_bar = DbPortalBar(iter_db_sections(), self)
+        lay.addWidget(self.portal_bar)
+        self._failed_key = ""
+        self.notice = QFrame(self)
+        self.notice.setObjectName("dbPortalNotice")
+        notice_lay = QHBoxLayout(self.notice)
+        notice_lay.setContentsMargins(14, 6, 14, 6)
+        self.notice_label = QLabel("", self.notice)
+        self.notice_label.setTextFormat(Qt.PlainText)
+        self.notice_label.setWordWrap(True)
+        notice_lay.addWidget(self.notice_label, 1)
+        self.notice_retry = QPushButton("重试", self.notice)
+        self.notice_retry.setProperty("tier", "ghost")
+        self.notice_retry.clicked.connect(lambda: self._on_segment_changed(self._failed_key))
+        notice_lay.addWidget(self.notice_retry)
+        self.notice.hide()
+        lay.addWidget(self.notice)
+
+        self.body_splitter = _PortalBodySplitter(Qt.Horizontal, self)
+        self.body_splitter.setObjectName("dbPortalBodySplitter")
+        self.body_splitter.setChildrenCollapsible(False)
+        self.body_splitter.setHandleWidth(4)
+
+        self.theater_stage = QFrame(self.body_splitter)
+        self.theater_stage.setObjectName("dbPortalTheaterStage")
+        self.theater_stage.setMinimumWidth(320)
+        self._theater_lay = QVBoxLayout(self.theater_stage)
+        self._theater_lay.setContentsMargins(0, 0, 0, 0)
+        self._theater_lay.setSpacing(0)
+        self.theater_stage.hide()
+        self.body_splitter.addWidget(self.theater_stage)
+
+        self.section_stack = DbSectionStack(self.body_splitter)
+        self.section_stack.setMinimumWidth(240)
+        self.body_splitter.addWidget(self.section_stack)
+        self.body_splitter.setStretchFactor(0, 62)
+        self.body_splitter.setStretchFactor(1, 38)
+        self.body_splitter.splitterMoved.connect(self._on_theater_splitter_moved)
+        lay.addWidget(self.body_splitter, 1)
+
+        self.portal_bar.exit_btn.clicked.connect(self.request_exit)
+        self.portal_bar.segment.changed.connect(self._on_segment_changed)
+
+        self._apply_theme()
+        self._bind_theme()
+        self._sync_geometry()
+        central.installEventFilter(self)
+
+    # --------------------------------------------------------------- chrome / theme
+
+    def _apply_theme(self) -> None:
+        self.setStyleSheet(_portal_qss())
+
+    def _bind_theme(self) -> None:
+        ref = weakref.ref(self)
+        bound = [True]
+
+        def _unbind(*_args) -> None:
+            if not bound[0]:
+                return
+            bound[0] = False
+            try:
+                studio_theme.theme_changed.disconnect(_on_theme)
+            except (RuntimeError, TypeError):
+                pass
+
+        def _on_theme(_name: str = "") -> None:
+            widget = ref()
+            if widget is None:
+                _unbind()
+                return
+            try:
+                _ = widget.objectName()
+                widget._apply_theme()
+            except RuntimeError:
+                _unbind()
+
+        studio_theme.theme_changed.connect(_on_theme)
+        try:
+            self.destroyed.connect(_unbind)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+    # --------------------------------------------------------------- geometry
+
+    def sync_geometry(self) -> None:
+        """Follow the central surface's geometry (host resize hook, A07 G4)."""
+        self._sync_geometry()
+
+    def is_drag_region(self, local_pos: QPoint) -> bool:
+        """True when local_pos hits empty draggable header space on the visible portal bar."""
+        if not self.portal_bar.isVisible() or not self.portal_bar.geometry().contains(local_pos):
+            return False
+        if self.notice.isVisible() and self.notice.geometry().contains(local_pos):
+            return False
+        return self.portal_bar.is_drag_region(self.portal_bar.mapFrom(self, local_pos))
+
+    def _sync_geometry(self) -> None:
+        if self._central is not None:
+            self.setGeometry(0, 0, self._central.width(), self._central.height())
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        # B1 stand-in for Wave C G4: the portal watches the central widget so
+        # resizes re-cover the surface even before window.py learns about it.
+        if watched is self._central and event.type() == QEvent.Resize:
+            self._sync_geometry()
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_theater_layout()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_geometry()
+        self._sync_theater_layout()
+        self.setFocus()
+
+    # --------------------------------------------------------------- keyboard / shortcut guard
+
+    def event(self, e) -> bool:  # noqa: N802
+        if e.type() == QEvent.ShortcutOverride and self.isVisible():
+            # Shell takeover: while the portal subtree holds focus, window-level
+            # shortcuts (F1 quick help, Ctrl+K palette, Esc routing, ...) must
+            # not leak past the portal (A07 §7 G3 first-line gate; Wave C adds
+            # slot guards for focus held outside the portal subtree). Accepted
+            # overrides are delivered to the focus widget as normal key events.
+            e.accept()
+            return True
+        return super().event(e)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key_Escape:
+            if not self._closing and not call_section_escape(self._sections.get(self._active_key)):
+                self.request_exit()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        # Child widgets are never close()d by the host; if it ever happens,
+        # funnel it through the same teardown as the four exit paths.
+        self.close_now()
+        event.accept()
+
+    # --------------------------------------------------------------- docked theater stage
+
+    @property
+    def docked_player(self) -> QWidget | None:
+        player = self._docked_player
+        if player is None:
+            return None
+        try:
+            _ = player.objectName()
+        except RuntimeError:
+            self._docked_player = None
+            self.theater_stage.hide()
+            return None
+        return player
+
+    def _on_theater_splitter_moved(self, _pos: int = 0, _index: int = 0) -> None:
+        if self._syncing_splitter or self.theater_stage.isHidden() or self._docked_fullscreen:
+            return
+        sizes = self.body_splitter.sizes()
+        total = sum(sizes)
+        if len(sizes) < 2 or total <= 0:
+            return
+        ratio = max(_THEATER_RATIO_MIN, min(_THEATER_RATIO_MAX, sizes[0] / total))
+        if self.body_splitter.orientation() == Qt.Vertical:
+            self._theater_v_ratio = ratio
+        else:
+            self._theater_h_ratio = ratio
+
+    def _sync_theater_layout(self) -> None:
+        if self.theater_stage.isHidden() or self._docked_fullscreen:
+            return
+        width = self.width() or self.body_splitter.width()
+        if width <= 0:
+            return
+        self._syncing_splitter = True
+        try:
+            handle = max(0, self.body_splitter.handleWidth())
+            if 0 < width < THEATER_VERTICAL_BREAKPOINT:
+                if self.body_splitter.orientation() != Qt.Vertical:
+                    self.body_splitter.setOrientation(Qt.Vertical)
+                chrome_h = 0
+                if not self.portal_bar.isHidden():
+                    chrome_h += self.portal_bar.height() or _DB_PORTAL_BAR_H
+                if not self.notice.isHidden():
+                    chrome_h += self.notice.height() or self.notice.sizeHint().height()
+                total_h = (self.height() - chrome_h) if self.height() > chrome_h else self.body_splitter.height()
+                if total_h <= 0:
+                    return
+                avail_h = max(1, total_h - handle)
+                ratio = max(_THEATER_RATIO_MIN, min(_THEATER_RATIO_MAX, float(self._theater_v_ratio)))
+                first = max(220, int(avail_h * ratio))
+                second = max(180, avail_h - first)
+                if first + second > avail_h:
+                    if avail_h >= 400:
+                        first = max(220, avail_h - second)
+                    else:
+                        first = max(1, int(round(avail_h * ratio)))
+                        second = max(1, avail_h - first)
+                w0 = max(1, int(round(ratio * 100)))
+                self.body_splitter.setStretchFactor(0, w0)
+                self.body_splitter.setStretchFactor(1, max(1, 100 - w0))
+                self.body_splitter.setSizes([first, second])
+            else:
+                if self.body_splitter.orientation() != Qt.Horizontal:
+                    self.body_splitter.setOrientation(Qt.Horizontal)
+                avail_w = max(1, width - handle)
+                ratio = max(_THEATER_RATIO_MIN, min(_THEATER_RATIO_MAX, float(self._theater_h_ratio)))
+                first = max(360, int(avail_w * ratio))
+                second = max(300, avail_w - first)
+                if first + second > avail_w:
+                    if avail_w >= 660:
+                        first = max(360, avail_w - second)
+                    else:
+                        first = max(1, int(round(avail_w * ratio)))
+                        second = max(1, avail_w - first)
+                w0 = max(1, int(round(ratio * 100)))
+                self.body_splitter.setStretchFactor(0, w0)
+                self.body_splitter.setStretchFactor(1, max(1, 100 - w0))
+                self.body_splitter.setSizes([first, second])
+        finally:
+            self._syncing_splitter = False
+
+    def _apply_theater_split_sizes(self) -> None:
+        self._sync_theater_layout()
+
+    def _attach_docked_widget(self, win: QWidget) -> None:
+        prev = self.docked_player
+        if prev is not None and prev is not win:
+            self.undock_player_window(prev, restore_window=True)
+        self._docked_player = win
+        if self._theater_lay.indexOf(win) < 0:
+            self._theater_lay.addWidget(win, 1)
+        self.theater_stage.show()
+        self._sync_theater_layout()
+
+    def _detach_docked_widget(self, win: QWidget) -> None:
+        if self._docked_fullscreen:
+            self._set_docked_fullscreen(False)
+        try:
+            focus_child = self.focusWidget()
+            if focus_child is not None and (focus_child is win or win.isAncestorOf(focus_child)):
+                focus_child.clearFocus()
+            win.clearFocus()
+        except RuntimeError:
+            pass
+        try:
+            self._theater_lay.removeWidget(win)
+        except RuntimeError:
+            pass
+        if self._docked_player is win:
+            self._docked_player = None
+        if self._docked_player is None:
+            self.theater_stage.hide()
+
+    def dock_player_window(self, win: QWidget) -> bool:
+        """Dock ``win`` into the collapsible theater pane (adaptive split orientation & ratio)."""
+        if self._closing or win is None or getattr(win, "_shut", False):
+            return False
+        if self.docked_player is win:
+            self.theater_stage.show()
+            try:
+                win.show()
+            except RuntimeError:
+                self._docked_player = None
+                self.theater_stage.hide()
+                return False
+            self._sync_theater_layout()
+            return True
+        dock_fn = getattr(win, "dock_into_portal", None)
+        if callable(dock_fn):
+            return bool(dock_fn(self))
+        win.setParent(self.theater_stage, Qt.Widget)
+        self._attach_docked_widget(win)
+        win.show()
+        return True
+
+    def undock_player_window(self, win: QWidget | None = None, *, restore_window: bool = True) -> bool:
+        """Pop the docked player back out into a standalone window (or detach hidden)."""
+        target = win if win is not None else self.docked_player
+        if target is None or target is not self.docked_player:
+            return False
+        undock_fn = getattr(target, "undock_to_window", None)
+        if callable(undock_fn):
+            return bool(undock_fn(restore_window=restore_window))
+        self._detach_docked_widget(target)
+        try:
+            target.setParent(None, Qt.Window)
+            if restore_window:
+                target.show()
+            else:
+                target.hide()
+        except RuntimeError:
+            pass
+        return True
+
+    def _set_docked_fullscreen(self, active: bool) -> None:
+        want = bool(active)
+        if want == self._docked_fullscreen:
+            return
+        self._docked_fullscreen = want
+        self.section_stack.setVisible(not want)
+        self._on_section_window_fullscreen(want)
+        if not want and self.docked_player is not None:
+            self.theater_stage.show()
+            self._sync_theater_layout()
+
+    def _teardown_docked_player(self) -> None:
+        player = self.docked_player
+        if player is None:
+            self.theater_stage.hide()
+            return
+        if self._docked_fullscreen:
+            self._set_docked_fullscreen(False)
+        stop_fn = getattr(player, "stop_and_close", None)
+        if callable(stop_fn):
+            try:
+                stop_fn()
+            except RuntimeError:
+                pass
+            except Exception:  # noqa: BLE001
+                logger.exception("db_portal: stopping docked player failed")
+        if self.docked_player is not None:
+            try:
+                self.undock_player_window(self._docked_player, restore_window=False)
+            except RuntimeError:
+                self._docked_player = None
+                self.theater_stage.hide()
+
+    # --------------------------------------------------------------- open / close
+
+    def _clear_host_fullscreen_modes(self) -> None:
+        """Mirror window.py's clear-on-enter pattern (:811-814) for shell takeover."""
+        try:
+            if getattr(self._studio, "_live_fullscreen", False):
+                handler = getattr(self._studio, "_set_live_fullscreen", None)
+                if callable(handler):
+                    handler(False)
+            if getattr(self._studio, "_cinema_fullscreen", False):
+                handler = getattr(self._studio, "_set_cinema_fullscreen", None)
+                if callable(handler):
+                    handler(False)
+        except Exception:  # noqa: BLE001 - host state is best-effort, never fatal
+            logger.exception("db_portal: clearing host fullscreen state failed")
+
+    def _reveal_open(self) -> None:
+        def _show_portal() -> None:
+            self._clear_host_fullscreen_modes()
+            self._sync_geometry()
+            self.show()
+            self.raise_()
+            self.setFocus()
+
+        self._veil.capture_and_run(_show_portal, duration=_PORTAL_VEIL_MS)
+
+    def request_exit(self) -> None:
+        """User-driven exit (button / Esc / section request): veil-covered."""
+        if self._closing:
+            return
+        self._closing = True
+        active = self._sections.get(self._active_key)
+        if section_has_native_surface(active) or self.docked_player is not None:
+            self._exit_switch()
+        else:
+            self._veil.capture_and_run(self._exit_switch, duration=_PORTAL_VEIL_MS)
+        self._finish_close()
+
+    def close_now(self) -> None:
+        """Host-driven teardown (tray minimize / shutdown): no veil, immediate."""
+        if self._closing:
+            return
+        self._closing = True
+        self._exit_switch()
+        self._finish_close()
+
+    def shutdown(self) -> None:
+        """Idempotently tear down any docked player, sections, and the portal overlay."""
+        self.close_now()
+
+    def _exit_switch(self) -> None:
+        self._teardown_docked_player()
+        self._teardown_sections()
+        self.hide()
+
+    def _finish_close(self) -> None:
+        try:
+            self.portal_closed.emit()
+        finally:
+            self._veil.retire_after(_PORTAL_VEIL_MS)
+            self.deleteLater()
+
+    def _teardown_sections(self) -> None:
+        active = self._sections.get(self._active_key)
+        call_section_leave(active)
+        for key in list(self._sections.keys()):
+            page = self._sections.pop(key)
+            call_section_shutdown(page)
+            try:
+                self.section_stack.removeWidget(page)
+            except RuntimeError:
+                pass
+            page.deleteLater()
+        self._active_key = ""
+
+    # --------------------------------------------------------------- routing
+
+    def active_section_key(self) -> str:
+        return self._active_key
+
+    def switch_section(self, key: str, params: dict | None = None) -> bool:
+        """Route to section ``key`` with ``params``; False when refused.
+
+        Refused for unknown/disabled keys, missing factories and factories that
+        decline by returning None (A07 §5.3 step 1).
+        """
+        if self._closing:
+            return False
+        provider = get_db_section(key)
+        if provider is None or not provider.enabled:
+            return False
+        page = self._sections.get(key)
+        if page is None:
+            factory = getattr(provider, "factory", None)
+            if not callable(factory):
+                return False
+            try:
+                page = factory(self)
+            except Exception:  # noqa: BLE001
+                logger.exception("db_portal: section factory for %r failed", provider.key)
+                return False
+            if page is None:
+                return False
+            self.section_stack.addWidget(page)
+            self._sections[key] = page
+            self._wire_section_page(page)
+        if key == self._active_key:
+            return True
+        if self.docked_player is not None:
+            self._teardown_docked_player()
+        call_section_leave(self._sections.get(self._active_key))
+        self._active_key = key
+        self.section_stack.setCurrentWidget(page)
+        call_section_enter(page, params)
+        self.portal_bar.set_active(key)
+        self.notice.hide()
+        _remember_section(key)
+        return True
+
+    def _wire_section_page(self, page: QWidget) -> None:
+        def _try(signal_name: str, slot: Any) -> None:
+            sig = getattr(page, signal_name, None)
+            if sig is None:
+                return
+            try:
+                sig.connect(slot)
+            except (RuntimeError, TypeError):
+                pass
+
+        _try("exit_requested", self.request_exit)
+        _try(
+            "switch_requested",
+            lambda key, params=None: self.switch_section(str(key), dict(params or {})),
+        )
+        _try("window_fullscreen_requested", self._on_section_window_fullscreen)
+        _try("chrome_visibility_requested", self._set_chrome_visible)
+
+    def _on_segment_changed(self, key: str) -> None:
+        if self.switch_section(str(key), {}) or self._closing:
+            return
+        # the segment already moved: put it back on the section that is really shown
+        if self._active_key:
+            self.portal_bar.set_active(self._active_key)
+        self.show_failure(str(key))
+
+    def show_failure(self, key: str) -> None:
+        provider = get_db_section(key)
+        self._failed_key = key
+        self.notice_label.setText(f"「{(provider.title if provider else key) or '板块'}」没打开，可重试")
+        self.notice.show()
+
+    # --------------------------------------------------------------- fullscreen arbitration
+
+    def _on_section_window_fullscreen(self, active: bool) -> None:
+        want = bool(active)
+        self._set_chrome_visible(not want)
+        handler = getattr(self._studio, "_set_db_window_fullscreen", None)
+        if callable(handler):
+            try:
+                handler(want)
+            except Exception:  # noqa: BLE001
+                logger.exception("db_portal: host window fullscreen arbitration failed")
+
+    def _set_chrome_visible(self, visible: bool) -> None:
+        want = bool(visible)
+        if want == self._chrome_visible:
+            return
+        self._chrome_visible = want
+        self.portal_bar.setVisible(want)
+
+
+# --------------------------------------------------------------------------- default table
+
+
+def register_default_db_sections() -> None:
+    """Idempotent default section table: JavDB section + two reserved slots."""
+    if get_db_section(_JAVDB_SECTION_KEY) is None:
+        register_db_section(
+            DbSectionProvider(
+                key=_JAVDB_SECTION_KEY,
+                title="JavDB",
+                icon="film",
+                order=10,
+                enabled=True,
+                # Wave C (J1)：JavDB 板块换接真身。惰性 import —— factory 调用时才解析
+                # 模块属性，使测试可 monkeypatch javdb_workspace._mount_javdb_section；
+                # db_portal 冷启动零 javdb_workspace 依赖（A07 §3 import 纪律不变）。
+                factory=lambda portal: __import__(
+                    "cozone.gui.studio.javdb_workspace", fromlist=["_mount_javdb_section"]
+                )._mount_javdb_section(portal),
+            )
+        )
+    if get_db_section(_COMIC_SECTION_KEY) is None:
+        register_db_section(
+            DbSectionProvider(
+                key=_COMIC_SECTION_KEY,
+                title="漫画",
+                icon="book",
+                order=20,
+                factory=lambda portal: __import__(
+                    "cozone.gui.studio.comic_section", fromlist=["mount_comic_section"]
+                ).mount_comic_section(portal),
+            )
+        )
+    if get_db_section(_VHUB_SECTION_KEY) is None:
+        register_db_section(
+            DbSectionProvider(
+                key=_VHUB_SECTION_KEY,
+                title="聚合视频",
+                icon="tv",
+                order=30,
+                # v0.94 W2：聚合视频板块（13 模块 / MissAV 全功能试点）。惰性 import，
+                # 冷启动零 vhub 依赖（A07 §3 import 纪律不变）。
+                factory=lambda portal: __import__(
+                    "cozone.gui.studio.vhub_section", fromlist=["mount_vhub_section"]
+                ).mount_vhub_section(portal),
+            )
+        )
+    for key, order in (("reserved_gallery", 90), ("reserved_more", 91)):
+        if get_db_section(key) is None:
+            register_db_section(
+                DbSectionProvider(key=key, title="", icon="", order=order, enabled=False, factory=None)
+            )
+
+
+register_default_db_sections()
+
+
+# --------------------------------------------------------------------------- module entries
+
+
+def _portal_is_visible(obj: Any) -> bool:
+    if not isinstance(obj, DbPortalOverlay):
+        return False
+    try:
+        return bool(obj.isVisible())
+    except RuntimeError:  # C++ object already deleted (pending DeferredDelete)
+        return False
+
+
+def _find_live_portal(studio: QWidget) -> DbPortalOverlay | None:
+    attr = getattr(studio, "_db_portal", None)
+    if _portal_is_visible(attr):
+        return attr
+    for widget in studio.findChildren(QWidget, "dbPortal"):
+        if _portal_is_visible(widget):
+            return widget
+    return None
+
+
+def open_portal(studio: QWidget) -> DbPortalOverlay:
+    """Open (or re-raise) the portal inside ``studio`` (dedup, A07 D2)."""
+    existing = _find_live_portal(studio)
+    if existing is not None:
+        existing.raise_()
+        existing.activateWindow()
+        return existing
+    portal = DbPortalOverlay(studio)
+    try:
+        setattr(studio, "_db_portal", portal)
+    except Exception:  # noqa: BLE001 - a host that forbids the attribute still works
+        pass
+    portal._reveal_open()
+    enabled = [p for p in iter_db_sections() if p.enabled]
+    last = _last_section()
+    enabled.sort(key=lambda p: p.key != last)      # (stable: the section used last, then the registered order)
+    failed = ""
+    for provider in enabled:
+        if portal.switch_section(provider.key, {}):
+            break
+        failed = failed or provider.key
+    if failed:
+        portal.show_failure(failed)
+    return portal
+
+
+def close_portal(studio: QWidget) -> None:
+    """Host hook (tray minimize / shutdown): hard teardown of any live portal."""
+    portals: list[DbPortalOverlay] = [
+        w for w in studio.findChildren(QWidget, "dbPortal") if isinstance(w, DbPortalOverlay)
+    ]
+    attr = getattr(studio, "_db_portal", None)
+    if isinstance(attr, DbPortalOverlay) and attr not in portals:
+        portals.append(attr)
+    for portal in portals:
+        try:
+            portal.close_now()
+        except RuntimeError:
+            continue
+    try:
+        setattr(studio, "_db_portal", None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# --------------------------------------------------------------------------- QSS
+
+
+def _portal_qss() -> str:
+    bg = studio_theme.token("bg") or "#09090b"
+    inp = studio_theme.token("input") or "#0d0d10"
+    border = studio_theme.token("border") or "#27272a"
+    card2 = studio_theme.token("card2") or "#18181b"
+    muted = studio_theme.token("muted") or "#a1a1aa"
+    text = studio_theme.token("text") or "#f5f5f7"
+    return (
+        "#dbPortal {"
+        f" background: {bg};"
+        " border: none;"
+        " }\n"
+        "#dbPortalBar {"
+        f" background: {bg};"
+        " border: none;"
+        f" border-bottom: 1px solid {border};"
+        " }\n"
+        "#dbPortalBar QLabel#dbPortalReserved {"
+        f" color: {muted};"
+        " background: transparent;"
+        " border: none;"
+        " }\n"
+        "#dbPortalSegment {"
+        f" background: {inp};"
+        f" border: 1px solid {border};"
+        " border-radius: 10px;"
+        " }\n"
+        "#dbPortalSegment QPushButton {"
+        " background: transparent;"
+        " border: none;"
+        " padding: 5px 12px;"
+        f" color: {muted};"
+        " }\n"
+        "#dbPortalSegment QPushButton:hover, #dbPortalSegment QPushButton:checked {"
+        " background: transparent;"
+        f" color: {text};"
+        " }\n"
+        "#dbPortalNotice {"
+        f" background: {card2};"
+        " border: none;"
+        f" border-bottom: 1px solid {border};"
+        " }\n"
+        "#dbPortalTheaterStage {"
+        f" background: {bg};"
+        " border: none;"
+        f" border-right: 1px solid {border};"
+        " }\n"
+        "#dbPortalBodySplitter::handle {"
+        f" background: {border};"
+        " }\n"
+        "#dbPortalExit {"
+        " background: transparent;"
+        " border: 1px solid transparent;"
+        " border-radius: 8px;"
+        f" color: {muted};"
+        " }\n"
+        "#dbPortalExit:hover {"
+        f" background: {card2};"
+        f" border: 1px solid {border};"
+        " }\n"
+        "QLabel#dbJavdbPlaceholder {"
+        f" color: {muted};"
+        " background: transparent;"
+        " border: none;"
+        " }\n"
+    )

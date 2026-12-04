@@ -1,0 +1,19 @@
+{
+  "status": "static_identity_verified_not_runtime_probe",
+  "reference": "v0.18.0",
+  "reference_head": "15e686db364319b1b6383dc3fe6941a7288007e0",
+  "current_head": "3e16934af51cece07e9d6d71301c52e068de73e2",
+  "extract_function_ast_identical": [
+    "_trim_link",
+    "_trim_magnet",
+    "_split_glued",
+    "extract_link_occurrences",
+    "extract_urls"
+  ],
+  "platform_registry_normalized_bytes_identical": true,
+  "current_router_sha256": "6518be8225f26dcc9f2865116e560aeb7a9c92f7f0bbedf0774c8e3c57540ea6",
+  "source_delta_outside_extraction": "resolve_short/follow_until stop and deadline support only",
+  "limits": [
+    "Does not replace the requested actual frozen-reference extraction witness."
+  ]
+}

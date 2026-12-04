@@ -1,0 +1,24 @@
+{
+  "id": "0150-v0281-public-collection-usability-request-and-real-reproduction",
+  "title": "用户报告两模块不可用；按无需账号的真实下载目标并行修复",
+  "at": "2026-11-15T03:27:18.332210+09:00",
+  "status": "实际问题已复现，独立来源与界面修复进行中，未宣称交付",
+  "summary": "用户截图显示青听来源导入后不能配置、Z-Library条目需要授权而不能下载。进一步明确没有账号/API，优先无需账号来源完整贯通；本轮不开展账号会话broker、不绕授权。旧0.28交付和完成回执保持原样，新修复目标0.28.1。",
+  "changes": [
+    "并行拆分音乐真实来源、公开书源、JSON adapter、来源registry/配置表单、音乐/电子书UI、Main实际链、格式能力与文件验证、中文维基文库及青听新版本匿名协议静态研究。",
+    "真实公开文件只保存到全新隔离临时目录；不读取日常APPDATA、浏览器Cookie、真实账号或已有下载文件，不安装依赖/不改系统代理。",
+    "用户实际无账号选择覆盖先前授权方案研究；Z-Library实际样本/login及隐藏注释格式已证实，不能伪造匿名payload，需在来源能力上清楚区别。"
+  ],
+  "validation": [
+    "当前仓库基线d6e5a832，.28完成回执09adfb2d实际存在；新修复不能重标旧fixture结果为真实公网成功。",
+    "音乐Commons未改生产代码已真实search(Bach Astier)→detail→worker下载公开许可FLAC→参数verified；原件BASE/v028-music-live-commons-a/result.json，SHA d05bc39546540d6dbfe53413f308b458b81eda0c8dbf1c97068b4956a941fc6e。",
+    "音乐UI实际RED复现application/ogg被过滤、无损切换不重算、详情丢失及先rank后eligible漏选；provider发现IA VBR MP3/Ogg Vorbis非canonical格式会被准入拒。",
+    "配置实际代码链发现Qing只有callback符号却没有可填接口路径、JSON缺专有availability字段全unavailable、同源URL误杀，以及一个provider构造错误阻断其它正常来源。各owner按实际RED修复。",
+    "StandardEbooks真实metadata/search/detail已通；其Sir Nigel原EPUB旧validator通过，不冒称字体混淆RED；实际Main文件链仍待最终验证。"
+  ],
+  "remaining": [
+    "完成必要生产修复和独立审核；真实公开音乐/中文或公版电子书、通用来源表单配置与保存回流→GUI明确确认→worker落盘/文件校验逐链通过。",
+    "真实公网链与离线回归分别标记；失败原件、支持范围及账号条件如实保留，不以更换标签或隐藏来源冒充完成。",
+    "完成新版本正式构建、受影响成品回归、最新桌面双COM、便携ZIP/SHA/说明、详细交接及实际恢复断点后停止0.28.1。"
+  ]
+}

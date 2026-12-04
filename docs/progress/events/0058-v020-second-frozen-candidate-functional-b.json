@@ -1,0 +1,22 @@
+{
+  "id": "0058-v020-second-frozen-candidate-functional-b",
+  "title": "0.20修复候选8c8c88b重新精确收集6807项并启动完整功能B",
+  "at": "2026-11-13T02:11:36.245141+00:00",
+  "status": "v020_second_candidate_functional_b_running_not_passed",
+  "summary": "修复提交8c8c88b9484c617fbe054a713f1ea8266db14dc2已保存。独立all/F/T三次收集核实6807=6504功能+303串行，原6690项及原阶段归属全部保留，新增117（108功能/9串行）；614验证文件、17依赖同源。功能B正在运行，当前不是完整通过或发行声明。",
+  "changes": [
+    "本次冻结包含非模态lazy任务操作面板、全局暂停提交竞态修复、late-login策略复核及明确的并行观察夹具修正；原始失败和定向证据在0057及对应JSON保留。",
+    "相对v019旧验证/工具/依赖471个Git blobs完全相同；仅conftest新增9个串行节点、v016安全夹具的单处观察producer规范化有声明例外。整个原安全模块除producer增补外AST逐项相同，原精确断言、超时、计数及排除Instagram保持。新增14个测试/worker文件，无旧文件删除。",
+    "保存时root在git add会话4878尚未完成前误发commit，未成功；收集器随后以非clean拒绝且未建立snapshot或运行用例。已等待同一会话完成、确认暂存再提交，使用全新collection-final3成功，不覆盖失败的final2目录。未把控制命令exit0的外层打印当作collector通过。"
+  ],
+  "validation": [
+    "collection-final3/verified.json与source-before/after核实两组不交叠、并集完整、无重复、全部旧节点保留及17锁定版本已安装；源码map SHA c41e910518e7c6b2e2cd26a5b9470ee3c0b6b15625161465e2ccf50858532964。",
+    "功能B source-before与collection映射完全相同；执行原run_validation_phase functional -n10/loadgroup、全局1800秒和原每case180秒，不调整断言或时限。",
+    "evidence/v020-second-frozen-candidate.json记录精确旧新blob边界、收集SHA、工具恢复及当前执行状态；不与首候选7cf的失败结果混合算通过。"
+  ],
+  "remaining": [
+    "等待功能B完整结果；有失败则保存全量证据并修复重冻，没有失败则在同一HEAD/源码/依赖运行完整串行303项并严格联合核验。",
+    "双阶段完成后进行干净归档/独立纯审计/full+lite/原生探针/GUI启停/冻结与辅助协议验收和本地交付；当前没有0.20发行包。",
+    "0.21–0.30继续自动推进；六个原known xfail和既有性能开放项未变，目标active，无真实账号/平台/用户数据/安装操作。"
+  ]
+}

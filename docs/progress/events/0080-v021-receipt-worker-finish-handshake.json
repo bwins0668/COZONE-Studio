@@ -1,0 +1,23 @@
+{
+  "id": "0080-v021-receipt-worker-finish-handshake",
+  "title": "0.21完整C旧线程竞态实证修复，结果与退出双条件收尾及关闭/错误回收通过",
+  "at": "2026-11-13T05:10:51.464044+00:00",
+  "status": "v021_receipt_handshake_targeted_passed_candidate_d_freeze_pending",
+  "summary": "功能C完整6501P/1F/62skip/2xf，原问题详情case在结果done与线程finished间提前宣告空闲，紧接读取被共享忙锁拒绝。原文件与v0.20交付源码SHA相同，真实QThread屏障2F/2P复现；按每worker结果/退出双条件及单次回收修复，相关47P。旧用例、断言、阶段与时限保持，尚待新完整门禁。",
+  "changes": [
+    "ReceiptDetailsDialog捕获每worker状态；done/finished任意先后都保self及bulk槽至结果回调完成，finally统一清槽和release_once。实际工作线程未结束时不说空闲，不让下一次读取/分页误判忙碌。",
+    "关闭标abandoned并断结果，非阻塞回收一次但共享槽保留到原线程finished；finishing保护回调中close重入，异常仍finally清槽，可再次操作。原页面/原片段/导出/修正callback经独立只读核对无需立即重入本窗口_job。",
+    "新增6项真实QThread/SQLite边界测试，首次完整收集前仅追加新模块为串行；原失败case仍原功能阶段，不加等待、不减断言、不移串行。v022订阅链只读准备另存文档，无订阅源码实施。"
+  ],
+  "validation": [
+    "功能C ea238af完整6566项6501P/1F/62skip/2xf/20warnings/282.94秒，外层283.485；11进程正常finish/unconfigure/全部原三阶段、空trace、源/HEAD/依赖稳定，严格inspect_phase核验保存v021-functional-c-audit.json。",
+    "原失败summary确为“正在处理本次操作，请等待或先取消；输入内容保留。”而非“完整”；receipt_details源SHA与v0.20源码Git blob相等，原test_v019_receipt_gui整文件SHA与C快照相等，不把它说成0.21新引入缺陷或掩盖为随机失败。",
+    "新屏障red2F/2P/0.95秒，明确done先到仍在run与finished先到结果迟投；关闭有/无done原边界为2P。修后相关45P/15.31秒，新增callback中close/ValueError、错误后再试与每worker单次release后47P/17.16秒（外层17.687），原GUI/实际工作进程E2E/收据core全保。",
+    "独立架构代理只读确认竞态与两阶段方案、任意次序及关闭/回调路径，无测试/改文件；其指出的callback内部close/throw覆盖缺口已由root加真实QThread两项测试通过。Ruff/diff通过，原件evidence/v021-receipt-worker-finish.json。"
+  ],
+  "remaining": [
+    "累计128新增预期60功能/68串行；新候选完整收集应6938=6566功能+372串行，633验证文件/17依赖。四精确KNOWN迁移保持；A/B/C失败完整保留，不能计最终通过。",
+    "保存干净候选后重收集/功能D及同源串行，严格联合证据审计，再归档/双构建/原生/冻结与旧新helper/ZIP交付0.21。",
+    "下一版v022-readonly-preparation为独立只读候选方案，先0.21交付；原舍入、两TAIL、性能开放项保留，不碰真实账号/用户数据/旧安装、真实平台或依赖/推送。"
+  ]
+}

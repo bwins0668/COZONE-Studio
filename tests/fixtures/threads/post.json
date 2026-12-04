@@ -1,0 +1,241 @@
+{
+ "_meta": {
+  "source": "https://www.threads.com/t/DfLnIF0F5Uo",
+  "recorded": "2026-11-01",
+  "note": "scrubbed (record_fixtures.py)"
+ },
+ "data": {
+  "final_url": "https://www.threads.com/@nasa/post/DfLnIF0F5Uo",
+  "code": "DfLnIF0F5Uo",
+  "post": {
+   "pk": "4020479172170716456",
+   "id": "4020479172170716456_28829152388",
+   "user": {
+    "pk": "28829152388",
+    "username": "nasa",
+    "id": "28829152388",
+    "is_meta_ai_bot": false,
+    "full_name": "NASA",
+    "transparency_label": null,
+    "transparency_product": null,
+    "transparency_product_enabled": false,
+    "is_verified": true,
+    "has_onboarded_to_text_post_app": true,
+    "text_post_app_is_private": false,
+    "platform_podcast_episode_info": null,
+    "platform_podcast_info": null
+   },
+   "text_post_app_info": {
+    "show_header_follow": false,
+    "is_reply": false,
+    "id": "XDTTextPostAppMediaInfo:18200975299388251",
+    "best_of_threads_attachment_info": null,
+    "is_ghost_post": false,
+    "self_thread_info": null,
+    "is_spoiler_media": false,
+    "tappable_elements": [],
+    "is_markup": false,
+    "attachment_tombstone_info": null,
+    "is_pinched": false,
+    "ghost_post_exp_time_ms": null,
+    "ghost_post_approximate_like_count_str": null,
+    "ghost_post_reply_type": null,
+    "ghost_post_approximate_reply_count_str": null,
+    "direct_reply_count": 131,
+    "profile_update_attachment_info": null,
+    "custom_feed_preview_info": null,
+    "platform_podcast_episode_info": null,
+    "platform_podcast_info": null,
+    "link_preview_attachment": {
+     "image_url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.71878-15/882312744_1072452479131273_8189393604889225952_n.jpg?stp=dst-jpg_e35_tt6&_nc_cat=REDACTED&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJlZmdfdGFnIjoiQ0xJUFMuYmVzdF9pbWFnZV91cmxnZW4uQzMifQ%3D%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70289&oh=REDACTED&oe=REDACTED&dl=1",
+     "link_background_color": null,
+     "provider_card_info": null,
+     "title": "Happy Halloween!",
+     "url": "https://www.instagram.com/reel/DfLCpw5FfMO/",
+     "display_url": "instagram.com",
+     "favicon_url": "https://static.cdninstagram.com/rsrc.php/y1/r/a9xtRspWaK0.webp",
+     "should_center_crop_image": null,
+     "temporal_event_info": null
+    },
+    "link_preview_response": null,
+    "linked_inline_media": {
+     "media_type": 2,
+     "is_paid_partnership": null,
+     "text_post_app_info": null,
+     "user": {
+      "id": "50101577629",
+      "pk": "50101577629",
+      "username": "astro_anil"
+     },
+     "audio": null,
+     "caption": {
+      "text": "Happy Halloween!"
+     },
+     "caption_is_edited": false,
+     "pk": "4020318758447215374",
+     "transcription_data": null,
+     "carousel_media": null,
+     "code": "DfLCpw5FfMO",
+     "image_versions2": {
+      "candidates": [
+       {
+        "height": 1136,
+        "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.71878-15/882312744_1072452479131273_8189393604889225952_n.jpg?stp=dst-jpg_e15_tt6&_nc_cat=REDACTED&ig_cache_key=NDAyMDMxODc1ODQ0NzIxNTM3NDE4MDk3ODcwMTgxNjY1NjMw.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjY0MC5zZHIudmlkZW9fZmlyc3RfZnJhbWVfdGh1bWJuYWlsLkMzIn0%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70289&oh=REDACTED&oe=REDACTED",
+        "width": 640
+       },
+       {
+        "height": 852,
+        "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.71878-15/882312744_1072452479131273_8189393604889225952_n.jpg?stp=dst-jpg_e15_p480x480_tt6&_nc_cat=REDACTED&ig_cache_key=NDAyMDMxODc1ODQ0NzIxNTM3NDE4MDk3ODcwMTgxNjY1NjMw.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjY0MC5zZHIudmlkZW9fZmlyc3RfZnJhbWVfdGh1bWJuYWlsLkMzIn0%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70289&oh=REDACTED&oe=REDACTED",
+        "width": 480
+       },
+       {
+        "height": 568,
+        "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.71878-15/882312744_1072452479131273_8189393604889225952_n.jpg?stp=dst-jpg_e15_p320x320_tt6&_nc_cat=REDACTED&ig_cache_key=NDAyMDMxODc1ODQ0NzIxNTM3NDE4MDk3ODcwMTgxNjY1NjMw.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjY0MC5zZHIudmlkZW9fZmlyc3RfZnJhbWVfdGh1bWJuYWlsLkMzIn0%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70289&oh=REDACTED&oe=REDACTED",
+        "width": 320
+       },
+       {
+        "height": 426,
+        "url": "https://scontent-nrt6-1.cdninstagram.com/v/t51.71878-15/882312744_1072452479131273_8189393604889225952_n.jpg?stp=dst-jpg_e15_p240x240_tt6&_nc_cat=REDACTED&ig_cache_key=NDAyMDMxODc1ODQ0NzIxNTM3NDE4MDk3ODcwMTgxNjY1NjMw.3-ccb7-5&ccb=REDACTED&_nc_sid=REDACTED&efg=eyJ2ZW5jb2RlX3RhZyI6IkNMSVBTLnhwaWRzLjY0MC5zZHIudmlkZW9fZmlyc3RfZnJhbWVfdGh1bWJuYWlsLkMzIn0%3D&_nc_ohc=REDACTED&_nc_oc=REDACTED&_nc_zt=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_gid=REDACTED&_nc_ss=70289&oh=REDACTED&oe=REDACTED",
+        "width": 240
+       }
+      ]
+     },
+     "original_height": 1920,
+     "original_width": 1080,
+     "is_dash_eligible": 1,
+     "number_of_qualities": 8,
+     "video_dash_manifest": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"urn:mpeg:dash:schema:mpd:2011 DASH-MPD.xsd\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\" minBufferTime=\"PT2S\" type=\"static\" mediaPresentationDuration=\"PT15.6S\" FBManifestTimestamp=\"1793517816\" FBManifestIdentifier=\"FvCjt64NGBJyMmV2ZXZwOS1yMWdlbjJ2cDkZlrzvwuvX+qVAvLTzte/6pUC8z+G47/qlQLzqz7vv+qVAvIW+vu/6pUC8oKzB7/qlQLy7msTv+qVAvNaIx+/6pUC88fbJ7/qlQCIYGGRhc2hfbG5faGVhYWNfdmJyM19hdWRpbyI2ABQAEhQASA5OT1RfQ0xBU1NJRklFRAA=\"><Period id=\"0\" duration=\"PT15.6S\"><AdaptationSet id=\"0\" contentType=\"video\" subsegmentAlignment=\"true\" par=\"9:16\" FBUnifiedUploadResolutionMos=\"360:75.9\"><Representation id=\"18097873271665630v\" bandwidth=\"191999\" codecs=\"vp09.00.31.08.00.01.01.01.00\" mimeType=\"video/mp4\" sar=\"1:1\" FBEncodingTag=\"dash_r2evevp9-r1gen2vp9_q20\" FBContentLength=\"374399\" FBPlaybackResolutionMos=\"0:100,360:72,480:69,720:66.9,1080:68\" FBPlaybackResolutionMosConfidenceLevel=\"high\" FBPlaybackResolutionCsvqm=\"0:100,360:90.6,480:87.5,720:81.7,1080:74.8\" width=\"720\" height=\"1280\" frameRate=\"15360/512\" FBQualityClass=\"hd\" FBQualityLabel=\"240p\"><BaseURL>https://scontent-nrt1-2.cdninstagram.com/o1/v/t2/f2/m367/AQPjK57mW4TeqqaRXMI0hIcTE2XUw5ol2gTvc60xC6_oKMBQ9QvdXG2ympNgXmoq5qQk-9oxRquq4mpagNtjCdFnt_z7byR60ZO6-K0.mp4?_nc_cat=107&amp;_nc_sid=9ca052&amp;_nc_ht=scontent-nrt1-2.cdninstagram.com&amp;_nc_ohc=nFX1ILz9tocQ7kNvwFkd843&amp;efg=eyJ2ZW5jb2RlX3RhZyI6ImlnLXhwdmRzLmNsaXBzLmlnd3d3LUMzLmRhc2hfcjJldmV2cDktcjFnZW4ydnA5X3EyMCIsInZpZGVvX2lkIjpudWxsLCJvaWxfdXJsZ2VuX2FwcF9pZCI6MjM4MjYwMTE4Njk3MzY3LCJjbGllbnRfbmFtZSI6ImlnIiwieHB2X2Fzc2V0X2lkIjoxODA5Nzg3MDA0OTY2NTYzMCwiYXNzZXRfYWdlX2RheXMiOjAsInZpX3VzZWNhc2VfaWQiOjEwMDk5LCJkdXJhdGlvbl9zIjoxNSwiYml0cmF0ZSI6MTkxOTk5LCJ1cmxnZW5fc291cmNlIjoid3d3In0%3D&amp;ccb=17-1&amp;_nc_gid=xAYy9k65Hl_BNU87ZG8IIQ&amp;_nc_ss=70289&amp;_nc_zt=28&amp;oh=00_AQRf0IGzMZtXOn_OLCyFJaEGwWu4Q4DZTw391ygYaKTUDQ&amp;oe=6AECC508</BaseURL><SegmentBase indexRange=\"818-897\" timescale=\"15360\" FBMinimumPrefetchRange=\"898-16603\" FBPartialPrefetchDuration=\"2500\" FBPartialPrefetchRange=\"898-45328\" FBFirstSegmentRange=\"898-78452\" FBFirstSegmentDuration=\"5000\" FBSecondSegmentRange=\"78453-215269\" FBPrefetchSegmentRange=\"898-78452\" FBPrefetchSegmentDuration=\"5000\"><Initialization range=\"0-817\"/></SegmentBase></Representation><Representation id=\"18097873283665630v\" bandwidth=\"254463\" codecs=\"vp09.00.31.08.00.01.01.01.00\" mimeType=\"video/mp4\" sar=\"1:1\" FBEncodingTag=\"dash_r2evevp9-r1gen2vp9_q30\" FBContentLength=\"496203\" FBPlaybackResolutionMos=\"0:100,360:76.2,480:73.3,720:70.8,1080:71.2\" FBPlaybackResolutionMosConfidenceLevel=\"high\" FBPlaybackResolutionCsvqm=\"0:100,360:93,480:90.7,720:85.9,1080:80.2\" width=\"720\" height=\"1280\" frameRate=\"15360/512\" FBQualityClass=\"hd\" FBQualityLabel=\"270p\"><BaseURL>https://scontent-nrt6-1.cdninstagram.com/o1/v/t2/f2/m367/AQPoD3fE-ipyLU7Dk0V0PQAsNrmAy_SMgelPsqEbts031vZkjmheaprPPpCfG1MF7z2tXRfKBwDOQo7PBEKL_7tphvza_F9KSl0jFSI.mp4?_nc_cat=100&amp;_nc_sid=9ca052&amp;_nc_ht=scontent-nrt6-1.cdninstagram.com&amp;_nc_ohc=It1guuKog64Q7kNvwHNbZac&amp;efg=eyJ2ZW5jb2RlX3RhZyI6ImlnLXhwdmRzLmNsaXBzLmlnd3d3LUMzLmRhc2hfcjJldmV2cDktcjFnZW4ydnA5X3EzMCIsInZpZGVvX2lkIjpudWxsLCJvaWxfdXJsZ2VuX2FwcF9pZCI6MjM4MjYwMTE4Njk3MzY3LCJjbGllbnRfbmFtZSI6ImlnIiwieHB2X2Fzc2V0X2lkIjoxODA5Nzg3MDA0OTY2NTYzMCwiYXNzZXRfYWdlX2RheXMiOjAsInZpX3VzZWNhc2VfaWQiOjEwMDk5LCJkdXJhdGlvbl9zIjoxNSwiYml0cmF0ZSI6MjU0NDYzLCJ1cmxnZW5fc291cmNlIjoid3d3In0%3D&amp;ccb=17-1&amp;_nc_gid=xAYy9k65Hl_BNU87ZG8IIQ&amp;_nc_ss=70289&amp;_nc_zt=28&amp;oh=00_AQTVkOFUU38L_OxF1wuqLWUrvyy1nvuCRTZU_WdyAJUJTA&amp;oe=6AECA17D</BaseURL><SegmentBase indexRange=\"818-897\" timescale=\"15360\" FBMinimumPrefetchRange=\"898-20566\" FBPartialPrefetchDuration=\"2500\" FBPartialPrefetchRange=\"898-60550\" FBFirstSegmentRange=\"898-106284\" FBFirstSegmentDuration=\"5000\" FBSecondSegmentRange=\"106285-289881\" FBPrefetchSegmentRange=\"898-106284\" FBPrefetchSegm…",
+     "video_versions": [
+      {
+       "type": 101,
+       "url": "https://scontent-nrt6-1.cdninstagram.com/o1/v/t2/f2/m86/AQMKYp2gvOxeFJ3keKOoe6TucWJYXFJqTPCq9WzHpdfTDHTGKed78hRPyyC0iuVVnC_xzwRKFToao38eCXRfQiJu-4CeVBW48H8-HXE.mp4?_nc_cat=REDACTED&_nc_sid=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_ohc=REDACTED&efg=REDACTED&ccb=REDACTED&vs=5652aaead19a5740&_nc_vs=REDACTED&_nc_gid=REDACTED&_nc_ss=70289&_nc_zt=REDACTED&oh=REDACTED&oe=REDACTED"
+      },
+      {
+       "type": 102,
+       "url": "https://scontent-nrt6-1.cdninstagram.com/o1/v/t2/f2/m86/AQMKYp2gvOxeFJ3keKOoe6TucWJYXFJqTPCq9WzHpdfTDHTGKed78hRPyyC0iuVVnC_xzwRKFToao38eCXRfQiJu-4CeVBW48H8-HXE.mp4?_nc_cat=REDACTED&_nc_sid=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_ohc=REDACTED&efg=REDACTED&ccb=REDACTED&vs=5652aaead19a5740&_nc_vs=REDACTED&_nc_gid=REDACTED&_nc_ss=70289&_nc_zt=REDACTED&oh=REDACTED&oe=REDACTED"
+      },
+      {
+       "type": 103,
+       "url": "https://scontent-nrt6-1.cdninstagram.com/o1/v/t2/f2/m86/AQMKYp2gvOxeFJ3keKOoe6TucWJYXFJqTPCq9WzHpdfTDHTGKed78hRPyyC0iuVVnC_xzwRKFToao38eCXRfQiJu-4CeVBW48H8-HXE.mp4?_nc_cat=REDACTED&_nc_sid=REDACTED&_nc_ht=scontent-nrt6-1.cdninstagram.com&_nc_ohc=REDACTED&efg=REDACTED&ccb=REDACTED&vs=5652aaead19a5740&_nc_vs=REDACTED&_nc_gid=REDACTED&_nc_ss=70289&_nc_zt=REDACTED&oh=REDACTED&oe=REDACTED"
+      }
+     ],
+     "has_audio": true,
+     "id": "4020318758447215374_50101577629"
+    },
+    "snippet_attachment_info": null,
+    "game_score_share_info": null,
+    "public_view_count_card_attachment_info": null,
+    "community_emoji_update_attachment_info": null,
+    "community_champion_card_attachment_info": null,
+    "special_effects_enabled_str": "",
+    "algo_tweaks_info": null,
+    "text_fragments": {
+     "fragments": [
+      {
+       "fragment_type": "plaintext",
+       "link_fragment": null,
+       "mention_fragment": null,
+       "plaintext": "Happy Halloween, from the crew aboard the space station! 🎃🚀\n\nShow us your out-of-this-world costumes in the comments!",
+       "looking_for_recs_fragment": null,
+       "cashtag_fragment": null,
+       "inline_sticker_fragment": null,
+       "linkified_web_url": null,
+       "linkified_in_app_url": null,
+       "styling_info": null
+      }
+     ]
+    },
+    "can_reply": false,
+    "gen_ai_reply_bot_on_media_deny_reason": "UNAVAILABLE",
+    "reply_control": "everyone",
+    "tag_header": {
+     "display_name": "Space Threads",
+     "is_community": false,
+     "tag_cluster_name": "Space Threads",
+     "id": "18401017042011621",
+     "community_favicon_url": null,
+     "community_emoji": null
+    },
+    "share_info": {
+     "quoted_attachment_author_attribution_allowed": true,
+     "quoted_attachment_post_unavailable": false,
+     "quoted_attachment_post": null,
+     "quoted_post": null,
+     "reposted_post": null
+    },
+    "reply_to_author": null,
+    "reply_approval_info": {
+     "pending_reply_status": null,
+     "pending_reply_count": null,
+     "ignored_reply_count": null
+    },
+    "hush_info": null,
+    "system_status_message": null,
+    "root_post_author": null,
+    "private_reply_partner": null,
+    "self_thread_count": 0,
+    "author_context_pill": null,
+    "is_liked_by_root_author": false,
+    "pinned_post_info": {
+     "is_pinned_to_parent_post": false,
+     "is_pinned_to_profile": false
+    },
+    "related_trends_info": null,
+    "is_post_unavailable": false,
+    "post_unavailable_reason": null,
+    "post_tombstone_info": null,
+    "best_of_threads_info": null,
+    "show_podcast_link": false,
+    "fediverse_info": null,
+    "is_reply_approval_enabled": null,
+    "can_private_reply": false
+   },
+   "is_paid_partnership": null,
+   "audio": null,
+   "caption": {
+    "text": "Happy Halloween, from the crew aboard the space station! 🎃🚀\n\nShow us your out-of-this-world costumes in the comments!",
+    "can_translate": null,
+    "has_translation": null,
+    "pk": "18200975302388251",
+    "text_translation": null
+   },
+   "caption_is_edited": false,
+   "transcription_data": null,
+   "carousel_media": null,
+   "code": "DfLnIF0F5Uo",
+   "image_versions2": {
+    "candidates": []
+   },
+   "original_height": 612,
+   "original_width": 612,
+   "is_dash_eligible": null,
+   "number_of_qualities": null,
+   "video_dash_manifest": null,
+   "video_versions": null,
+   "has_audio": null,
+   "media_type": 19,
+   "caption_add_on": null,
+   "text_app_music_info": null,
+   "fbid": "18200975299388251",
+   "audience": null,
+   "giphy_media_info": null,
+   "text_app_glimmer_post_info": null,
+   "original_lang_for_translations": null,
+   "detected_language": "en",
+   "media_overlay_info": null,
+   "source_type": null,
+   "metaPlace": null,
+   "meta_place": null,
+   "gen_ai_detection_method": {
+    "detection_method": "NONE"
+   },
+   "taken_at": 1793498487,
+   "triage_comments": {
+    "count_up_to": 0
+   },
+   "canonical_url": null,
+   "is_fb_only": null,
+   "is_internal_only": null
+  }
+ }
+}

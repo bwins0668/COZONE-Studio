@@ -1,0 +1,25 @@
+{
+  "id": "0135-v026-legacy-reference-composition-and-third-freeze",
+  "title": "精确补齐旧参考规则组合，保留第二轮完整失败并准备第三次冻结",
+  "at": "2026-11-14T14:14:45.205390+09:00",
+  "status": "组件99项通过，尚未执行新根完整F/T",
+  "summary": "b36完整F为6876P/1F/62原setupskip，230.906秒，T未启动。唯一失败源于新增真实Bili测试URL使现有采样混合文本覆盖了两条既有兼容语义叠加，独立参考只取HTTP时漏掉原BT；当前链接识别业务代码未变。新增窄组合oracle保独立参考与严格负控，原所有断言及输入集合保留。",
+  "changes": [
+    "tests/tools/v026_legacy_links.py仅组合原字面BT和移除invalid无xt前缀后的独立ref HTTP，精确源序唯一union；屏蔽magnet内tracker等URL，拒绝丢失/改写/增加/重复/乱序。",
+    "旧v018 test只新增import和一条OR，50原assert不变；旧v018/v019 helper、ledger、router、TAIL均原字节保留。",
+    "新test_v026_legacy_link_composition实际31纯F，source corpus仍3237、无增减，原失败坏配对仍在，不是换输入碰巧通过。",
+    "实际34模块按7F/27T声明，旧conftest除新集合和union外整AST仍与基线相同；旧IDs/phase/guards/180case和1800phase预算不变。",
+    "第二次failedF与collector等107文件84269671B已forceadd并逐Gitblob保全，原6876P1F不改pass/skip；F40主报告原字节归档。"
+  ],
+  "validation": [
+    "第二F完整原件Temp/og/v026-functional-b36e3430-a/result.json SHAfa4a7709c04522054eeec5d17a86e7392c0fe65866c2485c03b0826bd84dca06，826源/17META/HEAD/clean前后同，原Job0活动。",
+    "两次failedF的setup-skip逐ID都与原ca1562 F62集合完全一致，无unknown/missing、无callskip、无xfail。",
+    "F40真实原route1F→完整相关v018pins(含mutants)/v014pins/v019links/newcomposition99P0skip0xf，原PID58028 Job239→0，828源/17META前后同。",
+    "F40 final主报告80c89ef0695c5ccc20d9cd465ff68da6b58bad9d2171134cadfda581dc5f6b88；独立review无明确P1/P2，所有writer已停。"
+  ],
+  "remaining": [
+    "锁定本提交后真实cleanHEAD，完整v4三收集后F10→T0；不把组件或旧failedF原件拼接为通过。",
+    "实际source/joint通过后准备该acceptedHEAD新归档和native13绑定，构建full/lite、原17/80/4与新18编译用例。",
+    "8件发行/桌面4件与最新版快捷方式readback、12件恢复断点及最终停止v0.26仍待真实执行。"
+  ]
+}
