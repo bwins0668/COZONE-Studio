@@ -92,7 +92,6 @@ done
 
 if [[ "${BUILD_FULL}" -eq 0 && "${BUILD_LITE}" -eq 0 ]]; then
     BUILD_FULL=1
-    BUILD_LITE=1
 fi
 
 if [[ -z "${ARCH}" ]]; then
@@ -130,7 +129,13 @@ fi
 RELEASE_DIR="${OUT_ROOT}/release"
 mkdir -p "${RELEASE_DIR}"
 
-PYTHON_BOOTSTRAP="${PYTHON_BIN:-python3}"
+if [[ -n "${PYTHON_BIN:-}" ]]; then
+    PYTHON_BOOTSTRAP="${PYTHON_BIN}"
+elif command -v python3.12 >/dev/null 2>&1; then
+    PYTHON_BOOTSTRAP="$(command -v python3.12)"
+else
+    PYTHON_BOOTSTRAP="python3"
+fi
 PY="${VENV_DIR}/bin/python"
 
 if [[ ! -x "${PY}" ]]; then
@@ -206,8 +211,12 @@ run_privacy_gate() {
     local target_tree="$1"
     local priv_words_file="${OUT_ROOT}/.private-words-check.txt"
     local local_user="${USERNAME:-${USER:-${LOGNAME:-}}}"
-    if [[ "${local_user}" == "runner" || ${#local_user} -lt 4 ]]; then
-        local_user="ci_host_${RANDOM:-9999}"
+    if [[ "${local_user}" == "runner" || ${#local_user} -le 5 ]]; then
+        if [[ -n "${HOME:-}" && "${HOME}" != *"/runner" && ${#HOME} -ge 6 ]]; then
+            local_user="${HOME}"
+        else
+            local_user="ci_host_${RANDOM:-9999}"
+        fi
     fi
     if [[ -n "${COZONE_PRIVATE_WORDS:-}" && -f "${COZONE_PRIVATE_WORDS}" ]]; then
         cp "${COZONE_PRIVATE_WORDS}" "${priv_words_file}"

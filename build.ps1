@@ -364,6 +364,11 @@ function Build-Variant([string]$name, [bool]$lite) {
     $versionParts = $version.Split('.')
     $testDocName = "v{0}{1}-external-test.md" -f $versionParts[0], $versionParts[1].PadLeft(2, '0')
     $testDoc = Join-Path $root (Join-Path "docs" $testDocName)
+    if (-not (Test-Path -LiteralPath $testDoc -PathType Leaf)) {
+        $latestDoc = Get-ChildItem -LiteralPath (Join-Path $root "docs") -Filter "v*-external-test.md" -File |
+            Sort-Object Name | Select-Object -Last 1
+        if ($latestDoc) { $testDoc = $latestDoc.FullName }
+    }
     if (-not (Test-Path -LiteralPath $testDoc -PathType Leaf)) { throw "external test instructions are missing: $testDoc" }
     Copy-Item -LiteralPath $testDoc -Destination (Join-Path $folder "外测说明.md") -Force
     # Keep the linked capacity reports usable in portable packages.
