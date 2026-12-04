@@ -441,6 +441,8 @@ def _keep(entry) -> bool:
 
 a.datas = [d for d in a.datas if _keep(d)]
 a.binaries = [b for b in a.binaries if _keep(b)]
+if hasattr(a, "symlinks"):
+    a.symlinks = [s for s in a.symlinks if _keep(s)]
 
 
 def _check_macos_deno_links(deno_bin: Path) -> None:

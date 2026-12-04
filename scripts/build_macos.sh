@@ -351,6 +351,9 @@ build_variant() {
     cp "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${app_docs_dir}/THIRD_PARTY_NOTICES.md"
     cp "${EXTERNAL_TEST_DOC}" "${app_docs_dir}/$(basename "${EXTERNAL_TEST_DOC}")"
 
+    # Remove any dangling symlinks left by trimmed frameworks before sealing code signature.
+    find "${app_path}" -type l ! -exec test -e {} \; -print -delete
+
     # Ad-hoc deep codesign (e.g. codesign --force --deep --sign - COZONE.app) and strict signature verification.
     codesign --force --deep --sign - "${app_path}"
     codesign --verify --deep --strict "${app_path}"

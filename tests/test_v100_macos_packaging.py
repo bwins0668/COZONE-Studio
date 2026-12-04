@@ -286,7 +286,7 @@ def test_github_workflow_macos_dmg_matrix_and_artifacts():
     build_job = jobs["build-macos-dmg"]
     matrix_include = build_job["strategy"]["matrix"]["include"]
     arches = {row["arch"]: row["os"] for row in matrix_include}
-    assert arches == {"arm64": "macos-15", "x86_64": "macos-15-intel"}
+    assert arches == {"arm64": "macos-26", "x86_64": "macos-15-intel"}
 
     steps = build_job["steps"]
     uses_list = [step.get("uses", "") for step in steps]
