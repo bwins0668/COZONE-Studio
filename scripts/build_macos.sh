@@ -205,9 +205,9 @@ fi
 run_privacy_gate() {
     local target_tree="$1"
     local priv_words_file="${OUT_ROOT}/.private-words-check.txt"
-    local local_user="${USER:-${LOGNAME:-runner}}"
-    if [[ ${#local_user} -lt 4 ]]; then
-        local_user="macos_${local_user}_host"
+    local local_user="${USERNAME:-${USER:-${LOGNAME:-github-actions-runner}}}"
+    if [[ "${local_user}" == "runner" || ${#local_user} -lt 4 ]]; then
+        local_user="github-actions-runner"
     fi
     if [[ -n "${COZONE_PRIVATE_WORDS:-}" && -f "${COZONE_PRIVATE_WORDS}" ]]; then
         cp "${COZONE_PRIVATE_WORDS}" "${priv_words_file}"

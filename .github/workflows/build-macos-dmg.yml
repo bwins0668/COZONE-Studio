@@ -72,12 +72,13 @@ jobs:
           USERNAME: github-actions-runner
         run: |
           ruff check tools/make_icns.py tests/test_v100_macos_packaging.py COZONE-macos.spec
-          pytest tests/test_v100_macos_packaging.py -v -n 0
+          pytest tests/test_v100_macos_packaging.py -v
           python tools/privacy_gate.py --tree scripts
 
       - name: Build signed COZONE .app & UDZO .dmg (${{ matrix.arch }})
         env:
           OG_MACOS_OUT_ROOT: ${{ runner.temp }}/cozone-macos
+          USERNAME: github-actions-runner
         run: |
           VARIANT_ARGS=()
           if [[ "${{ inputs.variant }}" == "full" ]]; then
@@ -104,7 +105,7 @@ jobs:
               rm -rf "${PROBE_TMP}"
             fi
           done
-          pytest tests/test_v100_macos_packaging.py --frozen -v -n 0
+          pytest tests/test_v100_macos_packaging.py --frozen -v
           ls -lh "${OUT_ROOT}/release/"
           cat "${OUT_ROOT}/release/SHA256SUMS-macos-${{ matrix.arch }}.txt"
 
