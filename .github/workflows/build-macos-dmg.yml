@@ -69,7 +69,7 @@ jobs:
       - name: Verify packaging contracts & privacy gate before build
         env:
           QT_QPA_PLATFORM: offscreen
-          USERNAME: github-actions-runner
+          USERNAME: ci-run-${{ github.run_id }}
         run: |
           ruff check tools/make_icns.py tests/test_v100_macos_packaging.py COZONE-macos.spec
           pytest tests/test_v100_macos_packaging.py -v
@@ -78,7 +78,7 @@ jobs:
       - name: Build signed COZONE .app & UDZO .dmg (${{ matrix.arch }})
         env:
           OG_MACOS_OUT_ROOT: ${{ runner.temp }}/cozone-macos
-          USERNAME: github-actions-runner
+          USERNAME: ci-run-${{ github.run_id }}
         run: |
           VARIANT_ARGS=()
           if [[ "${{ inputs.variant }}" == "full" ]]; then

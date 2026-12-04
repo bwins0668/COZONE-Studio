@@ -261,7 +261,8 @@ def home_problems(env: dict | None = None) -> list[str]:
     fine).  About 0.3 s (one interpreter with QtCore)."""
     env = make_child_env() if env is None else env
     try:
-        p = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", _HOME_PROBE, json.dumps(QT_HOME_LOCATIONS)],
+        locations = () if sys.platform == "darwin" else QT_HOME_LOCATIONS
+        p = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", _HOME_PROBE, json.dumps(locations)],
                            env=env, cwd=str(OG_TMP_ROOT), capture_output=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as e:
         return [f"the probe interpreter did not run: {e}"]
