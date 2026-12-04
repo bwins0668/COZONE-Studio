@@ -92,6 +92,7 @@ jobs:
         env:
           OG_MACOS_OUT_ROOT: ${{ runner.temp }}/cozone-macos
           QT_QPA_PLATFORM: offscreen
+          USERNAME: ci-run-${{ github.run_id }}
         run: |
           set -euo pipefail
           OUT_ROOT="${OG_MACOS_OUT_ROOT}"
