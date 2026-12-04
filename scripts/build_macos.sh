@@ -273,6 +273,8 @@ if bool(info.get("webengine")) is not want_we:
     raise SystemExit(f"selfcheck webengine={info.get('webengine')!r}, expected {want_we}")
 if info.get("ffmpeg") is not True:
     raise SystemExit("selfcheck: bundled ffmpeg was not detected")
+if info.get("multimedia") != "ffmpeg":
+    raise SystemExit(f"selfcheck: multimedia backend mismatch: {info.get('multimedia')!r} != 'ffmpeg'")
 if not info.get("js_runtime", {}).get("ok"):
     raise SystemExit(f"selfcheck: js_runtime failed: {info.get('js_runtime')}")
 if "error" in info:
@@ -352,6 +354,119 @@ build_variant() {
         chmod 755 "${app_path}/Contents/Frameworks/deno/deno"
     fi
 
+    # Verify Mach-O otool -L @rpath dependency closure across Contents/ before sealing code signature.
+    "${PY}" - "${app_path}" <<'PYEOF'
+import os
+import pathlib
+import struct
+import subprocess
+import sys
+
+app_path = pathlib.Path(sys.argv[1])
+contents_dir = app_path / "Contents"
+frameworks_dir = contents_dir / "Frameworks"
+
+if not frameworks_dir.is_dir():
+    raise SystemExit(f"Missing Frameworks directory: {frameworks_dir}")
+
+available_names: set[str] = set()
+available_rel_paths: set[str] = set()
+for root, dirnames, filenames in os.walk(frameworks_dir, followlinks=False):
+    root_path = pathlib.Path(root)
+    for name in filenames:
+        available_names.add(name)
+        available_rel_paths.add(str((root_path / name).relative_to(frameworks_dir)).replace("\\", "/"))
+    for dname in dirnames:
+        dp = root_path / dname
+        if dp.is_symlink():
+            available_names.add(dname)
+            available_rel_paths.add(str(dp.relative_to(frameworks_dir)).replace("\\", "/"))
+
+MACHO_MAGICS = {
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+}
+FAT_MAGICS = {b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
+
+
+def is_macho(path: pathlib.Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(8)
+    except OSError:
+        return False
+    if len(hdr) < 4:
+        return False
+    magic = hdr[:4]
+    if magic in MACHO_MAGICS:
+        return True
+    if magic in FAT_MAGICS and len(hdr) == 8:
+        fmt = ">I" if magic == b"\xca\xfe\xba\xbe" else "<I"
+        nfat = struct.unpack(fmt, hdr[4:8])[0]
+        return 1 <= nfat <= 20
+    return False
+
+
+checked = 0
+missing: list[str] = []
+for root, _dirnames, filenames in os.walk(contents_dir, followlinks=False):
+    root_path = pathlib.Path(root)
+    for name in filenames:
+        candidate = root_path / name
+        if candidate.is_symlink() or not candidate.is_file() or not is_macho(candidate):
+            continue
+        checked += 1
+
+        id_proc = subprocess.run(
+            ["otool", "-D", str(candidate)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self_id_names: set[str] = set()
+        if id_proc.returncode == 0:
+            for line in id_proc.stdout.splitlines()[1:]:
+                val = line.strip()
+                if val and not val.endswith(":"):
+                    self_id_names.add(pathlib.PurePosixPath(val).name)
+
+        deps_proc = subprocess.run(
+            ["otool", "-L", str(candidate)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if deps_proc.returncode != 0:
+            raise SystemExit(f"otool -L failed on {candidate}: {deps_proc.stderr.strip()}")
+
+        for line in deps_proc.stdout.splitlines()[1:]:
+            dep = line.strip().split(" (", 1)[0].strip()
+            if not dep.startswith("@rpath/"):
+                continue
+            rel_dep = dep[len("@rpath/"):]
+            dep_base = pathlib.PurePosixPath(rel_dep).name
+            if dep_base in self_id_names:
+                continue
+            if (
+                rel_dep not in available_rel_paths
+                and dep_base not in available_names
+                and not (frameworks_dir / rel_dep).exists()
+            ):
+                rel_bin = candidate.relative_to(app_path)
+                missing.append(f"{rel_bin} -> {dep}")
+
+if checked == 0:
+    raise SystemExit(f"Mach-O otool -L closure check found 0 binaries under {contents_dir}")
+if missing:
+    raise SystemExit(
+        "Mach-O otool -L closure check failed (missing dependencies under Contents/Frameworks):\n  "
+        + "\n  ".join(missing)
+    )
+print(f"Mach-O otool -L closure check passed ({checked} binaries verified)")
+PYEOF
+
     # Copy release documentation inside Contents/Resources/docs BEFORE codesign so the bundle seal stays intact.
     local app_docs_dir="${app_path}/Contents/Resources/docs"
     mkdir -p "${app_docs_dir}"
@@ -363,8 +478,19 @@ build_variant() {
     # Remove any dangling symlinks left by trimmed frameworks before sealing code signature.
     find "${app_path}" -type l ! -exec test -e {} \; -print -delete
 
-    # Ad-hoc deep codesign (e.g. codesign --force --deep --sign - COZONE.app) and strict signature verification.
-    codesign --force --deep --sign - "${app_path}"
+    # Sign bundle with entitlements (Developer ID + hardened runtime when APPLE_SIGN_IDENTITY is set; ad-hoc otherwise).
+    local entitlements_file="${REPO_ROOT}/assets/macos/entitlements.plist"
+    if [[ ! -f "${entitlements_file}" ]]; then
+        echo "error: missing entitlements plist at ${entitlements_file}" >&2
+        exit 1
+    fi
+    if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]]; then
+        codesign --force --deep --options runtime --timestamp \
+            --entitlements "${REPO_ROOT}/assets/macos/entitlements.plist" \
+            --sign "${APPLE_SIGN_IDENTITY}" "${app_path}"
+    else
+        codesign --force --deep --sign - --entitlements "${REPO_ROOT}/assets/macos/entitlements.plist" "${app_path}"
+    fi
     codesign --verify --deep --strict "${app_path}"
 
     # Isolated runtime verification: COZONE.app/Contents/MacOS/COZONE --selfcheck & --native-probe js.
@@ -374,14 +500,52 @@ build_variant() {
         return 0
     fi
 
-    # Stage DMG folder with .app bundle (ditto preserves macOS framework symlinks!), /Applications link, and docs.
+    # Stage DMG folder with .app bundle (ditto preserves macOS framework symlinks!), /Applications link, and one-click installer.
     mkdir -p "${stage_dir}"
     ditto "${app_path}" "${stage_dir}/${app_name}"
     ln -s /Applications "${stage_dir}/Applications"
-    cp "${REPO_ROOT}/README.md" "${stage_dir}/README.md"
-    cp "${REPO_ROOT}/LICENSE" "${stage_dir}/LICENSE"
-    cp "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${stage_dir}/THIRD_PARTY_NOTICES.md"
-    cp "${EXTERNAL_TEST_DOC}" "${stage_dir}/$(basename "${EXTERNAL_TEST_DOC}")"
+
+    local cmd_script="${stage_dir}/安装并首次打开 COZONE.command"
+    cat > "${cmd_script}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_NAME="${app_name}"
+SCRIPT_DIR="\$(cd "\$(dirname "\$0")" && pwd)"
+SRC_APP="\${SCRIPT_DIR}/\${APP_NAME}"
+TARGET_APP="/Applications/\${APP_NAME}"
+
+if [[ ! -d "\${SRC_APP}" ]]; then
+    echo "错误：未在当前目录找到 \${APP_NAME}（\${SRC_APP}）" >&2
+    exit 1
+fi
+
+echo "正在安装 \${APP_NAME}..."
+if [[ -w "/Applications" ]] && { [[ ! -e "\${TARGET_APP}" ]] || [[ -w "\${TARGET_APP}" ]]; }; then
+    rm -rf "\${TARGET_APP}"
+    ditto "\${SRC_APP}" "\${TARGET_APP}"
+else
+    if ! osascript \\
+        -e 'on run {srcApp, dstApp}' \\
+        -e 'do shell script "rm -rf " & quoted form of dstApp & " && /usr/bin/ditto " & quoted form of srcApp & " " & quoted form of dstApp & " && (/usr/bin/xattr -dr com.apple.quarantine " & quoted form of dstApp & " 2>/dev/null || true)" with administrator privileges' \\
+        -e 'end run' \\
+        "\${SRC_APP}" "\${TARGET_APP}"; then
+        echo "未能写入 /Applications，正在改为安装到当前用户的应用程序目录..."
+        TARGET_APP="\$HOME/Applications/\${APP_NAME}"
+        mkdir -p "\$HOME/Applications"
+        rm -rf "\${TARGET_APP}"
+        ditto "\${SRC_APP}" "\${TARGET_APP}"
+    fi
+fi
+
+echo "正在清除 Gatekeeper 隔离属性..."
+xattr -dr com.apple.quarantine "\${TARGET_APP}" 2>/dev/null || true
+
+echo "安装完成：\${TARGET_APP}"
+echo "正在首次打开 \${APP_NAME}..."
+open -a "\${TARGET_APP}"
+EOF
+    chmod 755 "${cmd_script}"
 
     # Privacy gate on staged DMG payload before packing UDZO image.
     run_privacy_gate "${stage_dir}"
@@ -394,6 +558,23 @@ build_variant() {
         -format UDZO \
         "${dmg_path}"
     hdiutil verify "${dmg_path}"
+
+    if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]]; then
+        if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
+            xcrun notarytool submit "${dmg_path}" \
+                --keychain-profile "${APPLE_NOTARY_PROFILE}" \
+                --wait
+            xcrun stapler staple "${dmg_path}"
+        elif [[ -n "${APPLE_NOTARY_KEY_ID:-}" && -n "${APPLE_NOTARY_ISSUER_ID:-}" && -n "${APPLE_NOTARY_KEY_PATH:-}" ]]; then
+            xcrun notarytool submit "${dmg_path}" \
+                --key "${APPLE_NOTARY_KEY_PATH}" \
+                --key-id "${APPLE_NOTARY_KEY_ID}" \
+                --issuer "${APPLE_NOTARY_ISSUER_ID}" \
+                --wait
+            xcrun stapler staple "${dmg_path}"
+        fi
+    fi
+
     rm -rf "${stage_dir}"
 
     echo "Packaged DMG: ${dmg_path}"

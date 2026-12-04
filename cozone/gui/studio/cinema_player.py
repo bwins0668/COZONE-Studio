@@ -14,6 +14,7 @@ from collections.abc import Callable, Sequence
 
 from collections import OrderedDict
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -2283,7 +2284,8 @@ class CinemaPlayerWidget(QFrame):
             except Exception:
                 self._video_widget = None
             return mp
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Failed to initialize embedded QMediaPlayer: %s", exc)
             self._mp = None
             self._audio_out = None
             return None

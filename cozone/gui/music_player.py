@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections import OrderedDict, deque
@@ -52,7 +53,8 @@ def multimedia():
             from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
             _MULTIMEDIA = (QMediaPlayer, QAudioOutput)
-        except Exception:  # noqa: BLE001 - 精简构建里 DLL 可能缺失
+        except Exception as exc:  # noqa: BLE001 - 精简构建里 DLL 可能缺失
+            logging.getLogger(__name__).warning("QtMultimedia import failed: %s", exc)
             _MULTIMEDIA = False
     return _MULTIMEDIA or None
 

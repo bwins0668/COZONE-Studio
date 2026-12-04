@@ -326,6 +326,7 @@ def _fake_bundle(root: Path, *, deno=True, version="2.9.8", scripts=("core.min.j
     if deno:
         (root / "deno").mkdir(parents=True, exist_ok=True)
         (root / "deno" / "deno.exe").write_bytes(b"MZ")
+        (root / "deno" / "deno").write_bytes(b"#!/bin/sh\n")
         if version is not None:
             (root / "deno" / "VERSION").write_text(version + "\n", "utf-8")
     sol = root / "yt_dlp_ejs" / "yt" / "solver"
@@ -372,6 +373,7 @@ def test_probe_webengine_success_path(monkeypatch):
 
 def _fake_pyside(monkeypatch, root: Path, plugins=(), libs=()) -> None:
     """A PySide6 package dir with these multimedia plugins / top-level DLLs (the imports themselves are faked)."""
+    monkeypatch.setattr(sys, "platform", "win32")
     pkg = root / "PySide6"
     (pkg / "plugins" / "multimedia").mkdir(parents=True)
     for n in plugins:

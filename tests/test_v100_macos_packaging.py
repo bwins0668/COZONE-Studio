@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import struct
@@ -20,6 +22,7 @@ MAKE_ICNS_PATH = REPO_ROOT / "tools" / "make_icns.py"
 PRIVACY_GATE_PATH = REPO_ROOT / "tools" / "privacy_gate.py"
 MACOS_SPEC_PATH = REPO_ROOT / "COZONE-macos.spec"
 MACOS_REQ_PATH = REPO_ROOT / "requirements.macos.native.txt"
+ENTITLEMENTS_PATH = REPO_ROOT / "assets" / "macos" / "entitlements.plist"
 BUILD_SH_PATH = REPO_ROOT / "scripts" / "build_macos.sh"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "build-macos-dmg.yml"
 COZONE_PNG_PATH = REPO_ROOT / "assets" / "cozone.png"
@@ -195,8 +198,29 @@ def test_cozone_macos_spec_ast_and_bundle_plist_contracts():
         "libtorrent",
         "PySide6.QtWebEngineWidgets",
         "support-summary.json",
+        "qtconcurrent.framework",
     ):
         assert token in source, f"Missing required token {token!r} in COZONE-macos.spec"
+
+    assigns = {
+        target.id: node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    common_drop = tuple(ast.literal_eval(assigns["COMMON_DROP"]))
+    assert "qtconcurrent" not in common_drop, '"qtconcurrent" must not be in COMMON_DROP (breaks QtMultimedia)'
+    assert "pyside6/qtconcurrent" in common_drop
+    excludes = tuple(
+        elt.value
+        for elt in assigns["excludes"].elts
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+    )
+    assert "PySide6.QtConcurrent" in excludes
+    assert "CORE_KEEP_FRAMEWORKS" in assigns
+    core_keep = tuple(ast.literal_eval(assigns["CORE_KEEP_FRAMEWORKS"]))
+    assert "qtconcurrent.framework" in core_keep
 
 
 def test_cozone_macos_spec_retired_ui_modules_sync_with_win_spec():
@@ -217,6 +241,21 @@ def test_cozone_macos_spec_retired_ui_modules_sync_with_win_spec():
     for mod in macos_retired:
         mod_file = REPO_ROOT / (mod.replace(".", "/") + ".py")
         assert mod_file.is_file(), f"Retired module {mod} missing in source repo"
+
+
+def test_macos_entitlements_plist_valid_and_grants_required_keys():
+    assert ENTITLEMENTS_PATH.is_file(), f"Missing {ENTITLEMENTS_PATH}"
+    raw = ENTITLEMENTS_PATH.read_bytes()
+    assert b"\r\n" not in raw and b"\r" not in raw, "assets/macos/entitlements.plist must use LF (\\n) line endings only"
+    data = plistlib.loads(raw)
+    assert isinstance(data, dict)
+    for key in (
+        "com.apple.security.cs.allow-jit",
+        "com.apple.security.cs.allow-unsigned-executable-memory",
+        "com.apple.security.cs.disable-library-validation",
+        "com.apple.security.network.client",
+    ):
+        assert data.get(key) is True, f"Missing or disabled entitlement {key!r} in {ENTITLEMENTS_PATH}"
 
 
 def test_build_macos_sh_strict_lf_and_bash_structure():
@@ -248,6 +287,10 @@ def test_build_macos_sh_strict_lf_and_bash_structure():
         'COZONE-macos-${ARCH}-lite-v${VERSION}.dmg',
         "tools/privacy_gate.py",
         'SHA256SUMS-macos-${ARCH}.txt',
+        "otool -L",
+        "entitlements.plist",
+        "multimedia",
+        "安装并首次打开 COZONE.command",
     )
     for fragment in required_fragments:
         assert fragment in text, f"Missing {fragment!r} in scripts/build_macos.sh"
@@ -378,5 +421,8 @@ def test_macos_frozen_app_selfcheck_when_present(request, tmp_path):
             proc = subprocess.run([str(app_bin), "--selfcheck"], capture_output=True, text=True, env=env, timeout=60)
             assert proc.returncode == 0, proc.stderr
             assert f'"variant": "{want_variant}"' in proc.stdout
+            info = json.loads(proc.stdout)
+            assert info["variant"] == want_variant
+            assert info.get("multimedia") == "ffmpeg"
             checked += 1
     assert checked >= 1, f"Expected at least one built .app under {out_root}"

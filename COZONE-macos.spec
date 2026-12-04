@@ -281,7 +281,6 @@ COMMON_DROP = (
     "qthttpserver",
     "qtuitools",
     "qtxml",
-    "qtconcurrent",
     "qtnetworkauth",
     "qtsvgwidgets",
     "qtopenglwidgets",
@@ -380,6 +379,8 @@ LITE_DROP = (
     "qtwebengine_locales",
     "qtwebengineprocess",
 )
+# Keep C++ frameworks needed unconditionally on macOS (e.g. QtMultimedia.framework links @rpath/QtConcurrent).
+CORE_KEEP_FRAMEWORKS = ("qtconcurrent.framework",)
 # Keep QtWebEngineCore.framework's transitive C++ framework dependencies intact in the full build.
 WEBENGINE_KEEP_FRAMEWORKS = (
     "qtwebenginecore.framework",
@@ -408,6 +409,8 @@ KEEP_QM = ("qtbase_", "qtwebengine_", "qt_zh", "qt_en")
 
 def _keep(entry) -> bool:
     name = entry[0].replace("\\", "/").lower()
+    if any(fw in name for fw in CORE_KEEP_FRAMEWORKS):
+        return True
     if not LITE and any(fw in name for fw in WEBENGINE_KEEP_FRAMEWORKS):
         return True
     if not LITE and "pyside6/qtprintsupport" in name:

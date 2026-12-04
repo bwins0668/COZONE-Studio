@@ -10,14 +10,31 @@ def _og_rthook():
     import os
     import sys
 
-    from _pyi_rth_utils import prepend_path_to_environment_variable
+    from _pyi_rth_utils import is_macos_app_bundle, prepend_path_to_environment_variable
     from _pyi_rth_utils import qt as qt_rth_utils
 
     qt_rth_utils.ensure_single_qt_bindings_package("PySide6")
-    qt_path = os.path.join(sys._MEIPASS, "PySide6")
+
+    if sys.platform.startswith("win"):
+        qt_path = os.path.join(sys._MEIPASS, "PySide6")
+    else:
+        qt_path = os.path.join(sys._MEIPASS, "PySide6", "Qt")
+
     os.environ["QT_PLUGIN_PATH"] = os.path.join(qt_path, "plugins")
-    os.environ["QML2_IMPORT_PATH"] = os.path.join(qt_path, "qml")
-    prepend_path_to_environment_variable(sys._MEIPASS, "PATH")
+
+    if is_macos_app_bundle:
+        qt_path_res = os.path.normpath(
+            os.path.join(sys._MEIPASS, "..", "Resources", os.path.relpath(qt_path, sys._MEIPASS))
+        )
+        os.environ["QML2_IMPORT_PATH"] = os.pathsep.join([os.path.join(qt_path_res, "qml"), os.path.join(qt_path, "qml")])
+    else:
+        os.environ["QML2_IMPORT_PATH"] = os.path.join(qt_path, "qml")
+
+    if sys.platform.startswith("win"):
+        prepend_path_to_environment_variable(sys._MEIPASS, "PATH")
+    elif sys.platform == "darwin" and not is_macos_app_bundle:
+        prepend_path_to_environment_variable(sys._MEIPASS, "DYLD_LIBRARY_PATH")
+
     if sys.argv[1:2] not in (["--native-probe"], ["--resource-browser"], ["--media-transport-worker"]):
         qt_rth_utils.create_embedded_qt_conf("PySide6", qt_path)
 

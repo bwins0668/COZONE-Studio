@@ -85,13 +85,15 @@ def _qt_version() -> str | None:
 
 
 FFMPEG_LIBS = ("avcodec-", "avformat-", "avutil-", "swresample-", "swscale-")
+MACOS_FFMPEG_LIBS = ("libavcodec.", "libavformat.", "libavutil.", "libswresample.", "libswscale.")
 
 
 def _probe_multimedia() -> str | None:
-    """The in-app player's backend (大图浏览, v0.11): 'ffmpeg' or 'windows' when QtMultimedia /
-    QtMultimediaWidgets import (DLLs load, nothing starts) and the backend plugin is in
-    ``PySide6/plugins/multimedia`` (FFmpeg's plugin also needs its five libraries); None otherwise -
-    the viewer then quietly hands videos to the system player, which only this check makes visible."""
+    """The in-app player's backend (大图浏览, v0.11): 'ffmpeg', 'windows', or 'darwin' when
+    QtMultimedia / QtMultimediaWidgets import (libraries load, nothing starts) and the backend
+    plugin is in PySide6's multimedia plugins folder (FFmpeg's plugin also needs its five
+    libraries); None otherwise - the viewer then quietly hands videos to the system player,
+    which only this check makes visible."""
     try:
         import os
 
@@ -100,11 +102,29 @@ def _probe_multimedia() -> str | None:
         import PySide6.QtMultimediaWidgets  # noqa: F401
 
         base = os.path.dirname(PySide6.__file__)
-        plugins = {n.lower() for n in os.listdir(os.path.join(base, "plugins", "multimedia"))}
-        libs = []
-        for d in {base, getattr(sys, "_MEIPASS", None) or base}:    # PyInstaller may put them at the top
-            libs += [n.lower() for n in os.listdir(d) if n.lower().endswith(".dll")]
-    except Exception:  # noqa: BLE001  (ImportError, OSError: DLL load failed / no plugin folder)
+        if sys.platform == "darwin":
+            plugin_dir = os.path.join(base, "Qt", "plugins", "multimedia")
+            if not os.path.isdir(plugin_dir):
+                plugin_dir = os.path.join(base, "plugins", "multimedia")
+            plugins = {n.lower() for n in os.listdir(plugin_dir) if n.lower().endswith(".dylib")}
+            libs = []
+            for d in {base, os.path.join(base, "Qt", "lib"), getattr(sys, "_MEIPASS", None) or base}:
+                if os.path.isdir(d):
+                    libs += [n.lower() for n in os.listdir(d) if n.lower().endswith(".dylib")]
+        else:
+            plugins = {n.lower() for n in os.listdir(os.path.join(base, "plugins", "multimedia"))}
+            libs = []
+            for d in {base, getattr(sys, "_MEIPASS", None) or base}:    # PyInstaller may put them at the top
+                libs += [n.lower() for n in os.listdir(d) if n.lower().endswith(".dll")]
+    except Exception:  # noqa: BLE001  (ImportError, OSError: DLL/dylib load failed / no plugin folder)
+        return None
+    if sys.platform == "darwin":
+        if "libffmpegmediaplugin.dylib" in plugins and all(
+            any(n.startswith(p) for n in libs) for p in MACOS_FFMPEG_LIBS
+        ):
+            return "ffmpeg"
+        if "libdarwinmediaplugin.dylib" in plugins:
+            return "darwin"
         return None
     if "ffmpegmediaplugin.dll" in plugins and all(any(n.startswith(p) for n in libs) for p in FFMPEG_LIBS):
         return "ffmpeg"

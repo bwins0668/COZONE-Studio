@@ -79,6 +79,7 @@ jobs:
         env:
           OG_MACOS_OUT_ROOT: ${{ runner.temp }}/cozone-macos
           USERNAME: ci-run-${{ github.run_id }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
         run: |
           VARIANT_ARGS=()
           if [[ "${{ inputs.variant }}" == "all" ]]; then

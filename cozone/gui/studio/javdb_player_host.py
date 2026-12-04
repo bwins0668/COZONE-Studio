@@ -859,7 +859,10 @@ class JavdbPlayerHost(QFrame):
 
         self._attach_media_player_hooks(self.player._mp)
         if not started:
-            self._record_and_emit_error("无法启动内嵌视频播放器")
+            self._record_and_emit_error(
+                "无法启动内嵌视频播放器",
+                forced_state=JavdbPageState.UNSUPPORTED_DRM_OR_CODEC,
+            )
             return False
         last_error = self._last_error
         self._reset_evidence(is_preview=effective_preview)
