@@ -26,12 +26,10 @@ from ...core.app_updater import (
     AppReleaseInfo,
     apply_staged_update,
     check_latest_release,
-    detect_running_variant,
     download_and_stage_release,
 )
 from ..guards import settle_default
 from ..qthreads import disconnect_all, release
-from .theme import DARK_THEMES, studio_theme
 from .widgets import StatusBadge, StudioCard, polish_studio_dialog, style_dialog_buttons
 
 CLOSE_WHILE_APPLYING = "正在下载或校验新版本，请等待完成后再关闭（或先取消更新）。"
@@ -46,10 +44,6 @@ def _fmt_size(size_bytes: int) -> str:
     if n >= 1024:
         return f"{n / 1024:.0f} KB"
     return f"{n} B"
-
-
-def _variant_label(variant: str) -> str:
-    return "完整版 (Full)" if str(variant or "").lower() == "full" else "精简版 (Lite)"
 
 
 class _CheckWorker(QThread):
@@ -81,7 +75,7 @@ class _ApplyWorker(QThread):
         self,
         info: AppReleaseInfo,
         *,
-        variant: str,
+        variant: str = "full",
         proxy: str | None = None,
         cancel_event: threading.Event | None = None,
     ):
@@ -106,7 +100,7 @@ class _ApplyWorker(QThread):
 
 
 class AppUpdateDialog(QDialog):
-    """COZONE client self-update dialog (monochrome Pearl UI)."""
+    """Compact Full-only self-update dialog (monochrome Pearl UI)."""
 
     release_checked = Signal(object)
 
@@ -119,9 +113,9 @@ class AppUpdateDialog(QDialog):
         request_app_quit: Callable[[], None] | None = None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("检查应用更新")
-        self.setMinimumWidth(560)
-        self.resize(620, 500)
+        self.setWindowTitle("检查更新")
+        self.setMinimumWidth(420)
+        self.resize(440, 235)
 
         self._host = host_obj
         self._request_app_quit = request_app_quit
@@ -129,9 +123,6 @@ class AppUpdateDialog(QDialog):
         self._worker: QThread | None = None
         self._worker_mode: str = ""
         self._cancel_event = threading.Event()
-        self._current_variant = (
-            preloaded_info.current_variant if preloaded_info is not None else detect_running_variant()
-        )
         self._current_version = (
             preloaded_info.current_version if preloaded_info is not None else _APP_VERSION
         )
@@ -140,101 +131,87 @@ class AppUpdateDialog(QDialog):
         polish_studio_dialog(
             self,
             root,
-            "检查应用更新",
-            "校验安装包通过后自动重启",
+            "检查更新",
+            "下载校验完成后自动重启",
         )
 
-        # Summary card: current version/variant + latest version badge + variant selector
-        summary_card = StudioCard(self, padding=(14, 12, 14, 12), spacing=10)
+        # Compact summary card: prominent version headline + current version + status badge
+        summary_card = StudioCard(self, padding=(14, 12, 14, 12), spacing=8)
         sc_lay = summary_card.body_layout()
 
         top_row = QHBoxLayout()
         top_row.setSpacing(10)
 
         ver_col = QVBoxLayout()
-        ver_col.setSpacing(2)
-        self.current_label = QLabel(
-            f"当前版本：v{self._current_version} · {_variant_label(self._current_variant)}",
-            summary_card,
-        )
-        self.current_label.setTextFormat(Qt.PlainText)
-        vf = QFont(self.current_label.font())
-        vf.setWeight(QFont.Weight.DemiBold)
-        self.current_label.setFont(vf)
-        ver_col.addWidget(self.current_label)
+        ver_col.setSpacing(4)
+        self.headline_label = QLabel("正在检查更新…", summary_card)
+        self.headline_label.setTextFormat(Qt.PlainText)
+        hf = QFont(self.headline_label.font())
+        hf.setPointSize(14)
+        hf.setWeight(QFont.Weight.DemiBold)
+        self.headline_label.setFont(hf)
+        ver_col.addWidget(self.headline_label)
 
-        self.published_label = QLabel("发布渠道：GitHub Releases", summary_card)
-        self.published_label.setTextFormat(Qt.PlainText)
-        self.published_label.setProperty("role", "muted")
-        ver_col.addWidget(self.published_label)
+        self.current_label = QLabel(f"当前版本：v{self._current_version}", summary_card)
+        self.current_label.setTextFormat(Qt.PlainText)
+        self.current_label.setProperty("role", "muted")
+        ver_col.addWidget(self.current_label)
         top_row.addLayout(ver_col, 1)
 
         self.latest_badge = StatusBadge("检查中…", role="muted", parent=summary_card)
         top_row.addWidget(self.latest_badge, 0, Qt.AlignVCenter)
         sc_lay.addLayout(top_row)
 
-        self.variant_row_widget = QWidget(summary_card)
-        variant_row = QHBoxLayout(self.variant_row_widget)
-        variant_row.setContentsMargins(0, 0, 0, 0)
-        variant_row.setSpacing(10)
-        var_lbl = QLabel("安装包版本：", self.variant_row_widget)
-        var_lbl.setProperty("role", "muted")
-        variant_row.addWidget(var_lbl)
-
-        self.variant_combo = QComboBox(self.variant_row_widget)
-        self.variant_combo.addItem("完整版（内置浏览器）", "full")
-        self.variant_combo.addItem("精简版", "lite")
-        default_idx = 0 if self._current_variant == "full" else 1
-        self.variant_combo.setCurrentIndex(default_idx)
-        self.variant_combo.currentIndexChanged.connect(self._sync_install_button)
-        variant_row.addWidget(self.variant_combo, 1)
-        sc_lay.addWidget(self.variant_row_widget)
-
         root.addWidget(summary_card)
 
-        # Release notes
-        notes_title = QLabel("更新说明", self)
-        notes_title.setProperty("role", "muted")
-        root.addWidget(notes_title)
+        # Hidden legacy child widgets (Full-only & zero changelog clutter)
+        self.variant_row_widget = QWidget(self)
+        self.variant_combo = QComboBox(self.variant_row_widget)
+        self.variant_combo.addItem("完整版", "full")
+        self.variant_combo.setCurrentIndex(0)
+        self.variant_row_widget.hide()
 
         self.notes_view = QTextBrowser(self)
         self.notes_view.setOpenExternalLinks(True)
         self.notes_view.setReadOnly(True)
+        self.notes_view.hide()
         self.notes_edit = self.notes_view  # alias for test compatibility
-        self._apply_notes_style()
-        root.addWidget(self.notes_view, 1)
 
         # Progress & status
         self.progress_bar = QProgressBar(self)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(True)
+        self.progress_bar.hide()
         root.addWidget(self.progress_bar)
 
-        self.status_label = QLabel("准备就绪", self)
+        self.status_label = QLabel("正在检查最新版本…", self)
         self.status_label.setTextFormat(Qt.PlainText)
         self.status_label.setWordWrap(True)
         self.status_label.setProperty("role", "muted")
         root.addWidget(self.status_label)
 
+        root.addStretch(1)
+
         # Action buttons
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         self.btn_check = QPushButton("重新检查", self)
-        self.btn_install = QPushButton("下载并自动安装", self)
-        self.btn_install.setEnabled(False)
         self.btn_github = QPushButton("前往 GitHub", self)
+        self.btn_github.hide()
         self.btn_close = QPushButton("关闭", self)
+        self.btn_install = QPushButton("一键更新", self)
+        self.btn_install.setEnabled(False)
 
         style_dialog_buttons(
             primary=(self.btn_install,),
             pill=(self.btn_check, self.btn_github, self.btn_close),
         )
         btn_row.addWidget(self.btn_check)
-        btn_row.addWidget(self.btn_install)
         btn_row.addWidget(self.btn_github)
         btn_row.addStretch(1)
         btn_row.addWidget(self.btn_close)
+        btn_row.addWidget(self.btn_install)
         root.addLayout(btn_row)
 
         self.btn_check.clicked.connect(self.check)
@@ -252,7 +229,17 @@ class AppUpdateDialog(QDialog):
     # ------------------------------------------------------------------ helpers
     def _proxy(self) -> str | None:
         settings = getattr(self._host, "s", None)
-        val = str(getattr(settings, "proxy", "") or "").strip()
+        if settings is None:
+            return None
+        val = ""
+        proxy_for = getattr(settings, "proxy_for", None)
+        if callable(proxy_for):
+            try:
+                val = str(proxy_for("sites") or "").strip()
+            except Exception:
+                val = ""
+        if not val:
+            val = str(getattr(settings, "proxy", "") or "").strip()
         return val or None
 
     def _running(self) -> bool:
@@ -265,57 +252,25 @@ class AppUpdateDialog(QDialog):
         return self._worker is not None and self._worker_mode == "apply"
 
     def selected_variant(self) -> str:
-        data = self.variant_combo.currentData()
-        return "lite" if str(data or "").lower() == "lite" else "full"
+        return "full"
 
     def _has_selected_asset(self) -> bool:
-        if self._info is None:
-            return False
-        if self.selected_variant() == "lite":
-            return bool(self._info.lite_asset_url)
-        return bool(self._info.full_asset_url)
-
-    def _apply_notes_style(self) -> None:
-        is_dark = studio_theme.name in DARK_THEMES
-        toks = getattr(studio_theme, "tokens", {}) or {}
-        bg = toks.get("input") or ("#0d0d10" if is_dark else "#f8f8fa")
-        border = toks.get("border") or ("#24242b" if is_dark else "#e4e4e7")
-        text = "#f4f4f6" if is_dark else "#18181b"
-        muted = "#d4d4d8" if is_dark else "#3f3f46"
-        code_bg = "#18181d" if is_dark else "#ededf0"
-        self.notes_view.setStyleSheet(
-            f"QTextBrowser {{"
-            f" background-color: {bg};"
-            f" color: {muted};"
-            f" border: 1px solid {border};"
-            f" border-radius: 8px;"
-            f" padding: 10px 12px;"
-            f"}}"
-        )
-        self.notes_view.document().setDefaultStyleSheet(
-            f"body {{ color: {muted}; font-size: 13px; line-height: 1.55; }}"
-            f"h1, h2, h3, h4 {{ color: {text}; font-weight: 600; margin-top: 10px; margin-bottom: 4px; }}"
-            f"strong, b {{ color: {text}; }}"
-            f"p {{ margin-top: 4px; margin-bottom: 6px; }}"
-            f"ul, ol {{ margin-top: 4px; margin-bottom: 6px; }}"
-            f"li {{ color: {muted}; margin-bottom: 3px; }}"
-            f"a {{ color: {text}; text-decoration: underline; }}"
-            f"code, pre {{ background-color: {code_bg}; color: {text}; font-family: Consolas, monospace; }}"
-            f"hr {{ border: none; border-top: 1px solid {border}; }}"
-        )
+        return bool(self._info is not None and self._info.full_asset_url)
 
     def _sync_install_button(self) -> None:
         has_update = bool(self._info is not None and self._info.update_available)
         show_install_ui = has_update or self._applying()
         self.btn_install.setVisible(show_install_ui)
-        self.variant_row_widget.setVisible(show_install_ui)
+        self.btn_check.setVisible(not show_install_ui)
+        self.btn_close.setText("稍后" if has_update else "关闭")
+        self.variant_row_widget.hide()
+        self.notes_view.hide()
         self.progress_bar.setVisible(self._checking() or self._applying())
         can_install = not self._running() and has_update and self._has_selected_asset()
         self.btn_install.setEnabled(can_install)
 
     def _set_busy(self, busy: bool, *, mode: str = "") -> None:
         self.btn_check.setEnabled(not busy)
-        self.variant_combo.setEnabled(not busy)
         if busy:
             self.btn_install.setEnabled(False)
             if mode == "check":
@@ -337,33 +292,25 @@ class AppUpdateDialog(QDialog):
 
     def _apply_release_info(self, info: AppReleaseInfo) -> None:
         self._info = info
-        self.current_label.setText(
-            f"当前版本：v{info.current_version} · {_variant_label(info.current_variant)}"
-        )
-        if info.published_at:
-            self.published_label.setText(f"发布时间：{info.published_at}")
-
-        full_sz = _fmt_size(info.full_asset_size)
-        lite_sz = _fmt_size(info.lite_asset_size)
-        self.variant_combo.setItemText(
-            0,
-            f"完整版（内置浏览器）{' · ' + full_sz if full_sz else ''}",
-        )
-        self.variant_combo.setItemText(
-            1,
-            f"精简版{' · ' + lite_sz if lite_sz else ''}",
-        )
+        self._current_version = info.current_version
+        self.current_label.setText(f"当前版本：v{info.current_version}")
 
         if info.update_available:
-            self.latest_badge.set_badge(f"发现新版本 v{info.version}", "accent")
-            self.status_label.setText(f"可更新至 v{info.version}，点击「下载并自动安装」即可升级。")
+            self.headline_label.setText(f"发布了 v{info.version}")
+            self.latest_badge.set_badge("发现新版本", "accent")
+            if info.full_asset_url:
+                full_sz = _fmt_size(info.full_asset_size)
+                if full_sz:
+                    self.status_label.setText(f"安装包大小约 {full_sz}，下载校验完成后自动重启。")
+                else:
+                    self.status_label.setText("下载校验完成后将自动重启应用。")
+            else:
+                self.status_label.setText("该版本暂未提供完整安装包，请稍后再试。")
         else:
-            self.latest_badge.set_badge(f"已是最新 v{info.version}", "ok")
-            self.status_label.setText(f"当前已是最新版本 v{info.current_version}。")
+            self.headline_label.setText(f"当前已是最新版本 v{info.current_version}")
+            self.latest_badge.set_badge("已是最新", "ok")
+            self.status_label.setText("当前版本已是最新，无需更新。")
 
-        notes = info.body.strip() or f"### COZONE {info.tag_name or 'v' + info.version}\n\n（该版本未填写更新说明）"
-        self._apply_notes_style()
-        self.notes_view.setMarkdown(notes)
         self._sync_install_button()
         self.release_checked.emit(info)
 
@@ -371,8 +318,9 @@ class AppUpdateDialog(QDialog):
     def check(self) -> None:
         if self._running():
             return
+        self.headline_label.setText("正在检查更新…")
         self.latest_badge.set_badge("检查中…", "muted")
-        self.status_label.setText("正在检查 GitHub Releases 最新版本…")
+        self.status_label.setText("正在检查最新版本…")
         worker = _CheckWorker(proxy=self._proxy())
         self._worker = worker
         self._worker_mode = "check"
@@ -395,7 +343,7 @@ class AppUpdateDialog(QDialog):
         self.status_label.setText(f"正在准备下载 v{self._info.version}…")
         worker = _ApplyWorker(
             self._info,
-            variant=self.selected_variant(),
+            variant="full",
             proxy=self._proxy(),
             cancel_event=self._cancel_event,
         )
@@ -423,6 +371,7 @@ class AppUpdateDialog(QDialog):
         self._apply_release_info(info)
 
     def _on_check_failed(self, msg: str) -> None:
+        self.headline_label.setText("检查更新失败")
         self.latest_badge.set_badge("检查失败", "err")
         self.status_label.setText(f"检查更新失败：{msg}")
 

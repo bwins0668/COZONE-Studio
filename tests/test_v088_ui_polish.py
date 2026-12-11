@@ -24,7 +24,7 @@ def test_version_is_0_90_0() -> None:
     # C5：v0.89.0 DB 门户改版（Wave B + Wave C 全量落地）版本门禁
     import cozone
 
-    assert cozone.__version__ == "1.0.1"
+    assert cozone.__version__ == "1.0.2"
 
 
 @pytest.mark.parametrize(

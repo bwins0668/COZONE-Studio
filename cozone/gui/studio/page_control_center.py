@@ -639,7 +639,7 @@ class ControlCenterPage(QWidget):
         if external_test_active():
             self.cb_autostart.setEnabled(False)
             self.cb_autostart.setToolTip("外测模式不改 Windows 启动项")
-        self.cb_check_updates = QCheckBox("启动时后台检查 gallery-dl / yt-dlp 内核更新", c1)
+        self.cb_check_updates = QCheckBox("启动时自动检查应用与组件更新", c1)
         self.cb_def_captions = QCheckBox("默认保存作品正文文案 (.txt)", c1)
         self.cb_def_audios = QCheckBox("默认包含音频文件", c1)
         self.cb_def_documents = QCheckBox("默认包含附件 / 文档文件", c1)

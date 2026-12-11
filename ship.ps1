@@ -1,6 +1,6 @@
-﻿# Ship one COZONE version: build from a clean git archive of the commit (no network), then hand the
-# build outputs to deliver.ps1, which creates the desktop portable test package, installs the full
-# variant under %LOCALAPPDATA%\Programs\COZONE-v<ver> and refreshes/reads back the desktop shortcuts.
+﻿# Ship one COZONE version (Full-only): build from a clean git archive of the commit (no network), then hand the
+# Full build output to deliver.ps1, which creates the desktop portable test package, installs the full
+# variant under %LOCALAPPDATA%\Programs\COZONE and refreshes/reads back the desktop shortcut.
 # usage: powershell -NoProfile -ExecutionPolicy Bypass -File ship.ps1 -Version 0.66.0 -Commit <sha>
 #        [-Venv <python venv>] [-ReuseBuild]      (reuse an existing checkpoint and just re-deliver)
 # Saved as UTF-8 WITH a BOM: Windows PowerShell 5.1 otherwise reads the Chinese path/literal bytes in the
@@ -44,7 +44,7 @@ if (-not $ReuseBuild) {
     $log = Join-Path $out 'build.log'
     Push-Location (Join-Path $out 'src')
     $ErrorActionPreference = 'Continue'
-    & cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Full -Lite -SkipDependencies -Venv ""$Venv"" -OutRoot ""$out"" > ""$log"" 2>&1"
+    & cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Full -SkipDependencies -Venv ""$Venv"" -OutRoot ""$out"" > ""$log"" 2>&1"
     $code = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     Pop-Location

@@ -1,6 +1,6 @@
 """Self-update backend for the COZONE desktop application (Windows & macOS).
 
-Fetches the latest GitHub Release for ``bwins0668/COZONE`` (with an HTML
+Fetches the latest GitHub Release for ``bwins0668/COZONE-Studio`` (with an HTML
 fallback when the GitHub REST API is rate-limited), selects the matching
 platform/architecture/variant asset:
 - Windows x64: ``COZONE-win64-v*.zip`` / ``COZONE-win64-lite-v*.zip``
@@ -38,7 +38,7 @@ from .. import __version__ as _APP_VERSION
 
 log = logging.getLogger("cozone.app_updater")
 
-GITHUB_REPO = "bwins0668/COZONE"
+GITHUB_REPO = "bwins0668/COZONE-Studio"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_WEB_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 ALLOWED_HOSTS = frozenset(
@@ -580,31 +580,16 @@ def _check_via_web_fallback(
     )
 
 
-def check_latest_release(
+def _check_latest_release_once(
     *,
-    current_version: str | None = None,
-    proxy: str | None = None,
-    timeout: float = 10.0,
-    fetcher: Callable[..., Any] | None = None,
-    allow_in_tests: bool = False,
-    sys_platform: str | None = None,
-    machine: str | None = None,
+    cur_ver: str,
+    cur_variant: str,
+    proxy: str | None,
+    timeout: float,
+    fetcher: Callable[..., Any] | None,
+    sys_platform: str | None,
+    machine: str | None,
 ) -> AppReleaseInfo:
-    """Query GitHub Releases for the latest COZONE release.
-
-    Validates HTTPS and every redirect hop against :data:`ALLOWED_HOSTS`.
-    Falls back to parsing the GitHub Releases web page + ``expanded_assets``
-    when the REST API returns HTTP 403 or 429 (rate-limit).
-    """
-    if (
-        (os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("OG_SKIP_UPDATE_CHECK") == "1")
-        and fetcher is None
-        and not allow_in_tests
-    ):
-        raise AppUpdateError("测试环境已禁用自动联网检查")
-
-    cur_ver = str(current_version if current_version is not None else _APP_VERSION).strip().lstrip("vV")
-    cur_variant = detect_running_variant()
     api_headers = {"Accept": "application/vnd.github+json"}
 
     if fetcher is not None:
@@ -655,6 +640,60 @@ def check_latest_release(
     )
 
 
+def check_latest_release(
+    *,
+    current_version: str | None = None,
+    proxy: str | None = None,
+    timeout: float = 10.0,
+    fetcher: Callable[..., Any] | None = None,
+    allow_in_tests: bool = False,
+    sys_platform: str | None = None,
+    machine: str | None = None,
+) -> AppReleaseInfo:
+    """Query GitHub Releases for the latest COZONE release.
+
+    Validates HTTPS and every redirect hop against :data:`ALLOWED_HOSTS`.
+    Falls back to parsing the GitHub Releases web page + ``expanded_assets``
+    when the REST API returns HTTP 403 or 429 (rate-limit).
+    When ``fetcher is None`` and a non-empty ``proxy`` fails, retries once directly
+    over HTTPS without a proxy.
+    """
+    if (
+        (os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("OG_SKIP_UPDATE_CHECK") == "1")
+        and fetcher is None
+        and not allow_in_tests
+    ):
+        raise AppUpdateError("测试环境已禁用自动联网检查")
+
+    cur_ver = str(current_version if current_version is not None else _APP_VERSION).strip().lstrip("vV")
+    cur_variant = detect_running_variant()
+    has_proxy = bool(str(proxy or "").strip())
+
+    try:
+        return _check_latest_release_once(
+            cur_ver=cur_ver,
+            cur_variant=cur_variant,
+            proxy=proxy,
+            timeout=timeout,
+            fetcher=fetcher,
+            sys_platform=sys_platform,
+            machine=machine,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if fetcher is None and has_proxy:
+            log.warning("Proxy update check failed (%s); retrying direct HTTPS", exc)
+            return _check_latest_release_once(
+                cur_ver=cur_ver,
+                cur_variant=cur_variant,
+                proxy=None,
+                timeout=timeout,
+                fetcher=None,
+                sys_platform=sys_platform,
+                machine=machine,
+            )
+        raise
+
+
 # ====================================================================== download, verify & stage
 
 
@@ -679,7 +718,7 @@ def _parse_sha256sums(text: str) -> dict[str, str]:
     return table
 
 
-def _download_to_file(
+def _download_to_file_once(
     url: str,
     dest: Path,
     *,
@@ -690,9 +729,6 @@ def _download_to_file(
     cancel_check: Callable[[], bool] | None = None,
     on_chunk: Callable[[int, int], None] | None = None,
 ) -> str:
-    """Stream ``url`` to ``dest`` atomically and return its hex SHA-256 digest."""
-    _validate_url(url)
-    dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     hasher = hashlib.sha256()
 
@@ -781,6 +817,49 @@ def _download_to_file(
         close_fn = getattr(resp, "close", None)
         if callable(close_fn):
             close_fn()
+
+
+def _download_to_file(
+    url: str,
+    dest: Path,
+    *,
+    proxy: str | None = None,
+    timeout: float = 30.0,
+    expected_size: int = 0,
+    fetcher: Callable[..., Any] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    on_chunk: Callable[[int, int], None] | None = None,
+) -> str:
+    """Stream ``url`` to ``dest`` atomically and return its hex SHA-256 digest."""
+    _validate_url(url)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    has_proxy = bool(str(proxy or "").strip())
+
+    try:
+        return _download_to_file_once(
+            url,
+            dest,
+            proxy=proxy,
+            timeout=timeout,
+            expected_size=expected_size,
+            fetcher=fetcher,
+            cancel_check=cancel_check,
+            on_chunk=on_chunk,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if fetcher is None and has_proxy and not (callable(cancel_check) and cancel_check()):
+            log.warning("Proxy download failed for %s (%s); retrying direct HTTPS", url, exc)
+            return _download_to_file_once(
+                url,
+                dest,
+                proxy=None,
+                timeout=timeout,
+                expected_size=expected_size,
+                fetcher=None,
+                cancel_check=cancel_check,
+                on_chunk=on_chunk,
+            )
+        raise
 
 
 def _safe_extract_zip(zip_path: Path, dest_dir: Path, *, cancel_check: Callable[[], bool] | None = None) -> None:
@@ -1031,7 +1110,10 @@ def download_and_stage_release(
     is_darwin = plat == "darwin"
     arch = normalize_macos_arch(machine) if is_darwin else "win64"
 
-    chosen = str(variant or info.current_variant or detect_running_variant()).strip().lower()
+    chosen = str(variant or "full").strip().lower()
+    if chosen == "lite" and not info.lite_asset_url and info.full_asset_url:
+        log.info("Release v%s has no lite asset; upgrading to full build", ver)
+        chosen = "full"
     if chosen == "lite":
         asset_url = info.lite_asset_url
         default_name = (
@@ -1367,8 +1449,24 @@ def _build_portable_ps1(*, wait_pid: int, staged_dir: Path, target_dir: Path, ta
         "$movedOld = $false\r\n"
         "try {\r\n"
         "    if (Test-Path -LiteralPath $TargetDir) {\r\n"
-        "        Move-Item -LiteralPath $TargetDir -Destination $BackupDir -Force\r\n"
-        "        $movedOld = $true\r\n"
+        "        $moveErr = $null\r\n"
+        "        for ($attempt = 0; $attempt -lt 8; $attempt++) {\r\n"
+        "            try {\r\n"
+        "                Move-Item -LiteralPath $TargetDir -Destination $BackupDir -Force\r\n"
+        "                $movedOld = $true\r\n"
+        "                $moveErr = $null\r\n"
+        "                break\r\n"
+        "            } catch {\r\n"
+        "                $moveErr = $_\r\n"
+        "                if ($attempt -lt 7) {\r\n"
+        "                    Start-Sleep -Milliseconds 400\r\n"
+        "                }\r\n"
+        "            }\r\n"
+        "        }\r\n"
+        "        if (-not $movedOld) {\r\n"
+        "            if ($null -ne $moveErr) { throw $moveErr }\r\n"
+        "            throw \"Failed to move $TargetDir to $BackupDir\"\r\n"
+        "        }\r\n"
         "    }\r\n"
         "    Move-Item -LiteralPath $StagedDir -Destination $TargetDir -Force\r\n"
         "} catch {\r\n"
@@ -1380,6 +1478,37 @@ def _build_portable_ps1(*, wait_pid: int, staged_dir: Path, target_dir: Path, ta
         "if (Test-Path -LiteralPath $BackupDir) {\r\n"
         "    Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue\r\n"
         "}\r\n"
+        "try {\r\n"
+        "    $desktop = [Environment]::GetFolderPath('Desktop')\r\n"
+        "    if ($desktop -and (Test-Path -LiteralPath $desktop)) {\r\n"
+        "        $lnkPath = Join-Path $desktop 'COZONE 最新版.lnk'\r\n"
+        "        $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { "
+        "[Environment]::GetFolderPath('LocalApplicationData') }\r\n"
+        "        $defaultDir = Join-Path $localAppData 'Programs\\COZONE'\r\n"
+        "        $isDefaultDir = [IO.Path]::GetFullPath($TargetDir).TrimEnd('\\') -ieq "
+        "[IO.Path]::GetFullPath($defaultDir).TrimEnd('\\')\r\n"
+        "        $shouldRefresh = $isDefaultDir\r\n"
+        "        $wsh = $null\r\n"
+        "        if (-not $shouldRefresh -and (Test-Path -LiteralPath $lnkPath)) {\r\n"
+        "            $wsh = New-Object -ComObject WScript.Shell\r\n"
+        "            $existing = $wsh.CreateShortcut($lnkPath)\r\n"
+        "            if ($existing.TargetPath -and "
+        "([IO.Path]::GetFullPath($existing.TargetPath) -ieq [IO.Path]::GetFullPath($TargetExe))) {\r\n"
+        "                $shouldRefresh = $true\r\n"
+        "            }\r\n"
+        "        }\r\n"
+        "        if ($shouldRefresh) {\r\n"
+        "            if ($null -eq $wsh) {\r\n"
+        "                $wsh = New-Object -ComObject WScript.Shell\r\n"
+        "            }\r\n"
+        "            $sc = $wsh.CreateShortcut($lnkPath)\r\n"
+        "            $sc.TargetPath = $TargetExe\r\n"
+        "            $sc.WorkingDirectory = $TargetDir\r\n"
+        "            $sc.IconLocation = \"$TargetExe,0\"\r\n"
+        "            $sc.Save()\r\n"
+        "        }\r\n"
+        "    }\r\n"
+        "} catch {}\r\n"
         "Start-Process -FilePath $TargetExe -WorkingDirectory $TargetDir\r\n"
     )
 

@@ -1,8 +1,7 @@
 ﻿# Builds COZONE into portable folders + zips.
-#   powershell -File build.ps1          -> COZONE-win64-v<ver>.zip (完整版, with built-in login browser)
-#                                          + COZONE-win64-lite-v<ver>.zip (精简版, no QtWebEngine, ~1/3 size)
+#   powershell -File build.ps1          -> COZONE-win64-v<ver>.zip (完整版, default full-only, with built-in login browser)
 #   powershell -File build.ps1 -Full    -> full only
-#   powershell -File build.ps1 -Lite    -> lite only
+#   powershell -File build.ps1 -Lite    -> lite only (legacy opt-in)
 #   powershell -File build.ps1 -NoZip   -> build the folder(s) only
 # Build dirs live in a short temp path because deep Qt paths exceed Windows' 260-char limit.
 # Nothing is written into the repository (it may live in a synced folder): dist/work dirs are
@@ -98,7 +97,7 @@ foreach ($line in Get-Content $nativeLock) {
 $verLine = Get-Content (Join-Path $root "cozone\__init__.py") -Encoding UTF8 | Select-String -Pattern '__version__\s*=\s*"([^"]+)"'
 $version = if ($verLine) { $verLine.Matches[0].Groups[1].Value } else { "0.0.0" }
 
-if (-not $Full -and -not $Lite) { $Full = $true; $Lite = $true }
+if (-not $Full -and -not $Lite) { $Full = $true; $Lite = $false }
 Set-Location $root
 
 function Invoke-BundleProbe([string]$exe, [string[]]$probeArgs, [string]$outFile, [string]$errFile,

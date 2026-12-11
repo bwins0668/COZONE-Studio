@@ -380,6 +380,8 @@ class StudioWindow(QMainWindow):
         self._latest_app_release = None
         self._app_update_badge_active = False
         self._app_update_worker = None
+        self._active_app_update_dialog = None
+        self._auto_prompted_update_version = ""
         self._net_recovery_worker = None
         self._cached_lib_new: int = 0
         self._cached_kw_new: int = 0
@@ -560,8 +562,8 @@ class StudioWindow(QMainWindow):
         nav_lay.addWidget(self.disk_card)
         nav_lay.addSpacing(4)
 
-        # Online App Update modal trigger (GitHub Releases) — hidden until a newer version exists
-        self.app_update_btn = NavRailButton("  在线更新", self.nav_rail)
+        # Online App Update modal trigger (GitHub Releases) — always visible in left rail
+        self.app_update_btn = NavRailButton("  检查更新", self.nav_rail)
         self.app_update_btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
         self.app_update_btn.setIconSize(QSize(18, 18))
         self.app_update_btn.setCursor(Qt.PointingHandCursor)
@@ -570,7 +572,6 @@ class StudioWindow(QMainWindow):
         self.app_update_btn.setToolTip("检查更新")
         self.app_update_btn.clicked.connect(self.open_app_update_dialog)
         nav_lay.addWidget(self.app_update_btn)
-        self.app_update_btn.hide()
 
         # Accounts & Members modal trigger (single global entry)
         self.accounts_btn = NavRailButton("  账号与会员", self.nav_rail)
@@ -642,7 +643,7 @@ class StudioWindow(QMainWindow):
         self._refresh_kw_badge_cache()
         self._refresh_shell_badges()
         if self._should_check_app_updates():
-            QTimer.singleShot(6000, self, self._start_background_app_update_check)
+            QTimer.singleShot(1800, self, self._start_background_app_update_check)
 
     # ------------------------------------------------------------------ cold-start lazy page & overlay hydration
     @property
@@ -2056,7 +2057,7 @@ class StudioWindow(QMainWindow):
                     self.ws_quick_btn.setFixedHeight(btn_h)
                     self.ws_quick_btn.set_collapsed(False)
                 if hasattr(self, "app_update_btn"):
-                    self.app_update_btn.setText("  在线更新")
+                    self.app_update_btn.setText("  检查更新")
                     self.app_update_btn.setFixedHeight(btn_h)
                     self.app_update_btn.set_collapsed(False)
                 self.accounts_btn.setText("  账号与会员")
@@ -2602,21 +2603,32 @@ class StudioWindow(QMainWindow):
         prev_has_update = bool(getattr(self, "_app_update_badge_active", False))
         self._app_update_badge_active = has_update
         if hasattr(self, "app_update_btn"):
-            self.app_update_btn.setVisible(has_update)
+            self.app_update_btn.setVisible(True)
             if has_update:
                 tag = str(getattr(info, "tag_name", "") or "").strip()
                 if not tag and getattr(info, "version", ""):
                     tag = f"v{getattr(info, 'version')}"
                 self.app_update_btn.set_badge(1, "accent")
-                self.app_update_btn.setToolTip(f"可更新至 {tag}")
+                self.app_update_btn.setToolTip(f"可更新至 {tag}"[:18])
             else:
                 self.app_update_btn.set_badge(0, "muted")
                 self.app_update_btn.setToolTip("检查更新")
         if has_update != prev_has_update:
             self._refresh_nav_icons()
 
-    def open_app_update_dialog(self) -> None:
+    def open_app_update_dialog(self, checked: bool = False, *, auto_popup: bool = False) -> None:
+        _ = checked
         from .app_update_dialog import AppUpdateDialog
+
+        existing = getattr(self, "_active_app_update_dialog", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except RuntimeError:
+                self._active_app_update_dialog = None
 
         dlg = AppUpdateDialog(
             self.host,
@@ -2625,8 +2637,27 @@ class StudioWindow(QMainWindow):
             request_app_quit=self._quit_for_app_update,
         )
         dlg.release_checked.connect(self._apply_app_release_visibility)
-        dlg.exec()
-        dlg.deleteLater()
+        self._active_app_update_dialog = dlg
+        win_ref = weakref.ref(self)
+        dlg_ref = weakref.ref(dlg)
+
+        def _clear_active(_res: int = 0) -> None:
+            w = win_ref()
+            d = dlg_ref()
+            if w is not None and getattr(w, "_active_app_update_dialog", None) is d:
+                w._active_app_update_dialog = None
+
+        dlg.finished.connect(_clear_active)
+        if auto_popup:
+            dlg.finished.connect(dlg.deleteLater)
+            dlg.open()
+            return
+        try:
+            dlg.exec()
+        finally:
+            if getattr(self, "_active_app_update_dialog", None) is dlg:
+                self._active_app_update_dialog = None
+            dlg.deleteLater()
 
     def _should_check_app_updates(self) -> bool:
         if self._shut or not bool(getattr(self.s, "check_updates", False)):
@@ -2646,7 +2677,7 @@ class StudioWindow(QMainWindow):
 
         proxy = ""
         try:
-            proxy = str(self.s.proxy_for("sites") or "")
+            proxy = str(self.s.proxy_for("sites") or getattr(self.s, "proxy", "") or "")
         except Exception:
             proxy = ""
 
@@ -2669,6 +2700,14 @@ class StudioWindow(QMainWindow):
         if self._shut or err or info is None:
             return
         self._apply_app_release_visibility(info)
+        if bool(getattr(info, "update_available", False)) and not self._shut:
+            ver = str(getattr(info, "version", "") or "")
+            if ver and ver != getattr(self, "_auto_prompted_update_version", ""):
+                self._auto_prompted_update_version = ver
+                if not os.environ.get("PYTEST_CURRENT_TEST") or getattr(
+                    self, "_enable_auto_update_popup_in_test", False
+                ):
+                    self.open_app_update_dialog(auto_popup=True)
 
     def _open_notifications_drawer(self) -> None:
         panel = QWidget()
@@ -3687,6 +3726,13 @@ class StudioWindow(QMainWindow):
         if self._shut:
             return
         self._shut = True
+        upd_dlg = getattr(self, "_active_app_update_dialog", None)
+        if upd_dlg is not None:
+            self._active_app_update_dialog = None
+            try:
+                upd_dlg.close()
+            except Exception:
+                pass
         mkf = getattr(self, "_media_key_filter", None)
         if mkf is not None:
             mkf.uninstall()

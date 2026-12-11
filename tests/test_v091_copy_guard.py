@@ -75,7 +75,9 @@ BRAND_EXCEPTIONS: dict[tuple[str, str], str] = {
     ('studio/page_music.py', 'COZONE'): 'Colour seed of the cover art, never drawn.',
     ('workspace_shell.py', 'COZONE'): 'Retired shell brand header.',
 }
-HYPE_EXCEPTIONS: dict[tuple[str, str], str] = {}
+HYPE_EXCEPTIONS: dict[tuple[str, str], str] = {
+    ("studio/app_update_dialog.py", "一键更新"): "Explicit user-requested single-click self-update CTA.",
+}
 TIP_EXCEPTIONS: dict[tuple[str, str], str] = {
     ('cookie_dialog.py', '删除登录助手保存的登录状态和内置浏览器里这个平台的会话（其它平台不受影响；自己选择的 cookies.txt 不会被删除，只是不再使用）'):
         'Destructive logout: scope must stay explicit.',

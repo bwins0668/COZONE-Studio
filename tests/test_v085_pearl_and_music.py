@@ -91,8 +91,6 @@ def test_update_visibility_gate_and_markdown_dialog(qapp, tmp_path: Path, monkey
     monkeypatch.setenv("OG_INTENT_PROBE", "0")
     monkeypatch.setattr("cozone.gui.studio.page_live.probe_channels", lambda *a, **kw: [])
 
-    from PySide6.QtWidgets import QTextBrowser
-
     from cozone.core import settings as S
     from cozone.gui.studio.app_update_dialog import AppUpdateDialog
     from cozone.gui.studio.window import StudioWindow
@@ -109,10 +107,11 @@ def test_update_visibility_gate_and_markdown_dialog(qapp, tmp_path: Path, monkey
         win.show()
         qapp.processEvents()
 
-        # Initially hidden when no update has been detected
-        assert win.app_update_btn.isHidden() is True
+        # Always visible in left rail with badge cleared initially (v1.0.2)
+        assert win.app_update_btn.isHidden() is False
+        assert getattr(win.app_update_btn, "_badge_count", 0) == 0
 
-        # Remains hidden when background check reports update_available=False
+        # Remains visible with badge 0 when background check reports update_available=False
         up_to_date = _make_release_info(
             update_available=False,
             current_version="0.85.0",
@@ -120,9 +119,10 @@ def test_update_visibility_gate_and_markdown_dialog(qapp, tmp_path: Path, monkey
         )
         win._on_background_app_update_checked(None, up_to_date, None)
         qapp.processEvents()
-        assert win.app_update_btn.isHidden() is True
+        assert win.app_update_btn.isHidden() is False
+        assert getattr(win.app_update_btn, "_badge_count", 0) == 0
 
-        # Becomes visible ONLY when update_available=True
+        # Remains visible and lights up badge 1 when update_available=True
         newer = _make_release_info(
             update_available=True,
             current_version="0.85.0",
@@ -131,16 +131,18 @@ def test_update_visibility_gate_and_markdown_dialog(qapp, tmp_path: Path, monkey
         win._on_background_app_update_checked(None, newer, None)
         qapp.processEvents()
         assert win.app_update_btn.isHidden() is False
+        assert getattr(win.app_update_btn, "_badge_count", 0) == 1
 
-        # Reverts to hidden if a subsequent check reports update_available=False
+        # Stays visible and clears badge to 0 if a subsequent check reports update_available=False
         win._apply_app_release_visibility(up_to_date)
         qapp.processEvents()
-        assert win.app_update_btn.isHidden() is True
+        assert win.app_update_btn.isHidden() is False
+        assert getattr(win.app_update_btn, "_badge_count", 0) == 0
     finally:
         win.shutdown()
         win.close()
 
-    # AppUpdateDialog visibility & Markdown rendering audit
+    # AppUpdateDialog compact Full-only 1-click prompt audit (v1.0.2)
     fake_host = SimpleNamespace(
         s=SimpleNamespace(proxy_for=lambda _n: ""),
     )
@@ -149,22 +151,14 @@ def test_update_visibility_gate_and_markdown_dialog(qapp, tmp_path: Path, monkey
         dlg.show()
         qapp.processEvents()
 
-        # When update_available=False: install button, variant row, and progress bar are hidden
+        # When update_available=False: install button, variant row, notes view, and progress bar are hidden
         assert not dlg.btn_install.isVisible()
         assert not dlg.btn_install.isEnabled()
-        assert hasattr(dlg, "variant_row_widget")
-        assert not dlg.variant_row_widget.isVisible()
+        assert hasattr(dlg, "variant_row_widget") and not dlg.variant_row_widget.isVisible()
+        assert not dlg.notes_view.isVisible()
         assert not dlg.progress_bar.isVisible()
 
-        # Markdown rendering in QTextBrowser (no raw '## ' or '**' in rendered plain text)
-        notes_widget = getattr(dlg, "notes_view", None) or getattr(dlg, "notes_edit", None)
-        assert isinstance(notes_widget, QTextBrowser)
-        rendered_plain = notes_widget.toPlainText()
-        assert "## " not in rendered_plain
-        assert "**" not in rendered_plain
-        assert "珍珠白灰" in rendered_plain
-
-        # When update_available=True: install button & variant row appear and btn_install enables
+        # When update_available=True: compact 1-click Full-only prompt appears with variant/notes hidden
         emitted: list[object] = []
         dlg.release_checked.connect(emitted.append)
         dlg._apply_release_info(newer)
@@ -173,7 +167,11 @@ def test_update_visibility_gate_and_markdown_dialog(qapp, tmp_path: Path, monkey
         assert len(emitted) == 1
         assert dlg.btn_install.isVisible()
         assert dlg.btn_install.isEnabled()
-        assert dlg.variant_row_widget.isVisible()
+        assert dlg.btn_install.text() == "一键更新"
+        assert "发布了" in dlg.headline_label.text() and "0.86.0" in dlg.headline_label.text()
+        assert dlg.selected_variant() == "full"
+        assert not dlg.variant_row_widget.isVisible()
+        assert not dlg.notes_view.isVisible()
         assert not dlg.progress_bar.isVisible()
     finally:
         dlg.close()

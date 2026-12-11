@@ -4,14 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       variant:
-        description: "Bundle variants to build (full, all, or lite)"
+        description: "Bundle variant to build (full only)"
         required: false
         default: "full"
         type: choice
         options:
           - full
-          - all
-          - lite
   push:
     tags:
       - "v*"
@@ -81,15 +79,7 @@ jobs:
           USERNAME: ci-run-${{ github.run_id }}
           APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
         run: |
-          VARIANT_ARGS=()
-          if [[ "${{ inputs.variant }}" == "all" ]]; then
-            VARIANT_ARGS+=(--full --lite)
-          elif [[ "${{ inputs.variant }}" == "lite" ]]; then
-            VARIANT_ARGS+=(--lite)
-          else
-            VARIANT_ARGS+=(--full)
-          fi
-          bash scripts/build_macos.sh --arch "${{ matrix.arch }}" "${VARIANT_ARGS[@]}"
+          bash scripts/build_macos.sh --arch "${{ matrix.arch }}" --full
 
       - name: Verify frozen .app --selfcheck, --native-probe js & offline pytest --frozen
         env:

@@ -1,10 +1,10 @@
 ﻿# Delivers one already-built COZONE version on this machine (v0.66+):
-#   1. portable external-test package on the Desktop: <ver>\ full + lite ZIPs, the GPL source companion
+#   1. portable external-test package on the Desktop: <ver>\ full ZIP, the GPL source companion
 #      (NOTICE requirement), SHA256SUMS.txt, 测试说明.txt and 外测说明.md, all hashes read back;
 #   2. optional install as the latest version (tools\install_latest.ps1): the fixed %LOCALAPPDATA%\Programs\COZONE;
 #   3. the one fixed desktop shortcut "COZONE 最新版.lnk", read back and asserted;
 #   4. a delivery receipt JSON in the package directory.
-# The build itself is done by build.ps1 (Full + Lite). Nothing here starts the GUI.
+# The build itself is done by build.ps1 (Full-only). Nothing here starts the GUI.
 # usage: powershell -NoProfile -ExecutionPolicy Bypass -File deliver.ps1 -Version 0.66.0
 #        [-SourceRoot <dir with release\ and dist-full\>] [-NativeSourceCompanion <source ZIP>]
 #        [-InstallRoot <Programs directory>] [-NoInstall]
@@ -23,9 +23,8 @@ $SourceRoot = [System.IO.Path]::GetFullPath($SourceRoot)
 $repo = $PSScriptRoot
 $release = Join-Path $SourceRoot 'release'
 $fullZip = Join-Path $release "COZONE-win64-v$Version.zip"
-$liteZip = Join-Path $release "COZONE-win64-lite-v$Version.zip"
 $distFolder = Join-Path $SourceRoot 'dist-full\COZONE'
-foreach ($need in @($fullZip, $liteZip)) { if (-not (Test-Path -LiteralPath $need -PathType Leaf)) { throw "missing build artifact: $need" } }
+if (-not (Test-Path -LiteralPath $fullZip -PathType Leaf)) { throw "missing build artifact: $fullZip" }
 if (-not $NoInstall -and -not (Test-Path -LiteralPath (Join-Path $distFolder 'COZONE.exe') -PathType Leaf)) {
     throw "missing full build folder: $distFolder"
 }
@@ -68,8 +67,8 @@ $companionSha = 'f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8
 if ((Get-Sha256 $companion) -ne $companionSha) { throw "GPL source companion hash mismatch: $companion" }
 
 $python = if ($env:COZONE_PYTHON) { $env:COZONE_PYTHON } else { 'python' }
-& $python -X utf8 (Join-Path $repo 'tools\privacy_gate.py') --zip $fullZip --zip $liteZip
-if ($LASTEXITCODE -ne 0) { throw "privacy gate refused the archives (exit $LASTEXITCODE)" }
+& $python -X utf8 (Join-Path $repo 'tools\privacy_gate.py') --zip $fullZip
+if ($LASTEXITCODE -ne 0) { throw "privacy gate refused the archive (exit $LASTEXITCODE)" }
 
 $desk = [Environment]::GetFolderPath('Desktop')
 $packRoot = Join-Path $desk 'COZONE 便携测试包'
@@ -83,7 +82,6 @@ if (-not $NoInstall) {
 # ---- 1. portable test package -------------------------------------------------------------------
 New-Item -ItemType Directory -Path $packDir | Out-Null
 Copy-Item -LiteralPath $fullZip -Destination (Join-Path $packDir (Split-Path -Leaf $fullZip))
-Copy-Item -LiteralPath $liteZip -Destination (Join-Path $packDir (Split-Path -Leaf $liteZip))
 Copy-Item -LiteralPath $companion -Destination (Join-Path $packDir $companionName)
 
 $testDoc = Join-Path $repo ("docs\v{0}{1}-external-test.md" -f $Version.Split('.')[0], $Version.Split('.')[1].PadLeft(2, '0'))
@@ -101,7 +99,6 @@ $guideLines = @(
     "校验 ZIP 完整性（PowerShell，把文件名换成实际路径）：",
     "",
     "  Get-FileHash -LiteralPath .\COZONE-win64-v$Version.zip -Algorithm SHA256",
-    "  Get-FileHash -LiteralPath .\COZONE-win64-lite-v$Version.zip -Algorithm SHA256",
     "",
     "结果应与 SHA256SUMS.txt 中对应行的 SHA-256 完全一致。",
     "OmniGrab-native-sources-v0.26.0.zip 是 Mihomo 运行时的 GPL-3.0 对应源码附件，按 NOTICE 要求随包分发；",
