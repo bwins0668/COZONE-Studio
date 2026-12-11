@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 import weakref
 
-from PySide6.QtCore import QModelIndex, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QModelIndex, QObject, SIGNAL, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...core import vhub_registry
+from ...core.search_history_store import EphemeralSearchHistory
 from ...core.vhub_models import (
     DEFAULT_DESKTOP_UA,
     VhubCatalogPage,
@@ -48,6 +49,7 @@ from ...core.vhub_resolver import VhubCatalogLoader, VhubStreamResolver
 from ..qthreads import FnWorker, disconnect_all, release
 from .db_section import DbSectionPage
 from .motion import motion_enabled
+from .search_history_bar import SearchHistoryBar
 from .section_kit import Pager, PictureQueue, StateLine
 from .theme import studio_theme
 from .vhub_browser import VhubCookieJar, VhubGateDialog, make_vhub_profile, webengine_available
@@ -135,6 +137,7 @@ class VhubSection(DbSectionPage):
         self._categories: list[VhubCategory] = []
         self._category: str = ""
         self._query: str = ""
+        self._search_history = EphemeralSearchHistory(max_items=8)
         self._page: int = 1
         self._has_next: bool = False
         self._first_enter: bool = True
@@ -311,6 +314,20 @@ class VhubSection(DbSectionPage):
         toolbar.addWidget(self.refresh_btn, 0, Qt.AlignVCenter)
 
         root.addLayout(toolbar)
+
+        self.search_history_bar = SearchHistoryBar(
+            self,
+            label_text="本次搜索：",
+            max_visible=6,
+            compact=True,
+        )
+        self.search_history_bar.bind_callbacks(
+            load_fn=lambda: self._search_history.list_recent(limit=6),
+            on_select=self._on_search_history_selected,
+            remove_fn=self._remove_search_history,
+            clear_fn=self._clear_search_history,
+        )
+        root.addWidget(self.search_history_bar)
 
         # Row 3: StateLine with retry + inline on-demand 「站点验证」 button
         self.state = StateLine(self)
@@ -651,6 +668,8 @@ class VhubSection(DbSectionPage):
         self._cancel_stream_resolve(silent=True)
         self._clear_stream_cache()
         self._clear_catalog_cache()
+        self._search_history.clear()
+        self._refresh_search_history_bar()
         store = self._cookie_store_hooked
         self._cookie_store_hooked = None
         if store is not None:
@@ -698,20 +717,83 @@ class VhubSection(DbSectionPage):
                 close_covers()
             except Exception:  # noqa: BLE001
                 pass
-        # Destroy all tracked WebEngine pages BEFORE releasing self._profile so zero QWebEnginePage outlives it.
+        profile = self._profile
+        # Destroy all tracked and child WebEngine pages and deactivate request guard BEFORE releasing self._profile.
         try:
             from . import vhub_browser as _vb
 
             cleanup_pages = getattr(_vb, "cleanup_vhub_webengine_pages", None)
             if callable(cleanup_pages):
                 cleanup_pages()
+            teardown_page = getattr(_vb, "_teardown_gate_page_sync", None)
+            sync_del = getattr(_vb, "_sync_delete_qobject", None)
+            is_valid = getattr(_vb, "_is_valid_qobject", lambda o: o is not None)
         except Exception:  # noqa: BLE001
-            pass
-        if self._profile is not None:
+            teardown_page = None
+            sync_del = None
+            is_valid = lambda o: o is not None  # noqa: E731
+        if profile is not None:
+            page_cls = None
+            if webengine_available():
+                try:
+                    from PySide6.QtWebEngineCore import QWebEnginePage as _QWebEnginePage
+
+                    page_cls = _QWebEnginePage
+                except Exception:  # noqa: BLE001
+                    page_cls = None
+            seen_pages: set[int] = set()
+            for container in (profile, self):
+                find_children = getattr(container, "findChildren", None)
+                if not callable(find_children):
+                    continue
+                try:
+                    children = [
+                        c
+                        for c in find_children(QObject)
+                        if (page_cls is not None and isinstance(c, page_cls))
+                        or "WebEnginePage" in type(c).__name__
+                    ]
+                except Exception:  # noqa: BLE001
+                    children = []
+                for child_page in children:
+                    pid = id(child_page)
+                    if pid in seen_pages or not is_valid(child_page):
+                        continue
+                    seen_pages.add(pid)
+                    if callable(teardown_page):
+                        try:
+                            teardown_page(child_page, profile=profile, detach_profile_guard=False)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    elif callable(sync_del):
+                        try:
+                            sync_del(child_page)
+                        except Exception:  # noqa: BLE001
+                            pass
+            guard = getattr(profile, "_vhub_request_guard", None)
+            if guard is not None:
+                deactivate = getattr(guard, "deactivate", None)
+                if callable(deactivate):
+                    try:
+                        deactivate()
+                    except Exception:  # noqa: BLE001
+                        pass
             try:
-                self._profile.setUrlRequestInterceptor(None)
+                set_ic = getattr(profile, "setUrlRequestInterceptor", None)
+                if callable(set_ic):
+                    set_ic(None)
             except Exception:  # noqa: BLE001
                 pass
+            if guard is not None:
+                try:
+                    profile._vhub_request_guard = None
+                except (AttributeError, RuntimeError, TypeError):
+                    pass
+                if callable(sync_del) and is_valid(guard):
+                    try:
+                        sync_del(guard)
+                    except Exception:  # noqa: BLE001
+                        pass
             self._profile = None
 
     def hideEvent(self, event) -> None:  # noqa: N802
@@ -986,9 +1068,36 @@ class VhubSection(DbSectionPage):
         self._page = 1
         self._load_catalog()
 
+    def _refresh_search_history_bar(self) -> None:
+        bar = getattr(self, "search_history_bar", None)
+        if bar is not None:
+            try:
+                bar.refresh()
+            except RuntimeError:
+                pass
+
+    def _on_search_history_selected(self, query: str) -> None:
+        q = str(query or "").strip()
+        if not q:
+            return
+        self.search_edit.setText(q)
+        self._on_search()
+
+    def _remove_search_history(self, query: str) -> None:
+        self._search_history.remove(query)
+        self._refresh_search_history_bar()
+
+    def _clear_search_history(self) -> None:
+        self._search_history.clear()
+        self._refresh_search_history_bar()
+
     def _on_search(self) -> None:
         self.stop_hover_preview()
-        self._query = self.search_edit.text().strip()
+        kw = self.search_edit.text().strip()
+        self._query = kw
+        if kw:
+            self._search_history.record(kw)
+            self._refresh_search_history_bar()
         self._page = 1
         self._load_catalog()
 
@@ -1339,7 +1448,10 @@ class VhubSection(DbSectionPage):
 
         worker = FnWorker(_work, abandon=True)
         self._fed_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, rid=req_id, wk=worker: self._on_fed_search_done(rid, wk, res, err),
             Qt.QueuedConnection,
         )
@@ -1586,7 +1698,10 @@ class VhubSection(DbSectionPage):
 
         worker = FnWorker(_work, abandon=True)
         self._append_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, g=gen, wk=worker, sk=site_key, pg=next_page: self._on_append_worker_done(
                 g, wk, sk, pg, res, err
             ),
@@ -1852,7 +1967,10 @@ class VhubSection(DbSectionPage):
 
         worker = FnWorker(_work, abandon=True)
         self._hover_preresolve_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, wk=worker, it=item: self._on_hover_preresolve_done(wk, it, res, err),
             Qt.QueuedConnection,
         )

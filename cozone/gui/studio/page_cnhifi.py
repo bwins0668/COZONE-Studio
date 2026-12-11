@@ -24,6 +24,7 @@ from PySide6.QtCore import (
     QSize,
     Qt,
     Signal,
+    Slot,
 )
 from PySide6.QtGui import (
     QColor,
@@ -53,6 +54,7 @@ from PySide6.QtWidgets import (
 
 from ...core import settings as _settings
 from ...core.audio_quality import AudioQuality
+from ...core.search_history_store import shared_search_history_store, should_record_query
 from ..qthreads import FnWorker, release
 from .music_detail_view import (
     _ART_SCRIM_PEARL,
@@ -63,6 +65,7 @@ from .music_detail_view import (
     _normalize_quality_tier,
     _safe_paint_console_hover,
 )
+from .search_history_bar import SearchHistoryBar
 from .theme import mono_font, studio_theme
 from .widgets import PillSegment, StatusBadge, StudioCard
 
@@ -358,12 +361,34 @@ class _CnHifiCoverCache:
         h = hashlib.sha1(url.encode("utf-8", errors="ignore")).hexdigest()
         return self._disk / f"{h}.img"
 
-    def get(self, url: str, *, dpr: float = 1.0) -> QPixmap | None:
+    def has_disk_dir(self) -> bool:
+        return self._disk is not None and self._disk.is_dir()
+
+    def peek(self, url: str) -> QPixmap | None:
+        """Pure O(1) RAM-only LRU lookup (zero disk I/O — safe during paint())."""
         if not url:
             return None
         pix = self._mem.get(url)
         if pix is not None:
             self._mem.move_to_end(url)
+            return pix
+        return None
+
+    def load_disk_bytes(self, url: str) -> bytes:
+        """Worker-safe raw disk cache read (call off the GUI thread)."""
+        dp = self._disk_path(url)
+        if dp is None or not dp.is_file():
+            return b""
+        try:
+            return dp.read_bytes()
+        except OSError:
+            return b""
+
+    def get(self, url: str, *, dpr: float = 1.0) -> QPixmap | None:
+        if not url:
+            return None
+        pix = self.peek(url)
+        if pix is not None:
             return pix
         dp = self._disk_path(url)
         if dp is not None and dp.is_file():
@@ -557,8 +582,7 @@ class _CnHifiAlbumDelegate(QStyledItemDelegate):
         painter.setClipPath(clip)
 
         cover_url = _item_cover_url(item) or self._resolved_covers.get(_item_cache_key(item), "")
-        dpr = painter.device().devicePixelRatioF() if painter.device() else 1.0
-        pix = self._cache.get(cover_url, dpr=dpr) if cover_url else None
+        pix = self._cache.peek(cover_url) if cover_url else None
         if pix is not None and not pix.isNull():
             painter.drawPixmap(cover_rect.toRect(), pix)
         else:
@@ -680,6 +704,11 @@ class CnHifiStandalonePage(QWidget):
         self._current_page: int = 1
         self._has_more_pages: bool = False
         self._workers: list[FnWorker] = []
+        self._worker_callbacks: dict[FnWorker, Any] = {}
+        self._browse_gen: int = 0
+        self._browse_worker: FnWorker | None = None
+        self._detail_gen: int = 0
+        self._detail_worker: FnWorker | None = None
         self._play_worker: FnWorker | None = None
         self._play_seq: int = 0
         self._audio_proxy: Any = None
@@ -844,6 +873,12 @@ class CnHifiStandalonePage(QWidget):
         self.search_input.setText(kw)
         self._run_search(kw)
 
+    def refresh_search_history(self) -> None:
+        """Reload recent CNHiFi search history chips from the shared store."""
+        bar = getattr(self, "search_history_bar", None)
+        if bar is not None:
+            bar.refresh()
+
     def set_preferred_quality(self, tier: str) -> None:
         """Set CNHiFi playback quality tier ('exhigh' | 'lossless' | 'hires')."""
         normalized = _normalize_quality_tier(tier)
@@ -858,6 +893,10 @@ class CnHifiStandalonePage(QWidget):
     def shutdown(self) -> None:
         """Cancel and release all active FnWorkers and stop LocalCinemaProxy cleanly."""
         self._closed = True
+        self._browse_gen += 1
+        self._detail_gen += 1
+        self._cancel_slot_worker("_browse_worker")
+        self._cancel_slot_worker("_detail_worker")
         self._cancel_active_play_worker()
         unbind = getattr(self, "_theme_unbind", None)
         if callable(unbind):
@@ -878,6 +917,7 @@ class CnHifiStandalonePage(QWidget):
             except Exception:
                 pass
         self._workers.clear()
+        self._worker_callbacks.clear()
         if self._audio_proxy is not None:
             try:
                 self._audio_proxy.stop()
@@ -939,7 +979,7 @@ class CnHifiStandalonePage(QWidget):
         self.netdisk_btn = QPushButton("连接百度网盘", header_card)
         self.netdisk_btn.setProperty("pill", True)
         self.netdisk_btn.setCursor(Qt.PointingHandCursor)
-        self.netdisk_btn.setToolTip("登录百度/夸克等网盘以启用母带原盘滚动防爆在线播放")
+        self.netdisk_btn.setToolTip("登录网盘以启用母带滚动播放")
         self.netdisk_btn.clicked.connect(lambda: self.open_accounts_requested.emit("baidu"))
         top_row.addWidget(self.netdisk_btn)
 
@@ -970,6 +1010,15 @@ class CnHifiStandalonePage(QWidget):
         self.search_btn.clicked.connect(lambda: self._run_search(self.search_input.text()))
         search_row.addWidget(self.search_btn)
         header_card.body_layout().addLayout(search_row)
+
+        self.search_history_bar = SearchHistoryBar(header_card, max_visible=8)
+        self.search_history_bar.bind_callbacks(
+            load_fn=lambda: shared_search_history_store().list_recent("cnhifi", limit=8),
+            on_select=self._on_cnhifi_history_selected,
+            remove_fn=self._on_cnhifi_history_removed,
+            clear_fn=self._on_cnhifi_history_cleared,
+        )
+        header_card.body_layout().addWidget(self.search_history_bar)
 
         # Audiophile Category Pills
         cat_row = QHBoxLayout()
@@ -1092,19 +1141,38 @@ class CnHifiStandalonePage(QWidget):
 
     # ── Worker Helper (strict FnWorker(fn(stop)) + done(res, err) + release) ─
 
+    @Slot(object, object)
+    def _dispatch_worker_done(self, res: Any, err: Any) -> None:
+        wk = self.sender()
+        cb = self._worker_callbacks.pop(wk, None)
+        if cb is not None:
+            cb(res, err)
+
     def _spawn_worker(self, fn, on_done, *, abandon: bool = False) -> FnWorker:
         worker = FnWorker(fn, abandon=abandon)
         self._workers.append(worker)
 
         def _handle(res, err, wk=worker):
             self._release_worker(wk)
-            if self._closed:
+            if self._closed or wk.cancelled:
                 return
             on_done(res, err)
 
-        worker.done.connect(_handle, Qt.QueuedConnection)
+        self._worker_callbacks[worker] = _handle
+        worker.done.connect(self._dispatch_worker_done, Qt.QueuedConnection)
         worker.start()
         return worker
+
+    def _cancel_slot_worker(self, attr: str) -> None:
+        prev = getattr(self, attr, None)
+        setattr(self, attr, None)
+        if prev is not None:
+            self._worker_callbacks.pop(prev, None)
+            try:
+                prev.cancel()
+            except Exception:
+                pass
+            self._release_worker(prev)
 
     def _release_worker(self, wk: FnWorker) -> None:
         try:
@@ -1185,6 +1253,7 @@ class CnHifiStandalonePage(QWidget):
         """Fetch real high-res album covers via music_artwork (with iTunes/Apple Music 600px fallback)."""
         if self._closed or not items:
             return
+        allow_network = True
         if not force and os.environ.get("PYTEST_CURRENT_TEST"):
             try:
                 from ...core import music_artwork as _ma
@@ -1194,15 +1263,19 @@ class CnHifiStandalonePage(QWidget):
                     and getattr(_ma.fetch_cnhifi_cover_bytes, "__module__", "") == "cozone.core.music_artwork"
                     and getattr(_ma.resolve_track_cover_url, "__module__", "") == "cozone.core.music_artwork"
                 ):
-                    return
+                    allow_network = False
             except Exception:
-                return
+                allow_network = False
+        if not allow_network and not self._cover_cache.has_disk_dir():
+            return
         dpr = max(1.0, min(2.0, float(self.devicePixelRatioF() or 1.0)))
         pending: list[tuple[str, str, str, str]] = []
         for it in items:
             key = _item_cache_key(it)
             existing_url = _item_cover_url(it) or self._resolved_covers.get(key, "")
-            if existing_url and self._cover_cache.get(existing_url, dpr=dpr) is not None:
+            if existing_url and self._cover_cache.peek(existing_url) is not None:
+                continue
+            if not allow_network and not existing_url:
                 continue
             if key in self._cover_inflight:
                 continue
@@ -1218,7 +1291,7 @@ class CnHifiStandalonePage(QWidget):
 
         proxy = self._proxy_for_sites()
 
-        def _work(stop):
+        def _work(stop, can_network=allow_network):
             from ...core.music_artwork import (
                 fetch_cnhifi_cover_bytes,
                 fetch_cover_bytes,
@@ -1226,14 +1299,15 @@ class CnHifiStandalonePage(QWidget):
             )
 
             acc = None
-            try:
-                from ...core.cnhifi_account import active_account
+            if can_network:
+                try:
+                    from ...core.cnhifi_account import active_account
 
-                cand_acc = active_account()
-                if cand_acc is not None and bool(cand_acc.logged_in):
-                    acc = cand_acc
-            except Exception:
-                acc = None
+                    cand_acc = active_account()
+                    if cand_acc is not None and bool(cand_acc.logged_in):
+                        acc = cand_acc
+                except Exception:
+                    acc = None
 
             _SKIP_RESOLVE_TITLES = frozenset(("", "Hi-Res", "hi-res", "HI-RES", "CNHiFi 专辑详情"))
 
@@ -1244,6 +1318,8 @@ class CnHifiStandalonePage(QWidget):
                 final_url = url
                 raw = b""
                 if final_url:
+                    raw = self._cover_cache.load_disk_bytes(final_url)
+                if not raw and final_url and can_network:
                     cookie_hdr = ""
                     if acc is not None and hasattr(acc, "same_origin_cookie_header"):
                         try:
@@ -1258,6 +1334,7 @@ class CnHifiStandalonePage(QWidget):
                     )
                 if (
                     not raw
+                    and can_network
                     and not stop()
                     and title
                     and title not in _SKIP_RESOLVE_TITLES
@@ -1272,7 +1349,9 @@ class CnHifiStandalonePage(QWidget):
                         proxy=proxy,
                     )
                     if resolved and not stop():
-                        raw = fetch_cover_bytes(resolved, timeout=4.5, proxy=proxy)
+                        raw = self._cover_cache.load_disk_bytes(resolved) or fetch_cover_bytes(
+                            resolved, timeout=4.5, proxy=proxy
+                        )
                         if raw:
                             final_url = resolved
                 if raw and final_url:
@@ -1320,6 +1399,9 @@ class CnHifiStandalonePage(QWidget):
         self._spawn_worker(_work, _done, abandon=True)
 
     def _browse_live_async(self, cat: str, page: int = 1) -> None:
+        self._browse_gen += 1
+        gen = self._browse_gen
+        self._cancel_slot_worker("_browse_worker")
         proxy = self._proxy_for_sites()
         target_page = max(1, int(page or 1))
         self._live_loading = True
@@ -1339,6 +1421,9 @@ class CnHifiStandalonePage(QWidget):
             return parse_search_html(resp.body, query=cat, origin=tpl.origin)
 
         def _done(items, err):
+            if gen != self._browse_gen or self._closed:
+                return
+            self._browse_worker = None
             self._live_loading = False
             if err:
                 self._sync_pager_ui()
@@ -1360,11 +1445,29 @@ class CnHifiStandalonePage(QWidget):
                 self._sync_pager_ui()
                 self.status_lbl.setText("本地专辑")
 
-        self._spawn_worker(_work, _done, abandon=True)
+        self._browse_worker = self._spawn_worker(_work, _done, abandon=True)
+
+    def _on_cnhifi_history_selected(self, q: str) -> None:
+        self.search_input.setText(q)
+        self._run_search(q)
+
+    def _on_cnhifi_history_removed(self, q: str) -> None:
+        shared_search_history_store().remove("cnhifi", q)
+        self.search_history_bar.refresh()
+
+    def _on_cnhifi_history_cleared(self) -> None:
+        shared_search_history_store().clear("cnhifi")
+        self.search_history_bar.refresh()
+        if hasattr(self, "status_lbl"):
+            self.status_lbl.setText("已清空 CNHiFi 搜索历史")
 
     def _run_search(self, raw_text: str) -> None:
         kw = str(raw_text or "").strip()
         if not kw:
+            self._browse_gen += 1
+            self._cancel_slot_worker("_browse_worker")
+            self._live_loading = False
+            self._sync_pager_ui()
             self._refresh_grid()
             self.status_lbl.setText("本地专辑")
             return
@@ -1373,6 +1476,12 @@ class CnHifiStandalonePage(QWidget):
         if any(host in low for host in ("cnhires.com", "cnhifi.net")):
             self._handle_cnhires_url(kw)
             return
+
+        if should_record_query(kw):
+            shared_search_history_store().record("cnhifi", kw)
+            bar = getattr(self, "search_history_bar", None)
+            if bar is not None:
+                bar.refresh()
 
         # Instant local showcase filter
         matched = [
@@ -1394,6 +1503,8 @@ class CnHifiStandalonePage(QWidget):
         except Exception:
             pass
 
+        self._browse_gen += 1
+        self._cancel_slot_worker("_browse_worker")
         if matched:
             self.status_lbl.setText(f"找到 {len(matched)} 张本地专辑")
         else:
@@ -1401,6 +1512,11 @@ class CnHifiStandalonePage(QWidget):
             self.status_lbl.setText(f"本地没有「{kw[:16]}」，登录会员可搜索全站。")
 
     def _search_live_async(self, kw: str) -> None:
+        self._browse_gen += 1
+        gen = self._browse_gen
+        self._cancel_slot_worker("_browse_worker")
+        self._live_loading = False
+        self._sync_pager_ui()
         proxy = self._proxy_for_sites()
         self.status_lbl.setText(f"正在检索 CNHiFi「{kw[:20]}」…")
 
@@ -1415,6 +1531,9 @@ class CnHifiStandalonePage(QWidget):
             return parse_search_html(resp.body, query=kw)
 
         def _done(items, err):
+            if gen != self._browse_gen or self._closed:
+                return
+            self._browse_worker = None
             if err:
                 self.status_lbl.setText(f"CNHiFi 检索提示：{err}")
                 return
@@ -1422,7 +1541,7 @@ class CnHifiStandalonePage(QWidget):
                 self._refresh_grid(custom_items=list(items))
                 self.status_lbl.setText(f"找到 {len(items)} 张会员库专辑")
 
-        self._spawn_worker(_work, _done)
+        self._browse_worker = self._spawn_worker(_work, _done, abandon=True)
 
     def _handle_cnhires_url(self, url: str) -> None:
         from ...core.cnhifi_account import canonicalize_cnhires_url
@@ -1459,10 +1578,11 @@ class CnHifiStandalonePage(QWidget):
         url = _item_cover_url(item) or self._resolved_covers.get(key, "")
         if not url:
             return None
-        dpr = max(1.0, min(2.0, float(self.devicePixelRatioF() or 1.0)))
-        return self._cover_cache.get(url, dpr=dpr)
+        return self._cover_cache.peek(url)
 
     def _on_detail_back(self) -> None:
+        self._detail_gen += 1
+        self._cancel_slot_worker("_detail_worker")
         self._cancel_active_play_worker()
         self._stack.setCurrentIndex(0)
 
@@ -1477,6 +1597,7 @@ class CnHifiStandalonePage(QWidget):
         prev = self._play_worker
         self._play_worker = None
         if prev is not None:
+            self._worker_callbacks.pop(prev, None)
             try:
                 prev.cancel()
             except Exception:
@@ -1486,6 +1607,8 @@ class CnHifiStandalonePage(QWidget):
 
     def open_album(self, item: Any) -> None:
         """Open any showcase album, HiResAlbumDetail, or live CatalogItem in AlbumDetailView."""
+        self._detail_gen += 1
+        self._cancel_slot_worker("_detail_worker")
         self._cancel_active_play_worker()
         if isinstance(item, int):
             item = self.album_model.item_at(item)
@@ -1539,6 +1662,9 @@ class CnHifiStandalonePage(QWidget):
         self._fetch_album_detail_async(item)
 
     def _fetch_album_detail_async(self, item: Any) -> None:
+        self._detail_gen += 1
+        gen = self._detail_gen
+        self._cancel_slot_worker("_detail_worker")
         item_id = str(getattr(item, "item_id", "") or "").strip()
         if not item_id:
             self.detail_view.set_status("缺少有效的 CNHiFi 专辑编号", tone="err")
@@ -1557,6 +1683,9 @@ class CnHifiStandalonePage(QWidget):
             return parse_album_detail_with_template(resp.body, item=item, template=tpl)
 
         def _done(detail, err):
+            if gen != self._detail_gen or self._closed:
+                return
+            self._detail_worker = None
             if err:
                 self.detail_view.set_status(f"专辑详情加载失败：{err}", tone="err")
                 return
@@ -1577,7 +1706,7 @@ class CnHifiStandalonePage(QWidget):
                 if cov is None:
                     self._hydrate_covers_async([detail])
 
-        self._spawn_worker(_work, _done, abandon=True)
+        self._detail_worker = self._spawn_worker(_work, _done, abandon=True)
 
     # ── Stream Resolution (MusicStreamBridge + LocalCinemaProxy) & Download ──
 
@@ -1853,6 +1982,7 @@ class CnHifiStandalonePage(QWidget):
         next_track_index: int,
         *,
         preferred_platforms: tuple[str, ...] = (),
+        extra_keep_paths: tuple[str, ...] = (),
     ) -> None:
         if self._closed or os.environ.get("PYTEST_CURRENT_TEST"):
             return
@@ -1860,6 +1990,7 @@ class CnHifiStandalonePage(QWidget):
         if next_track_index < 0 or not tracks or next_track_index >= len(tracks):
             return
         settings_obj = getattr(self._host, "s", None)
+        keep_tuple = tuple(str(p) for p in extra_keep_paths if str(p or "").strip())
 
         def _work(stop):
             from ...core.music_stream_bridge import prefetch_next_hires_track
@@ -1870,9 +2001,126 @@ class CnHifiStandalonePage(QWidget):
                 preferred_platforms=preferred_platforms,
                 settings=settings_obj,
                 stop=stop,
+                extra_keep_paths=keep_tuple,
             )
 
         self._spawn_worker(_work, lambda _r, _e: None, abandon=True)
+
+    def resolve_lazy_track(
+        self,
+        cnhifi_ref: dict[str, Any],
+        detail: Any = None,
+        *,
+        preferred_platforms: tuple[str, ...] = (),
+        extra_keep_paths: tuple[str, ...] = (),
+        stop=None,
+        on_status=None,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Resolve a lazy CNHiFi queue/session/favorite track via rolling stream bridge (worker-safe)."""
+        from ...core.music_stream_bridge import resolve_direct_hires_stream
+
+        ref = dict(cnhifi_ref or {})
+        resolved_detail = detail
+        item_id = str(ref.get("item_id") or "").strip()
+        album_url = str(ref.get("album_url") or "").strip()
+        if not item_id and album_url:
+            try:
+                from ...core.cnhifi_music_provider import extract_cnhires_item_id
+
+                item_id = extract_cnhires_item_id(album_url)
+            except Exception:
+                item_id = ""
+
+        if resolved_detail is None and item_id:
+            # First check built-in offline showcase
+            sc = next((a for a in self._showcase if a.item_id == item_id), None)
+            if sc is not None:
+                resolved_detail = _detail_from_showcase(sc)
+            else:
+                from ...core.cnhifi_account import active_account
+                from ...core.hires_site_template import parse_album_detail_with_template
+
+                acc = active_account()
+                if acc is None or not acc.logged_in:
+                    raise RuntimeError("CNHiFi 尚未登录，无法解析该专辑曲目")
+                resp = acc.fetch("show", {"id": item_id}, cancel=stop, proxy=self._proxy_for_sites())
+                tpl = _get_cnhires_template()
+                stub = SimpleNamespace(
+                    item_id=item_id,
+                    title=str(ref.get("album") or ref.get("title") or ""),
+                    creators=(str(ref.get("artist") or ""),) if ref.get("artist") else (),
+                    artwork_url=str(ref.get("cover_url") or ""),
+                    source_url=album_url or f"{tpl.origin}/show/?id={item_id}",
+                    formats=(str(ref.get("spec_badge") or ""),) if ref.get("spec_badge") else (),
+                )
+                resolved_detail = parse_album_detail_with_template(resp.body, item=stub, template=tpl)
+
+        if resolved_detail is None:
+            raise RuntimeError("缺少有效的 CNHiFi 专辑引用，无法播放")
+
+        track_index = max(0, int(ref.get("track_index") or 0))
+        settings_obj = getattr(self._host, "s", None)
+        cproxy = self._ensure_audio_proxy()
+        keep_tuple = tuple(str(p) for p in extra_keep_paths if str(p or "").strip())
+        res = dict(
+            resolve_direct_hires_stream(
+                resolved_detail,
+                track_index=track_index,
+                preferred_platforms=preferred_platforms,
+                allow_audition_fallback=True,
+                settings=settings_obj,
+                cinema_proxy=cproxy,
+                stop=stop,
+                on_status=on_status,
+                extra_keep_paths=keep_tuple,
+            )
+            or {}
+        )
+        return resolved_detail, res
+
+    def download_from_cnhifi_ref(self, cnhifi_ref: dict[str, Any] | None, detail: Any = None) -> None:
+        """Trigger CNHiFi netdisk auto-download from an album detail or lazy cnhifi_ref."""
+        if detail is not None and getattr(detail, "mirrors", ()):
+            self._on_detail_download_auto(detail)
+            return
+        ref = dict(cnhifi_ref or {})
+        item_id = str(ref.get("item_id") or "").strip()
+        album_url = str(ref.get("album_url") or "").strip()
+        if not item_id and album_url:
+            try:
+                from ...core.cnhifi_music_provider import extract_cnhires_item_id
+
+                item_id = extract_cnhires_item_id(album_url)
+            except Exception:
+                item_id = ""
+        if not item_id:
+            self.detail_view.set_status("缺少有效的 CNHiFi 专辑编号，无法取码下载", tone="err")
+            return
+        sc = next((a for a in self._showcase if a.item_id == item_id), None)
+        if sc is not None:
+            self._on_detail_download_auto(_detail_from_showcase(sc))
+            return
+
+        proxy = self._proxy_for_sites()
+
+        def _work(stop):
+            from ...core.cnhifi_account import active_account
+            from ...core.hires_site_template import parse_album_detail_with_template
+
+            acc = active_account()
+            if acc is None or not acc.logged_in:
+                raise RuntimeError("请先登录 CNHiFi 会员账号后再取码下载")
+            resp = acc.fetch("show", {"id": item_id}, cancel=stop, proxy=proxy)
+            tpl = _get_cnhires_template()
+            return parse_album_detail_with_template(resp.body, item=None, template=tpl)
+
+        def _done(det, err):
+            if err or det is None:
+                self.detail_view.set_status(f"获取 CNHiFi 网盘地址失败：{err or '无详情'}", tone="err")
+                return
+            self._on_detail_download_auto(det)
+
+        self._spawn_worker(_work, _done, abandon=True)
 
     def _handle_stream_resolved(
         self,
@@ -1938,11 +2186,17 @@ class CnHifiStandalonePage(QWidget):
             track_index=track_index,
             url=play_url,
             local_path=eff_local_path,
+            raw_local_path=local_path,
             title_override=tr_title,
             spec_badge=spec_badge,
             codec=codec,
             quality_tier=tier,
             duration_s=want_dur if mode != "audition_fallback" else 0,
+            preferred_platforms=preferred_platforms,
+            cue_tracks=res.get("cue_tracks") if isinstance(res.get("cue_tracks"), list) else None,
+            cue_start_ms=int(res.get("cue_start_ms") or 0),
+            cue_end_ms=int(res.get("cue_end_ms") or 0),
+            cue_path=str(res.get("cue_path") or ""),
         )
         plat_names = {
             "baidu": "百度网盘",
@@ -1963,7 +2217,12 @@ class CnHifiStandalonePage(QWidget):
                 tone="accent",
             )
             if mode == "cached_lossless":
-                self._spawn_prefetch_next(detail, int(track_index) + 1, preferred_platforms=preferred_platforms)
+                self._spawn_prefetch_next(
+                    detail,
+                    int(track_index) + 1,
+                    preferred_platforms=preferred_platforms,
+                    extra_keep_paths=(local_path,) if local_path else (),
+                )
         elif mode == "audition_fallback":
             self.detail_view.set_status(
                 self._format_audition_fallback_status(reason, login_hint),
@@ -1979,12 +2238,18 @@ class CnHifiStandalonePage(QWidget):
         track_index: int = 0,
         url: str,
         local_path: str = "",
+        raw_local_path: str = "",
         title_override: str = "",
         spec_badge: str = "",
         codec: str = "FLAC",
         quality_tier: str = "lossless",
         duration_s: int = 0,
         cover_url_override: str = "",
+        preferred_platforms: tuple[str, ...] = (),
+        cue_tracks: list[dict[str, Any]] | None = None,
+        cue_start_ms: int = 0,
+        cue_end_ms: int = 0,
+        cue_path: str = "",
     ) -> None:
         tracks = list(getattr(detail, "tracks", ()) or ())
         title = title_override
@@ -1994,17 +2259,62 @@ class CnHifiStandalonePage(QWidget):
             if not title:
                 title = str(getattr(detail, "title", "") or "CNHiFi Hi-Res")
         cov_url = _item_cover_url(detail) or self._resolved_covers.get(_item_cache_key(detail), "") or cover_url_override
+        album_title = str(getattr(detail, "title", "") or "")
+        artist_name = str(getattr(detail, "artist", "") or "")
+        album_url = str(getattr(detail, "source_url", "") or "")
+        item_id = str(getattr(detail, "item_id", "") or "")
+        eff_spec = spec_badge or str(getattr(detail, "spec_badge", "") or "HI-RES")
+        eff_dur = max(0, int(duration_s or 0))
+
+        def _make_ref(t_idx: int, t_title: str, t_dur: int, t_spec: str) -> dict[str, Any]:
+            return {
+                "album_url": album_url,
+                "item_id": item_id,
+                "track_index": int(t_idx),
+                "title": t_title,
+                "artist": artist_name,
+                "album": album_title,
+                "cover_url": cov_url,
+                "spec_badge": t_spec or eff_spec,
+                "duration_s": max(0, int(t_dur or 0)),
+            }
+
+        album_tracks_payload: list[dict[str, Any]] = []
+        for idx_i, tr_obj in enumerate(tracks):
+            t_t = str(getattr(tr_obj, "title", "") or f"Track {idx_i + 1:02d}").strip()
+            t_d = max(0, int(getattr(tr_obj, "duration_sec", 0) or 0))
+            t_s = str(getattr(tr_obj, "spec", "") or eff_spec)
+            album_tracks_payload.append(
+                {
+                    "track_index": idx_i,
+                    "title": t_t,
+                    "duration_s": t_d,
+                    "spec_badge": t_s,
+                    "cnhifi_ref": _make_ref(idx_i, t_t, t_d, t_s),
+                }
+            )
+
         payload = {
             "title": title,
-            "artist": str(getattr(detail, "artist", "") or ""),
-            "album": str(getattr(detail, "title", "") or ""),
+            "artist": artist_name,
+            "album": album_title,
             "url": url,
             "local_path": str(local_path or ""),
+            "raw_local_path": str(raw_local_path or local_path or ""),
             "cover_url": cov_url,
-            "spec_badge": spec_badge or str(getattr(detail, "spec_badge", "") or "HI-RES"),
+            "spec_badge": eff_spec,
             "codec": str(codec or "FLAC").upper(),
             "quality_tier": _normalize_quality_tier(quality_tier),
-            "duration_s": max(0, int(duration_s or 0)),
+            "duration_s": eff_dur,
+            "track_index": int(track_index),
+            "album_detail": detail,
+            "preferred_platforms": tuple(preferred_platforms),
+            "cnhifi_ref": _make_ref(track_index, title, eff_dur, eff_spec),
+            "album_tracks": album_tracks_payload,
+            "cue_tracks": list(cue_tracks) if cue_tracks else [],
+            "cue_start_ms": max(0, int(cue_start_ms or 0)),
+            "cue_end_ms": max(0, int(cue_end_ms or 0)),
+            "cue_path": str(cue_path or ""),
         }
         self.play_stream_requested.emit(payload)
 

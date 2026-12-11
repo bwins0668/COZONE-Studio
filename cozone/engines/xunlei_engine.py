@@ -1,6 +1,8 @@
 """迅雷云盘分享下载引擎（支持分享目录列表、预览选文件与直链多线程下载）。"""
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ..core.errors import IncompleteError, UnsupportedError
 from ..core.models import LinkKind
 from .base import (
@@ -12,7 +14,15 @@ from .base import (
     user_dir,
     write_caption,
 )
-from .netdisk import NetdiskFile, NetdiskHttp, link_refresher, make_netdisk_downloader, pwd_from_query
+from .netdisk import (
+    NetdiskFile,
+    NetdiskHttp,
+    drain_downloader,
+    link_refresher,
+    make_netdisk_downloader,
+    netdisk_target_path,
+    pwd_from_query,
+)
 
 MAX_FOLDER_DEPTH = 12
 MAX_FOLDER_FILES = 2000
@@ -55,26 +65,41 @@ class XunleiEngine(Engine):
         want_chunks = min(4, max(1, int(getattr(spec.options, "chunks", 1) or 1)))
         downloader = make_netdisk_downloader(spec, em, session=http.session, chunks=want_chunks)
         targets = []
-        for file in files:
-            em.control.check()
-            link = resolver.download_link(share, file)
-            target = folder / safe_name(link.name or file.name or "迅雷文件")
-            targets.append((target, file))
-            downloader.add(
-                link.url,
-                target,
-                headers=link.headers,
-                size=link.size or None,
-                refresh=link_refresher(resolver, share, file),
-            )
-        downloader.wait()
+        cleanups: list[str] = []
+        try:
+            for file in files:
+                em.control.check()
+                link = resolver.download_link(share, file)
+                if link.cleanup:
+                    cleanups.append(link.cleanup)
+                target = netdisk_target_path(
+                    folder,
+                    file,
+                    link.name,
+                    fallback="迅雷文件",
+                    create_parent=not is_dry_run(spec),
+                )
+                targets.append((target, file))
+                downloader.add(
+                    list(link.mirrors) or link.url,
+                    target,
+                    headers=link.headers,
+                    size=link.size or None,
+                    refresh=link_refresher(resolver, share, file, cleanups=cleanups),
+                )
+            downloader.wait()
+        finally:
+            drain_downloader(downloader)
+            if not is_dry_run(spec):
+                for tok in cleanups:
+                    resolver.cleanup(tok)
         if em.fail:
             raise IncompleteError("部分文件未保存成功")
         if spec.options.captions and not is_dry_run(spec):
             for target, file in targets:
-                if target.is_file() and not caption_exists(folder / f"{target.stem}.txt"):
+                if target.is_file() and not caption_exists(target.parent / f"{target.stem}.txt"):
                     write_caption(
-                        folder,
+                        target.parent,
                         target.stem,
                         platform=self.key,
                         author=share.title or "迅雷云盘",
@@ -87,11 +112,14 @@ class XunleiEngine(Engine):
     def _collect(self, resolver, share, em) -> list[NetdiskFile]:
         root = resolver.list(share, "")
         out: list[NetdiskFile] = []
-        stack = [(f, 0) for f in reversed(root)]
+        seen_dirs: set[str] = set()
+        stack: list[tuple[NetdiskFile, int, str]] = [(f, 0, "") for f in reversed(root)]
         while stack:
             em.control.check()
-            file, depth = stack.pop()
+            file, depth, cur_rel = stack.pop()
             if not file.is_dir:
+                if cur_rel and not getattr(file, "rel_dir", ""):
+                    file = replace(file, rel_dir=cur_rel)
                 out.append(file)
                 if len(out) >= MAX_FOLDER_FILES:
                     em.log(f"分享文件数超过 {MAX_FOLDER_FILES} 上限，仅下载前 {MAX_FOLDER_FILES} 个")
@@ -100,6 +128,12 @@ class XunleiEngine(Engine):
             if depth >= MAX_FOLDER_DEPTH:
                 em.log(f"文件夹层级超过 {MAX_FOLDER_DEPTH} 层，更深的子文件夹未展开：{file.name}")
                 continue
+            dir_key = str(getattr(file, "fid", "") or "").strip()
+            if not dir_key or dir_key in seen_dirs:
+                continue
+            seen_dirs.add(dir_key)
+            sub_name = str(getattr(file, "name", "") or "").strip().strip("/\\")
+            next_rel = f"{cur_rel}/{sub_name}" if (cur_rel and sub_name) else (sub_name or cur_rel)
             children = resolver.list(share, file.fid)
-            stack.extend((c, depth + 1) for c in reversed(children))
+            stack.extend((c, depth + 1, next_rel) for c in reversed(children))
         return out

@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from typing import Iterator
+from urllib.parse import urlsplit
 
 from . import live_catalog
 
@@ -201,6 +202,27 @@ class LiveFFmpegRemuxSession:
         _kill_proc(proc)
 
 
+def _is_loopback_proxy_url(url: str) -> bool:
+    """Return True only for a LocalCinemaProxy loopback URL on 127.0.0.1."""
+    try:
+        sp = urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    if (sp.scheme or "").lower() != "http":
+        return False
+    if (sp.hostname or "").strip().lower() != "127.0.0.1":
+        return False
+    if sp.username is not None or sp.password is not None:
+        return False
+    try:
+        port = sp.port
+    except ValueError:
+        return False
+    if port is None or not (1 <= port <= 65535):
+        return False
+    return (sp.path or "").startswith(("/stream/", "/seg/", "/remux/", "/audio/"))
+
+
 class LiveMP4Recorder:
     """Fragmented-MP4 stream recorder: always produces a playable MP4 even on immediate stop."""
 
@@ -212,10 +234,14 @@ class LiveMP4Recorder:
         headers: dict[str, str] | None = None,
         ffmpeg_exe: str | None = None,
     ) -> None:
+        cleaned_url = str(url or "").strip()
+        sp = urlsplit(cleaned_url)
+        if (sp.scheme or "").lower() in ("http", "https") and not _is_loopback_proxy_url(cleaned_url):
+            live_catalog.validate_public_http_url(cleaned_url)
         exe = ffmpeg_exe or resolve_ffmpeg_exe()
         if not exe:
             raise RuntimeError("未找到内置 FFmpeg 组件")
-        self.url = str(url or "").strip()
+        self.url = cleaned_url
         self.output_path = Path(output_path)
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         self._exe = exe
@@ -224,6 +250,16 @@ class LiveMP4Recorder:
         self._proc: subprocess.Popen | None = None
         self._started_at: float = 0.0
         self._stopped = False
+        self._returncode: int | None = None
+
+    @property
+    def returncode(self) -> int | None:
+        with self._lock:
+            if self._proc is not None:
+                rc = self._proc.poll()
+                if rc is not None:
+                    self._returncode = rc
+            return self._returncode
 
     @property
     def active(self) -> bool:
@@ -306,6 +342,8 @@ class LiveMP4Recorder:
             except Exception:
                 pass
             _kill_proc(proc)
+            with self._lock:
+                self._returncode = proc.returncode
         size = 0
         try:
             if self.output_path.is_file():

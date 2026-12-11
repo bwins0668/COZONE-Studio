@@ -221,8 +221,17 @@ class QuarkFamilyResolver(NetdiskResolver):
         self._last_refresh: Optional[float] = None  # None: renew on the first logged-in call
         self._guest = requests.Session()
         self._guest.trust_env = False
+        if http is not None and getattr(http, "session", None) is not None and getattr(http.session, "proxies", None):
+            self._guest.proxies = dict(http.session.proxies)
         self._guest.headers["User-Agent"] = config.guest_ua
         self._guest_pugs = ""
+
+    def close(self) -> None:
+        """Close the private guest session so preview/probe callers never leak sockets."""
+        try:
+            self._guest.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ---------------------------------------------------------------- request plumbing
     def _api(self, path: str) -> str:

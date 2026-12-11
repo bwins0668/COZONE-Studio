@@ -44,6 +44,7 @@ from ...core.javdb_models import (
     state_label,
 )
 from ...core.javdb_session import redact_sensitive_text
+from ...core.search_history_store import EphemeralSearchHistory
 from ..qthreads import FnWorker, disconnect_all, release
 from .cinema_poster_wall import (
     _CARD_H,
@@ -56,6 +57,7 @@ from .cinema_poster_wall import (
     _PosterCache,
     _scale_crop_qimage,
 )
+from .search_history_bar import SearchHistoryBar
 from .theme import mono_font, studio_theme
 from .widgets import EmptyState, FlowLayout
 
@@ -209,6 +211,7 @@ class JavdbCinemaStage(QWidget):
 
         self._current_category = JAVDB_CATEGORIES[0].id if JAVDB_CATEGORIES else "home"
         self._current_keyword = ""
+        self._search_history = EphemeralSearchHistory(max_items=8)
         self._current_page = 1
         self._has_next_page = False
         self._loading = False
@@ -293,6 +296,20 @@ class JavdbCinemaStage(QWidget):
 
         self._top_lay.addWidget(self._search_box, 0, Qt.AlignTop)
         root.addWidget(self._top_row)
+
+        self.search_history_bar = SearchHistoryBar(
+            self,
+            label_text="本次搜索：",
+            max_visible=6,
+            compact=True,
+        )
+        self.search_history_bar.bind_callbacks(
+            load_fn=lambda: self._search_history.list_recent(limit=6),
+            on_select=self._on_search_history_selected,
+            remove_fn=self._remove_search_history,
+            clear_fn=self._clear_search_history,
+        )
+        root.addWidget(self.search_history_bar)
 
         # Hidden compatibility status sink (eliminates redundant stacked text strip)
         self._status_lbl = QLabel("就绪 · 点击刷新或选择分类加载目录", self)
@@ -902,6 +919,8 @@ class JavdbCinemaStage(QWidget):
         self._status_lbl.setText("已清空视图")
         self._sync_pager_ui()
         self._poster_cache.clear_memory()
+        self._search_history.clear()
+        self._refresh_search_history_bar()
         self.grid_view.sync_height()
 
     def shutdown(self) -> None:
@@ -916,6 +935,8 @@ class JavdbCinemaStage(QWidget):
             if callable(unbind):
                 unbind()
         self._poster_cache.clear_memory()
+        self._search_history.clear()
+        self._refresh_search_history_bar()
 
     # ------------------------------------------------------------------ Poster Loading (RAM-only, HiDPI)
     def _poster_dpr(self) -> float:
@@ -1050,9 +1071,35 @@ class JavdbCinemaStage(QWidget):
         self.search_input.blockSignals(False)
         self.category_selected.emit(category_id)
 
+    def _refresh_search_history_bar(self) -> None:
+        bar = getattr(self, "search_history_bar", None)
+        if bar is not None:
+            try:
+                bar.refresh()
+            except RuntimeError:
+                pass
+
+    def _on_search_history_selected(self, query: str) -> None:
+        q = str(query or "").strip()
+        if not q:
+            return
+        self.search_input.setText(q)
+        self._on_search_triggered()
+
+    def _remove_search_history(self, query: str) -> None:
+        self._search_history.remove(query)
+        self._refresh_search_history_bar()
+
+    def _clear_search_history(self) -> None:
+        self._search_history.clear()
+        self._refresh_search_history_bar()
+
     def _on_search_triggered(self) -> None:
         keyword = self.search_input.text().strip()
         self._current_keyword = keyword
+        if keyword:
+            self._search_history.record(keyword)
+            self._refresh_search_history_bar()
         self.search_submitted.emit(keyword)
 
     def _on_prev_page_clicked(self) -> None:

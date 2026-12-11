@@ -14,6 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import zipfile
 
 from .. import __version__
+from . import durable as _durable
 from . import settings as _settings
 from .cinema_store import CINEMA_DB_FILENAME, CinemaStore
 from .live_health import default_prefs_path as _default_live_prefs_path
@@ -96,6 +97,7 @@ _FORBIDDEN_EXACT_NAMES: frozenset[str] = frozenset(
         "cnhifi_account.bin",
         "zlib_account.bin",
         "notices.json",
+        "search_history.json",
     }
 )
 _FORBIDDEN_PREFIXES: tuple[str, ...] = (
@@ -329,10 +331,16 @@ def _sanitize_vhub_url(
         return ""
 
 
-def _redact_settings(data: dict) -> dict:
+_MACHINE_BOUND_SETTING_KEYS: frozenset[str] = frozenset({"out_dir", "bt_dir"})
+
+
+def _redact_settings(data: dict, *, strip_machine_paths: bool = True) -> dict:
     cleaned = copy.deepcopy(data)
     for k in list(cleaned.keys()):
         if _is_sensitive_key_name(k):
+            cleaned.pop(k, None)
+            continue
+        if strip_machine_paths and k in _MACHINE_BOUND_SETTING_KEYS:
             cleaned.pop(k, None)
             continue
         val = cleaned[k]
@@ -511,7 +519,7 @@ def _redact_keyword_watches(data: dict | list) -> dict | list:
     return cleaned
 
 
-def _redact_automation_rules(data: dict | list) -> dict | list:
+def _redact_automation_rules(data: dict | list, *, strip_machine_paths: bool = True) -> dict | list:
     cleaned = copy.deepcopy(data)
     rows = cleaned.get("rules") if isinstance(cleaned, dict) else (cleaned if isinstance(cleaned, list) else None)
     if isinstance(rows, list):
@@ -521,8 +529,77 @@ def _redact_automation_rules(data: dict | list) -> dict | list:
             for k in list(r.keys()):
                 if _is_sensitive_key_name(k):
                     r.pop(k, None)
+            if strip_machine_paths and "target_dir" in r:
+                r["target_dir"] = ""
             if isinstance(r.get("webhook_url"), str) and r["webhook_url"]:
                 r["webhook_url"] = _strip_url_secrets(r["webhook_url"])
+    return cleaned
+
+
+def _strip_local_path_to_basename(raw_path: str) -> str:
+    text = str(raw_path or "").strip()
+    if not text:
+        return ""
+    if "\\" in text or "/" in text or ":" in text:
+        norm = text.replace("\\", "/").rstrip("/")
+        leaf = norm.rsplit("/", 1)[-1]
+        if leaf and ":" not in leaf:
+            return leaf
+        return ""
+    return text
+
+
+def _redact_playback_entry(entry: dict) -> dict:
+    out: dict[str, Any] = {}
+    for k, v in entry.items():
+        ks = str(k or "").strip()
+        kl = ks.lower()
+        if not ks or kl in _LOCAL_AUDIO_PATH_KEYS or _is_sensitive_key_name(kl):
+            continue
+        if isinstance(v, str) and (
+            PureWindowsPath(v).is_absolute() or PurePosixPath(v).is_absolute() or "\\" in v or ":/" in v
+        ):
+            leaf = _strip_local_path_to_basename(v)
+            if leaf:
+                out[ks] = leaf
+            continue
+        out[ks] = copy.deepcopy(v)
+    return out
+
+
+def _redact_library_playback(data: dict) -> dict:
+    cleaned: dict[str, Any] = {}
+    if isinstance(data.get("items"), dict):
+        for k, v in data.items():
+            if k == "items":
+                continue
+            if not _is_sensitive_key_name(str(k)):
+                cleaned[k] = copy.deepcopy(v)
+        redacted_items: dict[str, Any] = {}
+        for raw_key, val in data["items"].items():
+            if not isinstance(val, dict):
+                continue
+            safe_key = _strip_local_path_to_basename(str(raw_key))
+            if not safe_key:
+                continue
+            redacted_items[safe_key] = _redact_playback_entry(val)
+        cleaned["items"] = redacted_items
+        return cleaned
+
+    for raw_key, val in data.items():
+        ks = str(raw_key or "").strip()
+        if not ks or _is_sensitive_key_name(ks):
+            continue
+        if isinstance(val, dict):
+            safe_key = _strip_local_path_to_basename(ks)
+            if safe_key:
+                cleaned[safe_key] = _redact_playback_entry(val)
+        elif isinstance(val, str) and (
+            PureWindowsPath(val).is_absolute() or PurePosixPath(val).is_absolute() or "\\" in val
+        ):
+            continue
+        else:
+            cleaned[ks] = copy.deepcopy(val)
     return cleaned
 
 
@@ -608,19 +685,10 @@ def _write_json(path: Path, payload: Any) -> None:
     _reject_reparse_path(path, context="写入目标")
     path.parent.mkdir(parents=True, exist_ok=True)
     _reject_reparse_path(path.parent, context="写入父目录")
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    _reject_reparse_path(tmp, context="临时写入文件")
-    try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        _reject_reparse_path(path, context="写入目标")
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            if not _is_reparse_or_link(tmp):
-                tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    _reject_reparse_path(_durable.tmp_path(path), context="临时写入文件")
+    _reject_reparse_path(_durable.bak_path(path), context="备份写入文件")
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    _durable.atomic_write_text(path, text, encoding="utf-8", keep_bak=0)
 
 
 def _resolve_live_file(fname: str, base_dir: Path | None) -> Path:
@@ -642,6 +710,7 @@ def _export_cinema_state(root: Path, *, include_sensitive: bool = False) -> dict
         conn = sqlite3.connect(str(db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA busy_timeout=5000")
             for table, cols in _CINEMA_TABLES.items():
                 try:
                     rows = conn.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall()
@@ -735,6 +804,7 @@ def _export_music_library_state(root: Path, *, include_sensitive: bool = False) 
             conn = sqlite3.connect(str(db_path), timeout=5.0)
             conn.row_factory = sqlite3.Row
             try:
+                conn.execute("PRAGMA busy_timeout=5000")
                 try:
                     fav_rows = conn.execute(
                         "SELECT track_id, payload_json, favorited_at FROM music_favorites ORDER BY favorited_at DESC"
@@ -877,44 +947,66 @@ def _import_music_library_state(root: Path, data: dict, *, has_separate_playlist
     _reject_reparse_path(root / MUSIC_LIBRARY_DB_FILENAME, context="音乐状态数据库")
     store = MusicLibraryStore(root / MUSIC_LIBRARY_DB_FILENAME)
     try:
-        with store._lock:
-            if isinstance(prefs_map, dict):
-                for pk, pv in prefs_map.items():
-                    ks = str(pk or "").strip()
-                    if not ks or _is_sensitive_key_name(ks):
-                        continue
-                    store._conn.execute(
-                        "INSERT OR REPLACE INTO music_prefs(key, value, updated_at) VALUES (?, ?, ?)",
-                        (ks, str(pv), now),
-                    )
-                    restored_prefs += 1
-            if custom_playlists:
-                store._conn.execute(
-                    "INSERT OR REPLACE INTO music_prefs(key, value, updated_at) VALUES (?, ?, ?)",
-                    (_USER_PLAYLISTS_PREF_KEY, json.dumps(custom_playlists, ensure_ascii=False), now),
-                )
-            if isinstance(fav_rows, list):
-                for idx, entry in enumerate(fav_rows):
-                    if not isinstance(entry, dict):
-                        continue
-                    raw_payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
-                    clean_payload = _redact_music_track_dict(raw_payload)
-                    tid = str(
-                        entry.get("track_id")
-                        or clean_payload.get("track_id")
-                        or clean_payload.get("id")
-                        or ""
-                    ).strip()
-                    if not tid:
-                        continue
-                    clean_payload["track_id"] = tid
-                    fav_ts = float(entry.get("favorited_at") or (now - idx * 0.001))
-                    store._conn.execute(
-                        "INSERT OR REPLACE INTO music_favorites(track_id, payload_json, favorited_at) VALUES (?, ?, ?)",
-                        (tid, json.dumps(clean_payload, ensure_ascii=False), fav_ts),
-                    )
-                    restored_favs += 1
-            store._conn.commit()
+
+        def _op(conn: sqlite3.Connection) -> tuple[int, int]:
+            op_prefs = 0
+            op_favs = 0
+            try:
+                with conn:
+                    if isinstance(prefs_map, dict):
+                        for pk, pv in prefs_map.items():
+                            ks = str(pk or "").strip()
+                            if not ks or _is_sensitive_key_name(ks):
+                                continue
+                            cur = conn.execute(
+                                "INSERT OR REPLACE INTO music_prefs(key, value, updated_at) VALUES (?, ?, ?)",
+                                (ks, str(pv), now),
+                            )
+                            cur.close()
+                            op_prefs += 1
+                    if custom_playlists:
+                        cur = conn.execute(
+                            "INSERT OR REPLACE INTO music_prefs(key, value, updated_at) VALUES (?, ?, ?)",
+                            (_USER_PLAYLISTS_PREF_KEY, json.dumps(custom_playlists, ensure_ascii=False), now),
+                        )
+                        cur.close()
+                    if isinstance(fav_rows, list):
+                        for idx, entry in enumerate(fav_rows):
+                            if not isinstance(entry, dict):
+                                continue
+                            raw_payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
+                            clean_payload = _redact_music_track_dict(raw_payload)
+                            tid = str(
+                                entry.get("track_id")
+                                or clean_payload.get("track_id")
+                                or clean_payload.get("id")
+                                or ""
+                            ).strip()
+                            if not tid:
+                                continue
+                            clean_payload["track_id"] = tid
+                            fav_ts = float(entry.get("favorited_at") or (now - idx * 0.001))
+                            cur = conn.execute(
+                                "INSERT OR REPLACE INTO music_favorites(track_id, payload_json, favorited_at) VALUES (?, ?, ?)",
+                                (tid, json.dumps(clean_payload, ensure_ascii=False), fav_ts),
+                            )
+                            cur.close()
+                            op_favs += 1
+            except BaseException:
+                if conn.in_transaction:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                raise
+            return op_prefs, op_favs
+
+        run_locked = getattr(store, "_run_locked", None)
+        if callable(run_locked):
+            restored_prefs, restored_favs = run_locked(_op)
+        else:
+            with store._lock:
+                restored_prefs, restored_favs = _op(store._conn)
     finally:
         store.close()
 
@@ -1039,7 +1131,7 @@ def _validate_and_normalize_bundle(bundle: Any, *, allow_empty: bool = False) ->
         if fname == "settings.json":
             if not isinstance(data, dict):
                 raise ValueError("settings.json 格式无效：必须是 JSON 对象")
-            validated.append((fname, _redact_settings(data)))
+            validated.append((fname, _redact_settings(data, strip_machine_paths=False)))
         elif fname == _CINEMA_STATE_VIRTUAL:
             if not isinstance(data, dict):
                 raise ValueError("cinema_state.json 格式无效：必须是 JSON 对象")
@@ -1088,7 +1180,7 @@ def _validate_and_normalize_bundle(bundle: Any, *, allow_empty: bool = False) ->
                 raise ValueError("automation_rules.json 格式无效")
             if isinstance(data, dict) and "rules" in data and not isinstance(data["rules"], list):
                 raise ValueError("automation_rules.json rules 必须是数组")
-            validated.append((fname, _redact_automation_rules(data)))
+            validated.append((fname, _redact_automation_rules(data, strip_machine_paths=False)))
         elif fname in ("live-prefs.json", "live_prefs.json"):
             if not isinstance(data, dict):
                 raise ValueError("live-prefs.json 格式无效：必须是 JSON 对象")
@@ -1238,13 +1330,15 @@ def export_config_bundle(base_dir: Path | None = None, *, include_sensitive: boo
             data = _redact_music_last_session(data)
         elif not include_sensitive:
             if fname == "settings.json" and isinstance(data, dict):
-                data = _redact_settings(data)
+                data = _redact_settings(data, strip_machine_paths=True)
             elif fname == "netdisk_sources.json" and isinstance(data, (dict, list)):
                 data = _redact_netdisk_sources(data)
             elif fname == "keyword_watches.json" and isinstance(data, (dict, list)):
                 data = _redact_keyword_watches(data)
             elif fname == "automation_rules.json" and isinstance(data, (dict, list)):
-                data = _redact_automation_rules(data)
+                data = _redact_automation_rules(data, strip_machine_paths=True)
+            elif fname == "library_playback.json" and isinstance(data, dict):
+                data = _redact_library_playback(data)
         bundle["files"][fname] = data
 
     for fname in _LIVE_JSON_FILES:
@@ -1280,7 +1374,12 @@ def export_config_bundle(base_dir: Path | None = None, *, include_sensitive: boo
     return bundle
 
 
-def import_config_bundle(bundle: dict, base_dir: Path | None = None) -> dict[str, int]:
+def import_config_bundle(
+    bundle: dict,
+    base_dir: Path | None = None,
+    *,
+    overwrite_local_paths: bool = False,
+) -> dict[str, int]:
     """Restore validated configuration, Live TV, Cinema, Vhub, Music, and Watch files from a backup bundle."""
     validated = _validate_and_normalize_bundle(bundle)
     has_separate_playlist_file = any(k == "music_playlist_favorites.json" for k, _ in validated)
@@ -1298,10 +1397,16 @@ def import_config_bundle(bundle: dict, base_dir: Path | None = None) -> dict[str
             _reject_reparse_path(root / fname, context="配置文件")
     for fname, data in validated:
         if fname == "settings.json" and isinstance(data, dict):
-            # Merge into existing settings so local out_dir isn't wiped blindly
+            # Merge into existing settings so destination machine's local out_dir/bt_dir aren't wiped blindly
             cur = _read_json(root / fname)
             merged = dict(cur) if isinstance(cur, dict) else {}
-            merged.update(data)
+            incoming = dict(data)
+            if not overwrite_local_paths:
+                for path_key in _MACHINE_BOUND_SETTING_KEYS:
+                    existing_val = merged.get(path_key)
+                    if isinstance(existing_val, str) and existing_val.strip():
+                        incoming.pop(path_key, None)
+            merged.update(incoming)
             _write_json(root / fname, merged)
             restored[fname] = _count_section_items(fname, data)
         elif fname == _CINEMA_STATE_VIRTUAL and isinstance(data, dict):
@@ -1424,10 +1529,63 @@ def export_migration_capsule(
     return bundle
 
 
-def import_migration_capsule(src_path: str | Path, base_dir: Path | None = None) -> dict[str, int]:
+def import_migration_capsule(
+    src_path: str | Path,
+    base_dir: Path | None = None,
+    *,
+    overwrite_local_paths: bool = False,
+) -> dict[str, int]:
     """Import a Full Migration Capsule from either a ``.zip`` archive or ``.json`` bundle file."""
     _manifest, bundle = _load_capsule_from_path(src_path)
-    return import_config_bundle(bundle, base_dir=base_dir)
+    return import_config_bundle(bundle, base_dir=base_dir, overwrite_local_paths=overwrite_local_paths)
+
+
+def create_pre_restore_backup(app_root: Path | None = None, *, keep: int = 3) -> Path:
+    """Snapshot current profile into ``<app_root>/backups/pre-restore-<YYYYMMDD-HHMMSS>.zip`` before restore."""
+    root = _reject_reparse_path(Path(app_root) if app_root is not None else app_dir(), context="配置目录")
+    backups_dir = _reject_reparse_path(root / "backups", context="恢复前备份目录")
+    backups_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = backups_dir / f"pre-restore-{stamp}.zip"
+    seq = 1
+    while dest.exists():
+        seq += 1
+        dest = backups_dir / f"pre-restore-{stamp}-{seq}.zip"
+    export_migration_capsule(dest, base_dir=root, include_sensitive=False)
+    if keep > 0:
+        snaps = sorted(
+            (p for p in backups_dir.glob("pre-restore-*.zip") if p.is_file() and not _is_reparse_or_link(p)),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+        )
+        for old in snaps[:-keep]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    return dest
+
+
+def latest_pre_restore_backup(app_root: Path | None = None) -> Path | None:
+    """Return the newest ``pre-restore-*.zip`` snapshot in ``<app_root>/backups``, or None if absent."""
+    root = Path(app_root) if app_root is not None else app_dir()
+    backups_dir = root / "backups"
+    if _is_reparse_or_link(root) or _has_reparse_ancestor(root) or _is_reparse_or_link(backups_dir) or not backups_dir.is_dir():
+        return None
+    snaps: list[tuple[int, str, Path]] = []
+    try:
+        for p in backups_dir.glob("pre-restore-*.zip"):
+            if _is_reparse_or_link(p) or not p.is_file():
+                continue
+            try:
+                snaps.append((p.stat().st_mtime_ns, p.name, p))
+            except OSError:
+                continue
+    except OSError:
+        return None
+    if not snaps:
+        return None
+    snaps.sort(key=lambda row: (row[0], row[1]))
+    return snaps[-1][2]
 
 
 __all__ = [
@@ -1436,9 +1594,11 @@ __all__ = [
     "MAX_ZIP_UNCOMPRESSED_BYTES",
     "MUSIC_LIBRARY_DB_FILENAME",
     "SUPPORTED_BACKUP_SCHEMAS",
+    "create_pre_restore_backup",
     "export_config_bundle",
     "export_migration_capsule",
     "import_config_bundle",
     "import_migration_capsule",
     "inspect_backup_capsule",
+    "latest_pre_restore_backup",
 ]

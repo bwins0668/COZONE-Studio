@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, SIGNAL, Signal
 
 from ..core.music_playback import resolve_download_option
 from ..core.music_playlists import fetch_playlist
@@ -48,7 +48,13 @@ class PlaylistLoader(QObject):
             return fetcher(text, proxy=proxy, timeout=timeout, cancel=stop)
 
         worker = self._worker = FnWorker(job, abandon=True)
-        worker.done.connect(lambda result, error, request=request: self._done(request, result, error))
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda result, error, request=request: self._done(request, result, error),
+            Qt.QueuedConnection,
+        )
         worker.start()
         return request
 
@@ -164,7 +170,13 @@ class BatchDownloadResolver(QObject):
                 abandon=True)
             key = (generation, id(worker))
             self._active[key] = (worker, item, index)
-            worker.done.connect(lambda result, error, key=key: self._worker_done(key, result, error))
+            QObject.connect(
+                worker,
+                SIGNAL("done(PyObject,PyObject)"),
+                self,
+                lambda result, error, key=key: self._worker_done(key, result, error),
+                Qt.QueuedConnection,
+            )
             worker.start()
 
     def _worker_done(self, key, result, error):

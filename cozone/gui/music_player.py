@@ -12,7 +12,7 @@ import time
 from collections import OrderedDict, deque
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QEvent, QObject, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QUrl, SIGNAL, Signal
 from PySide6.QtGui import QIcon, QImage, QPainter, QPalette, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QSizePolicy, QSlider, QStyle,
@@ -365,7 +365,13 @@ class PlaybackResolver(QObject):
             return resolve_playback(item, preference, providers, gateway, proxy=proxy, stop=stop, fresh=fresh)
 
         worker = self._worker = FnWorker(job, abandon=True)
-        worker.done.connect(lambda result, error, request=request: self._done(request, result, error))
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda result, error, request=request: self._done(request, result, error),
+            Qt.QueuedConnection,
+        )
         worker.start()
         return request
 

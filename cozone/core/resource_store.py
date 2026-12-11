@@ -222,15 +222,23 @@ class ResourceStore:
         return self._path
 
     @contextmanager
-    def _connection(self):
+    def _connection(self, *, write: bool = True):
         if self._closed:
             raise RuntimeError('资源存储已关闭')
         path = self.path
         if path.name.lower() == 'library.db':
             raise ValueError('资源存储不能使用 library.db')
-        db = sqlite3.connect(str(path), timeout=0.25)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(str(path), timeout=5.0)
         try:
-            db.execute('BEGIN IMMEDIATE')
+            db.execute('PRAGMA busy_timeout=5000')
+            try:
+                mode_row = db.execute('PRAGMA journal_mode').fetchone()
+                if not mode_row or str(mode_row[0] or '').lower() != 'wal':
+                    db.execute('PRAGMA journal_mode=WAL')
+            except sqlite3.DatabaseError:
+                pass
+            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN DEFERRED')
             appid = db.execute('PRAGMA application_id').fetchone()[0]
             version = db.execute('PRAGMA user_version').fetchone()[0]
             tables = db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view','trigger') AND name NOT LIKE 'sqlite_%'").fetchall()
@@ -247,9 +255,11 @@ class ResourceStore:
             # marker must never be overwritten by a source or favorite action.
             _read_provenance(db, _read_sources(db))
             yield db
-            db.commit()
+            if db.in_transaction:
+                db.commit()
         except BaseException:
-            db.rollback()
+            if db.in_transaction:
+                db.rollback()
             raise
         finally:
             db.close()
@@ -269,7 +279,7 @@ class ResourceStore:
 
     def favorites(self, query=''):
         query = query.casefold()
-        with self._connection() as db:
+        with self._connection(write=False) as db:
             rows = db.execute('SELECT data FROM favorites ORDER BY rowid').fetchall()
             hits = tuple(ResourceHit.from_dict(json.loads(row[0])) for row in rows)
         return tuple(hit for hit in hits if query in hit.title.casefold())
@@ -299,7 +309,7 @@ class ResourceStore:
 
     def catalog_state(self):
         """Return saved sources and validated origin; old schema-1 DBs are legacy."""
-        with self._connection() as db:
+        with self._connection(write=False) as db:
             sources = _read_sources(db)
             return sources, _read_provenance(db, sources)
 

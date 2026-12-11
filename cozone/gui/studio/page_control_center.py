@@ -5,9 +5,10 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
+import time
 import weakref
 
-from PySide6.QtCore import QRectF, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, QRectF, Qt, QUrl, SIGNAL, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -31,8 +32,9 @@ from ...core.bt_policy import bt_enabled
 from ...core.external_test_profile import external_test_active
 from ...core.models import PLATFORM_LABELS, Platform
 from ...core.platform_groups import builtin_netdisk_source_count
+from ...core.search_history_store import clear_all_workspace_search_history
 from ...core.settings import PLATFORMS, QUALITY_HEIGHTS, quality_label
-from ..qthreads import FnWorker, release
+from ..qthreads import FnWorker, disconnect_all, release
 from ..task_model import fmt_bytes
 from .motion import CollapsibleSection, FadeSlideStack
 from .theme import (
@@ -101,6 +103,8 @@ class ControlCenterPage(QWidget):
         self._dirty: bool = False
         self._shut: bool = False
         self._theme_unbind = None
+        self._workers: set[FnWorker] = set()
+        self._last_subsystem_health: dict | None = None
         self._section_pages: dict[str, QWidget] = {}
 
         root = QVBoxLayout(self)
@@ -124,7 +128,10 @@ class ControlCenterPage(QWidget):
         self.search_box.setAccessibleName("搜索设置")
         self.search_box.setClearButtonEnabled(True)
         self.search_box.setFixedWidth(256)
-        self.search_box.addAction(studio_theme.icon("search", "subtle", 14), QLineEdit.LeadingPosition)
+        self._search_icon_action = self.search_box.addAction(
+            studio_theme.icon("search", "subtle", 14),
+            QLineEdit.LeadingPosition,
+        )
         self.search_box.textChanged.connect(self._on_search)
         self.page_header.add_action(self.search_box)
 
@@ -241,9 +248,21 @@ class ControlCenterPage(QWidget):
         self._theme_unbind = None
         if callable(unbind):
             unbind()
+        for w in list(self._workers):
+            w.cancel()
+            disconnect_all(w.done)
+            release(w)
+        self._workers.clear()
 
     def _on_external_theme_changed(self, _resolved: str) -> None:
-        if self._shut or self._loading_settings:
+        if self._shut:
+            return
+        if getattr(self, "_search_icon_action", None) is not None:
+            try:
+                self._search_icon_action.setIcon(studio_theme.icon("search", "subtle", 14))
+            except RuntimeError:
+                pass
+        if self._loading_settings:
             return
         raw = str(studio_theme.preference or studio_theme.name).strip().lower()
         norm = {"obsidian": "dark", "alabaster": "light"}.get(raw, raw)
@@ -998,6 +1017,33 @@ class ControlCenterPage(QWidget):
         lay.addWidget(c_tc)
         self._refresh_toolchain_pills()
 
+        # Unified 6-SQLite Subsystem Health Matrix Card
+        c_sub = StudioCard(w)
+        cl_sub = c_sub.body_layout()
+        sub_top = QHBoxLayout()
+        sub_top.addWidget(_make_card_title("子系统与数据库健康", c_sub))
+        sub_top.addStretch(1)
+        self.refresh_subsystem_btn = QPushButton("刷新检查", c_sub)
+        self.refresh_subsystem_btn.setProperty("tier", "ghost")
+        self.refresh_subsystem_btn.setCursor(Qt.PointingHandCursor)
+        self.refresh_subsystem_btn.clicked.connect(self.refresh_subsystem_health)
+        self.wal_checkpoint_btn = QPushButton("执行数据库 WAL 整理", c_sub)
+        self.wal_checkpoint_btn.setProperty("tier", "primary")
+        self.wal_checkpoint_btn.setCursor(Qt.PointingHandCursor)
+        self.wal_checkpoint_btn.clicked.connect(self.run_wal_checkpoint)
+        sub_top.addWidget(self.refresh_subsystem_btn)
+        sub_top.addWidget(self.wal_checkpoint_btn)
+        cl_sub.addLayout(sub_top)
+        self.subsystem_health_lbl = QLabel("正在读取子系统数据库状态…", c_sub)
+        self.subsystem_health_lbl.setProperty("role", "muted")
+        self.subsystem_health_lbl.setWordWrap(True)
+        cl_sub.addWidget(self.subsystem_health_lbl)
+        sub_pills_host = QWidget(c_sub)
+        self._subsystem_flow = FlowLayout(sub_pills_host, margin=0, spacing=8)
+        cl_sub.addWidget(sub_pills_host)
+        lay.addWidget(c_sub)
+        self.refresh_subsystem_health()
+
         # Cleanup Card
         c1 = StudioCard(w)
         cl1 = c1.body_layout()
@@ -1012,6 +1058,11 @@ class ControlCenterPage(QWidget):
         self.clean_btn.clicked.connect(self.apply_cleanup)
         top1.addWidget(self.scan_btn)
         top1.addWidget(self.clean_btn)
+        self.clear_search_history_btn = QPushButton("清空搜索历史", c1)
+        self.clear_search_history_btn.setCursor(Qt.PointingHandCursor)
+        self.clear_search_history_btn.setToolTip("清空各分区搜索词")
+        self.clear_search_history_btn.clicked.connect(self.clear_search_history)
+        top1.addWidget(self.clear_search_history_btn)
         cl1.addLayout(top1)
         self.clean_summary_lbl = QLabel("扫描临时缓存、旧日志与未完成 BT 文件，清理保留已完成作品和 Cookie。", c1)
         self.clean_summary_lbl.setProperty("role", "muted")
@@ -1125,8 +1176,13 @@ class ControlCenterPage(QWidget):
         self.export_cfg_btn.clicked.connect(lambda: self.export_config_capsule())
         self.import_cfg_btn = QPushButton("从配置包恢复…", c4)
         self.import_cfg_btn.clicked.connect(lambda: self.import_config_capsule())
+        self.rollback_cfg_btn = QPushButton("回滚上次恢复", c4)
+        self.rollback_cfg_btn.setProperty("tier", "ghost")
+        self.rollback_cfg_btn.setCursor(Qt.PointingHandCursor)
+        self.rollback_cfg_btn.clicked.connect(lambda: self.rollback_last_config_restore())
         top4.addWidget(self.export_cfg_btn)
         top4.addWidget(self.import_cfg_btn)
+        top4.addWidget(self.rollback_cfg_btn)
         cl4.addLayout(top4)
         cfg_sub = QLabel(
             "导出或恢复设置、影院、直播、音乐收藏、网盘源、BT 源与订阅追更，不含明文 Cookie 与密钥。",
@@ -1135,6 +1191,7 @@ class ControlCenterPage(QWidget):
         cfg_sub.setProperty("role", "muted")
         cfg_sub.setWordWrap(True)
         cl4.addWidget(cfg_sub)
+        self._refresh_rollback_button()
         lay.addWidget(c4)
 
         lay.addStretch(1)
@@ -1220,11 +1277,21 @@ class ControlCenterPage(QWidget):
             return scan_exact_duplicates(root, stop=stop)
 
         w = FnWorker(_work)
-        w.done.connect(lambda res, err, wk=w: self._on_dup_scan_done(wk, res, err), Qt.QueuedConnection)
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_dup_scan_done(wk, res, err),
+            Qt.QueuedConnection,
+        )
         w.start()
 
     def _on_dup_scan_done(self, worker: FnWorker, res, err) -> None:
+        self._workers.discard(worker)
         release(worker)
+        if self._shut:
+            return
         try:
             self.dup_scan_btn.setEnabled(True)
             if err:
@@ -1359,11 +1426,91 @@ class ControlCenterPage(QWidget):
             studio_alert(self, "导出失败", str(exc), level="error")
             return None
 
-    def import_config_capsule(self, source_path: Path | str | None = None) -> dict[str, int]:
+    def _refresh_rollback_button(self) -> None:
+        if not hasattr(self, "rollback_cfg_btn"):
+            return
+        try:
+            from ...core.config_backup import latest_pre_restore_backup
+
+            snap = latest_pre_restore_backup(app_dir())
+            self.rollback_cfg_btn.setEnabled(snap is not None)
+            self.rollback_cfg_btn.setToolTip(
+                f"恢复至上次导入前的自动备份（{snap.name}）" if snap is not None else "暂无可回滚的恢复前快照"
+            )
+        except Exception:
+            self.rollback_cfg_btn.setEnabled(False)
+
+    def _reload_after_capsule_import(self, root: Path, restored: dict[str, int]) -> None:
         from dataclasses import fields as _dc_fields
-        from ...core.config_backup import _read_json, import_migration_capsule, inspect_backup_capsule
+        from ...core.config_backup import _read_json
         from ...core.settings import Settings
         from ...core.subscriptions import SubscriptionStore
+
+        if "settings.json" in restored and getattr(self._host, "s", None) is not None:
+            prev_out_dir = str(getattr(self._host.s, "out_dir", "") or "")
+            prev_bt_dir = str(getattr(self._host.s, "bt_dir", "") or "")
+            disk_cfg = _read_json(root / "settings.json")
+            reloaded = Settings.load()
+            for f in _dc_fields(Settings):
+                if hasattr(self._host.s, f.name) and hasattr(reloaded, f.name):
+                    setattr(self._host.s, f.name, getattr(reloaded, f.name))
+            if prev_out_dir and not (isinstance(disk_cfg, dict) and disk_cfg.get("out_dir")):
+                self._host.s.out_dir = prev_out_dir
+            if prev_bt_dir and not (isinstance(disk_cfg, dict) and disk_cfg.get("bt_dir")):
+                self._host.s.bt_dir = prev_bt_dir
+            self._load_from_settings()
+            s = self._host.s
+            mfeel = "reduced" if s.motion_mode == "reduced" else ("snappy" if s.motion_mode == "snappy" else "fluid")
+            studio_theme.apply(
+                s.theme,
+                accent=s.ui_accent,
+                density=s.ui_density,
+                scale=s.ui_scale,
+                reduced_motion=(s.motion_mode == "reduced"),
+                motion_feel=mfeel,
+            )
+
+        if "subscriptions.json" in restored and hasattr(self._host, "subs"):
+            try:
+                self._host.subs = SubscriptionStore.load()
+                if hasattr(self._host, "subscriptions_changed"):
+                    self._host.subscriptions_changed.emit()
+            except Exception:
+                pass
+        elif "keyword_watches.json" in restored and hasattr(self._host, "subscriptions_changed"):
+            try:
+                self._host.subscriptions_changed.emit()
+            except Exception:
+                pass
+
+        if hasattr(self._host, "refresh_queued_specs"):
+            try:
+                self._host.refresh_queued_specs()
+            except Exception:
+                pass
+        self.settings_saved.emit()
+
+    @classmethod
+    def _format_capsule_preview(cls, info: dict) -> str:
+        ver = str(info.get("version") or "未知")
+        ts = int(info.get("created_at") or 0)
+        ts_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts > 0 else "未知"
+        sec_map = info.get("sections") or {}
+        sec_text = cls._format_capsule_sections(sec_map) if sec_map else "无配置项"
+        total = int(info.get("total_items") or sum(sec_map.values()))
+        return (
+            f"来源版本：v{ver}\n"
+            f"导出时间：{ts_text}\n"
+            f"包含项目：{sec_text}（共 {total} 项）\n\n"
+            "恢复前会自动备份当前配置，可随时点击「回滚上次恢复」还原。"
+        )
+
+    def import_config_capsule(self, source_path: Path | str | None = None) -> dict[str, int]:
+        from ...core.config_backup import (
+            create_pre_restore_backup,
+            import_migration_capsule,
+            inspect_backup_capsule,
+        )
 
         if source_path is None:
             fn, _ = QFileDialog.getOpenFileName(
@@ -1379,50 +1526,21 @@ class ControlCenterPage(QWidget):
             src = Path(source_path)
 
         try:
-            inspect_backup_capsule(src)
+            info = inspect_backup_capsule(src)
+            if not studio_confirm(
+                self,
+                "确认恢复配置包",
+                self._format_capsule_preview(info),
+                ok_text="确认恢复",
+                cancel_text="取消",
+                default_ok=True,
+            ):
+                return {}
             root = app_dir()
+            create_pre_restore_backup(root)
             restored = import_migration_capsule(src, base_dir=root)
-
-            if "settings.json" in restored and getattr(self._host, "s", None) is not None:
-                prev_out_dir = str(getattr(self._host.s, "out_dir", "") or "")
-                disk_cfg = _read_json(root / "settings.json")
-                reloaded = Settings.load()
-                for f in _dc_fields(Settings):
-                    if hasattr(self._host.s, f.name) and hasattr(reloaded, f.name):
-                        setattr(self._host.s, f.name, getattr(reloaded, f.name))
-                if prev_out_dir and not (isinstance(disk_cfg, dict) and disk_cfg.get("out_dir")):
-                    self._host.s.out_dir = prev_out_dir
-                self._load_from_settings()
-                s = self._host.s
-                mfeel = "reduced" if s.motion_mode == "reduced" else ("snappy" if s.motion_mode == "snappy" else "fluid")
-                studio_theme.apply(
-                    s.theme,
-                    accent=s.ui_accent,
-                    density=s.ui_density,
-                    scale=s.ui_scale,
-                    reduced_motion=(s.motion_mode == "reduced"),
-                    motion_feel=mfeel,
-                )
-
-            if "subscriptions.json" in restored and hasattr(self._host, "subs"):
-                try:
-                    self._host.subs = SubscriptionStore.load()
-                    if hasattr(self._host, "subscriptions_changed"):
-                        self._host.subscriptions_changed.emit()
-                except Exception:
-                    pass
-            elif "keyword_watches.json" in restored and hasattr(self._host, "subscriptions_changed"):
-                try:
-                    self._host.subscriptions_changed.emit()
-                except Exception:
-                    pass
-
-            if hasattr(self._host, "refresh_queued_specs"):
-                try:
-                    self._host.refresh_queued_specs()
-                except Exception:
-                    pass
-            self.settings_saved.emit()
+            self._reload_after_capsule_import(root, restored)
+            self._refresh_rollback_button()
 
             summary = self._format_capsule_sections(restored)
             self._host.toast_requested.emit(f"已恢复 {len(restored)} 项配置（{summary}），设置与主题已生效")
@@ -1430,6 +1548,46 @@ class ControlCenterPage(QWidget):
         except Exception as exc:
             self._host.toast_requested.emit(f"恢复失败：{exc}")
             studio_alert(self, "恢复失败", str(exc), level="error")
+            return {}
+
+    def rollback_last_config_restore(self, *, confirm: bool = True) -> dict[str, int]:
+        """Restore the most recent automatic pre-restore snapshot created before a capsule import."""
+        from ...core.config_backup import (
+            import_migration_capsule,
+            inspect_backup_capsule,
+            latest_pre_restore_backup,
+        )
+
+        root = app_dir()
+        snap = latest_pre_restore_backup(root)
+        if snap is None:
+            self._refresh_rollback_button()
+            self._host.toast_requested.emit("没有可回滚的恢复前配置快照")
+            return {}
+        try:
+            info = inspect_backup_capsule(snap)
+            sec_map = info.get("sections") or {}
+            if not sec_map:
+                self._host.toast_requested.emit("上次恢复前的快照为空，无需回滚")
+                return {}
+            if confirm and not studio_confirm(
+                self,
+                "回滚上次恢复",
+                f"快照文件：{snap.name}\n{self._format_capsule_preview(info)}",
+                ok_text="确认回滚",
+                cancel_text="取消",
+                default_ok=False,
+            ):
+                return {}
+            restored = import_migration_capsule(snap, base_dir=root)
+            self._reload_after_capsule_import(root, restored)
+            self._refresh_rollback_button()
+            summary = self._format_capsule_sections(restored)
+            self._host.toast_requested.emit(f"已回滚至上次恢复前快照（{summary}），设置与主题已生效")
+            return restored
+        except Exception as exc:
+            self._host.toast_requested.emit(f"回滚失败：{exc}")
+            studio_alert(self, "回滚失败", str(exc), level="error")
             return {}
 
     def _export_config_backup(self) -> None:
@@ -1653,22 +1811,36 @@ class ControlCenterPage(QWidget):
             return C.scan(out_dir, app_root, bt_dirs=bt_dirs)
 
         w = FnWorker(work)
-        w.done.connect(self._on_cleanup_scanned, Qt.QueuedConnection)
-        w.start()
-        release(w)
-
-    def _on_cleanup_scanned(self, plan, err) -> None:
-        self.scan_btn.setEnabled(True)
-        if err or plan is None:
-            self.clean_summary_lbl.setText(f"扫描失败：{err}")
-            return
-        self._cleanup_plan = plan
-        total = plan.total_bytes
-        parts = [f"{c.label}：{fmt_bytes(c.bytes)}" for c in plan.categories if c.bytes > 0]
-        self.clean_summary_lbl.setText(
-            f"可清理 {fmt_bytes(total)}（" + ("；".join(parts) if parts else "无可清理项") + "）"
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda plan, err, wk=w: self._on_cleanup_scanned(plan, err, wk),
+            Qt.QueuedConnection,
         )
-        self.clean_btn.setEnabled(total > 0)
+        w.start()
+
+    def _on_cleanup_scanned(self, plan, err, worker: FnWorker | None = None) -> None:
+        if worker is not None:
+            self._workers.discard(worker)
+            release(worker)
+        if self._shut:
+            return
+        try:
+            self.scan_btn.setEnabled(True)
+            if err or plan is None:
+                self.clean_summary_lbl.setText(f"扫描失败：{err}")
+                return
+            self._cleanup_plan = plan
+            total = plan.total_bytes
+            parts = [f"{c.label}：{fmt_bytes(c.bytes)}" for c in plan.categories if c.bytes > 0]
+            self.clean_summary_lbl.setText(
+                f"可清理 {fmt_bytes(total)}（" + ("；".join(parts) if parts else "无可清理项") + "）"
+            )
+            self.clean_btn.setEnabled(total > 0)
+        except RuntimeError:
+            pass
 
     def apply_cleanup(self) -> None:
         if self._cleanup_plan is None:
@@ -1680,6 +1852,19 @@ class ControlCenterPage(QWidget):
         self.clean_summary_lbl.setText(f"清理完成，已释放 {fmt_bytes(getattr(res, 'freed_bytes', 0))}")
         self._host.toast_requested.emit("清理完成")
 
+    def clear_search_history(self) -> int:
+        win = self.window()
+        clear_fn = getattr(win, "clear_all_search_histories", None) if win is not None else None
+        if callable(clear_fn):
+            cleared = int(clear_fn() or 0)
+        else:
+            cleared = int(clear_all_workspace_search_history() or 0)
+        if hasattr(self, "clean_summary_lbl"):
+            self.clean_summary_lbl.setText(
+                f"已清空 {cleared} 条搜索历史记录。" if cleared else "当前没有可清空的搜索历史。"
+            )
+        return cleared
+
     def _scan_storage_footprint(self) -> None:
         self.slimmer_scan_btn.setEnabled(False)
         self.slimmer_summary_lbl.setText("正在扫描运行目录与缓存…")
@@ -1690,11 +1875,21 @@ class ControlCenterPage(QWidget):
             return scan_storage_footprint()
 
         w = FnWorker(_work)
-        w.done.connect(lambda rep, err, wk=w: self._on_slimmer_scan_done(wk, rep, err), Qt.QueuedConnection)
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda rep, err, wk=w: self._on_slimmer_scan_done(wk, rep, err),
+            Qt.QueuedConnection,
+        )
         w.start()
 
     def _on_slimmer_scan_done(self, worker: FnWorker, report, err) -> None:
+        self._workers.discard(worker)
         release(worker)
+        if self._shut:
+            return
         try:
             self.slimmer_scan_btn.setEnabled(True)
             if err or report is None:
@@ -1724,11 +1919,21 @@ class ControlCenterPage(QWidget):
             return purge_ephemeral_caches()
 
         w = FnWorker(_work)
-        w.done.connect(lambda res, err, wk=w: self._on_slimmer_purge_done(wk, res, err), Qt.QueuedConnection)
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_slimmer_purge_done(wk, res, err),
+            Qt.QueuedConnection,
+        )
         w.start()
 
     def _on_slimmer_purge_done(self, worker: FnWorker, res, err) -> None:
+        self._workers.discard(worker)
         release(worker)
+        if self._shut:
+            return
         try:
             self.slimmer_purge_btn.setEnabled(True)
             if err or not isinstance(res, dict):
@@ -1756,11 +1961,21 @@ class ControlCenterPage(QWidget):
             return compress_install_dir_lzx(target)
 
         w = FnWorker(_work)
-        w.done.connect(lambda res, err, wk=w: self._on_slimmer_lzx_done(wk, res, err), Qt.QueuedConnection)
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_slimmer_lzx_done(wk, res, err),
+            Qt.QueuedConnection,
+        )
         w.start()
 
     def _on_slimmer_lzx_done(self, worker: FnWorker, res, err) -> None:
+        self._workers.discard(worker)
         release(worker)
+        if self._shut:
+            return
         try:
             self.slimmer_lzx_btn.setEnabled(True)
             if err or not isinstance(res, dict):
@@ -1813,12 +2028,112 @@ class ControlCenterPage(QWidget):
             self._toolchain_flow.addWidget(badge)
             badge.show()
 
+    _SUBSYSTEM_DB_LABELS: dict[str, str] = {
+        "library.db": "作品库",
+        "cinema_state.db": "影院",
+        "music_library.db": "音乐",
+        "comic_state.db": "漫画",
+        "resource_results.sqlite3": "磁力源",
+        "bulk_queue.sqlite3": "批量队列",
+    }
+
+    def refresh_subsystem_health(self) -> dict:
+        report = D.collect_subsystem_health(app_dir())
+        self._last_subsystem_health = report
+        if hasattr(self, "_subsystem_flow"):
+            while self._subsystem_flow.count():
+                it = self._subsystem_flow.takeAt(0)
+                tw = it.widget()
+                if tw is not None:
+                    tw.hide()
+                    tw.setParent(None)
+                    tw.deleteLater()
+            parent_w = self._subsystem_flow.parentWidget()
+            dbs = report.get("databases") or {}
+            for _sub, fname in D.SUBSYSTEM_DBS:
+                entry = dbs.get(fname) or {}
+                label = self._SUBSYSTEM_DB_LABELS.get(fname, fname)
+                if not entry.get("exists"):
+                    role, st_txt = "muted", "未创建"
+                elif entry.get("quick_check") == "ok":
+                    wal_b = int(entry.get("wal_bytes") or 0)
+                    role = "ok"
+                    st_txt = f"正常 · WAL {fmt_bytes(wal_b)}" if wal_b > 0 else "正常"
+                elif entry.get("quick_check") == "busy":
+                    role, st_txt = "warn", "占用中"
+                else:
+                    role, st_txt = "err", "异常"
+                badge = StatusBadge(f"{label} · {st_txt}", role, parent_w)
+                self._subsystem_flow.addWidget(badge)
+                badge.show()
+        if hasattr(self, "subsystem_health_lbl"):
+            existing = int(report.get("existing_count") or 0)
+            healthy = int(report.get("healthy_count") or 0)
+            unhealthy = int(report.get("unhealthy_count") or 0)
+            total_db = int(report.get("total_db_bytes") or 0)
+            total_wal = int(report.get("total_wal_bytes") or 0)
+            quar = int(report.get("quarantined_count") or 0)
+            bt_open = int(report.get("bt_breaker_open_count") or 0)
+            rec_txt = " · 设置曾自动恢复" if report.get("settings_recovered") else ""
+            extras = [f"数据库 {healthy}/{existing} 正常（共 {fmt_bytes(total_db)} · WAL {fmt_bytes(total_wal)}）"]
+            if unhealthy > 0:
+                extras.append(f"异常 {unhealthy} 项")
+            if quar > 0:
+                extras.append(f"隔离文件 {quar} 个")
+            if bt_open > 0:
+                extras.append(f"BT 熔断冷却 {bt_open} 源")
+            self.subsystem_health_lbl.setText(" ｜ ".join(extras) + rec_txt)
+        return report
+
+    def run_wal_checkpoint(self) -> None:
+        if not hasattr(self, "wal_checkpoint_btn") or not self.wal_checkpoint_btn.isEnabled():
+            return
+        self.wal_checkpoint_btn.setEnabled(False)
+        self.wal_checkpoint_btn.setText("正在整理 WAL…")
+        root = app_dir()
+
+        def _work(_stop):
+            return D.checkpoint_subsystem_databases(root)
+
+        w = FnWorker(_work)
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_wal_checkpoint_done(wk, res, err),
+            Qt.QueuedConnection,
+        )
+        w.start()
+
+    def _on_wal_checkpoint_done(self, worker: FnWorker, res, err) -> None:
+        self._workers.discard(worker)
+        release(worker)
+        if self._shut:
+            return
+        try:
+            self.wal_checkpoint_btn.setEnabled(True)
+            self.wal_checkpoint_btn.setText("执行数据库 WAL 整理")
+            if err or not isinstance(res, dict):
+                self._host.toast_requested.emit(f"数据库 WAL 整理失败：{err}")
+                return
+            self.refresh_subsystem_health()
+            cnt = int(res.get("checkpointed") or 0)
+            reclaimed = int(res.get("reclaimed_wal_bytes") or 0)
+            self._host.toast_requested.emit(
+                f"已整理 {cnt} 个子系统数据库 WAL（收缩 {fmt_bytes(reclaimed)}）"
+            )
+        except RuntimeError:
+            pass
+
     def refresh_health_and_updates(self) -> None:
         vers = updater.recorded_versions()
         v_parts = [f"{k}: {v[0]} ({v[1]})" for k, v in vers.items()] if isinstance(vers, dict) else []
         bt_txt = "libtorrent 已就绪" if bt_enabled() else "内置 BT 未启用"
         self.kernel_lbl.setText(" · ".join(v_parts + [bt_txt]))
         self._refresh_toolchain_pills()
+        self.refresh_subsystem_health()
+        self._refresh_rollback_button()
 
         while self.health_grid.count():
             it = self.health_grid.takeAt(0)
@@ -1867,11 +2182,22 @@ class ControlCenterPage(QWidget):
             return D.build_bundle(lib=lib, sched_summary=summary)
 
         w = FnWorker(_work)                          # off the GUI thread: a slow disk or a huge log must not freeze it
-        w.done.connect(self._on_diagnostics_built, Qt.QueuedConnection)
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda p, err, wk=w: self._on_diagnostics_built(p, err, wk),
+            Qt.QueuedConnection,
+        )
         w.start()
-        release(w)
 
-    def _on_diagnostics_built(self, p, err) -> None:
+    def _on_diagnostics_built(self, p, err, worker: FnWorker | None = None) -> None:
+        if worker is not None:
+            self._workers.discard(worker)
+            release(worker)
+        if self._shut:
+            return
         try:
             self.diag_btn.setEnabled(True)
             self.diag_btn.setText("生成脱敏诊断包")

@@ -30,14 +30,11 @@ from ...core.app_updater import (
     download_and_stage_release,
 )
 from ..guards import settle_default
+from ..qthreads import disconnect_all, release
 from .theme import DARK_THEMES, studio_theme
 from .widgets import StatusBadge, StudioCard, polish_studio_dialog, style_dialog_buttons
 
 CLOSE_WHILE_APPLYING = "正在下载或校验新版本，请等待完成后再关闭（或先取消更新）。"
-
-# Running check/apply threads detached when the dialog closes: kept alive until finished
-# so Qt never aborts on destroying a running QThread.
-_ORPHANS: set[QThread] = set()
 
 
 def _fmt_size(size_bytes: int) -> str:
@@ -334,36 +331,9 @@ class AppUpdateDialog(QDialog):
         worker, self._worker, self._worker_mode = self._worker, None, ""
         if worker is None:
             return
-        for sig_name in ("checked", "failed", "progress", "staged", "finished"):
-            sig = getattr(worker, sig_name, None)
-            if sig is not None:
-                try:
-                    sig.disconnect()
-                except (RuntimeError, TypeError):
-                    pass
-        try:
-            worker.setParent(None)
-        except RuntimeError:
-            pass
-        try:
-            running = worker.isRunning()
-        except RuntimeError:
-            return
-        if not running:
-            worker.deleteLater()
-            return
-        _ORPHANS.add(worker)
-
-        def _cleanup(w: QThread = worker) -> None:
-            _ORPHANS.discard(w)
-            try:
-                w.deleteLater()
-            except RuntimeError:
-                pass
-
-        worker.finished.connect(_cleanup)
-        if not worker.isRunning():
-            _cleanup()
+        sigs = [getattr(worker, name, None) for name in ("checked", "failed", "progress", "staged", "finished")]
+        disconnect_all(*(sig for sig in sigs if sig is not None))
+        release(worker)
 
     def _apply_release_info(self, info: AppReleaseInfo) -> None:
         self._info = info

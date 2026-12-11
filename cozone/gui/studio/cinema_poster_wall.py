@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import threading
 import time
+import weakref
 
 from PySide6.QtCore import (
     QAbstractListModel,
@@ -831,34 +832,79 @@ class _CinemaHeroBanner(QFrame):
         self._auto_timer.setInterval(12_000)
         self._auto_timer.timeout.connect(self._auto_advance)
 
-        studio_theme.theme_changed.connect(self._apply_styles)
+        self._bind_theme_changed()
         self._apply_styles()
 
+    def _bind_theme_changed(self) -> None:
+        ref = weakref.ref(self)
+        bound = [True]
+
+        def _unbind(*_args) -> None:
+            if not bound[0]:
+                return
+            bound[0] = False
+            try:
+                studio_theme.theme_changed.disconnect(_on_theme)
+            except (RuntimeError, TypeError):
+                pass
+
+        def _on_theme(*_args) -> None:
+            w = ref()
+            if w is None or getattr(w, "_shut", False):
+                _unbind()
+                return
+            try:
+                from shiboken6 import isValid
+
+                if not isValid(w):
+                    _unbind()
+                    return
+            except (ImportError, TypeError):
+                pass
+            try:
+                w._apply_styles()
+            except RuntimeError:
+                _unbind()
+
+        self._unbind_theme = _unbind
+        studio_theme.theme_changed.connect(_on_theme)
+        try:
+            self.destroyed.connect(_unbind)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
     def _apply_styles(self, *_args) -> None:
-        acc = studio_theme.token("accent") if studio_theme.is_dark else "#f4f4f6"
-        self.eyebrow_lbl.setStyleSheet(f"color: {acc}; background: transparent; letter-spacing: 0.6px;")
-        self.title_lbl.setStyleSheet("color: #ffffff; background: transparent;")
-        self.desc_lbl.setStyleSheet("color: #d4d4d8; background: transparent; font-size: 12.5px;")
-        self.play_btn.setStyleSheet(
-            f"QPushButton {{ background: #ffffff; color: #09090b; border: 1px solid #ffffff; "
-            f"border-radius: 19px; padding: 0 22px; font-weight: 700; font-size: 13px; }} "
-            f"QPushButton:hover {{ background: #e4e4e7; border-color: {acc}; }} "
-            f"QPushButton:pressed {{ background: #d4d4d8; }}"
-        )
-        self.wl_btn.setStyleSheet(
-            f"QPushButton {{ background: rgba(16, 16, 20, 185); color: #f5f5f7; "
-            f"border: 1px solid rgba(255, 255, 255, 0.24); border-radius: 19px; padding: 0 18px; "
-            f"font-weight: 600; font-size: 12.5px; }} "
-            f"QPushButton:hover {{ background: rgba(255, 255, 255, 0.14); border-color: {acc}; }}"
-        )
-        nav_qss = (
-            f"QPushButton {{ background: rgba(12, 12, 16, 195); color: #e4e4e7; "
-            f"border: 1px solid rgba(255, 255, 255, 0.20); border-radius: 15px; padding: 0px; font-size: 15px; }} "
-            f"QPushButton:hover {{ border-color: {acc}; color: #ffffff; }}"
-        )
-        self._prev_btn.setStyleSheet(nav_qss)
-        self._next_btn.setStyleSheet(nav_qss)
-        self.update()
+        if self._shut:
+            return
+        try:
+            acc = studio_theme.token("accent") if studio_theme.is_dark else "#f4f4f6"
+            self.eyebrow_lbl.setStyleSheet(f"color: {acc}; background: transparent; letter-spacing: 0.6px;")
+            self.title_lbl.setStyleSheet("color: #ffffff; background: transparent;")
+            self.desc_lbl.setStyleSheet("color: #d4d4d8; background: transparent; font-size: 12.5px;")
+            self.play_btn.setStyleSheet(
+                f"QPushButton {{ background: #ffffff; color: #09090b; border: 1px solid #ffffff; "
+                f"border-radius: 19px; padding: 0 22px; font-weight: 700; font-size: 13px; }} "
+                f"QPushButton:hover {{ background: #e4e4e7; border-color: {acc}; }} "
+                f"QPushButton:pressed {{ background: #d4d4d8; }}"
+            )
+            self.wl_btn.setStyleSheet(
+                f"QPushButton {{ background: rgba(16, 16, 20, 185); color: #f5f5f7; "
+                f"border: 1px solid rgba(255, 255, 255, 0.24); border-radius: 19px; padding: 0 18px; "
+                f"font-weight: 600; font-size: 12.5px; }} "
+                f"QPushButton:hover {{ background: rgba(255, 255, 255, 0.14); border-color: {acc}; }}"
+            )
+            nav_qss = (
+                f"QPushButton {{ background: rgba(12, 12, 16, 195); color: #e4e4e7; "
+                f"border: 1px solid rgba(255, 255, 255, 0.20); border-radius: 15px; padding: 0px; font-size: 15px; }} "
+                f"QPushButton:hover {{ border-color: {acc}; color: #ffffff; }}"
+            )
+            self._prev_btn.setStyleSheet(nav_qss)
+            self._next_btn.setStyleSheet(nav_qss)
+            self.update()
+        except RuntimeError:
+            unbind = getattr(self, "_unbind_theme", None)
+            if callable(unbind):
+                unbind()
 
     def current_item(self) -> CinemaItem | None:
         if 0 <= self._idx < len(self._items):
@@ -914,10 +960,9 @@ class _CinemaHeroBanner(QFrame):
             self._auto_timer.stop()
         except Exception:
             pass
-        try:
-            studio_theme.theme_changed.disconnect(self._apply_styles)
-        except Exception:
-            pass
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)

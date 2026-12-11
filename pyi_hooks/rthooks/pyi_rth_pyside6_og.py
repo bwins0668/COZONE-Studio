@@ -10,8 +10,11 @@ def _og_rthook():
     import os
     import sys
 
-    from _pyi_rth_utils import is_macos_app_bundle, prepend_path_to_environment_variable
+    import _pyi_rth_utils
+    from _pyi_rth_utils import prepend_path_to_environment_variable
     from _pyi_rth_utils import qt as qt_rth_utils
+
+    is_macos_app_bundle = bool(getattr(_pyi_rth_utils, "is_macos_app_bundle", False))
 
     qt_rth_utils.ensure_single_qt_bindings_package("PySide6")
 

@@ -28,9 +28,22 @@ MAX_UNPACK_PASSWORD_CANDIDATES = 32
 # is never walked in full.
 _MAX_CLEANUP_SCAN = 5000
 
-_PART_EXT_RE = re.compile(r"^(?P<stem>.+)\.part0*(?P<num>\d+)\.(?P<ext>rar|7z|zip)$", re.I)
+_PART_EXT_RE = re.compile(r"^(?P<stem>.+)\.part(?P<raw_num>\d+)\.(?P<ext>rar|7z|zip)$", re.I)
 _EXT_NUM_RE = re.compile(r"^(?P<stem>.+)\.(?P<ext>7z|zip|rar)\.(?P<num>\d{3,})$", re.I)
 _ZIP_SPLIT_RE = re.compile(r"^(?P<stem>.+)\.z(?P<num>\d{2,})$", re.I)
+_RAR_OLD_SPLIT_RE = re.compile(r"^(?P<stem>.+)\.r(?P<num>\d{2,})$", re.I)
+
+
+def default_extract_dir(archive_path: str | Path) -> Path:
+    """Derive a clean extraction folder name (stripping split-volume suffixes like .7z.001 / .part1.rar)."""
+    p = Path(archive_path)
+    for pat in (_PART_EXT_RE, _EXT_NUM_RE, _ZIP_SPLIT_RE, _RAR_OLD_SPLIT_RE):
+        m = pat.match(p.name)
+        if m:
+            stem = m.group("stem").strip()
+            if stem:
+                return p.parent / stem
+    return p.with_suffix("")
 
 
 class SplitArchiveIncompleteError(ValueError):
@@ -46,26 +59,29 @@ class SplitArchiveGroup:
     entry_volume: Path
     volumes: tuple[Path, ...]
     missing_volumes: tuple[str, ...]
-    kind: str  # "part_ext" | "ext_num" | "zip_split"
+    kind: str  # "part_ext" | "ext_num" | "zip_split" | "rar_old"
 
 
 def _classify_split_name(name: str) -> tuple[str, str, str, int, int] | None:
     """Return ``(kind, group_key, ext, part_num, pad_width)`` or ``None``."""
     m = _PART_EXT_RE.match(name)
     if m:
-        raw_num = re.search(r"\.part(\d+)\.", name, re.I).group(1)
-        return ("part_ext", f"{m.group('stem').lower()}|{m.group('ext').lower()}", m.group("ext").lower(), int(m.group("num")), len(raw_num))
+        raw_num = m.group("raw_num")
+        return ("part_ext", f"{m.group('stem').lower()}|{m.group('ext').lower()}", m.group("ext").lower(), int(raw_num), len(raw_num))
     m = _EXT_NUM_RE.match(name)
     if m:
         return ("ext_num", f"{m.group('stem').lower()}|{m.group('ext').lower()}", m.group("ext").lower(), int(m.group("num")), len(m.group("num")))
     m = _ZIP_SPLIT_RE.match(name)
     if m:
         return ("zip_split", f"{m.group('stem').lower()}|zip", "zip", int(m.group("num")), len(m.group("num")))
+    m = _RAR_OLD_SPLIT_RE.match(name)
+    if m:
+        return ("rar_old", f"{m.group('stem').lower()}|rar", "rar", int(m.group("num")), len(m.group("num")))
     return None
 
 
 def detect_split_archive_group(path_or_dir: str | Path) -> SplitArchiveGroup | None:
-    """Detect a split archive series (.part1.rar, .7z.001, .z01+.zip) and validate volume continuity."""
+    """Detect a split archive series (.part1.rar, .part00.rar, .7z.001, .z01+.zip, .rar+.r00) and validate volume continuity."""
     p = Path(path_or_dir)
     target_key: tuple[str, str] | None = None
     if not p.is_dir():
@@ -76,6 +92,9 @@ def detect_split_archive_group(path_or_dir: str | Path) -> SplitArchiveGroup | N
         elif p.suffix.lower() == ".zip":
             parent = p.parent
             target_key = ("zip_split", f"{p.stem.lower()}|zip")
+        elif p.suffix.lower() == ".rar":
+            parent = p.parent
+            target_key = ("rar_old", f"{p.stem.lower()}|rar")
         else:
             return None
     else:
@@ -99,8 +118,10 @@ def detect_split_archive_group(path_or_dir: str | Path) -> SplitArchiveGroup | N
             raw_stem = _PART_EXT_RE.match(entry.name).group("stem")
         elif kind == "ext_num":
             raw_stem = _EXT_NUM_RE.match(entry.name).group("stem")
-        else:
+        elif kind == "zip_split":
             raw_stem = _ZIP_SPLIT_RE.match(entry.name).group("stem")
+        else:
+            raw_stem = _RAR_OLD_SPLIT_RE.match(entry.name).group("stem")
         prev_s, prev_e, prev_w = stems.get(gk, (raw_stem, ext, width))
         stems[gk] = (prev_s, prev_e, max(prev_w, width))
 
@@ -118,8 +139,14 @@ def detect_split_archive_group(path_or_dir: str | Path) -> SplitArchiveGroup | N
     kind, _ = chosen_gk
     stem, ext, width = stems[chosen_gk]
     max_num = max(vols_map)
+    if kind == "rar_old":
+        min_num = 0
+    elif kind == "part_ext" and 0 in vols_map:
+        min_num = 0
+    else:
+        min_num = 1
     missing: list[str] = []
-    for n in range(1, max_num + 1):
+    for n in range(min_num, max_num + 1):
         if n not in vols_map:
             if kind == "part_ext":
                 missing.append(f"{stem}.part{n:0{width}d}.{ext}")
@@ -127,6 +154,8 @@ def detect_split_archive_group(path_or_dir: str | Path) -> SplitArchiveGroup | N
                 missing.append(f"{stem}.{ext}.{n:0{width}d}")
             elif kind == "zip_split":
                 missing.append(f"{stem}.z{n:0{width}d}")
+            elif kind == "rar_old":
+                missing.append(f"{stem}.r{n:0{width}d}")
 
     ordered = [vols_map[k] for k in sorted(vols_map)]
     if kind == "zip_split":
@@ -137,8 +166,16 @@ def detect_split_archive_group(path_or_dir: str | Path) -> SplitArchiveGroup | N
         else:
             ordered.append(zip_pair)
             entry_vol = zip_pair
+    elif kind == "rar_old":
+        rar_pair = next((e for e in parent.iterdir() if e.is_file() and e.name.lower() == f"{stem.lower()}.rar"), None)
+        if rar_pair is None:
+            missing.insert(0, f"{stem}.rar")
+            entry_vol = ordered[0]
+        else:
+            ordered.insert(0, rar_pair)
+            entry_vol = rar_pair
     else:
-        entry_vol = vols_map.get(1) or ordered[0]
+        entry_vol = vols_map.get(min_num) or ordered[0]
 
     return SplitArchiveGroup(
         entry_volume=entry_vol,
@@ -188,7 +225,16 @@ def detect_bsdtar_binary() -> str:
             candidates.append(found)
     for cand in candidates:
         try:
-            proc = subprocess.run([cand, "--version"], capture_output=True, text=True, timeout=5, check=False)
+            proc = subprocess.run(
+                [cand, "--version"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
             out = (proc.stdout or "") + (proc.stderr or "")
             if proc.returncode == 0 and "libarchive" in out.lower():
                 _BSDTAR_CACHE = cand
@@ -394,6 +440,7 @@ def _extract_winzip_aes_member(
             raise ValueError("加密 ZIP 条目数据截断")
 
         matched_aes_key: bytes | None = None
+        hmac_failed_after_verify = False
         for pwd_bytes in pwd_candidates:
             dk = hashlib.pbkdf2_hmac("sha1", pwd_bytes, salt, 1000, 2 * key_len + 2)
             if not hmac.compare_digest(dk[2 * key_len : 2 * key_len + 2], pwd_verify):
@@ -411,8 +458,11 @@ def _extract_winzip_aes_member(
             if hmac.compare_digest(mac.digest()[:10], auth_code):
                 matched_aes_key = dk[:key_len]
                 break
+            hmac_failed_after_verify = True
 
         if matched_aes_key is None:
+            if hmac_failed_after_verify:
+                raise ValueError("压缩包数据已损坏（AES HMAC 校验失败）")
             raise ValueError("ZIP 解压密码错误，请核对后重试")
 
         decomp = zlib.decompressobj(-zlib.MAX_WBITS) if actual_method == 8 else None
@@ -467,15 +517,28 @@ def _extract_with_bsdtar(
     max_files: int,
     max_total_bytes: int,
 ) -> tuple[Path, int]:
-    """Safely pre-check and extract .rar/.7z/.zip via system libarchive bsdtar when 7-Zip is absent."""
+    """Safely pre-check and extract unencrypted .rar/.7z/.zip via system libarchive bsdtar when 7-Zip is absent."""
+    if detect_split_archive_group(src) is not None:
+        raise ValueError(f"分卷压缩包 {src.name} 解压需要本机安装 7-Zip（系统内置 tar 不支持分卷）")
+    suf = src.suffix.lower()
+    if suf in (".7z", ".rar") and password:
+        raise ValueError(f"加密的 {suf} 压缩包解压需要本机安装 7-Zip（系统内置 tar 不支持带口令解压 .7z/.rar）")
     pass_args = ["--passphrase", password] if password else []
     proc_t = subprocess.run(
         [tar_bin, *pass_args, "-tf", str(src)],
-        capture_output=True, text=True, timeout=30, check=False,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
     )
     if proc_t.returncode != 0:
         err_out = (proc_t.stderr or proc_t.stdout or "").lower()
         if any(tok in err_out for tok in ("passphrase", "password", "encrypted", "decrypt")):
+            if suf in (".7z", ".rar"):
+                raise ValueError(f"该 {suf} 压缩包受密码保护，解压需要本机安装 7-Zip（系统内置 tar 不支持加密 .7z/.rar）")
             raise ValueError("无法读取压缩包目录（可能解压密码错误或缺失密码）")
         raise ValueError("无法读取压缩包目录（可能密码错误或文件损坏）")
 
@@ -488,14 +551,20 @@ def _extract_with_bsdtar(
 
     proc_v = subprocess.run(
         [tar_bin, *pass_args, "-tvf", str(src)],
-        capture_output=True, text=True, timeout=30, check=False,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
     )
     if proc_v.returncode == 0:
         for ln in proc_v.stdout.splitlines():
             if ln.startswith("l"):
                 raise ValueError(f"压缩包包含符号链接条目（已拒绝解压）：{ln[:120]}")
 
-    target_root = Path(dest_dir) if dest_dir is not None else src.with_suffix("")
+    target_root = Path(dest_dir) if dest_dir is not None else default_extract_dir(src)
     created_root = not target_root.exists()
     before_entries: set[Path] | None = set()
     if not created_root:
@@ -511,7 +580,13 @@ def _extract_with_bsdtar(
     try:
         proc_x = subprocess.run(
             [tar_bin, *pass_args, "-xf", str(src), "-C", str(target_root)],
-            capture_output=True, text=True, timeout=300, check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         _cleanup_partial_extract(target_root, before_entries, remove_root=created_root)
@@ -523,6 +598,8 @@ def _extract_with_bsdtar(
         _cleanup_partial_extract(target_root, before_entries, remove_root=created_root)
         err_x = (proc_x.stderr or proc_x.stdout or "").lower()
         if any(tok in err_x for tok in ("passphrase", "password", "encrypted", "decrypt")):
+            if suf in (".7z", ".rar"):
+                raise ValueError(f"该 {suf} 压缩包受密码保护，解压需要本机安装 7-Zip（系统内置 tar 不支持加密 .7z/.rar）")
             raise ValueError("解压失败：解压密码错误或缺失密码")
         raise ValueError("解压失败，请检查解压密码、压缩格式或磁盘空间")
 
@@ -588,7 +665,18 @@ def extract_zip_safely(
     if not zipfile.is_zipfile(src):
         raise ValueError("仅支持解压标准 .zip 压缩包")
 
-    target_root = Path(dest_dir) if dest_dir is not None else src.with_suffix("")
+    target_root = Path(dest_dir) if dest_dir is not None else default_extract_dir(src)
+    created_root = not target_root.exists()
+    before_entries: set[Path] | None = set()
+    if not created_root:
+        try:
+            for idx, entry in enumerate(target_root.rglob("*")):
+                if idx >= _MAX_CLEANUP_SCAN:
+                    before_entries = None
+                    break
+                before_entries.add(entry)
+        except OSError:
+            before_entries = None
     target_root.mkdir(parents=True, exist_ok=True)
     resolved_root = target_root.resolve()
 
@@ -602,54 +690,24 @@ def extract_zip_safely(
             except UnicodeEncodeError:
                 continue
 
-    def _open_member(zf_obj: zipfile.ZipFile, info_obj: zipfile.ZipInfo):
-        if not pwd_candidates:
-            return zf_obj.open(info_obj, "r")
-        last_exc: Exception | None = None
-        for b in pwd_candidates:
-            try:
-                return zf_obj.open(info_obj, "r", pwd=b)
-            except RuntimeError as exc:
-                last_exc = exc
-        if last_exc is not None:
-            raise last_exc
-        return zf_obj.open(info_obj, "r")
+    def _stream_zip_member(zf_obj: zipfile.ZipFile, info_obj: zipfile.ZipInfo, dst_path: Path, remaining_bytes: int) -> int:
+        is_enc = bool(info_obj.flag_bits & 0x1)
+        if not is_enc:
+            with zf_obj.open(info_obj, "r") as src_fp, open(dst_path, "wb") as dst_fp:
+                written = 0
+                while True:
+                    chunk = src_fp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > remaining_bytes:
+                        raise ValueError("压缩包解压体积超过 4 GB 安全上限，已中止")
+                    dst_fp.write(chunk)
+                return written
 
-    extracted = 0
-    total_written = 0
-    with zipfile.ZipFile(src, "r") as zf:
-        infos = zf.infolist()
-        if len(infos) > max_files:
-            raise ValueError(f"压缩包内条目超过安全上限（{max_files} 个），请改用系统解压工具")
-        for info in infos:
-            if _is_symlink_info(info):
-                continue
-            member_name = _decode_zip_name(info).replace("\\", "/").lstrip("/")
-            if not member_name or member_name.endswith("/"):
-                continue
-            parts = [p for p in member_name.split("/") if p and p != "."]
-            if not parts or any(p == ".." or ":" in p for p in parts):
-                raise ValueError(f"压缩包包含不安全路径（Zip-Slip 已拦截）：{member_name}")
-            out_path = (resolved_root / Path(*parts)).resolve()
-            if not out_path.is_relative_to(resolved_root):
-                raise ValueError(f"压缩包目标越界（Zip-Slip 已拦截）：{member_name}")
-            out_path.parent.mkdir(parents=True, exist_ok=True)
+        if not pwd_candidates:
             try:
-                src_fp = _open_member(zf, info)
-            except NotImplementedError:
-                if info.compress_type == 99 or _parse_winzip_aes_extra(info.extra) is not None:
-                    try:
-                        with open(out_path, "wb") as dst_fp:
-                            written_aes = _extract_winzip_aes_member(
-                                src, info, pwd_candidates, dst_fp, max_total_bytes - total_written,
-                            )
-                    except Exception:
-                        out_path.unlink(missing_ok=True)
-                        raise
-                    total_written += written_aes
-                    extracted += 1
-                    continue
-                raise
+                zf_obj.open(info_obj, "r").close()
             except RuntimeError as exc:
                 low_e = str(exc).lower()
                 if "bad password" in low_e:
@@ -657,25 +715,85 @@ def extract_zip_safely(
                 if "encrypted" in low_e or "password" in low_e:
                     raise ValueError("该 ZIP 压缩包受密码保护，请输入解压密码后重试") from None
                 raise
+            raise ValueError("该 ZIP 压缩包受密码保护，请输入解压密码后重试")
+
+        last_exc: Exception | None = None
+        for b in pwd_candidates:
             try:
-                with src_fp, open(out_path, "wb") as dst_fp:
+                with zf_obj.open(info_obj, "r", pwd=b) as src_fp, open(dst_path, "wb") as dst_fp:
+                    written = 0
                     while True:
-                        try:
-                            chunk = src_fp.read(64 * 1024)
-                        except RuntimeError as exc:
-                            if "bad password" in str(exc).lower():
-                                raise ValueError("ZIP 解压密码错误，请核对后重试") from None
-                            raise
+                        chunk = src_fp.read(64 * 1024)
                         if not chunk:
                             break
-                        total_written += len(chunk)
-                        if total_written > max_total_bytes:
+                        written += len(chunk)
+                        if written > remaining_bytes:
                             raise ValueError("压缩包解压体积超过 4 GB 安全上限，已中止")
                         dst_fp.write(chunk)
-            except Exception:
-                out_path.unlink(missing_ok=True)
-                raise
-            extracted += 1
+                    return written
+            except (RuntimeError, zlib.error, zipfile.BadZipFile) as exc:
+                # ZipCrypto has a 1-in-256 check-byte collision rate: a wrong password or wrong
+                # encoding may pass zf.open() and fail with zlib.error / BadZipFile on read.
+                dst_path.unlink(missing_ok=True)
+                last_exc = exc
+                continue
+        if isinstance(last_exc, RuntimeError):
+            low_e = str(last_exc).lower()
+            if "bad password" in low_e:
+                raise ValueError("ZIP 解压密码错误，请核对后重试") from None
+            if "encrypted" in low_e or "password" in low_e:
+                raise ValueError("该 ZIP 压缩包受密码保护，请输入解压密码后重试") from None
+        raise ValueError("ZIP 解压密码错误，请核对后重试") from None
+
+    extracted = 0
+    total_written = 0
+    try:
+        with zipfile.ZipFile(src, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > max_files:
+                raise ValueError(f"压缩包内条目超过安全上限（{max_files} 个），请改用系统解压工具")
+            for info in infos:
+                if _is_symlink_info(info):
+                    continue
+                member_name = _decode_zip_name(info).replace("\\", "/").lstrip("/")
+                if not member_name or member_name.endswith("/"):
+                    continue
+                parts = [p for p in member_name.split("/") if p and p != "."]
+                if not parts or any(p == ".." or ":" in p for p in parts):
+                    raise ValueError(f"压缩包包含不安全路径（Zip-Slip 已拦截）：{member_name}")
+                out_path = (resolved_root / Path(*parts)).resolve()
+                if not out_path.is_relative_to(resolved_root):
+                    raise ValueError(f"压缩包目标越界（Zip-Slip 已拦截）：{member_name}")
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if info.compress_type == 99 or _parse_winzip_aes_extra(info.extra) is not None:
+                        with open(out_path, "wb") as dst_fp:
+                            written = _extract_winzip_aes_member(
+                                src, info, pwd_candidates, dst_fp, max_total_bytes - total_written,
+                            )
+                    else:
+                        written = _stream_zip_member(zf, info, out_path, max_total_bytes - total_written)
+                except NotImplementedError:
+                    if info.compress_type == 99 or _parse_winzip_aes_extra(info.extra) is not None:
+                        try:
+                            with open(out_path, "wb") as dst_fp:
+                                written = _extract_winzip_aes_member(
+                                    src, info, pwd_candidates, dst_fp, max_total_bytes - total_written,
+                                )
+                        except Exception:
+                            out_path.unlink(missing_ok=True)
+                            raise
+                    else:
+                        out_path.unlink(missing_ok=True)
+                        raise
+                except Exception:
+                    out_path.unlink(missing_ok=True)
+                    raise
+                total_written += written
+                extracted += 1
+    except Exception:
+        _cleanup_partial_extract(target_root, before_entries, remove_root=created_root)
+        raise
     return resolved_root, extracted
 
 
@@ -714,10 +832,16 @@ def find_extractable_archive(
     split_grp = detect_split_archive_group(p)
     found: list[Path] = []
     for suf in suffixes:
-        found.extend(p.glob(f"*{suf}"))
+        found.extend(cand for cand in p.glob(f"*{suf}") if cand.is_file())
     if split_grp is not None:
-        if not found or any(v in found for v in split_grp.volumes) or split_grp.entry_volume.exists():
-            return split_grp.entry_volume
+        split_ext = ".zip" if split_grp.kind == "zip_split" else (
+            ".rar" if split_grp.kind == "rar_old" else (
+                "." + (_classify_split_name(split_grp.volumes[0].name)[2] if split_grp.volumes and _classify_split_name(split_grp.volumes[0].name) else split_grp.entry_volume.suffix.lstrip("."))
+            )
+        )
+        if split_ext.lower() in suffixes and split_grp.entry_volume.is_file():
+            if not found or any(v in found for v in split_grp.volumes) or split_grp.entry_volume.is_file():
+                return split_grp.entry_volume
     if not found:
         return None
     found.sort(key=lambda x: x.stat().st_mtime, reverse=True)
@@ -772,7 +896,7 @@ def extract_archive_safely(
         src = grp.entry_volume
 
     suf = src.suffix.lower()
-    is_split_7z = grp is not None and grp.kind in ("ext_num", "zip_split")
+    is_split_7z = grp is not None and grp.kind in ("ext_num", "zip_split", "rar_old")
     if suf == ".zip" and not is_split_7z:
         try:
             return extract_zip_safely(
@@ -783,7 +907,11 @@ def extract_archive_safely(
 
     bin_7z = seven_zip if seven_zip is not None else detect_7z_binary()
     if not bin_7z or not os.path.isfile(bin_7z):
+        if grp is not None:
+            raise ValueError(f"分卷压缩包 {src.name} 解压需要本机安装 7-Zip（未检测到 7z.exe）")
         if seven_zip is None:
+            if suf in (".7z", ".rar") and password:
+                raise ValueError(f"加密的 {suf} 压缩包解压需要本机安装 7-Zip（未检测到 7z.exe）")
             tar_bin = detect_bsdtar_binary()
             if tar_bin:
                 return _extract_with_bsdtar(
@@ -794,29 +922,36 @@ def extract_archive_safely(
             raise ValueError("加密 ZIP 解压需要本机安装 7-Zip（未检测到 7z.exe）")
         raise ValueError(f"解压 {src.name} 格式需要本机安装 7-Zip（未检测到 7z.exe）")
 
-    # Pre-check archive member paths and link entries via `7z l -slt` before extracting: path traversal is rejected
-    # as before, and symbolic-link members are rejected too (a link could point outside the chosen destination).
-    # The password reaches 7z only through -p<password> (there is no stdin switch): it is visible to other local
-    # processes while 7z runs. That exposure is accepted for this local desktop tool; extract_archive_with_passwords
-    # bounds it by capping the candidate list (MAX_UNPACK_PASSWORD_CANDIDATES).
-    list_cmd = [bin_7z, "l", "-slt", "-y", str(src)]
-    if password:
-        list_cmd.insert(3, f"-p{password}")
-    proc_l = subprocess.run(list_cmd, capture_output=True, text=True, timeout=30, check=False)
+    # Pre-check archive member paths, total uncompressed bytes, and link entries via `7z l -slt` before extracting:
+    # path traversal, zip bombs, and symbolic-link members are rejected up front.
+    # Always pass -p<password> (even -p with empty password) plus stdin=DEVNULL so 7z never prompts interactively.
+    list_cmd = [bin_7z, "l", "-slt", "-y", f"-p{password}", str(src)]
+    proc_l = subprocess.run(
+        list_cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
     if proc_l.returncode != 0:
         err_out = (proc_l.stderr or proc_l.stdout or "").lower()
         if "wrong password" in err_out or "encrypted" in err_out or "password" in err_out:
             raise ValueError("无法读取压缩包目录（可能解压密码错误或缺失密码）")
         raise ValueError("无法读取压缩包目录（可能密码错误或文件损坏）")
     member_count = 0
-    archive_arg = str(src).replace("\\", "/")
+    total_size = 0
+    in_members = False
     current_rel = ""
     current_attrs = ""
     current_link = ""
+    current_size = 0
 
-    def _check_listed_member(rel: str, attributes: str, link_target: str) -> None:
-        nonlocal member_count
-        if not rel or rel == archive_arg:
+    def _check_listed_member(rel: str, attributes: str, link_target: str, size_val: int) -> None:
+        nonlocal member_count, total_size
+        if not rel:
             return
         member_count += 1
         if member_count > max_files:
@@ -826,20 +961,32 @@ def extract_archive_safely(
         attrs = attributes.strip().lower()
         if "l" in attrs or link_target.strip():
             raise ValueError(f"压缩包包含符号链接条目（已拒绝解压）：{rel}")
+        total_size += max(0, int(size_val or 0))
+        if total_size > max_total_bytes:
+            raise ValueError("压缩包解压体积超过 4 GB 安全上限，已中止")
 
     for line in proc_l.stdout.splitlines():
+        if not in_members:
+            if line.strip() == "----------":
+                in_members = True
+            continue
         if line.startswith("Path = "):
-            _check_listed_member(current_rel, current_attrs, current_link)
+            _check_listed_member(current_rel, current_attrs, current_link, current_size)
             current_rel = line[7:].strip().replace("\\", "/")
             current_attrs = ""
             current_link = ""
+            current_size = 0
         elif line.startswith("Attributes = "):
             current_attrs = line[len("Attributes = "):].strip()
         elif line.startswith("Symbolic Link = "):
             current_link = line[len("Symbolic Link = "):].strip()
-    _check_listed_member(current_rel, current_attrs, current_link)
+        elif line.startswith("Size = "):
+            raw_sz = line[len("Size = "):].strip()
+            if raw_sz.isdigit():
+                current_size = int(raw_sz)
+    _check_listed_member(current_rel, current_attrs, current_link, current_size)
 
-    target_root = Path(dest_dir) if dest_dir is not None else src.with_suffix("")
+    target_root = Path(dest_dir) if dest_dir is not None else default_extract_dir(src)
     created_root = not target_root.exists()
     before_entries: set[Path] | None = set()
     if not created_root:
@@ -852,11 +999,18 @@ def extract_archive_safely(
         except OSError:
             before_entries = None
     target_root.mkdir(parents=True, exist_ok=True)
-    ext_cmd = [bin_7z, "x", "-y", f"-o{target_root}", str(src)]
-    if password:
-        ext_cmd.insert(3, f"-p{password}")  # see the command-line exposure note above
+    ext_cmd = [bin_7z, "x", "-y", f"-p{password}", f"-o{target_root}", str(src)]
     try:
-        proc_x = subprocess.run(ext_cmd, capture_output=True, text=True, timeout=300, check=False)
+        proc_x = subprocess.run(
+            ext_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            check=False,
+        )
     except subprocess.TimeoutExpired:
         _cleanup_partial_extract(target_root, before_entries, remove_root=created_root)
         raise ValueError("7-Zip 解压超时，已中止并清理本次产生的文件") from None
@@ -865,6 +1019,9 @@ def extract_archive_safely(
         raise
     if proc_x.returncode != 0:
         _cleanup_partial_extract(target_root, before_entries, remove_root=created_root)
+        err_x = (proc_x.stderr or proc_x.stdout or "").lower()
+        if "wrong password" in err_x or "encrypted" in err_x or "password" in err_x:
+            raise ValueError("7-Zip 解压失败：解压密码错误")
         raise ValueError("7-Zip 解压失败，请检查解压密码或磁盘空间")
     return target_root.resolve(), max(1, member_count)
 
@@ -905,9 +1062,18 @@ def collect_candidate_passwords(
                 try:
                     if entry.stat().st_size > 128 * 1024:
                         continue
-                    txt = entry.read_text(encoding="utf-8", errors="ignore")
+                    raw_bytes = entry.read_bytes()
                 except OSError:
                     continue
+                txt = ""
+                for enc in ("utf-8-sig", "gb18030"):
+                    try:
+                        txt = raw_bytes.decode(enc)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                if not txt:
+                    txt = raw_bytes.decode("utf-8", errors="ignore")
                 _push(text_unpack_pwd(txt))
                 _push(text_pwd(txt))
     return seen
@@ -944,7 +1110,8 @@ def extract_archive_with_passwords(
     except SplitArchiveIncompleteError:
         raise
     except ValueError as exc:
-        if "密码" not in str(exc) or not uniq_pwds:
+        msg = str(exc)
+        if "需要本机安装 7-Zip" in msg or "密码" not in msg or not uniq_pwds:
             raise
         last_err = exc
         for pwd in uniq_pwds:
@@ -957,6 +1124,8 @@ def extract_archive_with_passwords(
             except SplitArchiveIncompleteError:
                 raise
             except ValueError as exc2:
+                if "需要本机安装 7-Zip" in str(exc2):
+                    raise
                 last_err = exc2
                 continue
         raise last_err

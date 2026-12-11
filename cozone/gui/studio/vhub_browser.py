@@ -424,11 +424,28 @@ class _LoopbackBypassProxyFactory(QNetworkProxyFactory):
             return [QNetworkProxy(self._proxy)]
 
 
+def _reset_vhub_network_proxy() -> None:
+    """Clear any VHub-installed application proxy factory and restore system configuration.
+
+    CRITICAL: Keep the Python wrapper alive until Qt's ``setApplicationProxyFactory(None)``
+    destroys the C++ factory and invalidates its shiboken6 wrapper; dropping the Python
+    reference first triggers a C++ double-free (0xc0000374) in PySide6.
+    """
+    global _APP_PROXY_FACTORY
+    with _APP_PROXY_FACTORY_LOCK:
+        old_factory = _APP_PROXY_FACTORY
+        QNetworkProxyFactory.setApplicationProxyFactory(None)
+        QNetworkProxyFactory.setUseSystemConfiguration(True)
+        _APP_PROXY_FACTORY = None
+        del old_factory
+
+
 def _apply_vhub_network_proxy(proxy_url: str | None = None) -> bool:
     """Apply configured vhub proxy via a loopback-bypass QNetworkProxyFactory (returns True if applied)."""
     global _APP_PROXY_FACTORY
     raw = str(proxy_url if proxy_url is not None else get_vhub_proxy_url() or "").strip()
     if not raw:
+        _reset_vhub_network_proxy()
         return False
     try:
         parsed = urlsplit(raw)

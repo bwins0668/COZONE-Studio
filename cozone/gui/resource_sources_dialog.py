@@ -7,7 +7,7 @@ import importlib.util
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, SIGNAL
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QTableView, QVBoxLayout)
 
@@ -145,6 +145,8 @@ class ResourceSourcesDialog(QDialog):
         self.setMinimumSize(400, 320)
         self._previous_sources = None if previous_sources is None else {s.id: s for s in previous_sources}
         self._candidate_warnings = tuple(warnings)
+        self._workers: set = set()
+        self._shut: bool = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
@@ -297,13 +299,23 @@ class ResourceSourcesDialog(QDialog):
             return apply_probe_selection(sources_snap, res)
 
         w = FnWorker(_work)
-        w.done.connect(lambda res, err, wk=w: self._on_probe_done(wk, res, err), Qt.QueuedConnection)
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_probe_done(wk, res, err),
+            Qt.QueuedConnection,
+        )
         w.start()
 
     def _on_probe_done(self, worker, res, err) -> None:
         from .qthreads import release
 
+        self._workers.discard(worker)
         release(worker)
+        if self._shut:
+            return
         try:
             if hasattr(self, "probe_btn"):
                 self.probe_btn.setEnabled(True)
@@ -316,6 +328,26 @@ class ResourceSourcesDialog(QDialog):
             self.summary.setText(f"国内直连测速完成：已启用 {en_n} 个可达源，自动停用 {dis_n} 个超时/不可达源（点保存生效）")
         except RuntimeError:
             pass
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        from .qthreads import disconnect_all, release
+
+        for w in list(self._workers):
+            w.cancel()
+            disconnect_all(w.done)
+            release(w)
+        self._workers.clear()
+
+    def done(self, result: int) -> None:  # noqa: N802
+        self.shutdown()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(event)
 
 
 _BT_FEED_PRESETS: tuple[tuple[str, str, str, bool, str], ...] = (

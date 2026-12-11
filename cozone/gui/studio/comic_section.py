@@ -7,10 +7,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
+import json
 import os
 import weakref
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QObject, SIGNAL, QRectF, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QStackedWidget,
@@ -18,13 +19,21 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFrame
 
 from ...core import comic_downloads
 from ...core.comic_local import LocalSource
-from ...core.comic_mangadex import LANGUAGES, MORE_RATINGS, RATINGS, MangaDexSource
-from ...core.comic_models import Chapter, ComicItem, PageRef
-from ...core.comic_store import ComicStore
-from ...core.comic_webtoon import CATEGORIES, WebtoonSource
+from ...core.comic_mangadex import (
+    CATEGORIES as MANGADEX_CATEGORIES,
+    LANGUAGES,
+    MORE_RATINGS,
+    RATINGS,
+    MangaDexSource,
+)
+from ...core.comic_models import Chapter, ComicError, ComicItem, PageRef, natural_key
+from ...core.comic_store import ComicStore, ShelfEntry
+from ...core.comic_webtoon import CATEGORIES, WebtoonSource, fold as webtoon_fold
+from ...core.search_history_store import sanitize_search_query, should_record_query
 from ..qthreads import FnWorker, disconnect_all, release
 from .comic_reader import ComicReader
 from .db_section import DbSectionPage
+from .search_history_bar import SearchHistoryBar
 from .section_kit import ElidedLabel, Pager, PictureQueue, StateLine, error_text
 from .theme import studio_theme
 from .widgets import EmptyState, PillSegment
@@ -33,9 +42,20 @@ KEY = "comic"
 _COVER = QSize(128, 182)
 _MAX_COVER_ICONS = 256
 _SHORT_CHAPTER_PRELOAD_DELAY_MS = 150
-_LANGUAGE_CHOICES = (("zh,zh-hk,en", "中文优先，含英文"), ("zh,zh-hk", "只看中文"), ("zh", "只看简体中文"), ("en", "只看英文"))
+_WEBTOON_MAX_GAP_SKIPS = 2
+_LANGUAGE_CHOICES = (
+    ("zh,zh-hk,en", "中文优先，含英文"),
+    ("zh,zh-hk", "只看中文"),
+    ("zh", "只看简体中文"),
+    ("en", "只看英文"),
+    ("zh,zh-hk,en:merge", "中英合并补全"),
+)
+_SHELF_SOURCES = (("all", "全部来源"), ("webtoon", "WEBTOON"), ("mangadex", "MangaDex"), ("local", "本机"))
+_SHELF_SORTS = (("recent", "最近阅读"), ("added", "加入时间"), ("title", "书名"))
 _LANGUAGE_NAMES = {"zh": "简体中文", "zh-hk": "繁体中文", "en": "英文", "ja": "日文"}
 _DATA = Qt.UserRole
+_SEARCH_HISTORY_PREF_KEY = "search_history"
+_SEARCH_HISTORY_MAX_ITEMS = 10
 
 
 def _round_pixmap(pm: QPixmap, radius: float = 8.0) -> QPixmap:
@@ -79,10 +99,17 @@ class ComicSection(DbSectionPage):
         self._again: Callable[[], None] = lambda: None
         self._item: ComicItem | None = None
         self._chapters: list[Chapter] = []
+        self._chapter_page = 1
+        self._chapter_has_next = False
         self._states: dict[str, comic_downloads.State] = {}
         self._chapter: Chapter | None = None
         self._reading_local = False
         self._query = ""
+        self._category_tab = ""
+        self._shelf_entries: list[ShelfEntry] = []
+        self._shelf_query = ""
+        self._syncing_search = False
+        self._update_worker: FnWorker | None = None
         self._cover_items: dict[tuple[str, str], list[QListWidgetItem]] = {}
         self._cover_icons: dict[tuple[str, str, int], QIcon] = {}
         self._preloaded_chapter: tuple[str, str, list[PageRef]] | None = None
@@ -111,6 +138,7 @@ class ComicSection(DbSectionPage):
         self.reader.chapter_requested.connect(self._step_chapter)
         self.reader.progress.connect(self._save_progress)
         self.reader.page_changed.connect(self._on_reader_page_changed)
+        self.reader.spread_offset_changed.connect(self._on_spread_offset_changed)
         self.reader.fullscreen_requested.connect(self.window_fullscreen_requested)
         self.stack.addWidget(self.reader)
         self._unbind_theme: Callable[[], None] | None = None
@@ -186,7 +214,8 @@ class ComicSection(DbSectionPage):
         row.addStretch(1)
         self.add_folder = self._button("添加文件夹", self._pick_folder)
         self.add_book = self._button("打开 CBZ / ZIP", self._pick_books)
-        for b in (self.add_folder, self.add_book):
+        self.check_updates_button = self._button("检查更新", self._check_shelf_updates, name="检查书架更新")
+        for b in (self.add_folder, self.add_book, self.check_updates_button):
             b.setFixedHeight(32)
             row.addWidget(b, 0, Qt.AlignVCenter)
 
@@ -194,7 +223,7 @@ class ComicSection(DbSectionPage):
         self._search_box = QFrame(page)
         self._search_box.setObjectName("cinemaSearchBox")
         self._search_box.setFixedHeight(32)
-        self._search_box.setMinimumWidth(220)
+        self._search_box.setMinimumWidth(160)
         self._search_box.setMaximumWidth(380)
         s_lay = QHBoxLayout(self._search_box)
         s_lay.setContentsMargins(8, 1, 2, 1)
@@ -207,10 +236,11 @@ class ComicSection(DbSectionPage):
         self.search.setPlaceholderText("搜索作品名")
         self.search.setAccessibleName("搜索作品名")
         self.search.setMaxLength(120)
-        self.search.setMinimumWidth(120)
+        self.search.setMinimumWidth(100)
         self.search.setFixedHeight(28)
         self.search.setStyleSheet("QLineEdit { background: transparent; border: none; padding: 0 4px 0 2px; }")
         self.search.returnPressed.connect(lambda: self._search(1))
+        self.search.textChanged.connect(self._on_search_text_changed)
         s_lay.addWidget(self.search, 1)
         self.search_button = self._button("搜索", lambda: self._search(1), primary=True, parent=self._search_box)
         self.search_button.setFixedSize(56, 26)
@@ -218,9 +248,29 @@ class ComicSection(DbSectionPage):
         s_lay.addWidget(self.search_button, 0, Qt.AlignVCenter)
         row.addWidget(self._search_box, 1, Qt.AlignVCenter)
 
+        self.shelf_source = QComboBox(page)
+        for key, text in _SHELF_SOURCES:
+            self.shelf_source.addItem(text, key)
+        self.shelf_source.setAccessibleName("书架来源筛选")
+        self.shelf_source.setFixedHeight(32)
+        self.shelf_source.setStyleSheet("QComboBox { padding-top: 0px; padding-bottom: 0px; }")
+        self.shelf_source.activated.connect(lambda _i: self._apply_shelf_view())
+        row.addWidget(self.shelf_source, 0, Qt.AlignVCenter)
+
+        self.shelf_sort = QComboBox(page)
+        for key, text in _SHELF_SORTS:
+            self.shelf_sort.addItem(text, key)
+        self.shelf_sort.setAccessibleName("书架排序")
+        self.shelf_sort.setFixedHeight(32)
+        self.shelf_sort.setStyleSheet("QComboBox { padding-top: 0px; padding-bottom: 0px; }")
+        self.shelf_sort.setCurrentIndex(max(0, self.shelf_sort.findData(self.store.pref("shelf_sort", "recent"))))
+        self.shelf_sort.activated.connect(lambda _i: self._shelf_sort_changed())
+        row.addWidget(self.shelf_sort, 0, Qt.AlignVCenter)
+
         self.category = QComboBox(page)
         for key, text in CATEGORIES:
             self.category.addItem(text, key)
+        self._category_tab = "webtoon"
         self.category.setAccessibleName("分类")
         self.category.setFixedHeight(32)
         self.category.setStyleSheet("QComboBox { padding-top: 0px; padding-bottom: 0px; }")
@@ -241,6 +291,14 @@ class ComicSection(DbSectionPage):
             combo.activated.connect(lambda _i, c=combo, k=pref: self._filter_changed(k, c.currentData()))
             row.addWidget(combo, 0, Qt.AlignVCenter)
         lay.addLayout(row)
+        self.search_history_bar = SearchHistoryBar(page, max_visible=8, compact=True)
+        self.search_history_bar.bind_callbacks(
+            load_fn=self._load_search_history,
+            on_select=self._on_search_history_selected,
+            remove_fn=self._remove_search_history,
+            clear_fn=self._clear_search_history,
+        )
+        lay.addWidget(self.search_history_bar)
         self.state = StateLine(page)
         self.state.retry.connect(lambda: self._again())
         lay.addWidget(self.state)
@@ -361,6 +419,7 @@ class ComicSection(DbSectionPage):
             self._unbind_theme()
             self._unbind_theme = None
         self._cancel()
+        self._cancel_update_check()
         self._clear_preload()
         self._cover_items.clear()
         self._cover_icons.clear()
@@ -392,6 +451,15 @@ class ComicSection(DbSectionPage):
             disconnect_all(w.done)
             release(w)
 
+    def _cancel_update_check(self) -> None:
+        w, self._update_worker = self._update_worker, None
+        if w is not None:
+            w.cancel()
+            disconnect_all(w.done)
+            release(w)
+        if hasattr(self, "check_updates_button"):
+            self.check_updates_button.setEnabled(True)
+
     def _run(self, fn, done, line: StateLine, text: str, again) -> None:
         """One foreground request at a time; a newer one replaces it."""
         self._cancel()
@@ -416,7 +484,7 @@ class ComicSection(DbSectionPage):
                 line.set("")
                 done(result)
 
-        worker.done.connect(finished, Qt.QueuedConnection)
+        QObject.connect(worker, SIGNAL("done(PyObject,PyObject)"), self, finished, Qt.QueuedConnection)
         worker.start()
 
     # ------------------------------------------------------------ browse
@@ -426,16 +494,38 @@ class ComicSection(DbSectionPage):
         self.store.set_pref("where", key)
         (self._show_shelf if key == "shelf" else self._show_online)()
 
+    def _populate_categories(self, tab: str) -> None:
+        if tab not in ("webtoon", "online"):
+            return
+        want = CATEGORIES if tab == "webtoon" else MANGADEX_CATEGORIES
+        if self._category_tab != tab:
+            self.category.blockSignals(True)
+            try:
+                self.category.clear()
+                for key, text in want:
+                    self.category.addItem(text, key)
+                self._category_tab = tab
+            finally:
+                self.category.blockSignals(False)
+        current_cat = getattr(self.webtoon, "category", "today") if tab == "webtoon" else getattr(self.online, "category", "latest")
+        idx = self.category.findData(current_cat)
+        self.category.setCurrentIndex(max(0, idx))
+
     def _sync_bar(self) -> None:
-        shelf = self.where.current == "shelf"
-        for w in (self.add_folder, self.add_book):
+        tab = self.where.current
+        shelf = tab == "shelf"
+        for w in (self.add_folder, self.add_book, self.check_updates_button, self.shelf_source, self.shelf_sort):
             w.setVisible(shelf)
-        for w in (self._search_box, self.search, self.search_button, self.credit):
-            w.setVisible(not shelf)
-        self.category.setVisible(self.where.current == "webtoon")
+        for w in (self._search_box, self.search, self.search_button):
+            w.setVisible(True)
+        self.search.setPlaceholderText("筛选书架作品（简/繁）" if shelf else "搜索作品名")
+        self.credit.setVisible(not shelf)
+        if not shelf:
+            self._populate_categories(tab)
+        self.category.setVisible(not shelf)
         for w in (self.language, self.rating):
-            w.setVisible(self.where.current == "online")
-        self.credit.setText("官方免费作品，来自 WEBTOON 繁体中文" if self.where.current == "webtoon"
+            w.setVisible(tab == "online")
+        self.credit.setText("官方免费作品，来自 WEBTOON 繁体中文" if tab == "webtoon"
                             else "作品信息与图片来自 MangaDex，翻译来自各汉化组")
 
     def _set_empty(self, title: str, text: str) -> None:
@@ -453,18 +543,147 @@ class ComicSection(DbSectionPage):
     def _show_shelf(self) -> None:
         self._sync_bar()
         self.pager.set(1, False)
-        items = self.store.shelf()
-        self._fill(items)
-        if not items:
-            self._set_empty("书架是空的", "看过的作品会自动放到这里，也可以添加本机的漫画文件夹或 CBZ")
+        self._shelf_entries = self.store.shelf_entries()
+        self._syncing_search = True
+        try:
+            self.search.setText(self._shelf_query)
+        finally:
+            self._syncing_search = False
+        self._apply_shelf_view()
         if self.store.problem:
             self.state.set(self.store.problem)
+
+    def _shelf_sort_changed(self) -> None:
+        sort_key = str(self.shelf_sort.currentData() or "recent")
+        self.store.set_pref("shelf_sort", sort_key)
+        self._apply_shelf_view()
+
+    def _apply_shelf_view(self) -> None:
+        if self.where.current != "shelf":
+            return
+        entries = list(self._shelf_entries)
+        if not entries:
+            self._fill([])
+            self._set_empty("书架是空的", "看过的作品会自动放到这里，也可以添加本机的漫画文件夹或 CBZ")
+            return
+        src_filter = str(self.shelf_source.currentData() or "all")
+        if src_filter != "all":
+            entries = [e for e in entries if e.item.source == src_filter]
+        needle = webtoon_fold(self._shelf_query)
+        if needle:
+            entries = [
+                e for e in entries
+                if needle in webtoon_fold(e.item.title) or needle in webtoon_fold(e.item.subtitle)
+            ]
+        sort_key = str(self.shelf_sort.currentData() or "recent")
+        if sort_key == "added":
+            entries.sort(key=lambda e: e.added, reverse=True)
+        elif sort_key == "title":
+            entries.sort(key=lambda e: natural_key(e.item.title))
+        else:
+            entries.sort(key=lambda e: (e.last_read or e.added, e.added), reverse=True)
+        items: list[ComicItem] = []
+        for e in entries:
+            it = e.item
+            if self.store.has_update(it.source, it.id):
+                sub = f"有更新 · {it.subtitle}" if it.subtitle else "有更新"
+                it = replace(it, subtitle=sub)
+            items.append(it)
+        self._fill(items)
+        if not items:
+            self._set_empty("没有匹配的书架作品", "换个筛选词或切换来源筛选")
+
+    def _on_search_text_changed(self, text: str) -> None:
+        if self._syncing_search:
+            return
+        if self.where.current == "shelf":
+            self._shelf_query = text.strip()
+            self._apply_shelf_view()
+
+    def _check_shelf_updates(self) -> None:
+        if self._db_section_shut:
+            return
+        self._cancel_update_check()
+        entries = self.store.shelf_entries()
+        targets = [e.item for e in entries if e.item.source in ("webtoon", "mangadex")]
+        if not targets:
+            self.state.set("书架上没有在线漫画可检查")
+            return
+        self.check_updates_button.setEnabled(False)
+        self.state.set(f"正在检查 {len(targets)} 部漫画更新…")
+
+        def work(stop):
+            checked: list[tuple[str, str, str]] = []
+            failed = 0
+            limited: set[str] = set()
+            for item in targets:
+                if stop():
+                    return checked, failed, limited
+                if item.source in limited:
+                    continue
+                src = self._source(item.source)
+                try:
+                    ch_page = src.chapters(item.id, 1, stop)
+                except ComicError as e:
+                    if e.kind == "cancelled":
+                        return checked, failed, limited
+                    if e.kind == "limited":
+                        limited.add(item.source)
+                    failed += 1
+                    continue
+                except Exception:  # noqa: BLE001
+                    failed += 1
+                    continue
+                last_id = ch_page.chapters[-1].id if ch_page.chapters else ""
+                marker = f"{ch_page.total}|{last_id}" if (ch_page.total or last_id) else ""
+                checked.append((item.source, item.id, marker))
+            return checked, failed, limited
+
+        worker = FnWorker(work, abandon=True)
+        self._update_worker = worker
+
+        def finished(result, error, wk=worker) -> None:
+            if self._update_worker is not wk:
+                return
+            self._update_worker = None
+            release(wk)
+            if self._db_section_shut:
+                return
+            self.check_updates_button.setEnabled(True)
+            if error is not None or not isinstance(result, tuple):
+                self.state.set(error_text(error, "检查更新失败，可重试"))
+                return
+            checked, failed, limited = result
+            updated = 0
+            for src_key, comic_id, marker in checked:
+                if not marker:
+                    continue
+                prev = self.store.latest_marker(src_key, comic_id)
+                self.store.set_latest_marker(src_key, comic_id, marker)
+                if prev and prev != marker:
+                    self.store.set_has_update(src_key, comic_id, True)
+                    updated += 1
+            if self.where.current == "shelf":
+                self._show_shelf()
+            summary = f"检查完成：发现 {updated} 部有更新" if updated else "检查完成：全部已是最新"
+            if limited:
+                summary += "（部分来源暂时限流）"
+            elif failed:
+                summary += f"（{failed} 部检查失败）"
+            self.state.set(summary)
+
+        QObject.connect(worker, SIGNAL("done(PyObject,PyObject)"), self, finished, Qt.QueuedConnection)
+        worker.start()
 
     def _show_online(self) -> None:
         self._sync_bar()
         known = self._pages.get(self.where.current)
         self._query = known[0] if known else ""
-        self.search.setText(self._query)
+        self._syncing_search = True
+        try:
+            self.search.setText(self._query)
+        finally:
+            self._syncing_search = False
         if known:
             self._show_page(known[1])
         else:
@@ -581,7 +800,11 @@ class ComicSection(DbSectionPage):
             self._open_item(LocalSource.item(os.path.normpath(paths[0])))
 
     def _apply_filters(self) -> None:
-        self.online.languages = tuple(str(self.language.currentData() or ",".join(LANGUAGES)).split(","))
+        raw_lang = str(self.language.currentData() or ",".join(LANGUAGES))
+        merge = raw_lang.endswith(":merge")
+        lang_spec = raw_lang[:-6] if merge else raw_lang
+        self.online.languages = tuple(lang_spec.split(","))
+        self.online.merge_languages = merge
         self.online.ratings = RATINGS + (MORE_RATINGS if self.rating.currentData() == "more" else ())
 
     def _filter_changed(self, key: str, value: str) -> None:
@@ -592,15 +815,117 @@ class ComicSection(DbSectionPage):
             self._search(1)
 
     def _category_changed(self) -> None:
-        self.webtoon.category = self.category.currentData()
-        self.search.clear()
+        cat = self.category.currentData()
+        if self.where.current == "webtoon":
+            self.webtoon.category = cat
+            self._pages.pop("webtoon", None)
+        elif self.where.current == "online":
+            self.online.category = cat
+            self._pages.pop("online", None)
+        self._syncing_search = True
+        try:
+            self.search.clear()
+        finally:
+            self._syncing_search = False
+        self._search(1)
+
+    def _load_search_history(self) -> list[str]:
+        raw = self.store.pref(_SEARCH_HISTORY_PREF_KEY, "")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for entry in data:
+            if not isinstance(entry, str):
+                continue
+            q = sanitize_search_query(entry)
+            if not q or not should_record_query(q):
+                continue
+            cf = q.casefold()
+            if cf in seen:
+                continue
+            seen.add(cf)
+            cleaned.append(q)
+            if len(cleaned) >= _SEARCH_HISTORY_MAX_ITEMS:
+                break
+        return cleaned
+
+    def _save_search_history(self, items: list[str]) -> None:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for entry in items:
+            q = sanitize_search_query(entry)
+            if not q or not should_record_query(q):
+                continue
+            cf = q.casefold()
+            if cf in seen:
+                continue
+            seen.add(cf)
+            cleaned.append(q)
+            if len(cleaned) >= _SEARCH_HISTORY_MAX_ITEMS:
+                break
+        self.store.set_pref(_SEARCH_HISTORY_PREF_KEY, json.dumps(cleaned, ensure_ascii=False))
+
+    def _refresh_search_history_bar(self) -> None:
+        bar = getattr(self, "search_history_bar", None)
+        if bar is not None:
+            try:
+                bar.refresh()
+            except RuntimeError:
+                pass
+
+    def _record_search_history(self, query: str) -> None:
+        clean = sanitize_search_query(query)
+        if not clean or not should_record_query(clean):
+            return
+        existing = self._load_search_history()
+        cf = clean.casefold()
+        updated = [clean] + [q for q in existing if q.casefold() != cf][: _SEARCH_HISTORY_MAX_ITEMS - 1]
+        self._save_search_history(updated)
+        self._refresh_search_history_bar()
+
+    def _remove_search_history(self, query: str) -> None:
+        target = sanitize_search_query(query).casefold()
+        if not target:
+            return
+        existing = self._load_search_history()
+        remaining = [q for q in existing if q.casefold() != target]
+        if len(remaining) != len(existing):
+            self._save_search_history(remaining)
+        self._refresh_search_history_bar()
+
+    def _clear_search_history(self) -> None:
+        self._save_search_history([])
+        self._refresh_search_history_bar()
+
+    def _on_search_history_selected(self, query: str) -> None:
+        q = sanitize_search_query(query)
+        if not q:
+            return
+        self._syncing_search = True
+        try:
+            self.search.setText(q)
+        finally:
+            self._syncing_search = False
         self._search(1)
 
     def _search(self, page: int) -> None:
         if self.where.current == "shelf":
+            self._shelf_query = self.search.text().strip()
+            if self._shelf_query:
+                self._record_search_history(self._shelf_query)
+            self._apply_shelf_view()
             return
         if page == 1:
             self._query = self.search.text().strip()
+            if self._query:
+                self._record_search_history(self._query)
         self._load_page(page)
 
     def _load_page(self, page: int) -> None:
@@ -651,11 +976,15 @@ class ComicSection(DbSectionPage):
     def _open_item(self, item: ComicItem | None, *, read: bool = False) -> None:
         if item is None:
             return
+        self.reader.flush()
+        self._chapter = None
         self._cancel()
         self._clear_preload()
         self._after_load = self._read_or_continue if read else None
         self._item = item
         self._chapters, self._states = [], {}
+        self._chapter_page = 1
+        self._chapter_has_next = False
         self.list.clear()
         self.name.set_full(item.title)
         self.about.setText("")
@@ -676,7 +1005,11 @@ class ComicSection(DbSectionPage):
         start = self._start_page(item)
 
         def work(stop):
-            return source.detail(item.id, stop), source.chapters(item.id, start, stop)
+            det = source.detail(item.id, stop)
+            ch = source.chapters(item.id, start, stop)
+            if start > 1 and not ch.chapters:
+                ch = source.chapters(item.id, 1, stop)
+            return det, ch
 
         self._offline_chapters()
         self._run(work, self._loaded, self.detail_state, "正在打开…", lambda: self._load(item))
@@ -690,8 +1023,12 @@ class ComicSection(DbSectionPage):
         item = self._item
         if item is None or item.source == "local":
             return
-        rows = [Chapter(d.chapter, d.title, pages=d.pages) for d in self.store.downloads(item.id)]
-        rows = [c for c in rows if comic_downloads.state(self.store, c.id).found]
+        dl_rows = self.store.downloads(item.id)
+        rows = [
+            Chapter(d.chapter, d.title, pages=d.pages)
+            for d in dl_rows
+            if comic_downloads.state_for(d, d.chapter).found
+        ]
         if rows:
             self._set_chapters(rows)
 
@@ -717,9 +1054,16 @@ class ComicSection(DbSectionPage):
                   lambda: self._load_chapters(page))
 
     def _chapters_done(self, result) -> None:
+        self._chapter_page = max(1, int(result.page))
+        self._chapter_has_next = bool(result.has_next)
         self.chapter_pager.set(result.page, result.has_next)
-        if self._item.source != "local":
+        if self._item is not None and self._item.source != "local":
             self.store.set_pref(f"chapter_page:{self._item.source}:{self._item.id}", str(result.page))
+            if self.store.has_update(self._item.source, self._item.id):
+                self.store.set_has_update(self._item.source, self._item.id, False)
+            if result.page == 1 and result.chapters:
+                marker = f"{result.total}|{result.chapters[-1].id}"
+                self.store.set_latest_marker(self._item.source, self._item.id, marker)
         self._set_chapters(result.chapters)
         if not result.chapters:
             self.detail_state.set("这个语言没有章节，可在列表页换语言" if self._item.source == "mangadex" else "没有可看的章节")
@@ -735,6 +1079,11 @@ class ComicSection(DbSectionPage):
 
     def _refresh_states(self) -> None:
         local = self._item is not None and self._item.source == "local"
+        by_ch = (
+            {d.chapter: d for d in self.store.downloads(self._item.id)}
+            if (self._item is not None and not local)
+            else {}
+        )
         for n in range(self.list.count()):
             row = self.list.item(n)
             c: Chapter = row.data(_DATA)
@@ -748,7 +1097,7 @@ class ComicSection(DbSectionPage):
             if c.external_url:
                 parts.append("在原站阅读")
             elif not local:
-                s = self._states[c.id] = comic_downloads.state(self.store, c.id)
+                s = self._states[c.id] = comic_downloads.state_for(by_ch.get(c.id), c.id)
                 parts.append({"ready": "已下载", "partial": f"已下载 {s.found}/{s.pages} 页",
                               "missing": "等待下载或文件已移走"}.get(s.state, ""))
             row.setText("   ·   ".join(p for p in parts if p))
@@ -916,10 +1265,24 @@ class ComicSection(DbSectionPage):
             self._preloaded_chapter = (expected_key[0], expected_key[1], list(result))
             self._preloaded_offline = bool(is_ready)
 
-        worker.done.connect(finished, Qt.QueuedConnection)
+        QObject.connect(worker, SIGNAL("done(PyObject,PyObject)"), self, finished, Qt.QueuedConnection)
         worker.start()
 
-    def _open_chapter(self, chapter: Chapter, start: int | None = None) -> None:
+    def _gap_candidates(self, chapter: Chapter, step: int) -> list[Chapter]:
+        """Collect ``chapter`` plus up to ``_WEBTOON_MAX_GAP_SKIPS`` subsequent chapters for WEBTOON gap recovery."""
+        cands = [chapter]
+        if step not in (-1, 1):
+            return cands
+        cur = chapter
+        for _ in range(_WEBTOON_MAX_GAP_SKIPS):
+            nxt = self._neighbour(self._position(cur.id), step)
+            if nxt is None or nxt.external_url:
+                break
+            cands.append(nxt)
+            cur = nxt
+        return cands
+
+    def _open_chapter(self, chapter: Chapter, start: int | None = None, *, step: int = 0) -> None:
         item = self._item
         if item is None:
             return
@@ -936,21 +1299,37 @@ class ComicSection(DbSectionPage):
         target = offline.folder if ready else chapter.id
         line = self.reader.state if self.stack.currentWidget() is self.reader else self.detail_state
 
-        def done(pages: list[PageRef]) -> None:
+        def done(payload) -> None:
+            actual_chapter, pages, skipped = payload
             self.reader.flush()                      # (the old chapter: turned while the new one was loading)
-            self._chapter, self._reading_local = chapter, ready or item.source == "local"
-            at = self._position(chapter.id)
-            credit = "" if item.source == "local" else self._source(item.source).title + (f" · {chapter.group}" if chapter.group else "")
+            self._chapter, self._reading_local = actual_chapter, ready or item.source == "local"
+            at = self._position(actual_chapter.id)
+            credit = "" if item.source == "local" else self._source(item.source).title + (
+                f" · {actual_chapter.group}" if actual_chapter.group else ""
+            )
             style = self._source(item.source)
             self.stack.setCurrentWidget(self.reader)
+            has_prev = self._neighbour(at, -1) is not None or (item.source != "local" and self._chapter_page > 1)
+            has_next = self._neighbour(at, 1) is not None or (item.source != "local" and self._chapter_has_next)
             self._opening_chapter = True
             try:
-                self.reader.open(f"{chapter.title} · {item.title}", pages, source.read, start=start,
-                                 mode=seen.mode if seen else getattr(style, "reading", "single"),
-                                 rtl=seen.rtl if seen else getattr(style, "right_to_left", False), credit=credit,
-                                 has_prev=self._neighbour(at, -1) is not None, has_next=self._neighbour(at, 1) is not None)
+                self.reader.open(
+                    f"{actual_chapter.title} · {item.title}",
+                    pages,
+                    source.read,
+                    start=start,
+                    mode=seen.mode if seen else getattr(style, "reading", "single"),
+                    rtl=seen.rtl if seen else getattr(style, "right_to_left", False),
+                    credit=credit,
+                    has_prev=has_prev,
+                    has_next=has_next,
+                    spread_offset=self.store.spread_offset(item.source, item.id),
+                )
             finally:
                 self._opening_chapter = False
+            if skipped > 0:
+                self.reader.notice.setText(f"已自动跳过 {skipped} 个缺失章节")
+                self.reader.notice.show()
             self.store.add(item)
 
         preloaded = self._preloaded_chapter
@@ -964,17 +1343,30 @@ class ComicSection(DbSectionPage):
             pages = list(preloaded[2])
             self._cancel()
             self._clear_preload()
-            self._again = lambda: self._open_chapter(chapter, start)
+            self._again = lambda: self._open_chapter(chapter, start, step=step)
             line.set("")
-            done(pages)
+            done((chapter, pages, 0))
             return
 
         self._clear_preload()
+        allow_gap_skip = item.source == "webtoon" and not ready and step in (-1, 1)
+        candidates = self._gap_candidates(chapter, step) if allow_gap_skip else [chapter]
 
         def work(stop):
-            return source.pages(target, stop)
+            if not allow_gap_skip:
+                return chapter, source.pages(target, stop), 0
+            last_err: ComicError | None = None
+            for idx, cand in enumerate(candidates):
+                try:
+                    return cand, source.pages(cand.id, stop), idx
+                except ComicError as e:
+                    if e.kind in ("external", "missing") and idx + 1 < len(candidates):
+                        last_err = e
+                        continue
+                    raise
+            raise last_err or ComicError("这一话不能在这里看，可到原站看", "external")
 
-        self._run(work, done, line, "正在打开…", lambda: self._open_chapter(chapter, start))
+        self._run(work, done, line, "正在打开…", lambda: self._open_chapter(chapter, start, step=step))
 
     def _position(self, chapter_id: str) -> int:
         return next((n for n, c in enumerate(self._chapters) if c.id == chapter_id), -1)
@@ -994,10 +1386,53 @@ class ComicSection(DbSectionPage):
             n += step
         return None
 
+    def _pick_boundary_chapter(self, chapters: list[Chapter], step: int, ref: Chapter | None) -> Chapter | None:
+        readable = [c for c in chapters if not c.external_url]
+        if not readable:
+            return None
+        edge = readable[0] if step > 0 else readable[-1]
+        if ref is None or not edge.number:
+            return edge
+        same = [c for c in readable if c.number == edge.number]
+        return next(
+            (c for c in same if c.language == ref.language and c.group == ref.group),
+            next((c for c in same if c.language == ref.language), edge),
+        )
+
     def _step_chapter(self, step: int) -> None:
         target = self._adjacent_chapter(step)
         if target is not None:
-            self._open_chapter(target, start=0)
+            self._open_chapter(target, start=0, step=step)
+            return
+        item = self._item
+        if item is None or item.source == "local":
+            return
+        next_page = self._chapter_page + (1 if step > 0 else -1)
+        if (step > 0 and not self._chapter_has_next) or (step < 0 and next_page < 1):
+            return
+        ref = self._chapter
+        source = self._source(item.source)
+        line = self.reader.state if self.stack.currentWidget() is self.reader else self.detail_state
+
+        def done(result) -> None:
+            self._chapters_done(result)
+            picked = self._pick_boundary_chapter(result.chapters, step, ref)
+            if picked is None:
+                line.set("相邻分页没有可在这里阅读的章节")
+                return
+            self._open_chapter(picked, start=0, step=step)
+
+        self._run(
+            lambda stop: source.chapters(item.id, next_page, stop),
+            done,
+            line,
+            "正在读取相邻章节…",
+            lambda: self._step_chapter(step),
+        )
+
+    def _on_spread_offset_changed(self, enabled: bool) -> None:
+        if self._item is not None:
+            self.store.set_spread_offset(self._item.source, self._item.id, enabled)
 
     def _save_progress(self, page: int, pages: int, mode: str, rtl: bool) -> None:
         if self._item is not None and self._chapter is not None:
@@ -1014,6 +1449,7 @@ class ComicSection(DbSectionPage):
 
     def hideEvent(self, e) -> None:  # noqa: N802
         self._preload_defer_timer.stop()
+        self.reader.flush()
         self.reader._save.stop()
         self.reader.canvas._resized.stop()
         super().hideEvent(e)

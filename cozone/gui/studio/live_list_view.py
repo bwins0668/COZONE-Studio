@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 import re
+import time
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap
@@ -63,15 +64,54 @@ class _VirtualItemProxy:
         return None
 
 
+def _row_visual_equal(a: VirtualChannelRow, b: VirtualChannelRow) -> bool:
+    """Compare painted row fields without triggering lazy tooltip evaluation."""
+    return (
+        getattr(a.channel, "key", None) == getattr(b.channel, "key", None)
+        and a.status_key == b.status_key
+        and a.status_label == b.status_label
+        and a.resolution == b.resolution
+        and a.is_favorite == b.is_favorite
+        and a.is_active == b.is_active
+        and a.epg_now == b.epg_now
+        and a.epg_progress == b.epg_progress
+        and a.logo_bytes == b.logo_bytes
+        and a.requires_proxy == b.requires_proxy
+        and a.line_count == b.line_count
+        and a.category_label == b.category_label
+    )
+
+
 class LiveChannelListModel(QAbstractListModel):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._rows: list[VirtualChannelRow] = []
 
-    def set_rows(self, rows: list[VirtualChannelRow]) -> None:
+    def set_rows(self, rows: list[VirtualChannelRow]) -> bool:
+        """Replace model rows. Returns True if a structural model reset occurred, False if updated in place."""
+        new_rows = list(rows)
+        old_rows = self._rows
+        if len(new_rows) == len(old_rows):
+            same_order = all(
+                getattr(o.channel, "key", None) == getattr(n.channel, "key", None)
+                for o, n in zip(old_rows, new_rows)
+            )
+            if same_order:
+                first_changed = -1
+                last_changed = -1
+                for idx, (o, n) in enumerate(zip(old_rows, new_rows)):
+                    if not _row_visual_equal(o, n):
+                        if first_changed < 0:
+                            first_changed = idx
+                        last_changed = idx
+                self._rows = new_rows
+                if first_changed >= 0:
+                    self.dataChanged.emit(self.index(first_changed, 0), self.index(last_changed, 0))
+                return False
         self.beginResetModel()
-        self._rows = list(rows)
+        self._rows = new_rows
         self.endResetModel()
+        return True
 
     def row_at(self, idx: int) -> VirtualChannelRow | None:
         if 0 <= idx < len(self._rows):
@@ -352,6 +392,11 @@ class VirtualChannelListView(QListView):
 
     def __init__(self, parent: QWidget | None = None, *, shared_model: LiveChannelListModel | None = None) -> None:
         super().__init__(parent)
+        self._suppress_auto_scroll = False
+        self._programmatic_scroll = False
+        self._last_user_scroll_ts = 0.0
+        self._compat_widgets: dict[int, QWidget] = {}
+        self._last_hover_row = -1
         self._model = shared_model if shared_model is not None else LiveChannelListModel(self)
         self.setModel(self._model)
         self._delegate = LiveChannelDelegate(self)
@@ -359,25 +404,142 @@ class VirtualChannelListView(QListView):
         self.setUniformItemSizes(True)
         self.setMouseTracking(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollMode(QListView.ScrollPerPixel)
+        self.verticalScrollBar().setSingleStep(LiveChannelDelegate.ROW_HEIGHT)
         self.setSelectionMode(QListView.SingleSelection)
-        self._compat_widgets: dict[int, QWidget] = {}
-        self._last_hover_row = -1
+        self.verticalScrollBar().sliderPressed.connect(self._mark_user_scroll)
+        self.verticalScrollBar().sliderMoved.connect(self._mark_user_scroll)
 
     @property
     def channel_model(self) -> LiveChannelListModel:
         return self._model
 
-    def set_rows(self, rows: list[VirtualChannelRow], selected_key: str = "") -> None:
+    def _mark_user_scroll(self, *_args) -> None:
+        self._last_user_scroll_ts = time.monotonic()
+
+    def is_user_browsing(self, *, window_sec: float = 4.0) -> bool:
+        """True while the user has scrolled away from the top, is dragging the scrollbar, or just scrolled."""
+        vbar = self.verticalScrollBar()
+        if vbar is not None and (vbar.value() > 0 or vbar.isSliderDown()):
+            return True
+        return self._last_user_scroll_ts > 0.0 and (time.monotonic() - self._last_user_scroll_ts) < window_sec
+
+    def reset_browsing_anchor(self) -> None:
+        """Explicitly return scroll to top (used on user filter/region changes)."""
+        self._last_user_scroll_ts = 0.0
+        vbar = self.verticalScrollBar()
+        if vbar is None:
+            return
+        self._programmatic_scroll = True
+        prev_block = vbar.blockSignals(True)
+        try:
+            vbar.setValue(0)
+        finally:
+            vbar.blockSignals(prev_block)
+            self._programmatic_scroll = False
+
+    def scrollTo(self, index: QModelIndex, hint=QListView.EnsureVisible) -> None:  # noqa: N802
+        if getattr(self, "_suppress_auto_scroll", False):
+            return
+        super().scrollTo(index, hint)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        self._last_user_scroll_ts = time.monotonic()
+        super().wheelEvent(event)
+
+    def snapshot_scroll_state(self) -> tuple[int, str, int]:
+        """Capture (vbar_px, top_visible_channel_key, top_row_y_offset) prior to a list update."""
+        vbar = self.verticalScrollBar()
+        val = int(vbar.value()) if vbar is not None else 0
+        first_idx = self.indexAt(QPoint(4, 4))
+        if first_idx.isValid():
+            row = self._model.row_at(first_idx.row())
+            anchor_key = str(getattr(row.channel, "key", "") or "") if row is not None else ""
+            top_offset = int(self.visualRect(first_idx).top())
+            return (val, anchor_key, top_offset)
+        return (val, "", 0)
+
+    def restore_scroll_state(self, state: tuple[int, str, int]) -> None:
+        """Restore vertical scroll position anchored to the previously top-visible channel."""
+        vbar = self.verticalScrollBar()
+        if vbar is None:
+            return
+        saved_val, anchor_key, top_offset = state
+        target_val = 0
+        if saved_val > 0:
+            if anchor_key:
+                for idx, row in enumerate(self._model._rows):
+                    if str(getattr(row.channel, "key", "") or "") == anchor_key:
+                        if self.verticalScrollMode() == QListView.ScrollPerPixel:
+                            target_val = max(0, idx * LiveChannelDelegate.ROW_HEIGHT - top_offset)
+                        else:
+                            target_val = idx
+                        break
+                else:
+                    target_val = saved_val
+            else:
+                target_val = saved_val
+            target_val = max(0, min(target_val, int(vbar.maximum())))
+        self._programmatic_scroll = True
+        prev_block = vbar.blockSignals(True)
+        try:
+            if vbar.value() != target_val:
+                vbar.setValue(target_val)
+        finally:
+            vbar.blockSignals(prev_block)
+            self._programmatic_scroll = False
+
+    def set_rows(
+        self,
+        rows: list[VirtualChannelRow],
+        selected_key: str = "",
+        *,
+        preserve_scroll: bool = True,
+        scroll_to_selected: bool = False,
+        update_model: bool = True,
+    ) -> None:
         self._compat_widgets.clear()
-        self._last_hover_row = -1
-        self._model.set_rows(rows)
-        if selected_key:
-            for idx, r in enumerate(rows):
+        scroll_state = self.snapshot_scroll_state() if preserve_scroll else (0, "", 0)
+        prev_item = self.currentItem()
+        prev_current_key = str(prev_item.data(Qt.UserRole) or "") if prev_item is not None else ""
+
+        reset_occurred = False
+        self._suppress_auto_scroll = not scroll_to_selected
+        try:
+            if update_model:
+                reset_occurred = bool(self._model.set_rows(rows))
+            if reset_occurred or not preserve_scroll:
+                self._last_hover_row = -1
+
+            target_key = selected_key or (prev_current_key if preserve_scroll else "")
+            matched_idx = -1
+            if target_key:
+                for idx, r in enumerate(self._model._rows):
+                    if r.channel.key == target_key:
+                        matched_idx = idx
+                        break
+
+            if matched_idx >= 0:
+                if reset_occurred or self.currentRow() != matched_idx:
+                    self.setCurrentRow(matched_idx)
+            elif self._model._rows:
+                vbar = self.verticalScrollBar()
+                at_top = vbar is None or (vbar.value() == 0 and not vbar.isSliderDown())
+                if not preserve_scroll or (at_top and self.currentRow() < 0):
+                    self.setCurrentRow(0)
+        finally:
+            self._suppress_auto_scroll = False
+
+        if scroll_to_selected and selected_key:
+            for idx, r in enumerate(self._model._rows):
                 if r.channel.key == selected_key:
-                    self.setCurrentRow(idx)
-                    return
-        if rows:
-            self.setCurrentRow(0)
+                    self.scrollTo(self._model.index(idx, 0), QListView.PositionAtCenter)
+                    break
+        elif preserve_scroll:
+            if reset_occurred or (scroll_state[0] > 0 and self.verticalScrollBar().value() != scroll_state[0]):
+                self.restore_scroll_state(scroll_state)
+        else:
+            self.reset_browsing_anchor()
 
     def clear(self) -> None:
         self._compat_widgets.clear()

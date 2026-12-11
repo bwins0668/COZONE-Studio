@@ -108,6 +108,8 @@ class _Bridge(QObject):
     platform_state = Signal(str)
     bulk_summary = Signal(object)
     health = Signal(str, str)
+    library_changed = Signal()
+    toast = Signal(str)
 
 
 class StudioHost(QObject):
@@ -131,11 +133,13 @@ class StudioHost(QObject):
         self.unattended = bool(start_in_tray)
         self._resume_restored = bool(resume_restored)
         self._exit_saved = False
+        self._shut = False
         self._tasks_dirty = False
         self._progress_dirty = False
         self._last_save_at = 0.0
         self._tasks_readonly = False
         self._saved_text: str | None = None
+        self._sub_lock = threading.RLock()
         self._auto_ids: set[str] = set()
         self._auto_rule_done: set[str] = set()
         self._new_src_of: dict[str, str] = {}
@@ -175,6 +179,8 @@ class StudioHost(QObject):
         self.bridge.platform_state.connect(self._on_platform_state, Qt.QueuedConnection)
         self.bridge.bulk_summary.connect(self._on_bulk_summary, Qt.QueuedConnection)
         self.bridge.health.connect(self._on_sched_health, Qt.QueuedConnection)
+        self.bridge.library_changed.connect(self._on_bridge_library_changed, Qt.QueuedConnection)
+        self.bridge.toast.connect(self._on_bridge_toast, Qt.QueuedConnection)
 
         # Library + AsyncIndexer
         self.library: Library | None = None
@@ -253,7 +259,8 @@ class StudioHost(QObject):
             _log.debug("初始化媒体库失败", exc_info=True)
             if self.library is not None:
                 try:
-                    self.library.close()
+                    close_fn = getattr(self.library, "close_all", None) or self.library.close
+                    close_fn()
                 except (sqlite3.Error, OSError, RuntimeError):
                     _log.debug("关闭异常媒体库句柄失败", exc_info=True)
             self.library = None
@@ -265,14 +272,31 @@ class StudioHost(QObject):
         self._lib_problem = ""
         self.library_changed.emit()
 
-    def _on_file_saved(self, st: TaskState, status: str, path: str) -> None:
-        if self._indexer is None or st.spec.platform in LONG_PLATFORMS:
+    def _on_bridge_library_changed(self) -> None:
+        if self._shut or self._exit_saved:
             return
-        if status == "ok" and st.id in self._auto_ids:
-            self._indexer.push(path, new=True, src=self._new_src_of.get(st.id, ""))
+        self.library_changed.emit()
+
+    def _on_bridge_toast(self, text: str) -> None:
+        if self._shut or self._exit_saved:
+            return
+        self.toast_requested.emit(text)
+
+    def _on_file_saved(self, st: TaskState, status: str, path: str) -> None:
+        if self._shut or self._exit_saved or self._indexer is None or st.spec.platform in LONG_PLATFORMS:
+            return
+        with self._sub_lock:
+            is_auto = st.id in self._auto_ids
+            src = self._new_src_of.get(st.id, "") if is_auto else ""
+        if status == "ok" and is_auto:
+            self._indexer.push(path, new=True, src=src)
         else:
             self._indexer.push(path)
-        self.library_changed.emit()
+        if not self._shut and not self._exit_saved:
+            try:
+                self.bridge.library_changed.emit()
+            except RuntimeError:
+                pass
 
     # ------------------------------------------------------------------ bulk queue
     def _init_bulk(self) -> None:
@@ -595,13 +619,21 @@ class StudioHost(QObject):
                 if plat in netdisk_plats:
                     from urllib.parse import parse_qsl, urlsplit
                     line_code = pwd_from_query(unwrapped) or pwd_from_query(raw_url) or text_pwd(excerpt)
-                    eff_code = line_code or manual_code or single_fallback_code
-                    has_q_pwd = any(
-                        k.lower() in ("pwd", "pass", "passcode", "password", "code") and v.strip()
-                        for k, v in parse_qsl(urlsplit(target_url).query, keep_blank_values=False)
+                    existing_q_pwd = next(
+                        (
+                            v.strip()
+                            for k, v in parse_qsl(urlsplit(target_url).query, keep_blank_values=False)
+                            if k.lower() in ("pwd", "pass", "passcode", "password", "code") and v.strip()
+                        ),
+                        "",
                     )
-                    if eff_code and not has_q_pwd:
-                        target_url = apply_netdisk_code(target_url, eff_code)
+                    if manual_code:
+                        if manual_code != existing_q_pwd:
+                            target_url = apply_netdisk_code(target_url, manual_code)
+                    else:
+                        eff_code = line_code or single_fallback_code
+                        if eff_code and not existing_q_pwd:
+                            target_url = apply_netdisk_code(target_url, eff_code)
             key = link_key(target_url)
             if admissions is None and (key in seen_keys or self.sched.find_active(target_url) is not None):
                 dup += 1
@@ -630,6 +662,17 @@ class StudioHost(QObject):
                 media_meta["selected_fids"] = [str(x) for x in selected_fids if str(x)]
             if unpack_pwd:
                 media_meta["unpack_password"] = unpack_pwd
+                try:
+                    from ...core import settings as _settings_mod
+                    from ...core.automation_rules import PasswordVaultStore
+
+                    PasswordVaultStore(_settings_mod.app_dir()).remember(
+                        unpack_pwd,
+                        label="capture",
+                        platform=plat,
+                    )
+                except Exception:
+                    _log.debug("持久化解压密码失败", exc_info=True)
             if bili_part:
                 media_meta["bili_part"] = bili_part
             if yt_start_s:
@@ -968,9 +1011,14 @@ class StudioHost(QObject):
 
         def _worker() -> None:
             try:
+                if self._shut or self._exit_saved:
+                    return
                 rep = self.run_task_automation(st, dry_run=False)
-                if rep.notifications and not self._exit_saved:
-                    self.toast_requested.emit(rep.notifications[0])
+                if rep.notifications and not self._shut and not self._exit_saved:
+                    try:
+                        self.bridge.toast.emit(rep.notifications[0])
+                    except RuntimeError:
+                        pass
             except Exception:
                 _log.exception("执行任务自动化规则失败")
 
@@ -1131,8 +1179,9 @@ class StudioHost(QObject):
             )
             st = self.sched.add(spec, priority=PRIORITY_AUTO if auto else PRIORITY_NORMAL)
             if auto:
-                self._auto_ids.add(st.id)
-                self._new_src_of[st.id] = s.key
+                with self._sub_lock:
+                    self._auto_ids.add(st.id)
+                    self._new_src_of[st.id] = s.key
             added += 1
 
         if added:
@@ -1306,6 +1355,7 @@ class StudioHost(QObject):
     def shutdown(self) -> None:
         if self._exit_saved:
             return
+        self._shut = True
         self._exit_saved = True
         self._tasks_updated_pending = False
         for t in (
@@ -1331,6 +1381,8 @@ class StudioHost(QObject):
             (self.bridge.platform_state, self._on_platform_state),
             (self.bridge.bulk_summary, self._on_bulk_summary),
             (self.bridge.health, self._on_sched_health),
+            (self.bridge.library_changed, self._on_bridge_library_changed),
+            (self.bridge.toast, self._on_bridge_toast),
             (self._update_timer.timeout, self.check_engine_updates),
             (self._tasks_updated_timer.timeout, self._flush_tasks_updated),
             (self._settings_save_timer.timeout, self._flush_debounced_settings),
@@ -1382,6 +1434,7 @@ class StudioHost(QObject):
             self._health_thread = None
         if self.library is not None:
             try:
-                self.library.close()
+                close_fn = getattr(self.library, "close_all", None) or self.library.close
+                close_fn()
             except (sqlite3.Error, OSError, RuntimeError):
                 _log.debug("关闭本地媒体库失败", exc_info=True)

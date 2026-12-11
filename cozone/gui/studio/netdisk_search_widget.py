@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, SIGNAL, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -54,6 +54,7 @@ from ...core.netdisk_source_health import (
     select_fallback_mirror,
 )
 from ...core.resource_handoff import encode_thunder_uri, open_in_thunder
+from ...core.search_history_store import shared_search_history_store, should_record_query
 from ..qthreads import FnWorker, release
 from .motion import CollapsibleSection, FadeSlideStack, ShimmerSkeleton
 from .theme import studio_theme
@@ -61,6 +62,7 @@ from .widgets import (
     EmptyState,
     FloatingActionDock,
     FlowLayout,
+    _bind_theme_changed,
     polish_studio_dialog,
     studio_alert,
     style_dialog_buttons,
@@ -467,7 +469,7 @@ class NetdiskSearchWidget(QWidget):
         self.results_stack.addWidget(self.table)
         self.results_stack.setCurrentWidget(self.empty_state)
         lay.addWidget(self.results_stack, 1)
-        studio_theme.theme_changed.connect(self._on_theme_changed)
+        _bind_theme_changed(self, "_on_theme_changed")
 
         # Row 4a: Contextual Floating Action Dock (appears cleanly when >=1 row selected)
         self.action_dock = FloatingActionDock(self)
@@ -557,36 +559,122 @@ class NetdiskSearchWidget(QWidget):
             return "没有启用的搜索源，可在网盘源管理中启用"
         return f"已启用 {enabled}/{len(self._sources)} 个网盘搜索源"
 
+    def _open_history_chip_menu(self, chip: QWidget, kw: str, pos) -> None:
+        menu = QMenu(chip)
+        menu.addAction("重新搜索").triggered.connect(
+            lambda _c=False, k=kw: (self.keyword.setText(k), self.start_search())
+        )
+        menu.addAction("删除此条记录").triggered.connect(
+            lambda _c=False, k=kw: self._remove_search_history_item(k)
+        )
+        menu.addSeparator()
+        menu.addAction("清空历史").triggered.connect(lambda _c=False: self._clear_search_history())
+        menu.exec(chip.mapToGlobal(pos))
+
     def _refresh_history_chips(self) -> None:
         while self._history_lay.count():
             it = self._history_lay.takeAt(0)
             w = it.widget()
             if w is not None:
+                w.setParent(None)
                 w.deleteLater()
         hist = self._store.load_history()
         if not hist:
             self._history_bar.hide()
             return
+        card_bg = studio_theme.token("card2")
+        hover_bg = studio_theme.token("hover")
+        border_col = studio_theme.token("border")
+        border_strong = studio_theme.token("border_strong")
+        text_col = studio_theme.token("text")
+        muted_col = studio_theme.token("muted")
+        subtle_col = studio_theme.token("subtle")
+        frame_qss = (
+            f"QFrame#netdiskHistoryChip {{ "
+            f"background: {card_bg}; border: 1px solid {border_col}; border-radius: 12px; }} "
+            f"QFrame#netdiskHistoryChip:hover {{ "
+            f"background: {hover_bg}; border-color: {border_strong}; }}"
+        )
+        pick_qss = (
+            f"QPushButton#netdiskHistoryPickBtn {{ "
+            f"background: transparent; border: none; color: {muted_col}; "
+            f"font-size: 12px; padding: 0px 2px 0px 8px; }} "
+            f"QPushButton#netdiskHistoryPickBtn:hover {{ color: {text_col}; }}"
+        )
+        del_qss = (
+            f"QPushButton#netdiskHistoryDelBtn {{ "
+            f"background: transparent; border: none; border-radius: 9px; "
+            f"color: {subtle_col}; font-size: 12px; padding: 0px; }} "
+            f"QPushButton#netdiskHistoryDelBtn:hover {{ "
+            f"background: {border_col}; color: {text_col}; }}"
+        )
         lbl = QLabel("最近搜过：", self._history_bar)
         lbl.setProperty("role", "muted")
         self._history_lay.addWidget(lbl)
         for kw in hist[:8]:
-            b = QPushButton(kw, self._history_bar)
-            b.setProperty("tier", "subtle")
-            b.setFixedHeight(24)
+            chip = QFrame(self._history_bar)
+            chip.setObjectName("netdiskHistoryChip")
+            chip.setProperty("_history_query", kw)
+            chip.setFixedHeight(24)
+            chip.setStyleSheet(frame_qss)
+            chip.setContextMenuPolicy(Qt.CustomContextMenu)
+            chip.customContextMenuRequested.connect(
+                lambda pos, w=chip, k=kw: self._open_history_chip_menu(w, k, pos)
+            )
+            clay = QHBoxLayout(chip)
+            clay.setContentsMargins(0, 0, 3, 0)
+            clay.setSpacing(1)
+
+            disp = kw if len(kw) <= 18 else f"{kw[:17]}…"
+            b = QPushButton(disp, chip)
+            b.setObjectName("netdiskHistoryPickBtn")
+            b.setProperty("_history_query", kw)
+            b.setFlat(True)
+            b.setAutoDefault(False)
+            b.setFixedHeight(22)
             b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip("点击重新搜索")
+            b.setStyleSheet(pick_qss)
             b.clicked.connect(lambda _c=False, k=kw: (self.keyword.setText(k), self.start_search()))
-            self._history_lay.addWidget(b)
+            clay.addWidget(b)
+
+            del_btn = QPushButton("×", chip)
+            del_btn.setObjectName("netdiskHistoryDelBtn")
+            del_btn.setProperty("_history_query", kw)
+            del_btn.setFlat(True)
+            del_btn.setAutoDefault(False)
+            del_btn.setFixedSize(18, 18)
+            del_btn.setCursor(Qt.PointingHandCursor)
+            del_btn.setToolTip("删除此条记录")
+            del_btn.setAccessibleName(f"删除 {kw}")
+            del_btn.setStyleSheet(del_qss)
+            del_btn.clicked.connect(lambda _c=False, k=kw: self._remove_search_history_item(k))
+            clay.addWidget(del_btn)
+
+            self._history_lay.addWidget(chip)
         self._history_lay.addStretch(1)
         clr_hist = QPushButton("清空历史", self._history_bar)
         clr_hist.setProperty("tier", "ghost")
         clr_hist.setCursor(Qt.PointingHandCursor)
+        clr_hist.setToolTip("清空网盘搜索历史")
         clr_hist.clicked.connect(self._clear_search_history)
         self._history_lay.addWidget(clr_hist)
         self._history_bar.show()
 
+    def _remove_search_history_item(self, kw: str) -> None:
+        self._store.remove_history(kw)
+        try:
+            shared_search_history_store().remove("discover", kw)
+        except Exception:
+            pass
+        self._refresh_history_chips()
+
     def _clear_search_history(self) -> None:
         self._store.clear_history()
+        try:
+            shared_search_history_store().clear("discover")
+        except Exception:
+            pass
         self._refresh_history_chips()
         self.status_message.emit("已清空网盘搜索历史")
 
@@ -731,6 +819,8 @@ class NetdiskSearchWidget(QWidget):
 
         try:
             self._store.record_history(kw)
+            if should_record_query(kw):
+                shared_search_history_store().record("discover", kw)
             self._refresh_history_chips()
         except Exception:
             pass
@@ -781,7 +871,13 @@ class NetdiskSearchWidget(QWidget):
 
         w = FnWorker(_work)
         self._search_worker = w
-        w.done.connect(lambda res, err, wk=w: self._on_search_done(wk, res, err), Qt.QueuedConnection)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_search_done(wk, res, err),
+            Qt.QueuedConnection,
+        )
         self.search_status.emit('searching')
         w.start()
 
@@ -1250,7 +1346,13 @@ class NetdiskSearchWidget(QWidget):
 
         w = FnWorker(_work)
         self._auto_probe_worker = w
-        w.done.connect(lambda res, err, wk=w, s=seq: self._on_auto_probe_done(wk, s, res, err), Qt.QueuedConnection)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w, s=seq: self._on_auto_probe_done(wk, s, res, err),
+            Qt.QueuedConnection,
+        )
         w.start()
         self._update_expired_bar()
 
@@ -1386,7 +1488,13 @@ class NetdiskSearchWidget(QWidget):
 
         w = FnWorker(_work)
         self._verify_worker = w
-        w.done.connect(lambda res, err, wk=w: self._on_verify_done(wk, res, err), Qt.QueuedConnection)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_verify_done(wk, res, err),
+            Qt.QueuedConnection,
+        )
         w.start()
 
     def _on_verify_done(self, worker: FnWorker, res, err) -> None:
@@ -1426,6 +1534,8 @@ class NetdiskSearchWidget(QWidget):
                 self.cross_btn.setIcon(studio_theme.icon("external", "muted", 13))
             if hasattr(self, "adv_filter_btn"):
                 self.adv_filter_btn.setIcon(studio_theme.icon("sliders", "muted", 13))
+            if hasattr(self, "_history_bar"):
+                self._refresh_history_chips()
             if self._all_hits:
                 self._render_table()
         except RuntimeError:
@@ -1433,10 +1543,17 @@ class NetdiskSearchWidget(QWidget):
 
     def shutdown(self) -> None:
         self._closed = True
-        try:
-            studio_theme.theme_changed.disconnect(self._on_theme_changed)
-        except Exception:
-            pass
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            try:
+                unbind()
+            except Exception:
+                pass
+        else:
+            try:
+                studio_theme.theme_changed.disconnect(self._on_theme_changed)
+            except Exception:
+                pass
         self.cancel_search()
         if self._verify_worker is not None:
             try:

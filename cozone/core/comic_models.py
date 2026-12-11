@@ -91,6 +91,10 @@ def natural_key(text: str) -> tuple:
                  for p in re.split(r"([0-9]+)", text) if p)
 
 
+_BMP_DIB_SIZES = frozenset({12, 40, 52, 56, 64, 108, 124})
+_AVIF_BRANDS = frozenset({b"avif", b"avis", b"mif1"})
+
+
 def image_kind(data: bytes) -> str:
     """The format by content; '' = not an image this reader takes."""
     if data[:3] == b"\xff\xd8\xff":
@@ -101,7 +105,56 @@ def image_kind(data: bytes) -> str:
         return "gif"
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "webp"
+    if data[:2] == b"BM" and len(data) >= 18 and int.from_bytes(data[14:18], "little") in _BMP_DIB_SIZES:
+        return "bmp"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        box_size = int.from_bytes(data[:4], "big")
+        end = len(data) if box_size == 0 else (min(len(data), box_size) if box_size >= 12 else 0)
+        if end >= 12:
+            brands = {data[8:12]}
+            for pos in range(16, min(end, 256) - 3, 4):
+                brands.add(data[pos:pos + 4])
+            if brands & _AVIF_BRANDS:
+                return "avif"
     return ""
+
+
+def _avif_size(data: bytes) -> tuple[int, int]:
+    """Extract (width, height) from the ISOBMFF ``ispe`` box inside ``meta/iprp/ipco``."""
+    best = (0, 0)
+    containers = (b"meta", b"iprp", b"ipco")
+    limit = min(len(data), 262144)
+    stack: list[tuple[int, int]] = [(0, limit)]
+    boxes_seen = 0
+    while stack and boxes_seen < 512:
+        pos, end = stack.pop()
+        while pos + 8 <= end and boxes_seen < 512:
+            boxes_seen += 1
+            size, btype = struct.unpack_from(">I4s", data, pos)
+            hdr = 8
+            if size == 1:
+                if pos + 16 > end:
+                    break
+                size = struct.unpack_from(">Q", data, pos + 8)[0]
+                hdr = 16
+            elif size == 0:
+                size = end - pos
+            if size < hdr:
+                break
+            box_end = min(end, pos + size) if pos + size <= len(data) else end
+            if box_end <= pos:
+                break
+            body = pos + hdr
+            if btype == b"ispe" and body + 12 <= box_end:
+                w, h = struct.unpack_from(">II", data, body + 4)
+                if w > 0 and h > 0 and w * h > best[0] * best[1]:
+                    best = (w, h)
+            elif btype in containers:
+                child_start = body + (4 if btype == b"meta" else 0)
+                if child_start < box_end:
+                    stack.append((child_start, box_end))
+            pos = box_end
+    return best
 
 
 def image_size(data: bytes) -> tuple[int, int]:
@@ -112,6 +165,14 @@ def image_size(data: bytes) -> tuple[int, int]:
             return struct.unpack(">II", data[16:24])
         if kind == "gif":
             return struct.unpack("<HH", data[6:10])
+        if kind == "bmp":
+            dib = struct.unpack_from("<I", data, 14)[0]
+            if dib == 12:
+                return struct.unpack_from("<HH", data, 18)
+            w, h = struct.unpack_from("<ii", data, 18)
+            return (w, abs(h)) if w > 0 and h != 0 else (0, 0)
+        if kind == "avif":
+            return _avif_size(data)
         if kind == "webp":
             chunk = data[12:16]
             if chunk == b"VP8X":

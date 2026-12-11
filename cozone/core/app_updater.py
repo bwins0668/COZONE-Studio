@@ -1,6 +1,6 @@
 """Self-update backend for the COZONE desktop application (Windows & macOS).
 
-Fetches the latest GitHub Release for ``bwins0668/COZONE-Studio`` (with an HTML
+Fetches the latest GitHub Release for ``bwins0668/COZONE`` (with an HTML
 fallback when the GitHub REST API is rate-limited), selects the matching
 platform/architecture/variant asset:
 - Windows x64: ``COZONE-win64-v*.zip`` / ``COZONE-win64-lite-v*.zip``
@@ -38,7 +38,7 @@ from .. import __version__ as _APP_VERSION
 
 log = logging.getLogger("cozone.app_updater")
 
-GITHUB_REPO = "bwins0668/COZONE-Studio"
+GITHUB_REPO = "bwins0668/COZONE"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_WEB_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 ALLOWED_HOSTS = frozenset(

@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import time
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -41,6 +41,9 @@ class MiniPiPWindow(QWidget):
         self._owner_ws: str = ""
         self._player = None
         self._sink = None
+        self._mp_connected = None
+        self._mute_btn_connected = None
+        self._gen_player_connected = None
         self._active = False
         self._pinned = True
         self._last_frame_ts = 0.0
@@ -199,27 +202,118 @@ class MiniPiPWindow(QWidget):
         self._active = True
         self._frame_img = None
         self.title_lbl.setText(title or getattr(getattr(player, "now_lbl", None), "text", lambda: "小窗")())
-        sink = player.video_sink() if (player is not None and hasattr(player, "video_sink")) else None
-        if sink is not None and hasattr(sink, "videoFrameChanged"):
-            try:
-                sink.videoFrameChanged.connect(self._on_video_frame)
-                self._sink = sink
-            except Exception:
-                self._sink = None
+        self._bind_player_signals(player)
         self._place_default_corner()
         self._sync_play_icon(self._is_player_playing())
+        self._sync_mute_icon()
         if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
             self.show()
             self.raise_()
         self.update()
 
+    def _bind_player_signals(self, player) -> None:
+        if player is None:
+            return
+        sink = player.video_sink() if hasattr(player, "video_sink") else None
+        if sink is not None and sink is not self._sink and hasattr(sink, "videoFrameChanged"):
+            if self._sink is not None:
+                try:
+                    self._sink.videoFrameChanged.disconnect(self._on_video_frame)
+                except Exception:
+                    pass
+            try:
+                sink.videoFrameChanged.connect(self._on_video_frame)
+                self._sink = sink
+            except Exception:
+                self._sink = None
+        mp = getattr(player, "_mp", None)
+        if mp is not None and mp is not self._mp_connected and hasattr(mp, "playbackStateChanged"):
+            if self._mp_connected is not None:
+                try:
+                    self._mp_connected.playbackStateChanged.disconnect(self._on_playback_state_changed)
+                except Exception:
+                    pass
+            try:
+                mp.playbackStateChanged.connect(self._on_playback_state_changed)
+                self._mp_connected = mp
+            except Exception:
+                self._mp_connected = None
+        mute_btn = getattr(player, "mute_btn", None)
+        if mute_btn is not None and mute_btn is not self._mute_btn_connected and hasattr(mute_btn, "toggled"):
+            if self._mute_btn_connected is not None:
+                try:
+                    self._mute_btn_connected.toggled.disconnect(self._sync_mute_icon)
+                except Exception:
+                    pass
+            try:
+                mute_btn.toggled.connect(self._sync_mute_icon)
+                self._mute_btn_connected = mute_btn
+            except Exception:
+                self._mute_btn_connected = None
+        gen_sig = getattr(player, "playback_generation_changed", None)
+        if gen_sig is not None and player is not self._gen_player_connected:
+            try:
+                gen_sig.connect(self._on_player_generation_changed)
+                self._gen_player_connected = player
+            except Exception:
+                self._gen_player_connected = None
+
+    def _on_player_generation_changed(self, _gen: int = 0) -> None:
+        if self._active and self._player is not None:
+            QTimer.singleShot(0, self, self._resync_player_bindings)
+
+    def _resync_player_bindings(self) -> None:
+        if not self._active or self._player is None:
+            return
+        self._bind_player_signals(self._player)
+        self._sync_title_from_player()
+        self._sync_play_icon(self._is_player_playing())
+        self._sync_mute_icon()
+
+    def _sync_title_from_player(self) -> None:
+        player = self._player
+        if not self._active or player is None:
+            return
+        try:
+            now_lbl = getattr(player, "now_lbl", None)
+            txt = now_lbl.text().strip() if (now_lbl is not None and hasattr(now_lbl, "text")) else ""
+            if txt and txt != "未选择影片":
+                self.set_title(txt)
+        except RuntimeError:
+            pass
+
+    def _on_playback_state_changed(self, _state=None) -> None:
+        if self._active:
+            self._sync_play_icon(self._is_player_playing())
+
+    def _sync_mute_icon(self, muted: bool | None = None) -> None:
+        if muted is None:
+            player = self._player
+            mute_btn = getattr(player, "mute_btn", None) if player is not None else None
+            try:
+                muted = bool(mute_btn.isChecked()) if mute_btn is not None else False
+            except RuntimeError:
+                muted = False
+        try:
+            btn = getattr(self, "mute_btn", None)
+            if btn is not None:
+                btn.setIcon(
+                    studio_theme.icon("volume_mute" if muted else "volume", size=15, color_override="#F4F4F6")
+                )
+        except RuntimeError:
+            pass
+
     def set_frame_cap(self, fps: int) -> None:
         """Upper bound of mirrored frames per second (default about 30)."""
         self._min_frame_gap = 0.96 / max(1, min(60, int(fps)))
 
-    def update_title(self, title: str) -> None:
+    def set_title(self, title: str) -> None:
         if title:
-            self.title_lbl.setText(title)
+            self.title_lbl.setText(str(title))
+            self.update()
+
+    def update_title(self, title: str) -> None:
+        self.set_title(title)
 
     def _is_player_playing(self) -> bool:
         player = self._player
@@ -276,12 +370,31 @@ class MiniPiPWindow(QWidget):
                 self._sink.videoFrameChanged.disconnect(self._on_video_frame)
             except Exception:
                 pass
+        if self._mp_connected is not None:
+            try:
+                self._mp_connected.playbackStateChanged.disconnect(self._on_playback_state_changed)
+            except Exception:
+                pass
+        if self._mute_btn_connected is not None:
+            try:
+                self._mute_btn_connected.toggled.disconnect(self._sync_mute_icon)
+            except Exception:
+                pass
+        if self._gen_player_connected is not None:
+            try:
+                self._gen_player_connected.playback_generation_changed.disconnect(self._on_player_generation_changed)
+            except Exception:
+                pass
         self._sink = None
+        self._mp_connected = None
+        self._mute_btn_connected = None
+        self._gen_player_connected = None
         self._player = None
         self._owner_ws = ""
         self._active = False
         self._frame_img = None
         self._sync_play_icon(False)
+        self._sync_mute_icon(False)
         try:
             self.hide()
         except RuntimeError:
@@ -356,6 +469,8 @@ class MiniPiPWindow(QWidget):
             self._player.previous_channel_requested.emit()
         elif hasattr(self._player, "prev_episode_requested"):
             self._player.prev_episode_requested.emit()
+        self._sync_title_from_player()
+        QTimer.singleShot(0, self, self._sync_title_from_player)
 
     def _on_next(self) -> None:
         if self._player is None:
@@ -364,14 +479,13 @@ class MiniPiPWindow(QWidget):
             self._player.next_channel_requested.emit()
         elif hasattr(self._player, "next_episode_requested"):
             self._player.next_episode_requested.emit()
+        self._sync_title_from_player()
+        QTimer.singleShot(0, self, self._sync_title_from_player)
 
     def _on_mute(self) -> None:
         if self._player is not None and hasattr(self._player, "mute_btn"):
             self._player.mute_btn.toggle()
-            muted = bool(self._player.mute_btn.isChecked())
-            self.mute_btn.setIcon(
-                studio_theme.icon("volume_mute" if muted else "volume", size=15, color_override="#F4F4F6")
-            )
+            self._sync_mute_icon(bool(self._player.mute_btn.isChecked()))
 
     def _emit_restore(self) -> None:
         ws = self._owner_ws
@@ -451,6 +565,14 @@ class MiniPiPWindow(QWidget):
         self._resize_origin = None
         self._resize_start_size = None
         super().mouseReleaseEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        ws = self._owner_ws
+        if self._active or self._player is not None or self._sink is not None:
+            self.detach()
+            if ws:
+                self.closed_by_user.emit(ws)
+        super().closeEvent(event)
 
     def changeEvent(self, event) -> None:  # noqa: N802
         if event.type() == QEvent.WindowStateChange and self.isMinimized():

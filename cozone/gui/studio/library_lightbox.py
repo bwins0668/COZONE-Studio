@@ -28,11 +28,11 @@ from ..library_presentation import _fmt_date, _label_platform, src_label, tag_li
 from ..task_model import fmt_bytes
 from .motion import _CrossfadeVeil, animate_property, motion_enabled
 from .theme import mono_font, studio_theme
-from .widgets import FlowLayout, StudioCard
+from .widgets import FlowLayout, StudioCard, _bind_theme_changed
 
 
 _VIDEO_EXTS: frozenset[str] = frozenset({".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi"})
-_AUDIO_EXTS: frozenset[str] = frozenset({".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac", ".opus"})
+_AUDIO_EXTS: frozenset[str] = frozenset({".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac", ".opus", ".ape", ".dsf"})
 _TEXT_DOC_EXTS: frozenset[str] = frozenset({".txt", ".md", ".nfo", ".csv", ".log", ".json"})
 _BOOK_DOC_EXTS: frozenset[str] = frozenset({".epub", ".pdf"})
 
@@ -297,9 +297,14 @@ class LightboxOverlay(QWidget):
     trash_requested = Signal(object)
     popout_viewer_requested = Signal(object)
     frame_captured = Signal(str)
+    about_to_change_file = Signal(str)
+    file_changed = Signal(str)
+    open_in_cinema_requested = Signal(str)
+    enqueue_in_music_requested = Signal(object)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self.setFocusPolicy(Qt.StrongFocus)
         self._row: dict | None = None
         self._files: list[dict] = []
         self._file_idx = 0
@@ -315,6 +320,7 @@ class LightboxOverlay(QWidget):
         self.back_btn.setProperty("tier", "ghost")
         self.back_btn.setIcon(studio_theme.icon("chevron_left", "text", 14))
         self.back_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.back_btn.setFocusPolicy(Qt.NoFocus)
         self.back_btn.setCursor(Qt.PointingHandCursor)
         self.back_btn.clicked.connect(self._handle_close_click)
         top.addWidget(self.back_btn)
@@ -329,18 +335,21 @@ class LightboxOverlay(QWidget):
         self.prev_btn.setProperty("tier", "ghost")
         self.prev_btn.setIcon(studio_theme.icon("chevron_left", "text", 14))
         self.prev_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.prev_btn.setFocusPolicy(Qt.NoFocus)
         self.prev_btn.setCursor(Qt.PointingHandCursor)
         self.prev_btn.clicked.connect(self.prev_requested.emit)
         self.next_btn = QPushButton("下一条", self)
         self.next_btn.setProperty("tier", "ghost")
         self.next_btn.setIcon(studio_theme.icon("chevron_right", "text", 14))
         self.next_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.next_btn.setFocusPolicy(Qt.NoFocus)
         self.next_btn.setCursor(Qt.PointingHandCursor)
         self.next_btn.clicked.connect(self.next_requested.emit)
         self.popout_btn = QPushButton("独立窗口", self)
         self.popout_btn.setProperty("tier", "ghost")
         self.popout_btn.setIcon(studio_theme.icon("external", "muted", 14))
         self.popout_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.popout_btn.setFocusPolicy(Qt.NoFocus)
         self.popout_btn.setCursor(Qt.PointingHandCursor)
         self.popout_btn.clicked.connect(lambda: self.popout_viewer_requested.emit(self._row) if self._row else None)
         top.addWidget(self.prev_btn)
@@ -381,12 +390,14 @@ class LightboxOverlay(QWidget):
         self._play_btn.setProperty("tier", "primary")
         self._play_btn.setProperty("roundIcon", True)
         self._play_btn.setFixedSize(32, 26)
+        self._play_btn.setFocusPolicy(Qt.NoFocus)
         self._play_btn.setIcon(studio_theme.icon("play", "accent_fg", 14))
         self._play_btn.setToolTip("播放或暂停（空格）")
         self._play_btn.setCursor(Qt.PointingHandCursor)
         self._play_btn.clicked.connect(self._toggle_media_play)
         self._seek_slider = QSlider(Qt.Horizontal, self._media_bar)
         self._seek_slider.setObjectName("lightboxMediaSeek")
+        self._seek_slider.setFocusPolicy(Qt.NoFocus)
         self._seek_slider.setRange(0, 0)
         self._seek_slider.sliderPressed.connect(lambda: setattr(self, "_media_slider_dragging", True))
         self._seek_slider.sliderReleased.connect(self._commit_media_seek)
@@ -397,6 +408,7 @@ class LightboxOverlay(QWidget):
         self._rate_btn = QPushButton("1x", self._media_bar)
         self._rate_btn.setObjectName("lightboxRateBtn")
         self._rate_btn.setProperty("tier", "ghost")
+        self._rate_btn.setFocusPolicy(Qt.NoFocus)
         self._rate_btn.setIcon(studio_theme.icon("gauge", "text", 13))
         self._rate_btn.setFixedHeight(26)
         self._rate_btn.setCursor(Qt.PointingHandCursor)
@@ -407,6 +419,7 @@ class LightboxOverlay(QWidget):
         self._mute_btn.setProperty("tier", "ghost")
         self._mute_btn.setProperty("roundIcon", True)
         self._mute_btn.setCheckable(True)
+        self._mute_btn.setFocusPolicy(Qt.NoFocus)
         self._mute_btn.setFixedSize(28, 26)
         self._mute_btn.setIcon(studio_theme.icon("volume", "text", 14))
         self._mute_btn.setToolTip("静音或取消静音")
@@ -481,6 +494,7 @@ class LightboxOverlay(QWidget):
             self.compare_btn,
         )
         for btn in self._img_tools:
+            btn.setFocusPolicy(Qt.NoFocus)
             itb_lay.addWidget(btn)
         itb_lay.addStretch(1)
         sl.addWidget(self._img_tools_bar)
@@ -492,20 +506,45 @@ class LightboxOverlay(QWidget):
         self.file_info_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.prev_file_btn = QPushButton("‹ 上一个", stage_wrap)
         self.prev_file_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.prev_file_btn.setFocusPolicy(Qt.NoFocus)
         self.prev_file_btn.setToolTip("上一个文件")
         self.prev_file_btn.clicked.connect(self._prev_file)
         self.next_file_btn = QPushButton("下一个 ›", stage_wrap)
         self.next_file_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.next_file_btn.setFocusPolicy(Qt.NoFocus)
         self.next_file_btn.setToolTip("下一个文件")
         self.next_file_btn.clicked.connect(self._next_file)
+        self.open_cinema_btn = QPushButton("影院打开", stage_wrap)
+        self.open_cinema_btn.setObjectName("lightboxOpenCinemaBtn")
+        self.open_cinema_btn.setProperty("tier", "secondary")
+        self.open_cinema_btn.setIcon(studio_theme.icon("film", "text", 13))
+        self.open_cinema_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.open_cinema_btn.setFocusPolicy(Qt.NoFocus)
+        self.open_cinema_btn.setCursor(Qt.PointingHandCursor)
+        self.open_cinema_btn.setToolTip("在影院中打开视频")
+        self.open_cinema_btn.clicked.connect(self._emit_open_in_cinema)
+        self.open_cinema_btn.hide()
+        self.enqueue_music_btn = QPushButton("加入音乐队列", stage_wrap)
+        self.enqueue_music_btn.setObjectName("lightboxEnqueueMusicBtn")
+        self.enqueue_music_btn.setProperty("tier", "secondary")
+        self.enqueue_music_btn.setIcon(studio_theme.icon("music", "text", 13))
+        self.enqueue_music_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.enqueue_music_btn.setFocusPolicy(Qt.NoFocus)
+        self.enqueue_music_btn.setCursor(Qt.PointingHandCursor)
+        self.enqueue_music_btn.setToolTip("将本地音频加入音乐工作区播放队列")
+        self.enqueue_music_btn.clicked.connect(self._emit_enqueue_in_music)
+        self.enqueue_music_btn.hide()
         self.open_sys_btn = QPushButton("外部打开 / 播放", stage_wrap)
         self.open_sys_btn.setProperty("tier", "primary")
         self.open_sys_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.open_sys_btn.setFocusPolicy(Qt.NoFocus)
         self.open_sys_btn.setToolTip("用系统默认应用打开")
         self.open_sys_btn.clicked.connect(self._open_current_file)
         strip_row.addWidget(self.file_info_lbl, 1)
         strip_row.addWidget(self.prev_file_btn)
         strip_row.addWidget(self.next_file_btn)
+        strip_row.addWidget(self.open_cinema_btn)
+        strip_row.addWidget(self.enqueue_music_btn)
         strip_row.addWidget(self.open_sys_btn)
         sl.addLayout(strip_row)
 
@@ -551,6 +590,7 @@ class LightboxOverlay(QWidget):
         self.tag_edit.setToolTip("输入标签后按回车")
         self.tag_edit.returnPressed.connect(self._submit_tag)
         add_tag_btn = QPushButton("添加", side)
+        add_tag_btn.setFocusPolicy(Qt.NoFocus)
         add_tag_btn.clicked.connect(self._submit_tag)
         add_tag_row.addWidget(self.tag_edit, 1)
         add_tag_row.addWidget(add_tag_btn)
@@ -559,9 +599,11 @@ class LightboxOverlay(QWidget):
         ml.addStretch(1)
         act_row = QHBoxLayout()
         self.fav_btn = QPushButton("收藏", side)
+        self.fav_btn.setFocusPolicy(Qt.NoFocus)
         self.fav_btn.setIcon(studio_theme.icon("star", "muted", 14))
         self.fav_btn.clicked.connect(lambda: self.favorite_toggled.emit(self._row) if self._row else None)
         self.folder_btn = QPushButton("定位文件", side)
+        self.folder_btn.setFocusPolicy(Qt.NoFocus)
         self.folder_btn.clicked.connect(
             lambda: self.reveal_requested.emit(self._row, self._current_file_path()) if self._row else None
         )
@@ -570,6 +612,7 @@ class LightboxOverlay(QWidget):
         ml.addLayout(act_row)
 
         self.trash_btn = QPushButton("移入回收站…", side)
+        self.trash_btn.setFocusPolicy(Qt.NoFocus)
         self.trash_btn.setProperty("tier", "danger")
         self.trash_btn.clicked.connect(lambda: self.trash_requested.emit(self._row) if self._row else None)
         ml.addWidget(self.trash_btn)
@@ -582,6 +625,7 @@ class LightboxOverlay(QWidget):
 
         body.addWidget(side, 0)
         root.addLayout(body, 1)
+        _bind_theme_changed(self, "_refresh_stage_icons")
 
     def show_row(self, row: dict, files: list[dict], *, has_prev: bool, has_next: bool) -> None:
         self._row = row
@@ -624,6 +668,7 @@ class LightboxOverlay(QWidget):
         for t in tag_list(r):
             btn = QPushButton(f"#{t} ×", self)
             btn.setProperty("pill", True)
+            btn.setFocusPolicy(Qt.NoFocus)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setToolTip("移除标签")
             btn.clicked.connect(lambda _c=False, tag=t: self.tag_removed.emit(r, tag))
@@ -806,21 +851,45 @@ class LightboxOverlay(QWidget):
             btn.setVisible(bool(visible))
 
     def _refresh_stage_icons(self) -> None:
-        if hasattr(self, "back_btn"):
-            self.back_btn.setIcon(studio_theme.icon("chevron_left", "text", 14))
-            self.prev_btn.setIcon(studio_theme.icon("chevron_left", "text", 14))
-            self.next_btn.setIcon(studio_theme.icon("chevron_right", "text", 14))
-            self.popout_btn.setIcon(studio_theme.icon("external", "muted", 14))
-        if hasattr(self, "zoom_out_btn"):
-            self.zoom_out_btn.setIcon(studio_theme.icon("zoom_out", "text", 14))
-            self.zoom_in_btn.setIcon(studio_theme.icon("zoom_in", "text", 14))
-            self.copy_img_btn.setIcon(studio_theme.icon("copy", "text", 13))
-            self._rate_btn.setIcon(studio_theme.icon("gauge", "text", 13))
-            self._mute_btn.setIcon(studio_theme.icon("volume_mute" if self._mute_btn.isChecked() else "volume", "text", 14))
-        if hasattr(self, "_media_bar"):
-            self._media_bar.update()
-        if hasattr(self, "_img_tools_bar"):
-            self._img_tools_bar.update()
+        try:
+            if hasattr(self, "back_btn"):
+                self.back_btn.setIcon(studio_theme.icon("chevron_left", "text", 14))
+                self.prev_btn.setIcon(studio_theme.icon("chevron_left", "text", 14))
+                self.next_btn.setIcon(studio_theme.icon("chevron_right", "text", 14))
+                self.popout_btn.setIcon(studio_theme.icon("external", "muted", 14))
+            if hasattr(self, "zoom_out_btn"):
+                self.zoom_out_btn.setIcon(studio_theme.icon("zoom_out", "text", 14))
+                self.zoom_in_btn.setIcon(studio_theme.icon("zoom_in", "text", 14))
+                self.copy_img_btn.setIcon(studio_theme.icon("copy", "text", 13))
+                self._rate_btn.setIcon(studio_theme.icon("gauge", "text", 13))
+                self._mute_btn.setIcon(studio_theme.icon("volume_mute" if self._mute_btn.isChecked() else "volume", "text", 14))
+            if hasattr(self, "_play_btn"):
+                playing = False
+                mp = getattr(self, "_mp", None)
+                if mp is not None:
+                    try:
+                        from ..music_player import multimedia
+
+                        mm = multimedia()
+                        if mm is not None:
+                            qmp_cls, _ = mm
+                            playing = mp.playbackState() == qmp_cls.PlaybackState.PlayingState
+                    except Exception:
+                        pass
+                self._play_btn.setIcon(studio_theme.icon("pause" if playing else "play", "accent_fg", 14))
+            if hasattr(self, "fav_btn"):
+                fav = bool((self._row or {}).get("favorite"))
+                self.fav_btn.setIcon(studio_theme.icon("star", "warn" if fav else "muted", 14))
+            if hasattr(self, "open_cinema_btn"):
+                self.open_cinema_btn.setIcon(studio_theme.icon("film", "text", 13))
+            if hasattr(self, "enqueue_music_btn"):
+                self.enqueue_music_btn.setIcon(studio_theme.icon("music", "text", 13))
+            if hasattr(self, "_media_bar"):
+                self._media_bar.update()
+            if hasattr(self, "_img_tools_bar"):
+                self._img_tools_bar.update()
+        except RuntimeError:
+            return
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -866,7 +935,13 @@ class LightboxOverlay(QWidget):
         p = self._current_file_path()
         fname = os.path.basename(p) if p else "未找到文件"
         self.file_info_lbl.setText(f"第 {self._file_idx + 1}/{max(1, total)} 个：{fname}")
-        if p and os.path.isfile(p):
+        ext_cur = os.path.splitext(p)[1].lower() if p else ""
+        file_exists = bool(p and os.path.isfile(p))
+        if hasattr(self, "open_cinema_btn"):
+            self.open_cinema_btn.setVisible(file_exists and ext_cur in _VIDEO_EXTS)
+        if hasattr(self, "enqueue_music_btn"):
+            self.enqueue_music_btn.setVisible(file_exists and ext_cur in _AUDIO_EXTS)
+        if file_exists:
             img = QImage(p)
             if not img.isNull():
                 pix = QPixmap.fromImage(img)
@@ -982,6 +1057,7 @@ class LightboxOverlay(QWidget):
             btn.setProperty("pill", True)
             btn.setCheckable(True)
             btn.setChecked(idx == self._file_idx)
+            btn.setFocusPolicy(Qt.NoFocus)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setToolTip(name)
             btn.clicked.connect(lambda _c=False, i=idx: self._jump_file(i))
@@ -996,32 +1072,60 @@ class LightboxOverlay(QWidget):
         if hasattr(self, "_filmstrip_scroll"):
             self._filmstrip_scroll.show()
             if active_btn is not None:
-                def _center_active() -> None:
-                    if not hasattr(self, "_filmstrip_scroll") or active_btn is None:
+                def _center_active(btn_ref=active_btn) -> None:
+                    try:
+                        if not hasattr(self, "_filmstrip_scroll") or btn_ref is None:
+                            return
+                        sb = self._filmstrip_scroll.horizontalScrollBar()
+                        center_x = btn_ref.geometry().center().x() - self._filmstrip_scroll.viewport().width() // 2
+                        target_val = max(sb.minimum(), min(sb.maximum(), center_x))
+                        if motion_enabled(self._filmstrip_scroll):
+                            animate_property(sb, b"value", sb.value(), target_val, duration=150)
+                        else:
+                            sb.setValue(target_val)
+                    except RuntimeError:
                         return
-                    sb = self._filmstrip_scroll.horizontalScrollBar()
-                    center_x = active_btn.geometry().center().x() - self._filmstrip_scroll.viewport().width() // 2
-                    target_val = max(sb.minimum(), min(sb.maximum(), center_x))
-                    if motion_enabled(self._filmstrip_scroll):
-                        animate_property(sb, b"value", sb.value(), target_val, duration=150)
-                    else:
-                        sb.setValue(target_val)
 
-                QTimer.singleShot(0, _center_active)
+                QTimer.singleShot(0, self, _center_active)
         self._filmstrip_wrap.show()
 
     def _jump_file(self, idx: int) -> None:
         if 0 <= idx < len(self._files) and idx != self._file_idx:
+            old_path = self._current_file_path()
             direction = 1 if idx > self._file_idx else -1
+            self.about_to_change_file.emit(old_path)
             self._animate_preview_switch(direction, lambda: (setattr(self, "_file_idx", idx), self._render_current_file()))
+            self.file_changed.emit(self._current_file_path())
 
     def _prev_file(self) -> None:
         if self._file_idx > 0:
+            old_path = self._current_file_path()
+            self.about_to_change_file.emit(old_path)
             self._animate_preview_switch(-1, lambda: (setattr(self, "_file_idx", self._file_idx - 1), self._render_current_file()))
+            self.file_changed.emit(self._current_file_path())
 
     def _next_file(self) -> None:
         if self._file_idx + 1 < len(self._files):
+            old_path = self._current_file_path()
+            self.about_to_change_file.emit(old_path)
             self._animate_preview_switch(1, lambda: (setattr(self, "_file_idx", self._file_idx + 1), self._render_current_file()))
+            self.file_changed.emit(self._current_file_path())
+
+    def _emit_open_in_cinema(self) -> None:
+        p = self._current_file_path()
+        if p and os.path.isfile(p) and os.path.splitext(p)[1].lower() in _VIDEO_EXTS:
+            self.open_in_cinema_requested.emit(p)
+
+    def _emit_enqueue_in_music(self) -> None:
+        cur = self._current_file_path()
+        if not cur or not os.path.isfile(cur) or os.path.splitext(cur)[1].lower() not in _AUDIO_EXTS:
+            return
+        paths: list[str] = [cur]
+        for fobj in self._files:
+            fp = str((fobj or {}).get("path") or "")
+            if fp and fp != cur and os.path.isfile(fp) and os.path.splitext(fp)[1].lower() in _AUDIO_EXTS:
+                paths.append(fp)
+        self.enqueue_in_music_requested.emit(paths)
 
     def _animate_preview_switch(self, direction: int, update_fn) -> None:
         can_anim = motion_enabled(self.preview_lbl) and self.preview_lbl.width() > 60 and self.preview_lbl.height() > 60

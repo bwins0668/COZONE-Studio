@@ -3,15 +3,17 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
+import ipaddress
 import json
-import os
 from pathlib import Path
+import socket
 import time
 from typing import Callable, Iterable
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
+from . import durable
 from .resource_models import ResourceSource
 from .settings import app_dir
 
@@ -36,23 +38,111 @@ def _probe_url_of(source: ResourceSource) -> str:
     return base
 
 
+def _is_non_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip.sixtofour is not None:
+            ip = ip.sixtofour
+        elif ip.teredo is not None:
+            return True
+    return bool(
+        (not ip.is_global)
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _is_loopback_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_loopback)
+
+
+def _validate_probe_target(url: str, *, allow_literal_loopback: bool = True) -> tuple[bool, bool, str]:
+    """Validate probe target against DNS rebinding / private-IP SSRF while allowing literal 127.0.0.1/::1."""
+    sp = urlsplit(str(url or "").strip())
+    if sp.scheme.lower() not in ("http", "https"):
+        return False, False, "invalid_scheme"
+    host = (sp.hostname or "").strip().lower()
+    if not host:
+        return False, False, "missing_host"
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal", ".localhost")):
+            return False, False, "private_host_blocked"
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            return False, False, f"dns_error:{str(exc)[:80]}"
+        if not infos:
+            return False, False, "dns_empty"
+        for info in infos:
+            addr = str(info[4][0]).split("%", 1)[0]
+            try:
+                ip = ipaddress.ip_address(addr)
+            except ValueError:
+                return False, False, "invalid_resolved_ip"
+            if _is_non_public_ip(ip):
+                return False, False, "private_ip_blocked"
+        return True, False, ""
+    else:
+        if _is_loopback_ip(literal):
+            if allow_literal_loopback:
+                return True, True, ""
+            return False, False, "loopback_redirect_blocked"
+        if _is_non_public_ip(literal):
+            return False, False, "private_ip_blocked"
+        return True, False, ""
+
+
 def _http_probe(url: str, timeout: float = 4.5) -> tuple[bool, int, int, str]:
     """Direct (no-proxy) probe returning (ok, status_code, latency_ms, error)."""
     t0 = time.monotonic()
+    ok_target, origin_is_loopback, err_msg = _validate_probe_target(url, allow_literal_loopback=True)
+    if not ok_target:
+        ms = int((time.monotonic() - t0) * 1000)
+        return False, 0, ms, err_msg
     try:
         with requests.Session() as sess:
             sess.trust_env = False
-            resp = sess.get(
-                url,
-                headers={"User-Agent": _UA},
-                timeout=(min(3.0, timeout), timeout),
-                allow_redirects=True,
-                stream=True,
-            )
+            cur_url = url
+            for hop in range(6):
+                resp = sess.get(
+                    cur_url,
+                    headers={"User-Agent": _UA},
+                    timeout=(min(3.0, timeout), timeout),
+                    allow_redirects=False,
+                    stream=True,
+                )
+                try:
+                    code = int(resp.status_code)
+                    loc = resp.headers.get("Location") or ""
+                    if code in (301, 302, 303, 307, 308) and loc:
+                        if hop >= 5:
+                            ms = int((time.monotonic() - t0) * 1000)
+                            return False, code, ms, "too_many_redirects"
+                        nxt = urljoin(cur_url, loc.strip())
+                        ok_nxt, _is_lb, nxt_err = _validate_probe_target(
+                            nxt, allow_literal_loopback=origin_is_loopback
+                        )
+                        if not ok_nxt:
+                            ms = int((time.monotonic() - t0) * 1000)
+                            return False, 0, ms, nxt_err
+                        cur_url = nxt
+                        continue
+                    ms = int((time.monotonic() - t0) * 1000)
+                    ok = 200 <= code < 400
+                    return ok, code, ms, "" if ok else f"HTTP {code}"
+                finally:
+                    resp.close()
             ms = int((time.monotonic() - t0) * 1000)
-            ok = 200 <= int(resp.status_code) < 400
-            resp.close()
-            return ok, int(resp.status_code), ms, "" if ok else f"HTTP {resp.status_code}"
+            return False, 0, ms, "too_many_redirects"
     except Exception as exc:
         ms = int((time.monotonic() - t0) * 1000)
         return False, 0, ms, str(exc)[:120]
@@ -142,10 +232,7 @@ class SourceCircuitBreaker:
 
     def save(self) -> bool:
         try:
-            self._dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
+            durable.atomic_write_text(self.path, json.dumps(self._data, ensure_ascii=False, indent=2))
             return True
         except OSError:
             return False

@@ -17,7 +17,7 @@ from __future__ import annotations
 import time
 from typing import Optional
 
-from PySide6.QtCore import QUrl, Qt
+from PySide6.QtCore import QObject, QUrl, Qt, SIGNAL
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
                                QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
@@ -119,7 +119,13 @@ class CookieStatusDialog(QDialog):
         if old is not None:                                              # superseded: result ignored by seq
             release(old)
         w = FnWorker(lambda stop: all_cookie_status(s))                  # no Qt parent: see qthreads
-        w.done.connect(lambda res, err, seq=seq, w=w: self._apply(seq, w, res, err))
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, seq=seq, w=w: self._apply(seq, w, res, err),
+            Qt.QueuedConnection,
+        )
         self._worker = w
         w.start()
 

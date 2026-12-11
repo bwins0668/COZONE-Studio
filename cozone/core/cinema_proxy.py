@@ -61,6 +61,33 @@ _EGRESS_DEADLINE = threading.local()
 _UPSTREAM_CTX = threading.local()
 _TRACKED_SSL_CTX_LOCK = threading.Lock()
 _TRACKED_SSL_CTX: ssl.SSLContext | None = None
+_SENSITIVE_CROSS_ORIGIN_HEADERS: frozenset[str] = frozenset({"cookie", "authorization"})
+
+
+def _current_egress_deadline() -> float | None:
+    """Return the active thread-local egress deadline (monotonic seconds), or None."""
+    val = getattr(_EGRESS_DEADLINE, "value", None)
+    return float(val) if isinstance(val, (int, float)) else None
+
+
+def _hostname_of(url: str) -> str:
+    try:
+        return (urlsplit(str(url or "")).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return ""
+
+
+def _strip_cross_origin_auth_headers(
+    headers: dict[str, str],
+    origin_url: str,
+    target_url: str,
+) -> dict[str, str]:
+    """Strip Cookie & Authorization headers whenever target hostname differs from origin hostname."""
+    orig_host = _hostname_of(origin_url)
+    tgt_host = _hostname_of(target_url)
+    if orig_host and tgt_host and orig_host != tgt_host:
+        return {k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_CROSS_ORIGIN_HEADERS}
+    return dict(headers)
 
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -558,7 +585,25 @@ class _PublicHTTPAdapter(_TrackedHTTPAdapter):
         raise ValueError("public_only streams do not support proxy URLs")
 
 
-class _PublicSession(requests.Session):
+class _CrossOriginAuthStripMixin:
+    """Strip Cookie & Authorization headers across cross-host HTTP redirects."""
+
+    def rebuild_auth(self, prepared_request, response):
+        orig_url = getattr(getattr(response, "request", None), "url", "") or getattr(response, "url", "")
+        orig_host = _hostname_of(orig_url)
+        new_host = _hostname_of(prepared_request.url)
+        if orig_host and new_host and orig_host != new_host:
+            for hdr in list(prepared_request.headers.keys()):
+                if hdr.lower() in _SENSITIVE_CROSS_ORIGIN_HEADERS:
+                    prepared_request.headers.pop(hdr, None)
+        return super().rebuild_auth(prepared_request, response)
+
+
+class _SafeProxySession(_CrossOriginAuthStripMixin, requests.Session):
+    """Requests session that strips Cookie & Authorization on cross-host redirects."""
+
+
+class _PublicSession(_CrossOriginAuthStripMixin, requests.Session):
     """Validate each request and redirect target before Requests can send it."""
 
     def request(self, method, url, **kwargs):
@@ -573,7 +618,7 @@ class _PublicSession(requests.Session):
         return super().rebuild_auth(prepared_request, response)
 
 
-class _PublicProxiedSession(requests.Session):
+class _PublicProxiedSession(_CrossOriginAuthStripMixin, requests.Session):
     """Public-target SSRF validation on every hop, egress via a user-trusted proxy.
 
     A remote proxy performs its own DNS so socket-level pinning is impossible;
@@ -635,11 +680,20 @@ class _RegisteredStream:
     ads_stripped_segments: int = 0
     ads_stripped_seconds: float = 0.0
     timeshift_ring: OrderedDict[str, dict[str, object]] = field(default_factory=OrderedDict)
-    timeshift_ram_bytes: int = 0
+    _timeshift_ram_box: list[int] = field(default_factory=lambda: [0])
     _bw_window: deque[tuple[float, int]] = field(default_factory=deque)
     cancelled: bool = False
     root_token: str = ""
     _child_tokens: dict[str, str] = field(default_factory=dict)
+    last_access_ts: float = field(default_factory=time.monotonic)
+
+    @property
+    def timeshift_ram_bytes(self) -> int:
+        return int(self._timeshift_ram_box[0])
+
+    @timeshift_ram_bytes.setter
+    def timeshift_ram_bytes(self, value: int) -> None:
+        self._timeshift_ram_box[0] = max(0, int(value))
 
 
 _TIMESHIFT_MAX_SEGMENTS = 48
@@ -1019,14 +1073,59 @@ def rewrite_m3u8_manifest(
                     else (stripped_segs < total_segs)
                 )
                 if within_safety_guard:
+                    # RFC 8216 §5.2: if segments are removed under an AES-128 key with no explicit IV=,
+                    # emit explicit IV=0x{orig_seq:032x} for every post-ad segment whose ordinal shifted.
+                    base_seq = 0
+                    active_key_line = ""
+                    for hln in header_lines:
+                        hst = hln.strip()
+                        m_seq_h = _MEDIA_SEQ_RE.match(hst)
+                        if m_seq_h:
+                            try:
+                                base_seq = int(m_seq_h.group(1))
+                            except ValueError:
+                                base_seq = 0
+                        elif hst.startswith("#EXT-X-KEY:"):
+                            active_key_line = hst
+
                     kept_body: list[str] = []
+                    orig_seg_ord = 0
+                    new_seg_ord = 0
                     for blk_idx, blk in enumerate(blocks):
                         if blk_idx in strip_indices:
+                            for ln in blk:
+                                st = ln.strip()
+                                if st.startswith("#EXT-X-KEY:"):
+                                    active_key_line = st
+                                elif st and not st.startswith("#"):
+                                    orig_seg_ord += 1
                             continue
-                        if not kept_body and blk and blk[0].strip() == "#EXT-X-DISCONTINUITY":
-                            kept_body.extend(blk[1:])
-                        else:
-                            kept_body.extend(blk)
+                        start_offset = 1 if (not kept_body and blk and blk[0].strip() == "#EXT-X-DISCONTINUITY") else 0
+                        for ln in blk[start_offset:]:
+                            st = ln.strip()
+                            if st.startswith("#EXT-X-KEY:"):
+                                active_key_line = st
+                                kept_body.append(ln)
+                                continue
+                            if st and not st.startswith("#"):
+                                orig_seq = base_seq + orig_seg_ord
+                                new_seq = base_seq + new_seg_ord
+                                orig_seg_ord += 1
+                                new_seg_ord += 1
+                                if orig_seq != new_seq and active_key_line:
+                                    key_attrs = _parse_hls_attrs(active_key_line)
+                                    if key_attrs.get("METHOD", "").upper() == "AES-128" and "IV" not in key_attrs:
+                                        iv_key_line = f"{active_key_line},IV=0x{orig_seq:032x}"
+                                        insert_at = len(kept_body)
+                                        if insert_at > 0 and kept_body[insert_at - 1].strip().startswith("#EXTINF:"):
+                                            insert_at -= 1
+                                        if insert_at > 0 and kept_body[insert_at - 1].strip() == active_key_line:
+                                            kept_body[insert_at - 1] = iv_key_line
+                                        else:
+                                            kept_body.insert(insert_at, iv_key_line)
+                                kept_body.append(ln)
+                                continue
+                            kept_body.append(ln)
                     raw_lines = header_lines + kept_body
                     if had_endlist:
                         raw_lines.append("#EXT-X-ENDLIST")
@@ -1184,6 +1283,7 @@ class LocalCinemaProxy:
         self._secret = secrets.token_bytes(32)
         self._lock = threading.Lock()
         self._streams: dict[str, _RegisteredStream] = {}
+        self._pinned_roots: set[str] = set()
         self._remux_sessions: set[object] = set()
         self._active_client_sockets: dict[str, set[socket.socket]] = {}
         self._all_client_sockets: set[socket.socket] = set()
@@ -1300,7 +1400,7 @@ class LocalCinemaProxy:
                     sess = _PublicSession()
                     adapter = _PublicHTTPAdapter(proxy_ref=pref, pool_connections=24, pool_maxsize=48)
                 else:
-                    sess = requests.Session()
+                    sess = _SafeProxySession()
                     adapter = _TrackedHTTPAdapter(proxy_ref=pref, pool_connections=24, pool_maxsize=48)
                 sess.trust_env = False
                 sess.mount("http://", adapter)
@@ -1569,6 +1669,34 @@ class LocalCinemaProxy:
                 tree.add(tok)
         return tree
 
+    def pin_stream(self, token_or_url: str) -> str:
+        """Pin a stream root so hover-prewarm capacity eviction never evicts the active playback tree."""
+        token = self._extract_token(token_or_url)
+        if not token:
+            return ""
+        with self._lock:
+            reg = self._streams.get(token)
+            root = (reg.root_token or token) if reg is not None else token
+            self._pinned_roots.add(root)
+            now = time.monotonic()
+            if reg is not None:
+                reg.last_access_ts = now
+            root_reg = self._streams.get(root)
+            if root_reg is not None:
+                root_reg.last_access_ts = now
+            return root
+
+    def unpin_stream(self, token_or_url: str) -> None:
+        """Unpin a previously pinned stream root."""
+        token = self._extract_token(token_or_url)
+        if not token:
+            return
+        with self._lock:
+            reg = self._streams.get(token)
+            root = (reg.root_token or token) if reg is not None else token
+            self._pinned_roots.discard(root)
+            self._pinned_roots.discard(token)
+
     def cancel_stream(self, token_or_url: str = "") -> None:
         """Mark stream root & all child tokens cancelled and immediately abort active sockets (<1ms)."""
         raw = str(token_or_url or "").strip()
@@ -1585,6 +1713,7 @@ class LocalCinemaProxy:
             up_resps: list[object] = []
             remux_list: list[object] = []
             for tok in tree:
+                self._pinned_roots.discard(tok)
                 reg = self._streams.get(tok)
                 if reg is not None:
                     reg.cancelled = True
@@ -1608,8 +1737,13 @@ class LocalCinemaProxy:
             except (OSError, RuntimeError, ValueError):
                 _log.debug("close remux session failed during cancel_stream", exc_info=True)
 
-    def abort_stream_sockets(self, token_or_url: str) -> None:
-        """Abort active sockets & remux sessions across the root_token tree."""
+    def abort_stream_sockets(self, token_or_url: str, *, cancel_stream: bool = True) -> None:
+        """Abort active sockets & remux sessions across the root_token tree.
+
+        When ``cancel_stream=False`` (e.g. live timeshift switch on the same stream), sockets are aborted
+        and ``prefetch_gen`` is bumped without setting ``reg.cancelled = True`` so immediate follow-up
+        requests do not receive HTTP 410 Stream cancelled.
+        """
         token = self._extract_token(token_or_url)
         if not token:
             return
@@ -1620,9 +1754,12 @@ class LocalCinemaProxy:
             up_resps: list[object] = []
             remux_list: list[object] = []
             for tok in tree:
+                if cancel_stream:
+                    self._pinned_roots.discard(tok)
                 reg = self._streams.get(tok)
                 if reg is not None:
-                    reg.cancelled = True
+                    if cancel_stream:
+                        reg.cancelled = True
                     reg.prefetch_gen += 1
                 client_socks.extend(self._active_client_sockets.pop(tok, ()))
                 up_resps.extend(self._active_upstream_resps.pop(tok, ()))
@@ -1646,6 +1783,7 @@ class LocalCinemaProxy:
     def cancel_all_streams(self) -> None:
         """Cancel all registered streams and abort every active loopback, keep-alive & upstream socket."""
         with self._lock:
+            self._pinned_roots.clear()
             for reg in self._streams.values():
                 reg.cancelled = True
                 reg.prefetch_gen += 1
@@ -1844,6 +1982,7 @@ class LocalCinemaProxy:
                 reg.cancelled = True
                 reg.prefetch_gen += 1
             self._streams.clear()
+            self._pinned_roots.clear()
             self._prefetch_inflight.clear()
             self._live_meta_keys.clear()
             client_socks: list[object] = [
@@ -1899,14 +2038,20 @@ class LocalCinemaProxy:
                 daemon=True,
             ).start()
 
-    def _evict_oldest_stream_locked(self, *, protect_root: str = "") -> None:
-        while len(self._streams) >= 64:
+    def _evict_oldest_stream_locked(self, *, protect_root: str = "", max_streams: int = 64) -> None:
+        protected = set(self._pinned_roots)
+        if protect_root:
+            protected.add(protect_root)
+        while len(self._streams) >= max_streams:
             evict_key = None
+            oldest_ts = float("inf")
             for k, reg in self._streams.items():
-                if protect_root and (k == protect_root or reg.root_token == protect_root):
+                r_root = reg.root_token or k
+                if k in protected or r_root in protected:
                     continue
-                evict_key = k
-                break
+                if reg.last_access_ts < oldest_ts:
+                    oldest_ts = reg.last_access_ts
+                    evict_key = k
             if evict_key is None:
                 break
             self._streams.pop(evict_key, None)
@@ -1920,12 +2065,14 @@ class LocalCinemaProxy:
             if existing_tok:
                 existing = self._streams.get(existing_tok)
                 if existing is not None:
+                    existing.last_access_ts = time.monotonic()
                     return existing
             child_token = secrets.token_urlsafe(18)
+            child_headers = _strip_cross_origin_auth_headers(parent_reg.headers, parent_reg.url, clean_url)
             child_reg = _RegisteredStream(
                 token=child_token,
                 url=clean_url,
-                headers=dict(parent_reg.headers),
+                headers=child_headers,
                 proxy=parent_reg.proxy,
                 filter_ads=parent_reg.filter_ads,
                 ad_strip=parent_reg.ad_strip,
@@ -1933,6 +2080,7 @@ class LocalCinemaProxy:
                 trusted_proxy=parent_reg.trusted_proxy,
                 is_live=parent_reg.is_live or root_reg.is_live,
                 timeshift_ring=root_reg.timeshift_ring,
+                _timeshift_ram_box=root_reg._timeshift_ram_box,
                 cancelled=bool(parent_reg.cancelled or root_reg.cancelled),
                 root_token=root,
             )
@@ -2026,9 +2174,7 @@ class LocalCinemaProxy:
             audio_ext=resolved_ext,
         )
         with self._lock:
-            if len(self._streams) >= 32:
-                oldest = next(iter(self._streams))
-                self._streams.pop(oldest, None)
+            self._evict_oldest_stream_locked(protect_root=token)
             self._streams[token] = reg
         return f"http://127.0.0.1:{self.port}/audio/{token}/track.{resolved_ext}"
 
@@ -2261,9 +2407,7 @@ class LocalCinemaProxy:
             trusted_proxy=trusted,
         )
         with self._lock:
-            if len(self._streams) >= 32:
-                oldest = next(iter(self._streams))
-                self._streams.pop(oldest, None)
+            self._evict_oldest_stream_locked(protect_root=token)
             self._streams[token] = reg
         return f"http://127.0.0.1:{self.port}/remux/{token}/live.ts"
 
@@ -2277,22 +2421,58 @@ class LocalCinemaProxy:
             return
         from .live_ffmpeg_bridge import LiveFFmpegRemuxSession
 
-        # FFmpeg's HTTP protocol only understands http(s) proxies; SOCKS egress stays direct here.
-        remux_proxy = reg.trusted_proxy if (reg.trusted_proxy or "").startswith(("http://", "https://")) else None
+        def _cancel_sub_only(u: str) -> None:
+            sub_tok = self._extract_token(u)
+            if not sub_tok:
+                return
+            with self._lock:
+                sub_reg = self._streams.get(sub_tok)
+                if sub_reg is not None:
+                    sub_reg.cancelled = True
+                    sub_reg.prefetch_gen += 1
+                sub_client = list(self._active_client_sockets.pop(sub_tok, ()))
+                sub_resps = list(self._active_upstream_resps.pop(sub_tok, ()))
+                sub_inflight = list(self._inflight_upstream_by_token.pop(sub_tok, ()))
+                for s in sub_inflight:
+                    self._inflight_upstream_sockets.discard(s)
+            self._abort_unique_sockets(sub_client + sub_inflight)
+            for r in sub_resps:
+                self._abort_upstream_response(r)
+
+        sub_stream_url = ""
         try:
-            session = LiveFFmpegRemuxSession(
+            if reg.public_only:
+                live_catalog.validate_public_http_url(reg.url)
+            # Route FFmpeg input through a child loopback /stream/ endpoint on this proxy so every
+            # redirect hop, HLS child playlist, segment, and SOCKS5 trusted_proxy obeys our SSRF/DNS policy.
+            sub_stream_url = self.register_stream(
                 reg.url,
                 headers=reg.headers,
+                proxy=None,
+                filter_ads=False,
+                ad_strip=False,
+                clear_seg_cache=False,
                 public_only=reg.public_only,
-                http_proxy=remux_proxy,
+                trusted_proxy=reg.trusted_proxy,
+                root_token=reg.root_token or reg.token,
+            )
+            session = LiveFFmpegRemuxSession(
+                sub_stream_url,
+                headers=None,
+                public_only=False,
+                http_proxy=None,
             )
         except live_catalog.PublicHTTPURLError:
+            if sub_stream_url:
+                _cancel_sub_only(sub_stream_url)
             try:
                 handler.send_error(403, "Public stream URL rejected")
             except OSError:
                 handler.close_connection = True
             return
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            if sub_stream_url:
+                _cancel_sub_only(sub_stream_url)
             _log.debug("remux session start failed", exc_info=True)
             try:
                 handler.send_error(502, f"Remux unavailable: {exc}")
@@ -2301,6 +2481,8 @@ class LocalCinemaProxy:
             return
         if not self._register_remux_session(reg.token, session):
             session.close()
+            if sub_stream_url:
+                _cancel_sub_only(sub_stream_url)
             handler.close_connection = True
             return
         try:
@@ -2329,6 +2511,8 @@ class LocalCinemaProxy:
         finally:
             session.close()
             self._unregister_remux_session(reg.token, session)
+            if sub_stream_url:
+                _cancel_sub_only(sub_stream_url)
 
     def prewarm_next_stream(
         self,
@@ -2365,11 +2549,15 @@ class LocalCinemaProxy:
                 sess = self._get_http_session(
                     r_obj.proxy, public_only=r_obj.public_only, trusted_proxy=r_obj.trusted_proxy
                 )
-                hdrs = {"User-Agent": _DEFAULT_UA, **r_obj.headers}
                 cur_u = r_obj.url
                 for _hop in range(2):
                     if r_obj.cancelled:
                         return
+                    hdrs = _strip_cross_origin_auth_headers(
+                        {"User-Agent": _DEFAULT_UA, **r_obj.headers},
+                        r_obj.url,
+                        cur_u,
+                    )
                     with self._upstream_request_ctx(r_obj.token):
                         resp = sess.get(cur_u, headers=hdrs, timeout=(6.0, 12.0), stream=True, allow_redirects=True)
                     if not self._register_upstream_resp(r_obj.token, resp):
@@ -2381,12 +2569,18 @@ class LocalCinemaProxy:
                     try:
                         if resp.status_code not in (200, 206):
                             with self._lock:
-                                r_obj.manifest_http_status = int(resp.status_code)
-                                r_obj.last_manifest_error = f"HTTP {resp.status_code}"
+                                self._sync_health_to_root_locked(
+                                    r_obj,
+                                    manifest_status=int(resp.status_code),
+                                    manifest_error=f"HTTP {resp.status_code}",
+                                )
                             return
                         with self._lock:
-                            r_obj.manifest_http_status = int(resp.status_code)
-                            r_obj.last_manifest_error = ""
+                            self._sync_health_to_root_locked(
+                                r_obj,
+                                manifest_status=int(resp.status_code),
+                                manifest_error="",
+                            )
                         ctype = (resp.headers.get("Content-Type") or "").lower()
                         final_u = resp.url or cur_u
                         if ".m3u8" not in urlsplit(final_u).path.lower() and "mpegurl" not in ctype:
@@ -2521,7 +2715,7 @@ class LocalCinemaProxy:
                 _log.debug("prewarm stream failed: %s", r_obj.url, exc_info=True)
                 with self._lock:
                     if not r_obj.last_manifest_error:
-                        r_obj.last_manifest_error = str(exc)[:240]
+                        self._sync_health_to_root_locked(r_obj, manifest_error=str(exc)[:240])
 
         try:
             self._prefetch_pool.submit(_prewarm_job)
@@ -2548,7 +2742,11 @@ class LocalCinemaProxy:
                     sess = self._get_http_session(
                         r_obj.proxy, public_only=r_obj.public_only, trusted_proxy=r_obj.trusted_proxy
                     )
-                    hdrs = {"User-Agent": _DEFAULT_UA, **r_obj.headers}
+                    hdrs = _strip_cross_origin_auth_headers(
+                        {"User-Agent": _DEFAULT_UA, **r_obj.headers},
+                        r_obj.url,
+                        u,
+                    )
                     live_edge = r_obj.is_live or r_obj.public_only
                     with self._upstream_request_ctx(r_obj.token):
                         resp = sess.get(
@@ -2750,9 +2948,48 @@ class LocalCinemaProxy:
             lines.append(self._seg_proxy_url(reg.token, seg_u, is_key=False, is_playlist=False))
         return "\n".join(lines) + "\n"
 
+    def _sync_health_to_root_locked(
+        self,
+        reg: _RegisteredStream,
+        *,
+        seg_err_delta: int = 0,
+        reset_seg_err: bool = False,
+        manifest_status: int | None = None,
+        manifest_error: str | None = None,
+        seq_rollback: bool = False,
+        media_seq: int | None = None,
+    ) -> None:
+        """Update health metrics on ``reg`` and propagate them onto its parent ``root_reg``."""
+        targets = [reg]
+        if reg.root_token:
+            root_reg = self._streams.get(reg.root_token)
+            if root_reg is not None and root_reg is not reg:
+                targets.append(root_reg)
+        for target in targets:
+            if reset_seg_err:
+                target.consecutive_seg_errors = 0
+            elif seg_err_delta:
+                target.consecutive_seg_errors += int(seg_err_delta)
+            if manifest_status is not None:
+                target.manifest_http_status = int(manifest_status)
+            if manifest_error is not None:
+                target.last_manifest_error = str(manifest_error)
+            if seq_rollback:
+                target.seq_rollbacks += 1
+            if media_seq is not None:
+                target.last_media_seq = int(media_seq)
+
     def _get_stream(self, token: str) -> _RegisteredStream | None:
         with self._lock:
-            return self._streams.get(token)
+            reg = self._streams.get(token)
+            if reg is not None:
+                now = time.monotonic()
+                reg.last_access_ts = now
+                if reg.root_token:
+                    root_reg = self._streams.get(reg.root_token)
+                    if root_reg is not None:
+                        root_reg.last_access_ts = now
+            return reg
 
     def _extract_token(self, proxy_url_or_token: str) -> str:
         raw = str(proxy_url_or_token or "").strip()
@@ -2887,7 +3124,7 @@ class LocalCinemaProxy:
                 if hit is not None:
                     with self._lock:
                         self._seg_hits += 1
-                        reg.consecutive_seg_errors = 0
+                        self._sync_health_to_root_locked(reg, reset_seg_err=True)
                     payload, ctype = hit
                     self._schedule_prefetch(reg, target_url)
                     rng_hdr = (handler.headers.get("Range") or "").strip()
@@ -2933,7 +3170,11 @@ class LocalCinemaProxy:
                 with self._lock:
                     self._seg_misses += 1
 
-        req_hdrs = {"User-Agent": _DEFAULT_UA, **reg.headers}
+        req_hdrs = _strip_cross_origin_auth_headers(
+            {"User-Agent": _DEFAULT_UA, **reg.headers},
+            reg.url,
+            target_url,
+        )
         rng = handler.headers.get("Range")
         # Never forward Range when fetching an HLS playlist: CDNs returning 206 would break manifest rewriting!
         if rng and not is_m3u8_hint:
@@ -2987,8 +3228,11 @@ class LocalCinemaProxy:
                     return
                 if is_manifest_req:
                     with self._lock:
-                        reg.manifest_http_status = 403
-                        reg.last_manifest_error = "Public stream URL rejected"
+                        self._sync_health_to_root_locked(
+                            reg,
+                            manifest_status=403,
+                            manifest_error="Public stream URL rejected",
+                        )
                 try:
                     handler.send_error(403, "Public stream URL rejected")
                 except OSError:
@@ -3018,10 +3262,12 @@ class LocalCinemaProxy:
             return
         if resp is None:
             with self._lock:
-                reg.consecutive_seg_errors += 1
-                if is_manifest_req:
-                    reg.manifest_http_status = 502
-                    reg.last_manifest_error = str(last_exc or "Upstream fetch failed")[:240]
+                self._sync_health_to_root_locked(
+                    reg,
+                    seg_err_delta=1,
+                    manifest_status=502 if is_manifest_req else None,
+                    manifest_error=str(last_exc or "Upstream fetch failed")[:240] if is_manifest_req else None,
+                )
             try:
                 handler.send_error(502, f"Upstream fetch failed: {last_exc}")
             except OSError:
@@ -3038,16 +3284,20 @@ class LocalCinemaProxy:
         try:
             if resp.status_code >= 400:
                 with self._lock:
-                    reg.consecutive_seg_errors += 1
-                    if is_manifest_req:
-                        reg.manifest_http_status = int(resp.status_code)
-                        reg.last_manifest_error = f"HTTP {resp.status_code}"
+                    self._sync_health_to_root_locked(
+                        reg,
+                        seg_err_delta=1,
+                        manifest_status=int(resp.status_code) if is_manifest_req else None,
+                        manifest_error=f"HTTP {resp.status_code}" if is_manifest_req else None,
+                    )
             elif resp.status_code in (200, 206):
                 with self._lock:
-                    reg.consecutive_seg_errors = 0
-                    if is_manifest_req:
-                        reg.manifest_http_status = int(resp.status_code)
-                        reg.last_manifest_error = ""
+                    self._sync_health_to_root_locked(
+                        reg,
+                        reset_seg_err=True,
+                        manifest_status=int(resp.status_code) if is_manifest_req else None,
+                        manifest_error="" if is_manifest_req else None,
+                    )
             ctype = (resp.headers.get("Content-Type") or "").lower()
             is_m3u8 = (
                 is_m3u8_hint
@@ -3109,14 +3359,20 @@ class LocalCinemaProxy:
                                     root_reg.init_map_url = map_u
                 except live_catalog.PublicHTTPURLError:
                     with self._lock:
-                        reg.manifest_http_status = 403
-                        reg.last_manifest_error = "Public stream child URL rejected"
+                        self._sync_health_to_root_locked(
+                            reg,
+                            manifest_status=403,
+                            manifest_error="Public stream child URL rejected",
+                        )
                     handler.send_error(403, "Public stream child URL rejected")
                     return
                 if has_drm:
                     with self._lock:
-                        reg.manifest_http_status = 422
-                        reg.last_manifest_error = "DRM-protected stream is not supported"
+                        self._sync_health_to_root_locked(
+                            reg,
+                            manifest_status=422,
+                            manifest_error="DRM-protected stream is not supported",
+                        )
                     handler.send_error(422, "DRM-protected stream is not supported")
                     return
                 if int(ad_stats.get("ads_stripped_segments") or 0) > 0:
@@ -3145,8 +3401,8 @@ class LocalCinemaProxy:
                             seq = -1
                         if seq >= 0:
                             with self._lock:
-                                if reg.last_media_seq >= 0 and seq < reg.last_media_seq:
-                                    reg.seq_rollbacks += 1
+                                rolled_back = reg.last_media_seq >= 0 and seq < reg.last_media_seq
+                                if rolled_back:
                                     reg.prefetch_gen += 1
                                     if "#EXT-X-DISCONTINUITY" not in rewritten:
                                         idx_inf = rewritten.find("#EXTINF:")
@@ -3156,7 +3412,11 @@ class LocalCinemaProxy:
                                                 + "#EXT-X-DISCONTINUITY\n"
                                                 + rewritten[idx_inf:]
                                             )
-                                reg.last_media_seq = seq
+                                self._sync_health_to_root_locked(
+                                    reg,
+                                    seq_rollback=rolled_back,
+                                    media_seq=seq,
+                                )
                 if seg_urls_ordered and not reg.cancelled:
                     reg.segments = seg_urls_ordered
                     reg.seg_index = {u: i for i, u in enumerate(seg_urls_ordered)}
@@ -3282,7 +3542,37 @@ class LocalCinemaProxy:
                 stripped_delta = len(first) - len(cleaned)
                 first = cleaned
 
-            handler.send_response(resp.status_code)
+            status_to_send = resp.status_code
+            out_content_range = resp.headers.get("Content-Range")
+            if stripped_delta > 0 and status_to_send == 206:
+                m_cr = re.match(
+                    r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$",
+                    str(out_content_range or ""),
+                    re.I,
+                )
+                if m_cr:
+                    cr_start = int(m_cr.group(1))
+                    cr_end = int(m_cr.group(2))
+                    cr_total_raw = m_cr.group(3)
+                    new_end = cr_end - stripped_delta
+                    if cr_start == 0 and cr_total_raw != "*" and int(cr_total_raw) - 1 == cr_end:
+                        status_to_send = 200
+                        out_content_range = None
+                    elif new_end >= cr_start:
+                        if cr_total_raw == "*":
+                            new_total = "*"
+                        else:
+                            new_total_i = int(cr_total_raw) - stripped_delta
+                            new_total = str(new_total_i) if new_total_i > new_end else "*"
+                        out_content_range = f"bytes {cr_start}-{new_end}/{new_total}"
+                    else:
+                        status_to_send = 200
+                        out_content_range = None
+                else:
+                    status_to_send = 200
+                    out_content_range = None
+
+            handler.send_response(status_to_send)
             if is_ts_chunk:
                 handler.send_header("Content-Type", "video/mp2t")
             elif req_fname.endswith(".key"):
@@ -3301,10 +3591,11 @@ class LocalCinemaProxy:
                     expected_cl = cl_val
                 except ValueError:
                     pass
-            for hname in ("Content-Range", "Accept-Ranges"):
-                val = resp.headers.get(hname)
-                if val is not None:
-                    handler.send_header(hname, val)
+            if out_content_range is not None:
+                handler.send_header("Content-Range", out_content_range)
+            accept_ranges = resp.headers.get("Accept-Ranges")
+            if accept_ranges is not None:
+                handler.send_header("Accept-Ranges", accept_ranges)
             handler.send_header("Cache-Control", "no-store")
             keep_alive = has_known_cl and not reg.cancelled and self._is_handler_server_active(handler)
             handler.send_header("Connection", "keep-alive" if keep_alive else "close")

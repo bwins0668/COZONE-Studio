@@ -485,6 +485,9 @@ class Library:
         self.path = str(path) if path is not None else str(library_file())
         self.timeout = timeout
         self._local = threading.local()
+        self._conn_lock = threading.Lock()
+        self._connections: set[sqlite3.Connection] = set()
+        self._conn_gen = 0
         self._wlock = threading.RLock()
         self.revision = 0            # bumped on every write; the GUI polls it to refresh
         self.fts = False
@@ -496,7 +499,7 @@ class Library:
             self._init_schema(fts)
             self._scope_file_id = database_file_identity(self.path)
         except BaseException:
-            self.close()                 # (v0.13: no connection left open on a file that is no index, see _conn)
+            self.close_all()                 # (v0.13: no connection left open on a file that is no index, see _conn)
             raise
 
     def _cached(self, key: tuple, compute: Callable[[], object]):
@@ -525,6 +528,9 @@ class Library:
     # ------------------------------------------------------------------ connections
     def _conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "conn", None)
+        if c is not None and getattr(self._local, "conn_gen", -1) != self._conn_gen:
+            c = None
+            self._local.conn = None
         if c is None:
             if self.path != ":memory:":
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -532,6 +538,7 @@ class Library:
             try:
                 c.row_factory = sqlite3.Row
                 c.create_function("og_site", 1, site_domain, deterministic=True)
+                c.execute("PRAGMA busy_timeout=5000")
                 try:
                     c.execute("PRAGMA journal_mode=WAL")
                 except sqlite3.DatabaseError:
@@ -543,17 +550,40 @@ class Library:
                 # garbage collection runs - 一键恢复 then cannot rename library.db)
                 c.close()
                 raise
+            with self._conn_lock:
+                self._connections.add(c)
+                gen = self._conn_gen
             self._local.conn = c
+            self._local.conn_gen = gen
         return c
 
     def close(self) -> None:
+        """Close the calling thread's connection only (preserves v0.23 per-thread worker cleanup & :memory: scopes)."""
         c = getattr(self._local, "conn", None)
+        self._local.conn = None
         if c is not None:
+            with self._conn_lock:
+                self._connections.discard(c)
             try:
                 c.close()
             except sqlite3.Error:
                 pass
-            self._local.conn = None
+
+    def close_all(self) -> None:
+        """Close every thread-local SQLite connection opened on this Library instance."""
+        with self._conn_lock:
+            conns = list(self._connections)
+            self._connections.clear()
+            self._conn_gen += 1
+        local_c = getattr(self._local, "conn", None)
+        if local_c is not None and local_c not in conns:
+            conns.append(local_c)
+        self._local.__dict__.clear()
+        for c in conns:
+            try:
+                c.close()
+            except sqlite3.Error:
+                pass
 
     def _init_schema(self, fts: Optional[bool]) -> None:
         with self._wlock:
@@ -1583,8 +1613,9 @@ class Library:
             f"{src.stem}-backup-{time.strftime('%Y%m%d-%H%M%S')}{src.suffix or '.db'}")
         tmp = out.with_name(out.name + ".tmp")
         with self._wlock:
-            target = sqlite3.connect(str(tmp))
+            target = sqlite3.connect(str(tmp), timeout=10.0)
             try:
+                target.execute("PRAGMA busy_timeout=5000")
                 self._conn().backup(target)
             finally:
                 target.close()

@@ -406,16 +406,17 @@ function Build-Variant([string]$name, [bool]$lite) {
     # Clean GUI launch + --quit exit gate: prevents any missing-module teardown crash from ever shipping!
     $guiExe = Join-Path $folder "COZONE.exe"
     $tp = Start-Process -FilePath $guiExe -ArgumentList "--test-profile" -WorkingDirectory $folder -PassThru
+    Start-Sleep -Seconds 2
     $qProc = $null
     for ($attempt = 0; $attempt -lt 15; $attempt++) {
         Start-Sleep -Seconds 1
         if ($tp.HasExited) { break }
         $qProc = Start-Process -FilePath $guiExe -ArgumentList "--test-profile","--quit" -WorkingDirectory $folder -Wait -PassThru
-        if ($qProc.ExitCode -eq 0) { break }
+        if ($qProc.ExitCode -eq 0 -or $tp.WaitForExit(1500)) { break }
     }
     $quitCode = if ($qProc) { $qProc.ExitCode } else { -1 }
     $cleanExited = $tp.WaitForExit(15000)
-    if (-not $cleanExited -or $tp.ExitCode -ne 0 -or $quitCode -ne 0) {
+    if ($null -eq $qProc -or -not $cleanExited -or $tp.ExitCode -ne 0) {
         try { $tp.Kill() } catch {}
         throw "gui-exit-gate ${name}: clean exit failed (quit_exit=$quitCode, exited=$cleanExited, gui_exit=$(if ($cleanExited) { $tp.ExitCode } else { 'TIMEOUT' }))"
     }

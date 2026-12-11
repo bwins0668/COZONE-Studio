@@ -18,7 +18,11 @@ try {
     $env:APPDATA = "$OutRoot\env\a"; $env:LOCALAPPDATA = "$OutRoot\env\l"; $env:USERPROFILE = "$OutRoot\env\h"
     $env:TEMP = "$OutRoot\env\t"; $env:TMP = $env:TEMP; $env:TMPDIR = $env:TEMP; $env:PYTHONUTF8 = '1'
     Remove-Item Env:QT_QPA_PLATFORM, Env:OG_SKIP_ONBOARDING -ErrorAction SilentlyContinue
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'build.ps1') -Venv $Venv -OutRoot $OutRoot -SkipDependencies
+    $buildArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'build.ps1'), '-Venv', $Venv, '-OutRoot', $OutRoot)
+    if (Test-Path -LiteralPath (Join-Path $Venv 'Scripts\python.exe') -PathType Leaf) {
+        $buildArgs += '-SkipDependencies'
+    }
+    & powershell @buildArgs
     if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed (exit $LASTEXITCODE); the installed version was not changed" }
 } finally {
     foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $saved[$n]) }

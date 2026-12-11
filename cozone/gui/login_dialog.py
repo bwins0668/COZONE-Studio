@@ -49,7 +49,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QEventLoop, QTimer, QUrl, Qt
+from PySide6.QtCore import QEventLoop, QObject, QTimer, QUrl, Qt, SIGNAL
 from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QMessageBox, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
@@ -267,8 +267,12 @@ _PROBE_BODY = {
     """,
     "aliyun": r"""
       try {
-        var t = localStorage.getItem('token') || '';
-        if (t) { out.state = 'logged_in'; out.token = t; }
+        var host = (location.hostname || '').toLowerCase();
+        if (/(^|\.)(aliyundrive\.com|alipan\.com)$/.test(host)
+            || host === '127.0.0.1' || host === 'localhost') {
+          var t = localStorage.getItem('token') || '';
+          if (t) { out.state = 'logged_in'; out.token = t; }
+        }
       } catch (e) {}
     """,
 }
@@ -1201,7 +1205,16 @@ class ManualLoginDialog(QDialog):
 
         self.token_edit = QLineEdit()
         self.token_edit.setAccessibleName(token_name)
+        self.token_edit.setEchoMode(QLineEdit.Password)
         self.token_edit.addAction(icons.icon("paste", role="muted"), QLineEdit.LeadingPosition)
+        self.token_toggle_btn = QPushButton("显示")
+        self.token_toggle_btn.setCheckable(True)
+        self.token_toggle_btn.setProperty("pill", True)
+        self.token_toggle_btn.toggled.connect(self._toggle_token_visibility)
+        token_row = QHBoxLayout()
+        token_row.setSpacing(6)
+        token_row.addWidget(self.token_edit, 1)
+        token_row.addWidget(self.token_toggle_btn)
 
         self.save_token_btn = QPushButton("保存令牌")
         self.save_token_btn.setObjectName("primary")
@@ -1218,10 +1231,16 @@ class ManualLoginDialog(QDialog):
         self.setObjectName("ogStudioModal")
         from .studio.widgets import polish_studio_dialog, style_dialog_buttons
         polish_studio_dialog(self, lay, f"配置 {label} 访问令牌", "从已登录浏览器复制令牌，保存在本机")
-        style_dialog_buttons(primary=(self.save_token_btn,), ghost=(cancel,))
+        style_dialog_buttons(primary=(self.save_token_btn,), pill=(self.token_toggle_btn,), ghost=(cancel,))
         lay.addWidget(info, 1)
-        lay.addWidget(self.token_edit)
+        lay.addLayout(token_row)
         lay.addLayout(row)
+
+    def _toggle_token_visibility(self, visible: bool) -> None:
+        if hasattr(self, "token_edit"):
+            self.token_edit.setEchoMode(QLineEdit.Normal if visible else QLineEdit.Password)
+        if hasattr(self, "token_toggle_btn"):
+            self.token_toggle_btn.setText("隐藏" if visible else "显示")
 
     def apply_token(self, raw: Optional[str] = None) -> bool:
         """Validate and store a pasted token for token-login platforms (pan123 / aliyun)."""
@@ -1605,7 +1624,13 @@ class LoginManager(QDialog):
         # no Qt parent (see qthreads); abandon=True: check_login only uses requests / a worker process, can hang in
         # DNS or 20-30 s timeouts and never polls stop(), so closing the window or quitting must not wait on it
         w = FnWorker(lambda stop: CK.check_login(p, s, url), abandon=True)
-        w.done.connect(lambda res, err, p=p, w=w: self._check_done(p, w, res, err))
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, p=p, w=w: self._check_done(p, w, res, err),
+            Qt.QueuedConnection,
+        )
         self._workers.append(w)
         w.start()
 

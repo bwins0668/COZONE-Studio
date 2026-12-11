@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, replace
 import hashlib
 import re
 from typing import Iterable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 NETDISK_PLATFORMS: tuple[str, ...] = ("quark", "baidu", "aliyun", "uc", "pan123", "lanzou", "ctfile")
 EXTRA_NETDISK_PLATFORMS: tuple[str, ...] = (
@@ -321,6 +321,11 @@ _PAN123_HOST_RE = re.compile(r"(?:^|\.)(?:123pan|123865|123684|123912)\.(?:com|c
 _UC_HOST_RE = re.compile(r"(?:^|\.)(?:drive|fast)\.uc\.cn$", re.I)
 
 
+_KEY_QUERY_PARAMS: frozenset[str] = frozenset({
+    "surl", "code", "id", "shareid", "share_id", "fid", "file_id", "link_id", "f", "d", "k", "uk",
+})
+
+
 def canonical_netdisk_key(platform: str, url: str) -> str:
     """Stable deduplication key for a netdisk share URL or magnet URI."""
     raw = (url or "").strip()
@@ -333,7 +338,19 @@ def canonical_netdisk_key(platform: str, url: str) -> str:
     sp = urlsplit(raw)
     host = (sp.hostname or "").lower()
     path = sp.path.rstrip("/")
-    if host and path:
+    q_pairs = sorted(
+        (k.lower(), v)
+        for k, v in parse_qsl(sp.query, keep_blank_values=False)
+        if k.lower() in _KEY_QUERY_PARAMS and v
+    )
+    q_suffix = f"?{urlencode(q_pairs)}" if q_pairs else ""
+    frag = (sp.fragment or "").strip()
+    frag_suffix = ""
+    if frag.startswith("/"):
+        frag_norm = frag.rstrip("/")
+        if frag_norm and frag_norm.lower() not in ("/", "/list/share"):
+            frag_suffix = f"#{frag_norm}"
+    if host and (path or q_suffix or frag_suffix):
         if _LANZOU_HOST_RE.search(host):
             # Different Lanzou mirror domains share the same /iXXXX share slug
             host = "lanzou"
@@ -343,7 +360,7 @@ def canonical_netdisk_key(platform: str, url: str) -> str:
             host = "pan123"
         elif _UC_HOST_RE.search(host):
             host = "uc"
-        return f"{platform}:{host}{path}"
+        return f"{platform}:{host}{path}{q_suffix}{frag_suffix}"
     return f"{platform}:{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]}"
 
 

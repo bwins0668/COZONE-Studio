@@ -7,7 +7,9 @@ from PySide6.QtCore import (
     QItemSelection,
     QItemSelectionModel,
     QModelIndex,
+    QObject,
     QPoint,
+    SIGNAL,
     Qt,
     QTimer,
     QUrl,
@@ -189,6 +191,11 @@ class TransfersPage(QWidget):
             self.post_action_combo.addItem(label, key)
         self.post_action_combo.hide()
 
+        self.trash_after_unpack_cb = QCheckBox("解压成功后将原压缩包移入回收站", self.filter_bar)
+        self.trash_after_unpack_cb.setChecked(False)
+        self.trash_after_unpack_cb.setToolTip("解压后将原压缩包移入回收站")
+        self.trash_after_unpack_cb.hide()
+
         self.policy_btn = QPushButton("策略", self.filter_bar)
         self.policy_btn.setProperty("tier", "ghost")
         self.policy_btn.setIcon(studio_theme.icon("sliders", "muted", 13))
@@ -199,6 +206,11 @@ class TransfersPage(QWidget):
         self._act_watch_limit.setCheckable(True)
         self._act_watch_limit.toggled.connect(self.watch_limit_btn.setChecked)
         self.watch_limit_btn.toggled.connect(self._act_watch_limit.setChecked)
+        self._act_trash_after_unpack = policy_menu.addAction("解压成功后将原压缩包移入回收站")
+        self._act_trash_after_unpack.setCheckable(True)
+        self._act_trash_after_unpack.setChecked(False)
+        self._act_trash_after_unpack.toggled.connect(self.trash_after_unpack_cb.setChecked)
+        self.trash_after_unpack_cb.toggled.connect(self._act_trash_after_unpack.setChecked)
         policy_menu.addSeparator()
         post_sub = policy_menu.addMenu("队列全部完成后")
         self._post_action_acts: list = []
@@ -242,7 +254,9 @@ class TransfersPage(QWidget):
         self._progress_refresh_timer = QTimer(self, singleShot=True, interval=100, timeout=self.refresh)
         self._arch_load_gen: int = 0
         self._arch_worker = None
+        self._unpack_workers: set = set()
         self._saved_speed_limit_kb = int(getattr(self._host.s, "global_download_kb", 0) or 0)
+        self._saved_speed_limits: tuple[int, int] | None = None
         self._spark_timer = QTimer(self)
         self._spark_timer.setInterval(1200)
         self._spark_timer.timeout.connect(self._sample_speed)
@@ -592,7 +606,7 @@ class TransfersPage(QWidget):
 
     def _task_structure_sig(self) -> tuple:
         return tuple(
-            (tid, st.status, getattr(st, "login_problem", ""))
+            (tid, st.status, getattr(st, "login_problem", ""), int(getattr(st, "order", 0) or 0))
             for tid, st in self._host.sched.tasks.items()
         )
 
@@ -668,8 +682,7 @@ class TransfersPage(QWidget):
     def _retry_task_ids(self, task_ids: list[str]) -> None:
         n = self._host.retry_tasks(task_ids)
         self._host.toast_requested.emit(
-            f"已重新排队 {n} 个异常任务" if n else "所选异常任务暂无可重入队项",
-            level="ok" if n else "info",
+            f"已重新排队 {n} 个异常任务" if n else "所选异常任务暂无可重入队项"
         )
         self.refresh()
 
@@ -963,19 +976,39 @@ class TransfersPage(QWidget):
         m.exec(self.list_view.viewport().mapToGlobal(pos))
         m.deleteLater()
 
+    def _move_queue_priority(self, st: TaskState, *, front: bool, notify: bool = True) -> None:
+        if st is None:
+            return
+        if front:
+            self._host.sched.move_to_front([st.id])
+        else:
+            self._host.sched.move_to_back([st.id])
+        if hasattr(self._host, "mark_tasks_dirty"):
+            try:
+                self._host.mark_tasks_dirty()
+            except Exception:
+                pass
+        elif hasattr(self._host, "_tasks_dirty"):
+            self._host._tasks_dirty = True
+        if notify:
+            self._host.toast_requested.emit("已置顶优先下载" if front else "已移至队列末尾")
+        self.refresh()
+
     def _prioritize_selected_front(self) -> None:
         sel = self._selected_tasks()
         if not sel:
             return
         for st in reversed(sel):
-            self._move_queue_priority(st, front=True)
+            self._move_queue_priority(st, front=True, notify=False)
+        self._host.toast_requested.emit(f"已置顶优先下载（{len(sel)} 项）" if len(sel) > 1 else "已置顶优先下载")
 
     def _prioritize_selected_back(self) -> None:
         sel = self._selected_tasks()
         if not sel:
             return
         for st in sel:
-            self._move_queue_priority(st, front=False)
+            self._move_queue_priority(st, front=False, notify=False)
+        self._host.toast_requested.emit(f"已移至队列末尾（{len(sel)} 项）" if len(sel) > 1 else "已移至队列末尾")
 
     def _retry_failed(self) -> None:
         n = self._host.retry_all_failed()
@@ -1151,10 +1184,10 @@ class TransfersPage(QWidget):
             pr_row = QHBoxLayout()
             pr_row.setSpacing(6)
             top_b = QPushButton("置顶优先下载", panel)
-            top_b.clicked.connect(lambda _c=False, tid=st.id: (self._host.sched.move_to_front(tid), self._host.toast_requested.emit("已置顶优先下载"), self.refresh()))
+            top_b.clicked.connect(lambda _c=False, task=st: self._move_queue_priority(task, front=True))
             bot_b = QPushButton("移至队尾", panel)
             bot_b.setProperty("tier", "ghost")
-            bot_b.clicked.connect(lambda _c=False, tid=st.id: (self._host.sched.move_to_back(tid), self._host.toast_requested.emit("已移至队列末尾"), self.refresh()))
+            bot_b.clicked.connect(lambda _c=False, task=st: self._move_queue_priority(task, front=False))
             pr_row.addWidget(top_b)
             pr_row.addWidget(bot_b)
             lay.addLayout(pr_row)
@@ -1176,6 +1209,10 @@ class TransfersPage(QWidget):
                 uz_btn.setProperty("tier", "primary")
                 uz_btn.clicked.connect(lambda _c=False, zp=arc_path, task=st: self._extract_zip_task(zp, task=task))
                 lay.addWidget(uz_btn)
+                trash_cb = QCheckBox("解压成功后将原压缩包移入回收站", panel)
+                trash_cb.setChecked(self.trash_after_unpack_cb.isChecked())
+                trash_cb.toggled.connect(self.trash_after_unpack_cb.setChecked)
+                lay.addWidget(trash_cb)
             done_file = self._locate_done_file(st)
             if done_file is not None:
                 sha_btn = QPushButton("计算 SHA-256 校验值并复制", panel)
@@ -1314,7 +1351,7 @@ class TransfersPage(QWidget):
         if folder and os.path.exists(folder):
             QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
         else:
-            self._host.toast_requested.emit("当前任务输出目录尚未生成或已被移除", level="warn")
+            self._host.toast_requested.emit("当前任务输出目录尚未生成或已被移除")
 
     def _open_task_results(self, st: TaskState, owner_ref: ResultOwnerRef) -> None:
         with self._host.sched._lock:
@@ -1345,7 +1382,27 @@ class TransfersPage(QWidget):
         if not code:
             return
         from ...core.input_analysis import apply_netdisk_code
-        st.spec.url = apply_netdisk_code(st.spec.url, code)
+
+        sched = self._host.sched
+        lock = getattr(sched, "_lock", None)
+        if lock is not None:
+            with lock:
+                st.spec.url = apply_netdisk_code(st.spec.url, code)
+        else:
+            st.spec.url = apply_netdisk_code(st.spec.url, code)
+        reindex_fn = getattr(sched, "reindex_task", None)
+        if callable(reindex_fn):
+            try:
+                reindex_fn(st.id)
+            except Exception:
+                pass
+        if hasattr(self._host, "mark_tasks_dirty"):
+            try:
+                self._host.mark_tasks_dirty()
+            except Exception:
+                pass
+        elif hasattr(self._host, "_tasks_dirty"):
+            self._host._tasks_dirty = True
         n = self._host.retry_tasks([st.id])
         self._host.toast_requested.emit(
             "已写入提取码并重新加入下载队列" if n else "已更新提取码（任务当前状态未重试，请手动点击重试）"
@@ -1377,7 +1434,32 @@ class TransfersPage(QWidget):
         err = open_in_thunder(url)
         self._host.toast_requested.emit(err or "已交给系统迅雷客户端打开")
 
-    def _extract_zip_task(self, zip_path, task: TaskState | None = None) -> None:
+    @staticmethod
+    def _trash_archive_sources(arch_path) -> int:
+        from pathlib import Path as _Path
+        from ...core.archive_extract import detect_split_archive_group
+        from ...core.trash import trash_files
+
+        p = _Path(arch_path)
+        split_grp = detect_split_archive_group(p)
+        if split_grp is not None:
+            paths = [str(v) for v in split_grp.volumes if v.is_file()]
+        else:
+            paths = [str(p)] if p.is_file() else []
+        if not paths:
+            return 0
+        res = trash_files(paths)
+        return len(res.get("trashed") or ())
+
+    def _extract_zip_task(
+        self,
+        zip_path,
+        task: TaskState | None = None,
+        *,
+        sync: bool | None = None,
+        explicit_password: str = "",
+    ) -> None:
+        from pathlib import Path as _Path
         from ...core.archive_extract import (
             SplitArchiveIncompleteError,
             collect_candidate_passwords,
@@ -1386,65 +1468,133 @@ class TransfersPage(QWidget):
         from ...core.automation_rules import PasswordVaultStore
         from ...core.settings import app_dir
 
-        vault = PasswordVaultStore(app_dir())
+        zp = _Path(zip_path)
+        use_sync = bool(os.environ.get("PYTEST_CURRENT_TEST")) if sync is None else bool(sync)
+        trash_after = bool(getattr(self, "trash_after_unpack_cb", None) and self.trash_after_unpack_cb.isChecked())
+        task_id = task.id if task is not None else ""
+        platform = getattr(getattr(task, "spec", None), "platform", "") if task is not None else ""
         extra_pwds: list[str] = []
+        if explicit_password:
+            extra_pwds.append(explicit_password)
         if task is not None:
             meta = getattr(task.spec.options, "media", None) or {}
             if isinstance(meta, dict) and meta.get("unpack_password"):
                 extra_pwds.append(str(meta["unpack_password"]))
-        vault_pwds = vault.candidates_for(
-            task_id=task.id if task is not None else "",
-            folder=str(getattr(zip_path, "parent", "") or ""),
-            platform=getattr(getattr(task, "spec", None), "platform", "") if task is not None else "",
-            title_hint=getattr(zip_path, "name", ""),
-        )
-        cand_pwds = collect_candidate_passwords(
-            getattr(zip_path, "parent", None),
-            extra_passwords=extra_pwds,
-            vault_passwords=vault_pwds,
-        )
-        try:
-            dest, count, used_pwd = extract_archive_with_passwords(zip_path, passwords=cand_pwds)
-            if used_pwd:
-                vault.remember(
-                    used_pwd,
-                    label=getattr(zip_path, "name", ""),
-                    platform=getattr(getattr(task, "spec", None), "platform", "") if task is not None else "",
-                    task_id=task.id if task is not None else "",
-                    folder=str(getattr(zip_path, "parent", "") or ""),
+
+        def _work(_stop=None):
+            vault = PasswordVaultStore(app_dir())
+            if explicit_password:
+                cand_pwds = [explicit_password]
+            else:
+                vault_pwds = vault.candidates_for(
+                    task_id=task_id,
+                    folder=str(zp.parent),
+                    platform=platform,
+                    title_hint=zp.name,
+                    include_fallbacks=True,
                 )
-            pwd_note = "（已自动匹配解压密码）" if used_pwd else ""
-            self._host.toast_requested.emit(f"已安全解压 {count} 个文件到：{dest.name}{pwd_note}")
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest)))
-        except SplitArchiveIncompleteError as exc:
-            self._host.toast_requested.emit(str(exc))
-        except ValueError as exc:
-            if "密码" in str(exc):
-                pwd, ok = studio_prompt(
-                    self,
-                    "输入解压密码",
-                    f"压缩包 {zip_path.name} 受密码保护，请输入解压密码：",
-                    password_mode=True,
+                cand_pwds = collect_candidate_passwords(
+                    zp.parent,
+                    extra_passwords=extra_pwds,
+                    vault_passwords=vault_pwds,
                 )
-                if ok and pwd.strip():
+            try:
+                dest, count, used_pwd = extract_archive_with_passwords(zp, passwords=cand_pwds)
+                remember_pwd = used_pwd or explicit_password
+                if remember_pwd:
                     try:
-                        dest, count, _u = extract_archive_with_passwords(zip_path, passwords=[pwd.strip()])
                         vault.remember(
-                            pwd.strip(),
-                            label=getattr(zip_path, "name", ""),
-                            platform=getattr(getattr(task, "spec", None), "platform", "") if task is not None else "",
-                            task_id=task.id if task is not None else "",
-                            folder=str(getattr(zip_path, "parent", "") or ""),
+                            remember_pwd,
+                            label=zp.name,
+                            platform=platform,
+                            task_id=task_id,
+                            folder=str(zp.parent),
                         )
-                        self._host.toast_requested.emit(f"已安全解压 {count} 个文件并记忆密码到密码库：{dest.name}")
-                        QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest)))
-                        return
-                    except Exception as exc2:
-                        self._host.toast_requested.emit(f"解压失败：{exc2}")
-                        return
-            self._host.toast_requested.emit(f"解压失败：{exc}")
-        except Exception as exc:
-            self._host.toast_requested.emit(f"解压失败：{exc}")
+                    except Exception:
+                        pass
+                trashed = 0
+                if trash_after:
+                    try:
+                        trashed = self._trash_archive_sources(zp)
+                    except Exception:
+                        trashed = 0
+                return {
+                    "ok": True,
+                    "dest": dest,
+                    "count": count,
+                    "used_pwd": used_pwd,
+                    "trashed": trashed,
+                    "explicit": bool(explicit_password),
+                }
+            except SplitArchiveIncompleteError as exc:
+                return {"ok": False, "kind": "split", "error": str(exc)}
+            except ValueError as exc:
+                kind = "password" if ("密码" in str(exc) and not explicit_password) else "error"
+                return {"ok": False, "kind": kind, "error": str(exc)}
+            except Exception as exc:
+                return {"ok": False, "kind": "error", "error": str(exc)}
+
+        if use_sync:
+            res = _work()
+            self._on_manual_unpack_done(None, zp, task, True, res, None)
+            return
+
+        from ..qthreads import FnWorker
+
+        self._host.toast_requested.emit(f"正在后台安全解压：{zp.name}…")
+        w = FnWorker(_work)
+        self._unpack_workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda r, e, wk=w, p=zp, tk=task: self._on_manual_unpack_done(wk, p, tk, False, r, e),
+            Qt.QueuedConnection,
+        )
+        w.start()
+
+    def _on_manual_unpack_done(self, worker, zip_path, task, use_sync: bool, res, err) -> None:
+        if worker is not None:
+            self._unpack_workers.discard(worker)
+            try:
+                from ..qthreads import release
+
+                release(worker)
+            except Exception:
+                pass
+        if self._shut:
+            return
+        if err or not isinstance(res, dict):
+            self._host.toast_requested.emit(f"解压失败：{err or '未知错误'}")
+            return
+        if res.get("ok"):
+            dest = res["dest"]
+            count = int(res.get("count") or 0)
+            used_pwd = str(res.get("used_pwd") or "")
+            trashed = int(res.get("trashed") or 0)
+            trash_note = f" · 原包已移入回收站({trashed})" if trashed > 0 else ""
+            if res.get("explicit"):
+                msg = f"已安全解压 {count} 个文件并记忆密码到密码库：{dest.name}{trash_note}"
+            else:
+                pwd_note = "（已自动匹配解压密码）" if used_pwd else ""
+                msg = f"已安全解压 {count} 个文件到：{dest.name}{pwd_note}{trash_note}"
+            self._host.toast_requested.emit(msg)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest)))
+            return
+        if res.get("kind") == "split":
+            self._host.toast_requested.emit(str(res.get("error") or "分卷压缩包不完整"))
+            return
+        if res.get("kind") == "password":
+            pwd, ok = studio_prompt(
+                self,
+                "输入解压密码",
+                f"压缩包 {zip_path.name} 受密码保护，请输入解压密码：",
+                password_mode=True,
+            )
+            if ok and pwd.strip():
+                self._extract_zip_task(zip_path, task=task, sync=use_sync, explicit_password=pwd.strip())
+                return
+        self._host.toast_requested.emit(f"解压失败：{res.get('error') or '未知错误'}")
 
     @staticmethod
     def _locate_done_file(st: TaskState):
@@ -1640,6 +1790,15 @@ class TransfersPage(QWidget):
                 release(aw)
             except Exception:
                 pass
+        for uw in list(getattr(self, "_unpack_workers", ())):
+            self._unpack_workers.discard(uw)
+            try:
+                from ..qthreads import release
+
+                uw.cancel()
+                release(uw)
+            except Exception:
+                pass
         clk = getattr(self, "_shimmer_clock", None)
         if clk is not None:
             try:
@@ -1664,16 +1823,35 @@ class TransfersPage(QWidget):
                 setattr(self, attr, None)
 
     def _toggle_watch_speed_limit(self, checked: bool) -> None:
+        s = self._host.s
         if checked:
-            self._saved_speed_limit_kb = int(getattr(self._host.s, "global_download_kb", 0) or 0)
-            self._host.s.global_download_kb = 2048
-            self._host.s.speed_limit_kb = 2048
+            prev_global = int(getattr(s, "global_download_kb", 0) or 0)
+            prev_task = int(getattr(s, "speed_limit_kb", 0) or 0)
+            self._saved_speed_limits = (prev_global, prev_task)
+            self._saved_speed_limit_kb = prev_global
+            s.global_download_kb = 2048
+            s.speed_limit_kb = 2048
+            try:
+                s.save()
+            except Exception:
+                pass
             self._host.toast_requested.emit("已开启「看剧限速」：全局限速 2 MB/s")
         else:
-            restore = int(self._saved_speed_limit_kb or 0)
-            self._host.s.global_download_kb = restore
-            self._host.s.speed_limit_kb = 0
-            self._host.toast_requested.emit("已恢复全速下载模式")
+            if self._saved_speed_limits is not None:
+                prev_global, prev_task = self._saved_speed_limits
+                self._saved_speed_limits = None
+            else:
+                prev_global = int(self._saved_speed_limit_kb or 0)
+                prev_task = 0
+            s.global_download_kb = prev_global
+            s.speed_limit_kb = prev_task
+            try:
+                s.save()
+            except Exception:
+                pass
+            self._host.toast_requested.emit(
+                "已恢复原有下载限速设置" if (prev_global or prev_task) else "已恢复全速下载模式"
+            )
         try:
             self._host.refresh_queued_specs()
         except Exception:
@@ -1707,13 +1885,16 @@ class TransfersPage(QWidget):
             return
 
         running_n = sum(1 for t in tasks if t.status == RUNNING)
-        total_bps = sum(float(getattr(t, "speed", 0) or 0) for t in tasks if t.status == RUNNING)
+        total_fn = getattr(self._host.sched, "total_speed", None)
+        total_bps = float(total_fn()) if callable(total_fn) else sum(
+            float(getattr(t, "speed", 0) or 0) for t in tasks if t.status == RUNNING
+        )
         self.sparkline.push_speed(total_bps)
         self.speed_lbl.setText(f"{fmt_bytes(total_bps)}/s" if total_bps > 0 else "空闲")
 
         self._sync_shimmer_state(running_n)
 
-    def _run_post_queue_action(self, tasks: list[TaskState]) -> None:
+    def _run_post_queue_action(self, tasks: list[TaskState], *, sync: bool | None = None) -> None:
         mode = str(self.post_action_combo.currentData() or "none")
         if mode == "none":
             return
@@ -1725,33 +1906,96 @@ class TransfersPage(QWidget):
             from ...core.archive_extract import (
                 SplitArchiveIncompleteError,
                 collect_candidate_passwords,
+                default_extract_dir,
                 extract_archive_with_passwords,
                 find_extractable_archive,
             )
+            from ...core.automation_rules import PasswordVaultStore
+            from ...core.settings import app_dir
 
-            extracted_n = 0
-            incomplete_notes: list[str] = []
+            use_sync = bool(os.environ.get("PYTEST_CURRENT_TEST")) if sync is None else bool(sync)
+            trash_after = bool(getattr(self, "trash_after_unpack_cb", None) and self.trash_after_unpack_cb.isChecked())
+            jobs: list[tuple[str, str, str, str, str]] = []
             for t in tasks:
                 if t.status != DONE:
                     continue
-                arch = find_extractable_archive(t.folder or "", t.cur_name or "")
-                if arch is not None and not arch.with_suffix("").exists():
-                    extra_pwds: list[str] = []
-                    meta = getattr(t.spec.options, "media", None) or {}
-                    if isinstance(meta, dict) and meta.get("unpack_password"):
-                        extra_pwds.append(str(meta["unpack_password"]))
-                    cand_pwds = collect_candidate_passwords(arch.parent, extra_passwords=extra_pwds)
+                meta = getattr(t.spec.options, "media", None) or {}
+                upwd = str(meta.get("unpack_password") or "") if isinstance(meta, dict) else ""
+                jobs.append((
+                    str(getattr(t, "id", "") or ""),
+                    str(getattr(t.spec, "platform", "") or ""),
+                    str(getattr(t, "folder", "") or ""),
+                    str(getattr(t, "cur_name", "") or ""),
+                    upwd,
+                ))
+
+            def _work_batch(stop=None):
+                vault = PasswordVaultStore(app_dir())
+                extracted_n = 0
+                trashed_n = 0
+                incomplete_notes: list[str] = []
+                for tid, plat, folder, cur_name, upwd in jobs:
+                    if stop is not None and (stop() if callable(stop) else stop.is_set()):
+                        break
+                    arch = find_extractable_archive(folder, cur_name)
+                    if arch is None or default_extract_dir(arch).exists():
+                        continue
+                    extra_pwds = [upwd] if upwd else []
+                    vault_pwds = vault.candidates_for(
+                        task_id=tid,
+                        folder=str(arch.parent),
+                        platform=plat,
+                        title_hint=arch.name,
+                        include_fallbacks=True,
+                    )
+                    cand_pwds = collect_candidate_passwords(
+                        arch.parent,
+                        extra_passwords=extra_pwds,
+                        vault_passwords=vault_pwds,
+                    )
                     try:
-                        extract_archive_with_passwords(arch, passwords=cand_pwds)
+                        _dest, _cnt, used_pwd = extract_archive_with_passwords(arch, passwords=cand_pwds)
                         extracted_n += 1
+                        if used_pwd:
+                            try:
+                                vault.remember(
+                                    used_pwd,
+                                    label=arch.name,
+                                    platform=plat,
+                                    task_id=tid,
+                                    folder=str(arch.parent),
+                                )
+                            except Exception:
+                                pass
+                        if trash_after:
+                            try:
+                                trashed_n += self._trash_archive_sources(arch)
+                            except Exception:
+                                pass
                     except SplitArchiveIncompleteError as exc:
                         incomplete_notes.append(f"{arch.name}: {', '.join(exc.missing_volumes)}")
                     except Exception:
                         continue
-            msg = f"队列已完成，自动安全解压了 {extracted_n} 个压缩包"
-            if incomplete_notes:
-                msg += f"（另有分卷缺失：{'; '.join(incomplete_notes[:2])}）"
-            self._host.toast_requested.emit(msg)
+                return extracted_n, trashed_n, incomplete_notes
+
+            if use_sync:
+                res = _work_batch()
+                self._on_post_unpack_done(None, res, None)
+                return
+
+            from ..qthreads import FnWorker
+
+            self._host.toast_requested.emit("队列已完成，正在后台安全解压下载的压缩包…")
+            w = FnWorker(_work_batch)
+            self._unpack_workers.add(w)
+            QObject.connect(
+                w,
+                SIGNAL("done(PyObject,PyObject)"),
+                self,
+                lambda r, e, wk=w: self._on_post_unpack_done(wk, r, e),
+                Qt.QueuedConnection,
+            )
+            w.start()
             return
         if mode == "sleep":
             if studio_confirm(
@@ -1768,6 +2012,28 @@ class TransfersPage(QWidget):
                     _sp.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
                 except OSError:
                     pass
+
+    def _on_post_unpack_done(self, worker, res, err) -> None:
+        if worker is not None:
+            self._unpack_workers.discard(worker)
+            try:
+                from ..qthreads import release
+
+                release(worker)
+            except Exception:
+                pass
+        if self._shut:
+            return
+        if err or not isinstance(res, tuple) or len(res) != 3:
+            self._host.toast_requested.emit(f"后台自动解压失败：{err or '未知错误'}")
+            return
+        extracted_n, trashed_n, incomplete_notes = res
+        msg = f"队列已完成，自动安全解压了 {int(extracted_n)} 个压缩包"
+        if trashed_n:
+            msg += f"，已移入回收站 {int(trashed_n)} 个原包"
+        if incomplete_notes:
+            msg += f"（另有分卷缺失：{'; '.join(incomplete_notes[:2])}）"
+        self._host.toast_requested.emit(msg)
 
     def _sync_bulk_selection_ui(self) -> None:
         valid_ids = set(self._bulk_checks.keys())
@@ -2024,7 +2290,10 @@ class TransfersPage(QWidget):
 
         w = FnWorker(_load_archive_payload)
         self._arch_worker = w
-        w.done.connect(
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, g=gen, wk=w: self._on_archive_loaded(g, wk, res, err),
             Qt.QueuedConnection,
         )

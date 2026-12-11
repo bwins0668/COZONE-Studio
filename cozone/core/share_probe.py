@@ -3,16 +3,19 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
+import ipaddress
 import json
 from pathlib import Path
 import re
+import socket
 import threading
 import time
 from typing import Callable, Iterable
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
+from . import durable
 from ..core.errors import RateLimitedError
 from ..engines.netdisk import (
     NetdiskHttp,
@@ -64,7 +67,9 @@ EXPIRED_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"分享链接不存在|提取的文件不存在|资源不存在|share[_\s-]*nofound|share[_\s-]*(?:expired|cancelled?)"
-        r"|not[_\s]+found|already\s+expired|deleted",
+        r"|not[_\s]+found|already\s+expired"
+        r"|has\s+been\s+deleted|was\s+deleted|file[_\s-]+deleted|share[_\s-]*deleted"
+        r"|\"(?:is_)?deleted\"\s*:\s*(?:true|1)(?![0-9])",
         re.I,
     ),
 )
@@ -84,19 +89,53 @@ _PWD_CANDIDATE_RE = re.compile(
 )
 
 
-def _is_private_host(url: str) -> bool:
-    import ipaddress
+def _is_non_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip.sixtofour is not None:
+            ip = ip.sixtofour
+        elif ip.teredo is not None:
+            return True
+    return bool(
+        (not ip.is_global)
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
 
-    host = (urlsplit(url).hostname or "").strip().lower()
+
+def _is_private_host(url: str, *, resolve_dns: bool = True) -> bool:
+    sp = urlsplit(url)
+    if sp.scheme and sp.scheme.lower() not in ("http", "https"):
+        return True
+    host = (sp.hostname or "").strip().lower()
     if not host:
         return True
-    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+    if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal", ".localhost")):
         return True
     try:
         ip = ipaddress.ip_address(host)
-        return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved)
+        return _is_non_public_ip(ip)
     except ValueError:
+        pass
+    if not resolve_dns:
         return False
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for info in infos:
+        addr = str(info[4][0]).split("%", 1)[0]
+        try:
+            if _is_non_public_ip(ipaddress.ip_address(addr)):
+                return True
+        except ValueError:
+            return True
+    return False
 
 
 def _platform_semaphore(platform: str) -> threading.Semaphore:
@@ -192,9 +231,7 @@ class ShareProbeCache:
             ordered = sorted(entries.items(), key=lambda kv: float((kv[1] or {}).get("verified_at") or 0.0), reverse=True)
             entries = dict(ordered[:MAX_CACHE_ENTRIES])
             self._entries = entries
-        tmp = self._path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"schema": 1, "entries": entries}, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self._path)
+        durable.atomic_write_text(self._path, json.dumps({"schema": 1, "entries": entries}, ensure_ascii=False))
 
     def get(self, key: str, *, now: float | None = None) -> ShareProbeResult | None:
         if not key:
@@ -311,7 +348,7 @@ def _assess_ad_shell(files: list) -> bool:
 
 def _inspect_static_html(url: str, plat: str, *, proxy: str | None, timeout: float, fetcher: Callable | None) -> tuple[str, str]:
     """Read-only HTTP check honoring private-IP refusal & Accept-Encoding: identity."""
-    if _is_private_host(url):
+    if _is_private_host(url, resolve_dns=(fetcher is None)):
         return VALIDITY_UNKNOWN, "内网地址跳过外部探测"
     if fetcher is not None:
         try:
@@ -322,34 +359,54 @@ def _inspect_static_html(url: str, plat: str, *, proxy: str | None, timeout: flo
             return VALIDITY_UNKNOWN, str(exc)[:96]
     else:
         proxies = {"http": proxy, "https": proxy} if proxy else None
+        status = 0
+        text = ""
         try:
             with requests.Session() as s:
                 s.trust_env = False
-                resp = s.get(
-                    url,
-                    headers={
-                        "User-Agent": _STATIC_HTML_UA,
-                        "Accept-Encoding": "identity",
-                        "Accept-Language": "zh-CN,zh;q=0.9",
-                    },
-                    proxies=proxies,
-                    timeout=(min(5.0, timeout), timeout),
-                    stream=True,
-                    allow_redirects=True,
-                )
-                status = int(resp.status_code)
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in resp.iter_content(chunk_size=16384):
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    chunks.append(chunk[: max(0, 65536 - (total - len(chunk)))])
-                    if total >= 65536:
+                cur_url = url
+                for hop in range(6):
+                    if _is_private_host(cur_url):
+                        return VALIDITY_UNKNOWN, "内网地址跳过外部探测"
+                    resp = s.get(
+                        cur_url,
+                        headers={
+                            "User-Agent": _STATIC_HTML_UA,
+                            "Accept-Encoding": "identity",
+                            "Accept-Language": "zh-CN,zh;q=0.9",
+                        },
+                        proxies=proxies,
+                        timeout=(min(5.0, timeout), timeout),
+                        stream=True,
+                        allow_redirects=False,
+                    )
+                    try:
+                        status = int(resp.status_code)
+                        loc = resp.headers.get("Location") or ""
+                        if status in (301, 302, 303, 307, 308) and loc:
+                            if hop >= 5:
+                                return VALIDITY_UNKNOWN, "重定向次数过多"
+                            nxt = urljoin(cur_url, loc.strip())
+                            sp_nxt = urlsplit(nxt)
+                            if sp_nxt.scheme.lower() not in ("http", "https") or _is_private_host(nxt):
+                                return VALIDITY_UNKNOWN, "重定向指向受限或内网地址"
+                            cur_url = nxt
+                            continue
+                        chunks: list[bytes] = []
+                        total = 0
+                        for chunk in resp.iter_content(chunk_size=16384):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            chunks.append(chunk[: max(0, 65536 - (total - len(chunk)))])
+                            if total >= 65536:
+                                break
+                        raw = b"".join(chunks)
+                        enc = resp.encoding or resp.apparent_encoding or "utf-8"
+                        text = raw.decode(enc, errors="replace")
                         break
-                raw = b"".join(chunks)
-                enc = resp.encoding or resp.apparent_encoding or "utf-8"
-                text = raw.decode(enc, errors="replace")
+                    finally:
+                        resp.close()
         except Exception as exc:
             return VALIDITY_UNKNOWN, str(exc)[:96]
 
@@ -412,7 +469,7 @@ def probe_netdisk_hit(
     plat = hit.platform or normalize_platform("", url)
     now = time.time()
 
-    if not url or plat == "bt" or _is_private_host(url):
+    if not url or plat == "bt" or _is_private_host(url, resolve_dns=False):
         return ShareProbeResult(key=hit.key, url=url, platform=plat, validity=VALIDITY_UNKNOWN, verified_at=now)
 
     if cache is not None:
@@ -622,6 +679,12 @@ def probe_netdisk_hit(
                     verified_at=now,
                 )
         finally:
+            close_fn = getattr(resolver, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
             sess.close()
     return ShareProbeResult(key=hit.key, url=url, platform=plat, validity=VALIDITY_UNKNOWN, verified_at=now)
 
@@ -646,7 +709,10 @@ def probe_netdisk_batch(
         return {}
     results: dict[str, ShareProbeResult] = {}
     workers = max(1, min(6, int(max_workers), len(items)))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=workers)
+    stopped = False
+    futs: dict = {}
+    try:
         futs = {
             pool.submit(
                 probe_netdisk_hit,
@@ -664,6 +730,7 @@ def probe_netdisk_batch(
         }
         for fut in as_completed(futs):
             if stop is not None and (stop() if callable(stop) else stop.is_set()):
+                stopped = True
                 break
             hit = futs[fut]
             try:
@@ -683,6 +750,11 @@ def probe_netdisk_batch(
                     on_result(res)
                 except Exception:
                     pass
+    finally:
+        if stopped:
+            for fut in futs:
+                fut.cancel()
+        pool.shutdown(wait=not stopped, cancel_futures=True)
     return results
 
 
@@ -705,7 +777,8 @@ def detect_local_capability(settings_obj=None, *, query_baidu_quota: bool = Fals
 
         for plat in ("baidu", "quark", "uc", "aliyun", "pan123", "xunlei"):
             try:
-                if s.cookie_spec(plat) or _ck.has_token_login(plat):
+                mode = getattr(s.cookie_choice(plat), "mode", "") if hasattr(s, "cookie_choice") else ""
+                if s.cookie_spec(plat) or (mode != "none" and _ck.has_token_login(plat)):
                     logged.add(plat)
             except Exception:
                 pass

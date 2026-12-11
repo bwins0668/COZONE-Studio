@@ -1,7 +1,7 @@
 """Unified Accounts, Cookies, Z-Library & Search Proxy Matrix Dialog."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, Qt, SIGNAL, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QComboBox,
@@ -24,7 +24,7 @@ from ...core.models import PLATFORM_LABELS, Platform
 from ...core.platform_groups import LOGIN_PROMPT_NETDISK_KEYS
 from ...core.settings import LOGIN_PLATFORMS
 from ..login_dialog import LoginBrowser, confirm_logout, is_logged_in, logout, webengine_available
-from ..qthreads import FnWorker, release
+from ..qthreads import FnWorker, disconnect_all, release
 from .theme import apply_windows_titlebar
 from .widgets import KpiMetricCard, PlatformAvatar, StatusBadge, StudioDialogHeader, apply_studio_chrome
 
@@ -329,14 +329,23 @@ class AccountsDialog(QDialog):
                 self._status_lbl.setText(f"{label} 核验：{getattr(res, 'detail', str(res))}")
             self.refresh()
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+    def shutdown(self) -> None:
         self._closed = True
         for w in list(self._check_workers):
+            w.cancel()
+            disconnect_all(w.done)
             release(w)
         self._check_workers.clear()
+
+    def done(self, result: int) -> None:  # noqa: N802
+        self.shutdown()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.shutdown()
         super().closeEvent(event)
 
     def _open_proxy_manager(self) -> None:

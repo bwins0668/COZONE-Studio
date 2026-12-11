@@ -4,7 +4,7 @@ from __future__ import annotations
 import inspect
 import os
 
-from PySide6.QtCore import QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QSettings, SIGNAL, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFontMetrics, QGuiApplication, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
@@ -43,7 +43,7 @@ from ..task_model import fmt_bytes
 from .motion import CollapsibleSection, FadeSlideStack
 from .theme import mono_font, studio_theme
 from .transfers_model import _STATUS_ROLE_MAP, _human_task_title
-from .widgets import FlowLayout, PillSegment, StatusBadge, StudioCard
+from .widgets import FlowLayout, PillSegment, StatusBadge, StudioCard, _bind_theme_changed
 
 
 _QUEUE_STATUS_ORDER = {
@@ -128,13 +128,20 @@ class CapturePage(QWidget):
     open_bt_settings = Signal()
     scrape_web_requested = Signal(str)
 
-    def __init__(self, host_obj, parent: QWidget | None = None, *, probe_fn=None):
+    def __init__(self, host_obj, parent: QWidget | None = None, *, probe_fn=None, batch_probe_fn=None):
         super().__init__(parent)
         self._host = host_obj
         self._probe_fn = probe_fn
+        self._batch_probe_fn = batch_probe_fn
         self._probe_gen: int = 0
         self._probe_worker = None
         self._probe_target: str = ""
+        self._batch_probe_gen: int = 0
+        self._batch_probe_worker = None
+        self._batch_probe_results: dict[str, object] = {}
+        self._batch_probe_hits: list = []
+        self._batch_probe_entries: list[dict] = []
+        self._applying_batch_edit: bool = False
         self._shut: bool = False
         self._dock_dirty: bool = True
         self._probe_timer = QTimer(self, singleShot=True, interval=420, timeout=self._start_intent_probe)
@@ -311,6 +318,14 @@ class CapturePage(QWidget):
         self.keep_free_btn.hide()
         self.keep_free_btn.clicked.connect(self._keep_only_login_free_links)
 
+        self.batch_probe_btn = QPushButton("批量验活排雷", self.recog_frame)
+        self.batch_probe_btn.setProperty("tier", "subtle")
+        self.batch_probe_btn.setFixedHeight(28)
+        self.batch_probe_btn.setCursor(Qt.PointingHandCursor)
+        self.batch_probe_btn.setToolTip("批量检测分享有效性并识别广告")
+        self.batch_probe_btn.hide()
+        self.batch_probe_btn.clicked.connect(self.start_batch_preflight_probe)
+
         self.scrape_web_btn = QPushButton("提取网页分享…", self.recog_frame)
         self.scrape_web_btn.setProperty("tier", "subtle")
         self.scrape_web_btn.setFixedHeight(28)
@@ -324,12 +339,41 @@ class CapturePage(QWidget):
 
         rf_actions.addWidget(self.pwd_edit)
         rf_actions.addWidget(self.scrape_web_btn)
+        rf_actions.addWidget(self.batch_probe_btn)
         rf_actions.addWidget(self.keep_free_btn)
         rf_actions.addWidget(self.pick_files_btn)
         rf_actions.addWidget(self.login_btn)
         rf_actions.addWidget(self.yt_sub_btn)
         rf_actions.addStretch(1)
         rf_outer.addLayout(rf_actions)
+
+        self.batch_probe_bar = QFrame(self.recog_frame)
+        self.batch_probe_bar.setFrameShape(QFrame.NoFrame)
+        bpl = QHBoxLayout(self.batch_probe_bar)
+        bpl.setContentsMargins(2, 2, 2, 2)
+        bpl.setSpacing(8)
+        self.batch_summary_lbl = QLabel("", self.batch_probe_bar)
+        self.batch_summary_lbl.setProperty("role", "muted")
+        self.batch_summary_lbl.setWordWrap(True)
+        bpl.addWidget(self.batch_summary_lbl, 1)
+        self.prune_dead_btn = QPushButton("移除失效与引流链接", self.batch_probe_bar)
+        self.prune_dead_btn.setProperty("tier", "subtle")
+        self.prune_dead_btn.setFixedHeight(26)
+        self.prune_dead_btn.setCursor(Qt.PointingHandCursor)
+        self.prune_dead_btn.setToolTip("移除失效和疑似广告链接")
+        self.prune_dead_btn.hide()
+        self.prune_dead_btn.clicked.connect(self.prune_dead_and_ad_links)
+        bpl.addWidget(self.prune_dead_btn)
+        self.dedup_best_btn = QPushButton("同资源仅留最优盘", self.batch_probe_bar)
+        self.dedup_best_btn.setProperty("tier", "subtle")
+        self.dedup_best_btn.setFixedHeight(26)
+        self.dedup_best_btn.setCursor(Qt.PointingHandCursor)
+        self.dedup_best_btn.setToolTip("同资源保留免登和有效镜像")
+        self.dedup_best_btn.hide()
+        self.dedup_best_btn.clicked.connect(self.dedup_keep_best_mirror)
+        bpl.addWidget(self.dedup_best_btn)
+        self.batch_probe_bar.hide()
+        rf_outer.addWidget(self.batch_probe_bar)
 
         self.recog_collapsible = CollapsibleSection(self.recog_frame, links_w, expanded=False)
         self.recog_frame.hide()
@@ -741,7 +785,7 @@ class CapturePage(QWidget):
         self._refresh_chip_styles()
         self._refresh_right_dock()
 
-        studio_theme.theme_changed.connect(self._refresh_chip_styles)
+        _bind_theme_changed(self, "_refresh_chip_styles")
         if hasattr(self._host, "tasks_updated"):
             self._host.tasks_updated.connect(self._schedule_right_dock_refresh)
         if hasattr(self._host, "status_changed"):
@@ -990,7 +1034,10 @@ class CapturePage(QWidget):
             1 for t in tasks
             if getattr(t, "status", "") in (FAILED, NEED_LOGIN, NEED_VERIFY)
         )
-        total_speed = sum(float(getattr(t, "speed", 0) or 0) for t in tasks if getattr(t, "status", "") == RUNNING)
+        total_fn = getattr(sched, "total_speed", None) if sched is not None else None
+        total_speed = float(total_fn()) if callable(total_fn) else sum(
+            float(getattr(t, "speed", 0) or 0) for t in tasks if getattr(t, "status", "") == RUNNING
+        )
         header_sig = (paused, running_n, queued_n, failed_n, len(tasks), int(total_speed))
 
         # Prioritize active/queued/paused/failed, then recent done; cap at 8 rows
@@ -998,7 +1045,7 @@ class CapturePage(QWidget):
             tasks,
             key=lambda t: (
                 _QUEUE_STATUS_ORDER.get(getattr(t, "status", ""), 9),
-                -float(getattr(t, "updated_at", 0) or getattr(t, "created_at", 0) or 0),
+                -float(getattr(t, "ended", 0.0) or getattr(t, "started", 0.0) or getattr(t, "order", 0) or 0),
             ),
         )
         visible_tasks = ranked[:8]
@@ -1228,7 +1275,7 @@ class CapturePage(QWidget):
         tasks = list(getattr(sched, "tasks", {}).values()) if sched is not None else []
         done_tasks = sorted(
             [t for t in tasks if getattr(t, "status", "") == DONE],
-            key=lambda t: -float(getattr(t, "updated_at", 0) or getattr(t, "created_at", 0) or 0),
+            key=lambda t: -float(getattr(t, "ended", 0.0) or getattr(t, "started", 0.0) or getattr(t, "order", 0) or 0),
         )[:4]
 
         total_items = len(done_tasks) + len(self._recent_inputs)
@@ -1398,7 +1445,13 @@ class CapturePage(QWidget):
 
         worker = FnWorker(_run, abandon=True)
         self._probe_worker = worker
-        worker.done.connect(lambda res, err, g=gen, t=target, w=worker: self._on_intent_probe_done(g, t, res, err, w))
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, g=gen, t=target, w=worker: self._on_intent_probe_done(g, t, res, err, w),
+            Qt.QueuedConnection,
+        )
         worker.start()
 
     def _on_intent_probe_done(self, gen: int, target: str, res: object, err: object, worker) -> None:
@@ -1446,7 +1499,7 @@ class CapturePage(QWidget):
                     self.pick_files_btn.show()
                 if plat in CORE_LOGIN_NETDISK_KEYS or (plat in LOGIN_PROMPT_NETDISK_KEYS and PF.is_known(plat) and PF.info(plat).login):
                     self._login_plat = plat
-                    has_ck = bool(self._host.s.cookie_spec(plat))
+                    has_ck = self._platform_has_login(plat)
                     lbl = PF.label(plat) if PF.is_known(plat) else plat
                     self.login_btn.setText("已登录" if has_ck else f"登录 {lbl}")
                     self.login_btn.show()
@@ -1454,14 +1507,38 @@ class CapturePage(QWidget):
                 self._auto_pwd = code
                 self.pwd_edit.setText(code)
 
+    def _platform_has_login(self, plat: str) -> bool:
+        from ...core import cookies as _ck
+
+        s = self._host.s
+        if s.cookie_spec(plat):
+            return True
+        choice = s.cookie_choice(plat) if hasattr(s, "cookie_choice") else None
+        mode = getattr(choice, "mode", "") if choice is not None else ""
+        return mode != "none" and _ck.has_token_login(plat)
+
+    @staticmethod
+    def _friendly_platform_label(plat: str) -> str:
+        if plat == "unknown":
+            return "网页链接"
+        return PF.label(plat) if PF.is_known(plat) else plat
+
     def shutdown(self) -> None:
         self._shut = True
         self._cancel_intent_probe()
+        self._cancel_batch_probe()
         self._queue_refresh_timer.stop()
-        try:
-            studio_theme.theme_changed.disconnect(self._refresh_chip_styles)
-        except Exception:
-            pass
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            try:
+                unbind()
+            except Exception:
+                pass
+        else:
+            try:
+                studio_theme.theme_changed.disconnect(self._refresh_chip_styles)
+            except Exception:
+                pass
         try:
             if hasattr(self._host, "tasks_updated"):
                 self._host.tasks_updated.disconnect(self._schedule_right_dock_refresh)
@@ -1598,10 +1675,14 @@ class CapturePage(QWidget):
     def _refresh_analysis(self) -> None:
         self._cancel_intent_probe()
         self._reset_probe_detail()
+        if not self._applying_batch_edit:
+            self._reset_batch_probe_ui()
         text = self.link_edit.toPlainText().strip()
         if not text:
             self._update_line_count_badge(0)
             self.preadmit_badge.hide()
+            self.batch_probe_btn.hide()
+            self._reset_batch_probe_ui()
             self.recog_collapsible.set_expanded(False)
             if not self.recog_collapsible.isVisible():
                 self.recog_frame.hide()
@@ -1622,6 +1703,7 @@ class CapturePage(QWidget):
             self.login_btn.hide()
             self.pick_files_btn.hide()
             self.keep_free_btn.hide()
+            self.batch_probe_btn.hide()
             self.scrape_web_btn.hide()
             self._scrape_target = ""
             self._pick_share_url = ""
@@ -1631,8 +1713,8 @@ class CapturePage(QWidget):
             self.yt_sub_btn.hide()
         else:
             p0 = plats[0]
-            label = PF.label(p0) if PF.is_known(p0) else p0
-            plat_labels = [PF.label(p) if PF.is_known(p) else p for p in plats[:4]]
+            label = self._friendly_platform_label(p0)
+            plat_labels = [self._friendly_platform_label(p) for p in plats[:4]]
             plat_summary = " / ".join(plat_labels) + (f" 等 {len(plats)} 平台" if len(plats) > 4 else "")
             self.recog_badge.set_badge(f"{count} 个链接", "ok")
             rule = PF.info(p0).naming if PF.is_known(p0) else ""
@@ -1642,13 +1724,22 @@ class CapturePage(QWidget):
             sem_s = str(info.get("semantic_summary") or "")
             sem_hint = f" · {sem_s}" if sem_s else ""
             self.recog_lbl.setText(f"识别平台：{plat_summary} · 保存模板：{desc.platform_rule or desc.raw}{up_hint}{sem_hint}")
-            scrape_url = next((c.url for c in cands if c.platform == "sites"), "")
+            scrape_url = next(
+                (
+                    c.url
+                    for c in cands
+                    if c.platform in ("unknown", "sites")
+                    and str(getattr(c, "url", "") or "").lower().startswith(("http://", "https://"))
+                ),
+                "",
+            )
             self._scrape_target = scrape_url
             self.scrape_web_btn.setVisible(bool(scrape_url))
             netdisk_cands = [c for c in cands if c.platform in ALL_NETDISK_SET]
             free_cands = [c for c in netdisk_cands if c.platform in LOGIN_FREE_PLATFORMS]
             login_cands = [c for c in netdisk_cands if c.platform not in LOGIN_FREE_PLATFORMS]
             self.keep_free_btn.setVisible(bool(free_cands and login_cands))
+            self.batch_probe_btn.setVisible(len(netdisk_cands) >= 2)
             if info.get("needs_netdisk_code"):
                 self.pwd_edit.show()
                 if len(netdisk_cands) == 1:
@@ -1674,7 +1765,7 @@ class CapturePage(QWidget):
                     self.pick_files_btn.hide()
                 if p0 in CORE_LOGIN_NETDISK_KEYS or (p0 in LOGIN_PROMPT_NETDISK_KEYS and PF.is_known(p0) and PF.info(p0).login):
                     self._login_plat = p0
-                    has_ck = bool(self._host.s.cookie_spec(p0))
+                    has_ck = self._platform_has_login(p0)
                     self.login_btn.setText("已登录" if has_ck else f"登录 {label}")
                     self.login_btn.show()
                 else:
@@ -1772,6 +1863,318 @@ class CapturePage(QWidget):
             self.preadmit_badge.setToolTip("")
             self.preadmit_badge.hide()
 
+    def _cancel_batch_probe(self) -> None:
+        self._batch_probe_gen += 1
+        worker = self._batch_probe_worker
+        self._batch_probe_worker = None
+        if worker is not None:
+            from ..qthreads import disconnect_all, release
+
+            worker.cancel()
+            disconnect_all(worker.done)
+            release(worker)
+        if hasattr(self, "batch_probe_btn"):
+            self.batch_probe_btn.setEnabled(True)
+
+    def _reset_batch_probe_ui(self) -> None:
+        self._cancel_batch_probe()
+        self._batch_probe_results = {}
+        self._batch_probe_hits = []
+        self._batch_probe_entries = []
+        if hasattr(self, "batch_summary_lbl"):
+            self.batch_summary_lbl.clear()
+        if hasattr(self, "prune_dead_btn"):
+            self.prune_dead_btn.hide()
+        if hasattr(self, "dedup_best_btn"):
+            self.dedup_best_btn.hide()
+        if hasattr(self, "batch_probe_bar"):
+            self.batch_probe_bar.hide()
+
+    def _build_batch_netdisk_entries(self, raw_text: str) -> list[dict]:
+        import re as _re
+        from ...core.netdisk_search_models import NetdiskHit
+        from ...core.share_extract import extract_share_records
+
+        recs = extract_share_records(raw_text)
+        entries: list[dict] = []
+        for idx, rec in enumerate(recs):
+            if rec.platform not in ALL_NETDISK_SET:
+                continue
+            first_ln = rec.excerpt.splitlines()[0].strip() if rec.excerpt else ""
+            prose_title = first_ln.replace(rec.raw_url, "").replace(rec.url, "")
+            prose_title = _re.sub(r"(?:提取码|访问码|密码|pwd|code)\s*[：:=\s]*[A-Za-z0-9]{3,8}", "", prose_title, flags=_re.I)
+            prose_title = prose_title.strip(" -·|:：[]【】()")
+            hit = NetdiskHit(
+                platform=rec.platform,
+                title=rec.url,
+                url=rec.url,
+                password=rec.access_code,
+                source_id=f"paste_{idx}",
+                source_name="粘贴",
+            )
+            entries.append({
+                "index": idx,
+                "hit": hit,
+                "prose_title": prose_title[:200],
+                "url": rec.url,
+                "raw_url": rec.raw_url,
+                "platform": rec.platform,
+                "access_code": rec.access_code,
+                "unpack_password": rec.unpack_password,
+                "line_no": rec.line_no,
+            })
+        return entries
+
+    def start_batch_preflight_probe(self) -> None:
+        if self._shut:
+            return
+        raw = self.link_edit.toPlainText().strip()
+        entries = self._build_batch_netdisk_entries(raw)
+        if len(entries) < 2:
+            self._host.toast_requested.emit("至少粘贴 2 条网盘分享链接才能批量验活")
+            return
+        self._cancel_batch_probe()
+        self._batch_probe_entries = entries
+        self._batch_probe_hits = [e["hit"] for e in entries]
+        self._batch_probe_results = {}
+        self._batch_probe_gen += 1
+        gen = self._batch_probe_gen
+
+        self.batch_probe_btn.setEnabled(False)
+        self.prune_dead_btn.hide()
+        self.dedup_best_btn.hide()
+        self.batch_summary_lbl.setText(f"正在批量验活 {len(entries)} 条网盘链接…")
+        self.batch_probe_bar.show()
+
+        hits_snap = list(self._batch_probe_hits)
+        proxy = self._host.s.proxy_for("sites") if hasattr(self._host.s, "proxy_for") else None
+        custom_fn = self._batch_probe_fn
+
+        def _run_batch(stop):
+            if custom_fn is not None:
+                try:
+                    sig = inspect.signature(custom_fn)
+                    kwargs = {}
+                    if "proxy" in sig.parameters:
+                        kwargs["proxy"] = proxy
+                    if "stop" in sig.parameters:
+                        kwargs["stop"] = stop
+                    return custom_fn(hits_snap, **kwargs)
+                except (TypeError, ValueError):
+                    return custom_fn(hits_snap)
+            from ...core.share_probe import ShareProbeCache, probe_netdisk_batch
+
+            cache = ShareProbeCache(_settings.app_dir())
+            return probe_netdisk_batch(
+                hits_snap,
+                proxy=proxy,
+                cache=cache,
+                stop=stop,
+                enable_engine_probe=True,
+            )
+
+        from ..qthreads import FnWorker
+
+        w = FnWorker(_run_batch, abandon=True)
+        self._batch_probe_worker = w
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, g=gen, wk=w: self._on_batch_probe_done(g, wk, res, err),
+            Qt.QueuedConnection,
+        )
+        w.start()
+
+    def _on_batch_probe_done(self, gen: int, worker, res: object, err: object) -> None:
+        from ..qthreads import release
+
+        if self._batch_probe_worker is worker:
+            self._batch_probe_worker = None
+        release(worker)
+        if self._shut or gen != self._batch_probe_gen:
+            return
+        self.batch_probe_btn.setEnabled(True)
+        if err or not isinstance(res, dict):
+            self.batch_summary_lbl.setText(f"批量验活失败：{err or '未知错误'}")
+            self.batch_probe_bar.show()
+            return
+
+        from dataclasses import replace as _dc_replace
+        from ...core.netdisk_search_models import VALIDITY_EXPIRED, VALIDITY_VALID
+        from ...core.input_analysis import apply_netdisk_code
+
+        self._batch_probe_results = dict(res)
+        valid_n = 0
+        dead_n = 0
+        ad_n = 0
+        free_n = 0
+        healed_entries: list[tuple[dict, str]] = []
+
+        for entry in self._batch_probe_entries:
+            hit = entry["hit"]
+            pr = res.get(hit.key)
+            if pr is not None:
+                applied = pr.apply_to_hit(hit)
+                if applied.title == applied.url and entry.get("prose_title"):
+                    applied = _dc_replace(applied, title=entry["prose_title"])
+                entry["hit"] = applied
+                if getattr(pr, "suspected_ad", False):
+                    ad_n += 1
+                elif getattr(pr, "validity", "") == VALIDITY_EXPIRED:
+                    dead_n += 1
+                elif getattr(pr, "validity", "") == VALIDITY_VALID:
+                    valid_n += 1
+                rec_pwd = str(getattr(pr, "password", "") or "").strip()
+                if rec_pwd and rec_pwd != entry["access_code"]:
+                    healed_entries.append((entry, rec_pwd))
+                    entry["access_code"] = rec_pwd
+                if entry["platform"] in LOGIN_FREE_PLATFORMS and getattr(pr, "validity", "") != VALIDITY_EXPIRED and not getattr(pr, "suspected_ad", False):
+                    free_n += 1
+            else:
+                if hit.title == hit.url and entry.get("prose_title"):
+                    entry["hit"] = _dc_replace(hit, title=entry["prose_title"])
+                if entry["platform"] in LOGIN_FREE_PLATFORMS:
+                    free_n += 1
+
+        healed_n = 0
+        if healed_entries:
+            lines = self.link_edit.toPlainText().splitlines()
+            updated_lines: list[str] = []
+            for ln in lines:
+                new_ln = ln
+                for entry, pwd in healed_entries:
+                    raw_u = entry["raw_url"]
+                    target_u = entry["url"]
+                    if (raw_u and raw_u in new_ln) or (target_u and target_u in new_ln):
+                        if raw_u and raw_u in new_ln and raw_u.lower().startswith(("http://", "https://")):
+                            patched = apply_netdisk_code(raw_u, pwd)
+                            if patched != raw_u:
+                                new_ln = new_ln.replace(raw_u, patched, 1)
+                                entry["raw_url"] = patched
+                                healed_n += 1
+                                break
+                        if pwd not in new_ln:
+                            new_ln = f"{new_ln.rstrip()} 提取码: {pwd}"
+                            healed_n += 1
+                            break
+                updated_lines.append(new_ln)
+            if healed_n:
+                self._applying_batch_edit = True
+                try:
+                    self.link_edit.setPlainText("\n".join(updated_lines))
+                    self._preview_timer.stop()
+                finally:
+                    self._applying_batch_edit = False
+
+        summary = f"验活结果：有效 {valid_n} · 失效 {dead_n} · 引流疑似 {ad_n} · 免登直下 {free_n}"
+        if healed_n:
+            summary += f" · 已自动补填 {healed_n} 个提取码"
+        self.batch_summary_lbl.setText(summary)
+        self.prune_dead_btn.setVisible((dead_n + ad_n) > 0)
+        self.dedup_best_btn.setVisible(len(self._batch_probe_entries) >= 2)
+        self.batch_probe_bar.show()
+
+    def _rewrite_link_edit_excluding(self, drop_entries: list[dict]) -> int:
+        if not drop_entries:
+            return 0
+        raw_lines = self.link_edit.toPlainText().splitlines()
+        drop_tokens = []
+        for e in drop_entries:
+            toks = [t for t in (e.get("raw_url"), e.get("url")) if t]
+            drop_tokens.append((e.get("line_no", 0), toks))
+        drop_line_indices: set[int] = set()
+        for ln_no, toks in drop_tokens:
+            # Prefer exact line match first, then first line containing the link token
+            idx0 = ln_no - 1
+            if 0 <= idx0 < len(raw_lines) and idx0 not in drop_line_indices and any(t in raw_lines[idx0] for t in toks):
+                drop_line_indices.add(idx0)
+                continue
+            for idx, line in enumerate(raw_lines):
+                if idx not in drop_line_indices and any(t in line for t in toks):
+                    drop_line_indices.add(idx)
+                    break
+        if not drop_line_indices:
+            return 0
+        kept = [ln for idx, ln in enumerate(raw_lines) if idx not in drop_line_indices]
+        self._applying_batch_edit = True
+        try:
+            self.link_edit.setPlainText("\n".join(kept).strip())
+            self._preview_timer.stop()
+        finally:
+            self._applying_batch_edit = False
+        return len(drop_line_indices)
+
+    def prune_dead_and_ad_links(self) -> int:
+        from ...core.netdisk_search_models import VALIDITY_EXPIRED
+
+        drop: list[dict] = []
+        keep: list[dict] = []
+        for entry in self._batch_probe_entries:
+            pr = self._batch_probe_results.get(entry["hit"].key)
+            is_bad = bool(
+                pr is not None
+                and (getattr(pr, "validity", "") == VALIDITY_EXPIRED or getattr(pr, "suspected_ad", False))
+            )
+            if is_bad:
+                drop.append(entry)
+            else:
+                keep.append(entry)
+        removed = self._rewrite_link_edit_excluding(drop)
+        self._batch_probe_entries = keep
+        self._batch_probe_hits = [e["hit"] for e in keep]
+        self.prune_dead_btn.hide()
+        self.dedup_best_btn.setVisible(len(keep) >= 2)
+        self._host.toast_requested.emit(
+            f"已移除 {removed} 条失效或疑似引流链接" if removed else "未发现可移除的失效或引流链接"
+        )
+        self._update_line_count_badge()
+        return removed
+
+    def dedup_keep_best_mirror(self) -> int:
+        from ...core.netdisk_search_models import rank_netdisk_hits
+        from ...core.netdisk_source_health import group_netdisk_hits
+        from ...core.share_probe import detect_local_capability
+
+        entries = list(self._batch_probe_entries)
+        if len(entries) < 2:
+            return 0
+        cap = detect_local_capability(getattr(self._host, "s", None), query_baidu_quota=False)
+        hit_to_entries: dict[str, list[dict]] = {}
+        ordered_hits = []
+        for e in entries:
+            h = e["hit"]
+            k = h.key
+            if k not in hit_to_entries:
+                hit_to_entries[k] = [e]
+                ordered_hits.append(h)
+            else:
+                hit_to_entries[k].append(e)
+
+        ranked_hits = rank_netdisk_hits(ordered_hits, capability=cap)
+        groups = group_netdisk_hits(ranked_hits)
+        winning_entry_ids: set[int] = set()
+        for grp in groups:
+            if not grp.hits:
+                continue
+            best_hit = grp.hits[0]
+            cands_for_key = hit_to_entries.get(best_hit.key) or []
+            if cands_for_key:
+                winning_entry_ids.add(id(cands_for_key[0]))
+
+        drop = [e for e in entries if id(e) not in winning_entry_ids]
+        keep = [e for e in entries if id(e) in winning_entry_ids]
+        if not drop:
+            self._host.toast_requested.emit("当前链接分属不同资源，无可合并重复镜像")
+            return 0
+        removed = self._rewrite_link_edit_excluding(drop)
+        self._batch_probe_entries = keep
+        self._batch_probe_hits = [e["hit"] for e in keep]
+        self.dedup_best_btn.setVisible(len(keep) >= 2)
+        self._host.toast_requested.emit(f"已同资源去重：保留 {len(keep)} 条最优网盘链接，移除 {removed} 条")
+        self._update_line_count_badge()
+        return removed
+
     def _keep_only_login_free_links(self) -> None:
         """Keep only login-free netdisk lines (Lanzou/CtFile) with their access codes from multi-mirror text."""
         raw = self.link_edit.toPlainText().strip()
@@ -1863,6 +2266,7 @@ class CapturePage(QWidget):
             self.yt_sub_btn.hide()
             self._cancel_intent_probe()
             self._reset_probe_detail()
+            self._reset_batch_probe_ui()
             self.recog_frame.hide()
             self._refresh_right_dock()
             self._host.toast_requested.emit(f"已加入下载：{a} 个任务" + (f"（跳过 {d} 个重复）" if d else ""))
@@ -1988,16 +2392,21 @@ class CapturePage(QWidget):
         if not self._pick_share_url:
             return
         from PySide6.QtWidgets import QDialog
+        from ...core import router as _router
         from .share_picker_dialog import ShareFilePickerDialog
 
         cands = list((self._host.analyse_text(self.link_edit.toPlainText()).get("candidates")) or ())
         plat_entry = next((c.platform for c in cands if c.url == self._pick_share_url), "")
+        if not plat_entry or plat_entry not in ALL_NETDISK_SET:
+            route = _router.safe_classify(_router.unwrap_share_url(self._pick_share_url))
+            if route.platform.value in ALL_NETDISK_SET:
+                plat_entry = route.platform.value
         cookie_spec = self._host.s.cookie_spec(plat_entry) if plat_entry else None
         pwd = self.pwd_edit.text().strip() if not self.pwd_edit.isHidden() else ""
         dlg = ShareFilePickerDialog(
             self._pick_share_url,
             pwd,
-            proxy=self._host.s.proxy_for("sites"),
+            proxy=self._host.s.proxy_for(plat_entry or "sites"),
             cookie_spec=cookie_spec,
             parent=self,
         )

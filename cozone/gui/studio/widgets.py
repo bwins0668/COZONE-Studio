@@ -88,6 +88,10 @@ def _bind_theme_changed(widget: QWidget, method_name: str) -> None:
 
     studio_theme.theme_changed.connect(_on_theme)
     try:
+        widget._unbind_theme = _unbind
+    except (AttributeError, TypeError):
+        pass
+    try:
         widget.destroyed.connect(_unbind)
     except (AttributeError, RuntimeError, TypeError):
         pass
@@ -1627,21 +1631,24 @@ class FloatingActionDock(QFrame):
                 self._hiding_anim = False
 
                 def _animate_in() -> None:
-                    if not getattr(self, "_want_visible", True) or self.isHidden():
+                    try:
+                        if not getattr(self, "_want_visible", True) or self.isHidden():
+                            return
+                        end_r = self.geometry()
+                        if end_r.width() > 20 and end_r.height() > 10:
+                            start_r = QRect(end_r.x(), end_r.y() + 14, end_r.width(), end_r.height())
+                            animate_property(
+                                self,
+                                b"geometry",
+                                start_r,
+                                end_r,
+                                duration=180,
+                                curve=spring_curve(0.65),
+                            )
+                    except RuntimeError:
                         return
-                    end_r = self.geometry()
-                    if end_r.width() > 20 and end_r.height() > 10:
-                        start_r = QRect(end_r.x(), end_r.y() + 14, end_r.width(), end_r.height())
-                        animate_property(
-                            self,
-                            b"geometry",
-                            start_r,
-                            end_r,
-                            duration=180,
-                            curve=spring_curve(0.65),
-                        )
 
-                QTimer.singleShot(0, _animate_in)
+                QTimer.singleShot(0, self, _animate_in)
         else:
             if not was_hidden and motion_enabled(self.parentWidget()) and self.width() > 20 and self.height() > 10:
                 self._hiding_anim = True

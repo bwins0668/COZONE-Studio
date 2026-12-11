@@ -18,6 +18,7 @@ import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -30,11 +31,17 @@ from ..core.errors import (
 MAX_PAGE_BYTES = 2 * 1024 * 1024
 _PWD_NAMES = ("pwd", "pass", "passcode", "password", "code")
 _TEXT_PWD = re.compile(
-    r"(?<!解压)(?:提取码|访问码|提取密码|访问密码|提取|密码|口令|pwd|code)\s*(?:为|是)?\s*[：:=\s]\s*([A-Za-z0-9]{3,8})(?![A-Za-z0-9/])",
+    r"(?<!解压)(?<!压缩)(?<!压缩包)(?<!解压缩)"
+    r"(?<!unpack_)(?<!unpack-)(?<!unpack )"
+    r"(?<!unzip_)(?<!unzip-)(?<!unzip )"
+    r"(?<!archive_)(?<!archive-)(?<!archive )"
+    r"(?<![A-Za-z0-9_])"
+    r"(?:提取码|访问码|提取密码|访问密码|提取|密码|口令|pwd|code)"
+    r"\s*(?:为|是)?\s*[：:=\s]\s*([A-Za-z0-9]{3,8})(?![A-Za-z0-9/])",
     re.I,
 )
 _TEXT_UNPACK_PWD = re.compile(
-    r"(?:解压密码|解压口令|解压码|解压缩密码|压缩密码|unpack[_\s-]?pwd|unzip[_\s-]?pwd|archive[_\s-]?pwd)"
+    r"(?:解压密码|解压口令|解压码|解压缩密码|压缩包密码|压缩密码|unpack[_\s-]?pwd|unzip[_\s-]?pwd|archive[_\s-]?pwd)"
     r"(?:(?:[&/·\s]*(?:官网|网址|网站))\s*(?:为|是)?\s*[：:=\s]?\s*([A-Za-z0-9._-]{3,32})"
     r"|\s*(?:为|是)?\s*[：:=\s]\s*([^\s<>\"'，。；！？、】）\]]{2,32}))",
     re.I,
@@ -45,13 +52,15 @@ _HASH_SHORT_PWD_RE = re.compile(r"#(?:pwd=)?([A-Za-z0-9]{4})$")
 @dataclass(frozen=True)
 class NetdiskFile:
     """One entry of a share listing.  ``token`` is resolver-specific (a file's own share page,
-    a share_fid_token, a drive_id ...); ``size`` 0 = unknown."""
+    a share_fid_token, a drive_id ...); ``size`` 0 = unknown; ``rel_dir`` is the relative
+    subfolder path inside a shared directory tree ('' for root-level files)."""
     fid: str
     name: str
     size: int = 0
     is_dir: bool = False
     token: str = ""
     modified: str = ""
+    rel_dir: str = ""
 
 
 @dataclass(frozen=True)
@@ -152,6 +161,75 @@ def token_login_opted_out(spec, platform: str) -> bool:
     return False
 
 
+def safe_rel_dir_parts(rel_dir: str) -> tuple[str, ...]:
+    """Sanitize a relative subfolder path into safe path segments (blocking traversal & drive refs)."""
+    from .base import safe_name
+
+    raw = str(rel_dir or "").replace("\\", "/").strip()
+    if not raw:
+        return ()
+    parts: list[str] = []
+    for seg in raw.split("/"):
+        s = seg.strip()
+        if not s or s in (".", ".."):
+            continue
+        if ":" in s and len(s) >= 2 and s[1] == ":":
+            s = s.split(":", 1)[1].strip()
+        if not s or s in (".", ".."):
+            continue
+        cleaned = safe_name(s).strip(" .")
+        if not cleaned or cleaned in (".", ".."):
+            continue
+        parts.append(cleaned)
+    return tuple(parts)
+
+
+def netdisk_target_path(
+    folder: Path,
+    file: NetdiskFile,
+    link_name: str = "",
+    *,
+    fallback: str = "网盘文件",
+    create_parent: bool = False,
+) -> Path:
+    """Resolve ``folder / safe_rel_dir / safe_name(...)`` with path-traversal containment."""
+    from .base import safe_name
+
+    base = Path(folder)
+    raw_name = str(link_name or getattr(file, "name", "") or "").strip() or fallback
+    fname = safe_name(raw_name) or safe_name(fallback)
+    rel_parts = safe_rel_dir_parts(getattr(file, "rel_dir", "") or "")
+    target = base.joinpath(*rel_parts, fname) if rel_parts else (base / fname)
+    try:
+        base_res = base.resolve()
+        if not target.resolve().is_relative_to(base_res):
+            target = base / fname
+    except OSError:
+        target = base / fname
+    if create_parent and target.parent != base:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def drain_downloader(downloader) -> None:
+    """Wait for any in-flight MediaDownloader pool threads before temp cleanup or token persist."""
+    if downloader is None:
+        return
+    pool = getattr(downloader, "pool", None)
+    if pool is not None:
+        try:
+            pool.shutdown(wait=True, cancel_futures=True)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    wait_fn = getattr(downloader, "wait", None)
+    if callable(wait_fn):
+        try:
+            wait_fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def link_refresher(resolver: "NetdiskResolver", share: "NetdiskSession", file: "NetdiskFile",
                    *, cleanups: Optional[list[str]] = None) -> Callable:
     """P7 自动换链：一个文件的刷新钩子，被拒的过期直链重新解析一次新地址（每文件一次由 MediaDownloader 保证）。
@@ -159,17 +237,18 @@ def link_refresher(resolver: "NetdiskResolver", share: "NetdiskSession", file: "
     闭包绑定本文件的 resolver/share/file，避免循环变量的迟绑定；新旧总长一致才续传由下载引擎裁决。
     若刷新出的链接附带临时转存清理令牌且传入了 ``cleanups`` 列表，则记录下来供调用方在 finally 中清理；
     若刷新出的链接附带非空 ``headers``（如刷新的 Cookie/__pugs/Referer），返回 ``(url, headers)`` 二元组，
-    否则返回纯 ``url`` 字符串以保持对无 headers 替身的兼容。
+    否则返回纯 ``url``（或多节点 ``mirrors`` 列表）以保持对无 headers 替身的兼容。
     """
     def hook():
         fresh = resolver.download_link(share, file)
         cleanup = str(getattr(fresh, "cleanup", "") or "")
         if cleanup and cleanups is not None:
             cleanups.append(cleanup)
+        urls = list(fresh.mirrors) if getattr(fresh, "mirrors", ()) else fresh.url
         headers = getattr(fresh, "headers", None)
         if isinstance(headers, dict) and headers:
-            return fresh.url, dict(headers)
-        return fresh.url
+            return urls, dict(headers)
+        return urls
     return hook
 
 
@@ -200,6 +279,9 @@ class NetdiskResolver(ABC):
         """Delete a temporary copy after its download; default nothing.  A resolver that must
         clean immediately (the link stays valid afterwards) does so inside download_link and
         returns cleanup=''.  Cleanup failure never masks the download result."""
+
+    def close(self) -> None:
+        """Release any private HTTP sessions held by this resolver (default no-op)."""
 
 
 @dataclass(frozen=True)
@@ -320,27 +402,35 @@ class NetdiskHttp:
 
 
 def collect_netdisk_files(resolver, session: NetdiskSession, em, *, max_depth: int = 12, max_files: int = 2000) -> list[NetdiskFile]:
-    """Depth-first traverse folders from ``session.root_id`` (capped safely against cycles)."""
+    """Depth-first traverse folders from ``session.root_id`` (capped safely against cycles, preserving ``rel_dir``)."""
     root_dir = str(getattr(session, "root_id", "") or "")
     root = resolver.list(session, root_dir)
     out: list[NetdiskFile] = []
-    stack = [(f, 0) for f in reversed(root)]
+    stack: list[tuple[NetdiskFile, int, str]] = [(f, 0, "") for f in reversed(root)]
     seen_dirs: set[str] = set()
     if root_dir:
         seen_dirs.add(root_dir)
     while stack:
         em.control.check()
-        file, depth = stack.pop()
+        file, depth, cur_rel = stack.pop()
         if not file.is_dir:
+            existing_rel = str(getattr(file, "rel_dir", "") or "").strip().strip("/\\")
+            if cur_rel and not existing_rel:
+                file = replace(file, rel_dir=cur_rel)
+            elif cur_rel and existing_rel and not existing_rel.startswith(cur_rel + "/"):
+                file = replace(file, rel_dir=f"{cur_rel}/{existing_rel}")
             out.append(file)
             if len(out) >= max_files:
                 break
             continue
-        if depth >= max_depth or not file.fid or file.fid in seen_dirs:
+        dir_key = str(getattr(file, "fid", "") or "").strip()
+        if depth >= max_depth or not dir_key or dir_key in seen_dirs:
             continue
-        seen_dirs.add(file.fid)
+        seen_dirs.add(dir_key)
+        sub_name = str(getattr(file, "name", "") or "").strip().strip("/\\")
+        next_rel = f"{cur_rel}/{sub_name}" if (cur_rel and sub_name) else (sub_name or cur_rel)
         children = resolver.list(session, file.fid)
-        stack.extend((c, depth + 1) for c in reversed(children))
+        stack.extend((c, depth + 1, next_rel) for c in reversed(children))
     return out
 
 
@@ -389,26 +479,47 @@ class GenericNetdiskEngine:
         want_chunks = min(self.chunks_cap, max(1, int(getattr(spec.options, "chunks", 1) or 1)))
         downloader = make_netdisk_downloader(spec, em, session=http.session, chunks=want_chunks)
         targets = []
-        for file in files:
-            em.control.check()
-            link = resolver.download_link(share, file)
-            target = folder / safe_name(link.name or file.name or f"{self.key}_file")
-            targets.append((target, file))
-            downloader.add(
-                link.url,
-                target,
-                headers=link.headers,
-                size=link.size or None,
-                refresh=link_refresher(resolver, share, file),
-            )
-        downloader.wait()
+        cleanups: list[str] = []
+        try:
+            for file in files:
+                em.control.check()
+                link = resolver.download_link(share, file)
+                if link.cleanup:
+                    cleanups.append(link.cleanup)
+                target = netdisk_target_path(
+                    folder,
+                    file,
+                    link.name,
+                    fallback=f"{self.key}_file",
+                    create_parent=not is_dry_run(spec),
+                )
+                targets.append((target, file))
+                downloader.add(
+                    list(link.mirrors) or link.url,
+                    target,
+                    headers=link.headers,
+                    size=link.size or None,
+                    refresh=link_refresher(resolver, share, file, cleanups=cleanups),
+                )
+            downloader.wait()
+        finally:
+            drain_downloader(downloader)
+            if not is_dry_run(spec):
+                for tok in cleanups:
+                    resolver.cleanup(tok)
+            close_fn = getattr(resolver, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:  # noqa: BLE001
+                    pass
         if em.fail:
             raise IncompleteError("部分文件未保存成功")
         if spec.options.captions and not is_dry_run(spec):
             for target, file in targets:
-                if target.is_file() and not caption_exists(folder / f"{target.stem}.txt"):
+                if target.is_file() and not caption_exists(target.parent / f"{target.stem}.txt"):
                     write_caption(
-                        folder,
+                        target.parent,
                         target.stem,
                         platform=self.key,
                         author=share.title or self.label or self.key,

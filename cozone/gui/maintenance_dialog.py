@@ -29,7 +29,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Iterable, Optional
 
-from PySide6.QtCore import QRectF, QTimer, QUrl, Qt
+from PySide6.QtCore import QObject, QRectF, QTimer, QUrl, Qt, SIGNAL
 from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QPainter, QPalette
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
                                QMessageBox, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QTabWidget,
@@ -370,7 +370,7 @@ class MaintenanceDialog(QDialog):
                     self._clean_worker = None
                 release(_w)
 
-        w.done.connect(finished)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, finished, Qt.QueuedConnection)
         w.start()
         return w
 

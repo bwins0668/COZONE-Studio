@@ -64,6 +64,7 @@ import json
 import os
 import platform as _platform
 import re
+import sqlite3
 import sys
 import tempfile
 import time
@@ -96,8 +97,16 @@ BT_FILES_TOKEN = "<种子文件>"
 BT_NAMES_MAX = 300                    # names replaced literally (longest first); plain file names: any number
 # v0.17: files that never go into the bundle, whatever folder they are in (never_bundled)
 NEVER_NAMES = ("notices.json", "password_vault.json", "cnhifi_account.bin", "zlib_account.bin", "javdb_credentials.bin",
-               "db_bookmarks.json", "cinema_state.db")
-NEVER_SUFFIXES = (".bak", ".bad")
+               "db_bookmarks.json", "cinema_state.db", "browser_bridge.json")
+NEVER_SUFFIXES = (".bak", ".bad", ".dpapi", ".meta.json")
+SUBSYSTEM_DBS: tuple[tuple[str, str], ...] = (
+    ("library", "library.db"),
+    ("cinema", "cinema_state.db"),
+    ("music", "music_library.db"),
+    ("comic", "comic_state.db"),
+    ("resource", "resource_results.sqlite3"),
+    ("bulk_queue", "bulk_queue.sqlite3"),
+)
 _NEVER_BAD_RE = re.compile(r"\.bad-\d{8}-\d{6}(-\d+)?$")      # durable.set_aside's second name
 # 「登录账号：小号」 (xiaohongshu / douyin engines, login checks): the name goes whatever it is.  The engines put it
 # at the end of a line, so the rest of the line goes (a name may hold spaces or commas); a quote or backslash stops
@@ -784,6 +793,231 @@ def scrub_text(text: str, settings_dict: Optional[dict] = None, nicknames: Optio
         return _LOG_SHARE_PARAM_RE.sub(r"\1=<已隐去>", str(text or ""))
 
 
+def _is_quarantine_name(name: str, db_filename: str) -> bool:
+    low = name.lower()
+    db_low = db_filename.lower()
+    stem_low = Path(db_filename).stem.lower()
+    if not (low.startswith(db_low) or low.startswith(f"{stem_low}-damaged-")):
+        return False
+    if low == db_low or low in (f"{db_low}-wal", f"{db_low}-shm", f"{db_low}-journal"):
+        return False
+    return (
+        ".corrupt" in low
+        or "-damaged-" in low
+        or low.endswith(".bad")
+        or bool(_NEVER_BAD_RE.search(low))
+    )
+
+
+def _quick_check_sqlite_readonly(db_path: Path) -> str:
+    conn: sqlite3.Connection | None = None
+    try:
+        try:
+            uri = f"file:{db_path.as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        except sqlite3.Error:
+            conn = sqlite3.connect(str(db_path), timeout=2.0)
+            try:
+                conn.execute("PRAGMA query_only=ON")
+            except sqlite3.Error:
+                pass
+        try:
+            conn.execute("PRAGMA busy_timeout=2000")
+        except sqlite3.Error:
+            pass
+        row = conn.execute("PRAGMA quick_check(1)").fetchone()
+        res = str(row[0]).strip() if row is not None and row[0] is not None else "ok"
+        return "ok" if res.lower() == "ok" else res[:160]
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            return "busy"
+        return f"error: {type(exc).__name__}"
+    except sqlite3.DatabaseError as exc:
+        return f"error: {type(exc).__name__}"
+    except OSError as exc:
+        return f"error: {type(exc).__name__}"
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _file_intact_binary(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _file_intact_json(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+        return isinstance(parsed, dict)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def collect_subsystem_health(root: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
+    """Offline health matrix for all 6 SQLite subsystems, settings recovery, BT breakers & credential presence.
+
+    Never touches the network, never leaks secrets, and always closes SQLite handles cleanly.
+    """
+    ts = time.time() if now is None else float(now)
+    base = Path(root) if root is not None else _settings.app_dir()
+    try:
+        dir_names = sorted(p.name for p in base.iterdir() if p.is_file()) if base.is_dir() else []
+    except OSError:
+        dir_names = []
+
+    databases: dict[str, dict[str, Any]] = {}
+    for subsystem, filename in SUBSYSTEM_DBS:
+        db_path = base / filename
+        wal_path = Path(f"{db_path}-wal")
+        exists = db_path.is_file()
+        try:
+            db_bytes = int(db_path.stat().st_size) if exists else 0
+        except OSError:
+            db_bytes = 0
+        try:
+            wal_bytes = int(wal_path.stat().st_size) if wal_path.is_file() else 0
+        except OSError:
+            wal_bytes = 0
+        quarantined = [name for name in dir_names if _is_quarantine_name(name, filename)]
+        qc = _quick_check_sqlite_readonly(db_path) if exists else "missing"
+        databases[filename] = {
+            "name": filename,
+            "subsystem": subsystem,
+            "exists": exists,
+            "ok": (not exists) or (qc == "ok"),
+            "quick_check": qc,
+            "db_bytes": db_bytes,
+            "wal_bytes": wal_bytes,
+            "quarantined_files": quarantined,
+        }
+
+    settings_recovered = any(
+        n.lower() == "settings.json.bad" or n.lower().startswith("settings.json.bad-")
+        for n in dir_names
+    )
+
+    bt_health = _load_json(base / "bt_source_health.json", {})
+    bt_breaker_open_count = 0
+    if isinstance(bt_health, dict):
+        for entry in bt_health.values():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                if float(entry.get("cool_until", 0.0) or 0.0) > ts:
+                    bt_breaker_open_count += 1
+            except (TypeError, ValueError):
+                continue
+
+    proxy_dpapi = (
+        base / "proxy" / "subscriptions.dpapi"
+        if root is not None and (base / "proxy" / "subscriptions.dpapi").exists()
+        else _settings.cache_dir() / "proxy" / "subscriptions.dpapi"
+    )
+    javdb_intact = _file_intact_binary(base / "javdb_credentials.bin") or _file_intact_binary(
+        base / "db-module" / "javdb_credentials.bin"
+    )
+    credential_files_status: dict[str, bool] = {
+        "javdb_credentials": javdb_intact,
+        "cnhifi_account": _file_intact_binary(base / "cnhifi_account.bin"),
+        "zlib_account": _file_intact_binary(base / "zlib_account.bin"),
+        "password_vault": _file_intact_json(base / "password_vault.json"),
+        "browser_bridge": _file_intact_json(base / "browser_bridge.json"),
+        "proxy_subscriptions": _file_intact_binary(proxy_dpapi),
+    }
+
+    return {
+        "generated": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)),
+        "databases": databases,
+        "total_db_bytes": sum(d["db_bytes"] for d in databases.values()),
+        "total_wal_bytes": sum(d["wal_bytes"] for d in databases.values()),
+        "existing_count": sum(1 for d in databases.values() if d["exists"]),
+        "healthy_count": sum(1 for d in databases.values() if d["exists"] and d["quick_check"] == "ok"),
+        "unhealthy_count": sum(
+            1 for d in databases.values() if d["exists"] and d["quick_check"] not in ("ok", "busy")
+        ),
+        "quarantined_count": sum(len(d["quarantined_files"]) for d in databases.values()),
+        "settings_recovered": settings_recovered,
+        "bt_breaker_open_count": bt_breaker_open_count,
+        "credential_files_status": credential_files_status,
+    }
+
+
+def checkpoint_subsystem_databases(root: Path | None = None) -> dict[str, Any]:
+    """Run bounded SQLite WAL TRUNCATE/PASSIVE checkpoints across all existing subsystem DBs."""
+    base = Path(root) if root is not None else _settings.app_dir()
+    results: dict[str, dict[str, Any]] = {}
+    checked = 0
+    checkpointed = 0
+    reclaimed_wal_bytes = 0
+
+    for subsystem, filename in SUBSYSTEM_DBS:
+        db_path = base / filename
+        if not db_path.is_file():
+            continue
+        checked += 1
+        wal_path = Path(f"{db_path}-wal")
+        try:
+            before_wal = int(wal_path.stat().st_size) if wal_path.is_file() else 0
+        except OSError:
+            before_wal = 0
+        conn: sqlite3.Connection | None = None
+        ok = False
+        mode_used = "TRUNCATE"
+        err_text = ""
+        busy_flag = 0
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            conn.execute("PRAGMA busy_timeout=5000")
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            busy_flag = int(row[0]) if row is not None else 0
+            if busy_flag != 0:
+                mode_used = "PASSIVE"
+                row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                busy_flag = int(row[0]) if row is not None else 0
+            ok = True
+            checkpointed += 1
+        except sqlite3.Error as exc:
+            err_text = f"{type(exc).__name__}: {exc}"[:120]
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+        try:
+            after_wal = int(wal_path.stat().st_size) if wal_path.is_file() else 0
+        except OSError:
+            after_wal = 0
+        reclaimed = max(0, before_wal - after_wal)
+        reclaimed_wal_bytes += reclaimed
+        results[filename] = {
+            "subsystem": subsystem,
+            "ok": ok,
+            "mode": mode_used,
+            "busy": bool(busy_flag),
+            "before_wal_bytes": before_wal,
+            "after_wal_bytes": after_wal,
+            "reclaimed_wal_bytes": reclaimed,
+            "error": err_text,
+        }
+
+    return {
+        "checked": checked,
+        "checkpointed": checkpointed,
+        "reclaimed_wal_bytes": reclaimed_wal_bytes,
+        "databases": results,
+    }
+
+
 def _guard_summary(root: Path) -> Optional[dict]:
     d = _load_json(root / "login_guard.json", None)
     if not isinstance(d, dict):
@@ -893,6 +1127,7 @@ def build_bundle(dest_dir: Optional[os.PathLike | str] = None, lib=None, sched_s
             put_json("tasks_summary.json", tasks_summary(tasks if isinstance(tasks, list) else []))
             put_json("subscriptions_summary.json", subscriptions_summary(subs if isinstance(subs, list) else []))
             put_json("library_stats.json", library_stats(lib))
+            put_json("subsystem_health.json", collect_subsystem_health(root, now=now))
             guard = _guard_summary(root)
             if guard is not None:
                 put_json("login_guard.json", guard)
@@ -959,6 +1194,7 @@ def build_bundle(dest_dir: Optional[os.PathLike | str] = None, lib=None, sched_s
 
 
 __all__ = ["build_bundle", "redact_settings", "redact_proxy", "redact_path", "truncate_url", "collect_info",
+           "collect_subsystem_health", "checkpoint_subsystem_databases", "SUBSYSTEM_DBS",
            "proxy_credentials", "username_pattern", "nickname_patterns", "make_scrubber", "scrub_text",
            "tasks_summary", "subscriptions_summary", "library_stats", "env_dump", "diagnostics_dir",
            "LOG_CAP", "LOG_DAYS", "PROGRAM_LOG_CAP", "RECENT_TASKS", "CAPTURE_CAP", "NICK_TOKEN", "never_bundled",

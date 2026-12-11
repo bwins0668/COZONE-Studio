@@ -30,7 +30,7 @@ _MAX_SECRETS = 32
 
 _log = logging.getLogger(LOGGER_NAME)
 _lock = threading.Lock()
-_secrets: set[str] = set()
+_secrets: dict[str, None] = {}
 
 _RE_KV = re.compile(
     r"(?i)([\"']?\b[\w-]*(?:password|passwd|pwd|token|username|account|authorization|e-?mail|secret|device_uuid)"
@@ -131,13 +131,17 @@ def describe_shape(value: Any, depth: int = 4) -> Any:
 
 
 def register_secret(text: Any) -> None:
-    """Mask ``text`` in every later line (RAM only)."""
+    """Mask ``text`` in every later line (RAM only; FIFO eviction at capacity)."""
     try:
         clean = str(text or "").strip()
         if len(clean) >= 4:
             with _lock:
-                if len(_secrets) < _MAX_SECRETS:
-                    _secrets.add(clean)
+                if clean in _secrets:
+                    _secrets.pop(clean, None)
+                elif len(_secrets) >= _MAX_SECRETS:
+                    oldest = next(iter(_secrets))
+                    _secrets.pop(oldest, None)
+                _secrets[clean] = None
     except Exception:  # noqa: BLE001
         pass
 

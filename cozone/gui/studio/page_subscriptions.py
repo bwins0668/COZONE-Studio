@@ -28,10 +28,10 @@ from ...core.netdisk_search_models import NetdiskHit
 from ...core.netdisk_search_store import NetdiskSourceStore
 from ...core.settings import QUALITY_HEIGHTS, quality_label
 from ...core.subscriptions import export_text, interval_text, parse_import, subscribe_problem
-from ..qthreads import FnWorker, release
+from ..qthreads import FnWorker, disconnect_all, release
 from .motion import FadeSlideStack
 from .theme import studio_theme
-from .widgets import EmptyState, KpiMetricCard, PillSegment, PlatformAvatar, StatusBadge, StudioCard, StudioPageHeader, studio_confirm
+from .widgets import EmptyState, KpiMetricCard, PillSegment, PlatformAvatar, StatusBadge, StudioCard, StudioPageHeader, _bind_theme_changed, studio_confirm
 
 
 class SubscriptionsPage(QWidget):
@@ -43,6 +43,7 @@ class SubscriptionsPage(QWidget):
     def __init__(self, host_obj, parent: QWidget | None = None):
         super().__init__(parent)
         self._host = host_obj
+        self._shut = False
         self._filter = "all"
         self._kw_store = KeywordWatchStore(_settings.app_dir())
         self._kw_workers: list[FnWorker] = []
@@ -69,6 +70,7 @@ class SubscriptionsPage(QWidget):
         )
         more_btn = QPushButton("更多", self)
         more_btn.setIcon(studio_theme.icon("more", "muted", 14))
+        self._more_btn = more_btn
         more_btn.setProperty("pill", True)
         more_btn.setCursor(Qt.PointingHandCursor)
         more_menu = QMenu(more_btn)
@@ -117,7 +119,7 @@ class SubscriptionsPage(QWidget):
         add_row.setSpacing(8)
         self.add_edit = QLineEdit(creators_page)
         self.add_edit.setAccessibleName("订阅链接")
-        self.add_edit.addAction(studio_theme.icon("paste", "muted", 14), QLineEdit.LeadingPosition)
+        self._add_action = self.add_edit.addAction(studio_theme.icon("paste", "muted", 14), QLineEdit.LeadingPosition)
         self.add_edit.returnPressed.connect(self._add_subscription)
         add_btn = QPushButton("加入订阅", creators_page)
         add_btn.setProperty("tier", "primary")
@@ -188,7 +190,7 @@ class SubscriptionsPage(QWidget):
         kw_bar.setSpacing(8)
         self.kw_add_edit = QLineEdit(kw_page)
         self.kw_add_edit.setAccessibleName("网盘追更关键词")
-        self.kw_add_edit.addAction(studio_theme.icon("search", "muted", 14), QLineEdit.LeadingPosition)
+        self._kw_search_action = self.kw_add_edit.addAction(studio_theme.icon("search", "muted", 14), QLineEdit.LeadingPosition)
         self.kw_add_edit.returnPressed.connect(self._add_keyword_watch)
         self.kw_fmt_combo = QComboBox(kw_page)
         self.kw_fmt_combo.setToolTip("按文件类型筛选")
@@ -251,7 +253,48 @@ class SubscriptionsPage(QWidget):
 
         self._host.subscriptions_changed.connect(self.refresh)
         self._host.library_changed.connect(self.refresh)
+        _bind_theme_changed(self, "_on_theme_changed")
         self.refresh()
+
+    def _on_theme_changed(self) -> None:
+        if self._shut:
+            return
+        try:
+            if hasattr(self, "_more_btn"):
+                self._more_btn.setIcon(studio_theme.icon("more", "muted", 14))
+            if getattr(self, "_add_action", None) is not None:
+                self._add_action.setIcon(studio_theme.icon("paste", "muted", 14))
+            if getattr(self, "_kw_search_action", None) is not None:
+                self._kw_search_action.setIcon(studio_theme.icon("search", "muted", 14))
+            self._last_creator_sig = None
+            self.refresh()
+            if self.mode_stack.currentIndex() == 1:
+                self.refresh_keywords()
+        except RuntimeError:
+            return
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        unbind_fn = getattr(self, "_unbind_theme", None)
+        if callable(unbind_fn):
+            unbind_fn()
+        workers = list(self._kw_workers)
+        self._kw_workers.clear()
+        for wk in workers:
+            try:
+                wk.cancel()
+            except Exception:
+                pass
+            try:
+                disconnect_all(wk.done)
+            except Exception:
+                pass
+            try:
+                release(wk)
+            except Exception:
+                pass
 
     def _on_mode_changed(self, key: str) -> None:
         self.mode_stack.setCurrentIndex(1 if key == "keywords" else 0)
@@ -365,6 +408,8 @@ class SubscriptionsPage(QWidget):
             self._kpi_strip.setVisible(bool(subs or watches))
 
     def refresh_keywords(self) -> None:
+        if self._shut:
+            return
         self._kw_checks.clear()
         while self._kw_lay.count():
             it = self._kw_lay.takeAt(0)
@@ -476,25 +521,30 @@ class SubscriptionsPage(QWidget):
         if worker in self._kw_workers:
             self._kw_workers.remove(worker)
         release(worker)
-        if err or not res:
-            self._host.toast_requested.emit(f"关键词追更检查失败：{err}")
+        if self._shut:
             return
-        updated, added_n = res
-        self._kw_store.upsert(updated)
-        self.refresh_keywords()
-        if added_n > 0:
-            if getattr(updated, "auto_download", False) and updated.new_hits:
-                try:
-                    best = NetdiskHit.from_dict(updated.new_hits[0])
-                    admitted, _dup, _e = self._host.admit_text(best.admit_line())
-                    if admitted:
-                        self._host.toast_requested.emit(f"「{updated.keyword}」新增 {added_n} 条资源，已自动安排下载")
-                        return
-                except Exception:
-                    pass
-            self._host.toast_requested.emit(f"「{updated.keyword}」新增 {added_n} 条资源")
-        else:
-            self._host.toast_requested.emit(f"追更「{updated.keyword}」暂无新增资源")
+        try:
+            if err or not res:
+                self._host.toast_requested.emit(f"关键词追更检查失败：{err}")
+                return
+            updated, added_n = res
+            self._kw_store.upsert(updated)
+            self.refresh_keywords()
+            if added_n > 0:
+                if getattr(updated, "auto_download", False) and updated.new_hits:
+                    try:
+                        best = NetdiskHit.from_dict(updated.new_hits[0])
+                        admitted, _dup, _e = self._host.admit_text(best.admit_line())
+                        if admitted:
+                            self._host.toast_requested.emit(f"「{updated.keyword}」新增 {added_n} 条资源，已自动安排下载")
+                            return
+                    except Exception:
+                        pass
+                self._host.toast_requested.emit(f"「{updated.keyword}」新增 {added_n} 条资源")
+            else:
+                self._host.toast_requested.emit(f"追更「{updated.keyword}」暂无新增资源")
+        except RuntimeError:
+            return
 
     def _inspect_keyword_hits(self, watch: KeywordWatch) -> None:
         panel = QWidget()
@@ -651,6 +701,8 @@ class SubscriptionsPage(QWidget):
             self._reflow_grid_cards(cols)
 
     def refresh(self) -> None:
+        if self._shut:
+            return
         new_counts = {}
         if self._host.library is not None:
             try:

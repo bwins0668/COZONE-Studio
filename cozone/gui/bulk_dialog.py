@@ -19,7 +19,7 @@ import uuid
 from itertools import islice
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QSettings, Qt, QTimer, SIGNAL, Signal
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QHBoxLayout,
                                QHeaderView, QLabel, QMenu, QMessageBox, QProgressBar, QPushButton, QTableWidget,
@@ -471,7 +471,13 @@ class BulkDialog(QDialog):
 
         worker = FnWorker(query)
         self._query_worker = worker
-        worker.done.connect(lambda result, error, worker=worker: self._query_done(worker, result, error))
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda result, error, worker=worker: self._query_done(worker, result, error),
+            Qt.QueuedConnection,
+        )
         worker.start()
 
     def _query_done(self, worker, result, error):
@@ -900,8 +906,20 @@ class BulkDialog(QDialog):
         self._import_worker = worker
         store._receipt_import_worker = worker
         worker.finished.connect(lambda: self._release_import_slot(worker))
-        worker.progress.connect(lambda batch, worker=worker: self._import_progress(worker, batch))
-        worker.done.connect(lambda result, error, worker=worker: self._import_done(worker, result, error))
+        QObject.connect(
+            worker,
+            SIGNAL("progress(PyObject)"),
+            self,
+            lambda batch, worker=worker: self._import_progress(worker, batch),
+            Qt.QueuedConnection,
+        )
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda result, error, worker=worker: self._import_done(worker, result, error),
+            Qt.QueuedConnection,
+        )
         self.import_btn.setEnabled(False)
         self.resume_import_btn.setEnabled(False)
         self.cancel_import_btn.setEnabled(True)

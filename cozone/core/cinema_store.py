@@ -672,8 +672,10 @@ class CinemaStore:
         }
 
     def record_search(self, keyword: str) -> None:
+        from .search_history_store import should_record_query
+
         kw = str(keyword or "").strip()[:48]
-        if len(kw) < 2:
+        if len(kw) < 2 or not should_record_query(kw):
             return
 
         def _op(conn: sqlite3.Connection) -> None:
@@ -705,6 +707,17 @@ class CinemaStore:
             )
         )
         return [str(r["keyword"]) for r in rows]
+
+    def delete_recent_search(self, keyword: str) -> None:
+        kw = str(keyword or "").strip()[:48]
+        if not kw:
+            return
+
+        def _op(conn: sqlite3.Connection) -> None:
+            with conn:
+                _exec(conn, "DELETE FROM search_history WHERE keyword = ?", (kw,))
+
+        self._run_locked(_op)
 
     def clear_search_history(self) -> None:
         def _op(conn: sqlite3.Connection) -> None:

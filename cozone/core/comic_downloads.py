@@ -43,11 +43,13 @@ def folder(root: str, chapter_id: str) -> Path:
     return Path(root) / "sites" / SITE / "comic" / chapter_id
 
 
-def state(store: ComicStore, chapter_id: str) -> State:
-    d = store.download(chapter_id)
+def state_for(d: Download | None, chapter_id: str) -> State:
     if d is None:
         return State("none")
-    path = folder(d.root, chapter_id)
+    try:
+        path = folder(d.root, chapter_id)
+    except ValueError:
+        return State("none")
     try:
         numbers = {int(n.split(".")[0]) for n in page_names(path) if n.split(".")[0].isdecimal()} if path.is_dir() else set()
     except ComicError:
@@ -55,6 +57,10 @@ def state(store: ComicStore, chapter_id: str) -> State:
     found = len(numbers & set(range(1, d.pages + 1)))
     kind = "ready" if found == d.pages and d.pages else "partial" if found else "missing"
     return State(kind, found, d.pages, str(path))
+
+
+def state(store: ComicStore, chapter_id: str) -> State:
+    return state_for(store.download(chapter_id), chapter_id)
 
 
 def spec_for(chapter: Chapter, settings):

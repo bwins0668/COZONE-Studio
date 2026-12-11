@@ -19,6 +19,9 @@ import threading
 import time
 from urllib.parse import urlencode
 
+import requests
+
+from .live_catalog import PublicHTTPURLError, validate_public_http_url
 from .media_transport import fetch_metadata
 from .music_artwork import _fetch_json_pinned
 from .music_library_store import LrcLine, parse_lrc_text
@@ -43,7 +46,7 @@ _METING_ENDPOINTS = (
 )
 
 _CACHE_LOCK = threading.Lock()
-_CACHE: OrderedDict[tuple[str, str, str, str], tuple[float, tuple[LrcLine, ...]]] = OrderedDict()
+_CACHE: OrderedDict[tuple[str, str, str, str, str], tuple[float, tuple[LrcLine, ...]]] = OrderedDict()
 
 
 def clear_lyrics_cache() -> None:
@@ -52,7 +55,7 @@ def clear_lyrics_cache() -> None:
         _CACHE.clear()
 
 
-def _cache_get(key: tuple[str, str, str, str]) -> list[LrcLine] | None:
+def _cache_get(key: tuple[str, str, str, str, str]) -> list[LrcLine] | None:
     now = time.monotonic()
     with _CACHE_LOCK:
         entry = _CACHE.get(key)
@@ -66,7 +69,7 @@ def _cache_get(key: tuple[str, str, str, str]) -> list[LrcLine] | None:
         return list(lines)
 
 
-def _cache_put(key: tuple[str, str, str, str], lines: list[LrcLine]) -> None:
+def _cache_put(key: tuple[str, str, str, str, str], lines: list[LrcLine]) -> None:
     ttl = _HIT_TTL_S if lines else _MISS_TTL_S
     with _CACHE_LOCK:
         _CACHE[key] = (time.monotonic() + ttl, tuple(lines))
@@ -79,17 +82,62 @@ def _remaining(deadline: float) -> float:
     return deadline - time.monotonic()
 
 
+def _make_proxy_session(proxy: str) -> requests.Session:
+    sess = requests.Session()
+    sess.trust_env = False
+    sess.proxies = {"http": proxy, "https": proxy}
+    return sess
+
+
 def _fetch_lrc_plain_safe(
     url: str,
     *,
     referer: str,
     deadline: float,
     cap_s: float = 2.0,
+    proxy: str | None = None,
 ) -> str:
     rem = _remaining(deadline)
     if rem <= 0.12:
         return ""
     budget = min(rem, cap_s)
+    clean_proxy = str(proxy or "").strip() or None
+    if clean_proxy:
+        try:
+            validated = validate_public_http_url(url, resolve_dns=False)
+        except PublicHTTPURLError:
+            return ""
+        headers = {"User-Agent": _UA}
+        if referer:
+            headers["Referer"] = referer
+        sess = _make_proxy_session(clean_proxy)
+        try:
+            with sess.get(
+                validated,
+                headers=headers,
+                stream=True,
+                timeout=(min(budget, 3.0), budget),
+                allow_redirects=False,
+            ) as resp:
+                if resp.status_code != 200:
+                    return ""
+                buf = bytearray()
+                for chunk in resp.iter_content(chunk_size=16 * 1024):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > _MAX_LYRIC_BYTES:
+                        del buf[_MAX_LYRIC_BYTES:]
+                        break
+                    if _remaining(deadline) <= 0.0:
+                        break
+                if not buf:
+                    return ""
+                return bytes(buf).decode("utf-8-sig", errors="replace").strip()
+        except Exception:
+            return ""
+        finally:
+            sess.close()
     try:
         resp = fetch_metadata(
             url,
@@ -118,8 +166,9 @@ def _fetch_json_safe(
     referer: str,
     deadline: float,
     cap_s: float = 2.2,
+    proxy: str | None = None,
 ) -> dict | list | None:
-    text = _fetch_lrc_plain_safe(url, referer=referer, deadline=deadline, cap_s=cap_s)
+    text = _fetch_lrc_plain_safe(url, referer=referer, deadline=deadline, cap_s=cap_s, proxy=proxy)
     if not text:
         return None
     if not text.startswith(("{", "[")):
@@ -197,11 +246,11 @@ def merge_bilingual_lrc(
     return merged
 
 
-def _fetch_netease_lrc(rid: str, deadline: float) -> list[LrcLine]:
+def _fetch_netease_lrc(rid: str, deadline: float, *, proxy: str | None = None) -> list[LrcLine]:
     if not _DIGITS_RE.fullmatch(rid):
         return []
     url = f"https://music.163.com/api/song/lyric?id={rid}&lv=1&kv=1&tv=-1"
-    data = _fetch_json_safe(url, referer="https://music.163.com/", deadline=deadline)
+    data = _fetch_json_safe(url, referer="https://music.163.com/", deadline=deadline, proxy=proxy)
     if not isinstance(data, dict):
         return []
     lrc_obj = data.get("lrc")
@@ -220,13 +269,13 @@ def _fetch_netease_lrc(rid: str, deadline: float) -> list[LrcLine]:
     return main_lines
 
 
-def _fetch_qq_lrc(rid: str, deadline: float) -> list[LrcLine]:
+def _fetch_qq_lrc(rid: str, deadline: float, *, proxy: str | None = None) -> list[LrcLine]:
     if not _QQ_MID_RE.fullmatch(rid):
         return []
     url = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?" + urlencode(
         {"songmid": rid, "format": "json", "nobase64": "1"}
     )
-    data = _fetch_json_safe(url, referer="https://y.qq.com/", deadline=deadline)
+    data = _fetch_json_safe(url, referer="https://y.qq.com/", deadline=deadline, proxy=proxy)
     if not isinstance(data, dict):
         return []
     raw = data.get("lyric")
@@ -243,7 +292,7 @@ def _fetch_qq_lrc(rid: str, deadline: float) -> list[LrcLine]:
     return main_lines
 
 
-def _fetch_meting_lrc(server: str, rid: str, deadline: float) -> list[LrcLine]:
+def _fetch_meting_lrc(server: str, rid: str, deadline: float, *, proxy: str | None = None) -> list[LrcLine]:
     if server not in ("netease", "tencent") or not rid:
         return []
     if server == "netease" and not _DIGITS_RE.fullmatch(rid):
@@ -254,7 +303,9 @@ def _fetch_meting_lrc(server: str, rid: str, deadline: float) -> list[LrcLine]:
     for base in _METING_ENDPOINTS:
         if _remaining(deadline) <= 0.15:
             break
-        raw = _fetch_lrc_plain_safe(f"{base}?{query}", referer=base, deadline=deadline, cap_s=1.6)
+        raw = _fetch_lrc_plain_safe(
+            f"{base}?{query}", referer=base, deadline=deadline, cap_s=1.6, proxy=proxy
+        )
         if raw and "[" in raw and "]" in raw:
             lines = parse_lrc_text(html.unescape(raw))
             if lines:
@@ -262,7 +313,7 @@ def _fetch_meting_lrc(server: str, rid: str, deadline: float) -> list[LrcLine]:
     return []
 
 
-def _lookup_qq_songmid(title: str, artist: str, deadline: float) -> str:
+def _lookup_qq_songmid(title: str, artist: str, deadline: float, *, proxy: str | None = None) -> str:
     clean_title = str(title or "").strip()[:120]
     clean_artist = str(artist or "").strip()[:120]
     q = f"{clean_title} {clean_artist}".strip()
@@ -285,13 +336,32 @@ def _lookup_qq_songmid(title: str, artist: str, deadline: float) -> str:
     rem = _remaining(deadline)
     if rem <= 0.2:
         return ""
-    data = _fetch_json_pinned(
-        "https://u.y.qq.com/cgi-bin/musicu.fcg",
-        method="POST",
-        payload=payload,
-        referer="https://y.qq.com/",
-        timeout=min(rem, 2.0),
-    )
+    clean_proxy = str(proxy or "").strip() or None
+    data: dict | list | None = None
+    if clean_proxy:
+        sess = _make_proxy_session(clean_proxy)
+        try:
+            resp = sess.post(
+                "https://u.y.qq.com/cgi-bin/musicu.fcg",
+                json=payload,
+                headers={"User-Agent": _UA, "Referer": "https://y.qq.com/"},
+                timeout=(min(rem, 2.0), min(rem, 2.0)),
+                allow_redirects=False,
+            )
+            if resp.status_code == 200 and resp.content:
+                data = json.loads(resp.content[:_MAX_LYRIC_BYTES].decode("utf-8-sig", errors="replace"))
+        except Exception:
+            data = None
+        finally:
+            sess.close()
+    else:
+        data = _fetch_json_pinned(
+            "https://u.y.qq.com/cgi-bin/musicu.fcg",
+            method="POST",
+            payload=payload,
+            referer="https://y.qq.com/",
+            timeout=min(rem, 2.0),
+        )
     if not isinstance(data, dict):
         return ""
     songs = (data.get("req") or {}).get("data", {}).get("body", {}).get("song", {}).get("list") or []
@@ -322,7 +392,9 @@ def _lookup_qq_songmid(title: str, artist: str, deadline: float) -> str:
     return best_mid
 
 
-def _fetch_lrclib_lrc(title: str, artist: str, deadline: float) -> list[LrcLine]:
+def _fetch_lrclib_lrc(
+    title: str, artist: str, deadline: float, *, proxy: str | None = None
+) -> list[LrcLine]:
     clean_title = str(title or "").strip()[:160]
     clean_artist = str(artist or "").strip()[:160]
     if not clean_title:
@@ -332,7 +404,9 @@ def _fetch_lrclib_lrc(title: str, artist: str, deadline: float) -> list[LrcLine]
         url = "https://lrclib.net/api/get?" + urlencode(
             {"track_name": clean_title, "artist_name": clean_artist}
         )
-        data = _fetch_json_safe(url, referer="https://lrclib.net/", deadline=deadline, cap_s=1.5)
+        data = _fetch_json_safe(
+            url, referer="https://lrclib.net/", deadline=deadline, cap_s=1.5, proxy=proxy
+        )
         if isinstance(data, dict):
             synced = data.get("syncedLyrics")
             if isinstance(synced, str) and synced.strip():
@@ -344,7 +418,9 @@ def _fetch_lrclib_lrc(title: str, artist: str, deadline: float) -> list[LrcLine]
         return []
     q = f"{clean_title} {clean_artist}".strip()
     search_url = "https://lrclib.net/api/search?" + urlencode({"q": q[:200]})
-    rows = _fetch_json_safe(search_url, referer="https://lrclib.net/", deadline=deadline, cap_s=1.5)
+    rows = _fetch_json_safe(
+        search_url, referer="https://lrclib.net/", deadline=deadline, cap_s=1.5, proxy=proxy
+    )
     if isinstance(rows, list):
         for row in rows[:8]:
             if not isinstance(row, dict):
@@ -364,10 +440,12 @@ def fetch_lyrics_for_track(
     source: str = "",
     rid: str = "",
     timeout: float = 4.0,
+    proxy: str | None = None,
 ) -> list[LrcLine]:
     """Fetch synced .lrc lyrics via NetEase / QQ / Meting / LRCLIB with hard timeout and LRU cache.
 
-    Supports bilingual translation merging (QQ ``trans`` and NetEase ``tlyric``).
+    Supports bilingual translation merging (QQ ``trans`` and NetEase ``tlyric``)
+    and optional explicit HTTP(S) proxy routing via ``Session(trust_env=False)``.
     Never raises; returns ``[]`` on offline, timeout, or missing synced lyrics.
     """
     try:
@@ -381,11 +459,12 @@ def fetch_lyrics_for_track(
         elif src in ("qing_kw",):
             src = "kw"
         clean_rid = str(rid or "").strip()
+        clean_proxy = str(proxy or "").strip() or None
 
         if not clean_title and not clean_rid:
             return []
 
-        cache_key = (src, clean_rid, clean_title.casefold(), clean_artist.casefold())
+        cache_key = (src, clean_rid, clean_title.casefold(), clean_artist.casefold(), clean_proxy or "")
         cached = _cache_get(cache_key)
         if cached is not None:
             return cached
@@ -396,34 +475,34 @@ def fetch_lyrics_for_track(
 
         # 1. Direct provider lookup by rid (+ Meting fallback for same provider)
         if src == "wy" and clean_rid:
-            lines = _fetch_netease_lrc(clean_rid, deadline)
+            lines = _fetch_netease_lrc(clean_rid, deadline, proxy=clean_proxy)
             if not lines and _remaining(deadline) > 0.2:
-                lines = _fetch_meting_lrc("netease", clean_rid, deadline)
+                lines = _fetch_meting_lrc("netease", clean_rid, deadline, proxy=clean_proxy)
         elif src == "qq" and clean_rid:
-            lines = _fetch_qq_lrc(clean_rid, deadline)
+            lines = _fetch_qq_lrc(clean_rid, deadline, proxy=clean_proxy)
             if not lines and _remaining(deadline) > 0.2:
-                lines = _fetch_meting_lrc("tencent", clean_rid, deadline)
+                lines = _fetch_meting_lrc("tencent", clean_rid, deadline, proxy=clean_proxy)
         elif clean_rid:
             if _DIGITS_RE.fullmatch(clean_rid):
-                lines = _fetch_netease_lrc(clean_rid, deadline)
+                lines = _fetch_netease_lrc(clean_rid, deadline, proxy=clean_proxy)
                 if not lines and _remaining(deadline) > 0.2:
-                    lines = _fetch_meting_lrc("netease", clean_rid, deadline)
+                    lines = _fetch_meting_lrc("netease", clean_rid, deadline, proxy=clean_proxy)
             elif _QQ_MID_RE.fullmatch(clean_rid):
-                lines = _fetch_qq_lrc(clean_rid, deadline)
+                lines = _fetch_qq_lrc(clean_rid, deadline, proxy=clean_proxy)
                 if not lines and _remaining(deadline) > 0.2:
-                    lines = _fetch_meting_lrc("tencent", clean_rid, deadline)
+                    lines = _fetch_meting_lrc("tencent", clean_rid, deadline, proxy=clean_proxy)
 
         # 2. LRCLIB fallback by title + artist
         if not lines and clean_title and _remaining(deadline) > 0.2:
-            lines = _fetch_lrclib_lrc(clean_title, clean_artist, deadline)
+            lines = _fetch_lrclib_lrc(clean_title, clean_artist, deadline, proxy=clean_proxy)
 
         # 3. QQ songmid lookup fallback (especially when source != "qq" or rid missing)
         if not lines and clean_title and _remaining(deadline) > 0.2:
-            qq_mid = _lookup_qq_songmid(clean_title, clean_artist, deadline)
+            qq_mid = _lookup_qq_songmid(clean_title, clean_artist, deadline, proxy=clean_proxy)
             if qq_mid and _remaining(deadline) > 0.15:
-                lines = _fetch_qq_lrc(qq_mid, deadline)
+                lines = _fetch_qq_lrc(qq_mid, deadline, proxy=clean_proxy)
                 if not lines and _remaining(deadline) > 0.15:
-                    lines = _fetch_meting_lrc("tencent", qq_mid, deadline)
+                    lines = _fetch_meting_lrc("tencent", qq_mid, deadline, proxy=clean_proxy)
 
         _cache_put(cache_key, lines)
         return lines

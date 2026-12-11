@@ -36,7 +36,7 @@ from urllib.parse import unquote, urlsplit
 import warnings
 import weakref
 
-from PySide6.QtCore import QDateTime, QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QDateTime, QObject, SIGNAL, Qt, QTimer, QUrl, Signal
 
 from .vhub_models import (
     DEFAULT_DESKTOP_UA,
@@ -1132,7 +1132,13 @@ class VhubStreamResolver(QObject):
 
         worker = FnWorker(_tier1_work, abandon=True)
         self._worker = worker
-        worker.done.connect(lambda res, err, rid=req_id: self._on_tier1_done(rid, res, err))
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, rid=req_id: self._on_tier1_done(rid, res, err),
+            Qt.QueuedConnection,
+        )
         worker.start()
         return req_id
 
@@ -1786,7 +1792,13 @@ class VhubCatalogLoader(QObject):
 
         worker = FnWorker(_work, abandon=True)
         self._worker = worker
-        worker.done.connect(lambda res, err, rid=req_id: self._on_tier1_done(rid, res, err))
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, rid=req_id: self._on_tier1_done(rid, res, err),
+            Qt.QueuedConnection,
+        )
         worker.start()
 
     def _on_tier1_done(self, req_id: str, payload: Any, err: Any) -> None:

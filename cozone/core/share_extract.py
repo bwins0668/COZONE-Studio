@@ -81,8 +81,8 @@ def _decode_b64_url(token: str) -> str:
     b64 = (token or "").strip()
     if len(b64) < 16 or len(b64) > 2048:
         return ""
-    # Skip tokens that look like pure path slugs lacking Base64 HTTP prefix markers
-    prefixes = ("aHR0c", "bWFnbmV0", "dGh1bmRlc", "ZWRr")  # http, magnet, thunder, ed2k
+    # Skip tokens that look like pure path slugs lacking Base64 URL prefix markers
+    prefixes = ("aHR0c", "bWFnbmV0", "dGh1bmRlc", "ZWQy", "Zmxhc2hnZXQ", "cXFkb")  # http, magnet, thunder, ed2k, flashget, qqdl
     if not any(b64.startswith(p) for p in prefixes):
         return ""
     pad = (-len(b64)) % 4
@@ -100,9 +100,9 @@ def _decode_b64_url(token: str) -> str:
         except UnicodeDecodeError:
             continue
         low = decoded.lower()
-        if low.startswith(("https://", "http://", "magnet:?")):
+        if low.startswith(("https://", "http://", "magnet:?", "ed2k://")):
             return decoded
-        if low.startswith("thunder://"):
+        if low.startswith(("thunder://", "flashget://", "qqdl://")):
             unwrapped = router.decode_special_link(decoded)
             return unwrapped or ""
     return ""
@@ -140,15 +140,32 @@ def extract_share_records(raw_text: str) -> tuple[ExtractedShare, ...]:
     occupied: list[tuple[int, int]] = []
 
     offset = 0
+    norm_low = norm.lower()
     for url in router.extract_link_occurrences(norm):
         lit = url
         pos = norm.find(lit, offset)
+        if pos < 0:
+            pos = norm_low.find(lit.lower(), offset)
+            if pos >= 0:
+                lit = norm[pos : pos + len(lit)]
         if pos < 0 and lit.lower().startswith(("https://", "http://")):
-            lit = lit.split("://", 1)[1]
-            pos = norm.find(lit, offset)
+            stripped = lit.split("://", 1)[1]
+            pos = norm.find(stripped, offset)
+            if pos < 0:
+                pos = norm_low.find(stripped.lower(), offset)
+            if pos >= 0:
+                lit = norm[pos : pos + len(stripped)]
         if pos < 0:
             for m_sp in router.SPECIAL_LINK_RE.finditer(norm, offset):
-                if router.decode_special_link(m_sp.group(0)) == url:
+                dec_sp = router.decode_special_link(m_sp.group(0))
+                if not dec_sp:
+                    continue
+                dec_trim = (
+                    router._trim_magnet(dec_sp)
+                    if dec_sp.lower().startswith("magnet:?")
+                    else router._trim_link(dec_sp)
+                )
+                if dec_sp == url or dec_trim == url:
                     lit = m_sp.group(0)
                     pos = m_sp.start()
                     break
@@ -158,7 +175,8 @@ def extract_share_records(raw_text: str) -> tuple[ExtractedShare, ...]:
             offset = pos + len(lit)
             hits.append((span[0], span[1], url, lit, restored_hint))
         else:
-            hits.append((len(norm), len(norm), url, url, restored_hint))
+            # Preserve cursor line position rather than jumping to end of text
+            hits.append((offset, offset, url, url, restored_hint))
 
     # Decode standalone Base64 URL blocks outside already-matched URLs
     for m_b64 in _B64_CAND_RE.finditer(norm):

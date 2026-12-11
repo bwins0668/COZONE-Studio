@@ -255,6 +255,15 @@ def test_ast_fnworker_and_contract_audit() -> None:
     pkg_dir = REPO_ROOT / "cozone"
     violations: list[str] = []
 
+    def _has_queued_connection(call_node: ast.Call) -> bool:
+        for arg in list(call_node.args[1:]) + [kw.value for kw in call_node.keywords]:
+            for sub in ast.walk(arg):
+                if (isinstance(sub, ast.Attribute) and sub.attr == "QueuedConnection") or (
+                    isinstance(sub, ast.Name) and sub.id == "QueuedConnection"
+                ):
+                    return True
+        return False
+
     for py_file in sorted(pkg_dir.rglob("*.py")):
         rel = py_file.relative_to(REPO_ROOT).as_posix()
         src = py_file.read_text(encoding="utf-8", errors="replace")
@@ -263,22 +272,36 @@ def test_ast_fnworker_and_contract_audit() -> None:
         # Track variable names assigned from FnWorker(...)
         fnworker_vars: set[str] = set()
         for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                if isinstance(node.value, ast.Call):
-                    func = node.value.func
-                    func_name = (
-                        func.id
-                        if isinstance(func, ast.Name)
-                        else func.attr
-                        if isinstance(func, ast.Attribute)
-                        else ""
-                    )
-                    if func_name == "FnWorker":
-                        for tgt in node.targets:
-                            if isinstance(tgt, ast.Name):
-                                fnworker_vars.add(tgt.id)
-                            elif isinstance(tgt, ast.Attribute):
-                                fnworker_vars.add(tgt.attr)
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                func = node.value.func
+                func_name = (
+                    func.id
+                    if isinstance(func, ast.Name)
+                    else func.attr
+                    if isinstance(func, ast.Attribute)
+                    else ""
+                )
+                if func_name == "FnWorker":
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            fnworker_vars.add(tgt.id)
+                        elif isinstance(tgt, ast.Attribute):
+                            fnworker_vars.add(tgt.attr)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Call):
+                func = node.value.func
+                func_name = (
+                    func.id
+                    if isinstance(func, ast.Name)
+                    else func.attr
+                    if isinstance(func, ast.Attribute)
+                    else ""
+                )
+                if func_name == "FnWorker":
+                    tgt = node.target
+                    if isinstance(tgt, ast.Name):
+                        fnworker_vars.add(tgt.id)
+                    elif isinstance(tgt, ast.Attribute):
+                        fnworker_vars.add(tgt.attr)
 
         for node in ast.walk(tree):
             # 1) Zero CinemaStreamProxy typos anywhere (Name, Attribute, ImportFrom alias)
@@ -313,6 +336,58 @@ def test_ast_fnworker_and_contract_audit() -> None:
                             violations.append(
                                 f"{rel}:{node.lineno}: .{sig_attr}.connect() on FnWorker ({owner_name})"
                             )
+
+            # 4) Zero .transformation() calls in cozone/gui/viewer_media.py
+            if (
+                rel == "cozone/gui/viewer_media.py"
+                and isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "transformation"
+            ):
+                violations.append(f"{rel}:{node.lineno}: .transformation() call in viewer_media.py")
+
+        # 5) Any FnWorker.done.connect(lambda / nested def) MUST specify Qt.QueuedConnection
+        def _audit_done_connects(cur: ast.AST, nested_defs: set[str], in_func: bool) -> None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                local_defs = set(nested_defs)
+                for child in ast.walk(cur):
+                    if child is not cur and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        local_defs.add(child.name)
+                for child in ast.iter_child_nodes(cur):
+                    _audit_done_connects(child, local_defs, True)
+                return
+            if (
+                isinstance(cur, ast.Call)
+                and isinstance(cur.func, ast.Attribute)
+                and cur.func.attr == "connect"
+                and isinstance(cur.func.value, ast.Attribute)
+                and cur.func.value.attr == "done"
+            ):
+                owner = cur.func.value.value
+                owner_name = (
+                    owner.id
+                    if isinstance(owner, ast.Name)
+                    else owner.attr
+                    if isinstance(owner, ast.Attribute)
+                    else ""
+                )
+                is_inline_fnw = (
+                    isinstance(owner, ast.Call)
+                    and (
+                        (isinstance(owner.func, ast.Name) and owner.func.id == "FnWorker")
+                        or (isinstance(owner.func, ast.Attribute) and owner.func.attr == "FnWorker")
+                    )
+                )
+                if (owner_name in fnworker_vars or is_inline_fnw) and cur.args:
+                    slot = cur.args[0]
+                    is_lambda = isinstance(slot, ast.Lambda)
+                    is_local_def = in_func and isinstance(slot, ast.Name) and slot.id in nested_defs
+                    if (is_lambda or is_local_def) and not _has_queued_connection(cur):
+                        violations.append(f"{rel}:{cur.lineno}: FnWorker.done.connect without Qt.QueuedConnection")
+            for child in ast.iter_child_nodes(cur):
+                _audit_done_connects(child, nested_defs, in_func)
+
+        _audit_done_connects(tree, set(), False)
 
     assert not violations, "AST contract violations found:\n" + "\n".join(violations)
 

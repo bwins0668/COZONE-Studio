@@ -14,6 +14,8 @@ Bridges HiResAlbumDetail (from cnhires / HiResSiteTemplate) into:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+import base64
 import hashlib
 import inspect
 import json
@@ -31,7 +33,7 @@ from urllib.parse import urlsplit
 import requests
 
 from ..engines.netdisk import NetdiskFile, NetdiskHttp, pwd_from_query, text_unpack_pwd
-from . import archive_extract, netdisk_preview, router
+from . import archive_extract, cue_sheet, netdisk_preview, router
 from .audio_quality import AudioQuality
 from .hires_site_template import HiResAlbumDetail, HiResNetdiskMirror
 
@@ -81,6 +83,29 @@ _NAT_SPLIT_RE = re.compile(r"(\d+)")
 _CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.I)
 _LEADING_TRACK_NO_RE = re.compile(r"^\s*(?:(?:cd|disc)\s*\d+\s*[-_.]?\s*)?0*\d{1,3}\s*(?:[\.、:：\)\]\-_]+|\s+)", re.I)
 _NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
+
+_CACHE_LOCK = threading.RLock()
+_ACTIVE_TEMP_PATHS: set[Path] = set()
+
+
+def _norm_temp_path(path: Path | str) -> Path:
+    try:
+        return Path(path).resolve()
+    except OSError:
+        return Path(path).absolute()
+
+
+@contextmanager
+def _track_active_temp(path: Path | str):
+    """Register an in-flight temp slice/archive path so LRU pruning never deletes it mid-write."""
+    norm = _norm_temp_path(path)
+    with _CACHE_LOCK:
+        _ACTIVE_TEMP_PATHS.add(norm)
+    try:
+        yield norm
+    finally:
+        with _CACHE_LOCK:
+            _ACTIVE_TEMP_PATHS.discard(norm)
 
 
 def default_hires_cache_dir() -> Path:
@@ -646,78 +671,113 @@ def prune_hires_rolling_cache(
     keep_paths: Iterable[Path | str] = (),
     max_bytes: int = MAX_ROLLING_CACHE_BYTES,
     max_tracks: int = MAX_ROLLING_CACHE_TRACKS,
+    prune_stale_temps_after_s: float = 600.0,
 ) -> int:
-    """Enforce bounded LRU rolling disk cache for unpacked Hi-Res tracks (zero leftover temp slices)."""
+    """Enforce bounded LRU rolling disk cache for unpacked Hi-Res tracks (protects active temp writes)."""
     root = Path(base_dir) if base_dir is not None else default_hires_cache_dir()
     if not root.is_dir():
         return 0
     keep: set[Path] = set()
     for kp in keep_paths:
+        if not kp:
+            continue
         try:
             keep.add(Path(kp).resolve())
         except OSError:
             continue
 
+    now = time.time()
+    stale_cutoff = float(prune_stale_temps_after_s)
     removed = 0
-    audio_items: list[tuple[float, int, Path]] = []
-    try:
-        for entry in list(root.rglob("*")):
-            if not entry.is_file():
-                continue
-            name_low = entry.name.lower()
-            if name_low.endswith((".slice.zip", ".tmp", ".part")):
+
+    with _CACHE_LOCK:
+        active_temps = set(_ACTIVE_TEMP_PATHS)
+        active_dirs: set[Path] = set()
+        for ap in active_temps:
+            active_dirs.add(ap.parent)
+            active_dirs.update(ap.parents)
+
+        audio_items: list[tuple[float, int, Path]] = []
+        try:
+            for entry in list(root.rglob("*")):
+                if not entry.is_file():
+                    continue
+                name_low = entry.name.lower()
+                if name_low.endswith((".slice.zip", ".tmp", ".part")):
+                    resolved_tmp = _norm_temp_path(entry)
+                    if resolved_tmp in active_temps or resolved_tmp in keep:
+                        continue
+                    try:
+                        age = now - float(entry.stat().st_mtime)
+                    except OSError:
+                        continue
+                    if stale_cutoff <= 0.0 or age >= stale_cutoff:
+                        try:
+                            entry.unlink(missing_ok=True)
+                            removed += 1
+                        except OSError:
+                            pass
+                    continue
+                if _ext_of(entry.name) in ALL_AUDIO_EXTS:
+                    try:
+                        st = entry.stat()
+                        audio_items.append((float(st.st_mtime), int(st.st_size), entry))
+                    except OSError:
+                        continue
+        except OSError:
+            return removed
+
+        # Account for pinned tracks FIRST so unpinned tracks cannot consume budget ahead of pinned ones,
+        # then newest-first among unpinned tracks so oldest unpinned tracks get evicted first.
+        def _sort_key(row: tuple[float, int, Path]) -> tuple[bool, float]:
+            try:
+                res = row[2].resolve()
+            except OSError:
+                res = row[2]
+            return (res in keep, row[0])
+
+        audio_items.sort(key=_sort_key, reverse=True)
+        kept_count = 0
+        kept_bytes = 0
+        for _mtime, size, path in audio_items:
+            try:
+                resolved = path.resolve()
+            except OSError:
+                resolved = path
+            is_pinned = resolved in keep
+            over_tracks = max_tracks >= 0 and kept_count >= max_tracks
+            over_bytes = max_bytes >= 0 and (kept_bytes + size) > max_bytes
+            if not is_pinned and (over_tracks or over_bytes):
                 try:
-                    entry.unlink(missing_ok=True)
+                    path.unlink(missing_ok=True)
                     removed += 1
+                    continue
                 except OSError:
                     pass
-                continue
-            if _ext_of(entry.name) in ALL_AUDIO_EXTS:
-                try:
-                    st = entry.stat()
-                    audio_items.append((float(st.st_mtime), int(st.st_size), entry))
-                except OSError:
-                    continue
-    except OSError:
-        return removed
+            kept_count += 1
+            kept_bytes += size
 
-    # Newest first so oldest unpinned tracks get evicted first
-    audio_items.sort(key=lambda row: row[0], reverse=True)
-    kept_count = 0
-    kept_bytes = 0
-    for _mtime, size, path in audio_items:
+        # Reclaim empty nested cache folders without deleting root itself or active worker dirs
         try:
-            resolved = path.resolve()
+            dirs = sorted(
+                (p for p in root.rglob("*") if p.is_dir()),
+                key=lambda p: len(p.parts),
+                reverse=True,
+            )
+            for d in dirs:
+                try:
+                    d_res = d.resolve()
+                except OSError:
+                    d_res = d
+                if d_res in active_dirs:
+                    continue
+                try:
+                    if not any(d.iterdir()):
+                        d.rmdir()
+                except OSError:
+                    pass
         except OSError:
-            resolved = path
-        is_pinned = resolved in keep
-        over_tracks = max_tracks >= 0 and kept_count >= max_tracks
-        over_bytes = max_bytes >= 0 and (kept_bytes + size) > max_bytes
-        if not is_pinned and (over_tracks or over_bytes):
-            try:
-                path.unlink(missing_ok=True)
-                removed += 1
-                continue
-            except OSError:
-                pass
-        kept_count += 1
-        kept_bytes += size
-
-    # Reclaim empty nested cache folders without deleting root itself
-    try:
-        dirs = sorted(
-            (p for p in root.rglob("*") if p.is_dir()),
-            key=lambda p: len(p.parts),
-            reverse=True,
-        )
-        for d in dirs:
-            try:
-                if not any(d.iterdir()):
-                    d.rmdir()
-            except OSError:
-                pass
-    except OSError:
-        pass
+            pass
     return removed
 
 
@@ -743,6 +803,146 @@ def _save_zip_manifest(job_dir: Path, zip_tracks: list[dict[str, object]]) -> No
         pass
 
 
+def _save_zip_cd_cache(
+    job_dir: Path,
+    filename: str,
+    file_size: int,
+    zip_tracks: list[dict[str, object]],
+) -> None:
+    """Persist parsed remote ZIP central-directory entries so tracks 2..N skip Range EOCD+CD roundtrips."""
+    if not zip_tracks:
+        return
+    try:
+        job_dir.mkdir(parents=True, exist_ok=True)
+        encoded: list[dict[str, object]] = []
+        for entry in zip_tracks:
+            raw_cdfh = entry.get("raw_cdfh")
+            if not isinstance(raw_cdfh, (bytes, bytearray)) or len(raw_cdfh) < 46:
+                continue
+            item = {k: v for k, v in entry.items() if k != "raw_cdfh"}
+            item["raw_cdfh_b64"] = base64.b64encode(bytes(raw_cdfh)).decode("ascii")
+            encoded.append(item)
+        if not encoded:
+            return
+        payload = {
+            "schema": 1,
+            "filename": str(filename or ""),
+            "file_size": int(file_size or 0),
+            "entries": encoded,
+        }
+        tmp = job_dir / f".zip_cd_cache.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, job_dir / "zip_cd_cache.json")
+    except OSError:
+        pass
+
+
+def _load_zip_cd_cache(job_dir: Path, filename: str, file_size: int) -> list[dict[str, object]] | None:
+    """Load cached remote ZIP central-directory entries matching ``filename`` and ``file_size``."""
+    cache_path = job_dir / "zip_cd_cache.json"
+    if not cache_path.is_file():
+        return None
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != 1:
+            return None
+        if str(data.get("filename") or "") != str(filename or ""):
+            return None
+        if int(data.get("file_size") or 0) != int(file_size or 0):
+            return None
+        raw_entries = data.get("entries")
+        if not isinstance(raw_entries, list) or not raw_entries:
+            return None
+        out: list[dict[str, object]] = []
+        for row in raw_entries:
+            if not isinstance(row, dict):
+                continue
+            b64 = row.get("raw_cdfh_b64")
+            if not isinstance(b64, str) or not b64:
+                continue
+            raw_cdfh = base64.b64decode(b64.encode("ascii"))
+            if len(raw_cdfh) < 46 or raw_cdfh[:4] != _CDFH_SIG:
+                continue
+            item = {k: v for k, v in row.items() if k != "raw_cdfh_b64"}
+            item["raw_cdfh"] = raw_cdfh
+            out.append(item)
+        return out if out else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _save_extracted_manifest(job_dir: Path, paths: list[Path]) -> None:
+    """Record full extracted track list for whole-archive unpacks so evicted tracks trigger re-extraction."""
+    if not paths:
+        return
+    try:
+        payload = {"names": [p.name for p in paths], "count": len(paths)}
+        tmp = job_dir / f".extracted_manifest.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, job_dir / "extracted_manifest.json")
+    except OSError:
+        pass
+
+
+def _load_extracted_manifest(job_dir: Path) -> list[str] | None:
+    manifest_path = job_dir / "extracted_manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("names"), list) and data["names"]:
+            return [str(n) for n in data["names"] if str(n or "").strip()]
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _expected_manifest_basename(names: list[str], detail, track_index: int) -> str:
+    if not names:
+        return ""
+    want_title = _detail_track_title(detail, track_index)
+    if want_title:
+        for name in names:
+            if _title_matches(want_title, Path(name).stem):
+                return name
+    idx = min(max(0, int(track_index)), len(names) - 1)
+    return names[idx]
+
+
+def expand_extracted_cue_chapters(extract_dir: Path) -> list[dict[str, object]]:
+    """Expand any ``.cue`` sheet inside an unpacked Hi-Res directory into virtual chapters."""
+    chapters: list[dict[str, object]] = []
+    for sheet in cue_sheet.discover_cue_sheets(extract_dir):
+        for tr in sheet.tracks:
+            if tr.audio_path is None or not tr.audio_path.is_file():
+                continue
+            chapters.append(
+                {
+                    "index": int(tr.index),
+                    "title": tr.title,
+                    "performer": tr.performer or sheet.performer,
+                    "album": tr.album or sheet.title,
+                    "start_ms": int(tr.start_ms),
+                    "end_ms": int(tr.end_ms) if tr.end_ms is not None else 0,
+                    "duration_s": int(round(tr.duration_sec)) if tr.duration_sec > 0 else 0,
+                    "local_path": str(tr.audio_path),
+                    "cue_path": str(sheet.cue_path) if sheet.cue_path is not None else "",
+                }
+            )
+    return chapters
+
+
+def _merge_keep_paths(primary: Path, extra_keep_paths: Iterable[Path | str] = ()) -> set[Path]:
+    keep: set[Path] = {primary}
+    for kp in extra_keep_paths:
+        if kp:
+            try:
+                keep.add(Path(kp))
+            except (TypeError, ValueError):
+                continue
+    return keep
+
+
 def _load_cached_track_hit(
     base_dir: Path,
     cache_identity: str,
@@ -751,6 +951,7 @@ def _load_cached_track_hit(
     track_index: int,
     *,
     cinema_proxy=None,
+    extra_keep_paths: Iterable[Path | str] = (),
 ) -> dict[str, object] | None:
     key = _stable_cache_key("", filename, cache_identity=cache_identity)
     job_dir = base_dir / key
@@ -768,10 +969,17 @@ def _load_cached_track_hit(
                 want_basename = str(me.get("basename") or "")
         except (OSError, ValueError):
             want_basename = ""
+    if not want_basename:
+        ext_names = _load_extracted_manifest(job_dir)
+        if ext_names:
+            want_basename = _expected_manifest_basename(ext_names, detail, track_index)
     matched: Path | None = None
     if want_basename:
         wb = want_basename.casefold()
         matched = next((p for p in existing if p.name.casefold() == wb), None)
+        if matched is None:
+            # Track expected by manifest was evicted from disk — force re-fetch/re-extract
+            return None
     if matched is None:
         want_title = _detail_track_title(detail, track_index)
         if want_title:
@@ -782,7 +990,7 @@ def _load_cached_track_hit(
         os.utime(matched, None)
     except OSError:
         pass
-    prune_hires_rolling_cache(base_dir, keep_paths={matched})
+    prune_hires_rolling_cache(base_dir, keep_paths=_merge_keep_paths(matched, extra_keep_paths))
     ext = _ext_of(matched.name)
     force_wav = ext in FFMPEG_WAV_TRANSCODE_EXTS
     stream_url = (
@@ -791,7 +999,7 @@ def _load_cached_track_hit(
         else matched.resolve().as_uri()
     )
     tr_title = _detail_track_title(detail, track_index) or matched.stem
-    return {
+    result: dict[str, object] = {
         "mode": "cached_lossless",
         "rolling": True,
         "cache_hit": True,
@@ -809,6 +1017,14 @@ def _load_cached_track_hit(
         "cache_dir": str(extract_dir),
         "force_ffmpeg_wav": force_wav,
     }
+    cue_chapters = expand_extracted_cue_chapters(extract_dir)
+    if cue_chapters:
+        result["cue_tracks"] = cue_chapters
+        c_idx = min(max(0, int(track_index)), len(cue_chapters) - 1)
+        result["cue_start_ms"] = int(cue_chapters[c_idx]["start_ms"])
+        result["cue_end_ms"] = int(cue_chapters[c_idx]["end_ms"])
+        result["cue_path"] = str(cue_chapters[c_idx]["cue_path"])
+    return result
 
 
 _DEFAULT_PARALLEL_WORKERS = 16
@@ -934,11 +1150,14 @@ def _download_range_parallel(
                         _check_budget(seq_total, written_box[0], "")
                 return written_box[0]
 
-            # HTTP 206 Partial Content
-            if total_len <= 0:
-                cr = resp.headers.get("Content-Range") or ""
-                m_cr = _CONTENT_RANGE_RE.search(cr)
-                if m_cr and m_cr.group(3) != "*":
+            # HTTP 206 Partial Content — strictly validate Content-Range start offset
+            cr = resp.headers.get("Content-Range") or ""
+            m_cr = _CONTENT_RANGE_RE.search(cr)
+            if m_cr:
+                cr_start = int(m_cr.group(1))
+                if cr_start != start:
+                    raise ValueError("上游服务器返回的 Range 起始偏移不匹配")
+                if total_len <= 0 and m_cr.group(3) != "*":
                     total_len = max(0, int(m_cr.group(3)) - start)
             first_buf = bytearray()
             for chunk in resp.iter_content(chunk_size=32 * 1024):
@@ -956,7 +1175,70 @@ def _download_range_parallel(
     finally:
         sess0.close()
 
-    if total_len <= 0 or written_box[0] >= total_len:
+    if total_len <= 0:
+        if len(first_buf) < first_len:
+            out_path.write_bytes(bytes(first_buf))
+            return written_box[0]
+        # Server returned 206 with unknown total length (bytes 0-262143/* or missing Content-Range)
+        # AND filled the entire 256 KB probe window -> stream remainder sequentially until EOF.
+        with out_path.open("wb") as out_fh:
+            out_fh.write(first_buf)
+            _check_budget(0, written_box[0], " · 单线续传", force_emit=True)
+            sess_rem = _make_http_session(proxy)
+            try:
+                seq_total = 0
+                while True:
+                    _check_stop(stop)
+                    next_off = start + written_box[0]
+                    rem_hdrs = {**base_hdrs, "Range": f"bytes={next_off}-"}
+                    with sess_rem.get(
+                        clean_urls[0],
+                        headers=rem_hdrs,
+                        stream=True,
+                        timeout=(6.0, read_to),
+                    ) as rem_resp:
+                        if rem_resp.status_code == 416:
+                            break
+                        if rem_resp.status_code == 200:
+                            raise ValueError("上游服务器忽略 Range 请求，无法执行续传")
+                        if rem_resp.status_code != 206:
+                            raise RuntimeError(f"HTTP {rem_resp.status_code} while streaming remote remainder")
+                        rem_cr = rem_resp.headers.get("Content-Range") or ""
+                        m_rem_cr = _CONTENT_RANGE_RE.search(rem_cr)
+                        if m_rem_cr:
+                            if int(m_rem_cr.group(1)) != next_off:
+                                raise ValueError("上游服务器返回的 Range 起始偏移不匹配")
+                            if m_rem_cr.group(3) != "*":
+                                seq_total = max(0, int(m_rem_cr.group(3)) - start)
+                                if seq_total > max_total_bytes:
+                                    raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
+                        try:
+                            resp_cl = int(rem_resp.headers.get("Content-Length") or 0)
+                        except ValueError:
+                            resp_cl = 0
+                        got_this = 0
+                        for chunk in rem_resp.iter_content(chunk_size=32 * 1024):
+                            _check_stop(stop)
+                            if not chunk:
+                                continue
+                            written_box[0] += len(chunk)
+                            got_this += len(chunk)
+                            if written_box[0] > max_total_bytes:
+                                raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
+                            out_fh.write(chunk)
+                            _check_budget(seq_total, written_box[0], " · 单线续传")
+                        if got_this == 0:
+                            break
+                        if seq_total > 0 and written_box[0] >= seq_total:
+                            break
+                        # Open-ended Range returns to EOF unless response ended short of Content-Length or known total
+                        if seq_total == 0 and (resp_cl <= 0 or got_this >= resp_cl):
+                            break
+            finally:
+                sess_rem.close()
+        return written_box[0]
+
+    if written_box[0] >= total_len:
         out_path.write_bytes(bytes(first_buf))
         return written_box[0]
     if total_len > max_total_bytes:
@@ -1004,6 +1286,13 @@ def _download_range_parallel(
                             if attempt == 2:
                                 return False, resp.status_code in (403, 429, 503)
                             continue
+                        seg_cr = resp.headers.get("Content-Range") or ""
+                        m_seg_cr = _CONTENT_RANGE_RE.search(seg_cr)
+                        if m_seg_cr and int(m_seg_cr.group(1)) != s_off:
+                            with state_lock:
+                                fatal_err.append(ValueError("上游服务器返回的 Range 起始偏移不匹配"))
+                            cancel_ev.set()
+                            return False, False
                         rel_pos = s_off - start
                         for chunk in resp.iter_content(chunk_size=32 * 1024):
                             if _is_stopped():
@@ -1112,6 +1401,7 @@ def unpack_single_zip_track_via_range(
     on_status: Callable[[str], None] | None = None,
     max_wait_s: float = 240.0,
     max_workers: int = _DEFAULT_PARALLEL_WORKERS,
+    extra_keep_paths: Iterable[Path | str] = (),
 ) -> dict[str, object]:
     """Slice and unpack ONLY the requested audio track from a remote .zip using HTTP Range."""
     _check_stop(stop)
@@ -1161,84 +1451,85 @@ def unpack_single_zip_track_via_range(
         short_title = display_title[:22]
         slice_mb = slice_len / (1024.0 * 1024.0)
         _emit_status(on_status, f"正在滚动切片《{short_title}》（共 {slice_mb:.1f} MB）…")
-        try:
-            written = 0
-            if http_range_get is not None:
-                data, resp_hdrs = _call_range_get(
-                    http_range_get,
-                    url,
-                    range_header,
-                    req_headers,
-                    timeout=timeout,
-                    proxy=proxy,
-                    stop=stop,
-                    max_bytes=max(_MAX_SLICE_BYTES, slice_len + 1024),
-                )
-                cr = resp_hdrs.get("content-range", "")
-                m_cr = _CONTENT_RANGE_RE.search(cr)
-                if m_cr and int(m_cr.group(1)) == 0 and start > 0 and len(data) >= end:
-                    data = data[start:end]
-                if not data.startswith(_LFH_SIG):
-                    raise ValueError("远程 ZIP 单曲切片缺少本地文件头签名")
-                with slice_path.open("wb") as fh:
-                    fh.write(data)
-                    written = len(data)
-            else:
-                written = _download_range_parallel(
-                    [url, *mirror_urls],
-                    start,
-                    end,
-                    slice_path,
-                    headers=req_headers,
-                    proxy=proxy,
-                    stop=stop,
-                    on_status=on_status,
-                    status_prefix=f"正在高速并发切片《{short_title}》",
-                    expect_sig=_LFH_SIG,
-                    timeout=timeout,
-                    max_workers=max_workers,
-                    max_wait_s=max_wait_s,
-                    eta_probe_delay_s=12.0,
-                    min_stall_bps=32 * 1024.0,
-                    max_total_bytes=_MAX_SLICE_BYTES,
-                )
-            if written < 30:
-                raise ValueError("远程 ZIP 单曲切片数据不完整")
-
-            patched_cdfh = bytearray(raw_cdfh)
-            struct.pack_into("<H", patched_cdfh, 34, 0)  # disk_number_start = 0
-            struct.pack_into("<I", patched_cdfh, 42, 0)  # relative_offset_of_local_header = 0
-            eocd = struct.pack(
-                "<4sHHHHIIH",
-                _EOCD_SIG,
-                0,
-                0,
-                1,
-                1,
-                len(patched_cdfh),
-                written,
-                0,
-            )
-            with slice_path.open("ab") as fh:
-                fh.write(patched_cdfh)
-                fh.write(eocd)
-
-            _check_stop(stop)
-            _emit_status(on_status, f"正在流式解密无损音轨《{short_title}》…")
-            passwords = _candidate_passwords(unzip_password, filename)
-            dest, _count, used_pwd = archive_extract.extract_archive_with_passwords(
-                slice_path, extract_dir, passwords=passwords,
-            )
-            after = _scan_extracted_audio(dest)
-            cached_match = next(
-                (p for p in after if p.name.casefold() == want_basename.casefold()),
-                after[0] if after else None,
-            )
-        finally:
+        with _track_active_temp(slice_path):
             try:
-                slice_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+                written = 0
+                if http_range_get is not None:
+                    data, resp_hdrs = _call_range_get(
+                        http_range_get,
+                        url,
+                        range_header,
+                        req_headers,
+                        timeout=timeout,
+                        proxy=proxy,
+                        stop=stop,
+                        max_bytes=max(_MAX_SLICE_BYTES, slice_len + 1024),
+                    )
+                    cr = resp_hdrs.get("content-range", "")
+                    m_cr = _CONTENT_RANGE_RE.search(cr)
+                    if m_cr and int(m_cr.group(1)) == 0 and start > 0 and len(data) >= end:
+                        data = data[start:end]
+                    if not data.startswith(_LFH_SIG):
+                        raise ValueError("远程 ZIP 单曲切片缺少本地文件头签名")
+                    with slice_path.open("wb") as fh:
+                        fh.write(data)
+                        written = len(data)
+                else:
+                    written = _download_range_parallel(
+                        [url, *mirror_urls],
+                        start,
+                        end,
+                        slice_path,
+                        headers=req_headers,
+                        proxy=proxy,
+                        stop=stop,
+                        on_status=on_status,
+                        status_prefix=f"正在高速并发切片《{short_title}》",
+                        expect_sig=_LFH_SIG,
+                        timeout=timeout,
+                        max_workers=max_workers,
+                        max_wait_s=max_wait_s,
+                        eta_probe_delay_s=12.0,
+                        min_stall_bps=32 * 1024.0,
+                        max_total_bytes=_MAX_SLICE_BYTES,
+                    )
+                if written < 30:
+                    raise ValueError("远程 ZIP 单曲切片数据不完整")
+
+                patched_cdfh = bytearray(raw_cdfh)
+                struct.pack_into("<H", patched_cdfh, 34, 0)  # disk_number_start = 0
+                struct.pack_into("<I", patched_cdfh, 42, 0)  # relative_offset_of_local_header = 0
+                eocd = struct.pack(
+                    "<4sHHHHIIH",
+                    _EOCD_SIG,
+                    0,
+                    0,
+                    1,
+                    1,
+                    len(patched_cdfh),
+                    written,
+                    0,
+                )
+                with slice_path.open("ab") as fh:
+                    fh.write(patched_cdfh)
+                    fh.write(eocd)
+
+                _check_stop(stop)
+                _emit_status(on_status, f"正在流式解密无损音轨《{short_title}》…")
+                passwords = _candidate_passwords(unzip_password, filename)
+                dest, _count, used_pwd = archive_extract.extract_archive_with_passwords(
+                    slice_path, extract_dir, passwords=passwords,
+                )
+                after = _scan_extracted_audio(dest)
+                cached_match = next(
+                    (p for p in after if p.name.casefold() == want_basename.casefold()),
+                    after[0] if after else None,
+                )
+            finally:
+                try:
+                    slice_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     if cached_match is None or not cached_match.is_file():
         raise ValueError("单曲切片解压后未找到可播放音频文件")
@@ -1249,7 +1540,7 @@ def unpack_single_zip_track_via_range(
         pass
     prune_hires_rolling_cache(
         base_dir,
-        keep_paths={cached_match},
+        keep_paths=_merge_keep_paths(cached_match, extra_keep_paths),
         max_bytes=max_cache_bytes,
         max_tracks=max_cache_tracks,
     )
@@ -1304,6 +1595,7 @@ def progressive_unpack_first_track(
     online_play_budget_s: float = 60.0,
     eta_probe_delay_s: float = 4.0,
     max_workers: int = _DEFAULT_PARALLEL_WORKERS,
+    extra_keep_paths: Iterable[Path | str] = (),
 ) -> dict[str, object]:
     """Download an album archive into bounded rolling hires_cache and unpack with candidate passwords."""
     _check_stop(stop)
@@ -1313,74 +1605,96 @@ def progressive_unpack_first_track(
     extract_dir = job_dir / "extracted"
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    # Reuse already-extracted lossless tracks when cached
+    # Reuse already-extracted lossless tracks ONLY when the requested track is still present on disk
     existing = _scan_extracted_audio(extract_dir)
+    manifest_names = _load_extracted_manifest(job_dir)
+    want_basename = ""
+    need_extract = not bool(existing)
+    if existing:
+        if manifest_names:
+            want_basename = _expected_manifest_basename(manifest_names, detail, track_index)
+            if want_basename and not any(
+                p.name.casefold() == want_basename.casefold() and p.stat().st_size > 0
+                for p in existing
+            ):
+                need_extract = True
+        else:
+            want_title = _detail_track_title(detail, track_index)
+            if want_title and not any(_title_matches(want_title, p.stem) for p in existing):
+                need_extract = True
+            elif track_index >= len(existing) and len(getattr(detail, "tracks", ()) or ()) > len(existing):
+                need_extract = True
+
     used_pwd = ""
-    cache_hit = bool(existing)
-    if not existing:
+    cache_hit = not need_extract
+    if need_extract:
         safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(filename or "album.zip").name) or "album.zip"
         archive_path = job_dir / safe_name
         req_headers = dict(headers or {})
-        try:
-            if callable(download_fn):
-                download_fn(url, archive_path, req_headers)
-            else:
-                ext_up = (_ext_of(filename) or "ZIP").upper()
-                kn = max(0, int(known_size or 0))
-                total_txt = f" / {kn / 1048576.0:.0f} MB" if kn > 0 else " MB"
-                _emit_status(on_status, f"正在缓冲整盘 {ext_up}：0.0{total_txt}…")
+        with _track_active_temp(archive_path):
+            try:
+                if callable(download_fn):
+                    download_fn(url, archive_path, req_headers)
+                else:
+                    ext_up = (_ext_of(filename) or "ZIP").upper()
+                    kn = max(0, int(known_size or 0))
+                    total_txt = f" / {kn / 1048576.0:.0f} MB" if kn > 0 else " MB"
+                    _emit_status(on_status, f"正在缓冲整盘 {ext_up}：0.0{total_txt}…")
 
-                def _slow_archive_msg(bps: float, eta: float, tot: int) -> str:
-                    return (
-                        f"该专辑为整包 {ext_up}（{tot / 1048576.0:.0f} MB，不支持单曲切片），"
-                        f"当前网盘速度 {_fmt_speed(bps)} 预计需 {int(eta)} 秒；请点右侧「取码下载」后台下载解压"
+                    def _slow_archive_msg(bps: float, eta: float, tot: int) -> str:
+                        return (
+                            f"该专辑为整包 {ext_up}（{tot / 1048576.0:.0f} MB，不支持单曲切片），"
+                            f"当前网盘速度 {_fmt_speed(bps)} 预计需 {int(eta)} 秒；请点右侧「取码下载」后台下载解压"
+                        )
+
+                    _download_range_parallel(
+                        [url, *mirror_urls],
+                        0,
+                        kn if (0 < kn <= 600 * 1024 * 1024) else 0,
+                        archive_path,
+                        headers=req_headers,
+                        proxy=proxy,
+                        stop=stop,
+                        on_status=on_status,
+                        status_prefix=f"正在缓冲整盘 {ext_up}",
+                        timeout=timeout,
+                        max_workers=max_workers,
+                        max_wait_s=max(2.0, float(online_play_budget_s or 60.0)),
+                        eta_probe_delay_s=max(0.05, float(eta_probe_delay_s)),
+                        min_stall_bps=0.0,
+                        slow_reason_fn=_slow_archive_msg,
+                        max_total_bytes=_MAX_ARCHIVE_BYTES,
                     )
 
-                _download_range_parallel(
-                    [url, *mirror_urls],
-                    0,
-                    kn if (0 < kn <= 600 * 1024 * 1024) else 0,
+                _check_stop(stop)
+                _emit_status(on_status, "正在流式解密解包无损原盘…")
+                passwords = _candidate_passwords(unzip_password, filename)
+                dest, _count, used_pwd = archive_extract.extract_archive_with_passwords(
                     archive_path,
-                    headers=req_headers,
-                    proxy=proxy,
-                    stop=stop,
-                    on_status=on_status,
-                    status_prefix=f"正在缓冲整盘 {ext_up}",
-                    timeout=timeout,
-                    max_workers=max_workers,
-                    max_wait_s=max(2.0, float(online_play_budget_s or 60.0)),
-                    eta_probe_delay_s=max(0.05, float(eta_probe_delay_s)),
-                    min_stall_bps=0.0,
-                    slow_reason_fn=_slow_archive_msg,
-                    max_total_bytes=_MAX_ARCHIVE_BYTES,
+                    extract_dir,
+                    passwords=passwords,
                 )
-
-            _check_stop(stop)
-            _emit_status(on_status, "正在流式解密解包无损原盘…")
-            passwords = _candidate_passwords(unzip_password, filename)
-            dest, _count, used_pwd = archive_extract.extract_archive_with_passwords(
-                archive_path,
-                extract_dir,
-                passwords=passwords,
-            )
-            existing = _scan_extracted_audio(dest)
-        finally:
-            try:
-                archive_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+                existing = _scan_extracted_audio(dest)
+                _save_extracted_manifest(job_dir, existing)
+                if existing and not want_basename:
+                    want_basename = _expected_manifest_basename([p.name for p in existing], detail, track_index)
+            finally:
+                try:
+                    archive_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     if not existing:
         raise ValueError("压缩包解压后未找到可播放的音频文件")
 
-    chosen_idx, chosen = _select_extracted_path(existing, detail, track_index)
+    chosen_idx, chosen = _select_extracted_path(existing, detail, track_index, want_basename=want_basename)
     try:
         os.utime(chosen, None)
     except OSError:
         pass
     prune_hires_rolling_cache(
         base_dir,
-        keep_paths={chosen},
+        keep_paths=_merge_keep_paths(chosen, extra_keep_paths),
         max_bytes=max_cache_bytes,
         max_tracks=max_cache_tracks,
     )
@@ -1392,7 +1706,7 @@ def progressive_unpack_first_track(
         else chosen.resolve().as_uri()
     )
     display_title = _detail_track_title(detail, track_index) or chosen.stem
-    return {
+    result: dict[str, object] = {
         "mode": "cached_lossless",
         "rolling": True,
         "cache_hit": cache_hit,
@@ -1423,6 +1737,16 @@ def progressive_unpack_first_track(
         "used_password": used_pwd,
         "force_ffmpeg_wav": force_wav,
     }
+    cue_chapters = expand_extracted_cue_chapters(extract_dir)
+    if cue_chapters:
+        result["cue_tracks"] = cue_chapters
+        c_idx = min(max(0, int(track_index)), len(cue_chapters) - 1)
+        result["cue_start_ms"] = int(cue_chapters[c_idx]["start_ms"])
+        result["cue_end_ms"] = int(cue_chapters[c_idx]["end_ms"])
+        result["cue_path"] = str(cue_chapters[c_idx]["cue_path"])
+        if not _detail_track_title(detail, track_index):
+            result["track"]["title"] = str(cue_chapters[c_idx]["title"])
+    return result
 
 
 def _select_audio_file(files: list[NetdiskFile], detail: HiResAlbumDetail, track_index: int) -> tuple[int, NetdiskFile]:
@@ -1596,6 +1920,7 @@ def resolve_direct_hires_stream(
     http_range_get=None,
     download_fn=None,
     on_status: Callable[[str], None] | None = None,
+    extra_keep_paths: Iterable[Path | str] = (),
 ) -> dict[str, object]:
     """Resolve the highest-bitrate playable stream for a Hi-Res album.
 
@@ -1728,6 +2053,7 @@ def resolve_direct_hires_stream(
                         detail,
                         track_index,
                         cinema_proxy=cinema_proxy,
+                        extra_keep_paths=extra_keep_paths,
                     )
                     if cached_hit is not None:
                         cached_hit["platform"] = plat
@@ -1745,20 +2071,27 @@ def resolve_direct_hires_stream(
                         stop=stop,
                         resolver_factory=resolver_factory,
                     )
+                    job_dir = base_dir / _stable_cache_key(cdn_url, arch.name, cache_identity=cache_ident)
                     zip_tracks: list[dict[str, object]] = []
                     if _ext_of(arch.name) == "zip":
-                        _emit_status(on_status, "正在读取 ZIP 中央目录曲目偏移…")
-                        try:
-                            zip_tracks = inspect_remote_zip_tracks(
-                                cdn_url,
-                                headers=cdn_headers,
-                                http_range_get=http_range_get,
-                                proxy=proxy,
-                                file_size=arch_size,
-                                stop=stop,
-                            )
-                        except Exception:  # noqa: BLE001
-                            zip_tracks = []
+                        cached_cd = _load_zip_cd_cache(job_dir, arch.name, arch_size)
+                        if cached_cd is not None:
+                            zip_tracks = cached_cd
+                        else:
+                            _emit_status(on_status, "正在读取 ZIP 中央目录曲目偏移…")
+                            try:
+                                zip_tracks = inspect_remote_zip_tracks(
+                                    cdn_url,
+                                    headers=cdn_headers,
+                                    http_range_get=http_range_get,
+                                    proxy=proxy,
+                                    file_size=arch_size,
+                                    stop=stop,
+                                )
+                                if zip_tracks:
+                                    _save_zip_cd_cache(job_dir, arch.name, arch_size, zip_tracks)
+                            except Exception:  # noqa: BLE001
+                                zip_tracks = []
 
                     unpacked: dict[str, object] | None = None
                     if _ext_of(arch.name) == "zip" and any(e.get("is_audio") for e in zip_tracks):
@@ -1779,6 +2112,7 @@ def resolve_direct_hires_stream(
                                 http_range_get=http_range_get,
                                 proxy=proxy,
                                 on_status=on_status,
+                                extra_keep_paths=extra_keep_paths,
                             )
                         except TimeoutError:
                             # Never download the entire ZIP when a single-track slice already hit the speed/ETA cap.
@@ -1808,6 +2142,7 @@ def resolve_direct_hires_stream(
                             proxy=proxy,
                             known_size=arch_size,
                             on_status=on_status,
+                            extra_keep_paths=extra_keep_paths,
                         )
                     unpacked["platform"] = plat
                     unpacked["mirror"] = mirror
@@ -1876,6 +2211,7 @@ def prefetch_next_hires_track(
     list_files_fn=None,
     resolver_factory=None,
     http_range_get=None,
+    extra_keep_paths: Iterable[Path | str] = (),
 ) -> bool:
     """Silently warm the next remote ZIP track into the bounded rolling cache window."""
     try:
@@ -1894,6 +2230,7 @@ def prefetch_next_hires_track(
             list_files_fn=list_files_fn,
             resolver_factory=resolver_factory,
             http_range_get=http_range_get,
+            extra_keep_paths=extra_keep_paths,
         )
         return res.get("mode") in ("cached_lossless", "direct_lossless")
     except Exception:  # noqa: BLE001
@@ -1910,6 +2247,7 @@ __all__ = [
     "MAX_ROLLING_CACHE_BYTES",
     "MAX_ROLLING_CACHE_TRACKS",
     "default_hires_cache_dir",
+    "expand_extracted_cue_chapters",
     "has_netdisk_auth",
     "inspect_remote_zip_tracks",
     "prefetch_next_hires_track",

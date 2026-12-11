@@ -13,12 +13,16 @@ $root = $PSScriptRoot
 $doShots = $Shots -or ($args -contains "--shots")
 if (-not $Workers -or $Workers -notmatch '^\d+$') { throw "Workers must be a number" }
 if (-not $Python) {
-    # The normal build/test environment first; the older scratch venv only as a fallback.
-    foreach ($candidate in @("Temp\og\venv\Scripts\python.exe", "Temp\og\venv-test\Scripts\python.exe")) {
-        $path = Join-Path $env:LOCALAPPDATA $candidate
-        if (Test-Path -LiteralPath $path -PathType Leaf) { $Python = $path; break }
+    # Prefer explicit env override and D:\og-venv-test before legacy C-drive temp venvs.
+    $candidates = @()
+    if ($env:COZONE_PYTHON) { $candidates += $env:COZONE_PYTHON }
+    $candidates += "D:\og-venv-test\Scripts\python.exe"
+    $candidates += (Join-Path $env:LOCALAPPDATA "Temp\og\venv\Scripts\python.exe")
+    $candidates += (Join-Path $env:LOCALAPPDATA "Temp\og\venv-test\Scripts\python.exe")
+    foreach ($path in $candidates) {
+        if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) { $Python = $path; break }
     }
-    if (-not $Python) { $Python = Join-Path $env:LOCALAPPDATA "Temp\og\venv\Scripts\python.exe" }
+    if (-not $Python) { $Python = "D:\og-venv-test\Scripts\python.exe" }
 }
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     Write-Host "找不到 Python：$Python（用 -Python 指定装好测试工具的 python.exe）"
@@ -60,8 +64,16 @@ try {
     if ($skips -contains "ruff") { $results["ruff"] = "跳过（-Skip）" } else {
         Head "ruff（ruff.toml：E、F）"
         $t0 = Get-Date
-        & $Python -m ruff check --config ruff.toml cozone tests run_cozone.py
+        & $Python -m ruff check --config ruff.toml cozone tests tools run_cozone.py
         Note "ruff" $LASTEXITCODE $t0
+    }
+
+    # ---- 1.5 privacy gate
+    if ($skips -contains "privacy") { $results["隐私门禁"] = "跳过（-Skip）" } else {
+        Head "隐私门禁（tools/privacy_gate.py --tree cozone）"
+        $t0 = Get-Date
+        & $Python -X utf8 tools/privacy_gate.py --tree (Join-Path $root "cozone")
+        Note "隐私门禁" $LASTEXITCODE $t0
     }
 
     # ---- 2 the pixel probes (tests/visual, also part of the whole suite: run first for a quick answer)
@@ -76,9 +88,10 @@ try {
 
     # ---- 3 the whole offline suite
     if ($skips -contains "tests") { $results["全套测试"] = "跳过（-Skip）" } else {
-        Head "全套离线测试（pytest -n 10）"
+        Head "全套离线测试（tools/run_modules.py --jobs $Workers）"
         $t0 = Get-Date
-        & $Python -X utf8 -m pytest tests -q -p no:cacheprovider -n $Workers
+        $suiteOut = Join-Path $env:TEMP "cozone_check_suite.json"
+        & $Python -X utf8 tools/run_modules.py $root $suiteOut --jobs $Workers
         Note "全套测试" $LASTEXITCODE $t0
     }
 

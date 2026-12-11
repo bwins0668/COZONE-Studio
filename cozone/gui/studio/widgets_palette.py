@@ -138,6 +138,26 @@ KEYWORD_ALIASES: Mapping[str, tuple[str, ...]] = {
     "yuanguanli": ("源管理",),
     "source": ("源", "片源"),
     "sources": ("源", "片源"),
+    # Deep-jump sections & live media transport aliases
+    "cnhifi": ("cnhifi", "母带"),
+    "hires": ("cnhifi", "母带"),
+    "mudai": ("cnhifi", "母带"),
+    "zzbf": ("正在播放",),
+    "bofang": ("正在播放", "播放"),
+    "bdsc": ("本地与收藏",),
+    "shoucang": ("收藏", "本地与收藏", "我的收藏"),
+    "sc": ("收藏", "本地与收藏", "我的收藏"),
+    "zj": ("追剧", "追剧与历史"),
+    "zhuiju": ("追剧", "追剧与历史"),
+    "lishi": ("历史", "追剧与历史"),
+    "ls": ("历史", "追剧与历史"),
+    "wdsc": ("我的收藏",),
+    "pip": ("画中画", "小窗"),
+    "hzh": ("画中画", "小窗"),
+    "xc": ("小窗", "画中画"),
+    "meiti": ("媒体",),
+    "mt": ("媒体",),
+    "ssls": ("搜索历史",),
 }
 
 # Short aliases whose meaning is explicitly disambiguated in KEYWORD_ALIASES (e.g. yy=影院 vs yyg=音乐).
@@ -159,8 +179,68 @@ _CJK_INITIAL_MAP: Mapping[str, str] = {
     "闭": "b", "络": "l", "代": "d", "脱": "t", "敏": "m", "生": "s", "成": "c", "平": "p",
     "台": "t", "工": "g", "区": "q", "列": "l", "表": "b", "频": "p", "道": "d", "视": "s",
     "聚": "j", "合": "h", "迁": "q", "移": "y", "知": "z", "当": "d", "前": "q",
-    "版": "b", "本": "b", "目": "m",
+    "版": "b", "本": "b", "目": "m", "专": "z", "正": "z", "在": "z", "放": "f",
+    "地": "d", "与": "y", "收": "s", "藏": "c", "剧": "j", "历": "l", "史": "s",
+    "我": "w", "的": "d", "媒": "m", "体": "t", "画": "h", "小": "x", "窗": "c",
+    "曲": "q", "母": "m", "带": "d", "一": "y", "上": "s", "静": "j",
 }
+
+_URL_OR_SHARE_HINTS: tuple[str, ...] = (
+    "http://",
+    "https://",
+    "magnet:?",
+    "ed2k://",
+    "pan.baidu.com",
+    "pan.quark.cn",
+    "pan.uc.cn",
+    "drive.uc.cn",
+    "115.com",
+    "115cdn.com",
+    "123pan.com",
+    "123pan.cn",
+    "123684.com",
+    "123865.com",
+    "123912.com",
+    "alipan.com",
+    "aliyundrive.com",
+    "pan.xunlei.com",
+    "lanzou",
+    "hires.cnhifi.net",
+    "cnhires.com",
+    "y.qq.com",
+    "music.163.com",
+    "pan点",
+    "提取码",
+    "解压码",
+    "解压密码",
+    ".m3u8",
+    ".m3u",
+)
+
+_EPHEMERAL_RECENT_PREFIXES: tuple[str, ...] = (
+    "@ ",
+    "# ",
+    "最近搜索 · ",
+    "在影院搜影片",
+    "在音乐 / CNHiFi 搜",
+    "全网三源齐搜",
+    "在 CNHiFi 母带专区打开专辑",
+    "在音乐工作区打开链接",
+    "立即加入传输队列",
+    "预览网盘目录并选文件下载",
+    "提取网页内全部网盘",
+    "通用采集下载",
+    "在影院直接播放该流",
+    "前往直播源管理",
+)
+
+
+def looks_like_url_or_share(text: str) -> bool:
+    """Pure-stdlib fast check for pasted URLs or netdisk/music/stream share text."""
+    low = str(text or "").strip().lower()
+    if not low:
+        return False
+    return any(h in low for h in _URL_OR_SHARE_HINTS)
 
 
 def format_shortcut_hint(hint: str, *, platform: str | None = None) -> str:
@@ -480,7 +560,12 @@ def build_default_window_commands(win: object) -> list[tuple[str, str, Callable[
     if has_ws or has_pg:
         cmds.extend([
             ("直播 · 源管理", "直播频道与源列表", lambda w=win: _jump_workspace_page(w, "live", "live_sources")),
+            ("直播 · 我的收藏", "常看电视频道与电台收藏", lambda w=win: _jump_workspace_page(w, "live", "live_fav")),
             ("影院 · 免登片源", "影视聚合源管理", lambda w=win: _jump_workspace_page(w, "cinema", "cinema_sources")),
+            ("影院 · 追剧与历史", "追剧单与观看进度续播", lambda w=win: _jump_workspace_page(w, "cinema", "cinema_watchlist")),
+            ("音乐 · CNHiFi 专区", "母带专辑与无损镜像", lambda w=win: _jump_workspace_page(w, "music", "music_cnhifi")),
+            ("音乐 · 正在播放", "歌词舞台与播放队列", lambda w=win: _jump_workspace_page(w, "music", "music_player")),
+            ("音乐 · 本地与收藏", "本地无损曲库与红心收藏", lambda w=win: _jump_workspace_page(w, "music", "music_library")),
         ])
 
     if has_pg:
@@ -628,7 +713,7 @@ class GlobalCommandPalette(QFrame):
         self._enrich_from_window = enrich_from_window
         self._recent_labels: list[str] = []
 
-        from .widgets import _BackdropScrim, attach_elevation
+        from .widgets import _BackdropScrim, _bind_theme_changed, attach_elevation
 
         self._scrim = _BackdropScrim(host)
         self._scrim.clicked.connect(self.dismiss)
@@ -649,7 +734,7 @@ class GlobalCommandPalette(QFrame):
         self._input = QLineEdit(self)
         self._input.setPlaceholderText("")
         self._input.setAccessibleName("搜索命令")
-        self._input.addAction(studio_theme.icon("search", "muted", 14), QLineEdit.LeadingPosition)
+        self._search_action = self._input.addAction(studio_theme.icon("search", "muted", 14), QLineEdit.LeadingPosition)
         self._input.textChanged.connect(self._rebuild)
         self._input.installEventFilter(self)
         close_btn = QPushButton("Esc", self)
@@ -679,7 +764,20 @@ class GlobalCommandPalette(QFrame):
         self._footer_lbl.setProperty("role", "subtle")
         self._footer_lbl.setContentsMargins(4, 2, 4, 0)
         root.addWidget(self._footer_lbl)
+        _bind_theme_changed(self, "_on_theme_changed")
         self.hide()
+
+    def _on_theme_changed(self) -> None:
+        try:
+            if getattr(self, "_search_action", None) is not None:
+                self._search_action.setIcon(studio_theme.icon("search", "muted", 14))
+            for ht in list(self._hint_labels):
+                if ht.objectName() == "studioShortcutPill":
+                    self._style_shortcut_pill(ht)
+            self._list_wrap.update()
+            self.update()
+        except RuntimeError:
+            return
 
     def _effective_platform(self) -> str:
         return sys.platform if self._platform is None else str(self._platform)
@@ -758,7 +856,7 @@ class GlobalCommandPalette(QFrame):
 
     def record_recent(self, label: str) -> None:
         norm = str(label or "").strip()
-        if not norm or norm.startswith(("@ ", "# ")):
+        if not norm or norm.startswith(_EPHEMERAL_RECENT_PREFIXES):
             return
         if norm in self._recent_labels:
             self._recent_labels.remove(norm)
@@ -963,9 +1061,19 @@ class GlobalCommandPalette(QFrame):
                 items.append((label, format_shortcut_hint(hint, platform=plat), fn))  # type: ignore[arg-type]
 
         if not prefix and raw and callable(self._semantic_fn):
-            sem_matches = list(self._semantic_fn(raw) or ())
-            for lbl, hint, fn in sem_matches:
-                items.append((str(lbl), format_shortcut_hint(str(hint or ""), platform=plat), fn))  # type: ignore[arg-type]
+            sem_matches = [
+                (str(lbl), format_shortcut_hint(str(hint or ""), platform=plat), fn)
+                for lbl, hint, fn in list(self._semantic_fn(raw) or ())
+            ]
+            if looks_like_url_or_share(raw) and sem_matches:
+                seen_lbls = {lbl for lbl, _h, _fn in sem_matches}
+                items = list(sem_matches) + [it for it in items if it[0] not in seen_lbls]  # type: ignore[assignment]
+            else:
+                seen_lbls = {it[0] for it in items}
+                for entry in sem_matches:
+                    if entry[0] not in seen_lbls:
+                        items.append(entry)  # type: ignore[arg-type]
+                        seen_lbls.add(entry[0])
 
         return items[:_MAX_VISIBLE_ENTRIES]
 

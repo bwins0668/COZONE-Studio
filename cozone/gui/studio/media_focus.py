@@ -12,7 +12,7 @@ import threading
 logger = logging.getLogger(__name__)
 
 MEDIA_FOCUS_OWNERS: frozenset[str] = frozenset(
-    {"cinema", "live", "music", "discover_music", "pip", "portal"}
+    {"cinema", "live", "music", "discover_music", "pip", "portal", "library"}
 )
 
 SUPPORTED_MEDIA_ACTIONS: frozenset[str] = frozenset(

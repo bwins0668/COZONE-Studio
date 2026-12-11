@@ -138,10 +138,11 @@ _NAME_FALLBACK = re.compile(
     r"(.*?)</(?P=tag)>",
     re.IGNORECASE | re.DOTALL,
 )
-_VIEWER_CONTAINER = re.compile(
-    r'<div\b[^>]*?\bid=["\'](?:_imageList|toonLayer)["\'][^>]*>(.*?)</div>',
-    re.IGNORECASE | re.DOTALL,
+_VIEWER_CONTAINER_OPEN = re.compile(
+    r'<div\b[^>]*?\bid=["\'](?:_imageList|toonLayer)["\'][^>]*>',
+    re.IGNORECASE,
 )
+_DIV_TOKEN = re.compile(r"<(/?)div\b[^>]*>", re.IGNORECASE)
 _H1_SUBJ = re.compile(
     r'<h1\b[^>]*?\bclass=["\'][^"\']*\bsubj\b[^"\']*["\'][^>]*>(.*?)</h1>',
     re.IGNORECASE | re.DOTALL,
@@ -253,6 +254,23 @@ def _card_alt(block: str) -> str:
     return ""
 
 
+def _extract_viewer_container(page: str) -> str:
+    """Return balanced inner HTML of ``#_imageList`` or ``#toonLayer`` without truncating on nested ``<div>``s."""
+    m = _VIEWER_CONTAINER_OPEN.search(page)
+    if m is None:
+        return ""
+    start = m.end()
+    depth = 1
+    for tok in _DIV_TOKEN.finditer(page, start):
+        if tok.group(1) == "/":
+            depth -= 1
+            if depth == 0:
+                return page[start:tok.start()]
+        elif not tok.group(0).rstrip().endswith("/>"):
+            depth += 1
+    return page[start:]
+
+
 def _extract_viewer_images(page: str) -> list[str]:
     urls: list[str] = []
     for m in _IMG_TAG.finditer(page):
@@ -268,9 +286,9 @@ def _extract_viewer_images(page: str) -> list[str]:
                     urls.append(checked)
                 break
     if not urls:
-        box = _VIEWER_CONTAINER.search(page)
-        if box is not None:
-            for m in _IMG_TAG.finditer(box.group(1)):
+        container_html = _extract_viewer_container(page)
+        if container_html:
+            for m in _IMG_TAG.finditer(container_html):
                 attrs = _attrs(m.group(0))
                 classes = set(attrs.get("class", "").split())
                 if "_thumbnailImages" in classes or "_thumbnailCheckVisible" in classes:
@@ -703,7 +721,7 @@ class WebtoonSource:
         return {"Referer": cdn_referer_for(viewer_or_page)}
 
     def _fetch(self, url: str, limit: int, cancel: Cancel) -> bytes:
-        status, _headers, body = self._request_with_retry(
+        status, headers, body = self._request_with_retry(
             url,
             max_bytes=limit,
             cancel=cancel,
@@ -712,7 +730,11 @@ class WebtoonSource:
             pace=False,
         )
         if status == 429:
-            self._answer(status)
+            self._answer(status, parse_retry_after(headers, self._wall()))
+        elif status == 403:
+            wait = parse_retry_after(headers, self._wall())
+            if wait is not None:
+                self._answer(status, wait)
         if status != 200:
             raise ComicError("这页暂时取不到，可重试")
         check_image(body)

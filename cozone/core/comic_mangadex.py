@@ -304,6 +304,7 @@ class MangaDexSource:
         self._servers: OrderedDict[str, tuple[str, str, list[str], float, str]] = OrderedDict()
         self._report = _Reporter(self._http)
         self.languages: tuple[str, ...] = LANGUAGES
+        self.merge_languages: bool = False
         self.ratings: tuple[str, ...] = RATINGS
         self.category: str = "latest"
         self.max_retries: int = max(0, int(max_retries))
@@ -585,10 +586,15 @@ class MangaDexSource:
         base = [("limit", str(CHAPTERS)), ("offset", str(offset)), ("order[chapter]", "asc"), ("includes[]", "scanlation_group"),
                 *self._rating_query()]
         chinese = [x for x in self.languages if x.startswith("zh")]
-        # readable here and Chinese, then readable here, then everything; the first that has anything is kept for the next pages
-        choices = [[*(("translatedLanguage[]", x) for x in group), *extra]
-                   for group, extra in (((chinese, ONLY_HERE),) if chinese else ()) + ((self.languages, ONLY_HERE), (self.languages, ()))]
-        key = (_uuid(comic_id), self.languages, self.ratings)
+        if self.merge_languages:
+            # bilingual merge mode: query all configured languages together, then prefer Chinese per chapter number
+            choices = [[*(("translatedLanguage[]", x) for x in self.languages), *extra]
+                       for extra in (ONLY_HERE, ())]
+        else:
+            # readable here and Chinese, then readable here, then everything; the first that has anything is kept for the next pages
+            choices = [[*(("translatedLanguage[]", x) for x in group), *extra]
+                       for group, extra in (((chinese, ONLY_HERE),) if chinese else ()) + ((self.languages, ONLY_HERE), (self.languages, ()))]
+        key = (_uuid(comic_id), self.languages, self.ratings, bool(self.merge_languages))
         with self._lock:
             kept = self._feeds.get(key)
         data: dict = {}
@@ -618,6 +624,10 @@ class MangaDexSource:
             title = " ".join(x for x in (f"第 {number} 话" if number else "", name) if x) or "单篇"
             out.append(Chapter(row["id"], title, number, _text(a.get("translatedLanguage"), 12),
                                "、".join(g for g in groups if g), max(0, pages), link))
+        if self.merge_languages and chinese:
+            zh_nums = {c.number for c in out if c.number and c.language.lower().startswith("zh")}
+            if zh_nums:
+                out = [c for c in out if not c.number or c.language.lower().startswith("zh") or c.number not in zh_nums]
         total = data.get("total") if isinstance(data.get("total"), int) else 0
         return ChapterPage(out, page, offset + CHAPTERS < min(total, 10_000 - CHAPTERS), total)
 
@@ -668,7 +678,11 @@ class MangaDexSource:
             try:
                 return self._picture(f"{server[0]}/{quality_path}/{server[1]}/{page.name}", cancel)
             except ComicError as e:
-                if attempt or e.kind in ("cancelled", "limited", "unsafe"):
+                if (
+                    attempt
+                    or e.kind in ("cancelled", "limited", "unsafe", "too_large", "unsupported")
+                    or getattr(e, "_no_http_response", False)
+                ):
                     raise
                 with self._lock:
                     known = self._servers.get(page.chapter_id)
@@ -678,19 +692,46 @@ class MangaDexSource:
 
     def _picture(self, url: str, cancel: Cancel) -> bytes:
         self._check_block()
-        start, body, cached, failure = self._clock(), b"", False, None
+        start, body, cached, failure, got_response = self._clock(), b"", False, None, False
         try:
             status, headers, body = self._http("GET", url, max_bytes=MAX_PAGE_BYTES, cancel=cancel, timeout=60)
+            got_response = True
             cached = headers.get("x-cache", "").upper().startswith("HIT")
-            if status != 200:
+            if status == 429:
+                wait = parse_retry_after(headers, self._wall())
+                self._block(min(3600.0, max(5.0, 60.0 if wait is None else wait)))
+                self._check_block()
+            elif status == 403:
+                wait = parse_retry_after(headers, self._wall())
+                if wait is not None:
+                    self._block(min(3600.0, max(5.0, wait)))
+                    self._check_block()
+                failure = ComicError("这页暂时取不到，可重试")
+            elif status != 200:
                 failure = ComicError("这页暂时取不到，可重试")
             else:
-                check_image(body)
+                ctype = str(headers.get("content-type", "")).lower()
+                head = body[:64].lstrip().lower()
+                if "text/html" in ctype or head.startswith((b"<html", b"<!doctype")):
+                    failure = ComicError("这页暂时取不到，可重试", "network")
+                else:
+                    check_image(body)
         except ComicError as e:
+            if not got_response:
+                e._no_http_response = True  # type: ignore[attr-defined]
             failure = e
         host = (urlsplit(url).hostname or "").lower()
-        if (failure is None or failure.kind not in ("cancelled", "unsafe")) and not (
-                host == "mangadex.org" or host.endswith(".mangadex.org")):
+        should_report = (
+            (
+                failure is None
+                or (
+                    got_response
+                    and failure.kind not in ("cancelled", "unsafe", "too_large", "unsupported", "limited")
+                )
+            )
+            and not (host == "mangadex.org" or host.endswith(".mangadex.org"))
+        )
+        if should_report:
             self._report.put({"url": url, "success": failure is None, "cached": cached, "bytes": len(body),
                               "duration": int((self._clock() - start) * 1000)})
         if failure is not None:

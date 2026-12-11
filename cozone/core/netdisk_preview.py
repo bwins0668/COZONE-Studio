@@ -1,7 +1,7 @@
 """Login-free share folder preview & selective file filtering for all 7 netdisks."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable
 from urllib.parse import urlsplit
 
@@ -47,8 +47,10 @@ def _make_resolver(platform: str, url: str, http: NetdiskHttp):
         from ..engines.ctfile import CtFileResolver
         return CtFileResolver(http)
     if platform == "lanzou":
+        from ..engines.ilanzou import is_ilanzou_host
+
         host = (urlsplit(url).hostname or "").lower()
-        if "ilanzou" in host:
+        if is_ilanzou_host(host):
             from ..engines.ilanzou import ILanzouResolver
             return ILanzouResolver(http)
         from ..engines.lanzou import LanzouResolver
@@ -148,19 +150,33 @@ def list_share_files(
         root_dir = "" if raw_root in ("", "/") else raw_root
         root = resolver.list(share, root_dir)
         out: list[NetdiskFile] = []
-        stack = [(f, 0) for f in reversed(root)]
+        seen_dirs: set[str] = set()
+        if root_dir:
+            seen_dirs.add(root_dir)
+        stack: list[tuple[NetdiskFile, int, str]] = [(f, 0, "") for f in reversed(root)]
         while stack:
             _check()
-            item, depth = stack.pop()
+            item, depth, cur_rel = stack.pop()
             if not item.is_dir:
+                existing_rel = str(getattr(item, "rel_dir", "") or "").strip().strip("/\\")
+                if cur_rel and not existing_rel:
+                    item = replace(item, rel_dir=cur_rel)
+                elif cur_rel and existing_rel and not existing_rel.startswith(cur_rel + "/"):
+                    item = replace(item, rel_dir=f"{cur_rel}/{existing_rel}")
                 out.append(item)
                 if len(out) >= MAX_PREVIEW_FILES:
                     break
                 continue
             if depth >= MAX_PREVIEW_DEPTH:
                 continue
+            dir_key = str(getattr(item, "fid", "") or "").strip()
+            if not dir_key or dir_key in seen_dirs:
+                continue
+            seen_dirs.add(dir_key)
+            sub_name = str(getattr(item, "name", "") or "").strip().strip("/\\")
+            next_rel = f"{cur_rel}/{sub_name}" if (cur_rel and sub_name) else (sub_name or cur_rel)
             children = resolver.list(share, item.fid)
-            stack.extend((c, depth + 1) for c in reversed(children))
+            stack.extend((c, depth + 1, next_rel) for c in reversed(children))
         total_b = sum(max(0, int(f.size or 0)) for f in out)
         return SharePreview(
             platform=plat,
@@ -170,4 +186,10 @@ def list_share_files(
             total_bytes=total_b,
         )
     finally:
+        close_fn = getattr(resolver, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
         sess.close()

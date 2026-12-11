@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import sqlite3
+import threading
 import time
 
 from . import settings as _settings
@@ -45,35 +46,62 @@ class Download:
     root: str
 
 
+@dataclass(frozen=True)
+class ShelfEntry:
+    item: ComicItem
+    added: float
+    last_read: float
+
+
+_SIDECARS = ("", "-wal", "-shm", "-journal")
+
+
 def _set_aside(path: Path) -> None:
     """A damaged file is renamed, never deleted (an own name: 'library-damaged-' is the library's restore list)."""
     stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
     while True:
         dest = path.with_name(f"comic-damaged-{stamp}{'' if n == 1 else f'-{n}'}.db")
-        if not any(Path(f"{dest}{s}").exists() for s in ("", "-wal", "-shm")):
+        if not any(Path(f"{dest}{s}").exists() for s in _SIDECARS):
             break
         n += 1
-    os.rename(path, dest)
-    for s in ("-wal", "-shm"):
-        if Path(f"{path}{s}").exists():
-            os.rename(f"{path}{s}", f"{dest}{s}")
+    renamed: list[tuple[str, str]] = []
+    try:
+        src_main, dst_main = str(path), str(dest)
+        os.rename(src_main, dst_main)
+        renamed.append((src_main, dst_main))
+        for s in _SIDECARS[1:]:
+            src = f"{path}{s}"
+            if Path(src).exists():
+                dst = f"{dest}{s}"
+                os.rename(src, dst)
+                renamed.append((src, dst))
+    except OSError:
+        for src, dst in reversed(renamed):
+            try:
+                os.rename(dst, src)
+            except OSError:
+                pass
+        raise
 
 
 class ComicStore:
     """Every call opens and closes its own connection.  ``problem`` != '': nothing is saved, the reader still works."""
 
     def __init__(self, base: Path | None = None):
+        self._lock = threading.RLock()
         self.path = Path(base if base is not None else _settings.app_dir()) / DB_NAME
         self.problem = ""
         try:
-            self._prepare()
+            with self._lock:
+                self._prepare()
         except sqlite3.DatabaseError as e:
             if isinstance(e, sqlite3.OperationalError) and "malformed" not in str(e):
                 self.problem = "漫画记录暂时打不开，这次不保存进度"
                 return
             try:
-                _set_aside(self.path)
-                self._prepare()
+                with self._lock:
+                    _set_aside(self.path)
+                    self._prepare()
             except (OSError, sqlite3.Error):
                 self.problem = "漫画记录已损坏，这次不保存进度"
         except OSError:
@@ -81,13 +109,14 @@ class ComicStore:
 
     @contextmanager
     def _db(self):
-        c = sqlite3.connect(self.path, timeout=3)
-        try:
-            c.execute("PRAGMA busy_timeout=3000")
-            with c:
-                yield c
-        finally:
-            c.close()
+        with self._lock:
+            c = sqlite3.connect(self.path, timeout=3)
+            try:
+                c.execute("PRAGMA busy_timeout=3000")
+                with c:
+                    yield c
+            finally:
+                c.close()
 
     def _prepare(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -101,7 +130,8 @@ class ComicStore:
                 raise sqlite3.DatabaseError("malformed")
             for statement in _SCHEMA.split(";"):
                 c.execute(statement)
-            c.execute(f"PRAGMA user_version={VERSION}")
+            if version != VERSION:
+                c.execute(f"PRAGMA user_version={VERSION}")
 
     def _write(self, sql: str, values: tuple) -> bool:
         if self.problem:
@@ -141,11 +171,41 @@ class ComicStore:
     def on_shelf(self, source: str, comic_id: str) -> bool:
         return bool(self._read("SELECT 1 FROM shelf WHERE source=? AND id=?", (source, comic_id)))
 
+    def shelf_entries(self) -> list[ShelfEntry]:
+        rows = self._read(
+            "SELECT s.source, s.id, s.title, s.cover, s.subtitle, p.chapter_title, p.page, p.pages, s.added, p.at "
+            "FROM shelf s LEFT JOIN progress p ON p.source=s.source AND p.id=s.id "
+            "ORDER BY COALESCE(p.at, s.added) DESC LIMIT 2000"
+        )
+        return [
+            ShelfEntry(
+                ComicItem(r[0], r[1], r[2], r[3], f"{r[5]}  {r[6] + 1}/{r[7]}" if r[5] is not None else r[4]),
+                float(r[8] or 0.0),
+                float(r[9]) if r[9] is not None else 0.0,
+            )
+            for r in rows
+        ]
+
     def shelf(self) -> list[ComicItem]:
-        rows = self._read("SELECT s.source, s.id, s.title, s.cover, s.subtitle, p.chapter_title, p.page, p.pages FROM shelf s "
-                          "LEFT JOIN progress p ON p.source=s.source AND p.id=s.id "
-                          "ORDER BY COALESCE(p.at, s.added) DESC LIMIT 2000")
-        return [ComicItem(r[0], r[1], r[2], r[3], f"{r[5]}  {r[6] + 1}/{r[7]}" if r[5] is not None else r[4]) for r in rows]
+        return [e.item for e in self.shelf_entries()]
+
+    def spread_offset(self, source: str, comic_id: str) -> bool:
+        return self.pref(f"spread_offset:{source}:{comic_id}", "0") == "1"
+
+    def set_spread_offset(self, source: str, comic_id: str, enabled: bool) -> bool:
+        return self.set_pref(f"spread_offset:{source}:{comic_id}", "1" if enabled else "0")
+
+    def latest_marker(self, source: str, comic_id: str) -> str:
+        return self.pref(f"latest_chapter:{source}:{comic_id}", "")
+
+    def set_latest_marker(self, source: str, comic_id: str, marker: str) -> bool:
+        return self.set_pref(f"latest_chapter:{source}:{comic_id}", marker)
+
+    def has_update(self, source: str, comic_id: str) -> bool:
+        return self.pref(f"has_update:{source}:{comic_id}", "0") == "1"
+
+    def set_has_update(self, source: str, comic_id: str, updated: bool) -> bool:
+        return self.set_pref(f"has_update:{source}:{comic_id}", "1" if updated else "0")
 
     def save_progress(self, source: str, comic_id: str, chapter: str, chapter_title: str, page: int, pages: int,
                       mode: str, rtl: bool) -> bool:

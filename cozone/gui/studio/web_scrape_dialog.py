@@ -1,7 +1,7 @@
 """Generic Webpage Share Link Scraper & Virtualized Multi-Select Batch Enqueue Dialog."""
 from __future__ import annotations
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, SIGNAL, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from ...core import platforms as PF
 from ...core.netdisk_search_models import VALIDITY_VALID
 from ...core.web_share_scraper import ScrapedWebShare, WebScrapeResult, scrape_webpage_shares
-from ..qthreads import FnWorker, release
+from ..qthreads import FnWorker, disconnect_all, release
 from .theme import apply_windows_titlebar, studio_theme
 from .widgets import StudioDialogHeader, apply_studio_chrome
 
@@ -221,7 +221,13 @@ class WebScrapePickerDialog(QDialog):
 
         w = FnWorker(_work)
         self._worker = w
-        w.done.connect(lambda res, err, wk=w: self._on_loaded(wk, res, err), Qt.QueuedConnection)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_loaded(wk, res, err),
+            Qt.QueuedConnection,
+        )
         w.start()
 
     def _on_loaded(self, worker: FnWorker, res, exc) -> None:
@@ -289,9 +295,18 @@ class WebScrapePickerDialog(QDialog):
             return []
         return [it for it in self._result.items if it.url in self._checked]
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+    def shutdown(self) -> None:
         self._closed = True
-        if self._worker is not None:
-            release(self._worker)
-            self._worker = None
+        worker, self._worker = self._worker, None
+        if worker is not None:
+            worker.cancel()
+            disconnect_all(worker.done)
+            release(worker)
+
+    def done(self, result: int) -> None:  # noqa: N802
+        self.shutdown()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.shutdown()
         super().closeEvent(event)

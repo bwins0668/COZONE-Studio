@@ -19,11 +19,13 @@ from ...core import bt_policy
 from ...core.aggregation_models import CatalogItem, DownloadOption
 from ...core.collection_admission import create_collection_spec
 from ...core.models import TaskOptions
+from ...core.search_history_store import shared_search_history_store, should_record_query
 from ...core import settings as _settings
 from .discover_admission import AdmissionResults, AdmissionRow
 from .motion import FadeSlideStack, ShimmerSkeleton, bind_frame_clock, motion_enabled
+from .search_history_bar import SearchHistoryBar
 from .theme import studio_theme
-from .widgets import PillSegment, StudioCard, StudioPageHeader
+from .widgets import PillSegment, StudioCard, StudioPageHeader, _bind_theme_changed
 
 # Failure-message markers that indicate a proxy/network problem worth a contextual CTA.
 _PROXY_HINT_MARKERS = ("proxy", "代理", "timeout", "超时", "connect", "连接", "403", "clash", "ssl")
@@ -149,6 +151,15 @@ class DiscoverHubPage(QWidget):
         self.page_header.add_action(self.src_btn)
         lay.addWidget(self.page_header)
 
+        self.search_history_bar = SearchHistoryBar(self, max_visible=8)
+        self.search_history_bar.bind_callbacks(
+            load_fn=lambda: shared_search_history_store().list_recent("discover", limit=8),
+            on_select=self._select_search_history,
+            remove_fn=self._remove_search_history,
+            clear_fn=self._clear_search_history,
+        )
+        lay.addWidget(self.search_history_bar)
+
         hdr_div = QFrame(self)
         hdr_div.setObjectName("studioDialogDivider")
         hdr_div.setFixedHeight(1)
@@ -170,7 +181,7 @@ class DiscoverHubPage(QWidget):
             self.stack.addWidget(holder)
         card_lay.addWidget(self.stack, 1)
         lay.addWidget(self.card, 1)
-        studio_theme.theme_changed.connect(self._refresh_header_icons)
+        _bind_theme_changed(self, "_refresh_header_icons")
 
     def _refresh_header_icons(self, _name: str = "") -> None:
         try:
@@ -339,6 +350,28 @@ class DiscoverHubPage(QWidget):
                     finally:
                         self._syncing_query = False
 
+    def _select_search_history(self, query: str) -> None:
+        self.fed_input.setText(query)
+        self._search_current_tab()
+
+    def _remove_search_history(self, query: str) -> None:
+        shared_search_history_store().remove("discover", query)
+        self.search_history_bar.refresh()
+
+    def _clear_search_history(self) -> None:
+        shared_search_history_store().clear("discover")
+        self.search_history_bar.refresh()
+
+    def refresh_search_history(self) -> None:
+        if hasattr(self, "search_history_bar"):
+            self.search_history_bar.refresh()
+        nd = self._widgets.get("netdisk")
+        if nd is not None and hasattr(nd, "_refresh_history_chips"):
+            try:
+                nd._refresh_history_chips()
+            except Exception:
+                pass
+
     def _search_current_tab(self) -> None:
         kw = (self.fed_input.text() if hasattr(self, "fed_input") else "").strip()
         if not kw:
@@ -363,6 +396,10 @@ class DiscoverHubPage(QWidget):
         if w is None:
             return
         kw = (keyword or "").strip()
+        if kw and should_record_query(kw):
+            shared_search_history_store().record("discover", kw)
+            if hasattr(self, "search_history_bar"):
+                self.search_history_bar.refresh()
         self._last_fed_keyword = kw or self._last_fed_keyword
         self._syncing_query = True
         try:
@@ -407,6 +444,10 @@ class DiscoverHubPage(QWidget):
             if hasattr(self, "fed_input"):
                 self.fed_input.setFocus()
             return
+        if should_record_query(kw):
+            shared_search_history_store().record("discover", kw)
+            if hasattr(self, "search_history_bar"):
+                self.search_history_bar.refresh()
         self._search_generation += 1
         self._last_fed_keyword = kw
         self._syncing_query = True
@@ -581,6 +622,15 @@ class DiscoverHubPage(QWidget):
             it = lay.takeAt(0)
             w_old = it.widget()
             if w_old is not None:
+                for meth in ("shutdown", "close_workspace"):
+                    fn = getattr(w_old, meth, None)
+                    if callable(fn):
+                        try:
+                            fn()
+                        except Exception:
+                            pass
+                if self._widgets.get(key) is w_old:
+                    self._widgets.pop(key, None)
                 w_old.hide()
                 w_old.setParent(None)
                 w_old.deleteLater()
@@ -723,7 +773,7 @@ class DiscoverHubPage(QWidget):
         dlg = ShareFilePickerDialog(
             hit.url,
             hit.password or "",
-            proxy=self._host.s.proxy_for("sites"),
+            proxy=self._host.s.proxy_for(hit.platform or "sites"),
             cookie_spec=self._host.s.cookie_spec(hit.platform),
             parent=self,
         )
@@ -771,6 +821,7 @@ class DiscoverHubPage(QWidget):
         task_id = admissions[0].task_id
         if not added:
             return AdmissionRow(title, "已在队列", task_id=task_id), False
+        from ...core import cookies as _ck
         from ...core import platforms as PF
         from ...core.platform_groups import CORE_LOGIN_NETDISK_KEYS, LOGIN_PROMPT_NETDISK_KEYS
 
@@ -778,7 +829,10 @@ class DiscoverHubPage(QWidget):
             hit.platform in CORE_LOGIN_NETDISK_KEYS
             or (hit.platform in LOGIN_PROMPT_NETDISK_KEYS and PF.is_known(hit.platform) and PF.info(hit.platform).login)
         )
-        if needs_login and not s.cookie_spec(hit.platform):
+        has_login = bool(s.cookie_spec(hit.platform)) or (
+            s.cookie_choice(hit.platform).mode != "none" and _ck.has_token_login(hit.platform)
+        )
+        if needs_login and not has_login:
             return AdmissionRow(title, "需登录", f"任务已入队。请在账号中心登录{label}后继续。", task_id), True
         return AdmissionRow(title, "已入队", task_id=task_id), True
 
@@ -1113,10 +1167,17 @@ class DiscoverHubPage(QWidget):
         self._show_admission_results([row])
 
     def shutdown(self) -> None:
-        try:
-            studio_theme.theme_changed.disconnect(self._refresh_header_icons)
-        except Exception:
-            pass
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            try:
+                unbind()
+            except Exception:
+                pass
+        else:
+            try:
+                studio_theme.theme_changed.disconnect(self._refresh_header_icons)
+            except Exception:
+                pass
         clk = getattr(self, "_count_clock", None)
         if clk is not None:
             try:

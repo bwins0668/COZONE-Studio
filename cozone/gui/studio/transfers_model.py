@@ -226,6 +226,7 @@ class StudioTransferModel(QAbstractListModel):
             round(float(getattr(st, "speed", 0.0) or 0.0), 1),
             str(getattr(st, "login_problem", "") or ""),
             str(getattr(st, "folder", "") or ""),
+            int(getattr(st, "order", 0) or 0),
         )
 
     def set_filter(self, key: str) -> None:
@@ -260,18 +261,17 @@ class StudioTransferModel(QAbstractListModel):
                 continue
             out.append(st)
 
-        # Prioritize actionable failures / attention items first, then active running, then queued, then done
-        def _rank(s: TaskState) -> tuple[int, float]:
+        # Prioritize actionable failures / attention items first, then active running, then queued (by order), then done
+        def _rank(s: TaskState) -> tuple[int, float, float]:
+            ord_v = float(getattr(s, "order", 0) or 0)
             if s.status in ACTION_STATUSES or s.login_problem in (NEED_LOGIN, NEED_VERIFY):
-                return (0, -float(getattr(s, "ended", 0) or 0))
+                return (0, -float(getattr(s, "ended", 0) or 0), ord_v)
             if s.status == RUNNING:
-                return (1, -float(getattr(s, "started", 0) or 0))
+                return (1, ord_v, -float(getattr(s, "started", 0) or 0))
             if s.status in (QUEUED, PAUSED):
-                ord_v = getattr(s, "created", None)
-                if ord_v is None:
-                    ord_v = getattr(s, "order", 0)
-                return (2, float(ord_v or 0))
-            return (3, -float(getattr(s, "ended", 0) or 0))
+                created_v = float(getattr(s, "created", 0) or 0)
+                return (2, ord_v, created_v)
+            return (3, -float(getattr(s, "ended", 0) or 0), ord_v)
 
         out.sort(key=_rank)
         old_ids = [t.id for t in self._rows]

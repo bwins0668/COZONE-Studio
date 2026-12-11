@@ -728,6 +728,8 @@ class DbPortalOverlay(QWidget):
             self._sections[key] = page
             self._wire_section_page(page)
         if key == self._active_key:
+            if params:
+                call_section_enter(page, params)
             return True
         if self.docked_player is not None:
             self._teardown_docked_player()

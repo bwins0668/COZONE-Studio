@@ -45,6 +45,25 @@ _SPEC_RE = re.compile(
     re.I,
 )
 _UNZIP_RE = re.compile(r"默认解压密码[:：]?\s*([A-Za-z0-9._-]{2,32})", re.I)
+_SCRIPT_URL_RE = re.compile(r"""https?://[^\s'"<>\\)\]]+""", re.I)
+_SCRIPT_INTEREST_MARKERS = (
+    "aplayer",
+    "audio",
+    "pan.",
+    "123pan",
+    "123684",
+    "123865",
+    "123912",
+    "aliyundrive",
+    "alipan",
+    "cloud.189",
+    "caiyun.139",
+    "lanzou",
+    "ctfile",
+    "解压密码",
+    "提取码",
+    "pwd",
+)
 _APLAYER_URL_RE = re.compile(r"""url\s*:\s*(['"])(https?://[^'"]+)\1""", re.I)
 _APLAYER_NAME_RE = re.compile(r"""name\s*:\s*(['"])([^'"]{1,200})\1""", re.I)
 _DURATION_RE = re.compile(r"(?:\b|\(|\[|【)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\b|\)|\]|】)")
@@ -136,14 +155,52 @@ class _Document(HTMLParser):
         self.styles: list[str] = []
         self._in_script = False
         self._in_style = False
+        self._script_buf: list[str] = []
+        self._script_len: int = 0
+        self._style_buf: list[str] = []
+        self._style_len: int = 0
         self.og_image: str = ""
+
+    def _flush_script_buf(self) -> None:
+        if not self._script_buf:
+            return
+        full = "".join(self._script_buf)[:65536]
+        self._script_buf.clear()
+        self._script_len = 0
+        if len(self.scripts) >= 32:
+            return
+        low = full.lower()
+        if any(m in low for m in _SCRIPT_INTEREST_MARKERS):
+            self.scripts.append(full)
+
+    def _flush_style_buf(self) -> None:
+        if not self._style_buf:
+            return
+        full = "".join(self._style_buf)[:65536]
+        self._style_buf.clear()
+        self._style_len = 0
+        if len(self.styles) < 16:
+            self.styles.append(full)
+
+    def close(self) -> None:
+        if self._in_script:
+            self._in_script = False
+            self._flush_script_buf()
+        if self._in_style:
+            self._in_style = False
+            self._flush_style_buf()
+        super().close()
 
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
         if tag == "script":
             self._in_script = True
+            self._script_buf.clear()
+            self._script_len = 0
         elif tag == "style":
             self._in_style = True
+            self._style_buf.clear()
+            self._style_len = 0
         if self.ignored:
             if tag in _IGNORED or tag == self.ignored[-1]:
                 self.ignored.append(tag)
@@ -183,8 +240,10 @@ class _Document(HTMLParser):
         tag = tag.lower()
         if tag == "script":
             self._in_script = False
+            self._flush_script_buf()
         elif tag == "style":
             self._in_style = False
+            self._flush_style_buf()
         if self.ignored:
             if tag == self.ignored[-1]:
                 self.ignored.pop()
@@ -196,12 +255,18 @@ class _Document(HTMLParser):
 
     def handle_data(self, data):
         if self._in_script and data:
-            if len(self.scripts) < 32 and ("APlayer" in data or "audio" in data):
-                self.scripts.append(data[:32768])
+            rem = 65536 - self._script_len
+            if rem > 0:
+                piece = data[:rem]
+                self._script_buf.append(piece)
+                self._script_len += len(piece)
             return
         if self._in_style and data:
-            if len(self.styles) < 16:
-                self.styles.append(data[:32768])
+            rem = 65536 - self._style_len
+            if rem > 0:
+                piece = data[:rem]
+                self._style_buf.append(piece)
+                self._style_len += len(piece)
             return
         if not self.ignored and data:
             children = self.stack[-1].children
@@ -589,10 +654,23 @@ def extract_detail_metadata(
         m_unzip = _UNZIP_RE.search(raw_text)
         if m_unzip:
             unzip_pwd = m_unzip.group(1).strip()
+    if not unzip_pwd:
+        for script_body in scripts:
+            m_unzip = _UNZIP_RE.search(script_body)
+            if m_unzip:
+                unzip_pwd = m_unzip.group(1).strip()
+                break
 
     mirrors: list[dict[str, str]] = []
     seen_urls: set[str] = set()
-    from ..engines.netdisk import pwd_from_query, text_pwd
+    from ..engines.netdisk import pwd_from_query, text_pwd, text_unpack_pwd
+
+    if not unzip_pwd:
+        for script_body in scripts:
+            cand_uz = text_unpack_pwd(script_body)
+            if cand_uz:
+                unzip_pwd = cand_uz
+                break
 
     for node in root.nodes():
         if node.tag != "a":
@@ -620,6 +698,33 @@ def extract_detail_metadata(
                 "note": " · ".join(note_parts),
             }
         )
+
+    # Also scan complete accumulated <script> blocks for JS-embedded netdisk URLs/passwords
+    for script_body in scripts:
+        for m_su in _SCRIPT_URL_RE.finditer(script_body):
+            href = _abs_url(m_su.group(0).rstrip(".,;"), canon_origin)
+            if not href or href in seen_urls:
+                continue
+            nd = _netdisk_platform(href)
+            if nd is None:
+                continue
+            seen_urls.add(href)
+            plat, plat_label = nd
+            ctx_slice = script_body[max(0, m_su.start() - 60) : min(len(script_body), m_su.end() + 120)]
+            pwd = pwd_from_query(href) or text_pwd(ctx_slice)
+            note_parts = [f"提取码 {pwd}" if pwd else "需核实是否免密"]
+            if unzip_pwd:
+                note_parts.append(f"默认解压密码 {unzip_pwd}")
+            mirrors.append(
+                {
+                    "platform": plat,
+                    "platform_label": plat_label,
+                    "url": href,
+                    "access_code": pwd,
+                    "unzip_password": unzip_pwd,
+                    "note": " · ".join(note_parts),
+                }
+            )
 
     audition_url = ""
     for script_body in scripts:
@@ -1190,6 +1295,56 @@ def parse_detail_html(raw: bytes, item: CatalogItem, *, origin: str = ORIGIN) ->
                     source_url=item.source_url,
                     is_original=True,
                     evidence=("cnhifi:direct_audio",),
+                    recording_id=item.item_id,
+                )
+            )
+
+    # 1b. Scan complete accumulated <script> blocks for JS-embedded netdisk links
+    from ..engines.netdisk import pwd_from_query, text_pwd, text_unpack_pwd
+
+    if not unzip_pwd:
+        for script_body in scripts:
+            cand_uz = text_unpack_pwd(script_body)
+            if cand_uz:
+                unzip_pwd = cand_uz
+                break
+    for script_idx, script_body in enumerate(scripts):
+        for m_idx, m_su in enumerate(_SCRIPT_URL_RE.finditer(script_body)):
+            href = _abs_url(m_su.group(0).rstrip(".,;"), origin)
+            if not href or href in seen_urls:
+                continue
+            nd = _netdisk_platform(href)
+            if nd is None:
+                continue
+            seen_urls.add(href)
+            plat, plat_label = nd
+            ctx_slice = script_body[max(0, m_su.start() - 60) : min(len(script_body), m_su.end() + 120)]
+            pwd = pwd_from_query(href) or text_pwd(ctx_slice)
+            note_parts = [f"提取码 {pwd}" if pwd else "需核实是否免密"]
+            if unzip_pwd:
+                note_parts.append(f"默认解压密码 {unzip_pwd}")
+            ev = ["cnhifi:netdisk", f"netdisk_platform:{plat}"]
+            if pwd:
+                ev.append(f"netdisk_pwd:{pwd}")
+            if unzip_pwd:
+                ev.append(f"unzip_pwd:{unzip_pwd}")
+            if spec:
+                ev.append(f"cnhifi:spec:{spec}")
+            options.append(
+                DownloadOption(
+                    provider_id=item.provider_id,
+                    item_id=item.item_id,
+                    option_id=f"netdisk-js-{plat}-{script_idx}-{m_idx}",
+                    title=f"{plat_label} · {spec or album_title}"[:240],
+                    url=href,
+                    format="netdisk",
+                    mime="application/x-cozone-netdisk",
+                    quality=quality,
+                    availability="public",
+                    source_url=item.source_url,
+                    is_original=True,
+                    evidence=tuple(ev),
+                    note=" · ".join(note_parts),
                     recording_id=item.item_id,
                 )
             )

@@ -13,12 +13,13 @@ from __future__ import annotations
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QModelIndex, QPoint, QSize, QTimer, Qt, Signal
+from PySide6.QtCore import SIGNAL, QModelIndex, QObject, QPoint, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -71,6 +72,7 @@ from ...core.cinema_sources import (
     match_vertical_provider_category,
 )
 from ...core.cinema_store import CinemaStore, WatchHistoryEntry, WatchlistEntry
+from ...core.search_history_store import shared_search_history_store
 from ...core.settings import app_dir
 from ..qthreads import FnWorker, disconnect_all, release
 from .cinema_player import CinemaPlayerWidget, _fmt_ms
@@ -89,6 +91,7 @@ from .cinema_poster_wall import (
     _scale_crop_qimage,
 )
 from .cinema_sources_dialog import CinemaSourcesPanel
+from .search_history_bar import SearchHistoryBar
 from .theme import studio_theme
 from .widgets import FlowLayout, StudioCard
 
@@ -179,6 +182,8 @@ class CinemaHubPage(QWidget):
         self._fs_drawer_open = False
         self._pip_keep_alive = False
         self._playback_workers: list[FnWorker] = []
+        self._cache_recorders: set[object] = set()
+        self._cache_proxy_urls: set[str] = set()
         self._failed_route_indices: set[int] = set()
         self._auto_failover_cross_matched = False
         self._last_ep_pos_ms: int = 0
@@ -583,12 +588,19 @@ class CinemaHubPage(QWidget):
         lay.addWidget(self._curated_sub_bar)
 
         # Compact quick search history / popular picks strip
-        self._search_chips_bar = QWidget(content)
-        self._search_chips_lay = QHBoxLayout(self._search_chips_bar)
-        self._search_chips_lay.setContentsMargins(0, 0, 0, 0)
-        self._search_chips_lay.setSpacing(6)
+        self._search_chips_bar = SearchHistoryBar(
+            content,
+            label_text="最近搜索：",
+            max_visible=6,
+        )
+        self.search_history_bar = self._search_chips_bar
+        self._search_chips_bar.bind_callbacks(
+            load_fn=lambda: self._store.list_recent_searches(limit=6),
+            on_select=self.search_keyword,
+            remove_fn=self.delete_search_history_item,
+            clear_fn=self.clear_search_history,
+        )
         lay.addWidget(self._search_chips_bar)
-        self._refresh_search_chips()
 
         # Visual Continue Watching strip (poster thumb + progress bar + 1-click resume)
         self._continue_bar = QFrame(content)
@@ -779,7 +791,9 @@ class CinemaHubPage(QWidget):
         self.local_cache_btn.setProperty("pill", True)
         self.local_cache_btn.setFixedHeight(28)
         self.local_cache_btn.setCursor(Qt.PointingHandCursor)
-        self.local_cache_btn.setToolTip("缓存本集为 MP4，离线播放")
+        self.local_cache_btn.setToolTip("缓存本集 MP4（右键可重缓）")
+        self.local_cache_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.local_cache_btn.customContextMenuRequested.connect(self._open_local_cache_menu)
         self.local_cache_btn.clicked.connect(self._cache_current_episode_local)
         action_row.addWidget(self.local_cache_btn, 1)
 
@@ -1484,7 +1498,7 @@ class CinemaHubPage(QWidget):
             self.catalog_status_lbl.setText(f"共 {len(items)} 部可播")
             self._show_grid_items(items, f"{vl}暂无精选条目")
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     def _render_categories(self, cats: list[CinemaCategory]) -> None:
@@ -1640,7 +1654,7 @@ class CinemaHubPage(QWidget):
                 if hasattr(self, "_infinite_foot_lbl"):
                     self._infinite_foot_lbl.setText(f"已加载当前分类全部 {len(self._raw_discover_items)} 部可播影片")
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     def _on_grid_context_menu(self, pos: QPoint) -> None:
@@ -1798,7 +1812,7 @@ class CinemaHubPage(QWidget):
                 f"{s_obj.name} 本页暂无可播影片，可翻页、切换片源站或搜索片名",
             )
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     def _open_discover_more_menu(self) -> None:
@@ -1810,46 +1824,33 @@ class CinemaHubPage(QWidget):
         menu.exec(self.more_discover_btn.mapToGlobal(QPoint(0, self.more_discover_btn.height())))
 
     def _refresh_search_chips(self) -> None:
-        if not hasattr(self, "_search_chips_lay"):
-            return
-        self._clear_layout_widgets(self._search_chips_lay)
-        recent = self._store.list_recent_searches(limit=6)
-        if not recent:
-            if hasattr(self, "_search_chips_bar"):
-                self._search_chips_bar.hide()
-            return
         if hasattr(self, "_search_chips_bar"):
-            self._search_chips_bar.show()
-        tag_lbl = QLabel("最近搜索：", self._search_chips_bar)
-        tag_lbl.setProperty("role", "muted")
-        self._search_chips_lay.addWidget(tag_lbl)
-        card_bg = studio_theme.token("card2")
-        hover_bg = studio_theme.token("hover")
-        border_col = studio_theme.token("border")
-        border_strong = studio_theme.token("border_strong")
-        muted_col = studio_theme.token("muted")
-        text_col = studio_theme.token("text")
-        chip_qss = (
-            f"QPushButton {{ padding: 2px 10px; border-radius: 13px; border: 1px solid {border_col}; "
-            f"background: {card_bg}; color: {muted_col}; font-size: 12px; }} "
-            f"QPushButton:hover {{ background: {hover_bg}; border-color: {border_strong}; color: {text_col}; }}"
-        )
-        for kw in recent:
-            b = QPushButton(kw, self._search_chips_bar)
-            b.setProperty("tier", "ghost")
-            b.setStyleSheet(chip_qss)
-            b.setFixedHeight(28)
-            b.setCursor(Qt.PointingHandCursor)
-            b.clicked.connect(lambda _c=False, q=kw: self.search_keyword(q))
-            self._search_chips_lay.addWidget(b)
-        clr = QPushButton("清空", self._search_chips_bar)
-        clr.setProperty("tier", "ghost")
-        clr.setStyleSheet(chip_qss)
-        clr.setFixedHeight(28)
-        clr.setCursor(Qt.PointingHandCursor)
-        clr.clicked.connect(lambda: (self._store.clear_search_history(), self._refresh_search_chips()))
-        self._search_chips_lay.addWidget(clr)
-        self._search_chips_lay.addStretch(1)
+            self._search_chips_bar.refresh()
+
+    def refresh_search_history(self) -> None:
+        self._refresh_search_chips()
+
+    def delete_search_history_item(self, keyword: str) -> None:
+        try:
+            self._store.delete_recent_search(keyword)
+        except Exception:
+            pass
+        try:
+            shared_search_history_store().remove("cinema", keyword)
+        except Exception:
+            pass
+        self._refresh_search_chips()
+
+    def clear_search_history(self) -> None:
+        try:
+            self._store.clear_search_history()
+        except Exception:
+            pass
+        try:
+            shared_search_history_store().clear("cinema")
+        except Exception:
+            pass
+        self._refresh_search_chips()
 
     def _clear_search(self) -> None:
         self.search_edit.clear()
@@ -1889,6 +1890,7 @@ class CinemaHubPage(QWidget):
             return
         try:
             self._store.record_search(kw)
+            shared_search_history_store().record("cinema", kw)
             self._refresh_search_chips()
         except Exception:
             pass
@@ -1958,7 +1960,7 @@ class CinemaHubPage(QWidget):
                 f"未找到「{q}」的可播资源\n\n可换简短片名重试，或在「免登片源」添加接口。",
             )
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     # ------------------------------------------------------------------ Pooled Async Poster Loader (HiDPI Pre-Scale)
@@ -2165,7 +2167,7 @@ class CinemaHubPage(QWidget):
             self._render_watch_meta(res)
             self._populate_routes(res, auto_play=auto_play, resume_entry=resume_entry)
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     def _hydrate_full_routes_async(self, item: CinemaItem) -> None:
@@ -2189,7 +2191,7 @@ class CinemaHubPage(QWidget):
                 return
             self._merge_extra_routes_preserving_playback(res, announce=False, play_gen=g)
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     def _enrich_catalog_detail_async(self, item: CinemaItem) -> None:
@@ -2217,7 +2219,7 @@ class CinemaHubPage(QWidget):
             )
             self._render_watch_meta(self._cur_item)
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     def _on_player_prefs_changed(self, prefs: dict) -> None:
@@ -2282,28 +2284,200 @@ class CinemaHubPage(QWidget):
             pass
         return None
 
-    def _cache_current_episode_local(self) -> None:
+    def delete_episode_cache(
+        self,
+        item: CinemaItem | None = None,
+        ep: PlayEpisode | None = None,
+        *,
+        silent: bool = False,
+    ) -> bool:
+        """Delete a cached episode MP4 (and any leftover .mp4.part) from local disk."""
+        target_item = item if item is not None else self._cur_item
+        target_ep = ep if ep is not None else self._current_episode_obj()
+        if target_item is None or target_ep is None:
+            return False
+        out_path = self._local_cache_path(target_item, target_ep)
+        part_path = out_path.with_suffix(".mp4.part")
+        removed = False
+        for fp in (out_path, part_path):
+            try:
+                if fp.exists():
+                    fp.unlink()
+                    if fp == out_path:
+                        removed = True
+            except OSError:
+                pass
+        if (
+            self._cur_item is not None
+            and self._cur_item.key == target_item.key
+            and 0 <= self._cur_route_idx < len(self._cur_item.routes)
+        ):
+            self._render_episode_buttons(self._cur_item.routes[self._cur_route_idx], active_idx=self._cur_ep_idx)
+        if not silent:
+            self._flash_toast(f"已删除本地缓存：{target_ep.name}" if removed else "本集暂无本地缓存")
+        return removed
+
+    def recache_current_episode_local(self) -> None:
+        """Delete any existing local cache for the current episode and re-cache from upstream."""
         item = self._cur_item
         ep = self._current_episode_obj()
-        if item is None or ep is None or not ep.url:
+        if item is None or ep is None:
+            self._flash_toast("选择剧集后可重新缓存")
+            return
+        self.delete_episode_cache(item, ep, silent=True)
+        self._cache_current_episode_local(force=True)
+
+    def _open_local_cache_menu(self, pos: QPoint) -> None:
+        item = self._cur_item
+        ep = self._current_episode_obj()
+        if item is None or ep is None:
+            return
+        existing = self._has_local_cache(item, ep)
+        menu = QMenu(self)
+        if existing is not None:
+            menu.addAction("删除并重新缓存本集").triggered.connect(self.recache_current_episode_local)
+            menu.addAction("删除本集本地缓存").triggered.connect(lambda _c=False: self.delete_episode_cache())
+        else:
+            menu.addAction("缓存本集到本地 MP4").triggered.connect(lambda _c=False: self._cache_current_episode_local())
+        menu.exec(self.local_cache_btn.mapToGlobal(pos))
+
+    def _open_episode_button_menu(self, btn: QPushButton, ep_idx: int, pos: QPoint) -> None:
+        item = self._cur_item
+        if item is None or not (0 <= self._cur_route_idx < len(item.routes)):
+            return
+        eps = item.routes[self._cur_route_idx].episodes
+        if not (0 <= ep_idx < len(eps)):
+            return
+        ep = eps[ep_idx]
+        existing = self._has_local_cache(item, ep)
+        if existing is None:
+            return
+        menu = QMenu(self)
+        menu.addAction(f"删除并重新缓存「{ep.name}」").triggered.connect(
+            lambda _c=False, it=item, e=ep, ei=ep_idx: (
+                self.delete_episode_cache(it, e, silent=True),
+                self._cache_episode_local(it, self._cur_route_idx, ei, force=True),
+            )
+        )
+        menu.addAction(f"删除「{ep.name}」本地缓存").triggered.connect(
+            lambda _c=False, it=item, e=ep: self.delete_episode_cache(it, e)
+        )
+        menu.exec(btn.mapToGlobal(pos))
+
+    def _cache_current_episode_local(self, _checked: bool = False, *, force: bool = False) -> None:
+        item = self._cur_item
+        if item is None:
+            self._flash_toast("选择剧集后可缓存")
+            return
+        self._cache_episode_local(item, self._cur_route_idx, self._cur_ep_idx, force=force)
+
+    def _cache_episode_local(
+        self,
+        item: CinemaItem,
+        route_idx: int,
+        ep_idx: int,
+        *,
+        force: bool = False,
+    ) -> None:
+        if item is None or not (0 <= route_idx < len(item.routes)):
+            self._flash_toast("选择剧集后可缓存")
+            return
+        route = item.routes[route_idx]
+        if not (0 <= ep_idx < len(route.episodes)):
+            self._flash_toast("选择剧集后可缓存")
+            return
+        ep = route.episodes[ep_idx]
+        if not ep.url:
             self._flash_toast("选择剧集后可缓存")
             return
         existing = self._has_local_cache(item, ep)
-        if existing is not None:
-            self._flash_toast(f"本集已在本地缓存：{existing.name}")
+        if existing is not None and not force:
+            self._flash_toast(f"本集已在本地缓存：{existing.name}（右键按钮可删除重缓）")
             return
+        if existing is not None and force:
+            self.delete_episode_cache(item, ep, silent=True)
+
         out_path = self._local_cache_path(item, ep)
+        part_path = out_path.with_suffix(".mp4.part")
+        src = next((s for s in self._sources if s.id == route.source_id), None)
+        hdrs = dict(src.headers) if src is not None and src.headers else None
+        proxy_addr = self._proxy_addr()
+        dedicated_proxy_url = ""
+        try:
+            dedicated_proxy_url = self.player._proxy.register_stream(
+                ep.url,
+                headers=hdrs,
+                proxy=proxy_addr,
+                filter_ads=getattr(self.player, "_filter_ads", True),
+                ad_strip=getattr(self.player, "_filter_ads", True),
+                clear_seg_cache=False,
+                public_only=False,
+            )
+            if hasattr(self.player._proxy, "pin_stream"):
+                self.player._proxy.pin_stream(dedicated_proxy_url)
+            self._cache_proxy_urls.add(dedicated_proxy_url)
+        except Exception as exc:
+            self._flash_toast(f"本地缓存初始化失败：{exc}")
+            return
+
         self.local_cache_btn.setEnabled(False)
         self.local_cache_btn.setText("缓存中…")
         self._flash_toast(f"正在缓存《{item.title} · {ep.name}》…")
-        stream_url = self.player._cur_proxy_url or ep.url
 
-        def _work(_stop):
+        def _work(stop):
             from ...core.live_ffmpeg_bridge import LiveMP4Recorder
 
-            rec = LiveMP4Recorder(stream_url, out_path)
-            rec.start()
-            return rec.wait_finished(timeout=600)
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            rec = LiveMP4Recorder(dedicated_proxy_url, part_path)
+            self._cache_recorders.add(rec)
+            cancelled = False
+            try:
+                rec.start()
+                deadline = time.monotonic() + 600.0
+                while rec.active:
+                    if stop() or getattr(self, "_shut", False):
+                        cancelled = True
+                        rec.stop()
+                        break
+                    if time.monotonic() >= deadline:
+                        cancelled = True
+                        rec.stop()
+                        break
+                    time.sleep(0.1)
+                _p, size, dur = rec.stop()
+                rc = getattr(rec, "returncode", None)
+                is_stopped = bool(cancelled or stop() or getattr(self, "_shut", False))
+                if is_stopped or rc != 0 or size <= 256 * 1024:
+                    try:
+                        part_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return (out_path, 0, dur, is_stopped, rc)
+                os.replace(part_path, out_path)
+                return (out_path, size, dur, False, rc)
+            except BaseException:
+                try:
+                    rec.stop()
+                except Exception:
+                    pass
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            finally:
+                self._cache_recorders.discard(rec)
+                self._cache_proxy_urls.discard(dedicated_proxy_url)
+                try:
+                    if hasattr(self.player._proxy, "unpin_stream"):
+                        self.player._proxy.unpin_stream(dedicated_proxy_url)
+                    if hasattr(self.player._proxy, "cancel_stream"):
+                        self.player._proxy.cancel_stream(dedicated_proxy_url)
+                except Exception:
+                    pass
 
         w = FnWorker(_work, abandon=True)
         self._active_workers.append(w)
@@ -2312,20 +2486,24 @@ class CinemaHubPage(QWidget):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
+            if getattr(self, "_shut", False):
+                return
             self.local_cache_btn.setEnabled(True)
             self.local_cache_btn.setText("缓存本集")
             if err or not res:
                 self._flash_toast(f"本地缓存失败：{err or '未知错误'}")
                 return
-            path, size, _dur = res
-            if size > 0:
+            path, size, _dur, was_cancelled, _rc = res
+            if size > 256 * 1024 and not was_cancelled:
                 self._flash_toast(f"已缓存到本地（{size / (1024 * 1024):.1f} MB）：{path.name}")
                 if self._cur_item is not None and self._cur_item.key == key and 0 <= self._cur_route_idx < len(self._cur_item.routes):
                     self._render_episode_buttons(self._cur_item.routes[self._cur_route_idx], active_idx=self._cur_ep_idx)
+            elif was_cancelled:
+                self._flash_toast("本地缓存已取消")
             else:
-                self._flash_toast("本地缓存未生成有效文件，请重试")
+                self._flash_toast("本地缓存未生成完整文件，请重试")
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     def _render_watch_meta(self, item: CinemaItem) -> None:
@@ -2412,7 +2590,7 @@ class CinemaHubPage(QWidget):
                 g=g,
             )
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     def _populate_routes(
@@ -2555,9 +2733,33 @@ class CinemaHubPage(QWidget):
             btn.setCursor(Qt.PointingHandCursor)
             if len(ep.name) > 12:
                 btn.setToolTip(ep.name)
+            if cached_fp is not None:
+                btn.setContextMenuPolicy(Qt.CustomContextMenu)
+                btn.customContextMenuRequested.connect(
+                    lambda p, b=btn, ei=idx: self._open_episode_button_menu(b, ei, p)
+                )
             btn.clicked.connect(lambda _c=False, ei=idx: self._start_episode(self._cur_route_idx, ei, resume_ms=0))
             self._ep_flow.addWidget(btn)
             btn.show()
+
+    def _sync_active_pip_title(self, title: str) -> None:
+        if not title:
+            return
+        try:
+            win = self.window()
+        except RuntimeError:
+            return
+        pip = getattr(win, "_pip_window", None) if (win is not None and win is not self) else None
+        if pip is not None and getattr(pip, "is_active", False) and getattr(pip, "owner_workspace", "") == "cinema":
+            fn = getattr(pip, "set_title", None) or getattr(pip, "update_title", None)
+            if callable(fn):
+                fn(title)
+
+    def _after_episode_started(self, item: CinemaItem, ep: PlayEpisode) -> None:
+        disp_title = f"{item.title} · {ep.name}" if ep.name else item.title
+        self._sync_active_pip_title(disp_title)
+        if hasattr(self.player, "is_dlna_casting") and self.player.is_dlna_casting():
+            self.player.push_current_to_dlna(ep.url, disp_title)
 
     def _start_episode(self, route_idx: int, ep_idx: int, *, resume_ms: int = 0, preflight: bool = False) -> None:
         item = self._cur_item
@@ -2588,9 +2790,10 @@ class CinemaHubPage(QWidget):
         if cached_fp is not None:
             local_ep = replace(ep, url=cached_fp.as_uri())
             self._claim_cinema_focus()
-            self.player.play_episode(item, route, local_ep, resume_ms=resume_ms)
+            self.player.play_episode(item, route, local_ep, resume_ms=resume_ms, raw_url=ep.url)
             self._register_cinema_media_actions()
             self._hook_player_media_state()
+            self._after_episode_started(item, ep)
             self.player.show_osd("正在播放本地缓存")
             return
         src = next((s for s in self._sources if s.id == route.source_id), None)
@@ -2601,6 +2804,7 @@ class CinemaHubPage(QWidget):
             self.player.play_episode(item, route, ep, resume_ms=resume_ms, headers=hdrs)
             self._register_cinema_media_actions()
             self._hook_player_media_state()
+            self._after_episode_started(item, ep)
             return
 
         # Pre-flight 3-hop probe guarded by monotonic _play_gen so fast episode switching never races!
@@ -2620,20 +2824,22 @@ class CinemaHubPage(QWidget):
             if not (0 <= r_i < len(self._cur_item.routes)) or not (0 <= e_i < len(self._cur_item.routes[r_i].episodes)):
                 return
             if ok:
+                target_ep = self._cur_item.routes[r_i].episodes[e_i]
                 self._claim_cinema_focus()
                 self.player.play_episode(
                     self._cur_item,
                     self._cur_item.routes[r_i],
-                    self._cur_item.routes[r_i].episodes[e_i],
+                    target_ep,
                     resume_ms=rms,
                     headers=hdrs,
                 )
                 self._register_cinema_media_actions()
                 self._hook_player_media_state()
+                self._after_episode_started(self._cur_item, target_ep)
             else:
                 self._on_player_failover("预检未通过", keep_ms=rms, silent=True)
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     def _current_episode_obj(self) -> PlayEpisode | None:
@@ -2790,6 +2996,8 @@ class CinemaHubPage(QWidget):
     def _play_next_episode(self) -> None:
         if not self._can_auto_play_watch(self._play_gen):
             return
+        if hasattr(self.player, "consume_sleep_end_stop") and self.player.consume_sleep_end_stop():
+            return
         item = self._cur_item
         if item is None or not (0 <= self._cur_route_idx < len(item.routes)):
             return
@@ -2928,7 +3136,7 @@ class CinemaHubPage(QWidget):
                         "未找到新线路，可换源重搜或用外置播放器",
                     )
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     # ------------------------------------------------------------------ Continue Watching, Watchlist & History
@@ -3239,6 +3447,15 @@ class CinemaHubPage(QWidget):
         self._watchlist_bg_checked = True
         self.check_watchlist_updates_background(allow_in_tests=False)
 
+    @staticmethod
+    def _is_worker_stopped(stop) -> bool:
+        if stop is None:
+            return False
+        if callable(stop):
+            return bool(stop())
+        is_set = getattr(stop, "is_set", None)
+        return bool(is_set()) if callable(is_set) else False
+
     def check_watchlist_updates_background(self, *, allow_in_tests: bool = False, route_fetcher=None) -> int:
         """Background episode-count update check for starred watchlist items; strictly guarded offline in pytest."""
         if not allow_in_tests and os.environ.get("PYTEST_CURRENT_TEST") and route_fetcher is None:
@@ -3252,7 +3469,7 @@ class CinemaHubPage(QWidget):
         def _check_entries(stop=None) -> int:
             updated = 0
             for e in entries[:12]:
-                if stop is not None and getattr(stop, "is_set", lambda: False)():
+                if self._is_worker_stopped(stop) or getattr(self, "_shut", False):
                     break
                 try:
                     if callable(route_fetcher):
@@ -3286,7 +3503,7 @@ class CinemaHubPage(QWidget):
             if not self._shut:
                 self.watchlist_badge_changed.emit(self._store.count_updates())
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
         return 0
 
@@ -3302,28 +3519,36 @@ class CinemaHubPage(QWidget):
         def _work(stop):
             updated = 0
             for e in entries:
+                if self._is_worker_stopped(stop) or getattr(self, "_shut", False):
+                    break
                 try:
                     routes = match_playable_routes(all_srcs, e.title, year=e.year, proxy=proxy, timeout=8.0, stop=stop)
-                    if routes:
-                        rem = f"共 {len(routes[0].episodes)} 集 · {len(routes)} 线可播"
+                    if not routes:
+                        continue
+                    new_cnt = max((len(r.episodes) for r in routes), default=0)
+                    prev_cnt = self._extract_ep_count(e.latest_remarks or e.last_remarks)
+                    if new_cnt > 0 and (prev_cnt == 0 or new_cnt > prev_cnt):
+                        rem = f"更新至第{new_cnt}集 · {len(routes)} 线可播"
                         if self._store.mark_update(e.item_key, rem):
                             updated += 1
                 except Exception:
                     continue
             return updated
 
-        w = FnWorker(_work)
+        w = FnWorker(_work, abandon=True)
         self._active_workers.append(w)
 
         def _done(res, err, wk=w):
             if wk in self._active_workers:
                 self._active_workers.remove(wk)
             release(wk)
+            if getattr(self, "_shut", False):
+                return
             n = int(res or 0) if not err else 0
             self._refresh_watchlist_views()
             self._flash_toast(f"追更检查完成：发现 {n} 部有新剧集更新" if n > 0 else "追更检查完成：暂无新集更新")
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     # ------------------------------------------------------------------ Handoff to COZONE Download Queue
@@ -3388,6 +3613,21 @@ class CinemaHubPage(QWidget):
         self._req_gen += 1
         self._play_gen += 1
         self._cancel_playback_workers()
+        for rec in list(getattr(self, "_cache_recorders", ())):
+            try:
+                rec.stop()
+            except Exception:
+                pass
+        self._cache_recorders.clear()
+        for purl in list(getattr(self, "_cache_proxy_urls", ())):
+            try:
+                if hasattr(self.player._proxy, "unpin_stream"):
+                    self.player._proxy.unpin_stream(purl)
+                if hasattr(self.player._proxy, "cancel_stream"):
+                    self.player._proxy.cancel_stream(purl)
+            except Exception:
+                pass
+        self._cache_proxy_urls.clear()
         self._stop_timers()
         try:
             studio_theme.theme_changed.disconnect(self._on_theme_changed)

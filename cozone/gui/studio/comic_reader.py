@@ -5,7 +5,7 @@ from collections.abc import Callable
 import time
 import weakref
 
-from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -46,6 +48,7 @@ class ComicCanvas(QAbstractScrollArea):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAccessibleName("漫画页面")
         self.mode, self.fit, self.rtl, self.zoom = "single", "height", False, 1.0
+        self.spread_offset = False
         self.pages: list[PageRef] = []
         self.current = 0
         self._sizes: dict[int, tuple[int, int]] = {}
@@ -83,18 +86,31 @@ class ComicCanvas(QAbstractScrollArea):
             self._queue = None
         self.pages, self._rects = [], []
 
-    def configure(self, *, mode: str | None = None, fit: str | None = None, rtl: bool | None = None) -> None:
+    def configure(
+        self,
+        *,
+        mode: str | None = None,
+        fit: str | None = None,
+        rtl: bool | None = None,
+        spread_offset: bool | None = None,
+    ) -> None:
         self.mode = mode if mode in dict(MODES) else self.mode
         self.fit = fit if fit in dict(FITS) else self.fit
         self.rtl = self.rtl if rtl is None else bool(rtl)
+        self.spread_offset = self.spread_offset if spread_offset is None else bool(spread_offset)
         self.zoom = 1.0
         self._redecode()
         self._go(self.current)
 
     def _spread(self, index: int) -> list[int]:
-        """Two pages: the cover stands alone, then 1-2, 3-4, ..."""
-        if self.mode != "double" or index == 0:
+        """Two pages: default cover standalone [0], [1,2], [3,4]; with spread_offset [0,1], [2,3], [4,5]."""
+        if self.mode != "double":
             return [index]
+        if self.spread_offset:
+            first = index - (index % 2)
+            return [i for i in (first, first + 1) if i < len(self.pages)]
+        if index == 0:
+            return [0]
         first = index if index % 2 else index - 1
         return [i for i in (first, first + 1) if i < len(self.pages)]
 
@@ -186,9 +202,15 @@ class ComicCanvas(QAbstractScrollArea):
 
     def _restore(self, anchor: tuple[int, float]) -> None:
         rect = next((r for i, r in self._rects if i == anchor[0]), None)
-        if rect is not None and self.mode == "strip":
+        if rect is None:
+            return
+        if self.mode == "strip":
             self._busy = True
             self.verticalScrollBar().setValue(int(rect.top() + anchor[1] * rect.height()))
+            self._busy = False
+        elif self.verticalScrollBar().maximum() > 0 and anchor[1] > 0.0:
+            self._busy = True
+            self.verticalScrollBar().setValue(max(0, int(rect.top() + anchor[1] * rect.height())))
             self._busy = False
 
     def _target_size(self) -> tuple[int, int]:
@@ -306,8 +328,10 @@ class ComicCanvas(QAbstractScrollArea):
             e.ignore()
             return
         if e.modifiers() & Qt.ControlModifier:
+            anchor = self._anchor()
             self.zoom = max(0.5, min(3.0, self.zoom * (1.15 if dy > 0 else 1 / 1.15)))
             self._relayout()
+            self._restore(anchor)
             self._resized.start()
         elif self.mode == "strip" or self.verticalScrollBar().maximum() > 0 and not (
                 self.verticalScrollBar().value() >= self.verticalScrollBar().maximum() if dy < 0
@@ -381,15 +405,22 @@ class ComicReader(QWidget):
     progress = Signal(int, int, str, bool)   # page, pages, mode, rtl
     fullscreen_requested = Signal(bool)
     page_changed = Signal(int, int)          # current (0-based), total
+    spread_offset_changed = Signal(bool)     # double-page spread pairing toggle
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._full = False
         self._last_end = (0, 0.0)
+        self._syncing_scrubber = False
+        self._jump_popup: QFrame | None = None
+        self._jump_spin: QSpinBox | None = None
+        self._jump_total: QLabel | None = None
+        self._jump_go: QPushButton | None = None
         self._unbind_theme: Callable[[], None] | None = None
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
+        self._root = root
         self.bar = QFrame(self)
         self.bar.setObjectName("comicReaderBar")
         self.bar.setFrameShape(QFrame.NoFrame)
@@ -413,15 +444,26 @@ class ComicReader(QWidget):
                                      lambda: self._configure(rtl=self.direction.currentData() == "rtl"))
         for w in (self.mode, self.fit, self.direction):
             row.addWidget(w)
+        self.spread_offset_btn = self._button("首页单列", "切换首页单列 / 双页偏移（O）", self.toggle_spread_offset)
+        self.spread_offset_btn.setObjectName("comicSpreadOffsetBtn")
+        self.spread_offset_btn.setCheckable(True)
+        self.spread_offset_btn.setChecked(False)
+        row.addWidget(self.spread_offset_btn)
         self.full = self._button("全屏", "全屏（F）", self.toggle_fullscreen)
         row.addWidget(self.full)
-        self.counter = QLabel("", self.bar)
+        self.counter = QPushButton("", self.bar)
         self.counter.setObjectName("comicReaderCounter")
+        self.counter.setProperty("tier", "ghost")
+        self.counter.setAutoDefault(False)
+        self.counter.setCursor(Qt.PointingHandCursor)
+        self.counter.setFixedHeight(30)
         self.counter.setFont(mono_font(9.0, bold=True))
         self.counter.setProperty("mono", True)
         self.counter.setProperty("role", "muted")
-        self.counter.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.counter.setMinimumWidth(52)
+        self.counter.setMinimumWidth(68)
+        self.counter.setAccessibleName("跳转页码")
+        self.counter.setToolTip("跳转页码（G）")
+        self.counter.clicked.connect(self.open_page_jump)
         row.addWidget(self.counter)
         root.addWidget(self.bar)
         self.state = StateLine(self)                 # (loading the next chapter; the old one stays readable)
@@ -436,6 +478,36 @@ class ComicReader(QWidget):
         self.canvas.page_changed.connect(self._page_changed)
         self.canvas.end_reached.connect(self._end)
         root.addWidget(self.canvas, 1)
+        self.scrubber_bar = QFrame(self)
+        self.scrubber_bar.setObjectName("comicScrubberBar")
+        self.scrubber_bar.setFrameShape(QFrame.NoFrame)
+        self.scrubber_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self.scrubber_bar.setFixedHeight(36)
+        scrub_row = QHBoxLayout(self.scrubber_bar)
+        scrub_row.setContentsMargins(14, 4, 14, 4)
+        scrub_row.setSpacing(10)
+        self.scrubber_start = QLabel("", self.scrubber_bar)
+        self.scrubber_start.setFont(mono_font(8.5))
+        self.scrubber_start.setProperty("role", "muted")
+        self.scrubber_start.setMinimumWidth(28)
+        self.scrubber_start.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        scrub_row.addWidget(self.scrubber_start)
+        self.scrubber = QSlider(Qt.Horizontal, self.scrubber_bar)
+        self.scrubber.setObjectName("comicReaderScrubber")
+        self.scrubber.setAccessibleName("阅读进度滑块")
+        self.scrubber.setToolTip("拖动跳转页码")
+        self.scrubber.setCursor(Qt.PointingHandCursor)
+        self.scrubber.setRange(0, 0)
+        self.scrubber.setEnabled(False)
+        self.scrubber.valueChanged.connect(self._on_scrubber_changed)
+        scrub_row.addWidget(self.scrubber, 1)
+        self.scrubber_end = QLabel("", self.scrubber_bar)
+        self.scrubber_end.setFont(mono_font(8.5))
+        self.scrubber_end.setProperty("role", "muted")
+        self.scrubber_end.setMinimumWidth(28)
+        self.scrubber_end.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        scrub_row.addWidget(self.scrubber_end)
+        root.addWidget(self.scrubber_bar)
         self.credit = QLabel("", self)
         self.credit.setTextFormat(Qt.PlainText)
         self.credit.setProperty("role", "muted")
@@ -448,12 +520,15 @@ class ComicReader(QWidget):
         self.setFocusProxy(self.canvas)
         self.setMouseTracking(True)
         self.bar.setMouseTracking(True)
+        self.scrubber_bar.setMouseTracking(True)
         self.canvas.setMouseTracking(True)
         self.canvas.viewport().setMouseTracking(True)
         self.canvas.viewport().installEventFilter(self)
         self.bar.installEventFilter(self)
+        self.scrubber_bar.installEventFilter(self)
         self._bind_theme()
         self._apply_theme_styles()
+        self._sync_fit()
 
     def _bind_theme(self) -> None:
         ref = weakref.ref(self)
@@ -489,9 +564,31 @@ class ComicReader(QWidget):
     def _apply_theme_styles(self) -> None:
         surface = studio_theme.token("surface")
         divider = studio_theme.token("divider")
+        track = studio_theme.token("track")
+        accent = studio_theme.token("accent")
+        border_strong = studio_theme.token("border_strong")
+        menu = studio_theme.token("menu")
+        text = studio_theme.token("text")
+        hover = studio_theme.token("hover")
         self.bar.setStyleSheet(
             f"#comicReaderBar {{ background: {surface}; border: none; border-bottom: 1px solid {divider}; }}"
         )
+        self.scrubber_bar.setStyleSheet(
+            f"#comicScrubberBar {{ background: {surface}; border: none; border-top: 1px solid {divider}; }}"
+            f"#comicReaderScrubber::groove:horizontal {{ height: 4px; background: {track}; border-radius: 2px; }}"
+            f"#comicReaderScrubber::sub-page:horizontal {{ background: {accent}; border-radius: 2px; }}"
+            f"#comicReaderScrubber::add-page:horizontal {{ background: {track}; border-radius: 2px; }}"
+            f"#comicReaderScrubber::handle:horizontal {{ width: 12px; height: 12px; margin: -4px 0; "
+            f"background: {accent}; border: 1px solid {border_strong}; border-radius: 6px; }}"
+            f"#comicReaderScrubber::handle:horizontal:hover {{ background: {text}; }}"
+        )
+        if self._jump_popup is not None:
+            self._jump_popup.setStyleSheet(
+                f"#comicPageJumpPopup {{ background: {menu}; border: 1px solid {border_strong}; border-radius: 10px; }}"
+                f"#comicPageJumpPopup QLabel {{ color: {text}; background: transparent; }}"
+                f"#comicPageJumpPopup QSpinBox {{ background: {hover}; color: {text}; "
+                f"border: 1px solid {border_strong}; border-radius: 6px; padding: 2px 6px; }}"
+            )
         self.back.setIcon(studio_theme.icon("chevron_left", "muted", 14))
         self.prev_chapter.setIcon(studio_theme.icon("skip_back", "muted", 13))
         self.next_chapter.setIcon(studio_theme.icon("skip_forward", "muted", 13))
@@ -528,14 +625,15 @@ class ComicReader(QWidget):
         return c
 
     def open(self, title: str, pages: list[PageRef], read, *, start: int = 0, mode: str = "", rtl: bool = False,
-             credit: str = "", has_prev: bool = False, has_next: bool = False) -> None:
+             credit: str = "", has_prev: bool = False, has_next: bool = False, spread_offset: bool = False) -> None:
         if self._unbind_theme is None:
             self._bind_theme()
             self._apply_theme_styles()
         self.flush()
+        self._hide_jump_popup()
         self.title.set_full(title)
         self.credit.setText(credit)
-        self.credit.setVisible(bool(credit))
+        self.credit.setVisible(not self._full and bool(credit))
         self.notice.hide()
         self._last_end = (0, 0.0)
         self.prev_chapter.setEnabled(has_prev)
@@ -543,6 +641,7 @@ class ComicReader(QWidget):
         c = self.canvas
         c.mode = mode if mode in dict(MODES) else c.mode
         c.rtl = rtl
+        c.spread_offset = bool(spread_offset)
         self.mode.setCurrentIndex(self.mode.findData(c.mode))
         self.direction.setCurrentIndex(self.direction.findData("rtl" if rtl else "ltr"))
         self._sync_fit()
@@ -555,16 +654,65 @@ class ComicReader(QWidget):
     def _configure(self, **kw) -> None:
         self.canvas.configure(**kw)
         self._sync_fit()
+        self._sync_page_counter(self.canvas.current)
         self._save.start()
         self.canvas.setFocus()
 
     def _sync_fit(self) -> None:
         self.fit.setEnabled(self.canvas.mode != "strip")           # (a strip always fits the width)
+        self.spread_offset_btn.setEnabled(self.canvas.mode == "double")
+        self.spread_offset_btn.setChecked(self.canvas.spread_offset)
+        self.spread_offset_btn.setText("双页偏移" if self.canvas.spread_offset else "首页单列")
+
+    def toggle_spread_offset(self) -> None:
+        new_val = not self.canvas.spread_offset
+        self._configure(spread_offset=new_val)
+        self.spread_offset_changed.emit(new_val)
+
+    def _sync_scrubber(self) -> None:
+        n = len(self.canvas.pages)
+        rtl_slider = bool(self.canvas.rtl and self.canvas.mode != "strip")
+        self._syncing_scrubber = True
+        try:
+            self.scrubber.setInvertedAppearance(rtl_slider)
+            self.scrubber.setInvertedControls(rtl_slider)
+            self.scrubber.setEnabled(n > 1)
+            self.scrubber.setRange(0, max(0, n - 1))
+            if n:
+                val = self.canvas.current
+                if self.canvas.mode == "double":
+                    spread = self.canvas._spread(val)
+                    if spread and spread[-1] == n - 1:
+                        val = n - 1
+                self.scrubber.setValue(val)
+                self.scrubber_start.setText(str(n) if rtl_slider else "1")
+                self.scrubber_end.setText("1" if rtl_slider else str(n))
+            else:
+                self.scrubber.setValue(0)
+                self.scrubber_start.setText("")
+                self.scrubber_end.setText("")
+        finally:
+            self._syncing_scrubber = False
+
+    def _on_scrubber_changed(self, value: int) -> None:
+        if self._syncing_scrubber or not self.canvas.pages:
+            return
+        self.canvas.goto(int(value))
 
     def _sync_page_counter(self, i: int) -> None:
         self.notice.hide()
         n = len(self.canvas.pages)
-        self.counter.setText(f"{i + 1} / {n}" if n else "")
+        if not n:
+            self.counter.setText("")
+        elif self.canvas.mode == "double":
+            spread = self.canvas._spread(i)
+            if len(spread) == 2:
+                self.counter.setText(f"{spread[0] + 1}-{spread[-1] + 1} / {n}")
+            else:
+                self.counter.setText(f"{spread[0] + 1} / {n}")
+        else:
+            self.counter.setText(f"{i + 1} / {n}")
+        self._sync_scrubber()
         if n:
             self._save.start()
 
@@ -574,7 +722,85 @@ class ComicReader(QWidget):
 
     def _emit_progress(self) -> None:
         if self.canvas.pages:
-            self.progress.emit(self.canvas.current, len(self.canvas.pages), self.canvas.mode, self.canvas.rtl)
+            n = len(self.canvas.pages)
+            page = self.canvas.current
+            if self.canvas.mode == "double":
+                spread = self.canvas._spread(page)
+                if spread and spread[-1] == n - 1:
+                    page = n - 1
+            self.progress.emit(page, n, self.canvas.mode, self.canvas.rtl)
+
+    def _ensure_jump_popup(self) -> QFrame:
+        if self._jump_popup is not None:
+            return self._jump_popup
+        popup = QFrame(self, Qt.Popup | Qt.FramelessWindowHint)
+        popup.setObjectName("comicPageJumpPopup")
+        popup.setAttribute(Qt.WA_StyledBackground, True)
+        lay = QHBoxLayout(popup)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+        lbl = QLabel("跳至第", popup)
+        lay.addWidget(lbl)
+        spin = QSpinBox(popup)
+        spin.setObjectName("comicPageJumpSpin")
+        spin.setAccessibleName("目标页码")
+        spin.setRange(1, 1)
+        spin.setFixedHeight(28)
+        spin.setMinimumWidth(68)
+        spin.installEventFilter(self)
+        lay.addWidget(spin)
+        total = QLabel("/ 1 页", popup)
+        lay.addWidget(total)
+        go = QPushButton("跳转", popup)
+        go.setObjectName("comicPageJumpGo")
+        go.setProperty("tier", "primary")
+        go.setAutoDefault(False)
+        go.setCursor(Qt.PointingHandCursor)
+        go.setFixedHeight(28)
+        go.setAccessibleName("确认跳转页码")
+        go.clicked.connect(self._commit_page_jump)
+        lay.addWidget(go)
+        self._jump_popup = popup
+        self._jump_spin = spin
+        self._jump_total = total
+        self._jump_go = go
+        self._apply_theme_styles()
+        return popup
+
+    def _jump_popup_visible(self) -> bool:
+        return self._jump_popup is not None and self._jump_popup.isVisible()
+
+    def _hide_jump_popup(self) -> None:
+        if self._jump_popup is not None and self._jump_popup.isVisible():
+            self._jump_popup.hide()
+
+    def open_page_jump(self) -> None:
+        n = len(self.canvas.pages)
+        if n <= 0:
+            return
+        popup = self._ensure_jump_popup()
+        assert self._jump_spin is not None and self._jump_total is not None
+        self._jump_spin.setRange(1, n)
+        self._jump_spin.setValue(max(1, min(n, self.canvas.current + 1)))
+        self._jump_total.setText(f"/ {n} 页")
+        popup.adjustSize()
+        if self.bar.isVisible():
+            anchor = self.counter.mapToGlobal(QPoint(self.counter.width() - popup.width(), self.counter.height() + 4))
+        else:
+            anchor = self.mapToGlobal(QPoint(max(8, (self.width() - popup.width()) // 2), 18))
+        popup.move(anchor)
+        popup.show()
+        self._jump_spin.setFocus()
+        self._jump_spin.selectAll()
+
+    def _commit_page_jump(self) -> None:
+        if self._jump_spin is None or not self.canvas.pages:
+            self._hide_jump_popup()
+            return
+        target = self._jump_spin.value() - 1
+        self._hide_jump_popup()
+        self.canvas.goto(target)
+        self.canvas.setFocus()
 
     def flush(self) -> None:
         if self._save.isActive():
@@ -598,35 +824,90 @@ class ComicReader(QWidget):
     def toggle_fullscreen(self) -> None:
         self.set_fullscreen(not self._full)
 
+    def _position_fullscreen_overlays(self) -> None:
+        w = max(0, self.width())
+        h = max(0, self.height())
+        self.bar.setGeometry(0, 0, w, self.bar.height())
+        sh = self.scrubber_bar.height()
+        self.scrubber_bar.setGeometry(0, max(0, h - sh), w, sh)
+
     def set_fullscreen(self, on: bool) -> None:
         if on == self._full:
             return
         self._full = on
-        self.bar.setVisible(not on)
+        self._hide_jump_popup()
+        if on:
+            # Detach chrome from QVBoxLayout into floating overlays over canvas so hover never resizes ComicCanvas.
+            self._root.removeWidget(self.bar)
+            self._root.removeWidget(self.scrubber_bar)
+            self.bar.hide()
+            self.scrubber_bar.hide()
+            self._position_fullscreen_overlays()
+        else:
+            if self._root.indexOf(self.bar) < 0:
+                self._root.insertWidget(0, self.bar)
+            if self._root.indexOf(self.scrubber_bar) < 0:
+                idx = self._root.indexOf(self.credit)
+                self._root.insertWidget(idx if idx >= 0 else self._root.count(), self.scrubber_bar)
+            self.bar.show()
+            self.scrubber_bar.show()
         self.full.setText("退出全屏" if on else "全屏")
         self._sync_full_icon()
         self.credit.setVisible(not on and bool(self.credit.text()))
         self.fullscreen_requested.emit(on)
         self.canvas.setFocus()
 
-    def _sync_fullscreen_bar(self, y: float, *, on_bar: bool = False) -> None:
+    def _sync_fullscreen_bar(self, y: float, *, on_bar: bool = False, on_scrubber: bool = False) -> None:
         if not self._full:
             return
+        popup_open = QApplication.activePopupWidget() is not None or self._jump_popup_visible()
+        self._position_fullscreen_overlays()
         if on_bar or y <= _HOVER_SHOW_Y:
             if not self.bar.isVisible():
+                self.bar.raise_()
                 self.bar.show()
-        elif y > _HOVER_HIDE_Y:
-            if self.bar.isVisible() and QApplication.activePopupWidget() is None:
+        elif y > _HOVER_HIDE_Y and not popup_open:
+            if self.bar.isVisible():
                 self.bar.hide()
+        bottom_dist = self.height() - y
+        if on_scrubber or bottom_dist <= _HOVER_SHOW_Y:
+            if not self.scrubber_bar.isVisible():
+                self.scrubber_bar.raise_()
+                self.scrubber_bar.show()
+        elif bottom_dist > _HOVER_HIDE_Y and not popup_open:
+            if self.scrubber_bar.isVisible():
+                self.scrubber_bar.hide()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
-        if self._full and event.type() == QEvent.MouseMove and watched in (self.canvas.viewport(), self.bar):
-            was_visible = self.bar.isVisible()
+        if watched is self._jump_spin and event.type() == QEvent.KeyPress:
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                self._commit_page_jump()
+                return True
+            if event.key() == Qt.Key_Escape:
+                self._hide_jump_popup()
+                self.canvas.setFocus()
+                return True
+        if self._full and event.type() == QEvent.MouseMove and watched in (
+            self.canvas.viewport(),
+            self.bar,
+            self.scrubber_bar,
+        ):
+            was_bar = self.bar.isVisible()
+            was_scrub = self.scrubber_bar.isVisible()
             pt = watched.mapTo(self, event.position().toPoint())
-            self._sync_fullscreen_bar(pt.y(), on_bar=(watched is self.bar))
-            if self.bar.isVisible() != was_visible:
+            self._sync_fullscreen_bar(
+                pt.y(),
+                on_bar=(watched is self.bar),
+                on_scrubber=(watched is self.scrubber_bar),
+            )
+            if self.bar.isVisible() != was_bar or self.scrubber_bar.isVisible() != was_scrub:
                 return True
         return super().eventFilter(watched, event)
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        super().resizeEvent(e)
+        if self._full:
+            self._position_fullscreen_overlays()
 
     def mouseMoveEvent(self, e) -> None:  # noqa: N802
         if self._full:
@@ -634,11 +915,18 @@ class ComicReader(QWidget):
         super().mouseMoveEvent(e)
 
     def leaveEvent(self, e) -> None:  # noqa: N802
-        if self._full and self.bar.isVisible() and QApplication.activePopupWidget() is None:
-            self.bar.hide()
+        if self._full and QApplication.activePopupWidget() is None and not self._jump_popup_visible():
+            if self.bar.isVisible():
+                self.bar.hide()
+            if self.scrubber_bar.isVisible():
+                self.scrubber_bar.hide()
         super().leaveEvent(e)
 
     def handle_escape(self) -> bool:
+        if self._jump_popup_visible():
+            self._hide_jump_popup()
+            self.canvas.setFocus()
+            return True
         if not self._full:
             return False
         self.set_fullscreen(False)
@@ -650,10 +938,16 @@ class ComicReader(QWidget):
         elif e.key() == Qt.Key_M and not e.modifiers():
             self.mode.setCurrentIndex((self.mode.currentIndex() + 1) % self.mode.count())
             self._configure(mode=self.mode.currentData())
+        elif e.key() == Qt.Key_G and not e.modifiers():
+            self.open_page_jump()
+        elif e.key() == Qt.Key_O and not e.modifiers():
+            self.toggle_spread_offset()
         else:
             super().keyPressEvent(e)
 
     def hideEvent(self, e) -> None:  # noqa: N802
+        self._hide_jump_popup()
+        self.flush()
         self._save.stop()
         self.canvas._resized.stop()
         super().hideEvent(e)
@@ -663,6 +957,7 @@ class ComicReader(QWidget):
         super().closeEvent(e)
 
     def shut(self) -> None:
+        self._hide_jump_popup()
         self.flush()
         self._save.stop()
         self.set_fullscreen(False)

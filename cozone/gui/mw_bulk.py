@@ -13,7 +13,7 @@ import logging
 import uuid
 from typing import NamedTuple
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, SIGNAL
 from PySide6.QtWidgets import QMessageBox
 
 from ..core import platforms as PF
@@ -287,7 +287,19 @@ class BulkMixin:
         worker = FnWorker(lambda stop: self._bulk_store.get_batch(batch_id))
         worker.batch_id = batch_id
         self._bulk_approval_worker = worker
-        worker.done.connect(lambda batch, error: self._bulk_control_ready(worker, intent, batch, error))
+        if isinstance(self, QObject) and isinstance(worker, QObject):
+            QObject.connect(
+                worker,
+                SIGNAL("done(PyObject,PyObject)"),
+                self,
+                lambda batch, error: self._bulk_control_ready(worker, intent, batch, error),
+                Qt.QueuedConnection,
+            )
+        else:
+            worker.done.connect(
+                lambda batch, error: self._bulk_control_ready(worker, intent, batch, error),
+                Qt.QueuedConnection,
+            )
         worker.start()
 
     def _bulk_control_ready(self, worker, intent, batch, error):
@@ -438,8 +450,23 @@ class BulkMixin:
             worker.intent_id = intent_id
             worker.approval_serial = self._bulk_approval_serial
             self._bulk_approval_worker = worker
-            worker.done.connect(lambda batch, error: self._bulk_approval_ready(
-                worker, batch_id, action, platform, generation, batch, error))
+            if isinstance(self, QObject) and isinstance(worker, QObject):
+                QObject.connect(
+                    worker,
+                    SIGNAL("done(PyObject,PyObject)"),
+                    self,
+                    lambda batch, error: self._bulk_approval_ready(
+                        worker, batch_id, action, platform, generation, batch, error
+                    ),
+                    Qt.QueuedConnection,
+                )
+            else:
+                worker.done.connect(
+                    lambda batch, error: self._bulk_approval_ready(
+                        worker, batch_id, action, platform, generation, batch, error
+                    ),
+                    Qt.QueuedConnection,
+                )
             worker.start()
             return
         self._bulk_approval_serial = getattr(self, '_bulk_approval_serial', 0) + 1

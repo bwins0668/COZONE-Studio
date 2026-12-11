@@ -10,11 +10,13 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import threading
 import time
 from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 import uuid
 
+from . import durable
 from .archive_extract import (
     collect_candidate_passwords,
     extract_archive_with_passwords,
@@ -142,6 +144,17 @@ def _encode_vault_password(password: str, secrets: _PasswordVaultSecrets) -> dic
     return {"marker": PASSWORD_ENVELOPE_MARKER, "protected": token}
 
 
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if *path* is a symlink or Windows reparse point (junction/OneDrive placeholder)."""
+    try:
+        if path.is_symlink():
+            return True
+        st = path.lstat()
+        return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return False
+
+
 class PasswordVaultStore:
     """Bounded local store of archive unpack passwords bound to tasks/folders/platforms.
 
@@ -151,6 +164,7 @@ class PasswordVaultStore:
 
     def __init__(self, base_dir: Path | None = None):
         self._dir = Path(base_dir) if base_dir is not None else app_dir()
+        self._lock = threading.RLock()
 
     @property
     def path(self) -> Path:
@@ -167,16 +181,34 @@ class PasswordVaultStore:
             return
         if len(raw) > MAX_VAULT_BYTES * 2:
             return
-        try:
-            self.backup_path.write_bytes(raw)
-        except OSError:
-            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        # Preserve the canonical .bad path on first quarantine; never overwrite an existing .bad backup.
+        candidates = [
+            self.backup_path,
+            self._dir / f"{VAULT_FILENAME}.bad-{time.strftime('%Y%m%d-%H%M%S')}",
+            self._dir / f"{VAULT_FILENAME}.bad-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}",
+        ]
+        for dst in candidates:
+            try:
+                fd = os.open(str(dst), flags, 0o600)
+            except FileExistsError:
+                continue
+            except OSError:
+                return
+            try:
+                with os.fdopen(fd, "wb") as fp:
+                    fp.write(raw)
+                return
+            except OSError:
+                return
 
     def _read_rows(self) -> list[Any]:
         if not self.path.is_file():
             return []
         try:
-            if self.path.is_symlink() or getattr(self.path.lstat(), "st_file_attributes", 0) & 0x400:
+            if _is_reparse_or_symlink(self.path):
                 raise VaultError("拒绝读取解压密码库的链接或重解析点")
             if self.path.stat().st_size > MAX_VAULT_BYTES:
                 raise VaultError("解压密码库文件超出安全大小上限")
@@ -193,61 +225,73 @@ class PasswordVaultStore:
         return rows
 
     def load(self) -> tuple[PasswordVaultEntry, ...]:
-        rows = self._read_rows()
-        if not rows:
-            return ()
-        secrets = _PasswordVaultSecrets()
-        out: list[PasswordVaultEntry] = []
-        legacy_seen = False
-        for row in rows:
-            if not isinstance(row, dict):
-                self._quarantine_corrupt()
-                raise VaultError("解压密码库条目结构无效；已保留 .bad 备份且拒绝覆盖")
-            try:
-                pwd, legacy = _decode_vault_password(row.get("password"), secrets)
-            except VaultError:
-                self._quarantine_corrupt()
-                raise
-            legacy_seen = legacy_seen or legacy
-            item = dict(row)
-            item["password"] = pwd
-            try:
-                entry = PasswordVaultEntry.from_dict(item)
-            except (ValueError, TypeError):
-                self._quarantine_corrupt()
-                raise VaultError("解压密码库条目无效；已保留 .bad 备份且拒绝覆盖") from None
-            out.append(entry)
-            if len(out) >= MAX_VAULT_ENTRIES:
-                break
-        if legacy_seen:
-            _log.info("解压密码库含旧版明文条目，下次保存时自动迁移为 DPAPI 加密")
-        return tuple(out)
+        with self._lock:
+            rows = self._read_rows()
+            if not rows:
+                return ()
+            secrets = _PasswordVaultSecrets()
+            out: list[PasswordVaultEntry] = []
+            legacy_seen = False
+            for row in rows:
+                if not isinstance(row, dict):
+                    self._quarantine_corrupt()
+                    raise VaultError("解压密码库条目结构无效；已保留 .bad 备份且拒绝覆盖")
+                try:
+                    pwd, legacy = _decode_vault_password(row.get("password"), secrets)
+                except VaultError:
+                    self._quarantine_corrupt()
+                    raise
+                legacy_seen = legacy_seen or legacy
+                item = dict(row)
+                item["password"] = pwd
+                try:
+                    entry = PasswordVaultEntry.from_dict(item)
+                except (ValueError, TypeError):
+                    self._quarantine_corrupt()
+                    raise VaultError("解压密码库条目无效；已保留 .bad 备份且拒绝覆盖") from None
+                out.append(entry)
+                if len(out) >= MAX_VAULT_ENTRIES:
+                    break
+            if legacy_seen:
+                _log.info("解压密码库含旧版明文条目，下次保存时自动迁移为 DPAPI 加密")
+            return tuple(out)
 
     def save(self, entries: Iterable[PasswordVaultEntry]) -> bool:
-        # Refuse to overwrite an unreadable store: a corrupt vault must never be replaced silently.
-        if self.path.is_file():
-            self._read_rows()
-        items = list(entries)[:MAX_VAULT_ENTRIES]
-        secrets = _PasswordVaultSecrets()
-        rows: list[dict[str, Any]] = []
-        for entry in items:
-            row = entry.to_dict()
-            row["password"] = _encode_vault_password(entry.password, secrets)
-            rows.append(row)
-        payload = {"schema": 2, "entries": rows}
-        try:
-            self._dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
-            if os.name != "nt":
+        with self._lock:
+            if _is_reparse_or_symlink(self.path):
+                raise VaultError("拒绝写入解压密码库的链接或重解析点")
+            # Refuse to overwrite an unreadable store: a corrupt vault must never be replaced silently.
+            if self.path.is_file():
+                self._read_rows()
+            items = list(entries)[:MAX_VAULT_ENTRIES]
+            secrets = _PasswordVaultSecrets()
+            rows: list[dict[str, Any]] = []
+            for entry in items:
+                row = entry.to_dict()
+                row["password"] = _encode_vault_password(entry.password, secrets)
+                rows.append(row)
+            payload = {"schema": 2, "entries": rows}
+            text = json.dumps(payload, ensure_ascii=False, indent=2)
+            try:
+                self._dir.mkdir(parents=True, exist_ok=True)
+                wrote = False
                 try:
-                    os.chmod(self.path, 0o600)
-                except OSError:
-                    pass
-            return True
-        except OSError:
-            return False
+                    from .proxy_secrets import ProxySecretError, private_write
+
+                    private_write(self.path, text.encode("utf-8"))
+                    wrote = True
+                except (ProxySecretError, ImportError):
+                    wrote = False
+                if not wrote:
+                    durable.atomic_write_text(self.path, text)
+                    if os.name != "nt":
+                        try:
+                            os.chmod(self.path, 0o600)
+                        except OSError:
+                            pass
+                return True
+            except OSError:
+                return False
 
     def remember(
         self,
@@ -262,44 +306,46 @@ class PasswordVaultStore:
         pwd = str(password or "").strip()[:128]
         if not pwd:
             raise ValueError("密码不能为空")
-        cur = list(self.load())
-        norm_plat = str(platform or "").strip().lower()
-        norm_folder = str(folder or "").strip()
-        norm_tid = str(task_id or "").strip()
-        for idx, existing in enumerate(cur):
-            if existing.password == pwd and existing.task_id == norm_tid and existing.folder == norm_folder:
-                updated = PasswordVaultEntry(
-                    id=existing.id,
-                    password=pwd,
-                    label=label or existing.label,
-                    platform=norm_plat or existing.platform,
-                    task_id=norm_tid,
-                    folder=norm_folder,
-                    created_at=existing.created_at or time.time(),
-                    used_count=existing.used_count + 1,
-                )
-                cur.pop(idx)
-                cur.insert(0, updated)
-                return self.save(cur)
-        entry = PasswordVaultEntry(
-            id=f"pv_{uuid.uuid4().hex[:8]}",
-            password=pwd,
-            label=str(label or "")[:120],
-            platform=norm_plat,
-            task_id=norm_tid,
-            folder=norm_folder,
-            created_at=time.time(),
-            used_count=1,
-        )
-        cur.insert(0, entry)
-        return self.save(cur)
+        with self._lock:
+            cur = list(self.load())
+            norm_plat = str(platform or "").strip().lower()
+            norm_folder = str(folder or "").strip()
+            norm_tid = str(task_id or "").strip()
+            for idx, existing in enumerate(cur):
+                if existing.password == pwd and existing.task_id == norm_tid and existing.folder == norm_folder:
+                    updated = PasswordVaultEntry(
+                        id=existing.id,
+                        password=pwd,
+                        label=label or existing.label,
+                        platform=norm_plat or existing.platform,
+                        task_id=norm_tid,
+                        folder=norm_folder,
+                        created_at=existing.created_at or time.time(),
+                        used_count=existing.used_count + 1,
+                    )
+                    cur.pop(idx)
+                    cur.insert(0, updated)
+                    return self.save(cur)
+            entry = PasswordVaultEntry(
+                id=f"pv_{uuid.uuid4().hex[:8]}",
+                password=pwd,
+                label=str(label or "")[:120],
+                platform=norm_plat,
+                task_id=norm_tid,
+                folder=norm_folder,
+                created_at=time.time(),
+                used_count=1,
+            )
+            cur.insert(0, entry)
+            return self.save(cur)
 
     def remove(self, entry_id: str) -> bool:
-        cur = list(self.load())
-        nxt = [e for e in cur if e.id != entry_id]
-        if len(nxt) == len(cur):
-            return False
-        return self.save(nxt)
+        with self._lock:
+            cur = list(self.load())
+            nxt = [e for e in cur if e.id != entry_id]
+            if len(nxt) == len(cur):
+                return False
+            return self.save(nxt)
 
     def candidates_for(
         self,
@@ -308,12 +354,14 @@ class PasswordVaultStore:
         folder: str = "",
         platform: str = "",
         title_hint: str = "",
+        include_fallbacks: bool = False,
     ) -> list[str]:
-        try:
-            entries = list(self.load())
-        except VaultError:
-            _log.warning("解压密码库不可用，已跳过密码自动匹配（原始文件未被修改）")
-            return []
+        with self._lock:
+            try:
+                entries = list(self.load())
+            except VaultError:
+                _log.warning("解压密码库不可用，已跳过密码自动匹配（原始文件未被修改）")
+                return []
         scored: list[tuple[int, int, str]] = []
         norm_tid = str(task_id or "").strip()
         norm_folder = os.path.normcase(str(folder or "").strip()) if folder else ""
@@ -321,24 +369,31 @@ class PasswordVaultStore:
         norm_hint = str(title_hint or "").strip().lower()
 
         for idx, e in enumerate(entries):
-            matched = bool(
-                (norm_tid and e.task_id and e.task_id == norm_tid)
-                or (norm_folder and e.folder and os.path.normcase(e.folder) == norm_folder)
-                or (norm_plat and e.platform and e.platform == norm_plat)
-                or (norm_hint and e.label and e.label.lower() in norm_hint)
-            )
-            # Scoped entries only apply to their own task/folder/platform; unscoped rows are defaults.
-            if (e.task_id or e.folder or e.platform) and not matched:
+            tid_hit = bool(norm_tid and e.task_id and e.task_id == norm_tid)
+            folder_hit = bool(norm_folder and e.folder and os.path.normcase(e.folder) == norm_folder)
+            plat_hit = bool(norm_plat and e.platform and e.platform == norm_plat)
+            label_hit = bool(norm_hint and e.label and e.label.lower() in norm_hint)
+            matched = tid_hit or folder_hit or plat_hit or label_hit
+            is_scoped = bool(e.task_id or e.folder or e.platform)
+            if is_scoped and not matched:
+                if not include_fallbacks:
+                    continue
+                # Lower-priority fallback: cross-platform site passwords rank ahead of other-task/folder entries.
+                base = -50 if (e.platform and not e.task_id and not e.folder) else -100
+                score = base + min(10, e.used_count)
+                scored.append((-score, idx, e.password))
                 continue
             score = 0
-            if norm_tid and e.task_id and e.task_id == norm_tid:
+            if tid_hit:
                 score += 100
-            if norm_folder and e.folder and os.path.normcase(e.folder) == norm_folder:
+            if folder_hit:
                 score += 60
-            if norm_plat and e.platform and e.platform == norm_plat:
+            if plat_hit:
                 score += 20
-            if norm_hint and e.label and e.label.lower() in norm_hint:
+            if label_hit:
                 score += 15
+            if not is_scoped:
+                score += 5
             score += min(10, e.used_count)
             scored.append((-score, idx, e.password))
 
@@ -352,11 +407,12 @@ class PasswordVaultStore:
         return out
 
     def redacted_entries(self) -> list[dict[str, Any]]:
-        try:
-            entries = self.load()
-        except VaultError:
-            _log.warning("解压密码库不可用，脱敏视图已跳过（原始文件未被修改）")
-            return []
+        with self._lock:
+            try:
+                entries = self.load()
+            except VaultError:
+                _log.warning("解压密码库不可用，脱敏视图已跳过（原始文件未被修改）")
+                return []
         return [
             {
                 "id": e.id,
@@ -491,10 +547,7 @@ class AutomationRuleStore:
         items = list(rules)[:MAX_AUTOMATION_RULES]
         payload = {"schema": 1, "rules": [r.to_dict() for r in items]}
         try:
-            self._dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
+            durable.atomic_write_text(self.path, json.dumps(payload, ensure_ascii=False, indent=2))
             return True
         except OSError:
             return False
@@ -564,6 +617,8 @@ def _validate_webhook_url(raw_url: str) -> str:
     sp = urlsplit(u)
     if sp.scheme not in ("http", "https"):
         raise ValueError("Webhook 仅支持 http/https 协议")
+    if sp.username is not None or sp.password is not None:
+        raise ValueError("Webhook URL 不允许包含用户名或密码")
     host = (sp.hostname or "").strip()
     if not host:
         raise ValueError("Webhook 缺少主机名")
@@ -685,6 +740,7 @@ class AutomationRuleEngine:
                 folder=ctx.folder or str(arc.parent),
                 platform=ctx.platform,
                 title_hint=ctx.title or arc.name,
+                include_fallbacks=True,
             )
             cand_pwds = collect_candidate_passwords(
                 arc.parent,
@@ -723,16 +779,26 @@ class AutomationRuleEngine:
             fp = Path(ctx.file_path) if ctx.file_path else None
             if fp is None or not fp.is_file():
                 return AutomationActionResult(rule.id, rule.name, action, "skipped", "目标文件不存在")
+            if _is_reparse_or_symlink(fp):
+                return AutomationActionResult(rule.id, rule.name, action, "error", "拒绝移动符号链接或重解析点文件")
             sub = categorize_takeover_subdir(fp.name)
             base_root = Path(rule.target_dir) if rule.target_dir else fp.parent
+            if _is_reparse_or_symlink(base_root):
+                return AutomationActionResult(rule.id, rule.name, action, "error", "拒绝写入符号链接或重解析点目录")
             dest_dir = base_root / sub
+            if dest_dir.exists() and _is_reparse_or_symlink(dest_dir):
+                return AutomationActionResult(rule.id, rule.name, action, "error", "拒绝写入符号链接或重解析点目标目录")
             if dest_dir == fp.parent:
                 return AutomationActionResult(rule.id, rule.name, action, "skipped", "已在目标分类目录内")
             try:
                 dest_dir.mkdir(parents=True, exist_ok=True)
+                if _is_reparse_or_symlink(dest_dir):
+                    return AutomationActionResult(rule.id, rule.name, action, "error", "拒绝写入符号链接或重解析点目标目录")
                 target = dest_dir / fp.name
                 if target.exists():
                     target = dest_dir / f"{fp.stem}_{uuid.uuid4().hex[:4]}{fp.suffix}"
+                if target.exists() and _is_reparse_or_symlink(target):
+                    return AutomationActionResult(rule.id, rule.name, action, "error", "拒绝覆盖符号链接目标")
                 shutil.move(str(fp), str(target))
                 return AutomationActionResult(rule.id, rule.name, action, "ok", f"已归类移动到 {sub}/{target.name}")
             except OSError as exc:

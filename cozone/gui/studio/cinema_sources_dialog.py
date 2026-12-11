@@ -11,8 +11,9 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 import re
+import weakref
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import SIGNAL, QObject, Qt, Signal
 from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -61,6 +62,7 @@ class CinemaSourcesPanel(QWidget):
         self._probe_workers: list[FnWorker] = []
         self._probe_results: dict[str, tuple[bool, int, str]] = {}
         self._role_filter = "all"  # all | catalog | vod
+        self._shut = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -201,13 +203,58 @@ class CinemaSourcesPanel(QWidget):
         root.addWidget(add_card)
 
         self._render_table()
-        studio_theme.theme_changed.connect(self._on_theme_changed)
+        self._bind_theme_changed()
+
+    def _bind_theme_changed(self) -> None:
+        ref = weakref.ref(self)
+        bound = [True]
+
+        def _unbind(*_args) -> None:
+            if not bound[0]:
+                return
+            bound[0] = False
+            try:
+                studio_theme.theme_changed.disconnect(_on_theme)
+            except (RuntimeError, TypeError):
+                pass
+
+        def _on_theme(*_args) -> None:
+            w = ref()
+            if w is None or getattr(w, "_shut", False):
+                _unbind()
+                return
+            try:
+                from shiboken6 import isValid
+
+                if not isValid(w):
+                    _unbind()
+                    return
+            except (ImportError, TypeError):
+                pass
+            try:
+                w._on_theme_changed()
+            except RuntimeError:
+                _unbind()
+
+        self._unbind_theme = _unbind
+        studio_theme.theme_changed.connect(_on_theme)
+        try:
+            self.destroyed.connect(_unbind)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
 
     def _on_theme_changed(self, *_args) -> None:
-        self.more_btn.setIcon(studio_theme.icon("chevron_down", "muted", 13))
-        self._sub_paste_action.setIcon(studio_theme.icon("paste", "subtle", 15))
-        self._imp_paste_btn.setIcon(studio_theme.icon("paste", "subtle", 15))
-        self._render_table()
+        if getattr(self, "_shut", False):
+            return
+        try:
+            self.more_btn.setIcon(studio_theme.icon("chevron_down", "muted", 13))
+            self._sub_paste_action.setIcon(studio_theme.icon("paste", "subtle", 15))
+            self._imp_paste_btn.setIcon(studio_theme.icon("paste", "subtle", 15))
+            self._render_table()
+        except RuntimeError:
+            unbind = getattr(self, "_unbind_theme", None)
+            if callable(unbind):
+                unbind()
 
     def _toggle_add_drawer(self, checked: bool) -> None:
         self._add_card.setVisible(bool(checked))
@@ -408,17 +455,19 @@ class CinemaSourcesPanel(QWidget):
         self._probe_workers.append(w)
 
         def _done(res, err, wk=w):
-            self.sync_sub_btn.setEnabled(True)
             if wk in self._probe_workers:
                 self._probe_workers.remove(wk)
             release(wk)
+            if getattr(self, "_shut", False):
+                return
+            self.sync_sub_btn.setEnabled(True)
             if err or res is None:
                 self.toast_requested.emit(f"订阅拉取失败：{err}")
                 return
             imported, errs = res
             self._merge_imported(imported, errs)
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     def _import_from_paste(self) -> None:
@@ -586,6 +635,8 @@ class CinemaSourcesPanel(QWidget):
             if wk in self._probe_workers:
                 self._probe_workers.remove(wk)
             release(wk)
+            if getattr(self, "_shut", False):
+                return
             if err or res is None:
                 self._probe_results[target_sid] = (False, 9999, f"失败：{str(err)[:40]}")
             else:
@@ -598,7 +649,7 @@ class CinemaSourcesPanel(QWidget):
                         self._apply_status_cell_style(cell, s_obj)
                     break
 
-        w.done.connect(_done, Qt.QueuedConnection)
+        QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
     def _probe_all(self) -> None:
@@ -607,10 +658,10 @@ class CinemaSourcesPanel(QWidget):
                 self._probe_one(src.id)
 
     def shutdown(self) -> None:
-        try:
-            studio_theme.theme_changed.disconnect(self._on_theme_changed)
-        except Exception:
-            pass
+        self._shut = True
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
         for w in list(self._probe_workers):
             release(w)
         self._probe_workers.clear()

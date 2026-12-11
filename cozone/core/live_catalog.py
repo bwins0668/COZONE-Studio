@@ -7,6 +7,7 @@ import ipaddress
 import os
 import re
 import socket
+import sys
 import threading
 import time
 from urllib.parse import urlsplit
@@ -76,6 +77,18 @@ def _resolve_with_deadline(host: str, port: int, deadline: float):
     return box.get("rows")
 
 
+def _default_egress_deadline() -> float | None:
+    cp = sys.modules.get("cozone.core.cinema_proxy")
+    if cp is None:
+        return None
+    fn = getattr(cp, "_current_egress_deadline", None)
+    if callable(fn):
+        return fn()
+    ed = getattr(cp, "_EGRESS_DEADLINE", None)
+    val = getattr(ed, "value", None)
+    return float(val) if isinstance(val, (int, float)) else None
+
+
 def resolve_public_addresses(host: str, port: int, *, deadline: float | None = None) -> tuple[tuple[int, int, int, tuple], ...]:
     """Resolve every address and return socket rows suitable for DNS-pinned connections.
 
@@ -84,6 +97,8 @@ def resolve_public_addresses(host: str, port: int, *, deadline: float | None = N
     here and callers must connect to a returned numeric address rather than resolve
     the hostname again.
     """
+    if deadline is None:
+        deadline = _default_egress_deadline()
     if not isinstance(host, str) or not host or len(host) > 253 or "%" in host:
         raise PublicHTTPURLError("URL 主机名无效")
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
@@ -136,7 +151,12 @@ def resolve_public_addresses(host: str, port: int, *, deadline: float | None = N
     return tuple(checked)
 
 
-def validate_public_http_url(value: str, *, resolve_dns: bool = True) -> str:
+def validate_public_http_url(
+    value: str,
+    *,
+    resolve_dns: bool = True,
+    deadline: float | None = None,
+) -> str:
     """Return a public HTTP(S) URL or raise :class:`PublicHTTPURLError`.
 
     This performs syntax/literal checks and (when ``resolve_dns=True``) DNS
@@ -178,7 +198,11 @@ def validate_public_http_url(value: str, *, resolve_dns: bool = True) -> str:
     ):
         raise PublicHTTPURLError("URL 不是公开地址")
     if resolve_dns:
-        resolve_public_addresses(host, port)
+        eff_deadline = deadline if deadline is not None else _default_egress_deadline()
+        if eff_deadline is not None:
+            resolve_public_addresses(host, port, deadline=eff_deadline)
+        else:
+            resolve_public_addresses(host, port)
     else:
         try:
             literal = ipaddress.ip_address(canonical_host)

@@ -30,6 +30,11 @@ from PySide6.QtWidgets import (
 from ... import __version__
 from ...core.platform_groups import ALL_NETDISK_SET
 from ...core.scheduler import FAILED, NEED_LOGIN, NEED_VERIFY, QUEUED, RUNNING
+from ...core.search_history_store import (
+    SCOPE_LABELS,
+    clear_all_workspace_search_history,
+    shared_search_history_store,
+)
 from ...core.settings import Settings, app_dir
 from ..library_restore import offer_library_restore
 from ..task_model import fmt_bytes
@@ -55,6 +60,7 @@ from .widgets import (
     SlideDrawer,
     StatusBadge,
     ToastBanner,
+    _bind_theme_changed,
     studio_confirm,
 )
 
@@ -848,6 +854,10 @@ class StudioWindow(QMainWindow):
             if cls is None:
                 from .page_library import LibraryPage as cls
             pg = cls(self.host, self.stack)
+            if hasattr(pg, "open_in_cinema_requested"):
+                pg.open_in_cinema_requested.connect(self.open_local_video_in_cinema)
+            if hasattr(pg, "enqueue_in_music_requested"):
+                pg.enqueue_in_music_requested.connect(self.enqueue_local_audio_in_music)
             self.stack.addWidget(pg)
             self._pages["library"] = pg
             self._page_library = pg
@@ -924,7 +934,7 @@ class StudioWindow(QMainWindow):
 
     # ------------------------------------------------------------------ signal wiring
     def _wire_signals(self) -> None:
-        studio_theme.theme_changed.connect(self._on_theme_changed)
+        _bind_theme_changed(self, "_on_theme_changed")
         if self._unsub_media_focus is None:
             unsub = subscribe_focus_changed(self._on_media_focus_changed)
             self._unsub_media_focus = unsub
@@ -956,6 +966,8 @@ class StudioWindow(QMainWindow):
         self.popover.netdisk_discover_requested.connect(lambda kw: self._search_in_discover(kw, tab="netdisk"))
         self.popover.discover_all_requested.connect(self._search_all_in_discover)
         self.popover.scrape_web_requested.connect(self._open_web_scrape_dialog)
+        if hasattr(self.popover, "music_open_requested"):
+            self.popover.music_open_requested.connect(self._search_in_music)
         self.clip_bar.download_clicked.connect(lambda raw: self._submit_from_omnibar(raw, ""))
         self.clip_bar.pick_clicked.connect(self._pick_from_clipboard_bar)
 
@@ -1230,6 +1242,8 @@ class StudioWindow(QMainWindow):
             self._set_cinema_fullscreen(False)
         if self.page_live is not None:
             self.page_live._pip_keep_alive = (ws_id == "live")
+        if self.page_cinema is not None:
+            self.page_cinema._pip_keep_alive = (ws_id == "cinema")
         self.pip_window.attach(ws_id, player, title or "小窗")
         self.toast.flash("小窗已打开，切换页面后仍会播放")
 
@@ -1239,7 +1253,12 @@ class StudioWindow(QMainWindow):
         if ws_id == "live":
             self._stop_live_playback()
         elif ws_id == "cinema" and self.page_cinema is not None:
-            self.page_cinema.pause_if_playing()
+            left_watch = self._current_workspace != "cinema" or self._current_page != "cinema_watch"
+            stop_fn = getattr(self.page_cinema, "stop_and_cancel_playback", None)
+            if left_watch and callable(stop_fn):
+                stop_fn()
+            else:
+                self.page_cinema.pause_if_playing()
 
     def _restore_from_pip(self, ws_id: str = "") -> None:
         if self._pip_window is None:
@@ -1277,6 +1296,8 @@ class StudioWindow(QMainWindow):
                 pass
         if self.page_live is not None:
             self.page_live._pip_keep_alive = False
+        if self.page_cinema is not None:
+            self.page_cinema._pip_keep_alive = False
 
     def _stop_library_lightbox(self) -> None:
         lib = self._page_library
@@ -1493,6 +1514,158 @@ class StudioWindow(QMainWindow):
         pg = self._ensure_music_page()
         if pg is not None and hasattr(pg, "search_keyword"):
             pg.search_keyword(keyword)
+
+    def _play_stream_in_cinema(self, url: str) -> None:
+        target = str(url or "").strip()
+        if not target:
+            return
+        if self._is_pip_keeping("live"):
+            self._close_pip()
+            self._stop_live_playback()
+        self.switch_workspace("cinema", target_page="cinema_watch")
+        pg = self._ensure_cinema_page()
+        from ...core.cinema_models import CinemaItem, PlayEpisode, PlayRoute, is_direct_stream_url, make_item_key
+
+        if is_direct_stream_url(target) and hasattr(pg, "_play_direct_url"):
+            pg._play_direct_url(target)
+            return
+        ep = PlayEpisode(name="直链播放", url=target, index=0)
+        rt = PlayRoute(name="用户直链", source_id="direct", source_name="用户直链", episodes=(ep,))
+        title = target.rsplit("/", 1)[-1].split("?", 1)[0] or "直链视频"
+        item = CinemaItem(
+            key=make_item_key(title, "", target),
+            title=title,
+            source_id="direct",
+            source_name="用户直链",
+            routes=(rt,),
+        )
+        pg.open_item(item, auto_play=True)
+
+    def _open_m3u_in_live(self, url: str) -> None:
+        target = str(url or "").strip()
+        self.switch_workspace("live", target_page="live_sources")
+        pg = self._ensure_live_page()
+        if target and pg is not None and hasattr(pg, "import_edit"):
+            pg.import_edit.setText(target)
+
+    def open_local_video_in_cinema(self, file_path: str, resume_ms: int = 0) -> bool:
+        """Hand off a local library video cleanly to CinemaHubPage / CinemaPlayerWidget."""
+        raw = str(file_path or "").strip()
+        if not raw:
+            return False
+        fp = Path(raw).resolve()
+        if not fp.is_file():
+            self.toast.flash("未找到本地视频文件")
+            return False
+        if self._is_pip_keeping("live"):
+            self._close_pip()
+            self._stop_live_playback()
+        self._stop_library_lightbox()
+        self.switch_workspace("cinema", target_page="cinema_watch")
+        pg = self._ensure_cinema_page()
+        from ...core.cinema_models import CinemaItem, PlayEpisode, PlayRoute, make_item_key
+        from ...core.cinema_store import WatchHistoryEntry
+
+        file_uri = fp.as_uri()
+        title = fp.stem or fp.name
+        ep = PlayEpisode(name=fp.name, url=file_uri, index=0)
+        route = PlayRoute(
+            name="本地作品库",
+            source_id="direct",
+            source_name="本地作品库",
+            episodes=(ep,),
+            is_direct_stream=True,
+        )
+        item = CinemaItem(
+            key=make_item_key(title, "", str(fp)),
+            title=title,
+            source_id="direct",
+            source_name="本地作品库",
+            routes=(route,),
+        )
+        resume_entry = None
+        if int(resume_ms or 0) > 0:
+            resume_entry = WatchHistoryEntry(
+                item_key=item.key,
+                title=item.title,
+                poster_url="",
+                source_id="direct",
+                vod_id="",
+                detail_url="",
+                route_name=route.name,
+                episode_index=0,
+                episode_name=ep.name,
+                episode_url=ep.url,
+                position_ms=int(resume_ms),
+                duration_ms=0,
+                updated_at=time.time(),
+            )
+        pg.open_item(item, auto_play=True, resume_entry=resume_entry)
+        self.toast.flash(f"已在影院打开：{fp.name}")
+        return True
+
+    def enqueue_local_audio_in_music(self, file_paths: object) -> int:
+        """Hand off one or more local library audio files cleanly into MusicHubPage's playback queue."""
+        raw_list = [file_paths] if isinstance(file_paths, (str, Path)) else list(file_paths or ())
+        resolved: list[Path] = []
+        for item in raw_list:
+            s = str(item or "").strip()
+            if not s:
+                continue
+            fp = Path(s).resolve()
+            if fp.is_file():
+                resolved.append(fp)
+        if not resolved:
+            self.toast.flash("未找到可播放的本地音频文件")
+            return 0
+        self._stop_library_lightbox()
+        self.switch_workspace("music", target_page="music_player")
+        pg = self._ensure_music_page()
+        if pg is None:
+            return 0
+        custom_fn = getattr(pg, "enqueue_local_files", None)
+        if callable(custom_fn):
+            n = int(custom_fn([str(p) for p in resolved]) or 0)
+            self.toast.flash(f"已将 {n or len(resolved)} 首本地音频加入音乐队列")
+            return n or len(resolved)
+
+        from .page_music import _MusicQueueTrack
+
+        start_idx = len(pg._queue)
+        lossless_exts = {".flac", ".wav", ".ape", ".dsf", ".dff", ".alac"}
+        for fp in resolved:
+            ext = fp.suffix.lower()
+            codec = ext.lstrip(".").upper() or "AUDIO"
+            badge = f"无损 {codec}" if ext in lossless_exts else codec
+            pg._queue.append(
+                _MusicQueueTrack(
+                    track_id=f"local:{fp}",
+                    title=fp.stem or fp.name,
+                    artist="本地作品库",
+                    album=fp.parent.name,
+                    local_path=str(fp),
+                    source="local",
+                    source_label="本地作品库",
+                    spec_badge=badge,
+                    codec=codec,
+                    mode_label="本地作品库直放",
+                    lrc_lines=[],
+                )
+            )
+        pg._rebuild_queue_list()
+        pg._play_queue_index(start_idx)
+        if hasattr(pg, "set_section"):
+            pg.set_section("music_player")
+        self.toast.flash(f"已将 {len(resolved)} 首本地音频加入音乐队列")
+        return len(resolved)
+
+    def _open_library_item_from_palette(self, item_id: int, fallback_query: str = "") -> None:
+        self.switch_page("library")
+        if hasattr(self.page_library, "focus_item"):
+            self.page_library.focus_item(item_id, fallback_text=fallback_query, open_lightbox=True)
+        elif fallback_query:
+            self.page_library.search_edit.setText(fallback_query)
+            self.page_library.refresh()
 
     def _apply_workspace_rail(self, ws_id: str) -> None:
         nav_sets = {
@@ -1727,7 +1900,12 @@ class StudioWindow(QMainWindow):
                 and pip.is_active
                 and owner != getattr(pip, "owner_workspace", "")
             ):
-                pip.pause_if_playing()
+                if owner == "cinema" and getattr(pip, "owner_workspace", "") == "live":
+                    pip.pause_if_playing()
+                    self._close_pip()
+                    self._stop_live_playback()
+                else:
+                    pip.pause_if_playing()
         except RuntimeError:
             pass
         if owner in ("music", "discover_music"):
@@ -2151,6 +2329,81 @@ class StudioWindow(QMainWindow):
         self.switch_page("discover")
         self.page_discover.search_all_tabs(keyword)
 
+    def clear_all_search_histories(self) -> int:
+        cleared = int(clear_all_workspace_search_history() or 0)
+        if self._page_discover is not None and hasattr(self._page_discover, "_widgets"):
+            nd = self._page_discover._widgets.get("netdisk")
+            nd_store = getattr(nd, "_store", None) if nd is not None else None
+            if nd_store is not None and hasattr(nd_store, "load_history") and hasattr(nd_store, "clear_history"):
+                try:
+                    rem = nd_store.load_history()
+                    if rem:
+                        nd_store.clear_history()
+                        cleared += len(rem)
+                except Exception:
+                    pass
+        pm = getattr(self, "page_music", None)
+        cnhifi_pg = getattr(pm, "cnhifi_page", None) if pm is not None else None
+        pages = (
+            getattr(self, "page_cinema", None),
+            getattr(self, "page_live", None),
+            pm,
+            cnhifi_pg,
+            getattr(self, "_page_cinema", None),
+            getattr(self, "_page_live", None),
+            getattr(self, "_page_music", None),
+            self._page_discover,
+            self._page_library,
+        )
+        seen_ids: set[int] = set()
+        for pg in pages:
+            if pg is None or id(pg) in seen_ids:
+                continue
+            seen_ids.add(id(pg))
+            fn = getattr(pg, "refresh_search_history", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+        pop = getattr(self, "popover", None)
+        hbar = getattr(pop, "history_bar", None) if pop is not None else None
+        if hbar is not None and hasattr(hbar, "refresh"):
+            try:
+                hbar.refresh()
+            except Exception:
+                pass
+        if hasattr(self, "toast"):
+            self.toast.flash("已清空全站搜索历史")
+        return cleared
+
+    def _recall_search_history(self, scope: str, keyword: str) -> None:
+        sc = str(scope or "").strip().lower()
+        kw = str(keyword or "").strip()
+        if not kw:
+            return
+        if sc == "cinema":
+            self._search_in_cinema(kw)
+        elif sc == "live":
+            self._search_in_live(kw)
+        elif sc == "music":
+            self._search_in_music(kw)
+        elif sc == "cnhifi":
+            self.switch_workspace("music", target_page="music_cnhifi")
+            pm = self._ensure_music_page()
+            cnhifi_pg = getattr(pm, "cnhifi_page", None) if pm is not None else None
+            if cnhifi_pg is not None and hasattr(cnhifi_pg, "search_keyword"):
+                cnhifi_pg.search_keyword(kw)
+        elif sc == "library":
+            self.switch_page("library")
+            pg = self.page_library
+            pg.search_edit.setText(kw)
+            if hasattr(pg, "_search_timer"):
+                pg._search_timer.stop()
+            pg.refresh()
+        else:
+            self._search_in_discover(kw)
+
     def _open_web_scrape_dialog(self, url: str) -> None:
         target = str(url or "").strip()
         if not target:
@@ -2218,7 +2471,7 @@ class StudioWindow(QMainWindow):
         from ...core import router as _rt
         from ...core.share_extract import _NETDISK_PLATFORMS
 
-        lbl = PF.label(p0) if PF.is_known(p0) else p0
+        lbl = PF.label(p0) if PF.is_known(p0) else ("网页链接" if p0 in ("", "unknown", "sites") else p0)
         can_pick = int(info.get("count") or 0) == 1 and p0 in ALL_NETDISK_SET
         summary = f"检测到 {lbl} 链接（{info['count']} 条）"
         upwds = tuple(info.get("unpack_passwords") or ())
@@ -2228,6 +2481,17 @@ class StudioWindow(QMainWindow):
 
         gen = getattr(self, "_clip_probe_gen", 0) + 1
         self._clip_probe_gen = gen
+        prev_cw = getattr(self, "_clip_probe_worker", None)
+        if prev_cw is not None:
+            self._clip_probe_worker = None
+            try:
+                from ..qthreads import disconnect_all, release
+
+                prev_cw.cancel()
+                disconnect_all(prev_cw.done)
+                release(prev_cw)
+            except Exception:
+                pass
         cands = list(info.get("candidates") or ())
         if async_probe and (probe_fn is not None or os.environ.get("OG_INTENT_PROBE", "1") != "0") and len(cands) == 1 and (p0 in _NETDISK_PLATFORMS or _rt.is_short_url(cands[0].url)):
             from ...core.intent_probe import probe_input_intent
@@ -2248,7 +2512,11 @@ class StudioWindow(QMainWindow):
                 release(wk)
                 if g != getattr(self, "_clip_probe_gen", 0) or err or res is None or not self.clip_bar.isVisible():
                     return
-                res_lbl = PF.label(res.platform) if PF.is_known(res.platform) else res.platform
+                res_lbl = (
+                    PF.label(res.platform)
+                    if PF.is_known(res.platform)
+                    else ("网页链接" if res.platform in ("", "unknown", "sites") else res.platform)
+                )
                 if res.dead_alert:
                     msg = f"该 {res_lbl} 分享已取消或失效" + (f"：《{res.title[:26]}》" if res.title else "")
                 else:
@@ -2260,8 +2528,26 @@ class StudioWindow(QMainWindow):
                     if res.tier_reason:
                         bits.append(res.tier_reason)
                     msg = " · ".join(bits)
+                offered_raw = raw
+                res_code = str(getattr(res, "access_code", "") or "").strip()
+                resolved_url = str(getattr(res, "resolved_url", "") or "").strip()
+                if res_code:
+                    from ...core.input_analysis import apply_netdisk_code
+                    from ...engines.netdisk import pwd_from_query, text_pwd
+
+                    if resolved_url and resolved_url != raw and not pwd_from_query(resolved_url):
+                        offered_raw = apply_netdisk_code(resolved_url, res_code)
+                    elif not pwd_from_query(raw) and not text_pwd(raw):
+                        if raw.lower().startswith(("http://", "https://")) and "\n" not in raw and " " not in raw:
+                            offered_raw = apply_netdisk_code(raw, res_code)
+                        else:
+                            offered_raw = f"{raw}\n提取码：{res_code}"
+                elif resolved_url and resolved_url != raw and res.platform in ALL_NETDISK_SET:
+                    offered_raw = resolved_url
+                if upwds and upwds[0] not in offered_raw:
+                    offered_raw = f"{offered_raw}\n解压密码：{upwds[0]}"
                 can_pick_now = res.platform in ALL_NETDISK_SET
-                self.clip_bar.offer(raw, msg, can_pick=can_pick_now)
+                self.clip_bar.offer(offered_raw, msg, can_pick=can_pick_now)
 
             w.done.connect(_done, Qt.QueuedConnection)
             w.start()
@@ -2457,7 +2743,7 @@ class StudioWindow(QMainWindow):
 
     def _palette_commands(self) -> list[tuple[str, str, callable]]:
         fmt = format_shortcut_display
-        return [
+        cmds: list[tuple[str, str, callable]] = [
             ("影院", fmt("Ctrl+Shift+1"), lambda: self.switch_workspace("cinema")),
             ("直播", fmt("Ctrl+Shift+2"), lambda: self.switch_workspace("live")),
             ("音乐", fmt("Ctrl+Shift+3"), lambda: self.switch_workspace("music", target_page="music_discover")),
@@ -2469,6 +2755,11 @@ class StudioWindow(QMainWindow):
             ("订阅追更", fmt("Ctrl+5"), lambda: self.switch_page("subscriptions")),
             ("作品库", fmt("Ctrl+6"), lambda: self.switch_page("library")),
             ("控制中心", fmt("Ctrl+7"), lambda: self.switch_page("control")),
+            ("音乐 · CNHiFi 专区", "母带专辑与无损镜像", lambda: self.switch_workspace("music", target_page="music_cnhifi")),
+            ("音乐 · 正在播放", "歌词舞台与播放队列", lambda: self.switch_workspace("music", target_page="music_player")),
+            ("音乐 · 本地与收藏", "本地无损曲库与红心收藏", lambda: self.switch_workspace("music", target_page="music_library")),
+            ("影院 · 追剧与历史", "追剧单与观看进度续播", lambda: self.switch_workspace("cinema", target_page="cinema_watchlist")),
+            ("直播 · 我的收藏", "常看电视频道与电台收藏", lambda: self.switch_workspace("live", target_page="live_fav")),
             ("检查更新", f"当前版本 v{__version__}", self.open_app_update_dialog),
             ("账号与会员", "登录和管理会员凭据", lambda: self.open_accounts()),
             ("网络与代理", "控制中心",
@@ -2482,15 +2773,152 @@ class StudioWindow(QMainWindow):
             ("切换主题", "Obsidian / Midnight / Alabaster / Warm Paper", self._cycle_theme),
             ("清理与查重", "清理缓存、孤立 BT 分片与 SHA-256 重复大文件",
              lambda: (self.switch_page("control"), self.page_control.select_tab("health"), self.page_control.scan_cleanup())),
+            ("搜索历史 · 清空全站搜索记录", "清理影院、音乐、直播与搜源搜索历史", self.clear_all_search_histories),
         ]
+        active_owner = media_focus_mod.active_media_owner()
+        if active_owner is not None:
+            owner_labels = {
+                "cinema": "影院",
+                "live": "直播",
+                "music": "音乐",
+                "discover_music": "音乐",
+                "pip": "小窗画中画",
+                "library": "作品库",
+                "portal": "媒体",
+            }
+            owner_hint = owner_labels.get(active_owner, "当前媒体")
+            cmds.append((
+                "媒体 · 暂停 / 继续当前播放",
+                f"{owner_hint}播放控制",
+                lambda: media_focus_mod.dispatch_media_action("toggle_play"),
+            ))
+            cmds.append((
+                "媒体 · 下一曲 / 下一集",
+                f"{owner_hint}切换下一项",
+                lambda: media_focus_mod.dispatch_media_action("next"),
+            ))
+            pip_ws = (
+                self._pip_window.owner_workspace
+                if (self._pip_window is not None and self._pip_window.is_active)
+                else (active_owner if active_owner in ("cinema", "live") else "")
+            )
+            if pip_ws in ("cinema", "live"):
+                cmds.append((
+                    "媒体 · 切换小窗画中画",
+                    f"{owner_labels.get(pip_ws, '视频')}小窗模式",
+                    lambda ws=pip_ws: self._toggle_pip(ws),
+                ))
+        return cmds
 
     def _palette_semantic_entries(self, raw: str) -> list[tuple[str, str, callable]]:
         from ...core import platforms as _PF
+        from ...core import router as _router
+        from .omnibar import is_music_url
+        from .widgets_palette import looks_like_url_or_share
 
         q_raw = (raw or "").strip()
         prefix = q_raw[0] if q_raw[:1] in ("@", "#", "!", "?") else ""
         term = (q_raw[1:] if prefix else q_raw).strip().lower()
         out: list[tuple[str, str, callable]] = []
+
+        is_url_or_share = (not prefix) and bool(q_raw) and looks_like_url_or_share(q_raw)
+        if is_url_or_share:
+            info = self.host.analyse_text(q_raw)
+            cands = list(info.get("candidates") or ())
+            low = q_raw.lower()
+            urls = _router.extract_urls(q_raw)
+            first_url = urls[0] if urls else (cands[0].url if cands else q_raw)
+            has_netdisk = any(c.platform in ALL_NETDISK_SET for c in cands)
+            has_bt = any(c.platform == "bt" for c in cands) or "magnet:?" in low
+            has_m3u = (
+                not has_netdisk
+                and not has_bt
+                and first_url.lower().startswith(("http://", "https://"))
+                and (".m3u8" in first_url.lower() or ".m3u" in first_url.lower())
+            )
+            is_cnhifi_url = ("hires.cnhifi.net" in low) or ("cnhires.com" in low)
+            is_music_share = (
+                not has_netdisk
+                and not has_bt
+                and not has_m3u
+                and (
+                    is_cnhifi_url
+                    or any(d in low for d in ("y.qq.com", "music.163.com", "kugou.com", "kuwo.cn", "music.apple.com", "open.spotify.com", "ximalaya.com", "xiaoyuzhoufm.com"))
+                    or (first_url.lower().startswith(("http://", "https://")) and is_music_url(first_url))
+                )
+            )
+            if has_m3u:
+                out.append((
+                    "在影院直接播放该流",
+                    first_url[:48],
+                    lambda u=first_url: self._play_stream_in_cinema(u),
+                ))
+                out.append((
+                    "前往直播源管理",
+                    "导入 / 管理 M3U 直播源",
+                    lambda u=first_url: self._open_m3u_in_live(u),
+                ))
+            elif is_music_share:
+                if is_cnhifi_url:
+                    out.append((
+                        "在 CNHiFi 母带专区打开专辑",
+                        "CNHiFi 母带专辑与镜像",
+                        lambda t=q_raw: self._search_in_music(t),
+                    ))
+                else:
+                    out.append((
+                        "在音乐工作区打开链接",
+                        "解析音乐 / 歌单链接",
+                        lambda t=q_raw: self._search_in_music(t),
+                    ))
+            elif has_netdisk or has_bt:
+                plats = list(info.get("platforms") or ())
+                plat_txt = " · ".join(_PF.label(p) if _PF.is_known(p) else p for p in plats[:3]) or "网盘 / 磁力"
+                upwds = tuple(info.get("unpack_passwords") or ())
+                if upwds:
+                    plat_txt += f" · 解压码 {upwds[0]}"
+                out.append((
+                    "立即加入传输队列（自动提取码与解压密码库）",
+                    plat_txt,
+                    lambda t=q_raw: self._submit_from_omnibar(t, ""),
+                ))
+                if has_netdisk:
+                    out.append((
+                        "预览网盘目录并选文件下载…",
+                        "浏览目录并按需勾选文件",
+                        lambda t=q_raw: self._pick_from_clipboard_bar(t),
+                    ))
+            else:
+                web_cand = next(
+                    (
+                        c.url
+                        for c in cands
+                        if c.platform in ("unknown", "sites")
+                        and str(c.url or "").lower().startswith(("http://", "https://"))
+                    ),
+                    "",
+                )
+                if not web_cand and first_url.lower().startswith(("http://", "https://")) and not cands:
+                    web_cand = first_url
+                if web_cand:
+                    out.append((
+                        "提取网页内全部网盘 / 磁力分享…",
+                        web_cand[:48],
+                        lambda u=web_cand: self._open_web_scrape_dialog(u),
+                    ))
+                    out.append((
+                        "通用采集下载",
+                        "网页链接直接加入传输队列",
+                        lambda t=q_raw: self._submit_from_omnibar(t, ""),
+                    ))
+                elif cands:
+                    plats = list(info.get("platforms") or ())
+                    plat_txt = " · ".join(_PF.label(p) if _PF.is_known(p) else "网页链接" for p in plats[:3])
+                    out.append((
+                        "立即加入传输队列（自动提取码与解压密码库）",
+                        plat_txt,
+                        lambda t=q_raw: self._submit_from_omnibar(t, ""),
+                    ))
 
         if prefix in ("", "@"):
             for tid, st in list(self.sched.tasks.items())[-20:][::-1]:
@@ -2506,17 +2934,24 @@ class StudioWindow(QMainWindow):
 
         if prefix in ("", "#") and self.host.library is not None:
             try:
-                rows = self.host.library.query(search=term or None, limit=12) or ()
+                rows = self.host.library.search(text=term or "", limit=12) or ()
             except Exception:
                 rows = ()
             for r in list(rows)[:10]:
-                caption = str(r.get("caption") or r.get("author_name") or r.get("work_id") or "").strip() or f"作品 #{r.get('id', '')}"
+                author = str(r.get("author") or "").strip()
+                raw_cap = str(r.get("caption") or "").strip()
+                first_cap = raw_cap.splitlines()[0].strip() if raw_cap else ""
+                work_id = str(r.get("work_id") or "").strip()
+                item_id = int(r.get("id") or 0)
+                title = first_cap or author or work_id or f"作品 #{item_id}"
                 plat = str(r.get("platform", "") or "")
-                wid = str(r.get("author_name") or r.get("work_id") or "")
+                plat_lbl = _PF.label(plat) if _PF.is_known(plat) else plat
+                hint = f"{plat_lbl} · {author}" if (author and author != title) else plat_lbl
+                fallback_q = work_id or author or title
                 out.append((
-                    f"# 作品库 · {caption[:44]}",
-                    plat,
-                    lambda k=wid: (self.switch_page("library"), self.page_library.search_edit.setText(k), self.page_library.refresh()),
+                    f"# 作品库 · {title[:44]}",
+                    hint,
+                    lambda rid=item_id, fq=fallback_q: self._open_library_item_from_palette(rid, fq),
                 ))
 
         if prefix in ("", "!"):
@@ -2542,8 +2977,36 @@ class StudioWindow(QMainWindow):
                 out.append((
                     f"? 平台 · {p.label}",
                     p.key,
-                    lambda pk=p.key: (self.switch_page("capture"), self.open_accounts(pk) if pk in self.host.s.cookie_spec(pk) or p.login else None),
+                    lambda pk=p.key, has_login=bool(p.login): (
+                        self.switch_page("capture"),
+                        self.open_accounts(pk) if (has_login or bool(self.host.s.cookie_spec(pk))) else None,
+                    ),
                 ))
+
+        if not prefix and q_raw and not is_url_or_share:
+            for sc, hist_kw in shared_search_history_store().list_global_recent(prefix=q_raw, limit=4):
+                scope_lbl = SCOPE_LABELS.get(sc, sc)
+                out.append((
+                    f"最近搜索 · {hist_kw}",
+                    f"在{scope_lbl}重新搜索",
+                    lambda s_=sc, kw_=hist_kw: self._recall_search_history(s_, kw_),
+                ))
+            short_q = q_raw[:28]
+            out.append((
+                f"在影院搜影片『{short_q}』",
+                "影院免登检索",
+                lambda kw=q_raw: self._search_in_cinema(kw),
+            ))
+            out.append((
+                f"在音乐 / CNHiFi 搜『{short_q}』",
+                "聚合无损音乐检索",
+                lambda kw=q_raw: self._search_in_music(kw),
+            ))
+            out.append((
+                f"全网三源齐搜『{short_q}』",
+                "磁力 · 网盘 · 电子书齐搜",
+                lambda kw=q_raw: self._search_all_in_discover(kw),
+            ))
         return out[:48]
 
     # ------------------------------------------------------------------ Mini Floating Pill & Theme handling
@@ -2618,25 +3081,28 @@ class StudioWindow(QMainWindow):
             _do_apply()
         sync_window_motion_policy(self, self.s)
 
-    def _on_theme_changed(self, _name: str) -> None:
+    def _on_theme_changed(self, _name: str = "") -> None:
         if self._shut:
             return
-        apply_windows_titlebar(self)
-        btn_h = _RAIL_BTN_H_COLLAPSED if self._rail_collapsed else _RAIL_BTN_H_EXPANDED
-        for wbtn in self._ws_rail_buttons.values():
-            wbtn.setFixedHeight(btn_h)
-        for btn in self._nav_buttons.values():
-            btn.setFixedHeight(btn_h)
-        if hasattr(self, "ws_quick_btn"):
-            self.ws_quick_btn.setFixedHeight(btn_h)
-        if hasattr(self, "app_update_btn"):
-            self.app_update_btn.setFixedHeight(btn_h)
-        if hasattr(self, "accounts_btn"):
-            self.accounts_btn.setFixedHeight(btn_h)
-        self._refresh_nav_icons()
-        self.nav_rail.update()
-        if self._page_transfers is not None:
-            self._page_transfers.list_view.doItemsLayout()
+        try:
+            apply_windows_titlebar(self)
+            btn_h = _RAIL_BTN_H_COLLAPSED if self._rail_collapsed else _RAIL_BTN_H_EXPANDED
+            for wbtn in self._ws_rail_buttons.values():
+                wbtn.setFixedHeight(btn_h)
+            for btn in self._nav_buttons.values():
+                btn.setFixedHeight(btn_h)
+            if hasattr(self, "ws_quick_btn"):
+                self.ws_quick_btn.setFixedHeight(btn_h)
+            if hasattr(self, "app_update_btn"):
+                self.app_update_btn.setFixedHeight(btn_h)
+            if hasattr(self, "accounts_btn"):
+                self.accounts_btn.setFixedHeight(btn_h)
+            self._refresh_nav_icons()
+            self.nav_rail.update()
+            if self._page_transfers is not None:
+                self._page_transfers.list_view.doItemsLayout()
+        except RuntimeError:
+            return
 
     def _refresh_nav_icons(self) -> None:
         for wk, wbtn in self._ws_rail_buttons.items():
@@ -3231,10 +3697,9 @@ class StudioWindow(QMainWindow):
                 dock_h.close()
             except Exception:
                 pass
-        try:
-            studio_theme.theme_changed.disconnect(self._on_theme_changed)
-        except (RuntimeError, TypeError):
-            pass
+        unbind_theme = getattr(self, "_unbind_theme", None)
+        if callable(unbind_theme):
+            unbind_theme()
         self._unsubscribe_media_focus()
         if hasattr(self, "toast") and self.toast is not None:
             try:
@@ -3326,30 +3791,24 @@ class StudioWindow(QMainWindow):
                 except Exception:
                     pass
         self._clip_probe_gen = getattr(self, "_clip_probe_gen", 0) + 1
-        cw = getattr(self, "_clip_probe_worker", None)
-        if cw is not None:
-            self._clip_probe_worker = None
-            try:
-                from ..qthreads import release
-                release(cw)
-            except Exception:
-                pass
-        aw = getattr(self, "_app_update_worker", None)
-        if aw is not None:
-            self._app_update_worker = None
-            try:
-                from ..qthreads import release
-                release(aw)
-            except Exception:
-                pass
-        nw = getattr(self, "_net_recovery_worker", None)
-        if nw is not None:
-            self._net_recovery_worker = None
-            try:
-                from ..qthreads import release
-                release(nw)
-            except Exception:
-                pass
+        from ..qthreads import disconnect_all, release
+
+        for attr in ("_clip_probe_worker", "_app_update_worker", "_net_recovery_worker"):
+            wk = getattr(self, attr, None)
+            if wk is not None:
+                setattr(self, attr, None)
+                try:
+                    wk.cancel()
+                except Exception:
+                    pass
+                try:
+                    disconnect_all(wk.done)
+                except Exception:
+                    pass
+                try:
+                    release(wk)
+                except Exception:
+                    pass
         self._disk_sample_gen += 1
         dw = getattr(self, "_disk_worker", None)
         if dw is not None:

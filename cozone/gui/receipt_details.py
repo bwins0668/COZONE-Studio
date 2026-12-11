@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import uuid
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, Qt, SIGNAL, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel,
                                QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
 
@@ -110,7 +110,13 @@ class ReceiptDetailsDialog(QDialog):
         self.files.setEnabled(False)
         self.bulk._receipt_ui_worker = worker
         worker.finished.connect(lambda: self._thread_finished(state))
-        worker.done.connect(lambda result, error: self._done(worker, done, result, error, state=state))
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda result, error: self._done(worker, done, result, error, state=state),
+            Qt.QueuedConnection,
+        )
         worker.start()
         return True
 

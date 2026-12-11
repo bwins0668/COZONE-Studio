@@ -989,6 +989,85 @@ _CAPTCHA_INTERSTITIAL_RE = re.compile(r"g-recaptcha|hcaptcha|cf-turnstile|geetes
 _STATIC_ASSET_EXT = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2")
 
 
+def _parse_noncanonical_ipv4(host: str):
+    """Parse BSD/legacy integer, hex, octal, or short IPv4 literals (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1)."""
+    import ipaddress
+    import socket
+
+    if not host or any(c not in "0123456789abcdefx." for c in host):
+        return None
+    parts = host.split(".")
+    if not 1 <= len(parts) <= 4 or any(not part for part in parts):
+        return None
+    nums: list[int] = []
+    for part in parts:
+        try:
+            if part.startswith("0x"):
+                if len(part) < 3:
+                    return None
+                val = int(part, 16)
+            elif len(part) > 1 and part.startswith("0"):
+                if any(ch not in "01234567" for ch in part):
+                    return None
+                val = int(part, 8)
+            else:
+                if any(ch not in "0123456789" for ch in part):
+                    return None
+                val = int(part, 10)
+        except ValueError:
+            return None
+        if val < 0:
+            return None
+        nums.append(val)
+    n = len(nums)
+    if n == 1:
+        if nums[0] > 0xFFFFFFFF:
+            return None
+        packed = nums[0]
+    elif n == 2:
+        if nums[0] > 0xFF or nums[1] > 0xFFFFFF:
+            return None
+        packed = (nums[0] << 24) | nums[1]
+    elif n == 3:
+        if nums[0] > 0xFF or nums[1] > 0xFF or nums[2] > 0xFFFF:
+            return None
+        packed = (nums[0] << 24) | (nums[1] << 16) | nums[2]
+    else:
+        if any(v > 0xFF for v in nums):
+            return None
+        packed = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+    try:
+        return ipaddress.IPv4Address(packed)
+    except ValueError:
+        try:
+            return ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return None
+
+
+def _is_non_global_ip(ip) -> bool:
+    import ipaddress
+
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.version == 6 and (
+        ip.is_site_local
+        or ip.sixtofour is not None
+        or ip.teredo is not None
+        or ip in ipaddress.ip_network("64:ff9b::/96")
+    ):
+        return True
+    return bool(
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
 def _is_unsafe_redirect_target(url: str) -> bool:
     import ipaddress
 
@@ -996,23 +1075,25 @@ def _is_unsafe_redirect_target(url: str) -> bool:
         p = urlparse(url if "://" in url else "https://" + url)
     except ValueError:
         return True
-    if p.scheme.lower() not in ("http", "https") or p.username or p.password:
+    if p.scheme.lower() not in ("http", "https") or p.username is not None or p.password is not None:
         return True
     host = (p.hostname or "").strip().lower().rstrip(".")
-    if not host or host == "localhost" or host.endswith((".local", ".internal")):
+    if not host or host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         return True
     try:
         ip = ipaddress.ip_address(host)
-        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
     except ValueError:
-        return False
+        ip = _parse_noncanonical_ipv4(host)
+        if ip is None:
+            return False
+    return _is_non_global_ip(ip)
 
 
 def is_short_url(url: str) -> bool:
     """Only known share hosts and routes may be requested while resolving; the target page is never fetched."""
     try:
         p = urlparse(url if "://" in url else "https://" + url)
-        if p.scheme.lower() not in ("http", "https") or p.username or p.password:
+        if p.scheme.lower() not in ("http", "https") or p.username is not None or p.password is not None:
             return False
         host = _host(p)
     except ValueError:
@@ -1066,58 +1147,68 @@ def _follow_until(url: str, stop_hosts: tuple[str, ...], headers: dict, proxies,
     is unwrapped.
     """
     import requests
+    import requests.api as _req_api
     from urllib.parse import urljoin
 
     cur = url if "://" in url else "https://" + url
     seen = set()
     origin = safe_classify(cur).platform
-    for _ in range(max_hops):
-        if stop is not None and stop():
-            return ""
-        request_timeout = timeout
-        if deadline is not None:
-            import time
-
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+    use_session = requests.get is _req_api.get
+    sess = requests.Session() if use_session else None
+    if sess is not None:
+        sess.trust_env = False
+    try:
+        for _ in range(max_hops):
+            if stop is not None and stop():
                 return ""
-            request_timeout = min(timeout, remaining)
-        cur = unwrap_share_url(cur)
-        if _is_unsafe_redirect_target(cur):
-            return cur
-        u = urlparse(cur)
-        cur_host = _host(u)
-        target = safe_classify(cur).platform
-        if origin != Platform.UNKNOWN and target != origin and cur_host not in GENERIC_SHORT_HOSTS:
-            return cur                         # do not even request a foreign platform's share endpoint
-        if _is(cur_host, *stop_hosts):
-            if u.path.startswith(("/404", "/login", "/website-login")):
+            request_timeout = timeout
+            if deadline is not None:
+                import time
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return ""
+                request_timeout = min(timeout, remaining)
+            cur = unwrap_share_url(cur)
+            if _is_unsafe_redirect_target(cur):
+                return cur
+            u = urlparse(cur)
+            cur_host = _host(u)
+            target = safe_classify(cur).platform
+            if origin != Platform.UNKNOWN and target != origin and cur_host not in GENERIC_SHORT_HOSTS:
+                return cur                         # do not even request a foreign platform's share endpoint
+            if _is(cur_host, *stop_hosts):
+                if u.path.startswith(("/404", "/login", "/website-login")):
+                    q = parse_qs(u.query)
+                    inner = (q.get("originalUrl") or q.get("redirectPath") or [""])[0]
+                    if inner and _is(_host(urlparse(inner)), *stop_hosts):
+                        return inner
+                return cur
+            if "/login" in u.path.lower() or "/safety" in u.path.lower():
                 q = parse_qs(u.query)
-                inner = (q.get("originalUrl") or q.get("redirectPath") or [""])[0]
-                if inner and _is(_host(urlparse(inner)), *stop_hosts):
-                    return inner
-            return cur
-        if "/login" in u.path.lower() or "/safety" in u.path.lower():
-            q = parse_qs(u.query)
-            for key in ("originalUrl", "redirectPath", "target", "url", "next", "backUrl"):
-                inner = (q.get(key) or [""])[0].strip()
-                if inner and not _is_unsafe_redirect_target(inner):
-                    return inner
-        if not is_short_url(cur) or cur in seen:
-            return cur
-        seen.add(cur)
-        r = requests.get(cur, headers=headers, allow_redirects=False, timeout=request_timeout, proxies=proxies, stream=True)
-        try:
-            status, loc = r.status_code, r.headers.get("Location")
-            if status == 200 and not loc:
-                body = next(r.iter_content(chunk_size=16384), b"")[:16384].decode("utf-8", "replace")
-                loc = _extract_html_jump(body) or None
-        finally:
-            r.close()
-        if status not in (200, 301, 302, 303, 307, 308) or not loc:
-            return cur
-        nxt = urljoin(cur, loc)
-        if _is_unsafe_redirect_target(nxt):
-            return cur
-        cur = nxt
+                for key in ("originalUrl", "redirectPath", "target", "url", "next", "backUrl"):
+                    inner = (q.get(key) or [""])[0].strip()
+                    if inner and not _is_unsafe_redirect_target(inner):
+                        return inner
+            if not is_short_url(cur) or cur in seen:
+                return cur
+            seen.add(cur)
+            getter = sess.get if sess is not None else requests.get
+            r = getter(cur, headers=headers, allow_redirects=False, timeout=request_timeout, proxies=proxies, stream=True)
+            try:
+                status, loc = r.status_code, r.headers.get("Location")
+                if status == 200 and not loc:
+                    body = next(r.iter_content(chunk_size=16384), b"")[:16384].decode("utf-8", "replace")
+                    loc = _extract_html_jump(body) or None
+            finally:
+                r.close()
+            if status not in (200, 301, 302, 303, 307, 308) or not loc:
+                return cur
+            nxt = urljoin(cur, loc)
+            if _is_unsafe_redirect_target(nxt):
+                return cur
+            cur = nxt
+    finally:
+        if sess is not None:
+            sess.close()
     return cur

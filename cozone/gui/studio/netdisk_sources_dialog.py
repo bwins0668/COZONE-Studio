@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 import weakref
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, QSize, Qt, SIGNAL, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -55,7 +55,7 @@ from ...core.netdisk_source_health import (
     NetdiskSourceHealth,
     sync_remote_netdisk_feed,
 )
-from ..qthreads import FnWorker, release
+from ..qthreads import FnWorker, disconnect_all, release
 from .theme import mono_font, platform_accent, studio_theme
 from .widgets import (
     StatusBadge,
@@ -325,6 +325,8 @@ class NetdiskSourcesDialog(QDialog):
         self._sources: list[NetdiskSource] = list(store.load())
         self._current_idx: int = -1
         self._loading = False
+        self._workers: set[FnWorker] = set()
+        self._shut: bool = False
 
         root = QVBoxLayout(self)
         polish_studio_dialog(
@@ -796,11 +798,21 @@ class NetdiskSourcesDialog(QDialog):
             return sync_remote_netdisk_feed(feed_url, snap)
 
         w = FnWorker(_work)
-        w.done.connect(lambda res, err, wk=w: self._on_sync_feed_done(wk, res, err), Qt.QueuedConnection)
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_sync_feed_done(wk, res, err),
+            Qt.QueuedConnection,
+        )
         w.start()
 
     def _on_sync_feed_done(self, worker: FnWorker, res, err) -> None:
+        self._workers.discard(worker)
         release(worker)
+        if self._shut:
+            return
         try:
             self.sync_feed_btn.setEnabled(True)
             self._sync_feed_action.setEnabled(True)
@@ -851,11 +863,21 @@ class NetdiskSourcesDialog(QDialog):
             return len(hits), states.get(probe_src.id) or {}, ms, probe_src.id
 
         w = FnWorker(_work)
-        w.done.connect(lambda res, err, wk=w: self._on_test_done(wk, res, err), Qt.QueuedConnection)
+        self._workers.add(w)
+        QObject.connect(
+            w,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=w: self._on_test_done(wk, res, err),
+            Qt.QueuedConnection,
+        )
         w.start()
 
     def _on_test_done(self, worker: FnWorker, res, err) -> None:
+        self._workers.discard(worker)
         release(worker)
+        if self._shut:
+            return
         try:
             self.test_conn_btn.setEnabled(True)
             self.quick_test_btn.setEnabled(True)
@@ -879,3 +901,21 @@ class NetdiskSourcesDialog(QDialog):
                 self.test_res_lbl.setText(f"暂不可达：{st.get('error') or state}")
         except RuntimeError:
             pass
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        for w in list(self._workers):
+            w.cancel()
+            disconnect_all(w.done)
+            release(w)
+        self._workers.clear()
+
+    def done(self, result: int) -> None:  # noqa: N802
+        self.shutdown()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(event)

@@ -14,7 +14,7 @@ import re
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QObject, QUrl, Signal
+from PySide6.QtCore import QObject, SIGNAL, Qt, QUrl, Signal
 from PySide6.QtWidgets import QWidget
 
 from ...core.cinema_models import CinemaItem
@@ -575,12 +575,16 @@ class VhubPlayerBridge(QObject):
             return fetcher(sub_url, source_name=sub_label, proxy=proxy)
 
         worker = FnWorker(_fetch, abandon=True)
-        worker.done.connect(
-            lambda track, err, w=window, lbl=sub_label, gen=play_gen: self._on_subtitle_loaded(
-                w, track, err, lbl, gen
-            )
-        )
         self._sub_worker = worker
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda track, err, wk=worker, w=window, lbl=sub_label, gen=play_gen: self._on_subtitle_loaded(
+                w, track, err, lbl, gen, worker=wk
+            ),
+            Qt.QueuedConnection,
+        )
         worker.start()
 
     def _on_subtitle_loaded(
@@ -590,12 +594,14 @@ class VhubPlayerBridge(QObject):
         err: Any,
         label: str,
         play_gen: int,
+        worker: FnWorker | None = None,
     ) -> None:
-        worker = self._sub_worker
-        if worker is not None and not worker.isRunning():
-            self._sub_worker = None
-            disconnect_all(worker.done)
-            release(worker)
+        wk = worker if worker is not None else self._sub_worker
+        if wk is not None:
+            if wk is self._sub_worker:
+                self._sub_worker = None
+            disconnect_all(wk.done)
+            release(wk)
         if self._shut or play_gen != self._play_gen or self._window is not window:
             return
         if err or not track:

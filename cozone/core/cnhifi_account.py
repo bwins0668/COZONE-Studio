@@ -18,6 +18,7 @@ from datetime import date
 from email.utils import parsedate_to_datetime
 from http.cookies import CookieError, SimpleCookie
 import json
+import logging
 import math
 from pathlib import Path
 import random
@@ -27,6 +28,8 @@ import time
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from . import media_transport as T
+
+_log = logging.getLogger("cozone.cnhifi_account")
 
 ORIGIN = "https://hires.cnhifi.net"
 HOST = "hires.cnhifi.net"
@@ -710,8 +713,20 @@ class CnhifiAccount:
                 code="cooldown",
             )
 
+    def _assert_daily_available(self, endpoint: str) -> None:
+        """Fast pre-check before pacing so daily-capped requests fail without sleeping."""
+        if endpoint not in ("search", "show", "browse"):
+            return
+        with self._lock:
+            self._sync_daily()
+            if self._daily_requests >= self._max_daily:
+                raise CnhifiAccountError(
+                    f"今日 CNHiFi 检索/详情次数已达安全保护上限（{self._max_daily} 次），请明日继续或直接在官网浏览。",
+                    code="daily_cap",
+                )
+
     def _reserve_daily(self, endpoint: str) -> None:
-        """Check and reserve one search/show/browse slot under one lock (cached reads never count)."""
+        """Check and increment one search/show/browse slot atomically (called after pacing succeeds)."""
         if endpoint not in ("search", "show", "browse"):
             return
         with self._lock:
@@ -727,11 +742,23 @@ class CnhifiAccount:
         self._assert_cooldown()
         self._reserve_daily(endpoint)
 
-    def _run_io(self, endpoint: str, params: dict, state: list[dict], *, cancel, deadline: float, proxy):
+    def _run_io(
+        self,
+        endpoint: str,
+        params: dict,
+        state: list[dict],
+        *,
+        cancel,
+        deadline: float,
+        proxy,
+        count_daily: bool = False,
+    ):
         global _LAST_IO_AT
         with _IO_LOCK:
             self._pace(cancel, deadline)
             self._check_deadline(cancel, deadline)
+            if count_daily:
+                self._reserve_daily(endpoint)
             now_m = self._monotonic()
             ex_deadline = now_m + max(0.05, deadline - now_m)
             try:
@@ -804,6 +831,7 @@ class CnhifiAccount:
         if not info["authenticated"] and not ({"acc", "uid"} & {r["name"] for r in state}):
             raise CnhifiAccountError("未能建立 CNHiFi 会员会话，请检查手机号与密码是否正确", code="bad_credentials")
 
+        persisted = False
         with self._lock:
             self._state = state
             self._account_mask = masked
@@ -812,10 +840,13 @@ class CnhifiAccount:
             self._search_cache.clear()
             self._show_cache.clear()
             try:
-                self._persist()
-            except (OSError, ValueError, RuntimeError):
-                pass  # DPAPI store is best effort; the RAM session stays valid for this run
+                persisted = bool(self._persist())
+            except (OSError, ValueError, RuntimeError) as exc:
+                _log.warning("CNHiFi DPAPI 会话持久化失败，已保留当前内存会话：%s", exc)
+                persisted = False
         invalidate_active()
+        if not persisted and self._root is None:
+            _activate_ram_session(self)
         return f"{masked}（{self._vip_level}）" if self._vip_level else masked
 
     def account_status(self, *, cancel=None, timeout: float = 25, proxy=None) -> dict[str, object]:
@@ -885,14 +916,16 @@ class CnhifiAccount:
                     bucket.move_to_end(cache_key)
                     return entry[1]
 
-        # Cached reads above never consume the daily budget; check+increment atomically here.
-        self._reserve_daily(endpoint)
+        # Fast pre-check before pacing; actual increment happens inside _IO_LOCK AFTER _pace() succeeds.
+        self._assert_daily_available(endpoint)
 
         deadline = now_m + T._timeout(timeout, 120)
         with self._lock:
             state = _state(self._state, now=self._now())
 
-        response, new_state = self._run_io(endpoint, params, state, cancel=cancel, deadline=deadline, proxy=proxy)
+        response, new_state = self._run_io(
+            endpoint, params, state, cancel=cancel, deadline=deadline, proxy=proxy, count_daily=True
+        )
         safety = inspect_response_safety(response.body, response.url, endpoint=endpoint)
         if safety in ("rate_limit", "captcha"):
             self._trip_cooldown()
@@ -926,24 +959,36 @@ def _store_path() -> Path:
 
 _ACTIVE: CnhifiAccount | None = None
 _ACTIVE_KEY: tuple[int, int] | None = None
+_ACTIVE_RAM_ONLY: bool = False
 _ACTIVE_LOCK = threading.Lock()
 
 
 def invalidate_active() -> None:
-    global _ACTIVE, _ACTIVE_KEY
+    global _ACTIVE, _ACTIVE_KEY, _ACTIVE_RAM_ONLY
     with _ACTIVE_LOCK:
-        _ACTIVE, _ACTIVE_KEY = None, None
+        _ACTIVE, _ACTIVE_KEY, _ACTIVE_RAM_ONLY = None, None, False
+
+
+def _activate_ram_session(account: CnhifiAccount) -> None:
+    """Keep a freshly logged-in RAM session active when DPAPI disk persistence failed."""
+    global _ACTIVE, _ACTIVE_KEY, _ACTIVE_RAM_ONLY
+    with _ACTIVE_LOCK:
+        _ACTIVE = account
+        _ACTIVE_KEY = _disk_key_of(_store_path())
+        _ACTIVE_RAM_ONLY = True
 
 
 def active_account() -> CnhifiAccount | None:
     """Return persisted DPAPI-protected CNHiFi session for current Windows user, or None."""
-    global _ACTIVE, _ACTIVE_KEY
+    global _ACTIVE, _ACTIVE_KEY, _ACTIVE_RAM_ONLY
     with _ACTIVE_LOCK:
-        try:
-            stat = _store_path().stat()
-            key = (stat.st_mtime_ns, stat.st_size)
-        except (OSError, ValueError, RuntimeError):
-            _ACTIVE, _ACTIVE_KEY = None, None
+        key = _disk_key_of(_store_path())
+        if _ACTIVE is not None and _ACTIVE_RAM_ONLY:
+            if key == _ACTIVE_KEY and _ACTIVE.logged_in:
+                return _ACTIVE
+            _ACTIVE, _ACTIVE_KEY, _ACTIVE_RAM_ONLY = None, None, False
+        if key is None:
+            _ACTIVE, _ACTIVE_KEY, _ACTIVE_RAM_ONLY = None, None, False
             return None
         if _ACTIVE is None or _ACTIVE_KEY != key:
             try:
@@ -951,6 +996,7 @@ def active_account() -> CnhifiAccount | None:
             except (OSError, ValueError, RuntimeError):
                 _ACTIVE = None
             _ACTIVE_KEY = key
+            _ACTIVE_RAM_ONLY = False
         return _ACTIVE
 
 

@@ -116,8 +116,8 @@ def _copy_database(source: Path, destination: Path) -> None:
                 raise
             if _snapshot_state(source) != before:
                 continue
-            with closing(sqlite3.connect(staged)) as original:
-                with closing(sqlite3.connect(destination)) as target:
+            with closing(sqlite3.connect(staged, timeout=10.0)) as original:
+                with closing(sqlite3.connect(destination, timeout=10.0)) as target:
                     original.backup(target)
                     _integrity_check(target)
             if _snapshot_state(source) == before:
@@ -197,7 +197,7 @@ def _rewrite_cell(value, source: Path, target: Path):
 
 def _rewrite_database(path: Path, source: Path, target: Path) -> bool:
     changed = False
-    with closing(sqlite3.connect(path)) as connection, connection:
+    with closing(sqlite3.connect(path, timeout=10.0)) as connection, connection:
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("BEGIN")
         connection.execute("PRAGMA defer_foreign_keys=ON")

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import html
 import random
 import re
 from urllib.parse import quote, urlsplit
@@ -63,7 +64,7 @@ def _parse_size_text(text: str) -> int:
 
 
 def _strip_html(raw: str) -> str:
-    return re.sub(r"<[^>]+>", "", str(raw or "")).strip()
+    return html.unescape(re.sub(r"<[^>]+>", "", str(raw or ""))).strip()
 
 
 class CtFileResolver(NetdiskResolver):
@@ -95,7 +96,11 @@ class CtFileResolver(NetdiskResolver):
         return data
 
     def _check_code(self, data: dict, fallback: str) -> None:
-        code = int(data.get("code") or 0)
+        raw_code = data.get("code")
+        try:
+            code = int(raw_code) if raw_code not in (None, "") else 0
+        except (TypeError, ValueError):
+            code = 0
         if code == 200:
             return
         msg = str(data.get("message") or data.get("msg") or "").strip()
@@ -158,8 +163,13 @@ class CtFileResolver(NetdiskResolver):
             uid = str(meta.get("userid") or "")
             return [NetdiskFile(fid=fid, name=name, size=size, is_dir=False, token=f"{uid}|{fid}|{chk}|{session.share_id}")]
 
-        dmeta = session.state.get("dir_meta") if not dir_id else (self._fetch_dir_meta(session.share_id, dir_id, session.pwd, origin).get("file") or {})
-        list_url = str(dmeta.get("url") or "").strip()
+        if not dir_id:
+            dmeta = session.state.get("dir_meta") or {}
+            list_url = str(dmeta.get("url") or "").strip()
+        else:
+            raw_dir = self._fetch_dir_meta(session.share_id, dir_id, session.pwd, origin)
+            sub_meta = raw_dir.get("file") if isinstance(raw_dir.get("file"), dict) else {}
+            list_url = str(sub_meta.get("url") or raw_dir.get("url") or "").strip()
         if not list_url:
             return []
         if list_url.startswith("/"):

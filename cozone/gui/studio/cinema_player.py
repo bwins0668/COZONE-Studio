@@ -25,7 +25,7 @@ import time
 
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from PySide6.QtCore import SIGNAL, QEvent, QPoint, QRectF, QSize, QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import SIGNAL, QEvent, QObject, QPoint, QPointF, QRectF, QSize, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QCursor, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ...core import dlna_cast, live_catalog
 from ...core.cinema_models import CinemaItem, PlayEpisode, PlayRoute
 from ...core.cinema_proxy import LocalCinemaProxy
 from ...core.cinema_subtitles import (
@@ -62,8 +63,17 @@ from ...core.cinema_subtitles import (
 from ...core.settings import app_dir
 from ..qthreads import FnWorker, disconnect_all, release
 from . import media_focus as _media_focus_mod
+from .player_tools import AbLoop, BookmarkList, FrameStepper, FrameTransform, SleepTimer, sanitize_storage_key
 from .theme import mono_font, studio_theme
 from .widgets import polish_studio_dialog, style_dialog_buttons
+
+
+def _connect_worker_done(worker: FnWorker, receiver: QObject, slot: Callable[..., object]) -> None:
+    """Connect FnWorker.done with an explicit QObject receiver context and Qt.QueuedConnection."""
+    if isinstance(worker, QObject) and isinstance(receiver, QObject):
+        QObject.connect(worker, SIGNAL("done(PyObject,PyObject)"), receiver, slot, Qt.QueuedConnection)
+    else:
+        worker.done.connect(slot, Qt.QueuedConnection)
 
 
 def _fmt_ms(ms: int) -> str:
@@ -94,6 +104,7 @@ class _ClickJumpSlider(QSlider):
         self._tooltip_fmt = tooltip_fmt
         self._press_dragging = False
         self._buffer_ratio = 0.0
+        self._bookmark_positions: list[int] = []
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
 
@@ -102,6 +113,15 @@ class _ClickJumpSlider(QSlider):
         if abs(clamped - self._buffer_ratio) >= 0.005:
             self._buffer_ratio = clamped
             self.update()
+
+    def set_bookmarks(self, positions: Sequence[int] | None) -> None:
+        cleaned = sorted({max(0, int(p)) for p in (positions or ())})
+        if cleaned != self._bookmark_positions:
+            self._bookmark_positions = cleaned
+            self.update()
+
+    def bookmark_positions(self) -> list[int]:
+        return list(self._bookmark_positions)
 
     def _value_for_x(self, x: float) -> int:
         opt = QStyleOptionSlider()
@@ -115,23 +135,49 @@ class _ClickJumpSlider(QSlider):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
-        if self._buffer_ratio > 0.01 and self.maximum() > self.minimum():
-            opt = QStyleOptionSlider()
-            self.initStyleOption(opt)
-            groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
-            if groove.width() > 4:
-                played_ratio = (self.value() - self.minimum()) / max(1, self.maximum() - self.minimum())
-                if self._buffer_ratio > played_ratio:
-                    p = QPainter(self)
-                    p.setRenderHint(QPainter.Antialiasing, True)
-                    x0 = groove.x() + groove.width() * played_ratio
-                    x1 = groove.x() + groove.width() * self._buffer_ratio
-                    bar_h = max(3.0, min(5.0, float(groove.height())))
-                    y0 = groove.center().y() - bar_h / 2.0 + 0.5
-                    p.setPen(Qt.NoPen)
-                    p.setBrush(QColor(255, 255, 255, 68))
-                    p.drawRoundedRect(QRectF(x0, y0, max(2.0, x1 - x0), bar_h), 2.0, 2.0)
-                    p.end()
+        span = self.maximum() - self.minimum()
+        if span <= 0:
+            return
+        draw_buf = self._buffer_ratio > 0.01
+        draw_marks = bool(self._bookmark_positions)
+        if not draw_buf and not draw_marks:
+            return
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        if groove.width() <= 4:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        if draw_buf:
+            played_ratio = (self.value() - self.minimum()) / max(1, span)
+            if self._buffer_ratio > played_ratio:
+                x0 = groove.x() + groove.width() * played_ratio
+                x1 = groove.x() + groove.width() * self._buffer_ratio
+                bar_h = max(3.0, min(5.0, float(groove.height())))
+                y0 = groove.center().y() - bar_h / 2.0 + 0.5
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(255, 255, 255, 68))
+                p.drawRoundedRect(QRectF(x0, y0, max(2.0, x1 - x0), bar_h), 2.0, 2.0)
+        if draw_marks:
+            handle = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+            span_min = groove.x() + handle.width() / 2.0
+            span_len = max(1.0, float(groove.width() - handle.width()))
+            tick_col = QColor(studio_theme.token("text" if studio_theme.is_dark else "border_strong"))
+            tick_col.setAlpha(235 if studio_theme.is_dark else 220)
+            rim_col = QColor(studio_theme.token("bg"))
+            rim_col.setAlpha(180)
+            p.setPen(Qt.NoPen)
+            cy = float(groove.center().y()) + 0.5
+            for ms in self._bookmark_positions:
+                if self.minimum() <= ms <= self.maximum():
+                    ratio = (ms - self.minimum()) / float(span)
+                    tx = span_min + span_len * ratio
+                    p.setBrush(rim_col)
+                    p.drawEllipse(QPointF(tx, cy), 4.0, 4.0)
+                    p.setBrush(tick_col)
+                    p.drawEllipse(QPointF(tx, cy), 2.8, 2.8)
+        p.end()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton and self.maximum() > self.minimum():
@@ -374,6 +420,7 @@ class CinemaPlayerWidget(QFrame):
         ("fill", "满屏填充"),
         ("16:9", "拉伸铺满"),
     )
+    _LAST_DLNA_UDN: str = ""
 
     def __init__(self, host_obj, parent: QWidget | None = None, *, live_mode: bool = False):
         super().__init__(parent)
@@ -463,6 +510,13 @@ class CinemaPlayerWidget(QFrame):
         self._cur_episode: PlayEpisode | None = None
         self._cur_headers: dict[str, str] | None = None
         self._cur_proxy_url: str = ""
+        self._cur_raw_url: str = ""
+        self._cur_cast_title: str = ""
+        self._pinned_proxy_url: str = ""
+        self._dlna_device: dlna_cast.DlnaDevice | None = None
+        self._dlna_last_udn: str = CinemaPlayerWidget._LAST_DLNA_UDN
+        self._dlna_workers: list[FnWorker] = []
+        self._tools_shut: bool = False
         self._live_proxy: str | None = None
         self._video_res_hint: str = ""
         self._video_raw_res: str = ""
@@ -629,6 +683,16 @@ class CinemaPlayerWidget(QFrame):
         nb_lay.addWidget(nb_dismiss)
         self._next_banner.hide()
         self._root_lay.addWidget(self._next_banner)
+
+        # On-stage Pearl-Platinum DLNA TV casting banner (click to stop TV cast & resume locally)
+        self._dlna_banner = QPushButton("", self)
+        self._dlna_banner.setObjectName("cinemaDlnaBanner")
+        self._dlna_banner.setFixedHeight(30)
+        self._dlna_banner.setCursor(Qt.PointingHandCursor)
+        self._dlna_banner.setFocusPolicy(Qt.NoFocus)
+        self._dlna_banner.clicked.connect(lambda: self.stop_dlna_cast(resume_local=True))
+        self._dlna_banner.hide()
+        self._root_lay.addWidget(self._dlna_banner)
 
         # Streamlined Theater Bottom Control Bar (Infuse / Bilibili cleanliness)
         self._ctrl_bar = QWidget(self)
@@ -849,7 +913,37 @@ class CinemaPlayerWidget(QFrame):
         self._boost_hold_timer.setInterval(320)
         self._boost_hold_timer.timeout.connect(self._begin_temp_boost)
 
+        # Theater Pro Toolkit (sleep timer, A-B loop, bookmarks, frame stepping, rotation/mirror)
+        self._sleep_timer = SleepTimer(self._on_sleep_timer_fired, self)
+        self._ab_loop = AbLoop(self._ab_seek_to_ms, self)
+        self._bookmarks = BookmarkList(self)
+        self._frame_stepper = FrameStepper(lambda: self)
+        self._frame_transform = FrameTransform(lambda: self, self)
+        self._bookmarks.changed.connect(self._on_bookmarks_changed)
+        self._frame_transform.transform_changed.connect(self._on_frame_transform_changed)
+
         self._setup_shortcuts()
+        for child_ctrl in (
+            self._stage_stack,
+            self.seek_slider,
+            self.vol_slider,
+            self.play_btn,
+            self.next_ep_btn,
+            self.prev_channel_btn,
+            self.channel_list_btn,
+            self.next_channel_btn,
+            self.timeshift_btn,
+            self.rate_btn,
+            self.mute_btn,
+            self.settings_btn,
+            self.widescreen_btn,
+            self.record_btn,
+            self.pip_btn,
+            self.fs_btn,
+            self.top_back_btn,
+            self.fs_drawer_btn,
+        ):
+            child_ctrl.installEventFilter(self)
         self._theme_bound = True
         studio_theme.theme_changed.connect(self._refresh_icons)
         self._refresh_icons()
@@ -868,8 +962,6 @@ class CinemaPlayerWidget(QFrame):
 
         for seq, fn in (
             (Qt.Key_Space, self.toggle_play),
-            (Qt.Key_Left, self._on_left_hotkey),
-            (Qt.Key_Right, self._on_right_hotkey),
             ("Shift+Left", lambda: self.seek_relative(-3_000)),
             ("Shift+Right", lambda: self.seek_relative(3_000)),
             (Qt.Key_Up, lambda: self._step_volume(5)),
@@ -878,7 +970,8 @@ class CinemaPlayerWidget(QFrame):
             ("Alt+P", self.pip_requested.emit),
             (Qt.Key_PageUp, self._request_previous_channel),
             (Qt.Key_PageDown, self._request_next_channel),
-            (Qt.Key_M, lambda: self.mute_btn.toggle()),
+            (Qt.Key_M, self._on_m_hotkey),
+            ("Shift+M", lambda: self.mute_btn.toggle()),
             (Qt.Key_N, self._request_next_channel),
             (Qt.Key_P, self._request_previous_channel),
             (Qt.Key_S, self.capture_screenshot),
@@ -890,6 +983,12 @@ class CinemaPlayerWidget(QFrame):
             sc = QShortcut(QKeySequence(seq), self)
             sc.setContext(Qt.WidgetWithChildrenShortcut)
             sc.activated.connect(_guard(fn))
+
+    def _on_m_hotkey(self) -> None:
+        if self._live_mode:
+            self.mute_btn.toggle()
+        else:
+            self.add_bookmark()
 
     def set_hidden_actions(self, actions: set[str]) -> None:
         """Hide host-inapplicable actions everywhere (menus, buttons, error card, shortcuts).
@@ -947,6 +1046,8 @@ class CinemaPlayerWidget(QFrame):
             self._video_widget.setMinimumHeight(min_h)
         if self._live_mode:
             self._next_banner.hide()
+            self.seek_slider.set_bookmarks(())
+            self.mute_btn.setToolTip("静音 / 取消静音 (M)")
             self.fs_drawer_btn.setText("频道列表")
             self.fs_drawer_btn.setToolTip("展开或收起频道列表")
             self.settings_btn.setToolTip("播放设置与工具")
@@ -955,6 +1056,7 @@ class CinemaPlayerWidget(QFrame):
                 self.state_badge.setText(self._live_channel_status or "LIVE")
             self._placeholder.setText("选择频道开始播放")
         else:
+            self.mute_btn.setToolTip("静音 / 取消静音 (Shift+M)")
             self.fs_drawer_btn.setText("选集与线路")
             self.fs_drawer_btn.setToolTip("展开或收起选集与线路")
             self.settings_btn.setToolTip("播放设置与工具")
@@ -1031,7 +1133,12 @@ class CinemaPlayerWidget(QFrame):
             abort_fn = getattr(self._proxy, "abort_stream_sockets", None)
             if callable(abort_fn):
                 try:
-                    abort_fn(base_u)
+                    abort_fn(base_u, cancel_stream=False)
+                except TypeError:
+                    try:
+                        abort_fn(base_u)
+                    except Exception:
+                        pass
                 except Exception:
                     pass
             try:
@@ -1215,12 +1322,579 @@ class CinemaPlayerWidget(QFrame):
         if self._proxy is None:
             return
         url = str(proxy_url or "").strip()
+        if url:
+            self._unpin_proxy_stream(url)
         cancel_fn = getattr(self._proxy, "cancel_stream", None)
         if callable(cancel_fn):
             try:
                 cancel_fn(url)
             except Exception:
                 pass
+
+    def _pin_proxy_stream(self, proxy_url: str) -> None:
+        if self._proxy is None:
+            return
+        url = str(proxy_url or "").strip()
+        if not url or not url.startswith("http://127.0.0.1:"):
+            return
+        pin_fn = getattr(self._proxy, "pin_stream", None)
+        if callable(pin_fn):
+            try:
+                pin_fn(url)
+                self._pinned_proxy_url = url
+            except Exception:
+                pass
+
+    def _unpin_proxy_stream(self, proxy_url: str = "") -> None:
+        if self._proxy is None:
+            return
+        url = str(proxy_url or self._pinned_proxy_url or "").strip()
+        if not url:
+            return
+        if url == self._pinned_proxy_url:
+            self._pinned_proxy_url = ""
+        unpin_fn = getattr(self._proxy, "unpin_stream", None)
+        if callable(unpin_fn):
+            try:
+                unpin_fn(url)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ Theater Pro Toolkit
+    def _has_db_player_window_ancestor(self) -> bool:
+        p = self.parentWidget()
+        while p is not None:
+            if p.objectName() == "dbPlayerWindow":
+                return True
+            p = p.parentWidget()
+        return False
+
+    def set_sleep_timer(self, value: float | int | str) -> str:
+        """Configure sleep timer: 0/'off' to disable, minutes (15/30/60/90), or 'end' (stop after episode)."""
+        if self._shut:
+            return "off"
+        val: float | str
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ("", "0", "off", "none", "false"):
+                val = 0
+            elif low == "end":
+                val = "end"
+            else:
+                try:
+                    val = float(low)
+                except ValueError:
+                    val = 0
+        else:
+            val = float(value or 0)
+        self._sleep_timer.set(val)
+        mode = self._sleep_timer.mode
+        if mode == "end":
+            self._next_banner.hide()
+            self.show_osd("定时休眠：播完本集自动停播")
+            self.status_message.emit("定时休眠已设为：播完本集自动停播")
+        elif mode == "timer":
+            mins = max(1, int(round(self._sleep_timer.remaining() / 60.0)))
+            self.show_osd(f"定时休眠：{mins} 分钟后自动停播")
+            self.status_message.emit(f"定时休眠已开启：{mins} 分钟后自动暂停")
+        else:
+            self.show_osd("定时休眠：已关闭")
+        return mode
+
+    def consume_sleep_end_stop(self) -> bool:
+        """Consume end-of-episode sleep timer if armed; True suppresses auto-next advance."""
+        return bool(self._sleep_timer.notify_finished())
+
+    def _on_sleep_timer_fired(self) -> None:
+        self._next_banner.hide()
+        self.pause_if_playing()
+        if self._dlna_device is not None:
+            self.stop_dlna_cast(resume_local=False)
+        self.show_osd("定时休眠已触发，已自动停播", duration_ms=2200)
+        self.status_message.emit("定时休眠已触发，已自动暂停播放")
+
+    def set_video_rotation(self, degrees: int) -> int:
+        deg = int(degrees) % 360
+        if deg not in (0, 90, 180, 270):
+            deg = (round(deg / 90) * 90) % 360
+        self._frame_transform._set(deg, self._frame_transform.mirrored)
+        return self._frame_transform.rotation
+
+    def toggle_video_mirror(self) -> bool:
+        return bool(self._frame_transform.toggle_mirror())
+
+    def reset_video_transform(self) -> None:
+        self._frame_transform.reset()
+
+    def _on_frame_transform_changed(self, rotation: int, mirrored: bool) -> None:
+        if rotation == 0 and not mirrored:
+            self.show_osd("画面变换：已恢复正常")
+        else:
+            parts = []
+            if rotation:
+                parts.append(f"旋转 {rotation}°")
+            if mirrored:
+                parts.append("水平镜像")
+            self.show_osd("画面变换：" + " · ".join(parts))
+
+    def _ab_seek_to_ms(self, target_ms: int) -> None:
+        if self._live_mode or self._mp is None:
+            return
+        clamped = max(0, min(self._dur_ms, int(target_ms))) if self._dur_ms > 0 else max(0, int(target_ms))
+        self._last_valid_pos_ms = clamped
+        self._seek_hold_until = time.monotonic() + 0.35
+        self._last_stall_pos = clamped
+        self._stall_since = time.monotonic()
+        self.seek_slider.blockSignals(True)
+        self.seek_slider.setValue(clamped)
+        self.seek_slider.blockSignals(False)
+        self.time_lbl.setText(f"{_fmt_ms(clamped)} / {_fmt_ms(self._dur_ms)}")
+        try:
+            self._mp.setPosition(clamped)
+        except Exception:
+            pass
+
+    def set_ab_point_a(self, pos_ms: int | None = None) -> str:
+        if self._live_mode:
+            return "none"
+        pos = self.current_position_ms() if pos_ms is None else max(0, int(pos_ms))
+        if self._ab_loop.state != "none":
+            self._ab_loop.clear()
+        state = self._ab_loop.mark(pos)
+        self.show_osd(f"A-B 循环：已设 A 点 {_fmt_ms(pos)}")
+        return state
+
+    def set_ab_point_b(self, pos_ms: int | None = None) -> str:
+        if self._live_mode:
+            return "none"
+        pos = self.current_position_ms() if pos_ms is None else max(0, int(pos_ms))
+        a, _b = self._ab_loop.points
+        if a is None:
+            self._ab_loop.mark(0)
+            a = 0
+        elif self._ab_loop.state == "ab":
+            self._ab_loop.clear()
+            self._ab_loop.mark(a)
+        state = self._ab_loop.mark(pos)
+        if state == "ab":
+            pa, pb = self._ab_loop.points
+            self.show_osd(f"A-B 循环：{_fmt_ms(pa or 0)} → {_fmt_ms(pb or 0)}")
+        else:
+            self.show_osd("B 点需与 A 点间隔至少 0.5 秒")
+        return state
+
+    def clear_ab_loop(self) -> None:
+        self._ab_loop.clear()
+        self.show_osd("已清除 A-B 循环")
+
+    def toggle_ab_loop(self, pos_ms: int | None = None) -> str:
+        if self._live_mode:
+            return "none"
+        pos = self.current_position_ms() if pos_ms is None else max(0, int(pos_ms))
+        state = self._ab_loop.mark(pos)
+        if state == "a":
+            self.show_osd(f"A-B 循环：已设 A 点 {_fmt_ms(pos)}")
+        elif state == "ab":
+            pa, pb = self._ab_loop.points
+            self.show_osd(f"A-B 循环：{_fmt_ms(pa or 0)} → {_fmt_ms(pb or 0)}")
+        else:
+            self.show_osd("已清除 A-B 循环")
+        return state
+
+    def step_frame(self, direction: int = 1) -> int:
+        if self._live_mode or self._shut:
+            return -1
+        pos = self._frame_stepper.step(direction)
+        if pos >= 0:
+            self._user_paused_or_stopped = True
+            self._disarm_playback_watchdogs()
+            self._last_valid_pos_ms = pos
+            self.seek_slider.blockSignals(True)
+            self.seek_slider.setValue(pos)
+            self.seek_slider.blockSignals(False)
+            self.time_lbl.setText(f"{_fmt_ms(pos)} / {_fmt_ms(self._dur_ms)}")
+            self._refresh_icons()
+            self.show_osd(f"逐帧{'前进' if direction >= 0 else '后退'} · {_fmt_ms(pos)}", duration_ms=900)
+        return pos
+
+    def _current_bookmark_key(self) -> str:
+        if self._live_mode:
+            return ""
+        if self._cur_item is not None:
+            ep_idx = getattr(self._cur_episode, "index", 0) if self._cur_episode is not None else 0
+            return sanitize_storage_key(f"{self._cur_item.key}:ep{ep_idx}", fallback_prefix="cinema")
+        if self._dur_ms > 0 or self._cur_proxy_url or self._mp is not None:
+            return "cinema:current"
+        return ""
+
+    def add_bookmark(self, pos_ms: int | None = None) -> bool:
+        if self._live_mode or self._shut:
+            return False
+        key = self._current_bookmark_key()
+        if not key:
+            return False
+        pos = self.current_position_ms() if pos_ms is None else max(0, int(pos_ms))
+        ok = self._bookmarks.add(key, pos)
+        if ok:
+            self.show_osd(f"已添加进度书签：{_fmt_ms(pos)}")
+        else:
+            self.show_osd("当前位置附近已有书签")
+        return ok
+
+    def list_bookmarks(self) -> list[int]:
+        key = self._current_bookmark_key()
+        return self._bookmarks.list(key) if key else []
+
+    def remove_bookmark(self, ms: int) -> bool:
+        key = self._current_bookmark_key()
+        return bool(self._bookmarks.remove(key, ms)) if key else False
+
+    def clear_bookmarks(self) -> None:
+        key = self._current_bookmark_key()
+        if not key:
+            return
+        for ms in list(self._bookmarks.list(key)):
+            self._bookmarks.remove(key, ms)
+        self._sync_slider_bookmarks()
+        self.show_osd("已清空本集书签")
+
+    def _on_bookmarks_changed(self, _key: str = "") -> None:
+        self._sync_slider_bookmarks()
+
+    def _sync_slider_bookmarks(self) -> None:
+        if self._live_mode:
+            self.seek_slider.set_bookmarks(())
+            return
+        self.seek_slider.set_bookmarks(self.list_bookmarks())
+
+    # ------------------------------------------------------------------ DLNA / UPnP Smart-TV Casting
+    def is_dlna_casting(self) -> bool:
+        return self._dlna_device is not None
+
+    def active_dlna_device(self) -> dlna_cast.DlnaDevice | None:
+        return self._dlna_device
+
+    def _cleanup_dlna_workers(self) -> None:
+        for wk in list(self._dlna_workers):
+            try:
+                wk.cancel()
+                disconnect_all(wk.done)
+                release(wk)
+            except Exception:
+                pass
+        self._dlna_workers.clear()
+
+    def _update_dlna_banner(self) -> None:
+        dev = self._dlna_device
+        if dev is None:
+            self._dlna_banner.hide()
+            return
+        self._dlna_banner.setText(f"正在投屏至 {dev.friendly_name} · 点击切回本机播放")
+        self._dlna_banner.show()
+
+    def _validate_dlna_media_url(self, raw_url: str) -> str:
+        cleaned = dlna_cast.validate_media_url(raw_url)
+        live_catalog.validate_public_http_url(cleaned, resolve_dns=False)
+        return cleaned
+
+    def cast_to_dlna_device(
+        self,
+        device: dlna_cast.DlnaDevice,
+        raw_url: str = "",
+        title: str = "",
+    ) -> bool:
+        """Validate the raw upstream public HTTP(S) URL and push it to ``device`` off-thread."""
+        if self._shut or device is None:
+            return False
+        target_url = str(raw_url or self._cur_raw_url or "").strip()
+        cast_title = str(
+            title or self._cur_cast_title or (self._cur_item.title if self._cur_item is not None else "媒体播放")
+        ).strip()
+        try:
+            safe_url = self._validate_dlna_media_url(target_url)
+        except Exception as exc:
+            self.show_osd("当前媒体不支持电视投屏（需公网 HTTP/HTTPS 流）", duration_ms=2000)
+            self.status_message.emit(f"无法投屏到电视：{exc}")
+            return False
+
+        if device.udn:
+            self._dlna_last_udn = device.udn
+            CinemaPlayerWidget._LAST_DLNA_UDN = device.udn
+
+        self.show_osd(f"正在投屏至 {device.friendly_name}…", duration_ms=1600)
+        worker = FnWorker(
+            lambda _stop, d=device, u=safe_url, t=cast_title: dlna_cast.cast_media_url(d, u, title=t),
+            abandon=True,
+        )
+        self._dlna_workers.append(worker)
+
+        def _on_cast_done(res: object, err: object, wk: FnWorker = worker, dev: dlna_cast.DlnaDevice = device) -> None:
+            if wk in self._dlna_workers:
+                self._dlna_workers.remove(wk)
+            disconnect_all(wk.done)
+            release(wk)
+            if self._shut:
+                return
+            if err or not res:
+                self.show_osd(f"投屏失败：{err or '连接电视失败'}", duration_ms=2200)
+                self.status_message.emit(f"DLNA 投屏失败：{err or '未知错误'}")
+                return
+            self._dlna_device = dev
+            self.pause_if_playing()
+            self._update_dlna_banner()
+            self.show_osd(f"正在投屏至 {dev.friendly_name}", duration_ms=2000)
+            self.status_message.emit(f"已投屏至 {dev.friendly_name}：{cast_title}")
+
+        _connect_worker_done(worker, self, _on_cast_done)
+        worker.start()
+        return True
+
+    def push_current_to_dlna(self, raw_url: str = "", title: str = "") -> bool:
+        """Push the current (or newly switched) episode/channel URL to the active DLNA TV."""
+        dev = self._dlna_device
+        if dev is None:
+            return False
+        return self.cast_to_dlna_device(dev, raw_url=raw_url or self._cur_raw_url, title=title or self._cur_cast_title)
+
+    def stop_dlna_cast(self, *, resume_local: bool = True) -> None:
+        """Send SOAP Stop to the active DLNA TV, dismiss banner, and optionally resume local playback."""
+        dev = self._dlna_device
+        self._dlna_device = None
+        self._update_dlna_banner()
+        if dev is not None:
+            worker = FnWorker(lambda _stop, d=dev: dlna_cast.stop_cast(d), abandon=True)
+            self._dlna_workers.append(worker)
+
+            def _on_stop_done(_res: object, _err: object, wk: FnWorker = worker) -> None:
+                if wk in self._dlna_workers:
+                    self._dlna_workers.remove(wk)
+                disconnect_all(wk.done)
+                release(wk)
+
+            _connect_worker_done(worker, self, _on_stop_done)
+            worker.start()
+            self.status_message.emit(f"已停止投屏至 {dev.friendly_name}")
+        if resume_local and not self._shut and self._mp is not None and not self.is_playing():
+            self._user_paused_or_stopped = False
+            try:
+                self._mp.play()
+            except Exception:
+                pass
+            self._sync_player_media_focus()
+            self._arm_playback_watchdogs_on_resume()
+            self._refresh_icons()
+            self.show_osd("已切回本机播放")
+
+    def open_dlna_cast_dialog(self) -> None:
+        """Open Pearl-Platinum DLNA / UPnP TV picker dialog with async SSDP discovery & session UDN memory."""
+        if not self._cur_raw_url:
+            self.show_osd("请先播放影片或直播频道后再投屏")
+            self.status_message.emit("当前没有可投屏的媒体流")
+            return
+        try:
+            self._validate_dlna_media_url(self._cur_raw_url)
+        except Exception as exc:
+            self.show_osd("当前流地址不支持电视投屏（需公网 HTTP/HTTPS 流）", duration_ms=2000)
+            self.status_message.emit(f"当前地址无法投屏：{exc}")
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("DLNA 电视投屏")
+        dlg.resize(460, 340)
+        lay = QVBoxLayout(dlg)
+
+        status_lbl = QLabel("正在扫描局域网 DLNA / UPnP 电视设备…", dlg)
+        status_lbl.setProperty("role", "muted")
+        status_lbl.setWordWrap(True)
+        lay.addWidget(status_lbl)
+
+        dev_list = QListWidget(dlg)
+        lay.addWidget(dev_list, 1)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        rescan_btn = QPushButton("重新扫描", dlg)
+        foot.addWidget(rescan_btn)
+        foot.addStretch(1)
+        close_btn = QPushButton("关闭", dlg)
+        close_btn.clicked.connect(dlg.reject)
+        cast_btn = QPushButton("投屏到此设备", dlg)
+        cast_btn.setEnabled(False)
+        foot.addWidget(close_btn)
+        foot.addWidget(cast_btn)
+        lay.addLayout(foot)
+
+        polish_studio_dialog(dlg, lay, "DLNA 电视投屏", "选择同一局域网内支持 UPnP / DLNA 的电视或机顶盒")
+        style_dialog_buttons(primary=(cast_btn,), pill=(rescan_btn,), ghost=(close_btn,))
+
+        devices_ref: list[dlna_cast.DlnaDevice] = []
+        scan_slot: list[FnWorker | None] = [None]
+        closed_flag = [False]
+
+        def _release_scan() -> None:
+            w = scan_slot[0]
+            scan_slot[0] = None
+            if w is not None:
+                w.cancel()
+                disconnect_all(w.done)
+                release(w)
+
+        def _cleanup(*_args) -> None:
+            closed_flag[0] = True
+            _release_scan()
+
+        def _on_scan_done(found: object, err: object, wk: FnWorker) -> None:
+            if scan_slot[0] is wk:
+                scan_slot[0] = None
+            disconnect_all(wk.done)
+            release(wk)
+            if closed_flag[0]:
+                return
+            rescan_btn.setEnabled(True)
+            if err:
+                status_lbl.setText(f"扫描失败：{err}")
+                return
+            devs = list(found or []) if isinstance(found, (list, tuple)) else []
+            devices_ref.clear()
+            devices_ref.extend(devs)
+            dev_list.clear()
+            remembered_udn = self._dlna_last_udn or CinemaPlayerWidget._LAST_DLNA_UDN
+            select_row = 0 if devs else -1
+            for idx, d in enumerate(devs):
+                meta = " · ".join(p for p in (d.host, d.manufacturer, d.model_name) if p)
+                label = f"{d.friendly_name}  ({meta})" if meta else d.friendly_name
+                dev_list.addItem(QListWidgetItem(label))
+                if remembered_udn and d.udn == remembered_udn:
+                    select_row = idx
+            if select_row >= 0:
+                dev_list.setCurrentRow(select_row)
+                cast_btn.setEnabled(True)
+                status_lbl.setText(f"发现 {len(devs)} 台局域网设备，双击或点击「投屏到此设备」开始播放。")
+            else:
+                cast_btn.setEnabled(False)
+                status_lbl.setText("未发现局域网 DLNA 设备，请确认电视与电脑在同一网络并开启投屏功能，可点击「重新扫描」。")
+
+        def _start_scan() -> None:
+            if closed_flag[0]:
+                return
+            _release_scan()
+            rescan_btn.setEnabled(False)
+            cast_btn.setEnabled(False)
+            status_lbl.setText("正在扫描局域网 DLNA / UPnP 电视设备…")
+            wk = FnWorker(lambda _stop: dlna_cast.discover_dlna_devices(timeout=2.0), abandon=True)
+            scan_slot[0] = wk
+            _connect_worker_done(wk, dlg, lambda res, err, w=wk: _on_scan_done(res, err, w))
+            wk.start()
+
+        def _do_cast() -> None:
+            row = dev_list.currentRow()
+            if row < 0 or row >= len(devices_ref):
+                return
+            chosen = devices_ref[row]
+            dlg.accept()
+            self.cast_to_dlna_device(chosen)
+
+        rescan_btn.clicked.connect(_start_scan)
+        cast_btn.clicked.connect(_do_cast)
+        dev_list.itemDoubleClicked.connect(lambda _it: _do_cast())
+        dev_list.currentRowChanged.connect(lambda row: cast_btn.setEnabled(0 <= row < len(devices_ref)))
+        dlg.finished.connect(_cleanup)
+
+        _start_scan()
+        try:
+            dlg.exec()
+        finally:
+            _cleanup()
+
+    def _populate_pro_tools_menus(self, menu: QMenu) -> None:
+        # Sleep timer submenu
+        cur_sleep = self._sleep_timer.mode
+        if cur_sleep == "end":
+            sleep_title = "定时休眠（播完本集停播）"
+        elif cur_sleep == "timer":
+            mins_left = max(1, int(round(self._sleep_timer.remaining() / 60.0)))
+            sleep_title = f"定时休眠（剩余 {mins_left} 分钟）"
+        else:
+            sleep_title = "定时休眠（关闭）"
+        sleep_sub = menu.addMenu(sleep_title)
+        sleep_opts: list[tuple[str, float | str]] = [
+            ("关闭", 0),
+            ("15 分钟", 15),
+            ("30 分钟", 30),
+            ("60 分钟", 60),
+            ("90 分钟", 90),
+        ]
+        if not self._live_mode:
+            sleep_opts.append(("播完本集自动停播", "end"))
+        for lbl, val in sleep_opts:
+            act = sleep_sub.addAction(lbl)
+            act.setCheckable(True)
+            if val == 0:
+                act.setChecked(cur_sleep == "off")
+            elif val == "end":
+                act.setChecked(cur_sleep == "end")
+            else:
+                act.setChecked(
+                    cur_sleep == "timer" and abs(self._sleep_timer.remaining() - float(val) * 60.0) <= 60.0
+                )
+            act.triggered.connect(lambda _c=False, v=val: self.set_sleep_timer(v))
+
+        # Rotation & mirror submenu
+        rot = self._frame_transform.rotation
+        mir = self._frame_transform.mirrored
+        xform_label = (
+            f"画面旋转与镜像（{rot}°{' · 镜像' if mir else ''}）"
+            if (rot or mir)
+            else "画面旋转与镜像"
+        )
+        xform_sub = menu.addMenu(xform_label)
+        for deg in (0, 90, 180, 270):
+            act = xform_sub.addAction("0°（正常）" if deg == 0 else f"{deg}°")
+            act.setCheckable(True)
+            act.setChecked(rot == deg)
+            act.triggered.connect(lambda _c=False, d=deg: self.set_video_rotation(d))
+        xform_sub.addSeparator()
+        act_mir = xform_sub.addAction("水平镜像")
+        act_mir.setCheckable(True)
+        act_mir.setChecked(mir)
+        act_mir.triggered.connect(lambda _c=False: self.toggle_video_mirror())
+        xform_sub.addAction("重置画面变换").triggered.connect(self.reset_video_transform)
+
+        if not self._live_mode:
+            pa, pb = self._ab_loop.points
+            ab_title = (
+                f"A-B 片段循环（{_fmt_ms(pa or 0)} → {_fmt_ms(pb or 0)}）"
+                if self._ab_loop.state == "ab"
+                else (f"A-B 片段循环（A: {_fmt_ms(pa or 0)}）" if self._ab_loop.state == "a" else "A-B 片段循环")
+            )
+            ab_sub = menu.addMenu(ab_title)
+            ab_sub.addAction("设置 A 点").triggered.connect(lambda _c=False: self.set_ab_point_a())
+            ab_sub.addAction("设置 B 点").triggered.connect(lambda _c=False: self.set_ab_point_b())
+            clr_ab = ab_sub.addAction("清除循环")
+            clr_ab.setEnabled(self._ab_loop.state != "none")
+            clr_ab.triggered.connect(self.clear_ab_loop)
+
+            marks = self.list_bookmarks()
+            bm_sub = menu.addMenu(f"进度书签 ({len(marks)})" if marks else "进度书签 (M)")
+            bm_sub.addAction("在当前位置打标 (M)").triggered.connect(lambda _c=False: self.add_bookmark())
+            if marks:
+                bm_sub.addSeparator()
+                for ms in marks[:20]:
+                    bm_sub.addAction(f"跳转至 {_fmt_ms(ms)}").triggered.connect(
+                        lambda _c=False, t=ms: self._jump_to_ms(t)
+                    )
+                bm_sub.addSeparator()
+                bm_sub.addAction("清空本集书签").triggered.connect(self.clear_bookmarks)
+
+            step_sub = menu.addMenu("逐帧步进 (, / .)")
+            step_sub.addAction("后退一帧 (,)").triggered.connect(lambda _c=False: self.step_frame(-1))
+            step_sub.addAction("前进一帧 (.)").triggered.connect(lambda _c=False: self.step_frame(1))
+
+    def _populate_dlna_menu_actions(self, menu: QMenu) -> None:
+        menu.addAction("DLNA 电视投屏…").triggered.connect(self.open_dlna_cast_dialog)
+        act_stop_cast = menu.addAction("停止电视投屏")
+        act_stop_cast.setEnabled(self._dlna_device is not None)
+        act_stop_cast.triggered.connect(lambda _c=False: self.stop_dlna_cast(resume_local=True))
 
     def _disarm_playback_watchdogs(self) -> None:
         self._load_watchdog.stop()
@@ -1510,6 +2184,8 @@ class CinemaPlayerWidget(QFrame):
         tracks_sub = menu.addMenu("字幕与音轨")
         self._populate_tracks_submenu(tracks_sub)
 
+        self._populate_pro_tools_menus(menu)
+
         menu.addSeparator()
 
         # Group 3: Quick actions
@@ -1527,6 +2203,7 @@ class CinemaPlayerWidget(QFrame):
                 menu.addAction("上一集 (P)").triggered.connect(self.prev_episode_requested.emit)
             cache_label = "将本集加入下载"
         menu.addAction("截取当前画面 (S)").triggered.connect(self.capture_screenshot)
+        self._populate_dlna_menu_actions(menu)
         if not self._hides("download"):
             menu.addAction(cache_label).triggered.connect(self._emit_download_current)
         menu.addAction("用外置播放器打开（PotPlayer / MPV / VLC）").triggered.connect(self._open_in_external_player)
@@ -1716,10 +2393,12 @@ class CinemaPlayerWidget(QFrame):
             return fn(u, source_name=n, proxy=p)
 
         worker = FnWorker(_fetch, abandon=True)
-        worker.done.connect(
+        _connect_worker_done(
+            worker,
+            self,
             lambda track, err, i=idx, name=disp, g=sub_gen, pg=play_gen, w=worker: self._on_ext_sub_loaded(
                 track, err, idx=i, name=name, sub_gen=g, play_gen=pg, worker=w
-            )
+            ),
         )
         self._ext_sub_worker = worker
         worker.start()
@@ -1914,7 +2593,7 @@ class CinemaPlayerWidget(QFrame):
                 abandon=True,
             )
             search_slot[0] = worker
-            worker.done.connect(lambda res, err, w=worker: _on_search_done(res, err, w))
+            _connect_worker_done(worker, dlg, lambda res, err, w=worker: _on_search_done(res, err, w))
             worker.start()
 
         def _on_download_done(track: object, err: object, hit: OnlineSubtitleHit, worker: FnWorker) -> None:
@@ -1952,7 +2631,7 @@ class CinemaPlayerWidget(QFrame):
                 abandon=True,
             )
             dl_slot[0] = worker
-            worker.done.connect(lambda res, err, h=hit, w=worker: _on_download_done(res, err, h, w))
+            _connect_worker_done(worker, dlg, lambda res, err, h=hit, w=worker: _on_download_done(res, err, h, w))
             worker.start()
 
         search_btn.clicked.connect(_do_search)
@@ -2022,6 +2701,22 @@ class CinemaPlayerWidget(QFrame):
             self._next_banner.setStyleSheet(
                 f"QFrame#studioNextBanner {{ background: {t('card2')}; border: 1px solid {t('qss_border')}; border-radius: 8px; }}"
             )
+            if hasattr(self, "_dlna_banner"):
+                self._dlna_banner.setStyleSheet(
+                    f"QPushButton#cinemaDlnaBanner {{"
+                    f"  background: {t('card2')};"
+                    f"  color: {t('text')};"
+                    f"  border: 1px solid {t('border_strong')};"
+                    f"  border-radius: 8px;"
+                    f"  padding: 0 12px;"
+                    f"  font-weight: 600;"
+                    f"  font-size: 12px;"
+                    f"}}"
+                    f"QPushButton#cinemaDlnaBanner:hover {{"
+                    f"  background: {t('hover')};"
+                    f"  border-color: {t('text')};"
+                    f"}}"
+                )
             if hasattr(self, "_scrub_bubble"):
                 self._scrub_bubble.setFont(mono_font(8.8, bold=True))
                 self._scrub_bubble.setStyleSheet(
@@ -2316,9 +3011,71 @@ class CinemaPlayerWidget(QFrame):
                 pass
         self.show_osd(f"恢复 {self._pre_boost_rate:g}x")
 
+    def _handle_player_key_press(self, ev) -> bool:
+        if self._handle_media_key_event(ev):
+            return True
+        if not self.isVisible():
+            return False
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+            return False
+        key = ev.key()
+        mods = ev.modifiers()
+        if key == Qt.Key_Right and mods == Qt.NoModifier:
+            if self._live_mode:
+                if not ev.isAutoRepeat():
+                    self.step_live_timeshift(-15)
+                ev.accept()
+                return True
+            if ev.isAutoRepeat():
+                if not self._temp_boost_active:
+                    self._boost_hold_timer.stop()
+                    self._begin_temp_boost()
+                ev.accept()
+                return True
+            self._right_key_down = True
+            self._boost_hold_timer.start()
+            ev.accept()
+            return True
+        if key == Qt.Key_Left and mods == Qt.NoModifier:
+            if not ev.isAutoRepeat():
+                self._on_left_hotkey()
+            ev.accept()
+            return True
+        if not self._live_mode and mods == Qt.NoModifier and not self._has_db_player_window_ancestor():
+            if key == Qt.Key_Comma:
+                self.step_frame(-1)
+                ev.accept()
+                return True
+            if key == Qt.Key_Period:
+                self.step_frame(1)
+                ev.accept()
+                return True
+        if key == Qt.Key_Escape and self._is_fullscreen:
+            self.exit_fullscreen()
+            ev.accept()
+            return True
+        return False
+
+    def _handle_player_key_release(self, ev) -> bool:
+        if ev.key() == Qt.Key_Right and not ev.isAutoRepeat():
+            if self._live_mode:
+                self._right_key_down = False
+                ev.accept()
+                return True
+            if self._temp_boost_active:
+                self._end_temp_boost()
+            elif self._right_key_down:
+                self._boost_hold_timer.stop()
+                self.seek_relative(10_000)
+            self._right_key_down = False
+            ev.accept()
+            return True
+        return False
+
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802
+        etype = ev.type()
         if obj is self._video_widget:
-            etype = ev.type()
             if etype == QEvent.MouseMove and self._is_fullscreen:
                 self._reveal_fullscreen_chrome()
             elif etype == QEvent.Wheel:
@@ -2392,43 +3149,21 @@ class CinemaPlayerWidget(QFrame):
                 if self._is_fullscreen:
                     self._reveal_fullscreen_chrome()
                 return True
-            elif etype == QEvent.ShortcutOverride:
-                if ev.key() == Qt.Key_Right and ev.modifiers() == Qt.NoModifier:
+        if etype == QEvent.ShortcutOverride:
+            fw = QApplication.focusWidget()
+            if not isinstance(fw, (QLineEdit, QPlainTextEdit)):
+                if ev.key() in (Qt.Key_Right, Qt.Key_Left) and ev.modifiers() == Qt.NoModifier:
                     ev.accept()
                     return True
-            elif etype == QEvent.KeyPress:
-                if ev.key() == Qt.Key_Right and ev.modifiers() == Qt.NoModifier:
-                    if self._live_mode:
-                        if not ev.isAutoRepeat():
-                            self.step_live_timeshift(-15)
-                        return True
-                    if ev.isAutoRepeat():
-                        if not self._temp_boost_active:
-                            self._boost_hold_timer.stop()
-                            self._begin_temp_boost()
-                        return True
-                    self._right_key_down = True
-                    self._boost_hold_timer.start()
-                    return True
-                if ev.key() == Qt.Key_Escape and self._is_fullscreen:
-                    self.exit_fullscreen()
-                    return True
-                if self._handle_media_key_event(ev):
-                    return True
-            elif etype == QEvent.KeyRelease and ev.key() == Qt.Key_Right and not ev.isAutoRepeat():
-                if self._live_mode:
-                    self._right_key_down = False
-                    return True
-                if self._temp_boost_active:
-                    self._end_temp_boost()
-                elif self._right_key_down:
-                    self._boost_hold_timer.stop()
-                    self.seek_relative(10_000)
-                self._right_key_down = False
+        elif etype == QEvent.KeyPress:
+            if self._handle_player_key_press(ev):
                 return True
-            elif etype == QEvent.FocusOut:
-                if self._temp_boost_active or self._right_key_down:
-                    self._end_temp_boost()
+        elif etype == QEvent.KeyRelease:
+            if self._handle_player_key_release(ev):
+                return True
+        elif etype == QEvent.FocusOut:
+            if self._temp_boost_active or self._right_key_down:
+                self._end_temp_boost()
         return super().eventFilter(obj, ev)
 
     _MEDIA_KEY_ACTIONS: dict[object, str] = {
@@ -2475,9 +3210,19 @@ class CinemaPlayerWidget(QFrame):
         return True
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        if self._handle_media_key_event(event):
+        if self._handle_player_key_press(event):
             return
         super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._handle_player_key_release(event):
+            return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        if self._temp_boost_active or self._right_key_down:
+            self._end_temp_boost()
+        super().focusOutEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if self._is_fullscreen:
@@ -2641,6 +3386,9 @@ class CinemaPlayerWidget(QFrame):
         menu.addAction("暂停" if self.is_playing() else "播放").triggered.connect(self.toggle_play)
         menu.addAction("截取当前画面 (S)").triggered.connect(self.capture_screenshot)
         menu.addAction(f"切换画面比例（当前：{self._ASPECTS[self._aspect_idx][1]}）").triggered.connect(self._cycle_aspect)
+        self._populate_pro_tools_menus(menu)
+        menu.addSeparator()
+        self._populate_dlna_menu_actions(menu)
         menu.addSeparator()
         if self._live_mode:
             menu.addAction("上一个频道 (P)").triggered.connect(self.previous_channel_requested.emit)
@@ -2865,6 +3613,7 @@ class CinemaPlayerWidget(QFrame):
         *,
         resume_ms: int = 0,
         headers: dict[str, str] | None = None,
+        raw_url: str | None = None,
         _is_retry: bool = False,
     ) -> bool:
         same_vod_episode = (
@@ -2910,6 +3659,16 @@ class CinemaPlayerWidget(QFrame):
         self._cur_route = route
         self._cur_episode = episode
         self._cur_headers = dict(headers) if headers else None
+        self._cur_raw_url = str(raw_url if raw_url is not None else getattr(episode, "url", "") or "").strip()
+        if self._live_mode:
+            self._cur_cast_title = self._live_channel_title or (item.title if item is not None else "直播频道")
+        else:
+            self._cur_cast_title = (
+                f"{item.title} · {episode.name}"
+                if (item is not None and episode is not None and episode.name)
+                else (item.title if item is not None else "媒体播放")
+            )
+        self._ab_loop.clear()
         self._dur_ms = 0
         self._cancel_auto_seek()
         self._pending_seek_ms = 0 if self._live_mode else max(0, int(resume_ms or 0))
@@ -3009,6 +3768,7 @@ class CinemaPlayerWidget(QFrame):
 
         if self._live_mode:
             self._base_live_proxy_url = self._cur_proxy_url
+        self._pin_proxy_stream(self._cur_proxy_url)
 
         if prev_proxy_url and prev_proxy_url != self._cur_proxy_url:
             self._cancel_proxy_stream(prev_proxy_url)
@@ -3030,6 +3790,9 @@ class CinemaPlayerWidget(QFrame):
 
         if self._video_widget is not None:
             self._stage_stack.setCurrentWidget(self._video_widget)
+        if self._frame_transform.active:
+            self._frame_transform.sync()
+        self._sync_slider_bookmarks()
         mp.stop()
         if prev_proxy_url:
             mp.setSource(QUrl())
@@ -3085,6 +3848,10 @@ class CinemaPlayerWidget(QFrame):
             self.exit_fullscreen()
         prev_proxy_url = self._cur_proxy_url
         self._cur_proxy_url = ""
+        self._cur_raw_url = ""
+        self._ab_loop.clear()
+        self.seek_slider.set_bookmarks(())
+        self._unpin_proxy_stream(prev_proxy_url)
         if prev_proxy_url:
             self._cancel_proxy_stream(prev_proxy_url)
         if prev_base_url and prev_base_url != prev_proxy_url:
@@ -3318,7 +4085,7 @@ class CinemaPlayerWidget(QFrame):
                 self.live_media_info_changed.emit(self._playback_generation, text)
 
     def show_next_episode_banner(self, next_ep_name: str) -> None:
-        if self._live_mode:
+        if self._live_mode or self._sleep_timer.mode == "end":
             return
         if self._auto_next and next_ep_name:
             self._next_banner_lbl.setText(f"片尾将连播「{next_ep_name}」")
@@ -3365,6 +4132,8 @@ class CinemaPlayerWidget(QFrame):
                 self._failover_pending = False
         if self._sub_track is not None:
             self._update_subtitle_overlay(pos_i)
+        if not self._live_mode and not self._dragging and self._ab_loop.on_position(pos_i):
+            return
         if self._auto_seek_kind:
             self._drive_auto_seek(pos_i)
         if pos_i != self._last_stall_pos:
@@ -3412,6 +4181,8 @@ class CinemaPlayerWidget(QFrame):
         ):
             self._outro_triggered = True
             self._emit_progress()
+            if self._sleep_timer.notify_finished():
+                return
             self.show_osd("已跳过片尾，连播下一集")
             self.episode_finished.emit()
 
@@ -3512,6 +4283,8 @@ class CinemaPlayerWidget(QFrame):
                 return
             self._emit_progress()
             self._failover_pending = False
+            if self._sleep_timer.notify_finished():
+                return
             if self._auto_next:
                 self.episode_finished.emit()
 
@@ -3662,6 +4435,7 @@ class CinemaPlayerWidget(QFrame):
                     )
                     self._remux_retried = True
                     self._cur_proxy_url = remux_url
+                    self._pin_proxy_stream(remux_url)
                     if prev_proxy_url and prev_proxy_url != remux_url:
                         self._cancel_proxy_stream(prev_proxy_url)
                     self._mp.stop()
@@ -3846,6 +4620,19 @@ class CinemaPlayerWidget(QFrame):
     def shutdown(self) -> None:
         self._shut = True
         self._hide_scrub_bubble()
+        self._cleanup_dlna_workers()
+        self._dlna_device = None
+        try:
+            self._dlna_banner.hide()
+        except RuntimeError:
+            pass
+        if not self._tools_shut:
+            self._tools_shut = True
+            for tool in (self._sleep_timer, self._ab_loop, self._bookmarks, self._frame_transform):
+                try:
+                    tool.shutdown()
+                except RuntimeError:
+                    pass
         if getattr(self, "_theme_bound", False):
             self._theme_bound = False
             try:

@@ -30,7 +30,7 @@ import logging
 import weakref
 from collections.abc import Callable
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, SIGNAL, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -232,6 +232,20 @@ class DbDetailPage(QWidget):
             self._clear_loading_notice()
             return True
         return False
+
+    def close_gallery(self) -> None:
+        """Close any open big-image gallery overlay and clear pending image loads."""
+        self._pending_url = ""
+        self._clear_loading_notice()
+        if self._gallery_open():
+            try:
+                self._gallery.close_gallery()
+            except RuntimeError:
+                pass
+
+    def on_leave(self) -> None:
+        """Called when the hosting section is left so overlays never linger."""
+        self.close_gallery()
 
     def shutdown(self) -> None:
         """Cancel every worker and let the panel go (call before dropping the widget)."""
@@ -742,8 +756,8 @@ class DbDetailPage(QWidget):
                 else:
                     self.show_notice("部分内容显示失败，请重新打开影片", "err")
 
-        # queued explicitly: ``done`` is emitted in the worker thread
-        worker.done.connect(_handle, Qt.QueuedConnection)
+        # queued explicitly on self: ``done`` is emitted in the worker thread
+        QObject.connect(worker, SIGNAL("done(PyObject,PyObject)"), self, _handle, Qt.QueuedConnection)
         worker.start()
         return worker
 

@@ -189,7 +189,9 @@ def main(argv: list[str] | None = None) -> int:
     }
     Path(args.b).write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
     print({k: v for k, v in res.items() if k != "files"})
-    return 0
+    known_bad = _load_known_bad(root)
+    unexpected_bad = sum(len(set(r["bad"]) - known_bad) for r in rows)
+    return 1 if (unexpected_bad > 0 or bool(res["timeouts"])) else 0
 
 
 if __name__ == "__main__":

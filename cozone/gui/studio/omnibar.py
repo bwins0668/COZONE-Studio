@@ -22,11 +22,82 @@ from ...core import platforms as PF
 from ...core.bt_policy import bt_enabled
 from ...core.platform_groups import ALL_NETDISK_SET, LOGIN_PROMPT_NETDISK_KEYS
 from ...core.path_preview import describe_path
+from ...core.search_history_store import shared_search_history_store, should_record_query
 from ...engines.netdisk import text_pwd
 from ..task_model import fmt_bytes
 from .motion import animate_property, attach_console_hover, motion_enabled, spring_curve
+from .search_history_bar import SearchHistoryBar
 from .theme import format_shortcut_display, mono_font, studio_theme
 from .widgets import PlatformAvatar, StatusBadge, attach_elevation
+
+_MUSIC_DOMAIN_MARKERS: tuple[str, ...] = (
+    "hires.cnhifi.net",
+    "cnhires.com",
+    "cnhires",
+    "cnhifi",
+    "y.qq.com",
+    "music.163.com",
+    "kugou.com",
+    "kuwo.cn",
+    "music.apple.com",
+    "open.spotify.com",
+    "ximalaya.com",
+    "xiaoyuzhoufm.com",
+)
+_MUSIC_AUDIO_MARKERS: tuple[str, ...] = (
+    "podcast",
+    ".flac",
+    ".mp3",
+    ".wav",
+    ".dsf",
+    ".ape",
+)
+
+
+def _friendly_platform_label(plat: str) -> str:
+    p = str(plat or "").strip()
+    if PF.is_known(p):
+        return PF.label(p)
+    if p in ("", "unknown", "sites"):
+        return "网页链接"
+    return p
+
+
+def _platform_has_login(settings_obj, plat: str) -> bool:
+    if settings_obj is None or not plat:
+        return False
+    try:
+        if bool(settings_obj.cookie_spec(plat)):
+            return True
+    except Exception:
+        pass
+    try:
+        from ...core import cookies as _cookies
+
+        if plat in _cookies.TOKEN_LOGIN:
+            choice = settings_obj.cookie_choice(plat)
+            return getattr(choice, "mode", "auto") != "none" and _cookies.has_token_login(plat)
+    except Exception:
+        pass
+    return False
+
+
+def is_music_url(text: str) -> bool:
+    low = str(text or "").strip().lower()
+    if not low:
+        return False
+    return any(m in low for m in _MUSIC_DOMAIN_MARKERS) or any(m in low for m in _MUSIC_AUDIO_MARKERS)
+
+
+def _is_music_route_target(text: str, cands) -> bool:
+    low = str(text or "").strip().lower()
+    if not low or not is_music_url(low):
+        return False
+    if any(getattr(c, "platform", "") in ALL_NETDISK_SET or getattr(c, "platform", "") == "bt" for c in (cands or ())):
+        return False
+    has_url = low.startswith(("http://", "https://")) or "http://" in low or "https://" in low
+    has_music_domain = any(m in low for m in _MUSIC_DOMAIN_MARKERS)
+    return has_url or has_music_domain
 
 
 class IntentPopover(QFrame):
@@ -38,6 +109,7 @@ class IntentPopover(QFrame):
     netdisk_discover_requested = Signal(str)  # keyword -> Discover Hub Netdisk tab
     discover_all_requested = Signal(str) # keyword -> Federated 4-tab search
     scrape_web_requested = Signal(str)   # webpage URL -> batch scrape netdisk/magnet shares
+    music_open_requested = Signal(str)   # CNHiFi / Music URL -> open directly in Music / CNHiFi
 
     def __init__(self, host: QWidget, anchor: QWidget):
         super().__init__(host)
@@ -109,23 +181,21 @@ class IntentPopover(QFrame):
         self.discover_all_btn.setProperty("tier", "ghost")
         self.discover_all_btn.setCursor(Qt.PointingHandCursor)
         self.discover_all_btn.setToolTip("同时搜索磁力、网盘和电子书")
-        self.discover_all_btn.clicked.connect(lambda: (self.dismiss(), self.discover_all_requested.emit(self._raw)))
+        self.discover_all_btn.clicked.connect(self._on_discover_all_clicked)
         self.discover_all_btn.hide()
         bottom.addWidget(self.discover_all_btn)
 
         self.discover_btn = QPushButton("搜磁力 / 网盘 / 电子书", self)
         self.discover_btn.setProperty("tier", "secondary")
         self.discover_btn.setCursor(Qt.PointingHandCursor)
-        self.discover_btn.clicked.connect(lambda: (self.dismiss(), self.discover_requested.emit(self._raw)))
+        self.discover_btn.clicked.connect(self._on_discover_clicked)
         self.discover_btn.hide()
         bottom.addWidget(self.discover_btn)
 
         self.discover_netdisk_btn = QPushButton("搜网盘", self)
         self.discover_netdisk_btn.setProperty("tier", "primary")
         self.discover_netdisk_btn.setCursor(Qt.PointingHandCursor)
-        self.discover_netdisk_btn.clicked.connect(
-            lambda: (self.dismiss(), self.netdisk_discover_requested.emit(self._raw))
-        )
+        self.discover_netdisk_btn.clicked.connect(self._on_discover_netdisk_clicked)
         self.discover_netdisk_btn.hide()
         bottom.addWidget(self.discover_netdisk_btn)
 
@@ -140,13 +210,116 @@ class IntentPopover(QFrame):
         self.scrape_web_btn.hide()
         bottom.addWidget(self.scrape_web_btn)
 
+        self.open_music_btn = QPushButton("在音乐 / CNHiFi 打开", self)
+        self.open_music_btn.setProperty("tier", "primary")
+        self.open_music_btn.setCursor(Qt.PointingHandCursor)
+        self.open_music_btn.setToolTip("在音乐或 CNHiFi 打开")
+        self.open_music_btn.clicked.connect(
+            lambda: (self.dismiss(), self.music_open_requested.emit(self._raw))
+        )
+        self.open_music_btn.hide()
+        bottom.addWidget(self.open_music_btn)
+
         self.submit_btn = QPushButton("加入传输队列", self)
         self.submit_btn.setProperty("tier", "primary")
         self.submit_btn.setCursor(Qt.PointingHandCursor)
         self.submit_btn.clicked.connect(self._on_submit)
         bottom.addWidget(self.submit_btn)
         root.addLayout(bottom)
+
+        self.history_bar = SearchHistoryBar(
+            self,
+            label_text="最近搜源：",
+            max_visible=6,
+            max_chip_chars=14,
+            compact=True,
+        )
+        self.history_bar.bind_callbacks(
+            load_fn=lambda: shared_search_history_store().list_recent("omnibar", limit=6),
+            on_select=self._select_history_query,
+            remove_fn=self._remove_history_query,
+            clear_fn=self._clear_history_queries,
+        )
+        root.addWidget(self.history_bar)
         self.hide()
+
+    def _record_omnibar_raw(self) -> str:
+        kw = str(self._raw or "").strip()
+        if kw and should_record_query(kw):
+            shared_search_history_store().record("omnibar", kw)
+        return self._raw
+
+    def _on_discover_clicked(self) -> None:
+        raw = self._record_omnibar_raw()
+        self.dismiss()
+        self.discover_requested.emit(raw)
+
+    def _on_discover_netdisk_clicked(self) -> None:
+        raw = self._record_omnibar_raw()
+        self.dismiss()
+        self.netdisk_discover_requested.emit(raw)
+
+    def _on_discover_all_clicked(self) -> None:
+        raw = self._record_omnibar_raw()
+        self.dismiss()
+        self.discover_all_requested.emit(raw)
+
+    def _select_history_query(self, query: str) -> None:
+        kw = str(query or "").strip()
+        if not kw:
+            return
+        if isinstance(self._anchor, QLineEdit):
+            self._anchor.blockSignals(True)
+            self._anchor.setText(kw)
+            self._anchor.blockSignals(False)
+        self._raw = kw
+        if should_record_query(kw):
+            shared_search_history_store().record("omnibar", kw)
+        self.dismiss()
+        self.discover_requested.emit(kw)
+
+    def _remove_history_query(self, query: str) -> None:
+        shared_search_history_store().remove("omnibar", query)
+        self.history_bar.refresh()
+        if self.isVisible():
+            self.place()
+
+    def _clear_history_queries(self) -> None:
+        shared_search_history_store().clear("omnibar")
+        self.history_bar.refresh()
+        if self.isVisible():
+            self.place()
+
+    def show_recent_history(self) -> bool:
+        self.history_bar.set_suppressed(False)
+        self.history_bar.refresh()
+        if not self.history_bar.chip_queries():
+            return False
+        self._raw = ""
+        self._probe_gen += 1
+        self.probe_lbl.hide()
+        self.probe_lbl.clear()
+        self.probe_lbl.setStyleSheet("")
+        self.avatar.set_platform("unknown", "史")
+        self.title_lbl.setText("最近搜索历史")
+        self.kind_badge.set_badge(f"{len(self.history_bar.chip_queries())} 条记录", "muted")
+        self.path_lbl.setText("点击标签重新搜索")
+        self.pwd_edit.hide()
+        self.login_hint_btn.hide()
+        self.scrape_web_btn.hide()
+        self.open_music_btn.hide()
+        self.discover_netdisk_btn.hide()
+        self.discover_btn.hide()
+        self.discover_all_btn.hide()
+        self.submit_btn.hide()
+        self.history_bar.show()
+        self.place()
+        self.show()
+        self.raise_()
+        if not self._watching and QApplication.instance() is not None:
+            QApplication.instance().installEventFilter(self)
+            self._watching = True
+        return True
 
     def _on_submit(self) -> None:
         raw = self._raw
@@ -173,6 +346,7 @@ class IntentPopover(QFrame):
             self.pwd_edit.hide()
             self.login_hint_btn.hide()
             self.scrape_web_btn.hide()
+            self.open_music_btn.hide()
             self.discover_netdisk_btn.show()
             self.discover_btn.show()
             self.discover_all_btn.show()
@@ -182,18 +356,37 @@ class IntentPopover(QFrame):
             self.discover_all_btn.hide()
             p0 = plats[0] if plats else "unknown"
             cands = list(info.get("candidates") or ())
-            scrape_cand = next((c.url for c in cands if c.platform == "sites"), "")
+            scrape_cand = next(
+                (
+                    c.url
+                    for c in cands
+                    if c.platform in ("unknown", "sites")
+                    and str(c.url or "").lower().startswith(("http://", "https://"))
+                ),
+                "",
+            )
             self._scrape_target = scrape_cand
             self.scrape_web_btn.setVisible(bool(scrape_cand))
-            label = PF.label(p0) if PF.is_known(p0) else p0
-            short = PF.short(p0) if PF.is_known(p0) else "?"
+            music_target = _is_music_route_target(self._raw, cands)
+            self.open_music_btn.setVisible(music_target)
+            self.submit_btn.setProperty("tier", "secondary" if music_target else "primary")
+            self.submit_btn.style().unpolish(self.submit_btn)
+            self.submit_btn.style().polish(self.submit_btn)
+            label = _friendly_platform_label(p0)
+            short = PF.short(p0) if PF.is_known(p0) else ("音" if music_target else "网")
             self.avatar.set_platform(p0, short)
             if len(plats) > 1 or count > 1:
-                self.title_lbl.setText(f"已识别 {count} 个链接（{' · '.join(PF.label(p) if PF.is_known(p) else p for p in plats[:4])}）")
+                self.title_lbl.setText(
+                    f"已识别 {count} 个链接（{' · '.join(_friendly_platform_label(p) for p in plats[:4])}）"
+                )
                 self.kind_badge.set_badge("批量解析就绪", "accent")
             else:
                 self.title_lbl.setText(f"识别到 {label}")
-                badge_txt = "BT / 磁力" if p0 == "bt" else ("自动还原链接" if info.get("restored_count") else "链接就绪")
+                badge_txt = (
+                    "音乐 / CNHiFi"
+                    if music_target
+                    else ("BT / 磁力" if p0 == "bt" else ("自动还原链接" if info.get("restored_count") else "链接就绪"))
+                )
                 self.kind_badge.set_badge(badge_txt, "ok" if p0 != "bt" or bt_enabled() else "warn")
             rule = PF.info(p0).naming if PF.is_known(p0) else ""
             desc = describe_path(str(host_obj.s.out_dir or ""), rule)
@@ -218,7 +411,7 @@ class IntentPopover(QFrame):
                     self.pwd_edit.setPlaceholderText("缺码兜底提取码")
                     self.pwd_edit.clear()
                 if p0 in LOGIN_PROMPT_NETDISK_KEYS:
-                    has_ck = bool(host_obj.s.cookie_spec(p0))
+                    has_ck = _platform_has_login(getattr(host_obj, "s", None), p0)
                     self._login_plat = p0
                     self.login_hint_btn.setText("已登录" if has_ck else f"{label} 未登录，去登录")
                     self.login_hint_btn.show()
@@ -240,6 +433,8 @@ class IntentPopover(QFrame):
                 if p0 in _NETDISK_PLATFORMS or _rt.is_short_url(c0.url):
                     self._start_async_probe(self._raw, host_obj)
 
+        self.history_bar.set_suppressed(count != 0)
+        self.history_bar.refresh()
         was_visible = self.isVisible()
         self.place()
         if not was_visible and motion_enabled(self.parentWidget()):
@@ -273,6 +468,17 @@ class IntentPopover(QFrame):
         def _work(stop):
             return fn(raw_text, settings=settings_obj, stop=stop)
 
+        prev_pw = self._probe_worker
+        if prev_pw is not None:
+            self._probe_worker = None
+            try:
+                from ..qthreads import disconnect_all, release
+
+                prev_pw.cancel()
+                disconnect_all(prev_pw.done)
+                release(prev_pw)
+            except Exception:
+                pass
         w = FnWorker(_work)
         self._probe_worker = w
         w.done.connect(lambda res, err, g=gen, wk=w, ho=host_obj: self._on_probe_done(g, wk, res, err, ho), Qt.QueuedConnection)
@@ -286,8 +492,8 @@ class IntentPopover(QFrame):
         release(worker)
         if gen != self._probe_gen or err or res is None or self.isHidden():
             return
-        label = PF.label(res.platform) if PF.is_known(res.platform) else res.platform
-        short = PF.short(res.platform) if PF.is_known(res.platform) else "?"
+        label = _friendly_platform_label(res.platform)
+        short = PF.short(res.platform) if PF.is_known(res.platform) else "网"
         self.avatar.set_platform(res.platform, short)
         self.title_lbl.setText(f"《{res.title[:34]}》" if res.title else f"识别到 {label}")
         if res.badge_text:
@@ -297,7 +503,7 @@ class IntentPopover(QFrame):
             if res.access_code:
                 self.pwd_edit.setText(res.access_code)
             if res.platform in LOGIN_PROMPT_NETDISK_KEYS and host_obj is not None:
-                has_ck = bool(host_obj.s.cookie_spec(res.platform))
+                has_ck = _platform_has_login(getattr(host_obj, "s", None), res.platform)
                 self._login_plat = res.platform
                 self.login_hint_btn.setText("已登录" if has_ck else f"{label} 未登录，去登录")
                 self.login_hint_btn.show()
@@ -950,6 +1156,16 @@ class OmniBar(QWidget):
         super().mousePressEvent(event)
 
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802
+        if (
+            obj is self.input
+            and ev.type() == QEvent.KeyPress
+            and ev.key() == Qt.Key_Down
+            and not self.input.text().strip()
+            and self.popover is not None
+            and self.input.isVisible()
+        ):
+            if self.popover.show_recent_history():
+                return True
         if obj is self.input and ev.type() == QEvent.KeyPress and ev.matches(QKeySequence.Paste):
             cb = QApplication.clipboard()
             md = cb.mimeData() if cb is not None else None
@@ -1000,28 +1216,7 @@ class OmniBar(QWidget):
 
     @staticmethod
     def _is_music_link(text: str) -> bool:
-        low = str(text or "").strip().lower()
-        if not low:
-            return False
-        music_markers = (
-            "cnhires",
-            "cnhifi",
-            "y.qq.com",
-            "music.163.com",
-            "kugou.com",
-            "kuwo.cn",
-            "music.apple.com",
-            "open.spotify.com",
-            "ximalaya.com",
-            "xiaoyuzhoufm.com",
-            "podcast",
-            ".flac",
-            ".mp3",
-            ".wav",
-            ".dsf",
-            ".ape",
-        )
-        return any(m in low for m in music_markers)
+        return is_music_url(text)
 
     def _emit_analyse(self) -> None:
         if self.popover is None:
@@ -1039,9 +1234,10 @@ class OmniBar(QWidget):
             self.popover.dismiss()
             return
         if self._active_workspace == "music":
-            if self._looks_like_downloadable_link(text) and not self._is_music_link(text):
+            if self._looks_like_downloadable_link(text):
                 info = self._host.analyse_text(text)
-                if info.get("count", 0) > 0:
+                cands = list(info.get("candidates") or ())
+                if info.get("count", 0) > 0 and not _is_music_route_target(text, cands):
                     self.popover.show_analysis(text, info, self._host)
                     return
             self.popover.dismiss()
@@ -1065,23 +1261,32 @@ class OmniBar(QWidget):
             self.live_search_requested.emit(text)
             return
         if self._active_workspace == "music":
-            if self._looks_like_downloadable_link(text) and not self._is_music_link(text):
+            if self._looks_like_downloadable_link(text):
                 info = self._host.analyse_text(text)
-                if info.get("count", 0) > 0:
+                cands = list(info.get("candidates") or ())
+                if info.get("count", 0) > 0 and not _is_music_route_target(text, cands):
                     self.popover.show_analysis(text, info, self._host)
                     return
             self.popover.dismiss()
             self.music_search_requested.emit(text)
             return
         info = self._host.analyse_text(text)
+        cands = list(info.get("candidates") or ())
+        if _is_music_route_target(text, cands):
+            self.popover.dismiss()
+            self.music_search_requested.emit(text)
+            return
         if info["count"] > 0:
             self.popover.show_analysis(text, info, self._host)
-        elif self._active_workspace == "cinema":
-            self.popover.dismiss()
-            self.cinema_search_requested.emit(text)
         else:
-            self.popover.dismiss()
-            self.popover.discover_requested.emit(text)
+            if should_record_query(text):
+                shared_search_history_store().record("omnibar", text)
+            if self._active_workspace == "cinema":
+                self.popover.dismiss()
+                self.cinema_search_requested.emit(text)
+            else:
+                self.popover.dismiss()
+                self.popover.discover_requested.emit(text)
 
     def refresh_status(self) -> None:
         sched = self._host.sched

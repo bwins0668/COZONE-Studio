@@ -18,6 +18,7 @@ from PySide6.QtCore import (
     QPoint,
     QTimer,
     Qt,
+    Signal,
 )
 from PySide6.QtGui import (
     QKeySequence,
@@ -45,6 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...core import relocate, trash, userdata
+from ...core.search_history_store import shared_search_history_store, should_record_query
 from ...core.settings import app_dir
 from ...core.library import (
     FILE_KINDS,
@@ -61,11 +63,15 @@ from ..task_model import fmt_bytes
 from ..thumbs import ThumbLoader, rename_cached
 from ..viewer import ViewerDialog
 from .motion import CollapsibleSection, FadeSlideStack, bind_frame_clock, motion_enabled
+from .search_history_bar import SearchHistoryBar
 from .theme import studio_theme
 try:
-    from .media_focus import claim_media_focus, release_media_focus
+    from .media_focus import claim_media_focus, register_media_actions, release_media_focus
 except Exception:  # pragma: no cover
-    def claim_media_focus(_owner: str, _pause_cb=None, *, alias_of: str | None = None) -> None:
+    def claim_media_focus(_owner: str, _pause_cb=None, *, alias_of: str | None = None, actions=None) -> None:
+        return None
+
+    def register_media_actions(_owner: str, _actions=None) -> None:
         return None
 
     def release_media_focus(_owner: str) -> None:
@@ -77,6 +83,7 @@ from .widgets import (
     StatusBadge,
     StudioCard,
     StudioPageHeader,
+    _bind_theme_changed,
     polish_studio_dialog,
     studio_alert,
     studio_confirm,
@@ -358,6 +365,9 @@ class LibraryPlaybackStore:
 class LibraryPage(QWidget):
     """Single-window Studio Library Gallery with filters, Toolbox, Recovery & Embedded Lightbox."""
 
+    open_in_cinema_requested = Signal(str, int)  # (local_video_path, resume_ms)
+    enqueue_in_music_requested = Signal(object)  # list[str] of local audio paths
+
     def __init__(self, host_obj, parent: QWidget | None = None):
         super().__init__(parent)
         self._host = host_obj
@@ -375,6 +385,7 @@ class LibraryPage(QWidget):
         self._last_saved_ts: float = 0.0
         self._pending_resume_ms: int = 0
         self._pending_autoplay: bool = False
+        self._in_auto_next_jump: bool = False
 
         self._thumbs = ThumbLoader(parent=self, long_side=220)
         self.model = StudioLibraryModel(self._thumbs, self)
@@ -482,9 +493,11 @@ class LibraryPage(QWidget):
         filter_row.setSpacing(8)
         self.search_edit = QLineEdit(gallery)
         self.search_edit.setAccessibleName("搜索作品库")
-        self.search_edit.addAction(studio_theme.icon("search", "subtle", 14), QLineEdit.LeadingPosition)
+        self._search_action = self.search_edit.addAction(studio_theme.icon("search", "subtle", 14), QLineEdit.LeadingPosition)
         self._search_timer = QTimer(self, singleShot=True, interval=160, timeout=self.refresh)
         self.search_edit.textChanged.connect(lambda _t: self._search_timer.start())
+        self.search_edit.returnPressed.connect(self._on_search_return)
+        self.search_edit.editingFinished.connect(self._commit_search_history)
         filter_row.addWidget(self.search_edit, 1)
 
         self.plat_cb = QComboBox(gallery)
@@ -531,6 +544,15 @@ class LibraryPage(QWidget):
         self.src_chip.hide()
         filter_row.addWidget(self.src_chip)
         root.addLayout(filter_row)
+
+        self.search_history_bar = SearchHistoryBar(gallery, max_visible=8)
+        self.search_history_bar.bind_callbacks(
+            load_fn=lambda: shared_search_history_store().list_recent("library", limit=8),
+            on_select=self._select_search_history,
+            remove_fn=self._remove_search_history,
+            clear_fn=self._clear_search_history,
+        )
+        root.addWidget(self.search_history_bar)
 
         # Hidden compatibility shell kept for FlowLayout structure contract;
         # batch actions are exclusively surfaced through self.tools_menu_btn ("工具 ▾").
@@ -634,6 +656,10 @@ class LibraryPage(QWidget):
         self.lightbox.closed.connect(self._close_lightbox)
         self.lightbox.prev_requested.connect(self._lightbox_prev)
         self.lightbox.next_requested.connect(self._lightbox_next)
+        self.lightbox.about_to_change_file.connect(self._on_lightbox_about_to_change_file)
+        self.lightbox.file_changed.connect(self._on_lightbox_file_changed)
+        self.lightbox.open_in_cinema_requested.connect(self._handoff_to_cinema)
+        self.lightbox.enqueue_in_music_requested.connect(self._handoff_to_music)
         self.lightbox.favorite_toggled.connect(lambda row: self.set_favorite([row], not bool(row.get("favorite"))))
         self.lightbox.tag_added.connect(self._lightbox_add_tag)
         self.lightbox.tag_removed.connect(self._lightbox_remove_tag)
@@ -653,8 +679,89 @@ class LibraryPage(QWidget):
         self.view.selectionModel().selectionChanged.connect(self._update_bulk_bar)
 
         host_obj.library_changed.connect(self._on_library_changed)
+        _bind_theme_changed(self, "_on_theme_changed")
         self._populate_filter_combos()
         self.refresh()
+
+    def _select_search_history(self, query: str) -> None:
+        self.search_edit.setText(query)
+        self._search_timer.stop()
+        self.refresh()
+
+    def _remove_search_history(self, query: str) -> None:
+        shared_search_history_store().remove("library", query)
+        self.search_history_bar.refresh()
+
+    def _clear_search_history(self) -> None:
+        shared_search_history_store().clear("library")
+        self.search_history_bar.refresh()
+
+    def _commit_search_history(self) -> None:
+        if self._shut:
+            return
+        kw = self.search_edit.text().strip()
+        if len(kw) >= 2 and should_record_query(kw):
+            shared_search_history_store().record("library", kw)
+            if hasattr(self, "search_history_bar"):
+                self.search_history_bar.refresh()
+
+    def _on_search_return(self) -> None:
+        self._commit_search_history()
+        self._search_timer.stop()
+        self.refresh()
+
+    def refresh_search_history(self) -> None:
+        if hasattr(self, "search_history_bar"):
+            self.search_history_bar.refresh()
+
+    def _on_theme_changed(self) -> None:
+        if self._shut:
+            return
+        try:
+            if getattr(self, "_search_action", None) is not None:
+                self._search_action.setIcon(studio_theme.icon("search", "subtle", 14))
+            if hasattr(self, "fav_btn"):
+                self.fav_btn.setIcon(studio_theme.icon("star", "warn", 13))
+            if hasattr(self, "lightbox") and hasattr(self.lightbox, "_refresh_stage_icons"):
+                self.lightbox._refresh_stage_icons()
+            if hasattr(self, "view"):
+                self.view.viewport().update()
+        except RuntimeError:
+            return
+
+    def focus_item(self, item_id: int, *, fallback_text: str = "", open_lightbox: bool = True) -> bool:
+        """Focus (and optionally open in Lightbox) a specific library item by ID, clearing filters if needed."""
+        if self._shut or self.lib is None:
+            return False
+        target_id = int(item_id or 0)
+        idx = self.model.index_of_id(target_id) if target_id > 0 else -1
+        if idx < 0 and fallback_text:
+            self._search_timer.stop()
+            self.search_edit.blockSignals(True)
+            self.search_edit.setText(str(fallback_text))
+            self.search_edit.blockSignals(False)
+            self.refresh()
+            idx = self.model.index_of_id(target_id) if target_id > 0 else (0 if self.model.rowCount() > 0 else -1)
+        if idx < 0 and target_id > 0:
+            self._search_timer.stop()
+            self._reset_filters()
+            idx = self.model.index_of_id(target_id)
+        if idx >= 0:
+            mi = self.model.index(idx, 0)
+            sm = self.view.selectionModel()
+            if sm is not None:
+                sm.setCurrentIndex(mi, QItemSelectionModel.ClearAndSelect)
+            self.view.scrollTo(mi)
+            if open_lightbox:
+                self.open_lightbox(idx)
+            return True
+        if fallback_text:
+            self._search_timer.stop()
+            self.search_edit.blockSignals(True)
+            self.search_edit.setText(str(fallback_text))
+            self.search_edit.blockSignals(False)
+            self.refresh()
+        return False
 
     def _open_selected_lightbox(self) -> None:
         sm = self.view.selectionModel()
@@ -1106,6 +1213,45 @@ class LibraryPage(QWidget):
     def _close_lightbox(self) -> None:
         self.stop_lightbox_playback()
         self.stage_stack.setCurrentIndex(0)
+        try:
+            self.view.setFocus()
+        except RuntimeError:
+            pass
+
+    def _on_lightbox_about_to_change_file(self, _old_path: str) -> None:
+        self._flush_lightbox_playback()
+
+    def _on_lightbox_file_changed(self, _new_path: str) -> None:
+        if self._in_auto_next_jump:
+            return
+        self._attach_lightbox_playback(autoplay=False)
+
+    def _handoff_to_cinema(self, path: str) -> None:
+        p = str(path or "").strip()
+        if not p or not os.path.isfile(p):
+            return
+        self._flush_lightbox_playback()
+        resume_ms = 0
+        mp = getattr(self.lightbox, "_mp", None)
+        if mp is not None and self._active_media_path and os.path.normcase(os.path.abspath(self._active_media_path)) == os.path.normcase(os.path.abspath(p)):
+            try:
+                cur_pos = int(mp.position() or 0)
+                if cur_pos >= _RESUME_MIN_MS:
+                    resume_ms = cur_pos
+            except Exception:
+                pass
+        if resume_ms <= 0:
+            resume_ms = self._playback_store.get_resume_ms(p)
+        self.stop_lightbox_playback()
+        self.open_in_cinema_requested.emit(p, int(resume_ms))
+
+    def _handoff_to_music(self, paths: object) -> None:
+        raw_list = [paths] if isinstance(paths, str) else list(paths or ())
+        clean = [str(p).strip() for p in raw_list if str(p or "").strip() and os.path.isfile(str(p).strip())]
+        if not clean:
+            return
+        self.stop_lightbox_playback()
+        self.enqueue_in_music_requested.emit(clean)
 
     def _lightbox_prev(self) -> None:
         if self._current_index > 0:
@@ -1148,9 +1294,67 @@ class LibraryPage(QWidget):
                 except Exception:
                     pass
 
+    def _media_toggle_play(self) -> None:
+        lb = getattr(self, "lightbox", None)
+        if lb is not None and hasattr(lb, "_toggle_media_play"):
+            lb._toggle_media_play()
+
+    def _media_play(self) -> None:
+        lb = getattr(self, "lightbox", None)
+        mp = getattr(lb, "_mp", None) if lb is not None else None
+        if mp is not None and hasattr(mp, "play"):
+            try:
+                mp.play()
+                return
+            except Exception:
+                pass
+        self._media_toggle_play()
+
+    def _media_next(self) -> None:
+        if self.play_next_episode(auto=False):
+            return
+        lb = getattr(self, "lightbox", None)
+        if lb is not None and (lb._file_idx + 1 < len(lb._files)):
+            lb._next_file()
+        else:
+            self._lightbox_next()
+
+    def _media_previous(self) -> None:
+        lb = getattr(self, "lightbox", None)
+        if lb is not None and lb._file_idx > 0:
+            lb._prev_file()
+        else:
+            self._lightbox_prev()
+
+    def _media_toggle_mute(self) -> None:
+        lb = getattr(self, "lightbox", None)
+        if lb is not None and hasattr(lb, "_mute_btn"):
+            lb._mute_btn.toggle()
+
+    def _library_media_actions(self) -> dict[str, Callable[[], object]]:
+        return {
+            "toggle_play": self._media_toggle_play,
+            "play": self._media_play,
+            "pause": self.pause_lightbox_playback,
+            "next": self._media_next,
+            "previous": self._media_previous,
+            "toggle_mute": self._media_toggle_mute,
+            "stop": self.stop_lightbox_playback,
+        }
+
+    def _claim_library_focus(self) -> None:
+        if self._shut:
+            return
+        actions = self._library_media_actions()
+        try:
+            claim_media_focus("library", self.pause_lightbox_playback, actions=actions)
+        except TypeError:
+            claim_media_focus("library", self.pause_lightbox_playback)
+            register_media_actions("library", actions)
+
     def _on_lightbox_playback_state_changed(self, state) -> None:
         if self._is_playing_state(state):
-            claim_media_focus("library", self.pause_lightbox_playback)
+            self._claim_library_focus()
         else:
             release_media_focus("library")
 
@@ -1224,7 +1428,7 @@ class LibraryPage(QWidget):
             except Exception:
                 pass
         if autoplay and mp is not None:
-            claim_media_focus("library", self.pause_lightbox_playback)
+            self._claim_library_focus()
             try:
                 mp.play()
             except Exception:
@@ -1277,7 +1481,7 @@ class LibraryPage(QWidget):
                     pass
             if self._pending_autoplay and mp is not None:
                 self._pending_autoplay = False
-                claim_media_focus("library", self.pause_lightbox_playback)
+                self._claim_library_focus()
                 try:
                     mp.play()
                 except Exception:
@@ -1300,7 +1504,11 @@ class LibraryPage(QWidget):
         for nxt_idx in range(cur_idx + 1, len(files)):
             cand = str((files[nxt_idx] or {}).get("path") or "")
             if cand and os.path.splitext(cand)[1].lower() in _VIDEO_EXTS and os.path.isfile(cand):
-                lb._jump_file(nxt_idx)
+                self._in_auto_next_jump = True
+                try:
+                    lb._jump_file(nxt_idx)
+                finally:
+                    self._in_auto_next_jump = False
                 self._attach_lightbox_playback(autoplay=True)
                 msg = f"自动连播下一集：{os.path.basename(cand)}" if auto else f"已切换下一集：{os.path.basename(cand)}"
                 try:
@@ -1390,6 +1598,14 @@ class LibraryPage(QWidget):
         first = sel[0]
         m = QMenu(self)
         m.addAction("在 Lightbox 舞台查看", lambda: self.open_lightbox(self.model.index_of_id(int(first["id"]))))
+        first_path = str(first.get("first_video") or first.get("first_file") or "")
+        first_ext = os.path.splitext(first_path)[1].lower() if first_path else ""
+        if first_path and os.path.isfile(first_path) and first_ext in _VIDEO_EXTS:
+            m.addAction("在影院播放器中打开", lambda p=first_path: self._handoff_to_cinema(p))
+        else:
+            audio_path = str(first.get("first_file") or "")
+            if audio_path and os.path.isfile(audio_path) and os.path.splitext(audio_path)[1].lower() in _AUDIO_EXTS:
+                m.addAction("加入音乐播放队列", lambda p=audio_path: self._handoff_to_music([p]))
         m.addAction("弹出多媒浏览器 (ViewerDialog)", lambda: self.open_external_viewer(first))
         m.addAction("定位到文件夹", lambda: self.open_folders(sel))
         m.addSeparator()
@@ -1624,36 +1840,46 @@ class LibraryPage(QWidget):
         self.op_lbl.setText(title)
         self.op_prog.setRange(0, 0)
         self.op_bar.show()
-        w.progress.connect(self._on_op_progress)
-        w.done.connect(self._on_op_done)
+        w.progress.connect(self._on_op_progress, Qt.QueuedConnection)
+        w.done.connect(self._on_op_done, Qt.QueuedConnection)
         w.start()
         return True
 
     def _on_op_progress(self, cur: int, total: int, msg: str) -> None:
-        if total > 0:
-            self.op_prog.setRange(0, total)
-            self.op_prog.setValue(min(cur, total))
-        else:
-            self.op_prog.setRange(0, 0)
-        if msg:
-            self.op_lbl.setText(msg)
+        if self._shut:
+            return
+        try:
+            if total > 0:
+                self.op_prog.setRange(0, total)
+                self.op_prog.setValue(min(cur, total))
+            else:
+                self.op_prog.setRange(0, 0)
+            if msg:
+                self.op_lbl.setText(msg)
+        except RuntimeError:
+            return
 
     def _on_op_done(self, result: object, err: str) -> None:
         w = self._op
         self._op = None
         if w is not None:
             release(w)
-        self.op_bar.hide()
-        if err:
-            self._host.toast_requested.emit(f"操作失败：{err}")
-        elif isinstance(result, dict):
-            if "files" in result and "items" in result:
-                self._host.toast_requested.emit(
-                    f"索引完成：扫描 {result.get('files', 0)} 文件，新增 {result.get('items', 0)} 条，清理 {result.get('removed', 0)} 条"
-                )
-            else:
-                self._host.toast_requested.emit("操作已完成")
-        self.refresh()
+        if self._shut:
+            return
+        try:
+            self.op_bar.hide()
+            if err:
+                self._host.toast_requested.emit(f"操作失败：{err}")
+            elif isinstance(result, dict):
+                if "files" in result and "items" in result:
+                    self._host.toast_requested.emit(
+                        f"索引完成：扫描 {result.get('files', 0)} 文件，新增 {result.get('items', 0)} 条，清理 {result.get('removed', 0)} 条"
+                    )
+                else:
+                    self._host.toast_requested.emit("操作已完成")
+            self.refresh()
+        except RuntimeError:
+            return
 
     def _cancel_op(self) -> None:
         if self._op is not None:
@@ -1661,6 +1887,13 @@ class LibraryPage(QWidget):
 
     def shutdown(self) -> None:
         self._shut = True
+        unbind_fn = getattr(self, "_unbind_theme", None)
+        if callable(unbind_fn):
+            unbind_fn()
+        lb = getattr(self, "lightbox", None)
+        lb_unbind = getattr(lb, "_unbind_theme", None) if lb is not None else None
+        if callable(lb_unbind):
+            lb_unbind()
         self._fading_keys.clear()
         try:
             self.stop_lightbox_playback()

@@ -9,7 +9,7 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
-from PySide6.QtCore import QObject, QUrl, Qt, Signal
+from PySide6.QtCore import QObject, SIGNAL, QUrl, Qt, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QSizePolicy,
@@ -250,6 +250,8 @@ class JavdbSectionPage(DbSectionPage):
 
     def on_leave(self) -> None:
         # 播放窗口与待解析任务均属于本板块：离开板块（含切换板块或门户关闭）一律取消并停播收起
+        if self._detail_page is not None:
+            self._detail_page.on_leave()
         ctrl = self._controller
         if ctrl is not None and not ctrl._closed:
             ctrl._cancel_detail_play()
@@ -314,14 +316,19 @@ class JavdbSectionPage(DbSectionPage):
         self._want_full = bool(full)
         self._apply_panel()
 
+    def handle_escape(self) -> bool:
+        # Esc 逐级消费：大图 → 整页还原为侧幕 → 关闭面板 → False（交由门户退出）
+        if self._detail_page is None:
+            return False
+        if not self._detail_page.consume_escape():
+            if self._panel_state == "full" and self._want_full and self._fits_side():
+                self._set_panel_full(False)
+            else:
+                self._close_detail_view()
+        return True
+
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        # Esc 逐级消费：大图 → 整页还原为侧幕 → 关闭面板 → 上抛门户退出
-        if event.key() == Qt.Key_Escape and self._detail_page is not None:
-            if not self._detail_page.consume_escape():
-                if self._panel_state == "full" and self._want_full and self._fits_side():
-                    self._set_panel_full(False)
-                else:
-                    self._close_detail_view()
+        if event.key() == Qt.Key_Escape and self.handle_escape():
             event.accept()
             return
         super().keyPressEvent(event)
@@ -743,7 +750,10 @@ class _JavdbWorkspaceController(QObject):
 
         worker = FnWorker(_work, parent=None, abandon=True)
         self._login_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, wk=worker, u=username: self._on_auto_relogin_done(wk, res, err, u),
             Qt.QueuedConnection,
         )
@@ -1124,7 +1134,10 @@ class _JavdbWorkspaceController(QObject):
         self._release_worker(prev)
         worker = FnWorker(self._make_api_detail_work(item, gen), parent=None, abandon=True)
         self._detail_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, g=gen, wk=worker: self._on_detail_play_done(g, wk, res, err),
             Qt.QueuedConnection,
         )
@@ -1239,7 +1252,10 @@ class _JavdbWorkspaceController(QObject):
 
         worker = FnWorker(work, parent=None, abandon=True)
         self._catalog_worker = worker
-        worker.done.connect(
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
             lambda res, err, g=gen, wk=worker, p=page: self._on_catalog_done(g, wk, res, err, p),
             Qt.QueuedConnection,
         )

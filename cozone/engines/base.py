@@ -220,6 +220,46 @@ def user_dir(spec: TaskSpec, user: str, account: str = "", create: bool = True) 
 
 
 # ---------------------------------------------------------------- cookies
+_COOKIE_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _cookie_domain_allowed(domain: str, allowed_domains: tuple[str, ...]) -> bool:
+    dom = str(domain or "").strip().lower().lstrip(".")
+    if not dom:
+        return False
+    if dom in _COOKIE_LOOPBACK_HOSTS:
+        return True
+    for allowed in allowed_domains:
+        a = str(allowed or "").strip().lower().lstrip(".")
+        if a and (dom == a or dom.endswith("." + a)):
+            return True
+    return False
+
+
+def _filter_cookiejar_for_platform(jar: http.cookiejar.CookieJar, spec: TaskSpec | dict | None) -> http.cookiejar.CookieJar:
+    if isinstance(spec, dict) or spec is None:
+        return jar
+    platform = str(getattr(spec, "platform", "") or "").strip().lower()
+    if not platform:
+        return jar
+    from ..core import cookies as _cookies
+
+    allowed = _cookies.SESSION_DOMAINS.get(platform)
+    if not allowed:
+        return jar
+    to_drop = [
+        (ck.domain, ck.path, ck.name)
+        for ck in jar
+        if not _cookie_domain_allowed(ck.domain, allowed)
+    ]
+    for dom, ck_path, name in to_drop:
+        try:
+            jar.clear(dom, ck_path, name)
+        except KeyError:
+            pass
+    return jar
+
+
 def load_cookiejar(spec: TaskSpec | dict | None) -> Optional[http.cookiejar.CookieJar]:
     """Return a cookie jar from spec.cookies (or a cookie_spec dict), or None when no cookies are configured."""
     c = (spec if isinstance(spec, dict) else getattr(spec, "cookies", None)) or {}
@@ -254,7 +294,8 @@ def load_cookiejar(spec: TaskSpec | dict | None) -> Optional[http.cookiejar.Cook
         return jar
     if c.get("browser"):
         from yt_dlp.cookies import extract_cookies_from_browser
-        return extract_cookies_from_browser(c["browser"])
+        jar = extract_cookies_from_browser(c["browser"])
+        return _filter_cookiejar_for_platform(jar, spec) if jar is not None else None
     return None
 
 
@@ -263,6 +304,7 @@ def make_session(spec: TaskSpec, headers: Optional[dict] = None):
     from requests.adapters import HTTPAdapter
 
     s = requests.Session()
+    s.trust_env = False
     # chunked downloads open several connections to one host at a time
     for scheme in ("http://", "https://"):
         s.mount(scheme, HTTPAdapter(pool_connections=16, pool_maxsize=32))

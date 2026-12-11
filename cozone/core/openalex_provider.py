@@ -134,32 +134,35 @@ def _range_probe(url, *, timeout, io_timeout=4.0, proxy=None, referer="", **_kwa
     if referer:
         headers["Referer"] = referer
     proxies = proxy if isinstance(proxy, dict) else None
-    try:
-        import requests
-        response = requests.get(url, headers=headers, timeout=max(1.0, min(float(timeout), 20.0)),
+    import requests
+
+    with requests.Session() as sess:
+        sess.trust_env = False
+        try:
+            response = sess.get(url, headers=headers, timeout=max(1.0, min(float(timeout), 20.0)),
                                 allow_redirects=True, stream=True, proxies=proxies)
-    except Exception as exc:
-        raise ValueError("无法连接出版方 PDF") from exc
-    try:
-        status = response.status_code
-        content_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
-        if status not in (200, 206) or content_type not in ("application/pdf", "application/octet-stream"):
-            raise ValueError("出版方未返回 PDF")
-        chunk = next(response.iter_content(4096), b"")
-        if not chunk.startswith(b"%PDF-"):
-            raise ValueError("出版方未返回 PDF 前导")
-        total = None
-        if status == 206:
-            match = _CONTENT_RANGE.search(response.headers.get("Content-Range", ""))
-            if match:
-                total = int(match.group(1))
-        elif response.headers.get("Content-Length", "").isdigit():
-            total = int(response.headers["Content-Length"])
-        if total is not None and total <= 0:
+        except Exception as exc:
+            raise ValueError("无法连接出版方 PDF") from exc
+        try:
+            status = response.status_code
+            content_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            if status not in (200, 206) or content_type not in ("application/pdf", "application/octet-stream"):
+                raise ValueError("出版方未返回 PDF")
+            chunk = next(response.iter_content(4096), b"")
+            if not chunk.startswith(b"%PDF-"):
+                raise ValueError("出版方未返回 PDF 前导")
             total = None
-        return total or len(chunk)
-    finally:
-        response.close()
+            if status == 206:
+                match = _CONTENT_RANGE.search(response.headers.get("Content-Range", ""))
+                if match:
+                    total = int(match.group(1))
+            elif response.headers.get("Content-Length", "").isdigit():
+                total = int(response.headers["Content-Length"])
+            if total is not None and total <= 0:
+                total = None
+            return total or len(chunk)
+        finally:
+            response.close()
 
 
 def _probe(url, *, probe, cancel, deadline, proxy):

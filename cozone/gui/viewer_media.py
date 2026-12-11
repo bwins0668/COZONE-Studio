@@ -10,9 +10,10 @@ from __future__ import annotations
 import itertools
 import os
 import re
+import struct
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QImage, QImageIOHandler, QImageReader
+from PySide6.QtGui import QImage, QImageReader
 
 from ..core.library import FILE_KINDS
 from ..core.models import PLATFORM_LABELS, Platform
@@ -124,6 +125,110 @@ def fit_size(src: QSize, box: QSize, upscale: bool = False) -> QSize:
     return QSize(max(1, s.width()), max(1, s.height()))
 
 
+_EXIF_HEAD_BYTES = 65536
+_EXIF_ROTATED_90_VALUES = frozenset({5, 6, 7, 8})
+
+
+def _parse_tiff_orientation(data: bytes) -> int | None:
+    """Parse EXIF tag 0x0112 (Orientation) from a TIFF header buffer."""
+    if len(data) < 8:
+        return None
+    byte_order = data[:2]
+    if byte_order == b"II":
+        endian = "<"
+    elif byte_order == b"MM":
+        endian = ">"
+    else:
+        return None
+    if struct.unpack_from(endian + "H", data, 2)[0] != 42:
+        return None
+    ifd_off = struct.unpack_from(endian + "I", data, 4)[0]
+    if ifd_off < 8 or ifd_off + 2 > len(data):
+        return None
+    count = struct.unpack_from(endian + "H", data, ifd_off)[0]
+    max_entries = (len(data) - ifd_off - 2) // 12
+    for idx in range(min(count, max_entries)):
+        entry_off = ifd_off + 2 + idx * 12
+        tag, typ, val_count = struct.unpack_from(endian + "HHI", data, entry_off)
+        if tag != 0x0112 or val_count < 1:
+            continue
+        if typ == 3:  # SHORT
+            return int(struct.unpack_from(endian + "H", data, entry_off + 8)[0])
+        if typ == 4:  # LONG
+            return int(struct.unpack_from(endian + "I", data, entry_off + 8)[0])
+        if typ == 1:  # BYTE
+            return int(data[entry_off + 8])
+    return None
+
+
+def _is_exif_rotated_90(path: str) -> bool:
+    """Pure-Python EXIF Orientation (tag 0x0112 in {5, 6, 7, 8}) probe reading <= 64 KB.
+
+    Supports JPEG (APP1 ``Exif\\0\\0``), TIFF (``II``/``MM``), and WebP (``EXIF`` RIFF chunk).
+    Safe to call from worker threads without touching Qt's ``QImageReader.transformation()`` enum.
+    """
+    try:
+        with open(path, "rb") as fh:
+            buf = fh.read(_EXIF_HEAD_BYTES)
+    except OSError:
+        return False
+    n = len(buf)
+    if n < 8:
+        return False
+
+    # JPEG: walk APP/SOF markers until SOS (0xDA) or EOI (0xD9)
+    if buf[:2] == b"\xff\xd8":
+        pos = 2
+        while pos + 2 <= n:
+            if buf[pos] != 0xFF:
+                break
+            while pos < n and buf[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = buf[pos]
+            pos += 1
+            if marker in (0xD9, 0xDA):
+                break
+            if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+                continue
+            if pos + 2 > n:
+                break
+            seg_len = struct.unpack_from(">H", buf, pos)[0]
+            if seg_len < 2:
+                break
+            seg_data = buf[pos + 2 : pos + seg_len]
+            if marker == 0xE1 and seg_data.startswith(b"Exif\x00\x00"):
+                orient = _parse_tiff_orientation(seg_data[6:])
+                if orient is not None:
+                    return orient in _EXIF_ROTATED_90_VALUES
+            pos += seg_len
+        return False
+
+    # TIFF: little-endian (II\x2a\x00) or big-endian (MM\x00\x2a)
+    if buf[:4] in (b"II\x2a\x00", b"MM\x00\x2a"):
+        orient = _parse_tiff_orientation(buf)
+        return orient in _EXIF_ROTATED_90_VALUES if orient is not None else False
+
+    # WebP: RIFF....WEBP container with EXIF chunk
+    if n >= 12 and buf[:4] == b"RIFF" and buf[8:12] == b"WEBP":
+        pos = 12
+        while pos + 8 <= n:
+            fourcc = buf[pos : pos + 4]
+            chunk_size = struct.unpack_from("<I", buf, pos + 4)[0]
+            chunk_start = pos + 8
+            if fourcc == b"EXIF":
+                chunk_data = buf[chunk_start : chunk_start + chunk_size]
+                tiff = chunk_data[6:] if chunk_data.startswith(b"Exif\x00\x00") else chunk_data
+                orient = _parse_tiff_orientation(tiff)
+                if orient is not None:
+                    return orient in _EXIF_ROTATED_90_VALUES
+            pos = chunk_start + chunk_size + (chunk_size & 1)
+        return False
+
+    return False
+
+
 def read_image_fit(path: str, target: QSize) -> tuple[QImage | None, bool, QSize, str]:
     """Decode ``path`` to fit ``target`` (device px).  Returns ``(image or None, native, shown size, error)``:
     ``native`` = decoded at its own size (it fits), ``shown`` = its size as displayed (EXIF orientation applied).
@@ -136,11 +241,7 @@ def read_image_fit(path: str, target: QSize) -> tuple[QImage | None, bool, QSize
     r.setAutoTransform(True)
     r.setQuality(100)
     size = r.size()
-    rot = False
-    try:
-        rot = bool(r.transformation() & QImageIOHandler.Transformation.TransformationRotate90)
-    except (TypeError, ValueError):
-        rot = False
+    rot = _is_exif_rotated_90(str(path))
     shown = size.transposed() if (rot and size.isValid()) else QSize(size)
     native = True
     if shown.isValid() and not shown.isEmpty() and target.isValid() and not target.isEmpty():

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import random
 import re
+import secrets
 import sqlite3
 import struct
 import subprocess
@@ -18,6 +19,7 @@ import time
 from typing import Callable, Iterable, TypeVar
 import weakref
 
+from . import cue_sheet as _cue_sheet
 from . import settings as _settings
 from .durable import quarantine_corrupt_sqlite
 from .live_ffmpeg_bridge import resolve_ffmpeg_exe
@@ -261,6 +263,14 @@ class LocalMusicTrack:
     lrc_path: str = ""
     cover_path: str = ""
     added_at: float = 0.0
+    cue_path: str = ""
+    cue_start_ms: int = 0
+    cue_end_ms: int = 0
+    cue_track_index: int = 0
+
+    @property
+    def is_cue_chapter(self) -> bool:
+        return bool(self.cue_path)
 
     @property
     def is_hires(self) -> bool:
@@ -685,6 +695,63 @@ class MusicLibraryStore:
                     """,
                 )
                 _exec(c, "CREATE INDEX IF NOT EXISTS idx_music_favorites_time ON music_favorites(favorited_at DESC)")
+                _exec(
+                    c,
+                    """
+                    CREATE TABLE IF NOT EXISTS music_cue_tracks (
+                        id TEXT PRIMARY KEY,
+                        cue_path TEXT NOT NULL,
+                        audio_path TEXT NOT NULL,
+                        track_index INTEGER NOT NULL,
+                        title TEXT NOT NULL,
+                        artist TEXT NOT NULL DEFAULT '',
+                        album TEXT NOT NULL DEFAULT '',
+                        codec TEXT NOT NULL DEFAULT '',
+                        sample_rate INTEGER NOT NULL DEFAULT 0,
+                        bit_depth INTEGER NOT NULL DEFAULT 0,
+                        bitrate INTEGER NOT NULL DEFAULT 0,
+                        start_ms INTEGER NOT NULL DEFAULT 0,
+                        end_ms INTEGER NOT NULL DEFAULT 0,
+                        duration_sec REAL NOT NULL DEFAULT 0.0,
+                        size_bytes INTEGER NOT NULL DEFAULT 0,
+                        mtime_ns INTEGER NOT NULL DEFAULT 0,
+                        lossless INTEGER NOT NULL DEFAULT 1,
+                        lrc_path TEXT NOT NULL DEFAULT '',
+                        cover_path TEXT NOT NULL DEFAULT '',
+                        added_at REAL NOT NULL,
+                        UNIQUE(cue_path, track_index)
+                    )
+                    """,
+                )
+                _exec(c, "CREATE INDEX IF NOT EXISTS idx_music_cue_path ON music_cue_tracks(cue_path, track_index ASC)")
+                _exec(
+                    c,
+                    """
+                    CREATE TABLE IF NOT EXISTS user_playlists (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    )
+                    """,
+                )
+                _exec(
+                    c,
+                    """
+                    CREATE TABLE IF NOT EXISTS user_playlist_tracks (
+                        playlist_id TEXT NOT NULL,
+                        position INTEGER NOT NULL,
+                        track_id TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        added_at REAL NOT NULL,
+                        PRIMARY KEY (playlist_id, track_id)
+                    )
+                    """,
+                )
+                _exec(
+                    c,
+                    "CREATE INDEX IF NOT EXISTS idx_user_playlist_tracks_pos ON user_playlist_tracks(playlist_id, position ASC, added_at ASC)",
+                )
 
         _retry_locked_op(conn, _create_tables)
 
@@ -880,6 +947,194 @@ class MusicLibraryStore:
                 continue
         return out
 
+    # ---- custom SQLite user playlists ----
+
+    def create_playlist(self, name: str) -> dict:
+        clean = str(name or "").strip()[:120]
+        if not clean:
+            raise ValueError("歌单名称不能为空")
+        pid = f"pl_{secrets.token_hex(6)}"
+        now = time.time()
+
+        def _op(conn: sqlite3.Connection) -> None:
+            with conn:
+                _exec(
+                    conn,
+                    "INSERT INTO user_playlists(id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (pid, clean, now, now),
+                )
+
+        self._run_locked(_op)
+        return {
+            "id": pid,
+            "name": clean,
+            "created_at": now,
+            "updated_at": now,
+            "track_count": 0,
+        }
+
+    def list_playlists(self) -> list[dict]:
+        rows = self._run_locked(
+            lambda conn: _query_all(
+                conn,
+                """
+                SELECT
+                    p.id,
+                    p.name,
+                    p.created_at,
+                    p.updated_at,
+                    COUNT(t.track_id) AS track_count
+                FROM user_playlists p
+                LEFT JOIN user_playlist_tracks t ON t.playlist_id = p.id
+                GROUP BY p.id
+                ORDER BY p.updated_at DESC, p.created_at DESC
+                """,
+            )
+        )
+        return [
+            {
+                "id": str(r["id"]),
+                "name": str(r["name"]),
+                "created_at": float(r["created_at"]),
+                "updated_at": float(r["updated_at"]),
+                "track_count": int(r["track_count"] or 0),
+            }
+            for r in rows
+        ]
+
+    def rename_playlist(self, playlist_id: str, new_name: str) -> bool:
+        pid = str(playlist_id or "").strip()
+        clean = str(new_name or "").strip()[:120]
+        if not pid or not clean:
+            return False
+        now = time.time()
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            with conn:
+                cur = conn.execute(
+                    "UPDATE user_playlists SET name = ?, updated_at = ? WHERE id = ?",
+                    (clean, now, pid),
+                )
+                try:
+                    return int(cur.rowcount or 0) > 0
+                finally:
+                    cur.close()
+
+        return self._run_locked(_op)
+
+    def delete_playlist(self, playlist_id: str) -> bool:
+        pid = str(playlist_id or "").strip()
+        if not pid:
+            return False
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            with conn:
+                _exec(conn, "DELETE FROM user_playlist_tracks WHERE playlist_id = ?", (pid,))
+                cur = conn.execute("DELETE FROM user_playlists WHERE id = ?", (pid,))
+                try:
+                    return int(cur.rowcount or 0) > 0
+                finally:
+                    cur.close()
+
+        return self._run_locked(_op)
+
+    def add_track_to_playlist(self, playlist_id: str, track_dict: dict) -> bool:
+        pid = str(playlist_id or "").strip()
+        if not pid or not isinstance(track_dict, dict):
+            return False
+        track_id = str(track_dict.get("track_id") or track_dict.get("id") or "").strip()
+        if not track_id:
+            seed = f"{track_dict.get('title') or ''}|{track_dict.get('artist') or ''}|{track_dict.get('local_path') or track_dict.get('url') or ''}"
+            if not seed.strip("|"):
+                return False
+            track_id = "tr_" + hashlib.sha1(seed.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        payload = dict(track_dict)
+        payload["track_id"] = track_id
+        raw = json.dumps(payload, ensure_ascii=False)
+        now = time.time()
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            with conn:
+                exists = _query_one(conn, "SELECT 1 FROM user_playlists WHERE id = ? LIMIT 1", (pid,))
+                if exists is None:
+                    return False
+                prev = _query_one(
+                    conn,
+                    "SELECT position FROM user_playlist_tracks WHERE playlist_id = ? AND track_id = ? LIMIT 1",
+                    (pid, track_id),
+                )
+                if prev is not None:
+                    pos = int(prev["position"])
+                else:
+                    mx = _query_one(
+                        conn,
+                        "SELECT COALESCE(MAX(position), -1) AS m FROM user_playlist_tracks WHERE playlist_id = ?",
+                        (pid,),
+                    )
+                    pos = int(mx["m"] if mx is not None else -1) + 1
+                _exec(
+                    conn,
+                    """
+                    INSERT OR REPLACE INTO user_playlist_tracks(
+                        playlist_id, position, track_id, payload_json, added_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (pid, pos, track_id, raw, now),
+                )
+                _exec(conn, "UPDATE user_playlists SET updated_at = ? WHERE id = ?", (now, pid))
+                return True
+
+        return self._run_locked(_op)
+
+    def remove_track_from_playlist(self, playlist_id: str, track_id: str) -> bool:
+        pid = str(playlist_id or "").strip()
+        tid = str(track_id or "").strip()
+        if not pid or not tid:
+            return False
+        now = time.time()
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            with conn:
+                cur = conn.execute(
+                    "DELETE FROM user_playlist_tracks WHERE playlist_id = ? AND track_id = ?",
+                    (pid, tid),
+                )
+                try:
+                    removed = int(cur.rowcount or 0) > 0
+                finally:
+                    cur.close()
+                if removed:
+                    _exec(conn, "UPDATE user_playlists SET updated_at = ? WHERE id = ?", (now, pid))
+                return removed
+
+        return self._run_locked(_op)
+
+    def get_playlist_tracks(self, playlist_id: str) -> list[dict]:
+        pid = str(playlist_id or "").strip()
+        if not pid:
+            return []
+        rows = self._run_locked(
+            lambda conn: _query_all(
+                conn,
+                """
+                SELECT payload_json
+                FROM user_playlist_tracks
+                WHERE playlist_id = ?
+                ORDER BY position ASC, added_at ASC
+                """,
+                (pid,),
+            )
+        )
+        out: list[dict] = []
+        for r in rows:
+            try:
+                item = json.loads(str(r["payload_json"]))
+                if isinstance(item, dict):
+                    out.append(item)
+            except (ValueError, TypeError):
+                continue
+        return out
+
     def add_folder(self, folder: Path | str) -> str:
         norm = str(Path(folder).resolve())
         now = time.time()
@@ -980,6 +1235,110 @@ class MusicLibraryStore:
             added_at=float(r["added_at"]),
         )
 
+    def _cue_row_to_track(self, r: sqlite3.Row) -> LocalMusicTrack:
+        return LocalMusicTrack(
+            id=str(r["id"]),
+            path=str(r["audio_path"]),
+            title=str(r["title"]),
+            artist=str(r["artist"]),
+            album=str(r["album"]),
+            codec=str(r["codec"]),
+            sample_rate=int(r["sample_rate"]),
+            bit_depth=int(r["bit_depth"]),
+            bitrate=int(r["bitrate"]),
+            duration_sec=float(r["duration_sec"]),
+            size_bytes=int(r["size_bytes"]),
+            mtime_ns=int(r["mtime_ns"]),
+            lossless=bool(r["lossless"]),
+            lrc_path=str(r["lrc_path"]),
+            cover_path=str(r["cover_path"]),
+            added_at=float(r["added_at"]),
+            cue_path=str(r["cue_path"]),
+            cue_start_ms=int(r["start_ms"]),
+            cue_end_ms=int(r["end_ms"]),
+            cue_track_index=int(r["track_index"]),
+        )
+
+    def upsert_cue_track(self, track: LocalMusicTrack) -> None:
+        if not track.cue_path:
+            self.upsert_track(track)
+            return
+        params = (
+            track.id,
+            track.cue_path,
+            track.path,
+            int(track.cue_track_index or 1),
+            track.title,
+            track.artist,
+            track.album,
+            track.codec,
+            int(track.sample_rate),
+            int(track.bit_depth),
+            int(track.bitrate),
+            max(0, int(track.cue_start_ms)),
+            max(0, int(track.cue_end_ms)),
+            float(track.duration_sec),
+            int(track.size_bytes),
+            int(track.mtime_ns),
+            1 if track.lossless else 0,
+            track.lrc_path,
+            track.cover_path,
+            float(track.added_at or time.time()),
+        )
+
+        def _op(conn: sqlite3.Connection) -> None:
+            with conn:
+                _exec(
+                    conn,
+                    """
+                    INSERT INTO music_cue_tracks(
+                        id, cue_path, audio_path, track_index, title, artist, album,
+                        codec, sample_rate, bit_depth, bitrate, start_ms, end_ms,
+                        duration_sec, size_bytes, mtime_ns, lossless, lrc_path, cover_path, added_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(cue_path, track_index) DO UPDATE SET
+                        id=excluded.id,
+                        audio_path=excluded.audio_path,
+                        title=excluded.title,
+                        artist=excluded.artist,
+                        album=excluded.album,
+                        codec=excluded.codec,
+                        sample_rate=excluded.sample_rate,
+                        bit_depth=excluded.bit_depth,
+                        bitrate=excluded.bitrate,
+                        start_ms=excluded.start_ms,
+                        end_ms=excluded.end_ms,
+                        duration_sec=excluded.duration_sec,
+                        size_bytes=excluded.size_bytes,
+                        mtime_ns=excluded.mtime_ns,
+                        lossless=excluded.lossless,
+                        lrc_path=excluded.lrc_path,
+                        cover_path=excluded.cover_path
+                    """,
+                    params,
+                )
+
+        self._run_locked(_op)
+
+    def list_cue_tracks(self, cue_path: str = "") -> list[LocalMusicTrack]:
+        key = str(cue_path or "").strip()
+        if key:
+            rows = self._run_locked(
+                lambda conn: _query_all(
+                    conn,
+                    "SELECT * FROM music_cue_tracks WHERE cue_path = ? ORDER BY track_index ASC",
+                    (key,),
+                )
+            )
+        else:
+            rows = self._run_locked(
+                lambda conn: _query_all(
+                    conn,
+                    "SELECT * FROM music_cue_tracks ORDER BY cue_path ASC, track_index ASC",
+                )
+            )
+        return [self._cue_row_to_track(r) for r in rows]
+
     def get_track(self, path_or_id: str) -> LocalMusicTrack | None:
         key = str(path_or_id or "").strip()
         if not key:
@@ -991,7 +1350,16 @@ class MusicLibraryStore:
                 (key, key),
             )
         )
-        return self._row_to_track(row) if row is not None else None
+        if row is not None:
+            return self._row_to_track(row)
+        cue_row = self._run_locked(
+            lambda conn: _query_one(
+                conn,
+                "SELECT * FROM music_cue_tracks WHERE id = ? LIMIT 1",
+                (key,),
+            )
+        )
+        return self._cue_row_to_track(cue_row) if cue_row is not None else None
 
     def remove_track(self, path_or_id: str) -> None:
         key = str(path_or_id or "").strip()
@@ -1001,6 +1369,7 @@ class MusicLibraryStore:
         def _op(conn: sqlite3.Connection) -> None:
             with conn:
                 _exec(conn, "DELETE FROM music_tracks WHERE id = ? OR path = ?", (key, key))
+                _exec(conn, "DELETE FROM music_cue_tracks WHERE id = ? OR cue_path = ? OR audio_path = ?", (key, key, key))
 
         self._run_locked(_op)
 
@@ -1013,26 +1382,45 @@ class MusicLibraryStore:
         limit: int = 500,
     ) -> list[LocalMusicTrack]:
         clauses: list[str] = []
+        cue_clauses: list[str] = []
         params: list = []
+        cue_params: list = []
         q = str(query or "").strip()
         if q:
             like = f"%{q}%"
             clauses.append("(title LIKE ? OR artist LIKE ? OR album LIKE ? OR path LIKE ?)")
             params.extend([like, like, like, like])
+            cue_clauses.append("(title LIKE ? OR artist LIKE ? OR album LIKE ? OR audio_path LIKE ? OR cue_path LIKE ?)")
+            cue_params.extend([like, like, like, like, like])
         c = str(codec or "").strip().lower()
         if c:
             clauses.append("LOWER(codec) = ?")
             params.append(c)
+            cue_clauses.append("LOWER(codec) = ?")
+            cue_params.append(c)
         if hires_only:
-            clauses.append("(LOWER(codec) IN ('dsd','dsf','dff') OR (lossless = 1 AND (bit_depth >= 24 OR sample_rate > 48000)))")
+            cond = "(LOWER(codec) IN ('dsd','dsf','dff') OR (lossless = 1 AND (bit_depth >= 24 OR sample_rate > 48000)))"
+            clauses.append(cond)
+            cue_clauses.append(cond)
+        cap = max(1, int(limit))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cue_where = f"WHERE {' AND '.join(cue_clauses)}" if cue_clauses else ""
         sql = f"SELECT * FROM music_tracks {where} ORDER BY added_at DESC, title ASC LIMIT ?"
-        params.append(max(1, int(limit)))
-        rows = self._run_locked(lambda conn: _query_all(conn, sql, params))
-        return [self._row_to_track(r) for r in rows]
+        cue_sql = f"SELECT * FROM music_cue_tracks {cue_where} ORDER BY cue_path ASC, track_index ASC LIMIT ?"
+        params.append(cap)
+        cue_params.append(cap)
+
+        def _op(conn: sqlite3.Connection) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+            return _query_all(conn, sql, params), _query_all(conn, cue_sql, cue_params)
+
+        rows, cue_rows = self._run_locked(_op)
+        combined = [self._row_to_track(r) for r in rows] + [self._cue_row_to_track(r) for r in cue_rows]
+        return combined[:cap]
 
     def stats(self) -> dict:
-        def _op(conn: sqlite3.Connection) -> tuple[sqlite3.Row | None, sqlite3.Row | None]:
+        def _op(
+            conn: sqlite3.Connection,
+        ) -> tuple[sqlite3.Row | None, sqlite3.Row | None, sqlite3.Row | None, sqlite3.Row | None]:
             row = _query_one(
                 conn,
                 """
@@ -1046,15 +1434,37 @@ class MusicLibraryStore:
                 FROM music_tracks
                 """,
             )
+            cue_row = _query_one(
+                conn,
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN lossless = 1 THEN 1 ELSE 0 END) AS lossless_count,
+                    SUM(CASE WHEN LOWER(codec) IN ('dsd','dsf','dff')
+                             OR (lossless = 1 AND (bit_depth >= 24 OR sample_rate > 48000))
+                             THEN 1 ELSE 0 END) AS hires_count
+                FROM music_cue_tracks
+                """,
+            )
+            cue_bytes_row = _query_one(
+                conn,
+                """
+                SELECT COALESCE(SUM(sz), 0) AS cue_bytes
+                FROM (SELECT MAX(size_bytes) AS sz FROM music_cue_tracks GROUP BY audio_path)
+                """,
+            )
             fc = _query_one(conn, "SELECT COUNT(*) AS n FROM music_folders")
-            return row, fc
+            return row, cue_row, cue_bytes_row, fc
 
-        row, fc = self._run_locked(_op)
+        row, cue_row, cue_bytes_row, fc = self._run_locked(_op)
         return {
-            "total": int((row["total"] if row else 0) or 0),
-            "lossless_count": int((row["lossless_count"] if row else 0) or 0),
-            "hires_count": int((row["hires_count"] if row else 0) or 0),
-            "total_bytes": int((row["total_bytes"] if row else 0) or 0),
+            "total": int((row["total"] if row else 0) or 0) + int((cue_row["total"] if cue_row else 0) or 0),
+            "lossless_count": int((row["lossless_count"] if row else 0) or 0)
+            + int((cue_row["lossless_count"] if cue_row else 0) or 0),
+            "hires_count": int((row["hires_count"] if row else 0) or 0)
+            + int((cue_row["hires_count"] if cue_row else 0) or 0),
+            "total_bytes": int((row["total_bytes"] if row else 0) or 0)
+            + int((cue_bytes_row["cue_bytes"] if cue_bytes_row else 0) or 0),
             "folders_count": int((fc["n"] if fc else 0) or 0),
         }
 
@@ -1066,7 +1476,7 @@ class MusicLibraryStore:
         max_files: int = 5000,
         cancel_check: Callable[[], bool] | None = None,
     ) -> dict:
-        """Scan registered + extra folders for audio files, probing new/modified tracks into SQLite."""
+        """Scan registered + extra folders for audio files & .cue sheets, probing into SQLite."""
         roots: list[Path] = []
         seen_roots: set[str] = set()
         for raw in list(self.list_folders()) + list(extra_folders):
@@ -1085,11 +1495,19 @@ class MusicLibraryStore:
                 for r in _query_all(conn, "SELECT path, mtime_ns, size_bytes, lrc_path FROM music_tracks")
             }
         )
+        existing_cues = self._run_locked(
+            lambda conn: {
+                (str(r["cue_path"]), int(r["track_index"])): (int(r["mtime_ns"]), str(r["audio_path"]))
+                for r in _query_all(conn, "SELECT cue_path, track_index, mtime_ns, audio_path FROM music_cue_tracks")
+            }
+        )
 
         scanned = 0
         added = 0
         updated = 0
         found_paths: set[str] = set()
+        found_cue_paths: set[str] = set()
+        cue_covered_audio: set[str] = set()
 
         for root in roots:
             if callable(cancel_check) and cancel_check():
@@ -1097,6 +1515,76 @@ class MusicLibraryStore:
             for dirpath, _dirnames, filenames in os.walk(root):
                 if callable(cancel_check) and cancel_check():
                     break
+                # 1. Expand .cue sheets in this directory into virtual chapters
+                cue_files = sorted(f for f in filenames if os.path.splitext(f)[1].lower() == ".cue")
+                probed_images: dict[str, LocalMusicTrack] = {}
+                for cf in cue_files:
+                    if scanned >= max_files:
+                        break
+                    cue_fp = Path(dirpath) / cf
+                    try:
+                        cue_rp = cue_fp.resolve()
+                        cue_st = cue_rp.stat()
+                        sheet = _cue_sheet.parse_cue_file(cue_rp)
+                    except (OSError, ValueError):
+                        continue
+                    valid_tracks = [t for t in sheet.tracks if t.audio_path is not None and t.audio_path.is_file()]
+                    if not valid_tracks:
+                        continue
+                    cue_key = str(cue_rp)
+                    found_cue_paths.add(cue_key)
+                    for ct in valid_tracks:
+                        if scanned >= max_files:
+                            break
+                        aud_rp = ct.audio_path.resolve()
+                        aud_key = str(aud_rp)
+                        cue_covered_audio.add(aud_key.casefold())
+                        scanned += 1
+                        try:
+                            aud_st = aud_rp.stat()
+                        except OSError:
+                            continue
+                        combo_mtime = int(cue_st.st_mtime_ns) ^ int(aud_st.st_mtime_ns)
+                        prev_cue = existing_cues.get((cue_key, int(ct.index)))
+                        if prev_cue is not None and prev_cue[0] == combo_mtime and prev_cue[1] == aud_key:
+                            continue
+                        base_track = probed_images.get(aud_key)
+                        if base_track is None:
+                            base_track = probe_audio_file(aud_rp, use_ffmpeg=probe_ffmpeg)
+                            probed_images[aud_key] = base_track
+                        total_ms = int(round((base_track.duration_sec or 0.0) * 1000.0))
+                        end_ms = int(ct.end_ms) if ct.end_ms is not None else (total_ms if total_ms > ct.start_ms else 0)
+                        dur_sec = round(max(0, end_ms - int(ct.start_ms)) / 1000.0, 3) if end_ms > int(ct.start_ms) else 0.0
+                        cid = hashlib.sha1(f"cue:{cue_key.lower()}#{int(ct.index)}".encode("utf-8", errors="ignore")).hexdigest()[:20]
+                        chap_track = LocalMusicTrack(
+                            id=cid,
+                            path=aud_key,
+                            title=ct.title,
+                            artist=ct.performer or base_track.artist,
+                            album=ct.album or sheet.title or base_track.album,
+                            codec=base_track.codec,
+                            sample_rate=base_track.sample_rate,
+                            bit_depth=base_track.bit_depth,
+                            bitrate=base_track.bitrate,
+                            duration_sec=dur_sec,
+                            size_bytes=base_track.size_bytes,
+                            mtime_ns=combo_mtime,
+                            lossless=base_track.lossless,
+                            lrc_path=base_track.lrc_path,
+                            cover_path=base_track.cover_path,
+                            added_at=time.time(),
+                            cue_path=cue_key,
+                            cue_start_ms=int(ct.start_ms),
+                            cue_end_ms=end_ms,
+                            cue_track_index=int(ct.index),
+                        )
+                        self.upsert_cue_track(chap_track)
+                        if prev_cue is None:
+                            added += 1
+                        else:
+                            updated += 1
+
+                # 2. Scan standalone audio files (skipping monolithic images already expanded by .cue)
                 for fname in filenames:
                     if scanned >= max_files:
                         break
@@ -1110,6 +1598,8 @@ class MusicLibraryStore:
                     except OSError:
                         continue
                     key = str(rp)
+                    if key.casefold() in cue_covered_audio:
+                        continue
                     found_paths.add(key)
                     scanned += 1
                     prev = existing.get(key)
@@ -1131,14 +1621,29 @@ class MusicLibraryStore:
             missing_paths = [
                 p_str
                 for p_str in existing.keys()
-                if p_str not in found_paths and not Path(p_str).is_file()
+                if (p_str not in found_paths and not Path(p_str).is_file()) or (p_str.casefold() in cue_covered_audio)
             ]
-            if missing_paths:
+            stale_cues = sorted(
+                {
+                    cue_p
+                    for (cue_p, _tidx), (_mt, aud_p) in existing_cues.items()
+                    if cue_p not in found_cue_paths and (not Path(cue_p).is_file() or not Path(aud_p).is_file())
+                }
+            )
+            if missing_paths or stale_cues:
                 def _del_missing(conn: sqlite3.Connection) -> int:
+                    cnt = 0
                     with conn:
                         for p_str in missing_paths:
                             _exec(conn, "DELETE FROM music_tracks WHERE path = ?", (p_str,))
-                    return len(missing_paths)
+                            cnt += 1
+                        for cue_p in stale_cues:
+                            cur = conn.execute("DELETE FROM music_cue_tracks WHERE cue_path = ?", (cue_p,))
+                            try:
+                                cnt += int(cur.rowcount or 0)
+                            finally:
+                                cur.close()
+                    return cnt
 
                 removed = self._run_locked(_del_missing)
 
