@@ -15,8 +15,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 import zlib
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -39,6 +41,43 @@ _SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 REQUIRED_THEMES = ("obsidian", "midnight", "alabaster", "paper")
 REQUIRED_WORKSPACE_NAMES = ("影院", "直播", "音乐", "采集", "电子书")
 
+FORBIDDEN_DISCLOSURE_RE = re.compile(r"javdb|五击|五次|连点|隐藏入口|隐藏工作区", re.IGNORECASE)
+_ALWAYS_FORBIDDEN_README_RE = re.compile(r"五击|五次|隐藏入口|隐藏工作区", re.IGNORECASE)
+
+FORBIDDEN_STATE_EXACT_NAMES = frozenset(
+    {
+        "password_vault.json",
+        "browser_bridge.json",
+        "search_history.json",
+        "tasks.json",
+        "tasks_readonly_delta.json",
+        "music_last_session.json",
+        "library_playback.json",
+    }
+)
+FORBIDDEN_STATE_SUFFIXES = (
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+    ".bin",
+)
+# Legitimate Chromium V8 snapshot binary shipped inside PySide6 QtWebEngine full bundles.
+_ALLOWED_BUNDLE_BIN_PATHS = frozenset(
+    {
+        "cozone/_internal/pyside6/resources/v8_context_snapshot.bin",
+        "cozone/_internal/pyside6/resources/v8_context_snapshot.debug.bin",
+        "cozone/_internal/pyside6/resources/snapshot_blob.bin",
+    }
+)
+_FFMPEG_EXE_RE = re.compile(r"^ffmpeg(?:[-._].+)?\.exe$", re.IGNORECASE)
+_BARE_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_REAL_FULL_ZIP_MIN_BYTES = 10 * 1024 * 1024
+
 
 class ReleaseGateError(RuntimeError):
     """Raised when any D01/D02 release or delivery gate check fails."""
@@ -57,6 +96,157 @@ def validate_version_str(version: str) -> str:
     if not _VERSION_RE.fullmatch(ver):
         raise ReleaseGateError(f"非法版本号格式（需为 major.minor.patch）: {version!r}")
     return ver
+
+
+def _version_tuple(version: str) -> tuple[int, int, int]:
+    major, minor, patch = validate_version_str(version).split(".")
+    return (int(major), int(minor), int(patch))
+
+
+def check_forbidden_disclosure(text: str, label: str) -> None:
+    """Reject any user-facing doc or guide containing ``FORBIDDEN_DISCLOSURE_RE`` terms."""
+    matches = FORBIDDEN_DISCLOSURE_RE.findall(text)
+    if matches:
+        uniq = sorted({m.lower() for m in matches})
+        raise ReleaseGateError(f"{label} 含禁止披露词 ({len(matches)} 处): {', '.join(uniq)}")
+
+
+def check_readme_forbidden_disclosure(readme_text: str, version: str, *, label: str = "README.md") -> None:
+    """Check README against forbidden disclosure terms while preserving pre-1.0.5 historical records."""
+    always_hits = _ALWAYS_FORBIDDEN_README_RE.findall(readme_text)
+    if always_hits:
+        uniq = sorted({m.lower() for m in always_hits})
+        raise ReleaseGateError(f"{label} 含禁止披露词 ({len(always_hits)} 处): {', '.join(uniq)}")
+
+    ver = validate_version_str(version)
+    if _version_tuple(ver) < (1, 0, 5):
+        return
+
+    current_part, sep, history_part = readme_text.partition("## 历史版本记录")
+    check_forbidden_disclosure(current_part, f"{label}（当前版本说明）")
+    if sep:
+        marker = f"### v{ver}"
+        pos = history_part.find(marker)
+        if pos >= 0:
+            after = history_part[pos + len(marker) :]
+            next_hdr = re.search(r"\r?\n###\s+v\d+", after)
+            ver_section = history_part[pos : pos + len(marker) + (next_hdr.start() if next_hdr else len(after))]
+            check_forbidden_disclosure(ver_section, f"{label}（v{ver} 变更记录）")
+
+
+def find_forbidden_state_files(rel_paths: Iterable[str], *, allow_qt_v8_bin: bool = False) -> list[str]:
+    """Return paths matching forbidden user-state databases, cookies, secrets, or DPAPI blobs."""
+    violations: list[str] = []
+    for raw in rel_paths:
+        norm = str(raw).replace("\\", "/").lstrip("/")
+        if not norm or norm.endswith("/"):
+            continue
+        low = norm.lower()
+        base = os.path.basename(low)
+        if not base:
+            continue
+        if allow_qt_v8_bin and low in _ALLOWED_BUNDLE_BIN_PATHS:
+            continue
+        is_forbidden = (
+            base in FORBIDDEN_STATE_EXACT_NAMES
+            or any(base.startswith(f"{name}.") for name in FORBIDDEN_STATE_EXACT_NAMES)
+            or base.startswith("cookies")
+            or any(base.endswith(suf) for suf in FORBIDDEN_STATE_SUFFIXES)
+        )
+        if is_forbidden:
+            violations.append(norm)
+    return sorted(set(violations))
+
+
+def verify_no_forbidden_state_files(
+    rel_paths: Iterable[str],
+    context: str,
+    *,
+    allow_qt_v8_bin: bool = False,
+) -> None:
+    bad = find_forbidden_state_files(rel_paths, allow_qt_v8_bin=allow_qt_v8_bin)
+    if bad:
+        sample = ", ".join(bad[:10])
+        raise ReleaseGateError(f"{context} 含有禁止打包的用户状态或机密文件 ({len(bad)} 项): {sample}")
+
+
+def verify_runtime_executables(
+    names: Iterable[str],
+    *,
+    require_webengine: bool = True,
+) -> dict[str, str]:
+    """Verify bundled runtime executables exist in a full/strict release archive."""
+    all_names = sorted(str(n).replace("\\", "/") for n in names)
+    found: dict[str, str] = {}
+    for arc in all_names:
+        low = arc.lower()
+        base = os.path.basename(low)
+        if "COZONE.exe" not in found and low == "cozone/cozone.exe":
+            found["COZONE.exe"] = arc
+        elif "ffmpeg.exe" not in found and _FFMPEG_EXE_RE.fullmatch(base):
+            found["ffmpeg.exe"] = arc
+        elif "deno.exe" not in found and base == "deno.exe":
+            found["deno.exe"] = arc
+        elif "QtWebEngineProcess.exe" not in found and base == "qtwebengineprocess.exe":
+            found["QtWebEngineProcess.exe"] = arc
+
+    required = ["COZONE.exe", "ffmpeg.exe", "deno.exe"]
+    if require_webengine:
+        required.append("QtWebEngineProcess.exe")
+    missing = [exe for exe in required if exe not in found]
+    if missing:
+        raise ReleaseGateError(f"发行包缺少必选运行时可执行文件: {', '.join(missing)}")
+    return found
+
+
+def _is_real_full_release_zip(zip_path: Path, names: set[str], zf: zipfile.ZipFile) -> bool:
+    """Detect whether ``zip_path`` is a real full release archive rather than a tiny simulated stub."""
+    if "-lite-" in zip_path.name.lower():
+        return False
+    lower_map = {n.lower(): n for n in names}
+    marker_key = "cozone/_internal/cozone_variant.txt"
+    if marker_key in lower_map:
+        variant_val = zf.read(lower_map[marker_key]).decode("utf-8", errors="replace").strip().lower()
+        if variant_val == "lite":
+            return False
+        if variant_val == "full":
+            return True
+    try:
+        if zip_path.stat().st_size >= _REAL_FULL_ZIP_MIN_BYTES:
+            return True
+    except OSError:
+        pass
+    if any(n.startswith("cozone/_internal/pyside6/") for n in lower_map):
+        return True
+    if any(n.endswith("/deno.exe") or n.endswith("/qtwebengineprocess.exe") for n in lower_map):
+        return True
+    return False
+
+
+def _is_zip_doc_member(arc_name: str) -> bool:
+    norm = arc_name.replace("\\", "/")
+    low = norm.lower()
+    if not low.startswith("cozone/") or low.startswith("cozone/_internal/"):
+        return False
+    return low.endswith(".md") or low.endswith(".txt")
+
+
+def _write_json_report(path: Path, payload: dict[str, object]) -> None:
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def expected_zip_name(version: str, variant: str) -> str:
@@ -261,6 +451,40 @@ def verify_external_test_doc_content(text: str, version: str) -> None:
     for theme in REQUIRED_THEMES:
         if theme not in text:
             raise ReleaseGateError(f"外测说明缺少四主题检查项: {theme}")
+    check_forbidden_disclosure(text, "外测说明")
+
+
+def verify_repo_docs(repo_root: Path, version: str) -> dict[str, object]:
+    """Validate repo ``README.md`` + versioned external test doc without copying into a bundle."""
+    ver = validate_version_str(version)
+    repo = repo_root.resolve()
+    repo_readme = repo / "README.md"
+    if not repo_readme.is_file():
+        raise ReleaseGateError(f"仓库缺少必选发布文档: {repo_readme}")
+
+    readme_txt = repo_readme.read_text(encoding="utf-8")
+    verify_readme_content(readme_txt, ver, check_history_preserved=True)
+    check_readme_forbidden_disclosure(readme_txt, ver, label="README.md")
+
+    ext_doc = resolve_external_test_doc(repo, ver)
+    ext_txt = ext_doc.read_text(encoding="utf-8")
+    verify_external_test_doc_content(ext_txt, ver)
+    check_forbidden_disclosure(ext_txt, ext_doc.relative_to(repo).as_posix())
+
+    broken = find_broken_markdown_links(repo, [repo_readme, ext_doc])
+    if broken:
+        sample = ", ".join(f"{m} -> {t}" for m, t in broken[:8])
+        raise ReleaseGateError(f"仓库 README/外测说明 存在失效本地相对链接 ({len(broken)} 处): {sample}")
+
+    return {
+        "mode": "repo-only",
+        "version": ver,
+        "repo": str(repo),
+        "readme": str(repo_readme),
+        "external_test_doc": ext_doc.name,
+        "broken_links": 0,
+        "forbidden_disclosure_hits": 0,
+    }
 
 
 def prepare_bundle_docs(repo_root: Path, bundle_dir: Path, version: str) -> dict[str, object]:
@@ -328,9 +552,20 @@ def verify_bundle_docs(bundle_dir: Path, version: str, *, repo_root: Path | None
 
     readme_txt = (bundle / "README.md").read_text(encoding="utf-8")
     verify_readme_content(readme_txt, ver, check_history_preserved=True)
+    check_readme_forbidden_disclosure(readme_txt, ver, label="README.md")
 
     ext_txt = (bundle / "外测说明.md").read_text(encoding="utf-8")
     verify_external_test_doc_content(ext_txt, ver)
+
+    for doc_file in sorted(bundle.rglob("*")):
+        if not doc_file.is_file():
+            continue
+        rel = doc_file.relative_to(bundle).as_posix()
+        rel_low = rel.lower()
+        if rel_low == "readme.md" or rel_low.startswith("_internal/"):
+            continue
+        if rel_low.endswith((".md", ".txt")):
+            check_forbidden_disclosure(doc_file.read_text(encoding="utf-8", errors="replace"), rel)
 
     broken = find_broken_markdown_links(bundle)
     if broken:
@@ -341,7 +576,9 @@ def verify_bundle_docs(bundle_dir: Path, version: str, *, repo_root: Path | None
         repo = repo_root.resolve()
         repo_readme = repo / "README.md"
         if repo_readme.is_file():
-            verify_readme_content(repo_readme.read_text(encoding="utf-8"), ver, check_history_preserved=True)
+            repo_readme_txt = repo_readme.read_text(encoding="utf-8")
+            verify_readme_content(repo_readme_txt, ver, check_history_preserved=True)
+            check_readme_forbidden_disclosure(repo_readme_txt, ver, label="README.md")
             repo_broken = find_broken_markdown_links(repo, [repo_readme, resolve_external_test_doc(repo, ver)])
             if repo_broken:
                 sample = ", ".join(f"{m} -> {t}" for m, t in repo_broken[:8])
@@ -353,8 +590,9 @@ def verify_zip_archive_and_folder_parity(
     version: str,
     *,
     dist_folder: Path | None = None,
+    strict_payload: bool | None = None,
 ) -> dict[str, object]:
-    """Run CRC check, structure/doc validation, and optional byte parity check against ``dist_folder``."""
+    """Run CRC check, state/disclosure hygiene, runtime payload check, and optional folder parity."""
     ver = validate_version_str(version)
     if not zip_path.is_file():
         raise ReleaseGateError(f"ZIP 产物不存在: {zip_path}")
@@ -363,6 +601,9 @@ def verify_zip_archive_and_folder_parity(
         zf_ctx = zipfile.ZipFile(zip_path, "r")
     except (zipfile.BadZipFile, OSError) as exc:
         raise ReleaseGateError(f"ZIP 无法打开或头部损坏 ({exc}): {zip_path}") from exc
+
+    runtime_executables: dict[str, str] = {}
+    enforce_runtime = False
 
     with zf_ctx as zf:
         try:
@@ -375,6 +616,10 @@ def verify_zip_archive_and_folder_parity(
         if len(infos) < 10:
             raise ReleaseGateError(f"ZIP 条目数异常偏少 ({len(infos)}): {zip_path}")
         names = {info.filename for info in infos}
+
+        # Unconditionally reject user-state databases, cookies, secrets, and DPAPI blobs.
+        verify_no_forbidden_state_files(names, f"ZIP ({zip_path.name})", allow_qt_v8_bin=True)
+
         required_members = {
             "COZONE/COZONE.exe",
             "COZONE/README.md",
@@ -387,10 +632,27 @@ def verify_zip_archive_and_folder_parity(
         if missing:
             raise ReleaseGateError(f"ZIP 缺少必选条目 {missing}: {zip_path}")
 
+        enforce_runtime = (strict_payload is True) or (
+            strict_payload is None and _is_real_full_release_zip(zip_path, names, zf)
+        )
+        if enforce_runtime:
+            runtime_executables = verify_runtime_executables(
+                names,
+                require_webengine=("-lite-" not in zip_path.name.lower()),
+            )
+
         readme_txt = zf.read("COZONE/README.md").decode("utf-8")
         verify_readme_content(readme_txt, ver, check_history_preserved=True)
+        check_readme_forbidden_disclosure(readme_txt, ver, label=f"{zip_path.name}:COZONE/README.md")
         ext_txt = zf.read("COZONE/外测说明.md").decode("utf-8")
         verify_external_test_doc_content(ext_txt, ver)
+
+        # Scan all packaged docs & guides inside the ZIP against FORBIDDEN_DISCLOSURE_RE.
+        for doc_member in sorted(n for n in names if _is_zip_doc_member(n)):
+            if doc_member.lower() == "cozone/readme.md":
+                continue
+            doc_text = zf.read(doc_member).decode("utf-8", errors="replace")
+            check_forbidden_disclosure(doc_text, f"{zip_path.name}:{doc_member}")
 
         # Verify all Markdown relative links inside the ZIP itself!
         md_members = [n for n in sorted(names) if n.lower().endswith(".md") and n.startswith("COZONE/")]
@@ -426,6 +688,7 @@ def verify_zip_archive_and_folder_parity(
                 if p.is_file():
                     arc = f"COZONE/{p.relative_to(folder).as_posix()}"
                     disk_files[arc] = p
+            verify_no_forbidden_state_files(disk_files.keys(), f"构建目录 ({folder})", allow_qt_v8_bin=True)
             if set(disk_files.keys()) != names:
                 only_disk = sorted(set(disk_files.keys()) - names)[:5]
                 only_zip = sorted(names - set(disk_files.keys()))[:5]
@@ -449,6 +712,10 @@ def verify_zip_archive_and_folder_parity(
         "zip": str(zip_path),
         "sha256": sha256_file(zip_path),
         "entries": len(infos),
+        "strict_payload_checked": enforce_runtime,
+        "runtime_executables": runtime_executables,
+        "forbidden_state_hits": 0,
+        "forbidden_disclosure_hits": 0,
     }
 
 
@@ -560,6 +827,7 @@ def write_release_manifest(
     variants: Sequence[str],
     *,
     tag: str = "",
+    strict_payload: bool | None = None,
 ) -> dict[str, object]:
     """Generate ``release/SHA256SUMS-win64.txt`` for the built variants without deleting historical archives."""
     ver = validate_version_str(version)
@@ -596,6 +864,7 @@ def write_release_manifest(
             zpath,
             ver,
             dist_folder=dist_dir if dist_dir.exists() else None,
+            strict_payload=strict_payload,
         )
         lines.append(f"{info['sha256']}  {zname}")
         details.append(info)
@@ -660,6 +929,114 @@ def read_windows_shortcut(lnk_path: Path) -> dict[str, str]:
     }
 
 
+def _verify_pack_sidecars(
+    pdir: Path,
+    ver: str,
+    full_name: str,
+    full_zip_sha: str,
+    release_hashes: dict[str, str],
+) -> list[str]:
+    """Validate optional sidecar .sha256, SHA256SUMS-win64.txt, and 测试说明-v<ver>.txt files."""
+    verified: list[str] = []
+
+    # 1. *.sha256 sidecars
+    for sc in sorted(pdir.glob("*.sha256")):
+        if not sc.is_file():
+            continue
+        raw = sc.read_text(encoding="utf-8")
+        check_forbidden_disclosure(raw, f"pack_dir:{sc.name}")
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if not lines:
+            raise ReleaseGateError(f"校验 sidecar 为空: {sc.name}")
+        if len(lines) == 1 and _BARE_SHA256_RE.fullmatch(lines[0]):
+            target_name = sc.name[: -len(".sha256")]
+            entries = [(lines[0].lower(), target_name)]
+        else:
+            entries = []
+            for ln in lines:
+                m = app_updater._SHA256_LINE_RE.match(ln)
+                if not m:
+                    raise ReleaseGateError(f"校验 sidecar 含非法行 ({sc.name}): {ln!r}")
+                tname = os.path.basename(m.group(2).strip().replace("\\", "/"))
+                if not tname:
+                    raise ReleaseGateError(f"校验 sidecar 缺少目标文件名 ({sc.name}): {ln!r}")
+                entries.append((m.group(1).lower(), tname))
+        for expected_digest, target_name in entries:
+            target_path = (pdir / target_name).resolve()
+            try:
+                target_path.relative_to(pdir)
+            except ValueError as exc:
+                raise ReleaseGateError(f"校验 sidecar 目标路径越界 ({sc.name}): {target_name}") from exc
+            if not target_path.is_file():
+                raise ReleaseGateError(f"校验 sidecar 引用的目标文件不存在 ({sc.name}): {target_name}")
+            actual = sha256_file(target_path)
+            if actual != expected_digest:
+                raise ReleaseGateError(
+                    f"校验 sidecar 哈希不匹配 ({sc.name} -> {target_name}): 期望={expected_digest}，实际={actual}"
+                )
+        verified.append(sc.name)
+
+    # 2. Optional SHA256SUMS-win64.txt sidecar inside pack_dir
+    sidecar_win = pdir / WIN_MANIFEST_NAME
+    if sidecar_win.is_file():
+        raw = sidecar_win.read_text(encoding="utf-8")
+        check_forbidden_disclosure(raw, f"pack_dir:{WIN_MANIFEST_NAME}")
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if not lines:
+            raise ReleaseGateError(f"便携包内 {WIN_MANIFEST_NAME} 为空")
+        seen_lower: set[str] = set()
+        parsed_entries: dict[str, tuple[str, str]] = {}
+        for ln in lines:
+            m = app_updater._SHA256_LINE_RE.match(ln)
+            if not m:
+                raise ReleaseGateError(f"便携包内 {WIN_MANIFEST_NAME} 含非法行: {ln!r}")
+            fname = os.path.basename(m.group(2).strip().replace("\\", "/"))
+            fl = fname.lower()
+            if not fl or fl in seen_lower:
+                raise ReleaseGateError(f"便携包内 {WIN_MANIFEST_NAME} 含重复或非法项: {ln!r}")
+            seen_lower.add(fl)
+            parsed_entries[fl] = (fname, m.group(1).lower())
+
+        if full_name.lower() not in parsed_entries:
+            raise ReleaseGateError(f"便携包内 {WIN_MANIFEST_NAME} 缺少 {full_name}")
+        if parsed_entries[full_name.lower()][1] != full_zip_sha.lower():
+            raise ReleaseGateError(
+                f"便携包内 {WIN_MANIFEST_NAME} 校验值不匹配 ({full_name}): "
+                f"清单={parsed_entries[full_name.lower()][1]}，实际={full_zip_sha}"
+            )
+        rel_lower = {k.lower(): v.lower() for k, v in release_hashes.items()}
+        for fl, (fname, rec_sha) in parsed_entries.items():
+            local_file = pdir / fname
+            if local_file.is_file():
+                actual = sha256_file(local_file)
+                if actual != rec_sha:
+                    raise ReleaseGateError(
+                        f"便携包内 {WIN_MANIFEST_NAME} 哈希不匹配 ({fname}): 清单={rec_sha}，实际={actual}"
+                    )
+            elif fl in rel_lower:
+                if rel_lower[fl] != rec_sha:
+                    raise ReleaseGateError(
+                        f"便携包内 {WIN_MANIFEST_NAME} 与发布清单不一致 ({fname}): {rec_sha} != {rel_lower[fl]}"
+                    )
+            else:
+                raise ReleaseGateError(f"便携包内 {WIN_MANIFEST_NAME} 引用了不存在的文件: {fname}")
+        verified.append(WIN_MANIFEST_NAME)
+
+    # 3. Optional 测试说明-v<ver>.txt sidecar
+    ver_guide_name = f"测试说明-v{ver}.txt"
+    ver_guide = pdir / ver_guide_name
+    if ver_guide.is_file():
+        vtxt = ver_guide.read_text(encoding="utf-8")
+        if not vtxt.strip():
+            raise ReleaseGateError(f"便携包内 {ver_guide_name} 为空")
+        if ver not in vtxt:
+            raise ReleaseGateError(f"便携包内 {ver_guide_name} 未包含版本号 {ver}")
+        check_forbidden_disclosure(vtxt, f"pack_dir:{ver_guide_name}")
+        verified.append(ver_guide_name)
+
+    return verified
+
+
 def verify_delivery_package(
     *,
     version: str,
@@ -669,6 +1046,8 @@ def verify_delivery_package(
     desktop_dir: Path | None = None,
     no_install: bool = False,
     variants: Sequence[str] = ("full",),
+    strict_payload: bool | None = None,
+    companion_sha256: str | None = None,
 ) -> dict[str, object]:
     """End-to-end postflight verification of ``release/SHA256SUMS-win64.txt``, portable pack dir, and shortcut."""
     ver = validate_version_str(version)
@@ -686,6 +1065,10 @@ def verify_delivery_package(
     if not pdir.is_dir():
         raise ReleaseGateError(f"桌面便携测试包目录不存在: {pdir}")
 
+    # 0. Unconditionally reject forbidden user-state or secret files anywhere in pack_dir.
+    pack_rel_files = [p.relative_to(pdir).as_posix() for p in pdir.rglob("*") if p.is_file()]
+    verify_no_forbidden_state_files(pack_rel_files, f"便携测试包目录 ({pdir})", allow_qt_v8_bin=False)
+
     full_name = expected_zip_name(ver, "full")
     pack_full_zip = pdir / full_name
     pack_companion = pdir / COMPANION_NAME
@@ -698,14 +1081,15 @@ def verify_delivery_package(
             raise ReleaseGateError(f"桌面便携测试包目录缺少必选文件: {req}")
 
     # 1. Verify companion hash
+    expected_comp_sha = str(companion_sha256 if companion_sha256 is not None else COMPANION_SHA256).strip().lower()
     comp_sha = sha256_file(pack_companion)
-    if comp_sha != COMPANION_SHA256:
+    if comp_sha != expected_comp_sha:
         raise ReleaseGateError(
-            f"GPL 源码附件 SHA-256 不匹配: 期望 {COMPANION_SHA256}，实际 {comp_sha}"
+            f"GPL 源码附件 SHA-256 不匹配: 期望 {expected_comp_sha}，实际 {comp_sha}"
         )
 
-    # 2. Verify full ZIP CRC, inner docs/links, and byte parity with release manifest
-    zip_info = verify_zip_archive_and_folder_parity(pack_full_zip, ver)
+    # 2. Verify full ZIP CRC, forbidden files, runtime exes, inner docs/links, and byte parity
+    zip_info = verify_zip_archive_and_folder_parity(pack_full_zip, ver, strict_payload=strict_payload)
     if zip_info["sha256"] != release_hashes[full_name]:
         raise ReleaseGateError(
             f"桌面测试包 ZIP 与构建发布清单 SHA-256 不一致: {zip_info['sha256']} != {release_hashes[full_name]}"
@@ -727,7 +1111,7 @@ def verify_delivery_package(
 
     expected_pack_entries = {
         full_name: str(zip_info["sha256"]),
-        COMPANION_NAME: COMPANION_SHA256,
+        COMPANION_NAME: expected_comp_sha,
     }
     expected_pack_lower = {k.lower(): k for k in expected_pack_entries}
     if seen_pack_lower != set(expected_pack_lower.keys()):
@@ -741,7 +1125,7 @@ def verify_delivery_package(
                 f"便携包 SHA256SUMS.txt 校验值不匹配 ({fname}): 清单={rec_sha}，实际={exp_sha}"
             )
 
-    # 4. Verify standalone external test docs in packDir (content + zero dangling relative links)
+    # 4. Verify standalone external test docs & guides in pack_dir (content, links, zero forbidden disclosure)
     ext_txt = pack_ext_md.read_text(encoding="utf-8")
     verify_external_test_doc_content(ext_txt, ver)
     broken_pack_links = find_broken_markdown_links(pdir, [pack_ext_md])
@@ -752,6 +1136,23 @@ def verify_delivery_package(
     for kw in (f"COZONE v{ver}", full_name, "Start-COZONE-Test.cmd", "SHA256SUMS.txt", COMPANION_NAME):
         if kw not in guide_txt:
             raise ReleaseGateError(f"测试说明.txt 缺少必要说明项: {kw}")
+    check_forbidden_disclosure(guide_txt, "pack_dir:测试说明.txt")
+
+    # Scan any remaining .md / .txt guides inside pack_dir for forbidden disclosure terms.
+    for rel in sorted(pack_rel_files):
+        rl = rel.lower()
+        if rl.endswith((".md", ".txt")) and rl not in ("外测说明.md", "测试说明.txt"):
+            doc_p = pdir / rel
+            check_forbidden_disclosure(doc_p.read_text(encoding="utf-8", errors="replace"), f"pack_dir:{rel}")
+
+    # 5. Validate optional sidecars (.sha256, SHA256SUMS-win64.txt, 测试说明-v<ver>.txt)
+    sidecars_verified = _verify_pack_sidecars(
+        pdir,
+        ver,
+        full_name,
+        str(zip_info["sha256"]),
+        release_hashes,
+    )
 
     shortcut_info: dict[str, str] | None = None
     if not no_install:
@@ -779,10 +1180,229 @@ def verify_delivery_package(
             raise ReleaseGateError(f"桌面快捷方式不应带额外启动参数: {shortcut_info['args']!r}")
 
     return {
+        "ok": True,
+        "verified_at": datetime.now(timezone.utc).isoformat(),
         "version": ver,
         "pack_dir": str(pdir),
         "full_zip_sha256": zip_info["sha256"],
+        "zip_entries": zip_info["entries"],
+        "strict_payload_checked": zip_info["strict_payload_checked"],
+        "runtime_executables": zip_info["runtime_executables"],
+        "forbidden_state_hits": 0,
+        "forbidden_disclosure_hits": 0,
+        "sidecars_verified": sidecars_verified,
         "shortcut": shortcut_info,
+    }
+
+
+def _create_windows_shortcut(lnk_path: Path, target: Path, workdir: Path, args: str = "") -> None:
+    ps_code = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$sh = New-Object -ComObject WScript.Shell; "
+        "$sc = $sh.CreateShortcut($env:CZ_LNK_OUT); "
+        "$sc.TargetPath = $env:CZ_LNK_TGT; "
+        "$sc.WorkingDirectory = $env:CZ_LNK_WD; "
+        "$sc.Arguments = $env:CZ_LNK_ARGS; "
+        "$sc.Save()"
+    )
+    env = os.environ.copy()
+    env["CZ_LNK_OUT"] = str(lnk_path)
+    env["CZ_LNK_TGT"] = str(target)
+    env["CZ_LNK_WD"] = str(workdir)
+    env["CZ_LNK_ARGS"] = args
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_code],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ReleaseGateError(f"自检创建临时快捷方式失败: {proc.stderr.strip() or proc.stdout.strip()}")
+
+
+def run_self_test() -> dict[str, object]:
+    """Run isolated temp-dir positive & negative assertions covering every release_gate invariant."""
+    ver = "1.0.5"
+    full_name = expected_zip_name(ver, "full")
+    cases: list[dict[str, object]] = []
+
+    def _expect_fail(name: str, fn) -> None:
+        try:
+            fn()
+        except ReleaseGateError as exc:
+            cases.append({"name": name, "passed": True, "caught": str(exc)})
+            return
+        raise ReleaseGateError(f"self-test 负向用例未拦截异常: {name}")
+
+    with tempfile.TemporaryDirectory(prefix="cozone-release-gate-selftest-") as tmp_raw:
+        root = Path(tmp_raw)
+        src_root = root / "source"
+        rel_dir = src_root / "release"
+        rel_dir.mkdir(parents=True)
+        pack_dir = root / "pack" / f"v{ver}"
+        pack_dir.mkdir(parents=True)
+        install_root = root / "programs"
+        installed_dir = install_root / "COZONE"
+        installed_dir.mkdir(parents=True)
+        desktop_dir = root / "desktop"
+        desktop_dir.mkdir(parents=True)
+
+        clean_readme = (
+            f"# COZONE v{ver}（Windows / macOS）\n\n"
+            f"当前版本：**v{ver}**。\n\n"
+            "内置 `obsidian`、`midnight`、`alabaster`、`paper` 四套主题。\n\n"
+            "### 五大主工作台\n"
+            "- **影院**（`Ctrl+Shift+1`）\n"
+            "- **直播**（`Ctrl+Shift+2`）\n"
+            "- **音乐**（`Ctrl+Shift+3`）\n"
+            "- **采集**（`Ctrl+Shift+4`）\n"
+            "- **电子书**（`Ctrl+Shift+5`）\n\n"
+            "快捷键：`Ctrl+Shift+1 / 2 / 3 / 4 / 5`，隔离启动：`Start-COZONE-Test.cmd` / `--test-profile`。\n"
+            f"发行包：`{full_name}`。\n\n"
+            "## 历史版本记录\n\n### v1.0.0\n\n- 跨平台。\n\n### v0.99.0\n\n- 代理。\n\n### v0.98.0\n\n- 存储。\n"
+        )
+        clean_ext = (
+            f"# COZONE v{ver} 外测说明\n\n"
+            f"包名：`{full_name}`，版本 `{ver}` / \"{ver}\"。\n"
+            "五大工作台：电子书、`Ctrl+Shift+1 / 2 / 3 / 4 / 5`、`Start-COZONE-Test.cmd`、`--test-profile`。\n"
+            "数据安全：`tasks.json` 只读保护、同一目录原子导出。\n"
+            "四主题：`obsidian`、`midnight`、`alabaster`、`paper`。\n"
+        )
+
+        def _write_zip(dst: Path, extra: dict[str, bytes] | None = None) -> None:
+            members: dict[str, bytes] = {
+                "COZONE/COZONE.exe": b"MZ-SELFTEST",
+                "COZONE/README.md": clean_readme.encode("utf-8"),
+                "COZONE/外测说明.md": clean_ext.encode("utf-8"),
+                "COZONE/Start-COZONE-Test.cmd": b"@echo off\r\n",
+                "COZONE/LICENSE": b"GPL-2.0\n",
+                "COZONE/THIRD_PARTY_NOTICES.md": b"# Notices\n",
+                "COZONE/_internal/cozone_variant.txt": b"full\n",
+                "COZONE/_internal/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe": b"MZ-FFMPEG",
+                "COZONE/_internal/deno/deno.exe": b"MZ-DENO",
+                "COZONE/_internal/PySide6/QtWebEngineProcess.exe": b"MZ-QWEP",
+                "COZONE/_internal/PySide6/resources/v8_context_snapshot.bin": b"V8SNAP",
+            }
+            for i in range(4):
+                members[f"COZONE/_internal/payload_{i}.dat"] = f"p-{i}".encode("utf-8")
+            if extra:
+                members.update(extra)
+            with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for arc, data in sorted(members.items()):
+                    zf.writestr(arc, data)
+
+        full_zip = rel_dir / full_name
+        _write_zip(full_zip)
+        full_sha = sha256_file(full_zip)
+        (rel_dir / WIN_MANIFEST_NAME).write_text(f"{full_sha}  {full_name}\n", encoding="utf-8", newline="\n")
+
+        shutil.copy2(full_zip, pack_dir / full_name)
+        comp_path = pack_dir / COMPANION_NAME
+        with zipfile.ZipFile(comp_path, "w", compression=zipfile.ZIP_DEFLATED) as czf:
+            czf.writestr("NOTICE.txt", "selftest companion\n")
+        comp_sha = sha256_file(comp_path)
+
+        good_pack_sums = f"{full_sha}  {full_name}\n{comp_sha}  {COMPANION_NAME}\n"
+        (pack_dir / PACK_MANIFEST_NAME).write_text(good_pack_sums, encoding="utf-8", newline="\n")
+        (pack_dir / "外测说明.md").write_text(clean_ext, encoding="utf-8", newline="\n")
+        (pack_dir / "测试说明.txt").write_text(
+            f"COZONE v{ver}\n{full_name}\nStart-COZONE-Test.cmd\nSHA256SUMS.txt\n{COMPANION_NAME}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (pack_dir / f"{full_name}.sha256").write_text(f"{full_sha}  {full_name}\n", encoding="utf-8", newline="\n")
+        (pack_dir / WIN_MANIFEST_NAME).write_text(f"{full_sha}  {full_name}\n", encoding="utf-8", newline="\n")
+        (pack_dir / f"测试说明-v{ver}.txt").write_text(f"COZONE v{ver} 外测要点\n", encoding="utf-8", newline="\n")
+
+        installed_exe = installed_dir / "COZONE.exe"
+        installed_exe.write_bytes(b"MZ-SELFTEST")
+        lnk_path = desktop_dir / "COZONE 最新版.lnk"
+        _create_windows_shortcut(lnk_path, installed_exe, installed_dir)
+
+        def _verify_all() -> dict[str, object]:
+            return verify_delivery_package(
+                version=ver,
+                source_root=src_root,
+                pack_dir=pack_dir,
+                install_root=install_root,
+                desktop_dir=desktop_dir,
+                strict_payload=True,
+                companion_sha256=comp_sha,
+            )
+
+        # 1. Positive full delivery verification
+        pos = _verify_all()
+        if not pos.get("ok"):
+            raise ReleaseGateError("self-test 正向验证未返回 ok=True")
+        cases.append({"name": "positive_full_delivery", "passed": True})
+
+        # 2. Negative: bad hash in SHA256SUMS.txt
+        (pack_dir / PACK_MANIFEST_NAME).write_text(
+            f"{'0' * 64}  {full_name}\n{comp_sha}  {COMPANION_NAME}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _expect_fail("negative_bad_hash", _verify_all)
+        (pack_dir / PACK_MANIFEST_NAME).write_text(good_pack_sums, encoding="utf-8", newline="\n")
+
+        # 3. Negative: missing required file in pack_dir
+        ext_backup = (pack_dir / "外测说明.md").read_text(encoding="utf-8")
+        (pack_dir / "外测说明.md").unlink()
+        _expect_fail("negative_missing_file", _verify_all)
+        (pack_dir / "外测说明.md").write_text(ext_backup, encoding="utf-8", newline="\n")
+
+        # 4. Negative: injected browser_bridge.json in pack_dir and inside ZIP
+        bridge_pack = pack_dir / "browser_bridge.json"
+        bridge_pack.write_text('{"token":"selftest"}\n', encoding="utf-8")
+        _expect_fail("negative_injected_browser_bridge_json", _verify_all)
+        bridge_pack.unlink()
+
+        bad_state_zip = root / "bad_state.zip"
+        _write_zip(bad_state_zip, extra={"COZONE/browser_bridge.json": b'{"token":"selftest"}'})
+        _expect_fail(
+            "negative_injected_browser_bridge_in_zip",
+            lambda: verify_zip_archive_and_folder_parity(bad_state_zip, ver, strict_payload=True),
+        )
+
+        # 5. Negative: wrong .lnk shortcut target
+        wrong_exe = root / "wrong" / "COZONE.exe"
+        wrong_exe.parent.mkdir(parents=True)
+        wrong_exe.write_bytes(b"MZ-WRONG")
+        _create_windows_shortcut(lnk_path, wrong_exe, installed_dir)
+        _expect_fail("negative_wrong_lnk", _verify_all)
+        _create_windows_shortcut(lnk_path, installed_exe, installed_dir)
+
+        # 6. Negative: forbidden disclosure word in versioned guide sidecar
+        ver_guide = pack_dir / f"测试说明-v{ver}.txt"
+        ver_guide.write_text(f"COZONE v{ver} 隐藏入口 说明\n", encoding="utf-8")
+        _expect_fail("negative_forbidden_word", _verify_all)
+        ver_guide.write_text(f"COZONE v{ver} 外测要点\n", encoding="utf-8")
+
+        # 7. Negative: corrupted ZIP CRC payload
+        corrupt_zip = root / "corrupt.zip"
+        with zipfile.ZipFile(full_zip, "r") as zf_read:
+            target_info = zf_read.getinfo("COZONE/README.md")
+            hdr_off = target_info.header_offset
+        raw_bytes = bytearray(full_zip.read_bytes())
+        fname_len = int.from_bytes(raw_bytes[hdr_off + 26 : hdr_off + 28], "little")
+        extra_len = int.from_bytes(raw_bytes[hdr_off + 28 : hdr_off + 30], "little")
+        payload_off = hdr_off + 30 + fname_len + extra_len
+        raw_bytes[payload_off] ^= 0xFF
+        corrupt_zip.write_bytes(bytes(raw_bytes))
+        _expect_fail(
+            "negative_corrupt_zip_crc",
+            lambda: verify_zip_archive_and_folder_parity(corrupt_zip, ver, strict_payload=True),
+        )
+
+    return {
+        "ok": True,
+        "passed": len(cases),
+        "total": len(cases),
+        "cases": cases,
     }
 
 
@@ -790,9 +1410,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="COZONE release manifest, doc link, and delivery verifier")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_docs = sub.add_parser("prepare-docs", help="Copy & validate release documentation in a built bundle folder")
-    p_docs.add_argument("--repo", required=True, type=Path)
-    p_docs.add_argument("--bundle", required=True, type=Path)
+    p_docs = sub.add_parser(
+        "prepare-docs",
+        help="Validate repo docs or copy & validate release documentation in a built bundle folder",
+    )
+    p_docs.add_argument("--repo", type=Path, default=REPO_ROOT)
+    p_docs.add_argument("--bundle", type=Path, default=None)
     p_docs.add_argument("--version", required=True)
 
     p_man = sub.add_parser("manifest", help="Generate and verify release/SHA256SUMS-win64.txt")
@@ -800,6 +1423,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_man.add_argument("--version", required=True)
     p_man.add_argument("--variant", action="append", dest="variants", required=True)
     p_man.add_argument("--tag", default="")
+    p_man.add_argument("--strict-payload", action="store_true", default=False)
 
     p_vman = sub.add_parser("verify-manifest", help="Verify existing release/SHA256SUMS-win64.txt via app_updater")
     p_vman.add_argument("--root", required=True, type=Path)
@@ -814,16 +1438,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("--desktop-dir", type=Path, default=None)
     p_del.add_argument("--no-install", action="store_true")
     p_del.add_argument("--variant", action="append", dest="variants", default=None)
+    p_del.add_argument("--strict-payload", action="store_true", default=False)
+    p_del.add_argument("--report", type=Path, default=None, help="Write full JSON audit report to disk")
+
+    p_st = sub.add_parser("self-test", help="Run isolated positive and negative release gate self-tests")
+    p_st.add_argument("--report", type=Path, default=None, help="Write self-test JSON report to disk")
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    report_path: Path | None = getattr(args, "report", None)
     try:
         if args.cmd == "prepare-docs":
-            res = prepare_bundle_docs(args.repo, args.bundle, args.version)
+            if args.bundle is None:
+                res = verify_repo_docs(args.repo, args.version)
+            else:
+                res = prepare_bundle_docs(args.repo, args.bundle, args.version)
         elif args.cmd == "manifest":
-            res = write_release_manifest(args.root, args.version, args.variants, tag=args.tag)
+            res = write_release_manifest(
+                args.root,
+                args.version,
+                args.variants,
+                tag=args.tag,
+                strict_payload=True if args.strict_payload else None,
+            )
         elif args.cmd == "verify-manifest":
             variants = args.variants or ["full"]
             rel_dir = args.root.resolve() / "release"
@@ -844,12 +1483,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 desktop_dir=args.desktop_dir,
                 no_install=bool(args.no_install),
                 variants=variants,
+                strict_payload=True if args.strict_payload else None,
             )
+        elif args.cmd == "self-test":
+            res = run_self_test()
         else:
             raise ReleaseGateError(f"未知子命令: {args.cmd}")
     except ReleaseGateError as exc:
+        if report_path is not None:
+            _write_json_report(
+                report_path,
+                {
+                    "ok": False,
+                    "cmd": args.cmd,
+                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                    "error": str(exc),
+                },
+            )
         print(f"RELEASE_GATE_ERROR: {exc}", file=sys.stderr)
         return 1
+    if report_path is not None:
+        _write_json_report(report_path, res)
     print(json.dumps(res, ensure_ascii=False))
     return 0
 
