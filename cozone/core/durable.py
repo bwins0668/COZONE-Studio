@@ -41,10 +41,13 @@ before v0.17, logged once; a full disk fails the write as ever.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 import errno
 import json
 import logging
 import os
+import stat
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -232,6 +235,211 @@ def fsync_replace(tmp, path) -> None:
     finally:
         os.close(fd)
     _replace(tmp, path, GUI_RETRIES, GUI_MAX_WAIT)
+
+
+class _OwnedTempHandle:
+    """Tracks a temp file created exclusively by this call so failure cleanup never unlinks another file."""
+
+    __slots__ = ("path", "target", "ident", "committed")
+
+    def __init__(self, path: Path, target: Path, ident: Optional[tuple[int, int]] = None) -> None:
+        self.path = path
+        self.target = target
+        self.ident = ident
+        self.committed = False
+
+
+def _file_identity(path: Path | str, *, follow_symlinks: bool = True) -> Optional[tuple[int, int]]:
+    try:
+        st = os.stat(path, follow_symlinks=follow_symlinks)
+    except OSError:
+        return None
+    if not st.st_ino:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _canonical_parent_and_name(path: Path | str) -> tuple[str, str]:
+    p = Path(os.fspath(path))
+    try:
+        real_parent = os.path.realpath(os.fspath(p.parent))
+    except OSError:
+        real_parent = os.path.abspath(os.fspath(p.parent))
+    return (os.path.normcase(os.path.normpath(real_parent)), p.name.casefold())
+
+
+def _realpath_norm(path: Path | str) -> str:
+    try:
+        resolved = os.path.realpath(os.fspath(path))
+    except OSError:
+        resolved = os.path.abspath(os.fspath(path))
+    return os.path.normcase(os.path.normpath(resolved))
+
+
+def _is_protected_conflict(target: Path, protected: Path) -> bool:
+    if _canonical_parent_and_name(target) == _canonical_parent_and_name(protected):
+        return True
+    if _realpath_norm(target) == _realpath_norm(protected):
+        return True
+    target_ident = _file_identity(target, follow_symlinks=True)
+    prot_ident = _file_identity(protected, follow_symlinks=True)
+    if target_ident is not None and prot_ident is not None and target_ident == prot_ident:
+        return True
+    target_lident = _file_identity(target, follow_symlinks=False)
+    prot_lident = _file_identity(protected, follow_symlinks=False)
+    if target_lident is not None and prot_lident is not None and target_lident == prot_lident:
+        return True
+    try:
+        if os.path.exists(target) and os.path.exists(protected) and os.path.samefile(target, protected):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _assert_not_protected(target: Path, protected_list: list[Path]) -> None:
+    if not protected_list:
+        return
+    for prot in protected_list:
+        if _is_protected_conflict(target, prot):
+            raise PermissionError(errno.EACCES, f"拒绝覆盖受保护的目标文件: {target}", os.fspath(target))
+
+
+def _unlink_if_owned(path: Path, expected_ident: Optional[tuple[int, int]]) -> None:
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return
+    if expected_ident is not None and st.st_ino and (st.st_dev, st.st_ino) != expected_ident:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _verify_owned_temp(handle: _OwnedTempHandle) -> None:
+    try:
+        st = os.stat(handle.path, follow_symlinks=False)
+    except OSError as exc:
+        raise OSError(errno.ENOENT, "导出临时文件缺失或无法访问", os.fspath(handle.path)) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.EEXIST, "导出临时文件在提交前已被替换为符号链接", os.fspath(handle.path))
+    if handle.ident is not None and st.st_ino and (st.st_dev, st.st_ino) != handle.ident:
+        raise OSError(errno.EEXIST, "导出临时文件在提交前已被外部替换", os.fspath(handle.path))
+
+
+def atomic_export_bytes(
+    path: Path | str,
+    data: bytes | bytearray | memoryview,
+    *,
+    protected_paths: Optional[Iterable[Path | str]] = None,
+    validator: Optional[Callable[[Path], None]] = None,
+    keep_bak: Optional[float] = None,
+    retries: int = GUI_RETRIES,
+    max_wait: float = GUI_MAX_WAIT,
+) -> Path:
+    """Atomically export ``data`` to ``path`` with ``(st_dev, st_ino)`` protected-path rejection and owned-temp cleanup.
+
+    Rejects overwriting any file in ``protected_paths`` (same file, hardlink, symlink, or NTFS junction), writes via an
+    exclusively created sibling temp file (flush + fsync + optional ``validator``), and on failure deletes only the
+    temp file owned by this call while preserving any existing ``path`` untouched.
+    """
+    target = Path(os.fspath(path))
+    prot_list = [Path(os.fspath(p)) for p in (protected_paths or ()) if p]
+    _assert_not_protected(target, prot_list)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        st = os.fstat(fd)
+        ident: Optional[tuple[int, int]] = (st.st_dev, st.st_ino) if st.st_ino else None
+    except OSError:
+        ident = None
+    handle = _OwnedTempHandle(path=Path(raw_tmp), target=target, ident=ident)
+
+    fd_wrapped = False
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd_wrapped = True
+            fh.write(data)
+            fh.flush()
+            _sync(fh.fileno())
+        _verify_owned_temp(handle)
+        if validator is not None:
+            validator(handle.path)
+            _verify_owned_temp(handle)
+        _assert_not_protected(target, prot_list)
+        if keep_bak is not None:
+            _keep_backup(target, keep_bak)
+        _replace(handle.path, target, retries, max_wait)
+        handle.committed = True
+        return target
+    finally:
+        if not fd_wrapped:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not handle.committed:
+            _unlink_if_owned(handle.path, handle.ident)
+
+
+def atomic_export_text(
+    path: Path | str,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    errors: str = "strict",
+    newline: Optional[str] = None,
+    protected_paths: Optional[Iterable[Path | str]] = None,
+    validator: Optional[Callable[[Path], None]] = None,
+    keep_bak: Optional[float] = None,
+    retries: int = GUI_RETRIES,
+    max_wait: float = GUI_MAX_WAIT,
+) -> Path:
+    """Atomically export ``text`` to ``path`` using :func:`atomic_export_bytes`."""
+    out_text = text
+    if newline is not None:
+        out_text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if newline != "\n":
+            out_text = out_text.replace("\n", newline)
+    payload = out_text.encode(encoding, errors=errors)
+    return atomic_export_bytes(
+        path,
+        payload,
+        protected_paths=protected_paths,
+        validator=validator,
+        keep_bak=keep_bak,
+        retries=retries,
+        max_wait=max_wait,
+    )
+
+
+def atomic_write_json(
+    path: Path | str,
+    data: object,
+    *,
+    encoding: str = "utf-8",
+    ensure_ascii: bool = False,
+    indent: Optional[int] = 2,
+    sort_keys: bool = False,
+    keep_bak: Optional[float] = None,
+    retries: int = GUI_RETRIES,
+    max_wait: float = GUI_MAX_WAIT,
+    protected_paths: Optional[Iterable[Path | str]] = None,
+) -> Path:
+    """Serialize ``data`` to JSON and atomically write it via :func:`atomic_export_text` (zero 0-byte remnants)."""
+    text = json.dumps(data, ensure_ascii=ensure_ascii, indent=indent, sort_keys=sort_keys)
+    return atomic_export_text(
+        path,
+        text,
+        encoding=encoding,
+        protected_paths=protected_paths,
+        keep_bak=keep_bak,
+        retries=retries,
+        max_wait=max_wait,
+    )
 
 
 class ReadResult(NamedTuple):
@@ -466,6 +674,7 @@ class WriteHealth:
 
 
 __all__ = ["SOURCES", "BAK_SUFFIX", "BAD_SUFFIX", "GUI_RETRIES", "GUI_MAX_WAIT", "BACKGROUND_RETRIES",
-           "BACKGROUND_MAX_WAIT", "READ_RETRIES", "READ_MAX_WAIT", "atomic_write_text", "fsync_replace", "read_json",
+           "BACKGROUND_MAX_WAIT", "READ_RETRIES", "READ_MAX_WAIT", "atomic_write_text", "atomic_export_bytes",
+           "atomic_export_text", "atomic_write_json", "fsync_replace", "read_json",
            "ReadResult", "set_aside", "quarantine_corrupt_sqlite", "WriteHealth", "bak_path", "tmp_path", "is_busy",
            "is_full", "describe"]

@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass, field
+import io
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+import secrets
+import shutil
 import sqlite3
 import stat
 import threading
 import time
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote as _url_quote, urlencode, urlsplit, urlunsplit
 import zipfile
 
 from .. import __version__
@@ -29,9 +35,19 @@ _STREAM_CHUNK_BYTES = 64 * 1024
 _FILE_ATTR_REPARSE_POINT = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 MUSIC_LIBRARY_DB_FILENAME = "music_library.db"
+EBOOK_LIBRARY_DB_FILENAME = "ebook_library.db"
+COMIC_STATE_DB_FILENAME = "comic_state.db"
+TASKS_SNAPSHOT_FILENAME = "tasks.json"
+TASKS_READONLY_DELTA_FILENAME = "tasks_readonly_delta.json"
 _CINEMA_STATE_VIRTUAL = "cinema_state.json"
 _MUSIC_LIBRARY_STATE_VIRTUAL = "music_library_state.json"
+_EBOOK_LIBRARY_STATE_VIRTUAL = "ebook_library_state.json"
+_COMIC_STATE_VIRTUAL = "comic_state.json"
+_CUSTOM_EBOOK_SOURCES_FILENAME = "custom_ebook_sources.json"
+_EBOOK_SOURCE_STATE_FILENAME = "ebook_source_state.json"
 _USER_PLAYLISTS_PREF_KEY = "user_playlists_v1"
+_SQLITE_BUSY_TIMEOUT_MS = 5000
+_SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-wal", "-shm", "-journal")
 
 _SENSITIVE_SETTING_KEYS: frozenset[str] = frozenset(
     {"proxy", "sites_proxy", "proxy_url", "cookies", "cookie_files", "tokens", "auth", "credentials"}
@@ -81,6 +97,20 @@ _SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
         "ak",
         "sk",
         "ukey",
+        "sid",
+        "session_id",
+        "jsessionid",
+        "phpsessid",
+        "csrf",
+        "xsrf",
+        "csrf_token",
+        "xsrf_token",
+        "oauth_token",
+        "skey",
+        "p_skey",
+        "bearer_token",
+        "auth_token",
+        "session_token",
     }
 )
 _LOCAL_AUDIO_PATH_KEYS: frozenset[str] = frozenset(
@@ -98,6 +128,7 @@ _FORBIDDEN_EXACT_NAMES: frozenset[str] = frozenset(
         "zlib_account.bin",
         "notices.json",
         "search_history.json",
+        "browser_bridge.json",
     }
 )
 _FORBIDDEN_PREFIXES: tuple[str, ...] = (
@@ -146,10 +177,123 @@ _ALLOWED_BUNDLE_FILES: frozenset[str] = frozenset(
         *_LIVE_JSON_FILES,
         _CINEMA_STATE_VIRTUAL,
         _MUSIC_LIBRARY_STATE_VIRTUAL,
+        _EBOOK_LIBRARY_STATE_VIRTUAL,
+        _COMIC_STATE_VIRTUAL,
+        TASKS_SNAPSHOT_FILENAME,
         "live_prefs.json",
         "live_custom_sources.json",
     )
 )
+
+_EBOOK_BOOK_COLS: tuple[str, ...] = (
+    "book_id",
+    "source_type",
+    "provider_id",
+    "source_name",
+    "remote_id",
+    "title",
+    "subtitle",
+    "authors_json",
+    "isbn",
+    "language",
+    "publisher",
+    "pub_year",
+    "category",
+    "description",
+    "format",
+    "file_path",
+    "file_size",
+    "content_sha256",
+    "cover_path",
+    "cover_url",
+    "source_url",
+    "total_chapters",
+    "total_pages",
+    "word_count",
+    "status",
+    "is_favorite",
+    "tags_json",
+    "added_at",
+    "last_opened_at",
+)
+
+_EBOOK_TABLES: dict[str, tuple[str, ...]] = {
+    "books": _EBOOK_BOOK_COLS,
+    "reading_progress": (
+        "book_id",
+        "chapter_index",
+        "page_index",
+        "total_pages",
+        "char_offset",
+        "scroll_ratio",
+        "progress_pct",
+        "layout_mode",
+        "zoom_factor",
+        "reading_seconds",
+        "updated_at",
+    ),
+    "bookmarks": (
+        "bookmark_id",
+        "book_id",
+        "chapter_index",
+        "page_index",
+        "char_offset",
+        "title",
+        "excerpt",
+        "created_at",
+    ),
+    "annotations": (
+        "annotation_id",
+        "book_id",
+        "chapter_index",
+        "chapter_title",
+        "page_index",
+        "start_offset",
+        "end_offset",
+        "quote_text",
+        "note_text",
+        "color_key",
+        "created_at",
+        "updated_at",
+    ),
+    "collections": (
+        "collection_id",
+        "name",
+        "icon",
+        "sort_order",
+        "created_at",
+    ),
+    "book_collection_map": (
+        "collection_id",
+        "book_id",
+        "added_at",
+    ),
+}
+
+_COMIC_TABLES: dict[str, tuple[str, ...]] = {
+    "shelf": ("source", "id", "title", "cover", "subtitle", "added"),
+    "progress": ("source", "id", "chapter", "chapter_title", "page", "pages", "mode", "rtl", "at"),
+}
+
+_BEARER_VALUE_RE = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9\-._~+/]{16,}=*)")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_KNOWN_SECRET_PREFIX_RE = re.compile(
+    r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{16,}|AIza[A-Za-z0-9_-]{24,})\b"
+)
+_MATRIX_SESSION_RE = re.compile(
+    r";(?:jsessionid|phpsessid|sid|session(?:_?id)?|token)=[^/;?#]*",
+    re.IGNORECASE,
+)
+_USER_PROFILE_PREFIX_RE = re.compile(
+    r"^(?:[A-Za-z]:)?[\\/]+(?:Users|home|Documents and Settings)[\\/]+[^\\/]+(?:[\\/]+|$)",
+    re.IGNORECASE,
+)
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]+")
+_EBOOK_SENSITIVE_SOURCE_KEYS: frozenset[str] = frozenset(
+    {"cookie", "cookies", "loginurl", "loginui", "logincheckjs", "authorization", "x-auth-token", "x-api-key"}
+)
+_TASK_UNFINISHED_STATUSES: frozenset[str] = frozenset({"queued", "running", "paused"})
 
 _CINEMA_TABLES: dict[str, tuple[str, ...]] = {
     "watch_history": (
@@ -242,11 +386,176 @@ def _check_safe_relative_name(raw_name: str, *, context: str = "备份条目") -
     return raw_name
 
 
+def _shannon_entropy(text: str) -> float:
+    if not text:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    length = float(len(text))
+    entropy = 0.0
+    for cnt in counts.values():
+        p = cnt / length
+        entropy -= p * math.log2(p)
+    return entropy
+
+
+def _is_bearer_token_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    if not low:
+        return False
+    if low in (
+        "token",
+        "tokens",
+        "authorization",
+        "x-auth-token",
+        "x-api-key",
+        "auth_header",
+        "bearer",
+        "bridge_token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "session_token",
+        "api_token",
+        "auth_token",
+        "bearer_token",
+        "secret_token",
+    ):
+        return True
+    return low.endswith("_token") or low.startswith("token_") or "bearer" in low
+
+
+def _is_high_entropy_token_string(val: str) -> bool:
+    s = str(val or "").strip()
+    if len(s) < 16 or any(ch.isspace() for ch in s) or "://" in s:
+        return False
+    return _shannon_entropy(s) >= 3.3
+
+
+def _find_high_entropy_bearer_issue(obj: Any, *, key_hint: str = "") -> str | None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            ks = str(k or "").strip()
+            issue = _find_high_entropy_bearer_issue(v, key_hint=ks)
+            if issue is not None:
+                return issue
+        return None
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            child_hint = key_hint if isinstance(item, str) else ""
+            issue = _find_high_entropy_bearer_issue(item, key_hint=child_hint)
+            if issue is not None:
+                return issue
+        return None
+    if isinstance(obj, str):
+        text = obj.strip()
+        if not text:
+            return None
+        for m in _BEARER_VALUE_RE.finditer(text):
+            tok = m.group(1)
+            if _shannon_entropy(tok) >= 3.0:
+                return f"检测到高熵 Bearer 凭据字段 ({key_hint or 'value'})"
+        if _JWT_RE.search(text):
+            return f"检测到 JWT 令牌凭据 ({key_hint or 'value'})"
+        if _KNOWN_SECRET_PREFIX_RE.search(text):
+            return f"检测到高熵密钥令牌 ({key_hint or 'value'})"
+        if _is_bearer_token_key(key_hint):
+            if text.lower().startswith("bearer "):
+                rem = text[7:].strip()
+                if len(rem) >= 12 and _shannon_entropy(rem) >= 3.0:
+                    return f"检测到高熵 Bearer 凭据字段 ({key_hint})"
+            if _is_high_entropy_token_string(text):
+                return f"检测到高熵令牌字段 ({key_hint})"
+    return None
+
+
+def _assert_no_high_entropy_bearer_tokens(obj: Any, *, context: str = "备份包") -> None:
+    issue = _find_high_entropy_bearer_issue(obj)
+    if issue is not None:
+        raise ValueError(f"{context}包含受禁止的高熵 Bearer/令牌凭据: {issue}")
+
+
+def _assert_raw_blob_clean(raw: bytes, *, context: str = "压缩包条目") -> None:
+    if not raw:
+        return
+    text = raw.decode("utf-8-sig", errors="ignore")
+    if not text.strip():
+        return
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        parsed = None
+    if parsed is not None:
+        _assert_no_high_entropy_bearer_tokens(parsed, context=context)
+        return
+    _assert_no_high_entropy_bearer_tokens(text, context=context)
+
+
+def validate_export_bundle(bundle: Any) -> None:
+    """Validate an exported bundle dict, explicitly rejecting forbidden files (incl. browser_bridge.json) and bearer tokens."""
+    if not isinstance(bundle, dict):
+        raise ValueError("导出配置包格式无效：必须是 JSON 对象")
+    files = bundle.get("files")
+    if not isinstance(files, dict):
+        raise ValueError("导出配置包缺少 files 字段")
+    for fname in files:
+        _check_safe_relative_name(fname, context="导出配置项")
+        if _is_forbidden_artifact_name(fname):
+            raise ValueError(f"导出配置包包含受禁止的敏感凭据文件: {fname}")
+    _assert_no_high_entropy_bearer_tokens(bundle, context="导出配置包")
+
+
+def _strip_user_profile_path(raw_path: str, *, root: Path | None = None) -> str:
+    """Strip local user profile / app-dir / Windows drive prefixes while preserving portable relative subpath."""
+    text = str(raw_path or "").strip()
+    if not text:
+        return ""
+    norm = text.replace("\\", "/")
+    candidates: list[str] = []
+    if root is not None:
+        candidates.append(os.path.abspath(os.fspath(root)))
+    for env_key in ("APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            candidates.append(val)
+    try:
+        home_str = os.fspath(Path.home())
+        if home_str:
+            candidates.append(home_str)
+    except Exception:
+        pass
+
+    norm_candidates: list[str] = []
+    seen_c: set[str] = set()
+    for c in candidates:
+        nc = c.replace("\\", "/").rstrip("/")
+        if nc and nc.lower() not in seen_c:
+            seen_c.add(nc.lower())
+            norm_candidates.append(nc)
+    norm_candidates.sort(key=len, reverse=True)
+
+    low_norm = norm.lower()
+    for pref in norm_candidates:
+        pl = pref.lower()
+        if low_norm == pl:
+            return ""
+        if low_norm.startswith(pl + "/"):
+            norm = norm[len(pref) + 1 :]
+            low_norm = norm.lower()
+            break
+
+    norm = _USER_PROFILE_PREFIX_RE.sub("", norm)
+    norm = _WINDOWS_DRIVE_PREFIX_RE.sub("", norm)
+    return norm.lstrip("/")
+
+
 def _strip_url_secrets(
     url: str,
     *,
     strip_all_query: bool = False,
     allowed_query_keys: frozenset[str] | None = None,
+    preserve_braces: bool = False,
 ) -> str:
     text = str(url or "").strip()
     if not text:
@@ -256,6 +565,8 @@ def _strip_url_secrets(
     except ValueError:
         return ""
     scheme = sp.scheme.lower()
+    if scheme == "file":
+        return ""
     if not scheme or not sp.netloc:
         return text if "://" not in text and "@" not in text else ""
     host = sp.hostname
@@ -267,6 +578,7 @@ def _strip_url_secrets(
         return ""
     host_literal = f"[{host}]" if ":" in host and not host.startswith("[") else host
     clean_netloc = f"{host_literal}:{port}" if port is not None else host_literal
+    clean_path = _MATRIX_SESSION_RE.sub("", sp.path)
 
     if strip_all_query or not sp.query:
         clean_query = ""
@@ -281,10 +593,137 @@ def _strip_url_secrets(
                     continue
             elif kl in _SENSITIVE_QUERY_KEYS or _is_sensitive_key_name(kl):
                 continue
+            elif _BEARER_VALUE_RE.search(v) or _JWT_RE.search(v) or _KNOWN_SECRET_PREFIX_RE.search(v):
+                continue
             kept.append((k, v))
-        clean_query = urlencode(kept, doseq=True)
+        clean_query = urlencode(kept, doseq=True, safe="{}" if preserve_braces else "")
 
-    return urlunsplit((scheme, clean_netloc, sp.path, clean_query, ""))
+    return urlunsplit((scheme, clean_netloc, clean_path, clean_query, ""))
+
+
+def _sanitize_header_mapping(raw_headers: dict) -> dict[str, Any]:
+    cleaned: dict[str, Any] = {}
+    for hk, hv in raw_headers.items():
+        ks = str(hk or "").strip()
+        kl = ks.lower()
+        if not ks or kl in _EBOOK_SENSITIVE_SOURCE_KEYS or _is_sensitive_key_name(kl):
+            continue
+        if isinstance(hv, str) and (
+            _BEARER_VALUE_RE.search(hv) or _JWT_RE.search(hv) or _KNOWN_SECRET_PREFIX_RE.search(hv)
+        ):
+            continue
+        cleaned[ks] = copy.deepcopy(hv)
+    return cleaned
+
+
+def _sanitize_ebook_url(raw_url: str) -> str:
+    text = str(raw_url or "").strip()
+    if not text:
+        return ""
+    base_part = text
+    opt_obj: dict[str, Any] | None = None
+    comma_idx = text.find(",{")
+    if comma_idx > 0:
+        cand_json = text[comma_idx + 1 :].strip()
+        try:
+            parsed_opt = json.loads(cand_json)
+            if isinstance(parsed_opt, dict):
+                base_part = text[:comma_idx].strip()
+                opt_obj = parsed_opt
+        except (ValueError, RecursionError):
+            opt_obj = None
+
+    cleaned_url = _strip_url_secrets(base_part, preserve_braces=True)
+    if opt_obj is None:
+        return cleaned_url
+
+    clean_opt: dict[str, Any] = {}
+    for ok, ov in opt_obj.items():
+        ks = str(ok or "").strip()
+        kl = ks.lower()
+        if not ks or kl in _EBOOK_SENSITIVE_SOURCE_KEYS or _is_sensitive_key_name(kl):
+            continue
+        if kl in ("header", "headers") and isinstance(ov, dict):
+            sub_h = _sanitize_header_mapping(ov)
+            if sub_h:
+                clean_opt[ks] = sub_h
+        elif isinstance(ov, str):
+            if _BEARER_VALUE_RE.search(ov) or _JWT_RE.search(ov) or _KNOWN_SECRET_PREFIX_RE.search(ov):
+                continue
+            clean_opt[ks] = _strip_url_secrets(ov, preserve_braces=True) if "://" in ov else ov
+        elif isinstance(ov, dict):
+            sub = _sanitize_header_mapping(ov)
+            if sub:
+                clean_opt[ks] = sub
+        else:
+            clean_opt[ks] = copy.deepcopy(ov)
+
+    if clean_opt and cleaned_url:
+        return f"{cleaned_url},{json.dumps(clean_opt, ensure_ascii=False)}"
+    return cleaned_url
+
+
+def _sanitize_custom_ebook_source(raw: dict, *, root: Path | None = None) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        ks = str(k or "").strip()
+        kl = ks.lower()
+        if not ks or kl in _EBOOK_SENSITIVE_SOURCE_KEYS or _is_sensitive_key_name(kl):
+            continue
+        if kl in ("header", "headers"):
+            if isinstance(v, dict):
+                cleaned_h = _sanitize_header_mapping(v)
+                if cleaned_h:
+                    out[ks] = cleaned_h
+            elif isinstance(v, str) and v.strip():
+                try:
+                    parsed_h = json.loads(v)
+                    if isinstance(parsed_h, dict):
+                        cleaned_h = _sanitize_header_mapping(parsed_h)
+                        if cleaned_h:
+                            out[ks] = json.dumps(cleaned_h, ensure_ascii=False)
+                except (ValueError, RecursionError):
+                    pass
+            continue
+        if isinstance(v, str):
+            sv = v.strip()
+            if _BEARER_VALUE_RE.search(sv) or _JWT_RE.search(sv) or _KNOWN_SECRET_PREFIX_RE.search(sv):
+                if "://" in sv:
+                    out[ks] = _sanitize_ebook_url(sv)
+                continue
+            if "url" in kl or sv.lower().startswith(("http://", "https://", "file://")):
+                out[ks] = _sanitize_ebook_url(sv)
+            elif (
+                kl in _LOCAL_AUDIO_PATH_KEYS
+                or _USER_PROFILE_PREFIX_RE.match(sv)
+                or _WINDOWS_DRIVE_PREFIX_RE.match(sv)
+            ):
+                out[ks] = _strip_user_profile_path(sv, root=root)
+            else:
+                out[ks] = v
+        elif isinstance(v, dict):
+            nested = _sanitize_custom_ebook_source(v, root=root)
+            if nested is not None:
+                out[ks] = nested
+        elif isinstance(v, list):
+            cleaned_list: list[Any] = []
+            for item in v:
+                if isinstance(item, dict):
+                    sub = _sanitize_custom_ebook_source(item, root=root)
+                    if sub is not None:
+                        cleaned_list.append(sub)
+                elif isinstance(item, str):
+                    if _BEARER_VALUE_RE.search(item) or _JWT_RE.search(item):
+                        continue
+                    cleaned_list.append(_sanitize_ebook_url(item) if "://" in item else item)
+                else:
+                    cleaned_list.append(copy.deepcopy(item))
+            out[ks] = cleaned_list
+        else:
+            out[ks] = copy.deepcopy(v)
+    return out if out else None
 
 
 def _sanitize_vhub_url(
@@ -700,6 +1139,238 @@ def _resolve_live_file(fname: str, base_dir: Path | None) -> Path:
     return _default_live_custom_sources_path()
 
 
+def _sqlite_readonly_uri(db_path: Path) -> str:
+    abs_path = Path(os.path.abspath(os.fspath(db_path)))
+    posix = abs_path.as_posix()
+    if not posix.startswith("/"):
+        posix = "/" + posix
+    encoded = _url_quote(posix, safe="/:")
+    return f"file:{encoded}?mode=ro"
+
+
+def _connect_sqlite_readonly(db_path: Path, *, busy_timeout_ms: int = _SQLITE_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
+    uri = _sqlite_readonly_uri(db_path)
+    timeout_s = max(1.0, float(busy_timeout_ms) / 1000.0)
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout_s)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        conn.execute("PRAGMA query_only=ON")
+    except sqlite3.Error:
+        conn.close()
+        raise
+    return conn
+
+
+def _remove_sqlite_sidecars(db_path: Path) -> None:
+    for suf in _SQLITE_SIDECAR_SUFFIXES:
+        side = Path(f"{db_path}{suf}")
+        if os.path.lexists(side):
+            os.unlink(side)
+
+
+def _seed_staged_db_from_existing(target_db: Path, staged_db: Path) -> None:
+    if _is_reparse_or_link(target_db) or _has_reparse_ancestor(target_db) or not target_db.is_file():
+        return
+    src_conn: sqlite3.Connection | None = None
+    dst_conn: sqlite3.Connection | None = None
+    try:
+        src_conn = _connect_sqlite_readonly(target_db)
+        dst_conn = sqlite3.connect(str(staged_db), timeout=5.0)
+        dst_conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+        src_conn.backup(dst_conn)
+    except sqlite3.Error:
+        if dst_conn is not None:
+            try:
+                dst_conn.close()
+            except sqlite3.Error:
+                pass
+            dst_conn = None
+        for p in (staged_db, *(Path(f"{staged_db}{s}") for s in _SQLITE_SIDECAR_SUFFIXES)):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+    finally:
+        if dst_conn is not None:
+            try:
+                dst_conn.close()
+            except sqlite3.Error:
+                pass
+        if src_conn is not None:
+            try:
+                src_conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _finalize_staged_sqlite_db(staged_db: Path) -> None:
+    """Checkpoint WAL, switch to standalone main DB, verify PRAGMA quick_check, and remove staged sidecars."""
+    if not staged_db.is_file():
+        raise OSError(f"临时数据库文件未生成: {staged_db.name}")
+    conn = sqlite3.connect(str(staged_db), timeout=5.0)
+    try:
+        conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        except sqlite3.Error:
+            pass
+        try:
+            conn.execute("PRAGMA journal_mode=DELETE").fetchall()
+        except sqlite3.Error:
+            pass
+        row = conn.execute("PRAGMA quick_check(1)").fetchone()
+        if not row or str(row[0]).strip().lower() != "ok":
+            raise ValueError(f"临时数据库完整性校验失败 ({staged_db.name}): {row[0] if row else 'empty'}")
+    finally:
+        conn.close()
+    for suf in _SQLITE_SIDECAR_SUFFIXES:
+        try:
+            Path(f"{staged_db}{suf}").unlink(missing_ok=True)
+        except OSError:
+            pass
+    if staged_db.stat().st_size < 100:
+        raise ValueError(f"临时数据库文件异常过小: {staged_db.name}")
+    with staged_db.open("rb") as fh:
+        head = fh.read(16)
+    if head != b"SQLite format 3\x00":
+        raise ValueError(f"临时数据库头校验失败: {staged_db.name}")
+
+
+def _stage_json_payload(stage_path: Path, payload: Any) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    json.loads(text)
+    stage_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(stage_path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        _durable._sync(fh.fileno())
+
+
+@dataclass
+class _StagedTarget:
+    kind: str  # "json" | "db"
+    dst: Path
+    stage_path: Path
+    section: str = ""
+    keep_bak: bool = True
+
+
+@dataclass
+class _RollbackRecord:
+    kind: str  # "json" | "db"
+    dst: Path
+    backups: dict[str, Path | None] = field(default_factory=dict)
+
+
+def _restore_file_from_backup(backup_path: Path, dst: Path) -> None:
+    try:
+        os.replace(backup_path, dst)
+        return
+    except OSError:
+        pass
+    data = backup_path.read_bytes()
+    with open(dst, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        _durable._sync(fh.fileno())
+
+
+def _commit_staged_targets(staged_items: list[_StagedTarget], rollback_dir: Path) -> None:
+    """Atomically commit staged JSON and SQLite DB files with full rollback (including WAL/SHM sidecars)."""
+    rollback_dir.mkdir(parents=True, exist_ok=True)
+    committed: list[_RollbackRecord] = []
+    try:
+        for idx, item in enumerate(staged_items):
+            dst = item.dst
+            _reject_reparse_path(dst, context="恢复目标文件")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            _reject_reparse_path(dst.parent, context="恢复目标目录")
+
+            if item.kind == "db":
+                rec = _RollbackRecord(kind="db", dst=dst)
+                for suf in ("", *_SQLITE_SIDECAR_SUFFIXES):
+                    cur_p = Path(f"{dst}{suf}")
+                    if os.path.lexists(cur_p):
+                        _reject_reparse_path(cur_p, context="数据库文件")
+                        snap_p = rollback_dir / f"db_{idx}_{dst.name}{suf}"
+                        shutil.copy2(cur_p, snap_p)
+                        rec.backups[suf] = snap_p
+                    else:
+                        rec.backups[suf] = None
+                committed.append(rec)
+
+                _remove_sqlite_sidecars(dst)
+                _durable._replace(item.stage_path, dst, _durable.GUI_RETRIES, _durable.GUI_MAX_WAIT)
+                _remove_sqlite_sidecars(dst)
+            else:
+                bak_p = _durable.bak_path(dst)
+                _reject_reparse_path(bak_p, context="备份写入文件")
+                rec = _RollbackRecord(kind="json", dst=dst)
+                if os.path.lexists(dst):
+                    snap_main = rollback_dir / f"json_{idx}_{dst.name}"
+                    shutil.copy2(dst, snap_main)
+                    rec.backups[""] = snap_main
+                else:
+                    rec.backups[""] = None
+                if os.path.lexists(bak_p):
+                    snap_bak = rollback_dir / f"json_{idx}_{bak_p.name}"
+                    shutil.copy2(bak_p, snap_bak)
+                    rec.backups[_durable.BAK_SUFFIX] = snap_bak
+                else:
+                    rec.backups[_durable.BAK_SUFFIX] = None
+                committed.append(rec)
+
+                if item.keep_bak and os.path.lexists(dst):
+                    _durable._keep_backup(dst, 0)
+                _durable._replace(item.stage_path, dst, _durable.GUI_RETRIES, _durable.GUI_MAX_WAIT)
+    except BaseException:
+        for rec in reversed(committed):
+            if rec.kind == "db":
+                for suf in ("", *_SQLITE_SIDECAR_SUFFIXES):
+                    cur_p = Path(f"{rec.dst}{suf}")
+                    try:
+                        if os.path.lexists(cur_p):
+                            os.unlink(cur_p)
+                    except OSError:
+                        pass
+                for suf in ("", *_SQLITE_SIDECAR_SUFFIXES):
+                    snap_p = rec.backups.get(suf)
+                    cur_p = Path(f"{rec.dst}{suf}")
+                    if snap_p is not None and snap_p.is_file():
+                        try:
+                            _restore_file_from_backup(snap_p, cur_p)
+                        except OSError:
+                            pass
+            else:
+                snap_main = rec.backups.get("")
+                if snap_main is not None and snap_main.is_file():
+                    try:
+                        _restore_file_from_backup(snap_main, rec.dst)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        if os.path.lexists(rec.dst):
+                            os.unlink(rec.dst)
+                    except OSError:
+                        pass
+                bak_p = _durable.bak_path(rec.dst)
+                snap_bak = rec.backups.get(_durable.BAK_SUFFIX)
+                if snap_bak is not None and snap_bak.is_file():
+                    try:
+                        _restore_file_from_backup(snap_bak, bak_p)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        if os.path.lexists(bak_p):
+                            os.unlink(bak_p)
+                    except OSError:
+                        pass
+        raise
+
+
 def _export_cinema_state(root: Path, *, include_sensitive: bool = False) -> dict | None:
     _reject_reparse_path(root, context="影院配置目录")
     db_path = root / CINEMA_DB_FILENAME
@@ -707,10 +1378,9 @@ def _export_cinema_state(root: Path, *, include_sensitive: bool = False) -> dict
         return None
     result: dict[str, list[dict]] = {}
     try:
-        conn = sqlite3.connect(str(db_path), timeout=5.0)
-        conn.row_factory = sqlite3.Row
+        conn = _connect_sqlite_readonly(db_path)
         try:
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("BEGIN")
             for table, cols in _CINEMA_TABLES.items():
                 try:
                     rows = conn.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall()
@@ -726,6 +1396,11 @@ def _export_cinema_state(root: Path, *, include_sensitive: bool = False) -> dict
                     items.append(rec)
                 result[table] = items
         finally:
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+            except sqlite3.Error:
+                pass
             conn.close()
     except sqlite3.Error:
         return None
@@ -734,12 +1409,17 @@ def _export_cinema_state(root: Path, *, include_sensitive: bool = False) -> dict
     return result
 
 
-def _import_cinema_state(root: Path, data: dict) -> int:
+def _stage_cinema_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _StagedTarget | None]:
     if not isinstance(data, dict):
-        return 0
+        return 0, None
     _reject_reparse_path(root, context="影院配置目录")
-    _reject_reparse_path(root / CINEMA_DB_FILENAME, context="影院状态数据库")
-    store = CinemaStore(base_dir=root)
+    target_db = _reject_reparse_path(root / CINEMA_DB_FILENAME, context="影院状态数据库")
+    db_stage_dir = stage_dir / "cinema"
+    db_stage_dir.mkdir(parents=True, exist_ok=True)
+    staged_db = db_stage_dir / CINEMA_DB_FILENAME
+    _seed_staged_db_from_existing(target_db, staged_db)
+
+    store = CinemaStore(base_dir=db_stage_dir)
     try:
 
         def _op(conn: sqlite3.Connection) -> int:
@@ -765,11 +1445,27 @@ def _import_cinema_state(root: Path, data: dict) -> int:
             return count
 
         run_locked = getattr(store, "_run_locked", None)
-        if callable(run_locked):
-            return int(run_locked(_op))
-        return _op(store._connect())
+        count = int(run_locked(_op)) if callable(run_locked) else _op(store._connect())
     finally:
         store.close()
+
+    _finalize_staged_sqlite_db(staged_db)
+    return count, _StagedTarget(kind="db", dst=target_db, stage_path=staged_db, section=_CINEMA_STATE_VIRTUAL)
+
+
+def _import_cinema_state(root: Path, data: dict) -> int:
+    if not isinstance(data, dict):
+        return 0
+    _reject_reparse_path(root, context="影院配置目录")
+    root.mkdir(parents=True, exist_ok=True)
+    stage_dir = root / f".restore-stage.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+    try:
+        count, staged = _stage_cinema_state(root, stage_dir, data)
+        if staged is not None:
+            _commit_staged_targets([staged], stage_dir / "_rollback")
+        return count
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _sanitize_playlist_dict(raw: dict) -> dict | None:
@@ -801,10 +1497,9 @@ def _export_music_library_state(root: Path, *, include_sensitive: bool = False) 
 
     if not _is_reparse_or_link(db_path) and not _has_reparse_ancestor(db_path) and db_path.is_file():
         try:
-            conn = sqlite3.connect(str(db_path), timeout=5.0)
-            conn.row_factory = sqlite3.Row
+            conn = _connect_sqlite_readonly(db_path)
             try:
-                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("BEGIN")
                 try:
                     fav_rows = conn.execute(
                         "SELECT track_id, payload_json, favorited_at FROM music_favorites ORDER BY favorited_at DESC"
@@ -883,6 +1578,11 @@ def _export_music_library_state(root: Path, *, include_sensitive: bool = False) 
                             if sp is not None:
                                 playlists.append(sp)
             finally:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except sqlite3.Error:
+                    pass
                 conn.close()
         except sqlite3.Error:
             pass
@@ -914,9 +1614,15 @@ def _export_music_library_state(root: Path, *, include_sensitive: bool = False) 
     }
 
 
-def _import_music_library_state(root: Path, data: dict, *, has_separate_playlist_file: bool = False) -> int:
+def _stage_music_library_state(
+    root: Path,
+    stage_dir: Path,
+    data: dict,
+    *,
+    has_separate_playlist_file: bool = False,
+) -> tuple[int, list[_StagedTarget]]:
     if not isinstance(data, dict):
-        return 0
+        return 0, []
     from .music_favorites import SCHEMA as _PF_SCHEMA
     from .music_library_store import MusicLibraryStore
 
@@ -944,8 +1650,13 @@ def _import_music_library_state(root: Path, data: dict, *, has_separate_playlist
             restored_playlists += 1
 
     _reject_reparse_path(root, context="音乐配置目录")
-    _reject_reparse_path(root / MUSIC_LIBRARY_DB_FILENAME, context="音乐状态数据库")
-    store = MusicLibraryStore(root / MUSIC_LIBRARY_DB_FILENAME)
+    target_db = _reject_reparse_path(root / MUSIC_LIBRARY_DB_FILENAME, context="音乐状态数据库")
+    db_stage_dir = stage_dir / "music"
+    db_stage_dir.mkdir(parents=True, exist_ok=True)
+    staged_db = db_stage_dir / MUSIC_LIBRARY_DB_FILENAME
+    _seed_staged_db_from_existing(target_db, staged_db)
+
+    store = MusicLibraryStore(staged_db)
     try:
 
         def _op(conn: sqlite3.Connection) -> tuple[int, int]:
@@ -1010,8 +1721,13 @@ def _import_music_library_state(root: Path, data: dict, *, has_separate_playlist
     finally:
         store.close()
 
+    _finalize_staged_sqlite_db(staged_db)
+    staged_items: list[_StagedTarget] = [
+        _StagedTarget(kind="db", dst=target_db, stage_path=staged_db, section=_MUSIC_LIBRARY_STATE_VIRTUAL)
+    ]
+
     if pf_compatible and not has_separate_playlist_file:
-        pf_path = root / "music_playlist_favorites.json"
+        pf_path = _reject_reparse_path(root / "music_playlist_favorites.json", context="歌单收藏文件")
         existing = _read_json(pf_path)
         merged_list: list[dict[str, Any]] = []
         seen_pf: set[str] = set()
@@ -1027,10 +1743,854 @@ def _import_music_library_state(root: Path, data: dict, *, has_separate_playlist
             if k not in seen_pf:
                 seen_pf.add(k)
                 merged_list.append(r)
-        _write_json(pf_path, {"schema": _PF_SCHEMA, "favorites": merged_list})
+        staged_pf = stage_dir / "music_playlist_favorites.staged.json"
+        _stage_json_payload(staged_pf, {"schema": _PF_SCHEMA, "favorites": merged_list})
+        staged_items.append(_StagedTarget(kind="json", dst=pf_path, stage_path=staged_pf, section=_MUSIC_LIBRARY_STATE_VIRTUAL))
 
     total = restored_favs + restored_playlists
-    return total if total > 0 else restored_prefs
+    return (total if total > 0 else restored_prefs), staged_items
+
+
+def _import_music_library_state(root: Path, data: dict, *, has_separate_playlist_file: bool = False) -> int:
+    if not isinstance(data, dict):
+        return 0
+    _reject_reparse_path(root, context="音乐配置目录")
+    root.mkdir(parents=True, exist_ok=True)
+    stage_dir = root / f".restore-stage.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+    try:
+        count, staged = _stage_music_library_state(
+            root,
+            stage_dir,
+            data,
+            has_separate_playlist_file=has_separate_playlist_file,
+        )
+        if staged:
+            _commit_staged_targets(staged, stage_dir / "_rollback")
+        return count
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _export_ebook_library_state(root: Path, *, include_sensitive: bool = False) -> dict | None:
+    """Snapshot reading progress, bookmarks, annotations, books metadata, prefs & custom ebook sources."""
+    _reject_reparse_path(root, context="电子书配置目录")
+    db_path = root / EBOOK_LIBRARY_DB_FILENAME
+
+    tables_data: dict[str, list[dict[str, Any]]] = {tbl: [] for tbl in _EBOOK_TABLES}
+    reader_prefs: dict[str, str] = {}
+
+    if not _is_reparse_or_link(db_path) and not _has_reparse_ancestor(db_path) and db_path.is_file():
+        try:
+            conn = _connect_sqlite_readonly(db_path)
+            try:
+                conn.execute("BEGIN")
+                for table, cols in _EBOOK_TABLES.items():
+                    try:
+                        avail_cols = {
+                            str(r["name"])
+                            for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+                        }
+                    except sqlite3.Error:
+                        avail_cols = set()
+                    sel_cols = [c for c in cols if c in avail_cols]
+                    if not sel_cols:
+                        continue
+                    try:
+                        rows = conn.execute(f"SELECT {', '.join(sel_cols)} FROM {table}").fetchall()
+                    except sqlite3.Error:
+                        rows = []
+                    items: list[dict[str, Any]] = []
+                    for row in rows:
+                        rec: dict[str, Any] = {c: row[c] for c in sel_cols}
+                        if table == "books":
+                            for pk in ("file_path", "cover_path"):
+                                if isinstance(rec.get(pk), str) and rec[pk]:
+                                    rec[pk] = _strip_user_profile_path(rec[pk], root=root)
+                            if not include_sensitive:
+                                for uk in ("cover_url", "source_url"):
+                                    if isinstance(rec.get(uk), str) and rec[uk]:
+                                        rec[uk] = _strip_url_secrets(rec[uk])
+                        items.append(rec)
+                    tables_data[table] = items
+
+                try:
+                    pref_rows = conn.execute("SELECT key, value FROM reader_prefs").fetchall()
+                except sqlite3.Error:
+                    pref_rows = []
+                for pr in pref_rows:
+                    pk = str(pr["key"] or "").strip()
+                    pv = str(pr["value"] or "")
+                    if not pk or _is_sensitive_key_name(pk):
+                        continue
+                    if not include_sensitive:
+                        if _BEARER_VALUE_RE.search(pv) or _JWT_RE.search(pv) or _KNOWN_SECRET_PREFIX_RE.search(pv):
+                            continue
+                        if pv.strip().lower().startswith(("http://", "https://")):
+                            pv = _strip_url_secrets(pv)
+                        elif _USER_PROFILE_PREFIX_RE.match(pv) or _WINDOWS_DRIVE_PREFIX_RE.match(pv):
+                            pv = _strip_user_profile_path(pv, root=root)
+                    reader_prefs[pk] = pv
+            finally:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except sqlite3.Error:
+                    pass
+                conn.close()
+        except sqlite3.Error:
+            pass
+
+    custom_sources: list[dict[str, Any]] = []
+    raw_custom = _read_json(root / _CUSTOM_EBOOK_SOURCES_FILENAME)
+    raw_list: list[Any] = []
+    if isinstance(raw_custom, list):
+        raw_list = raw_custom
+    elif isinstance(raw_custom, dict):
+        if isinstance(raw_custom.get("sources"), list):
+            raw_list = raw_custom["sources"]
+        elif raw_custom:
+            raw_list = [raw_custom]
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        cleaned_src = (
+            copy.deepcopy(entry) if include_sensitive else _sanitize_custom_ebook_source(entry, root=root)
+        )
+        if cleaned_src:
+            custom_sources.append(cleaned_src)
+
+    source_enabled: dict[str, bool] = {}
+    raw_state = _read_json(root / _EBOOK_SOURCE_STATE_FILENAME)
+    if isinstance(raw_state, dict) and isinstance(raw_state.get("enabled"), dict):
+        for sk, sv in raw_state["enabled"].items():
+            ks = str(sk or "").strip()
+            if ks and not _is_sensitive_key_name(ks) and isinstance(sv, bool):
+                source_enabled[ks] = sv
+
+    has_any = (
+        any(tables_data.values())
+        or bool(reader_prefs)
+        or bool(custom_sources)
+        or bool(source_enabled)
+    )
+    if not has_any:
+        return None
+    return {
+        "schema": 1,
+        **tables_data,
+        "reader_prefs": reader_prefs,
+        "custom_sources": custom_sources,
+        "source_enabled": source_enabled,
+    }
+
+
+def _count_ebook_library_state_items(data: dict) -> int:
+    books_n = sum(1 for r in (data.get("books") or ()) if isinstance(r, dict) and str(r.get("book_id") or "").strip()) if isinstance(data.get("books"), list) else 0
+    prog_n = sum(1 for r in (data.get("reading_progress") or ()) if isinstance(r, dict) and str(r.get("book_id") or "").strip()) if isinstance(data.get("reading_progress"), list) else 0
+    bm_n = sum(1 for r in (data.get("bookmarks") or ()) if isinstance(r, dict) and str(r.get("bookmark_id") or "").strip() and str(r.get("book_id") or "").strip()) if isinstance(data.get("bookmarks"), list) else 0
+    ann_n = sum(1 for r in (data.get("annotations") or ()) if isinstance(r, dict) and str(r.get("annotation_id") or "").strip() and str(r.get("book_id") or "").strip()) if isinstance(data.get("annotations"), list) else 0
+    col_n = sum(1 for r in (data.get("collections") or ()) if isinstance(r, dict) and str(r.get("collection_id") or "").strip() and str(r.get("name") or "").strip()) if isinstance(data.get("collections"), list) else 0
+    src_n = sum(1 for r in (data.get("custom_sources") or ()) if isinstance(r, dict) and _sanitize_custom_ebook_source(r) is not None) if isinstance(data.get("custom_sources"), list) else 0
+    primary = books_n + prog_n + bm_n + ann_n + col_n + src_n
+    if primary > 0:
+        return primary
+    prefs = data.get("reader_prefs")
+    enabled = data.get("source_enabled")
+    return (len(prefs) if isinstance(prefs, dict) else 0) + (len(enabled) if isinstance(enabled, dict) else 0)
+
+
+def _stage_ebook_library_state(
+    root: Path,
+    stage_dir: Path,
+    data: dict,
+) -> tuple[int, list[_StagedTarget]]:
+    if not isinstance(data, dict):
+        return 0, []
+    from .ebook_store import EbookStore
+
+    _reject_reparse_path(root, context="电子书配置目录")
+    target_db = _reject_reparse_path(root / EBOOK_LIBRARY_DB_FILENAME, context="电子书状态数据库")
+    db_stage_dir = stage_dir / "ebook"
+    db_stage_dir.mkdir(parents=True, exist_ok=True)
+    staged_db = db_stage_dir / EBOOK_LIBRARY_DB_FILENAME
+
+    has_db_content = any(
+        isinstance(data.get(tbl), list) and bool(data.get(tbl)) for tbl in _EBOOK_TABLES
+    ) or (isinstance(data.get("reader_prefs"), dict) and bool(data.get("reader_prefs")))
+
+    staged_items: list[_StagedTarget] = []
+    now = time.time()
+
+    db_counts = 0
+    prefs_count = 0
+    if has_db_content:
+        _seed_staged_db_from_existing(target_db, staged_db)
+        store = EbookStore(base_dir=db_stage_dir)
+        try:
+
+            def _op(conn: sqlite3.Connection) -> tuple[int, int]:
+                op_primary = 0
+                op_prefs = 0
+                col_id_remap: dict[str, str] = {}
+
+                def _ensure_book_exists(book_id: str) -> None:
+                    row = conn.execute("SELECT 1 FROM books WHERE book_id = ?", (book_id,)).fetchone()
+                    if row is None:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO books (book_id, title, added_at) VALUES (?, ?, ?)",
+                            (book_id, book_id, now),
+                        )
+
+                with conn:
+                    # 1. books
+                    book_rows = data.get("books")
+                    if isinstance(book_rows, list):
+                        cols = _EBOOK_TABLES["books"]
+                        placeholders = ", ".join("?" for _ in cols)
+                        sql = f"INSERT OR REPLACE INTO books ({', '.join(cols)}) VALUES ({placeholders})"
+                        defaults: dict[str, Any] = {
+                            "source_type": "online",
+                            "provider_id": "",
+                            "source_name": "",
+                            "remote_id": "",
+                            "title": "未命名书籍",
+                            "subtitle": "",
+                            "authors_json": "[]",
+                            "isbn": "",
+                            "language": "",
+                            "publisher": "",
+                            "pub_year": "",
+                            "category": "",
+                            "description": "",
+                            "format": "",
+                            "file_path": "",
+                            "file_size": 0,
+                            "content_sha256": "",
+                            "cover_path": "",
+                            "cover_url": "",
+                            "source_url": "",
+                            "total_chapters": 0,
+                            "total_pages": 0,
+                            "word_count": 0,
+                            "status": "ready",
+                            "is_favorite": 0,
+                            "tags_json": "[]",
+                            "added_at": now,
+                            "last_opened_at": 0.0,
+                        }
+                        for row in book_rows:
+                            if not isinstance(row, dict):
+                                continue
+                            bid = str(row.get("book_id") or "").strip()
+                            if not bid:
+                                continue
+                            rec = dict(defaults)
+                            for c in cols:
+                                if c in row and row[c] is not None:
+                                    rec[c] = row[c]
+                            rec["book_id"] = bid
+                            for pk in ("file_path", "cover_path"):
+                                if isinstance(rec.get(pk), str) and rec[pk]:
+                                    rec[pk] = _strip_user_profile_path(rec[pk], root=root)
+                            for uk in ("cover_url", "source_url"):
+                                if isinstance(rec.get(uk), str) and rec[uk]:
+                                    rec[uk] = _strip_url_secrets(rec[uk])
+                            cur = conn.execute(sql, [rec[c] for c in cols])
+                            cur.close()
+                            op_primary += 1
+
+                    # 2. reading_progress
+                    prog_rows = data.get("reading_progress")
+                    if isinstance(prog_rows, list):
+                        cols = _EBOOK_TABLES["reading_progress"]
+                        placeholders = ", ".join("?" for _ in cols)
+                        sql = f"INSERT OR REPLACE INTO reading_progress ({', '.join(cols)}) VALUES ({placeholders})"
+                        p_defaults: dict[str, Any] = {
+                            "chapter_index": 0,
+                            "page_index": 0,
+                            "total_pages": 0,
+                            "char_offset": 0,
+                            "scroll_ratio": 0.0,
+                            "progress_pct": 0.0,
+                            "layout_mode": "dual",
+                            "zoom_factor": 1.0,
+                            "reading_seconds": 0,
+                            "updated_at": now,
+                        }
+                        for row in prog_rows:
+                            if not isinstance(row, dict):
+                                continue
+                            bid = str(row.get("book_id") or "").strip()
+                            if not bid:
+                                continue
+                            _ensure_book_exists(bid)
+                            rec = dict(p_defaults)
+                            for c in cols:
+                                if c in row and row[c] is not None:
+                                    rec[c] = row[c]
+                            rec["book_id"] = bid
+                            cur = conn.execute(sql, [rec[c] for c in cols])
+                            cur.close()
+                            op_primary += 1
+
+                    # 3. bookmarks
+                    bm_rows = data.get("bookmarks")
+                    if isinstance(bm_rows, list):
+                        cols = _EBOOK_TABLES["bookmarks"]
+                        placeholders = ", ".join("?" for _ in cols)
+                        sql = f"INSERT OR REPLACE INTO bookmarks ({', '.join(cols)}) VALUES ({placeholders})"
+                        bm_defaults: dict[str, Any] = {
+                            "chapter_index": 0,
+                            "page_index": 0,
+                            "char_offset": 0,
+                            "title": "",
+                            "excerpt": "",
+                            "created_at": now,
+                        }
+                        for row in bm_rows:
+                            if not isinstance(row, dict):
+                                continue
+                            bmid = str(row.get("bookmark_id") or "").strip()
+                            bid = str(row.get("book_id") or "").strip()
+                            if not bmid or not bid:
+                                continue
+                            _ensure_book_exists(bid)
+                            rec = dict(bm_defaults)
+                            for c in cols:
+                                if c in row and row[c] is not None:
+                                    rec[c] = row[c]
+                            rec["bookmark_id"] = bmid
+                            rec["book_id"] = bid
+                            cur = conn.execute(sql, [rec[c] for c in cols])
+                            cur.close()
+                            op_primary += 1
+
+                    # 4. annotations
+                    ann_rows = data.get("annotations")
+                    if isinstance(ann_rows, list):
+                        cols = _EBOOK_TABLES["annotations"]
+                        placeholders = ", ".join("?" for _ in cols)
+                        sql = f"INSERT OR REPLACE INTO annotations ({', '.join(cols)}) VALUES ({placeholders})"
+                        ann_defaults: dict[str, Any] = {
+                            "chapter_index": 0,
+                            "chapter_title": "",
+                            "page_index": 0,
+                            "start_offset": 0,
+                            "end_offset": 0,
+                            "quote_text": "",
+                            "note_text": "",
+                            "color_key": "sand",
+                            "created_at": now,
+                            "updated_at": now,
+                        }
+                        for row in ann_rows:
+                            if not isinstance(row, dict):
+                                continue
+                            aid = str(row.get("annotation_id") or "").strip()
+                            bid = str(row.get("book_id") or "").strip()
+                            if not aid or not bid:
+                                continue
+                            _ensure_book_exists(bid)
+                            rec = dict(ann_defaults)
+                            for c in cols:
+                                if c in row and row[c] is not None:
+                                    rec[c] = row[c]
+                            rec["annotation_id"] = aid
+                            rec["book_id"] = bid
+                            cur = conn.execute(sql, [rec[c] for c in cols])
+                            cur.close()
+                            op_primary += 1
+
+                    # 5. collections (respecting UNIQUE(name))
+                    col_rows = data.get("collections")
+                    if isinstance(col_rows, list):
+                        for row in col_rows:
+                            if not isinstance(row, dict):
+                                continue
+                            cid = str(row.get("collection_id") or "").strip()
+                            cname = str(row.get("name") or "").strip()
+                            if not cid or not cname:
+                                continue
+                            existing_by_name = conn.execute(
+                                "SELECT collection_id FROM collections WHERE name = ?", (cname,)
+                            ).fetchone()
+                            if existing_by_name is not None and str(existing_by_name["collection_id"]) != cid:
+                                col_id_remap[cid] = str(existing_by_name["collection_id"])
+                            else:
+                                cur = conn.execute(
+                                    "INSERT OR REPLACE INTO collections (collection_id, name, icon, sort_order, created_at) "
+                                    "VALUES (?, ?, ?, ?, ?)",
+                                    (
+                                        cid,
+                                        cname,
+                                        str(row.get("icon") or "folder"),
+                                        int(row.get("sort_order") or 0),
+                                        float(row.get("created_at") or now),
+                                    ),
+                                )
+                                cur.close()
+                            op_primary += 1
+
+                    # 6. book_collection_map
+                    map_rows = data.get("book_collection_map")
+                    if isinstance(map_rows, list):
+                        for row in map_rows:
+                            if not isinstance(row, dict):
+                                continue
+                            raw_cid = str(row.get("collection_id") or "").strip()
+                            cid = col_id_remap.get(raw_cid, raw_cid)
+                            bid = str(row.get("book_id") or "").strip()
+                            if not cid or not bid:
+                                continue
+                            has_c = conn.execute("SELECT 1 FROM collections WHERE collection_id = ?", (cid,)).fetchone()
+                            has_b = conn.execute("SELECT 1 FROM books WHERE book_id = ?", (bid,)).fetchone()
+                            if has_c is not None and has_b is not None:
+                                cur = conn.execute(
+                                    "INSERT OR REPLACE INTO book_collection_map (collection_id, book_id, added_at) "
+                                    "VALUES (?, ?, ?)",
+                                    (cid, bid, float(row.get("added_at") or now)),
+                                )
+                                cur.close()
+
+                    # 7. reader_prefs
+                    prefs_map = data.get("reader_prefs")
+                    if isinstance(prefs_map, dict):
+                        for pk, pv in prefs_map.items():
+                            ks = str(pk or "").strip()
+                            if not ks or _is_sensitive_key_name(ks):
+                                continue
+                            cur = conn.execute(
+                                "INSERT OR REPLACE INTO reader_prefs (key, value) VALUES (?, ?)",
+                                (ks, str(pv)),
+                            )
+                            cur.close()
+                            op_prefs += 1
+
+                return op_primary, op_prefs
+
+            run_locked = getattr(store, "_run_locked", None)
+            if callable(run_locked):
+                db_counts, prefs_count = run_locked(_op)
+            else:
+                db_counts, prefs_count = _op(store._connect())
+        finally:
+            store.close()
+
+        _finalize_staged_sqlite_db(staged_db)
+        staged_items.append(
+            _StagedTarget(kind="db", dst=target_db, stage_path=staged_db, section=_EBOOK_LIBRARY_STATE_VIRTUAL)
+        )
+
+    # Restore custom ebook sources to custom_ebook_sources.json
+    src_count = 0
+    raw_custom = data.get("custom_sources")
+    if isinstance(raw_custom, list) and raw_custom:
+        cleaned_sources: list[dict[str, Any]] = []
+        for entry in raw_custom:
+            if not isinstance(entry, dict):
+                continue
+            cs = _sanitize_custom_ebook_source(entry, root=root)
+            if cs is not None:
+                cleaned_sources.append(cs)
+        if cleaned_sources:
+            custom_dst = _reject_reparse_path(root / _CUSTOM_EBOOK_SOURCES_FILENAME, context="自定义电子书源")
+            custom_stage = stage_dir / "custom_ebook_sources.staged.json"
+            _stage_json_payload(custom_stage, cleaned_sources)
+            staged_items.append(
+                _StagedTarget(kind="json", dst=custom_dst, stage_path=custom_stage, section=_EBOOK_LIBRARY_STATE_VIRTUAL)
+            )
+            src_count = len(cleaned_sources)
+
+    # Restore source enabled overrides to ebook_source_state.json
+    enabled_count = 0
+    raw_enabled = data.get("source_enabled")
+    if isinstance(raw_enabled, dict) and raw_enabled:
+        clean_en = {
+            str(k).strip(): bool(v)
+            for k, v in raw_enabled.items()
+            if str(k or "").strip() and not _is_sensitive_key_name(str(k))
+        }
+        if clean_en:
+            state_dst = _reject_reparse_path(root / _EBOOK_SOURCE_STATE_FILENAME, context="电子书源状态文件")
+            existing_state = _read_json(state_dst)
+            merged_state: dict[str, Any] = (
+                copy.deepcopy(existing_state) if isinstance(existing_state, dict) else {"schema": "cozone.ebook-source-state.v1"}
+            )
+            merged_state.setdefault("schema", "cozone.ebook-source-state.v1")
+            cur_en = merged_state.get("enabled") if isinstance(merged_state.get("enabled"), dict) else {}
+            cur_en.update(clean_en)
+            merged_state["enabled"] = cur_en
+            merged_state.setdefault("health", {})
+            state_stage = stage_dir / "ebook_source_state.staged.json"
+            _stage_json_payload(state_stage, merged_state)
+            staged_items.append(
+                _StagedTarget(kind="json", dst=state_dst, stage_path=state_stage, section=_EBOOK_LIBRARY_STATE_VIRTUAL)
+            )
+            enabled_count = len(clean_en)
+
+    primary_total = db_counts + src_count
+    total = primary_total if primary_total > 0 else (prefs_count + enabled_count)
+    return total, staged_items
+
+
+def _import_ebook_library_state(root: Path, data: dict) -> int:
+    if not isinstance(data, dict):
+        return 0
+    _reject_reparse_path(root, context="电子书配置目录")
+    root.mkdir(parents=True, exist_ok=True)
+    stage_dir = root / f".restore-stage.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+    try:
+        count, staged = _stage_ebook_library_state(root, stage_dir, data)
+        if staged:
+            _commit_staged_targets(staged, stage_dir / "_rollback")
+        return count
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _export_comic_state(root: Path, *, include_sensitive: bool = False) -> dict | None:
+    """Snapshot comic shelf, reading progress & non-sensitive prefs from comic_state.db (read-only URI)."""
+    _reject_reparse_path(root, context="漫画配置目录")
+    db_path = root / COMIC_STATE_DB_FILENAME
+    if _is_reparse_or_link(db_path) or _has_reparse_ancestor(db_path) or not db_path.is_file():
+        return None
+    tables_data: dict[str, list[dict[str, Any]]] = {tbl: [] for tbl in _COMIC_TABLES}
+    prefs: dict[str, str] = {}
+    try:
+        conn = _connect_sqlite_readonly(db_path)
+        try:
+            conn.execute("BEGIN")
+            for table, cols in _COMIC_TABLES.items():
+                try:
+                    rows = conn.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall()
+                except sqlite3.Error:
+                    rows = []
+                items: list[dict[str, Any]] = []
+                for row in rows:
+                    rec: dict[str, Any] = {c: row[c] for c in cols}
+                    if not include_sensitive:
+                        if table == "shelf" and isinstance(rec.get("cover"), str) and rec["cover"]:
+                            cov = rec["cover"].strip()
+                            if cov.lower().startswith(("http://", "https://", "file://")):
+                                rec["cover"] = _strip_url_secrets(cov)
+                            elif _USER_PROFILE_PREFIX_RE.match(cov) or _WINDOWS_DRIVE_PREFIX_RE.match(cov):
+                                rec["cover"] = _strip_user_profile_path(cov, root=root)
+                        elif table == "progress" and isinstance(rec.get("chapter"), str) and "://" in rec["chapter"]:
+                            rec["chapter"] = _strip_url_secrets(rec["chapter"])
+                    items.append(rec)
+                tables_data[table] = items
+
+            try:
+                pref_rows = conn.execute("SELECT key, value FROM prefs").fetchall()
+            except sqlite3.Error:
+                pref_rows = []
+            for pr in pref_rows:
+                pk = str(pr["key"] or "").strip()
+                pv = str(pr["value"] or "")
+                if not pk or _is_sensitive_key_name(pk):
+                    continue
+                if not include_sensitive:
+                    if _BEARER_VALUE_RE.search(pv) or _JWT_RE.search(pv) or _KNOWN_SECRET_PREFIX_RE.search(pv):
+                        continue
+                    if pv.strip().lower().startswith(("http://", "https://")):
+                        pv = _strip_url_secrets(pv)
+                    elif _USER_PROFILE_PREFIX_RE.match(pv) or _WINDOWS_DRIVE_PREFIX_RE.match(pv):
+                        pv = _strip_user_profile_path(pv, root=root)
+                prefs[pk] = pv
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+            except sqlite3.Error:
+                pass
+            conn.close()
+    except sqlite3.Error:
+        return None
+    if not any(tables_data.values()) and not prefs:
+        return None
+    return {
+        "schema": 1,
+        **tables_data,
+        "prefs": prefs,
+    }
+
+
+def _count_comic_state_items(data: dict) -> int:
+    shelf_n = sum(
+        1
+        for r in (data.get("shelf") or ())
+        if isinstance(r, dict) and str(r.get("source") or "").strip() and str(r.get("id") or "").strip()
+    ) if isinstance(data.get("shelf"), list) else 0
+    prog_n = sum(
+        1
+        for r in (data.get("progress") or ())
+        if isinstance(r, dict) and str(r.get("source") or "").strip() and str(r.get("id") or "").strip()
+    ) if isinstance(data.get("progress"), list) else 0
+    if shelf_n + prog_n > 0:
+        return shelf_n + prog_n
+    prefs = data.get("prefs")
+    return len(prefs) if isinstance(prefs, dict) else 0
+
+
+def _stage_comic_state(root: Path, stage_dir: Path, data: dict) -> tuple[int, _StagedTarget | None]:
+    if not isinstance(data, dict):
+        return 0, None
+    from .comic_store import ComicStore
+
+    _reject_reparse_path(root, context="漫画配置目录")
+    target_db = _reject_reparse_path(root / COMIC_STATE_DB_FILENAME, context="漫画状态数据库")
+    db_stage_dir = stage_dir / "comic"
+    db_stage_dir.mkdir(parents=True, exist_ok=True)
+    staged_db = db_stage_dir / COMIC_STATE_DB_FILENAME
+    _seed_staged_db_from_existing(target_db, staged_db)
+
+    store = ComicStore(base=db_stage_dir)
+    if store.problem:
+        raise ValueError(f"初始化临时漫画数据库失败: {store.problem}")
+
+    now = time.time()
+    shelf_n = 0
+    prog_n = 0
+    prefs_n = 0
+    with store._db() as conn:
+        shelf_rows = data.get("shelf")
+        if isinstance(shelf_rows, list):
+            for row in shelf_rows:
+                if not isinstance(row, dict):
+                    continue
+                src_k = str(row.get("source") or "").strip()
+                cid = str(row.get("id") or "").strip()
+                if not src_k or not cid:
+                    continue
+                cover = str(row.get("cover") or "")
+                if cover.strip().lower().startswith(("http://", "https://")):
+                    cover = _strip_url_secrets(cover)
+                conn.execute(
+                    "INSERT OR REPLACE INTO shelf(source, id, title, cover, subtitle, added) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        src_k,
+                        cid,
+                        str(row.get("title") or ""),
+                        cover,
+                        str(row.get("subtitle") or ""),
+                        float(row.get("added") or now),
+                    ),
+                )
+                shelf_n += 1
+
+        prog_rows = data.get("progress")
+        if isinstance(prog_rows, list):
+            for row in prog_rows:
+                if not isinstance(row, dict):
+                    continue
+                src_k = str(row.get("source") or "").strip()
+                cid = str(row.get("id") or "").strip()
+                if not src_k or not cid:
+                    continue
+                chap = str(row.get("chapter") or "")
+                if "://" in chap:
+                    chap = _strip_url_secrets(chap)
+                conn.execute(
+                    "INSERT OR REPLACE INTO progress(source, id, chapter, chapter_title, page, pages, mode, rtl, at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        src_k,
+                        cid,
+                        chap,
+                        str(row.get("chapter_title") or ""),
+                        int(row.get("page") or 0),
+                        int(row.get("pages") or 0),
+                        str(row.get("mode") or "vertical"),
+                        int(bool(row.get("rtl", False))),
+                        float(row.get("at") or now),
+                    ),
+                )
+                prog_n += 1
+
+        prefs_map = data.get("prefs")
+        if isinstance(prefs_map, dict):
+            for pk, pv in prefs_map.items():
+                ks = str(pk or "").strip()
+                if not ks or _is_sensitive_key_name(ks):
+                    continue
+                conn.execute("INSERT OR REPLACE INTO prefs(key, value) VALUES (?, ?)", (ks, str(pv)))
+                prefs_n += 1
+
+    _finalize_staged_sqlite_db(staged_db)
+    total = shelf_n + prog_n
+    return (total if total > 0 else prefs_n), _StagedTarget(
+        kind="db", dst=target_db, stage_path=staged_db, section=_COMIC_STATE_VIRTUAL
+    )
+
+
+def _import_comic_state(root: Path, data: dict) -> int:
+    if not isinstance(data, dict):
+        return 0
+    _reject_reparse_path(root, context="漫画配置目录")
+    root.mkdir(parents=True, exist_ok=True)
+    stage_dir = root / f".restore-stage.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+    try:
+        count, staged = _stage_comic_state(root, stage_dir, data)
+        if staged is not None:
+            _commit_staged_targets([staged], stage_dir / "_rollback")
+        return count
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _task_record_id(rec: dict) -> str:
+    spec = rec.get("spec")
+    if isinstance(spec, dict):
+        tid = str(spec.get("id") or "").strip()
+        if tid:
+            return tid
+    return str(rec.get("id") or "").strip()
+
+
+def _task_active_key(rec: dict) -> tuple[str, str, str] | None:
+    spec = rec.get("spec")
+    if not isinstance(spec, dict):
+        return None
+    raw_url = str(spec.get("url") or "").strip()
+    if not raw_url:
+        return None
+    clean_url = _strip_url_secrets(raw_url) or raw_url
+    return (
+        str(spec.get("platform") or "").strip().lower(),
+        str(spec.get("kind") or "").strip().lower(),
+        clean_url.rstrip("/").lower(),
+    )
+
+
+def _is_untouched_queued_task(rec: dict) -> bool:
+    if str(rec.get("status") or "").strip().lower() != "queued":
+        return False
+    try:
+        return not int(rec.get("ok") or 0) and not int(rec.get("fail") or 0) and not int(rec.get("skip") or 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def _dedupe_task_records(records: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    idx_by_id: dict[str, int] = {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        tid = _task_record_id(rec)
+        if tid:
+            if tid in idx_by_id:
+                out[idx_by_id[tid]] = rec
+                continue
+            idx_by_id[tid] = len(out)
+        out.append(rec)
+    return out
+
+
+def _merge_tasks_base_and_delta(base_records: list[dict], delta_records: list[dict]) -> tuple[list[dict], int]:
+    """Merge base tasks.json with tasks_readonly_delta.json without dropping any distinct queued tasks."""
+    base = _dedupe_task_records(base_records)
+    delta = _dedupe_task_records(delta_records)
+    if not delta:
+        return base, 0
+
+    merged = list(base)
+    idx_by_id: dict[str, int] = {}
+    active_keys: set[tuple[str, str, str]] = set()
+    for idx, rec in enumerate(merged):
+        tid = _task_record_id(rec)
+        if tid:
+            idx_by_id[tid] = idx
+        if str(rec.get("status") or "").strip().lower() in _TASK_UNFINISHED_STATUSES:
+            akey = _task_active_key(rec)
+            if akey is not None:
+                active_keys.add(akey)
+
+    merged_delta_count = 0
+    for rec in delta:
+        tid = _task_record_id(rec)
+        if tid and tid in idx_by_id:
+            merged[idx_by_id[tid]] = rec
+            merged_delta_count += 1
+            continue
+        akey = _task_active_key(rec)
+        if _is_untouched_queued_task(rec) and akey is not None and akey in active_keys:
+            continue
+        if tid:
+            idx_by_id[tid] = len(merged)
+        if str(rec.get("status") or "").strip().lower() in _TASK_UNFINISHED_STATUSES and akey is not None:
+            active_keys.add(akey)
+        merged.append(rec)
+        merged_delta_count += 1
+
+    return merged, merged_delta_count
+
+
+def _redact_task_record(rec: dict, *, root: Path | None = None, include_sensitive: bool = False) -> dict:
+    cleaned = copy.deepcopy(rec)
+    if include_sensitive:
+        return cleaned
+    for k in list(cleaned.keys()):
+        if _is_sensitive_key_name(str(k)):
+            cleaned.pop(k, None)
+    if isinstance(cleaned.get("folder"), str) and cleaned["folder"]:
+        cleaned["folder"] = _strip_user_profile_path(cleaned["folder"], root=root)
+    spec = cleaned.get("spec")
+    if isinstance(spec, dict):
+        for sk in list(spec.keys()):
+            if _is_sensitive_key_name(str(sk)):
+                spec.pop(sk, None)
+        if isinstance(spec.get("url"), str) and spec["url"]:
+            spec["url"] = _strip_url_secrets(spec["url"])
+        if isinstance(spec.get("out_dir"), str) and spec["out_dir"]:
+            spec["out_dir"] = ""
+        opts = spec.get("options")
+        if isinstance(opts, dict):
+            for ok in list(opts.keys()):
+                if _is_sensitive_key_name(str(ok)):
+                    opts.pop(ok, None)
+    return cleaned
+
+
+def _read_task_list_readonly(path: Path) -> tuple[list[dict], bool]:
+    existed = os.path.lexists(path) and not _is_reparse_or_link(path) and not _has_reparse_ancestor(path)
+    data = _read_json(path)
+    if isinstance(data, list):
+        return [d for d in data if isinstance(d, dict)], existed
+    bak_p = _durable.bak_path(path)
+    bak_data = _read_json(bak_p)
+    if isinstance(bak_data, list):
+        return [d for d in bak_data if isinstance(d, dict)], (existed or bak_p.is_file())
+    return [], existed
+
+
+def _export_tasks_snapshot(root: Path, *, include_sensitive: bool = False) -> tuple[list[dict] | None, dict[str, Any]]:
+    base_records, _base_existed = _read_task_list_readonly(root / TASKS_SNAPSHOT_FILENAME)
+    delta_records, delta_present = _read_task_list_readonly(root / TASKS_READONLY_DELTA_FILENAME)
+
+    merged_raw, merged_added = _merge_tasks_base_and_delta(base_records, delta_records)
+    merged_clean = [
+        _redact_task_record(rec, root=root, include_sensitive=include_sensitive)
+        for rec in merged_raw
+    ]
+    notices: list[str] = []
+    if delta_present:
+        notices.append(
+            f"检测到 {TASKS_READONLY_DELTA_FILENAME}（{len(delta_records)} 条只读增量任务），"
+            f"已安全合并入任务快照（共 {len(merged_clean)} 条）"
+        )
+    summary: dict[str, Any] = {
+        "tasks_readonly_delta_present": bool(delta_present),
+        "tasks_readonly_delta_file": TASKS_READONLY_DELTA_FILENAME if delta_present else "",
+        "tasks_readonly_delta_count": len(delta_records),
+        "tasks_base_count": len(base_records),
+        "tasks_merged_count": merged_added,
+        "tasks_snapshot_count": len(merged_clean),
+        "notices": notices,
+    }
+    if not merged_clean:
+        return None, summary
+    return merged_clean, summary
 
 
 def _count_section_items(fname: str, data: Any) -> int:
@@ -1061,6 +2621,12 @@ def _count_section_items(fname: str, data: Any) -> int:
             return fav_n + pl_n
         prefs = data.get("prefs")
         return len(prefs) if isinstance(prefs, dict) else 0
+    if fname == _EBOOK_LIBRARY_STATE_VIRTUAL and isinstance(data, dict):
+        return _count_ebook_library_state_items(data)
+    if fname == _COMIC_STATE_VIRTUAL and isinstance(data, dict):
+        return _count_comic_state_items(data)
+    if fname == TASKS_SNAPSHOT_FILENAME and isinstance(data, list):
+        return sum(1 for r in data if isinstance(r, dict))
     if fname == "vhub_sources.json" and isinstance(data, dict):
         cs = data.get("custom_sources")
         tg = data.get("toggles")
@@ -1120,11 +2686,16 @@ def _validate_and_normalize_bundle(bundle: Any, *, allow_empty: bool = False) ->
     if not isinstance(files, dict) or (not files and not allow_empty):
         raise ValueError("备份文件中不包含任何可恢复的配置项")
 
-    validated: list[tuple[str, Any]] = []
-    for fname, data in files.items():
+    # Bidirectional secret guard: explicitly reject forbidden filenames (incl. browser_bridge.json)
+    # and high-entropy bearer/token credentials BEFORE normalizing or writing any file.
+    for fname in files:
         _check_safe_relative_name(fname, context="配置项")
         if _is_forbidden_artifact_name(fname):
             raise ValueError(f"备份包包含受禁止的敏感凭据文件: {fname}")
+    _assert_no_high_entropy_bearer_tokens(bundle, context="备份包")
+
+    validated: list[tuple[str, Any]] = []
+    for fname, data in files.items():
         if fname not in _ALLOWED_BUNDLE_FILES:
             continue
 
@@ -1151,6 +2722,33 @@ def _validate_and_normalize_bundle(bundle: Any, *, allow_empty: bool = False) ->
             if "prefs" in data and data["prefs"] is not None and not isinstance(data["prefs"], dict):
                 raise ValueError("music_library_state.json prefs 必须是对象")
             validated.append((fname, data))
+        elif fname == _EBOOK_LIBRARY_STATE_VIRTUAL:
+            if not isinstance(data, dict):
+                raise ValueError("ebook_library_state.json 格式无效：必须是 JSON 对象")
+            for tbl in (*_EBOOK_TABLES.keys(), "custom_sources"):
+                if tbl in data and data[tbl] is not None and not isinstance(data[tbl], list):
+                    raise ValueError(f"ebook_library_state.json 表 {tbl} 必须是数组")
+                if isinstance(data.get(tbl), list) and any(not isinstance(r, dict) for r in data[tbl]):
+                    raise ValueError(f"ebook_library_state.json 表 {tbl} 行必须是对象")
+            for map_k in ("reader_prefs", "source_enabled"):
+                if map_k in data and data[map_k] is not None and not isinstance(data[map_k], dict):
+                    raise ValueError(f"ebook_library_state.json {map_k} 必须是对象")
+            validated.append((fname, copy.deepcopy(data)))
+        elif fname == _COMIC_STATE_VIRTUAL:
+            if not isinstance(data, dict):
+                raise ValueError("comic_state.json 格式无效：必须是 JSON 对象")
+            for tbl in _COMIC_TABLES:
+                if tbl in data and data[tbl] is not None and not isinstance(data[tbl], list):
+                    raise ValueError(f"comic_state.json 表 {tbl} 必须是数组")
+                if isinstance(data.get(tbl), list) and any(not isinstance(r, dict) for r in data[tbl]):
+                    raise ValueError(f"comic_state.json 表 {tbl} 行必须是对象")
+            if "prefs" in data and data["prefs"] is not None and not isinstance(data["prefs"], dict):
+                raise ValueError("comic_state.json prefs 必须是对象")
+            validated.append((fname, copy.deepcopy(data)))
+        elif fname == TASKS_SNAPSHOT_FILENAME:
+            if not isinstance(data, list) or any(not isinstance(r, dict) for r in data):
+                raise ValueError("tasks.json 格式无效：必须是任务对象数组")
+            validated.append((fname, [_redact_task_record(r, include_sensitive=False) for r in data]))
         elif fname == "vhub_modules.json":
             if not isinstance(data, dict):
                 raise ValueError("vhub_modules.json 格式无效：必须是 JSON 对象")
@@ -1255,8 +2853,11 @@ def _read_safe_zip_capsule(src: Path) -> tuple[dict | None, dict]:
                         if actual_total > MAX_ZIP_UNCOMPRESSED_BYTES:
                             raise ValueError("迁移胶囊压缩包实际解压数据超出 32 MiB 安全上限")
                         chunks.append(buf)
+                blob = b"".join(chunks)
                 if info.filename in ("manifest.json", "bundle.json"):
-                    raw_blobs[info.filename] = b"".join(chunks)
+                    raw_blobs[info.filename] = blob
+                else:
+                    _assert_raw_blob_clean(blob, context=f"压缩包条目 {info.filename}")
     except zipfile.BadZipFile as exc:
         raise ValueError("迁移胶囊压缩包已损坏或不是有效的 ZIP 文件") from exc
 
@@ -1273,6 +2874,7 @@ def _read_safe_zip_capsule(src: Path) -> tuple[dict | None, dict]:
             parsed_m = json.loads(raw_blobs["manifest.json"].decode("utf-8-sig"))
             if isinstance(parsed_m, dict):
                 manifest = parsed_m
+                _assert_no_high_entropy_bearer_tokens(manifest, context="迁移胶囊 manifest.json")
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("迁移胶囊 manifest.json 解析失败") from exc
 
@@ -1300,7 +2902,7 @@ def _load_capsule_from_path(src_path: str | Path) -> tuple[dict | None, dict]:
 
 
 def export_config_bundle(base_dir: Path | None = None, *, include_sensitive: bool = False) -> dict:
-    """Export settings, sources, Live TV, Cinema, Vhub overrides/sources, Music favorites/playlists/session & watches."""
+    """Export settings, sources, Live TV, Cinema, Ebook, Comic, Vhub, Music, watches & merged task snapshot."""
     root = _reject_reparse_path(Path(base_dir) if base_dir is not None else app_dir(), context="配置目录")
     now_ts = int(time.time())
     bundle: dict = {
@@ -1313,6 +2915,8 @@ def export_config_bundle(base_dir: Path | None = None, *, include_sensitive: boo
         "files": {},
     }
     for fname in _APP_DIR_JSON_FILES:
+        if _is_forbidden_artifact_name(fname):
+            continue
         data = _read_json(root / fname)
         if data is None:
             continue
@@ -1371,6 +2975,30 @@ def export_config_bundle(base_dir: Path | None = None, *, include_sensitive: boo
         if isinstance(fallback_ms, dict):
             bundle["files"][_MUSIC_LIBRARY_STATE_VIRTUAL] = fallback_ms
 
+    ebook_lib_state = _export_ebook_library_state(root, include_sensitive=include_sensitive)
+    if ebook_lib_state is not None:
+        bundle["files"][_EBOOK_LIBRARY_STATE_VIRTUAL] = ebook_lib_state
+    else:
+        fallback_eb = _read_json(root / _EBOOK_LIBRARY_STATE_VIRTUAL)
+        if isinstance(fallback_eb, dict):
+            bundle["files"][_EBOOK_LIBRARY_STATE_VIRTUAL] = fallback_eb
+
+    comic_state = _export_comic_state(root, include_sensitive=include_sensitive)
+    if comic_state is not None:
+        bundle["files"][_COMIC_STATE_VIRTUAL] = comic_state
+    else:
+        fallback_cm = _read_json(root / _COMIC_STATE_VIRTUAL)
+        if isinstance(fallback_cm, dict):
+            bundle["files"][_COMIC_STATE_VIRTUAL] = fallback_cm
+
+    tasks_snapshot, export_summary = _export_tasks_snapshot(root, include_sensitive=include_sensitive)
+    if tasks_snapshot is not None:
+        bundle["files"][TASKS_SNAPSHOT_FILENAME] = tasks_snapshot
+    bundle["export_summary"] = export_summary
+
+    if not include_sensitive:
+        validate_export_bundle(bundle)
+
     return bundle
 
 
@@ -1380,60 +3008,118 @@ def import_config_bundle(
     *,
     overwrite_local_paths: bool = False,
 ) -> dict[str, int]:
-    """Restore validated configuration, Live TV, Cinema, Vhub, Music, and Watch files from a backup bundle."""
+    """Restore validated configuration and virtual SQLite stores via temp staging with full rollback."""
     validated = _validate_and_normalize_bundle(bundle)
     has_separate_playlist_file = any(k == "music_playlist_favorites.json" for k, _ in validated)
 
     root = _reject_reparse_path(Path(base_dir) if base_dir is not None else app_dir(), context="配置目录")
-    restored: dict[str, int] = {}
-    for fname, data in validated:
+    for fname, _data in validated:
         if fname in ("live-prefs.json", "live-custom-sources.json"):
             _reject_reparse_path(_resolve_live_file(fname, base_dir), context="直播配置文件")
         elif fname == _CINEMA_STATE_VIRTUAL:
             _reject_reparse_path(root / CINEMA_DB_FILENAME, context="影院状态数据库")
         elif fname == _MUSIC_LIBRARY_STATE_VIRTUAL:
             _reject_reparse_path(root / MUSIC_LIBRARY_DB_FILENAME, context="音乐状态数据库")
+        elif fname == _EBOOK_LIBRARY_STATE_VIRTUAL:
+            _reject_reparse_path(root / EBOOK_LIBRARY_DB_FILENAME, context="电子书状态数据库")
+            _reject_reparse_path(root / _CUSTOM_EBOOK_SOURCES_FILENAME, context="自定义电子书源")
+            _reject_reparse_path(root / _EBOOK_SOURCE_STATE_FILENAME, context="电子书源状态文件")
+        elif fname == _COMIC_STATE_VIRTUAL:
+            _reject_reparse_path(root / COMIC_STATE_DB_FILENAME, context="漫画状态数据库")
         else:
             _reject_reparse_path(root / fname, context="配置文件")
-    for fname, data in validated:
-        if fname == "settings.json" and isinstance(data, dict):
-            # Merge into existing settings so destination machine's local out_dir/bt_dir aren't wiped blindly
-            cur = _read_json(root / fname)
-            merged = dict(cur) if isinstance(cur, dict) else {}
-            incoming = dict(data)
-            if not overwrite_local_paths:
-                for path_key in _MACHINE_BOUND_SETTING_KEYS:
-                    existing_val = merged.get(path_key)
-                    if isinstance(existing_val, str) and existing_val.strip():
-                        incoming.pop(path_key, None)
-            merged.update(incoming)
-            _write_json(root / fname, merged)
-            restored[fname] = _count_section_items(fname, data)
-        elif fname == _CINEMA_STATE_VIRTUAL and isinstance(data, dict):
-            restored[fname] = _import_cinema_state(root, data)
-        elif fname == _MUSIC_LIBRARY_STATE_VIRTUAL and isinstance(data, dict):
-            restored[fname] = _import_music_library_state(
-                root,
-                data,
-                has_separate_playlist_file=has_separate_playlist_file,
-            )
-        elif fname in ("live-prefs.json", "live-custom-sources.json"):
-            target = _resolve_live_file(fname, base_dir)
-            _write_json(target, data)
-            restored[fname] = _count_section_items(fname, data)
-        else:
-            _write_json(root / fname, data)
-            if fname == "vhub_sources.json":
-                try:
-                    from . import vhub_registry
 
-                    vhub_registry._invalidate_store_cache()
-                except Exception:
-                    pass
-            restored[fname] = _count_section_items(fname, data)
+    root.mkdir(parents=True, exist_ok=True)
+    _reject_reparse_path(root, context="配置目录")
+    stage_dir = root / f".restore-stage.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+    external_temps: list[Path] = []
+    staged_items: list[_StagedTarget] = []
+    restored: dict[str, int] = {}
+    has_vhub_sources = False
 
-    if not restored:
-        raise ValueError("备份文件中未识别到有效配置")
+    try:
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        for idx, (fname, data) in enumerate(validated):
+            if fname == "settings.json" and isinstance(data, dict):
+                cur = _read_json(root / fname)
+                merged = dict(cur) if isinstance(cur, dict) else {}
+                incoming = dict(data)
+                if not overwrite_local_paths:
+                    for path_key in _MACHINE_BOUND_SETTING_KEYS:
+                        existing_val = merged.get(path_key)
+                        if isinstance(existing_val, str) and existing_val.strip():
+                            incoming.pop(path_key, None)
+                merged.update(incoming)
+                st_path = stage_dir / f"json_{idx}_{fname}"
+                _stage_json_payload(st_path, merged)
+                staged_items.append(_StagedTarget(kind="json", dst=root / fname, stage_path=st_path, section=fname))
+                restored[fname] = _count_section_items(fname, data)
+            elif fname == _CINEMA_STATE_VIRTUAL and isinstance(data, dict):
+                cnt, st_db = _stage_cinema_state(root, stage_dir, data)
+                if st_db is not None:
+                    staged_items.append(st_db)
+                restored[fname] = cnt
+            elif fname == _MUSIC_LIBRARY_STATE_VIRTUAL and isinstance(data, dict):
+                cnt, st_list = _stage_music_library_state(
+                    root,
+                    stage_dir,
+                    data,
+                    has_separate_playlist_file=has_separate_playlist_file,
+                )
+                staged_items.extend(st_list)
+                restored[fname] = cnt
+            elif fname == _EBOOK_LIBRARY_STATE_VIRTUAL and isinstance(data, dict):
+                cnt, st_list = _stage_ebook_library_state(root, stage_dir, data)
+                staged_items.extend(st_list)
+                restored[fname] = cnt
+            elif fname == _COMIC_STATE_VIRTUAL and isinstance(data, dict):
+                cnt, st_db = _stage_comic_state(root, stage_dir, data)
+                if st_db is not None:
+                    staged_items.append(st_db)
+                restored[fname] = cnt
+            elif fname in ("live-prefs.json", "live-custom-sources.json"):
+                target = _resolve_live_file(fname, base_dir)
+                _reject_reparse_path(target, context="直播配置文件")
+                if target.parent == root:
+                    st_path = stage_dir / f"json_{idx}_{target.name}"
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    _reject_reparse_path(target.parent, context="直播配置目录")
+                    st_path = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.stage.tmp")
+                    _reject_reparse_path(st_path, context="临时直播配置文件")
+                    external_temps.append(st_path)
+                _stage_json_payload(st_path, data)
+                staged_items.append(_StagedTarget(kind="json", dst=target, stage_path=st_path, section=fname))
+                restored[fname] = _count_section_items(fname, data)
+            else:
+                st_path = stage_dir / f"json_{idx}_{fname}"
+                _stage_json_payload(st_path, data)
+                staged_items.append(_StagedTarget(kind="json", dst=root / fname, stage_path=st_path, section=fname))
+                if fname == "vhub_sources.json":
+                    has_vhub_sources = True
+                restored[fname] = _count_section_items(fname, data)
+
+        if not restored:
+            raise ValueError("备份文件中未识别到有效配置")
+
+        _commit_staged_targets(staged_items, stage_dir / "_rollback")
+    finally:
+        for ext_p in external_temps:
+            try:
+                if not _is_reparse_or_link(ext_p):
+                    ext_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    if has_vhub_sources:
+        try:
+            from . import vhub_registry
+
+            vhub_registry._invalidate_store_cache()
+        except Exception:
+            pass
+
     return restored
 
 
@@ -1441,7 +3127,7 @@ def inspect_backup_capsule(zip_path: str | Path) -> dict[str, Any]:
     """Inspect and validate a backup capsule (.zip or .json) without writing to disk.
 
     Returns a dictionary containing ``version``, ``schema``, ``created_at``,
-    ``sections`` (per-section item counts), ``section_counts``, and ``total_items``.
+    ``sections`` (per-section item counts), ``section_counts``, ``total_items``, and ``export_summary``.
     """
     manifest, bundle = _load_capsule_from_path(zip_path)
     validated = _validate_and_normalize_bundle(bundle, allow_empty=True)
@@ -1473,6 +3159,11 @@ def inspect_backup_capsule(zip_path: str | Path) -> dict[str, Any]:
         or ""
     )
 
+    raw_summary = bundle.get("export_summary")
+    if not isinstance(raw_summary, dict) and isinstance(manifest, dict) and isinstance(manifest.get("export_summary"), dict):
+        raw_summary = manifest["export_summary"]
+    export_summary = copy.deepcopy(raw_summary) if isinstance(raw_summary, dict) else {}
+
     return {
         "app": str(bundle.get("app") or "COZONE"),
         "version": version_str,
@@ -1483,7 +3174,18 @@ def inspect_backup_capsule(zip_path: str | Path) -> dict[str, Any]:
         "sections": dict(section_counts),
         "section_counts": dict(section_counts),
         "total_items": sum(section_counts.values()),
+        "export_summary": export_summary,
     }
+
+
+def _validate_zip_capsule_file(tmp_zip: Path) -> None:
+    with zipfile.ZipFile(tmp_zip, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise ValueError(f"导出配置包 CRC 校验失败: {bad}")
+        for info in zf.infolist():
+            if _is_forbidden_artifact_name(info.filename):
+                raise ValueError(f"导出配置包包含受禁止的文件: {info.filename}")
 
 
 def export_migration_capsule(
@@ -1495,6 +3197,8 @@ def export_migration_capsule(
     """Export a portable Full Migration Capsule as a ``.zip`` archive or ``.json`` file via atomic replace."""
     dest = _reject_reparse_path(Path(dest_path), context="导出目标路径")
     bundle = export_config_bundle(base_dir=base_dir, include_sensitive=include_sensitive)
+    if not include_sensitive:
+        validate_export_bundle(bundle)
     dest.parent.mkdir(parents=True, exist_ok=True)
     _reject_reparse_path(dest.parent, context="导出目标目录")
     if dest.suffix.lower() == ".zip":
@@ -1508,22 +3212,18 @@ def export_migration_capsule(
             "redacted": bundle["redacted"],
             "sections": sorted(bundle["files"].keys()),
             "section_counts": section_counts,
+            "export_summary": bundle.get("export_summary", {}),
         }
-        tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        _reject_reparse_path(tmp, context="临时导出文件")
-        try:
-            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-                zf.writestr("bundle.json", json.dumps(bundle, ensure_ascii=False, indent=2))
-            _reject_reparse_path(dest, context="导出目标路径")
-            os.replace(tmp, dest)
-        except Exception:
-            try:
-                if not _is_reparse_or_link(tmp):
-                    tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            zf.writestr("bundle.json", json.dumps(bundle, ensure_ascii=False, indent=2))
+        _reject_reparse_path(dest, context="导出目标路径")
+        _durable.atomic_export_bytes(
+            dest,
+            buf.getvalue(),
+            validator=_validate_zip_capsule_file,
+        )
     else:
         _write_json(dest, bundle)
     return bundle
@@ -1538,6 +3238,10 @@ def import_migration_capsule(
     """Import a Full Migration Capsule from either a ``.zip`` archive or ``.json`` bundle file."""
     _manifest, bundle = _load_capsule_from_path(src_path)
     return import_config_bundle(bundle, base_dir=base_dir, overwrite_local_paths=overwrite_local_paths)
+
+
+inspect_backup = inspect_backup_capsule
+restore_backup = import_migration_capsule
 
 
 def create_pre_restore_backup(app_root: Path | None = None, *, keep: int = 3) -> Path:
@@ -1590,15 +3294,22 @@ def latest_pre_restore_backup(app_root: Path | None = None) -> Path | None:
 
 __all__ = [
     "BACKUP_SCHEMA",
+    "COMIC_STATE_DB_FILENAME",
+    "EBOOK_LIBRARY_DB_FILENAME",
     "MAX_ZIP_ENTRIES",
     "MAX_ZIP_UNCOMPRESSED_BYTES",
     "MUSIC_LIBRARY_DB_FILENAME",
     "SUPPORTED_BACKUP_SCHEMAS",
+    "TASKS_READONLY_DELTA_FILENAME",
+    "TASKS_SNAPSHOT_FILENAME",
     "create_pre_restore_backup",
     "export_config_bundle",
     "export_migration_capsule",
     "import_config_bundle",
     "import_migration_capsule",
+    "inspect_backup",
     "inspect_backup_capsule",
     "latest_pre_restore_backup",
+    "restore_backup",
+    "validate_export_bundle",
 ]
