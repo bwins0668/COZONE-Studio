@@ -1,14 +1,15 @@
-"""Netdisk keyword watch subscriptions (auto-track anime, series, and green software releases)."""
+"""Netdisk keyword watch subscriptions (auto-track anime, series, and software releases)."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 import json
-import os
 from pathlib import Path
+import re
 import time
 from typing import Callable, Iterable
 import uuid
 
+from . import durable
 from .netdisk_search_adapters import search_netdisk_sources
 from .netdisk_search_models import (
     ALL_NETDISK_FILTER_PLATFORMS,
@@ -25,6 +26,102 @@ WATCH_FILENAME = "keyword_watches.json"
 MAX_WATCHES = 64
 MAX_SEEN_KEYS = 400
 MAX_NEW_HITS = 40
+MAX_REGEX_LENGTH = 256
+
+
+@dataclass(frozen=True)
+class RegexValidationResult:
+    """Outcome of validating a user-supplied keyword/title/exclude regular expression."""
+
+    pattern: str
+    valid: bool
+    compiled: re.Pattern[str] | None = None
+    error: str = ""
+    fallback_literal: str = ""
+
+
+def validate_regex(pattern: str, *, flags: int = re.IGNORECASE) -> RegexValidationResult:
+    """Safely validate and compile a regex pattern; never raises ``re.error``."""
+    raw = str(pattern or "")
+    if not raw:
+        return RegexValidationResult(pattern="", valid=True, compiled=None, error="", fallback_literal="")
+    if len(raw) > MAX_REGEX_LENGTH:
+        return RegexValidationResult(
+            pattern=raw[:MAX_REGEX_LENGTH],
+            valid=False,
+            compiled=None,
+            error=f"正则表达式过长（上限 {MAX_REGEX_LENGTH} 字符）",
+            fallback_literal=raw[:MAX_REGEX_LENGTH],
+        )
+    try:
+        compiled = re.compile(raw, flags)
+    except re.error as exc:
+        return RegexValidationResult(
+            pattern=raw,
+            valid=False,
+            compiled=None,
+            error=f"无效正则表达式：{exc}",
+            fallback_literal=raw,
+        )
+    return RegexValidationResult(pattern=raw, valid=True, compiled=compiled, error="", fallback_literal="")
+
+
+def parse_keyword_pattern(keyword: str, *, use_regex: bool = False) -> tuple[str, bool]:
+    """Extract effective pattern text and whether regex mode is active for ``keyword``."""
+    raw = str(keyword or "").strip()
+    if use_regex:
+        return raw, True
+    low = raw.lower()
+    if low.startswith("re:"):
+        return raw[3:].strip(), True
+    if low.startswith("regex:"):
+        return raw[6:].strip(), True
+    if len(raw) >= 2 and raw.startswith("/") and raw.endswith("/"):
+        return raw[1:-1], True
+    return raw, False
+
+
+def validate_watch_patterns(
+    keyword: str,
+    *,
+    use_regex: bool = False,
+    title_regex: str = "",
+    exclude_regex: str = "",
+) -> list[RegexValidationResult]:
+    """Validate all active regex fields for a keyword watch without raising."""
+    results: list[RegexValidationResult] = []
+    kw_pat, is_re = parse_keyword_pattern(keyword, use_regex=use_regex)
+    if is_re and kw_pat:
+        results.append(validate_regex(kw_pat))
+    if str(title_regex or "").strip():
+        results.append(validate_regex(str(title_regex).strip()))
+    if str(exclude_regex or "").strip():
+        results.append(validate_regex(str(exclude_regex).strip()))
+    return results
+
+
+def compile_safe_matcher(
+    pattern: str,
+    *,
+    is_regex: bool = True,
+    fallback_to_literal: bool = True,
+) -> tuple[Callable[[str], bool], RegexValidationResult]:
+    """Build a total predicate for hit text with safe literal/no-op fallback on malformed regex."""
+    raw = str(pattern or "")
+    if not raw:
+        return (lambda _text: True), RegexValidationResult(pattern="", valid=True)
+    if not is_regex:
+        needle = raw.casefold()
+        return (lambda text, n=needle: n in (text or "").casefold()), RegexValidationResult(pattern=raw, valid=True)
+
+    res = validate_regex(raw)
+    if res.valid and res.compiled is not None:
+        pat = res.compiled
+        return (lambda text, p=pat: bool(p.search(text or ""))), res
+    if fallback_to_literal:
+        needle = (res.fallback_literal or raw).casefold()
+        return (lambda text, n=needle: n in (text or "").casefold()), res
+    return (lambda _text: False), res
 
 
 @dataclass(frozen=True)
@@ -44,6 +141,9 @@ class KeywordWatch:
     exclude_expired: bool = True
     require_alive: bool = False
     auto_download: bool = False
+    use_regex: bool = False
+    title_regex: str = ""
+    exclude_regex: str = ""
 
     @property
     def unread_count(self) -> int:
@@ -87,53 +187,62 @@ class KeywordWatch:
             exclude_expired=bool(raw.get("exclude_expired", True)),
             require_alive=bool(raw.get("require_alive", False)),
             auto_download=bool(raw.get("auto_download", False)),
+            use_regex=bool(raw.get("use_regex", False)),
+            title_regex=str(raw.get("title_regex") or "").strip()[:MAX_REGEX_LENGTH],
+            exclude_regex=str(raw.get("exclude_regex") or "").strip()[:MAX_REGEX_LENGTH],
         )
 
 
 class KeywordWatchStore:
-    """Persists user netdisk keyword watches in %APPDATA%\\COZONE\\keyword_watches.json."""
+    """Persists user netdisk keyword watches atomically via ``durable`` in %APPDATA%\\COZONE\\keyword_watches.json."""
 
     def __init__(self, base_dir: Path | None = None):
         self._dir = Path(base_dir) if base_dir is not None else app_dir()
+        self.read_only: bool = False
+        self.last_save_error: str = ""
 
     @property
     def path(self) -> Path:
         return self._dir / WATCH_FILENAME
 
     def load(self) -> tuple[KeywordWatch, ...]:
-        if not self.path.is_file():
+        res = durable.read_json(self.path, expect=(dict, list))
+        self.read_only = res.source == "locked"
+        if res.data is None:
             return ()
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            rows = raw.get("watches") if isinstance(raw, dict) else raw
-            if not isinstance(rows, list):
-                return ()
-            out: list[KeywordWatch] = []
-            seen: set[str] = set()
-            for r in rows:
-                try:
-                    w = KeywordWatch.from_dict(r)
-                except (ValueError, TypeError):
-                    continue
-                if w.id not in seen:
-                    seen.add(w.id)
-                    out.append(w)
-                    if len(out) >= MAX_WATCHES:
-                        break
-            return tuple(out)
-        except Exception:
+        rows = res.data.get("watches") if isinstance(res.data, dict) else res.data
+        if not isinstance(rows, list):
             return ()
+        out: list[KeywordWatch] = []
+        seen: set[str] = set()
+        for r in rows:
+            try:
+                w = KeywordWatch.from_dict(r)
+            except (ValueError, TypeError):
+                continue
+            if w.id not in seen:
+                seen.add(w.id)
+                out.append(w)
+                if len(out) >= MAX_WATCHES:
+                    break
+        return tuple(out)
 
     def save(self, watches: Iterable[KeywordWatch]) -> bool:
+        if self.read_only:
+            self.last_save_error = "关键词追更状态文件被占用，当前只读"
+            return False
         items = list(watches)[:MAX_WATCHES]
         payload = {"schema": 1, "watches": [w.to_dict() for w in items]}
         try:
-            self._dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
+            durable.atomic_write_text(
+                self.path,
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                keep_bak=0,
+            )
+            self.last_save_error = ""
             return True
-        except OSError:
+        except OSError as exc:
+            self.last_save_error = durable.describe(exc)
             return False
 
     def add_keyword(
@@ -149,11 +258,21 @@ class KeywordWatchStore:
         exclude_expired: bool = True,
         require_alive: bool = False,
         auto_download: bool = False,
+        use_regex: bool = False,
+        title_regex: str = "",
+        exclude_regex: str = "",
+        strict_regex: bool = False,
     ) -> tuple[KeywordWatch, bool]:
         """Add a keyword watch (or return existing one). Returns (watch, created)."""
         kw = (keyword or "").strip()[:100]
         if not kw:
             raise ValueError("请输入要追更的关键词")
+        t_re = str(title_regex or "").strip()[:MAX_REGEX_LENGTH]
+        e_re = str(exclude_regex or "").strip()[:MAX_REGEX_LENGTH]
+        if strict_regex:
+            for vr in validate_watch_patterns(kw, use_regex=bool(use_regex), title_regex=t_re, exclude_regex=e_re):
+                if not vr.valid:
+                    raise ValueError(vr.error)
         cur = list(self.load())
         for w in cur:
             if w.keyword.lower() == kw.lower():
@@ -172,6 +291,9 @@ class KeywordWatchStore:
             exclude_expired=bool(exclude_expired),
             require_alive=bool(require_alive),
             auto_download=bool(auto_download),
+            use_regex=bool(use_regex),
+            title_regex=t_re,
+            exclude_regex=e_re,
         )
         cur.insert(0, item)
         self.save(cur)
@@ -217,6 +339,10 @@ class KeywordWatchStore:
         return changed if self.save(out) else 0
 
 
+def _hit_match_blob(hit: NetdiskHit) -> str:
+    return f"{hit.title} {hit.channel} {hit.source_name}".strip()
+
+
 def check_keyword_watch(
     watch: KeywordWatch,
     sources: Iterable[NetdiskSource],
@@ -227,19 +353,45 @@ def check_keyword_watch(
     probe_fn: Callable | None = None,
     now: float | None = None,
 ) -> tuple[KeywordWatch, int]:
-    """Query netdisk sources for ``watch``, filter by criteria/live checks, and collect valid unseen hits."""
+    """Query netdisk sources for ``watch``, safely isolating malformed regexes, and collect valid unseen hits."""
     ts = time.time() if now is None else float(now)
+
+    kw_pat, kw_is_regex = parse_keyword_pattern(watch.keyword, use_regex=bool(getattr(watch, "use_regex", False)))
+    regex_errors: list[str] = []
+
+    kw_matcher: Callable[[str], bool] | None = None
+    if kw_is_regex and kw_pat:
+        kw_matcher, kw_res = compile_safe_matcher(kw_pat, is_regex=True, fallback_to_literal=True)
+        if not kw_res.valid:
+            regex_errors.append(f"关键词正则降级为字面匹配（{kw_res.error}）")
+
+    title_re = str(getattr(watch, "title_regex", "") or "").strip()
+    title_matcher: Callable[[str], bool] | None = None
+    if title_re:
+        title_matcher, title_res = compile_safe_matcher(title_re, is_regex=True, fallback_to_literal=True)
+        if not title_res.valid:
+            regex_errors.append(f"标题正则降级为字面匹配（{title_res.error}）")
+
+    excl_re = str(getattr(watch, "exclude_regex", "") or "").strip()
+    excl_matcher: Callable[[str], bool] | None = None
+    if excl_re:
+        excl_matcher, excl_res = compile_safe_matcher(excl_re, is_regex=True, fallback_to_literal=False)
+        if not excl_res.valid:
+            regex_errors.append(f"排除正则已跳过（{excl_res.error}）")
+
+    search_query = kw_pat if (kw_is_regex and kw_pat) else watch.keyword
     try:
         hits, _states = search_netdisk_sources(
             list(sources),
-            watch.keyword,
+            search_query,
             platforms=watch.platforms,
             proxy=proxy,
             timeout=timeout,
             fetcher=fetcher,
         )
     except Exception as exc:
-        return replace(watch, last_checked=ts, last_error=str(exc)[:180]), 0
+        err_parts = [*regex_errors, str(exc)]
+        return replace(watch, last_checked=ts, last_error="；".join(p for p in err_parts if p)[:180]), 0
 
     filtered = filter_and_sort_netdisk_hits(
         hits,
@@ -254,6 +406,24 @@ def check_keyword_watch(
             now_ts=ts,
         ),
     )
+
+    if kw_matcher is not None or title_matcher is not None or excl_matcher is not None:
+        matched: list[NetdiskHit] = []
+        for h in filtered:
+            blob = _hit_match_blob(h)
+            try:
+                if kw_matcher is not None and not kw_matcher(blob):
+                    continue
+                if title_matcher is not None and not title_matcher(blob):
+                    continue
+                if excl_matcher is not None and excl_matcher(blob):
+                    continue
+            except Exception as exc:  # noqa: BLE001 - isolate any matcher error to this hit
+                regex_errors.append(f"匹配异常：{exc}")
+                continue
+            matched.append(h)
+        filtered = tuple(matched)
+
     ranked = rank_netdisk_hits(filtered)
     seen_set = set(watch.seen_keys)
     fresh = [h for h in ranked if h.key and h.key not in seen_set]
@@ -282,7 +452,10 @@ def check_keyword_watch(
                 continue
             checked_fresh.append(h2)
     else:
-        checked_fresh = [h for h in fresh if not (watch.exclude_expired and (h.validity == VALIDITY_EXPIRED or h.availability_tier == "L4"))]
+        checked_fresh = [
+            h for h in fresh
+            if not (watch.exclude_expired and (h.validity == VALIDITY_EXPIRED or h.availability_tier == "L4"))
+        ]
         discarded_keys = [h.key for h in fresh if h.validity == VALIDITY_EXPIRED or h.availability_tier == "L4"]
 
     merged_seen = tuple(dict.fromkeys([*watch.seen_keys, *(h.key for h in checked_fresh), *discarded_keys]))[-MAX_SEEN_KEYS:]
@@ -291,11 +464,46 @@ def check_keyword_watch(
     existing_keys = {str(x.get("url") or "") for x in existing_new}
     added_dicts = [h.to_dict() for h in checked_fresh if h.url not in existing_keys]
     combined_new = tuple((added_dicts + existing_new)[:MAX_NEW_HITS])
+    err_summary = "；".join(dict.fromkeys(regex_errors))[:200] if regex_errors else ""
     updated = replace(
         watch,
         seen_keys=merged_seen,
         new_hits=combined_new,
         last_checked=ts,
-        last_error="",
+        last_error=err_summary,
     )
     return updated, len(added_dicts)
+
+
+def check_keyword_watches(
+    watches: Iterable[KeywordWatch],
+    sources: Iterable[NetdiskSource],
+    *,
+    proxy: str | None = None,
+    timeout: float = 18.0,
+    fetcher: Callable | None = None,
+    probe_fn: Callable | None = None,
+    now: float | None = None,
+    skip_disabled: bool = True,
+) -> list[tuple[KeywordWatch, int]]:
+    """Run a check pass over multiple watches, isolating per-watch errors so one bad regex never aborts the pass."""
+    ts = time.time() if now is None else float(now)
+    src_list = list(sources)
+    out: list[tuple[KeywordWatch, int]] = []
+    for watch in watches:
+        if skip_disabled and not watch.enabled:
+            continue
+        try:
+            updated, added_n = check_keyword_watch(
+                watch,
+                src_list,
+                proxy=proxy,
+                timeout=timeout,
+                fetcher=fetcher,
+                probe_fn=probe_fn,
+                now=ts,
+            )
+            out.append((updated, added_n))
+        except Exception as exc:  # noqa: BLE001 - strict per-watch error isolation
+            out.append((replace(watch, last_checked=ts, last_error=f"检查异常：{exc}"[:200]), 0))
+    return out
