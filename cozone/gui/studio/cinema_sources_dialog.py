@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 import re
-import weakref
+import threading
 
 from PySide6.QtCore import SIGNAL, QObject, Qt, Signal
 from PySide6.QtGui import QColor, QIcon
@@ -35,16 +35,27 @@ from PySide6.QtWidgets import (
 from ...core.cinema_models import CINEMA_SOURCE_KIND_LABELS, CINEMA_SOURCE_KINDS, CinemaSource
 from ...core.cinema_providers import clear_cinema_caches, collect_cinema_diagnostics, probe_cinema_source
 from ...core.cinema_sources import (
+    LATENCY_STATE_CACHED,
+    LATENCY_STATE_MEASURED,
+    LATENCY_STATE_UNAVAILABLE,
+    LATENCY_STATE_UNTESTED,
     CinemaSourceStore,
+    SourceLatencyRecord,
+    classify_source_latency,
     default_cinema_sources,
     fetch_remote_vod_subscription,
+    format_source_latency,
+    load_cached_source_latencies,
     parse_imported_vod_json,
+    summarize_source_latencies,
     validate_cinema_endpoint,
 )
 from ...core.settings import app_dir
 from ..qthreads import FnWorker, release
 from .theme import studio_theme
-from .widgets import StudioCard
+from .widgets import StudioCard, _bind_theme_changed
+
+_MAX_CONCURRENT_PROBES = 6
 
 
 class CinemaSourcesPanel(QWidget):
@@ -61,6 +72,16 @@ class CinemaSourcesPanel(QWidget):
         self._subscriptions: list[str] = self._store.load_subscriptions()
         self._probe_workers: list[FnWorker] = []
         self._probe_results: dict[str, tuple[bool, int, str]] = {}
+        self._probe_records: dict[str, SourceLatencyRecord] = {}
+        self._cached_latencies: dict[str, int] = load_cached_source_latencies(self._store._dir)
+        self._batch_probing = False
+        self._batch_gen = 0
+        self._batch_cancel_event: threading.Event | None = None
+        self._batch_queue: list[str] = []
+        self._batch_pending_ids: set[str] = set()
+        self._batch_total = 0
+        self._batch_done = 0
+        self._inflight_probe_ids: set[str] = set()
         self._role_filter = "all"  # all | catalog | vod
         self._shut = False
 
@@ -80,6 +101,13 @@ class CinemaSourcesPanel(QWidget):
         self.probe_btn.setCursor(Qt.PointingHandCursor)
         self.probe_btn.clicked.connect(self._probe_all)
         hdr.addWidget(self.probe_btn)
+
+        self.cancel_probe_btn = QPushButton("取消测速", self)
+        self.cancel_probe_btn.setProperty("pill", True)
+        self.cancel_probe_btn.setCursor(Qt.PointingHandCursor)
+        self.cancel_probe_btn.clicked.connect(self.cancel_probe)
+        self.cancel_probe_btn.hide()
+        hdr.addWidget(self.cancel_probe_btn)
 
         self.sort_speed_btn = QPushButton("按速度排序", self)
         self.sort_speed_btn.setProperty("pill", True)
@@ -125,6 +153,7 @@ class CinemaSourcesPanel(QWidget):
         self.table = QTableWidget(0, 6, self)
         self.table.setHorizontalHeaderLabels(["启用", "片源名称", "协议类型", "接口地址", "状态 / 延迟", "操作"])
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(36)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         hh = self.table.horizontalHeader()
@@ -133,9 +162,10 @@ class CinemaSourcesPanel(QWidget):
         hh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(3, QHeaderView.Stretch)
         hh.setSectionResizeMode(4, QHeaderView.Interactive)
-        hh.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(5, QHeaderView.Interactive)
         self.table.setColumnWidth(1, 220)
-        self.table.setColumnWidth(4, 210)
+        self.table.setColumnWidth(4, 220)
+        self.table.setColumnWidth(5, 118)
         root.addWidget(self.table, 1)
 
         # Collapsible Add / Subscription / Paste JSON drawer (hidden by default to keep UI spacious & clear!)
@@ -203,47 +233,13 @@ class CinemaSourcesPanel(QWidget):
         root.addWidget(add_card)
 
         self._render_table()
-        self._bind_theme_changed()
+        _bind_theme_changed(self, "apply_theme")
 
-    def _bind_theme_changed(self) -> None:
-        ref = weakref.ref(self)
-        bound = [True]
+    @property
+    def is_batch_probing(self) -> bool:
+        return bool(self._batch_probing)
 
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
-
-        def _on_theme(*_args) -> None:
-            w = ref()
-            if w is None or getattr(w, "_shut", False):
-                _unbind()
-                return
-            try:
-                from shiboken6 import isValid
-
-                if not isValid(w):
-                    _unbind()
-                    return
-            except (ImportError, TypeError):
-                pass
-            try:
-                w._on_theme_changed()
-            except RuntimeError:
-                _unbind()
-
-        self._unbind_theme = _unbind
-        studio_theme.theme_changed.connect(_on_theme)
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-
-    def _on_theme_changed(self, *_args) -> None:
+    def apply_theme(self, *_args) -> None:
         if getattr(self, "_shut", False):
             return
         try:
@@ -255,6 +251,9 @@ class CinemaSourcesPanel(QWidget):
             unbind = getattr(self, "_unbind_theme", None)
             if callable(unbind):
                 unbind()
+
+    def _on_theme_changed(self, *_args) -> None:
+        self.apply_theme(*_args)
 
     def _toggle_add_drawer(self, checked: bool) -> None:
         self._add_card.setVisible(bool(checked))
@@ -279,6 +278,7 @@ class CinemaSourcesPanel(QWidget):
     def reload(self) -> None:
         self._sources = self._store.load()
         self._subscriptions = self._store.load_subscriptions()
+        self._cached_latencies = load_cached_source_latencies(self._store._dir)
         self._render_table()
 
     def _save_and_notify(self) -> None:
@@ -298,44 +298,79 @@ class CinemaSourcesPanel(QWidget):
             return [s for s in self._sources if s.role in ("resolver", "both")]
         return list(self._sources)
 
-    def _apply_status_cell_style(self, cell: QTableWidgetItem, src: CinemaSource) -> None:
-        pr = self._probe_results.get(src.id)
-        if pr is None:
-            if src.enabled:
-                cell.setText("已启用")
-                cell.setIcon(studio_theme.icon("check", "ok", 13))
-                cell.setForeground(QColor(studio_theme.token("ok")))
-            else:
-                cell.setText("未启用")
-                cell.setIcon(QIcon())
-                cell.setForeground(QColor(studio_theme.token("subtle")))
+    def _latency_record_for(
+        self,
+        sid: str,
+        *,
+        fallback_cached_ms: int | None = None,
+    ) -> SourceLatencyRecord:
+        rec = self._probe_records.get(sid)
+        if rec is not None:
+            return rec
+        pr = self._probe_results.get(sid)
+        if pr is not None:
+            return classify_source_latency(probe_result=pr)
+        cached_ms = self._cached_latencies.get(sid)
+        if not cached_ms and fallback_cached_ms is not None and int(fallback_cached_ms) > 0:
+            cached_ms = int(fallback_cached_ms)
+        return classify_source_latency(cached_latency_ms=cached_ms)
+
+    def _effective_latency_records(self) -> dict[str, SourceLatencyRecord]:
+        return {s.id: self._latency_record_for(s.id) for s in self._sources}
+
+    def latency_summary(self) -> dict[str, int]:
+        return summarize_source_latencies(self._sources, self._effective_latency_records())
+
+    def _update_summary_label(self) -> None:
+        counts = self.latency_summary()
+        if self._batch_probing:
+            self.summary_lbl.setText(
+                f"测速中 {self._batch_done}/{self._batch_total} · "
+                f"本机实测 {counts['measured']} · 缓存 {counts['cached']} · "
+                f"不可用 {counts['unavailable']} · 未实测 {counts['untested']}"
+            )
             return
-        ok, ms, text = pr
-        if ok:
-            tail = text.split("·", 1)[-1].strip() if "·" in text else ""
-            suffix = f" · {tail}" if tail else ""
+        self.summary_lbl.setText(
+            f"共 {counts['total']} 源（启用 {counts['enabled']}）· "
+            f"本机实测 {counts['measured']} · 缓存 {counts['cached']} · "
+            f"不可用 {counts['unavailable']} · 未实测 {counts['untested']}"
+        )
+
+    def _apply_status_cell_style(self, cell: QTableWidgetItem, src: CinemaSource) -> None:
+        if src.id in self._inflight_probe_ids:
+            cell.setText("测速中…")
+            cell.setIcon(QIcon())
+            cell.setForeground(QColor(studio_theme.token("muted")))
+            cell.setToolTip("")
+            return
+        rec = self._latency_record_for(src.id)
+        label = format_source_latency(rec)
+        cell.setText(label)
+        cell.setToolTip(rec.detail[:80] if rec.detail else "")
+        if rec.state == LATENCY_STATE_MEASURED:
+            ms = int(rec.latency_ms or 0)
             if ms < 800:
-                cell.setText(f"较快 {ms}ms{suffix}")
                 cell.setIcon(studio_theme.icon("check", "ok", 13))
                 cell.setForeground(QColor(studio_theme.token("ok")))
             elif ms < 2500:
-                cell.setText(f"良好 {ms}ms{suffix}")
                 cell.setIcon(studio_theme.icon("check", "warn", 13))
                 cell.setForeground(QColor(studio_theme.token("warn")))
             else:
-                cell.setText(f"偏慢 {ms}ms")
                 cell.setIcon(studio_theme.icon("info", "muted", 13))
                 cell.setForeground(QColor(studio_theme.token("muted")))
-        else:
-            clean_err = text if str(text).startswith("失败") else f"失败 · {text}"
-            cell.setText(clean_err)
+        elif rec.state == LATENCY_STATE_CACHED:
+            cell.setIcon(studio_theme.icon("history", "warn", 13))
+            cell.setForeground(QColor(studio_theme.token("warn")))
+        elif rec.state == LATENCY_STATE_UNAVAILABLE:
             cell.setIcon(studio_theme.icon("alert", "err", 13))
             cell.setForeground(QColor(studio_theme.token("err")))
+        else:
+            cell.setIcon(QIcon())
+            cell.setForeground(QColor(studio_theme.token("muted")))
 
     def _render_table(self) -> None:
         vis = self._visible_sources()
-        enabled_n = sum(1 for s in self._sources if s.enabled)
-        self.summary_lbl.setText(f"共 {len(self._sources)} 个片源 · 已启用 {enabled_n} 个")
+        self._update_summary_label()
         self.table.setRowCount(0)
         for idx, src in enumerate(vis):
             self.table.insertRow(idx)
@@ -365,16 +400,22 @@ class CinemaSourcesPanel(QWidget):
             al.setSpacing(4)
             test_b = QPushButton("测速", act_w)
             test_b.setProperty("tier", "ghost")
+            test_b.setMinimumWidth(48)
+            test_b.setFixedHeight(26)
             test_b.setCursor(Qt.PointingHandCursor)
             test_b.clicked.connect(lambda _c=False, sid=src.id: self._probe_one(sid))
             al.addWidget(test_b)
             if not src.is_builtin:
                 del_b = QPushButton("删除", act_w)
                 del_b.setProperty("tier", "ghost")
+                del_b.setMinimumWidth(48)
+                del_b.setFixedHeight(26)
                 del_b.setCursor(Qt.PointingHandCursor)
                 del_b.clicked.connect(lambda _c=False, sid=src.id: self._delete_source(sid))
                 al.addWidget(del_b)
+            al.addStretch(1)
             self.table.setCellWidget(idx, 5, act_w)
+            self.table.setRowHeight(idx, 36)
 
     def _toggle_source(self, sid: str, enabled: bool) -> None:
         for i, src in enumerate(self._sources):
@@ -387,6 +428,8 @@ class CinemaSourcesPanel(QWidget):
     def _delete_source(self, sid: str) -> None:
         self._sources = [s for s in self._sources if s.id != sid]
         self._probe_results.pop(sid, None)
+        self._probe_records.pop(sid, None)
+        self._cached_latencies.pop(sid, None)
         self._save_and_notify()
         self._render_table()
         self.toast_requested.emit("已移除片源")
@@ -494,26 +537,42 @@ class CinemaSourcesPanel(QWidget):
         if not path:
             return
         try:
-            Path(path).write_text(self._store.export_pack_json(self._sources), encoding="utf-8")
+            self._store.export_pack_to_file(path, self._sources)
             self.toast_requested.emit("片源订阅包已导出")
         except Exception as exc:
             self.toast_requested.emit(f"导出失败：{exc}")
 
-    def _open_diagnostics(self) -> None:
-        from .widgets import StatusBadge, polish_studio_dialog, style_dialog_buttons
-
-        diag = collect_cinema_diagnostics(self._sources, self._store._dir)
-        top_lines = [
-            f"  · {n['name']}：{n['latency_ms']}ms" if n["latency_ms"] > 0 else f"  · {n['name']}：待测速"
-            for n in diag["top_nodes"]
-        ]
-        body = (
+    def _format_diagnostics_body(self, diag: dict[str, object]) -> str:
+        top_nodes = diag.get("top_nodes") or ()
+        top_lines: list[str] = []
+        for n in top_nodes:
+            if not isinstance(n, dict):
+                continue
+            nid = str(n.get("id") or "")
+            name = str(n.get("name") or nid)
+            raw_ms = n.get("latency_ms")
+            try:
+                cached_ms = int(raw_ms) if raw_ms is not None else 0
+            except (TypeError, ValueError):
+                cached_ms = 0
+            rec = self._latency_record_for(nid, fallback_cached_ms=cached_ms if cached_ms > 0 else None)
+            top_lines.append(f"  · {name}：{format_source_latency(rec)}")
+        counts = self.latency_summary()
+        return (
             f"已启用片源：{diag['enabled_sources']} / {diag['total_sources']}\n"
+            f"测速统计：本机实测 {counts['measured']} · 缓存 {counts['cached']} · "
+            f"不可用 {counts['unavailable']} · 未实测 {counts['untested']}\n"
             f"海报磁盘缓存：{diag['poster_files']} 张（{diag['poster_mb']} MB）\n"
             f"片单解析缓存：{diag['resolve_kb']} KB\n"
             f"追剧与历史库：{diag['db_kb']} KB（SQLite WAL）\n\n"
             "当前健康度前 6 播放节点：\n" + ("\n".join(top_lines) if top_lines else "  （暂无）")
         )
+
+    def _open_diagnostics(self) -> None:
+        from .widgets import StatusBadge, polish_studio_dialog, style_dialog_buttons
+
+        diag = collect_cinema_diagnostics(self._sources, self._store._dir)
+        body = self._format_diagnostics_body(diag)
         dlg = QDialog(self)
         dlg.setWindowTitle("在线影院健康诊断")
         dlg.setMinimumWidth(440)
@@ -554,17 +613,27 @@ class CinemaSourcesPanel(QWidget):
             dlg.deleteLater()
         if clear_requested[0]:
             cnt, freed = clear_cinema_caches(self._store._dir)
+            self._cached_latencies.clear()
+            self._render_table()
             self.toast_requested.emit(f"已清理 {cnt} 个缓存文件，释放 {freed:.2f} MB 磁盘空间")
 
     def _reset_defaults(self) -> None:
+        self.cancel_probe(silent=True)
         self._sources = list(default_cinema_sources())
         self._probe_results.clear()
+        self._probe_records.clear()
+        self._cached_latencies = load_cached_source_latencies(self._store._dir)
         self._save_and_notify()
         self._render_table()
         self.toast_requested.emit("已恢复默认片源")
 
     def _sort_by_speed(self) -> None:
-        if not self._probe_results:
+        records = self._effective_latency_records()
+        has_latency = any(
+            rec.state in (LATENCY_STATE_MEASURED, LATENCY_STATE_CACHED, LATENCY_STATE_UNAVAILABLE)
+            for rec in records.values()
+        )
+        if not has_latency:
             self.toast_requested.emit("完成全部测速后可排序")
             return
 
@@ -574,11 +643,14 @@ class CinemaSourcesPanel(QWidget):
                 return (0, 0, idx)
             if s.kind == "hot_aggregator":
                 return (0, 1, idx)
-            pr = self._probe_results.get(s.id)
-            if pr is None:
-                return (2, 99999, idx)
-            ok, ms, _txt = pr
-            return (1 if ok else 3, ms if ok else 99999, idx)
+            rec = records.get(s.id)
+            if rec is None or rec.state == LATENCY_STATE_UNTESTED:
+                return (3, 99999, idx)
+            if rec.state == LATENCY_STATE_MEASURED:
+                return (1, int(rec.latency_ms or 0), idx)
+            if rec.state == LATENCY_STATE_CACHED:
+                return (2, int(rec.latency_ms or 99999), idx)
+            return (4, 99999, idx)
 
         self._sources = [s for _i, s in sorted(enumerate(self._sources), key=_sort_key)]
         self._save_and_notify()
@@ -586,14 +658,14 @@ class CinemaSourcesPanel(QWidget):
         self.toast_requested.emit("已按测速延迟从快到慢重新排序")
 
     def _disable_dead_sources(self) -> None:
-        if not self._probe_results:
+        if not self._probe_records:
             self.toast_requested.emit("完成全部测速后可禁用失效片源")
             return
         disabled = 0
         updated: list[CinemaSource] = []
         for s in self._sources:
-            pr = self._probe_results.get(s.id)
-            if pr is not None and not pr[0] and s.enabled and s.id != "rrdynb_catalog":
+            rec = self._probe_records.get(s.id)
+            if rec is not None and rec.state == LATENCY_STATE_UNAVAILABLE and s.enabled and s.id != "rrdynb_catalog":
                 updated.append(replace(s, enabled=False))
                 disabled += 1
             else:
@@ -614,54 +686,170 @@ class CinemaSourcesPanel(QWidget):
                 return None
         return None
 
-    def _probe_one(self, sid: str) -> None:
+    def _refresh_status_cell_for(self, sid: str) -> None:
+        vis_now = self._visible_sources()
+        for r_idx, s_obj in enumerate(vis_now):
+            if s_obj.id == sid:
+                cell = self.table.item(r_idx, 4)
+                if cell is not None:
+                    self._apply_status_cell_style(cell, s_obj)
+                break
+
+    def _probe_one(
+        self,
+        sid: str,
+        *,
+        batch_gen: int = 0,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         src = next((s for s in self._sources if s.id == sid), None)
         if src is None:
             return
-        vis = self._visible_sources()
-        for r_idx, vs in enumerate(vis):
-            if vs.id == sid:
-                cell = self.table.item(r_idx, 4)
-                if cell is not None:
-                    cell.setIcon(QIcon())
-                    cell.setText("测速中…")
-                    cell.setForeground(QColor(studio_theme.token("subtle")))
-                break
+        self._inflight_probe_ids.add(sid)
+        self._refresh_status_cell_for(sid)
         proxy = self._proxy_addr()
-        w = FnWorker(lambda _stop, s=src, p=proxy: probe_cinema_source(s, proxy=p, timeout=8.0))
+
+        def _run_probe(stop_fn, s=src, p=proxy, cev=cancel_event):
+            if stop_fn() or (cev is not None and cev.is_set()):
+                return None
+            res = probe_cinema_source(s, proxy=p, timeout=8.0)
+            if stop_fn() or (cev is not None and cev.is_set()):
+                return None
+            return res
+
+        w = FnWorker(_run_probe, abandon=True)
         self._probe_workers.append(w)
 
-        def _done(res, err, wk=w, target_sid=sid):
+        def _done(res, err, wk=w, target_sid=sid, bgen=batch_gen, cev=cancel_event):
             if wk in self._probe_workers:
                 self._probe_workers.remove(wk)
             release(wk)
+            self._inflight_probe_ids.discard(target_sid)
             if getattr(self, "_shut", False):
                 return
+            is_stale_batch = (
+                bgen != 0
+                and (
+                    bgen != self._batch_gen
+                    or not self._batch_probing
+                    or (cev is not None and cev.is_set())
+                )
+            )
+            if is_stale_batch or (res is None and err is None):
+                self._refresh_status_cell_for(target_sid)
+                self._update_summary_label()
+                return
             if err or res is None:
-                self._probe_results[target_sid] = (False, 9999, f"失败：{str(err)[:40]}")
+                norm_res = (False, 0, f"超时/失败：{str(err)[:40]}")
             else:
-                self._probe_results[target_sid] = res
-            vis_now = self._visible_sources()
-            for r_idx, s_obj in enumerate(vis_now):
-                if s_obj.id == target_sid:
-                    cell = self.table.item(r_idx, 4)
-                    if cell is not None:
-                        self._apply_status_cell_style(cell, s_obj)
-                    break
+                norm_res = res
+            self._probe_results[target_sid] = norm_res
+            self._probe_records[target_sid] = classify_source_latency(probe_result=norm_res)
+            self._refresh_status_cell_for(target_sid)
+            if bgen != 0 and bgen == self._batch_gen and self._batch_probing:
+                self._batch_pending_ids.discard(target_sid)
+                self._batch_done += 1
+                self._pump_batch_probe(bgen, cev)
+                if not self._batch_pending_ids and not self._batch_queue:
+                    self._finish_batch_probe(cancelled=False)
+                    return
+            self._update_summary_label()
 
         QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
+    def _pump_batch_probe(self, bgen: int, cancel_ev: threading.Event | None) -> None:
+        if not self._batch_probing or bgen != self._batch_gen:
+            return
+        if cancel_ev is not None and cancel_ev.is_set():
+            return
+        while self._batch_queue and len(self._inflight_probe_ids) < _MAX_CONCURRENT_PROBES:
+            next_sid = self._batch_queue.pop(0)
+            self._probe_one(next_sid, batch_gen=bgen, cancel_event=cancel_ev)
+
+    def _finish_batch_probe(self, *, cancelled: bool) -> None:
+        self._batch_probing = False
+        self._batch_queue.clear()
+        self._batch_pending_ids.clear()
+        self.probe_btn.setText("全部测速")
+        self.probe_btn.setEnabled(True)
+        self.cancel_probe_btn.hide()
+        self._update_summary_label()
+        if cancelled:
+            self.toast_requested.emit("已取消批量测速")
+        else:
+            counts = self.latency_summary()
+            self.toast_requested.emit(
+                f"测速完成：本机实测 {counts['measured']} 个，不可用 {counts['unavailable']} 个"
+            )
+
     def _probe_all(self) -> None:
-        for src in self._sources:
-            if src.enabled:
-                self._probe_one(src.id)
+        if self._batch_probing:
+            return
+        targets = [src.id for src in self._sources if src.enabled]
+        if not targets:
+            self.toast_requested.emit("暂无已启用片源可测速")
+            return
+        self._batch_gen += 1
+        cancel_ev = threading.Event()
+        self._batch_cancel_event = cancel_ev
+        self._batch_probing = True
+        self._batch_total = len(targets)
+        self._batch_done = 0
+        self._batch_queue = list(targets)
+        self._batch_pending_ids = set(targets)
+        self.probe_btn.setText("测速中…")
+        self.probe_btn.setEnabled(False)
+        self.cancel_probe_btn.show()
+        self._update_summary_label()
+        self._pump_batch_probe(self._batch_gen, cancel_ev)
+
+    def cancel_probe(self, *, silent: bool = False) -> None:
+        was_probing = self._batch_probing
+        if not was_probing and not self._probe_workers and not self._inflight_probe_ids:
+            return
+        self._batch_gen += 1
+        if self._batch_cancel_event is not None:
+            self._batch_cancel_event.set()
+            self._batch_cancel_event = None
+        affected = set(self._batch_pending_ids) | set(self._inflight_probe_ids)
+        self._batch_probing = False
+        self._batch_queue.clear()
+        self._batch_pending_ids.clear()
+        self._inflight_probe_ids.clear()
+        for w in list(self._probe_workers):
+            try:
+                w.cancel()
+            except Exception:
+                pass
+            release(w)
+        self._probe_workers.clear()
+        self.probe_btn.setText("全部测速")
+        self.probe_btn.setEnabled(True)
+        self.cancel_probe_btn.hide()
+        for sid in affected:
+            self._refresh_status_cell_for(sid)
+        self._update_summary_label()
+        if was_probing and not silent:
+            self.toast_requested.emit("已取消批量测速")
 
     def shutdown(self) -> None:
         self._shut = True
+        self._batch_gen += 1
+        self._batch_probing = False
+        self._batch_queue.clear()
+        self._batch_pending_ids.clear()
+        self._inflight_probe_ids.clear()
+        if self._batch_cancel_event is not None:
+            self._batch_cancel_event.set()
+            self._batch_cancel_event = None
         unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
             unbind()
         for w in list(self._probe_workers):
+            try:
+                w.cancel()
+            except Exception:
+                pass
             release(w)
         self._probe_workers.clear()

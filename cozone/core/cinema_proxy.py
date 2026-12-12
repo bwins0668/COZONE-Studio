@@ -686,6 +686,8 @@ class _RegisteredStream:
     root_token: str = ""
     _child_tokens: dict[str, str] = field(default_factory=dict)
     last_access_ts: float = field(default_factory=time.monotonic)
+    access_seq: int = 0
+    pin_gen: int = 0
 
     @property
     def timeshift_ram_bytes(self) -> int:
@@ -1276,6 +1278,75 @@ class _AudioWavTranscodeSession:
         self._kill_proc(proc)
 
 
+class _TrackedProxyHTTPServer(ThreadingHTTPServer):
+    """Loopback ThreadingHTTPServer with tracked worker threads and immediate listening socket close."""
+
+    daemon_threads = True
+    allow_reuse_address = False
+    block_on_close = False
+
+    def __init__(self, server_address: tuple[str, int], RequestHandlerClass) -> None:
+        self._closing = threading.Event()
+        self._worker_lock = threading.Lock()
+        self._worker_threads: set[threading.Thread] = set()
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address) -> None:
+        if self._closing.is_set():
+            self.shutdown_request(request)
+            return
+        t = threading.Thread(
+            target=self.process_request_thread,
+            args=(request, client_address),
+            name="og-cinema-proxy-worker",
+            daemon=True,
+        )
+        with self._worker_lock:
+            self._worker_threads.add(t)
+        t.start()
+
+    def process_request_thread(self, request, client_address) -> None:
+        cur = threading.current_thread()
+        try:
+            super().process_request_thread(request, client_address)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with self._worker_lock:
+                self._worker_threads.discard(cur)
+
+    def close_listening_socket_now(self) -> None:
+        """Stop accepting immediately, signal serve_forever exit, and close listening socket."""
+        self._closing.set()
+        try:
+            self._BaseServer__shutdown_request = True
+        except AttributeError:
+            pass
+        try:
+            self.server_close()
+        except OSError:
+            pass
+
+    def serve_forever(self, poll_interval: float = 0.02) -> None:
+        try:
+            super().serve_forever(poll_interval=poll_interval)
+        except (OSError, ValueError):
+            if not self._closing.is_set():
+                raise
+        finally:
+            try:
+                self._BaseServer__is_shut_down.set()
+            except AttributeError:
+                pass
+
+    def active_worker_threads(self) -> list[threading.Thread]:
+        with self._worker_lock:
+            dead = [t for t in self._worker_threads if not t.is_alive()]
+            for t in dead:
+                self._worker_threads.discard(t)
+            return list(self._worker_threads)
+
+
 class LocalCinemaProxy:
     """Loopback HTTP server proxying HLS manifests, AES-128 keys, TS chunks & Range MP4 streams."""
 
@@ -1284,6 +1355,10 @@ class LocalCinemaProxy:
         self._lock = threading.Lock()
         self._streams: dict[str, _RegisteredStream] = {}
         self._pinned_roots: set[str] = set()
+        self._pin_counts: dict[str, int] = {}
+        self._pin_generations: dict[str, int] = {}
+        self._pin_gen: int = 0
+        self._access_seq: int = 0
         self._remux_sessions: set[object] = set()
         self._active_client_sockets: dict[str, set[socket.socket]] = {}
         self._all_client_sockets: set[socket.socket] = set()
@@ -1291,8 +1366,11 @@ class LocalCinemaProxy:
         self._inflight_upstream_sockets: set[object] = set()
         self._inflight_upstream_by_token: dict[str, set[object]] = {}
         self._active_remux_by_token: dict[str, set[object]] = {}
-        self._server: ThreadingHTTPServer | None = None
+        self._server: _TrackedProxyHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._draining_servers: set[_TrackedProxyHTTPServer] = set()
+        self._draining_threads: set[threading.Thread] = set()
+        self._draining_pools: set[ThreadPoolExecutor] = set()
         self._stopping: bool = False
         self.port: int = 0
         # Pooled sessions are separated by proxy URL and egress policy to preserve TLS connections safely.
@@ -1669,33 +1747,95 @@ class LocalCinemaProxy:
                 tree.add(tok)
         return tree
 
+    def _clear_pin_locked(self, token: str) -> None:
+        if not token:
+            return
+        self._pinned_roots.discard(token)
+        self._pin_counts.pop(token, None)
+        self._pin_generations.pop(token, None)
+
+    def pin_generation(self, token_or_url: str = "") -> int:
+        """Return the current monotonic pin generation globally or for a specific stream root (0 if unpinned)."""
+        raw = str(token_or_url or "").strip()
+        with self._lock:
+            if not raw:
+                return int(self._pin_gen)
+            token = self._extract_token(raw)
+            if not token:
+                return 0
+            reg = self._streams.get(token)
+            root = (reg.root_token or token) if reg is not None else token
+            return int(self._pin_generations.get(root, 0))
+
+    def stream_pin_count(self, token_or_url: str) -> int:
+        """Return the active pin refcount for a stream root."""
+        token = self._extract_token(token_or_url)
+        if not token:
+            return 0
+        with self._lock:
+            reg = self._streams.get(token)
+            root = (reg.root_token or token) if reg is not None else token
+            return int(self._pin_counts.get(root, 0))
+
     def pin_stream(self, token_or_url: str) -> str:
-        """Pin a stream root so hover-prewarm capacity eviction never evicts the active playback tree."""
+        """Pin a live stream root with refcount + monotonic generation protection against capacity eviction."""
         token = self._extract_token(token_or_url)
         if not token:
             return ""
         with self._lock:
             reg = self._streams.get(token)
-            root = (reg.root_token or token) if reg is not None else token
+            if reg is None or reg.cancelled:
+                return ""
+            root = reg.root_token or token
+            root_reg = self._streams.get(root)
+            if root_reg is not None and root_reg.cancelled:
+                return ""
+            self._pin_gen += 1
+            gen = self._pin_gen
+            self._pin_counts[root] = self._pin_counts.get(root, 0) + 1
+            self._pin_generations[root] = gen
             self._pinned_roots.add(root)
             now = time.monotonic()
-            if reg is not None:
-                reg.last_access_ts = now
-            root_reg = self._streams.get(root)
-            if root_reg is not None:
-                root_reg.last_access_ts = now
+            self._access_seq += 1
+            seq = self._access_seq
+            for tok in self._resolve_tree_tokens_locked(root):
+                t_reg = self._streams.get(tok)
+                if t_reg is not None:
+                    t_reg.last_access_ts = now
+                    t_reg.access_seq = seq
+                    t_reg.pin_gen = gen
             return root
 
-    def unpin_stream(self, token_or_url: str) -> None:
-        """Unpin a previously pinned stream root."""
+    def unpin_stream(
+        self,
+        token_or_url: str,
+        *,
+        generation: int | None = None,
+        force: bool = False,
+    ) -> bool:
+        """Decrement pin refcount (ignoring stale generations). Returns True when the root is fully unpinned."""
         token = self._extract_token(token_or_url)
         if not token:
-            return
+            return False
         with self._lock:
             reg = self._streams.get(token)
             root = (reg.root_token or token) if reg is not None else token
-            self._pinned_roots.discard(root)
-            self._pinned_roots.discard(token)
+            cur_gen = self._pin_generations.get(root, 0)
+            if generation is not None:
+                if cur_gen == 0 or int(generation) < cur_gen:
+                    return False
+            if force:
+                self._clear_pin_locked(root)
+                self._clear_pin_locked(token)
+                return True
+            cur_cnt = self._pin_counts.get(root, 0)
+            if cur_cnt <= 1:
+                self._clear_pin_locked(root)
+                self._clear_pin_locked(token)
+                return True
+            self._pin_counts[root] = cur_cnt - 1
+            self._pinned_roots.add(root)
+            return False
 
     def cancel_stream(self, token_or_url: str = "") -> None:
         """Mark stream root & all child tokens cancelled and immediately abort active sockets (<1ms)."""
@@ -1713,7 +1853,7 @@ class LocalCinemaProxy:
             up_resps: list[object] = []
             remux_list: list[object] = []
             for tok in tree:
-                self._pinned_roots.discard(tok)
+                self._clear_pin_locked(tok)
                 reg = self._streams.get(tok)
                 if reg is not None:
                     reg.cancelled = True
@@ -1755,7 +1895,7 @@ class LocalCinemaProxy:
             remux_list: list[object] = []
             for tok in tree:
                 if cancel_stream:
-                    self._pinned_roots.discard(tok)
+                    self._clear_pin_locked(tok)
                 reg = self._streams.get(tok)
                 if reg is not None:
                     if cancel_stream:
@@ -1784,6 +1924,8 @@ class LocalCinemaProxy:
         """Cancel all registered streams and abort every active loopback, keep-alive & upstream socket."""
         with self._lock:
             self._pinned_roots.clear()
+            self._pin_counts.clear()
+            self._pin_generations.clear()
             for reg in self._streams.values():
                 reg.cancelled = True
                 reg.prefetch_gen += 1
@@ -1953,13 +2095,12 @@ class LocalCinemaProxy:
                             self.close_connection = True
                         proxy_ref._unregister_client_socket(token, self.connection)
 
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-            srv.daemon_threads = True
+            srv = _TrackedProxyHTTPServer(("127.0.0.1", 0), _Handler)
             self.port = int(srv.server_address[1])
             self._server = srv
             th = threading.Thread(
                 target=srv.serve_forever,
-                kwargs={"poll_interval": 0.05},
+                kwargs={"poll_interval": 0.02},
                 name="og-cinema-proxy",
                 daemon=True,
             )
@@ -1967,40 +2108,108 @@ class LocalCinemaProxy:
             self._thread = th
             return self.port
 
-    def stop(self) -> None:
+    def _prune_draining_locked(self) -> None:
+        for th in list(self._draining_threads):
+            if not th.is_alive():
+                self._draining_threads.discard(th)
+        for srv in list(self._draining_servers):
+            if not srv.active_worker_threads():
+                self._draining_servers.discard(srv)
+        for pool in list(self._draining_pools):
+            threads = getattr(pool, "_threads", ())
+            if not any(t.is_alive() for t in list(threads)):
+                self._draining_pools.discard(pool)
+
+    def _collect_owned_alive_threads(self) -> list[threading.Thread]:
         with self._lock:
-            self._stopping = True
-            srv = self._server
-            self._server = None
-            self.port = 0
-            self._thread = None
-            sessions = list(self._sessions.values())
-            self._sessions.clear()
-            pool = self._prefetch_pool
-            self._prefetch_pool_shutdown = True
-            for reg in self._streams.values():
-                reg.cancelled = True
-                reg.prefetch_gen += 1
-            self._streams.clear()
-            self._pinned_roots.clear()
-            self._prefetch_inflight.clear()
-            self._live_meta_keys.clear()
-            client_socks: list[object] = [
-                s for bucket in self._active_client_sockets.values() for s in bucket
-            ]
-            self._active_client_sockets.clear()
-            client_socks.extend(self._all_client_sockets)
-            self._all_client_sockets.clear()
-            inflight_socks = list(self._inflight_upstream_sockets)
-            self._inflight_upstream_sockets.clear()
-            self._inflight_upstream_by_token.clear()
-            up_resps = [r for bucket in self._active_upstream_resps.values() for r in bucket]
-            self._active_upstream_resps.clear()
-            remux_list = list(self._remux_sessions)
-            self._remux_sessions.clear()
-            self._active_remux_by_token.clear()
-            self._meta_cache.clear()
-            self._seg_cache.clear()
+            self._prune_draining_locked()
+            candidates: list[threading.Thread] = []
+            if self._thread is not None:
+                candidates.append(self._thread)
+            if self._server is not None:
+                candidates.extend(self._server.active_worker_threads())
+            if self._prefetch_pool is not None:
+                candidates.extend(list(getattr(self._prefetch_pool, "_threads", ())))
+            candidates.extend(list(self._draining_threads))
+            for srv in list(self._draining_servers):
+                candidates.extend(srv.active_worker_threads())
+            for pool in list(self._draining_pools):
+                candidates.extend(list(getattr(pool, "_threads", ())))
+        seen: set[int] = set()
+        alive: list[threading.Thread] = []
+        for th in candidates:
+            tid = id(th)
+            if tid in seen:
+                continue
+            seen.add(tid)
+            if th.is_alive():
+                alive.append(th)
+        return alive
+
+    def active_worker_count(self) -> int:
+        """Return total alive threads owned by this proxy (server loop, HTTP workers, prefetch pool, reapers)."""
+        return len(self._collect_owned_alive_threads())
+
+    def _detach_state_for_teardown_locked(self):
+        self._stopping = True
+        srv = self._server
+        self._server = None
+        self.port = 0
+        srv_thread = self._thread
+        self._thread = None
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        pool = self._prefetch_pool
+        self._prefetch_pool_shutdown = True
+        for reg in self._streams.values():
+            reg.cancelled = True
+            reg.prefetch_gen += 1
+        self._streams.clear()
+        self._pinned_roots.clear()
+        self._pin_counts.clear()
+        self._pin_generations.clear()
+        self._prefetch_inflight.clear()
+        self._live_meta_keys.clear()
+        client_socks: list[object] = [
+            s for bucket in self._active_client_sockets.values() for s in bucket
+        ]
+        self._active_client_sockets.clear()
+        client_socks.extend(self._all_client_sockets)
+        self._all_client_sockets.clear()
+        inflight_socks = list(self._inflight_upstream_sockets)
+        self._inflight_upstream_sockets.clear()
+        self._inflight_upstream_by_token.clear()
+        up_resps = [r for bucket in self._active_upstream_resps.values() for r in bucket]
+        self._active_upstream_resps.clear()
+        remux_list = list(self._remux_sessions)
+        self._remux_sessions.clear()
+        self._active_remux_by_token.clear()
+        self._meta_cache.clear()
+        self._seg_cache.clear()
+        self._prune_draining_locked()
+        return srv, srv_thread, pool, sessions, client_socks, inflight_socks, up_resps, remux_list
+
+    def stop(self) -> None:
+        """Fast non-blocking teardown (<50ms): closes listening socket immediately and reaps resources."""
+        with self._lock:
+            (
+                srv,
+                srv_thread,
+                pool,
+                sessions,
+                client_socks,
+                inflight_socks,
+                up_resps,
+                remux_list,
+            ) = self._detach_state_for_teardown_locked()
+            if srv is not None:
+                self._draining_servers.add(srv)
+            if srv_thread is not None and srv_thread.is_alive():
+                self._draining_threads.add(srv_thread)
+            if pool is not None:
+                self._draining_pools.add(pool)
+        if srv is not None:
+            srv.close_listening_socket_now()
         self._abort_unique_sockets(client_socks + inflight_socks)
         for resp in up_resps:
             self._abort_upstream_response(resp)
@@ -2018,57 +2227,231 @@ class LocalCinemaProxy:
                         _log.debug("close remux session failed during stop reaper", exc_info=True)
                 if _srv is not None:
                     try:
-                        _srv.shutdown()
+                        _srv.close_listening_socket_now()
                     except (OSError, RuntimeError):
-                        _log.debug("local proxy server shutdown failed", exc_info=True)
-                    finally:
-                        try:
-                            _srv.server_close()
-                        except (OSError, RuntimeError):
-                            _log.debug("local proxy server_close failed", exc_info=True)
+                        _log.debug("local proxy server close failed", exc_info=True)
                 for s in _sessions:
                     try:
                         s.close()
                     except (OSError, requests.RequestException, RuntimeError):
                         _log.debug("close pooled http session failed", exc_info=True)
 
-            threading.Thread(
+            reaper = threading.Thread(
                 target=_reap,
                 name="og-cinema-proxy-reaper",
                 daemon=True,
-            ).start()
+            )
+            with self._lock:
+                self._draining_threads.add(reaper)
+            reaper.start()
 
-    def _evict_oldest_stream_locked(self, *, protect_root: str = "", max_streams: int = 64) -> None:
+    def shutdown(self, timeout: float = 5.0) -> bool:
+        """Deterministic drain: immediately close listening sockets, abort in-flight I/O, and join all workers.
+
+        Returns True when 0 proxy worker/server/prefetch threads remain alive within ``timeout`` seconds.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._lock:
+            (
+                srv,
+                srv_thread,
+                pool,
+                sessions,
+                client_socks,
+                inflight_socks,
+                up_resps,
+                remux_list,
+            ) = self._detach_state_for_teardown_locked()
+            if srv is not None:
+                self._draining_servers.add(srv)
+            if srv_thread is not None and srv_thread.is_alive():
+                self._draining_threads.add(srv_thread)
+            if pool is not None:
+                self._draining_pools.add(pool)
+            servers_to_close = list(self._draining_servers)
+            pools_to_close = list(self._draining_pools)
+
+        # 1. Close listening sockets immediately so no new connections can be accepted
+        for s_obj in servers_to_close:
+            try:
+                s_obj.close_listening_socket_now()
+            except (OSError, RuntimeError):
+                _log.debug("close listening socket failed during shutdown", exc_info=True)
+
+        # 2. Abort all active client/upstream sockets, responses, remux pipes & pooled HTTP sessions
+        self._abort_unique_sockets(client_socks + inflight_socks)
+        for resp in up_resps:
+            self._abort_upstream_response(resp)
+        for rmx in remux_list:
+            try:
+                rmx.close()
+            except (OSError, RuntimeError, ValueError):
+                _log.debug("close remux session failed during shutdown", exc_info=True)
+        for s in sessions:
+            try:
+                s.close()
+            except (OSError, requests.RequestException, RuntimeError):
+                _log.debug("close pooled http session failed during shutdown", exc_info=True)
+
+        # 3. Cancel pending futures and signal all prefetch pool workers to exit
+        for p_obj in pools_to_close:
+            try:
+                p_obj.shutdown(wait=False, cancel_futures=True)
+            except (RuntimeError, OSError):
+                _log.debug("prefetch pool shutdown failed during shutdown", exc_info=True)
+
+        # 4. Deterministically join all owned threads (server loop, HTTP workers, prefetch pool, reapers)
+        current = threading.current_thread()
+        while True:
+            alive = [t for t in self._collect_owned_alive_threads() if t is not current]
+            if not alive:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            per_thread = min(0.08, max(0.005, remaining / max(1, len(alive))))
+            for th in alive:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                th.join(timeout=min(per_thread, rem))
+            # Sweep any sockets that raced right before stopping flag settled
+            with self._lock:
+                extra_socks = list(self._all_client_sockets) + list(self._inflight_upstream_sockets)
+                self._all_client_sockets.clear()
+                self._inflight_upstream_sockets.clear()
+                self._inflight_upstream_by_token.clear()
+                extra_resps = [r for b in self._active_upstream_resps.values() for r in b]
+                self._active_upstream_resps.clear()
+            if extra_socks:
+                self._abort_unique_sockets(extra_socks)
+            for r in extra_resps:
+                self._abort_upstream_response(r)
+
+        with self._lock:
+            self._prune_draining_locked()
+        return self.active_worker_count() == 0
+
+    def _abort_evicted_resources(
+        self,
+        socks: list[object],
+        resps: list[object],
+        remux_list: list[object],
+    ) -> None:
+        if socks:
+            self._abort_unique_sockets(socks)
+        for resp in resps:
+            self._abort_upstream_response(resp)
+        for rmx in remux_list:
+            try:
+                rmx.close()
+            except (OSError, RuntimeError, ValueError):
+                _log.debug("close evicted remux session failed", exc_info=True)
+
+    def _evict_oldest_stream_locked(
+        self,
+        *,
+        protect_root: str = "",
+        max_streams: int = 64,
+    ) -> tuple[list[object], list[object], list[object]]:
+        # Prune stale pins whose streams no longer exist or are all cancelled
+        for pinned_root in list(self._pinned_roots):
+            has_live = any(
+                (not reg.cancelled) and (k == pinned_root or reg.root_token == pinned_root)
+                for k, reg in self._streams.items()
+            )
+            if not has_live:
+                self._clear_pin_locked(pinned_root)
+
         protected = set(self._pinned_roots)
         if protect_root:
             protected.add(protect_root)
+
+        evict_socks: list[object] = []
+        evict_resps: list[object] = []
+        evict_remux: list[object] = []
+        hard_cap = max(max_streams * 2, 128)
+
         while len(self._streams) >= max_streams:
             evict_key = None
-            oldest_ts = float("inf")
+            best_rank: tuple[int, float, int] | None = None
             for k, reg in self._streams.items():
                 r_root = reg.root_token or k
-                if k in protected or r_root in protected:
+                if k == protect_root or r_root == protect_root:
                     continue
-                if reg.last_access_ts < oldest_ts:
-                    oldest_ts = reg.last_access_ts
+                if (not reg.cancelled) and (k in protected or r_root in protected):
+                    continue
+                rank = (0 if reg.cancelled else 1, reg.last_access_ts, reg.access_seq)
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
                     evict_key = k
+
             if evict_key is None:
+                # Only break pin protection if total registered streams hit hard safety cap
+                if len(self._streams) < hard_cap:
+                    break
+                best_pin_rank: tuple[int, float, int] | None = None
+                for k, reg in self._streams.items():
+                    r_root = reg.root_token or k
+                    if k == protect_root or r_root == protect_root:
+                        continue
+                    pin_rank = (int(reg.pin_gen), reg.last_access_ts, reg.access_seq)
+                    if best_pin_rank is None or pin_rank < best_pin_rank:
+                        best_pin_rank = pin_rank
+                        evict_key = k
+                if evict_key is None:
+                    break
+
+            evicted = self._streams.pop(evict_key, None)
+            if evicted is None:
                 break
-            self._streams.pop(evict_key, None)
+            evicted.cancelled = True
+            evicted.prefetch_gen += 1
+            if evicted.root_token:
+                parent_reg = self._streams.get(evicted.root_token)
+                if parent_reg is not None:
+                    for u_k, c_tok in list(parent_reg._child_tokens.items()):
+                        if c_tok == evict_key:
+                            parent_reg._child_tokens.pop(u_k, None)
+            else:
+                evicted._child_tokens.clear()
+            ev_root = evicted.root_token or evict_key
+            if not any((not r.cancelled) and (tk == ev_root or r.root_token == ev_root) for tk, r in self._streams.items()):
+                self._clear_pin_locked(ev_root)
+                protected.discard(ev_root)
+
+            evict_socks.extend(self._active_client_sockets.pop(evict_key, ()))
+            evict_resps.extend(self._active_upstream_resps.pop(evict_key, ()))
+            tok_inflight = self._inflight_upstream_by_token.pop(evict_key, ())
+            for s in tok_inflight:
+                self._inflight_upstream_sockets.discard(s)
+                evict_socks.append(s)
+            tok_remux = self._active_remux_by_token.pop(evict_key, ())
+            for rmx in tok_remux:
+                self._remux_sessions.discard(rmx)
+                evict_remux.append(rmx)
+
+        return evict_socks, evict_resps, evict_remux
 
     def _register_child_stream(self, parent_reg: _RegisteredStream, child_url: str) -> _RegisteredStream:
         root = parent_reg.root_token or parent_reg.token
         clean_url = str(child_url or "").strip()
+        evict_socks: list[object] = []
+        evict_resps: list[object] = []
+        evict_remux: list[object] = []
         with self._lock:
             root_reg = self._streams.get(root) or parent_reg
             existing_tok = root_reg._child_tokens.get(clean_url)
             if existing_tok:
                 existing = self._streams.get(existing_tok)
                 if existing is not None:
+                    self._access_seq += 1
                     existing.last_access_ts = time.monotonic()
+                    existing.access_seq = self._access_seq
                     return existing
             child_token = secrets.token_urlsafe(18)
             child_headers = _strip_cross_origin_auth_headers(parent_reg.headers, parent_reg.url, clean_url)
+            self._access_seq += 1
             child_reg = _RegisteredStream(
                 token=child_token,
                 url=clean_url,
@@ -2083,11 +2466,14 @@ class LocalCinemaProxy:
                 _timeshift_ram_box=root_reg._timeshift_ram_box,
                 cancelled=bool(parent_reg.cancelled or root_reg.cancelled),
                 root_token=root,
+                access_seq=self._access_seq,
+                pin_gen=self._pin_generations.get(root, 0),
             )
-            self._evict_oldest_stream_locked(protect_root=root)
+            evict_socks, evict_resps, evict_remux = self._evict_oldest_stream_locked(protect_root=root)
             self._streams[child_token] = child_reg
             root_reg._child_tokens[clean_url] = child_token
-            return child_reg
+        self._abort_evicted_resources(evict_socks, evict_resps, evict_remux)
+        return child_reg
 
     def register_stream(
         self,
@@ -2124,10 +2510,15 @@ class LocalCinemaProxy:
             root_token=str(root_token or ""),
         )
         with self._lock:
-            self._evict_oldest_stream_locked(protect_root=reg.root_token or token)
+            self._access_seq += 1
+            reg.access_seq = self._access_seq
+            eff_root = reg.root_token or token
+            reg.pin_gen = self._pin_generations.get(eff_root, 0)
+            evict_socks, evict_resps, evict_remux = self._evict_oldest_stream_locked(protect_root=eff_root)
             self._streams[token] = reg
             if clear_seg_cache:
                 self._prefetch_inflight.clear()
+        self._abort_evicted_resources(evict_socks, evict_resps, evict_remux)
         if clear_seg_cache:
             self._seg_cache.clear()
             self._close_all_remux()
@@ -2174,8 +2565,11 @@ class LocalCinemaProxy:
             audio_ext=resolved_ext,
         )
         with self._lock:
-            self._evict_oldest_stream_locked(protect_root=token)
+            self._access_seq += 1
+            reg.access_seq = self._access_seq
+            evict_socks, evict_resps, evict_remux = self._evict_oldest_stream_locked(protect_root=token)
             self._streams[token] = reg
+        self._abort_evicted_resources(evict_socks, evict_resps, evict_remux)
         return f"http://127.0.0.1:{self.port}/audio/{token}/track.{resolved_ext}"
 
     def _serve_audio(self, handler: BaseHTTPRequestHandler, reg: _RegisteredStream, *, head_only: bool) -> None:
@@ -2407,8 +2801,11 @@ class LocalCinemaProxy:
             trusted_proxy=trusted,
         )
         with self._lock:
-            self._evict_oldest_stream_locked(protect_root=token)
+            self._access_seq += 1
+            reg.access_seq = self._access_seq
+            evict_socks, evict_resps, evict_remux = self._evict_oldest_stream_locked(protect_root=token)
             self._streams[token] = reg
+        self._abort_evicted_resources(evict_socks, evict_resps, evict_remux)
         return f"http://127.0.0.1:{self.port}/remux/{token}/live.ts"
 
     def _serve_remux(self, handler: BaseHTTPRequestHandler, reg: _RegisteredStream, *, head_only: bool) -> None:
@@ -2984,11 +3381,15 @@ class LocalCinemaProxy:
             reg = self._streams.get(token)
             if reg is not None:
                 now = time.monotonic()
+                self._access_seq += 1
+                seq = self._access_seq
                 reg.last_access_ts = now
+                reg.access_seq = seq
                 if reg.root_token:
                     root_reg = self._streams.get(reg.root_token)
                     if root_reg is not None:
                         root_reg.last_access_ts = now
+                        root_reg.access_seq = seq
             return reg
 
     def _extract_token(self, proxy_url_or_token: str) -> str:
