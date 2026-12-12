@@ -30,14 +30,18 @@ of the rest).  The folder's other bookkeeping (``.og_account``, ``.og_incomplete
 from __future__ import annotations
 
 import errno
+import json
 import os
 import shutil
 import stat
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Callable, Iterable, Optional
+
+from . import durable as _durable
 
 NO_BIN = "回收站不可用，文件未删除"
 BATCH = 100                       # files per SHFileOperationW call
@@ -619,7 +623,7 @@ def record_deleted(paths: Iterable[str]) -> int:
 
 
 def _append_names(folder: str, names: list[str], stamp: str, have: frozenset) -> int:
-    """Append the names not in ``have`` (casefolded) to the folder's record; returns how many."""
+    """Append the names not in ``have`` (casefolded) to the folder's record durably; returns how many."""
     if not os.path.isdir(folder):
         return 0
     new: dict[str, str] = {}
@@ -629,19 +633,14 @@ def _append_names(folder: str, names: list[str], stamp: str, have: frozenset) ->
     if not new:
         return 0
     f = _marker(folder)
-    head = ""
+    added_body = "".join(f"{n}\t{stamp}\n" for n in new.values())
     if not f.exists():
-        head = DELETED_HEADER + "\n"
+        content = DELETED_HEADER + "\n" + added_body
     else:
-        with open(f, "rb") as fh:                       # a hand-edited file may lack the final newline
-            fh.seek(0, os.SEEK_END)
-            if fh.tell():
-                fh.seek(-1, os.SEEK_END)
-                head = "" if fh.read(1) == b"\n" else "\n"
-    with open(f, "a", encoding="utf-8", newline="\n") as fh:
-        fh.write(head + "".join(f"{n}\t{stamp}\n" for n in new.values()))
-        fh.flush()
-        os.fsync(fh.fileno())          # v0.44: the names survive a power cut (record_deleted tolerates OSError)
+        existing = f.read_text("utf-8-sig", errors="replace")
+        sep = "" if (not existing or existing.endswith("\n")) else "\n"
+        content = existing + sep + added_body
+    _durable.atomic_write_text(f, content, encoding="utf-8", keep_bak=None)
     return len(new)
 
 
@@ -674,10 +673,12 @@ def _forget(folder, names: Iterable[str], keys: Iterable[str]) -> int:
         if not keep:
             f.unlink()                                   # our own bookkeeping file, nothing of the user's
         else:
-            tmp = f.with_name(f.name + ".tmp")
-            tmp.write_text(DELETED_HEADER + "\n" + "".join(f"{n}\t{t}\n" for n, t in keep), "utf-8", newline="\n")
-            from .durable import fsync_replace
-            fsync_replace(tmp, f)
+            _durable.atomic_write_text(
+                f,
+                DELETED_HEADER + "\n" + "".join(f"{n}\t{t}\n" for n, t in keep),
+                encoding="utf-8",
+                keep_bak=None,
+            )
     except OSError:
         return 0
     return removed
@@ -804,5 +805,380 @@ def deleted_records(folders: Iterable[str]) -> list[dict]:
     return rows
 
 
-__all__ = ["trash_files", "trash_posts", "caption_files", "recycle_guard", "available", "reason_of", "NO_BIN",
-           "record_deleted", "forget_deleted", "forget_redownloaded", "deleted_folders", "deleted_records"]
+# ====================================================================== durable trash manifest & safe restore
+TRASH_MANIFEST_FILE = "trash_manifest.json"
+_manifest_lock = threading.Lock()
+
+
+def file_identity(path: str | os.PathLike) -> Optional[tuple[int, int]]:
+    """Return ``(st_dev, st_ino)`` for ``path`` via ``os.lstat``, or ``None`` if absent/unreadable."""
+    try:
+        st = os.lstat(path)
+        return (int(st.st_dev), int(st.st_ino))
+    except OSError:
+        return None
+
+
+def load_trash_manifest(manifest_path: str | os.PathLike) -> dict:
+    """Load the durable JSON trash manifest (recovering from ``.bak`` automatically on corruption)."""
+    res = _durable.read_json(manifest_path, expect=dict)
+    raw = res.data if isinstance(res.data, dict) else {}
+    entries = raw.get("entries")
+    clean_entries = [dict(e) for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+    return {
+        "version": int(raw.get("version") or 1),
+        "entries": clean_entries,
+    }
+
+
+def save_trash_manifest(manifest_path: str | os.PathLike, payload: dict) -> Path:
+    """Persist the trash manifest using durable atomic JSON write with ``.bak`` retention."""
+    p = Path(manifest_path)
+    entries = payload.get("entries") if isinstance(payload, dict) else []
+    normalized = {
+        "version": int((payload or {}).get("version") or 1),
+        "entries": [dict(e) for e in (entries or []) if isinstance(e, dict)],
+    }
+    text = json.dumps(normalized, ensure_ascii=False, indent=2) + "\n"
+    _durable.atomic_write_text(p, text, encoding="utf-8", keep_bak=0)
+    return p
+
+
+def record_trash_manifest(manifest_path: str | os.PathLike, entries: Iterable[dict]) -> dict:
+    """Thread-safely append/update trashed-file entries in ``manifest_path`` via durable atomic JSON write."""
+    p = Path(manifest_path)
+    with _manifest_lock:
+        payload = load_trash_manifest(p)
+        by_id: dict[str, int] = {
+            str(item.get("id")): idx
+            for idx, item in enumerate(payload["entries"])
+            if item.get("id")
+        }
+        now_ts = time.time()
+        for raw in entries:
+            if not isinstance(raw, dict):
+                continue
+            item = dict(raw)
+            eid = str(item.get("id") or uuid.uuid4().hex)
+            item["id"] = eid
+            if item.get("original_path"):
+                item["original_path"] = os.path.normpath(os.path.abspath(str(item["original_path"])))
+            if item.get("trashed_path"):
+                item["trashed_path"] = os.path.normpath(os.path.abspath(str(item["trashed_path"])))
+            if "st_dev" not in item or "st_ino" not in item:
+                probe = item.get("trashed_path") or item.get("original_path") or ""
+                ident = file_identity(probe) if probe else None
+                if ident is not None:
+                    item.setdefault("st_dev", ident[0])
+                    item.setdefault("st_ino", ident[1])
+            item.setdefault("trashed_at", now_ts)
+            if eid in by_id:
+                payload["entries"][by_id[eid]] = item
+            else:
+                by_id[eid] = len(payload["entries"])
+                payload["entries"].append(item)
+        save_trash_manifest(p, payload)
+        return payload
+
+
+def next_available_restore_path(original_path: str | os.PathLike) -> Path:
+    """Return ``original_path`` when free, else safely increment to ``stem (2).ext``, ``stem (3).ext``, ..."""
+    orig = Path(original_path)
+    if not os.path.lexists(orig):
+        return orig
+    stem, ext = os.path.splitext(orig.name)
+    if not stem:
+        stem, ext = orig.name, ""
+    counter = 2
+    while True:
+        cand = orig.with_name(f"{stem} ({counter}){ext}")
+        if not os.path.lexists(cand):
+            return cand
+        counter += 1
+
+
+def _move_no_clobber(src: Path, dst: Path) -> None:
+    """Move ``src`` to ``dst`` without overwriting any existing file at ``dst`` (raises ``FileExistsError``)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(dst):
+        raise FileExistsError(errno.EEXIST, "Destination already exists", str(dst))
+    try:
+        if os.name == "posix" and not src.is_symlink():
+            try:
+                os.link(src, dst)
+                os.unlink(src)
+                return
+            except OSError as link_exc:
+                if link_exc.errno == errno.EEXIST:
+                    raise FileExistsError(errno.EEXIST, "Destination already exists", str(dst)) from link_exc
+                if link_exc.errno == errno.EXDEV:
+                    raise
+                # Filesystem without hardlink support: fall through to os.rename check
+        os.rename(src, dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        tmp = _durable.tmp_path(dst)
+        try:
+            shutil.copy2(src, tmp)
+            fd = os.open(tmp, os.O_RDWR | getattr(os, "O_BINARY", 0))
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+            if os.path.lexists(dst):
+                raise FileExistsError(errno.EEXIST, "Destination already exists", str(dst))
+            os.rename(tmp, dst)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        os.unlink(src)
+
+
+def _move_overwrite(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(src, dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        tmp = _durable.tmp_path(dst)
+        try:
+            shutil.copy2(src, tmp)
+            _durable.fsync_replace(tmp, dst)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        os.unlink(src)
+
+
+def _update_manifest_restored(
+    manifest_path: str | os.PathLike,
+    *,
+    entry_id: Optional[str],
+    original_path: str,
+    trashed_path: str,
+    restored_path: str,
+) -> None:
+    p = Path(manifest_path)
+    with _manifest_lock:
+        payload = load_trash_manifest(p)
+        orig_norm = os.path.normcase(os.path.abspath(original_path))
+        src_norm = os.path.normcase(os.path.abspath(trashed_path))
+        changed = False
+        for item in payload["entries"]:
+            if entry_id and str(item.get("id") or "") == str(entry_id):
+                item["restored_path"] = restored_path
+                item["restored_at"] = time.time()
+                changed = True
+                break
+            item_orig = os.path.normcase(os.path.abspath(str(item.get("original_path") or "")))
+            item_src = os.path.normcase(os.path.abspath(str(item.get("trashed_path") or "")))
+            if (item_src and item_src == src_norm) or (item_orig and item_orig == orig_norm):
+                item["restored_path"] = restored_path
+                item["restored_at"] = time.time()
+                changed = True
+                break
+        if changed:
+            save_trash_manifest(p, payload)
+
+
+def restore_trashed_file(
+    trashed_path: str | os.PathLike,
+    original_path: str | os.PathLike,
+    *,
+    overwrite: bool = False,
+    rename_on_conflict: bool = True,
+    expected_identity: Optional[tuple[int, int]] = None,
+    manifest_path: Optional[str | os.PathLike] = None,
+    entry_id: Optional[str] = None,
+) -> dict:
+    """Restore ``trashed_path`` to ``original_path`` without silently clobbering newly created files.
+
+    When ``original_path`` already exists (checked via ``lexists`` and ``(st_dev, st_ino)``):
+    - By default (``overwrite=False, rename_on_conflict=True``), increments to ``stem (2).ext``, ``stem (3).ext``, ...
+    - With ``overwrite=False, rename_on_conflict=False``, refuses restoration and leaves both files untouched.
+    - With ``overwrite=True``, replaces ``original_path`` only when ``expected_identity`` is unset or matches.
+    """
+    src = Path(os.path.normpath(os.path.abspath(str(trashed_path))))
+    orig = Path(os.path.normpath(os.path.abspath(str(original_path))))
+    base_res = {
+        "ok": False,
+        "status": "error",
+        "original_path": str(orig),
+        "trashed_path": str(src),
+        "restored_path": "",
+        "renamed": False,
+        "conflict": False,
+        "existing_identity": None,
+        "error": "",
+    }
+    if not os.path.lexists(src):
+        base_res["status"] = "missing_source"
+        base_res["error"] = "回收站源文件不存在"
+        return base_res
+
+    src_ident = file_identity(src)
+    existing_ident = file_identity(orig)
+    exists_at_orig = os.path.lexists(orig)
+    if exists_at_orig and os.path.normcase(str(src)) == os.path.normcase(str(orig)):
+        base_res.update(ok=True, status="already_restored", restored_path=str(orig), existing_identity=existing_ident)
+        return base_res
+    if exists_at_orig and src_ident is not None and existing_ident == src_ident and existing_ident[1] != 0:
+        base_res.update(ok=True, status="same_file", restored_path=str(orig), existing_identity=existing_ident)
+        return base_res
+
+    conflict = bool(exists_at_orig)
+    identity_mismatch = bool(
+        conflict and expected_identity is not None and existing_ident is not None and existing_ident != expected_identity
+    )
+    base_res["conflict"] = conflict
+    base_res["existing_identity"] = existing_ident
+
+    try:
+        if conflict:
+            if overwrite and not identity_mismatch:
+                _move_overwrite(src, orig)
+                target = orig
+                renamed = False
+                status = "restored_overwritten"
+            elif not rename_on_conflict:
+                base_res["status"] = "conflict"
+                base_res["error"] = "目标路径已存在新文件，未覆盖"
+                return base_res
+            else:
+                target = orig
+                moved = False
+                for _ in range(1024):
+                    target = next_available_restore_path(orig)
+                    try:
+                        _move_no_clobber(src, target)
+                        moved = True
+                        break
+                    except FileExistsError:
+                        continue
+                if not moved:
+                    base_res["status"] = "conflict"
+                    base_res["error"] = "无法分配不冲突的恢复文件名"
+                    return base_res
+                renamed = True
+                status = "restored_renamed"
+        else:
+            try:
+                _move_no_clobber(src, orig)
+                target = orig
+                renamed = False
+                status = "restored"
+            except FileExistsError:
+                base_res["conflict"] = True
+                base_res["existing_identity"] = file_identity(orig)
+                if not rename_on_conflict:
+                    base_res["status"] = "conflict"
+                    base_res["error"] = "目标路径已存在新文件，未覆盖"
+                    return base_res
+                target = orig
+                moved = False
+                for _ in range(1024):
+                    target = next_available_restore_path(orig)
+                    try:
+                        _move_no_clobber(src, target)
+                        moved = True
+                        break
+                    except FileExistsError:
+                        continue
+                if not moved:
+                    base_res["status"] = "conflict"
+                    base_res["error"] = "无法分配不冲突的恢复文件名"
+                    return base_res
+                renamed = True
+                status = "restored_renamed"
+    except OSError as exc:
+        base_res["status"] = "error"
+        base_res["error"] = str(exc)
+        return base_res
+
+    if manifest_path is not None:
+        _update_manifest_restored(
+            manifest_path,
+            entry_id=entry_id,
+            original_path=str(orig),
+            trashed_path=str(src),
+            restored_path=str(target),
+        )
+    base_res.update(
+        ok=True,
+        status=status,
+        restored_path=str(target),
+        renamed=renamed,
+    )
+    return base_res
+
+
+def restore_from_manifest(
+    manifest_path: str | os.PathLike,
+    entry_id: str,
+    *,
+    overwrite: bool = False,
+    rename_on_conflict: bool = True,
+) -> dict:
+    """Look up ``entry_id`` in ``manifest_path`` and restore safely via :func:`restore_trashed_file`."""
+    payload = load_trash_manifest(manifest_path)
+    entry = next((e for e in payload["entries"] if str(e.get("id") or "") == str(entry_id)), None)
+    if entry is None:
+        return {
+            "ok": False,
+            "status": "not_found",
+            "original_path": "",
+            "trashed_path": "",
+            "restored_path": "",
+            "renamed": False,
+            "conflict": False,
+            "existing_identity": None,
+            "error": "未找到对应的回收站清单记录",
+        }
+    exp_ident: Optional[tuple[int, int]] = None
+    if entry.get("st_dev") is not None and entry.get("st_ino") is not None:
+        dev_i, ino_i = int(entry["st_dev"]), int(entry["st_ino"])
+        if ino_i != 0:
+            exp_ident = (dev_i, ino_i)
+    return restore_trashed_file(
+        entry.get("trashed_path") or "",
+        entry.get("original_path") or "",
+        overwrite=overwrite,
+        rename_on_conflict=rename_on_conflict,
+        expected_identity=exp_ident,
+        manifest_path=manifest_path,
+        entry_id=str(entry_id),
+    )
+
+
+__all__ = [
+    "trash_files",
+    "trash_posts",
+    "caption_files",
+    "recycle_guard",
+    "available",
+    "reason_of",
+    "NO_BIN",
+    "record_deleted",
+    "forget_deleted",
+    "forget_redownloaded",
+    "deleted_folders",
+    "deleted_records",
+    "TRASH_MANIFEST_FILE",
+    "file_identity",
+    "load_trash_manifest",
+    "save_trash_manifest",
+    "record_trash_manifest",
+    "next_available_restore_path",
+    "restore_trashed_file",
+    "restore_from_manifest",
+]

@@ -1,13 +1,16 @@
 """Embedded Library Lightbox stage & filmstrip overlay."""
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import re
+import threading
+import weakref
 import xml.etree.ElementTree as ET
 import zipfile
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QImage, QPainter, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QImage, QImageReader, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -31,10 +34,25 @@ from .theme import mono_font, studio_theme
 from .widgets import FlowLayout, StudioCard, _bind_theme_changed
 
 
+_IMAGE_EXTS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif", ".heic", ".heif", ".jfif", ".ico"}
+)
 _VIDEO_EXTS: frozenset[str] = frozenset({".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi"})
 _AUDIO_EXTS: frozenset[str] = frozenset({".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac", ".opus", ".ape", ".dsf"})
 _TEXT_DOC_EXTS: frozenset[str] = frozenset({".txt", ".md", ".nfo", ".csv", ".log", ".json"})
 _BOOK_DOC_EXTS: frozenset[str] = frozenset({".epub", ".pdf"})
+_SYNC_DECODE_GRACE_BYTES = 512 * 1024
+
+
+def _is_qt_valid(obj: object) -> bool:
+    if obj is None:
+        return False
+    try:
+        from shiboken6 import isValid
+
+        return bool(isValid(obj))
+    except (ImportError, TypeError):
+        return True
 
 
 def extract_document_preview(path: str, *, max_chars: int = 12000) -> str:
@@ -248,6 +266,18 @@ class _LightboxImageStage(QLabel):
             return
         super().mouseDoubleClickEvent(event)
 
+    def apply_theme(self) -> None:
+        if not _is_qt_valid(self):
+            return
+        stage_bg = studio_theme.token("surface0" if studio_theme.is_dark else "card2")
+        border = studio_theme.token("border")
+        muted = studio_theme.token("muted")
+        self.setStyleSheet(
+            f"QLabel {{ background: {stage_bg}; color: {muted}; "
+            f"border: 1px solid {border}; border-radius: 10px; }}"
+        )
+        self.update()
+
     def paintEvent(self, event) -> None:  # noqa: N802
         if not self.has_image:
             super().paintEvent(event)
@@ -255,6 +285,10 @@ class _LightboxImageStage(QLabel):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        stage_bg = QColor(studio_theme.token("surface0" if studio_theme.is_dark else "card2"))
+        p.setPen(Qt.NoPen)
+        p.setBrush(stage_bg)
+        p.drawRoundedRect(QRectF(self.rect()), 10.0, 10.0)
         fr = self._fit_rect()
         dw = fr.width() * self._zoom
         dh = fr.height() * self._zoom
@@ -267,20 +301,49 @@ class _LightboxImageStage(QLabel):
 
 
 class _LightboxHudBar(QFrame):
-    """Borderless dark HUD bar for Lightbox media transport and image inspection tools."""
+    """4-theme adaptive HUD bar for Lightbox media transport and image inspection tools."""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("lightboxHudBar")
         self.setFrameShape(QFrame.NoFrame)
 
+    def hud_fill_color(self) -> QColor:
+        base = QColor(studio_theme.token("menu" if studio_theme.is_dark else "card2"))
+        base.setAlpha(234 if studio_theme.is_dark else 242)
+        return base
+
+    def hud_border_color(self) -> QColor:
+        edge = QColor(studio_theme.token("border_strong" if studio_theme.is_dark else "border"))
+        edge.setAlpha(210)
+        return edge
+
+    def apply_theme(self) -> None:
+        if not _is_qt_valid(self):
+            return
+        txt = studio_theme.token("text")
+        muted = studio_theme.token("muted")
+        hover = studio_theme.token("hover")
+        pressed = studio_theme.token("pressed")
+        accent = studio_theme.token("accent")
+        track = studio_theme.token("track")
+        self.setStyleSheet(
+            f"#lightboxHudBar QLabel {{ color: {muted}; background: transparent; }}"
+            f"#lightboxHudBar QPushButton[tier='ghost'] {{ color: {txt}; background: transparent; border-radius: 6px; padding: 2px 8px; }}"
+            f"#lightboxHudBar QPushButton[tier='ghost']:hover {{ background: {hover}; }}"
+            f"#lightboxHudBar QPushButton[tier='ghost']:pressed, #lightboxHudBar QPushButton[tier='ghost']:checked {{ background: {pressed}; }}"
+            f"#lightboxHudBar QSlider::groove:horizontal {{ background: {track}; height: 4px; border-radius: 2px; }}"
+            f"#lightboxHudBar QSlider::sub-page:horizontal {{ background: {accent}; height: 4px; border-radius: 2px; }}"
+            f"#lightboxHudBar QSlider::handle:horizontal {{ background: {accent}; width: 10px; height: 10px; margin: -3px 0; border-radius: 5px; }}"
+        )
+        self.update()
+
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.setPen(Qt.NoPen)
-        fill = QColor(14, 14, 18, 232) if studio_theme.is_dark else QColor(studio_theme.token("card2"))
-        p.setBrush(fill)
-        p.drawRoundedRect(QRectF(self.rect()), 12.0, 12.0)
+        p.setPen(QPen(self.hud_border_color(), 1.0))
+        p.setBrush(self.hud_fill_color())
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12.0, 12.0)
         p.end()
 
 
@@ -301,13 +364,27 @@ class LightboxOverlay(QWidget):
     file_changed = Signal(str)
     open_in_cinema_requested = Signal(str)
     enqueue_in_music_requested = Signal(object)
+    _image_decoded = Signal(int, str, object)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.StrongFocus)
+        self._shut: bool = False
         self._row: dict | None = None
         self._files: list[dict] = []
         self._file_idx = 0
+        self._decode_gen: int = 0
+        self._decode_lock = threading.Lock()
+        self._decode_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._decode_futures: set[concurrent.futures.Future] = set()
+        self._active_cancel_events: set[threading.Event] = set()
+        self._decode_image_fn = self._default_decode_image
+        self._decode_grace_sec: float = 0.03
+        self._filmstrip_active_btn_ref: weakref.ReferenceType[QPushButton] | None = None
+        self._filmstrip_scroll_timer = QTimer(self)
+        self._filmstrip_scroll_timer.setSingleShot(True)
+        self._filmstrip_scroll_timer.timeout.connect(self._center_active_filmstrip_btn)
+        self._image_decoded.connect(self._on_image_decoded, Qt.QueuedConnection)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 16)
@@ -625,7 +702,8 @@ class LightboxOverlay(QWidget):
 
         body.addWidget(side, 0)
         root.addLayout(body, 1)
-        _bind_theme_changed(self, "_refresh_stage_icons")
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
 
     def show_row(self, row: dict, files: list[dict], *, has_prev: bool, has_next: bool) -> None:
         self._row = row
@@ -680,8 +758,117 @@ class LightboxOverlay(QWidget):
             return str(self._files[self._file_idx].get("path") or "")
         return str((self._row or {}).get("first_file") or "")
 
+    @staticmethod
+    def _default_decode_image(path: str, cancel_evt: threading.Event) -> QImage:
+        if cancel_evt.is_set():
+            return QImage()
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        img = reader.read()
+        if cancel_evt.is_set():
+            return QImage()
+        if img.isNull():
+            img = QImage(path)
+        return QImage() if cancel_evt.is_set() else img
+
+    def _next_decode_generation(self) -> int:
+        with self._decode_lock:
+            self._decode_gen += 1
+            gen = self._decode_gen
+            cancels = list(self._active_cancel_events)
+            self._active_cancel_events.clear()
+            futures = list(self._decode_futures)
+            self._decode_futures.clear()
+        for evt in cancels:
+            evt.set()
+        for fut in futures:
+            fut.cancel()
+        return gen
+
+    def cancel_pending_decode(self) -> int:
+        """Invalidate in-flight image decodes by advancing the generation token and signalling cancellation."""
+        return self._next_decode_generation()
+
+    def _stop_animations(self) -> None:
+        veil = getattr(self, "_preview_veil", None)
+        if veil is not None and _is_qt_valid(veil):
+            try:
+                veil.cancel()
+            except RuntimeError:
+                pass
+        scroll = getattr(self, "_filmstrip_scroll", None)
+        if scroll is not None and _is_qt_valid(scroll):
+            try:
+                sb = scroll.horizontalScrollBar()
+                anims = getattr(sb, "_og_prop_anims", None)
+                if isinstance(anims, dict):
+                    for anim in list(anims.values()):
+                        try:
+                            anim.stop()
+                            anim.deleteLater()
+                        except Exception:
+                            pass
+                    anims.clear()
+            except RuntimeError:
+                pass
+
+    def cancel_pending_work(self, *, stop_media: bool = False) -> None:
+        """Deterministically cancel background decodes, pending timers, and transition animations."""
+        self.cancel_pending_decode()
+        timer = getattr(self, "_filmstrip_scroll_timer", None)
+        if timer is not None and _is_qt_valid(timer):
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass
+        self._filmstrip_active_btn_ref = None
+        self._stop_animations()
+        if stop_media:
+            self.stop_media()
+
+    def shutdown(self) -> None:
+        """Idempotent teardown: stop timers/animations/media, cancel decodes, shut down pool, unbind theme."""
+        self._shut = True
+        self.cancel_pending_work(stop_media=True)
+        unbind_fn = getattr(self, "_unbind_theme", None)
+        if callable(unbind_fn):
+            try:
+                unbind_fn()
+            except Exception:
+                pass
+        with self._decode_lock:
+            executor = self._decode_executor
+            self._decode_executor = None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        mp = getattr(self, "_mp", None)
+        if mp is not None and _is_qt_valid(mp):
+            for sig_name, slot in (
+                ("positionChanged", self._on_media_pos),
+                ("durationChanged", self._on_media_dur),
+                ("playbackStateChanged", self._on_media_state),
+                ("errorOccurred", self._on_media_error),
+            ):
+                sig = getattr(mp, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(slot)
+                    except (RuntimeError, TypeError):
+                        pass
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self.cancel_pending_work(stop_media=True)
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(event)
+
     def _handle_close_click(self) -> None:
-        self.stop_media()
+        self.cancel_pending_work(stop_media=True)
         self.closed.emit()
 
     def stop_media(self) -> None:
@@ -850,23 +1037,42 @@ class LightboxOverlay(QWidget):
         for btn in getattr(self, "_img_tools", ()):
             btn.setVisible(bool(visible))
 
-    def _refresh_stage_icons(self) -> None:
+    def apply_theme(self) -> None:
+        """Apply 4-theme HUD, stage, document preview, and vector icon styling."""
+        if self._shut or not _is_qt_valid(self):
+            return
         try:
-            if hasattr(self, "back_btn"):
+            if hasattr(self, "preview_lbl") and _is_qt_valid(self.preview_lbl):
+                self.preview_lbl.apply_theme()
+            if hasattr(self, "_media_bar") and _is_qt_valid(self._media_bar):
+                self._media_bar.apply_theme()
+            if hasattr(self, "_img_tools_bar") and _is_qt_valid(self._img_tools_bar):
+                self._img_tools_bar.apply_theme()
+            if hasattr(self, "doc_preview") and _is_qt_valid(self.doc_preview):
+                self.doc_preview.setStyleSheet(
+                    f"QPlainTextEdit#lightboxDocPreview {{ "
+                    f"background: {studio_theme.token('input')}; "
+                    f"color: {studio_theme.token('text')}; "
+                    f"border: 1px solid {studio_theme.token('border')}; "
+                    f"border-radius: 8px; padding: 8px; }}"
+                )
+            if hasattr(self, "back_btn") and _is_qt_valid(self.back_btn):
                 self.back_btn.setIcon(studio_theme.icon("chevron_left", "text", 14))
                 self.prev_btn.setIcon(studio_theme.icon("chevron_left", "text", 14))
                 self.next_btn.setIcon(studio_theme.icon("chevron_right", "text", 14))
                 self.popout_btn.setIcon(studio_theme.icon("external", "muted", 14))
-            if hasattr(self, "zoom_out_btn"):
+            if hasattr(self, "zoom_out_btn") and _is_qt_valid(self.zoom_out_btn):
                 self.zoom_out_btn.setIcon(studio_theme.icon("zoom_out", "text", 14))
                 self.zoom_in_btn.setIcon(studio_theme.icon("zoom_in", "text", 14))
                 self.copy_img_btn.setIcon(studio_theme.icon("copy", "text", 13))
                 self._rate_btn.setIcon(studio_theme.icon("gauge", "text", 13))
-                self._mute_btn.setIcon(studio_theme.icon("volume_mute" if self._mute_btn.isChecked() else "volume", "text", 14))
-            if hasattr(self, "_play_btn"):
+                self._mute_btn.setIcon(
+                    studio_theme.icon("volume_mute" if self._mute_btn.isChecked() else "volume", "text", 14)
+                )
+            if hasattr(self, "_play_btn") and _is_qt_valid(self._play_btn):
                 playing = False
                 mp = getattr(self, "_mp", None)
-                if mp is not None:
+                if mp is not None and _is_qt_valid(mp):
                     try:
                         from ..music_player import multimedia
 
@@ -877,24 +1083,23 @@ class LightboxOverlay(QWidget):
                     except Exception:
                         pass
                 self._play_btn.setIcon(studio_theme.icon("pause" if playing else "play", "accent_fg", 14))
-            if hasattr(self, "fav_btn"):
+            if hasattr(self, "fav_btn") and _is_qt_valid(self.fav_btn):
                 fav = bool((self._row or {}).get("favorite"))
                 self.fav_btn.setIcon(studio_theme.icon("star", "warn" if fav else "muted", 14))
-            if hasattr(self, "open_cinema_btn"):
+            if hasattr(self, "open_cinema_btn") and _is_qt_valid(self.open_cinema_btn):
                 self.open_cinema_btn.setIcon(studio_theme.icon("film", "text", 13))
-            if hasattr(self, "enqueue_music_btn"):
+            if hasattr(self, "enqueue_music_btn") and _is_qt_valid(self.enqueue_music_btn):
                 self.enqueue_music_btn.setIcon(studio_theme.icon("music", "text", 13))
-            if hasattr(self, "_media_bar"):
-                self._media_bar.update()
-            if hasattr(self, "_img_tools_bar"):
-                self._img_tools_bar.update()
         except RuntimeError:
             return
+
+    def _refresh_stage_icons(self) -> None:
+        self.apply_theme()
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
         if event.type() in (QEvent.PaletteChange, QEvent.ApplicationPaletteChange, QEvent.StyleChange):
-            self._refresh_stage_icons()
+            self.apply_theme()
 
     def _on_zoom_changed(self, z: float) -> None:
         if hasattr(self, "zoom_reset_btn"):
@@ -926,7 +1131,113 @@ class LightboxOverlay(QWidget):
             except Exception:
                 pass
 
+    def _reset_compare_btn(self, *, enabled: bool) -> None:
+        if hasattr(self, "compare_btn") and _is_qt_valid(self.compare_btn):
+            self.compare_btn.setEnabled(bool(enabled))
+            self.compare_btn.blockSignals(True)
+            self.compare_btn.setChecked(False)
+            self.compare_btn.blockSignals(False)
+            self.compare_btn.setProperty("bridge", "")
+            self.compare_btn.style().unpolish(self.compare_btn)
+            self.compare_btn.style().polish(self.compare_btn)
+
+    def _show_non_image_or_fallback(self, path: str, *, fname: str) -> None:
+        ext = os.path.splitext(path)[1].lower() if path else ""
+        file_exists = bool(path and os.path.isfile(path))
+        if file_exists:
+            if ext in _TEXT_DOC_EXTS or ext in _BOOK_DOC_EXTS:
+                self._set_image_tools_visible(False)
+                self.doc_preview.setPlainText(extract_document_preview(path))
+                self._stage_stack.setCurrentWidget(self.doc_preview)
+                return
+            if (ext in _VIDEO_EXTS or ext in _AUDIO_EXTS) and self._load_inline_media(
+                path, is_video=(ext in _VIDEO_EXTS), fname=fname
+            ):
+                return
+        self._set_image_tools_visible(False)
+        self._stage_stack.setCurrentWidget(self.preview_lbl)
+        self.preview_lbl.setPixmap(QPixmap())
+        kind_txt = type_badge(self._row or {}) or "多媒体文件"
+        self.preview_lbl.setText(f"[{kind_txt}]\n{fname}\n\n可用系统应用打开")
+
+    def _apply_decoded_image(self, gen: int, path: str, img: object) -> None:
+        if self._shut or not _is_qt_valid(self) or not _is_qt_valid(self.preview_lbl):
+            return
+        with self._decode_lock:
+            if gen != self._decode_gen:
+                return
+        if isinstance(img, QImage) and not img.isNull():
+            pix = QPixmap.fromImage(img)
+            self._stage_stack.setCurrentWidget(self.preview_lbl)
+            self.preview_lbl.set_source_pixmap(pix)
+            self._set_image_tools_visible(True)
+            self._reset_compare_btn(enabled=len(self._files) >= 2)
+            return
+        fname = os.path.basename(path) if path else "未找到文件"
+        self._show_non_image_or_fallback(path, fname=fname)
+
+    def _on_image_decoded(self, gen: int, path: str, img: object) -> None:
+        self._apply_decoded_image(gen, path, img)
+
+    def _schedule_image_decode(self, path: str, gen: int) -> None:
+        if self._shut:
+            return
+        cancel_evt = threading.Event()
+        consumed_sync = [False]
+        with self._decode_lock:
+            if gen != self._decode_gen or self._shut:
+                return
+            had_in_flight = bool(self._active_cancel_events)
+            self._active_cancel_events.add(cancel_evt)
+            if self._decode_executor is None:
+                self._decode_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=2,
+                    thread_name_prefix="cozone-lightbox-decode",
+                )
+            executor = self._decode_executor
+
+        def _worker() -> QImage:
+            try:
+                img = self._decode_image_fn(path, cancel_evt)
+            except Exception:
+                img = QImage()
+            stale = cancel_evt.is_set() or self._shut
+            with self._decode_lock:
+                self._active_cancel_events.discard(cancel_evt)
+                stale = stale or (gen != self._decode_gen)
+            if stale:
+                return QImage()
+            if not consumed_sync[0] and _is_qt_valid(self):
+                try:
+                    self._image_decoded.emit(gen, path, img)
+                except RuntimeError:
+                    pass
+            return img
+
+        fut = executor.submit(_worker)
+        with self._decode_lock:
+            self._decode_futures.add(fut)
+        fut.add_done_callback(lambda f: self._decode_futures.discard(f))
+
+        grace = max(0.0, float(getattr(self, "_decode_grace_sec", 0.0) or 0.0))
+        if grace > 0.0 and not had_in_flight:
+            try:
+                small_enough = os.path.getsize(path) <= _SYNC_DECODE_GRACE_BYTES
+            except OSError:
+                small_enough = False
+            if small_enough:
+                try:
+                    img = fut.result(timeout=grace)
+                    consumed_sync[0] = True
+                    self._apply_decoded_image(gen, path, img)
+                except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError):
+                    pass
+
     def _render_current_file(self) -> None:
+        if self._shut or not _is_qt_valid(self):
+            return
+        self._stop_animations()
+        gen = self._next_decode_generation()
         self.stop_media()
         total = len(self._files)
         self.prev_file_btn.setEnabled(self._file_idx > 0)
@@ -942,36 +1253,20 @@ class LightboxOverlay(QWidget):
         if hasattr(self, "enqueue_music_btn"):
             self.enqueue_music_btn.setVisible(file_exists and ext_cur in _AUDIO_EXTS)
         if file_exists:
-            img = QImage(p)
-            if not img.isNull():
-                pix = QPixmap.fromImage(img)
-                self._stage_stack.setCurrentWidget(self.preview_lbl)
-                self.preview_lbl.set_source_pixmap(pix)
+            if ext_cur in _TEXT_DOC_EXTS or ext_cur in _BOOK_DOC_EXTS or ext_cur in _VIDEO_EXTS or ext_cur in _AUDIO_EXTS:
+                self._show_non_image_or_fallback(p, fname=fname)
+                return
+            self._stage_stack.setCurrentWidget(self.preview_lbl)
+            self.preview_lbl.setPixmap(QPixmap())
+            self.preview_lbl.setText("加载中…")
+            if ext_cur in _IMAGE_EXTS:
                 self._set_image_tools_visible(True)
-                if hasattr(self, "compare_btn"):
-                    self.compare_btn.setEnabled(total >= 2)
-                    self.compare_btn.blockSignals(True)
-                    self.compare_btn.setChecked(False)
-                    self.compare_btn.blockSignals(False)
-                    self.compare_btn.setProperty("bridge", "")
-                    self.compare_btn.style().unpolish(self.compare_btn)
-                    self.compare_btn.style().polish(self.compare_btn)
-                return
-            ext = os.path.splitext(p)[1].lower()
-            if ext in _TEXT_DOC_EXTS or ext in _BOOK_DOC_EXTS:
+                self._reset_compare_btn(enabled=total >= 2)
+            else:
                 self._set_image_tools_visible(False)
-                self.doc_preview.setPlainText(extract_document_preview(p))
-                self._stage_stack.setCurrentWidget(self.doc_preview)
-                return
-            if (ext in _VIDEO_EXTS or ext in _AUDIO_EXTS) and self._load_inline_media(
-                p, is_video=(ext in _VIDEO_EXTS), fname=fname
-            ):
-                return
-        self._set_image_tools_visible(False)
-        self._stage_stack.setCurrentWidget(self.preview_lbl)
-        self.preview_lbl.setPixmap(QPixmap())
-        kind_txt = type_badge(self._row or {}) or "多媒体文件"
-        self.preview_lbl.setText(f"[{kind_txt}]\n{fname}\n\n可用系统应用打开")
+            self._schedule_image_decode(p, gen)
+            return
+        self._show_non_image_or_fallback(p, fname=fname)
 
     def _toggle_compare_next(self, on: bool) -> None:
         self.compare_btn.setProperty("bridge", "active" if on else "")
@@ -980,6 +1275,7 @@ class LightboxOverlay(QWidget):
         if not on or len(self._files) < 2:
             self._render_current_file()
             return
+        self._next_decode_generation()
         cur_p = self._current_file_path()
         nxt_idx = (self._file_idx + 1) % len(self._files)
         nxt_p = str((self._files[nxt_idx] or {}).get("path") or "")
@@ -1033,9 +1329,31 @@ class LightboxOverlay(QWidget):
             return out_p
         return ""
 
+    def _center_active_filmstrip_btn(self) -> None:
+        if self._shut or not _is_qt_valid(self):
+            return
+        scroll = getattr(self, "_filmstrip_scroll", None)
+        ref = self._filmstrip_active_btn_ref
+        btn_ref = ref() if ref is not None else None
+        if scroll is None or btn_ref is None or not _is_qt_valid(scroll) or not _is_qt_valid(btn_ref):
+            return
+        try:
+            sb = scroll.horizontalScrollBar()
+            center_x = btn_ref.geometry().center().x() - scroll.viewport().width() // 2
+            target_val = max(sb.minimum(), min(sb.maximum(), center_x))
+            if motion_enabled(scroll):
+                animate_property(sb, b"value", sb.value(), target_val, duration=150)
+            else:
+                sb.setValue(target_val)
+        except RuntimeError:
+            return
+
     def _rebuild_filmstrip(self) -> None:
         if not hasattr(self, "_filmstrip_lay"):
             return
+        if hasattr(self, "_filmstrip_scroll_timer") and _is_qt_valid(self._filmstrip_scroll_timer):
+            self._filmstrip_scroll_timer.stop()
+        self._filmstrip_active_btn_ref = None
         while self._filmstrip_lay.count():
             it = self._filmstrip_lay.takeAt(0)
             w = it.widget()
@@ -1072,21 +1390,8 @@ class LightboxOverlay(QWidget):
         if hasattr(self, "_filmstrip_scroll"):
             self._filmstrip_scroll.show()
             if active_btn is not None:
-                def _center_active(btn_ref=active_btn) -> None:
-                    try:
-                        if not hasattr(self, "_filmstrip_scroll") or btn_ref is None:
-                            return
-                        sb = self._filmstrip_scroll.horizontalScrollBar()
-                        center_x = btn_ref.geometry().center().x() - self._filmstrip_scroll.viewport().width() // 2
-                        target_val = max(sb.minimum(), min(sb.maximum(), center_x))
-                        if motion_enabled(self._filmstrip_scroll):
-                            animate_property(sb, b"value", sb.value(), target_val, duration=150)
-                        else:
-                            sb.setValue(target_val)
-                    except RuntimeError:
-                        return
-
-                QTimer.singleShot(0, self, _center_active)
+                self._filmstrip_active_btn_ref = weakref.ref(active_btn)
+                self._filmstrip_scroll_timer.start(0)
         self._filmstrip_wrap.show()
 
     def _jump_file(self, idx: int) -> None:
@@ -1164,35 +1469,47 @@ class LightboxOverlay(QWidget):
             self._handle_close_click()
             event.accept()
             return
+        if self.tag_edit.hasFocus():
+            super().keyPressEvent(event)
+            return
         if key == Qt.Key_Left:
-            self.prev_requested.emit()
+            if event.modifiers() & Qt.ShiftModifier:
+                self._prev_file()
+            else:
+                self.prev_requested.emit()
             event.accept()
             return
         if key == Qt.Key_Right:
-            self.next_requested.emit()
+            if event.modifiers() & Qt.ShiftModifier:
+                self._next_file()
+            else:
+                self.next_requested.emit()
             event.accept()
             return
-        if key == Qt.Key_Z and self.preview_lbl.has_image and not self.tag_edit.hasFocus():
+        if key == Qt.Key_Space:
+            if self._media_bar.isVisible():
+                self._toggle_media_play()
+            else:
+                self._handle_close_click()
+            event.accept()
+            return
+        if key == Qt.Key_Z and self.preview_lbl.has_image:
             self._toggle_1to1_zoom()
             event.accept()
             return
-        if key == Qt.Key_Space and self._media_bar.isVisible() and not self.tag_edit.hasFocus():
+        if key == Qt.Key_K and self._media_bar.isVisible():
             self._toggle_media_play()
             event.accept()
             return
-        if key == Qt.Key_K and self._media_bar.isVisible() and not self.tag_edit.hasFocus():
-            self._toggle_media_play()
-            event.accept()
-            return
-        if key == Qt.Key_J and self._media_bar.isVisible() and not self.tag_edit.hasFocus():
+        if key == Qt.Key_J and self._media_bar.isVisible():
             self._shuttle_media(-5000)
             event.accept()
             return
-        if key == Qt.Key_L and self._media_bar.isVisible() and not self.tag_edit.hasFocus():
+        if key == Qt.Key_L and self._media_bar.isVisible():
             self._shuttle_media(5000)
             event.accept()
             return
-        if key == Qt.Key_S and not self.tag_edit.hasFocus():
+        if key == Qt.Key_S:
             if self.capture_current_frame():
                 event.accept()
                 return
