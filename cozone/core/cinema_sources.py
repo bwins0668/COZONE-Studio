@@ -1,12 +1,14 @@
 """Persistent storage, schema migration & pack import/export for selectable Cinema sites & VOD resolvers."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import tempfile
+import time
 from typing import Iterable
 from urllib.parse import urlsplit
 
@@ -19,6 +21,200 @@ CINEMA_PACK_SCHEMA = "cozone.cinema-source-pack.v1"
 MAX_CINEMA_SOURCES = 64
 MAX_CINEMA_PACK_BYTES = 512 * 1024
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+LATENCY_STATE_UNTESTED = "untested"
+LATENCY_STATE_MEASURED = "measured"
+LATENCY_STATE_CACHED = "cached"
+LATENCY_STATE_UNAVAILABLE = "unavailable"
+LATENCY_STATES: tuple[str, ...] = (
+    LATENCY_STATE_UNTESTED,
+    LATENCY_STATE_MEASURED,
+    LATENCY_STATE_CACHED,
+    LATENCY_STATE_UNAVAILABLE,
+)
+_CACHED_HEALTH_MAX_AGE_SEC = 172_800.0
+
+
+@dataclass(frozen=True)
+class SourceLatencyRecord:
+    """Explicit 4-state latency record separating local real probes from cached history."""
+
+    state: str = LATENCY_STATE_UNTESTED
+    latency_ms: int | None = None
+    detail: str = ""
+    measured_at: float = 0.0
+
+
+def classify_source_latency(
+    *,
+    probe_result: tuple[bool, int, str] | None = None,
+    cached_latency_ms: int | None = None,
+    measured_at: float = 0.0,
+) -> SourceLatencyRecord:
+    """Classify a cinema source into one of 4 explicit states: measured / unavailable / cached / untested."""
+    if probe_result is not None:
+        ok, raw_ms, detail_raw = probe_result
+        detail = str(detail_raw or "").strip()
+        try:
+            ms_val = int(round(float(raw_ms)))
+        except (TypeError, ValueError):
+            ms_val = 0
+        if ok:
+            return SourceLatencyRecord(
+                state=LATENCY_STATE_MEASURED,
+                latency_ms=max(0, ms_val),
+                detail=detail,
+                measured_at=float(measured_at or time.time()),
+            )
+        return SourceLatencyRecord(
+            state=LATENCY_STATE_UNAVAILABLE,
+            latency_ms=ms_val if ms_val > 0 else None,
+            detail=detail,
+            measured_at=float(measured_at or time.time()),
+        )
+    if cached_latency_ms is not None:
+        try:
+            cached_val = int(round(float(cached_latency_ms)))
+        except (TypeError, ValueError):
+            cached_val = 0
+        if cached_val > 0:
+            return SourceLatencyRecord(
+                state=LATENCY_STATE_CACHED,
+                latency_ms=cached_val,
+                detail="",
+                measured_at=0.0,
+            )
+    return SourceLatencyRecord(state=LATENCY_STATE_UNTESTED)
+
+
+def format_source_latency(record: SourceLatencyRecord | None) -> str:
+    """Render one of the 4 explicit latency labels for UI tables and diagnostics."""
+    rec = record if record is not None else SourceLatencyRecord(state=LATENCY_STATE_UNTESTED)
+    if rec.state == LATENCY_STATE_MEASURED:
+        return f"本机实测 {max(0, int(rec.latency_ms or 0))} ms"
+    if rec.state == LATENCY_STATE_CACHED:
+        return f"缓存 {max(0, int(rec.latency_ms or 0))} ms (待复测)"
+    if rec.state == LATENCY_STATE_UNAVAILABLE:
+        return "不可用/超时"
+    return "未实测"
+
+
+def summarize_source_latencies(
+    sources: Iterable[CinemaSource],
+    records: dict[str, SourceLatencyRecord],
+) -> dict[str, int]:
+    """Return exact counts partitioning sources across the 4 latency states."""
+    src_list = list(sources)
+    counts = {
+        "total": len(src_list),
+        "enabled": 0,
+        "disabled": 0,
+        "measured": 0,
+        "cached": 0,
+        "unavailable": 0,
+        "untested": 0,
+    }
+    for src in src_list:
+        if src.enabled:
+            counts["enabled"] += 1
+        else:
+            counts["disabled"] += 1
+        rec = records.get(src.id)
+        st = rec.state if rec is not None else LATENCY_STATE_UNTESTED
+        if st in (LATENCY_STATE_MEASURED, LATENCY_STATE_CACHED, LATENCY_STATE_UNAVAILABLE, LATENCY_STATE_UNTESTED):
+            counts[st] += 1
+        else:
+            counts[LATENCY_STATE_UNTESTED] += 1
+    return counts
+
+
+def load_cached_source_latencies(base_dir: Path | None = None) -> dict[str, int]:
+    """Read historical EWMA latencies from cinema_health.json without treating them as fresh local probes."""
+    bd = Path(base_dir) if base_dir is not None else app_dir()
+    fp = bd / "cinema_health.json"
+    if not fp.is_file():
+        return {}
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    now_wall = time.time()
+    out: dict[str, int] = {}
+    for sid, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            updated_at = float(entry.get("updated_at") or 0.0)
+            ok_cnt = float(entry.get("ok_cnt") or 0.0)
+            ewma_ms = float(entry.get("ewma_ms") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if ok_cnt <= 0.0 or ewma_ms <= 0.0:
+            continue
+        if updated_at > 0.0 and (now_wall - updated_at) > _CACHED_HEALTH_MAX_AGE_SEC:
+            continue
+        out[str(sid)] = int(round(max(1.0, min(15_000.0, ewma_ms))))
+    return out
+
+
+def _atomic_write_validated_json(
+    dest: Path,
+    payload_text: str,
+    *,
+    expected_schema: object | None = None,
+    expected_source_count: int | None = None,
+) -> Path:
+    """Write UTF-8 JSON to an owned same-dir temp file, validate on disk, then atomically os.replace."""
+    encoded = str(payload_text).encode("utf-8")
+    if not encoded:
+        raise ValueError("JSON 导出内容为空")
+    pre_doc = json.loads(encoded.decode("utf-8"))
+    if not isinstance(pre_doc, dict):
+        raise ValueError("JSON 导出根节点无效")
+    if expected_schema is not None and pre_doc.get("schema") != expected_schema:
+        raise ValueError("JSON 导出 schema 校验失败")
+    if expected_source_count is not None:
+        pre_sources = pre_doc.get("sources")
+        if not isinstance(pre_sources, list) or len(pre_sources) != expected_source_count:
+            raise ValueError("JSON 导出片源数量校验失败")
+
+    target = Path(dest)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd_owned = False
+            fh.write(encoded)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if tmp_path.stat().st_size != len(encoded):
+            raise OSError("临时文件写入长度不匹配")
+        verified = json.loads(tmp_path.read_text(encoding="utf-8"))
+        if not isinstance(verified, dict):
+            raise OSError("临时文件 JSON 结构校验失败")
+        if expected_schema is not None and verified.get("schema") != expected_schema:
+            raise OSError("临时文件 schema 校验失败")
+        if expected_source_count is not None:
+            v_sources = verified.get("sources")
+            if not isinstance(v_sources, list) or len(v_sources) != expected_source_count:
+                raise OSError("临时文件片源数量校验失败")
+        os.replace(tmp_path, target)
+        return target
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 FORBIDDEN_CINEMA_DOMAIN_TOKENS: tuple[str, ...] = (
     "instagram.com",
@@ -777,9 +973,13 @@ class CinemaSourceStore:
             "sources": [_serialize_source(s) for s in dedup],
             "subscriptions": subs_list[:20],
         }
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        payload_text = json.dumps(payload, ensure_ascii=False, indent=2)
+        _atomic_write_validated_json(
+            self.path,
+            payload_text,
+            expected_schema=CINEMA_STORE_SCHEMA,
+            expected_source_count=len(dedup),
+        )
 
     def export_pack_json(self, sources: Iterable[CinemaSource]) -> str:
         payload = {
@@ -787,3 +987,14 @@ class CinemaSourceStore:
             "sources": [_serialize_source(s) for s in sources],
         }
         return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    def export_pack_to_file(self, target_path: str | Path, sources: Iterable[CinemaSource]) -> Path:
+        """Atomically export a validated source-pack JSON file via owned same-dir temp file + os.replace."""
+        src_list = list(sources)
+        payload_text = self.export_pack_json(src_list)
+        return _atomic_write_validated_json(
+            Path(target_path),
+            payload_text,
+            expected_schema=CINEMA_PACK_SCHEMA,
+            expected_source_count=len(src_list),
+        )

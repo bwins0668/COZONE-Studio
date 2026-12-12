@@ -5,9 +5,10 @@ from collections import OrderedDict
 import hashlib
 import os
 from pathlib import Path
+import struct
+import tempfile
 import threading
 import time
-import weakref
 
 from PySide6.QtCore import (
     QAbstractListModel,
@@ -48,12 +49,355 @@ from PySide6.QtWidgets import (
 
 from ...core.cinema_metadata import resolve_rating_badge
 from ...core.cinema_models import CinemaItem, detect_quality_badge
-from .theme import mono_font, studio_theme
+from .theme import ACCENT_PRESETS, DARK_THEMES, TOKENS, mono_font, resolved_tokens, studio_theme
+from .widgets import _bind_theme_changed
 
 try:
     from .motion import paint_console_hover as _motion_paint_console_hover
 except Exception:
     _motion_paint_console_hover = None
+
+
+def _srgb_channel_to_linear(channel: int) -> float:
+    c = max(0, min(255, int(channel))) / 255.0
+    return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _relative_luminance(col: QColor) -> float:
+    return (
+        0.2126 * _srgb_channel_to_linear(col.red())
+        + 0.7152 * _srgb_channel_to_linear(col.green())
+        + 0.0722 * _srgb_channel_to_linear(col.blue())
+    )
+
+
+def _alpha_composite(fg: QColor, bg: QColor) -> QColor:
+    a = max(0.0, min(1.0, fg.alpha() / 255.0))
+    return QColor(
+        int(round(fg.red() * a + bg.red() * (1.0 - a))),
+        int(round(fg.green() * a + bg.green() * (1.0 - a))),
+        int(round(fg.blue() * a + bg.blue() * (1.0 - a))),
+        255,
+    )
+
+
+def _wcag_contrast_ratio(fg: QColor, bg: QColor) -> float:
+    eff_bg = bg if bg.alpha() == 255 else _alpha_composite(bg, QColor(255, 255, 255))
+    eff_fg = fg if fg.alpha() == 255 else _alpha_composite(fg, eff_bg)
+    l1 = _relative_luminance(eff_fg)
+    l2 = _relative_luminance(eff_bg)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ensure_wcag_contrast(
+    fg: QColor,
+    backgrounds: tuple[QColor, ...],
+    *,
+    min_ratio: float = 4.5,
+) -> QColor:
+    """Guarantee ``fg`` achieves >= ``min_ratio`` WCAG contrast against every background in ``backgrounds``."""
+    base = QColor(fg)
+    base.setAlpha(255)
+    bgs = tuple(backgrounds) if backgrounds else (QColor(0, 0, 0),)
+
+    def _min_ratio(cand: QColor) -> float:
+        return min(_wcag_contrast_ratio(cand, b) for b in bgs)
+
+    if _min_ratio(base) >= min_ratio:
+        return base
+
+    avg_lum = sum(_relative_luminance(b if b.alpha() == 255 else _alpha_composite(b, QColor(255, 255, 255))) for b in bgs) / len(bgs)
+    target = QColor(9, 9, 11) if avg_lum >= 0.35 else QColor(245, 245, 247)
+    for step in range(1, 21):
+        t = step / 20.0
+        cand = QColor(
+            int(round(base.red() * (1.0 - t) + target.red() * t)),
+            int(round(base.green() * (1.0 - t) + target.green() * t)),
+            int(round(base.blue() * (1.0 - t) + target.blue() * t)),
+            255,
+        )
+        if _min_ratio(cand) >= min_ratio:
+            return cand
+    return target
+
+
+def _with_alpha(col: QColor, alpha: int) -> QColor:
+    out = QColor(col)
+    out.setAlpha(max(0, min(255, int(alpha))))
+    return out
+
+
+def _qss_rgba(col: QColor) -> str:
+    return f"rgba({col.red()}, {col.green()}, {col.blue()}, {col.alpha()})"
+
+
+def resolve_poster_wall_palette(theme_name: str | None = None) -> dict[str, QColor]:
+    """Build a token-driven palette for poster cards & hero banner with WCAG >= 4.5:1 contrast guarantees."""
+    th = str(theme_name or studio_theme.name or "obsidian")
+    if th not in TOKENS:
+        th = "obsidian"
+    is_dark = th in DARK_THEMES
+    toks = resolved_tokens(th, studio_theme.accent_key if th == studio_theme.name else "cobalt")
+    dark_stage = TOKENS["obsidian"]
+
+    bg = QColor(toks["bg"])
+    surface = QColor(toks["surface"])
+    card = QColor(toks["card"])
+    card2 = QColor(toks["card2"])
+    border = QColor(toks["border"])
+    border_strong = QColor(toks["border_strong"])
+    text = QColor(toks["text"])
+    muted = QColor(toks["muted"])
+    accent = QColor(toks["accent"])
+    accent_fg = QColor(toks["accent_fg"])
+    console_rim = QColor(toks["console_rim"])
+
+    worst_poster_bgs = (QColor(0, 0, 0), QColor(255, 255, 255), bg, card2)
+    title_fg = _ensure_wcag_contrast(text, (bg, surface, card))
+    subtitle_fg = _ensure_wcag_contrast(muted, (bg, surface, card))
+    placeholder_fg = _ensure_wcag_contrast(muted, (card2, surface))
+
+    if is_dark:
+        pill_base = surface
+        badge_bg = _with_alpha(pill_base, 232)
+        badge_bgs = tuple(_alpha_composite(badge_bg, wb) for wb in worst_poster_bgs)
+        badge_fg = _ensure_wcag_contrast(text, badge_bgs)
+        badge_border = _with_alpha(console_rim, 44)
+
+        rating_bg = _with_alpha(pill_base, 236)
+        rating_bgs = tuple(_alpha_composite(rating_bg, wb) for wb in worst_poster_bgs)
+        rating_fg = _ensure_wcag_contrast(text, rating_bgs)
+        rating_bg_high = _with_alpha(pill_base, 238)
+        rating_high_bgs = tuple(_alpha_composite(rating_bg_high, wb) for wb in worst_poster_bgs)
+        amber_dark = QColor(ACCENT_PRESETS["amber"]["dark"]["accent"])
+        rating_fg_high = _ensure_wcag_contrast(amber_dark, rating_high_bgs)
+
+        tag_bg = _with_alpha(pill_base, 228)
+        tag_bgs = tuple(_alpha_composite(tag_bg, wb) for wb in worst_poster_bgs)
+        tag_fg = _ensure_wcag_contrast(text, tag_bgs)
+        tag_border = _with_alpha(console_rim, 36)
+
+        scrim_top = _with_alpha(bg, 0)
+        scrim_bot = _with_alpha(bg, 220)
+        hover_scrim = _with_alpha(bg, 76)
+        play_fill = _with_alpha(surface, 222)
+        play_ring = _with_alpha(console_rim, 185)
+        play_glyph = _ensure_wcag_contrast(text, (_alpha_composite(play_fill, QColor(255, 255, 255)), play_fill))
+        sheen_hi = console_rim
+        sheen_mid = text
+    else:
+        pill_base = card
+        badge_bg = _with_alpha(pill_base, 240)
+        badge_bgs = tuple(_alpha_composite(badge_bg, wb) for wb in worst_poster_bgs)
+        badge_fg = _ensure_wcag_contrast(text, badge_bgs)
+        badge_border = _with_alpha(border_strong, 210)
+
+        rating_bg = _with_alpha(pill_base, 242)
+        rating_bgs = tuple(_alpha_composite(rating_bg, wb) for wb in worst_poster_bgs)
+        rating_fg = _ensure_wcag_contrast(text, rating_bgs)
+
+        warn_surface = QColor(toks["warn_bg"])
+        rating_bg_high = _with_alpha(warn_surface, 244)
+        rating_high_bgs = tuple(_alpha_composite(rating_bg_high, wb) for wb in worst_poster_bgs)
+        amber_light = QColor(ACCENT_PRESETS["amber"]["light"]["accent_pressed"])
+        rating_fg_high = _ensure_wcag_contrast(amber_light, rating_high_bgs)
+
+        tag_bg = _with_alpha(pill_base, 238)
+        tag_bgs = tuple(_alpha_composite(tag_bg, wb) for wb in worst_poster_bgs)
+        tag_fg = _ensure_wcag_contrast(text, tag_bgs)
+        tag_border = _with_alpha(border_strong, 195)
+
+        scrim_top = _with_alpha(text, 0)
+        scrim_bot = _with_alpha(text, 118)
+        hover_scrim = _with_alpha(text, 44)
+        play_fill = _with_alpha(card, 238)
+        play_ring = _with_alpha(border_strong, 225)
+        play_glyph = _ensure_wcag_contrast(text, (_alpha_composite(play_fill, QColor(0, 0, 0)), play_fill))
+        sheen_hi = console_rim
+        sheen_mid = border_strong
+
+    watchlist_bg = _with_alpha(accent, 242)
+    watchlist_bgs = tuple(_alpha_composite(watchlist_bg, wb) for wb in worst_poster_bgs)
+    watchlist_fg = _ensure_wcag_contrast(accent_fg, watchlist_bgs)
+
+    # Panoramic Hero Stage keeps its dark cinema theater canvas across themes so editorial text & artwork pop.
+    hero_bg = QColor(toks["surface0"] if is_dark else dark_stage["surface0"])
+    hero_title_fg = _ensure_wcag_contrast(QColor(toks["text"] if is_dark else dark_stage["text"]), (hero_bg,))
+    hero_desc_fg = _ensure_wcag_contrast(
+        QColor(toks["muted"] if is_dark else dark_stage["accent_pressed"]),
+        (hero_bg,),
+    )
+    hero_eyebrow_raw = QColor(toks["accent"] if is_dark else dark_stage["accent"])
+    hero_eyebrow_fg = _ensure_wcag_contrast(hero_eyebrow_raw, (hero_bg,))
+    hero_play_bg = QColor(dark_stage["accent_hover"])
+    hero_play_fg = _ensure_wcag_contrast(QColor(dark_stage["accent_fg"]), (hero_play_bg,))
+    hero_play_hover = QColor(dark_stage["ok"])
+    hero_play_pressed = QColor(dark_stage["accent_pressed"])
+    hero_wl_bg = _with_alpha(QColor(dark_stage["card2"]), 205)
+    hero_wl_hover = _with_alpha(QColor(dark_stage["accent_hover"]), 36)
+    hero_wl_fg = _ensure_wcag_contrast(QColor(dark_stage["text"]), (_alpha_composite(hero_wl_bg, hero_bg), hero_bg))
+    hero_wl_border = _with_alpha(QColor(dark_stage["accent_hover"]), 64)
+    hero_nav_bg = _with_alpha(QColor(dark_stage["card"]), 212)
+    hero_nav_fg = _ensure_wcag_contrast(QColor(dark_stage["ok"]), (_alpha_composite(hero_nav_bg, hero_bg), hero_bg))
+    hero_nav_border = _with_alpha(QColor(dark_stage["accent_hover"]), 54)
+    hero_spot = QColor(dark_stage["accent_hover"])
+    hero_dot_inactive = _with_alpha(QColor(dark_stage["accent_hover"]), 72)
+
+    return {
+        "bg": bg,
+        "surface": surface,
+        "card": card,
+        "card2": card2,
+        "border": border,
+        "border_strong": border_strong,
+        "console_rim": console_rim,
+        "title_fg": title_fg,
+        "subtitle_fg": subtitle_fg,
+        "placeholder_fg": placeholder_fg,
+        "badge_bg": badge_bg,
+        "badge_fg": badge_fg,
+        "badge_border": badge_border,
+        "rating_bg": rating_bg,
+        "rating_fg": rating_fg,
+        "rating_bg_high": rating_bg_high,
+        "rating_fg_high": rating_fg_high,
+        "watchlist_bg": watchlist_bg,
+        "watchlist_fg": watchlist_fg,
+        "tag_bg": tag_bg,
+        "tag_fg": tag_fg,
+        "tag_border": tag_border,
+        "scrim_top": scrim_top,
+        "scrim_bot": scrim_bot,
+        "hover_scrim": hover_scrim,
+        "play_fill": play_fill,
+        "play_ring": play_ring,
+        "play_glyph": play_glyph,
+        "sheen_hi": sheen_hi,
+        "sheen_mid": sheen_mid,
+        "hero_bg": hero_bg,
+        "hero_title_fg": hero_title_fg,
+        "hero_desc_fg": hero_desc_fg,
+        "hero_eyebrow_fg": hero_eyebrow_fg,
+        "hero_play_bg": hero_play_bg,
+        "hero_play_fg": hero_play_fg,
+        "hero_play_hover": hero_play_hover,
+        "hero_play_pressed": hero_play_pressed,
+        "hero_wl_bg": hero_wl_bg,
+        "hero_wl_hover": hero_wl_hover,
+        "hero_wl_fg": hero_wl_fg,
+        "hero_wl_border": hero_wl_border,
+        "hero_nav_bg": hero_nav_bg,
+        "hero_nav_fg": hero_nav_fg,
+        "hero_nav_border": hero_nav_border,
+        "hero_spot": hero_spot,
+        "hero_dot_inactive": hero_dot_inactive,
+    }
+
+
+def _is_valid_png_bytes(data: bytes) -> bool:
+    if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    if data[12:16] != b"IHDR":
+        return False
+    ihdr_len = struct.unpack(">I", data[8:12])[0]
+    if ihdr_len < 13 or 8 + 12 + ihdr_len > len(data):
+        return False
+    width, height = struct.unpack(">II", data[16:24])
+    if not (1 <= width <= 32768 and 1 <= height <= 32768):
+        return False
+    pos = 8
+    saw_iend = False
+    while pos + 12 <= len(data):
+        clen = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        next_pos = pos + 12 + clen
+        if next_pos > len(data):
+            return False
+        if ctype == b"IEND":
+            saw_iend = True
+            break
+        pos = next_pos
+    return saw_iend
+
+
+def _is_valid_jpeg_bytes(data: bytes) -> bool:
+    if len(data) < 16 or not data.startswith(b"\xff\xd8\xff"):
+        return False
+    if not (0xC0 <= data[3] <= 0xFE):
+        return False
+    trimmed = data.rstrip(b"\x00 \t\r\n")
+    return len(trimmed) >= 16 and trimmed.endswith(b"\xff\xd9")
+
+
+def _is_valid_gif_bytes(data: bytes) -> bool:
+    if len(data) < 14 or data[:6] not in (b"GIF87a", b"GIF89a"):
+        return False
+    width, height = struct.unpack("<HH", data[6:10])
+    if width == 0 or height == 0:
+        return False
+    trimmed = data.rstrip(b"\x00")
+    return len(trimmed) >= 14 and trimmed.endswith(b"\x3b")
+
+
+def _is_valid_webp_bytes(data: bytes) -> bool:
+    if len(data) < 20 or not data.startswith(b"RIFF") or data[8:12] != b"WEBP":
+        return False
+    riff_size = struct.unpack("<I", data[4:8])[0]
+    if riff_size < 12 or len(data) < riff_size + 8:
+        return False
+    return data[12:16] in (b"VP8 ", b"VP8L", b"VP8X")
+
+
+def _is_valid_bmp_bytes(data: bytes) -> bool:
+    if len(data) < 26 or not data.startswith(b"BM"):
+        return False
+    bf_size = struct.unpack("<I", data[2:6])[0]
+    if bf_size < 26 or len(data) < bf_size:
+        return False
+    dib_size = struct.unpack("<I", data[14:18])[0]
+    if dib_size >= 40 and len(data) >= 26:
+        width, height = struct.unpack("<ii", data[18:26])
+        return width != 0 and height != 0
+    return True
+
+
+def _is_valid_isobmff_image_bytes(data: bytes) -> bool:
+    if len(data) < 24 or data[4:8] != b"ftyp":
+        return False
+    box_size = struct.unpack(">I", data[0:4])[0]
+    if box_size < 16 or box_size > len(data):
+        return False
+    brands_blob = data[8:box_size]
+    valid_brands = (b"avif", b"avis", b"mif1", b"msf1", b"heic", b"heix")
+    if not any(b in brands_blob for b in valid_brands):
+        return False
+    return b"mdat" in data[box_size:]
+
+
+def is_valid_cover_image_bytes(raw_bytes: bytes) -> bool:
+    """Validate magic bytes, structural headers & completeness so HTML errors or truncated payloads never cache."""
+    if not raw_bytes or not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
+        return False
+    data = bytes(raw_bytes)
+    if len(data) < 12:
+        return False
+    head_stripped = data[:64].lstrip(b" \t\r\n\xef\xbb\xbf")
+    if not head_stripped or head_stripped[:1] in (b"<", b"{", b"["):
+        return False
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return _is_valid_png_bytes(data)
+    if data.startswith(b"\xff\xd8\xff"):
+        return _is_valid_jpeg_bytes(data)
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return _is_valid_gif_bytes(data)
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return _is_valid_webp_bytes(data)
+    if data.startswith(b"BM"):
+        return _is_valid_bmp_bytes(data)
+    if data[4:8] == b"ftyp":
+        return _is_valid_isobmff_image_bytes(data)
+    return False
 
 
 def _paint_console_hover(
@@ -93,6 +437,7 @@ def _paint_console_hover(
     path.addRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
 
     # 6% alpha cursor-tracking radial spotlight sheen inside card
+    pal = resolve_poster_wall_palette()
     if t > 0.01:
         painter.save()
         painter.setClipPath(path)
@@ -100,9 +445,9 @@ def _paint_console_hover(
         cy = cursor_pos.y() if cursor_pos is not None else (rect.top() + rect.height() * 0.28)
         rad = max(rect.width(), rect.height()) * 0.72
         rg = QRadialGradient(QPointF(cx, cy), rad)
-        rg.setColorAt(0.0, QColor(255, 255, 255, int(round(16 * t))))
-        rg.setColorAt(0.55, QColor(244, 244, 246, int(round(10 * t))))
-        rg.setColorAt(1.0, QColor(255, 255, 255, 0))
+        rg.setColorAt(0.0, _with_alpha(pal["sheen_hi"], int(round(16 * t))))
+        rg.setColorAt(0.55, _with_alpha(pal["sheen_mid"], int(round(10 * t))))
+        rg.setColorAt(1.0, _with_alpha(pal["sheen_hi"], 0))
         painter.fillRect(rect, rg)
         painter.restore()
 
@@ -239,26 +584,48 @@ class _PosterCache:
             raw = dp.read_bytes()
         except OSError:
             return None
-        if not raw:
+        if not is_valid_cover_image_bytes(raw):
             return None
         return self.decode_image_bytes(raw, dpr=dpr)
 
-    def save_disk_bytes(self, url: str, raw_bytes: bytes) -> None:
-        """Worker-safe atomic write of raw poster bytes into the disk cache."""
+    def save_disk_bytes(self, url: str, raw_bytes: bytes) -> bool:
+        """Worker-safe atomic write of validated image bytes via same-dir owned temp file + os.replace."""
         if not url or not raw_bytes or self._disk is None:
-            return
+            return False
+        data = bytes(raw_bytes)
+        if not is_valid_cover_image_bytes(data):
+            return False
         dp = self._disk_path(url)
         if dp is None:
-            return
-        tmp: Path | None = None
+            return False
+        tmp_path: Path | None = None
+        fd_owned = False
+        fd = -1
         try:
             self._disk.mkdir(parents=True, exist_ok=True)
-            if dp.exists():
-                return
-            tmp = dp.with_name(f"{dp.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_bytes(raw_bytes)
-            os.replace(tmp, dp)
-            tmp = None
+            if dp.is_file():
+                try:
+                    existing = dp.read_bytes()
+                except OSError:
+                    existing = b""
+                if is_valid_cover_image_bytes(existing):
+                    return True
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dp.name}.", suffix=".tmp", dir=str(dp.parent))
+            tmp_path = Path(tmp_name)
+            fd_owned = True
+            with os.fdopen(fd, "wb") as fh:
+                fd_owned = False
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if tmp_path.stat().st_size != len(data):
+                raise OSError("Poster cache temp file size mismatch")
+            with tmp_path.open("rb") as verify_fh:
+                head = verify_fh.read(min(len(data), 64))
+            if head != data[: len(head)]:
+                raise OSError("Poster cache temp header verification failed")
+            os.replace(tmp_path, dp)
+            tmp_path = None
             with self._disk_lock:
                 self._writes_since_prune += 1
                 should_prune = self._writes_since_prune >= 25
@@ -266,12 +633,19 @@ class _PosterCache:
                     self._writes_since_prune = 0
             if should_prune:
                 self._prune_disk()
+            return True
         except OSError:
-            if tmp is not None:
+            if fd_owned and fd >= 0:
                 try:
-                    tmp.unlink(missing_ok=True)
+                    os.close(fd)
                 except OSError:
                     pass
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return False
 
     def put_image(
         self,
@@ -469,6 +843,29 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         self._rating_lookup = rating_lookup_fn
         self._hover_pos: QPointF | None = None
         self._forced_hover_row: int = -1
+        self._palette_cache: tuple[str, str, dict[str, QColor]] | None = None
+        _bind_theme_changed(self, "apply_theme")
+
+    def apply_theme(self) -> None:
+        self._palette_cache = None
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "viewport"):
+            try:
+                vp = parent.viewport()
+                if vp is not None:
+                    vp.update()
+            except RuntimeError:
+                pass
+
+    def _palette(self) -> dict[str, QColor]:
+        th = studio_theme.name
+        acc = studio_theme.accent_key
+        cached = self._palette_cache
+        if cached is not None and cached[0] == th and cached[1] == acc:
+            return cached[2]
+        pal = resolve_poster_wall_palette(th)
+        self._palette_cache = (th, acc, pal)
+        return pal
 
     def set_hover_pos(self, pos: QPointF | None) -> None:
         self._hover_pos = pos
@@ -565,16 +962,17 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         painter.save()
         painter.setClipPath(p_path)
 
+        pal = self._palette()
         dpr = float(painter.device().devicePixelRatioF()) if hasattr(painter.device(), "devicePixelRatioF") else 1.0
         pix = self._cache.get(it.poster_url, dpr=dpr) if it.poster_url else None
         if pix is not None and not pix.isNull():
             painter.drawPixmap(poster_rf, pix, QRectF(pix.rect()))
         else:
             grad = QLinearGradient(poster_rf.topLeft(), poster_rf.bottomRight())
-            grad.setColorAt(0.0, studio_theme.color("card2"))
-            grad.setColorAt(1.0, studio_theme.color("surface"))
+            grad.setColorAt(0.0, pal["card2"])
+            grad.setColorAt(1.0, pal["surface"])
             painter.fillRect(poster_rf, grad)
-            painter.setPen(studio_theme.color("muted"))
+            painter.setPen(pal["placeholder_fg"])
             f_ph = QFont(painter.font())
             f_ph.setPointSizeF(9.5)
             f_ph.setBold(True)
@@ -590,17 +988,17 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         scrim_h = 48
         scrim_rect = QRect(poster_rect.left(), poster_rect.bottom() - scrim_h + 1, poster_rect.width(), scrim_h)
         scrim = QLinearGradient(scrim_rect.topLeft(), scrim_rect.bottomLeft())
-        scrim.setColorAt(0.0, QColor(0, 0, 0, 0))
-        scrim.setColorAt(1.0, QColor(6, 6, 8, 208))
+        scrim.setColorAt(0.0, pal["scrim_top"])
+        scrim.setColorAt(1.0, pal["scrim_bot"])
         painter.fillRect(scrim_rect, scrim)
 
         if hovered:
-            painter.fillRect(poster_rect, QColor(6, 6, 8, 72))
+            painter.fillRect(poster_rect, pal["hover_scrim"])
             cx = float(poster_rect.center().x())
             cy = float(poster_rect.center().y())
             rad = 21.0
-            painter.setPen(QPen(QColor(255, 255, 255, 165), 1.5))
-            painter.setBrush(QColor(10, 10, 14, 196))
+            painter.setPen(QPen(pal["play_ring"], 1.5))
+            painter.setBrush(pal["play_fill"])
             painter.drawEllipse(QPointF(cx, cy), rad, rad)
             tri = QPolygonF([
                 QPointF(cx - 5.0, cy - 8.0),
@@ -608,7 +1006,7 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
                 QPointF(cx + 8.8, cy),
             ])
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#ffffff"))
+            painter.setBrush(pal["play_glyph"])
             painter.drawPolygon(tri)
 
         rating_val = self._resolve_rating(it)
@@ -623,7 +1021,7 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         else:
             badge_txt = (it.category or it.remarks or "影视")[:10]
 
-        # Subtle dark scrim corner badges (no bright 1px pill outlines)
+        # High-contrast theme-aware corner badges (WCAG >= 4.5:1 in dark & light themes)
         f_small = QFont(painter.font())
         f_small.setPointSizeF(7.8)
         f_small.setBold(True)
@@ -647,8 +1045,11 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         br_f = QRectF(br)
         bp = QPainterPath()
         bp.addRoundedRect(br_f, 5.0, 5.0)
-        painter.fillPath(bp, QColor(10, 10, 14, 178))
-        painter.setPen(QColor("#f5f5f7"))
+        painter.fillPath(bp, pal["badge_bg"])
+        painter.setPen(QPen(pal["badge_border"], 0.8))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(bp)
+        painter.setPen(pal["badge_fg"])
         avail_badge_w = max(8, bw - pill_pad_x * 2)
         shown_badge = (
             badge_txt
@@ -666,8 +1067,11 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
                 is_high_score = float(rating_val) >= 8.0
             except ValueError:
                 is_high_score = False
-            painter.fillPath(rp, QColor(10, 10, 14, 186))
-            painter.setPen(QColor("#E7D8B9") if is_high_score else QColor("#F4F4F6"))
+            painter.fillPath(rp, pal["rating_bg_high"] if is_high_score else pal["rating_bg"])
+            painter.setPen(QPen(pal["badge_border"], 0.8))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(rp)
+            painter.setPen(pal["rating_fg_high"] if is_high_score else pal["rating_fg"])
             painter.drawText(rr_f, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, rating_txt)
 
         if in_watchlist:
@@ -676,25 +1080,40 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
             sr_f = QRectF(sr)
             sp = QPainterPath()
             sp.addRoundedRect(sr_f, 5.0, 5.0)
-            painter.fillPath(sp, QColor(245, 245, 247, 232))
-            painter.setPen(QColor("#09090b"))
+            painter.fillPath(sp, pal["watchlist_bg"])
+            painter.setPen(pal["watchlist_fg"])
             painter.drawText(sr_f, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, "★")
 
         tag_txt = " · ".join(b for b in (it.year, it.category) if b)[:14]
         if tag_txt:
-            painter.setPen(QColor("#e4e4e7"))
-            painter.drawText(
-                poster_rf.adjusted(8.0, 0.0, -8.0, -6.0),
-                Qt.AlignRight | Qt.AlignBottom | Qt.TextSingleLine,
-                tag_txt,
+            tag_tw = max(fm_small.horizontalAdvance(tag_txt), fm_small.boundingRect(tag_txt).width())
+            tag_w = min(poster_rect.width() - 14, tag_tw + pill_pad_x * 2)
+            tag_h = max(18, fm_small.height() + 2)
+            tr_f = QRectF(
+                poster_rect.right() - tag_w - 6,
+                poster_rect.bottom() - tag_h - 6,
+                tag_w,
+                tag_h,
             )
+            tp = QPainterPath()
+            tp.addRoundedRect(tr_f, 4.5, 4.5)
+            painter.fillPath(tp, pal["tag_bg"])
+            painter.setPen(QPen(pal["tag_border"], 0.8))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(tp)
+            painter.setPen(pal["tag_fg"])
+            avail_tag_w = max(8, int(tag_w) - pill_pad_x * 2)
+            shown_tag = tag_txt if tag_tw <= avail_tag_w else fm_small.elidedText(tag_txt, Qt.ElideRight, avail_tag_w)
+            painter.drawText(tr_f, Qt.AlignHCenter | Qt.AlignVCenter | Qt.TextSingleLine, shown_tag)
         painter.restore()
 
         # Subtle 1px hairline seals rounded poster corners cleanly across 100%-200% DPI
         poster_rim_path = QPainterPath()
         poster_rim_path.addRoundedRect(poster_rf.adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0)
-        poster_rim = QColor(studio_theme.color("console_rim" if studio_theme.is_dark else "border"))
-        poster_rim.setAlpha(30 if studio_theme.is_dark else 110)
+        poster_rim = _with_alpha(
+            pal["console_rim"] if studio_theme.is_dark else pal["border_strong"],
+            30 if studio_theme.is_dark else 160,
+        )
         painter.setBrush(Qt.NoBrush)
         painter.setPen(QPen(poster_rim, 1.0))
         painter.drawPath(poster_rim_path)
@@ -721,7 +1140,7 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         f_title.setPointSizeF(9.5)
         f_title.setWeight(QFont.Weight.DemiBold)
         painter.setFont(f_title)
-        painter.setPen(studio_theme.color("text"))
+        painter.setPen(pal["title_fg"])
         elided_title = painter.fontMetrics().elidedText(it.title, Qt.ElideRight, int(title_rect.width()))
         painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, elided_title)
 
@@ -732,7 +1151,7 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         f_sub.setPointSizeF(8.2)
         f_sub.setBold(False)
         painter.setFont(f_sub)
-        painter.setPen(studio_theme.color("muted"))
+        painter.setPen(pal["subtitle_fg"])
         elided_sub = painter.fontMetrics().elidedText(sub_txt, Qt.ElideRight, int(sub_rect.width()))
         painter.drawText(sub_rect, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, elided_sub)
         painter.restore()
@@ -832,71 +1251,37 @@ class _CinemaHeroBanner(QFrame):
         self._auto_timer.setInterval(12_000)
         self._auto_timer.timeout.connect(self._auto_advance)
 
-        self._bind_theme_changed()
-        self._apply_styles()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
 
-    def _bind_theme_changed(self) -> None:
-        ref = weakref.ref(self)
-        bound = [True]
-
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
-
-        def _on_theme(*_args) -> None:
-            w = ref()
-            if w is None or getattr(w, "_shut", False):
-                _unbind()
-                return
-            try:
-                from shiboken6 import isValid
-
-                if not isValid(w):
-                    _unbind()
-                    return
-            except (ImportError, TypeError):
-                pass
-            try:
-                w._apply_styles()
-            except RuntimeError:
-                _unbind()
-
-        self._unbind_theme = _unbind
-        studio_theme.theme_changed.connect(_on_theme)
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-
-    def _apply_styles(self, *_args) -> None:
+    def apply_theme(self, *_args) -> None:
         if self._shut:
             return
         try:
-            acc = studio_theme.token("accent") if studio_theme.is_dark else "#f4f4f6"
+            pal = resolve_poster_wall_palette()
+            acc = pal["hero_eyebrow_fg"].name()
             self.eyebrow_lbl.setStyleSheet(f"color: {acc}; background: transparent; letter-spacing: 0.6px;")
-            self.title_lbl.setStyleSheet("color: #ffffff; background: transparent;")
-            self.desc_lbl.setStyleSheet("color: #d4d4d8; background: transparent; font-size: 12.5px;")
+            self.title_lbl.setStyleSheet(f"color: {pal['hero_title_fg'].name()}; background: transparent;")
+            self.desc_lbl.setStyleSheet(
+                f"color: {pal['hero_desc_fg'].name()}; background: transparent; font-size: 12.5px;"
+            )
             self.play_btn.setStyleSheet(
-                f"QPushButton {{ background: #ffffff; color: #09090b; border: 1px solid #ffffff; "
+                f"QPushButton {{ background: {pal['hero_play_bg'].name()}; color: {pal['hero_play_fg'].name()}; "
+                f"border: 1px solid {pal['hero_play_bg'].name()}; "
                 f"border-radius: 19px; padding: 0 22px; font-weight: 700; font-size: 13px; }} "
-                f"QPushButton:hover {{ background: #e4e4e7; border-color: {acc}; }} "
-                f"QPushButton:pressed {{ background: #d4d4d8; }}"
+                f"QPushButton:hover {{ background: {pal['hero_play_hover'].name()}; border-color: {acc}; }} "
+                f"QPushButton:pressed {{ background: {pal['hero_play_pressed'].name()}; }}"
             )
             self.wl_btn.setStyleSheet(
-                f"QPushButton {{ background: rgba(16, 16, 20, 185); color: #f5f5f7; "
-                f"border: 1px solid rgba(255, 255, 255, 0.24); border-radius: 19px; padding: 0 18px; "
+                f"QPushButton {{ background: {_qss_rgba(pal['hero_wl_bg'])}; color: {pal['hero_wl_fg'].name()}; "
+                f"border: 1px solid {_qss_rgba(pal['hero_wl_border'])}; border-radius: 19px; padding: 0 18px; "
                 f"font-weight: 600; font-size: 12.5px; }} "
-                f"QPushButton:hover {{ background: rgba(255, 255, 255, 0.14); border-color: {acc}; }}"
+                f"QPushButton:hover {{ background: {_qss_rgba(pal['hero_wl_hover'])}; border-color: {acc}; }}"
             )
             nav_qss = (
-                f"QPushButton {{ background: rgba(12, 12, 16, 195); color: #e4e4e7; "
-                f"border: 1px solid rgba(255, 255, 255, 0.20); border-radius: 15px; padding: 0px; font-size: 15px; }} "
-                f"QPushButton:hover {{ border-color: {acc}; color: #ffffff; }}"
+                f"QPushButton {{ background: {_qss_rgba(pal['hero_nav_bg'])}; color: {pal['hero_nav_fg'].name()}; "
+                f"border: 1px solid {_qss_rgba(pal['hero_nav_border'])}; border-radius: 15px; padding: 0px; font-size: 15px; }} "
+                f"QPushButton:hover {{ border-color: {acc}; color: {pal['hero_title_fg'].name()}; }}"
             )
             self._prev_btn.setStyleSheet(nav_qss)
             self._next_btn.setStyleSheet(nav_qss)
@@ -905,6 +1290,9 @@ class _CinemaHeroBanner(QFrame):
             unbind = getattr(self, "_unbind_theme", None)
             if callable(unbind):
                 unbind()
+
+    def _apply_styles(self, *_args) -> None:
+        self.apply_theme(*_args)
 
     def current_item(self) -> CinemaItem | None:
         if 0 <= self._idx < len(self._items):
@@ -1078,8 +1466,10 @@ class _CinemaHeroBanner(QFrame):
         clip.addRoundedRect(rf, 16.0, 16.0)
         p.setClipPath(clip)
 
-        # Pure obsidian cinema canvas
-        p.fillRect(rf, QColor("#08080b"))
+        # Pure obsidian cinema canvas driven by Studio theme tokens
+        pal = resolve_poster_wall_palette()
+        hero_bg = pal["hero_bg"]
+        p.fillRect(rf, hero_bg)
 
         # Right-side atmospheric widescreen poster backdrop or noir eclipse art
         it = self.current_item()
@@ -1103,27 +1493,27 @@ class _CinemaHeroBanner(QFrame):
             cy = rf.top() + rf.height() * 0.36
             rad = min(rf.height() * 0.68, 170.0)
             rg = QRadialGradient(QPointF(cx, cy), rad * 1.45)
-            rg.setColorAt(0.0, QColor(255, 255, 255, 115))
-            rg.setColorAt(0.55, QColor(255, 255, 255, 28))
-            rg.setColorAt(1.0, QColor(8, 8, 11, 0))
+            rg.setColorAt(0.0, _with_alpha(pal["hero_spot"], 115))
+            rg.setColorAt(0.55, _with_alpha(pal["hero_spot"], 28))
+            rg.setColorAt(1.0, _with_alpha(hero_bg, 0))
             p.fillRect(rf, rg)
 
         # Seamless horizontal & bottom cinema vignette blending backdrop into left editorial text
         hg = QLinearGradient(rf.left(), 0.0, rf.right(), 0.0)
-        hg.setColorAt(0.0, QColor(8, 8, 11, 252))
-        hg.setColorAt(0.42, QColor(8, 8, 11, 232))
-        hg.setColorAt(0.72, QColor(8, 8, 11, 115))
-        hg.setColorAt(1.0, QColor(8, 8, 11, 165))
+        hg.setColorAt(0.0, _with_alpha(hero_bg, 252))
+        hg.setColorAt(0.42, _with_alpha(hero_bg, 232))
+        hg.setColorAt(0.72, _with_alpha(hero_bg, 115))
+        hg.setColorAt(1.0, _with_alpha(hero_bg, 165))
         p.fillRect(rf, hg)
 
         vg = QLinearGradient(0.0, rf.top(), 0.0, rf.bottom())
-        vg.setColorAt(0.0, QColor(8, 8, 11, 70))
-        vg.setColorAt(0.65, QColor(8, 8, 11, 10))
-        vg.setColorAt(1.0, QColor(6, 6, 8, 225))
+        vg.setColorAt(0.0, _with_alpha(hero_bg, 70))
+        vg.setColorAt(0.65, _with_alpha(hero_bg, 10))
+        vg.setColorAt(1.0, _with_alpha(hero_bg, 225))
         p.fillRect(rf, vg)
 
         # Subtle slide dots in bottom-right beside ‹ › buttons (always on dark obsidian hero canvas)
-        acc = QColor(studio_theme.token("accent") if studio_theme.is_dark else "#f4f4f6")
+        acc = pal["hero_eyebrow_fg"]
         n = len(self._items)
         if n > 1:
             dot_x = rf.right() - 104.0 - n * 16.0
@@ -1132,7 +1522,7 @@ class _CinemaHeroBanner(QFrame):
             for i in range(n):
                 active = i == self._idx
                 dw = 18.0 if active else 6.0
-                p.setBrush(acc if active else QColor(255, 255, 255, 65))
+                p.setBrush(acc if active else pal["hero_dot_inactive"])
                 p.drawRoundedRect(QRectF(dot_x, dot_y, dw, 5.0), 2.5, 2.5)
                 dot_x += dw + 6.0
 
@@ -1160,6 +1550,25 @@ class _AutoHeightPosterListView(QListView):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._last_height = 0
         self._last_hover_index = QPersistentModelIndex()
+        self._shut = False
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        if getattr(self, "_shut", False):
+            return
+        try:
+            dlg = self.itemDelegate()
+            if dlg is not None and hasattr(dlg, "apply_theme"):
+                dlg.apply_theme()
+            vp = self.viewport()
+            if vp is not None:
+                vp.update()
+            self.update()
+        except RuntimeError:
+            unbind = getattr(self, "_unbind_theme", None)
+            if callable(unbind):
+                unbind()
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         # Never trap mouse wheel inside the grid; let the full-page QScrollArea scroll smoothly!
