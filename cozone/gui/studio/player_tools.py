@@ -1,8 +1,8 @@
-"""Playback tools of the portal's player window: A-B loop, bookmarks, resume memory, stepping, rotation, sleep timer.
+"""Playback tools of the player window: A-B loop, bookmarks, resume memory, stepping, rotation, sleep timer & panel.
 
 Nothing here knows about the portal.  Tools that drive a player take a ``player_getter`` returning a
-``CinemaPlayerWidget`` (or None); the others take plain callbacks and milliseconds.  Every tool has an idempotent
-``shutdown()``.
+``CinemaPlayerWidget`` (or None); the others take plain callbacks and milliseconds.  Every tool and UI widget has an
+idempotent ``shutdown()`` guarded with ``shiboken6.isValid``.
 
 Privacy: everything is RAM-only by default.  ``ResumeMemory.set_persistent(True)`` stores movie ids and positions only
 (no titles, no URLs); switching it off deletes what it stored.
@@ -10,18 +10,27 @@ Privacy: everything is RAM-only by default.  ``ResumeMemory.set_persistent(True)
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import tempfile
+import threading
 import time
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QWidget
 
 from ...core.db_diag import log_step
+from .theme import studio_theme
+from .widgets import _bind_theme_changed
+
+_log = logging.getLogger("cozone.player_tools")
 
 BOOKMARK_FILE = "db_bookmarks.json"
 SETTING_KEY = "db_player/remember"
@@ -35,6 +44,285 @@ RESUME_DONE_RATIO = 0.95
 STEP_MS = 40
 _SOURCE_ID = "db"
 _KEY_RE = re.compile(r"^[A-Za-z0-9:_.-]{1,80}$")
+
+_ATOMIC_PUBLISH_LOCK = threading.Lock()
+_BUSY_WINERRORS = (5, 32, 33)
+_FULL_WINERRORS = (39, 112)
+
+
+def _qt_valid(obj: object) -> bool:
+    """Return True when ``obj`` is non-None and its underlying Qt C++ object is still alive."""
+    if obj is None:
+        return False
+    try:
+        from shiboken6 import isValid
+
+        return bool(isValid(obj))
+    except (ImportError, TypeError):
+        return True
+
+
+def _is_busy_oserror(exc: OSError) -> bool:
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in _BUSY_WINERRORS
+
+
+def _is_disk_full(exc: OSError) -> bool:
+    return (
+        getattr(exc, "errno", None) in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+        or getattr(exc, "winerror", None) in _FULL_WINERRORS
+    )
+
+
+def _file_identity(path: Path | str, *, follow_symlinks: bool = False) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path, follow_symlinks=follow_symlinks)
+    except OSError:
+        return None
+    if not st.st_ino:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _canonical_path_key(path: Path | str) -> tuple[str, str]:
+    p = Path(os.fspath(path))
+    try:
+        real_parent = os.path.realpath(os.fspath(p.parent))
+    except OSError:
+        real_parent = os.path.abspath(os.fspath(p.parent))
+    return (os.path.normcase(os.path.normpath(real_parent)), p.name.casefold())
+
+
+def _dir_has_casefold_entry(directory: Path, target_name: str) -> bool:
+    if not directory.is_dir():
+        return False
+    folded = target_name.casefold()
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                if entry.name.casefold() == folded:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _collect_protected_state(
+    protected_paths: Iterable[Path | str] | None,
+) -> tuple[set[tuple[int, int]], set[tuple[str, str]]]:
+    idents: set[tuple[int, int]] = set()
+    keys: set[tuple[str, str]] = set()
+    for raw in protected_paths or ():
+        if not raw:
+            continue
+        p = Path(os.fspath(raw))
+        keys.add(_canonical_path_key(p))
+        ident = _file_identity(p, follow_symlinks=True)
+        if ident is not None:
+            idents.add(ident)
+    return idents, keys
+
+
+def _iter_nonconflicting_candidates(target: Path) -> Iterator[Path]:
+    yield target
+    stem = target.stem
+    suffix = target.suffix
+    idx = 2
+    while True:
+        yield target.with_name(f"{stem} ({idx}){suffix}")
+        idx += 1
+
+
+def _candidate_conflicts(
+    candidate: Path,
+    protected_idents: set[tuple[int, int]],
+    protected_keys: set[tuple[str, str]],
+) -> bool:
+    if _canonical_path_key(candidate) in protected_keys:
+        return True
+    if os.path.lexists(candidate):
+        return True
+    if _dir_has_casefold_entry(candidate.parent, candidate.name):
+        return True
+    cand_ident = _file_identity(candidate, follow_symlinks=True)
+    if cand_ident is not None and cand_ident in protected_idents:
+        return True
+    return False
+
+
+def plan_nonconflicting_path(
+    dest: Path | str,
+    *,
+    protected_paths: Sequence[Path | str] = (),
+) -> Path:
+    """Preview a non-overwriting path without touching or creating directories on disk."""
+    target = Path(os.fspath(dest))
+    protected_idents, protected_keys = _collect_protected_state(protected_paths)
+    for candidate in _iter_nonconflicting_candidates(target):
+        if not _candidate_conflicts(candidate, protected_idents, protected_keys):
+            return candidate
+    return target  # pragma: no cover
+
+
+def _unlink_if_owned(
+    path: Path,
+    expected_ident: tuple[int, int] | None,
+    *,
+    require_empty: bool = False,
+) -> None:
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return
+    if expected_ident is not None and st.st_ino and (st.st_dev, st.st_ino) != expected_ident:
+        return
+    if require_empty and st.st_size != 0:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _sync_fd(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if _is_disk_full(exc):
+            raise
+
+
+def _replace_with_retry(src: Path, dst: Path, *, retries: int = 2, max_wait: float = 0.12) -> None:
+    waits = [max_wait * (i + 1) / (retries * (retries + 1) / 2) for i in range(max(0, retries))] if retries > 0 else []
+    for attempt in range(len(waits) + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if attempt >= len(waits) or not _is_busy_oserror(exc):
+                raise
+            time.sleep(waits[attempt])
+
+
+def _verify_owned_temp(tmp_path: Path, tmp_ident: tuple[int, int] | None, expected_size: int) -> None:
+    try:
+        st = os.stat(tmp_path, follow_symlinks=False)
+    except OSError as exc:
+        raise OSError(errno.ENOENT, "临时文件缺失或不可访问", os.fspath(tmp_path)) from exc
+    if tmp_ident is not None and st.st_ino and (st.st_dev, st.st_ino) != tmp_ident:
+        raise OSError(errno.EEXIST, "临时文件在提交前已被外部替换", os.fspath(tmp_path))
+    if st.st_size != expected_size:
+        raise OSError(errno.EIO, "临时文件写入长度不匹配", os.fspath(tmp_path))
+
+
+def atomic_write_bytes(
+    dest: Path | str,
+    payload: bytes,
+    *,
+    allow_overwrite: bool = False,
+    protected_paths: Sequence[Path | str] = (),
+    min_bytes: int = 0,
+) -> Path:
+    """Write ``payload`` to an owned sibling temp file, verify ``(st_dev, st_ino)``, and publish via ``os.replace``.
+
+    When ``allow_overwrite`` is False, existing files (checked via ``lexists``, casefold sibling lookup,
+    ``O_CREAT | O_EXCL`` reservation, and ``(st_dev, st_ino)`` identity) are never overwritten; a unique sibling
+    filename is allocated instead.
+    """
+    data = bytes(payload)
+    if len(data) < max(0, int(min_bytes)):
+        raise ValueError("写入内容长度不足")
+
+    target = Path(os.fspath(dest))
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    fd, raw_tmp = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(raw_tmp)
+    try:
+        st = os.fstat(fd)
+        tmp_ident: tuple[int, int] | None = (st.st_dev, st.st_ino) if st.st_ino else None
+    except OSError:
+        tmp_ident = None
+
+    committed = False
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            _sync_fd(fh.fileno())
+    except BaseException:
+        _unlink_if_owned(tmp_path, tmp_ident)
+        raise
+
+    try:
+        _verify_owned_temp(tmp_path, tmp_ident, len(data))
+        protected_idents, protected_keys = _collect_protected_state(protected_paths)
+
+        with _ATOMIC_PUBLISH_LOCK:
+            if allow_overwrite:
+                if os.path.islink(target):
+                    raise OSError(errno.EPERM, "拒绝覆盖符号链接目标", os.fspath(target))
+                if target.is_dir():
+                    raise IsADirectoryError(errno.EISDIR, "目标路径是目录", os.fspath(target))
+                target_ident = _file_identity(target, follow_symlinks=False)
+                if target_ident is not None and target_ident in protected_idents:
+                    raise OSError(errno.EEXIST, "目标文件受保护，拒绝覆盖", os.fspath(target))
+                _verify_owned_temp(tmp_path, tmp_ident, len(data))
+                _replace_with_retry(tmp_path, target)
+                committed = True
+                return target
+
+            for candidate in _iter_nonconflicting_candidates(target):
+                if _candidate_conflicts(candidate, protected_idents, protected_keys):
+                    continue
+                try:
+                    rfd = os.open(os.fspath(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+                except FileExistsError:
+                    continue
+                try:
+                    rst = os.fstat(rfd)
+                    slot_ident: tuple[int, int] | None = (rst.st_dev, rst.st_ino) if rst.st_ino else None
+                finally:
+                    os.close(rfd)
+                try:
+                    _verify_owned_temp(tmp_path, tmp_ident, len(data))
+                    cur_slot = os.stat(candidate, follow_symlinks=False)
+                    if slot_ident is not None and cur_slot.st_ino and (cur_slot.st_dev, cur_slot.st_ino) != slot_ident:
+                        continue
+                    if cur_slot.st_size != 0:
+                        continue
+                    _replace_with_retry(tmp_path, candidate)
+                    committed = True
+                    return candidate
+                except BaseException:
+                    _unlink_if_owned(candidate, slot_ident, require_empty=True)
+                    raise
+        raise OSError(errno.EEXIST, "无法分配不冲突的输出路径", os.fspath(target))
+    finally:
+        if not committed:
+            _unlink_if_owned(tmp_path, tmp_ident)
+
+
+def atomic_write_text(
+    dest: Path | str,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    allow_overwrite: bool = False,
+    protected_paths: Sequence[Path | str] = (),
+    min_bytes: int = 0,
+) -> Path:
+    """Atomically write UTF-8 (or ``encoding``) text using sibling temp-file + ``(st_dev, st_ino)`` + ``os.replace``."""
+    return atomic_write_bytes(
+        dest,
+        str(text).encode(encoding),
+        allow_overwrite=allow_overwrite,
+        protected_paths=protected_paths,
+        min_bytes=min_bytes,
+    )
 
 
 def _clean_key(key: object) -> str:
@@ -79,6 +367,13 @@ def _ms(value: object) -> int:
         return 0
 
 
+def _fmt_tool_ms(ms: int) -> str:
+    sec = max(0, int(ms or 0) // 1000)
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
 # ---------------------------------------------------------------------------------------------------- A-B loop
 class AbLoop(QObject):
     """``mark(pos)`` sets A, then B, then clears; ``on_position(pos)`` jumps back to A once B is reached."""
@@ -87,7 +382,7 @@ class AbLoop(QObject):
 
     def __init__(self, set_position: Callable[[int], object], parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._set_position = set_position
+        self._set_position: Callable[[int], object] | None = set_position
         self._a: int | None = None
         self._b: int | None = None
         self._shut = False
@@ -102,7 +397,7 @@ class AbLoop(QObject):
 
     def mark(self, position_ms: int) -> str:
         """Returns the new state.  A second mark closer than 500 ms to A is ignored (state stays "a")."""
-        if self._shut:
+        if self._shut or not _qt_valid(self):
             return "none"
         pos = _ms(position_ms)
         if self._a is None:
@@ -120,33 +415,48 @@ class AbLoop(QObject):
         if self._a is None and self._b is None:
             return
         self._a = self._b = None
-        self.changed.emit("none")
+        if not self._shut and _qt_valid(self):
+            self.changed.emit("none")
 
     def on_position(self, position_ms: int) -> bool:
         """Feed every position change; True when it jumped back to A."""
-        if self._shut or self._a is None or self._b is None or _ms(position_ms) < self._b:
+        if self._shut or not _qt_valid(self) or self._a is None or self._b is None or _ms(position_ms) < self._b:
             return False
-        self._set_position(self._a)
+        cb = self._set_position
+        if callable(cb):
+            cb(self._a)
         return True
 
     def shutdown(self) -> None:
+        if self._shut:
+            return
         self._shut = True
         self._a = self._b = None
+        self._set_position = None
 
 
 # --------------------------------------------------------------------------------------------------- bookmarks
 class BookmarkList(QObject):
     """Bookmarks (milliseconds) per movie key.  RAM-only unless ``ResumeMemory`` turns persistence on."""
 
-    changed = Signal(str)  # key
+    changed = Signal(str)       # key
+    io_error = Signal(str, str) # (diag_code, detail)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._marks: dict[str, list[int]] = {}
         self._path: Path | None = None
+        self._shut = False
+        self._last_error: str = ""
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
 
     def add(self, key: str, ms: int) -> bool:
         """False when it merges into an existing bookmark (within 1 s) or the key already holds 100."""
+        if self._shut or not _qt_valid(self):
+            return False
         key = str(key or "")
         marks = self._marks.get(key, [])
         pos = _ms(ms)
@@ -157,6 +467,8 @@ class BookmarkList(QObject):
         return True
 
     def remove(self, key: str, ms: int) -> bool:
+        if self._shut or not _qt_valid(self):
+            return False
         marks = self._marks.get(str(key or ""))
         if not marks or _ms(ms) not in marks:
             return False
@@ -170,17 +482,54 @@ class BookmarkList(QObject):
         return [*self._marks.get(str(key or ""), ())]
 
     def clear(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
         keys = [*self._marks]
         self._marks.clear()
         for key in keys:
             self._notify(key)
 
+    def export_json(
+        self,
+        dest: Path | str,
+        *,
+        key: str | None = None,
+        allow_overwrite: bool = False,
+    ) -> Path:
+        """Atomically export bookmarks to ``dest`` without overwriting existing files by default."""
+        if key is not None:
+            clean = _clean_key(key) or sanitize_storage_key(key, fallback_prefix="bm")
+            payload = {clean: self.list(key)}
+        else:
+            payload = {_clean_key(k): list(v) for k, v in self._marks.items() if _clean_key(k) and v}
+        return atomic_write_text(
+            dest,
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+            allow_overwrite=allow_overwrite,
+            min_bytes=2,
+        )
+
+    def _emit_io_error(self, code: str, exc: BaseException) -> None:
+        detail = f"{type(exc).__name__}: {exc}"
+        self._last_error = f"{code}: {detail}"
+        log_step("player", code, False, type(exc).__name__)
+        _log.warning("[%s] %s", code, detail)
+        if not self._shut and _qt_valid(self):
+            try:
+                self.io_error.emit(code, detail)
+            except RuntimeError:
+                pass
+
     def _notify(self, key: str) -> None:
         self._save()
-        self.changed.emit(key)
+        if not self._shut and _qt_valid(self):
+            self.changed.emit(key)
 
     # persistence, driven by ResumeMemory
     def _attach_file(self, path: Path) -> None:
+        if self._shut:
+            return
         self._path = path
         self._load()
         self._save()
@@ -196,7 +545,7 @@ class BookmarkList(QObject):
             path.with_suffix(".tmp").unlink(missing_ok=True)
             return existed
         except OSError as exc:
-            log_step("player", "bookmarks_delete", False, type(exc).__name__)
+            self._emit_io_error("E_BOOKMARKS_DELETE", exc)
             return False
 
     def _load(self) -> None:
@@ -205,7 +554,7 @@ class BookmarkList(QObject):
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            log_step("player", "bookmarks_load", False, type(exc).__name__)
+            self._emit_io_error("E_BOOKMARKS_LOAD", exc)
             return
         if not isinstance(data, dict):
             return
@@ -220,18 +569,25 @@ class BookmarkList(QObject):
             kept.sort()
 
     def _save(self) -> None:
-        if self._path is None:
+        if self._shut or self._path is None:
             return
-        tmp = self._path.with_suffix(".tmp")
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             data = {_clean_key(k): v for k, v in self._marks.items() if _clean_key(k) and v}
-            tmp.write_text(json.dumps(data), encoding="utf-8")
-            os.replace(tmp, self._path)
+            atomic_write_text(
+                self._path,
+                json.dumps(data),
+                encoding="utf-8",
+                allow_overwrite=True,
+                min_bytes=2,
+            )
+            self._last_error = ""
         except OSError as exc:
-            log_step("player", "bookmarks_save", False, type(exc).__name__)
+            self._emit_io_error("E_BOOKMARKS_SAVE", exc)
 
     def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
         self._path = None
         self._marks.clear()
 
@@ -276,6 +632,7 @@ class ResumeMemory:
         self._settings_factory = settings_factory or _default_settings
         self._pos: OrderedDict[str, tuple[int, int]] = OrderedDict()
         self._store = None
+        self._shut = False
         if self._setting():
             self._enable()
 
@@ -290,6 +647,8 @@ class ResumeMemory:
 
     def put(self, key: str, position_ms: int, duration_ms: int) -> None:
         """Remember; under 5 s is ignored, over 95 % or less than 15 s left forgets the movie."""
+        if self._shut:
+            return
         key, pos, dur = str(key or ""), _ms(position_ms), _ms(duration_ms)
         if not key or pos < RESUME_MIN_MS:
             return
@@ -310,6 +669,8 @@ class ResumeMemory:
     def set_persistent(self, on: bool) -> PersistResult:
         """Switch disk storage.  On: current RAM data is stored too.  Off: the stored rows and the bookmark file are
         deleted (counts in the result); RAM data stays until the app ends."""
+        if self._shut:
+            return PersistResult(False, False)
         ok = self._save_setting(bool(on))
         if on:
             if self._store is None and not self._enable():
@@ -408,9 +769,15 @@ class ResumeMemory:
             log_step("player", "remember_erase", False, type(exc).__name__)
 
     def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
         store, self._store = self._store, None
         if store is not None:
-            store.close()
+            try:
+                store.close()
+            except Exception as exc:  # noqa: BLE001
+                log_step("player", "remember_close", False, type(exc).__name__)
         self._pos.clear()
 
 
@@ -419,23 +786,36 @@ class FrameStepper:
     """Approximate frame stepping: pause, then move by one frame time (40 ms when the rate is unknown)."""
 
     def __init__(self, player_getter: Callable[[], object | None]) -> None:
-        self._get = player_getter
+        self._get: Callable[[], object | None] = player_getter
+        self._shut = False
 
     def step_ms(self) -> int:
-        mp = getattr(self._get(), "_mp", None)
+        if self._shut:
+            return STEP_MS
+        player = self._get()
+        if not _qt_valid(player):
+            return STEP_MS
+        mp = getattr(player, "_mp", None)
+        if not _qt_valid(mp):
+            return STEP_MS
         try:
             md = mp.metaData()
             fps = float(md.value(md.Key.VideoFrameRate) or 0)
             if 5.0 <= fps <= 240.0:
                 return max(1, round(1000 / fps))
-        except Exception:  # noqa: BLE001 - no media / no metadata
-            pass
+        except Exception as exc:  # noqa: BLE001 - no media / no metadata
+            _log.debug("[E_STEPPER_FPS] metadata fps lookup fallback: %s", type(exc).__name__)
         return STEP_MS
 
     def step(self, direction: int = 1) -> int:
         """Step forward (> 0) or backward; returns the new position, -1 when there is nothing to step."""
-        mp = getattr(self._get(), "_mp", None)
-        if mp is None:
+        if self._shut:
+            return -1
+        player = self._get()
+        if not _qt_valid(player):
+            return -1
+        mp = getattr(player, "_mp", None)
+        if mp is None or not _qt_valid(mp):
             return -1
         try:
             dur = int(mp.duration())
@@ -446,8 +826,15 @@ class FrameStepper:
             target = max(0, min(dur - 1, target))
             mp.setPosition(target)
             return target
-        except RuntimeError:  # C++ side gone
+        except RuntimeError as exc:  # C++ side gone
+            _log.debug("[E_STEPPER_STEP] player object gone during frame step: %s", exc)
             return -1
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        self._get = lambda: None
 
 
 # ----------------------------------------------------------------------------------------------- rotate / mirror
@@ -477,6 +864,9 @@ class FrameTransform(QObject):
         self._target = None
         self._signal_owner = None
         self._shut = False
+        self._gen_timer = QTimer(self)
+        self._gen_timer.setSingleShot(True)
+        self._gen_timer.timeout.connect(self._after_generation)
 
     @property
     def rotation(self) -> int:
@@ -502,23 +892,26 @@ class FrameTransform(QObject):
         self._set(0, False)
 
     def _set(self, rotation: int, mirrored: bool) -> None:
-        if self._shut or (rotation, mirrored) == (self._rotation, self._mirrored):
+        if self._shut or not _qt_valid(self) or (rotation, mirrored) == (self._rotation, self._mirrored):
             return
         self._rotation, self._mirrored = rotation, mirrored
         self.sync()
-        if self._sink is not None and self._mp is not None:
+        if self._sink is not None and _qt_valid(self._sink) and self._mp is not None and _qt_valid(self._mp):
             self._forward(self._sink.videoFrame())  # a paused picture turns at once
         self.transform_changed.emit(rotation, mirrored)
 
     def sync(self) -> None:
         """Make the player's output match the current state (idempotent)."""
-        if self._shut:
+        if self._shut or not _qt_valid(self):
             return
         player = self._get()
+        if not _qt_valid(player):
+            self._mp = self._target = None
+            return
         self._watch(player)
         mp = getattr(player, "_mp", None)
         widget = getattr(player, "_video_widget", None)
-        if mp is None or widget is None:
+        if mp is None or widget is None or not _qt_valid(mp) or not _qt_valid(widget):
             self._mp = self._target = None
             return
         try:
@@ -544,7 +937,9 @@ class FrameTransform(QObject):
 
     def _restore(self, mp, widget) -> None:
         self._mp = self._target = None
-        if self._sink is not None and mp.videoSink() is self._sink:
+        if not _qt_valid(mp) or not _qt_valid(widget):
+            return
+        if self._sink is not None and _qt_valid(self._sink) and mp.videoSink() is self._sink:
             frame = self._sink.videoFrame()
             mp.setVideoOutput(widget)
             if frame.isValid():
@@ -552,7 +947,7 @@ class FrameTransform(QObject):
 
     def _forward(self, frame) -> None:
         target = self._target
-        if self._shut or target is None or frame is None or not frame.isValid():
+        if self._shut or not _qt_valid(self) or target is None or not _qt_valid(target) or frame is None or not frame.isValid():
             return
         try:
             from PySide6.QtMultimedia import QtVideo, QVideoFrame
@@ -566,7 +961,7 @@ class FrameTransform(QObject):
 
     def _watch(self, player) -> None:
         sig = getattr(player, "playback_generation_changed", None)
-        if sig is None or player is self._signal_owner:
+        if sig is None or player is self._signal_owner or not _qt_valid(player):
             return
         self._unwatch()
         sig.connect(self._on_generation)
@@ -574,18 +969,20 @@ class FrameTransform(QObject):
 
     def _unwatch(self) -> None:
         owner, self._signal_owner = self._signal_owner, None
-        if owner is not None:
+        if owner is not None and _qt_valid(owner):
             try:
                 owner.playback_generation_changed.disconnect(self._on_generation)
             except (RuntimeError, TypeError):
                 pass
 
     def _on_generation(self, _generation: int = 0) -> None:
+        if self._shut or not _qt_valid(self) or not _qt_valid(self._gen_timer):
+            return
         # emitted before play_episode creates / re-targets the media player: look once it has returned
-        QTimer.singleShot(0, self, self._after_generation)
+        self._gen_timer.start(0)
 
     def _after_generation(self) -> None:
-        if self._shut or not self.active:
+        if self._shut or not _qt_valid(self) or not self.active:
             return
         before = self._mp
         self.sync()
@@ -595,18 +992,30 @@ class FrameTransform(QObject):
     def shutdown(self) -> None:
         if self._shut:
             return
+        self._shut = True
+        if _qt_valid(self._gen_timer):
+            try:
+                self._gen_timer.stop()
+                self._gen_timer.timeout.disconnect(self._after_generation)
+            except (RuntimeError, TypeError):
+                pass
         self._unwatch()
         self._rotation, self._mirrored = 0, False
         if self._mp is not None:
             player = self._get()
+            if _qt_valid(player):
+                try:
+                    mp, widget = getattr(player, "_mp", None), getattr(player, "_video_widget", None)
+                    if mp is not None and widget is not None:
+                        self._restore(mp, widget)
+                except RuntimeError:
+                    pass
+        if self._sink is not None and _qt_valid(self._sink):
             try:
-                mp, widget = getattr(player, "_mp", None), getattr(player, "_video_widget", None)
-                if mp is not None and widget is not None:
-                    self._restore(mp, widget)
-            except RuntimeError:
+                self._sink.videoFrameChanged.disconnect(self._forward)
+            except (RuntimeError, TypeError):
                 pass
         self._mp = self._target = None
-        self._shut = True
 
 
 # --------------------------------------------------------------------------------------------------- sleep timer
@@ -619,7 +1028,7 @@ class SleepTimer(QObject):
     def __init__(self, on_fire: Callable[[], object], parent: QObject | None = None, *,
                  clock: Callable[[], float] = time.monotonic) -> None:
         super().__init__(parent)
-        self._on_fire = on_fire
+        self._on_fire: Callable[[], object] | None = on_fire
         self._clock = clock
         self._deadline = 0.0
         self._mode = "off"
@@ -633,9 +1042,10 @@ class SleepTimer(QObject):
         return self._mode
 
     def set(self, value: float | str) -> None:
-        if self._shut:
+        if self._shut or not _qt_valid(self):
             return
-        self._timer.stop()
+        if _qt_valid(self._timer):
+            self._timer.stop()
         if value == "end":
             self._mode = "end"
         else:
@@ -644,7 +1054,7 @@ class SleepTimer(QObject):
             except (TypeError, ValueError):
                 minutes = 0.0
             self._mode = "timer" if minutes > 0 else "off"
-            if self._mode == "timer":
+            if self._mode == "timer" and _qt_valid(self._timer):
                 self._deadline = self._clock() + minutes * 60
                 self._timer.start()
         self.changed.emit(self._mode)
@@ -657,12 +1067,14 @@ class SleepTimer(QObject):
 
     def notify_finished(self) -> bool:
         """The video ended; True when the "end" mode fired (the owner must not start the next title)."""
-        if self._mode != "end":
+        if self._shut or not _qt_valid(self) or self._mode != "end":
             return False
         self._fire()
         return True
 
     def _on_tick(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
         left = self.remaining()
         if self._mode == "timer" and left <= 0:
             self._fire()
@@ -670,19 +1082,294 @@ class SleepTimer(QObject):
             self.tick.emit(left)
 
     def _fire(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        cb = self._on_fire
         self.set(0)
-        self._on_fire()
+        if callable(cb):
+            cb()
 
     def shutdown(self) -> None:
+        if self._shut:
+            return
         self._shut = True
         self._mode = "off"
-        try:
-            self._timer.stop()
-        except RuntimeError:
-            pass
+        self._on_fire = None
+        if _qt_valid(self._timer):
+            try:
+                self._timer.stop()
+                self._timer.timeout.disconnect(self._on_tick)
+            except (RuntimeError, TypeError):
+                pass
+
+
+# ---------------------------------------------------------------------------------------- 4-theme tools panel
+def player_tools_theme_tokens() -> dict[str, str]:
+    """Return dynamic 4-theme surface/ink/badge tokens for player tools (WCAG >= 4.5:1 across all 4 modes)."""
+    t = studio_theme.token
+    return {
+        "theme": studio_theme.name,
+        "surface": t("surface"),
+        "card": t("card"),
+        "card2": t("card2"),
+        "text": t("text"),
+        "muted": t("muted"),
+        "border": t("border"),
+        "border_strong": t("border_strong"),
+        "hover": t("hover"),
+        "pressed": t("pressed"),
+        "badge_bg": t("card2"),
+        "badge_fg": t("text"),
+        "accent": t("accent"),
+        "accent_bg": t("accent_bg"),
+    }
+
+
+class PlayerToolsPanel(QFrame):
+    """Compact 4-theme status and quick-control strip for A-B loop, bookmarks, frame transform & sleep timer."""
+
+    def __init__(
+        self,
+        *,
+        ab_loop: AbLoop | None = None,
+        bookmarks: BookmarkList | None = None,
+        frame_transform: FrameTransform | None = None,
+        sleep_timer: SleepTimer | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("playerToolsPanel")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._ab_loop = ab_loop
+        self._bookmarks = bookmarks
+        self._frame_transform = frame_transform
+        self._sleep_timer = sleep_timer
+        self._shut = False
+        self._theme_bound = False
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(8)
+
+        self.header_lbl = QLabel("播放工具", self)
+        self.header_lbl.setObjectName("playerToolsHeader")
+        self.header_lbl.setTextFormat(Qt.PlainText)
+        lay.addWidget(self.header_lbl)
+
+        self.ab_badge = QLabel("A-B 关闭", self)
+        self.ab_badge.setObjectName("playerToolsBadge")
+        self.ab_badge.setTextFormat(Qt.PlainText)
+        self.ab_badge.setFixedHeight(24)
+        self.ab_badge.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.ab_badge)
+
+        self.bm_badge = QLabel("书签 0", self)
+        self.bm_badge.setObjectName("playerToolsBadge")
+        self.bm_badge.setTextFormat(Qt.PlainText)
+        self.bm_badge.setFixedHeight(24)
+        self.bm_badge.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.bm_badge)
+
+        self.xform_badge = QLabel("画面 0°", self)
+        self.xform_badge.setObjectName("playerToolsBadge")
+        self.xform_badge.setTextFormat(Qt.PlainText)
+        self.xform_badge.setFixedHeight(24)
+        self.xform_badge.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.xform_badge)
+
+        self.sleep_badge = QLabel("休眠 关闭", self)
+        self.sleep_badge.setObjectName("playerToolsBadge")
+        self.sleep_badge.setTextFormat(Qt.PlainText)
+        self.sleep_badge.setFixedHeight(24)
+        self.sleep_badge.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.sleep_badge)
+
+        lay.addStretch(1)
+
+        ico_sz = QSize(14, 14)
+        self.rotate_btn = QPushButton("旋转", self)
+        self.rotate_btn.setObjectName("playerToolsBtn")
+        self.rotate_btn.setIconSize(ico_sz)
+        self.rotate_btn.setFixedHeight(26)
+        self.rotate_btn.setCursor(Qt.PointingHandCursor)
+        self.rotate_btn.setToolTip("旋转画面 90°")
+        self.rotate_btn.clicked.connect(self._on_rotate_clicked)
+        lay.addWidget(self.rotate_btn)
+
+        self.mirror_btn = QPushButton("镜像", self)
+        self.mirror_btn.setObjectName("playerToolsBtn")
+        self.mirror_btn.setIconSize(ico_sz)
+        self.mirror_btn.setFixedHeight(26)
+        self.mirror_btn.setCursor(Qt.PointingHandCursor)
+        self.mirror_btn.setToolTip("水平镜像画面")
+        self.mirror_btn.clicked.connect(self._on_mirror_clicked)
+        lay.addWidget(self.mirror_btn)
+
+        self.clear_ab_btn = QPushButton("清循环", self)
+        self.clear_ab_btn.setObjectName("playerToolsBtn")
+        self.clear_ab_btn.setFixedHeight(26)
+        self.clear_ab_btn.setCursor(Qt.PointingHandCursor)
+        self.clear_ab_btn.setToolTip("清除 A-B 循环")
+        self.clear_ab_btn.clicked.connect(self._on_clear_ab_clicked)
+        lay.addWidget(self.clear_ab_btn)
+
+        self._bind_tools()
+        self._theme_bound = True
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+        self.refresh_state()
+
+    def _bind_tools(self) -> None:
+        if self._ab_loop is not None and _qt_valid(self._ab_loop):
+            self._ab_loop.changed.connect(self._on_tool_state_changed)
+        if self._bookmarks is not None and _qt_valid(self._bookmarks):
+            self._bookmarks.changed.connect(self._on_tool_state_changed)
+        if self._frame_transform is not None and _qt_valid(self._frame_transform):
+            self._frame_transform.transform_changed.connect(self._on_tool_state_changed)
+        if self._sleep_timer is not None and _qt_valid(self._sleep_timer):
+            self._sleep_timer.changed.connect(self._on_tool_state_changed)
+            self._sleep_timer.tick.connect(self._on_tool_state_changed)
+
+    def _unbind_tools(self) -> None:
+        for obj, sig_name in (
+            (self._ab_loop, "changed"),
+            (self._bookmarks, "changed"),
+            (self._frame_transform, "transform_changed"),
+            (self._sleep_timer, "changed"),
+            (self._sleep_timer, "tick"),
+        ):
+            if obj is not None and _qt_valid(obj):
+                sig = getattr(obj, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(self._on_tool_state_changed)
+                    except (RuntimeError, TypeError):
+                        pass
+
+    def _on_rotate_clicked(self) -> None:
+        if not self._shut and self._frame_transform is not None and _qt_valid(self._frame_transform):
+            self._frame_transform.rotate()
+
+    def _on_mirror_clicked(self) -> None:
+        if not self._shut and self._frame_transform is not None and _qt_valid(self._frame_transform):
+            self._frame_transform.toggle_mirror()
+
+    def _on_clear_ab_clicked(self) -> None:
+        if not self._shut and self._ab_loop is not None and _qt_valid(self._ab_loop):
+            self._ab_loop.clear()
+
+    def _on_tool_state_changed(self, *_args) -> None:
+        self.refresh_state()
+
+    def refresh_state(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        if self._ab_loop is not None and _qt_valid(self._ab_loop):
+            st = self._ab_loop.state
+            pa, pb = self._ab_loop.points
+            if st == "ab":
+                self.ab_badge.setText(f"A-B {_fmt_tool_ms(pa or 0)}-{_fmt_tool_ms(pb or 0)}")
+            elif st == "a":
+                self.ab_badge.setText(f"A 点 {_fmt_tool_ms(pa or 0)}")
+            else:
+                self.ab_badge.setText("A-B 关闭")
+        if self._bookmarks is not None and _qt_valid(self._bookmarks):
+            total = sum(len(v) for v in self._bookmarks._marks.values())
+            self.bm_badge.setText(f"书签 {total}")
+        if self._frame_transform is not None and _qt_valid(self._frame_transform):
+            rot = self._frame_transform.rotation
+            mir = " · 镜像" if self._frame_transform.mirrored else ""
+            self.xform_badge.setText(f"画面 {rot}°{mir}")
+        if self._sleep_timer is not None and _qt_valid(self._sleep_timer):
+            mode = self._sleep_timer.mode
+            if mode == "end":
+                self.sleep_badge.setText("休眠 播完停播")
+            elif mode == "timer":
+                mins = max(1, int(round(self._sleep_timer.remaining() / 60.0)))
+                self.sleep_badge.setText(f"休眠 {mins}分")
+            else:
+                self.sleep_badge.setText("休眠 关闭")
+
+    def apply_theme(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        toks = player_tools_theme_tokens()
+        self.setStyleSheet(
+            f"QFrame#playerToolsPanel {{"
+            f"  background: {toks['surface']};"
+            f"  border: 1px solid {toks['border_strong']};"
+            f"  border-radius: 10px;"
+            f"}}"
+            f"QLabel#playerToolsHeader {{"
+            f"  color: {toks['muted']};"
+            f"  font-size: 12px;"
+            f"  font-weight: 600;"
+            f"  background: transparent;"
+            f"}}"
+            f"QLabel#playerToolsBadge {{"
+            f"  background: {toks['badge_bg']};"
+            f"  color: {toks['badge_fg']};"
+            f"  border: 1px solid {toks['border']};"
+            f"  border-radius: 6px;"
+            f"  padding: 2px 8px;"
+            f"  font-size: 12px;"
+            f"  font-weight: 500;"
+            f"}}"
+            f"QPushButton#playerToolsBtn {{"
+            f"  background: {toks['card2']};"
+            f"  color: {toks['text']};"
+            f"  border: 1px solid {toks['border']};"
+            f"  border-radius: 6px;"
+            f"  padding: 0 8px;"
+            f"  font-size: 12px;"
+            f"}}"
+            f"QPushButton#playerToolsBtn:hover {{"
+            f"  background: {toks['hover']};"
+            f"  border-color: {toks['border_strong']};"
+            f"}}"
+            f"QPushButton#playerToolsBtn:pressed {{"
+            f"  background: {toks['pressed']};"
+            f"}}"
+        )
+        self.rotate_btn.setIcon(studio_theme.icon("rotate_cw", "text", 14))
+        self.mirror_btn.setIcon(studio_theme.icon("flip_h", "text", 14))
+        self.update()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(event)
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        self._unbind_tools()
+        if self._theme_bound:
+            self._theme_bound = False
+            unbind = getattr(self, "_unbind_theme", None)
+            if callable(unbind):
+                unbind()
+        self._ab_loop = None
+        self._bookmarks = None
+        self._frame_transform = None
+        self._sleep_timer = None
 
 
 __all__ = [
-    "AbLoop", "BookmarkList", "FrameStepper", "FrameTransform", "PersistResult", "ResumeMemory", "SleepTimer",
-    "BOOKMARK_FILE", "SETTING_KEY", "sanitize_storage_key",
+    "AbLoop",
+    "BookmarkList",
+    "FrameStepper",
+    "FrameTransform",
+    "PersistResult",
+    "PlayerToolsPanel",
+    "ResumeMemory",
+    "SleepTimer",
+    "BOOKMARK_FILE",
+    "SETTING_KEY",
+    "atomic_write_bytes",
+    "atomic_write_text",
+    "plan_nonconflicting_path",
+    "player_tools_theme_tokens",
+    "sanitize_storage_key",
 ]
