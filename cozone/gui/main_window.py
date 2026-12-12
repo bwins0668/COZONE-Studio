@@ -168,7 +168,7 @@ class MainWindow(LayoutMixin, CollectionsMixin, MediaWorkbenchMixin, ResourceSea
         except Exception:  # noqa: BLE001 - the index is a convenience; downloads must work without it
             if self.library is not None:
                 try:
-                    self.library.close()
+                    self.library.close_all()
                 except Exception:  # noqa: BLE001
                     pass
             self.library = None

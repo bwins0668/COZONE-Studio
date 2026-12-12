@@ -613,6 +613,8 @@ def test_studio_live_workspace_is_lazy_and_keyboard_accessible(tmp_path, monkeyp
         window._cycle_workspace()
         assert window._current_workspace == "grab"
         window._cycle_workspace()
+        assert window._current_workspace == "ebook"
+        window._cycle_workspace()
         assert window._current_workspace == "cinema"
         window._cycle_workspace()
         assert window._current_workspace == "live"

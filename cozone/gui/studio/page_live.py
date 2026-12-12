@@ -73,7 +73,7 @@ from .live_list_view import (
 from .media_focus import claim_media_focus, release_media_focus
 from .search_history_bar import SearchHistoryBar
 from .theme import mono_font, studio_theme
-from .widgets import StudioPageHeader
+from .widgets import EmptyState, StudioPageHeader
 
 _DEFAULT_LOAD_M3U = load_m3u
 DEFAULT_LIVE_SOURCE_KEY = "jp"
@@ -424,6 +424,63 @@ class _LazyChannelListModel(LiveChannelListModel):
         return updated_keys
 
 
+class _LiveStagePlaceholder(QFrame):
+    """Right-stage guidance surface that adapts to empty/filtered/ready states while preserving QLabel text() API."""
+
+    def __init__(self, on_action, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("studioLiveStagePlaceholder")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(32, 24, 32, 24)
+        lay.setSpacing(8)
+        lay.addStretch(1)
+        self.title_lbl = QLabel("尚未加载频道", self)
+        self.title_lbl.setAlignment(Qt.AlignCenter)
+        self.title_lbl.setWordWrap(True)
+        self.title_lbl.setProperty("role", "strong")
+        lay.addWidget(self.title_lbl)
+        self.sub_lbl = QLabel("请选择地区频道源或导入自定义订阅", self)
+        self.sub_lbl.setAlignment(Qt.AlignCenter)
+        self.sub_lbl.setWordWrap(True)
+        self.sub_lbl.setProperty("role", "muted")
+        lay.addWidget(self.sub_lbl)
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 6, 0, 0)
+        btn_row.addStretch(1)
+        self.action_btn = QPushButton("选择地区频道源", self)
+        self.action_btn.setProperty("tier", "primary")
+        self.action_btn.setFixedHeight(30)
+        self.action_btn.setCursor(Qt.PointingHandCursor)
+        if callable(on_action):
+            self.action_btn.clicked.connect(on_action)
+        btn_row.addWidget(self.action_btn)
+        btn_row.addStretch(1)
+        lay.addLayout(btn_row)
+        lay.addStretch(1)
+
+    def set_guidance(self, title: str, subtitle: str = "", action_text: str = "") -> None:
+        self.title_lbl.setText(str(title or ""))
+        clean_sub = str(subtitle or "")
+        self.sub_lbl.setText(clean_sub)
+        self.sub_lbl.setVisible(bool(clean_sub))
+        clean_act = str(action_text or "").strip()
+        if clean_act:
+            self.action_btn.setText(clean_act)
+            self.action_btn.setVisible(True)
+        else:
+            self.action_btn.setVisible(False)
+
+    def setText(self, value: str) -> None:  # noqa: N802
+        lines = [part.strip() for part in str(value or "").splitlines() if part.strip()]
+        head = lines[0] if lines else ""
+        rest = "\n".join(lines[1:]) if len(lines) > 1 else ""
+        self.set_guidance(head, rest, action_text="")
+
+    def text(self) -> str:
+        parts = [p for p in (self.title_lbl.text().strip(), self.sub_lbl.text().strip()) if p]
+        return "\n".join(parts)
+
+
 class LiveHubPage(QWidget):
     status_changed = Signal(str)
     fullscreen_requested = Signal(bool)
@@ -480,6 +537,12 @@ class LiveHubPage(QWidget):
         self._keypad_timer.timeout.connect(self._commit_keypad_jump)
         self._epg_reminders: dict[str, dict] = {}
         self._scheduled_recorders: list = []
+        self._last_record_path: Path | None = None
+        self._last_record_retry_ctx: dict | None = None
+        self._last_record_outcome: str = ""
+        self._rec_monitor_timer = QTimer(self)
+        self._rec_monitor_timer.setInterval(200)
+        self._rec_monitor_timer.timeout.connect(self._poll_active_recorders)
         self._player_generation = -1
         self._player = None
         self._hooked_mp = None
@@ -500,6 +563,7 @@ class LiveHubPage(QWidget):
         self._failure_message = ""
         self._pip_keep_alive = False
         self._syncing_nav_mode = False
+        self._live_empty_mode = "no_channels"
         self._epg_refresh_timer = QTimer(self)
         self._epg_refresh_timer.setSingleShot(True)
         self._epg_refresh_timer.setInterval(120)
@@ -651,8 +715,15 @@ class LiveHubPage(QWidget):
         self._filter_row.addWidget(self.availability_combo, 1)
         epg_lay.addLayout(self._filter_row)
 
+        self.channel_count_lbl = QLabel("当前可选 0 个 · 尚未加载频道源", epg_page)
+        self.channel_count_lbl.setObjectName("studioLiveCountBadge")
+        self.channel_count_lbl.setProperty("role", "muted")
+        epg_lay.addWidget(self.channel_count_lbl)
+
+        self.channel_list_stack = QStackedWidget(epg_page)
+        self.channel_list_stack.setMinimumHeight(240)
         self._channel_model = _LazyChannelListModel(self)
-        self.channel_list = VirtualChannelListView(epg_page, shared_model=self._channel_model)
+        self.channel_list = VirtualChannelListView(self.channel_list_stack, shared_model=self._channel_model)
         self.channel_list.setMinimumHeight(240)
         self.channel_list.itemClicked.connect(self._play_list_item)
         self.channel_list.itemDoubleClicked.connect(self._play_list_item)
@@ -665,7 +736,21 @@ class LiveHubPage(QWidget):
             lambda pos: self._open_channel_context_menu(self.channel_list, pos)
         )
         self.channel_list.installEventFilter(self)
-        epg_lay.addWidget(self.channel_list, 1)
+        self.channel_list_stack.addWidget(self.channel_list)
+
+        self.channel_empty_state = EmptyState(
+            "尚未加载频道",
+            "当前可选 0 个频道 · 请选择地区频道源或导入自定义订阅",
+            icon_name="tv",
+            action_text="选择地区频道源",
+            on_action=self._on_live_empty_primary_action,
+            secondary_text="",
+            on_secondary=self._on_live_empty_secondary_action,
+            parent=self.channel_list_stack,
+        )
+        self.channel_list_stack.addWidget(self.channel_empty_state)
+        self.channel_list_stack.setCurrentWidget(self.channel_empty_state)
+        epg_lay.addWidget(self.channel_list_stack, 1)
 
         self._policy_panel = QFrame(epg_page)
         self._policy_panel.setObjectName("studioLivePolicyPanel")
@@ -796,9 +881,7 @@ class LiveHubPage(QWidget):
         self.stage = QStackedWidget(player_panel)
         self.stage.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.stage.setMinimumHeight(260)
-        self.placeholder = QLabel("选择左侧频道播放", self.stage)
-        self.placeholder.setAlignment(Qt.AlignCenter)
-        self.placeholder.setProperty("role", "muted")
+        self.placeholder = _LiveStagePlaceholder(self._on_live_empty_primary_action, self.stage)
         self.stage.addWidget(self.placeholder)
 
         # Audio-only companion surface (hides video while keeping audio playing)
@@ -936,6 +1019,27 @@ class LiveHubPage(QWidget):
         self.epg_remind_btn.setToolTip("提醒或录制下一档节目")
         self.epg_remind_btn.clicked.connect(self._on_epg_remind_clicked)
         epg_next_row.addWidget(self.epg_remind_btn, 0)
+        self.live_rec_cancel_btn = self._button("取消录制", parent=self.epg_panel)
+        self.live_rec_cancel_btn.setProperty("pill", True)
+        self.live_rec_cancel_btn.setFixedHeight(24)
+        self.live_rec_cancel_btn.setToolTip("取消当前正在进行的录制")
+        self.live_rec_cancel_btn.clicked.connect(lambda _c=False: self.cancel_scheduled_recording())
+        self.live_rec_cancel_btn.hide()
+        epg_next_row.addWidget(self.live_rec_cancel_btn, 0)
+        self.live_rec_open_dir_btn = self._button("打开目录", parent=self.epg_panel)
+        self.live_rec_open_dir_btn.setProperty("pill", True)
+        self.live_rec_open_dir_btn.setFixedHeight(24)
+        self.live_rec_open_dir_btn.setToolTip("打开录制文件所在目录")
+        self.live_rec_open_dir_btn.clicked.connect(lambda _c=False: self.open_last_recording_dir())
+        self.live_rec_open_dir_btn.hide()
+        epg_next_row.addWidget(self.live_rec_open_dir_btn, 0)
+        self.live_rec_retry_btn = self._button("重试录制", parent=self.epg_panel)
+        self.live_rec_retry_btn.setProperty("pill", True)
+        self.live_rec_retry_btn.setFixedHeight(24)
+        self.live_rec_retry_btn.setToolTip("重新启动上一次直播录制")
+        self.live_rec_retry_btn.clicked.connect(lambda _c=False: self.retry_last_recording())
+        self.live_rec_retry_btn.hide()
+        epg_next_row.addWidget(self.live_rec_retry_btn, 0)
         epg_panel_lay.addLayout(epg_next_row)
         panel_layout.addWidget(self.epg_panel)
 
@@ -1782,10 +1886,6 @@ class LiveHubPage(QWidget):
         else:
             self.channel_list.reset_browsing_anchor()
             self._apply_filters(preserve_scroll=False)
-        self.placeholder.setText(
-            f"已加载 {len(self._channels)} 个频道\n选择左侧频道播放"
-            if self._channels else "选择左侧地区源加载频道"
-        )
         if message:
             self._set_status(message)
         self._update_stage_panel()
@@ -2120,9 +2220,53 @@ class LiveHubPage(QWidget):
             if signal is not None:
                 signal.connect(slot)
         self._hook_player_media_state()
+        self._hook_player_recording()
         top_back = getattr(self._player, "top_back_btn", None)
         if top_back is not None:
             top_back.setVisible(bool(self._fullscreen))
+
+    def _hook_player_recording(self) -> None:
+        player = self._player
+        if player is None or getattr(player, "_b12_recording_hooked", False):
+            return
+        orig_toggle = getattr(player, "toggle_recording", None)
+        if not callable(orig_toggle) or not hasattr(player, "stop_recording"):
+            return
+        player._b12_recording_hooked = True
+
+        def _toggle_recording_verified() -> bool:
+            if player.is_recording():
+                player.stop_recording()
+                return False
+            ok = bool(orig_toggle())
+            if ok:
+                self._last_record_retry_ctx = {"kind": "manual"}
+                self._sync_recording_action_buttons(outcome="recording")
+                if not self._closed:
+                    self._rec_monitor_timer.start()
+            return ok
+
+        def _stop_recording_verified(*, cancel: bool = False) -> str:
+            rec = getattr(player, "_recorder", None)
+            player._recorder = None
+            if hasattr(player, "_record_timer"):
+                player._record_timer.stop()
+            if hasattr(player, "record_btn"):
+                player.record_btn.setText("录制")
+            if rec is None:
+                return ""
+            outcome = self._finalize_recorder(
+                rec,
+                prefix="直播录制",
+                cancel=cancel,
+                retry_ctx={"kind": "manual"},
+            )
+            if hasattr(player, "record_toggled"):
+                player.record_toggled.emit(False)
+            return str(rec.output_path) if outcome in ("completed", "partial") else ""
+
+        player.toggle_recording = _toggle_recording_verified  # type: ignore[method-assign]
+        player.stop_recording = _stop_recording_verified  # type: ignore[method-assign]
 
     def _unhook_player_media_state(self) -> None:
         mp = getattr(self, "_hooked_mp", None)
@@ -2972,8 +3116,14 @@ class LiveHubPage(QWidget):
             self._set_status(f"预约节目已开始：「{channel.name}」{prog.title}")
             self._update_epg_and_detail_cards()
             return
+        self._start_scheduled_recorder_for(channel, prog)
+        self._update_epg_and_detail_cards()
+
+    def _start_scheduled_recorder_for(self, channel: LiveChannel, prog) -> bool:
         proxy_url = ""
         proxy_obj = None
+        retry_ctx = {"kind": "scheduled", "channel": channel, "program": prog}
+        self._last_record_retry_ctx = retry_ctx
         try:
             from ...core.live_ffmpeg_bridge import LiveMP4Recorder, make_live_recording_path
 
@@ -3000,12 +3150,17 @@ class LiveHubPage(QWidget):
                 proxy_obj.pin_stream(proxy_url)
             recorder = LiveMP4Recorder(proxy_url, out_path)
             recorder._proxy_stream_url = proxy_url
+            recorder._b12_retry_ctx = retry_ctx
             recorder.start()
             self._scheduled_recorders.append(recorder)
+            self._sync_recording_action_buttons(outcome="recording")
+            if not self._closed:
+                self._rec_monitor_timer.start()
             self._set_status(f"预约录制已启动：「{channel.name}」{prog.title} -> {out_path.name}")
             if prog.stop_ts > self._now():
                 stop_ms = max(1000, min(2_147_483_647, int(round((float(prog.stop_ts) - self._now()) * 1000))))
                 QTimer.singleShot(stop_ms, self, lambda r=recorder: self._finish_scheduled_recorder(r))
+            return True
         except Exception as exc:
             if proxy_url and proxy_obj is not None:
                 try:
@@ -3015,8 +3170,92 @@ class LiveHubPage(QWidget):
                         proxy_obj.cancel_stream(proxy_url)
                 except Exception:
                     pass
+            self._sync_recording_action_buttons(outcome="failed")
             self._set_status(f"预约录制启动失败：{self._safe_text(exc)}")
-        self._update_epg_and_detail_cards()
+            return False
+
+    def _sync_recording_action_buttons(self, *, outcome: str, has_file: bool = False) -> None:
+        has_active_sched = bool(getattr(self, "_scheduled_recorders", None))
+        cancel_btn = getattr(self, "live_rec_cancel_btn", None)
+        open_btn = getattr(self, "live_rec_open_dir_btn", None)
+        retry_btn = getattr(self, "live_rec_retry_btn", None)
+        if cancel_btn is not None:
+            show_cancel = outcome == "recording" or has_active_sched
+            cancel_btn.setEnabled(show_cancel)
+            cancel_btn.setVisible(show_cancel)
+        if open_btn is not None:
+            show_open = bool(has_file and outcome in ("completed", "partial"))
+            open_btn.setEnabled(show_open)
+            open_btn.setVisible(show_open)
+        if retry_btn is not None:
+            has_retry = getattr(self, "_last_record_retry_ctx", None) is not None
+            show_retry = bool(has_retry and outcome in ("failed", "partial", "cancelled"))
+            retry_btn.setEnabled(show_retry)
+            retry_btn.setVisible(show_retry)
+
+    def cancel_scheduled_recording(self, recorder=None) -> bool:
+        targets = [recorder] if recorder is not None else list(self._scheduled_recorders)
+        if not targets and self._player is not None and getattr(self._player, "_recorder", None) is not None:
+            self._player.stop_recording(cancel=True)
+            return True
+        if not targets:
+            return False
+        for rec in targets:
+            self._finalize_recorder(
+                rec,
+                prefix="预约录制",
+                cancel=True,
+                retry_ctx=getattr(rec, "_b12_retry_ctx", self._last_record_retry_ctx),
+            )
+        return True
+
+    def open_last_recording_dir(self) -> bool:
+        target = self._last_record_path
+        if target is None:
+            return False
+        folder = target.parent if target.suffix else target
+        if not folder.exists():
+            return False
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))))
+
+    def retry_last_recording(self) -> bool:
+        ctx = self._last_record_retry_ctx
+        if not ctx or self._closed:
+            return False
+        kind = ctx.get("kind")
+        if kind == "scheduled":
+            ch = ctx.get("channel")
+            prog = ctx.get("program")
+            if ch is None or prog is None:
+                return False
+            if float(getattr(prog, "stop_ts", 0.0) or 0.0) <= self._now():
+                prog = replace(prog, stop_ts=self._now() + 1800.0)
+            return self._start_scheduled_recorder_for(ch, prog)
+        if kind == "manual" and self._player is not None:
+            if self._player.is_recording():
+                return True
+            return bool(self._player.toggle_recording())
+        return False
+
+    def _poll_active_recorders(self) -> None:
+        if self._closed:
+            self._rec_monitor_timer.stop()
+            return
+        for rec in list(self._scheduled_recorders):
+            if hasattr(rec, "active") and not rec.active:
+                self._finish_scheduled_recorder(rec)
+        player = self._player
+        if player is not None:
+            mrec = getattr(player, "_recorder", None)
+            if mrec is not None and hasattr(mrec, "active") and not mrec.active:
+                player.stop_recording()
+        has_sched = any(hasattr(r, "active") and r.active for r in self._scheduled_recorders)
+        has_manual = bool(player is not None and getattr(player, "_recorder", None) is not None)
+        if not has_sched and not has_manual:
+            self._rec_monitor_timer.stop()
 
     def _release_scheduled_recorder_proxy(self, recorder) -> None:
         proxy_url = str(getattr(recorder, "_proxy_stream_url", "") or "").strip()
@@ -3033,24 +3272,122 @@ class LiveHubPage(QWidget):
             except Exception:
                 pass
 
-    def _finish_scheduled_recorder(self, recorder) -> None:
-        if recorder in self._scheduled_recorders:
-            self._scheduled_recorders.remove(recorder)
+    def _finalize_recorder(
+        self,
+        recorder,
+        *,
+        prefix: str = "预约录制",
+        cancel: bool = False,
+        retry_ctx: dict | None = None,
+    ) -> str:
+        from ...core.live_ffmpeg_bridge import probe_mp4_media
+
+        sched = getattr(self, "_scheduled_recorders", None)
+        if isinstance(sched, list) and recorder in sched:
+            sched.remove(recorder)
+
+        if getattr(recorder, "_b12_finalized", False):
+            self._release_scheduled_recorder_proxy(recorder)
+            return str(getattr(recorder, "_b12_outcome", "") or "")
+
+        out_path = Path(getattr(recorder, "output_path", ""))
         try:
-            recorder.stop()
-            if not self._closed:
-                self._set_status(f"预约录制已完成：{recorder.output_path.name}")
+            try:
+                recorder.stop(cancel=cancel)
+            except TypeError:
+                recorder.stop()
         except Exception:
             pass
         finally:
             self._release_scheduled_recorder_proxy(recorder)
 
+        is_cancelled = bool(cancel or getattr(recorder, "cancelled", False))
+        rc = getattr(recorder, "returncode", None)
+        verify_fn = getattr(recorder, "verify_output", None)
+        if callable(verify_fn):
+            probe = verify_fn()
+        else:
+            probe = probe_mp4_media(out_path)
+
+        if is_cancelled:
+            outcome = "cancelled"
+            if not probe.playable and out_path.is_file():
+                try:
+                    out_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        elif not probe.exists or probe.size_bytes <= 0 or not probe.playable:
+            outcome = "failed"
+            if out_path.is_file() and probe.size_bytes <= 0:
+                try:
+                    out_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        elif (rc is not None and rc != 0) or not probe.intact:
+            outcome = "partial"
+        else:
+            outcome = "completed"
+
+        try:
+            recorder._b12_finalized = True
+            recorder._b12_outcome = outcome
+        except Exception:
+            pass
+
+        if retry_ctx is not None:
+            self._last_record_retry_ctx = retry_ctx
+        elif getattr(self, "_last_record_retry_ctx", None) is None:
+            ch = getattr(self, "_current_channel", None) or getattr(self, "_focused_channel", None)
+            if ch is not None:
+                now_ts = self._now() if hasattr(self, "_now") else time()
+                from ...core.live_epg import EpgProgram
+
+                self._last_record_retry_ctx = {
+                    "kind": "scheduled",
+                    "channel": ch,
+                    "program": EpgProgram(title=out_path.stem or ch.name, start_ts=now_ts, stop_ts=now_ts + 1800.0),
+                }
+
+        has_usable_file = bool(probe.playable and out_path.is_file())
+        if has_usable_file:
+            self._last_record_path = out_path
+        self._last_record_outcome = outcome
+
+        sync_fn = getattr(self, "_sync_recording_action_buttons", None)
+        if callable(sync_fn):
+            sync_fn(outcome=outcome, has_file=has_usable_file)
+
+        if not getattr(self, "_closed", False):
+            name = out_path.name or "recording.mp4"
+            if outcome == "completed":
+                self._set_status(f"{prefix}已完成：{name}")
+            elif outcome == "partial":
+                self._set_status(f"{prefix}部分可用：{name}")
+            elif outcome == "cancelled":
+                self._set_status(f"已取消{prefix}：{name}")
+            else:
+                self._set_status(f"{prefix}失败：{name}")
+        return outcome
+
+    def _finish_scheduled_recorder(self, recorder) -> None:
+        ctx = getattr(recorder, "_b12_retry_ctx", getattr(self, "_last_record_retry_ctx", None))
+        fn = getattr(self, "_finalize_recorder", None)
+        if callable(fn):
+            fn(recorder, prefix="预约录制", cancel=False, retry_ctx=ctx)
+        else:
+            LiveHubPage._finalize_recorder(self, recorder, prefix="预约录制", cancel=False, retry_ctx=ctx)
+
     def _stop_scheduled_recorders(self) -> None:
+        if hasattr(self, "_rec_monitor_timer"):
+            self._rec_monitor_timer.stop()
         for rem_key in list(self._epg_reminders):
             self._cancel_epg_reminder(rem_key, silent=True)
         for rec in list(self._scheduled_recorders):
             try:
-                rec.stop()
+                try:
+                    rec.stop(cancel=True)
+                except TypeError:
+                    rec.stop()
             except Exception:
                 pass
             finally:
@@ -3334,16 +3671,139 @@ class LiveHubPage(QWidget):
     def reprobe_channels(self) -> None:
         self._start_probe(force=True)
 
-    def show_all_channels(self) -> None:
+    def _clear_sub_filters_keep_favorites(self) -> None:
+        if hasattr(self, "_side_stack") and self._side_stack.currentIndex() != 0:
+            self._switch_side_tab(0)
         if hasattr(self, "hide_dead_check") and self.hide_dead_check.isChecked():
             self.hide_dead_check.blockSignals(True)
             self.hide_dead_check.setChecked(False)
             self.hide_dead_check.blockSignals(False)
-        self.availability_combo.setCurrentIndex(self.availability_combo.findData("all"))
         self.search_edit.clear()
         self.country_combo.setCurrentIndex(0)
         self.category_combo.setCurrentIndex(0)
         self._apply_filters()
+
+    def show_all_channels(self) -> None:
+        self._syncing_nav_mode = True
+        try:
+            if hasattr(self, "_side_stack") and self._side_stack.currentIndex() != 0:
+                self._switch_side_tab(0)
+            if hasattr(self, "hide_dead_check") and self.hide_dead_check.isChecked():
+                self.hide_dead_check.blockSignals(True)
+                self.hide_dead_check.setChecked(False)
+                self.hide_dead_check.blockSignals(False)
+            self.availability_combo.setCurrentIndex(self.availability_combo.findData("all"))
+            self.search_edit.clear()
+            self.country_combo.setCurrentIndex(0)
+            self.category_combo.setCurrentIndex(0)
+            self._apply_filters()
+        finally:
+            self._syncing_nav_mode = False
+        self._emit_live_nav_mode()
+
+    def _on_live_empty_primary_action(self) -> None:
+        mode = getattr(self, "_live_empty_mode", "")
+        if mode == "no_channels":
+            self.show_sources_view()
+        elif mode == "filtered_favorites":
+            self._clear_sub_filters_keep_favorites()
+        else:
+            self.show_all_channels()
+
+    def _on_live_empty_secondary_action(self) -> None:
+        self.show_all_channels()
+
+    def _sync_live_empty_guidance(self) -> tuple[str, str, str]:
+        total = len(self._channels)
+        visible = len(self._visible_channels)
+        if hasattr(self, "channel_count_lbl"):
+            if total > 0:
+                self.channel_count_lbl.setText(f"当前可选 {visible} 个 · 共 {total} 个频道")
+                self.channel_count_lbl.setProperty("role", "strong" if visible == 0 else "muted")
+            else:
+                self.channel_count_lbl.setText("当前可选 0 个 · 尚未加载频道源")
+                self.channel_count_lbl.setProperty("role", "muted")
+
+        if visible > 0:
+            self._live_empty_mode = ""
+            if hasattr(self, "channel_list_stack"):
+                self.channel_list_stack.setCurrentWidget(self.channel_list)
+            if hasattr(self, "placeholder") and hasattr(self.placeholder, "set_guidance"):
+                self.placeholder.set_guidance(
+                    f"已加载 {total} 个频道（当前可选 {visible} 个）",
+                    "选择左侧频道播放",
+                    action_text="",
+                )
+            if hasattr(self, "show_all_btn"):
+                self.show_all_btn.setText("显示全部")
+            return "", "", ""
+
+        if hasattr(self, "channel_list_stack") and hasattr(self, "channel_empty_state"):
+            self.channel_list_stack.setCurrentWidget(self.channel_empty_state)
+
+        avail_mode = str(self.availability_combo.currentData() or "all") if hasattr(self, "availability_combo") else "all"
+        fav_total = sum(1 for ch in self._channels if self.health_store.is_favorite(ch.key))
+        kw = self.search_edit.text().strip() if hasattr(self, "search_edit") else ""
+        cat_data = str(self.category_combo.currentData() or "") if hasattr(self, "category_combo") else ""
+        cat_label = self.category_combo.currentText().strip() if cat_data else ""
+        country_data = str(self.country_combo.currentData() or "") if hasattr(self, "country_combo") else ""
+        country_label = self.country_combo.currentText().strip() if country_data else ""
+
+        if total == 0:
+            self._live_empty_mode = "no_channels"
+            title = "尚未加载频道"
+            sub = "当前可选 0 个频道 · 请选择地区频道源或导入自定义订阅"
+            act = "选择地区频道源"
+            sec = ""
+            icon = "tv"
+        elif avail_mode == "favorite" and fav_total == 0:
+            self._live_empty_mode = "empty_favorites"
+            title = "还没有收藏频道"
+            sub = f"当前可选 0 个 · 共 {total} 个频道可浏览，点击频道星标即可加入收藏"
+            act = "浏览全部频道"
+            sec = ""
+            icon = "star"
+        elif avail_mode == "favorite":
+            self._live_empty_mode = "filtered_favorites"
+            title = "当前筛选下没有匹配的收藏频道"
+            sub = f"当前可选 0 个 · 已收藏 {fav_total} 个 / 共 {total} 个频道"
+            act = "查看全部收藏"
+            sec = "浏览全部频道"
+            icon = "star"
+        elif kw:
+            self._live_empty_mode = "filtered_empty"
+            title = "没有匹配的频道"
+            sub = f"当前可选 0 个 · 共 {total} 个频道，未找到与「{kw}」匹配的频道"
+            act = "清空筛选条件"
+            sec = ""
+            icon = "search"
+        else:
+            self._live_empty_mode = "scope_empty"
+            if cat_label:
+                title = f"当前分类「{cat_label}」暂无频道"
+            elif country_label:
+                title = f"当前地区「{country_label}」暂无频道"
+            else:
+                title = "当前筛选范围暂无频道"
+            sub = f"当前可选 0 个 · 共 {total} 个频道，可切回全部浏览"
+            act = "浏览全部频道"
+            sec = ""
+            icon = "tv"
+
+        if hasattr(self, "channel_empty_state"):
+            self.channel_empty_state.set_content(
+                title,
+                sub,
+                icon_name=icon,
+                action_text=act,
+                secondary_text=sec,
+            )
+        if hasattr(self, "placeholder") and hasattr(self.placeholder, "set_guidance"):
+            self.placeholder.set_guidance(title, sub, action_text=act)
+        if hasattr(self, "show_all_btn"):
+            self.show_all_btn.setText(act)
+        detail = f"当前可选 0 个 · 共 {total} 个频道" if total > 0 else "选择左侧地区源"
+        return title, detail, act
 
     def _toggle_row_favorite(self, channel: LiveChannel) -> None:
         self.channel_list._suppress_auto_scroll = True
@@ -3386,6 +3846,7 @@ class LiveHubPage(QWidget):
         QApplication.clipboard().setText("\n".join(lines))
 
     def _update_stage_panel(self) -> None:
+        empty_title, empty_detail, _empty_act = self._sync_live_empty_guidance()
         if not hasattr(self, "stage_title"):
             return
         channels = self._channels
@@ -3425,13 +3886,19 @@ class LiveHubPage(QWidget):
             if self._media_info:
                 bits.append(self._media_info)
             self.stage_detail.setText(" · ".join(bits))
+        elif channels and not self._visible_channels:
+            self.stage_title.setText(empty_title or "暂无匹配频道")
+            self.stage_detail.setText(empty_detail or f"当前可选 0 个 · 共 {len(channels)} 个频道")
         elif channels:
             self.stage_title.setText(f"已加载 {len(channels)} 个频道")
             self.stage_detail.setText(f"可用 {available} · 未检测 {unknown} · 不可用 {unavailable}")
         else:
             self.stage_title.setText("尚未加载频道")
             self.stage_detail.setText("选择左侧地区源")
-        for button in (self.first_available_btn, self.reprobe_btn, self.show_all_btn):
+        self.first_available_btn.setVisible(
+            not probing and current is None and bool(self._visible_channels)
+        )
+        for button in (self.reprobe_btn, self.show_all_btn):
             button.setVisible(not probing and current is None)
         for button in (self.retry_btn, self.next_available_btn, self.diagnostic_btn):
             button.setVisible(current is not None)

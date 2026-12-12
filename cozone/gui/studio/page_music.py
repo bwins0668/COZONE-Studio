@@ -55,6 +55,7 @@ from PySide6.QtWidgets import (
     QListView,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QSlider,
@@ -525,6 +526,83 @@ class _MusicQueueTrack:
             data["cue_end_ms"] = max(0, int(self.cue_end_ms or 0))
             data["cue_track_index"] = max(0, int(self.cue_track_index or 0))
         return data
+
+
+@dataclass(frozen=True)
+class MusicDownloadReceipt:
+    """Normalized scheduler admission receipt for music downloads."""
+
+    requested: int
+    resolved: int
+    added: int
+    duplicates: int
+    errors: tuple[str, ...] = ()
+    unresolved: int = 0
+
+
+def _widget_alive(widget: Any) -> bool:
+    if widget is None or getattr(widget, "_shut", False):
+        return False
+    try:
+        from shiboken6 import isValid
+
+        return bool(isValid(widget))
+    except Exception:
+        try:
+            if hasattr(widget, "objectName"):
+                _ = widget.objectName()
+            return True
+        except RuntimeError:
+            return False
+
+
+def _admit_via_host(host_obj: Any, payload: str, *, expected_count: int = 1, **kwargs: Any) -> tuple[int, int, list[str]]:
+    """Invoke host.admit_text / host.admit and normalize real & legacy test-double receipts."""
+    raw = str(payload or "").strip()
+    if not raw:
+        return (0, 0, [])
+    fn = getattr(host_obj, "admit_text", None)
+    if callable(fn):
+        accepts_kw = True
+        try:
+            sig = inspect.signature(fn)
+            accepts_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD or p.name in kwargs
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_kw = True
+        receipt = fn(raw, **kwargs) if accepts_kw else fn(raw)
+    else:
+        admit_fn = getattr(host_obj, "admit", None)
+        if not callable(admit_fn):
+            return (0, 0, ["未绑定下载调度器"])
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        receipt = admit_fn(lines)
+
+    if receipt is None:
+        # Compatibility for legacy fire-and-forget test doubles (lambda text: admitted.append(text))
+        return (max(1, int(expected_count or 1)), 0, [])
+    if isinstance(receipt, bool):
+        return ((max(1, int(expected_count or 1)) if receipt else 0), 0, ([] if receipt else ["入队被拒绝"]))
+    if isinstance(receipt, int):
+        cnt = max(0, int(receipt))
+        return (cnt, 0, ([] if cnt > 0 else ["未新增下载任务"]))
+    if isinstance(receipt, dict):
+        added = max(0, int(receipt.get("added", 0) or 0))
+        dup = max(0, int(receipt.get("duplicates", receipt.get("dup", 0)) or 0))
+        errs = [str(e).strip() for e in (receipt.get("errors") or ()) if str(e or "").strip()]
+        return (added, dup, errs)
+    if isinstance(receipt, (tuple, list)) and len(receipt) >= 3:
+        added = max(0, int(receipt[0] or 0))
+        dup = max(0, int(receipt[1] or 0))
+        raw_errs = receipt[2]
+        if isinstance(raw_errs, str):
+            errs = [raw_errs.strip()] if raw_errs.strip() else []
+        else:
+            errs = [str(e).strip() for e in (raw_errs or ()) if str(e or "").strip()]
+        return (added, dup, errs)
+    return (0, 0, ["无法解析调度器入队回执"])
 
 
 def _scale_cover_image(img: QImage, *, dpr: float = 1.0) -> QImage:
@@ -1012,6 +1090,8 @@ class MusicHubPage(QWidget):
         self._pending_seek_ms: int = 0
         self._resolve_seq: int = 0
         self._lyrics_seq: int = 0
+        self._active_resolve_cancel = threading.Event()
+        self._active_lyrics_cancel = threading.Event()
         self._lrc_lines: list[LrcLine] = []
         self._active_lrc_idx: int = -1
         self._lrc_offset_ms: int = 0
@@ -1022,6 +1102,8 @@ class MusicHubPage(QWidget):
         self._active_playlist_id: str = ""
         self._bar_cover_cache_key: tuple[int, str] | None = None
         self._current_is_fav: bool = False
+        self._last_download_receipt: MusicDownloadReceipt | None = None
+        self._retry_download_state: dict[str, Any] | None = None
         self._theme_unbind: Any = None
         self._search_icon_action: Any = None
         self._lib_search_icon_action: Any = None
@@ -1049,6 +1131,7 @@ class MusicHubPage(QWidget):
         self._refresh_favorites_list()
         self._refresh_library_table()
         self._restore_last_session()
+        self._sync_add_current_track_ui()
 
     def _bind_theme(self) -> None:
         if self._theme_unbind is not None:
@@ -1298,6 +1381,8 @@ class MusicHubPage(QWidget):
             return
         self._user_paused_or_stopped = True
         self._stopped_naturally = False
+        self._active_resolve_cancel.set()
+        self._active_resolve_cancel = threading.Event()
         self._resolve_seq += 1
         if self._stream_worker is not None:
             self._cancel_and_release(self._stream_worker)
@@ -1823,11 +1908,81 @@ class MusicHubPage(QWidget):
         except Exception:
             pass
 
+    @staticmethod
+    def _track_identity_key(tr: _MusicQueueTrack | None) -> tuple[Any, ...]:
+        if tr is None:
+            return ()
+        free_id = (
+            f"{tr.free_track.source}:{tr.free_track.rid}:{tr.free_track.track_id}"
+            if tr.free_track is not None
+            else ""
+        )
+        cnhifi_id = (
+            f"{tr.cnhifi_ref.get('item_id', '')}:{tr.cnhifi_ref.get('track_index', '')}"
+            if isinstance(tr.cnhifi_ref, dict)
+            else ""
+        )
+        return (
+            str(tr.track_id or ""),
+            str(tr.title or ""),
+            str(tr.artist or ""),
+            str(tr.local_path or ""),
+            free_id,
+            cnhifi_id,
+        )
+
+    def _invalidate_active_playback_requests(self) -> None:
+        """Advance stream & lyrics request generations and cancel in-flight resolvers."""
+        self._active_resolve_cancel.set()
+        self._active_resolve_cancel = threading.Event()
+        self._active_lyrics_cancel.set()
+        self._active_lyrics_cancel = threading.Event()
+        self._resolve_seq += 1
+        self._lyrics_seq += 1
+        self._lyrics_loading = False
+        if self._stream_worker is not None:
+            self._cancel_and_release(self._stream_worker)
+            self._stream_worker = None
+        if self._lyrics_worker is not None:
+            self._cancel_and_release(self._lyrics_worker)
+            self._lyrics_worker = None
+
+    def _is_current_resolve_target(
+        self,
+        *,
+        seq: int,
+        idx: int,
+        expected_track: _MusicQueueTrack,
+        expected_identity: tuple[Any, ...],
+    ) -> bool:
+        if not _widget_alive(self) or seq != self._resolve_seq or idx != self._queue_index:
+            return False
+        cur = self._active_track()
+        if cur is None or cur is not expected_track:
+            return False
+        return self._track_identity_key(cur) == expected_identity
+
+    def _is_current_lyrics_target(
+        self,
+        *,
+        seq: int,
+        idx: int,
+        expected_track: _MusicQueueTrack,
+        expected_identity: tuple[Any, ...],
+    ) -> bool:
+        if not _widget_alive(self) or seq != self._lyrics_seq or idx != self._queue_index:
+            return False
+        cur = self._active_track()
+        if cur is None or cur is not expected_track:
+            return False
+        return self._track_identity_key(cur) == expected_identity
+
     def shutdown(self) -> None:
         self._save_last_session()
         self._shut = True
         self._user_paused_or_stopped = True
         self._stopped_naturally = False
+        self._invalidate_active_playback_requests()
         unbind = getattr(self, "_theme_unbind", None)
         if callable(unbind):
             unbind()
@@ -1883,6 +2038,8 @@ class MusicHubPage(QWidget):
 
     @Slot(object, object)
     def _dispatch_worker_done(self, res: Any, err: Any) -> None:
+        if not _widget_alive(self):
+            return
         wk = self.sender()
         cb = self._worker_callbacks.pop(wk, None)
         if cb is not None:
@@ -1901,7 +2058,7 @@ class MusicHubPage(QWidget):
                 release(wk)
             except Exception:
                 pass
-            if not wk.cancelled and not self._shut:
+            if not wk.cancelled and _widget_alive(self):
                 on_done(res, err)
 
         self._worker_callbacks[worker] = _handle
@@ -1922,7 +2079,7 @@ class MusicHubPage(QWidget):
                 release(wk)
             except Exception:
                 pass
-            if not wk.cancelled and not self._shut:
+            if not wk.cancelled and _widget_alive(self):
                 on_done(res, err)
 
         self._worker_callbacks[worker] = _handle
@@ -1943,7 +2100,7 @@ class MusicHubPage(QWidget):
                 release(wk)
             except Exception:
                 pass
-            if not wk.cancelled and not self._shut:
+            if not wk.cancelled and _widget_alive(self):
                 on_done(res, err)
 
         self._worker_callbacks[worker] = _handle
@@ -1968,9 +2125,10 @@ class MusicHubPage(QWidget):
                 release(wk)
             except Exception:
                 pass
-            if not wk.cancelled and not self._shut:
+            if not wk.cancelled and _widget_alive(self):
                 on_done(res, err)
-            self._drain_cover_queue()
+            if _widget_alive(self):
+                self._drain_cover_queue()
 
         self._worker_callbacks[worker] = _handle
         worker.done.connect(self._dispatch_worker_done, Qt.QueuedConnection)
@@ -1978,7 +2136,7 @@ class MusicHubPage(QWidget):
         return worker
 
     def _drain_cover_queue(self) -> None:
-        if self._shut:
+        if not _widget_alive(self):
             self._cover_task_queue.clear()
             return
         while self._cover_task_queue and len(self._cover_workers) < self._max_cover_workers:
@@ -1990,8 +2148,9 @@ class MusicHubPage(QWidget):
         self._workers.append(worker)
 
         def _handle(res, err, wk=worker):
-            self._cleanup_worker(wk)
-            if not wk.cancelled and not self._shut:
+            if _widget_alive(self):
+                self._cleanup_worker(wk)
+            if not wk.cancelled and _widget_alive(self):
                 on_done(res, err)
 
         self._worker_callbacks[worker] = _handle
@@ -2146,6 +2305,7 @@ class MusicHubPage(QWidget):
         self.tracklist_title_lbl.setFont(tf)
         self.tracklist_sub_lbl = QLabel("", head_card)
         self.tracklist_sub_lbl.setProperty("role", "subtle")
+        self.tracklist_sub_lbl.setWordWrap(True)
         info_box.addWidget(self.tracklist_title_lbl)
         info_box.addWidget(self.tracklist_sub_lbl)
         hrow.addLayout(info_box, 1)
@@ -2165,6 +2325,14 @@ class MusicHubPage(QWidget):
         self.batch_dl_btn.setCursor(Qt.PointingHandCursor)
         self.batch_dl_btn.clicked.connect(self._on_batch_download_tracklist)
         hrow.addWidget(self.batch_dl_btn)
+
+        self.retry_dl_btn = QPushButton("重试失败下载", head_card)
+        self.retry_dl_btn.setProperty("pill", True)
+        self.retry_dl_btn.setCursor(Qt.PointingHandCursor)
+        self.retry_dl_btn.setToolTip("重新尝试上一次入队失败或解析失败的下载项")
+        self.retry_dl_btn.hide()
+        self.retry_dl_btn.clicked.connect(self.retry_failed_downloads)
+        hrow.addWidget(self.retry_dl_btn)
 
         head_card.body_layout().addLayout(hrow)
         tl.addWidget(head_card)
@@ -2797,7 +2965,13 @@ class MusicHubPage(QWidget):
 
         self._spawn_search_worker(_work, _done)
 
+    def _clear_retry_download_state(self) -> None:
+        self._retry_download_state = None
+        if hasattr(self, "retry_dl_btn"):
+            self.retry_dl_btn.hide()
+
     def _populate_free_tracklist(self, tracks: list[FreeMusicTrack], *, title: str, subtitle: str) -> None:
+        self._clear_retry_download_state()
         self._tracklist_is_podcast = False
         self._tracklist_tracks = list(tracks)
         self.tracklist_title_lbl.setText(title)
@@ -2945,56 +3119,215 @@ class MusicHubPage(QWidget):
     def _on_batch_download_tracklist(self) -> None:
         if self._tracklist_is_podcast:
             urls = [t.url for t in self._tracklist_podcast_episodes if t.url]
-            self._admit_audio_urls(urls, label=f"{len(urls)} 期播客单集")
+            receipt = self._admit_audio_urls(
+                urls,
+                unit="期播客单集",
+                requested_count=len(self._tracklist_podcast_episodes),
+                unresolved_count=max(0, len(self._tracklist_podcast_episodes) - len(urls)),
+                update_tracklist_banner=True,
+            )
+            if receipt.errors:
+                self._retry_download_state = {"kind": "urls", "urls": list(urls), "unit": "期播客单集", "tier_label": ""}
+                self.retry_dl_btn.show()
+            else:
+                self._clear_retry_download_state()
             return
         tracks = list(self._tracklist_tracks[:30])
         if not tracks:
             return
+        self._start_batch_tracks_download(tracks)
+
+    def _start_batch_tracks_download(self, tracks: list[FreeMusicTrack]) -> None:
+        if not tracks:
+            return
         tier = self._preferred_quality
+        tier_lbl = _quality_label_for_tier(tier)
         self.batch_dl_btn.setEnabled(False)
-        self.tracklist_sub_lbl.setText(f"正在按「{_quality_label_for_tier(tier)}」解析 {len(tracks)} 首下载直链…")
+        if hasattr(self, "retry_dl_btn"):
+            self.retry_dl_btn.setEnabled(False)
+        self.tracklist_sub_lbl.setText(f"正在按「{tier_lbl}」解析 {len(tracks)} 首下载直链…")
 
         def _work(stop):
-            urls: list[str] = []
+            resolved_pairs: list[tuple[FreeMusicTrack, str]] = []
+            failed_tracks: list[FreeMusicTrack] = []
             for tr in tracks:
                 if stop():
                     break
                 try:
                     stream = self._hub.resolve_stream(tr, tier, stop=stop)
                     if stream and stream.url:
-                        urls.append(stream.url)
+                        resolved_pairs.append((tr, stream.url))
+                    else:
+                        failed_tracks.append(tr)
                 except Exception:
-                    continue
-            return urls
+                    failed_tracks.append(tr)
+            return (resolved_pairs, failed_tracks)
 
         def _done(res, err):
             self.batch_dl_btn.setEnabled(True)
+            if hasattr(self, "retry_dl_btn"):
+                self.retry_dl_btn.setEnabled(True)
             if err:
+                self._last_download_receipt = MusicDownloadReceipt(
+                    requested=len(tracks),
+                    resolved=0,
+                    added=0,
+                    duplicates=0,
+                    errors=(str(err),),
+                    unresolved=len(tracks),
+                )
+                self._retry_download_state = {"kind": "tracks", "tracks": list(tracks)}
+                self.retry_dl_btn.show()
                 self.tracklist_sub_lbl.setText(f"批量解析失败：{err}")
                 return
-            urls = list(res or ())
+            resolved_pairs, failed_tracks = res or ([], list(tracks))
+            urls = [u for _tr, u in resolved_pairs if u]
             if not urls:
+                self._last_download_receipt = MusicDownloadReceipt(
+                    requested=len(tracks),
+                    resolved=0,
+                    added=0,
+                    duplicates=0,
+                    errors=("未能解析到可下载的音频直链",),
+                    unresolved=len(failed_tracks),
+                )
+                self._retry_download_state = {"kind": "tracks", "tracks": list(tracks)}
+                self.retry_dl_btn.show()
                 self.tracklist_sub_lbl.setText("未能解析到可下载的音频直链")
                 return
-            self._admit_audio_urls(urls, label=f"{len(urls)} 首（{_quality_label_for_tier(tier)}）")
-            self.tracklist_sub_lbl.setText(f"已加入下载：{len(urls)} 首（{_quality_label_for_tier(tier)}）")
+            receipt = self._admit_audio_urls(
+                urls,
+                unit="首",
+                tier_label=tier_lbl,
+                requested_count=len(tracks),
+                unresolved_count=len(failed_tracks),
+                update_tracklist_banner=True,
+            )
+            if receipt.errors:
+                # Scheduler rejected all or part of resolved URLs; retry both unresolved & resolved tracks
+                self._retry_download_state = {"kind": "tracks", "tracks": list(tracks)}
+                self.retry_dl_btn.show()
+            elif failed_tracks:
+                self._retry_download_state = {"kind": "tracks", "tracks": list(failed_tracks)}
+                self.retry_dl_btn.show()
+            else:
+                self._clear_retry_download_state()
 
         self._spawn_worker(_work, _done, abandon=True)
 
-    def _admit_audio_urls(self, urls: list[str], *, label: str) -> None:
-        clean = [u.strip() for u in urls if u and u.strip()]
-        if not clean:
+    def retry_failed_downloads(self) -> None:
+        state = self._retry_download_state
+        if not isinstance(state, dict):
+            self._on_batch_download_tracklist()
             return
+        if state.get("kind") == "urls":
+            urls: list[str] = [str(u) for u in (state.get("urls") or []) if str(u or "").strip()]
+            unit = str(state.get("unit") or "项")
+            tier_lbl = str(state.get("tier_label") or "")
+            receipt = self._admit_audio_urls(
+                urls,
+                unit=unit,
+                tier_label=tier_lbl,
+                requested_count=len(urls),
+                update_tracklist_banner=True,
+            )
+            if not receipt.errors:
+                self._clear_retry_download_state()
+            return
+        tracks: list[FreeMusicTrack] = list(state.get("tracks") or [])
+        if tracks:
+            self._start_batch_tracks_download(tracks)
+
+    def _admit_audio_urls(
+        self,
+        urls: list[str],
+        *,
+        label: str = "",
+        unit: str = "首",
+        tier_label: str = "",
+        requested_count: int | None = None,
+        unresolved_count: int = 0,
+        update_tracklist_banner: bool = False,
+    ) -> MusicDownloadReceipt:
+        clean = [u.strip() for u in urls if u and u.strip()]
+        req_cnt = max(len(clean) + int(unresolved_count or 0), int(requested_count or 0))
+        if not clean:
+            receipt = MusicDownloadReceipt(
+                requested=req_cnt,
+                resolved=0,
+                added=0,
+                duplicates=0,
+                errors=("无可用下载链接",),
+                unresolved=max(0, int(unresolved_count or 0)),
+            )
+            self._last_download_receipt = receipt
+            return receipt
         payload = "\n".join(clean)
         try:
-            if hasattr(self._host, "admit_text"):
-                self._host.admit_text(payload, images=False, videos=False, audios=True, documents=False)
-            elif hasattr(self._host, "admit"):
-                self._host.admit(clean)
-            self._emit_toast(f"{label}已加入下载")
-            self.submitted.emit()
+            added, dup, errs = _admit_via_host(
+                self._host,
+                payload,
+                expected_count=len(clean),
+                images=False,
+                videos=False,
+                audios=True,
+                documents=False,
+            )
         except Exception as exc:
-            self._emit_toast(f"入队下载失败：{exc}")
+            err_msg = str(exc) or exc.__class__.__name__
+            receipt = MusicDownloadReceipt(
+                requested=req_cnt,
+                resolved=len(clean),
+                added=0,
+                duplicates=0,
+                errors=(err_msg,),
+                unresolved=max(0, int(unresolved_count or 0)),
+            )
+            self._last_download_receipt = receipt
+            summary = f"入队下载失败（新增 0）：{err_msg}"
+            if update_tracklist_banner and hasattr(self, "tracklist_sub_lbl"):
+                self.tracklist_sub_lbl.setText(summary)
+            self._emit_toast(summary)
+            return receipt
+
+        receipt = MusicDownloadReceipt(
+            requested=req_cnt,
+            resolved=len(clean),
+            added=added,
+            duplicates=dup,
+            errors=tuple(errs),
+            unresolved=max(0, int(unresolved_count or 0)),
+        )
+        self._last_download_receipt = receipt
+        tier_part = f"（{tier_label}）" if tier_label else (f"（{label}）" if (label and len(clean) == 1) else "")
+
+        if added > 0:
+            notes: list[str] = []
+            if dup > 0:
+                notes.append(f"跳过重复 {dup} {unit}")
+            if errs:
+                notes.append(f"失败 {len(errs)} {unit}：{errs[0]}")
+            elif unresolved_count > 0:
+                notes.append(f"解析失败 {unresolved_count} {unit}")
+            note_part = f"（{'；'.join(notes)}）" if notes else ""
+            summary = f"已加入下载：{added} {unit}{tier_part}{note_part}"
+            if update_tracklist_banner and hasattr(self, "tracklist_sub_lbl"):
+                self.tracklist_sub_lbl.setText(summary)
+            self._emit_toast(summary)
+            self.submitted.emit()
+        elif dup > 0 and not errs:
+            extra = f"（另有 {unresolved_count} {unit}解析失败）" if unresolved_count > 0 else ""
+            summary = f"未新增下载：{dup} {unit}均已在队列中{extra}"
+            if update_tracklist_banner and hasattr(self, "tracklist_sub_lbl"):
+                self.tracklist_sub_lbl.setText(summary)
+            self._emit_toast(summary)
+        else:
+            reason = errs[0] if errs else "未新增有效下载任务"
+            summary = f"入队下载失败（新增 0）：{reason}"
+            if update_tracklist_banner and hasattr(self, "tracklist_sub_lbl"):
+                self.tracklist_sub_lbl.setText(summary)
+            self._emit_toast(summary)
+        return receipt
 
     # ── Section 1: CNHiFi 专区 (music_cnhifi) ────────────────────────────────
 
@@ -3206,18 +3539,29 @@ class MusicHubPage(QWidget):
             parts.append(f"解压密码: {unzip_part}")
         admit_line = " ".join(parts)
         try:
-            if hasattr(self._host, "admit_text"):
-                self._host.admit_text(admit_line, images=False, videos=False, audios=True, documents=True)
-            elif hasattr(self._host, "admit"):
-                self._host.admit([admit_line])
+            added, dup, errs = _admit_via_host(
+                self._host,
+                admit_line,
+                expected_count=1,
+                images=False,
+                videos=False,
+                audios=True,
+                documents=True,
+            )
             hint_bits = []
             if access_part:
                 hint_bits.append(f"提取码 {access_part}")
             if unzip_part:
                 hint_bits.append(f"解压密码 {unzip_part}")
             extra = f"（{' · '.join(hint_bits)}）" if hint_bits else ""
-            self._emit_toast(f"已提交 CNHiFi 原盘下载{extra}")
-            self.submitted.emit()
+            if added > 0:
+                self._emit_toast(f"已提交 CNHiFi 原盘下载{extra}")
+                self.submitted.emit()
+            elif dup > 0 and not errs:
+                self._emit_toast("未新增下载：该 CNHiFi 原盘链接已在队列中")
+            else:
+                reason = errs[0] if errs else "未新增有效下载任务"
+                self._emit_toast(f"CNHiFi 入队失败：{reason}")
         except Exception as exc:
             self._emit_toast(f"CNHiFi 入队失败：{exc}")
 
@@ -3408,6 +3752,9 @@ class MusicHubPage(QWidget):
         self.stack.addWidget(page)
 
     def _clear_queue(self) -> None:
+        self._invalidate_active_playback_requests()
+        self._user_paused_or_stopped = True
+        self._stopped_naturally = False
         release_media_focus("music")
         if self._player is not None:
             try:
@@ -3424,7 +3771,27 @@ class MusicHubPage(QWidget):
             self._session_file_path().unlink(missing_ok=True)
         except OSError:
             pass
+        self._bar_cover_cache_key = None
+        if hasattr(self, "bar_title_lbl"):
+            self.bar_title_lbl.setText("")
+            self.bar_title_lbl.hide()
+        if hasattr(self, "bar_sub_lbl"):
+            self.bar_sub_lbl.setText("未播放")
+        if hasattr(self, "bar_cover_lbl"):
+            self.bar_cover_lbl.setPixmap(_make_pearl_disc_pixmap(46, "COZONE"))
+        if hasattr(self, "stage_title_lbl"):
+            self.stage_title_lbl.setText("未播放")
+        if hasattr(self, "stage_artist_lbl"):
+            self.stage_artist_lbl.setText("从在线音乐或 CNHiFi 选曲")
+        if hasattr(self, "stage_telemetry_lbl"):
+            self.stage_telemetry_lbl.setText("")
+            self.stage_telemetry_lbl.hide()
+        if hasattr(self, "stage_cover"):
+            self.stage_cover.set_artwork(None, seed="COZONE")
+        self._update_fav_button_visual(False)
+        self._set_lyrics_lines([])
         self._rebuild_queue_list()
+        self._sync_add_current_track_ui()
         self._set_playing_ui(False)
 
     # ── Section 3: 本地与收藏 (music_library) ────────────────────────────────
@@ -3490,9 +3857,17 @@ class MusicHubPage(QWidget):
         self.pl_add_cur_btn = QPushButton("加入当前曲", fav_top)
         self.pl_add_cur_btn.setProperty("pill", True)
         self.pl_add_cur_btn.setCursor(Qt.PointingHandCursor)
-        self.pl_add_cur_btn.setToolTip("将当前曲目加入选中歌单")
+        self.pl_add_cur_btn.setToolTip("当前未播放曲目，请先播放或选择一首歌曲")
         self.pl_add_cur_btn.clicked.connect(self._on_add_current_to_playlist_clicked)
         pl_row.addWidget(self.pl_add_cur_btn)
+
+        self.pl_remove_track_btn = QPushButton("移除选中", fav_top)
+        self.pl_remove_track_btn.setProperty("tier", "ghost")
+        self.pl_remove_track_btn.setCursor(Qt.PointingHandCursor)
+        self.pl_remove_track_btn.setToolTip("从当前列表中明确移除选中的曲目")
+        self.pl_remove_track_btn.setEnabled(False)
+        self.pl_remove_track_btn.clicked.connect(self.remove_selected_track_from_current_list)
+        pl_row.addWidget(self.pl_remove_track_btn)
 
         self.pl_delete_btn = QPushButton("删除歌单", fav_top)
         self.pl_delete_btn.setProperty("tier", "ghost")
@@ -3500,6 +3875,10 @@ class MusicHubPage(QWidget):
         self.pl_delete_btn.setEnabled(False)
         self.pl_delete_btn.clicked.connect(self.delete_selected_playlist)
         pl_row.addWidget(self.pl_delete_btn)
+
+        self.pl_cur_hint_lbl = QLabel("当前未播放曲目", fav_top)
+        self.pl_cur_hint_lbl.setProperty("role", "subtle")
+        pl_row.addWidget(self.pl_cur_hint_lbl)
         pl_row.addStretch(1)
         fav_top.body_layout().addLayout(pl_row)
         fl.addWidget(fav_top)
@@ -3514,6 +3893,9 @@ class MusicHubPage(QWidget):
         self.fav_list.viewport().setAutoFillBackground(False)
         self.fav_list.installEventFilter(self)
         self.fav_list.itemDoubleClicked.connect(self._on_favorite_item_activated)
+        self.fav_list.itemSelectionChanged.connect(self._sync_fav_remove_button)
+        self.fav_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.fav_list.customContextMenuRequested.connect(self._on_fav_list_context_menu)
         fav_list_lay.addWidget(self.fav_list, 1)
         fl.addWidget(fav_list_wrap, 1)
         self.lib_stack.addWidget(fav_page)
@@ -3637,26 +4019,132 @@ class MusicHubPage(QWidget):
         except Exception as exc:
             self._emit_toast(f"创建歌单失败：{exc}")
 
+    def _sync_fav_remove_button(self) -> None:
+        if not hasattr(self, "pl_remove_track_btn") or not hasattr(self, "fav_list"):
+            return
+        cur_item = self.fav_list.currentItem()
+        data = cur_item.data(Qt.UserRole) if cur_item is not None else None
+        self.pl_remove_track_btn.setEnabled(isinstance(data, dict))
+
+    def _sync_add_current_track_ui(self) -> None:
+        if not hasattr(self, "pl_add_cur_btn"):
+            return
+        tr = self._active_track()
+        if tr is None:
+            self.pl_add_cur_btn.setText("加入当前曲")
+            self.pl_add_cur_btn.setToolTip("当前未播放曲目，请先播放歌曲")
+            if hasattr(self, "pl_cur_hint_lbl"):
+                self.pl_cur_hint_lbl.setText("当前未播放曲目")
+            if hasattr(self, "fav_btn"):
+                self.fav_btn.setToolTip("当前未播放，播放后可切换收藏")
+            return
+
+        fav_dict = tr.to_favorite_dict()
+        tid = self._library_store._resolve_track_id(fav_dict)
+        pid = str(self._active_playlist_id or "").strip()
+        try:
+            already_in = (
+                self._library_store.is_track_in_playlist(pid, tid)
+                if pid
+                else self._library_store.is_favorite(tid)
+            )
+        except Exception:
+            already_in = False
+
+        target_lbl = "当前歌单" if pid else "我喜欢的音乐"
+        if already_in:
+            self.pl_add_cur_btn.setText("已在歌单" if pid else "已在收藏")
+            self.pl_add_cur_btn.setToolTip("已在列表中，取消请点「移除选中」")
+            if hasattr(self, "pl_cur_hint_lbl"):
+                self.pl_cur_hint_lbl.setText(f"已在{target_lbl}：{tr.title}")
+        else:
+            self.pl_add_cur_btn.setText("加入当前曲")
+            self.pl_add_cur_btn.setToolTip(f"加入{target_lbl}")
+            if hasattr(self, "pl_cur_hint_lbl"):
+                self.pl_cur_hint_lbl.setText(f"当前曲目：{tr.title}")
+        if hasattr(self, "fav_btn"):
+            self.fav_btn.setToolTip("取消喜欢当前曲目" if self._current_is_fav else "收藏到我喜欢的音乐")
+
     def add_current_track_to_playlist(self, playlist_id: str | None = None) -> bool:
         if not (0 <= self._queue_index < len(self._queue)):
+            self._sync_add_current_track_ui()
             self._emit_toast("当前没有正在播放的曲目")
             return False
         pid = str(playlist_id if playlist_id is not None else self._active_playlist_id or "").strip()
         tr = self._queue[self._queue_index]
+        fav_dict = tr.to_favorite_dict()
+        tid = self._library_store._resolve_track_id(fav_dict)
         if not pid:
             try:
-                is_fav = bool(self._library_store.toggle_favorite_track(tr.to_favorite_dict()))
-                self._update_fav_button_visual(is_fav)
+                already_fav = bool(tid and self._library_store.is_favorite(tid))
+                ok = bool(self._library_store.add_favorite_track(fav_dict))
+                if not ok:
+                    return False
+                self._update_fav_button_visual(True)
                 self._refresh_favorites_list()
-                self._emit_toast("已加入我喜欢的音乐" if is_fav else "已移出我喜欢的音乐")
-                return is_fav
+                self._emit_toast("当前曲目已在「我喜欢的音乐」中" if already_fav else "已加入我喜欢的音乐")
+                return True
             except Exception:
                 return False
-        ok = bool(self._library_store.add_track_to_playlist(pid, tr.to_favorite_dict()))
+        try:
+            already_in = bool(tid and self._library_store.is_track_in_playlist(pid, tid))
+            ok = bool(self._library_store.add_track_to_playlist(pid, fav_dict))
+        except Exception:
+            return False
         if ok:
             self._refresh_favorites_list()
-            self._emit_toast(f"已加入歌单：{tr.title}")
+            self._emit_toast(
+                f"当前曲目已在歌单中：{tr.title}" if already_in else f"已加入歌单：{tr.title}"
+            )
         return ok
+
+    def remove_track_from_current_list(self, track_id: str, playlist_id: str | None = None) -> bool:
+        tid = str(track_id or "").strip()
+        if not tid:
+            return False
+        pid = str(playlist_id if playlist_id is not None else self._active_playlist_id or "").strip()
+        try:
+            if pid:
+                removed = bool(self._library_store.remove_track_from_playlist(pid, tid))
+                if removed:
+                    self._refresh_favorites_list()
+                    self._emit_toast("已从歌单移除曲目")
+                return removed
+            removed = bool(self._library_store.remove_favorite_track(tid))
+            if removed:
+                cur = self._active_track()
+                if cur is not None and self._library_store._resolve_track_id(cur.to_favorite_dict()) == tid:
+                    self._update_fav_button_visual(False)
+                self._refresh_favorites_list()
+                self._emit_toast("已移出我喜欢的音乐")
+            return removed
+        except Exception:
+            return False
+
+    def remove_selected_track_from_current_list(self) -> bool:
+        if not hasattr(self, "fav_list"):
+            return False
+        item = self.fav_list.currentItem()
+        data = item.data(Qt.UserRole) if item is not None else None
+        if not isinstance(data, dict):
+            return False
+        tid = self._library_store._resolve_track_id(data)
+        return self.remove_track_from_current_list(tid)
+
+    def _on_fav_list_context_menu(self, pos) -> None:
+        item = self.fav_list.itemAt(pos)
+        data = item.data(Qt.UserRole) if item is not None else None
+        if not isinstance(data, dict):
+            return
+        self.fav_list.setCurrentItem(item)
+        menu = QMenu(self)
+        act_play = menu.addAction("播放此曲")
+        act_remove = menu.addAction("从当前列表移除")
+        chosen = menu.exec(self.fav_list.viewport().mapToGlobal(pos))
+        if chosen is act_play:
+            self._on_favorite_item_activated(item)
+        elif chosen is act_remove:
+            self.remove_selected_track_from_current_list()
 
     def _on_add_current_to_playlist_clicked(self) -> None:
         self.add_current_track_to_playlist()
@@ -3698,6 +4186,8 @@ class MusicHubPage(QWidget):
             empty = QListWidgetItem(empty_msg)
             empty.setFlags(Qt.NoItemFlags)
             self.fav_list.addItem(empty)
+            self._sync_fav_remove_button()
+            self._sync_add_current_track_ui()
             return
         for d in items:
             title = str(d.get("title") or "未命名歌曲")
@@ -3706,6 +4196,8 @@ class MusicHubPage(QWidget):
             item = QListWidgetItem(f"{title}  —  {artist}    [{src}]")
             item.setData(Qt.UserRole, d)
             self.fav_list.addItem(item)
+        self._sync_fav_remove_button()
+        self._sync_add_current_track_ui()
 
     def _favorite_dict_to_queue_item(self, d: dict) -> _MusicQueueTrack:
         raw_local = str(d.get("local_path") or "").strip()
@@ -4082,6 +4574,8 @@ class MusicHubPage(QWidget):
 
     def _on_toggle_favorite_current(self) -> None:
         if not (0 <= self._queue_index < len(self._queue)):
+            self._sync_add_current_track_ui()
+            self._emit_toast("当前没有正在播放的曲目")
             return
         tr = self._queue[self._queue_index]
         try:
@@ -4090,11 +4584,13 @@ class MusicHubPage(QWidget):
             is_fav = False
         self._update_fav_button_visual(is_fav)
         self._refresh_favorites_list()
+        self._emit_toast("已加入我喜欢的音乐" if is_fav else "已移出我喜欢的音乐")
 
     def _update_fav_button_visual(self, is_fav: bool) -> None:
         self._current_is_fav = bool(is_fav)
         role = "accent" if self._current_is_fav else "muted"
         self.fav_btn.setIcon(_safe_icon("heart", role, 16))
+        self._sync_add_current_track_ui()
 
     def _music_export_dir(self) -> Path:
         base_out = getattr(getattr(self._host, "s", None), "out_dir", None)
@@ -4211,8 +4707,9 @@ class MusicHubPage(QWidget):
             return False
 
     def _play_queue_index(self, idx: int) -> None:
-        if not (0 <= idx < len(self._queue)):
+        if not _widget_alive(self) or not (0 <= idx < len(self._queue)):
             return
+        self._invalidate_active_playback_requests()
         prev_idx = self._queue_index
         prev_keep_path = ""
         if 0 <= prev_idx < len(self._queue) and prev_idx != idx:
@@ -4306,13 +4803,18 @@ class MusicHubPage(QWidget):
             pass
 
     def _resolve_and_play_cnhifi_queue_index(self, idx: int, *, extra_keep_path: str = "") -> None:
-        if not (0 <= idx < len(self._queue)):
+        if not _widget_alive(self) or not (0 <= idx < len(self._queue)):
             return
         tr = self._queue[idx]
         if tr.cnhifi_ref is None:
             return
+        self._active_resolve_cancel.set()
+        req_cancel = threading.Event()
+        self._active_resolve_cancel = req_cancel
         self._resolve_seq += 1
         seq = self._resolve_seq
+        expected_tr = tr
+        expected_identity = self._track_identity_key(tr)
         self.bar_sub_lbl.setText(f"正在解析 CNHiFi《{tr.title[:16]}》…")
         self.stage_telemetry_lbl.show()
         self.stage_telemetry_lbl.setText(f"CNHiFi 母带 · 正在滚动缓冲《{tr.title[:18]}》…")
@@ -4320,18 +4822,29 @@ class MusicHubPage(QWidget):
         detail_obj = tr.cnhifi_detail
         pref_plats = tr.cnhifi_preferred_platforms
         keep_tuple = (extra_keep_path,) if extra_keep_path else ()
+        cnhifi_pg = self.cnhifi_page
 
         def _work(stop):
-            return self.cnhifi_page.resolve_lazy_track(
+            def is_stopped() -> bool:
+                return bool(stop() or req_cancel.is_set())
+
+            if is_stopped():
+                return None
+            return cnhifi_pg.resolve_lazy_track(
                 ref_copy,
                 detail_obj,
                 preferred_platforms=pref_plats,
                 extra_keep_paths=keep_tuple,
-                stop=stop,
+                stop=is_stopped,
             )
 
         def _done(outcome, err):
-            if seq != self._resolve_seq or idx != self._queue_index or not (0 <= idx < len(self._queue)):
+            if not self._is_current_resolve_target(
+                seq=seq,
+                idx=idx,
+                expected_track=expected_tr,
+                expected_identity=expected_identity,
+            ):
                 return
             if err or not outcome:
                 msg = f"CNHiFi 切歌解析失败：{err or '暂无可用流'}"
@@ -4402,13 +4915,18 @@ class MusicHubPage(QWidget):
         autoplay: bool = True,
         status_hint: str = "",
     ) -> None:
-        if not (0 <= idx < len(self._queue)):
+        if not _widget_alive(self) or not (0 <= idx < len(self._queue)):
             return
         tr = self._queue[idx]
         if tr.free_track is None:
             return
+        self._active_resolve_cancel.set()
+        req_cancel = threading.Event()
+        self._active_resolve_cancel = req_cancel
         self._resolve_seq += 1
         seq = self._resolve_seq
+        expected_tr = tr
+        expected_identity = self._track_identity_key(tr)
         if status_hint:
             self.bar_sub_lbl.setText(status_hint)
             self.stage_telemetry_lbl.show()
@@ -4418,12 +4936,23 @@ class MusicHubPage(QWidget):
             self.stage_telemetry_lbl.show()
             self.stage_telemetry_lbl.setText(f"{tr.source_label or '在线'} · 正在解析 {_quality_label_for_tier(quality)}…")
         free_tr = tr.free_track
+        hub = self._hub
 
         def _work(stop):
-            return self._hub.resolve_stream(free_tr, quality, stop=stop)
+            def is_stopped() -> bool:
+                return bool(stop() or req_cancel.is_set())
+
+            if is_stopped():
+                return None
+            return hub.resolve_stream(free_tr, quality, stop=is_stopped)
 
         def _done(res, err):
-            if seq != self._resolve_seq or idx != self._queue_index or not (0 <= idx < len(self._queue)):
+            if not self._is_current_resolve_target(
+                seq=seq,
+                idx=idx,
+                expected_track=expected_tr,
+                expected_identity=expected_identity,
+            ):
                 return
             if err or not isinstance(res, ResolvedStream) or not res.url:
                 msg = f"播放解析失败：{err or '暂无可用音源'}"
@@ -4689,6 +5218,8 @@ class MusicHubPage(QWidget):
             self._emit_toast(f"导出歌词失败：{exc}")
 
     def _fetch_online_lyrics_if_needed(self, idx: int, tr: _MusicQueueTrack) -> None:
+        if not _widget_alive(self):
+            return
         if tr.lrc_lines or tr.source == "podcast" or (not tr.local_path and not tr.title):
             self._lyrics_loading = False
             return
@@ -4698,12 +5229,17 @@ class MusicHubPage(QWidget):
         title = tr.title
         artist = tr.artist
         proxy = self._music_proxy()
+        self._active_lyrics_cancel.set()
+        req_cancel = threading.Event()
+        self._active_lyrics_cancel = req_cancel
         self._lyrics_seq += 1
         seq = self._lyrics_seq
+        expected_tr = tr
+        expected_identity = self._track_identity_key(tr)
         self._lyrics_loading = True
 
         def _work(stop, req_proxy=proxy):
-            if stop():
+            if stop() or req_cancel.is_set():
                 return []
             if local_path:
                 local_lines = load_lrc_for_track(local_path)
@@ -4711,7 +5247,7 @@ class MusicHubPage(QWidget):
                     return local_lines
                 if not title or os.environ.get("PYTEST_CURRENT_TEST"):
                     return []
-            if not title or stop():
+            if not title or stop() or req_cancel.is_set():
                 return []
             if (
                 os.environ.get("PYTEST_CURRENT_TEST")
@@ -4729,15 +5265,19 @@ class MusicHubPage(QWidget):
             )
 
         def _done(res, _err):
-            if seq != self._lyrics_seq:
+            if not self._is_current_lyrics_target(
+                seq=seq,
+                idx=idx,
+                expected_track=expected_tr,
+                expected_identity=expected_identity,
+            ):
                 return
             self._lyrics_loading = False
-            lines = list(res or ())
+            lines: list[LrcLine] = list(res or [])
             if lines:
                 tr.lrc_lines = lines
-                if idx == self._queue_index:
-                    self._set_lyrics_lines(lines)
-            elif idx == self._queue_index:
+                self._set_lyrics_lines(lines)
+            else:
                 self._set_lyrics_lines([])
 
         self._spawn_lyrics_worker(_work, _done)

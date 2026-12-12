@@ -14,7 +14,9 @@ default.  Pure magnet parsing (``core.torrent_meta`` / ``core.router``) stays av
 from __future__ import annotations
 
 import importlib.util
+from pathlib import Path
 import stat
+import sys
 
 BT_REMOVED_MESSAGE = "内置 BT 未开启。可在资源搜索「更多 → 启用内置 BT 下载」开启，或复制磁力交给外部 BT 客户端下载。"
 BT_MISSING_COMPONENT_MESSAGE = "当前版本不含内置 BT 组件（精简版），可使用完整版或复制磁力交给外部 BT 客户端下载。"
@@ -92,3 +94,118 @@ def require_bt_available() -> None:
 def require_download_supported(spec) -> None:
     if bt_disabled_reason(spec):
         require_bt_available()
+
+
+def bt_component_present() -> bool:
+    """Detect whether the libtorrent binary component exists on disk without triggering sys.meta_path imports."""
+    if getattr(sys, "frozen", False):
+        raw_base = getattr(sys, "_MEIPASS", None)
+        if not raw_base:
+            return False
+        base = Path(raw_base)
+        if not base.is_dir():
+            return False
+        lt_dir = base / "libtorrent"
+        return bool(
+            (lt_dir.is_dir() and any(lt_dir.glob("*.pyd")))
+            or any(base.glob("libtorrent*.pyd"))
+            or (lt_dir.is_dir() and any(lt_dir.glob("*.so")))
+            or any(base.glob("libtorrent*.so"))
+        )
+    for entry in list(sys.path):
+        if not entry:
+            continue
+        try:
+            root = Path(entry)
+            if not root.is_dir():
+                continue
+            lt_dir = root / "libtorrent"
+            if lt_dir.is_dir() and (
+                (lt_dir / "__init__.py").is_file()
+                or any(lt_dir.glob("*.pyd"))
+                or any(lt_dir.glob("*.so"))
+            ):
+                return True
+            if any(root.glob("libtorrent*.pyd")) or any(root.glob("libtorrent*.so")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _try_load_libtorrent() -> tuple[bool, str, str]:
+    """Attempt to import libtorrent and verify required binding symbols without opening any network session."""
+    try:
+        import libtorrent as lt  # type: ignore[import-not-found]
+
+        if not (
+            callable(getattr(lt, "session", None))
+            and callable(getattr(lt, "parse_magnet_uri", None))
+        ):
+            return False, "", "AttributeError: libtorrent missing required session/parse_magnet_uri bindings"
+        lt.parse_magnet_uri("magnet:?xt=urn:btih:" + "ab" * 20)
+        ver = str(getattr(lt, "__version__", "") or getattr(lt, "version", "") or "").strip()
+        return True, ver, ""
+    except Exception as exc:  # noqa: BLE001
+        return False, "", f"{type(exc).__name__}: {exc}"
+
+
+def bt_capability_status(*, force_load_probe: bool = False) -> dict[str, object]:
+    """Report separated BT capability dimensions:
+
+    - ``component_present``: whether libtorrent binary files exist in bundle/environment
+    - ``component_loadable``: True/False when probed, or None when skipped because settings gate is closed
+    - ``settings_enabled``: whether Settings.bt_enabled (or process override) is open
+    - ``transfer_verified``: False for static/native-binding checks (live transfer is separate)
+    - ``built_in_bt_download``: True iff settings_enabled, component_present, and component_loadable
+    """
+    enabled = bool(bt_enabled())
+    present = bool(bt_component_present())
+    if not present:
+        return {
+            "component_present": False,
+            "component_loadable": False,
+            "settings_enabled": enabled,
+            "transfer_verified": False,
+            "built_in_bt_download": False,
+            "state": "missing" if enabled else "disabled",
+            "version": "",
+            "error": "",
+        }
+    if not enabled and not force_load_probe:
+        return {
+            "component_present": True,
+            "component_loadable": None,
+            "settings_enabled": False,
+            "transfer_verified": False,
+            "built_in_bt_download": False,
+            "state": "disabled",
+            "version": "",
+            "error": "",
+        }
+    ok, ver, err = _try_load_libtorrent()
+    ready = bool(enabled and ok)
+    state = "ready" if ready else ("load_failed" if not ok else "disabled")
+    return {
+        "component_present": True,
+        "component_loadable": bool(ok),
+        "settings_enabled": enabled,
+        "transfer_verified": False,
+        "built_in_bt_download": ready,
+        "state": state,
+        "version": ver,
+        "error": err,
+    }
+
+
+def bt_status_summary(cap: dict[str, object] | None = None) -> str:
+    """Human-readable Chinese UI summary matching actual BT capability state."""
+    info = cap if isinstance(cap, dict) else bt_capability_status()
+    st = str(info.get("state") or "")
+    if st == "ready":
+        return "libtorrent 已就绪"
+    if st == "load_failed":
+        return "libtorrent 组件加载失败"
+    if not info.get("settings_enabled"):
+        return "内置 BT 未启用（组件已就绪）" if info.get("component_present") else "内置 BT 未启用"
+    return "当前版本不含内置 BT 组件"

@@ -5,10 +5,12 @@ from collections.abc import Callable, Mapping, Sequence
 import inspect
 import re
 import sys
+import weakref
 
 from PySide6.QtCore import QEasingCurve, QEvent, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -28,6 +30,22 @@ CommandEntry = tuple[str, str, CommandCallback]
 _FOOTER_TEMPLATE = "> 命令  @ 任务  # 作品  ! 设置  ? 平台   ·   ↑↓ 选择  Enter 执行  Ctrl+K 面板"
 _MAX_VISIBLE_ENTRIES = 64
 _MAX_RECENT_COMMANDS = 16
+_DESTRUCTIVE_LABEL_TOKENS = ("清空", "删除全部", "重置全部")
+_DESTRUCTIVE_QUERY_INTENTS = ("清空", "清除", "clear", "qk", "qingkong")
+
+
+def _is_destructive_command_label(label: str) -> bool:
+    txt = str(label or "").strip()
+    if not txt or txt.startswith(("取消 · ", "确认清空 · ")):
+        return False
+    return any(tok in txt for tok in _DESTRUCTIVE_LABEL_TOKENS)
+
+
+def _query_has_destructive_intent(query: str) -> bool:
+    low = str(query or "").strip().lower()
+    if not low:
+        return False
+    return any(tok in low for tok in _DESTRUCTIVE_QUERY_INTENTS)
 
 _SHORTCUT_BADGE_RE = re.compile(
     r"^\s*(?:(?:Ctrl|Cmd|Command|Alt|Option|Shift|F(?:1[0-2]|[1-9])|Esc|Enter|Return)(?![A-Za-z])|[⌘⌥⇧])",
@@ -548,13 +566,14 @@ def build_default_window_commands(win: object) -> list[tuple[str, str, Callable[
     has_ws = callable(getattr(win, "switch_workspace", None))
     has_pg = callable(getattr(win, "switch_page", None))
 
-    # 1. All 4 primary workspaces (影院 / 直播 / 音乐 / 采集)
+    # 1. All 5 primary workspaces (影院 / 直播 / 音乐 / 采集 / 电子书)
     if has_ws:
         cmds.extend([
             ("影院", "Ctrl+Shift+1", lambda w=win: _call_switch_workspace(w, "cinema")),
             ("直播", "Ctrl+Shift+2", lambda w=win: _call_switch_workspace(w, "live")),
             ("音乐", "Ctrl+Shift+3", lambda w=win: _call_switch_workspace(w, "music", target_page="music_discover")),
             ("采集", "Ctrl+Shift+4", lambda w=win: _call_switch_workspace(w, "grab")),
+            ("电子书", "Ctrl+Shift+5", lambda w=win: _call_switch_workspace(w, "ebook")),
         ])
 
     if has_ws or has_pg:
@@ -718,12 +737,16 @@ class GlobalCommandPalette(QFrame):
         self._scrim = _BackdropScrim(host)
         self._scrim.clicked.connect(self.dismiss)
         self.setObjectName("studioModalCard")
+        self.setAttribute(Qt.WA_StyledBackground, True)
         attach_elevation(self, blur=32, y_offset=10, alpha=125)
 
         self._entries: list[tuple[str, str, Callable[[], None]]] = []
         self._row_btns: list[QPushButton] = []
         self._hint_labels: list[QLabel] = []
         self._selected_idx: int = 0
+        self._pending_confirm: tuple[str, CommandCallback] | None = None
+        self._prior_focus_ref: weakref.ReferenceType[QWidget] | None = None
+        self._popup_gen: int = 0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 12)
@@ -747,6 +770,8 @@ class GlobalCommandPalette(QFrame):
         self._list_scroll = QScrollArea(self)
         self._list_scroll.setWidgetResizable(True)
         self._list_scroll.setFrameShape(QFrame.NoFrame)
+        self._list_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self._list_scroll.viewport().setStyleSheet("background: transparent;")
         self._list_scroll.setMaximumHeight(340)
         self._list_wrap = _CommandListHost(self._list_scroll)
         self._list_lay = QVBoxLayout(self._list_wrap)
@@ -856,7 +881,12 @@ class GlobalCommandPalette(QFrame):
 
     def record_recent(self, label: str) -> None:
         norm = str(label or "").strip()
-        if not norm or norm.startswith(_EPHEMERAL_RECENT_PREFIXES):
+        if (
+            not norm
+            or norm.startswith(_EPHEMERAL_RECENT_PREFIXES)
+            or norm.startswith(("取消 · ", "确认清空 · "))
+            or _is_destructive_command_label(norm)
+        ):
             return
         if norm in self._recent_labels:
             self._recent_labels.remove(norm)
@@ -893,7 +923,14 @@ class GlobalCommandPalette(QFrame):
         return merged
 
     def popup(self) -> None:
+        self._popup_gen += 1
+        fw = QApplication.focusWidget()
+        if fw is not None and fw is not self and not self.isAncestorOf(fw) and fw.isVisible():
+            self._prior_focus_ref = weakref.ref(fw)
+        self._pending_confirm = None
+        self._input.blockSignals(True)
         self._input.clear()
+        self._input.blockSignals(False)
         self._rebuild("")
         self.place()
         self._scrim.fade_in()
@@ -910,7 +947,22 @@ class GlobalCommandPalette(QFrame):
         QTimer.singleShot(0, self, lambda: self._apply_selection_style(animate=False))
         self._input.setFocus(Qt.ShortcutFocusReason)
 
-    def dismiss(self) -> None:
+    def _restore_prior_focus(self) -> None:
+        ref = self._prior_focus_ref
+        self._prior_focus_ref = None
+        if ref is None:
+            return
+        w = ref()
+        try:
+            if w is not None and w.isVisible() and w.isEnabled():
+                w.setFocus(Qt.OtherFocusReason)
+        except RuntimeError:
+            return
+
+    def dismiss(self, *, restore_focus: bool = True) -> None:
+        self._popup_gen += 1
+        gen = self._popup_gen
+        self._pending_confirm = None
         self._scrim.fade_out()
         if motion_enabled(self) and self.isVisible():
             cur = self.geometry()
@@ -922,26 +974,52 @@ class GlobalCommandPalette(QFrame):
                 end_r,
                 duration=110,
                 curve=QEasingCurve.InCubic,
-                on_finished=self.hide,
+                on_finished=lambda g=gen: self.hide() if self._popup_gen == g else None,
             )
         else:
             self.hide()
+        if restore_focus:
+            self._restore_prior_focus()
 
     def place(self) -> None:
         p = self.parentWidget()
         if p is None:
             return
+        store = getattr(self, "_og_prop_anims", None)
+        if isinstance(store, dict):
+            prev = store.pop(b"geometry", None)
+            if prev is not None:
+                try:
+                    prev.stop()
+                    prev.deleteLater()
+                except Exception:
+                    pass
         self._scrim.setGeometry(0, 0, p.width(), p.height())
-        w = min(560, max(380, p.width() - 80))
-        self.adjustSize()
-        h = max(250, min(460, self.sizeHint().height()))
+        w = min(640, max(380, p.width() - 72))
+        content_rows = max(1, len(self._entries))
+        est_list_h = min(340, content_rows * 38 + 12)
+        h = max(220, min(470, est_list_h + 104))
         self.setGeometry((p.width() - w) // 2, 68, w, h)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setBrush(QColor(studio_theme.token("card")))
+        p.setPen(QColor(studio_theme.token("border_strong")))
+        p.drawRoundedRect(r, 12.0, 12.0)
+        p.end()
+        super().paintEvent(event)
 
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802
         if ev.type() == QEvent.Enter and isinstance(obj, QPushButton):
             ridx = obj.property("_cmd_idx")
             if ridx is not None:
                 self._hover_row(int(ridx))
+        if obj is self._input and ev.type() == QEvent.ShortcutOverride:
+            if ev.key() in (Qt.Key_Down, Qt.Key_Up, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Escape):
+                ev.accept()
+                return True
         if obj is self._input and ev.type() == QEvent.KeyPress:
             if self._handle_nav_key(ev.key()):
                 ev.accept()
@@ -975,10 +1053,47 @@ class GlobalCommandPalette(QFrame):
         self._selected_idx = (self._selected_idx + delta) % len(self._entries)
         self._apply_selection_style()
 
-    def _activate_entry(self, label: str, fn: CommandCallback) -> None:
-        self.record_recent(label)
-        self.dismiss()
+    def _cancel_confirmation(self) -> None:
+        self._pending_confirm = None
+        self.dismiss(restore_focus=True)
+
+    def _confirm_destructive(self, fn: CommandCallback) -> None:
+        self._pending_confirm = None
+        self.dismiss(restore_focus=False)
         fn()
+
+    def _enter_confirmation(self, label: str, fn: CommandCallback) -> None:
+        self._pending_confirm = (label, fn)
+        confirm_entries: list[tuple[str, str, Callable[[], None]]] = [
+            (
+                "取消 · 保留全部搜索记录",
+                "默认取消（Enter / Esc 不删除任何数据）",
+                self._cancel_confirmation,
+            ),
+            (
+                "确认清空 · 仅清空各工作台搜索词（保留播放历史与收藏）",
+                label,
+                lambda cb=fn: self._confirm_destructive(cb),
+            ),
+        ]
+        self._render_entry_rows(
+            confirm_entries,
+            footer_text=f"确认操作：{label}  ·  默认选中取消，按 ↓ 选择确认清空",
+        )
+
+    def _activate_entry(self, label: str, fn: CommandCallback) -> None:
+        if self._pending_confirm is not None:
+            fn()
+            return
+        if _is_destructive_command_label(label):
+            self._enter_confirmation(label, fn)
+            return
+        self.record_recent(label)
+        self.dismiss(restore_focus=False)
+        fn()
+        fw = QApplication.focusWidget()
+        if fw is None or not fw.isVisible():
+            self._restore_prior_focus()
 
     def activate_selected(self) -> bool:
         if not self._entries or not (0 <= self._selected_idx < len(self._entries)):
@@ -1041,22 +1156,38 @@ class GlobalCommandPalette(QFrame):
         items: list[tuple[str, str, Callable[[], None]]] = []
 
         if not cmd_term:
-            # Empty query: promote recently executed commands to top in MRU order, preserving base order after.
+            # Empty query: promote recently executed non-destructive commands to top in MRU order.
             ordered = sorted(
                 enumerate(all_cmds),
-                key=lambda pair: (self._recency_boost(pair[1][0])[1], pair[0]),
+                key=lambda pair: (
+                    1 if _is_destructive_command_label(pair[1][0]) else 0,
+                    self._recency_boost(pair[1][0])[1],
+                    pair[0],
+                ),
             )
             for _idx, (label, hint, fn) in ordered:
                 items.append((label, format_shortcut_hint(hint, platform=plat), fn))  # type: ignore[arg-type]
         else:
+            explicit_clear = _query_has_destructive_intent(cmd_term)
             scored: list[tuple[int, int, int, CommandEntry]] = []
             for idx, (label, hint, fn) in enumerate(all_cmds):
                 base_sc = score_command_match(cmd_term, label, hint, platform=plat)
                 if base_sc <= 0:
                     continue
-                bonus, mru_rank = self._recency_boost(label)
+                is_dest = _is_destructive_command_label(label)
+                bonus, mru_rank = (0, _MAX_RECENT_COMMANDS + 1) if is_dest else self._recency_boost(label)
                 scored.append((base_sc + bonus, mru_rank, idx, (label, hint, fn)))
-            scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+            if explicit_clear:
+                scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+            else:
+                scored.sort(
+                    key=lambda item: (
+                        1 if _is_destructive_command_label(item[3][0]) else 0,
+                        -item[0],
+                        item[1],
+                        item[2],
+                    )
+                )
             for _sc, _rank, _idx, (label, hint, fn) in scored:
                 items.append((label, format_shortcut_hint(hint, platform=plat), fn))  # type: ignore[arg-type]
 
@@ -1088,8 +1219,13 @@ class GlobalCommandPalette(QFrame):
             f"color: {fg}; border-radius: 6px; padding: 1px 6px; }}"
         )
 
-    def _rebuild(self, query: str) -> None:
-        self._footer_lbl.setText(self._build_footer_text())
+    def _render_entry_rows(
+        self,
+        matched: Sequence[tuple[str, str, Callable[[], None]]],
+        *,
+        footer_text: str | None = None,
+    ) -> None:
+        self._footer_lbl.setText(footer_text if footer_text is not None else self._build_footer_text())
         while self._list_lay.count():
             it = self._list_lay.takeAt(0)
             if it.widget() is not None:
@@ -1097,7 +1233,6 @@ class GlobalCommandPalette(QFrame):
         self._entries.clear()
         self._row_btns.clear()
         self._hint_labels.clear()
-        matched = self._collect_entries(query)
         for row_idx, (label, hint, fn) in enumerate(matched):
             self._entries.append((label, hint, fn))
             btn = QPushButton(self._list_wrap)
@@ -1133,3 +1268,7 @@ class GlobalCommandPalette(QFrame):
         else:
             QTimer.singleShot(0, self, lambda: self._apply_selection_style(animate=False))
         self.place()
+
+    def _rebuild(self, query: str) -> None:
+        self._pending_confirm = None
+        self._render_entry_rows(self._collect_entries(query))

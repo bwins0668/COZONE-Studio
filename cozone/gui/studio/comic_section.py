@@ -99,8 +99,11 @@ class ComicSection(DbSectionPage):
         self._again: Callable[[], None] = lambda: None
         self._item: ComicItem | None = None
         self._chapters: list[Chapter] = []
-        self._chapter_page = 1
-        self._chapter_has_next = False
+        self._browse_chapter_page = 1
+        self._browse_chapter_has_next = False
+        self._read_chapters: list[Chapter] = []
+        self._read_chapter_page = 1
+        self._read_chapter_has_next = False
         self._states: dict[str, comic_downloads.State] = {}
         self._chapter: Chapter | None = None
         self._reading_local = False
@@ -379,7 +382,7 @@ class ComicSection(DbSectionPage):
         self.list.setProperty("chromeless", True)
         self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.list.setAccessibleName("章节列表")
-        self.list.itemActivated.connect(lambda i: self._open_chapter(i.data(_DATA)))
+        self.list.itemActivated.connect(lambda i: self._open_chapter_from_list(i.data(_DATA)))
         lay.addWidget(self.list, 1)
         self.chapter_pager = Pager(page)
         self.chapter_pager.changed.connect(self._load_chapters)
@@ -431,6 +434,45 @@ class ComicSection(DbSectionPage):
                 close()
 
     # ------------------------------------------------------------ helpers
+    @property
+    def _chapter_page(self) -> int:
+        if hasattr(self, "stack") and hasattr(self, "reader") and self.stack.currentWidget() is self.reader:
+            return self._read_chapter_page
+        return self._browse_chapter_page
+
+    @_chapter_page.setter
+    def _chapter_page(self, value: int) -> None:
+        self._browse_chapter_page = max(1, int(value or 1))
+
+    @property
+    def _chapter_has_next(self) -> bool:
+        if hasattr(self, "stack") and hasattr(self, "reader") and self.stack.currentWidget() is self.reader:
+            return self._read_chapter_has_next
+        return self._browse_chapter_has_next
+
+    @_chapter_has_next.setter
+    def _chapter_has_next(self, value: bool) -> None:
+        self._browse_chapter_has_next = bool(value)
+
+    def _set_read_context(self, chapters: list[Chapter], page: int, has_next: bool) -> None:
+        self._read_chapters = list(chapters)
+        self._read_chapter_page = max(1, int(page or 1))
+        self._read_chapter_has_next = bool(has_next)
+        if self._item is not None and self._item.source != "local":
+            self.store.set_pref(
+                f"read_chapter_page:{self._item.source}:{self._item.id}",
+                str(self._read_chapter_page),
+            )
+
+    def _active_read_chapters(self) -> list[Chapter]:
+        return self._read_chapters if self._read_chapters else self._chapters
+
+    def _open_chapter_from_list(self, chapter: Chapter | None) -> None:
+        if chapter is None:
+            return
+        self._set_read_context(self._chapters, self._browse_chapter_page, self._browse_chapter_has_next)
+        self._open_chapter(chapter)
+
     def _settings(self):
         return getattr(getattr(self._host, "host", None), "s", None) or getattr(self._host, "s", None)
 
@@ -983,8 +1025,11 @@ class ComicSection(DbSectionPage):
         self._after_load = self._read_or_continue if read else None
         self._item = item
         self._chapters, self._states = [], {}
-        self._chapter_page = 1
-        self._chapter_has_next = False
+        self._browse_chapter_page = 1
+        self._browse_chapter_has_next = False
+        self._read_chapters = []
+        self._read_chapter_page = 1
+        self._read_chapter_has_next = False
         self.list.clear()
         self.name.set_full(item.title)
         self.about.setText("")
@@ -1054,8 +1099,8 @@ class ComicSection(DbSectionPage):
                   lambda: self._load_chapters(page))
 
     def _chapters_done(self, result) -> None:
-        self._chapter_page = max(1, int(result.page))
-        self._chapter_has_next = bool(result.has_next)
+        self._browse_chapter_page = max(1, int(result.page))
+        self._browse_chapter_has_next = bool(result.has_next)
         self.chapter_pager.set(result.page, result.has_next)
         if self._item is not None and self._item.source != "local":
             self.store.set_pref(f"chapter_page:{self._item.source}:{self._item.id}", str(result.page))
@@ -1165,17 +1210,138 @@ class ComicSection(DbSectionPage):
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
     # ------------------------------------------------------------ reading
-    def _read_or_continue(self) -> None:
-        seen = self.store.progress(self._item.source, self._item.id)
-        if seen is not None:
-            known = next((c for c in self._chapters if c.id == seen.chapter), None)
-            self._open_chapter(known or Chapter(seen.chapter, seen.chapter_title, pages=seen.pages), start=seen.page)
+    def _read_hint_page(self, item: ComicItem) -> int:
+        if item.source == "local":
+            return 1
+        raw = self.store.pref(f"read_chapter_page:{item.source}:{item.id}", "")
+        if raw.isdecimal() and int(raw) >= 1:
+            return int(raw)
+        return max(1, self._browse_chapter_page)
+
+    def _resume_by_chapter_id(self, seen) -> None:
+        item = self._item
+        if item is None:
             return
-        first = next((c for c in self._chapters if not c.external_url), None)
-        if first is not None:
-            self._open_chapter(first)
-        elif self._chapters:
-            self.detail_state.set("这部作品的章节只能在原站看，双击章节会打开浏览器")
+        title_hint = seen.chapter_title or seen.chapter
+        if item.source == "local":
+            known = next((c for c in self._chapters if c.id == seen.chapter), None)
+            if known is None:
+                self.detail_state.set(f"上次阅读的章节「{title_hint}」已失效或不存在，请从目录重新选择")
+                return
+            self._set_read_context(self._chapters, 1, False)
+            self._open_chapter(known, start=seen.page)
+            return
+
+        offline = comic_downloads.state(self.store, seen.chapter)
+        if offline is not None and offline.state == "ready":
+            known = (
+                next((c for c in self._read_chapters if c.id == seen.chapter), None)
+                or next((c for c in self._chapters if c.id == seen.chapter), None)
+            )
+            if not self._read_chapters and any(c.id == seen.chapter for c in self._chapters):
+                self._set_read_context(self._chapters, self._browse_chapter_page, self._browse_chapter_has_next)
+            self._open_chapter(
+                known or Chapter(seen.chapter, seen.chapter_title, pages=seen.pages),
+                start=seen.page,
+            )
+            return
+
+        source = self._source(item.source)
+        hint_page = self._read_hint_page(item)
+        target_id = seen.chapter
+
+        def locate_work(stop):
+            checked: set[int] = set()
+            hint_pg = None
+            found_ch: Chapter | None = None
+            found_page = None
+
+            if hint_page >= 1:
+                checked.add(hint_page)
+                hint_pg = source.chapters(item.id, hint_page, stop)
+                hit = next((c for c in hint_pg.chapters if c.id == target_id), None)
+                if hit is not None:
+                    found_ch, found_page = hit, hint_pg
+
+            if found_ch is None and not (hint_page == 1 and hint_pg is not None and not hint_pg.has_next):
+                p = 1
+                max_pages = 50
+                while p <= max_pages:
+                    if stop():
+                        return None
+                    if p in checked:
+                        if p == hint_page and hint_pg is not None and not hint_pg.has_next:
+                            break
+                        p += 1
+                        continue
+                    cur_pg = source.chapters(item.id, p, stop)
+                    checked.add(p)
+                    hit = next((c for c in cur_pg.chapters if c.id == target_id), None)
+                    if hit is not None:
+                        found_ch, found_page = hit, cur_pg
+                        break
+                    if not cur_pg.has_next or not cur_pg.chapters:
+                        break
+                    p += 1
+
+            if found_ch is None or found_page is None:
+                raise ComicError(f"上次阅读的章节「{title_hint}」已失效或不存在，请从目录重新选择", "missing")
+            return found_ch, found_page
+
+        def locate_done(payload) -> None:
+            if payload is None:
+                return
+            found_ch, found_page = payload
+            self._set_read_context(found_page.chapters, found_page.page, found_page.has_next)
+            self._open_chapter(found_ch, start=seen.page)
+
+        self._run(
+            locate_work,
+            locate_done,
+            self.detail_state,
+            "正在定位上次阅读位置…",
+            self._read_or_continue,
+        )
+
+    def _read_or_continue(self) -> None:
+        item = self._item
+        if item is None:
+            return
+        seen = self.store.progress(item.source, item.id)
+        if seen is not None:
+            self._resume_by_chapter_id(seen)
+            return
+        if item.source == "local" or self._browse_chapter_page == 1:
+            first = next((c for c in self._chapters if not c.external_url), None)
+            if first is not None:
+                self._set_read_context(
+                    self._chapters,
+                    1,
+                    self._browse_chapter_has_next if item.source != "local" else False,
+                )
+                self._open_chapter(first)
+            elif self._chapters:
+                self.detail_state.set("这部作品的章节只能在原站看，双击章节会打开浏览器")
+            return
+        source = self._source(item.source)
+
+        def done_first(ch_page) -> None:
+            first = next((c for c in ch_page.chapters if not c.external_url), None)
+            if first is not None:
+                self._set_read_context(ch_page.chapters, ch_page.page, ch_page.has_next)
+                self._open_chapter(first)
+            elif ch_page.chapters:
+                self.detail_state.set("这部作品的章节只能在原站看，双击章节会打开浏览器")
+            else:
+                self.detail_state.set("没有可看的章节")
+
+        self._run(
+            lambda stop: source.chapters(item.id, 1, stop),
+            done_first,
+            self.detail_state,
+            "正在定位起始章节…",
+            self._read_or_continue,
+        )
 
     def _clear_preload(self) -> None:
         self._preload_defer_timer.stop()
@@ -1192,7 +1358,8 @@ class ComicSection(DbSectionPage):
     def _adjacent_chapter(self, step: int) -> Chapter | None:
         if self._chapter is None:
             return None
-        return self._neighbour(self._position(self._chapter.id), step)
+        seq = self._active_read_chapters()
+        return self._neighbour(self._position(self._chapter.id, seq), step, seq)
 
     def _on_deferred_preload_timeout(self) -> None:
         pages = self.reader.canvas.pages
@@ -1273,9 +1440,10 @@ class ComicSection(DbSectionPage):
         cands = [chapter]
         if step not in (-1, 1):
             return cands
+        seq = self._active_read_chapters()
         cur = chapter
         for _ in range(_WEBTOON_MAX_GAP_SKIPS):
-            nxt = self._neighbour(self._position(cur.id), step)
+            nxt = self._neighbour(self._position(cur.id, seq), step, seq)
             if nxt is None or nxt.external_url:
                 break
             cands.append(nxt)
@@ -1290,6 +1458,8 @@ class ComicSection(DbSectionPage):
             QDesktopServices.openUrl(QUrl(chapter.external_url))
             self.detail_state.set("已在浏览器打开原站")
             return
+        if not self._read_chapters and any(c.id == chapter.id for c in self._chapters):
+            self._set_read_context(self._chapters, self._browse_chapter_page, self._browse_chapter_has_next)
         seen = self.store.progress(item.source, item.id)
         if start is None:
             start = seen.page if seen is not None and seen.chapter == chapter.id else 0
@@ -1303,14 +1473,17 @@ class ComicSection(DbSectionPage):
             actual_chapter, pages, skipped = payload
             self.reader.flush()                      # (the old chapter: turned while the new one was loading)
             self._chapter, self._reading_local = actual_chapter, ready or item.source == "local"
-            at = self._position(actual_chapter.id)
+            read_list = self._active_read_chapters()
+            at = self._position(actual_chapter.id, read_list)
             credit = "" if item.source == "local" else self._source(item.source).title + (
                 f" · {actual_chapter.group}" if actual_chapter.group else ""
             )
             style = self._source(item.source)
             self.stack.setCurrentWidget(self.reader)
-            has_prev = self._neighbour(at, -1) is not None or (item.source != "local" and self._chapter_page > 1)
-            has_next = self._neighbour(at, 1) is not None or (item.source != "local" and self._chapter_has_next)
+            read_page = self._read_chapter_page if self._read_chapters else self._browse_chapter_page
+            read_has_next = self._read_chapter_has_next if self._read_chapters else self._browse_chapter_has_next
+            has_prev = self._neighbour(at, -1, read_list) is not None or (item.source != "local" and read_page > 1)
+            has_next = self._neighbour(at, 1, read_list) is not None or (item.source != "local" and read_has_next)
             self._opening_chapter = True
             try:
                 self.reader.open(
@@ -1354,11 +1527,17 @@ class ComicSection(DbSectionPage):
 
         def work(stop):
             if not allow_gap_skip:
-                return chapter, source.pages(target, stop), 0
+                pages_out = source.pages(target, stop)
+                if not pages_out:
+                    raise ComicError(f"章节「{chapter.title or chapter.id}」已失效或不存在，请从目录选择其他章节", "missing")
+                return chapter, pages_out, 0
             last_err: ComicError | None = None
             for idx, cand in enumerate(candidates):
                 try:
-                    return cand, source.pages(cand.id, stop), idx
+                    pages_out = source.pages(cand.id, stop)
+                    if not pages_out:
+                        raise ComicError(f"章节「{cand.title or cand.id}」已失效或不存在", "missing")
+                    return cand, pages_out, idx
                 except ComicError as e:
                     if e.kind in ("external", "missing") and idx + 1 < len(candidates):
                         last_err = e
@@ -1368,19 +1547,21 @@ class ComicSection(DbSectionPage):
 
         self._run(work, done, line, "正在打开…", lambda: self._open_chapter(chapter, start, step=step))
 
-    def _position(self, chapter_id: str) -> int:
-        return next((n for n, c in enumerate(self._chapters) if c.id == chapter_id), -1)
+    def _position(self, chapter_id: str, chapters: list[Chapter] | None = None) -> int:
+        seq = self._chapters if chapters is None else chapters
+        return next((n for n, c in enumerate(seq) if c.id == chapter_id), -1)
 
-    def _neighbour(self, at: int, step: int) -> Chapter | None:
+    def _neighbour(self, at: int, step: int, chapters: list[Chapter] | None = None) -> Chapter | None:
         """The next readable chapter; another translation of the same number is skipped while there is a newer one."""
-        if at < 0:
+        seq = self._chapters if chapters is None else chapters
+        if at < 0 or at >= len(seq):
             return None
-        here = self._chapters[at]
+        here = seq[at]
         n = at + step
-        while 0 <= n < len(self._chapters):
-            c = self._chapters[n]
+        while 0 <= n < len(seq):
+            c = seq[n]
             if not c.external_url and (not here.number or c.number != here.number):
-                same = [x for x in self._chapters if x.number and x.number == c.number and not x.external_url]
+                same = [x for x in seq if x.number and x.number == c.number and not x.external_url]
                 return next((x for x in same if x.language == here.language and x.group == here.group),
                             next((x for x in same if x.language == here.language), c))
             n += step
@@ -1407,19 +1588,21 @@ class ComicSection(DbSectionPage):
         item = self._item
         if item is None or item.source == "local":
             return
-        next_page = self._chapter_page + (1 if step > 0 else -1)
-        if (step > 0 and not self._chapter_has_next) or (step < 0 and next_page < 1):
+        cur_read_page = self._read_chapter_page if self._read_chapters else self._browse_chapter_page
+        cur_read_has_next = self._read_chapter_has_next if self._read_chapters else self._browse_chapter_has_next
+        next_page = cur_read_page + (1 if step > 0 else -1)
+        if (step > 0 and not cur_read_has_next) or (step < 0 and next_page < 1):
             return
         ref = self._chapter
         source = self._source(item.source)
         line = self.reader.state if self.stack.currentWidget() is self.reader else self.detail_state
 
         def done(result) -> None:
-            self._chapters_done(result)
             picked = self._pick_boundary_chapter(result.chapters, step, ref)
             if picked is None:
                 line.set("相邻分页没有可在这里阅读的章节")
                 return
+            self._set_read_context(result.chapters, result.page, result.has_next)
             self._open_chapter(picked, start=0, step=step)
 
         self._run(

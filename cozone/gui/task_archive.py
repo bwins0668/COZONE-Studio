@@ -45,32 +45,84 @@ def archive_file() -> Path:
     return tasks_file().with_name(ARCHIVE_FILE)
 
 
+def archive_task_id(d: dict) -> str:
+    """Canonical task ID of a task snapshot / archive entry (``''`` if absent)."""
+    if not isinstance(d, dict):
+        return ""
+    raw_spec = d.get("spec")
+    spec = raw_spec if isinstance(raw_spec, dict) else {}
+    return str(spec.get("id") or d.get("id") or "").strip()
+
+
+def archived_task_ids(path: Path | None = None, *, strict: bool = False) -> set[str]:
+    """Return all non-empty task IDs persisted in the archive JSONL without altering disk history."""
+    target = archive_file() if path is None else Path(path)
+    if not target.is_file():
+        return set()
+    ids: set[str] = set()
+    try:
+        with target.open("rb") as fh:
+            for raw in fh:
+                s = raw.strip()
+                if not s:
+                    continue
+                try:
+                    d = json.loads(s.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                tid = archive_task_id(d)
+                if tid:
+                    ids.add(tid)
+    except OSError:
+        if strict:
+            raise
+        return set()
+    return ids
+
+
 def append_archive(records: list[dict], now: float | None = None) -> int:
     """Append task dicts (``TaskState.to_dict``) to the archive, one JSON object per line, each stamped with
-    ``archived_at``.  Returns how many lines were written; never raises (bookkeeping must not break the UI)."""
+    ``archived_at`` and deduplicated idempotently by task ID.  Returns how many input records are confirmed
+    persisted in the archive (0 on failure); never raises (bookkeeping must not break the UI)."""
     if not records:
         return 0
     now = time.time() if now is None else now
     try:
+        # Serialize every record before touching the file: a bad record must not leave half a batch behind.
+        serialized: list[tuple[str, str]] = []
+        for d in records:
+            if not isinstance(d, dict):
+                raise TypeError("archive record must be a dict")
+            line = json.dumps(dict(d, archived_at=now), ensure_ascii=False) + "\n"
+            serialized.append((archive_task_id(d), line))
+
         f = archive_file()
         f.parent.mkdir(parents=True, exist_ok=True)
-        # Serialize before opening: a bad record must not leave half a batch behind.
-        payload = "".join(json.dumps(dict(d, archived_at=now), ensure_ascii=False) + "\n"
-                          for d in records).encode("utf-8")
-        with f.open("a+b") as fh:
-            start = fh.tell()
-            try:
-                if fh.write(payload) != len(payload):
-                    raise OSError("任务归档写入不完整")
-                fh.flush()
-                os.fsync(fh.fileno())
-            except Exception:
-                # The caller keeps the original task records when this fails; remove any
-                # partial suffix so its next attempt cannot create a corrupt JSONL line.
-                fh.seek(start)
-                fh.truncate()
-                fh.flush()
-                raise
+        seen_ids = archived_task_ids(f, strict=True)
+        new_lines: list[str] = []
+        for tid, line in serialized:
+            if tid:
+                if tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+            new_lines.append(line)
+
+        if new_lines:
+            payload = "".join(new_lines).encode("utf-8")
+            with f.open("a+b") as fh:
+                start = fh.tell()
+                try:
+                    if fh.write(payload) != len(payload):
+                        raise OSError("任务归档写入不完整")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                except Exception:
+                    # The caller keeps the original task records when this fails; remove any
+                    # partial suffix so its next attempt cannot create a corrupt JSONL line.
+                    fh.seek(start)
+                    fh.truncate()
+                    fh.flush()
+                    raise
         return len(records)
     except Exception:  # noqa: BLE001
         return 0
@@ -99,16 +151,26 @@ def tail_lines(path: Path, n: int) -> list[str]:
 
 
 def read_archive(n: int = ARCHIVE_READ_LINES) -> list[dict]:
-    """The newest ``n`` archived tasks, newest first; unparsable lines are skipped."""
-    out: list[dict] = []
+    """The newest ``n`` archived tasks, newest first; unparsable lines are skipped.
+    Deduplicates by non-empty task ID (keeping the newest record) without modifying historical files."""
+    raw_out: list[dict] = []
     for ln in tail_lines(archive_file(), n):
         try:
             d = json.loads(ln)
         except ValueError:
             continue
         if isinstance(d, dict) and isinstance(d.get("spec"), dict):
-            out.append(d)
-    out.reverse()
+            raw_out.append(d)
+    raw_out.reverse()
+    out: list[dict] = []
+    seen_ids: set[str] = set()
+    for d in raw_out:
+        tid = archive_task_id(d)
+        if tid:
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+        out.append(d)
     return out
 
 

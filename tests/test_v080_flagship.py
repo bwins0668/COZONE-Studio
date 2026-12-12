@@ -198,7 +198,7 @@ def test_studio_window_v080_unified_shell_and_live_subnav(qapp, tmp_path: Path, 
     qapp.processEvents()
     try:
         assert win.windowTitle() == "COZONE"
-        assert set(win._ws_rail_buttons.keys()) == {"cinema", "live", "music", "grab"}
+        assert set(win._ws_rail_buttons.keys()) == {"cinema", "live", "music", "grab", "ebook"}
         assert win.nav_rail.width() == 68
         assert win.pip_window is not None
         assert win.pip_window.is_active is False

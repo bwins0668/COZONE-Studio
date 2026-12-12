@@ -65,6 +65,17 @@ from ..task_archive import (
     MAX_SAVED_TASKS,
     append_archive,
     archive_split,
+    archived_task_ids,
+)
+from .queue_persistence import (
+    QueueRecoveryResult,
+    clear_delta_files,
+    filter_already_archived,
+    merge_base_and_delta,
+    read_delta_records,
+    record_task_id,
+    tasks_delta_path,
+    write_delta_records,
 )
 
 _log = logging.getLogger("cozone.studio")
@@ -125,6 +136,7 @@ class StudioHost(QObject):
     subscriptions_changed = Signal()
     update_action_requested = Signal()
     toast_requested = Signal(str)
+    persistence_state_changed = Signal(dict)
 
     def __init__(self, settings: Settings, *, start_in_tray: bool = False, resume_restored: bool = False,
                  parent: QObject | None = None):
@@ -138,6 +150,9 @@ class StudioHost(QObject):
         self._progress_dirty = False
         self._last_save_at = 0.0
         self._tasks_readonly = False
+        self._tasks_lock_error = ""
+        self._archive_error = ""
+        self._save_error = ""
         self._saved_text: str | None = None
         self._sub_lock = threading.RLock()
         self._auto_ids: set[str] = set()
@@ -440,6 +455,8 @@ class StudioHost(QObject):
             self.sched.remove(tid)
             self._last_task_statuses.pop(tid, None)
         self._tasks_dirty = True
+        if self._tasks_readonly:
+            self._stage_readonly_delta()
         self._idle_status_settled = False
         self._emit_tasks_updated_now()
         self.status_changed.emit()
@@ -557,36 +574,185 @@ class StudioHost(QObject):
         Returns (added_count, duplicate_count, errors). When requested, append the
         scheduler's atomic ownership observations for callers that offer task navigation.
         """
-        raw = str(text or "").strip()
-        if not raw:
-            return 0, 0, []
-        from ...core.share_extract import _NETDISK_PLATFORMS, extract_ed2k_links
-        from ...core.url_semantics import normalize_mirror_and_clean_url, parse_url_semantics
+        rep = self.admit_text_detailed(
+            text,
+            images=images,
+            videos=videos,
+            audios=audios,
+            documents=documents,
+            captions=captions,
+            stop_on_existing=stop_on_existing,
+            max_items=max_items,
+            max_height=max_height,
+            access_code=access_code,
+            bt_speed_cap_kb=bt_speed_cap_kb,
+            youtube_subtitles=youtube_subtitles,
+            selected_fids=selected_fids,
+            admissions=admissions,
+        )
+        return int(rep["added"]), int(rep["duplicates"]), list(rep["errors"])
 
+    @staticmethod
+    def redact_capture_error(message: str) -> str:
+        """Mask tokens, passwords, extraction codes, and URL userinfo inside user-facing capture errors."""
+        import re as _re
+
+        s = str(message or "")
+        if not s:
+            return ""
+        s = _re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+)@", r"\1***@", s)
+        s = _re.sub(
+            r"(?i)([?&#])(token|access_token|refresh_token|auth|authorization|api_key|apikey|key|secret|sig|signature|cookie|session|pwd|pass|passcode|password|code)=([^&\s#]+)",
+            r"\1\2=***",
+            s,
+        )
+        s = _re.sub(
+            r"(?i)(提取码|访问码|密码|解压码|解压密码|口令|passcode|password|token|secret)\s*([:：=])\s*([^\s,，;；\)\]]+)",
+            r"\1\2***",
+            s,
+        )
+        return s
+
+    def admit_text_detailed(
+        self,
+        text: str,
+        *,
+        images: bool = True,
+        videos: bool = True,
+        audios: bool = False,
+        documents: bool = False,
+        captions: bool = False,
+        stop_on_existing: int = 0,
+        max_items: int = 0,
+        max_height: int | None = None,
+        access_code: str = "",
+        bt_speed_cap_kb: int = 0,
+        youtube_subtitles: dict | None = None,
+        selected_fids: list[str] | None = None,
+        admissions: list[TaskAdmission] | None = None,
+    ) -> dict:
+        """Structured line-by-line capture admission report (B05) backed by atomic Scheduler.admit."""
+        import re as _re
+
+        orig_text = str(text or "")
+        raw = orig_text.strip()
+        if not raw:
+            return {
+                "added": 0,
+                "duplicates": 0,
+                "failed": 0,
+                "errors": [],
+                "line_receipts": [],
+                "failed_blocks": [],
+                "no_valid_url": True,
+            }
+        from ...core.share_extract import _NETDISK_PLATFORMS, deobfuscate_share_text, extract_ed2k_links
+        from ...core.url_semantics import normalize_mirror_and_clean_url, parse_url_semantics
+        from ...engines.netdisk import text_unpack_pwd
+
+        scheme_re = _re.compile(r"(?:[a-zA-Z][a-zA-Z0-9+.-]*://|magnet:\?)", _re.I)
         netdisk_plats = _NETDISK_PLATFORMS
-        candidates = candidates_from_text(raw, revision=1)
-        cand_items: list[tuple[str, str, str, str]] = [
-            (
-                c.url or c.raw_url,
-                c.raw_url,
-                getattr(c.source, "excerpt", "") or "",
-                getattr(c, "unpack_password", "") or "",
-            )
-            for c in candidates
-        ]
-        if not cand_items:
-            urls = _router.extract_urls(raw)
-            if not urls and "magnet:?" in raw.lower():
-                urls = [line.strip() for line in raw.splitlines() if "magnet:?" in line.lower()]
-            cand_items = [(u, u, u, "") for u in urls]
+        norm_for_lines = deobfuscate_share_text(orig_text)
+        orig_lines = orig_text.splitlines()
+        norm_lines = norm_for_lines.splitlines()
+        work_lines = orig_lines if len(orig_lines) == len(norm_lines) and orig_lines else (norm_lines or [raw])
+
+        candidates = list(candidates_from_text(orig_text, revision=1))
+        cand_items: list[tuple[int, str, str, str, str, str]] = []
+        if candidates:
+            for c in candidates:
+                ln1 = int(getattr(c.source, "physical_lines", (1, 1))[0] or 1)
+                cand_items.append(
+                    (
+                        ln1,
+                        c.url or c.raw_url,
+                        c.raw_url,
+                        getattr(c.source, "excerpt", "") or "",
+                        getattr(c, "unpack_password", "") or "",
+                        c.platform,
+                    )
+                )
+        else:
+            urls = _router.extract_urls(orig_text)
+            if not urls and "magnet:?" in orig_text.lower():
+                urls = [line.strip() for line in work_lines if "magnet:?" in line.lower()]
+            for u in urls:
+                ln1 = next((idx + 1 for idx, ln in enumerate(work_lines) if u in ln), 1)
+                cand_items.append((ln1, u, u, u, "", ""))
+
+        cand_line_set: set[int] = {
+            max(0, min(len(work_lines) - 1, ln1 - 1)) for ln1, *_rest in cand_items
+        }
+        claimed_lines: set[int] = set()
+        cand_blocks: list[str] = []
+        for ln1, _eu, _ru, _ex, _up, cplat in cand_items:
+            ln0 = max(0, min(len(work_lines) - 1, ln1 - 1))
+            b_idxs: list[int] = [ln0]
+            claimed_lines.add(ln0)
+            if (
+                ln0 > 0
+                and (ln0 - 1) not in cand_line_set
+                and (ln0 - 1) not in claimed_lines
+                and work_lines[ln0 - 1].strip()
+                and not scheme_re.search(work_lines[ln0 - 1])
+                and (
+                    text_pwd(work_lines[ln0 - 1])
+                    or text_unpack_pwd(work_lines[ln0 - 1])
+                    or (
+                        cplat in netdisk_plats
+                        and any(k in work_lines[ln0 - 1] for k in ("分享", "网盘", "链接", "复制这段"))
+                    )
+                )
+            ):
+                b_idxs.insert(0, ln0 - 1)
+                claimed_lines.add(ln0 - 1)
+            for step in (1, 2):
+                nxt = ln0 + step
+                if (
+                    nxt < len(work_lines)
+                    and nxt not in cand_line_set
+                    and nxt not in claimed_lines
+                    and work_lines[nxt].strip()
+                    and not scheme_re.search(work_lines[nxt])
+                    and (text_pwd(work_lines[nxt]) or text_unpack_pwd(work_lines[nxt]))
+                ):
+                    b_idxs.append(nxt)
+                    claimed_lines.add(nxt)
+                else:
+                    break
+            cand_blocks.append("\n".join(work_lines[k] for k in b_idxs))
+
         netdisk_count = sum(1 for c in candidates if c.platform in netdisk_plats)
         manual_code = (access_code or "").strip()
-        single_fallback_code = text_pwd(raw) if netdisk_count <= 1 else ""
+        single_fallback_code = text_pwd(raw) if netdisk_count <= 1 and len(cand_items) == 1 else ""
 
         added, dup = 0, 0
         errors: list[str] = []
+        receipts_with_order: list[tuple[int, dict]] = []
+        failed_blocks: list[str] = []
         seen_keys: set[str] = set()
-        for eff_url, raw_url, excerpt, unpack_pwd in cand_items:
+
+        def _record_fail(line_no_1: int, block_text: str, raw_reason: str, plat_tag: str = "invalid") -> None:
+            safe_reason = self.redact_capture_error(raw_reason)
+            errors.append(safe_reason)
+            if block_text.strip():
+                failed_blocks.append(block_text)
+            receipts_with_order.append(
+                (
+                    line_no_1,
+                    {
+                        "line_no": line_no_1,
+                        "status": "failed",
+                        "platform": plat_tag,
+                        "task_id": "",
+                        "reason": safe_reason,
+                        "raw_block": block_text,
+                    },
+                )
+            )
+
+        for idx, (ln1, eff_url, raw_url, excerpt, unpack_pwd, _cplat) in enumerate(cand_items):
+            block_text = cand_blocks[idx]
             unwrapped = normalize_mirror_and_clean_url(_router.unwrap_share_url(eff_url or raw_url))
             raw_clean = normalize_mirror_and_clean_url(_router.unwrap_share_url(raw_url or eff_url))
             sem_raw = parse_url_semantics(raw_clean)
@@ -595,19 +761,34 @@ class StudioHost(QObject):
             yt_start_s = sem_unw.yt_start_seconds or sem_raw.yt_start_seconds
             r = _router.safe_classify(unwrapped)
             if r.platform == Platform.BT and not bt_enabled():
-                errors.append(BT_REMOVED_MESSAGE)
+                _record_fail(ln1, block_text, BT_REMOVED_MESSAGE, "bt")
                 continue
             if r.platform == Platform.UNKNOWN:
                 if unwrapped != raw_url and not (eff_url or "").startswith("magnet:"):
-                    errors.append(f"该二维码/跳转链接未指向受支持的有效网址：{unwrapped[:60]}")
+                    _record_fail(
+                        ln1,
+                        block_text,
+                        f"该二维码/跳转链接未指向受支持的有效网址：{self.redact_capture_error(unwrapped)[:72]}",
+                        "unknown",
+                    )
                     continue
                 low_u = unwrapped.lower()
                 if not low_u.startswith(("http://", "https://")):
-                    errors.append(f"无法识别的链接：{unwrapped[:60]}")
+                    _record_fail(
+                        ln1,
+                        block_text,
+                        f"无法识别的链接：{self.redact_capture_error(unwrapped)[:72]}",
+                        "unknown",
+                    )
                     continue
                 cached = _sites.match_cached(unwrapped)
                 if cached is not None and cached.verdict in ("unsupported", "broken", "login", "owned"):
-                    errors.append(cached.reason or f"不支持的网站：{unwrapped[:60]}")
+                    _record_fail(
+                        ln1,
+                        block_text,
+                        cached.reason or f"不支持的网站：{self.redact_capture_error(unwrapped)[:72]}",
+                        "sites",
+                    )
                     continue
                 plat = "sites"
                 kind = "single"
@@ -618,7 +799,13 @@ class StudioHost(QObject):
                 target_url = r.url or unwrapped
                 if plat in netdisk_plats:
                     from urllib.parse import parse_qsl, urlsplit
-                    line_code = pwd_from_query(unwrapped) or pwd_from_query(raw_url) or text_pwd(excerpt)
+
+                    line_code = (
+                        pwd_from_query(unwrapped)
+                        or pwd_from_query(raw_url)
+                        or text_pwd(block_text)
+                        or text_pwd(excerpt)
+                    )
                     existing_q_pwd = next(
                         (
                             v.strip()
@@ -634,11 +821,25 @@ class StudioHost(QObject):
                         eff_code = line_code or single_fallback_code
                         if eff_code and not existing_q_pwd:
                             target_url = apply_netdisk_code(target_url, eff_code)
+
             key = link_key(target_url)
             if admissions is None and (key in seen_keys or self.sched.find_active(target_url) is not None):
                 dup += 1
+                existing_st = self.sched.find_active(target_url)
+                receipts_with_order.append(
+                    (
+                        ln1,
+                        {
+                            "line_no": ln1,
+                            "status": "duplicate",
+                            "platform": plat,
+                            "task_id": existing_st.spec.id if existing_st is not None else "",
+                            "reason": "已在队列中",
+                            "raw_block": block_text,
+                        },
+                    )
+                )
                 continue
-            seen_keys.add(key)
 
             eff_max = None if (plat in netdisk_plats and not max_items) else (int(max_items) if max_items else None)
             opts = TaskOptions(
@@ -683,6 +884,7 @@ class StudioHost(QObject):
                 opts.yt = self.s.yt_options()
                 if kind == "single" and isinstance(youtube_subtitles, dict):
                     from ...core.youtube_subtitles import video_id
+
                     if video_id(target_url) == youtube_subtitles.get("video_id"):
                         opts.youtube_subtitles = copy.deepcopy(youtube_subtitles)
             spec = TaskSpec(
@@ -696,38 +898,137 @@ class StudioHost(QObject):
             )
             if plat == "bt":
                 from ...core.settings import refresh_bt_spec
+
                 refresh_bt_spec(spec, self.s)
                 if bt_speed_cap_kb > 0:
                     spec.options.bt["down_kb"] = int(bt_speed_cap_kb)
-            if admissions is None:
-                self.sched.add(spec, priority=PRIORITY_NORMAL)
-            else:
-                admission = self.sched.admit(spec, priority=PRIORITY_NORMAL)
-                admissions.append(admission)
-                if not admission.created:
-                    dup += 1
-                    continue
-            added += 1
 
-        for elink in extract_ed2k_links(raw):
-            errors.append(f"检测到暂不支持的 eD2k 电驴链接（请使用专用 eD2k 客户端）：{elink[:72]}")
+            try:
+                if hasattr(self.sched, "admit"):
+                    admission = self.sched.admit(spec, priority=PRIORITY_NORMAL)
+                    if admissions is not None:
+                        admissions.append(admission)
+                    if not admission.created:
+                        dup += 1
+                        seen_keys.add(key)
+                        receipts_with_order.append(
+                            (
+                                ln1,
+                                {
+                                    "line_no": ln1,
+                                    "status": "duplicate",
+                                    "platform": plat,
+                                    "task_id": admission.task_id,
+                                    "reason": "已在队列中",
+                                    "raw_block": block_text,
+                                },
+                            )
+                        )
+                        continue
+                    admitted_task_id = admission.task_id
+                else:
+                    st = self.sched.add(spec, priority=PRIORITY_NORMAL)
+                    admitted_task_id = getattr(getattr(st, "spec", spec), "id", spec.id)
+            except Exception as exc:
+                _record_fail(ln1, block_text, f"入队失败：{exc}", plat)
+                continue
+
+            seen_keys.add(key)
+            added += 1
+            receipts_with_order.append(
+                (
+                    ln1,
+                    {
+                        "line_no": ln1,
+                        "status": "added",
+                        "platform": plat,
+                        "task_id": admitted_task_id,
+                        "reason": "已加入队列",
+                        "raw_block": block_text,
+                    },
+                )
+            )
+
+        # Scan unclaimed non-empty physical lines (eD2k, unsupported schemes like ftp://, or invalid non-URL lines)
+        i = 0
+        while i < len(work_lines):
+            if i in claimed_lines or not work_lines[i].strip():
+                i += 1
+                continue
+            u_idxs = [i]
+            claimed_lines.add(i)
+            for step in (1, 2):
+                nxt = i + step
+                if (
+                    nxt < len(work_lines)
+                    and nxt not in claimed_lines
+                    and nxt not in cand_line_set
+                    and work_lines[nxt].strip()
+                    and not scheme_re.search(work_lines[nxt])
+                    and (text_pwd(work_lines[nxt]) or text_unpack_pwd(work_lines[nxt]))
+                ):
+                    u_idxs.append(nxt)
+                    claimed_lines.add(nxt)
+                else:
+                    break
+            ublock = "\n".join(work_lines[k] for k in u_idxs)
+            first_ln = work_lines[i].strip()
+            ed2ks = extract_ed2k_links(ublock)
+            if ed2ks:
+                _record_fail(
+                    i + 1,
+                    ublock,
+                    f"检测到暂不支持的 eD2k 电驴链接（请使用专用 eD2k 客户端）：{self.redact_capture_error(ed2ks[0])[:72]}",
+                    "ed2k",
+                )
+            elif scheme_re.search(first_ln):
+                _record_fail(
+                    i + 1,
+                    ublock,
+                    f"不支持的链接协议或格式：{self.redact_capture_error(first_ln)[:72]}",
+                    "unsupported_scheme",
+                )
+            else:
+                _record_fail(
+                    i + 1,
+                    ublock,
+                    f"未检测到有效网址（请使用 https://… 或 magnet:?…）：{self.redact_capture_error(first_ln)[:60]}",
+                    "no_url",
+                )
+            i += 1
+
+        receipts_with_order.sort(key=lambda pair: pair[0])
+        line_receipts = [item for _ln, item in receipts_with_order]
 
         if added:
             self._tasks_dirty = True
+            if self._tasks_readonly:
+                self._stage_readonly_delta()
             self._idle_status_settled = False
             self.tasks_updated.emit()
             self.status_changed.emit()
             paused_map = self.sched.paused_platforms()
-            paused_hit = sorted({
-                PF.label(p) if PF.is_known(p) else p
-                for p in paused_map
-                if any(t.spec.platform == p for t in self.sched.tasks.values())
-            })
+            paused_hit = sorted(
+                {
+                    PF.label(p) if PF.is_known(p) else p
+                    for p in paused_map
+                    if any(t.spec.platform == p for t in self.sched.tasks.values())
+                }
+            )
             if paused_hit:
                 self.toast_requested.emit(f"注意：{', '.join(paused_hit)} 已暂停，可在传输页恢复")
             elif self.sched.paused:
                 self.toast_requested.emit("已加入队列（队列已暂停，可在顶栏或传输页恢复）")
-        return added, dup, errors
+
+        return {
+            "added": added,
+            "duplicates": dup,
+            "failed": len(failed_blocks),
+            "errors": errors,
+            "line_receipts": line_receipts,
+            "failed_blocks": failed_blocks,
+            "no_valid_url": len(cand_items) == 0,
+        }
 
     def import_torrents(self, paths: list[str]) -> tuple[int, int, list[str]]:
         if not bt_enabled():
@@ -800,6 +1101,8 @@ class StudioHost(QObject):
             self.sched.remove(tid)
             self._last_task_statuses.pop(tid, None)
         self._tasks_dirty = True
+        if self._tasks_readonly:
+            self._stage_readonly_delta()
         self._idle_status_settled = False
         self._emit_tasks_updated_now()
         self.status_changed.emit()
@@ -878,6 +1181,14 @@ class StudioHost(QObject):
         if len(self._notifications) > 200:
             self._notifications = self._notifications[:200]
         self.notices_changed.emit()
+
+    def _dismiss_notice_by_key(self, key: str) -> None:
+        if not key:
+            return
+        before = len(self._notifications)
+        self._notifications = [n for n in self._notifications if n.key != key]
+        if len(self._notifications) != before:
+            self.notices_changed.emit()
 
     def _on_status_tick(self) -> None:
         if self._exit_saved:
@@ -1264,23 +1575,141 @@ class StudioHost(QObject):
         except (OSError, ValueError, TypeError):
             _log.debug("保存调度等待状态失败", exc_info=True)
 
-    def _restore_tasks(self) -> None:
-        res = durable.read_json(tasks_file(), expect=list)
-        if res.source == "locked":
-            self._tasks_readonly = True
-            return
-        data = res.data if isinstance(res.data, list) else None
-        if not data:
-            return
+    @property
+    def tasks_readonly(self) -> bool:
+        """True when ``tasks.json`` is protected against writes due to an exclusive lock or corruption."""
+        return bool(self._tasks_readonly)
+
+    def tasks_delta_path(self) -> Path:
+        """Isolated incremental staging file used while ``tasks.json`` is in read-only protection mode."""
+        return tasks_delta_path(tasks_file())
+
+    def _current_regular_snapshot(self) -> list[dict]:
+        return (
+            self._bulk_dispatcher.regular_snapshot()
+            if self._bulk_dispatcher is not None else self.sched.snapshot()
+        )
+
+    def _archive_limits(self) -> tuple[int, int]:
+        raw_days = getattr(self.s, "archive_days", ARCHIVE_DAYS_DEFAULT)
+        try:
+            days = ARCHIVE_DAYS_DEFAULT if raw_days is None else max(0, int(raw_days))
+        except (TypeError, ValueError):
+            days = ARCHIVE_DAYS_DEFAULT
+        raw_keep = getattr(self.s, "archive_keep", ARCHIVE_KEEP_DEFAULT)
+        try:
+            keep_n = ARCHIVE_KEEP_DEFAULT if raw_keep is None else max(0, int(raw_keep))
+        except (TypeError, ValueError):
+            keep_n = MAX_SAVED_TASKS
+        return days, keep_n
+
+    def _stage_readonly_delta(self) -> None:
+        delta_p = self.tasks_delta_path()
+        snap = self._current_regular_snapshot()
+        try:
+            write_delta_records(delta_p, snap)
+        except (OSError, ValueError, TypeError):
+            _log.exception("写入只读增量暂存文件失败: %s", delta_p)
+        self._notify_readonly_protection()
+        self._emit_persistence_state()
+
+    def _action_retry_restore(self) -> None:
+        self.retry_restore_tasks()
+
+    def _action_retry_persistence(self) -> None:
+        self.retry_persistence()
+
+    def _notify_readonly_protection(self, *, corrupt: bool = False) -> None:
+        staged_n = len(self._current_regular_snapshot())
+        staged_hint = f"当前会话中的 {staged_n} 项任务已安全隔离暂存到独立增量文件，" if staged_n else "新增任务将安全隔离暂存到独立增量文件，"
+        reason = "格式异常且无可用备份" if corrupt else "被其他程序独占锁定"
+        self.notify(
+            f"tasks.json {reason}，已进入只读保护模式（原队列文件与备份不会被覆盖）。"
+            f"{staged_hint}解除占用后可点击重试恢复合并。",
+            title="队列只读保护",
+            level="warn",
+            actions=[("重试恢复队列", self._action_retry_restore)],
+            key="tasks.readonly",
+        )
+
+    def _notify_archive_error(self, err: str) -> None:
+        self.notify(
+            f"历史任务归档未落盘（{err}），待归档记录已安全保留在主任务表中，可点击重试。",
+            title="任务归档待重试",
+            level="warn",
+            actions=[("重试归档与保存", self._action_retry_persistence)],
+            key="tasks.archive",
+        )
+
+    def _notify_save_error(self, err: str) -> None:
+        self.notify(
+            f"任务主表 tasks.json 提交失败（{err}），内存与历史记录未丢失，解除占用后可点击重试。",
+            title="队列保存待重试",
+            level="error",
+            actions=[("重试保存队列", self._action_retry_persistence)],
+            key="tasks.save",
+        )
+
+    def queue_persistence_status(self) -> dict:
+        """Return structured persistence/archive health for UI banners, buttons, and diagnostics."""
+        delta_p = self.tasks_delta_path()
+        readonly = bool(self._tasks_readonly)
+        if readonly:
+            staged = self._current_regular_snapshot()
+            if not staged and (delta_p.exists() or durable.bak_path(delta_p).exists()):
+                staged = read_delta_records(delta_p)
+        elif delta_p.exists() or durable.bak_path(delta_p).exists():
+            staged = read_delta_records(delta_p)
+        else:
+            staged = []
+        staged_ids = [tid for d in staged if (tid := record_task_id(d))]
+        lock_err = str(self._tasks_lock_error or "") if readonly else ""
+        arch_err = str(self._archive_error or "")
+        save_err = str(self._save_error or "")
+        pending_retry = bool(readonly or arch_err or save_err)
+        if readonly:
+            suffix = f"（已隔离暂存 {len(staged)} 项新增任务）" if staged else ""
+            banner = f"队列文件被独占锁定，已开启只读保护{suffix}。请在解除文件占用后点击重试恢复。"
+            action_label = "重试恢复队列"
+        elif arch_err:
+            banner = f"历史任务归档未完成（{arch_err}），原任务已保留在当前队列中，可点击重试。"
+            action_label = "重试归档与保存"
+        elif save_err:
+            banner = f"任务队列保存失败（{save_err}），请检查磁盘或文件占用后点击重试。"
+            action_label = "重试保存队列"
+        else:
+            banner = ""
+            action_label = ""
+        return {
+            "readonly": readonly,
+            "lock_error": lock_err,
+            "delta_file": str(delta_p),
+            "staged_count": len(staged),
+            "staged_ids": staged_ids,
+            "archive_error": arch_err,
+            "save_error": save_err,
+            "pending_retry": pending_retry,
+            "banner_text": banner,
+            "action_label": action_label,
+        }
+
+    def _emit_persistence_state(self) -> dict:
+        state = self.queue_persistence_status()
+        if not self._exit_saved:
+            self.persistence_state_changed.emit(state)
+            self.status_changed.emit()
+        return state
+
+    def _deserialize_states(self, records: list[dict]) -> list[TaskState]:
         states: list[TaskState] = []
-        for d in data:
+        for d in records:
+            if not isinstance(d, dict):
+                continue
             try:
-                states.append(TaskState.from_dict(d))
+                st = TaskState.from_dict(d)
             except (ValueError, KeyError, TypeError, AttributeError):
                 _log.debug("跳过无法反序列化的历史任务记录", exc_info=True)
                 continue
-        unfinished = sum(st.status == QUEUED for st in states)
-        for st in states:
             if (
                 st.status == QUEUED
                 and st.spec.options is not None
@@ -1288,9 +1717,17 @@ class StudioHost(QObject):
                 and st.spec.platform in ALL_NETDISK_SET
             ):
                 st.spec.options.max_items = None
+            states.append(st)
+        return states
+
+    def _restore_states_into_scheduler(self, states: list[TaskState], *, pause_unfinished: bool = True) -> int:
+        if not states:
+            return 0
+        unfinished = sum(st.status == QUEUED for st in states)
+        for st in states:
             self.sched.restore(st)
             self._last_task_statuses[st.id] = st.status
-        if unfinished and not self.unattended and not self._resume_restored:
+        if pause_unfinished and unfinished and not self.unattended and not self._resume_restored:
             self.sched.set_paused(True)
             self.notify(
                 f"已恢复 {unfinished} 个未完成任务（队列已保护性暂停，随时点击顶部继续）",
@@ -1300,37 +1737,252 @@ class StudioHost(QObject):
             )
         self._idle_status_settled = False
         self.tasks_updated.emit()
+        return len(states)
+
+    def _restore_tasks(self) -> None:
+        tf = tasks_file()
+        delta_p = tasks_delta_path(tf)
+        has_main = tf.exists() or durable.bak_path(tf).exists()
+        has_delta = delta_p.exists() or durable.bak_path(delta_p).exists()
+        if not has_main and not has_delta:
+            return
+
+        if has_main:
+            res = durable.read_json(tf, expect=list)
+            if res.source in ("locked", "corrupt"):
+                self._tasks_readonly = True
+                self._tasks_lock_error = str(
+                    res.error or ("tasks.json 格式损坏" if res.source == "corrupt" else "tasks.json 被独占锁定")
+                )
+                if has_delta:
+                    prior_delta = read_delta_records(delta_p)
+                    self._restore_states_into_scheduler(self._deserialize_states(prior_delta))
+                self._notify_readonly_protection(corrupt=(res.source == "corrupt"))
+                self._emit_persistence_state()
+                return
+            base_data = [d for d in (res.data if isinstance(res.data, list) else ()) if isinstance(d, dict)]
+        else:
+            base_data = []
+
+        self._tasks_readonly = False
+        self._tasks_lock_error = ""
+
+        delta_data = read_delta_records(delta_p) if has_delta else []
+        merged_data, _merged_n = merge_base_and_delta(base_data, delta_data)
+        clean_data, reconciled_arch_ids = filter_already_archived(merged_data, archived_task_ids())
+
+        self._restore_states_into_scheduler(self._deserialize_states(clean_data))
+
+        if delta_data or reconciled_arch_ids:
+            self._tasks_dirty = True
+            self.save_tasks(force=True)
+            if not self._save_error and not self._archive_error and has_delta:
+                clear_delta_files(delta_p)
+        self._emit_persistence_state()
+
+    def retry_restore_tasks(
+        self,
+        *,
+        retries: int | None = None,
+        max_wait: float | None = None,
+    ) -> QueueRecoveryResult:
+        """Retry reading ``tasks.json``, exit read-only protection, and merge isolated delta tasks without duplicates."""
+        if not self._tasks_readonly:
+            return QueueRecoveryResult(
+                ok=True,
+                readonly=False,
+                restored_count=0,
+                merged_delta_count=0,
+                total_count=len(self.sched.tasks),
+                source="active",
+            )
+
+        tf = tasks_file()
+        delta_p = tasks_delta_path(tf)
+        read_kw: dict = {}
+        read_kw["retries"] = 3 if retries is None else max(1, int(retries))
+        read_kw["max_wait"] = 0.35 if max_wait is None else max(0.0, float(max_wait))
+
+        if tf.exists() or durable.bak_path(tf).exists():
+            res = durable.read_json(tf, expect=list, **read_kw)
+        else:
+            res = durable.ReadResult(None, "missing", None, None, "")
+
+        if res.source in ("locked", "corrupt"):
+            self._tasks_lock_error = str(
+                res.error or ("tasks.json 格式损坏" if res.source == "corrupt" else "tasks.json 仍被独占锁定")
+            )
+            self._stage_readonly_delta()
+            self._notify_readonly_protection(corrupt=(res.source == "corrupt"))
+            self._emit_persistence_state()
+            return QueueRecoveryResult(
+                ok=False,
+                readonly=True,
+                total_count=len(self.sched.tasks),
+                error=self._tasks_lock_error,
+                source=res.source,
+            )
+
+        raw_base = [d for d in (res.data if isinstance(res.data, list) else ()) if isinstance(d, dict)]
+        clean_base, _reconciled = filter_already_archived(raw_base, archived_task_ids())
+        disk_delta = read_delta_records(delta_p)
+        live_snap = self._current_regular_snapshot()
+        delta_combined, _ = merge_base_and_delta(disk_delta, live_snap)
+        merged_records, merged_delta_n = merge_base_and_delta(clean_base, delta_combined)
+
+        desired_ids = [tid for d in merged_records if (tid := record_task_id(d))]
+        desired_set = set(desired_ids)
+
+        # Drop any untouched queued duplicate in memory that was folded into an already-active base task.
+        for live_tid, live_st in list(self.sched.tasks.items()):
+            if live_tid not in desired_set and live_st.status == QUEUED and not live_st.ok and not live_st.fail:
+                self.sched.remove(live_tid)
+                self._last_task_statuses.pop(live_tid, None)
+
+        new_records_to_restore = [
+            d for d in merged_records
+            if (tid := record_task_id(d)) and tid not in self.sched.tasks
+        ]
+        new_states = self._deserialize_states(new_records_to_restore)
+        restored_n = self._restore_states_into_scheduler(new_states, pause_unfinished=True)
+
+        # Preserve chronological order: historical tasks first, followed by newly added session delta tasks.
+        with self.sched._lock:
+            ordered_ids = [tid for tid in desired_ids if tid in self.sched.tasks]
+            for extra_tid in list(self.sched.order):
+                if extra_tid in self.sched.tasks and extra_tid not in desired_set:
+                    ordered_ids.append(extra_tid)
+            self.sched.order = ordered_ids
+            self.sched.tasks = {tid: self.sched.tasks[tid] for tid in ordered_ids}
+
+        self._tasks_readonly = False
+        self._tasks_lock_error = ""
+        self._dismiss_notice_by_key("tasks.readonly")
+
+        self._tasks_dirty = True
+        self.save_tasks(force=True)
+        if not self._save_error and not self._archive_error:
+            clear_delta_files(delta_p)
+
+        self._idle_status_settled = False
+        self._emit_tasks_updated_now()
+        self._emit_persistence_state()
+        self.toast_requested.emit(
+            f"队列已恢复并合并（历史 {restored_n} 项，本次新增 {merged_delta_n} 项）"
+        )
+        return QueueRecoveryResult(
+            ok=True,
+            readonly=False,
+            restored_count=restored_n,
+            merged_delta_count=merged_delta_n,
+            total_count=len(self.sched.tasks),
+            source=res.source,
+        )
+
+    def retry_persistence(self) -> bool:
+        """Unified one-click retry slot for UI banners: recovers read-only lock or retries archive/table save."""
+        if self._tasks_readonly:
+            return bool(self.retry_restore_tasks())
+        self._tasks_dirty = True
+        self.save_tasks(force=True)
+        ok = not bool(self._archive_error or self._save_error)
+        if ok and not self._exit_saved:
+            self.toast_requested.emit("任务归档与队列保存已完成")
+        return ok
 
     def save_tasks(self, *, force: bool = False) -> None:
-        if (self._exit_saved or self._tasks_readonly) and not force:
+        # A02 invariant: read-only lock protection strictly overrides force=True (normal exit, tray exit, force save).
+        if self._tasks_readonly:
+            if self._exit_saved and not force:
+                return
+            now = time.time()
+            if not force and not self._tasks_dirty:
+                if not self._progress_dirty or (now - self._last_save_at) < 30.0:
+                    return
+            self._tasks_dirty = False
+            self._progress_dirty = False
+            self._last_save_at = now
+            self._stage_readonly_delta()
+            return
+
+        if self._exit_saved and not force:
             return
         now = time.time()
+        was_dirty = self._tasks_dirty or force
+        was_progress = self._progress_dirty
         if not force and not self._tasks_dirty:
             if not self._progress_dirty or (now - self._last_save_at) < 30.0:
                 return
         self._tasks_dirty = False
         self._progress_dirty = False
         self._last_save_at = now
+
+        snap = self._current_regular_snapshot()
+        days, keep_n = self._archive_limits()
+        data, to_archive = archive_split(snap, days=days, keep_n=keep_n, now=now)
+
+        # B15 Phase 1: confirm idempotent archive persistence BEFORE removing entries from tasks.json snapshot.
+        archive_failed_msg = ""
+        archived_ok = False
+        if to_archive:
+            try:
+                written = append_archive(to_archive, now=now)
+                if written != len(to_archive):
+                    archive_failed_msg = f"归档追加未完成（预期 {len(to_archive)} 条，实际 {written} 条）"
+                else:
+                    archived_ok = True
+            except Exception as exc:  # noqa: BLE001
+                archive_failed_msg = str(exc) or exc.__class__.__name__
+
+        if archive_failed_msg:
+            data = snap
+
+        tf = tasks_file()
+        prev_arch_err = self._archive_error
+        prev_save_err = self._save_error
         try:
-            snap = (
-                self._bulk_dispatcher.regular_snapshot()
-                if self._bulk_dispatcher is not None else self.sched.snapshot()
-            )
-            raw_days = getattr(self.s, "archive_days", ARCHIVE_DAYS_DEFAULT)
-            days = ARCHIVE_DAYS_DEFAULT if raw_days is None else max(0, int(raw_days))
-            data, archive = archive_split(
-                snap,
-                days=days,
-                keep_n=int(getattr(self.s, "archive_keep", ARCHIVE_KEEP_DEFAULT) or MAX_SAVED_TASKS),
-            )
-            if archive:
-                append_archive(archive)
             text = json.dumps(data, ensure_ascii=False)
-            if text != self._saved_text or not tasks_file().exists():
-                durable.atomic_write_text(tasks_file(), text, keep_bak=600)
+            if text != self._saved_text or not tf.exists():
+                durable.atomic_write_text(tf, text, keep_bak=600)
                 self._saved_text = text
-        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, RuntimeError):
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            self._tasks_dirty = self._tasks_dirty or was_dirty or bool(to_archive)
+            self._progress_dirty = self._progress_dirty or was_progress
+            self._save_error = str(exc) or exc.__class__.__name__
             _log.exception("保存 tasks.json 失败")
+            self._notify_save_error(self._save_error)
+            self._emit_persistence_state()
+            return
+
+        self._save_error = ""
+        if prev_save_err:
+            self._dismiss_notice_by_key("tasks.save")
+
+        if archive_failed_msg:
+            self._tasks_dirty = True
+            self._archive_error = archive_failed_msg
+            _log.warning("任务归档写入失败，已保留原任务记录: %s", archive_failed_msg)
+            self._notify_archive_error(archive_failed_msg)
+            self._emit_persistence_state()
+            return
+
+        self._archive_error = ""
+        if prev_arch_err:
+            self._dismiss_notice_by_key("tasks.archive")
+
+        # B15 Phase 2 complete: both archive JSONL and trimmed tasks.json are durable on disk; now evict in memory.
+        if archived_ok and to_archive:
+            archived_ids = [tid for d in to_archive if (tid := record_task_id(d))]
+            if archived_ids:
+                for tid in archived_ids:
+                    self.sched.remove(tid)
+                    self._last_task_statuses.pop(tid, None)
+                if not self._exit_saved:
+                    self._idle_status_settled = False
+                    self._emit_tasks_updated_now()
+
+        if prev_arch_err or prev_save_err:
+            self._emit_persistence_state()
 
     def _save_tasks(self, force: bool = False) -> None:
         self.save_tasks(force=force)

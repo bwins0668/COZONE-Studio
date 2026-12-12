@@ -8,7 +8,17 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QRectF, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QColor, QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent, QFont, QPainter, QPen
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QFont,
+    QPainter,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -84,7 +94,7 @@ QUICK_EXPORT_SPECS: tuple[tuple[str, str, str], ...] = (
     ("azw3", "导出 AZW3", "导出为 AZW3"),
     ("mobi", "导出 MOBI", "导出为 MOBI"),
     ("md", "导出 MD", "导出为 MD"),
-    ("html", "导出 HTML5", "导出为 HTML5"),
+    ("html", "导出 HTML", "导出为 HTML"),
     ("fb2", "导出 FB2", "导出为 FB2"),
 )
 
@@ -462,12 +472,11 @@ class _ShelfDropBar(QFrame):
         self.icon_label.setFixedSize(16, 16)
         lay.addWidget(self.icon_label)
 
-        self.hint_label = QLabel(
-            "拖入 EPUB / PDF / TXT / MOBI / AZW3 / FB2 / MD / HTML 文件或文件夹即可导入",
-            self,
-        )
+        self._full_hint_text = "拖入 EPUB / PDF / TXT / MOBI / AZW3 / FB2 / MD / HTML 文件或文件夹即可导入"
+        self.hint_label = QLabel(self._full_hint_text, self)
         self.hint_label.setTextFormat(Qt.PlainText)
         self.hint_label.setProperty("role", "muted")
+        self.hint_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         lay.addWidget(self.hint_label, 1)
 
         self.status_label = QLabel("", self)
@@ -481,11 +490,24 @@ class _ShelfDropBar(QFrame):
         self.folder_btn.setCursor(Qt.PointingHandCursor)
         self.folder_btn.setToolTip("选择文件夹导入")
         self.folder_btn.setMinimumHeight(26)
+        self.folder_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.folder_btn.clicked.connect(self.browse_folder_requested.emit)
         lay.addWidget(self.folder_btn)
 
         _bind_theme_changed(self, "_sync_visuals")
         self._sync_visuals()
+
+    def _update_elided_hint(self) -> None:
+        avail = max(48, self.hint_label.width())
+        self.hint_label.setText(self.hint_label.fontMetrics().elidedText(self._full_hint_text, Qt.ElideRight, avail))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_elided_hint()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._update_elided_hint()
 
     def set_drag_active(self, active: bool) -> None:
         flag = bool(active)
@@ -510,22 +532,13 @@ class _ShelfDropBar(QFrame):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        is_dark = studio_theme.is_dark
         rect = QRectF(0.75, 0.75, w - 1.5, h - 1.5)
         if self._drag_active:
-            bg = QColor("#18181f") if is_dark else QColor(studio_theme.token("sel"))
-            pen = QPen(
-                QColor(_PEARL_ACTIVE_HEX) if is_dark else QColor(studio_theme.token("accent")),
-                1.5,
-                Qt.DashLine,
-            )
+            bg = QColor(studio_theme.token("sel"))
+            pen = QPen(QColor(studio_theme.token("accent")), 1.5, Qt.DashLine)
         else:
-            bg = QColor("#0e0e12") if is_dark else QColor(studio_theme.token("surface"))
-            pen = QPen(
-                QColor(255, 255, 255, 24) if is_dark else QColor(9, 9, 11, 24),
-                1.0,
-                Qt.DashLine,
-            )
+            bg = QColor(studio_theme.token("surface"))
+            pen = QPen(QColor(studio_theme.token("border_strong")), 1.0, Qt.DashLine)
         p.setBrush(bg)
         p.setPen(pen)
         p.drawRoundedRect(rect, 9.0, 9.0)
@@ -570,6 +583,8 @@ class EbookShelfSection(QWidget):
         self._local_toc_cache: dict[str, list[tuple[int, str, int]]] = {}
         self._last_toc_emit_ts: float = 0.0
         self._last_toc_emit_target: tuple[str, int] = ("", -999)
+        self._current_book_wants_cache: bool = False
+        self._active_grid_cols: int = _GRID_COLUMNS
 
         self.setAcceptDrops(True)
         self._import_progress_sig.connect(self._on_import_progress, Qt.QueuedConnection)
@@ -578,6 +593,7 @@ class EbookShelfSection(QWidget):
         _bind_theme_changed(self, "_apply_theme_styles")
         self._apply_theme_styles()
         self.refresh_shelf()
+        self._sync_responsive_layout()
 
     # ------------------------------------------------------------------ UI construction
 
@@ -588,7 +604,7 @@ class EbookShelfSection(QWidget):
 
         # 1. Left Pane (63%): Header, Filter Toolbar, Drag-Drop Bar, Stacked Grid/List/Empty
         self.left_pane = QWidget(self)
-        self.left_pane.setMinimumWidth(420)
+        self.left_pane.setMinimumWidth(360)
         left_lay = QVBoxLayout(self.left_pane)
         left_lay.setContentsMargins(0, 0, 0, 0)
         left_lay.setSpacing(10)
@@ -607,6 +623,7 @@ class EbookShelfSection(QWidget):
         self.view_segment = PillSegment(list(SHELF_VIEW_ITEMS), self.left_pane)
         self.view_segment.set_icons({"grid": "grid", "list": "list"}, 13)
         self.view_segment.setToolTip("切换书架视图")
+        self.view_segment.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.view_segment.changed.connect(self._on_view_mode_changed)
         header_row.addWidget(self.view_segment)
 
@@ -625,6 +642,20 @@ class EbookShelfSection(QWidget):
         self.batch_export_btn.clicked.connect(self._on_batch_export_clicked)
         header_row.addWidget(self.batch_export_btn)
 
+        self.more_btn = QPushButton("更多", self.left_pane)
+        self.more_btn.setObjectName("btnShelfMore")
+        self.more_btn.setFocusPolicy(Qt.StrongFocus)
+        self.more_btn.setCursor(Qt.PointingHandCursor)
+        self.more_btn.setMinimumHeight(30)
+        self.more_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.more_btn.setAccessibleName("更多书架工具")
+        self.more_btn.setToolTip("展开更多书架操作")
+        self.more_menu = QMenu(self.more_btn)
+        self.more_menu.aboutToShow.connect(self._rebuild_shelf_more_menu)
+        self.more_btn.setMenu(self.more_menu)
+        self.more_btn.setVisible(False)
+        header_row.addWidget(self.more_btn)
+
         left_lay.addLayout(header_row)
 
         toolbar_row = QHBoxLayout()
@@ -632,12 +663,24 @@ class EbookShelfSection(QWidget):
         toolbar_row.setSpacing(8)
 
         self.scope_segment = PillSegment(list(SHELF_SCOPE_ITEMS), self.left_pane)
-        self.scope_segment.changed.connect(lambda _k: self._apply_filters_and_render())
+        self.scope_segment.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.scope_segment.changed.connect(self._on_scope_segment_changed)
         toolbar_row.addWidget(self.scope_segment)
+
+        self.scope_combo = QComboBox(self.left_pane)
+        self.scope_combo.setMinimumHeight(30)
+        self.scope_combo.setMinimumWidth(92)
+        self.scope_combo.setAccessibleName("按藏书范围筛选")
+        self.scope_combo.setToolTip("按藏书范围筛选")
+        for sc_key, sc_label in SHELF_SCOPE_ITEMS:
+            self.scope_combo.addItem(sc_label, sc_key)
+        self.scope_combo.currentIndexChanged.connect(self._on_scope_combo_changed)
+        self.scope_combo.setVisible(False)
+        toolbar_row.addWidget(self.scope_combo)
 
         self.format_combo = QComboBox(self.left_pane)
         self.format_combo.setMinimumHeight(30)
-        self.format_combo.setMinimumWidth(106)
+        self.format_combo.setMinimumWidth(98)
         self.format_combo.setToolTip("按文件格式筛选")
         for fmt_key, fmt_label in SHELF_FORMAT_ITEMS:
             self.format_combo.addItem(fmt_label, fmt_key)
@@ -646,6 +689,7 @@ class EbookShelfSection(QWidget):
 
         self.search_box = QFrame(self.left_pane)
         self.search_box.setObjectName("cinemaSearchBox")
+        self.search_box.setMinimumWidth(116)
         sb_lay = QHBoxLayout(self.search_box)
         sb_lay.setContentsMargins(9, 0, 6, 0)
         sb_lay.setSpacing(6)
@@ -732,10 +776,10 @@ class EbookShelfSection(QWidget):
 
         left_lay.addWidget(self.catalog_stack, 1)
 
-        # 2. Right Docked Inspector Card (37%, #111115 StudioCard — 方案 02 signature)
+        # 2. Right Docked Inspector Card (37%)
         self.inspector_card = StudioCard(self, padding=(16, 15, 16, 15), spacing=10)
         self.inspector_card.setObjectName("ebookShelfInspector")
-        self.inspector_card.setMinimumWidth(296)
+        self.inspector_card.setMinimumWidth(260)
 
         self.inspector_stack = QStackedWidget(self.inspector_card)
         self.inspector_card.body_layout().addWidget(self.inspector_stack, 1)
@@ -850,6 +894,21 @@ class EbookShelfSection(QWidget):
         self.remove_btn.clicked.connect(self._on_remove_book_clicked)
         action_row.addWidget(self.remove_btn)
 
+        self.inspector_more_btn = QPushButton("更多", detail_page)
+        self.inspector_more_btn.setObjectName("btnShelfInspectorMore")
+        self.inspector_more_btn.setProperty("tier", "ghost")
+        self.inspector_more_btn.setFocusPolicy(Qt.StrongFocus)
+        self.inspector_more_btn.setCursor(Qt.PointingHandCursor)
+        self.inspector_more_btn.setMinimumHeight(32)
+        self.inspector_more_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.inspector_more_btn.setAccessibleName("更多书籍操作")
+        self.inspector_more_btn.setToolTip("更多书籍操作")
+        self.inspector_more_menu = QMenu(self.inspector_more_btn)
+        self.inspector_more_menu.aboutToShow.connect(self._rebuild_inspector_more_menu)
+        self.inspector_more_btn.setMenu(self.inspector_more_menu)
+        self.inspector_more_btn.setVisible(False)
+        action_row.addWidget(self.inspector_more_btn)
+
         detail_lay.addLayout(action_row)
 
         div_top = QFrame(detail_page)
@@ -885,39 +944,57 @@ class EbookShelfSection(QWidget):
         div_bot.setFixedHeight(1)
         detail_lay.addWidget(div_bot)
 
-        # 多格式离线导出区 (2×4 Button Grid)
+        # 多格式离线导出区（合并为 8 格式下拉菜单，保留键盘可达性与代理按钮兼容）
+        export_row = QHBoxLayout()
+        export_row.setContentsMargins(0, 0, 0, 0)
+        export_row.setSpacing(8)
+
         export_hdr = QLabel("多格式离线导出", detail_page)
         export_hdr.setProperty("role", "strong")
-        detail_lay.addWidget(export_hdr)
+        export_row.addWidget(export_hdr)
+        export_row.addStretch(1)
 
-        export_grid = QGridLayout()
-        export_grid.setContentsMargins(0, 0, 0, 0)
-        export_grid.setHorizontalSpacing(6)
-        export_grid.setVerticalSpacing(6)
-
+        self.export_format_menu_btn = QPushButton("导出格式", detail_page)
+        self.export_format_menu_btn.setObjectName("btnShelfExportFormatMenu")
+        self.export_format_menu_btn.setFocusPolicy(Qt.StrongFocus)
+        self.export_format_menu_btn.setCursor(Qt.PointingHandCursor)
+        self.export_format_menu_btn.setMinimumHeight(30)
+        self.export_format_menu_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.export_format_menu_btn.setAccessibleName("选择导出格式")
+        self.export_format_menu_btn.setToolTip("选择导出目标格式")
+        self.export_format_menu = QMenu(self.export_format_menu_btn)
+        self.export_format_actions: dict[str, QAction] = {}
         self.export_format_buttons: dict[str, QPushButton] = {}
-        for idx, (fmt_code, btn_text, tip_text) in enumerate(QUICK_EXPORT_SPECS):
-            row_idx, col_idx = divmod(idx, 4)
-            btn = QPushButton(btn_text, detail_page)
-            btn.setProperty("ebookExportCell", True)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setMinimumHeight(29)
-            btn.setToolTip(tip_text)
-            btn.clicked.connect(lambda _c=False, f=fmt_code: self._on_quick_export_format(f))
-            export_grid.addWidget(btn, row_idx, col_idx)
-            export_grid.setColumnStretch(col_idx, 1)
-            self.export_format_buttons[fmt_code] = btn
 
-        detail_lay.addLayout(export_grid)
+        for fmt_code, btn_text, tip_text in QUICK_EXPORT_SPECS:
+            act = self.export_format_menu.addAction(btn_text)
+            act.setData(fmt_code)
+            act.triggered.connect(lambda _c=False, f=fmt_code: self._on_quick_export_format(f))
+            self.export_format_actions[fmt_code] = act
+
+            proxy_btn = QPushButton(btn_text, detail_page)
+            proxy_btn.setProperty("ebookExportCell", True)
+            proxy_btn.setToolTip(tip_text)
+            proxy_btn.setVisible(False)
+            proxy_btn.clicked.connect(lambda _c=False, f=fmt_code: self._on_quick_export_format(f))
+            self.export_format_buttons[fmt_code] = proxy_btn
+
+        self.export_format_menu_btn.setMenu(self.export_format_menu)
+        export_row.addWidget(self.export_format_menu_btn)
+        detail_lay.addLayout(export_row)
+
         self.inspector_stack.addWidget(detail_page)
 
         root.addWidget(self.left_pane, 63)
         root.addWidget(self.inspector_card, 37)
+        self._rebuild_shelf_more_menu()
+        self._rebuild_inspector_more_menu()
 
     def _apply_theme_styles(self) -> None:
-        is_dark = studio_theme.is_dark
         self.import_btn.setIcon(studio_theme.icon("folder", "text", 13))
         self.batch_export_btn.setIcon(studio_theme.icon("layers", "accent_fg", 13))
+        self.more_btn.setIcon(studio_theme.icon("sliders", "text", 13))
+        self.export_format_menu_btn.setIcon(studio_theme.icon("download", "text", 13))
         self.search_icon_lbl.setPixmap(studio_theme.pixmap("search", "muted", 13))
         self.idle_icon_lbl.setPixmap(studio_theme.pixmap("book", "muted", 28))
 
@@ -926,26 +1003,15 @@ class EbookShelfSection(QWidget):
         self._sync_fav_button_icon()
         self.remove_btn.setIcon(studio_theme.icon("trash", "muted", 13))
 
-        if is_dark:
-            inspector_bg = _INSPECTOR_DARK_HEX
-            inspector_border = "rgba(255, 255, 255, 0.10)"
-            toc_bg = "#0c0c10"
-            toc_border = "#1e1e26"
-            cell_bg = "#17171d"
-            cell_hover = "#202028"
-            cell_border = "rgba(255, 255, 255, 0.09)"
-            cell_hover_border = _PEARL_ACTIVE_HEX
-            cell_fg = "#f4f4f6"
-        else:
-            inspector_bg = studio_theme.token("card")
-            inspector_border = studio_theme.token("qss_border_strong")
-            toc_bg = studio_theme.token("surface")
-            toc_border = studio_theme.token("border")
-            cell_bg = studio_theme.token("card2")
-            cell_hover = studio_theme.token("hover")
-            cell_border = studio_theme.token("qss_border")
-            cell_hover_border = studio_theme.token("accent")
-            cell_fg = studio_theme.token("text")
+        inspector_bg = studio_theme.token("card")
+        inspector_border = studio_theme.token("qss_border_strong")
+        toc_bg = studio_theme.token("surface")
+        toc_border = studio_theme.token("border")
+        cell_bg = studio_theme.token("card2")
+        cell_hover = studio_theme.token("hover")
+        cell_border = studio_theme.token("qss_border")
+        cell_hover_border = studio_theme.token("accent")
+        cell_fg = studio_theme.token("text")
 
         self.inspector_card.setStyleSheet(
             f"""
@@ -1021,6 +1087,8 @@ class EbookShelfSection(QWidget):
             ):
                 with QSignalBlocker(self.scope_segment):
                     self.scope_segment.set_current("all", emit=False)
+                with QSignalBlocker(self.scope_combo):
+                    self.scope_combo.setCurrentIndex(0)
                 with QSignalBlocker(self.format_combo):
                     self.format_combo.setCurrentIndex(0)
                 with QSignalBlocker(self.filter_edit):
@@ -1164,6 +1232,10 @@ class EbookShelfSection(QWidget):
             old_card = self._grid_cards.pop(stale_id)
             old_card.deleteLater()
 
+        cols = self._effective_grid_columns()
+        self._active_grid_cols = cols
+        for col in range(_GRID_COLUMNS):
+            self.grid_layout.setColumnStretch(col, 1 if col < cols else 0)
         for idx, book in enumerate(books):
             bid = str(book["book_id"])
             card = self._grid_cards.get(bid)
@@ -1181,7 +1253,7 @@ class EbookShelfSection(QWidget):
             else:
                 card.set_book(book)
             card.set_selected(bid == selected_id, batch_checked=(bid in self._batch_checked_ids))
-            row_idx, col_idx = divmod(idx, _GRID_COLUMNS)
+            row_idx, col_idx = divmod(idx, cols)
             self.grid_layout.addWidget(card, row_idx, col_idx)
             card.show()
 
@@ -1345,13 +1417,18 @@ class EbookShelfSection(QWidget):
     def _populate_inspector(self, book: dict[str, Any] | None) -> None:
         self._cancel_toc_worker()
         has_book = book is not None and bool(book.get("book_id"))
+        self.export_format_menu_btn.setEnabled(has_book)
+        for act in self.export_format_actions.values():
+            act.setEnabled(has_book)
         for btn in self.export_format_buttons.values():
             btn.setEnabled(has_book)
 
         if not has_book or book is None:
+            self._current_book_wants_cache = False
             self.inspector_stack.setCurrentIndex(0)
             with QSignalBlocker(self.toc_list):
                 self.toc_list.clear()
+            self._sync_responsive_layout()
             return
 
         self.inspector_stack.setCurrentIndex(1)
@@ -1376,14 +1453,15 @@ class EbookShelfSection(QWidget):
 
         offline = _is_fully_offline(book)
         is_online = _is_online_book(book)
-        self.cache_btn.setVisible(is_online and not offline)
-        self.cache_btn.setEnabled(is_online and not offline)
+        self._current_book_wants_cache = bool(is_online and not offline)
+        self.cache_btn.setEnabled(self._current_book_wants_cache)
 
         is_fav = bool(book.get("is_favorite"))
         with QSignalBlocker(self.fav_btn):
             self.fav_btn.setChecked(is_fav)
             self.fav_btn.setText("已收藏" if is_fav else "收藏")
         self._sync_fav_button_icon()
+        self._sync_responsive_layout()
 
         cover_payload = dict(book)
         cover_payload["offline"] = offline
@@ -1704,6 +1782,116 @@ class EbookShelfSection(QWidget):
             except OSError:
                 continue
         return accepted
+
+    def _on_scope_segment_changed(self, scope_key: str) -> None:
+        idx = self.scope_combo.findData(scope_key)
+        if idx >= 0 and self.scope_combo.currentIndex() != idx:
+            with QSignalBlocker(self.scope_combo):
+                self.scope_combo.setCurrentIndex(idx)
+        self._apply_filters_and_render()
+
+    def _on_scope_combo_changed(self, _index: int) -> None:
+        key = str(self.scope_combo.currentData() or "all")
+        if self.scope_segment.current != key:
+            with QSignalBlocker(self.scope_segment):
+                self.scope_segment.set_current(key, emit=False)
+        self._apply_filters_and_render()
+
+    def _effective_left_width(self) -> int:
+        if self.left_pane.width() > 80:
+            return self.left_pane.width()
+        total = self.width() if self.width() > 120 else 1090
+        return max(360, int((total - 46) * 0.63))
+
+    def _effective_inspector_width(self) -> int:
+        if self.inspector_card.width() > 80:
+            return self.inspector_card.width()
+        total = self.width() if self.width() > 120 else 1090
+        return max(260, int((total - 46) * 0.37))
+
+    def _effective_grid_columns(self) -> int:
+        lw = self._effective_left_width()
+        if lw < 420:
+            return 2
+        if lw < 580:
+            return 3
+        return _GRID_COLUMNS
+
+    def _rebuild_shelf_more_menu(self) -> None:
+        self.more_menu.clear()
+        act_import_files = self.more_menu.addAction("导入本地书籍")
+        act_import_files.triggered.connect(self._prompt_import_files)
+        act_import_dir = self.more_menu.addAction("导入文件夹")
+        act_import_dir.triggered.connect(self._prompt_import_folder)
+        act_batch = self.more_menu.addAction("批量导出")
+        act_batch.setEnabled(bool(self._visible_books))
+        act_batch.triggered.connect(self._on_batch_export_clicked)
+
+        self.more_menu.addSeparator()
+        cur_view = self.view_segment.current
+        for v_key, v_label in SHELF_VIEW_ITEMS:
+            act_v = self.more_menu.addAction(f"视图：{v_label}")
+            act_v.setCheckable(True)
+            act_v.setChecked(cur_view == v_key)
+            act_v.triggered.connect(lambda _c=False, k=v_key: self.view_segment.set_current(k, emit=True))
+
+        self.more_menu.addSeparator()
+        cur_scope = self.scope_segment.current
+        for sc_key, sc_label in SHELF_SCOPE_ITEMS:
+            act_s = self.more_menu.addAction(f"范围：{sc_label}")
+            act_s.setCheckable(True)
+            act_s.setChecked(cur_scope == sc_key)
+            act_s.triggered.connect(lambda _c=False, k=sc_key: self.scope_segment.set_current(k, emit=True))
+
+    def _rebuild_inspector_more_menu(self) -> None:
+        self.inspector_more_menu.clear()
+        has_book = bool(self._selected_book_id and self._selected_book_id in self._books_by_id)
+        if self._current_book_wants_cache:
+            act_cache = self.inspector_more_menu.addAction("缓存全本")
+            act_cache.setEnabled(has_book)
+            act_cache.triggered.connect(self._on_cache_book_clicked)
+
+        is_fav = self.fav_btn.isChecked()
+        act_fav = self.inspector_more_menu.addAction("取消收藏" if is_fav else "收藏")
+        act_fav.setEnabled(has_book)
+        act_fav.triggered.connect(self._on_toggle_favorite_clicked)
+
+        self.inspector_more_menu.addSeparator()
+        act_rm = self.inspector_more_menu.addAction("移出书架")
+        act_rm.setEnabled(has_book)
+        act_rm.triggered.connect(self._on_remove_book_clicked)
+
+    def _sync_responsive_layout(self) -> None:
+        left_w = self._effective_left_width()
+        insp_w = self._effective_inspector_width()
+
+        narrow_left = left_w < 580
+        self.import_btn.setVisible(not narrow_left)
+        self.batch_export_btn.setVisible(not narrow_left)
+        self.more_btn.setVisible(narrow_left)
+        self.scope_segment.setVisible(not narrow_left)
+        self.scope_combo.setVisible(narrow_left)
+
+        narrow_insp = insp_w < 340
+        self.cache_btn.setVisible((not narrow_insp) and self._current_book_wants_cache)
+        self.fav_btn.setVisible(not narrow_insp)
+        self.remove_btn.setVisible(not narrow_insp)
+        self.inspector_more_btn.setVisible(narrow_insp)
+
+        self._rebuild_shelf_more_menu()
+        self._rebuild_inspector_more_menu()
+
+        new_cols = self._effective_grid_columns()
+        if new_cols != self._active_grid_cols and self._visible_books:
+            self._rebuild_grid_cards(self._visible_books, self._selected_book_id)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_responsive_layout()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_responsive_layout()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
         paths = self._extract_droppable_paths(event.mimeData())

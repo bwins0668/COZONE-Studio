@@ -1077,10 +1077,15 @@ def test_nav_rail_disambiguation_workspace_ctrl2_discover_dedup_and_music_bottom
         assert win._workspace_nav_shortcuts[2].key() == QKeySequence("Ctrl+2")
         win.switch_workspace("cinema", target_page="cinema_discover")
         qapp.processEvents()
+        # C05: Ctrl+2 shares click guard when no movie is selected, staying in cinema workspace
         win._switch_workspace_nav_index(2)
         qapp.processEvents()
         assert win._current_workspace == "cinema"
-        assert win._current_page == "cinema_watch"
+        assert win._current_page == "cinema_discover"
+        win._switch_workspace_nav_index(3)
+        qapp.processEvents()
+        assert win._current_workspace == "cinema"
+        assert win._current_page == "cinema_watchlist"
 
         win.switch_workspace("live", target_page="live_home")
         qapp.processEvents()

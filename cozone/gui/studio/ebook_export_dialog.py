@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass, replace
 import inspect
 from pathlib import Path
 import re
@@ -153,6 +154,19 @@ def _describe_book_entry(entry: Any) -> dict[str, Any]:
     return normalize_book_card_dict(entry)
 
 
+@dataclass(slots=True)
+class ExportBookReceipt:
+    """Per-book export outcome preserved across partial failures, cancellation, and retries."""
+
+    index: int
+    title: str
+    author: str = ""
+    status: str = "pending"
+    output_path: Path | None = None
+    planned_path: Path | None = None
+    error: str = ""
+
+
 class EbookExportDialog(QDialog):
     """Modal dialog for offline 8-format book conversion and reading-notes export."""
 
@@ -175,7 +189,7 @@ class EbookExportDialog(QDialog):
             stream_factory = None
         super().__init__(parent)
         self.setWindowTitle("导出电子书")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(620)
 
         self._books: list[Any] = _coerce_book_list(books)
         self._store = store
@@ -186,6 +200,14 @@ class EbookExportDialog(QDialog):
         self._exported_paths: list[Path] = []
         self._mode: str = "notes" if str(initial_mode or "").strip().lower() == "notes" else "full"
         self._preferred_full_fmt: str = str(initial_format or "epub").strip().lower().lstrip(".") or "epub"
+        self._last_run_signature: tuple[str, str, str] | None = None
+        self._receipts: list[ExportBookReceipt] = []
+        for idx, b in enumerate(self._books):
+            info = _describe_book_entry(b)
+            self._receipts.append(
+                ExportBookReceipt(index=idx, title=info["title"], author=info["author"])
+            )
+        self._book_row_widgets: list[tuple[StatusBadge, QLabel]] = []
 
         default_dir = Path(output_dir) if output_dir is not None else (default_download_dir() / "Ebooks")
 
@@ -269,6 +291,7 @@ class EbookExportDialog(QDialog):
             self.font_family_combo.addItem(label, family)
 
         typo_box = QWidget(self.params_card)
+        typo_box.setMinimumHeight(34)
         typo_lay = QHBoxLayout(typo_box)
         typo_lay.setContentsMargins(0, 0, 0, 0)
         typo_lay.setSpacing(6)
@@ -281,7 +304,7 @@ class EbookExportDialog(QDialog):
         self.font_size_spin.setDecimals(1)
         self.font_size_spin.setValue(11.5)
         self.font_size_spin.setSuffix(" pt")
-        self.font_size_spin.setMinimumHeight(30)
+        self.font_size_spin.setMinimumHeight(32)
 
         spacing_lbl = QLabel("行距", typo_box)
         spacing_lbl.setProperty("role", "muted")
@@ -290,7 +313,7 @@ class EbookExportDialog(QDialog):
         self.line_spacing_spin.setSingleStep(0.05)
         self.line_spacing_spin.setDecimals(2)
         self.line_spacing_spin.setValue(1.75)
-        self.line_spacing_spin.setMinimumHeight(30)
+        self.line_spacing_spin.setMinimumHeight(32)
 
         typo_lay.addWidget(size_lbl)
         typo_lay.addWidget(self.font_size_spin)
@@ -348,6 +371,20 @@ class EbookExportDialog(QDialog):
         dir_row.addWidget(self.open_dir_btn)
         pl.addLayout(dir_row)
 
+        preview_row = QHBoxLayout()
+        preview_row.setContentsMargins(0, 2, 0, 0)
+        preview_row.setSpacing(8)
+        preview_title = QLabel("输出预览", self.params_card)
+        preview_title.setProperty("role", "muted")
+        self.preview_label = QLabel("", self.params_card)
+        self.preview_label.setObjectName("exportPathPreview")
+        self.preview_label.setProperty("role", "subtle")
+        self.preview_label.setTextFormat(Qt.PlainText)
+        self.preview_label.setWordWrap(True)
+        preview_row.addWidget(preview_title, 0, Qt.AlignTop)
+        preview_row.addWidget(self.preview_label, 1)
+        pl.addLayout(preview_row)
+
         root.addWidget(self.params_card)
 
         # 4. Progress bar & task status strip
@@ -382,6 +419,13 @@ class EbookExportDialog(QDialog):
         self.cancel_btn.setMinimumHeight(34)
         self.cancel_btn.clicked.connect(self._on_cancel_clicked)
 
+        self.retry_failed_btn = QPushButton("仅重试失败项", self)
+        self.retry_failed_btn.setToolTip("只重试失败书籍")
+        self.retry_failed_btn.setMinimumHeight(34)
+        self.retry_failed_btn.setVisible(False)
+        self.retry_failed_btn.setEnabled(False)
+        self.retry_failed_btn.clicked.connect(self.retry_failed)
+
         self.start_btn = QPushButton("开始导出", self)
         self.start_btn.setMinimumHeight(34)
         self.start_btn.setMinimumWidth(124)
@@ -390,15 +434,18 @@ class EbookExportDialog(QDialog):
 
         style_dialog_buttons(
             primary=(self.start_btn,),
-            pill=(self.browse_dir_btn,),
+            pill=(self.browse_dir_btn, self.retry_failed_btn),
             ghost=(self.cancel_btn, self.open_dir_btn),
         )
         btn_bar.addWidget(self.cancel_btn)
+        btn_bar.addWidget(self.retry_failed_btn)
         btn_bar.addWidget(self.start_btn)
         root.addLayout(btn_bar)
 
+        self.output_dir_edit.textChanged.connect(self._on_output_dir_changed)
         self._progress_signal.connect(self._on_progress_updated, Qt.QueuedConnection)
         self._populate_format_combo(initial_fmt=self._preferred_full_fmt)
+        self._refresh_preview_and_receipts_ui()
         self._sync_icons()
         _bind_theme_changed(self, "_sync_icons")
 
@@ -417,6 +464,7 @@ class EbookExportDialog(QDialog):
     def _build_books_summary_card(self) -> StudioCard:
         card = StudioCard(self, padding=(12, 10, 12, 10), spacing=6)
         lay = card.body_layout()
+        self._book_row_widgets = []
         if not self._books:
             empty = QLabel("当前队列为空", card)
             empty.setProperty("role", "muted")
@@ -451,13 +499,21 @@ class EbookExportDialog(QDialog):
             s_lbl.setTextFormat(Qt.PlainText)
             s_lbl.setProperty("role", "muted")
 
+            detail_lbl = QLabel("", card)
+            detail_lbl.setTextFormat(Qt.PlainText)
+            detail_lbl.setProperty("role", "subtle")
+            detail_lbl.setWordWrap(True)
+
             meta_col.addWidget(t_lbl)
             meta_col.addWidget(s_lbl)
+            meta_col.addWidget(detail_lbl)
             row.addLayout(meta_col, 1)
 
             state_txt = "已离线" if info.get("offline") else "在线书源"
             state_role = "ok" if info.get("offline") else "muted"
-            row.addWidget(StatusBadge(state_txt, role=state_role, parent=card))
+            badge = StatusBadge(state_txt, role=state_role, parent=card)
+            row.addWidget(badge)
+            self._book_row_widgets.append((badge, detail_lbl))
             lay.addLayout(row)
             return card
 
@@ -465,23 +521,45 @@ class EbookExportDialog(QDialog):
         hdr.setContentsMargins(0, 0, 0, 0)
         h_lbl = QLabel(f"批量导出队列（共 {len(self._books)} 本）", card)
         h_lbl.setProperty("role", "strong")
+        self.batch_summary_badge = StatusBadge(f"待处理 {len(self._books)}", role="muted", parent=card)
         hdr.addWidget(h_lbl, 1)
+        hdr.addWidget(self.batch_summary_badge)
         lay.addLayout(hdr)
 
         scroll = QScrollArea(card)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setMaximumHeight(104)
+        scroll.setMinimumHeight(min(220, max(96, len(self._books) * 68)))
+        scroll.setMaximumHeight(240)
         inner = QWidget(scroll)
         il = QVBoxLayout(inner)
         il.setContentsMargins(0, 0, 4, 0)
-        il.setSpacing(4)
+        il.setSpacing(6)
         for idx, b in enumerate(self._books[:40], 1):
             info = _describe_book_entry(b)
-            line = QLabel(f"{idx}. 《{info['title']}》 · {info['author']}", inner)
+            item_box = QWidget(inner)
+            item_lay = QHBoxLayout(item_box)
+            item_lay.setContentsMargins(0, 2, 0, 2)
+            item_lay.setSpacing(8)
+
+            text_col = QVBoxLayout()
+            text_col.setContentsMargins(0, 0, 0, 0)
+            text_col.setSpacing(1)
+            line = QLabel(f"{idx}. 《{info['title']}》 · {info['author']}", item_box)
             line.setTextFormat(Qt.PlainText)
-            line.setProperty("role", "muted")
-            il.addWidget(line)
+            line.setProperty("role", "strong")
+            detail = QLabel("", item_box)
+            detail.setTextFormat(Qt.PlainText)
+            detail.setProperty("role", "subtle")
+            detail.setWordWrap(True)
+            text_col.addWidget(line)
+            text_col.addWidget(detail)
+
+            badge = StatusBadge("待导出", role="muted", parent=item_box)
+            item_lay.addLayout(text_col, 1)
+            item_lay.addWidget(badge, 0, Qt.AlignTop)
+            self._book_row_widgets.append((badge, detail))
+            il.addWidget(item_box)
         if len(self._books) > 40:
             more = QLabel(f"其余 {len(self._books) - 40} 本将在队列中依次导出", inner)
             more.setProperty("role", "subtle")
@@ -499,6 +577,22 @@ class EbookExportDialog(QDialog):
 
     def exported_paths(self) -> list[Path]:
         return list(self._exported_paths)
+
+    def book_receipts(self) -> list[ExportBookReceipt]:
+        return [replace(r) for r in self._receipts]
+
+    def receipt_counts(self) -> dict[str, int]:
+        counts = {
+            "total": len(self._receipts),
+            "succeeded": 0,
+            "failed": 0,
+            "cancelled": 0,
+            "pending": 0,
+        }
+        for r in self._receipts:
+            key = r.status if r.status in counts else "pending"
+            counts[key] += 1
+        return counts
 
     def current_export_options(self) -> ExportOptions:
         return ExportOptions(
@@ -537,11 +631,189 @@ class EbookExportDialog(QDialog):
         self._mode = new_mode
         keep_fmt = self.selected_format() if new_mode == "notes" else self._preferred_full_fmt
         self._populate_format_combo(initial_fmt=keep_fmt)
+        self._refresh_preview_and_receipts_ui()
 
     def _on_format_changed(self, _index: int = 0) -> None:
         if self._mode == "full":
             self._preferred_full_fmt = self.selected_format()
         self._sync_parameter_controls()
+        self._refresh_preview_and_receipts_ui()
+
+    def _on_output_dir_changed(self, _text: str = "") -> None:
+        self._refresh_preview_and_receipts_ui()
+
+    def _current_output_dir(self) -> Path:
+        raw_dir = self.output_dir_edit.text().strip()
+        return Path(raw_dir) if raw_dir else (default_download_dir() / "Ebooks")
+
+    def _current_run_signature(self) -> tuple[str, str, str]:
+        return (str(self._current_output_dir()), self._mode, self.selected_format())
+
+    def _collect_batch_input_paths(self, store: Any | None) -> list[Path]:
+        paths: list[Path] = []
+        for entry in self._books:
+            candidates: list[str] = []
+            if isinstance(entry, dict):
+                for key in ("file_path", "source_path", "local_path"):
+                    val = str(entry.get(key) or "").strip()
+                    if val:
+                        candidates.append(val)
+            norm = _describe_book_entry(entry)
+            val_norm = str(norm.get("file_path") or "").strip()
+            if val_norm:
+                candidates.append(val_norm)
+            book_id = str(norm.get("book_id") or "").strip()
+            if store is not None and book_id and hasattr(store, "get_book"):
+                row = store.get_book(book_id)
+                if isinstance(row, dict):
+                    val_db = str(row.get("file_path") or "").strip()
+                    if val_db:
+                        candidates.append(val_db)
+            for raw in candidates:
+                if not raw.lower().startswith(("http://", "https://")):
+                    paths.append(Path(raw))
+        return paths
+
+    def _book_export_title(self, entry: Any, store: Any | None) -> str:
+        if isinstance(entry, BookDocument):
+            return entry.metadata.title or "未命名书籍"
+        if isinstance(entry, BookMetadata):
+            return entry.title or "未命名书籍"
+        if hasattr(entry, "metadata") and isinstance(getattr(entry, "metadata", None), BookMetadata):
+            return entry.metadata.title or "未命名书籍"
+        if isinstance(entry, dict):
+            if isinstance(entry.get("document"), BookDocument):
+                return entry["document"].metadata.title or "未命名书籍"
+            raw_title = str(entry.get("title") or "").strip()
+            if raw_title:
+                return raw_title
+        norm = _describe_book_entry(entry)
+        book_id = str(norm.get("book_id") or "").strip()
+        if store is not None and book_id and hasattr(store, "get_book"):
+            row = store.get_book(book_id)
+            if isinstance(row, dict) and str(row.get("title") or "").strip():
+                return str(row["title"]).strip()
+        return norm["title"]
+
+    @staticmethod
+    def _desired_output_path(out_dir: Path, title: str, mode: str, fmt: str) -> Path:
+        clean_ext = fmt.lstrip(".").lower() or ("md" if mode == "notes" else "epub")
+        raw_stem = f"{title}_读书笔记" if mode == "notes" else title
+        stem = _sanitize_export_stem(raw_stem)
+        return out_dir / f"{stem}.{clean_ext}"
+
+    def preview_output_paths(self) -> list[Path]:
+        if not self._books:
+            return []
+        out_dir = self._current_output_dir()
+        fmt = self.selected_format()
+        mode = self._mode
+        store = self._store
+        same_run = self._last_run_signature == (str(out_dir), mode, fmt)
+        protected = self._collect_batch_input_paths(store)
+        reserved: list[Path] = []
+        if same_run:
+            for r in self._receipts:
+                if r.status == "succeeded" and r.output_path is not None:
+                    reserved.append(r.output_path)
+
+        planned_list: list[Path] = []
+        for idx, entry in enumerate(self._books):
+            receipt = self._receipts[idx]
+            if same_run and receipt.status == "succeeded" and receipt.output_path is not None:
+                planned = receipt.output_path
+            else:
+                title = self._book_export_title(entry, store)
+                desired = self._desired_output_path(out_dir, title, mode, fmt)
+                planned = ebook_exporter.plan_nonconflicting_output_path(
+                    desired,
+                    protected_paths=protected,
+                    reserved_paths=reserved,
+                )
+                reserved.append(planned)
+            receipt.planned_path = planned
+            planned_list.append(planned)
+        return planned_list
+
+    def _sync_retry_button(self) -> None:
+        if not hasattr(self, "retry_failed_btn"):
+            return
+        counts = self.receipt_counts()
+        can_retry = (
+            self._worker is None
+            and counts["failed"] > 0
+            and self._last_run_signature == self._current_run_signature()
+        )
+        if can_retry:
+            self.retry_failed_btn.setText(f"仅重试失败项 ({counts['failed']})")
+            self.retry_failed_btn.setVisible(True)
+            self.retry_failed_btn.setEnabled(True)
+        else:
+            self.retry_failed_btn.setVisible(False)
+            self.retry_failed_btn.setEnabled(False)
+
+    def _refresh_preview_and_receipts_ui(self) -> None:
+        if not hasattr(self, "preview_label"):
+            return
+        paths = self.preview_output_paths()
+        out_dir = self._current_output_dir()
+        fmt = self.selected_format()
+        same_run = self._last_run_signature == (str(out_dir), self._mode, fmt)
+
+        if not paths:
+            self.preview_label.setText("未选择待导出的书籍")
+        elif len(paths) == 1:
+            planned = paths[0]
+            title = self._book_export_title(self._books[0], self._store)
+            desired = self._desired_output_path(out_dir, title, self._mode, fmt)
+            if same_run and self._receipts[0].status == "succeeded" and self._receipts[0].output_path is not None:
+                saved = self._receipts[0].output_path
+                self.preview_label.setText(f"{saved.name}  →  {saved}")
+            elif planned.name != desired.name:
+                self.preview_label.setText(f"{planned.name}  →  {planned}（检测到同名文件，自动另存）")
+            else:
+                self.preview_label.setText(f"{planned.name}  →  {planned}")
+        else:
+            names = "、".join(p.name for p in paths[:3])
+            suffix = f" 等 {len(paths)} 个文件" if len(paths) > 3 else f"（共 {len(paths)} 个文件）"
+            self.preview_label.setText(f"{out_dir}  →  {names}{suffix}")
+
+        counts = self.receipt_counts()
+        if hasattr(self, "batch_summary_badge"):
+            if same_run and counts["pending"] < counts["total"]:
+                parts = [f"成功 {counts['succeeded']}"]
+                if counts["failed"]:
+                    parts.append(f"失败 {counts['failed']}")
+                if counts["cancelled"]:
+                    parts.append(f"未处理 {counts['cancelled']}")
+                role = "ok" if counts["succeeded"] == counts["total"] else ("err" if counts["failed"] else "warn")
+                self.batch_summary_badge.set_badge(" · ".join(parts), role)
+            else:
+                self.batch_summary_badge.set_badge(f"待处理 {counts['total']}", "muted")
+
+        for idx, (badge, detail_lbl) in enumerate(self._book_row_widgets):
+            if idx >= len(self._receipts):
+                break
+            r = self._receipts[idx]
+            planned = r.planned_path
+            if same_run and r.status == "succeeded" and r.output_path is not None:
+                badge.set_badge("已导出", "ok")
+                detail_lbl.setText(f"已保存：{r.output_path}")
+            elif same_run and r.status == "failed":
+                badge.set_badge("失败", "err")
+                detail_lbl.setText(f"失败原因：{r.error}")
+            elif same_run and r.status == "cancelled":
+                badge.set_badge("未处理", "muted")
+                detail_lbl.setText(f"未处理：{r.error or '导出已取消'}")
+            else:
+                if len(self._books) == 1:
+                    info = _describe_book_entry(self._books[0])
+                    badge.set_badge("已离线" if info.get("offline") else "在线书源", "ok" if info.get("offline") else "muted")
+                else:
+                    badge.set_badge("待导出", "muted")
+                detail_lbl.setText(f"预计输出：{planned.name}" if planned is not None else "")
+
+        self._sync_retry_button()
 
     def _sync_parameter_controls(self) -> None:
         fmt = self.selected_format()
@@ -584,6 +856,7 @@ class EbookExportDialog(QDialog):
         self.output_dir_edit.setEnabled(not busy)
         self.browse_dir_btn.setEnabled(not busy)
         if busy:
+            self.retry_failed_btn.setEnabled(False)
             self.paper_preset_combo.setEnabled(False)
             self.txt_encoding_combo.setEnabled(False)
             self.font_family_combo.setEnabled(False)
@@ -595,6 +868,7 @@ class EbookExportDialog(QDialog):
             self.cancel_btn.setText("取消导出")
         else:
             self._sync_parameter_controls()
+            self._sync_retry_button()
 
     def _on_progress_updated(self, pct: int, message: str) -> None:
         clamped = max(0, min(100, int(pct)))
@@ -634,7 +908,11 @@ class EbookExportDialog(QDialog):
             if has_varargs or len(params) >= 2:
                 return self._stream_factory(payload, store)
             return self._stream_factory(payload)
-        if store is not None and norm.get("book_url"):
+        source_type = str(norm.get("source_type") or "").strip().lower()
+        status = str(norm.get("status") or "").strip().lower()
+        book_url = str(norm.get("book_url") or "").strip()
+        is_remote_url = book_url.lower().startswith(("http://", "https://"))
+        if store is not None and is_remote_url and source_type != "local" and status != "local":
             try:
                 from ...core.ebook_hub import EbookHubService
 
@@ -642,6 +920,13 @@ class EbookExportDialog(QDialog):
             except Exception:
                 return None
         return None
+
+    @staticmethod
+    def _apply_preferred_title(doc: BookDocument, preferred_title: str) -> BookDocument:
+        clean = str(preferred_title or "").strip()
+        if clean and doc.metadata.title != clean:
+            return replace(doc, metadata=replace(doc.metadata, title=clean))
+        return doc
 
     def _load_or_download_full_book(
         self,
@@ -664,7 +949,13 @@ class EbookExportDialog(QDialog):
 
         norm = _describe_book_entry(entry)
         book_id = str(norm.get("book_id") or "").strip()
-        title = norm["title"]
+        db_row = store.get_book(book_id) if (store is not None and book_id and hasattr(store, "get_book")) else None
+        preferred_title = ""
+        if isinstance(entry, dict) and str(entry.get("title") or "").strip():
+            preferred_title = str(entry["title"]).strip()
+        elif isinstance(db_row, dict) and str(db_row.get("title") or "").strip():
+            preferred_title = str(db_row["title"]).strip()
+        title = preferred_title or norm["title"]
         prefix = f"[{book_idx + 1}/{total_books}] " if total_books > 1 else ""
         base_pct = int((book_idx * 100) / max(1, total_books))
         span_pct = max(1, int(100 / max(1, total_books)))
@@ -676,8 +967,11 @@ class EbookExportDialog(QDialog):
         elif isinstance(entry, dict):
             direct_sess = entry.get("session") or entry.get("stream_session")
 
-        db_row = store.get_book(book_id) if (store is not None and book_id and hasattr(store, "get_book")) else None
         file_path = str((db_row or {}).get("file_path") or norm.get("file_path") or "").strip()
+        source_type = str((db_row or {}).get("source_type") or norm.get("source_type") or "").strip().lower()
+        status = str((db_row or {}).get("status") or norm.get("status") or "").strip().lower()
+        book_url = str((db_row or {}).get("book_url") or norm.get("book_url") or "").strip()
+        is_remote_url = book_url.lower().startswith(("http://", "https://"))
 
         # 1. Local / already-downloaded file on disk
         if file_path and Path(file_path).is_file():
@@ -685,17 +979,25 @@ class EbookExportDialog(QDialog):
             if store is not None and book_id and hasattr(store, "load_book_document"):
                 doc = store.load_book_document(book_id)
                 if doc is not None and doc.chapters:
-                    return doc, book_id
+                    return self._apply_preferred_title(doc, preferred_title), book_id
             from ...core.ebook_parser import parse_ebook_file
 
             doc = parse_ebook_file(file_path, cancel=stop)
+            doc = self._apply_preferred_title(doc, preferred_title)
             return doc, (book_id or doc.metadata.stable_book_id())
+
+        if file_path and not Path(file_path).is_file():
+            if store is not None and book_id and hasattr(store, "load_book_document"):
+                doc = store.load_book_document(book_id)
+                if doc is not None and doc.chapters:
+                    return self._apply_preferred_title(doc, preferred_title), book_id
+            if direct_sess is None and (source_type == "local" or status == "local" or not is_remote_url):
+                raise FileNotFoundError(f"无法读取《{title}》：本地文件不存在（{file_path}）。")
 
         # 2. Check whether online book still has uncached chapters
         total_ch = int((db_row or {}).get("total_chapters") or norm.get("total_chapters") or 0)
         if direct_sess is not None and hasattr(direct_sess, "toc"):
             total_ch = max(total_ch, len(getattr(direct_sess, "toc", ()) or ()))
-        status = str((db_row or {}).get("status") or norm.get("status") or "").strip().lower()
         cached_indices: set[int] = set()
         if store is not None and book_id and hasattr(store, "cached_chapter_indices"):
             cached_indices = set(store.cached_chapter_indices(book_id))
@@ -725,13 +1027,13 @@ class EbookExportDialog(QDialog):
                     or doc.metadata.stable_book_id()
                     or book_id
                 )
-                return doc, resolved_id
+                return self._apply_preferred_title(doc, preferred_title), resolved_id
 
         # 3. Load cached chapters from store
         if store is not None and book_id and hasattr(store, "load_book_document"):
             doc = store.load_book_document(book_id)
             if doc is not None and doc.chapters:
-                return doc, book_id
+                return self._apply_preferred_title(doc, preferred_title), book_id
 
         raise ValueError(f"无法读取《{title}》的完整章节，请先检查书源连接或本地文件。")
 
@@ -750,15 +1052,33 @@ class EbookExportDialog(QDialog):
         if hasattr(entry, "metadata") and isinstance(getattr(entry, "metadata", None), BookMetadata):
             meta = entry.metadata
             return meta, meta.stable_book_id()
+        if isinstance(entry, dict) and isinstance(entry.get("document"), BookDocument):
+            doc = entry["document"]
+            return doc.metadata, doc.metadata.stable_book_id()
+
+        has_inline_notes = isinstance(entry, dict) and isinstance(entry.get("annotations"), list)
+        has_session = isinstance(entry, dict) and any(
+            hasattr(entry.get(k), "download_full_book") for k in ("session", "stream_session")
+        )
 
         norm = _describe_book_entry(entry)
         book_id = str(norm.get("book_id") or "").strip()
+        row = None
         if store is not None and book_id and hasattr(store, "get_book"):
             row = store.get_book(book_id)
             if isinstance(row, dict):
                 merged = dict(norm)
                 merged.update({k: v for k, v in row.items() if v not in (None, "", [])})
+                if isinstance(entry, dict) and str(entry.get("title") or "").strip():
+                    merged["title"] = str(entry["title"]).strip()
                 norm = normalize_book_card_dict(merged)
+
+        file_path = str((row or {}).get("file_path") or norm.get("file_path") or "").strip()
+        if file_path and not Path(file_path).is_file() and not has_inline_notes:
+            raise FileNotFoundError(f"无法导出《{norm['title']}》的读书笔记：本地文件不存在（{file_path}）。")
+        if not isinstance(row, dict) and not file_path and not has_inline_notes and not has_session:
+            raise ValueError(f"无法导出《{norm['title']}》的读书笔记：未找到书籍记录或本地文件。")
+
         meta = BookMetadata(
             title=norm["title"],
             authors=norm["authors"],
@@ -790,101 +1110,144 @@ class EbookExportDialog(QDialog):
         return candidate
 
     def start_export(self) -> None:
+        self._start_export_run(only_failed=False)
+
+    def retry_failed(self) -> None:
+        self._start_export_run(only_failed=True)
+
+    def _start_export_run(self, *, only_failed: bool) -> None:
         if self._worker is not None or not self._books:
             return
-        raw_dir = self.output_dir_edit.text().strip()
-        out_dir = Path(raw_dir) if raw_dir else (default_download_dir() / "Ebooks")
+        out_dir = self._current_output_dir()
         options = self.current_export_options()
         mode = self._mode
         books_snapshot = list(self._books)
         store = self._resolve_store()
 
-        self._exported_paths = []
+        if only_failed:
+            target_indices = [i for i, r in enumerate(self._receipts) if r.status == "failed"]
+            if not target_indices:
+                return
+            for i in target_indices:
+                self._receipts[i].status = "pending"
+                self._receipts[i].output_path = None
+                self._receipts[i].error = ""
+        else:
+            target_indices = list(range(len(books_snapshot)))
+            for r in self._receipts:
+                r.status = "pending"
+                r.output_path = None
+                r.error = ""
+            self._exported_paths = []
+
+        self._last_run_signature = (str(out_dir), mode, options.fmt)
+        self._active_target_indices = list(target_indices)
+        protected_inputs = self._collect_batch_input_paths(store)
+        for r in self._receipts:
+            if r.status == "succeeded" and r.output_path is not None:
+                protected_inputs.append(r.output_path)
+
         self._set_busy(True)
-        self._on_progress_updated(1, "正在准备导出任务...")
+        start_msg = "正在重试失败书籍..." if only_failed else "正在准备导出任务..."
+        self._on_progress_updated(1, start_msg)
 
-        def _run_batch(stop: Callable[[], bool]) -> list[str]:
+        def _run_batch(stop: Callable[[], bool]) -> list[tuple[int, str, str, str]]:
             out_dir.mkdir(parents=True, exist_ok=True)
-            total = len(books_snapshot)
-            used_paths: set[Path] = set()
-            written: list[str] = []
+            run_total = len(target_indices)
+            updates: list[tuple[int, str, str, str]] = []
 
-            for idx, entry in enumerate(books_snapshot):
+            for step_pos, idx in enumerate(target_indices):
                 if stop():
-                    raise ValueError("已取消导出")
-                base_pct = int((idx * 100) / max(1, total))
-                span_pct = max(1, int(100 / max(1, total)))
-                prefix = f"[{idx + 1}/{total}] " if total > 1 else ""
+                    for rem_idx in target_indices[step_pos:]:
+                        updates.append((rem_idx, "cancelled", "", "未处理（导出已取消）"))
+                    break
 
-                if mode == "notes":
-                    meta, book_id = self._resolve_metadata_only(entry, store)
-                    notes = self._collect_annotations(entry, book_id, store)
-                    stem = _sanitize_export_stem(f"{meta.title}_读书笔记")
-                    target_path = self._allocate_output_path(out_dir, stem, options.fmt, used_paths)
-                    self._progress_signal.emit(
-                        base_pct + int(span_pct * 0.35),
-                        f"{prefix}正在导出《{meta.title}》高亮与读书笔记...",
-                    )
-                    saved = ebook_exporter.export_annotations(
-                        meta,
-                        notes,
-                        target_path,
-                        fmt=options.fmt,
-                        options=options,
-                    )
-                    written.append(str(saved))
-                else:
-                    doc, book_id = self._load_or_download_full_book(
-                        entry,
-                        store,
-                        book_idx=idx,
-                        total_books=total,
-                        stop=stop,
-                    )
-                    if stop():
-                        raise ValueError("已取消导出")
-                    notes = (
-                        self._collect_annotations(entry, book_id, store)
-                        if options.include_annotations
-                        else []
-                    )
-                    stem = _sanitize_export_stem(doc.metadata.title)
-                    target_path = self._allocate_output_path(out_dir, stem, options.fmt, used_paths)
-                    export_start_pct = base_pct + int(span_pct * 0.60)
-                    export_span_pct = max(1, (base_pct + span_pct) - export_start_pct)
+                entry = books_snapshot[idx]
+                base_pct = int((step_pos * 100) / max(1, run_total))
+                span_pct = max(1, int(100 / max(1, run_total)))
+                prefix = f"[{step_pos + 1}/{run_total}] " if run_total > 1 else ""
 
-                    def _on_export_prog(
-                        done_n: int,
-                        total_n: int,
-                        label: str = "",
-                        _s=export_start_pct,
-                        _sp=export_span_pct,
-                        _pf=prefix,
-                        _t=doc.metadata.title,
-                    ) -> None:
-                        frac = min(1.0, max(0.0, done_n / max(1, total_n)))
-                        pct = min(99, _s + int(_sp * frac))
-                        detail = label or f"正在排版导出《{_t}》 ({options.fmt.upper()})"
-                        self._progress_signal.emit(pct, f"{_pf}{detail}")
+                try:
+                    if mode == "notes":
+                        meta, book_id = self._resolve_metadata_only(entry, store)
+                        if stop():
+                            raise ValueError("已取消导出")
+                        notes = self._collect_annotations(entry, book_id, store)
+                        target_path = self._desired_output_path(out_dir, meta.title, "notes", options.fmt)
+                        self._progress_signal.emit(
+                            base_pct + int(span_pct * 0.35),
+                            f"{prefix}正在导出《{meta.title}》高亮与读书笔记...",
+                        )
+                        saved = ebook_exporter.export_annotations(
+                            meta,
+                            notes,
+                            target_path,
+                            fmt=options.fmt,
+                            options=options,
+                            cancel=stop,
+                            protected_paths=protected_inputs,
+                        )
+                        updates.append((idx, "succeeded", str(saved), ""))
+                    else:
+                        doc, book_id = self._load_or_download_full_book(
+                            entry,
+                            store,
+                            book_idx=step_pos,
+                            total_books=run_total,
+                            stop=stop,
+                        )
+                        if stop():
+                            raise ValueError("已取消导出")
+                        notes = (
+                            self._collect_annotations(entry, book_id, store)
+                            if options.include_annotations
+                            else []
+                        )
+                        target_path = self._desired_output_path(out_dir, doc.metadata.title, "full", options.fmt)
+                        export_start_pct = base_pct + int(span_pct * 0.60)
+                        export_span_pct = max(1, (base_pct + span_pct) - export_start_pct)
 
-                    self._progress_signal.emit(
-                        export_start_pct,
-                        f"{prefix}正在导出《{doc.metadata.title}》为 {options.fmt.upper()}...",
-                    )
-                    saved = ebook_exporter.export_book(
-                        doc,
-                        target_path,
-                        options=options,
-                        annotations=notes,
-                        progress_cb=_on_export_prog,
-                        cancel=stop,
-                    )
-                    written.append(str(saved))
+                        def _on_export_prog(
+                            done_n: int,
+                            total_n: int,
+                            label: str = "",
+                            _s=export_start_pct,
+                            _sp=export_span_pct,
+                            _pf=prefix,
+                            _t=doc.metadata.title,
+                        ) -> None:
+                            frac = min(1.0, max(0.0, done_n / max(1, total_n)))
+                            pct = min(99, _s + int(_sp * frac))
+                            detail = label or f"正在排版导出《{_t}》 ({options.fmt.upper()})"
+                            self._progress_signal.emit(pct, f"{_pf}{detail}")
 
-                done_pct = int(((idx + 1) * 100) / max(1, total))
-                self._progress_signal.emit(min(99, done_pct), f"{prefix}已完成 {idx + 1}/{total}")
+                        self._progress_signal.emit(
+                            export_start_pct,
+                            f"{prefix}正在导出《{doc.metadata.title}》为 {options.fmt.upper()}...",
+                        )
+                        saved = ebook_exporter.export_book(
+                            doc,
+                            target_path,
+                            options=options,
+                            annotations=notes,
+                            progress_cb=_on_export_prog,
+                            cancel=stop,
+                            protected_paths=protected_inputs,
+                        )
+                        updates.append((idx, "succeeded", str(saved), ""))
 
-            return written
+                    done_pct = int(((step_pos + 1) * 100) / max(1, run_total))
+                    self._progress_signal.emit(min(99, done_pct), f"{prefix}已完成 {step_pos + 1}/{run_total}")
+                except Exception as exc:
+                    err_text = str(exc) or type(exc).__name__
+                    if stop() or "取消" in err_text:
+                        updates.append((idx, "cancelled", "", "导出已取消"))
+                        for rem_idx in target_indices[step_pos + 1 :]:
+                            updates.append((rem_idx, "cancelled", "", "未处理（导出已取消）"))
+                        break
+                    updates.append((idx, "failed", "", f"{type(exc).__name__}: {err_text}"))
+
+            return updates
 
         worker = FnWorker(_run_batch, self)
         self._worker = worker
@@ -898,29 +1261,67 @@ class EbookExportDialog(QDialog):
         if self._worker is worker:
             self._worker = None
         release(worker)
-        self._set_busy(False)
+
+        for idx, st, saved_str, err_str in (result or ()):
+            if 0 <= idx < len(self._receipts):
+                r = self._receipts[idx]
+                r.status = st
+                r.output_path = Path(saved_str) if (st == "succeeded" and saved_str) else None
+                r.error = err_str
 
         if error is not None:
             err_text = str(error)
-            if "取消" in err_text:
-                self.status_label.setText("导出已取消")
-                self.percent_badge.set_badge("已取消", "muted")
+            fallback_status = "cancelled" if "取消" in err_text else "failed"
+            for idx in getattr(self, "_active_target_indices", ()):
+                if 0 <= idx < len(self._receipts) and self._receipts[idx].status == "pending":
+                    self._receipts[idx].status = fallback_status
+                    self._receipts[idx].output_path = None
+                    self._receipts[idx].error = "导出已取消" if fallback_status == "cancelled" else err_text
+
+        self._exported_paths = [
+            r.output_path
+            for r in self._receipts
+            if r.status == "succeeded" and r.output_path is not None
+        ]
+        self._set_busy(False)
+        self._refresh_preview_and_receipts_ui()
+
+        counts = self.receipt_counts()
+        total = counts["total"]
+        succeeded = counts["succeeded"]
+        failed = counts["failed"]
+        cancelled = counts["cancelled"]
+        self.cancel_btn.setText("关闭")
+
+        if total > 0 and succeeded == total:
+            self.progress_bar.setValue(100)
+            self.percent_badge.set_badge("100%", "ok")
+            if len(self._exported_paths) == 1:
+                self.status_label.setText(f"导出完成：{self._exported_paths[0].name}")
             else:
-                self.status_label.setText(f"导出失败：{err_text}")
-                self.percent_badge.set_badge("失败", "err")
-            self.cancel_btn.setText("关闭")
+                self.status_label.setText(f"导出完成：共生成 {len(self._exported_paths)} 个文件")
+            self.export_completed.emit([str(p) for p in self._exported_paths])
             return
 
-        paths = [Path(p) for p in (result or ()) if p]
-        self._exported_paths = paths
-        self.progress_bar.setValue(100)
-        self.percent_badge.set_badge("100%", "ok")
-        if len(paths) == 1:
-            self.status_label.setText(f"导出完成：{paths[0].name}")
-        else:
-            self.status_label.setText(f"导出完成：共生成 {len(paths)} 个文件")
-        self.cancel_btn.setText("关闭")
-        self.export_completed.emit([str(p) for p in paths])
+        pct = int((succeeded * 100) / max(1, total))
+        self.progress_bar.setValue(pct)
+        if cancelled > 0:
+            self.percent_badge.set_badge("已取消", "muted")
+            parts = [f"成功 {succeeded}"]
+            if failed:
+                parts.append(f"失败 {failed}")
+            parts.append(f"未处理 {cancelled}")
+            self.status_label.setText("导出已取消：" + " · ".join(parts))
+            return
+
+        if succeeded > 0 and failed > 0:
+            self.percent_badge.set_badge(f"{succeeded}/{total}", "warn")
+            self.status_label.setText(f"部分完成：成功 {succeeded} · 失败 {failed}（可仅重试失败项）")
+            return
+
+        first_err = next((r.error for r in self._receipts if r.error), "导出失败")
+        self.percent_badge.set_badge("失败", "err")
+        self.status_label.setText(f"导出失败：{first_err}")
 
     def cancel_export(self) -> None:
         if self._worker is not None:
@@ -957,6 +1358,7 @@ __all__ = [
     "EXPORT_FORMAT_ITEMS",
     "EXPORT_MODE_ITEMS",
     "EbookExportDialog",
+    "ExportBookReceipt",
     "NOTES_FORMAT_ITEMS",
     "PDF_PAPER_PRESETS",
     "TXT_ENCODING_ITEMS",

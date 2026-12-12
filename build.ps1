@@ -348,43 +348,10 @@ function Build-Variant([string]$name, [bool]$lite) {
     if ($running) { throw "$target is running (pid $($running.ProcessId -join ', ')): quit it first or build with -Tag <x>" }
     Invoke-PyInstaller $dist $work
     $folder = Join-Path $dist "COZONE"
-    # Release documentation travels with the portable folder (and its zip), including the native components'
-    # third-party notices. Copy it before measuring so the reported unpacked size describes the delivered folder.
-    foreach ($doc in @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
-        Copy-Item -LiteralPath (Join-Path $root $doc) -Destination (Join-Path $folder $doc) -Force
-    }
-    # v0.66: the portable external-test entry point ships INSIDE the folder, next to COZONE.exe, where the
-    # test instructions point at it. A bundle without it would still pass every probe yet fail the person who
-    # unzips it, so a missing launcher stops the build instead of being silently absent.
-    $launcher = Join-Path $root "assets\portable\Start-COZONE-Test.cmd"
-    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { throw "portable test launcher is missing: $launcher" }
-    Copy-Item -LiteralPath $launcher -Destination (Join-Path $folder "Start-COZONE-Test.cmd") -Force
-    # The versioned external-test instructions travel with the folder too (docs are not imported at run time).
-    $versionParts = $version.Split('.')
-    $testDocName = "v{0}{1}-external-test.md" -f $versionParts[0], $versionParts[1].PadLeft(2, '0')
-    $testDoc = Join-Path $root (Join-Path "docs" $testDocName)
-    if (-not (Test-Path -LiteralPath $testDoc -PathType Leaf)) {
-        $latestDoc = Get-ChildItem -LiteralPath (Join-Path $root "docs") -Filter "v*-external-test.md" -File |
-            Sort-Object Name | Select-Object -Last 1
-        if ($latestDoc) { $testDoc = $latestDoc.FullName }
-    }
-    if (-not (Test-Path -LiteralPath $testDoc -PathType Leaf)) { throw "external test instructions are missing: $testDoc" }
-    Copy-Item -LiteralPath $testDoc -Destination (Join-Path $folder "外测说明.md") -Force
-    # Keep the linked capacity reports usable in portable packages.
-    $portableDocs = @(Get-ChildItem -LiteralPath (Join-Path $root "docs") -Filter "bulk-capacity-*.md" -File)
-    $docFolder = Join-Path $folder "docs"
-    New-Item -ItemType Directory -Force $docFolder | Out-Null
-    foreach ($doc in $portableDocs) {
-        Copy-Item -LiteralPath $doc.FullName -Destination (Join-Path $docFolder $doc.Name) -Force
-    }
-    $notesSource = Join-Path $root "docs\notes"
-    if (Test-Path -LiteralPath $notesSource) {
-        $notesTarget = Join-Path $docFolder "notes"
-        New-Item -ItemType Directory -Force $notesTarget | Out-Null
-        foreach ($note in Get-ChildItem -LiteralPath $notesSource -Filter "*.md" -File) {
-            Copy-Item -LiteralPath $note.FullName -Destination (Join-Path $notesTarget $note.Name) -Force
-        }
-    }
+    # Release documentation, Start-COZONE-Test.cmd, exact versioned 外测说明.md, and relative Markdown link
+    # hygiene are prepared and verified centrally by tools\release_gate.py before measuring folder size.
+    & $py -X utf8 (Join-Path $root "tools\release_gate.py") prepare-docs --repo $root --bundle $folder --version $version
+    if ($LASTEXITCODE -ne 0) { throw "release_gate prepare-docs failed for $folder" }
     $files = Get-ChildItem $folder -Recurse -File
     $size = ($files | Measure-Object Length -Sum).Sum / 1MB
     Write-Host ("Built {0}: {1}  (folder {2:N0} MB, {3} files)" -f $name, $folder, $size, $files.Count)
@@ -449,4 +416,12 @@ with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
 if ($Full) { Build-Variant "full" $false }
 if ($Lite) { Build-Variant "lite" $true }
 Remove-Item Env:OG_LITE -ErrorAction SilentlyContinue
+if (-not $NoZip) {
+    $manifestArgs = @((Join-Path $root "tools\release_gate.py"), "manifest", "--root", $og, "--version", $version)
+    if ($Full) { $manifestArgs += @("--variant", "full") }
+    if ($Lite) { $manifestArgs += @("--variant", "lite") }
+    if ($Tag) { $manifestArgs += @("--tag", $Tag) }
+    & $py -X utf8 @manifestArgs
+    if ($LASTEXITCODE -ne 0) { throw "release_gate manifest generation/verification failed" }
+}
 Write-Host "Release folder: $release"

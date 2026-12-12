@@ -1,6 +1,7 @@
 """Reusable COZONE Studio 2.0 UI primitives (cards, badges, drawers with motion, keyboard palette, toast stack)."""
 from __future__ import annotations
 
+import math
 import weakref
 from typing import Callable
 
@@ -16,7 +17,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -420,13 +421,28 @@ class AnimatedNavRail(QFrame):
             if drv is not None:
                 drv.stop(invoke_finished=snap)
 
+    def _button_bar_y(self, btn: QWidget) -> float:
+        return float(btn.mapTo(self, btn.rect().center()).y()) - 8.0
+
+    def _button_visible_in_rail(self, btn: QWidget) -> bool:
+        if not btn.isVisible():
+            return False
+        anc = btn.parentWidget()
+        while anc is not None and anc is not self:
+            if isinstance(anc, QScrollArea):
+                vp = anc.viewport()
+                c_vp = btn.mapTo(vp, btn.rect().center())
+                return vp.rect().contains(c_vp)
+            anc = anc.parentWidget()
+        return True
+
     def set_active_button(self, btn: QWidget | None, *, animate: bool = True) -> None:
         self._active_btn = btn
         if btn is None or not btn.isVisible():
             self._stop_bar_spring(snap=False)
             self.update()
             return
-        target_y = float(btn.geometry().center().y()) - 8.0
+        target_y = self._button_bar_y(btn)
         if self._bar_y < 0 or not animate or not motion_enabled(self):
             self._stop_bar_spring(snap=False)
             self._bar_y = target_y
@@ -447,14 +463,14 @@ class AnimatedNavRail(QFrame):
         super().resizeEvent(event)
         if self._active_btn is not None and self._active_btn.isVisible():
             self._stop_bar_spring(snap=False)
-            self._bar_y = float(self._active_btn.geometry().center().y()) - 8.0
+            self._bar_y = self._button_bar_y(self._active_btn)
             self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
-        if self._active_btn is None or not self._active_btn.isVisible():
+        if self._active_btn is None or not self._button_visible_in_rail(self._active_btn):
             return
-        y = self._bar_y if self._bar_y >= 0 else (float(self._active_btn.geometry().center().y()) - 8.0)
+        y = self._bar_y if self._bar_y >= 0 else self._button_bar_y(self._active_btn)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         acc = QColor(studio_theme.token("accent"))
@@ -468,13 +484,15 @@ class NavRailButton(QPushButton):
     """Navigation rail button supporting sleek 68px slim dock (icon + 2-char caption) and expanded rail."""
 
     def __init__(self, text: str = "", parent: QWidget | None = None):
+        self._full_label: str = str(text or "").strip()
+        self._short_label: str = ""
         super().__init__(text, parent)
         self._badge_count: int = 0
         self._badge_role: str = "accent"
         self._collapsed: bool = False
-        self._short_label: str = ""
         self._hover_t: float = 0.0
         self.setProperty("nav", True)
+        self._sync_accessible_name()
         self._console_hover = attach_console_hover(
             self,
             radius=8.0,
@@ -485,9 +503,49 @@ class NavRailButton(QPushButton):
     def badge_count(self) -> int:
         return self._badge_count
 
+    def _sync_accessible_name(self) -> None:
+        full = getattr(self, "_full_label", "") or self.text().strip()
+        tip = self.toolTip().strip()
+        short = getattr(self, "_short_label", "")
+        name = full or tip or short
+        if name:
+            self.setAccessibleName(name)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        stripped = str(text or "").strip()
+        if stripped:
+            self._full_label = stripped
+        super().setText(text)
+        self._sync_accessible_name()
+
+    def setToolTip(self, tip: str) -> None:  # noqa: N802
+        super().setToolTip(tip)
+        self._sync_accessible_name()
+
     def set_short_label(self, short_label: str) -> None:
         self._short_label = str(short_label or "")
+        self._sync_accessible_name()
         self.update()
+
+    def minimum_rail_height(self, *, collapsed: bool) -> int:
+        if collapsed and self._short_label:
+            f = QFont(self.font())
+            f.setPointSizeF(8.0)
+            f.setWeight(QFont.DemiBold)
+            text_h = int(math.ceil(QFontMetricsF(f).height()))
+            return max(34, 16 + 1 + text_h + 4)
+        fm = self.fontMetrics()
+        icon_h = max(16, int(self.iconSize().height() or 18))
+        return max(28, max(int(fm.height()), icon_h) + 8)
+
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        super().focusInEvent(event)
+        anc = self.parentWidget()
+        while anc is not None:
+            if isinstance(anc, QScrollArea):
+                anc.ensureWidgetVisible(self, 0, 4)
+                break
+            anc = anc.parentWidget()
 
     def set_badge(self, count: int, role: str = "accent") -> None:
         c = max(0, int(count or 0))
@@ -526,23 +584,46 @@ class NavRailButton(QPushButton):
             ch.paint(p_bg, QRectF(self.rect()), radius=8.0)
         p_bg.end()
 
-        # In Design #02 slim dock mode: paint clean centered icon + crisp 2-char label below!
+        # In Design #02 slim dock mode: derive vertical icon/caption layout from actual font metrics and button height.
         if self._collapsed and self._short_label:
             p_dock = QPainter(self)
             p_dock.setRenderHint(QPainter.Antialiasing, True)
-            ic = self.icon()
-            if not ic.isNull():
-                pm = ic.pixmap(18, 18)
-                ix = int(round((self.width() - 18) / 2.0))
-                iy = 7
-                p_dock.drawPixmap(ix, iy, pm)
             f = QFont(self.font())
             f.setPointSizeF(8.0)
             f.setWeight(QFont.DemiBold if self.isChecked() else QFont.Normal)
             p_dock.setFont(f)
-            fg = studio_theme.color("text" if (self.isChecked() or self._hover_t > 0.4) else "muted")
-            p_dock.setPen(fg)
-            p_dock.drawText(QRectF(2.0, 26.0, self.width() - 4.0, 18.0), Qt.AlignCenter, self._short_label)
+            fm = QFontMetricsF(f)
+            text_h = float(math.ceil(fm.height()))
+            avail_h = float(self.height())
+            icon_px = 18 if avail_h >= 42.0 else 16
+            ic = self.icon()
+            has_icon = not ic.isNull()
+            gap = 2.0 if avail_h >= (icon_px + text_h + 6.0) else 1.0
+            show_text = avail_h >= ((icon_px + gap + text_h + 2.0) if has_icon else (text_h + 2.0))
+            if has_icon and show_text:
+                total_h = float(icon_px) + gap + text_h
+            elif has_icon:
+                total_h = float(icon_px)
+            elif show_text:
+                total_h = text_h
+            else:
+                total_h = 0.0
+            top_y = max(1.0, float(math.floor((avail_h - total_h) / 2.0)))
+            if has_icon:
+                pm = ic.pixmap(icon_px, icon_px)
+                ix = int(round((self.width() - icon_px) / 2.0))
+                iy = int(round(top_y if show_text else max(0.0, (avail_h - icon_px) / 2.0)))
+                p_dock.drawPixmap(ix, iy, pm)
+            if show_text:
+                fg = studio_theme.color("text" if (self.isChecked() or self._hover_t > 0.4) else "muted")
+                p_dock.setPen(fg)
+                ty = (top_y + float(icon_px) + gap) if has_icon else top_y
+                th = min(text_h, max(0.0, avail_h - ty - 1.0))
+                p_dock.drawText(
+                    QRectF(2.0, ty, max(4.0, float(self.width()) - 4.0), th),
+                    Qt.AlignHCenter | Qt.AlignVCenter,
+                    self._short_label,
+                )
             p_dock.end()
         else:
             super().paintEvent(event)
@@ -834,6 +915,7 @@ class SlideDrawer(QFrame):
         self._scroll = QScrollArea(self)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._container = QWidget()
         self._body = QVBoxLayout(self._container)
         self._body.setContentsMargins(16, 8, 16, 16)

@@ -5,6 +5,7 @@ import ctypes
 from dataclasses import dataclass
 import hashlib
 import hmac
+import io
 import os
 from pathlib import Path
 import re
@@ -32,6 +33,15 @@ _PART_EXT_RE = re.compile(r"^(?P<stem>.+)\.part(?P<raw_num>\d+)\.(?P<ext>rar|7z|
 _EXT_NUM_RE = re.compile(r"^(?P<stem>.+)\.(?P<ext>7z|zip|rar)\.(?P<num>\d{3,})$", re.I)
 _ZIP_SPLIT_RE = re.compile(r"^(?P<stem>.+)\.z(?P<num>\d{2,})$", re.I)
 _RAR_OLD_SPLIT_RE = re.compile(r"^(?P<stem>.+)\.r(?P<num>\d{2,})$", re.I)
+_PARTIAL_DOWNLOAD_SUFFIXES = (".part", ".crdownload", ".download", ".tmp", ".ytdl")
+
+
+def _strip_partial_download_suffix(name: str) -> str | None:
+    lower = name.lower()
+    for suf in _PARTIAL_DOWNLOAD_SUFFIXES:
+        if lower.endswith(suf) and len(name) > len(suf):
+            return name[: -len(suf)]
+    return None
 
 
 def default_extract_dir(archive_path: str | Path) -> Path:
@@ -104,24 +114,37 @@ def detect_split_archive_group(path_or_dir: str | Path) -> SplitArchiveGroup | N
         return None
 
     groups: dict[tuple[str, str], dict[int, Path]] = {}
+    partial_nums: dict[tuple[str, str], set[int]] = {}
     stems: dict[tuple[str, str], tuple[str, str, int]] = {}
     for entry in sorted(parent.iterdir(), key=lambda x: x.name.lower()):
         if not entry.is_file():
             continue
-        info = _classify_split_name(entry.name)
+        cand_name = entry.name
+        is_partial = False
+        info = _classify_split_name(cand_name)
+        if info is None:
+            stripped = _strip_partial_download_suffix(cand_name)
+            if stripped is not None:
+                info = _classify_split_name(stripped)
+                if info is not None:
+                    cand_name = stripped
+                    is_partial = True
         if info is None:
             continue
         kind, gkey, ext, num, width = info
         gk = (kind, gkey)
-        groups.setdefault(gk, {})[num] = entry
-        if kind == "part_ext":
-            raw_stem = _PART_EXT_RE.match(entry.name).group("stem")
-        elif kind == "ext_num":
-            raw_stem = _EXT_NUM_RE.match(entry.name).group("stem")
-        elif kind == "zip_split":
-            raw_stem = _ZIP_SPLIT_RE.match(entry.name).group("stem")
+        if is_partial:
+            partial_nums.setdefault(gk, set()).add(num)
         else:
-            raw_stem = _RAR_OLD_SPLIT_RE.match(entry.name).group("stem")
+            groups.setdefault(gk, {})[num] = entry
+        if kind == "part_ext":
+            raw_stem = _PART_EXT_RE.match(cand_name).group("stem")
+        elif kind == "ext_num":
+            raw_stem = _EXT_NUM_RE.match(cand_name).group("stem")
+        elif kind == "zip_split":
+            raw_stem = _ZIP_SPLIT_RE.match(cand_name).group("stem")
+        else:
+            raw_stem = _RAR_OLD_SPLIT_RE.match(cand_name).group("stem")
         prev_s, prev_e, prev_w = stems.get(gk, (raw_stem, ext, width))
         stems[gk] = (prev_s, prev_e, max(prev_w, width))
 
@@ -131,14 +154,14 @@ def detect_split_archive_group(path_or_dir: str | Path) -> SplitArchiveGroup | N
             return None
         chosen_gk = target_key
     else:
-        if not groups:
+        if len(groups) != 1:
             return None
-        chosen_gk = max(groups, key=lambda k: max(fp.stat().st_mtime for fp in groups[k].values()))
+        chosen_gk = next(iter(groups))
         vols_map = groups[chosen_gk]
 
     kind, _ = chosen_gk
     stem, ext, width = stems[chosen_gk]
-    max_num = max(vols_map)
+    max_num = max([*vols_map.keys(), *partial_nums.get(chosen_gk, ())])
     if kind == "rar_old":
         min_num = 0
     elif kind == "part_ext" and 0 in vols_map:
@@ -402,15 +425,104 @@ class _AesEcbCipher:
         self.close()
 
 
+class _ConcatVolumeReader(io.RawIOBase):
+    """Read-only seekable view over byte-split archive volumes (.zip.001, .zip.002, ...)."""
+
+    def __init__(self, volumes: tuple[Path, ...]):
+        super().__init__()
+        self._volumes = tuple(volumes)
+        self._offsets: list[int] = []
+        total = 0
+        for v in self._volumes:
+            self._offsets.append(total)
+            total += v.stat().st_size
+        self._total = total
+        self._pos = 0
+        self._cur_idx: int | None = None
+        self._cur_fp = None
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET:
+            target = offset
+        elif whence == os.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == os.SEEK_END:
+            target = self._total + offset
+        else:
+            raise ValueError(f"Invalid whence: {whence}")
+        if target < 0:
+            raise OSError("Negative seek offset")
+        self._pos = target
+        return self._pos
+
+    def _open_vol(self, idx: int):
+        if self._cur_idx != idx or self._cur_fp is None:
+            if self._cur_fp is not None:
+                self._cur_fp.close()
+            self._cur_fp = open(self._volumes[idx], "rb")
+            self._cur_idx = idx
+        return self._cur_fp
+
+    def readinto(self, b) -> int:
+        if self.closed or self._pos >= self._total:
+            return 0
+        mv = memoryview(b)
+        want = min(len(mv), self._total - self._pos)
+        done = 0
+        while done < want and self._pos < self._total:
+            idx = 0
+            for i in range(len(self._volumes) - 1, -1, -1):
+                if self._pos >= self._offsets[i]:
+                    idx = i
+                    break
+            vol_start = self._offsets[idx]
+            vol_end = self._offsets[idx + 1] if idx + 1 < len(self._offsets) else self._total
+            fp = self._open_vol(idx)
+            fp.seek(self._pos - vol_start)
+            chunk = fp.read(min(want - done, vol_end - self._pos))
+            if not chunk:
+                break
+            mv[done : done + len(chunk)] = chunk
+            done += len(chunk)
+            self._pos += len(chunk)
+        return done
+
+    def close(self) -> None:
+        if self._cur_fp is not None:
+            try:
+                self._cur_fp.close()
+            finally:
+                self._cur_fp = None
+                self._cur_idx = None
+        super().close()
+
+
+def _open_zip_binary_source(src_path: Path, volumes: tuple[Path, ...] | None = None):
+    if volumes and len(volumes) > 1:
+        return io.BufferedReader(_ConcatVolumeReader(volumes))
+    return open(src_path, "rb")
+
+
 def _extract_winzip_aes_member(
     src_path: Path,
     info: zipfile.ZipInfo,
     pwd_candidates: list[bytes],
     dst_fp,
     max_remaining_bytes: int,
+    *,
+    volumes: tuple[Path, ...] | None = None,
 ) -> int:
     """Stream-decrypt and decompress a WinZip AE-1/AE-2 (compress_type=99) member directly into *dst_fp*."""
-    with open(src_path, "rb") as raw_fp:
+    with _open_zip_binary_source(src_path, volumes) as raw_fp:
         raw_fp.seek(info.header_offset)
         lfh = raw_fp.read(30)
         if len(lfh) < 30 or lfh[:4] != b"PK\x03\x04":
@@ -654,6 +766,7 @@ def extract_zip_safely(
     password: str = "",
     max_files: int = MAX_EXTRACT_FILES,
     max_total_bytes: int = MAX_EXTRACT_BYTES,
+    _volumes: tuple[Path, ...] | None = None,
 ) -> tuple[Path, int]:
     """Extract a .zip archive (including standard ZipCrypto encrypted entries) with Zip-Slip & symlink protection.
 
@@ -662,8 +775,9 @@ def extract_zip_safely(
     src = Path(archive_path)
     if not src.is_file():
         raise FileNotFoundError(f"压缩包不存在：{src}")
-    if not zipfile.is_zipfile(src):
-        raise ValueError("仅支持解压标准 .zip 压缩包")
+    with _open_zip_binary_source(src, _volumes) as probe_fp:
+        if not zipfile.is_zipfile(probe_fp):
+            raise ValueError("仅支持解压标准 .zip 压缩包")
 
     target_root = Path(dest_dir) if dest_dir is not None else default_extract_dir(src)
     created_root = not target_root.exists()
@@ -748,7 +862,7 @@ def extract_zip_safely(
     extracted = 0
     total_written = 0
     try:
-        with zipfile.ZipFile(src, "r") as zf:
+        with _open_zip_binary_source(src, _volumes) as zip_src_fp, zipfile.ZipFile(zip_src_fp, "r") as zf:
             infos = zf.infolist()
             if len(infos) > max_files:
                 raise ValueError(f"压缩包内条目超过安全上限（{max_files} 个），请改用系统解压工具")
@@ -769,7 +883,7 @@ def extract_zip_safely(
                     if info.compress_type == 99 or _parse_winzip_aes_extra(info.extra) is not None:
                         with open(out_path, "wb") as dst_fp:
                             written = _extract_winzip_aes_member(
-                                src, info, pwd_candidates, dst_fp, max_total_bytes - total_written,
+                                src, info, pwd_candidates, dst_fp, max_total_bytes - total_written, volumes=_volumes,
                             )
                     else:
                         written = _stream_zip_member(zf, info, out_path, max_total_bytes - total_written)
@@ -778,7 +892,7 @@ def extract_zip_safely(
                         try:
                             with open(out_path, "wb") as dst_fp:
                                 written = _extract_winzip_aes_member(
-                                    src, info, pwd_candidates, dst_fp, max_total_bytes - total_written,
+                                    src, info, pwd_candidates, dst_fp, max_total_bytes - total_written, volumes=_volumes,
                                 )
                         except Exception:
                             out_path.unlink(missing_ok=True)
@@ -797,8 +911,20 @@ def extract_zip_safely(
     return resolved_root, extracted
 
 
+def _split_group_format_ext(split_grp: SplitArchiveGroup) -> str:
+    if split_grp.kind == "zip_split":
+        return ".zip"
+    if split_grp.kind == "rar_old":
+        return ".rar"
+    if split_grp.volumes:
+        info = _classify_split_name(split_grp.volumes[0].name)
+        if info is not None:
+            return f".{info[2].lower()}"
+    return f".{split_grp.entry_volume.suffix.lstrip('.').lower()}"
+
+
 def find_extractable_zip(folder: str | Path, cur_name: str = "") -> Path | None:
-    """Locate a downloaded .zip file inside a completed task's output folder."""
+    """Locate a downloaded .zip file inside a completed task's output folder without guessing unrelated files."""
     return find_extractable_archive(folder, cur_name, suffixes=(".zip",))
 
 
@@ -807,16 +933,18 @@ def find_extractable_archive(
     cur_name: str = "",
     *,
     suffixes: tuple[str, ...] = ARCHIVE_SUFFIXES,
+    strict: bool = False,
 ) -> Path | None:
-    """Locate a downloaded archive (.zip / .7z / .rar / split series) inside a completed task's output folder."""
+    """Locate a downloaded archive (.zip / .7z / .rar / split series) without guessing newest unrelated files."""
     if not folder:
         return None
+    norm_suffixes = tuple(s.lower() for s in suffixes)
     p = Path(folder)
     if p.is_file():
         grp = detect_split_archive_group(p)
         if grp is not None:
-            return grp.entry_volume
-        if p.suffix.lower() in suffixes:
+            return grp.entry_volume if _split_group_format_ext(grp) in norm_suffixes else None
+        if p.suffix.lower() in norm_suffixes:
             return p
         return None
     if not p.is_dir():
@@ -826,26 +954,108 @@ def find_extractable_archive(
         if cand.is_file():
             grp = detect_split_archive_group(cand)
             if grp is not None:
-                return grp.entry_volume
-            if cand.suffix.lower() in suffixes:
+                return grp.entry_volume if _split_group_format_ext(grp) in norm_suffixes else None
+            if cand.suffix.lower() in norm_suffixes:
                 return cand
-    split_grp = detect_split_archive_group(p)
-    found: list[Path] = []
-    for suf in suffixes:
-        found.extend(cand for cand in p.glob(f"*{suf}") if cand.is_file())
-    if split_grp is not None:
-        split_ext = ".zip" if split_grp.kind == "zip_split" else (
-            ".rar" if split_grp.kind == "rar_old" else (
-                "." + (_classify_split_name(split_grp.volumes[0].name)[2] if split_grp.volumes and _classify_split_name(split_grp.volumes[0].name) else split_grp.entry_volume.suffix.lstrip("."))
-            )
-        )
-        if split_ext.lower() in suffixes and split_grp.entry_volume.is_file():
-            if not found or any(v in found for v in split_grp.volumes) or split_grp.entry_volume.is_file():
-                return split_grp.entry_volume
-    if not found:
         return None
-    found.sort(key=lambda x: x.stat().st_mtime, reverse=True)
-    return found[0]
+    if strict:
+        return None
+    all_files = [entry for entry in p.iterdir() if entry.is_file()]
+    if not all_files:
+        return None
+    if len(all_files) == 1:
+        only = all_files[0]
+        grp = detect_split_archive_group(only)
+        if grp is not None:
+            return grp.entry_volume if _split_group_format_ext(grp) in norm_suffixes else None
+        return only if only.suffix.lower() in norm_suffixes else None
+    split_grp = detect_split_archive_group(p)
+    if (
+        split_grp is not None
+        and _split_group_format_ext(split_grp) in norm_suffixes
+        and split_grp.entry_volume.is_file()
+        and set(all_files) == set(split_grp.volumes)
+    ):
+        return split_grp.entry_volume
+    return None
+
+
+def resolve_owned_archive_targets(
+    owned_files: Iterable[str | Path],
+    *,
+    batch_owned_pool: Iterable[str | Path] | None = None,
+    suffixes: tuple[str, ...] = ARCHIVE_SUFFIXES,
+) -> tuple[list[tuple[Path, tuple[Path, ...]]], list[str]]:
+    """Resolve extractable archives strictly from confirmed owned artifact paths, verifying every split volume."""
+    norm_suffixes = tuple(s.lower() for s in suffixes)
+    owned_list: list[Path] = []
+    seen_owned: set[Path] = set()
+    for raw in owned_files:
+        if not raw:
+            continue
+        fp = Path(raw)
+        if not fp.is_file():
+            continue
+        rp = fp.resolve()
+        if rp not in seen_owned:
+            seen_owned.add(rp)
+            owned_list.append(fp)
+
+    if batch_owned_pool is None:
+        pool_resolved = set(seen_owned)
+    else:
+        pool_resolved = set(seen_owned)
+        for raw in batch_owned_pool:
+            if not raw:
+                continue
+            fp = Path(raw)
+            if fp.is_file():
+                pool_resolved.add(fp.resolve())
+
+    targets: list[tuple[Path, tuple[Path, ...]]] = []
+    notes: list[str] = []
+    seen_entries: set[Path] = set()
+
+    for fp in owned_list:
+        grp = detect_split_archive_group(fp)
+        if grp is not None:
+            if _split_group_format_ext(grp) not in norm_suffixes:
+                continue
+            entry_key = grp.entry_volume.resolve() if grp.entry_volume.exists() else fp.resolve()
+            if entry_key in seen_entries:
+                continue
+            seen_entries.add(entry_key)
+            if grp.missing_volumes:
+                notes.append(f"{grp.entry_volume.name}: {', '.join(grp.missing_volumes)}")
+                continue
+            if not grp.entry_volume.is_file():
+                notes.append(f"{grp.entry_volume.name}: 缺少入口分卷")
+                continue
+            resolved_vols: list[Path] = []
+            unowned_vols: list[str] = []
+            for vol in grp.volumes:
+                if not vol.is_file():
+                    unowned_vols.append(vol.name)
+                    continue
+                rv = vol.resolve()
+                if rv not in pool_resolved:
+                    unowned_vols.append(vol.name)
+                else:
+                    resolved_vols.append(rv)
+            if unowned_vols:
+                notes.append(f"{grp.entry_volume.name}: 分卷归属未确认 ({', '.join(unowned_vols)})")
+                continue
+            targets.append((grp.entry_volume, tuple(resolved_vols)))
+            continue
+
+        if fp.suffix.lower() in norm_suffixes:
+            rp = fp.resolve()
+            if rp in seen_entries:
+                continue
+            seen_entries.add(rp)
+            targets.append((fp, (rp,)))
+
+    return targets, notes
 
 
 def _cleanup_partial_extract(root: Path, before_entries: set[Path] | None, *, remove_root: bool) -> None:
@@ -896,11 +1106,17 @@ def extract_archive_safely(
         src = grp.entry_volume
 
     suf = src.suffix.lower()
+    is_concat_split_zip = grp is not None and grp.kind == "ext_num" and _split_group_format_ext(grp) == ".zip"
     is_split_7z = grp is not None and grp.kind in ("ext_num", "zip_split", "rar_old")
-    if suf == ".zip" and not is_split_7z:
+    if (suf == ".zip" and not is_split_7z) or (is_concat_split_zip and seven_zip is None):
         try:
             return extract_zip_safely(
-                src, dest_dir, password=password, max_files=max_files, max_total_bytes=max_total_bytes,
+                src,
+                dest_dir,
+                password=password,
+                max_files=max_files,
+                max_total_bytes=max_total_bytes,
+                _volumes=grp.volumes if is_concat_split_zip and grp is not None else None,
             )
         except NotImplementedError:
             pass  # Fall through to 7-Zip for AES-256 or Deflate64 ZIPs

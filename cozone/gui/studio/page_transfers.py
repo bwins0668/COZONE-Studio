@@ -239,12 +239,29 @@ class TransfersPage(QWidget):
         self.post_action_combo.currentIndexChanged.connect(_sync_policy_ui)
         self.watch_limit_btn.toggled.connect(lambda _b: _sync_policy_ui())
         self.policy_btn.setMenu(policy_menu)
+
+        self.pause_menu_btn = QPushButton("暂停控制", self.filter_bar)
+        self.pause_menu_btn.setProperty("tier", "ghost")
+        self.pause_menu_btn.setIcon(studio_theme.icon("pause", "muted", 13))
+        self.pause_menu_btn.setCursor(Qt.PointingHandCursor)
+        self.pause_menu_btn.setToolTip("暂停排队调度或全部暂停（含运行中）")
+        pause_ctrl_menu = QMenu(self.pause_menu_btn)
+        pause_ctrl_menu.addAction("暂停排队（不打断运行中）", self._pause_queue_only)
+        pause_ctrl_menu.addAction("继续排队调度", self._resume_queue_only)
+        pause_ctrl_menu.addSeparator()
+        pause_ctrl_menu.addAction("全部暂停（含运行中）", self._pause_all_transfers)
+        pause_ctrl_menu.addAction("全部继续", self._resume_all_transfers)
+        self.pause_menu_btn.setMenu(pause_ctrl_menu)
+        fl.addWidget(self.pause_menu_btn)
         fl.addWidget(self.policy_btn)
         root.addWidget(self.filter_bar)
 
         self._shut = False
         self._prev_active_count = 0
         self._post_action_fired = False
+        self._batch_active_refs: dict[str, tuple[ResultOwnerRef, tuple]] = {}
+        self._historical_owned_paths: dict[object, tuple[str, str, str]] = {}
+        self._processed_post_keys: set[tuple] = set()
         self._refresh_dirty = False
         self._paused_dirty = False
         self._bulk_dirty = False
@@ -260,6 +277,7 @@ class TransfersPage(QWidget):
         self._spark_timer = QTimer(self)
         self._spark_timer.setInterval(1200)
         self._spark_timer.timeout.connect(self._sample_speed)
+        self._observe_batch_state(list(self._host.sched.tasks.values()))
         if any(t.status in (RUNNING, QUEUED) for t in self._host.sched.tasks.values()):
             self._spark_timer.start()
         self._shimmer_timer = QTimer(self)
@@ -280,7 +298,7 @@ class TransfersPage(QWidget):
         self._pause_row.addWidget(self._pause_lbl, 1)
         self._resume_q_btn = QPushButton("立即继续全部队列", self.pause_banner)
         self._resume_q_btn.setProperty("tier", "primary")
-        self._resume_q_btn.clicked.connect(lambda: (self._host.set_paused(False), self.refresh()))
+        self._resume_q_btn.clicked.connect(self._on_banner_global_resume_clicked)
         self._pause_row.addWidget(self._resume_q_btn)
         self._resume_plat_row = QHBoxLayout()
         self._resume_plat_row.setContentsMargins(0, 0, 0, 0)
@@ -613,17 +631,20 @@ class TransfersPage(QWidget):
     def _on_tasks_updated(self) -> None:
         if self._shut:
             return
+        cur_tasks = list(self._host.sched.tasks.values())
+        self._observe_batch_state(cur_tasks)
+        if (
+            self._prev_active_count > 0
+            or bool(self._batch_active_refs)
+            or any(t.status in (RUNNING, QUEUED) for t in cur_tasks)
+        ):
+            if not self._spark_timer.isActive():
+                self._spark_timer.start()
         if not self.isVisible():
             self._refresh_dirty = True
             if self._progress_refresh_timer.isActive():
                 self._progress_refresh_timer.stop()
             self._sync_shimmer_state(0)
-            if (
-                self._prev_active_count > 0
-                or any(t.status in (RUNNING, QUEUED) for t in self._host.sched.tasks.values())
-            ):
-                if not self._spark_timer.isActive():
-                    self._spark_timer.start()
             return
         struct_sig = self._task_structure_sig()
         if struct_sig != self._last_task_struct_sig:
@@ -649,6 +670,7 @@ class TransfersPage(QWidget):
     def refresh(self) -> None:
         if self._shut:
             return
+        self._observe_batch_state(list(self._host.sched.tasks.values()))
         if self._progress_refresh_timer.isActive():
             self._progress_refresh_timer.stop()
         self._refresh_dirty = False
@@ -802,10 +824,133 @@ class TransfersPage(QWidget):
 
         self.diag_banner.show()
 
+    def _on_banner_global_resume_clicked(self) -> None:
+        sched = self._host.sched
+        mode = str(getattr(sched, "_global_pause_mode", "") or "")
+        global_ids = getattr(sched, "_global_pause_ids", set())
+        if mode == "queue_only" and not global_ids and hasattr(sched, "resume_queue_dispatch"):
+            self._resume_queue_only()
+        else:
+            self._resume_all_transfers()
+
+    def _pause_queue_only(self) -> dict:
+        sched = self._host.sched
+        if hasattr(sched, "pause_queue_dispatch"):
+            info = sched.pause_queue_dispatch()
+            if hasattr(self._host, "set_paused"):
+                self._host.set_paused(True)
+            self._host.toast_requested.emit(sched.format_queue_pause_message(info))
+        else:
+            self._host.set_paused(True)
+            info = {"mode": "queue_only", "paused": True, "affected": 0, "queued_held": 0, "running_continuing": 0}
+            self._host.toast_requested.emit("已暂停排队调度")
+        self.refresh()
+        return info
+
+    def _resume_queue_only(self) -> dict:
+        sched = self._host.sched
+        if hasattr(sched, "resume_queue_dispatch"):
+            info = sched.resume_queue_dispatch()
+            if hasattr(self._host, "set_paused"):
+                self._host.set_paused(False)
+            self._host.toast_requested.emit(sched.format_queue_resume_message(info))
+        else:
+            self._host.set_paused(False)
+            info = {"mode": "queue_only", "paused": False, "affected": 0, "released_queued": 0}
+            self._host.toast_requested.emit("已继续排队调度")
+        self.refresh()
+        return info
+
+    def _pause_all_transfers(self) -> dict:
+        sched = self._host.sched
+        if hasattr(sched, "pause_all"):
+            info = sched.pause_all()
+            if hasattr(self._host, "set_paused"):
+                self._host.set_paused(True)
+            self._host.toast_requested.emit(sched.format_pause_all_message(info))
+        else:
+            self._host.set_paused(True)
+            info = {"mode": "all", "paused": True, "affected": 0}
+            self._host.toast_requested.emit("已暂停排队调度")
+        self.refresh()
+        return info
+
+    def _resume_all_transfers(self) -> dict:
+        sched = self._host.sched
+        if hasattr(sched, "resume_all"):
+            info = sched.resume_all()
+            if hasattr(self._host, "set_paused"):
+                self._host.set_paused(False)
+            self._host.toast_requested.emit(sched.format_resume_all_message(info))
+        else:
+            self._host.set_paused(False)
+            info = {"mode": "all", "paused": False, "affected": 0}
+            self._host.toast_requested.emit("已恢复下载")
+        self.refresh()
+        return info
+
+    def _pause_platform_with_feedback(self, platform: str) -> dict:
+        sched = self._host.sched
+        pname = PF.label(platform) if PF.is_known(platform) else platform
+        if hasattr(sched, "pause_platform_detail"):
+            detail = sched.pause_platform_detail(platform)
+        else:
+            n = sched.pause_platform(platform)
+            detail = {"platform": platform, "affected": n, "unpausable_count": 0, "unpausable_names": ()}
+        un_cnt = int(detail.get("unpausable_count", 0) or 0)
+        aff = int(detail.get("affected", 0) or 0)
+        raw_names = detail.get("unpausable_names")
+        un_names = tuple(raw_names) if isinstance(raw_names, (list, tuple)) else ()
+        if un_cnt > 0:
+            names = "、".join(str(x) for x in un_names[:2])
+            tail = f"：{names}" if names else ""
+            self._host.toast_requested.emit(f"已暂停 {pname} 平台 {aff} 项任务；另有 {un_cnt} 项运行中无法暂停{tail}")
+        else:
+            self._host.toast_requested.emit(f"已暂停 {pname} 平台（影响 {aff} 项任务）")
+        self.refresh()
+        return detail
+
+    def _resume_platform_with_feedback(self, platform: str) -> dict:
+        sched = self._host.sched
+        pname = PF.label(platform) if PF.is_known(platform) else platform
+        if hasattr(sched, "resume_platform_detail"):
+            detail = sched.resume_platform_detail(platform)
+        else:
+            n = sched.resume_platform(platform)
+            detail = {"platform": platform, "affected": n, "resumed_paused": n, "released_queued": 0}
+        aff = int(detail.get("affected", 0) or 0)
+        self._host.toast_requested.emit(f"已恢复 {pname} 下载（影响 {aff} 项任务）")
+        self.refresh()
+        return detail
+
     def _refresh_paused_banner(self) -> None:
-        paused_global = bool(self._host.sched.paused)
-        paused_plats = dict(self._host.sched.paused_platforms() or {})
-        sig = (paused_global, tuple(sorted(paused_plats.keys())))
+        sched = self._host.sched
+        paused_global = bool(sched.paused)
+        paused_plats = dict(sched.paused_platforms() or {})
+        ts = list(sched.tasks.values())
+        single_allow = set(getattr(sched, "_platform_single_allow", ()) or ())
+        running_n = sum(1 for t in ts if t.status == RUNNING)
+        queued_n = sum(
+            1 for t in ts if t.status == QUEUED and (t.spec.platform not in paused_plats or t.id in single_allow)
+        )
+        paused_mode = str(getattr(sched, "_global_pause_mode", "") or "")
+        global_aff = (
+            sched.global_resume_affected_count()
+            if hasattr(sched, "global_resume_affected_count")
+            else queued_n
+        )
+        plat_counts = {
+            p: (sched.platform_resume_affected_count(p) if hasattr(sched, "platform_resume_affected_count") else 0)
+            for p in paused_plats
+        }
+        sig = (
+            paused_global,
+            paused_mode,
+            running_n,
+            queued_n,
+            global_aff,
+            tuple(sorted(plat_counts.items())),
+        )
         if sig == self._paused_banner_sig:
             return
         self._paused_banner_sig = sig
@@ -822,17 +967,29 @@ class TransfersPage(QWidget):
             return
         parts = []
         if paused_global:
-            parts.append("全局下载队列已暂停")
+            if paused_mode == "queue_only" or running_n > 0:
+                if running_n > 0:
+                    parts.append(f"排队调度已暂停（{queued_n} 项排队等待，{running_n} 项运行中继续传输）")
+                else:
+                    parts.append(f"排队调度已暂停（{queued_n} 项排队等待）")
+                self._resume_q_btn.setText(f"继续排队调度（{global_aff} 项）")
+            else:
+                parts.append(f"全部传输已暂停（待恢复 {global_aff} 项）")
+                self._resume_q_btn.setText(f"全部继续（{global_aff} 项）")
         if paused_plats:
-            names = [PF.label(p) if PF.is_known(p) else p for p in paused_plats]
+            names = [
+                f"{PF.label(p) if PF.is_known(p) else p}（{plat_counts.get(p, 0)} 项）"
+                for p in paused_plats
+            ]
             parts.append("已暂停平台：" + "、".join(names))
         self._pause_lbl.setText(" · ".join(parts))
         self._resume_q_btn.setVisible(paused_global)
         for p in paused_plats:
             pname = PF.label(p) if PF.is_known(p) else p
-            b = QPushButton(f"恢复 {pname}", self.pause_banner)
+            pcnt = plat_counts.get(p, 0)
+            b = QPushButton(f"恢复 {pname}（{pcnt} 项）", self.pause_banner)
             b.setProperty("tier", "primary")
-            b.clicked.connect(lambda _c=False, pk=p: (self._host.sched.resume_platform(pk), self.refresh()))
+            b.clicked.connect(lambda _c=False, pk=p: self._resume_platform_with_feedback(pk))
             self._resume_plat_row.addWidget(b)
             b.show()
         self.pause_banner.show()
@@ -915,13 +1072,29 @@ class TransfersPage(QWidget):
             self.select_all_btn.setText("取消全选" if n > 0 and len(sel) >= n else "全选")
 
     def _pause_selected(self) -> None:
-        for st in self._selected_tasks():
-            self._host.sched.pause(st.id)
+        sel = self._selected_tasks()
+        paused_n = 0
+        unpausable: list[str] = []
+        for st in sel:
+            was_running = st.status == RUNNING
+            if self._host.sched.pause(st.id):
+                paused_n += 1
+            elif was_running:
+                unpausable.append(str(st.cur_name or st.spec.url or st.id))
+        if unpausable:
+            preview = "、".join(unpausable[:2])
+            self._host.toast_requested.emit(f"已暂停 {paused_n} 项任务；{len(unpausable)} 项运行中无法暂停：{preview}")
+        elif paused_n:
+            self._host.toast_requested.emit(f"已暂停 {paused_n} 项任务")
         self.refresh()
 
     def _resume_selected(self) -> None:
+        resumed_n = 0
         for st in self._selected_tasks():
-            self._host.sched.resume(st.id)
+            if self._host.sched.resume(st.id):
+                resumed_n += 1
+        if resumed_n:
+            self._host.toast_requested.emit(f"已继续 {resumed_n} 项任务")
         self.refresh()
 
     def _retry_selected(self) -> None:
@@ -964,8 +1137,30 @@ class TransfersPage(QWidget):
                 m.addAction("打开下载目录", lambda: self._on_row_action(st, "folder"))
             m.addSeparator()
         m.addAction(f"重试所选 ({n})" if n > 1 else "重试任务", self._retry_selected)
-        m.addAction("暂停所选" if n > 1 else "暂停任务", self._pause_selected)
-        m.addAction("继续所选" if n > 1 else "继续任务", self._resume_selected)
+        m.addAction(f"暂停所选 ({n})" if n > 1 else "暂停任务", self._pause_selected)
+        m.addAction(f"继续所选 ({n})" if n > 1 else "继续任务", self._resume_selected)
+        if st.spec.platform != "bt":
+            paused_plats = self._host.sched.paused_platforms()
+            if st.spec.platform in paused_plats:
+                rcnt = (
+                    self._host.sched.platform_resume_affected_count(st.spec.platform)
+                    if hasattr(self._host.sched, "platform_resume_affected_count")
+                    else 0
+                )
+                m.addAction(
+                    f"恢复整个平台：{platform_text(st)}（{rcnt} 项）",
+                    lambda pk=st.spec.platform: self._resume_platform_with_feedback(pk),
+                )
+            else:
+                pcnt = (
+                    self._host.sched.platform_pause_affected_count(st.spec.platform)
+                    if hasattr(self._host.sched, "platform_pause_affected_count")
+                    else 0
+                )
+                m.addAction(
+                    f"暂停整个平台：{platform_text(st)}（{pcnt} 项）",
+                    lambda pk=st.spec.platform: self._pause_platform_with_feedback(pk),
+                )
         m.addAction("置顶优先", self._prioritize_selected_front)
         m.addAction("移至队尾", self._prioritize_selected_back)
         m.addSeparator()
@@ -1063,16 +1258,19 @@ class TransfersPage(QWidget):
             if target:
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
         elif key == "pause":
-            self._host.sched.pause(st.id)
+            was_running = st.status == RUNNING
+            if self._host.sched.pause(st.id):
+                self._host.toast_requested.emit("已暂停 1 项任务")
+            elif was_running:
+                self._host.toast_requested.emit("该运行任务当前无法暂停")
         elif key == "resume":
-            if st.spec.platform in self._host.sched.paused_platforms():
-                self._host.sched.resume_platform(st.spec.platform)
-            self._host.sched.resume(st.id)
+            if self._host.sched.resume(st.id):
+                if st.spec.platform in self._host.sched.paused_platforms():
+                    self._host.toast_requested.emit(f"已单独继续 1 项任务（{platform_text(st)} 平台仍保持暂停）")
+                else:
+                    self._host.toast_requested.emit("已继续 1 项任务")
         elif key == "resume_platform":
-            self._host.sched.resume_platform(st.spec.platform)
-            if st.status == PAUSED:
-                self._host.sched.resume(st.id)
-            self._host.toast_requested.emit(f"已恢复 {platform_text(st)} 下载")
+            self._resume_platform_with_feedback(st.spec.platform)
         elif key == "retry":
             self._host.retry_tasks([st.id])
         self.refresh()
@@ -1193,13 +1391,16 @@ class TransfersPage(QWidget):
             lay.addLayout(pr_row)
         if st.status == DONE:
             from pathlib import Path as _Path
-            from ...core.archive_extract import find_extractable_archive
+            from ...core.archive_extract import detect_split_archive_group, find_extractable_archive
             from ...core.post_process import plan_episode_renames
 
-            arc_path = find_extractable_archive(st.folder or "", st.cur_name or "")
+            owned_files = self._collect_task_owned_artifacts(st, list(self._host.sched.tasks.values()))
+            arc_path = None
+            for owned_fp in owned_files:
+                arc_path = find_extractable_archive(owned_fp, strict=True)
+                if arc_path is not None:
+                    break
             if arc_path is not None:
-                from ...core.archive_extract import detect_split_archive_group
-
                 split_grp = detect_split_archive_group(arc_path)
                 if split_grp is not None and split_grp.missing_volumes:
                     uz_label = f"分卷缺失（缺 {len(split_grp.missing_volumes)} 个）：{arc_path.name}"
@@ -1242,12 +1443,26 @@ class TransfersPage(QWidget):
             plat_row = QHBoxLayout()
             paused_map = self._host.sched.paused_platforms()
             is_pp = st.spec.platform in paused_map
-            p_btn = QPushButton(f"恢复平台 ({platform_text(st)})" if is_pp else f"暂停平台 ({platform_text(st)})", panel)
+            if is_pp:
+                p_cnt = (
+                    self._host.sched.platform_resume_affected_count(st.spec.platform)
+                    if hasattr(self._host.sched, "platform_resume_affected_count")
+                    else 0
+                )
+                p_lbl = f"恢复平台 ({platform_text(st)})（{p_cnt} 项）"
+            else:
+                p_cnt = (
+                    self._host.sched.platform_pause_affected_count(st.spec.platform)
+                    if hasattr(self._host.sched, "platform_pause_affected_count")
+                    else 0
+                )
+                p_lbl = f"暂停平台 ({platform_text(st)})（{p_cnt} 项）"
+            p_btn = QPushButton(p_lbl, panel)
             p_btn.clicked.connect(
                 lambda: (
-                    self._host.sched.resume_platform(st.spec.platform) if is_pp
-                    else self._host.sched.pause_platform(st.spec.platform),
-                    self.refresh(),
+                    self._resume_platform_with_feedback(st.spec.platform)
+                    if is_pp
+                    else self._pause_platform_with_feedback(st.spec.platform),
                     self.open_inspector(st),
                 )
             )
@@ -1435,17 +1650,31 @@ class TransfersPage(QWidget):
         self._host.toast_requested.emit(err or "已交给系统迅雷客户端打开")
 
     @staticmethod
-    def _trash_archive_sources(arch_path) -> int:
+    def _trash_archive_sources(arch_path, *, allowed_paths=None) -> int:
         from pathlib import Path as _Path
         from ...core.archive_extract import detect_split_archive_group
         from ...core.trash import trash_files
 
-        p = _Path(arch_path)
-        split_grp = detect_split_archive_group(p)
-        if split_grp is not None:
-            paths = [str(v) for v in split_grp.volumes if v.is_file()]
+        if allowed_paths is not None:
+            paths = []
+            seen: set[_Path] = set()
+            for ap in allowed_paths:
+                if not ap:
+                    continue
+                fp = _Path(ap)
+                if not fp.is_file():
+                    continue
+                rp = fp.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    paths.append(str(rp))
         else:
-            paths = [str(p)] if p.is_file() else []
+            p = _Path(arch_path)
+            split_grp = detect_split_archive_group(p)
+            if split_grp is not None:
+                paths = [str(v) for v in split_grp.volumes if v.is_file()]
+            else:
+                paths = [str(p)] if p.is_file() else []
         if not paths:
             return 0
         res = trash_files(paths)
@@ -1868,15 +2097,175 @@ class TransfersPage(QWidget):
         if hasattr(self, "_shimmer_timer") and self._shimmer_timer.isActive():
             self._shimmer_timer.stop()
 
-    def _sample_speed(self) -> None:
-        tasks = list(self._host.sched.tasks.values())
+    @staticmethod
+    def _task_key(st: TaskState) -> str:
+        tid = str(getattr(st, "id", "") or "").strip()
+        return tid if tid else f"obj:{id(st)}"
+
+    @staticmethod
+    def _task_attempt_signature(st: TaskState) -> tuple:
+        hist = getattr(st, "result_history", None)
+        recs = getattr(hist, "records", ()) or () if hist is not None else ()
+        file_recs = [r for r in recs if r.kind == "file"]
+        if file_recs:
+            last_att = file_recs[-1].attempt
+            ok_paths = tuple(r.path for r in file_recs if r.attempt == last_att and r.status == "ok")
+            return ("hist", last_att, ok_paths)
+        return (
+            "state",
+            int(getattr(st, "_attempt_epoch", 0) or 0),
+            str(getattr(st, "folder", "") or ""),
+            str(getattr(st, "cur_name", "") or ""),
+        )
+
+    def _ensure_post_batch_state(self) -> tuple[dict, dict, set]:
+        refs = getattr(self, "_batch_active_refs", None)
+        if refs is None:
+            refs = {}
+            self._batch_active_refs = refs
+        hist_paths = getattr(self, "_historical_owned_paths", None)
+        if hist_paths is None:
+            hist_paths = {}
+            self._historical_owned_paths = hist_paths
+        proc_keys = getattr(self, "_processed_post_keys", None)
+        if proc_keys is None:
+            proc_keys = set()
+            self._processed_post_keys = proc_keys
+        return refs, hist_paths, proc_keys
+
+    def _collect_task_owned_artifacts(self, st: TaskState, all_tasks: list[TaskState] | None = None) -> tuple:
+        from pathlib import Path as _Path
+
+        _refs, hist_paths, _proc = TransfersPage._ensure_post_batch_state(self)
+        if st is None or st.status != DONE or bool(getattr(st, "incomplete", False)):
+            return ()
+        hist = getattr(st, "result_history", None)
+        if hist is not None:
+            if bool(getattr(hist, "unavailable", False)):
+                return ()
+            recs = getattr(hist, "records", ()) or ()
+            file_recs = [r for r in recs if r.kind == "file"]
+            if file_recs:
+                last_att = file_recs[-1].attempt
+                owned: list[_Path] = []
+                seen: set[_Path] = set()
+                for r in file_recs:
+                    if r.attempt != last_att or r.status != "ok" or not r.path:
+                        continue
+                    fp = _Path(r.path)
+                    if fp.is_file():
+                        rp = fp.resolve()
+                        if rp not in seen:
+                            seen.add(rp)
+                            owned.append(rp)
+                return tuple(owned)
+
+        folder = str(getattr(st, "folder", "") or "").strip()
+        cur_name = str(getattr(st, "cur_name", "") or "").strip()
+        if not folder:
+            return ()
+        p = _Path(folder)
+        cand: _Path | None = None
+        if p.is_file():
+            cand = p
+        elif p.is_dir() and cur_name and not cur_name.startswith(("http://", "https://")):
+            c = p / os.path.basename(cur_name)
+            if c.is_file():
+                cand = c
+        if cand is None:
+            return ()
+        rp = cand.resolve()
+        my_id = TransfersPage._task_key(st)
+        my_src = (
+            str(getattr(getattr(st, "spec", None), "platform", "") or ""),
+            str(getattr(getattr(st, "spec", None), "url", "") or ""),
+        )
+        hist_owner = hist_paths.get(rp)
+        if hist_owner is not None and hist_owner[0] != my_id and (hist_owner[1], hist_owner[2]) != my_src:
+            return ()
+        if all_tasks:
+            for other in all_tasks:
+                if other is st:
+                    continue
+                other_src = (
+                    str(getattr(getattr(other, "spec", None), "platform", "") or ""),
+                    str(getattr(getattr(other, "spec", None), "url", "") or ""),
+                )
+                if other_src == my_src:
+                    continue
+                other_hist = getattr(other, "result_history", None)
+                for r in (getattr(other_hist, "records", ()) or ()) if other_hist is not None else ():
+                    if r.kind == "file" and r.status == "ok" and r.path:
+                        ofp = _Path(r.path)
+                        if ofp.is_file() and ofp.resolve() == rp:
+                            return ()
+        return (rp,)
+
+    def _record_historical_done_task(self, st: TaskState) -> None:
+        if st is None or st.status != DONE:
+            return
+        _refs, hist_paths, _proc = TransfersPage._ensure_post_batch_state(self)
+        tkey = TransfersPage._task_key(st)
+        plat = str(getattr(getattr(st, "spec", None), "platform", "") or "")
+        url = str(getattr(getattr(st, "spec", None), "url", "") or "")
+        for rp in TransfersPage._collect_task_owned_artifacts(self, st):
+            hist_paths.setdefault(rp, (tkey, plat, url))
+
+    def _observe_batch_state(self, tasks: list[TaskState]) -> None:
+        refs, _hist_paths, _proc = TransfersPage._ensure_post_batch_state(self)
+        for t in tasks:
+            tkey = TransfersPage._task_key(t)
+            if t.status in (RUNNING, QUEUED):
+                ref = ResultOwnerRef.capture(t)
+                prev = refs.get(tkey)
+                if prev is None or prev[0].state is not t or prev[0].spec is not t.spec:
+                    refs[tkey] = (ref, TransfersPage._task_attempt_signature(t))
+            elif t.status == DONE and tkey not in refs:
+                TransfersPage._record_historical_done_task(self, t)
+
+    def _evaluate_batch_transition(self, tasks: list[TaskState]) -> list[TaskState]:
+        refs, _hist_paths, proc_keys = TransfersPage._ensure_post_batch_state(self)
+        TransfersPage._observe_batch_state(self, tasks)
         active_n = sum(1 for t in tasks if t.status in (RUNNING, QUEUED))
         if active_n > 0:
             self._post_action_fired = False
-        elif self._prev_active_count > 0 and active_n == 0 and not self._post_action_fired:
-            self._post_action_fired = True
-            self._run_post_queue_action(tasks)
-        self._prev_active_count = active_n
+            self._prev_active_count = active_n
+            return []
+        self._prev_active_count = 0
+        if not refs:
+            return []
+
+        by_key = {TransfersPage._task_key(t): t for t in tasks}
+        any_batch_paused = False
+        succeeded: list[TaskState] = []
+        for tkey, (ref, _pre_sig) in list(refs.items()):
+            cur = by_key.get(tkey)
+            if cur is None:
+                continue
+            if cur is not ref.state or cur.spec is not ref.spec:
+                continue
+            if cur.spec.url != ref.url or cur.spec.platform != ref.platform:
+                continue
+            if cur.status == PAUSED:
+                any_batch_paused = True
+            elif cur.status == DONE and not bool(getattr(cur, "incomplete", False)):
+                done_key = ("batch_done", tkey, TransfersPage._task_attempt_signature(cur))
+                if done_key not in proc_keys:
+                    succeeded.append(cur)
+
+        if any_batch_paused:
+            return []
+
+        refs.clear()
+        self._post_action_fired = True
+        return succeeded
+
+    def _sample_speed(self) -> None:
+        tasks = list(self._host.sched.tasks.values())
+        active_n = sum(1 for t in tasks if t.status in (RUNNING, QUEUED))
+        succeeded_batch = TransfersPage._evaluate_batch_transition(self, tasks)
+        if succeeded_batch:
+            self._run_post_queue_action(succeeded_batch)
 
         if not self.isVisible():
             self._sync_shimmer_state(0)
@@ -1895,50 +2284,85 @@ class TransfersPage(QWidget):
         self._sync_shimmer_state(running_n)
 
     def _run_post_queue_action(self, tasks: list[TaskState], *, sync: bool | None = None) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        _refs, _hist_paths, proc_keys = TransfersPage._ensure_post_batch_state(self)
         mode = str(self.post_action_combo.currentData() or "none")
+        eligible_tasks: list[TaskState] = []
+        for t in tasks:
+            if t is None or t.status != DONE or bool(getattr(t, "incomplete", False)):
+                continue
+            done_key = ("batch_done", TransfersPage._task_key(t), TransfersPage._task_attempt_signature(t))
+            if done_key in proc_keys:
+                continue
+            eligible_tasks.append(t)
+        if not eligible_tasks:
+            return
         if mode == "none":
             return
         if mode == "notify":
-            QGuiApplication.beep()
+            for t in eligible_tasks:
+                proc_keys.add(("batch_done", TransfersPage._task_key(t), TransfersPage._task_attempt_signature(t)))
+            QApplication.beep()
             self._host.toast_requested.emit("全部下载已完成")
             return
         if mode == "extract_zip":
+            from pathlib import Path as _Path
             from ...core.archive_extract import (
                 SplitArchiveIncompleteError,
                 collect_candidate_passwords,
                 default_extract_dir,
                 extract_archive_with_passwords,
-                find_extractable_archive,
+                resolve_owned_archive_targets,
             )
             from ...core.automation_rules import PasswordVaultStore
             from ...core.settings import app_dir
 
             use_sync = bool(os.environ.get("PYTEST_CURRENT_TEST")) if sync is None else bool(sync)
             trash_after = bool(getattr(self, "trash_after_unpack_cb", None) and self.trash_after_unpack_cb.isChecked())
-            jobs: list[tuple[str, str, str, str, str]] = []
-            for t in tasks:
-                if t.status != DONE:
-                    continue
+            all_sched_tasks = list(self._host.sched.tasks.values())
+            task_owned_map: list[tuple[TaskState, tuple]] = []
+            batch_pool: list = []
+            for t in eligible_tasks:
+                owned = TransfersPage._collect_task_owned_artifacts(self, t, all_sched_tasks)
+                proc_keys.add(("batch_done", TransfersPage._task_key(t), TransfersPage._task_attempt_signature(t)))
+                if owned:
+                    task_owned_map.append((t, owned))
+                    batch_pool.extend(owned)
+
+            jobs: list[tuple[str, str, _Path, tuple[_Path, ...], str]] = []
+            pre_notes: list[str] = []
+            seen_job_entries: set = set()
+            for t, owned in task_owned_map:
+                targets, notes = resolve_owned_archive_targets(owned, batch_owned_pool=batch_pool)
+                for n in notes:
+                    if n not in pre_notes:
+                        pre_notes.append(n)
                 meta = getattr(t.spec.options, "media", None) or {}
                 upwd = str(meta.get("unpack_password") or "") if isinstance(meta, dict) else ""
-                jobs.append((
-                    str(getattr(t, "id", "") or ""),
-                    str(getattr(t.spec, "platform", "") or ""),
-                    str(getattr(t, "folder", "") or ""),
-                    str(getattr(t, "cur_name", "") or ""),
-                    upwd,
-                ))
+                tid = str(getattr(t, "id", "") or "")
+                plat = str(getattr(t.spec, "platform", "") or "")
+                for entry_arch, verified_vols in targets:
+                    entry_resolved = entry_arch.resolve()
+                    art_key = ("artifact_extract", tuple(str(v) for v in verified_vols))
+                    if entry_resolved in seen_job_entries or art_key in proc_keys:
+                        continue
+                    seen_job_entries.add(entry_resolved)
+                    proc_keys.add(art_key)
+                    jobs.append((tid, plat, entry_arch, verified_vols, upwd))
+
+            if not jobs and not pre_notes:
+                return
 
             def _work_batch(stop=None):
                 vault = PasswordVaultStore(app_dir())
                 extracted_n = 0
                 trashed_n = 0
-                incomplete_notes: list[str] = []
-                for tid, plat, folder, cur_name, upwd in jobs:
+                incomplete_notes: list[str] = list(pre_notes)
+                for tid, plat, arch, verified_vols, upwd in jobs:
                     if stop is not None and (stop() if callable(stop) else stop.is_set()):
                         break
-                    arch = find_extractable_archive(folder, cur_name)
-                    if arch is None or default_extract_dir(arch).exists():
+                    if arch is None or not arch.is_file() or default_extract_dir(arch).exists():
                         continue
                     extra_pwds = [upwd] if upwd else []
                     vault_pwds = vault.candidates_for(
@@ -1969,7 +2393,7 @@ class TransfersPage(QWidget):
                                 pass
                         if trash_after:
                             try:
-                                trashed_n += self._trash_archive_sources(arch)
+                                trashed_n += self._trash_archive_sources(arch, allowed_paths=verified_vols)
                             except Exception:
                                 pass
                     except SplitArchiveIncompleteError as exc:
@@ -1998,6 +2422,8 @@ class TransfersPage(QWidget):
             w.start()
             return
         if mode == "sleep":
+            for t in eligible_tasks:
+                proc_keys.add(("batch_done", TransfersPage._task_key(t), TransfersPage._task_attempt_signature(t)))
             if studio_confirm(
                 self,
                 "下载已完成 · 准备休眠",

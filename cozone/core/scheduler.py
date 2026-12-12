@@ -564,6 +564,9 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
         # outside the lock when a platform's state changes (pause / resume, a cooldown starts or grows, a rest
         # starts), and the pacing of a platform (None = none)
         self._platform_pauses: dict[str, dict] = {}
+        self._platform_single_allow: set[str] = set()
+        self._global_pause_mode: str = ""
+        self._global_pause_ids: set[str] = set()
         self.rest_until: dict[str, float] = {}
         self.on_platform_state: Callable[[str], None] = lambda platform: None
         self.get_pacing: Callable[[str], Optional[dict]] = lambda platform: None
@@ -822,6 +825,8 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
                 return False
             st.canceled = True
             st.pausing = False
+            self._platform_single_allow.discard(task_id)
+            self._global_pause_ids.discard(task_id)
             if st.status in (QUEUED, PAUSED):
                 st.status = CANCELED
                 st.message = "已取消"
@@ -1327,6 +1332,20 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
             return self.peek_wait_snapshot(ids)
 
     # ------------------------------------------------------------ pause / resume of single tasks
+    @staticmethod
+    def is_task_pausable(st: Optional[TaskState], *, yielding: bool = False) -> bool:
+        if st is None or st.status not in (RUNNING, QUEUED):
+            return False
+        if getattr(st, "can_pause", True) is False:
+            return False
+        opts = getattr(getattr(st, "spec", None), "options", None)
+        media = getattr(opts, "media", None) if opts is not None else None
+        if isinstance(media, dict) and bool(media.get("non_pausable")):
+            return False
+        if st.status == RUNNING and (st.canceled or st.stopping or (st.pausing and not yielding)):
+            return False
+        return True
+
     def pause(self, task_id: str) -> bool:
         """暂停 one task.  QUEUED -> PAUSED at once; RUNNING -> the worker tree is killed (like cancel) but the
         task ends PAUSED with its ``.part`` files and logs intact, so 继续 picks up where it stopped.  PAUSED
@@ -1338,6 +1357,9 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
         with self._lock:
             if self.tasks.get(task_id) is not st:
                 return False
+            if not self.is_task_pausable(st, yielding=(task_id in self._yield_until)):
+                return False
+            self._platform_single_allow.discard(task_id)
             self._yield_until.pop(task_id, None)       # an explicit user pause overrides automatic site yielding
             if st.status == QUEUED:
                 st.status, st.message = PAUSED, PAUSED_QUEUED_NOTE
@@ -1373,6 +1395,9 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
                 return False
             if self._find_collection_locked(st.spec, exclude=st) is not None:
                 return False
+            self._global_pause_ids.discard(task_id)
+            if st.spec.platform in self._platform_pauses:
+                self._platform_single_allow.add(task_id)
             # a new episode: the wait it had before 暂停 was dropped meanwhile (it must keep no shortage announced, nor
             # keep another task's DONE from ending one: final review regr3 diskmodel-5)
             st.disk_waited = st.disk_hit = ""
@@ -1393,38 +1418,106 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
             with self._lock:
                 st.auto_updated, st.retries = False, 0
 
+    def platform_pause_affected_count(self, platform: str) -> int:
+        p = str(platform or "")
+        with self._lock:
+            return sum(1 for t in self.tasks.values() if t.spec.platform == p and self.is_task_pausable(t))
+
+    def platform_resume_affected_count(self, platform: str) -> int:
+        p = str(platform or "")
+        with self._lock:
+            is_plat_paused = p in self._platform_pauses
+            return sum(
+                1
+                for t in self.tasks.values()
+                if t.spec.platform == p
+                and (
+                    t.status == PAUSED
+                    or (is_plat_paused and t.status == QUEUED and t.id not in self._platform_single_allow)
+                )
+            )
+
+    def pause_platform_detail(self, platform: str, *, reason: str = "user") -> dict:
+        p = str(platform or "")
+        why = reason if reason in PLATFORM_PAUSE_REASONS else "user"
+        with self._lock:
+            if p:
+                old = self._platform_pauses.get(p)
+                self._platform_pauses[p] = {"reason": why, "since": old["since"] if old else float(self.clock())}
+                for t in self.tasks.values():
+                    if t.spec.platform == p:
+                        self._platform_single_allow.discard(t.id)
+            candidates = [(t.id, t.status, str(t.cur_name or t.spec.url or t.id)) for t in self.tasks.values() if t.spec.platform == p and t.active]
+        paused_running = 0
+        paused_queued = 0
+        unpausable_ids: list[str] = []
+        unpausable_names: list[str] = []
+        for tid, prev_status, label in candidates:
+            if self.pause(tid):
+                if prev_status == RUNNING:
+                    paused_running += 1
+                else:
+                    paused_queued += 1
+            elif prev_status == RUNNING:
+                unpausable_ids.append(tid)
+                unpausable_names.append(label)
+        n = paused_running + paused_queued
+        if p:
+            _log.info(
+                "已暂停平台 %s（%s，%d 个任务）",
+                _platform_label(p),
+                "多次被跳回首页，自动暂停" if why == "soft_block" else "手动暂停",
+                n,
+            )
+            self._platform_changed(p)
+        return {
+            "platform": p,
+            "affected": n,
+            "paused_running": paused_running,
+            "paused_queued": paused_queued,
+            "unpausable_count": len(unpausable_ids),
+            "unpausable_ids": tuple(unpausable_ids),
+            "unpausable_names": tuple(unpausable_names),
+        }
+
     def pause_platform(self, platform: str, *, reason: str = "user") -> int:
         """暂停本平台: pause every queued / running task of ``platform`` (a running one keeps its resume point);
         returns how many.  v0.16 (C7): the platform stays paused - tasks of it added later stay queued and never start
         - until ``resume_platform``.  ``reason``: "user" or "soft_block" (an automatic pause); a pause that is on
         already keeps its start time.  ``on_platform_state`` is told."""
+        return int(self.pause_platform_detail(platform, reason=reason)["affected"])
+
+    def resume_platform_detail(self, platform: str) -> dict:
         p = str(platform or "")
-        why = reason if reason in PLATFORM_PAUSE_REASONS else "user"
-        if p:
-            with self._lock:
-                old = self._platform_pauses.get(p)
-                self._platform_pauses[p] = {"reason": why, "since": old["since"] if old else float(self.clock())}
-        ids = [t.id for t in list(self.tasks.values()) if t.spec.platform == platform and t.active]
-        n = sum(1 for i in ids if self.pause(i))
-        if p:
-            _log.info("已暂停平台 %s（%s，%d 个任务）", _platform_label(p),
-                      "多次被跳回首页，自动暂停" if why == "soft_block" else "手动暂停", n)
+        with self._lock:
+            was = self._platform_pauses.pop(p, None) is not None
+            queued_held_ids = [
+                t.id
+                for t in self.tasks.values()
+                if t.spec.platform == p and t.status == QUEUED and was and t.id not in self._platform_single_allow
+            ]
+            ids = [t.id for t in self.tasks.values() if t.spec.platform == p and t.status == PAUSED]
+            for t in self.tasks.values():
+                if t.spec.platform == p:
+                    self._platform_single_allow.discard(t.id)
+                    self._global_pause_ids.discard(t.id)
+        n = sum(1 for i in ids if self.resume(i))
+        if was:
+            _log.info("已继续平台 %s（%d 个任务）", _platform_label(p), n + len(queued_held_ids))
             self._platform_changed(p)
-        return n
+            self._wake.set()
+        return {
+            "platform": p,
+            "was_paused": was,
+            "resumed_paused": n,
+            "released_queued": len(queued_held_ids),
+            "affected": n + len(queued_held_ids),
+        }
 
     def resume_platform(self, platform: str) -> int:
         """继续本平台: resume every paused task of ``platform``; returns how many.  v0.16 (C7): also ends the platform's
         pause (its queued tasks may start again; ``on_platform_state`` is told when it was paused)."""
-        p = str(platform or "")
-        with self._lock:
-            was = self._platform_pauses.pop(p, None) is not None
-        ids = [t.id for t in list(self.tasks.values()) if t.spec.platform == platform and t.status == PAUSED]
-        n = sum(1 for i in ids if self.resume(i))
-        if was:
-            _log.info("已继续平台 %s（%d 个任务）", _platform_label(p), n)
-            self._platform_changed(p)
-            self._wake.set()
-        return n
+        return int(self.resume_platform_detail(platform)["resumed_paused"])
 
     # ------------------------------------------------------------ v0.16 platform state (contract C7)
     def paused_platforms(self) -> dict:
@@ -1965,6 +2058,8 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
         if st is not None and st.unfinished:      # a finished task has nothing to kill and must not "change"
             self.cancel(task_id)
         with self._lock:
+            self._platform_single_allow.discard(task_id)
+            self._global_pause_ids.discard(task_id)
             self.tasks.pop(task_id, None)
             if task_id in self.order:
                 self.order.remove(task_id)
@@ -2034,8 +2129,190 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
 
     def set_paused(self, paused: bool) -> None:
         with self._lock:
-            self.paused = paused
+            self.paused = bool(paused)
+            if self.paused and not self._global_pause_mode:
+                self._global_pause_mode = "queue_only"
+            elif not self.paused:
+                self._global_pause_mode = ""
         self._wake.set()
+
+    def pause_queue_dispatch(self) -> dict:
+        """Pause queue dispatch only: running tasks keep running; queued tasks stay queued and do not start."""
+        with self._lock:
+            self.paused = True
+            self._global_pause_mode = "queue_only"
+            running_n = sum(1 for t in self.tasks.values() if t.status == RUNNING)
+            queued_n = sum(
+                1
+                for t in self.tasks.values()
+                if t.status == QUEUED
+                and (t.spec.platform not in self._platform_pauses or t.id in self._platform_single_allow)
+            )
+        self._wake.set()
+        return {
+            "mode": "queue_only",
+            "paused": True,
+            "affected": queued_n,
+            "queued_held": queued_n,
+            "running_continuing": running_n,
+        }
+
+    def resume_queue_dispatch(self) -> dict:
+        """Lift queue dispatch pause without waking individually paused tasks."""
+        with self._lock:
+            queued_n = sum(
+                1
+                for t in self.tasks.values()
+                if t.status == QUEUED
+                and (t.spec.platform not in self._platform_pauses or t.id in self._platform_single_allow)
+            )
+            self.paused = False
+            self._global_pause_mode = ""
+        self._wake.set()
+        return {
+            "mode": "queue_only",
+            "paused": False,
+            "affected": queued_n,
+            "released_queued": queued_n,
+        }
+
+    def pause_all(self) -> dict:
+        """Pause queue dispatch AND pause every pausable running/queued task; report non-pausable running tasks."""
+        with self._lock:
+            self.paused = True
+            self._global_pause_mode = "all"
+            candidates = [
+                (t.id, t.status, str(t.cur_name or t.spec.url or t.id))
+                for t in self.tasks.values()
+                if t.status in (RUNNING, QUEUED)
+            ]
+        paused_running = 0
+        paused_queued = 0
+        unpausable_ids: list[str] = []
+        unpausable_names: list[str] = []
+        newly_paused_ids: list[str] = []
+        for tid, prev_status, label in candidates:
+            if self.pause(tid):
+                newly_paused_ids.append(tid)
+                if prev_status == RUNNING:
+                    paused_running += 1
+                else:
+                    paused_queued += 1
+            elif prev_status == RUNNING:
+                unpausable_ids.append(tid)
+                unpausable_names.append(label)
+        if newly_paused_ids:
+            with self._lock:
+                self._global_pause_ids.update(newly_paused_ids)
+        self._wake.set()
+        return {
+            "mode": "all",
+            "paused": True,
+            "affected": paused_running + paused_queued,
+            "paused_running": paused_running,
+            "paused_queued": paused_queued,
+            "unpausable_count": len(unpausable_ids),
+            "unpausable_ids": tuple(unpausable_ids),
+            "unpausable_names": tuple(unpausable_names),
+        }
+
+    def resume_all(self) -> dict:
+        """Lift global pause and resume tasks paused by global pause (respecting active per-platform pauses)."""
+        with self._lock:
+            released_queued = sum(
+                1
+                for t in self.tasks.values()
+                if t.status == QUEUED
+                and (t.spec.platform not in self._platform_pauses or t.id in self._platform_single_allow)
+            )
+            self.paused = False
+            self._global_pause_mode = ""
+            if self._global_pause_ids:
+                target_ids = [
+                    tid
+                    for tid in list(self._global_pause_ids)
+                    if tid in self.tasks
+                    and self.tasks[tid].status == PAUSED
+                    and self.tasks[tid].spec.platform not in self._platform_pauses
+                ]
+            else:
+                target_ids = [
+                    t.id
+                    for t in self.tasks.values()
+                    if t.status == PAUSED and t.spec.platform not in self._platform_pauses
+                ]
+            self._global_pause_ids.clear()
+        resumed_paused = sum(1 for tid in target_ids if self.resume(tid))
+        self._wake.set()
+        return {
+            "mode": "all",
+            "paused": False,
+            "affected": resumed_paused + released_queued,
+            "resumed_paused": resumed_paused,
+            "released_queued": released_queued,
+        }
+
+    def global_resume_affected_count(self) -> int:
+        with self._lock:
+            queued_n = sum(
+                1
+                for t in self.tasks.values()
+                if t.status == QUEUED
+                and (t.spec.platform not in self._platform_pauses or t.id in self._platform_single_allow)
+            )
+            if self._global_pause_mode == "queue_only" and not self._global_pause_ids:
+                return queued_n
+            if self._global_pause_ids:
+                paused_n = sum(
+                    1
+                    for tid in self._global_pause_ids
+                    if tid in self.tasks
+                    and self.tasks[tid].status == PAUSED
+                    and self.tasks[tid].spec.platform not in self._platform_pauses
+                )
+            else:
+                paused_n = sum(
+                    1
+                    for t in self.tasks.values()
+                    if t.status == PAUSED and t.spec.platform not in self._platform_pauses
+                )
+            return paused_n + queued_n
+
+    @staticmethod
+    def format_queue_pause_message(info: Mapping[str, object]) -> str:
+        qh = _as_int(info.get("queued_held", 0), 0)
+        rc = _as_int(info.get("running_continuing", 0), 0)
+        if rc > 0:
+            return f"已暂停排队调度：{qh} 项排队暂缓启动，{rc} 项运行中继续传输"
+        return f"已暂停排队调度（{qh} 项排队等待中）"
+
+    @staticmethod
+    def format_queue_resume_message(info: Mapping[str, object]) -> str:
+        rel = _as_int(info.get("affected", 0), 0)
+        return f"已继续排队调度（影响 {rel} 项排队任务）"
+
+    @staticmethod
+    def format_pause_all_message(info: Mapping[str, object]) -> str:
+        aff = _as_int(info.get("affected", 0), 0)
+        pr = _as_int(info.get("paused_running", 0), 0)
+        pq = _as_int(info.get("paused_queued", 0), 0)
+        un_cnt = _as_int(info.get("unpausable_count", 0), 0)
+        raw_names = info.get("unpausable_names")
+        un_names = tuple(raw_names) if isinstance(raw_names, (list, tuple)) else ()
+        if un_cnt > 0:
+            preview = "、".join(str(x) for x in un_names[:2])
+            if len(un_names) > 2:
+                preview += " 等"
+            tail = f"：{preview}" if preview else ""
+            return f"已暂停 {aff} 项（运行中 {pr}、排队 {pq}）；另有 {un_cnt} 项运行中无法暂停{tail}"
+        if aff > 0:
+            return f"已全部暂停（影响 {aff} 项：运行中 {pr}、排队 {pq}）"
+        return "已暂停排队调度（当前无运行或排队任务）"
+
+    @staticmethod
+    def format_resume_all_message(info: Mapping[str, object]) -> str:
+        aff = _as_int(info.get("affected", 0), 0)
+        return f"已恢复下载（影响 {aff} 项任务）"
 
     def running_count(self) -> int:
         return sum(1 for t in self.tasks.values() if t.status == RUNNING)
@@ -2493,7 +2770,7 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
                 if self._retire_bt(st):
                     late.append(st)
                     continue
-                if st.spec.platform in self._platform_pauses or (
+                if (st.spec.platform in self._platform_pauses and st.id not in self._platform_single_allow) or (
                         self.rest_until.get(st.spec.platform, 0.0) > now and _rests(st)):
                     continue                    # v0.16: paused / resting during the refresh: it stays queued
                 if root_key(st.spec.out_dir) != drive[st.id]:
@@ -2548,7 +2825,9 @@ class Scheduler(_SchedulerGatesMixin, _SchedulerRunnerMixin):
             return False
         p = st.spec.platform
         rate = self._rate_key(st.spec)
-        if p in self._platform_pauses or (self.rest_until.get(p, 0.0) > now and _rests(st)):
+        if (p in self._platform_pauses and st.id not in self._platform_single_allow) or (
+            self.rest_until.get(p, 0.0) > now and _rests(st)
+        ):
             # v0.16: a paused platform / a resting one's listings: no text - v0.17: and no stale cooldown text
             if st.message.startswith(COOL_TEXT_PREFIX):
                 st.message = ""

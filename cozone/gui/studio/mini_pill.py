@@ -6,6 +6,7 @@ import weakref
 from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QGuiApplication, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -368,22 +369,53 @@ class MiniFloatingPill(QFrame):
         super().dropEvent(event)
 
 
+_WORKSPACE_HELP_CONTEXT: dict[str, tuple[str, str, str]] = {
+    "cinema": (
+        "当前工作台：影院（Ctrl+Shift+1）",
+        "子导航：Ctrl+1 热映片库 · Ctrl+2 在线播放（需先选片） · Ctrl+3 追剧与历史 · Ctrl+4 免登片源",
+        "首次操作示例：按 Ctrl+F 输入片名检索，点选影片卡片即可播放或加入追剧单。",
+    ),
+    "live": (
+        "当前工作台：直播（Ctrl+Shift+2）",
+        "子导航：Ctrl+1 频道热播 · Ctrl+2 我的收藏 · Ctrl+3 源管理",
+        "首次操作示例：左侧选择公开频道或按 Ctrl+3 导入 M3U 播放列表即可观看与录制。",
+    ),
+    "music": (
+        "当前工作台：音乐（Ctrl+Shift+3）",
+        "子导航：Ctrl+1 在线音乐 · Ctrl+2 CNHiFi 专区 · Ctrl+3 正在播放 · Ctrl+4 本地与收藏",
+        "首次操作示例：按 Ctrl+F 搜索歌曲/歌单链接，或在本地与收藏中添加本地无损曲库目录。",
+    ),
+    "grab": (
+        "当前工作台：采集（Ctrl+Shift+4）",
+        "子导航：Ctrl+1 采集 · Ctrl+2 全网搜源 · Ctrl+3 网页嗅探 · Ctrl+4 传输 · Ctrl+5 订阅追更 · Ctrl+6 作品库",
+        "首次操作示例：粘贴视频/网盘/磁力链接到采集框（自动识别提取码），点击开始加入传输队列。",
+    ),
+    "ebook": (
+        "当前工作台：电子书（Ctrl+Shift+5）",
+        "子导航：Ctrl+1 聚合书城 · Ctrl+2 离线书架 · Ctrl+3 正在阅读 · Ctrl+4 书源与导出",
+        "首次操作示例：在离线书架导入 TXT/EPUB/PDF，或在聚合书城搜书缓存后离线阅读与多格式导出。",
+    ),
+}
+
+
 class QuickHelpOverlay(QFrame):
-    """Animated single-page keyboard shortcuts & Studio power tips card (F1 / ?)."""
+    """Animated single-page keyboard shortcuts & workspace-aware quick guide (F1)."""
 
     def __init__(self, host: QWidget):
         super().__init__(host)
         self.setObjectName("studioModalCard")
+        self._host_ref = weakref.ref(host)
+        self._prior_focus_ref: weakref.ReferenceType[QWidget] | None = None
         self._scrim = _BackdropScrim(host)
         self._scrim.clicked.connect(self.dismiss)
         attach_elevation(self, blur=32, y_offset=10, alpha=125)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 18, 22, 18)
-        root.setSpacing(14)
+        root.setContentsMargins(22, 16, 22, 16)
+        root.setSpacing(10)
 
         head = QHBoxLayout()
-        t = QLabel("快捷键", self)
+        t = QLabel("快捷键与操作指引", self)
         t.setProperty("role", "title")
         close_b = QPushButton("关闭 (Esc)", self)
         close_b.setProperty("tier", "ghost")
@@ -393,16 +425,37 @@ class QuickHelpOverlay(QFrame):
         head.addWidget(close_b)
         root.addLayout(head)
 
+        ctx_box = QFrame(self)
+        ctx_box.setObjectName("studioHelpContextBox")
+        ctx_lay = QVBoxLayout(ctx_box)
+        ctx_lay.setContentsMargins(12, 8, 12, 8)
+        ctx_lay.setSpacing(3)
+        self._ws_title_lbl = QLabel("", ctx_box)
+        self._ws_title_lbl.setProperty("role", "section")
+        self._ws_sub_lbl = QLabel("", ctx_box)
+        self._ws_sub_lbl.setProperty("role", "muted")
+        self._ws_sub_lbl.setWordWrap(True)
+        self._ws_tip_lbl = QLabel("", ctx_box)
+        self._ws_tip_lbl.setProperty("role", "subtle")
+        self._ws_tip_lbl.setWordWrap(True)
+        ctx_lay.addWidget(self._ws_title_lbl)
+        ctx_lay.addWidget(self._ws_sub_lbl)
+        ctx_lay.addWidget(self._ws_tip_lbl)
+        root.addWidget(ctx_box)
+
         grid = QGridLayout()
-        grid.setHorizontalSpacing(20)
-        grid.setVerticalSpacing(8)
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(6)
+        grid.setColumnStretch(1, 1)
         shortcuts = [
-            ("Ctrl + K", "命令面板"),
-            ("Ctrl + 1 ~ 7", "切换采集页"),
-            ("F1", "显示 / 关闭快捷键"),
-            ("Esc", "关闭浮层、抽屉或大图"),
+            ("Ctrl + Shift + 1 ~ 5", "切换五工作台（影院 / 直播 / 音乐 / 采集 / 电子书）"),
+            ("Ctrl + 1 ~ 6", "切换当前工作台子导航（与左侧导航栏点击一致）"),
+            ("Ctrl + 7", "打开控制中心（全局设置与健康诊断）"),
+            ("Ctrl + K", "命令面板（支持 >命令  @任务  #作品  !设置  ?平台）"),
+            ("Ctrl + F", "聚焦当前可见子页的搜索或筛选输入框"),
+            ("F1 / Esc", "显示或关闭本快捷键帮助 / 关闭浮层、抽屉与大图"),
             ("F / Delete", "在作品库收藏 / 移入回收站"),
-            ("双击网盘行", "加入下载，单击提取码可复制"),
+            ("双击网盘行", "加入传输队列，单击提取码可复制"),
         ]
         for row, (k, desc) in enumerate(shortcuts):
             kl = QLabel(k, self)
@@ -410,13 +463,35 @@ class QuickHelpOverlay(QFrame):
             kl.setProperty("role", "section")
             dl = QLabel(desc, self)
             dl.setProperty("role", "muted")
-            grid.addWidget(kl, row, 0)
+            dl.setWordWrap(True)
+            grid.addWidget(kl, row, 0, Qt.AlignTop)
             grid.addWidget(dl, row, 1)
         root.addLayout(grid)
 
+        foot = QLabel("提示：随时按 F1 或在 Ctrl+K 命令面板输入“快捷键”即可查看当前工作台指引。", self)
+        foot.setProperty("role", "subtle")
+        foot.setWordWrap(True)
+        root.addWidget(foot)
+
+        self.refresh_context()
         self.hide()
 
+    def refresh_context(self) -> None:
+        host = self._host_ref()
+        owner = host
+        if owner is not None and not hasattr(owner, "_current_workspace"):
+            owner = owner.window()
+        ws = str(getattr(owner, "_current_workspace", "cinema") or "cinema")
+        title_txt, sub_txt, tip_txt = _WORKSPACE_HELP_CONTEXT.get(ws, _WORKSPACE_HELP_CONTEXT["cinema"])
+        self._ws_title_lbl.setText(title_txt)
+        self._ws_sub_lbl.setText(sub_txt)
+        self._ws_tip_lbl.setText(tip_txt)
+
     def popup(self) -> None:
+        fw = QApplication.focusWidget()
+        if fw is not None and fw is not self and not self.isAncestorOf(fw) and fw.isVisible():
+            self._prior_focus_ref = weakref.ref(fw)
+        self.refresh_context()
         self.place()
         self._scrim.fade_in()
         if motion_enabled(self.parentWidget()):
@@ -444,14 +519,25 @@ class QuickHelpOverlay(QFrame):
             animate_property(self, b"geometry", cur, end_r, duration=115, curve=QEasingCurve.InCubic, on_finished=self.hide)
         else:
             self.hide()
+        ref = self._prior_focus_ref
+        self._prior_focus_ref = None
+        if ref is not None:
+            prev = ref()
+            try:
+                if prev is not None and prev.isVisible() and prev.isEnabled():
+                    prev.setFocus(Qt.OtherFocusReason)
+            except RuntimeError:
+                pass
 
     def place(self) -> None:
         p = self.parentWidget()
         if p is None:
             return
         self._scrim.setGeometry(0, 0, p.width(), p.height())
-        w = min(640, max(440, p.width() - 80))
+        w = min(660, max(440, p.width() - 72))
         self.adjustSize()
-        h = min(500, self.sizeHint().height())
-        self.setGeometry((p.width() - w) // 2, max(64, (p.height() - h) // 2), w, h)
+        max_h = max(320, p.height() - 56)
+        h = min(max_h, max(320, self.sizeHint().height()))
+        y = max(28, (p.height() - h) // 2)
+        self.setGeometry((p.width() - w) // 2, y, w, h)
 

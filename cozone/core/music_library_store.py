@@ -888,10 +888,73 @@ class MusicLibraryStore:
 
         self._run_locked(_op)
 
+    @staticmethod
+    def _resolve_track_id(track_dict: dict) -> str:
+        if not isinstance(track_dict, dict):
+            return ""
+        tid = str(track_dict.get("track_id") or track_dict.get("id") or "").strip()
+        if tid:
+            return tid
+        src = str(track_dict.get("source") or "").strip().lower()
+        rid = str(track_dict.get("rid") or "").strip()
+        if src and rid:
+            return f"{src}:{rid}"
+        seed = (
+            f"{track_dict.get('title') or ''}|"
+            f"{track_dict.get('artist') or ''}|"
+            f"{track_dict.get('local_path') or track_dict.get('url') or ''}"
+        )
+        if not seed.strip("|"):
+            return ""
+        return "tr_" + hashlib.sha1(seed.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+    def add_favorite_track(self, track_dict: dict) -> bool:
+        """Idempotently add a track to favorites without ever toggling or duplicating."""
+        if not isinstance(track_dict, dict):
+            return False
+        track_id = self._resolve_track_id(track_dict)
+        if not track_id:
+            return False
+        payload = dict(track_dict)
+        payload["track_id"] = track_id
+        raw = json.dumps(payload, ensure_ascii=False)
+        now = time.time()
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            with conn:
+                _exec(
+                    conn,
+                    """
+                    INSERT INTO music_favorites(track_id, payload_json, favorited_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(track_id) DO UPDATE SET payload_json = excluded.payload_json
+                    """,
+                    (track_id, raw, now),
+                )
+                return True
+
+        return self._run_locked(_op)
+
+    def remove_favorite_track(self, track_id: str) -> bool:
+        """Explicitly remove a track from favorites by track_id."""
+        key = str(track_id or "").strip()
+        if not key:
+            return False
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            with conn:
+                cur = conn.execute("DELETE FROM music_favorites WHERE track_id = ?", (key,))
+                try:
+                    return int(cur.rowcount or 0) > 0
+                finally:
+                    cur.close()
+
+        return self._run_locked(_op)
+
     def toggle_favorite_track(self, track_dict: dict) -> bool:
         if not isinstance(track_dict, dict):
             return False
-        track_id = str(track_dict.get("track_id") or track_dict.get("id") or "").strip()
+        track_id = self._resolve_track_id(track_dict)
         if not track_id:
             return False
         payload = dict(track_dict)
@@ -1038,16 +1101,27 @@ class MusicLibraryStore:
 
         return self._run_locked(_op)
 
+    def is_track_in_playlist(self, playlist_id: str, track_id: str) -> bool:
+        pid = str(playlist_id or "").strip()
+        tid = str(track_id or "").strip()
+        if not pid or not tid:
+            return False
+        row = self._run_locked(
+            lambda conn: _query_one(
+                conn,
+                "SELECT 1 FROM user_playlist_tracks WHERE playlist_id = ? AND track_id = ? LIMIT 1",
+                (pid, tid),
+            )
+        )
+        return row is not None
+
     def add_track_to_playlist(self, playlist_id: str, track_dict: dict) -> bool:
         pid = str(playlist_id or "").strip()
         if not pid or not isinstance(track_dict, dict):
             return False
-        track_id = str(track_dict.get("track_id") or track_dict.get("id") or "").strip()
+        track_id = self._resolve_track_id(track_dict)
         if not track_id:
-            seed = f"{track_dict.get('title') or ''}|{track_dict.get('artist') or ''}|{track_dict.get('local_path') or track_dict.get('url') or ''}"
-            if not seed.strip("|"):
-                return False
-            track_id = "tr_" + hashlib.sha1(seed.encode("utf-8", errors="ignore")).hexdigest()[:16]
+            return False
         payload = dict(track_dict)
         payload["track_id"] = track_id
         raw = json.dumps(payload, ensure_ascii=False)
@@ -1064,18 +1138,26 @@ class MusicLibraryStore:
                     (pid, track_id),
                 )
                 if prev is not None:
-                    pos = int(prev["position"])
-                else:
-                    mx = _query_one(
+                    _exec(
                         conn,
-                        "SELECT COALESCE(MAX(position), -1) AS m FROM user_playlist_tracks WHERE playlist_id = ?",
-                        (pid,),
+                        """
+                        UPDATE user_playlist_tracks
+                        SET payload_json = ?
+                        WHERE playlist_id = ? AND track_id = ?
+                        """,
+                        (raw, pid, track_id),
                     )
-                    pos = int(mx["m"] if mx is not None else -1) + 1
+                    return True
+                mx = _query_one(
+                    conn,
+                    "SELECT COALESCE(MAX(position), -1) AS m FROM user_playlist_tracks WHERE playlist_id = ?",
+                    (pid,),
+                )
+                pos = int(mx["m"] if mx is not None else -1) + 1
                 _exec(
                     conn,
                     """
-                    INSERT OR REPLACE INTO user_playlist_tracks(
+                    INSERT INTO user_playlist_tracks(
                         playlist_id, position, track_id, payload_json, added_at
                     ) VALUES (?, ?, ?, ?, ?)
                     """,

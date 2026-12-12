@@ -11,8 +11,8 @@ import unicodedata
 from typing import Any
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -24,9 +24,13 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -50,12 +54,13 @@ from .ebook_reflow_view import EbookReflowView
 from .ebook_shelf_section import EbookShelfSection
 from .ebook_widgets import AsyncCoverPool, normalize_book_card_dict
 from .motion import FadeSlideStack
-from .theme import mono_font
+from .theme import TOKENS, mono_font, studio_theme
 from .widgets import (
     EmptyState,
     PillSegment,
     StatusBadge,
     StudioCard,
+    _bind_theme_changed,
     polish_studio_dialog,
     style_dialog_buttons,
 )
@@ -87,7 +92,7 @@ _QUICK_EXPORT_FORMATS: tuple[tuple[str, str], ...] = (
     ("azw3", "导出 AZW3"),
     ("mobi", "导出 MOBI"),
     ("md", "导出 MD"),
-    ("html", "导出 HTML5"),
+    ("html", "导出 HTML"),
     ("fb2", "导出 FB2"),
 )
 
@@ -351,6 +356,88 @@ class _AlternativeSourceDialog(QDialog):
             self.accept()
 
 
+def _sources_table_selection_hex() -> str:
+    """Return theme-native row selection color so Midnight stays navy and Paper stays warm sand."""
+    theme_name = studio_theme.name
+    base = TOKENS.get(theme_name, {})
+    if theme_name == "midnight":
+        return str(base.get("sel") or studio_theme.token("sel"))
+    if theme_name == "paper":
+        return str(base.get("pressed") or studio_theme.token("hover"))
+    if theme_name == "alabaster":
+        return str(base.get("pressed") or studio_theme.token("sel"))
+    return studio_theme.token("sel")
+
+
+class _SourcesTableDelegate(QStyledItemDelegate):
+    """Paints full-row hover/selection backgrounds and theme-bound foregrounds (including muted disabled-source rows)."""
+
+    def __init__(self, table: QTableWidget) -> None:
+        super().__init__(table)
+        self._table = table
+        self.hovered_row: int = -1
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        painter.save()
+        rect: QRect = option.rect
+        is_selected = bool(option.state & QStyle.State_Selected)
+        is_hovered = (index.row() == self.hovered_row) and not is_selected
+        is_enabled_widget = bool(option.state & QStyle.State_Enabled)
+        is_disabled_source = bool(index.data(Qt.UserRole + 1))
+
+        if is_selected:
+            bg_col = QColor(_sources_table_selection_hex())
+        elif is_hovered:
+            bg_col = QColor(studio_theme.token("hover"))
+        else:
+            bg_col = QColor(studio_theme.token("card"))
+        painter.fillRect(rect, bg_col)
+
+        painter.setPen(QColor(studio_theme.token("divider")))
+        painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
+
+        txt = str(index.data(Qt.DisplayRole) or "")
+        if txt:
+            if not is_enabled_widget:
+                fg_col = QColor(studio_theme.token("disabled"))
+            elif is_disabled_source:
+                fg_col = QColor(studio_theme.token("muted"))
+            else:
+                fg_col = QColor(studio_theme.token("text"))
+            painter.setPen(fg_col)
+            raw_font = index.data(Qt.FontRole)
+            painter.setFont(raw_font if isinstance(raw_font, QFont) else option.font)
+            raw_align = index.data(Qt.TextAlignmentRole)
+            align = Qt.AlignmentFlag(int(raw_align)) if raw_align is not None else (Qt.AlignLeft | Qt.AlignVCenter)
+            text_rect = rect.adjusted(8, 0, -8, -1)
+            elided = painter.fontMetrics().elidedText(txt, Qt.ElideRight, max(8, text_rect.width()))
+            painter.drawText(text_rect, align, elided)
+        painter.restore()
+
+
+class _SourcesViewportHoverFilter(QObject):
+    """Tracks cursor row over ``sources_table.viewport()`` so hover highlight spans all 7 columns uniformly."""
+
+    def __init__(self, table: QTableWidget, delegate: _SourcesTableDelegate) -> None:
+        super().__init__(table)
+        self._table = table
+        self._delegate = delegate
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        et = event.type()
+        if et == QEvent.MouseMove:
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            new_row = self._table.rowAt(pos.y())
+            if new_row != self._delegate.hovered_row:
+                self._delegate.hovered_row = new_row
+                self._table.viewport().update()
+        elif et in (QEvent.Leave, QEvent.HoverLeave):
+            if self._delegate.hovered_row != -1:
+                self._delegate.hovered_row = -1
+                self._table.viewport().update()
+        return super().eventFilter(watched, event)
+
+
 class EbookHubPage(QWidget):
     """电子书工作区主页面：统合聚合书城、离线书架、双模阅读器与书源及批量转码台。"""
 
@@ -404,7 +491,10 @@ class EbookHubPage(QWidget):
 
         self._build_ui()
         self._wire_signals()
+        _bind_theme_changed(self, "_apply_sources_theme")
+        self._apply_sources_theme()
         self.refresh_sources()
+        self._sync_sources_responsive_layout()
 
     # ------------------------------------------------------------------ UI Construction
     def _build_ui(self) -> None:
@@ -492,7 +582,7 @@ class EbookHubPage(QWidget):
         self.source_filter_edit.setPlaceholderText("")
         self.source_filter_edit.setAccessibleName("筛选书源名称或地址")
         self.source_filter_edit.setClearButtonEnabled(True)
-        self.source_filter_edit.setMinimumWidth(180)
+        self.source_filter_edit.setMinimumWidth(130)
         self.source_filter_edit.setMaximumWidth(290)
         self.source_filter_edit.textChanged.connect(self._on_source_filter_changed)
         toolbar_row.addWidget(self.source_filter_edit, 1)
@@ -506,6 +596,7 @@ class EbookHubPage(QWidget):
             ],
             self.sources_header_card,
         )
+        self.source_kind_segment.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.source_kind_segment.changed.connect(self._on_source_kind_changed)
         toolbar_row.addWidget(self.source_kind_segment)
 
@@ -514,6 +605,7 @@ class EbookHubPage(QWidget):
         self.btn_probe_sources = QPushButton("并发测速探活", self.sources_header_card)
         self.btn_probe_sources.setProperty("pill", True)
         self.btn_probe_sources.setCursor(Qt.PointingHandCursor)
+        self.btn_probe_sources.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.btn_probe_sources.setToolTip("并发检测书源延迟")
         self.btn_probe_sources.clicked.connect(lambda: self.probe_sources_health())
         toolbar_row.addWidget(self.btn_probe_sources)
@@ -521,6 +613,7 @@ class EbookHubPage(QWidget):
         self.btn_import_legado = QPushButton("导入阅读3.0书源", self.sources_header_card)
         self.btn_import_legado.setProperty("pill", True)
         self.btn_import_legado.setCursor(Qt.PointingHandCursor)
+        self.btn_import_legado.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.btn_import_legado.setToolTip("导入阅读3.0书源文件")
         self.btn_import_legado.clicked.connect(self._on_import_legado_clicked)
         toolbar_row.addWidget(self.btn_import_legado)
@@ -528,39 +621,79 @@ class EbookHubPage(QWidget):
         self.btn_open_exporter = QPushButton("打开多格式导出弹窗", self.sources_header_card)
         self.btn_open_exporter.setProperty("tier", "primary")
         self.btn_open_exporter.setCursor(Qt.PointingHandCursor)
+        self.btn_open_exporter.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.btn_open_exporter.setToolTip("打开多格式导出窗口")
         self.btn_open_exporter.clicked.connect(lambda: self._open_batch_export_dialog("epub"))
         toolbar_row.addWidget(self.btn_open_exporter)
 
+        self.btn_sources_more = QPushButton("更多", self.sources_header_card)
+        self.btn_sources_more.setObjectName("btnSourcesMore")
+        self.btn_sources_more.setProperty("pill", True)
+        self.btn_sources_more.setFocusPolicy(Qt.StrongFocus)
+        self.btn_sources_more.setCursor(Qt.PointingHandCursor)
+        self.btn_sources_more.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.btn_sources_more.setAccessibleName("更多书源工具")
+        self.btn_sources_more.setToolTip("展开更多工具")
+        self.sources_more_menu = QMenu(self.btn_sources_more)
+        self.sources_more_menu.aboutToShow.connect(self._rebuild_sources_more_menu)
+        self.btn_sources_more.setMenu(self.sources_more_menu)
+        self.btn_sources_more.setVisible(False)
+        toolbar_row.addWidget(self.btn_sources_more)
+
         hl.addLayout(toolbar_row)
         lay.addWidget(self.sources_header_card)
 
-        # Quick 8-format batch transcode strip card
+        # Quick 8-format batch transcode strip card (merged into keyboard-accessible dropdown menu)
         self.transcode_strip_card = StudioCard(sec, padding=(14, 9, 14, 9), spacing=8)
         tl = self.transcode_strip_card.body_layout()
         tr_row = QHBoxLayout()
         tr_row.setContentsMargins(0, 0, 0, 0)
-        tr_row.setSpacing(6)
+        tr_row.setSpacing(8)
 
         tr_lbl = QLabel("批量离线转码", self.transcode_strip_card)
         tr_lbl.setProperty("role", "muted")
         tr_row.addWidget(tr_lbl)
 
+        self.btn_export_format_menu = QPushButton("导出格式", self.transcode_strip_card)
+        self.btn_export_format_menu.setObjectName("btnSourcesExportFormatMenu")
+        self.btn_export_format_menu.setProperty("pill", True)
+        self.btn_export_format_menu.setFocusPolicy(Qt.StrongFocus)
+        self.btn_export_format_menu.setCursor(Qt.PointingHandCursor)
+        self.btn_export_format_menu.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.btn_export_format_menu.setAccessibleName("选择批量导出格式")
+        self.btn_export_format_menu.setToolTip("选择导出目标格式")
+        self.export_format_menu = QMenu(self.btn_export_format_menu)
+        self.quick_export_actions: dict[str, QAction] = {}
         self.quick_export_buttons: dict[str, QPushButton] = {}
         for fmt_key, fmt_label in _QUICK_EXPORT_FORMATS:
-            btn = QPushButton(fmt_label, self.transcode_strip_card)
-            btn.setProperty("pill", True)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setToolTip(f"批量{fmt_label}")
-            btn.clicked.connect(lambda _c=False, f=fmt_key: self._open_batch_export_dialog(f))
-            tr_row.addWidget(btn)
-            self.quick_export_buttons[fmt_key] = btn
+            act = self.export_format_menu.addAction(fmt_label)
+            act.setData(fmt_key)
+            act.triggered.connect(lambda _c=False, f=fmt_key: self._open_batch_export_dialog(f))
+            self.quick_export_actions[fmt_key] = act
 
-        tr_row.addStretch(1)
+            proxy_btn = QPushButton(fmt_label, self.transcode_strip_card)
+            proxy_btn.setProperty("pill", True)
+            proxy_btn.setToolTip(f"批量{fmt_label}")
+            proxy_btn.setVisible(False)
+            proxy_btn.clicked.connect(lambda _c=False, f=fmt_key: self._open_batch_export_dialog(f))
+            self.quick_export_buttons[fmt_key] = proxy_btn
+
+        self.btn_export_format_menu.setMenu(self.export_format_menu)
+        tr_row.addWidget(self.btn_export_format_menu)
+
+        self.transcode_formats_lbl = QLabel(
+            "支持 TXT / PDF / EPUB / AZW3 / MOBI / MD / HTML / FB2",
+            self.transcode_strip_card,
+        )
+        self.transcode_formats_lbl.setProperty("role", "muted")
+        self.transcode_formats_lbl.setTextFormat(Qt.PlainText)
+        self.transcode_formats_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        tr_row.addWidget(self.transcode_formats_lbl, 1)
 
         self.btn_pick_local_transcode = QPushButton("选择本地书籍转码", self.transcode_strip_card)
         self.btn_pick_local_transcode.setProperty("pill", True)
         self.btn_pick_local_transcode.setCursor(Qt.PointingHandCursor)
+        self.btn_pick_local_transcode.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.btn_pick_local_transcode.setToolTip("导入文件并转换格式")
         self.btn_pick_local_transcode.clicked.connect(self._on_pick_local_files_for_transcode)
         tr_row.addWidget(self.btn_pick_local_transcode)
@@ -583,23 +716,30 @@ class EbookHubPage(QWidget):
         self.sources_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.sources_table.setShowGrid(False)
         self.sources_table.setFocusPolicy(Qt.StrongFocus)
-        self.sources_table.setStyleSheet(
-            "QTableWidget#ebookSourcesTable {"
-            " background: #111115; border: 1px solid #24242b; border-radius: 10px;"
-            " gridline-color: #24242b; selection-background-color: #24242b; selection-color: #f4f4f6;"
-            "}"
-            "QTableWidget#ebookSourcesTable::item { padding: 6px 8px; border-bottom: 1px solid #1c1c22; }"
-        )
+        self.sources_table.setMouseTracking(True)
+        self.sources_table.viewport().setMouseTracking(True)
+        self._sources_delegate = _SourcesTableDelegate(self.sources_table)
+        self.sources_table.setItemDelegate(self._sources_delegate)
+        self._sources_hover_filter = _SourcesViewportHoverFilter(self.sources_table, self._sources_delegate)
+        self.sources_table.viewport().installEventFilter(self._sources_hover_filter)
 
         hdr = self.sources_table.horizontalHeader()
+        hdr.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        for center_col in (0, 3, 5, 6):
+            h_it = self.sources_table.horizontalHeaderItem(center_col)
+            if h_it is not None:
+                h_it.setTextAlignment(Qt.AlignCenter)
+        hdr.setMinimumSectionSize(54)
         hdr.setSectionResizeMode(0, QHeaderView.Fixed)
         self.sources_table.setColumnWidth(0, 58)
         hdr.setSectionResizeMode(1, QHeaderView.Stretch)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.Stretch)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.Fixed)
+        self.sources_table.setColumnWidth(5, 136)
+        hdr.setSectionResizeMode(6, QHeaderView.Fixed)
+        self.sources_table.setColumnWidth(6, 136)
 
         self.sources_empty_state = EmptyState(
             "暂无匹配书源",
@@ -616,6 +756,7 @@ class EbookHubPage(QWidget):
         self.sources_table_stack.addWidget(self.sources_empty_state)
         lay.addWidget(self.sources_table_stack, 1)
 
+        self._rebuild_sources_more_menu()
         return sec
 
     # ------------------------------------------------------------------ Signal Wiring
@@ -642,6 +783,10 @@ class EbookHubPage(QWidget):
 
         # Reflow reader view (方案 03)
         self.reflow_view.back_requested.connect(lambda: self.switch_section("ebook_shelf"))
+        if hasattr(self.reflow_view, "go_shelf_requested"):
+            self.reflow_view.go_shelf_requested.connect(lambda: self.switch_section("ebook_shelf"))
+        if hasattr(self.reflow_view, "go_discover_requested"):
+            self.reflow_view.go_discover_requested.connect(lambda: self.switch_section("ebook_discover"))
         self.reflow_view.export_requested.connect(self._on_reflow_export_requested)
         self.reflow_view.cache_full_requested.connect(self._on_reflow_cache_full_requested)
         self.reflow_view.switch_source_requested.connect(self._on_reflow_switch_source_requested)
@@ -787,8 +932,13 @@ class EbookHubPage(QWidget):
     # ------------------------------------------------------------------ Public API for StudioWindow
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._sync_sources_responsive_layout()
         if self._current_section == "ebook_discover" and hasattr(self.discover_sec, "ensure_initial_load"):
             self.discover_sec.ensure_initial_load()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_sources_responsive_layout()
 
     def switch_section(self, key: str) -> None:
         norm = _SECTION_ALIASES.get(str(key or "").strip().lower(), "ebook_discover")
@@ -807,6 +957,7 @@ class EbookHubPage(QWidget):
             self._refresh_shelf()
         elif norm == "ebook_sources":
             self.refresh_sources()
+            self._sync_sources_responsive_layout()
 
         self.section_changed.emit(norm)
 
@@ -1996,11 +2147,18 @@ class EbookHubPage(QWidget):
         total_cnt = len(all_rows)
         enabled_cnt = sum(1 for r in all_rows if r.get("enabled", True))
         online_cnt = sum(1 for r in all_rows if r.get("enabled", True) and r.get("status") == "online")
+        untested_cnt = sum(1 for r in all_rows if r.get("enabled", True) and r.get("status") == "untested")
 
         badge_txt = f"共 {total_cnt} 源 · 启用 {enabled_cnt}"
         if online_cnt > 0:
             badge_txt += f" · 在线 {online_cnt}"
-        self.sources_summary_badge.set_badge(badge_txt, "ok" if online_cnt > 0 else "accent")
+            badge_role = "ok"
+        elif enabled_cnt > 0 and untested_cnt == enabled_cnt:
+            badge_txt += " · 未测速"
+            badge_role = "muted"
+        else:
+            badge_role = "accent"
+        self.sources_summary_badge.set_badge(badge_txt, badge_role)
 
         kw = self.source_filter_edit.text().strip().lower()
         kind_f = self._source_kind_filter
@@ -2035,6 +2193,10 @@ class EbookHubPage(QWidget):
         self.sources_table_stack.setCurrentWidget(self.sources_table)
         self.sources_table.setRowCount(len(filtered))
 
+        hdr_fm = self.sources_table.horizontalHeader().fontMetrics()
+        max_col5_w = max(106, hdr_fm.horizontalAdvance("延迟与状态") + 28)
+        max_col6_w = max(68, hdr_fm.horizontalAdvance("操作") + 28)
+
         for r_idx, row in enumerate(filtered):
             sid = str(row.get("source_id") or "")
             name = str(row.get("name") or row.get("source_name") or sid)
@@ -2044,13 +2206,20 @@ class EbookHubPage(QWidget):
             cat_count = int(row.get("category_count") or 0)
             formats = [str(f) for f in (row.get("formats") or ()) if f]
             latency = row.get("latency_ms")
-            status = str(row.get("status") or ("ready" if enabled else "disabled")).lower()
+            status = str(row.get("status") or ("untested" if enabled else "disabled")).lower()
+            checked_at = row.get("checked_at")
             is_custom_legado = (not bool(row.get("builtin", True))) and str(row.get("kind") or "") == "legado"
 
             self.sources_table.setRowHeight(r_idx, 42)
 
-            # Col 0: Enable checkbox
+            # Col 0: Enable checkbox + backing item so selection spans full row
+            chk_bg_item = QTableWidgetItem("")
+            chk_bg_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            self.sources_table.setItem(r_idx, 0, chk_bg_item)
+
             chk_wrap = QWidget(self.sources_table)
+            chk_wrap.setProperty("ebookSourceCellWrap", True)
+            chk_wrap.setAttribute(Qt.WA_TranslucentBackground, True)
             chk_lay = QHBoxLayout(chk_wrap)
             chk_lay.setContentsMargins(0, 0, 0, 0)
             chk_lay.setAlignment(Qt.AlignCenter)
@@ -2067,66 +2236,271 @@ class EbookHubPage(QWidget):
             disp_name = f"{name}  ({host})" if host else name
             name_item = QTableWidgetItem(disp_name)
             name_item.setData(Qt.UserRole, sid)
+            name_item.setData(Qt.UserRole + 1, not enabled)
             self.sources_table.setItem(r_idx, 1, name_item)
 
             # Col 2: Group
             grp_item = QTableWidgetItem(group)
+            grp_item.setData(Qt.UserRole + 1, not enabled)
             self.sources_table.setItem(r_idx, 2, grp_item)
 
             # Col 3: Category count
             cat_item = QTableWidgetItem(f"{cat_count} 类")
             cat_item.setFont(mono_font(9.0))
             cat_item.setTextAlignment(Qt.AlignCenter)
+            cat_item.setData(Qt.UserRole + 1, not enabled)
             self.sources_table.setItem(r_idx, 3, cat_item)
 
             # Col 4: Formats
             fmt_item = QTableWidgetItem(" / ".join(formats) if formats else "在线全本")
+            fmt_item.setData(Qt.UserRole + 1, not enabled)
             self.sources_table.setItem(r_idx, 4, fmt_item)
 
             # Col 5: Latency & status badge
             badge_wrap = QWidget(self.sources_table)
+            badge_wrap.setProperty("ebookSourceCellWrap", True)
+            badge_wrap.setAttribute(Qt.WA_TranslucentBackground, True)
             bw_lay = QHBoxLayout(badge_wrap)
             bw_lay.setContentsMargins(6, 4, 6, 4)
             bw_lay.setAlignment(Qt.AlignCenter)
-            b_txt, b_role = self._format_source_status_badge(status, latency, enabled)
-            bw_lay.addWidget(StatusBadge(b_txt, b_role, badge_wrap))
+            b_txt, b_role = self._format_source_status_badge(status, latency, enabled, checked_at)
+            badge = StatusBadge(b_txt, b_role, badge_wrap)
+            tip_txt = self._build_source_status_tooltip(row)
+            badge_wrap.setToolTip(tip_txt)
+            badge.setToolTip(tip_txt)
+            bw_lay.addWidget(badge)
+            badge_req_w = max(92, badge.sizeHint().width() + 18)
+            badge_wrap.setMinimumSize(badge_req_w, 34)
+            max_col5_w = max(max_col5_w, badge_req_w)
+
+            badge_bg_item = QTableWidgetItem("")
+            badge_bg_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            badge_bg_item.setSizeHint(QSize(badge_req_w, 42))
+            self.sources_table.setItem(r_idx, 5, badge_bg_item)
             self.sources_table.setCellWidget(r_idx, 5, badge_wrap)
 
             # Col 6: Single-source probe + optional custom remove button
             act_wrap = QWidget(self.sources_table)
+            act_wrap.setProperty("ebookSourceCellWrap", True)
+            act_wrap.setAttribute(Qt.WA_TranslucentBackground, True)
             act_lay = QHBoxLayout(act_wrap)
-            act_lay.setContentsMargins(4, 2, 6, 2)
-            act_lay.setSpacing(4)
+            act_lay.setContentsMargins(8, 4, 10, 4)
+            act_lay.setSpacing(6)
+            act_lay.setAlignment(Qt.AlignCenter)
 
             btn_one_probe = QPushButton("测速", act_wrap)
-            btn_one_probe.setProperty("tier", "ghost")
+            btn_one_probe.setObjectName(f"btnProbeSource_{sid}")
+            btn_one_probe.setProperty("ebookSourceAction", True)
+            btn_one_probe.setFocusPolicy(Qt.StrongFocus)
             btn_one_probe.setCursor(Qt.PointingHandCursor)
+            btn_one_probe.setAccessibleName(f"测速 {name}")
             btn_one_probe.setToolTip("测试该书源延迟")
+            probe_w = max(56, btn_one_probe.fontMetrics().horizontalAdvance("测速") + 24)
+            btn_one_probe.setMinimumSize(probe_w, 28)
+            btn_one_probe.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             btn_one_probe.clicked.connect(lambda _c=False, s_id=sid: self.probe_sources_health([s_id]))
             act_lay.addWidget(btn_one_probe)
+            act_req_w = 8 + probe_w + 10
 
             if is_custom_legado:
                 btn_rm = QPushButton("移除", act_wrap)
-                btn_rm.setProperty("tier", "ghost")
+                btn_rm.setObjectName(f"btnRemoveSource_{sid}")
+                btn_rm.setProperty("ebookSourceAction", True)
+                btn_rm.setFocusPolicy(Qt.StrongFocus)
                 btn_rm.setCursor(Qt.PointingHandCursor)
+                btn_rm.setAccessibleName(f"移除 {name}")
                 btn_rm.setToolTip("移除自定义书源")
+                rm_w = max(56, btn_rm.fontMetrics().horizontalAdvance("移除") + 24)
+                btn_rm.setMinimumSize(rm_w, 28)
+                btn_rm.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
                 btn_rm.clicked.connect(lambda _c=False, s_id=sid, s_n=name: self._remove_custom_source(s_id, s_n))
                 act_lay.addWidget(btn_rm)
+                act_req_w = 8 + probe_w + 6 + rm_w + 10
 
+            act_wrap.setMinimumSize(act_req_w, 34)
+            max_col6_w = max(max_col6_w, act_req_w + 6)
+
+            act_bg_item = QTableWidgetItem("")
+            act_bg_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            act_bg_item.setSizeHint(QSize(act_req_w + 6, 42))
+            self.sources_table.setItem(r_idx, 6, act_bg_item)
             self.sources_table.setCellWidget(r_idx, 6, act_wrap)
 
+        self.sources_table.setColumnWidth(5, max_col5_w)
+        self.sources_table.setColumnWidth(6, max_col6_w)
+        self._sync_sources_item_colors()
+
     @staticmethod
-    def _format_source_status_badge(status: str, latency_ms: Any, enabled: bool) -> tuple[str, str]:
+    def _format_probe_hm(ts: Any) -> str:
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+            try:
+                return time.strftime("%H:%M", time.localtime(float(ts)))
+            except (OSError, OverflowError, ValueError):
+                return ""
+        return ""
+
+    @classmethod
+    def _format_source_status_badge(
+        cls,
+        status: str,
+        latency_ms: Any,
+        enabled: bool,
+        checked_at: Any = None,
+    ) -> tuple[str, str]:
         if not enabled or status == "disabled":
             return "已停用", "muted"
-        lat_str = f" · {int(latency_ms)}ms" if isinstance(latency_ms, (int, float)) else ""
+        if status == "untested":
+            return "未测速", "muted"
+        hm = cls._format_probe_hm(checked_at)
+        hm_str = f" · {hm}" if hm else ""
+        has_lat = isinstance(latency_ms, (int, float)) and not isinstance(latency_ms, bool)
+        lat_str = f" · {int(latency_ms)}ms" if has_lat else ""
         if status == "online":
-            return f"在线{lat_str}", "ok"
+            return f"在线{lat_str}{hm_str}", "ok"
         if status == "degraded":
-            return f"响应为空{lat_str}", "warn"
+            return f"响应为空{lat_str}{hm_str}", "warn"
         if status == "offline":
-            return "不可达", "err"
-        return f"就绪{lat_str}", "accent"
+            return f"不可达{hm_str}", "err"
+        if status == "expired":
+            return f"已过期{hm_str}", "warn"
+        return "未测速", "muted"
+
+    @classmethod
+    def _build_source_status_tooltip(cls, row: dict[str, Any]) -> str:
+        enabled = bool(row.get("enabled", True))
+        status = str(row.get("status") or ("untested" if enabled else "disabled")).lower()
+        if not enabled or status == "disabled":
+            return "书源已停用"
+        checked_hm = cls._format_probe_hm(row.get("checked_at"))
+        last_ok_hm = cls._format_probe_hm(row.get("last_success_at"))
+        if status == "online":
+            return f"本机实测 {checked_hm}".strip()
+        if status == "offline":
+            if last_ok_hm:
+                return f"当前不可达 · 最近成功 {last_ok_hm}"
+            return f"探测失败 {checked_hm}".strip()
+        if status == "expired":
+            if last_ok_hm:
+                return f"测速已过期 · 最近成功 {last_ok_hm}"
+            return f"测速结果已过期 {checked_hm}".strip()
+        if status == "degraded":
+            return f"响应为空 {checked_hm}".strip()
+        return "尚未执行本机测速"
+
+    def _apply_sources_theme(self) -> None:
+        tok = studio_theme.token
+        sel_hex = _sources_table_selection_hex()
+        self.sources_table.setStyleSheet(
+            f"""
+            QTableWidget#ebookSourcesTable {{
+                background: {tok('card')};
+                alternate-background-color: {tok('surface')};
+                color: {tok('text')};
+                border: 1px solid {tok('border')};
+                border-radius: 10px;
+                gridline-color: transparent;
+                selection-background-color: {sel_hex};
+                selection-color: {tok('text')};
+                outline: none;
+            }}
+            QTableWidget#ebookSourcesTable:focus {{
+                border: 1px solid {tok('accent')};
+            }}
+            QTableWidget#ebookSourcesTable::item {{
+                padding: 6px 8px;
+                border-bottom: 1px solid {tok('divider')};
+            }}
+            QTableWidget#ebookSourcesTable::item:hover {{
+                background: {tok('hover')};
+                color: {tok('text')};
+            }}
+            QTableWidget#ebookSourcesTable::item:selected,
+            QTableWidget#ebookSourcesTable::item:selected:active,
+            QTableWidget#ebookSourcesTable::item:selected:focus {{
+                background: {sel_hex};
+                color: {tok('text')};
+            }}
+            QTableWidget#ebookSourcesTable::item:disabled {{
+                color: {tok('disabled')};
+            }}
+            QTableWidget#ebookSourcesTable QHeaderView::section {{
+                background: {tok('surface')};
+                color: {tok('muted')};
+                border: none;
+                border-bottom: 1px solid {tok('border')};
+                padding: 7px 10px;
+                font-weight: 600;
+            }}
+            QTableWidget#ebookSourcesTable QWidget[ebookSourceCellWrap="true"] {{
+                background: transparent;
+            }}
+            QTableWidget#ebookSourcesTable QPushButton[ebookSourceAction="true"] {{
+                background: {tok('card2')};
+                color: {tok('text')};
+                border: 1px solid {tok('border')};
+                border-radius: 6px;
+                padding: 3px 10px;
+                font-weight: 500;
+            }}
+            QTableWidget#ebookSourcesTable QPushButton[ebookSourceAction="true"]:hover {{
+                background: {tok('hover')};
+                color: {tok('text')};
+                border-color: {tok('border_strong')};
+            }}
+            QTableWidget#ebookSourcesTable QPushButton[ebookSourceAction="true"]:focus {{
+                border: 1px solid {tok('accent')};
+                color: {tok('text')};
+            }}
+            QTableWidget#ebookSourcesTable QPushButton[ebookSourceAction="true"]:pressed {{
+                background: {tok('pressed')};
+                color: {tok('text')};
+            }}
+            QTableWidget#ebookSourcesTable QPushButton[ebookSourceAction="true"]:disabled {{
+                background: {tok('surface')};
+                color: {tok('disabled')};
+                border-color: {tok('border')};
+            }}
+            """
+        )
+        self._sync_sources_item_colors()
+        self.sources_table.viewport().update()
+
+    def _sync_sources_item_colors(self) -> None:
+        text_col = QColor(studio_theme.token("text"))
+        muted_col = QColor(studio_theme.token("muted"))
+        for r in range(self.sources_table.rowCount()):
+            for c in (1, 2, 3, 4):
+                it = self.sources_table.item(r, c)
+                if it is None:
+                    continue
+                is_disabled_row = bool(it.data(Qt.UserRole + 1))
+                it.setForeground(muted_col if is_disabled_row else text_col)
+
+    def _rebuild_sources_more_menu(self) -> None:
+        self.sources_more_menu.clear()
+        act_import = self.sources_more_menu.addAction("导入阅读3.0书源")
+        act_import.triggered.connect(self._on_import_legado_clicked)
+        act_exporter = self.sources_more_menu.addAction("打开多格式导出弹窗")
+        act_exporter.triggered.connect(lambda: self._open_batch_export_dialog("epub"))
+        act_local_tr = self.sources_more_menu.addAction("选择本地书籍转码")
+        act_local_tr.triggered.connect(self._on_pick_local_files_for_transcode)
+
+        self.sources_more_menu.addSeparator()
+        fmt_sub = self.sources_more_menu.addMenu("批量导出格式")
+        for fmt_key, fmt_label in _QUICK_EXPORT_FORMATS:
+            sub_act = fmt_sub.addAction(fmt_label)
+            sub_act.setData(fmt_key)
+            sub_act.triggered.connect(lambda _c=False, f=fmt_key: self._open_batch_export_dialog(f))
+
+    def _sync_sources_responsive_layout(self) -> None:
+        sec_w = self.sources_sec.width() if self.sources_sec.width() > 100 else (
+            self.width() if self.width() > 100 else 1090
+        )
+        narrow = sec_w < 880
+        self.btn_import_legado.setVisible(not narrow)
+        self.btn_open_exporter.setVisible(not narrow)
+        self.btn_sources_more.setVisible(narrow)
+        self._rebuild_sources_more_menu()
 
     def _on_source_enabled_toggled(self, source_id: str, enabled: bool) -> None:
         if not source_id or self._shutting_down:

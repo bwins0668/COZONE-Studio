@@ -49,12 +49,19 @@ try {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     throw
 }
+if (-not (Test-Path -LiteralPath $DesktopDir -PathType Container)) { New-Item -ItemType Directory -Force -Path $DesktopDir | Out-Null }
+$DesktopDir = [IO.Path]::GetFullPath($DesktopDir)
+$link = Join-Path $DesktopDir 'COZONE 最新版.lnk'
+$linkBak = "$link.bak"
+$hadLink = Test-Path -LiteralPath $link -PathType Leaf
+if ($hadLink) { Copy-Item -LiteralPath $link -Destination $linkBak -Force }
+
 $had = Test-Path -LiteralPath $dest
 if ($had) { Move-Item -LiteralPath $dest -Destination $old }
 try {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
     Move-Item -LiteralPath (Join-Path $stage 'COZONE') -Destination $dest
     $info = Test-Copy $dest
-    $link = Join-Path $DesktopDir 'COZONE 最新版.lnk'
     $shell = New-Object -ComObject WScript.Shell
     $s = $shell.CreateShortcut($link)
     $s.TargetPath = $exe; $s.WorkingDirectory = $dest; $s.Arguments = ''; $s.IconLocation = "$exe,0"; $s.Description = 'COZONE 最新版'
@@ -64,10 +71,16 @@ try {
 } catch {
     if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
     if ($had) { Move-Item -LiteralPath $old -Destination $dest }
+    if ($hadLink -and (Test-Path -LiteralPath $linkBak -PathType Leaf)) {
+        Move-Item -LiteralPath $linkBak -Destination $link -Force
+    } elseif (-not $hadLink -and (Test-Path -LiteralPath $link -PathType Leaf)) {
+        Remove-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+    }
     throw
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($had) { Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue }
+if (Test-Path -LiteralPath $linkBak -PathType Leaf) { Remove-Item -LiteralPath $linkBak -Force -ErrorAction SilentlyContinue }
 Write-Host "installed $($info.version): $dest"
 Write-Host "shortcut: $link -> $($read.TargetPath)"

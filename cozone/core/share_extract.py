@@ -113,10 +113,16 @@ def _span_overlaps(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
 
 
 def _line_window_around(lines: list[str], line_idx: int, link_line_indices: set[int]) -> str:
-    """Return [prev_if_no_other_link, current, next_if_no_other_link, next2_if_code] prose window."""
+    """Return [prev_if_no_other_link_and_not_prev_link_code, current, next_if_no_other_link, next2_if_code] prose window."""
     parts = [lines[line_idx]]
     if line_idx > 0 and (line_idx - 1) not in link_line_indices:
-        parts.insert(0, lines[line_idx - 1])
+        prev_ln = lines[line_idx - 1]
+        prev_owned_by_earlier_link = (
+            (line_idx - 2) in link_line_indices
+            and bool(text_pwd(prev_ln) or text_unpack_pwd(prev_ln))
+        )
+        if not prev_owned_by_earlier_link:
+            parts.insert(0, prev_ln)
     if line_idx + 1 < len(lines) and (line_idx + 1) not in link_line_indices:
         parts.append(lines[line_idx + 1])
         if (

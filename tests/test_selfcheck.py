@@ -26,9 +26,9 @@ from cozone import __version__
 ROOT = Path(__file__).resolve().parents[1]
 
 EXPECTED_KEYS = {"version", "variant", "webengine", "multimedia", "qt", "ffmpeg", "gallery_dl", "yt_dlp", "python",
-                 "built_in_bt_download", "resource_search", "yt_dlp_ejs", "js_runtime", "static_media_discovery",
-                 "browser_media_capture", "media_types", "media_discovery", "music_aggregation",
-                 "ebook_aggregation", "lossless_selection", "collection_capabilities"}
+                 "built_in_bt_download", "bt_capabilities", "resource_search", "yt_dlp_ejs", "js_runtime",
+                 "static_media_discovery", "browser_media_capture", "media_types", "media_discovery",
+                 "music_aggregation", "ebook_aggregation", "lossless_selection", "collection_capabilities"}
 JS_OK = {"runtime": "deno", "version": "2.9.8", "exe": True, "scripts": True, "ok": True}
 
 
@@ -60,6 +60,33 @@ def healthy(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(main_mod, "_js_runtime", lambda: dict(JS_OK))
     monkeypatch.setattr(main_mod, "_media_capabilities", _healthy_media)
     monkeypatch.setattr(main_mod, "_collection_capabilities", _healthy_collections)
+    monkeypatch.setattr(
+        main_mod,
+        "_probe_bt_capabilities",
+        lambda *, variant="": (
+            {
+                "component_present": True,
+                "component_loadable": True,
+                "settings_enabled": True,
+                "transfer_verified": False,
+                "built_in_bt_download": True,
+                "state": "ready",
+                "version": "2.0.15.0",
+                "error": "",
+            }
+            if variant != "lite"
+            else {
+                "component_present": False,
+                "component_loadable": False,
+                "settings_enabled": True,
+                "transfer_verified": False,
+                "built_in_bt_download": False,
+                "state": "missing",
+                "version": "",
+                "error": "",
+            }
+        ),
+    )
 
 
 def _frozen(monkeypatch: pytest.MonkeyPatch, meipass: Path | None, marker: str | None) -> None:
@@ -100,7 +127,8 @@ def test_full_build_with_webengine_is_ok(monkeypatch, og_tmp, healthy):
     assert info["version"] == __version__
     assert info["qt"] == "6.12.0" and info["gallery_dl"] == "1.32.18" and info["yt_dlp"] == "2026.10.26"
     assert info["python"] == f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}"
-    assert info["built_in_bt_download"] is False and info["resource_search"] is True
+    assert info["built_in_bt_download"] is True and info["resource_search"] is True
+    assert info["bt_capabilities"]["transfer_verified"] is False
     assert info["yt_dlp_ejs"] == "0.8.0" and info["js_runtime"] == JS_OK
     assert info["static_media_discovery"] and info["browser_media_capture"]
     assert info["media_types"] == list(main_mod.MEDIA_TYPES)
@@ -478,7 +506,8 @@ def test_cli_selfcheck_source_layout(child_env):
     if native:                                                  # (the v0.14 test venv)
         import importlib.metadata as md
 
-        assert info["built_in_bt_download"] is False and info["resource_search"] is True
+        assert info["built_in_bt_download"] is native_deps.has_module("libtorrent") and info["resource_search"] is True
+        assert info["bt_capabilities"]["transfer_verified"] is False
         assert info["yt_dlp_ejs"] == md.version("yt-dlp-ejs")
         assert info["js_runtime"] == {"runtime": "deno", "version": md.version("deno"), "exe": True, "scripts": True,
                                       "ok": True}

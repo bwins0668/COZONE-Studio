@@ -103,9 +103,11 @@ def collection_task(fixture, path, root):
 
 
 def assert_request_budgets(calls, idle):
+    # On Windows, time.monotonic() shares a 15.6ms GetTickCount64 tick across the
+    # caller and fixture_run; IEEE-754 binary64 (t + budget) - t can round up by 1 ULP (~3.6e-12s).
     assert [(row["operation"], row["io_timeout"]) for row in calls] == [("probe", idle), ("download", idle)]
-    assert 24 <= calls[0]["remaining"] <= 25
-    assert 3599 <= calls[1]["remaining"] <= 3600
+    assert 24 <= calls[0]["remaining"] <= 25 + 1e-9
+    assert 3599 <= calls[1]["remaining"] <= 3600 + 1e-9
 
 
 def assert_processes_reaped(fixture):

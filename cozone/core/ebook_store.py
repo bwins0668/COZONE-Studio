@@ -394,6 +394,9 @@ def _row_to_book_dict(row: sqlite3.Row) -> dict[str, Any]:
     d["progress_pct"] = float(d.get("progress_pct") or 0.0)
     d["chapter_index"] = int(d.get("chapter_index") or 0)
     d["page_index"] = int(d.get("page_index") or 0)
+    d["char_offset"] = int(d.get("char_offset") or 0)
+    d["scroll_ratio"] = float(d.get("scroll_ratio") or 0.0)
+    d["layout_mode"] = str(d.get("layout_mode") or "dual")
     d["reading_seconds"] = int(d.get("reading_seconds") or 0)
     d["progress_updated_at"] = float(d.get("progress_updated_at") or 0.0)
     d["cached_chapter_count"] = cached_cnt
@@ -1364,7 +1367,7 @@ class EbookStore:
             lambda conn: _query_all(
                 conn,
                 "SELECT * FROM bookmarks WHERE book_id = ? "
-                "ORDER BY chapter_index ASC, page_index ASC, char_offset ASC, created_at ASC",
+                "ORDER BY chapter_index ASC, char_offset ASC, page_index ASC, created_at ASC",
                 (bid,),
             )
         )

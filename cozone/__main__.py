@@ -33,6 +33,7 @@ import sys
 # Written into the bundle by COZONE.spec (datas entry, lands in _internal/): "full" or "lite".
 VARIANT_MARKER = "cozone_variant.txt"
 SELFCHECK_OK, SELFCHECK_NO_WEBENGINE, SELFCHECK_NO_FFMPEG, SELFCHECK_NO_EXTRACTORS = 0, 3, 4, 5
+SELFCHECK_NO_BT = 6
 SELFCHECK_NO_JS = 7
 SELFCHECK_NO_MEDIA_DISCOVERY = 8
 SELFCHECK_NO_COLLECTIONS = 9
@@ -476,6 +477,7 @@ def selfcheck() -> tuple[dict, int]:
     ffmpeg = _ffmpeg_path()
     media = _media_capabilities(variant=variant, webengine=we_err is None)
     collections = _collection_capabilities()
+    bt_cap = _probe_bt_capabilities(variant=variant)
     info = {
         "version": __version__,
         "variant": variant,
@@ -486,7 +488,8 @@ def selfcheck() -> tuple[dict, int]:
         "gallery_dl": _pkg_version("gallery_dl"),
         "yt_dlp": _pkg_version("yt_dlp"),
         "python": _platform.python_version(),
-        "built_in_bt_download": False,
+        "built_in_bt_download": bool(bt_cap.get("built_in_bt_download", False)),
+        "bt_capabilities": bt_cap,
         "resource_search": True,
         "yt_dlp_ejs": _dist_version("yt-dlp-ejs"),
         "js_runtime": _js_runtime(),
@@ -503,6 +506,13 @@ def selfcheck() -> tuple[dict, int]:
     elif info["gallery_dl"] is None or info["yt_dlp"] is None:
         info["error"] = "gallery_dl / yt_dlp import failed"
         code = SELFCHECK_NO_EXTRACTORS
+    elif variant == "full" and (
+        not bt_cap.get("component_present")
+        or (bt_cap.get("settings_enabled") and bt_cap.get("component_loadable") is False)
+    ):
+        err_detail = str(bt_cap.get("error") or ("libtorrent component missing in full build"))
+        info["error"] = f"BT component unavailable: {err_detail}"
+        code = SELFCHECK_NO_BT
     elif info["yt_dlp_ejs"] is None or not info["js_runtime"]["ok"]:
         js = info["js_runtime"]
         what = [n for n, ok in (("yt-dlp-ejs", info["yt_dlp_ejs"]), ("deno", js["exe"] and js["version"]),
@@ -565,13 +575,125 @@ def _probe_js() -> dict:
     return out
 
 
+def _probe_bt_capabilities(*, variant: str = "") -> dict[str, object]:
+    from .core import bt_policy
+
+    _ = variant
+    return bt_policy.bt_capability_status()
+
+
+def _probe_bt_native_main() -> int:
+    """Probe native BT component presence/loadability separately from live peer transfer.
+
+    When Settings.bt_enabled is False, returns exit 2 with BT_REMOVED_MESSAGE before any native import.
+    When enabled: returns 0 if libtorrent loads cleanly (and lies inside _MEIPASS when frozen), else 6.
+    """
+    import json
+    import os
+
+    from .core import bt_policy
+
+    if not bt_policy.bt_enabled():
+        present = bt_policy.bt_component_present()
+        payload = {
+            "probe": "bt",
+            "ok": False,
+            "supported": False,
+            "built_in_bt_download": False,
+            "component_present": present,
+            "component_loadable": None,
+            "settings_enabled": False,
+            "transfer_verified": False,
+            "state": "disabled",
+            "note": bt_policy.BT_REMOVED_MESSAGE,
+        }
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+        return 2
+
+    os.environ["OG_BT_LOOPBACK"] = "1"
+    cap = bt_policy.bt_capability_status()
+    if not cap.get("component_present"):
+        payload = {
+            "probe": "bt",
+            "ok": False,
+            "supported": False,
+            "built_in_bt_download": False,
+            "component_present": False,
+            "component_loadable": False,
+            "settings_enabled": True,
+            "transfer_verified": False,
+            "state": "missing",
+            "note": bt_policy.BT_MISSING_COMPONENT_MESSAGE,
+        }
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+        return SELFCHECK_NO_BT
+
+    if not cap.get("component_loadable"):
+        payload = {
+            "probe": "bt",
+            "ok": False,
+            "supported": False,
+            "built_in_bt_download": False,
+            "component_present": True,
+            "component_loadable": False,
+            "settings_enabled": True,
+            "transfer_verified": False,
+            "state": "load_failed",
+            "note": str(cap.get("error") or "libtorrent import failed"),
+        }
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+        return SELFCHECK_NO_BT
+
+    import libtorrent as lt  # type: ignore[import-not-found]
+
+    lt_file = getattr(lt, "__file__", None)
+    in_bundle = _in_bundle(lt_file)
+    if in_bundle is False:
+        payload = {
+            "probe": "bt",
+            "ok": False,
+            "supported": False,
+            "built_in_bt_download": False,
+            "component_present": True,
+            "component_loadable": False,
+            "settings_enabled": True,
+            "transfer_verified": False,
+            "state": "load_failed",
+            "in_bundle": False,
+            "note": f"libtorrent is not the bundled one: {lt_file}",
+        }
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+        return SELFCHECK_NO_BT
+
+    payload = {
+        "probe": "bt",
+        "ok": True,
+        "supported": True,
+        "built_in_bt_download": True,
+        "component_present": True,
+        "component_loadable": True,
+        "settings_enabled": True,
+        "transfer_verified": False,
+        "state": "ready",
+        "version": str(cap.get("version") or ""),
+        "in_bundle": in_bundle,
+        "note": "native component loadable; live peer transfer not exercised",
+    }
+    sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
 def native_probe_main(argv: list[str]) -> int:
-    """``--native-probe [js]``: the remaining native solver diagnostic; retired BT is refused before imports."""
+    """``--native-probe [js|bt]``: default runs JS solver diagnostic; explicit ``bt`` probes native BT capability."""
     import json
 
     if argv == ['reveal']:
         # Binding-only acceptance/diagnostics: no COM initialization, path parsing or Explorer action.
-        # Keep this binding-only mode separate from JS and retired BT probes.
         from .core.result_reveal_worker import native_api_check
 
         result = native_api_check()
@@ -581,7 +703,18 @@ def native_probe_main(argv: list[str]) -> int:
 
     parts = list(dict.fromkeys(argv)) or list(NATIVE_PARTS)
     if "bt" in parts:
-        return _retired_bt_main()
+        if any(p not in ("bt", "js") for p in parts):
+            bad_bt = next(p for p in parts if p not in ("bt", "js"))
+            sys.stdout.write(json.dumps({"ok": False, "note": f"unknown part {bad_bt!r} (js, bt)"}) + "\n")
+            sys.stdout.flush()
+            return 2
+        if parts != ["bt"]:
+            # Combined request when disabled still refuses before running JS; when enabled refuses mixed single-line mode
+            from .core import bt_policy
+
+            if not bt_policy.bt_enabled():
+                return _probe_bt_native_main()
+        return _probe_bt_native_main()
     bad = [p for p in parts if p not in NATIVE_PARTS]
     if bad:
         sys.stdout.write(json.dumps({"ok": False, "note": f"unknown part {bad[0]!r} (js)"}) + "\n")
@@ -592,18 +725,6 @@ def native_probe_main(argv: list[str]) -> int:
     sys.stdout.write(json.dumps(out, ensure_ascii=True) + "\n")
     sys.stdout.flush()
     return code
-
-
-def _retired_bt_main() -> int:
-    """A terminal unsupported response; no engine import, request read, session or task creation."""
-    import json
-
-    from .core.bt_policy import BT_REMOVED_MESSAGE
-
-    sys.stdout.write(json.dumps({"probe": "bt", "ok": False, "supported": False,
-                                "built_in_bt_download": False, "note": BT_REMOVED_MESSAGE}, ensure_ascii=True) + "\n")
-    sys.stdout.flush()
-    return 2
 
 
 def _cli(argv: list[str]) -> int:
@@ -862,7 +983,7 @@ def main() -> int:
         from .core.bt_policy import bt_enabled
 
         if not bt_enabled():
-            return _retired_bt_main()
+            return _probe_bt_native_main()
         from .core.resource_bt import metadata_worker_main
 
         return metadata_worker_main()

@@ -82,6 +82,7 @@ _SCROLL_OVERSCAN_COUNT = 8
 _INFINITE_SCROLL_THRESHOLD = 0.78
 _HOVER_PRERESOLVE_DELAY_MS = 400
 _FEDERATED_MAX_WORKERS = 8
+_CATALOG_WATCHDOG_DEFAULT_MS = 25_000
 _VERIFY_COOKIE_NAMES = frozenset({"cf_clearance", "__cf_bm", "cf_chl_2", "age_verified", "over18"})
 
 
@@ -129,8 +130,13 @@ class VhubSection(DbSectionPage):
         self._source_drawer: VhubSourceDrawer | None = None
         self._gate_dialog: VhubGateDialog | None = None
         self._stream_cache: OrderedDict[tuple[str, str], tuple[float, VhubStreamResult]] = OrderedDict()
-        self._catalog_cache: OrderedDict[tuple[str, str, int, str], tuple[float, VhubCatalogPage]] = OrderedDict()
+        self._catalog_cache: OrderedDict[tuple[str, str, int, str], tuple[float, float, VhubCatalogPage]] = OrderedDict()
         self._swr_active_key: tuple[str, str, int, str] | None = None
+        self._displayed_query_sig: tuple[str, str, int, str] | None = None
+        self._displayed_cached_at: float | None = None
+        self._req_sig_map: dict[str, tuple[str, str, int, str]] = {}
+        self._canceled_req_ids: set[str] = set()
+        self._interrupted_catalog_query: tuple[str, str, int, str] | None = None
 
         self._sources: list[Any] = []
         self._current_key: str = ""
@@ -150,6 +156,7 @@ class VhubSection(DbSectionPage):
         self._append_req_id: str = ""
         self._append_target_page: int = 0
         self._append_target_site: str = ""
+        self._append_target_sig: tuple[str, str, int, str] | None = None
         self._fed_worker: FnWorker | None = None
         self._fed_cancel_ev: threading.Event | None = None
         self._federated_active: bool = False
@@ -176,6 +183,11 @@ class VhubSection(DbSectionPage):
         self._hover_preresolve_timer.setSingleShot(True)
         self._hover_preresolve_timer.setInterval(_HOVER_PRERESOLVE_DELAY_MS)
         self._hover_preresolve_timer.timeout.connect(self._on_hover_preresolve_timeout)
+
+        self._catalog_timeout_ms: int = _CATALOG_WATCHDOG_DEFAULT_MS
+        self._catalog_watchdog = QTimer(self)
+        self._catalog_watchdog.setSingleShot(True)
+        self._catalog_watchdog.timeout.connect(self._on_catalog_watchdog_timeout)
 
         self._fed_site_result.connect(self._on_fed_site_result, Qt.QueuedConnection)
 
@@ -589,23 +601,58 @@ class VhubSection(DbSectionPage):
         """Strictly False: no embedded QWebEngineView, restoring 215ms veil & 190ms transitions."""
         return False
 
+    def set_catalog_timeout_ms(self, timeout_ms: int) -> None:
+        self._catalog_timeout_ms = max(0, int(timeout_ms))
+        if self._catalog_req_id:
+            self._start_catalog_watchdog()
+        else:
+            self._catalog_watchdog.stop()
+
+    def _start_catalog_watchdog(self) -> None:
+        self._catalog_watchdog.stop()
+        if self._catalog_timeout_ms > 0 and self._catalog_req_id:
+            self._catalog_watchdog.start(self._catalog_timeout_ms)
+
+    def _on_catalog_watchdog_timeout(self) -> None:
+        if self._db_section_shut or not self._catalog_req_id:
+            return
+        self._cancel_catalog_load()
+        self._present_catalog_failure("请求超时，请点击重试")
+
     def on_enter(self, params: dict | None = None) -> None:
         params = dict(params or {})
         self._refresh_sources(preserve_current=True)
         want = str(params.get("source") or params.get("module") or "").strip()
         if want and want in self.source_bar.source_keys():
             self._first_enter = False
+            self._interrupted_catalog_query = None
+            if want == self._current_key and self._catalog_req_id:
+                return
             self._select_source(want, force_reload=True)
             return
         if self._first_enter:
             self._first_enter = False
+            self._interrupted_catalog_query = None
             first_key = self._pick_initial_source()
             if first_key:
                 self._select_source(first_key, force_reload=True)
             else:
                 self._show_no_sources_empty()
-        elif not self._current_key and self.source_bar.source_keys():
+            return
+        if not self._current_key and self.source_bar.source_keys():
+            self._interrupted_catalog_query = None
             self._select_source(self._pick_initial_source(), force_reload=True)
+            return
+        if self._catalog_req_id:
+            return
+        if self._interrupted_catalog_query is not None:
+            self._interrupted_catalog_query = None
+            if self._current_key and self._current_key in self.source_bar.source_keys():
+                self._load_catalog()
+            elif self.source_bar.source_keys():
+                self._select_source(self._pick_initial_source(), force_reload=True)
+            else:
+                self._show_no_sources_empty()
 
     def _close_gate_dialog(self) -> None:
         dlg = self._gate_dialog
@@ -625,6 +672,9 @@ class VhubSection(DbSectionPage):
             pass
 
     def on_leave(self) -> None:
+        was_loading = bool(self._catalog_req_id)
+        if was_loading:
+            self._interrupted_catalog_query = self._current_query_sig()
         self.stop_hover_preview()
         self._scroll_cover_timer.stop()
         self._cancel_hover_preresolve()
@@ -642,6 +692,30 @@ class VhubSection(DbSectionPage):
         if self._source_drawer is not None and self._source_drawer.isVisible():
             self._source_drawer.close()
         self._close_gate_dialog()
+        if was_loading and not self._has_bound_cards_for_current_query():
+            self._clear_displayed_cards()
+            self._empty_action = self._load_catalog
+            site_title = "" if self._federated_active else self._site_title_for(self._current_key)
+            self.empty_state.set_content(
+                f"{site_title} 加载已暂停" if site_title else "加载已暂停",
+                "切换页面时已取消未完成的查询，返回后将自动继续或点击下方重试。",
+                icon_name="tv",
+                action_text=f"重试 {site_title}" if site_title else "重试",
+            )
+            self.body_stack.setCurrentWidget(self.empty_state)
+            self.state.set("", retry=False)
+            self.state.hide()
+        elif was_loading and self._has_bound_cards_for_current_query() and self._displayed_cached_at is not None:
+            self.state.show()
+            self.state.set(
+                self._format_cache_state_text(
+                    self.card_model.rowCount(),
+                    self._page,
+                    self._current_key,
+                    self._displayed_cached_at,
+                ),
+                retry=False,
+            )
         self.skeleton.hide()
         self.card_view.sync_animation_state()
 
@@ -886,23 +960,64 @@ class VhubSection(DbSectionPage):
     def _catalog_cache_key(site_key: str, category: str, page: int, query: str) -> tuple[str, str, int, str]:
         return (str(site_key or "").strip(), str(category or ""), max(1, int(page or 1)), str(query or "").strip())
 
-    def _get_cached_catalog(self, key: tuple[str, str, int, str]) -> VhubCatalogPage | None:
+    def _current_query_sig(self) -> tuple[str, str, int, str]:
+        if self.search_scope_btn.isChecked() and self._query:
+            return ("__federated__", "", 1, str(self._query or "").strip())
+        return self._catalog_cache_key(self._current_key, self._category, self._page, self._query)
+
+    def _has_bound_cards_for_current_query(self) -> bool:
+        return (
+            self.card_model.rowCount() > 0
+            and self._displayed_query_sig is not None
+            and self._displayed_query_sig == self._current_query_sig()
+        )
+
+    def _clear_displayed_cards(self) -> None:
+        if self.card_model.rowCount() > 0:
+            self.card_model.set_items(())
+        self._displayed_query_sig = None
+        self._displayed_cached_at = None
+
+    def _format_cache_state_text(
+        self,
+        item_count: int,
+        page_num: int,
+        site_key: str,
+        wall_ts: float,
+        *,
+        error_msg: str = "",
+    ) -> str:
+        site_title = self._site_title_for(site_key) or site_key or "当前源"
+        ts_label = time.strftime("%H:%M:%S", time.localtime(wall_ts))
+        if error_msg:
+            return f"刷新失败（{error_msg}）· 当前显示缓存（来源：{site_title} · {ts_label}）"
+        return f"{item_count} 条 · 第 {page_num} 页 · 缓存（来源：{site_title} · {ts_label}）"
+
+    def _get_cached_catalog_entry(self, key: tuple[str, str, int, str]) -> tuple[float, VhubCatalogPage] | None:
         if not key[0]:
             return None
         entry = self._catalog_cache.get(key)
         if entry is None:
             return None
-        ts, page_obj = entry
-        if (time.monotonic() - ts) > _CATALOG_CACHE_TTL_S:
+        if len(entry) == 3:
+            mono_ts, wall_ts, page_obj = entry
+        else:
+            mono_ts, page_obj = entry  # type: ignore[misc]
+            wall_ts = time.time()
+        if (time.monotonic() - mono_ts) > _CATALOG_CACHE_TTL_S:
             self._catalog_cache.pop(key, None)
             return None
         self._catalog_cache.move_to_end(key)
-        return page_obj
+        return (wall_ts, page_obj)
+
+    def _get_cached_catalog(self, key: tuple[str, str, int, str]) -> VhubCatalogPage | None:
+        hit = self._get_cached_catalog_entry(key)
+        return hit[1] if hit is not None else None
 
     def _put_cached_catalog(self, key: tuple[str, str, int, str], page_obj: VhubCatalogPage) -> None:
         if self._db_section_shut or not key[0] or not page_obj.items:
             return
-        self._catalog_cache[key] = (time.monotonic(), page_obj)
+        self._catalog_cache[key] = (time.monotonic(), time.time(), page_obj)
         self._catalog_cache.move_to_end(key)
         while len(self._catalog_cache) > _CATALOG_CACHE_MAX:
             self._catalog_cache.popitem(last=False)
@@ -910,6 +1025,7 @@ class VhubSection(DbSectionPage):
     def _clear_catalog_cache(self) -> None:
         self._catalog_cache.clear()
         self._swr_active_key = None
+        self._displayed_cached_at = None
 
     def _cookies_for(self, url: str) -> dict[str, str]:
         if self._cookie_jar is None or not url:
@@ -952,6 +1068,8 @@ class VhubSection(DbSectionPage):
             return
         self.stop_hover_preview()
         self._federated_active = False
+        if self._current_key != key or (self._displayed_query_sig is not None and self._displayed_query_sig[0] != key):
+            self._clear_displayed_cards()
         self._current_key = key
         self.source_bar.select(key, emit=False, animate=True)
         self._page = 1
@@ -1144,6 +1262,7 @@ class VhubSection(DbSectionPage):
         self._append_gen += 1
         self._append_target_page = 0
         self._append_target_site = ""
+        self._append_target_sig = None
         wk = self._append_worker
         self._append_worker = None
         if wk is not None:
@@ -1160,12 +1279,15 @@ class VhubSection(DbSectionPage):
                     pass
 
     def _cancel_catalog_load(self) -> None:
+        self._catalog_watchdog.stop()
         self._cancel_federated_search()
         self._cancel_append_load()
         self._swr_active_key = None
         if self._catalog_req_id:
             req = self._catalog_req_id
             self._catalog_req_id = ""
+            self._req_sig_map.pop(req, None)
+            self._canceled_req_ids.add(req)
             try:
                 self.catalog_loader.cancel(req)
             except Exception:  # noqa: BLE001
@@ -1210,6 +1332,7 @@ class VhubSection(DbSectionPage):
             self.source_bar.set_latency(key, True, int(round(lat)))
 
     def _load_catalog(self, *, force_refresh: bool = False) -> None:
+        self._interrupted_catalog_query = None
         self.stop_hover_preview()
         self._cancel_hover_preresolve()
         self._cancel_catalog_load()
@@ -1222,21 +1345,28 @@ class VhubSection(DbSectionPage):
             return
 
         self._federated_active = False
+        cur_sig = self._current_query_sig()
+        if self._displayed_query_sig != cur_sig:
+            self._clear_displayed_cards()
+
         adapter = self._current_adapter()
         entry = self._current_entry()
         if adapter is None:
             if not self._sources:
                 self._show_no_sources_empty()
-            elif self.card_model.rowCount() > 0:
+            elif self._has_bound_cards_for_current_query():
                 self.body_stack.setCurrentWidget(self.card_view)
+                self.state.show()
                 self.state.set("未找到该视频源适配器", retry=True)
             else:
+                self._clear_displayed_cards()
                 self._empty_action = self._load_catalog
+                site_title = self._site_title_for(self._current_key)
                 self.empty_state.set_content(
-                    "视频源不可用",
+                    f"{site_title} 视频源不可用" if site_title else "视频源不可用",
                     "未找到该视频源适配器",
                     icon_name="alert",
-                    action_text="重试",
+                    action_text=f"重试 {site_title}" if site_title else "重试",
                 )
                 self.body_stack.setCurrentWidget(self.empty_state)
                 self.state.set("未找到该视频源适配器", retry=False)
@@ -1244,6 +1374,7 @@ class VhubSection(DbSectionPage):
             return
 
         if getattr(adapter, "requires_webengine_catalog", False) and not webengine_available():
+            self._clear_displayed_cards()
             self._show_lite_source_notice(getattr(entry, "title", None) or adapter.title)
             return
 
@@ -1256,14 +1387,17 @@ class VhubSection(DbSectionPage):
                     inv(self._current_key, self._category, self._page, self._query)
                 except Exception:  # noqa: BLE001
                     pass
-            cached_page = None
+            cached_entry = None
         else:
-            cached_page = self._get_cached_catalog(cache_key)
+            cached_entry = self._get_cached_catalog_entry(cache_key)
 
-        if cached_page is not None and cached_page.items:
+        if cached_entry is not None and cached_entry[1].items:
             # Stale-While-Revalidate: populate cached cards in 0ms with ZERO skeleton flash,
             # while still revalidating silently through self.catalog_loader.load_async(...) below.
+            wall_ts, cached_page = cached_entry
             self._swr_active_key = cache_key
+            self._displayed_query_sig = cache_key
+            self._displayed_cached_at = wall_ts
             if cached_page.categories:
                 self._rebuild_categories(list(cached_page.categories), select_key=self._category)
             self._has_next = bool(cached_page.has_next)
@@ -1271,14 +1405,20 @@ class VhubSection(DbSectionPage):
             self.pager.set(cached_page.page, cached_page.has_next)
             self.body_stack.setCurrentWidget(self.card_view)
             self.card_view.scrollToTop()
-            self.state.set(f"{len(cached_page.items)} 条 · 第 {cached_page.page} 页", retry=False)
+            self.state.show()
+            self.state.set(
+                self._format_cache_state_text(len(cached_page.items), cached_page.page, self._current_key, wall_ts),
+                retry=False,
+            )
             self._want_covers()
         else:
-            # Cache miss: show 16:9 loading skeleton immediately during source/category/page load
+            # Cache miss: clear any stale cards and show 16:9 loading skeleton immediately
+            self._clear_displayed_cards()
             self._swr_active_key = None
             self._has_next = False
             self.body_stack.setCurrentWidget(self.skeleton)
             label = f"正在搜索「{self._query}」…" if self._query else "正在载入目录…"
+            self.state.show()
             self.state.set(label, retry=False)
 
         profile: Any = None
@@ -1295,7 +1435,7 @@ class VhubSection(DbSectionPage):
         cookies = self._cookies_for(base_url)
 
         self._catalog_seq += 1
-        self._catalog_req_id = self.catalog_loader.load_async(
+        req_id = self.catalog_loader.load_async(
             adapter,
             category=self._category,
             page=self._page,
@@ -1303,6 +1443,10 @@ class VhubSection(DbSectionPage):
             profile=profile,
             cookies=cookies or None,
         )
+        self._canceled_req_ids.discard(req_id)
+        self._catalog_req_id = req_id
+        self._req_sig_map[req_id] = cache_key
+        self._start_catalog_watchdog()
 
     def _collect_federated_targets(self, query: str) -> list[tuple[str, str, VhubSiteAdapter, dict[str, str] | None]]:
         lite_mode = not webengine_available()
@@ -1349,14 +1493,20 @@ class VhubSection(DbSectionPage):
 
         self._catalog_seq += 1
         req_id = f"vhub-fed-{self._catalog_seq}"
+        self._canceled_req_ids.discard(req_id)
         self._catalog_req_id = req_id
+        self._req_sig_map[req_id] = self._current_query_sig()
         cancel_ev = threading.Event()
         self._fed_cancel_ev = cancel_ev
 
         self.card_model.set_items(())
+        self._displayed_query_sig = None
+        self._displayed_cached_at = None
         self.pager.set(1, False)
         self.body_stack.setCurrentWidget(self.skeleton)
+        self.state.show()
         self.state.set(f"正在全源搜索「{query}」…", retry=False)
+        self._start_catalog_watchdog()
 
         def _work(stop: Callable[[], bool]) -> dict[str, int]:
             total = len(targets)
@@ -1503,6 +1653,8 @@ class VhubSection(DbSectionPage):
             if added:
                 had_items = bool(self._fed_items)
                 self._fed_items.extend(added)
+                self._displayed_query_sig = self._current_query_sig()
+                self._displayed_cached_at = None
                 if not had_items:
                     self.card_model.set_items(added)
                     self.body_stack.setCurrentWidget(self.card_view)
@@ -1511,6 +1663,7 @@ class VhubSection(DbSectionPage):
                     self.card_model.append_items(added)
                 QTimer.singleShot(0, self, self._want_covers)
 
+        self.state.show()
         self.state.set(
             f"全源搜索「{self._query}」：{len(self._fed_items)} 条（{done_count}/{total_count} 源）",
             retry=False,
@@ -1523,6 +1676,8 @@ class VhubSection(DbSectionPage):
             release(worker)
         if req_id != self._catalog_req_id or self._db_section_shut:
             return
+        self._catalog_watchdog.stop()
+        self._req_sig_map.pop(req_id, None)
         self._catalog_req_id = ""
         self._fed_cancel_ev = None
         self.pager.set(1, False)
@@ -1531,6 +1686,9 @@ class VhubSection(DbSectionPage):
         total = int(result.get("total", 0)) if isinstance(result, dict) else 0
 
         if not self._fed_items:
+            self.card_model.set_items(())
+            self._displayed_query_sig = None
+            self._displayed_cached_at = None
             self._empty_action = self._load_catalog
             self.empty_state.set_content(
                 "没有找到视频",
@@ -1547,14 +1705,31 @@ class VhubSection(DbSectionPage):
         QTimer.singleShot(0, self, self._want_covers)
 
     def _on_catalog_loaded(self, req_id: str, page_obj: Any) -> None:
-        if req_id != self._catalog_req_id or self._db_section_shut:
+        if (
+            not req_id
+            or not self._catalog_req_id
+            or req_id != self._catalog_req_id
+            or req_id in self._canceled_req_ids
+            or self._db_section_shut
+        ):
             return
+        expected_sig = self._req_sig_map.get(req_id)
+        cur_sig = self._current_query_sig()
+        if expected_sig is not None and expected_sig != cur_sig:
+            return
+        raw_site = str(getattr(page_obj, "site_key", "") or "").strip()
+        target_site = expected_sig[0] if expected_sig is not None else str(self._current_key or "").strip()
+        if raw_site and target_site and raw_site != target_site:
+            return
+
+        self._catalog_watchdog.stop()
+        self._req_sig_map.pop(req_id, None)
         self._catalog_req_id = ""
         self.verify_btn.hide()
 
         if not isinstance(page_obj, VhubCatalogPage):
             raw_page = VhubCatalogPage(
-                site_key=str(getattr(page_obj, "site_key", "") or self._current_key or "").strip(),
+                site_key=target_site or raw_site,
                 items=tuple(getattr(page_obj, "items", ()) or ()),
                 page=int(getattr(page_obj, "page", self._page) or self._page),
                 has_next=bool(getattr(page_obj, "has_next", False)),
@@ -1564,11 +1739,22 @@ class VhubSection(DbSectionPage):
             raw_page = page_obj
 
         filtered_page = filter_compliant_catalog_page(raw_page)
-        items = list(filtered_page.items)
-        page_num = int(filtered_page.page or self._page)
+        loaded_site = target_site or str(filtered_page.site_key or self._current_key or "").strip()
+        items: list[VhubVideoItem] = []
+        for it in filtered_page.items:
+            it_sk = str(getattr(it, "site_key", "") or "").strip()
+            if not it_sk and loaded_site:
+                try:
+                    it = replace(it, site_key=loaded_site)
+                except Exception:  # noqa: BLE001
+                    pass
+            elif it_sk and loaded_site and it_sk != loaded_site:
+                continue
+            items.append(it)
+        page_num = expected_sig[2] if expected_sig is not None else int(filtered_page.page or self._page)
         has_next = bool(filtered_page.has_next)
         dyn_cats = list(filtered_page.categories)
-        loaded_site = str(filtered_page.site_key or self._current_key or "").strip()
+        filtered_page = replace(filtered_page, site_key=loaded_site, items=tuple(items), page=page_num)
 
         cache_key = self._catalog_cache_key(loaded_site, self._category, page_num, self._query)
         was_swr = self._swr_active_key == cache_key
@@ -1588,6 +1774,8 @@ class VhubSection(DbSectionPage):
 
         if not items:
             self.card_model.set_items(())
+            self._displayed_query_sig = None
+            self._displayed_cached_at = None
             if self._query and not self.search_scope_btn.isChecked() and len(self._sources) > 1:
                 self._empty_action = self._switch_to_federated_search
                 self.empty_state.set_content(
@@ -1620,7 +1808,10 @@ class VhubSection(DbSectionPage):
             self.card_model.set_items(items)
             if not was_swr:
                 self.card_view.scrollToTop()
+        self._displayed_query_sig = cache_key
+        self._displayed_cached_at = None
         self.body_stack.setCurrentWidget(self.card_view)
+        self.state.show()
         self.state.set(f"{len(items)} 条 · 第 {page_num} 页", retry=False)
         self._want_covers()
 
@@ -1672,6 +1863,7 @@ class VhubSection(DbSectionPage):
         gen = self._append_gen
         self._append_target_page = next_page
         self._append_target_site = site_key
+        self._append_target_sig = cache_key
 
         if getattr(adapter, "requires_webengine_catalog", False) and not cookies:
             if self._append_loader is None:
@@ -1739,6 +1931,13 @@ class VhubSection(DbSectionPage):
     def _apply_appended_page(self, site_key: str, expected_page: int, page_obj: Any) -> None:
         if self._db_section_shut or self._federated_active or site_key != self._current_key:
             return
+        if self._append_target_sig is not None and (
+            self._append_target_sig[0] != self._current_key
+            or self._append_target_sig[1] != self._category
+            or self._append_target_sig[3] != self._query
+        ):
+            return
+        self._append_target_sig = None
         if not isinstance(page_obj, VhubCatalogPage):
             raw_page = VhubCatalogPage(
                 site_key=str(getattr(page_obj, "site_key", "") or site_key).strip(),
@@ -1785,27 +1984,46 @@ class VhubSection(DbSectionPage):
             self.card_model.append_items(added)
         self._page = actual_page
         self._has_next = bool(filtered_page.has_next and bool(added))
+        self._displayed_query_sig = self._catalog_cache_key(site_key, self._category, self._page, self._query)
+        self._displayed_cached_at = None
         self.pager.set(self._page, self._has_next)
+        self.state.show()
         self.state.set(f"{self.card_model.rowCount()} 条 · 第 {self._page} 页", retry=False)
         self._want_covers()
 
     def _on_catalog_challenge(self, req_id: str, url: str, kind: str) -> None:
-        if req_id != self._catalog_req_id or self._db_section_shut:
+        if (
+            not req_id
+            or not self._catalog_req_id
+            or req_id != self._catalog_req_id
+            or req_id in self._canceled_req_ids
+            or self._db_section_shut
+        ):
             return
+        expected_sig = self._req_sig_map.pop(req_id, None)
+        self._catalog_watchdog.stop()
         self._catalog_req_id = ""
+        self._swr_active_key = None
+        if expected_sig is not None and expected_sig != self._current_query_sig():
+            return
         self._pending_challenge_url = str(url or "")
         self._pending_challenge_kind = str(kind or "cloudflare")
         self._pending_challenge_retry = self._load_catalog
         self._retry_action = self._load_catalog
-        if self.card_model.rowCount() > 0:
+        if self._has_bound_cards_for_current_query():
             self.body_stack.setCurrentWidget(self.card_view)
             self.verify_btn.show()
+            self.state.show()
             self.state.set("该站点需要人工验证，通过后自动继续载入目录", retry=True)
         else:
+            self.card_model.set_items(())
+            self._displayed_query_sig = None
+            self._displayed_cached_at = None
             self.verify_btn.hide()
             self._empty_action = self._reopen_gate_dialog
+            site_title = "" if self._federated_active else self._site_title_for(self._current_key)
             self.empty_state.set_content(
-                "需要完成站点验证",
+                f"{site_title} 需要完成站点验证" if site_title else "需要完成站点验证",
                 "请点击下方按钮打开验证窗口，通过后自动继续。",
                 icon_name="shield",
                 action_text="站点验证",
@@ -1816,25 +2034,61 @@ class VhubSection(DbSectionPage):
         self._open_gate_dialog(self._pending_challenge_url, self._pending_challenge_kind)
 
     def _on_catalog_failed(self, req_id: str, error_text: str) -> None:
-        if req_id != self._catalog_req_id or self._db_section_shut:
+        if (
+            not req_id
+            or not self._catalog_req_id
+            or req_id != self._catalog_req_id
+            or req_id in self._canceled_req_ids
+            or self._db_section_shut
+        ):
             return
+        expected_sig = self._req_sig_map.pop(req_id, None)
+        self._catalog_watchdog.stop()
         self._catalog_req_id = ""
+        self._swr_active_key = None
+        if expected_sig is not None and expected_sig != self._current_query_sig():
+            return
+        self._present_catalog_failure(error_text)
+
+    def _present_catalog_failure(self, error_text: str) -> None:
         msg = str(error_text or "目录加载失败")
         self._retry_action = self._load_catalog
-        if self.card_model.rowCount() > 0:
+        cur_sig = self._current_query_sig()
+        cached_entry = None if cur_sig[0] == "__federated__" else self._get_cached_catalog_entry(cur_sig)
+        if cached_entry is not None and cached_entry[1].items:
+            wall_ts, cached_page = cached_entry
+            if not self._has_bound_cards_for_current_query():
+                self.card_model.set_items(list(cached_page.items))
+                self.pager.set(cached_page.page, cached_page.has_next)
+            self._displayed_query_sig = cur_sig
+            self._displayed_cached_at = wall_ts
             self.body_stack.setCurrentWidget(self.card_view)
-            self.state.set(msg, retry=True)
-        else:
-            self._empty_action = self._load_catalog
-            self.empty_state.set_content(
-                "目录加载失败",
-                msg,
-                icon_name="alert",
-                action_text="重试",
+            self.state.show()
+            self.state.set(
+                self._format_cache_state_text(
+                    self.card_model.rowCount(),
+                    cached_page.page,
+                    cur_sig[0],
+                    wall_ts,
+                    error_msg=msg,
+                ),
+                retry=True,
             )
-            self.body_stack.setCurrentWidget(self.empty_state)
-            self.state.set(msg, retry=True)
-            self.state.hide()
+            return
+
+        self._clear_displayed_cards()
+        self.verify_btn.hide()
+        self._empty_action = self._load_catalog
+        site_title = "" if self._federated_active else self._site_title_for(self._current_key)
+        self.empty_state.set_content(
+            f"{site_title} 目录加载失败" if site_title else "目录加载失败",
+            msg,
+            icon_name="alert",
+            action_text=f"重试 {site_title}" if site_title else "重试",
+        )
+        self.body_stack.setCurrentWidget(self.empty_state)
+        self.state.set(msg, retry=True)
+        self.state.hide()
 
     # ------------------------------------------------------------------ DPR-aware cover queue
     def _fetch_cover(self, key: Any, stop: Callable[[], bool]) -> bytes:
@@ -2015,11 +2269,22 @@ class VhubSection(DbSectionPage):
     # ------------------------------------------------------------------ card click & native player
     def _on_card_clicked(self, index: QModelIndex) -> None:
         self.stop_hover_preview()
+        if self.body_stack.currentWidget() is not self.card_view:
+            return
+        if not self._federated_active:
+            if self._displayed_query_sig is not None and self._displayed_query_sig != self._current_query_sig():
+                return
+            if self._displayed_query_sig is None and self._catalog_req_id:
+                return
         if not index.isValid():
             return
         item = self.card_model.item_at(index.row())
         if item is None:
             return
+        if not self._federated_active and self._current_key:
+            item_site = str(getattr(item, "site_key", "") or "").strip()
+            if item_site and item_site != self._current_key:
+                return
         item_url = str(getattr(item, "url", "") or "")
         if item_url and self.card_model.resolving_url() == item_url:
             self._cancel_stream_resolve()
@@ -2050,19 +2315,36 @@ class VhubSection(DbSectionPage):
         self._cancel_hover_preresolve()
         self._cancel_stream_resolve(silent=True)
         self.verify_btn.hide()
+        if not self._federated_active:
+            cur_key = str(self._current_key or "").strip()
+            item_site = str(getattr(item, "site_key", "") or "").strip()
+            if cur_key and item_site and item_site != cur_key:
+                self.state.show()
+                self.state.set("内容来源与当前选中源不一致，请刷新当前源", retry=self._has_visible_cards())
+                return
+            if cur_key and not item_site:
+                try:
+                    item = replace(item, site_key=cur_key)
+                except Exception:  # noqa: BLE001
+                    pass
         if not bypass_cache:
             cached = self._get_cached_stream(item)
             if cached is not None:
                 started = self.player_bridge.play_stream(item, cached, queue=self.card_model.items())
                 if started:
                     short_title = (item.title or item.code or item.video_id)[:36]
+                    self.state.show()
                     self.state.set(f"正在原生播放器中播放：{short_title}", retry=False)
                     return
                 key = self._stream_cache_key(item)
                 if key is not None:
                     self._stream_cache.pop(key, None)
 
-        adapter = self._adapter_for_item(item)
+        adapter = (
+            self._current_adapter()
+            if (not self._federated_active and self._current_key)
+            else self._adapter_for_item(item)
+        )
         if (
             adapter is not None
             and getattr(adapter, "requires_webengine_stream", False)
@@ -2101,6 +2383,13 @@ class VhubSection(DbSectionPage):
         self._resolving_item = None
         self.card_model.set_resolving_url("")
         self.card_view.sync_animation_state()
+        if (
+            not self._federated_active
+            and self._current_key
+            and item is not None
+            and str(getattr(item, "site_key", "") or self._current_key).strip() != self._current_key
+        ):
+            return
         if item is None or not isinstance(stream, VhubStreamResult) and not getattr(stream, "url", ""):
             self.state.set("未解析到可播放的媒体流", retry=self._has_visible_cards())
             return

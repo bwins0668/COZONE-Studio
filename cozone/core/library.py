@@ -1953,6 +1953,8 @@ class AsyncIndexer:
         self._stop = threading.Event()
         self._go = threading.Event()        # v0.12: cleared while the index is being rewritten (pause / resume)
         self._go.set()
+        self._timers: set[threading.Timer] = set()
+        self._timer_lock = threading.Lock()
         self.processed = 0
         self.errors = 0
         self.marked = 0                     # files whose post was marked 「新」 (tests / diagnostics)
@@ -1966,7 +1968,14 @@ class AsyncIndexer:
     def stop(self) -> None:
         self._stop.set()
         self._go.set()
+        with self._timer_lock:
+            timers = tuple(self._timers)
+            self._timers.clear()
+        for t in timers:
+            t.cancel()
         self._q.put(("", -1, False, ""))
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=2.0)
 
     def pause(self) -> None:
         """Hold every queued file until :meth:`resume` (nothing is lost; the one being indexed finishes)."""
@@ -1982,26 +1991,45 @@ class AsyncIndexer:
     def idle(self) -> bool:
         return self._q.empty()
 
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                path, attempt, new, src = self._q.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if attempt < 0 or not path:
-                continue
-            self._go.wait()
+    def _schedule_retry(self, path: str) -> None:
+        holder: list[threading.Timer] = []
+
+        def _fire() -> None:
+            with self._timer_lock:
+                for item in holder:
+                    self._timers.discard(item)
+            self.push(path, 1)
+
+        t = threading.Timer(self.retry_after, _fire)
+        t.daemon = True
+        holder.append(t)
+        with self._timer_lock:
             if self._stop.is_set():
-                break
-            try:
-                root = self.root() if self.root else None
-                r = self.lib.add_file(path, root=root, new=new, src=src)
-                self.processed += 1
-                if r and r.get("marked"):
-                    self.marked += 1
-                if r and attempt == 0 and not r["caption"] and not path.lower().endswith(".txt"):
-                    t = threading.Timer(self.retry_after, self.push, args=(path, 1))
-                    t.daemon = True
-                    t.start()
-            except Exception:  # noqa: BLE001 - indexing must never disturb downloads
-                self.errors += 1
+                return
+            self._timers.add(t)
+        t.start()
+
+    def _loop(self) -> None:
+        try:
+            while not self._stop.is_set():
+                try:
+                    path, attempt, new, src = self._q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if attempt < 0 or not path:
+                    continue
+                self._go.wait()
+                if self._stop.is_set():
+                    break
+                try:
+                    root = self.root() if self.root else None
+                    r = self.lib.add_file(path, root=root, new=new, src=src)
+                    self.processed += 1
+                    if r and r.get("marked"):
+                        self.marked += 1
+                    if r and attempt == 0 and not r["caption"] and not path.lower().endswith(".txt"):
+                        self._schedule_retry(path)
+                except Exception:  # noqa: BLE001 - indexing must never disturb downloads
+                    self.errors += 1
+        finally:
+            self.lib.close()

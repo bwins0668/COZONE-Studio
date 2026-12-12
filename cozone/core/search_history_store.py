@@ -320,21 +320,31 @@ class SearchHistoryStore:
             return [str(e["q"]) for e in remaining]
 
     def clear(self, scope: str | None = None) -> int:
-        """Clear one scope (or all scopes when ``scope is None``) and return count removed."""
+        """Clear one scope (or all scopes when ``scope is None``) and return count removed.
+
+        Rolls back in-memory state if atomic persistence fails so memory and disk never diverge.
+        """
         with self._lock:
             scopes = self._ensure_loaded_locked()
-            if scope is not None:
-                sc = _normalize_scope(scope)
-                existing = scopes.pop(sc, [])
-                removed = len(existing)
-                if removed:
+            snapshot = {k: [dict(e) for e in v] for k, v in scopes.items()}
+            prev_mtime = self._cached_mtime_ns
+            try:
+                if scope is not None:
+                    sc = _normalize_scope(scope)
+                    existing = scopes.pop(sc, [])
+                    removed = len(existing)
+                    if removed:
+                        self._save_locked()
+                    return removed
+                removed = sum(len(entries) for entries in scopes.values())
+                if removed or self.path.is_file():
+                    scopes.clear()
                     self._save_locked()
                 return removed
-            removed = sum(len(entries) for entries in scopes.values())
-            if removed or self.path.is_file():
-                scopes.clear()
-                self._save_locked()
-            return removed
+            except Exception:
+                self._scopes = snapshot
+                self._cached_mtime_ns = prev_mtime
+                raise
 
     def total_count(self) -> int:
         """Return total number of recorded queries across all scopes."""
@@ -397,17 +407,20 @@ def shared_search_history_store() -> SearchHistoryStore:
         return _SHARED_STORE
 
 
-def clear_all_workspace_search_history(base_dir: Path | str | None = None) -> int:
-    """Clear SearchHistoryStore, CinemaStore search_history, and NetdiskSourceStore history."""
+def clear_all_workspace_search_history_report(
+    base_dir: Path | str | None = None,
+) -> tuple[int, list[str]]:
+    """Clear all workspace search histories and return ``(cleared_count, failed_scope_labels)``."""
     total = 0
+    failed: list[str] = []
     root = Path(base_dir) if base_dir is not None else Path(_settings.app_dir())
 
     # 1. Unified SearchHistoryStore
     try:
         store = SearchHistoryStore(base_dir=root) if base_dir is not None else shared_search_history_store()
-        total += store.clear()
+        total += int(store.clear() or 0)
     except Exception:
-        pass
+        failed.append("各工作台搜索记录")
 
     # 2. CinemaStore SQLite search_history table (only open if DB already exists)
     try:
@@ -422,7 +435,7 @@ def clear_all_workspace_search_history(base_dir: Path | str | None = None) -> in
             finally:
                 cstore.close()
     except Exception:
-        pass
+        failed.append("影院搜索记录")
 
     # 3. NetdiskSourceStore embedded search history (only touch if JSON already exists)
     try:
@@ -436,6 +449,12 @@ def clear_all_workspace_search_history(base_dir: Path | str | None = None) -> in
                 total += len(existing)
                 nstore.clear_history()
     except Exception:
-        pass
+        failed.append("网盘搜源记录")
 
+    return total, failed
+
+
+def clear_all_workspace_search_history(base_dir: Path | str | None = None) -> int:
+    """Clear SearchHistoryStore, CinemaStore search_history, and NetdiskSourceStore history."""
+    total, _failed = clear_all_workspace_search_history_report(base_dir=base_dir)
     return total

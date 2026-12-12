@@ -36,7 +36,6 @@ import pytest
 
 from cozone import __version__
 from cozone.__main__ import MEDIA_ASSET_SHA256, MEDIA_TYPES
-from cozone.core.bt_policy import BT_REMOVED_MESSAGE
 from cozone.core.legacy_names import LEGACY_APP_NAME, PRODUCT_NAME
 from cozone.core.probe_urls import PROBE_SINGLE
 
@@ -73,8 +72,8 @@ def _exe(variant: str) -> Path:
 
 def _run(exe: Path, *args: str, env: dict, timeout: float = 120) -> tuple[subprocess.CompletedProcess, float]:
     t0 = time.monotonic()
-    p = subprocess.run([str(exe), *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       env=env, timeout=timeout, cwd=str(exe.parent))
+    p = subprocess.run([str(exe), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", env=env, timeout=timeout, cwd=str(exe.parent))
     return p, time.monotonic() - t0
 
 
@@ -107,7 +106,11 @@ def test_selfcheck_matches_variant(variant, og_tmp, child_env):
     assert info["qt"] and info["gallery_dl"] and info["yt_dlp"] and info["python"]
     assert "error" not in info
     # v0.14: the native parts as files, at the locked versions
-    assert info["built_in_bt_download"] is False and info["resource_search"] is True, info
+    assert info["built_in_bt_download"] is (variant == "full") and info["resource_search"] is True, info
+    bt_cap = info["bt_capabilities"]
+    assert bt_cap["component_present"] is (variant == "full"), bt_cap
+    assert bt_cap["component_loadable"] is (variant == "full"), bt_cap
+    assert bt_cap["settings_enabled"] is True and bt_cap["transfer_verified"] is False, bt_cap
     assert info["static_media_discovery"] is True
     assert info["browser_media_capture"] is (variant == "full")
     assert info["media_types"] == list(MEDIA_TYPES)
@@ -229,11 +232,20 @@ def _probe(exe: Path, part: str, env: dict) -> tuple[dict, int]:
 @pytest.mark.parametrize("variant", ["full", "lite"])
 def test_retired_bt_cli_routes_refuse_without_native_work(variant, og_tmp, child_env):
     exe = _exe(variant)
-    info, rc = _probe(exe, "bt", child_env(og_tmp / "appdata", USERPROFILE=str(og_tmp)))
+    env = child_env(og_tmp / "appdata", USERPROFILE=str(og_tmp))
+    info, rc = _probe(exe, "bt", env)
     print(f"\n{variant} bt: exit={rc} {json.dumps(info)}")
-    assert rc == 2 and info == {"probe": "bt", "ok": False, "supported": False,
-                               "built_in_bt_download": False, "note": BT_REMOVED_MESSAGE}
-    process, _ = _run(exe, "--resource-bt-probe", env=child_env(og_tmp / "appdata", USERPROFILE=str(og_tmp)))
+    if variant == "full":
+        assert rc == 0 and info["ok"] is True and info["supported"] is True, info
+        assert info["built_in_bt_download"] is True and info["in_bundle"] is True, info
+        assert info["component_present"] is True and info["component_loadable"] is True, info
+        assert info["settings_enabled"] is True and info["transfer_verified"] is False, info
+    else:
+        assert rc == 6 and info["ok"] is False and info["supported"] is False, info
+        assert info["built_in_bt_download"] is False and info["state"] == "missing", info
+        assert info["component_present"] is False and info["component_loadable"] is False, info
+        assert info["settings_enabled"] is True and info["transfer_verified"] is False, info
+    process, _ = _run(exe, "--resource-bt-probe", env=env)
     # The gate is open by default: a request-less probe is refused as malformed, before any native work.
     refused = json.loads(process.stdout)
     assert refused["ok"] is False and refused["status"] == "error", process.stdout + process.stderr

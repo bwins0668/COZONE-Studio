@@ -8,9 +8,11 @@ for exporting grouped highlights and reading notes.
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import html
 from html.parser import HTMLParser
 import inspect
@@ -19,6 +21,7 @@ from pathlib import Path
 import posixpath
 import re
 import tempfile
+import threading
 from typing import Callable, Iterator
 from urllib.parse import unquote, urlsplit
 import uuid
@@ -142,8 +145,155 @@ def _notify_progress(progress_cb: Callable | None, done: int, total: int, label:
             progress_cb(safe_done / safe_total)
 
 
+_PUBLISH_LOCK = threading.Lock()
+
+
+@dataclass(slots=True)
+class _OwnedTempHandle:
+    path: Path
+    target: Path
+    ident: tuple[int, int] | None
+    committed: bool = False
+
+    def refresh_identity(self) -> None:
+        self.ident = _file_identity(self.path, follow_symlinks=False)
+
+
+@dataclass(slots=True)
+class _ProtectedPathRef:
+    raw: Path
+    canonical_key: tuple[str, str]
+    ident: tuple[int, int] | None
+
+
+def _file_identity(path: Path | str, *, follow_symlinks: bool = True) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path, follow_symlinks=follow_symlinks)
+    except OSError:
+        return None
+    if not st.st_ino:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _canonical_parent_and_name(path: Path | str) -> tuple[str, str]:
+    p = Path(os.fspath(path))
+    try:
+        real_parent = os.path.realpath(os.fspath(p.parent))
+    except OSError:
+        real_parent = os.path.abspath(os.fspath(p.parent))
+    return (os.path.normcase(os.path.normpath(real_parent)), p.name.casefold())
+
+
+def _collect_protected_refs(paths: Iterable[Path | str] | None) -> list[_ProtectedPathRef]:
+    if not paths:
+        return []
+    refs: list[_ProtectedPathRef] = []
+    seen: set[tuple[str, str]] = set()
+    for item in paths:
+        if not item:
+            continue
+        p = Path(os.fspath(item))
+        key = _canonical_parent_and_name(p)
+        ident = _file_identity(p, follow_symlinks=True)
+        dedup_key = (f"{ident[0]}:{ident[1]}" if ident is not None else "", f"{key[0]}/{key[1]}")
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        refs.append(_ProtectedPathRef(raw=p, canonical_key=key, ident=ident))
+    return refs
+
+
+def _dir_has_casefold_entry(directory: Path, target_name: str) -> bool:
+    folded = target_name.casefold()
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                if entry.name.casefold() == folded:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _candidate_conflicts(
+    candidate: Path,
+    protected_refs: list[_ProtectedPathRef],
+    reserved_keys: set[tuple[str, str]] | None = None,
+) -> bool:
+    cand_key = _canonical_parent_and_name(candidate)
+    if reserved_keys and cand_key in reserved_keys:
+        return True
+    if os.path.lexists(candidate):
+        return True
+    if _dir_has_casefold_entry(candidate.parent, candidate.name):
+        return True
+    cand_ident = _file_identity(candidate, follow_symlinks=True)
+    for ref in protected_refs:
+        if cand_key == ref.canonical_key:
+            return True
+        if cand_ident is not None and ref.ident is not None and cand_ident == ref.ident:
+            return True
+        try:
+            if os.path.exists(candidate) and os.path.exists(ref.raw) and os.path.samefile(candidate, ref.raw):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _iter_candidate_paths(target: Path) -> Iterator[Path]:
+    yield target
+    stem = target.stem
+    suffix = target.suffix
+    counter = 2
+    while True:
+        yield target.with_name(f"{stem} ({counter}){suffix}")
+        counter += 1
+
+
+def plan_nonconflicting_output_path(
+    out_path: Path | str,
+    *,
+    protected_paths: Iterable[Path | str] | None = None,
+    reserved_paths: Iterable[Path | str] | None = None,
+) -> Path:
+    """Preview the final non-overwriting output path without touching the filesystem."""
+    target = Path(os.fspath(out_path))
+    protected_refs = _collect_protected_refs(protected_paths)
+    reserved_keys = {_canonical_parent_and_name(p) for p in (reserved_paths or ()) if p}
+    for candidate in _iter_candidate_paths(target):
+        if not _candidate_conflicts(candidate, protected_refs, reserved_keys):
+            return candidate
+    return target  # pragma: no cover
+
+
+def _unlink_if_owned(path: Path, expected_ident: tuple[int, int] | None) -> None:
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return
+    if expected_ident is not None and st.st_ino and (st.st_dev, st.st_ino) != expected_ident:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _verify_owned_temp(handle: _OwnedTempHandle) -> None:
+    try:
+        st = os.stat(handle.path, follow_symlinks=False)
+    except OSError as exc:
+        raise OSError(errno.ENOENT, "导出临时文件缺失或无法访问", os.fspath(handle.path)) from exc
+    if handle.ident is not None and st.st_ino and (st.st_dev, st.st_ino) != handle.ident:
+        raise OSError(errno.EEXIST, "导出临时文件在提交前已被外部替换", os.fspath(handle.path))
+    if st.st_size <= 0:
+        raise ValueError("导出临时文件为空，已中止提交")
+
+
 @contextmanager
-def _sibling_temp_path(out_path: Path | str) -> Iterator[tuple[Path, Path]]:
+def _owned_sibling_temp(out_path: Path | str) -> Iterator[_OwnedTempHandle]:
     target = Path(os.fspath(out_path))
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, raw_tmp = tempfile.mkstemp(
@@ -151,16 +301,110 @@ def _sibling_temp_path(out_path: Path | str) -> Iterator[tuple[Path, Path]]:
         suffix=".tmp",
         dir=str(target.parent),
     )
-    os.close(fd)
-    tmp_path = Path(raw_tmp)
     try:
-        yield tmp_path, target
+        st = os.fstat(fd)
+        ident = (st.st_dev, st.st_ino) if st.st_ino else None
+    except OSError:
+        ident = None
     finally:
-        if tmp_path.exists():
+        os.close(fd)
+    handle = _OwnedTempHandle(path=Path(raw_tmp), target=target, ident=ident)
+    try:
+        yield handle
+    finally:
+        if not handle.committed:
+            _unlink_if_owned(handle.path, handle.ident)
+
+
+@contextmanager
+def _sibling_temp_path(out_path: Path | str) -> Iterator[tuple[Path, Path]]:
+    with _owned_sibling_temp(out_path) as handle:
+        yield handle.path, handle.target
+
+
+def _publish_owned_temp(
+    handle: _OwnedTempHandle,
+    *,
+    protected_paths: Iterable[Path | str] | None = None,
+    cancel=None,
+) -> Path:
+    _check_cancel(cancel)
+    _verify_owned_temp(handle)
+    protected_refs = _collect_protected_refs(protected_paths)
+    with _PUBLISH_LOCK:
+        for candidate in _iter_candidate_paths(handle.target):
+            _check_cancel(cancel)
+            _verify_owned_temp(handle)
+            if _candidate_conflicts(candidate, protected_refs):
+                continue
             try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+                os.link(handle.path, candidate)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EACCES, errno.EROFS):
+                    raise
+                try:
+                    rfd = os.open(os.fspath(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+                except FileExistsError:
+                    continue
+                os.close(rfd)
+                try:
+                    _verify_owned_temp(handle)
+                    os.replace(handle.path, candidate)
+                    handle.committed = True
+                    return candidate
+                except BaseException:
+                    try:
+                        os.unlink(candidate)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                handle.committed = True
+                _unlink_if_owned(handle.path, handle.ident)
+                return candidate
+    raise OSError(errno.EEXIST, "无法分配不冲突的导出目标路径", os.fspath(handle.target))
+
+
+def _validate_text_temp_file(tmp_path: Path, *, min_bytes: int = 8, cancel=None) -> None:
+    _check_cancel(cancel)
+    raw = tmp_path.read_bytes()
+    if len(raw) < min_bytes:
+        raise ValueError("导出文本内容过短，校验未通过")
+    raw.decode("utf-8")
+
+
+def _validate_html_temp_file(tmp_path: Path, *, cancel=None) -> None:
+    _check_cancel(cancel)
+    raw = tmp_path.read_bytes()
+    if len(raw) < 32:
+        raise ValueError("HTML 导出文件过短，校验未通过")
+    text = raw.decode("utf-8")
+    if "<!DOCTYPE html>" not in text or "</html>" not in text:
+        raise ValueError("HTML 结构不完整，校验未通过")
+
+
+def _validate_fb2_temp_file(tmp_path: Path, *, cancel=None) -> None:
+    _check_cancel(cancel)
+    raw = tmp_path.read_bytes()
+    if len(raw) < 32:
+        raise ValueError("FB2 导出文件过短，校验未通过")
+    _assert_strict_xml(raw, "FictionBook 2.0")
+
+
+def _validate_markdown_zip_temp_file(tmp_path: Path, *, cancel=None) -> None:
+    _check_cancel(cancel)
+    if not zipfile.is_zipfile(tmp_path):
+        raise ValueError("Markdown ZIP 归档结构无效")
+    with zipfile.ZipFile(tmp_path, "r") as zf:
+        if "book.md" not in zf.namelist():
+            raise ValueError("Markdown ZIP 缺少主文件 book.md")
+        if len(zf.read("book.md")) < 8:
+            raise ValueError("Markdown ZIP 主文件内容为空")
+        bad_member = zf.testzip()
+        if bad_member is not None:
+            raise ValueError(f"Markdown ZIP 成员损坏：{bad_member}")
 
 
 def _atomic_write_bytes(
@@ -169,16 +413,16 @@ def _atomic_write_bytes(
     *,
     cancel=None,
     validator: Callable[[Path], None] | None = None,
+    protected_paths: Iterable[Path | str] | None = None,
 ) -> Path:
     _check_cancel(cancel)
-    with _sibling_temp_path(out_path) as (tmp_path, target):
-        tmp_path.write_bytes(payload)
+    with _owned_sibling_temp(out_path) as handle:
+        with open(handle.path, "wb") as fh:
+            fh.write(payload)
         _check_cancel(cancel)
         if validator is not None:
-            validator(tmp_path)
-        _check_cancel(cancel)
-        os.replace(tmp_path, target)
-        return target
+            validator(handle.path)
+        return _publish_owned_temp(handle, protected_paths=protected_paths, cancel=cancel)
 
 
 def _clean_xml(value: str) -> str:
@@ -753,6 +997,7 @@ def export_txt(
     annotations: list[AnnotationItem] | None = None,
     progress_cb: Callable | None = None,
     cancel=None,
+    protected_paths: Iterable[Path | str] | None = None,
 ) -> Path:
     """Export ``BookDocument`` to an e-ink-friendly plain-text ``.txt`` file."""
     _check_cancel(cancel)
@@ -867,7 +1112,13 @@ def export_txt(
     def _validate_txt(tmp: Path) -> None:
         validate_ebook_file(tmp, "txt", cancel=cancel)
 
-    result = _atomic_write_bytes(out_path, payload, cancel=cancel, validator=_validate_txt)
+    result = _atomic_write_bytes(
+        out_path,
+        payload,
+        cancel=cancel,
+        validator=_validate_txt,
+        protected_paths=protected_paths,
+    )
     _notify_progress(progress_cb, total_steps, total_steps, title)
     return result
 
@@ -1103,6 +1354,7 @@ def export_epub(
     annotations: list[AnnotationItem] | None = None,
     progress_cb: Callable | None = None,
     cancel=None,
+    protected_paths: Iterable[Path | str] | None = None,
 ) -> Path:
     """Export ``BookDocument`` as a pure-Python OCF EPUB 3.2 + EPUB 2.0 NCX archive."""
     _check_cancel(cancel)
@@ -1289,10 +1541,10 @@ def export_epub(
     ).encode("utf-8")
     _assert_strict_xml(opf_bytes, "content.opf")
 
-    with _sibling_temp_path(out_path) as (tmp_path, target):
+    with _owned_sibling_temp(out_path) as handle:
         _check_cancel(cancel)
         with zipfile.ZipFile(
-            tmp_path,
+            handle.path,
             mode="w",
             compression=zipfile.ZIP_DEFLATED,
             allowZip64=False,
@@ -1319,12 +1571,11 @@ def export_epub(
             _zip_write_member(zf, "OEBPS/content.opf", opf_bytes)
 
         _check_cancel(cancel)
-        validate_ebook_file(tmp_path, "epub", cancel=cancel)
+        validate_ebook_file(handle.path, "epub", cancel=cancel)
         _notify_progress(progress_cb, total_steps - 1, total_steps, "EPUB 结构校验通过")
-        _check_cancel(cancel)
-        os.replace(tmp_path, target)
+        saved = _publish_owned_temp(handle, protected_paths=protected_paths, cancel=cancel)
         _notify_progress(progress_cb, total_steps, total_steps, book_title)
-        return target
+        return saved
 
 
 # ---------------------------------------------------------------------------
@@ -1339,6 +1590,7 @@ def export_markdown(
     annotations: list[AnnotationItem] | None = None,
     progress_cb: Callable | None = None,
     cancel=None,
+    protected_paths: Iterable[Path | str] | None = None,
 ) -> Path:
     """Export ``BookDocument`` to Markdown (standalone ``.md`` or ``.zip`` with ``assets/*``)."""
     _check_cancel(cancel)
@@ -1351,8 +1603,7 @@ def export_markdown(
 
     target_path = Path(os.fspath(out_path))
     has_cover = bool(opts.include_cover and meta.cover_bytes)
-    has_assets = has_cover or bool(packaged_imgs)
-    bundle_zip = target_path.suffix.lower() == ".zip" and has_assets
+    bundle_zip = target_path.suffix.lower() == ".zip"
 
     book_title = _clean_xml(meta.title or "").strip() or "未命名书籍"
     authors = meta.authors if meta.authors else ("佚名",)
@@ -1480,20 +1731,26 @@ def export_markdown(
     md_bytes = _normalize_newlines("\n".join(md_lines).rstrip() + "\n", nl).encode("utf-8")
 
     if bundle_zip:
-        with _sibling_temp_path(out_path) as (tmp_path, target):
+        with _owned_sibling_temp(out_path) as handle:
             _check_cancel(cancel)
-            with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            with zipfile.ZipFile(handle.path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
                 _zip_write_member(zf, "book.md", md_bytes)
                 if has_cover and cover_asset_rel:
                     _zip_write_member(zf, cover_asset_rel, meta.cover_bytes)
                 for pkg_img in packaged_imgs:
                     _zip_write_member(zf, pkg_img.md_href, pkg_img.data)
-            _check_cancel(cancel)
-            os.replace(tmp_path, target)
+            _validate_markdown_zip_temp_file(handle.path, cancel=cancel)
+            saved = _publish_owned_temp(handle, protected_paths=protected_paths, cancel=cancel)
             _notify_progress(progress_cb, total_steps, total_steps, book_title)
-            return target
+            return saved
 
-    result = _atomic_write_bytes(out_path, md_bytes, cancel=cancel)
+    result = _atomic_write_bytes(
+        out_path,
+        md_bytes,
+        cancel=cancel,
+        validator=lambda tmp: _validate_text_temp_file(tmp, min_bytes=8, cancel=cancel),
+        protected_paths=protected_paths,
+    )
     _notify_progress(progress_cb, total_steps, total_steps, book_title)
     return result
 
@@ -1700,6 +1957,7 @@ def export_html(
     annotations: list[AnnotationItem] | None = None,
     progress_cb: Callable | None = None,
     cancel=None,
+    protected_paths: Iterable[Path | str] | None = None,
 ) -> Path:
     """Export ``BookDocument`` to a self-contained offline single-file HTML5 reader."""
     _check_cancel(cancel)
@@ -1877,7 +2135,13 @@ def export_html(
         "</html>\n"
     )
 
-    result = _atomic_write_bytes(out_path, html_doc.encode("utf-8"), cancel=cancel)
+    result = _atomic_write_bytes(
+        out_path,
+        html_doc.encode("utf-8"),
+        cancel=cancel,
+        validator=lambda tmp: _validate_html_temp_file(tmp, cancel=cancel),
+        protected_paths=protected_paths,
+    )
     _notify_progress(progress_cb, total_steps, total_steps, book_title)
     return result
 
@@ -1911,6 +2175,7 @@ def export_fb2(
     annotations: list[AnnotationItem] | None = None,
     progress_cb: Callable | None = None,
     cancel=None,
+    protected_paths: Iterable[Path | str] | None = None,
 ) -> Path:
     """Export ``BookDocument`` to a valid FictionBook 2.0 XML (``.fb2``) file."""
     _check_cancel(cancel)
@@ -2067,7 +2332,13 @@ def export_fb2(
     ).encode("utf-8")
 
     _assert_strict_xml(fb2_raw, "FictionBook 2.0")
-    result = _atomic_write_bytes(out_path, fb2_raw, cancel=cancel)
+    result = _atomic_write_bytes(
+        out_path,
+        fb2_raw,
+        cancel=cancel,
+        validator=lambda tmp: _validate_fb2_temp_file(tmp, cancel=cancel),
+        protected_paths=protected_paths,
+    )
     _notify_progress(progress_cb, total_steps, total_steps, book_title)
     return result
 
@@ -2081,10 +2352,12 @@ def _call_delegate_exporter(
     doc: BookDocument,
     out_path: Path | str,
     *,
+    validate_fmt: str,
     options: ExportOptions | None,
     annotations: list[AnnotationItem] | None,
     progress_cb: Callable | None,
     cancel,
+    protected_paths: Iterable[Path | str] | None = None,
 ) -> Path:
     sig = inspect.signature(fn)
     params = sig.parameters
@@ -2098,7 +2371,13 @@ def _call_delegate_exporter(
         kwargs["progress_cb"] = progress_cb
     if accepts_varkw or "cancel" in params:
         kwargs["cancel"] = cancel
-    return fn(doc, out_path, **kwargs)
+    with _owned_sibling_temp(out_path) as handle:
+        _check_cancel(cancel)
+        fn(doc, handle.path, **kwargs)
+        handle.refresh_identity()
+        _check_cancel(cancel)
+        validate_ebook_file(handle.path, validate_fmt, cancel=cancel)
+        return _publish_owned_temp(handle, protected_paths=protected_paths, cancel=cancel)
 
 
 def export_book(
@@ -2109,6 +2388,7 @@ def export_book(
     annotations: list[AnnotationItem] | None = None,
     progress_cb: Callable | None = None,
     cancel=None,
+    protected_paths: Iterable[Path | str] | None = None,
 ) -> Path:
     """Dispatch book export across all 8 supported formats."""
     _check_cancel(cancel)
@@ -2117,23 +2397,53 @@ def export_book(
 
     if fmt == "txt":
         return export_txt(
-            doc, out_path, options=options, annotations=annotations, progress_cb=progress_cb, cancel=cancel
+            doc,
+            out_path,
+            options=options,
+            annotations=annotations,
+            progress_cb=progress_cb,
+            cancel=cancel,
+            protected_paths=protected_paths,
         )
     if fmt == "epub":
         return export_epub(
-            doc, out_path, options=options, annotations=annotations, progress_cb=progress_cb, cancel=cancel
+            doc,
+            out_path,
+            options=options,
+            annotations=annotations,
+            progress_cb=progress_cb,
+            cancel=cancel,
+            protected_paths=protected_paths,
         )
     if fmt in ("md", "markdown"):
         return export_markdown(
-            doc, out_path, options=options, annotations=annotations, progress_cb=progress_cb, cancel=cancel
+            doc,
+            out_path,
+            options=options,
+            annotations=annotations,
+            progress_cb=progress_cb,
+            cancel=cancel,
+            protected_paths=protected_paths,
         )
     if fmt in ("html", "htm"):
         return export_html(
-            doc, out_path, options=options, annotations=annotations, progress_cb=progress_cb, cancel=cancel
+            doc,
+            out_path,
+            options=options,
+            annotations=annotations,
+            progress_cb=progress_cb,
+            cancel=cancel,
+            protected_paths=protected_paths,
         )
     if fmt == "fb2":
         return export_fb2(
-            doc, out_path, options=options, annotations=annotations, progress_cb=progress_cb, cancel=cancel
+            doc,
+            out_path,
+            options=options,
+            annotations=annotations,
+            progress_cb=progress_cb,
+            cancel=cancel,
+            protected_paths=protected_paths,
         )
     if fmt == "mobi":
         from .ebook_mobi import export_mobi
@@ -2142,10 +2452,12 @@ def export_book(
             export_mobi,
             doc,
             out_path,
+            validate_fmt="mobi",
             options=options,
             annotations=annotations,
             progress_cb=progress_cb,
             cancel=cancel,
+            protected_paths=protected_paths,
         )
     if fmt == "azw3":
         from .ebook_mobi import export_azw3
@@ -2154,10 +2466,12 @@ def export_book(
             export_azw3,
             doc,
             out_path,
+            validate_fmt="azw3",
             options=options,
             annotations=annotations,
             progress_cb=progress_cb,
             cancel=cancel,
+            protected_paths=protected_paths,
         )
     if fmt == "pdf":
         from .ebook_pdf_exporter import export_pdf
@@ -2166,10 +2480,12 @@ def export_book(
             export_pdf,
             doc,
             out_path,
+            validate_fmt="pdf",
             options=options,
             annotations=annotations,
             progress_cb=progress_cb,
             cancel=cancel,
+            protected_paths=protected_paths,
         )
     raise ValueError(f"不支持的电子书导出格式：{fmt!r}")
 
@@ -2217,15 +2533,24 @@ def export_annotations(
     *,
     fmt: str = "md",
     options: ExportOptions | None = None,
+    cancel=None,
+    protected_paths: Iterable[Path | str] | None = None,
 ) -> Path:
     """Export reading highlights and notes grouped by chapter to ``md``, ``txt``, or ``pdf``."""
+    _check_cancel(cancel)
     raw_fmt = fmt or (options.fmt if options else "") or Path(os.fspath(out_path)).suffix
     norm_fmt = raw_fmt.strip().lower().lstrip(".") or "md"
 
     if norm_fmt == "pdf":
         from .ebook_pdf_exporter import export_annotations_pdf
 
-        return export_annotations_pdf(meta, annotations, out_path, options=options)
+        with _owned_sibling_temp(out_path) as handle:
+            _check_cancel(cancel)
+            export_annotations_pdf(meta, annotations, handle.path, options=options)
+            handle.refresh_identity()
+            _check_cancel(cancel)
+            validate_ebook_file(handle.path, "pdf", cancel=cancel)
+            return _publish_owned_temp(handle, protected_paths=protected_paths, cancel=cancel)
 
     opts = options or ExportOptions(fmt=norm_fmt)
     nl = _resolve_line_ending(opts.line_ending)
@@ -2277,7 +2602,13 @@ def export_annotations(
                         lines.append(f"**笔记**：{note}" if quote else f"- **笔记** *({badge_str})*：{note}")
                     lines.append("")
         payload = _normalize_newlines("\n".join(lines).rstrip() + "\n", nl).encode("utf-8")
-        return _atomic_write_bytes(out_path, payload)
+        return _atomic_write_bytes(
+            out_path,
+            payload,
+            cancel=cancel,
+            validator=lambda tmp: _validate_text_temp_file(tmp, min_bytes=8, cancel=cancel),
+            protected_paths=protected_paths,
+        )
 
     if norm_fmt == "txt":
         encoding = _resolve_txt_encoding(opts.txt_encoding)
@@ -2310,9 +2641,15 @@ def export_annotations(
         payload = full_txt.encode(encoding, errors="replace")
 
         def _validate_notes_txt(tmp: Path) -> None:
-            validate_ebook_file(tmp, "txt")
+            validate_ebook_file(tmp, "txt", cancel=cancel)
 
-        return _atomic_write_bytes(out_path, payload, validator=_validate_notes_txt)
+        return _atomic_write_bytes(
+            out_path,
+            payload,
+            cancel=cancel,
+            validator=_validate_notes_txt,
+            protected_paths=protected_paths,
+        )
 
     raise ValueError(f"不支持的读书笔记导出格式：{norm_fmt!r}")
 
@@ -2325,4 +2662,5 @@ __all__ = [
     "export_html",
     "export_markdown",
     "export_txt",
+    "plan_nonconflicting_output_path",
 ]

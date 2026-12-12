@@ -919,9 +919,21 @@ class CapturePage(QWidget):
                 w.deleteLater()
 
     def _toggle_global_pause(self) -> None:
-        if hasattr(self._host, "toggle_paused"):
+        sched = getattr(self._host, "sched", None)
+        if sched is not None and hasattr(sched, "pause_all"):
+            if bool(getattr(sched, "paused", False)):
+                info = sched.resume_all()
+                if hasattr(self._host, "set_paused"):
+                    self._host.set_paused(False)
+                self._host.toast_requested.emit(sched.format_resume_all_message(info))
+            else:
+                info = sched.pause_all()
+                if hasattr(self._host, "set_paused"):
+                    self._host.set_paused(True)
+                self._host.toast_requested.emit(sched.format_pause_all_message(info))
+        elif hasattr(self._host, "toggle_paused"):
             paused = self._host.toggle_paused()
-            self._host.toast_requested.emit("已暂停全部下载" if paused else "已恢复下载")
+            self._host.toast_requested.emit("已暂停排队调度" if paused else "已恢复排队调度")
         self._refresh_right_dock()
 
     def _retry_failed_tasks(self) -> None:
@@ -1672,6 +1684,30 @@ class CapturePage(QWidget):
         if paths:
             self.handle_dropped_files(paths)
 
+    def _show_no_url_format_guidance(self, *, emit_toast: bool = False) -> None:
+        self.preadmit_badge.hide()
+        self.recog_badge.set_badge("格式提示", "warn")
+        self.recog_lbl.setText(
+            "未检测到有效链接：请每行粘贴 https://… 网址或 magnet:?… 磁力链接（网盘可附提取码）"
+        )
+        self.probe_detail_lbl.hide()
+        self.pwd_edit.hide()
+        self.login_btn.hide()
+        self.pick_files_btn.hide()
+        self.keep_free_btn.hide()
+        self.batch_probe_btn.hide()
+        self.scrape_web_btn.hide()
+        self._scrape_target = ""
+        self._pick_share_url = ""
+        self._picked_fids = []
+        self._yt_sub_url = ""
+        self._yt_sub_choice = None
+        self.yt_sub_btn.hide()
+        self.recog_frame.show()
+        self.recog_collapsible.set_expanded(True)
+        if emit_toast:
+            self._host.toast_requested.emit("未检测到有效链接，请粘贴 https:// 网址或磁力链接")
+
     def _refresh_analysis(self) -> None:
         self._cancel_intent_probe()
         self._reset_probe_detail()
@@ -1696,34 +1732,40 @@ class CapturePage(QWidget):
         plats = list(info.get("platforms") or ())
         cands = list(info.get("candidates") or ())
         if count == 0:
-            self.preadmit_badge.hide()
-            self.recog_badge.set_badge("待确认", "warn")
-            self.recog_lbl.setText("未识别到平台，仍可尝试下载")
-            self.pwd_edit.hide()
-            self.login_btn.hide()
-            self.pick_files_btn.hide()
-            self.keep_free_btn.hide()
-            self.batch_probe_btn.hide()
-            self.scrape_web_btn.hide()
-            self._scrape_target = ""
-            self._pick_share_url = ""
-            self._picked_fids = []
-            self._yt_sub_url = ""
-            self._yt_sub_choice = None
-            self.yt_sub_btn.hide()
+            self._show_no_url_format_guidance(emit_toast=False)
+            return
         else:
             p0 = plats[0]
             label = self._friendly_platform_label(p0)
-            plat_labels = [self._friendly_platform_label(p) for p in plats[:4]]
-            plat_summary = " / ".join(plat_labels) + (f" 等 {len(plats)} 平台" if len(plats) > 4 else "")
-            self.recog_badge.set_badge(f"{count} 个链接", "ok")
+            unknown_cands = [c for c in cands if c.platform in ("unknown", "sites")]
+            known_cands = [c for c in cands if c.platform not in ("unknown", "sites")]
             rule = PF.info(p0).naming if PF.is_known(p0) else ""
             desc = describe_path(str(self._host.s.out_dir or ""), rule)
             upwds = tuple(info.get("unpack_passwords") or ())
             up_hint = f" · 解压码: {', '.join(upwds[:2])}" if upwds else ""
             sem_s = str(info.get("semantic_summary") or "")
             sem_hint = f" · {sem_s}" if sem_s else ""
-            self.recog_lbl.setText(f"识别平台：{plat_summary} · 保存模板：{desc.platform_rule or desc.raw}{up_hint}{sem_hint}")
+            if unknown_cands and not known_cands:
+                self.recog_badge.set_badge(f"未知平台 · {count} 条", "warn")
+                self.recog_lbl.setText(
+                    f"未知平台网址（{count} 条网页链接）：非内置专配站点，将单独按通用网页媒体规则探测（动态页面可点「用网页嗅探」）"
+                    f" · 保存模板：{desc.platform_rule or desc.raw}{up_hint}"
+                )
+            else:
+                known_plats = [p for p in plats if p not in ("unknown", "sites")] or plats
+                plat_labels = [self._friendly_platform_label(p) for p in known_plats[:4]]
+                plat_summary = " / ".join(plat_labels) + (
+                    f" 等 {len(known_plats)} 平台" if len(known_plats) > 4 else ""
+                )
+                unk_note = (
+                    f"（另含 {len(unknown_cands)} 条未知平台网址单独按通用网页探测）"
+                    if unknown_cands
+                    else ""
+                )
+                self.recog_badge.set_badge(f"{count} 个链接", "ok")
+                self.recog_lbl.setText(
+                    f"识别平台：{plat_summary}{unk_note} · 保存模板：{desc.platform_rule or desc.raw}{up_hint}{sem_hint}"
+                )
             scrape_url = next(
                 (
                     c.url
@@ -1745,11 +1787,21 @@ class CapturePage(QWidget):
                 if len(netdisk_cands) == 1:
                     self.pwd_edit.setPlaceholderText("网盘提取码")
                     from ...engines.netdisk import pwd_from_query
-                    pwd = pwd_from_query(netdisk_cands[0].raw_url) or pwd_from_query(text) or text_pwd(text)
+
+                    c_nd = netdisk_cands[0]
+                    c_excerpt = getattr(getattr(c_nd, "source", None), "excerpt", "") or ""
+                    pwd = (
+                        pwd_from_query(c_nd.url)
+                        or pwd_from_query(c_nd.raw_url)
+                        or text_pwd(c_excerpt)
+                    )
                     cur_pwd = self.pwd_edit.text().strip()
                     if pwd and (not cur_pwd or cur_pwd == self._auto_pwd):
                         self._auto_pwd = pwd
                         self.pwd_edit.setText(pwd)
+                    elif not pwd and self._auto_pwd and cur_pwd == self._auto_pwd:
+                        self.pwd_edit.clear()
+                        self._auto_pwd = ""
                     if netdisk_cands[0].url != self._pick_share_url:
                         self._pick_share_url = netdisk_cands[0].url
                         self._picked_fids = []
@@ -2195,12 +2247,38 @@ class CapturePage(QWidget):
         self.link_edit.setPlainText("\n".join(kept_lines))
         self._host.toast_requested.emit(f"保留 {len(norm_free_urls)} 条免登录链接（蓝奏、城通）")
 
+    def _format_receipt_lines(self, receipts: list[dict]) -> str:
+        status_map = {"added": "新增", "duplicate": "重复", "failed": "失败"}
+        rows: list[str] = []
+        for item in receipts[:6]:
+            ln = item.get("line_no", "?")
+            st_lbl = status_map.get(str(item.get("status") or ""), str(item.get("status") or ""))
+            raw_first = str(item.get("raw_block") or "").splitlines()[0] if item.get("raw_block") else ""
+            if hasattr(self._host, "redact_capture_error"):
+                raw_first = self._host.redact_capture_error(raw_first)
+            reason = str(item.get("reason") or "")
+            snippet = raw_first[:44] + ("…" if len(raw_first) > 44 else "")
+            rows.append(f"第 {ln} 行 [{st_lbl}] {snippet}" + (f" — {reason}" if reason else ""))
+        if len(receipts) > 6:
+            rows.append(f"… 共 {len(receipts)} 条记录")
+        return "\n".join(rows)
+
     def submit_capture(self) -> None:
-        raw = self.link_edit.toPlainText().strip()
+        import re as _re
+
+        raw_full = self.link_edit.toPlainText()
+        raw = raw_full.strip()
         if not raw:
-            self._host.toast_requested.emit("粘贴至少一个链接")
+            self._show_no_url_format_guidance(emit_toast=True)
+            self.link_edit.setFocus()
             return
         info = self._host.analyse_text(raw)
+        has_any_scheme = bool(_re.search(r"(?:[a-zA-Z][a-zA-Z0-9+.-]*://|magnet:\?)", raw, _re.I))
+        if int(info.get("count", 0)) == 0 and not info.get("ed2k_links") and not has_any_scheme:
+            self._show_no_url_format_guidance(emit_toast=True)
+            self.link_edit.setFocus()
+            return
+
         # Lightweight local duplicate check for direct filename URLs
         try:
             import os as _os
@@ -2220,6 +2298,7 @@ class CapturePage(QWidget):
             pass
         if info.get("has_bt") and bt_enabled():
             from .. import bt_notice
+
             if bt_notice.need_notice(self._host.s):
                 choice = bt_notice.ask_notice(self, self._host.s)
                 if choice == bt_notice.SETTINGS:
@@ -2228,21 +2307,44 @@ class CapturePage(QWidget):
                 if choice != bt_notice.GO:
                     return
         qh = int(self.quality_combo.currentData())
-        a, d, errs = self._host.admit_text(
-            raw,
+        admit_kwargs = dict(
             images=self.pill_img.isChecked(),
             videos=self.pill_vid.isChecked(),
             audios=self.pill_aud.isChecked(),
             documents=self.pill_doc.isChecked(),
             captions=self.pill_cap.isChecked(),
-            stop_on_existing=max(1, int(getattr(self._host.s, "stop_on_existing", 10) or 10)) if self.pill_incr.isChecked() else 0,
+            stop_on_existing=max(1, int(getattr(self._host.s, "stop_on_existing", 10) or 10))
+            if self.pill_incr.isChecked()
+            else 0,
             max_items=int(getattr(self._host.s, "default_max_items", 0) or 0),
             max_height=None if qh < 0 else qh,
             access_code=self.pwd_edit.text().strip() if not self.pwd_edit.isHidden() else "",
             youtube_subtitles=self._yt_sub_choice,
             selected_fids=self._picked_fids or None,
         )
-        if a:
+        host_dict = getattr(self._host, "__dict__", {})
+        if "admit_text" not in host_dict and hasattr(self._host, "admit_text_detailed"):
+            report = self._host.admit_text_detailed(raw_full, **admit_kwargs)
+        else:
+            a_raw, d_raw, errs_raw = self._host.admit_text(raw_full, **admit_kwargs)
+            report = {
+                "added": int(a_raw),
+                "duplicates": int(d_raw),
+                "failed": len(errs_raw),
+                "errors": list(errs_raw),
+                "line_receipts": [],
+                "failed_blocks": [raw_full] if errs_raw else [],
+                "no_valid_url": False,
+            }
+        self._last_submit_receipt = report
+        a = int(report.get("added", 0))
+        d = int(report.get("duplicates", 0))
+        f_cnt = int(report.get("failed", 0))
+        errs = list(report.get("errors") or [])
+        failed_blocks = list(report.get("failed_blocks") or [])
+        line_receipts = list(report.get("line_receipts") or [])
+
+        if a > 0:
             self._host.s.videos = bool(self.pill_vid.isChecked())
             self._host.s.images = bool(self.pill_img.isChecked())
             self._host.s.audios = bool(self.pill_aud.isChecked())
@@ -2254,6 +2356,8 @@ class CapturePage(QWidget):
             except Exception:
                 pass
             self._record_recent_input(raw)
+
+        if a > 0 and f_cnt == 0:
             self.link_edit.clear()
             self.pwd_edit.clear()
             self._auto_pwd = ""
@@ -2269,13 +2373,62 @@ class CapturePage(QWidget):
             self._reset_batch_probe_ui()
             self.recog_frame.hide()
             self._refresh_right_dock()
-            self._host.toast_requested.emit(f"已加入下载：{a} 个任务" + (f"（跳过 {d} 个重复）" if d else ""))
+            self._host.toast_requested.emit(
+                f"已加入下载：{a} 个任务" + (f"（跳过 {d} 个重复）" if d else "")
+            )
             self.submitted.emit()
-        elif d:
+        elif a > 0 and f_cnt > 0:
+            preserved = "\n".join(b for b in failed_blocks if b.strip())
+            self.link_edit.setPlainText(preserved)
+            self._preview_timer.stop()
+            self._update_line_count_badge(0)
+            self._refresh_right_dock()
+            summary = f"入队回执：新增 {a} 条、重复 {d} 条、失败 {f_cnt} 条（已保留失败行及提取码，修改后可重试）"
+            self.recog_badge.set_badge(f"部分完成 · 失败 {f_cnt}", "warn")
+            self.recog_lbl.setText(summary)
+            detail_txt = self._format_receipt_lines(line_receipts)
+            if detail_txt:
+                self.probe_detail_lbl.setText(detail_txt)
+                self.probe_detail_lbl.show()
+            self.recog_frame.show()
+            self.recog_collapsible.set_expanded(True)
+            self.link_edit.setFocus()
+            toast_msg = f"新增 {a} 条、跳过重复 {d} 条、失败 {f_cnt} 条"
+            if errs:
+                toast_msg += f"：{errs[0]}"
+            self._host.toast_requested.emit(toast_msg)
+        elif d > 0 and f_cnt == 0:
             self._record_recent_input(raw)
-            self._host.toast_requested.emit(f"{d} 个链接均已在队列中")
-        elif errs:
-            self._host.toast_requested.emit(errs[0])
+            self.recog_badge.set_badge(f"全部重复 · {d} 条", "warn")
+            self.recog_lbl.setText(f"入队回执：新增 0 条、重复 {d} 条、失败 0 条（链接均已在队列中）")
+            detail_txt = self._format_receipt_lines(line_receipts)
+            if detail_txt:
+                self.probe_detail_lbl.setText(detail_txt)
+                self.probe_detail_lbl.show()
+            self.recog_frame.show()
+            self.recog_collapsible.set_expanded(True)
+            self.link_edit.setFocus()
+            self._host.toast_requested.emit(f"{d} 个链接均已在队列中（新增 0 条）")
+        else:
+            if d > 0 and failed_blocks:
+                preserved = "\n".join(b for b in failed_blocks if b.strip())
+                self.link_edit.setPlainText(preserved)
+                self._preview_timer.stop()
+            summary = f"入队回执：新增 0 条、重复 {d} 条、失败 {f_cnt} 条"
+            if errs:
+                summary_with_err = f"{summary}：{errs[0]}"
+            else:
+                summary_with_err = summary
+            self.recog_badge.set_badge(f"入队失败 · {max(1, f_cnt)} 条", "err" if d == 0 else "warn")
+            self.recog_lbl.setText(summary_with_err)
+            detail_txt = self._format_receipt_lines(line_receipts)
+            if detail_txt:
+                self.probe_detail_lbl.setText(detail_txt)
+                self.probe_detail_lbl.show()
+            self.recog_frame.show()
+            self.recog_collapsible.set_expanded(True)
+            self.link_edit.setFocus()
+            self._host.toast_requested.emit(summary_with_err)
 
     def _recent_settings(self) -> QSettings | None:
         try:

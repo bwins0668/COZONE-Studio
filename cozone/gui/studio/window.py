@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -32,7 +33,7 @@ from ...core.platform_groups import ALL_NETDISK_SET
 from ...core.scheduler import FAILED, NEED_LOGIN, NEED_VERIFY, QUEUED, RUNNING
 from ...core.search_history_store import (
     SCOPE_LABELS,
-    clear_all_workspace_search_history,
+    clear_all_workspace_search_history_report,
     shared_search_history_store,
 )
 from ...core.settings import Settings, app_dir
@@ -485,9 +486,31 @@ class StudioWindow(QMainWindow):
         nav_lay.setContentsMargins(8, 10, 8, 10)
         nav_lay.setSpacing(4)
 
-        # Always-visible 3-workspace primary switcher at top of NavRail (COZONE v0.80.0 Unified Shell)
+        # Grouped scrollable primary/sub-navigation container above pinned system footer
+        self._nav_scroll = QScrollArea(self.nav_rail)
+        self._nav_scroll.setObjectName("studioNavScroll")
+        self._nav_scroll.setFrameShape(QFrame.NoFrame)
+        self._nav_scroll.setWidgetResizable(True)
+        self._nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._nav_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._nav_scroll.setFocusPolicy(Qt.NoFocus)
+        self._nav_scroll.viewport().setAutoFillBackground(False)
+        self._nav_scroll.setStyleSheet(
+            "QScrollArea#studioNavScroll, QScrollArea#studioNavScroll > QWidget > QWidget {"
+            " background: transparent; border: none; }"
+            "QScrollArea#studioNavScroll QScrollBar:vertical {"
+            " width: 4px; margin: 0px; background: transparent; }"
+        )
+        self._nav_scroll_host = QWidget(self._nav_scroll)
+        self._nav_scroll_host.setAutoFillBackground(False)
+        self._nav_upper_lay = QVBoxLayout(self._nav_scroll_host)
+        upper_lay = self._nav_upper_lay
+        upper_lay.setContentsMargins(0, 0, 0, 0)
+        upper_lay.setSpacing(4)
+
+        # Always-visible 5-workspace primary switcher at top of NavRail
         for ws_idx, (ws_key, ws_full, ws_short, ws_icon) in enumerate(_WORKSPACE_RAIL_ITEMS, 1):
-            wbtn = NavRailButton(f"  {ws_full}", self.nav_rail)
+            wbtn = NavRailButton(f"  {ws_full}", self._nav_scroll_host)
             wbtn.setCheckable(True)
             wbtn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
             wbtn.setIconSize(QSize(18, 18))
@@ -501,20 +524,18 @@ class StudioWindow(QMainWindow):
             wbtn.set_short_label(ws_short)
             wbtn.setProperty("_icon_name", ws_icon)
             wbtn.clicked.connect(lambda _c=False, w=ws_key: self.switch_workspace(w))
-            nav_lay.addWidget(wbtn)
+            upper_lay.addWidget(wbtn)
             self._ws_rail_buttons[ws_key] = wbtn
             self._ws_rail_labels[ws_key] = ws_full
 
-        ws_div = QFrame(self.nav_rail)
+        ws_div = QFrame(self._nav_scroll_host)
         ws_div.setObjectName("studioDialogDivider")
         ws_div.setFixedHeight(1)
         self._ws_rail_div = ws_div
-        nav_lay.addSpacing(2)
-        nav_lay.addWidget(ws_div)
-        nav_lay.addSpacing(2)
+        upper_lay.addWidget(ws_div)
 
         for key, label, icon_name in _NAV_ITEMS:
-            btn = NavRailButton(f"  {label}", self.nav_rail)
+            btn = NavRailButton(f"  {label}", self._nav_scroll_host)
             btn.setCheckable(True)
             btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
             btn.setIconSize(QSize(18, 18))
@@ -522,14 +543,14 @@ class StudioWindow(QMainWindow):
             btn.setToolTip(label)
             btn.set_short_label(_SHORT_NAV_LABELS.get(key, label[:2]))
             btn.clicked.connect(lambda _c=False, k=key: self._on_nav_button_clicked(k))
-            nav_lay.addWidget(btn)
+            upper_lay.addWidget(btn)
             self._nav_buttons[key] = btn
             self._nav_labels[key] = label
             btn.setProperty("_icon_name", icon_name)
 
         for items in (_CINEMA_NAV_ITEMS, _LIVE_NAV_ITEMS, _MUSIC_NAV_ITEMS, _EBOOK_NAV_ITEMS):
             for key, label, icon_name in items:
-                btn = NavRailButton(f"  {label}", self.nav_rail)
+                btn = NavRailButton(f"  {label}", self._nav_scroll_host)
                 btn.setCheckable(True)
                 btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
                 btn.setIconSize(QSize(18, 18))
@@ -538,13 +559,13 @@ class StudioWindow(QMainWindow):
                 btn.set_short_label(_SHORT_NAV_LABELS.get(key, label[:2]))
                 btn.clicked.connect(lambda _c=False, k=key: self._on_nav_button_clicked(k))
                 btn.hide()
-                nav_lay.addWidget(btn)
+                upper_lay.addWidget(btn)
                 self._nav_buttons[key] = btn
                 self._nav_labels[key] = label
                 btn.setProperty("_icon_name", icon_name)
 
         # Hidden legacy quick cycle button kept for compatibility with external callers/tests
-        self.ws_quick_btn = NavRailButton("  切换工作区", self.nav_rail)
+        self.ws_quick_btn = NavRailButton("  切换工作区", self._nav_scroll_host)
         self.ws_quick_btn.setFixedHeight(_RAIL_BTN_H_COLLAPSED)
         self.ws_quick_btn.setIconSize(QSize(18, 18))
         self.ws_quick_btn.setCursor(Qt.PointingHandCursor)
@@ -553,22 +574,28 @@ class StudioWindow(QMainWindow):
         self.ws_quick_btn.setProperty("_icon_name", "download")
         self.ws_quick_btn.clicked.connect(self._cycle_workspace)
         self.ws_quick_btn.hide()
-        nav_lay.addWidget(self.ws_quick_btn)
+        upper_lay.addWidget(self.ws_quick_btn)
 
-        nav_lay.addStretch(1)
+        upper_lay.addStretch(1)
+        self._nav_scroll.setWidget(self._nav_scroll_host)
+        self._nav_scroll.verticalScrollBar().valueChanged.connect(
+            lambda _v=0: self.nav_rail.set_active_button(
+                self._nav_buttons.get(self._current_page),
+                animate=False,
+            )
+        )
+        nav_lay.addWidget(self._nav_scroll, 1)
 
-        # Subtle group divider separating primary workspace from system tools
+        # Subtle group divider separating primary workspace from pinned system tools
         rail_div = QFrame(self.nav_rail)
         rail_div.setObjectName("studioDialogDivider")
         rail_div.setFixedHeight(1)
         self._rail_div = rail_div
         nav_lay.addWidget(rail_div)
-        nav_lay.addSpacing(6)
 
         # Persistent Mini-Now-Playing Pill when Music is playing/loaded outside Discover Music
         self.mini_player = MiniNowPlayingCard(self.nav_rail)
         nav_lay.addWidget(self.mini_player)
-        nav_lay.addSpacing(4)
 
         # Disk storage summary capsule inside NavRail footer
         self.disk_card = QFrame(self.nav_rail)
@@ -586,7 +613,6 @@ class StudioWindow(QMainWindow):
         dc_lay.addWidget(self.disk_lbl)
         dc_lay.addWidget(self.disk_bar)
         nav_lay.addWidget(self.disk_card)
-        nav_lay.addSpacing(4)
 
         # Online App Update modal trigger (GitHub Releases) — always visible in left rail
         self.app_update_btn = NavRailButton("  检查更新", self.nav_rail)
@@ -1034,6 +1060,8 @@ class StudioWindow(QMainWindow):
         self.host.toast_requested.connect(self.toast.flash)
         self.host.tasks_updated.connect(self._refresh_shell_badges)
         self.host.notices_changed.connect(self._refresh_shell_badges)
+        if hasattr(self.host, "persistence_state_changed"):
+            self.host.persistence_state_changed.connect(self._refresh_shell_badges)
         self.host.subscriptions_changed.connect(self._on_subscriptions_changed)
         self.host.status_changed.connect(self._refresh_shell_badges)
         self.host.library_changed.connect(self._on_library_changed)
@@ -1120,60 +1148,99 @@ class StudioWindow(QMainWindow):
         items = self._workspace_nav_items()
         idx = int(one_based_index) - 1
         if 0 <= idx < len(items):
-            self.switch_page(items[idx][0])
+            self._on_nav_button_clicked(items[idx][0])
 
     def _on_nav_button_clicked(self, key: str) -> None:
-        if (
-            key == "cinema_watch"
-            and self.page_cinema is not None
-            and getattr(self.page_cinema, "_cur_item", None) is None
-        ):
-            self.toast.flash("请先在片库选择影片")
-            self.switch_page("cinema_discover")
-            return
+        if key == "cinema_watch":
+            pc = self._ensure_cinema_page()
+            if getattr(pc, "_cur_item", None) is None:
+                self.toast.flash("请先在片库选择影片")
+                self.switch_page("cinema_discover")
+                return
         if key in _EBOOK_NAV_KEYS and self._current_workspace != "ebook":
             self.switch_workspace("ebook", target_page=key)
             return
         self.switch_page(key)
 
+    @staticmethod
+    def _focus_visible_widget(widget: QWidget | None) -> bool:
+        if widget is None or not widget.isVisible() or not widget.isEnabled():
+            return False
+        widget.setFocus(Qt.ShortcutFocusReason)
+        sel_fn = getattr(widget, "selectAll", None)
+        if callable(sel_fn):
+            sel_fn()
+        return True
+
     def _focus_page_search(self) -> None:
         cur = self._current_page
         if cur == "transfers":
-            self.page_transfers.search_box.setFocus()
+            self._focus_visible_widget(self.page_transfers.search_box)
         elif cur == "library":
-            self.page_library.search_edit.setFocus()
+            self._focus_visible_widget(self.page_library.search_edit)
         elif cur == "discover" and hasattr(self.page_discover, "fed_input"):
-            self.page_discover.fed_input.setFocus()
+            self._focus_visible_widget(self.page_discover.fed_input)
+        elif cur == "sniff":
+            ps = self.page_sniff
+            dlg = getattr(ps, "_dlg", None) or getattr(ps, "panel", None)
+            edit = (getattr(dlg, "url_edit", None) or getattr(dlg, "url_input", None)) if dlg is not None else None
+            if not self._focus_visible_widget(edit):
+                self.switch_page("discover")
+                self._focus_visible_widget(self.page_discover.fed_input)
         elif cur == "control":
-            self.page_control.search_box.setFocus()
+            self._focus_visible_widget(self.page_control.search_box)
         elif cur == "subscriptions" and hasattr(self.page_subscriptions, "kw_add_edit"):
-            self.page_subscriptions.kw_add_edit.setFocus()
+            self._focus_visible_widget(self.page_subscriptions.kw_add_edit)
         elif cur == "capture":
-            self.page_capture.link_edit.setFocus()
-        elif cur in _CINEMA_NAV_KEYS and self.page_cinema is not None:
+            self._focus_visible_widget(self.page_capture.link_edit)
+        elif cur in _CINEMA_NAV_KEYS or self._current_workspace == "cinema":
             if self._cinema_fullscreen:
                 self._set_cinema_fullscreen(False)
-            if hasattr(self.page_cinema, "search_edit"):
-                self.page_cinema.search_edit.setFocus()
-                self.page_cinema.search_edit.selectAll()
-        elif cur in _MUSIC_NAV_KEYS and self.page_music is not None:
-            cnhifi = getattr(self.page_music, "cnhifi_page", None)
-            if cur == "music_cnhifi" and cnhifi is not None and hasattr(cnhifi, "search_input"):
-                cnhifi.search_input.setFocus()
-                cnhifi.search_input.selectAll()
-            elif hasattr(self.page_music, "search_input"):
-                self.page_music.search_input.setFocus()
-                self.page_music.search_input.selectAll()
-        elif cur == "live_home" and self.page_live is not None:
+            pc = self._ensure_cinema_page()
+            if cur == "cinema_watchlist" and self._focus_visible_widget(getattr(pc, "wl_filter_edit", None)):
+                return
+            if cur == "cinema_watch" and self._focus_visible_widget(getattr(pc, "ep_filter_edit", None)):
+                return
+            if self._focus_visible_widget(getattr(pc, "search_edit", None)):
+                return
+            self.switch_page("cinema_discover")
+            self._focus_visible_widget(getattr(pc, "search_edit", None))
+        elif cur in _MUSIC_NAV_KEYS or self._current_workspace == "music":
+            pm = self._ensure_music_page()
+            cnhifi = getattr(pm, "cnhifi_page", None)
+            if cur == "music_cnhifi" and cnhifi is not None and self._focus_visible_widget(getattr(cnhifi, "search_input", None)):
+                return
+            if cur == "music_library" and self._focus_visible_widget(getattr(pm, "lib_search", None)):
+                return
+            if self._focus_visible_widget(getattr(pm, "search_input", None)):
+                return
+            self.switch_page("music_discover")
+            self._focus_visible_widget(getattr(pm, "search_input", None))
+        elif cur in _LIVE_NAV_KEYS or self._current_workspace == "live":
+            pl = self._ensure_live_page()
             if self._live_fullscreen:
+                if self._focus_visible_widget(getattr(pl, "_fs_search_edit", None)):
+                    return
                 self._set_live_fullscreen(False)
-            self.page_live.search_edit.setFocus()
-            self.page_live.search_edit.selectAll()
-        elif (cur in _EBOOK_NAV_KEYS or self._current_workspace == "ebook") and self._page_ebook is not None:
+            if self._focus_visible_widget(getattr(pl, "search_edit", None)):
+                return
+            self.switch_page("live_home")
+            self._focus_visible_widget(getattr(pl, "search_edit", None))
+        elif cur in _EBOOK_NAV_KEYS or self._current_workspace == "ebook":
             if self._ebook_fullscreen:
                 self._set_ebook_fullscreen(False)
-            if hasattr(self._page_ebook, "focus_search"):
-                self._page_ebook.focus_search()
+            pe = self.page_ebook
+            sec = str(getattr(pe, "_current_section", cur) or cur)
+            if sec == "ebook_sources" and self._focus_visible_widget(getattr(pe, "source_filter_edit", None)):
+                return
+            if sec in ("ebook_discover", "ebook_shelf") and hasattr(pe, "focus_search"):
+                pe.focus_search()
+                fw = QApplication.focusWidget()
+                if fw is not None and fw.isVisible():
+                    return
+            self.switch_page("ebook_discover")
+            if hasattr(pe, "focus_search"):
+                pe.focus_search()
 
     def _handle_escape(self) -> None:
         if self._ebook_fullscreen:
@@ -2185,53 +2252,86 @@ class StudioWindow(QMainWindow):
             return
         win_h = max(0, int(self.height() or 0))
         collapsed = bool(self._rail_collapsed)
-        if win_h < 670:
-            btn_h = 34 if collapsed else 31
-            spacing = 2
-            margins = (8, 6, 8, 6)
-        elif win_h < 760:
-            btn_h = 38 if collapsed else 34
-            spacing = 2
-            margins = (8, 6, 8, 6)
-        else:
-            btn_h = _RAIL_BTN_H_COLLAPSED if collapsed else _RAIL_BTN_H_EXPANDED
-            spacing = 4
-            margins = (8, 10, 8, 10) if collapsed else (12, 12, 10, 12)
+        ideal_h = _RAIL_BTN_H_COLLAPSED if collapsed else _RAIL_BTN_H_EXPANDED
+        compact = win_h < 760
+        spacing = 2 if compact else 4
+        v_pad = 4 if win_h < 700 else (6 if compact else (10 if collapsed else 12))
+        margins = (8, v_pad, 8, v_pad) if collapsed else ((10, v_pad, 10, v_pad) if compact else (12, 12, 10, 12))
 
-        all_btns: list[NavRailButton] = list(self._ws_rail_buttons.values()) + list(self._nav_buttons.values())
+        upper_btns: list[NavRailButton] = list(self._ws_rail_buttons.values()) + [
+            b for k, b in self._nav_buttons.items() if k != "control"
+        ]
         if hasattr(self, "ws_quick_btn"):
-            all_btns.append(self.ws_quick_btn)
+            upper_btns.append(self.ws_quick_btn)
+        footer_btns: list[NavRailButton] = []
         if hasattr(self, "app_update_btn"):
-            all_btns.append(self.app_update_btn)
+            footer_btns.append(self.app_update_btn)
         if hasattr(self, "accounts_btn"):
-            all_btns.append(self.accounts_btn)
+            footer_btns.append(self.accounts_btn)
+        ctrl_btn = self._nav_buttons.get("control")
+        if ctrl_btn is not None:
+            footer_btns.append(ctrl_btn)
+        all_btns = upper_btns + footer_btns
+        vis_btns = [b for b in all_btns if not b.isHidden()]
 
-        if hasattr(self, "disk_card"):
-            self.disk_card.setVisible(not collapsed)
+        min_btn_h = max(
+            (b.minimum_rail_height(collapsed=collapsed) for b in vis_btns),
+            default=(35 if collapsed else 28),
+        )
 
         self._nav_lay.setContentsMargins(*margins)
         self._nav_lay.setSpacing(spacing)
-        for b in all_btns:
-            b.setFixedHeight(btn_h)
-        self._nav_lay.activate()
+        if hasattr(self, "_nav_upper_lay"):
+            self._nav_upper_lay.setSpacing(spacing)
 
         rail_h = int(self.nav_rail.height() or 0)
         bar_h = int(self.omnibar.height() or 48) if (hasattr(self, "omnibar") and not self.omnibar.isHidden()) else 0
         avail_h = rail_h if rail_h >= 200 else max(200, win_h - bar_h)
-        vis_btn_count = sum(1 for b in all_btns if not b.isHidden())
-        min_needed = int(self._nav_lay.totalMinimumSize().height() or 0)
-        if avail_h > 0 and min_needed > avail_h:
-            if not collapsed and hasattr(self, "disk_card") and not self.disk_card.isHidden():
-                self.disk_card.hide()
-                self._nav_lay.activate()
-                min_needed = int(self._nav_lay.totalMinimumSize().height() or 0)
-            if vis_btn_count > 0 and min_needed > avail_h:
-                excess = min_needed - avail_h
-                reduce_per = (excess + vis_btn_count - 1) // vis_btn_count
-                clamped_h = max(22, btn_h - reduce_per)
-                for b in all_btns:
-                    b.setFixedHeight(clamped_h)
-                self._nav_lay.activate()
+
+        vis_upper = sum(1 for b in upper_btns if not b.isHidden())
+        vis_footer = sum(1 for b in footer_btns if not b.isHidden())
+        vis_total = vis_upper + vis_footer
+
+        def _fixed_overhead(include_disk: bool) -> int:
+            upper_items = vis_upper + (
+                1 if (hasattr(self, "_ws_rail_div") and not self._ws_rail_div.isHidden()) else 0
+            )
+            upper_fixed = (
+                (1 if (hasattr(self, "_ws_rail_div") and not self._ws_rail_div.isHidden()) else 0)
+                + max(0, upper_items - 1) * spacing
+            )
+            mini_vis = hasattr(self, "mini_player") and not self.mini_player.isHidden()
+            mini_h = int(self.mini_player.sizeHint().height() or self.mini_player.height() or 48) if mini_vis else 0
+            disk_h = (
+                int(self.disk_card.sizeHint().height() or self.disk_card.height() or 44)
+                if (include_disk and hasattr(self, "disk_card"))
+                else 0
+            )
+            div_vis = hasattr(self, "_rail_div") and not self._rail_div.isHidden()
+            footer_items = vis_footer + (1 if div_vis else 0) + (1 if mini_vis else 0) + (1 if include_disk else 0)
+            footer_fixed = (1 if div_vis else 0) + mini_h + disk_h + max(0, footer_items - 1) * spacing
+            return margins[1] + margins[3] + upper_fixed + spacing + footer_fixed
+
+        want_disk = (not collapsed) and hasattr(self, "disk_card")
+        if want_disk and vis_total > 0 and (avail_h - _fixed_overhead(True)) < (vis_total * ideal_h):
+            want_disk = False
+        if hasattr(self, "disk_card"):
+            self.disk_card.setVisible(want_disk)
+
+        fixed_h = _fixed_overhead(want_disk)
+        fit_h = ((avail_h - fixed_h) // vis_total) if vis_total > 0 else ideal_h
+        btn_h = max(min_btn_h, min(ideal_h, fit_h))
+
+        for b in all_btns:
+            b.setFixedHeight(btn_h)
+        if hasattr(self, "_nav_upper_lay"):
+            self._nav_upper_lay.activate()
+        self._nav_lay.activate()
+        active_btn = self._nav_buttons.get(getattr(self, "_current_page", ""))
+        if active_btn is not None and not active_btn.isHidden():
+            if hasattr(self, "_nav_scroll") and active_btn in upper_btns:
+                self._nav_scroll.ensureWidgetVisible(active_btn, 0, 4)
+            self.nav_rail.set_active_button(active_btn, animate=False)
 
     def _set_rail_collapsed(self, collapsed: bool) -> None:
         self._rail_collapsed = bool(collapsed)
@@ -2560,8 +2660,50 @@ class StudioWindow(QMainWindow):
         self.switch_page("discover")
         self.page_discover.search_all_tabs(keyword)
 
+    def _open_recent_search_history_view(self) -> None:
+        self.switch_page("discover")
+        pg = self.page_discover
+        hbar = getattr(pg, "search_history_bar", None)
+        if hbar is not None and hasattr(hbar, "refresh"):
+            try:
+                hbar.refresh()
+            except Exception:
+                pass
+        self._focus_visible_widget(getattr(pg, "fed_input", None))
+
+    def _open_control_section_from_palette(self, tab_key: str, raw_term: str = "") -> None:
+        self.switch_page("control")
+        pc = self.page_control
+        section_names = {
+            "general": ("general", "常规与外观", "常规", "外观", "设置", "控制中心"),
+            "network": ("network", "网络与策略", "网络", "策略", "网络与代理"),
+            "engines": ("engines", "引擎与 bt", "引擎", "引擎与bt"),
+            "health": ("health", "清理与健康", "健康", "清理与查重"),
+        }
+        norm_t = str(raw_term or "").strip().lower()
+        all_sec_tokens = {tok for vals in section_names.values() for tok in vals}
+        is_section_alias = (not norm_t) or (norm_t in all_sec_tokens) or any(
+            norm_t in full_lbl for full_lbl in ("常规与外观", "网络与策略", "引擎与 bt", "清理与健康")
+            if len(norm_t) >= 2 and norm_t not in ("bt", "代理")
+        )
+        effective_filter = ""
+        if not is_section_alias:
+            sec_page = getattr(pc, "_section_pages", {}).get(tab_key)
+            card_text_fn = getattr(pc, "_card_search_text", None)
+            if sec_page is not None and callable(card_text_fn):
+                from .widgets import StudioCard
+
+                if any(norm_t in card_text_fn(card) for card in sec_page.findChildren(StudioCard)):
+                    effective_filter = str(raw_term).strip()
+        if pc.search_box.text() != effective_filter:
+            pc.search_box.setText(effective_filter)
+        elif hasattr(pc, "_on_search"):
+            pc._on_search(effective_filter)
+        pc.select_tab(tab_key)
+        self._focus_visible_widget(pc.search_box)
+
     def clear_all_search_histories(self) -> int:
-        cleared = int(clear_all_workspace_search_history() or 0)
+        cleared, failed_scopes = clear_all_workspace_search_history_report()
         if self._page_discover is not None and hasattr(self._page_discover, "_widgets"):
             nd = self._page_discover._widgets.get("netdisk")
             nd_store = getattr(nd, "_store", None) if nd is not None else None
@@ -2572,7 +2714,8 @@ class StudioWindow(QMainWindow):
                         nd_store.clear_history()
                         cleared += len(rem)
                 except Exception:
-                    pass
+                    if "网盘搜源记录" not in failed_scopes:
+                        failed_scopes.append("网盘搜源记录")
         pm = getattr(self, "page_music", None)
         cnhifi_pg = getattr(pm, "cnhifi_page", None) if pm is not None else None
         pe = getattr(self, "_page_ebook", None)
@@ -2615,7 +2758,11 @@ class StudioWindow(QMainWindow):
             except Exception:
                 pass
         if hasattr(self, "toast"):
-            self.toast.flash("已清空全站搜索历史")
+            if failed_scopes:
+                scope_desc = "、".join(failed_scopes)
+                self.toast.flash(f"搜索记录清空失败（未清空：{scope_desc}），原有记录已保留")
+            else:
+                self.toast.flash("已清空全站搜索历史（播放历史与收藏已保留）")
         return cleared
 
     def _recall_search_history(self, scope: str, keyword: str) -> None:
@@ -3040,16 +3187,17 @@ class StudioWindow(QMainWindow):
             ("传输", fmt("Ctrl+4"), lambda: self.switch_page("transfers")),
             ("订阅追更", fmt("Ctrl+5"), lambda: self.switch_page("subscriptions")),
             ("作品库", fmt("Ctrl+6"), lambda: self.switch_page("library")),
-            ("控制中心", fmt("Ctrl+7"), lambda: self.switch_page("control")),
+            ("控制中心", fmt("Ctrl+7"), lambda: self._open_control_section_from_palette("general", "")),
             ("音乐 · CNHiFi 专区", "母带专辑与无损镜像", lambda: self.switch_workspace("music", target_page="music_cnhifi")),
             ("音乐 · 正在播放", "歌词舞台与播放队列", lambda: self.switch_workspace("music", target_page="music_player")),
             ("音乐 · 本地与收藏", "本地无损曲库与红心收藏", lambda: self.switch_workspace("music", target_page="music_library")),
-            ("影院 · 追剧与历史", "追剧单与观看进度续播", lambda: self.switch_workspace("cinema", target_page="cinema_watchlist")),
+            ("影院 · 追剧与历史", "追剧单与观看播放历史续播", lambda: self.switch_workspace("cinema", target_page="cinema_watchlist")),
             ("直播 · 我的收藏", "常看电视频道与电台收藏", lambda: self.switch_workspace("live", target_page="live_fav")),
+            ("搜索历史 · 查看最近搜索记录", "浏览与重搜各工作台搜索词（不影响播放历史与收藏）", self._open_recent_search_history_view),
             ("检查更新", f"当前版本 v{__version__}", self.open_app_update_dialog),
             ("账号与会员", "登录和管理会员凭据", lambda: self.open_accounts()),
             ("网络与代理", "控制中心",
-             lambda: (self.switch_page("control"), self.page_control.select_tab("network"))),
+             lambda: self._open_control_section_from_palette("network", "")),
             ("搜索音乐", "音乐",
              lambda: self.switch_workspace("music", target_page="music_discover")),
             ("通知", "查看警告与恢复操作", self._open_notifications_drawer),
@@ -3058,9 +3206,18 @@ class StudioWindow(QMainWindow):
             ("快捷键", "F1", lambda: self.quick_help.popup()),
             ("切换主题", "Obsidian / Midnight / Alabaster / Warm Paper", self._cycle_theme),
             ("清理与查重", "清理缓存、孤立 BT 分片与 SHA-256 重复大文件",
-             lambda: (self.switch_page("control"), self.page_control.select_tab("health"), self.page_control.scan_cleanup())),
-            ("搜索历史 · 清空全站搜索记录", "清理影院、音乐、直播与搜源搜索历史", self.clear_all_search_histories),
+             lambda: (self._open_control_section_from_palette("health", ""), self.page_control.scan_cleanup())),
+            ("搜索历史 · 清空全站搜索记录", "仅清理各工作台搜索词，保留播放历史与收藏（需确认）", self.clear_all_search_histories),
         ]
+        if hasattr(self.host, "queue_persistence_status"):
+            qp_st = self.host.queue_persistence_status()
+            retry_fn = getattr(self.host, "retry_persistence", None) or getattr(self.host, "retry_queue_persistence", None)
+            if callable(retry_fn) and (qp_st.get("readonly") or qp_st.get("tasks_readonly") or qp_st.get("archive_error") or qp_st.get("save_error")):
+                cmds.insert(0, (
+                    "队列 · 重试队列与归档持久化",
+                    str(qp_st.get("action_label") or "恢复队列文件并合并增量"),
+                    retry_fn,
+                ))
         active_owner = media_focus_mod.active_media_owner()
         if active_owner is not None:
             owner_labels = {
@@ -3207,15 +3364,69 @@ class StudioWindow(QMainWindow):
                     ))
 
         if prefix in ("", "@"):
-            for tid, st in list(self.sched.tasks.items())[-20:][::-1]:
-                title = str(st.cur_name or getattr(st.spec, "url", "") or tid).strip()
-                plat = getattr(st.spec, "platform", "")
-                if term and term not in title.lower() and term not in plat.lower():
-                    continue
+            all_tasks = list(self.sched.tasks.items())[::-1]
+            total_all = len(all_tasks)
+            status_labels = {
+                "running": "下载中",
+                "queued": "排队中",
+                "paused": "已暂停",
+                "done": "已完成",
+                "completed": "已完成",
+                "failed": "失败",
+                "error": "失败",
+                "cancelled": "已取消",
+                "canceled": "已取消",
+            }
+            title_counts: dict[str, int] = {}
+            task_meta: list[tuple[str, object, str, str, str, str]] = []
+            for tid, st in all_tasks:
+                tid_s = str(tid)
+                title = str(st.cur_name or getattr(st.spec, "url", "") or tid_s).strip()
+                plat = str(getattr(st.spec, "platform", "") or "").strip()
+                plat_lbl = (_PF.label(plat) if (plat and _PF.is_known(plat)) else plat) or "通用"
+                raw_st = str(getattr(st, "status", "") or "").strip()
+                st_lbl = status_labels.get(raw_st.lower(), raw_st or "未知")
+                norm_t = title.casefold()
+                title_counts[norm_t] = title_counts.get(norm_t, 0) + 1
+                task_meta.append((tid_s, st, title, plat, plat_lbl, st_lbl))
+
+            matched_tasks: list[tuple[str, object, str, str, str, str]] = []
+            for tid_s, st, title, plat, plat_lbl, st_lbl in task_meta:
+                if term:
+                    raw_st = str(getattr(st, "status", "") or "")
+                    hay = f"{title} {plat} {plat_lbl} {st_lbl} {raw_st} {tid_s}".lower()
+                    if term not in hay:
+                        continue
+                matched_tasks.append((tid_s, st, title, plat, plat_lbl, st_lbl))
+
+            total_matched = len(matched_tasks)
+            max_task_rows = 10 if prefix == "@" else 6
+            for tid_s, _st, title, _plat, plat_lbl, st_lbl in matched_tasks[:max_task_rows]:
+                is_dup = title_counts.get(title.casefold(), 0) > 1
+                short_id = tid_s[-6:] if len(tid_s) > 6 else tid_s
+                if is_dup:
+                    lbl_txt = f"@ 任务 · {title[:26]} · #{short_id}"
+                else:
+                    lbl_txt = f"@ 任务 · {title[:36]}"
+                hint_txt = f"{plat_lbl} · {st_lbl}（匹配 {total_matched}/{total_all}）"
                 out.append((
-                    f"@ 任务 · {title[:44]}",
-                    f"{plat} · {st.status}",
-                    lambda id_=tid: (self.switch_page("transfers"), self.page_transfers.locate_task(id_)),
+                    lbl_txt,
+                    hint_txt,
+                    lambda id_=tid_s: (self.switch_page("transfers"), self.page_transfers.locate_task(id_)),
+                ))
+            if (prefix == "@" and total_all > 0) or (prefix == "@" and not term) or (total_matched > max_task_rows):
+                summary_lbl = (
+                    f"@ 查看全部任务（匹配 {total_matched} / 共 {total_all} 条）"
+                    if term
+                    else f"@ 查看全部传输任务（共 {total_all} 条）"
+                )
+                out.append((
+                    summary_lbl,
+                    "打开传输队列并筛选" if term else "打开传输队列",
+                    lambda q=term: (
+                        self.switch_page("transfers"),
+                        self.page_transfers.search_box.setText(q),
+                    ),
                 ))
 
         if prefix in ("", "#") and self.host.library is not None:
@@ -3253,7 +3464,7 @@ class StudioWindow(QMainWindow):
                 out.append((
                     f"! 设置 · {lbl}",
                     hint,
-                    lambda k=key, t=term: (self.switch_page("control"), self.page_control.select_tab(k), self.page_control.search_box.setText(t)),
+                    lambda k=key, t=term: self._open_control_section_from_palette(k, t),
                 ))
 
         if prefix in ("", "?"):

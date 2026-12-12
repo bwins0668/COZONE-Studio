@@ -46,19 +46,26 @@ def test_js_runs_the_deno_with_the_ejs_scripts(og_tmp, child_env):
 
 @pytest.mark.parametrize("parts", [("bt",), ("bt", "js"), ("js", "bt"), ("bt", "bt")])
 def test_bt_is_explicitly_unsupported_before_any_native_probe(monkeypatch, capsys, parts):
-    def forbidden(*args, **kwargs):
-        pytest.fail("a native probe ran for a retired BT request")
+    from cozone.core import bt_policy
 
-    monkeypatch.setattr(main_mod, "_probe_js", forbidden)
-    # Prevent the old implementation from ever starting its historical transfer
-    # when this regression is run against an unfixed source tree.
-    monkeypatch.setattr(main_mod, "_probe_bt", forbidden, raising=False)
-    monkeypatch.setattr(subprocess, "run", forbidden)
-    assert main_mod.native_probe_main(list(parts)) == 2
-    lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == 1 and lines[0].isascii()
-    assert json.loads(lines[0]) == {"probe": "bt", "ok": False, "supported": False,
-                                  "built_in_bt_download": False, "note": BT_REMOVED_MESSAGE}
+    def forbidden(*args, **kwargs):
+        pytest.fail("a native probe ran while BT policy gate was closed")
+
+    bt_policy.override_bt_enabled(False)
+    try:
+        monkeypatch.setattr(main_mod, "_probe_js", forbidden)
+        monkeypatch.setattr(main_mod, "_probe_bt", forbidden, raising=False)
+        monkeypatch.setattr(bt_policy, "_try_load_libtorrent", forbidden)
+        monkeypatch.setattr(subprocess, "run", forbidden)
+        assert main_mod.native_probe_main(list(parts)) == 2
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 1 and lines[0].isascii()
+        payload = json.loads(lines[0])
+        assert payload["probe"] == "bt" and payload["ok"] is False and payload["supported"] is False
+        assert payload["built_in_bt_download"] is False and payload["settings_enabled"] is False
+        assert payload["transfer_verified"] is False and payload["note"] == BT_REMOVED_MESSAGE
+    finally:
+        bt_policy.override_bt_enabled(None)
 
 
 def test_an_unknown_part_is_refused(child_env):

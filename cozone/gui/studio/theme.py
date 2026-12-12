@@ -1270,15 +1270,26 @@ def build_studio_qss(th: str, *, accent_key: str = "cobalt", density: str = "com
         border-top: 1px solid {t['divider']};
         border-radius: 0px;
     }}
-    QTableView::item, QListWidget::item {{
+    QTableView::item, QTableWidget::item, QListView::item, QListWidget::item {{
         padding: {m['cell_py']}px {m['cell_px']}px;
+        color: {t['text']};
         border: none;
     }}
-    QTableView::item:selected, QListView::item:selected, QListWidget::item:selected {{
+    QTableView::item:hover, QTableWidget::item:hover, QListView::item:hover, QListWidget::item:hover {{
+        background: {t['hover']};
+        color: {t['text']};
+    }}
+    QTableView::item:selected, QTableWidget::item:selected, QListView::item:selected, QListWidget::item:selected {{
         background: {t['sel']};
         color: {t['text']};
     }}
-    QHeaderView::section {{
+    QTableView::item:disabled, QTableWidget::item:disabled, QListView::item:disabled, QListWidget::item:disabled {{
+        color: {t['disabled']};
+    }}
+    QTableView:focus, QTableWidget:focus {{
+        border: 1px solid {t['border_strong']};
+    }}
+    QTableCornerButton::section, QHeaderView::section {{
         background: {t['surface']};
         color: {t['muted']};
         border: none;
@@ -1519,6 +1530,7 @@ class StudioTheme(QObject):
         self._hooks: list[Callable[[str], None]] = []
         self._last_qss_signature: tuple[str, str, str, int] | None = None
         self._last_qss_app_id: int = 0
+        self._last_applied_qss: str = ""
 
     @property
     def name(self) -> str:
@@ -1631,7 +1643,14 @@ class StudioTheme(QObject):
             prev_sig is not None
             and new_sig == prev_sig
             and qapp_id == self._last_qss_app_id
-            and (not isinstance(qapp, QApplication) or bool(qapp.styleSheet()))
+            and (
+                not isinstance(qapp, QApplication)
+                or (
+                    bool(self._last_applied_qss)
+                    and qapp.styleSheet() == self._last_applied_qss
+                    and self._proxy_style is not None
+                )
+            )
         ):
             return resolved
         if isinstance(qapp, QApplication):
@@ -1650,8 +1669,10 @@ class StudioTheme(QObject):
             )
             if qapp.styleSheet() != next_qss:
                 qapp.setStyleSheet(next_qss)
+            self._last_applied_qss = next_qss
             self._last_qss_app_id = qapp_id
         else:
+            self._last_applied_qss = ""
             self._last_qss_app_id = 0
         self._last_qss_signature = new_sig
         self.theme_changed.emit(resolved)

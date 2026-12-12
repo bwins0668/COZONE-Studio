@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import re
 import time
 import uuid
 
-from PySide6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout,
+    QAction,
     QColor,
     QFont,
     QKeyEvent,
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -48,7 +51,7 @@ from PySide6.QtWidgets import (
 from ...core import settings as _settings
 from ..qthreads import FnWorker, disconnect_all, release
 from .theme import mono_font, studio_theme
-from .widgets import PillSegment, StatusBadge
+from .widgets import EmptyState, PillSegment, StatusBadge
 
 PAPER_THEMES: dict[str, dict[str, str]] = {
     "obsidian": {
@@ -204,6 +207,8 @@ def _populate_chapter_text_document(
     is_dark_paper: bool,
     annotations: list,
     include_heading: bool = True,
+    first_para_is_continuation: bool = False,
+    base_offset: int = 0,
 ) -> tuple[int, str]:
     """Populate ``doc`` using QTextCursor blocks with 2-em CJK paragraph indentation and highlight ranges.
 
@@ -245,6 +250,9 @@ def _populate_chapter_text_document(
     p_block.setBottomMargin(float(max(8, int(round(font_px * 0.58)))))
     p_block.setLineHeight(178.0, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
 
+    cont_block = QTextBlockFormat(p_block)
+    cont_block.setTextIndent(0.0)
+
     p_char = QTextCharFormat()
     p_char.setFont(base_font)
     p_char.setForeground(fg_color)
@@ -262,7 +270,7 @@ def _populate_chapter_text_document(
         for idx, para in enumerate(paragraphs):
             if idx > 0:
                 cursor.insertBlock()
-            cursor.setBlockFormat(p_block)
+            cursor.setBlockFormat(cont_block if (idx == 0 and first_para_is_continuation) else p_block)
             cursor.setCharFormat(p_char)
             cursor.insertText(para)
 
@@ -278,9 +286,12 @@ def _populate_chapter_text_document(
 
         matched_s = -1
         matched_e = -1
-        if 0 <= start < end <= doc_len:
-            if not quote or full_plain[start:end] == quote:
-                matched_s, matched_e = start, end
+        if 0 <= start < end:
+            adj_s = max(0, start - int(base_offset))
+            adj_e = min(doc_len, end - int(base_offset))
+            if 0 <= adj_s < adj_e <= doc_len:
+                if base_offset > 0 or not quote or full_plain[adj_s:adj_e] == quote:
+                    matched_s, matched_e = adj_s, adj_e
         if matched_s < 0 and quote:
             pos = full_plain.find(quote)
             if pos >= 0:
@@ -440,14 +451,61 @@ class DualSpreadCanvas(QWidget):
     def page_for_offset(self, char_offset: int) -> int:
         if char_offset <= 0 or self._total_pages <= 1:
             return 0
+        lay = self._doc.documentLayout()
+        _ = lay.documentSize()
         plain_len = max(1, len(self._doc.toPlainText()))
-        block = self._doc.findBlock(max(0, min(int(char_offset), plain_len - 1)))
+        clamped = max(0, min(int(char_offset), plain_len - 1))
+        block = self._doc.findBlock(clamped)
         if block.isValid():
-            rect = self._doc.documentLayout().blockBoundingRect(block)
+            rect = lay.blockBoundingRect(block)
             ph = max(1.0, self._page_inner_size.height())
-            return max(0, min(int(rect.top() // ph), self._total_pages - 1))
+            blay = block.layout()
+            line_y = rect.top()
+            if blay is not None and blay.lineCount() > 0:
+                line = blay.lineForTextPosition(max(0, clamped - block.position()))
+                if line.isValid():
+                    line_y = rect.top() + line.y()
+            return max(0, min(int((line_y + 1.0) // ph), self._total_pages - 1))
         ratio = max(0.0, min(1.0, float(char_offset) / float(plain_len)))
         return max(0, min(int(ratio * self._total_pages), self._total_pages - 1))
+
+    def spread_char_span(self, left_page: int | None = None) -> tuple[int, int]:
+        """Return ``(start_char_offset, end_char_offset)`` covered by the 2-page spread starting at ``left_page``."""
+        lay = self._doc.documentLayout()
+        _ = lay.documentSize()
+        plain = self._doc.toPlainText()
+        plain_len = len(plain)
+        if plain_len <= 0:
+            return 0, 0
+        lp = self._spread_left_page if left_page is None else max(0, int(left_page))
+        ph = max(1.0, self._page_inner_size.height())
+        y_min = lp * ph - 1.0
+        y_max = min(self._total_pages, lp + 2) * ph - 1.0
+        first_off = -1
+        last_off = 0
+        block = self._doc.begin()
+        while block.isValid():
+            rect = lay.blockBoundingRect(block)
+            blay = block.layout()
+            bpos = block.position()
+            if blay is not None:
+                for i in range(blay.lineCount()):
+                    line = blay.lineAt(i)
+                    ly = rect.top() + line.y()
+                    if y_min <= ly < y_max:
+                        s = bpos + line.textStart()
+                        e = s + line.textLength()
+                        if first_off < 0:
+                            first_off = s
+                        last_off = max(last_off, e)
+            block = block.next()
+        if first_off < 0:
+            return 0, plain_len
+        return first_off, max(first_off + 1, min(plain_len, last_off))
+
+    def offset_for_page(self, page_idx: int) -> int:
+        s, _ = self.spread_char_span(page_idx)
+        return s
 
     def set_chapter_content(
         self,
@@ -879,6 +937,8 @@ class EbookReflowView(QWidget):
     """方案 03 · 双页仿真对开阅读器 + 单页/连续滚动切换视图。"""
 
     back_requested = Signal()
+    go_shelf_requested = Signal()
+    go_discover_requested = Signal()
     switch_source_requested = Signal()
     cache_full_requested = Signal()
     export_requested = Signal()
@@ -896,13 +956,20 @@ class EbookReflowView(QWidget):
         self._store = None
         self._book_id: str = ""
         self._book_title: str = "未打开书籍"
+        self._is_online_book: bool = False
         self._chapter_titles: list[str] = []
         self._loaded_chapters: dict[int, object] = {}
         self._current_chapter_idx: int = 0
         self._current_page_idx: int = 0
         self._single_pages: list[list[str]] = [[]]
         self._single_page_offsets: list[int] = [0]
+        self._single_page_continuations: list[bool] = [False]
+        self._single_page_spans: list[tuple[int, int]] = [(0, 0)]
         self._scroll_ratio: float = 0.0
+        self._anchor_char_offset: int = 0
+        self._restoring_view: int = 0
+        self._render_generation: int = 0
+        self._folded_toolbar_groups: set[str] = set()
 
         self._preferred_mode: str = "dual"
         self._effective_mode: str = "dual"
@@ -929,6 +996,7 @@ class EbookReflowView(QWidget):
 
         self._build_ui()
         self._apply_paper_chrome()
+        self._enter_empty_state_ui()
 
     # ------------------------------------------------------------------ UI Construction
     def _build_ui(self) -> None:
@@ -942,6 +1010,7 @@ class EbookReflowView(QWidget):
         self.toolbar_card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.toolbar_card.setStyleSheet(
             "QFrame#ebookReflowToolbar { background: #111115; border-bottom: 1px solid #24242b; }"
+            " QFrame#ebookReflowToolbar QLabel { color: #e4e4e7; }"
         )
         tb = QHBoxLayout(self.toolbar_card)
         tb.setContentsMargins(10, 7, 10, 7)
@@ -949,6 +1018,7 @@ class EbookReflowView(QWidget):
 
         self.btn_back = QPushButton("< 返回书架", self.toolbar_card)
         self.btn_back.setProperty("pill", True)
+        self.btn_back.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
         self.btn_back.setCursor(Qt.PointingHandCursor)
         self.btn_back.setToolTip("返回书架")
         self.btn_back.clicked.connect(self._on_back_clicked)
@@ -964,12 +1034,14 @@ class EbookReflowView(QWidget):
         tb.addWidget(self.title_lbl, 1)
 
         self.status_badge = StatusBadge("未加载", "muted", self.toolbar_card)
+        self.status_badge.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
         tb.addWidget(self.status_badge)
 
         self.mode_segment = PillSegment(
             [("dual", "双页对开"), ("single", "单页"), ("scroll", "连续滚动")],
             self.toolbar_card,
         )
+        self.mode_segment.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
         self.mode_segment.changed.connect(self._on_mode_segment_changed)
         tb.addWidget(self.mode_segment)
 
@@ -1041,6 +1113,19 @@ class EbookReflowView(QWidget):
         self.btn_export.setToolTip("导出其他格式")
         self.btn_export.clicked.connect(self.export_requested.emit)
         tb.addWidget(self.btn_export)
+
+        self.more_menu = QMenu(self)
+        self.more_menu.setAccessibleName("更多阅读工具菜单")
+        self.btn_more = QPushButton("更多", self.toolbar_card)
+        self.btn_more.setProperty("pill", True)
+        self.btn_more.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        self.btn_more.setFocusPolicy(Qt.StrongFocus)
+        self.btn_more.setAccessibleName("更多阅读工具")
+        self.btn_more.setCursor(Qt.PointingHandCursor)
+        self.btn_more.setToolTip("更多工具")
+        self.btn_more.clicked.connect(self.open_more_menu)
+        self.btn_more.hide()
+        tb.addWidget(self.btn_more)
 
         root.addWidget(self.toolbar_card, 0)
 
@@ -1173,6 +1258,8 @@ class EbookReflowView(QWidget):
         bm_lay.setSpacing(6)
         self.bookmark_list = QListWidget(bm_page)
         self.bookmark_list.setAccessibleName("书签列表")
+        self.bookmark_list.setWordWrap(True)
+        self.bookmark_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.bookmark_list.itemClicked.connect(self._on_bookmark_item_clicked)
         bm_lay.addWidget(self.bookmark_list, 1)
         bm_btns = QHBoxLayout()
@@ -1292,6 +1379,27 @@ class EbookReflowView(QWidget):
         sc_outer.addLayout(sc_center, 1)
 
         self.stage_stack.addWidget(self.single_container)
+
+        self.empty_state = EmptyState(
+            "尚未打开书籍",
+            "可从本地书架选择已导入图书，或前往书城检索并添加读物",
+            icon_name="book",
+            action_text="去书架选书",
+            on_action=self._on_empty_go_shelf,
+            secondary_text="打开书城",
+            on_secondary=self._on_empty_go_discover,
+            parent=self.stage_stack,
+        )
+        self.btn_empty_go_shelf = self.empty_state.action_btn
+        self.btn_empty_go_discover = self.empty_state.secondary_btn
+        if self.btn_empty_go_shelf is not None:
+            self.btn_empty_go_shelf.setFocusPolicy(Qt.StrongFocus)
+            self.btn_empty_go_shelf.setToolTip("返回书架选书")
+        if self.btn_empty_go_discover is not None:
+            self.btn_empty_go_discover.setFocusPolicy(Qt.StrongFocus)
+            self.btn_empty_go_discover.setToolTip("前往书城检索")
+        self.stage_stack.addWidget(self.empty_state)
+
         center_row.addWidget(self.stage_stack, 1)
         root.addLayout(center_row, 1)
 
@@ -1301,6 +1409,7 @@ class EbookReflowView(QWidget):
         self.bottom_bar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.bottom_bar.setStyleSheet(
             "QFrame#ebookReflowBottomBar { background: #111115; border-top: 1px solid #24242b; }"
+            " QFrame#ebookReflowBottomBar QLabel { color: #d4d4d8; }"
         )
         bb = QHBoxLayout(self.bottom_bar)
         bb.setContentsMargins(14, 8, 14, 8)
@@ -1385,6 +1494,208 @@ class EbookReflowView(QWidget):
     def current_document(self):
         return self._doc
 
+    def _has_open_book(self) -> bool:
+        return bool(self._doc is not None or self._session is not None or self._chapter_titles)
+
+    def _on_empty_go_shelf(self) -> None:
+        self.go_shelf_requested.emit()
+        self.back_requested.emit()
+
+    def _on_empty_go_discover(self) -> None:
+        self.go_discover_requested.emit()
+
+    def _enter_empty_state_ui(self) -> None:
+        self._is_online_book = False
+        self._book_title = "未打开书籍"
+        self.title_lbl.setText("未打开书籍")
+        self.progress_lbl.setText("未打开书籍")
+        self.more_menu.hide()
+        self.btn_toc.blockSignals(True)
+        self.btn_toc.setChecked(False)
+        self.btn_toc.blockSignals(False)
+        self.drawer_panel.hide()
+        self.bottom_bar.hide()
+        self.stage_stack.setCurrentWidget(self.empty_state)
+        self._sync_toolbar_overflow()
+
+    @staticmethod
+    def _widget_width_need(widget: QWidget) -> int:
+        return max(
+            widget.sizeHint().width(),
+            widget.minimumSizeHint().width(),
+            widget.minimumWidth(),
+        )
+
+    def _update_elided_title(self) -> None:
+        raw = self._book_title if self._has_open_book() else "未打开书籍"
+        lay = self.toolbar_card.layout()
+        if lay is not None:
+            lay.activate()
+        avail = max(48, self.title_lbl.width() - 4)
+        fm = self.title_lbl.fontMetrics()
+        self.title_lbl.setText(fm.elidedText(raw, Qt.ElideRight, avail))
+        self.title_lbl.setToolTip(raw[:18] if len(raw) > 18 else "")
+
+    def _sync_toolbar_overflow(self) -> None:
+        all_book_widgets = (
+            self.status_badge,
+            self.mode_segment,
+            self.btn_font_dec,
+            self.font_size_lbl,
+            self.btn_font_inc,
+            self.font_combo,
+            self.btn_toc,
+            self.btn_bookmark,
+            self.btn_switch_source,
+            self.btn_cache_full,
+            self.btn_export,
+            self.btn_more,
+        )
+        if not self._has_open_book():
+            self._folded_toolbar_groups = set()
+            for w in all_book_widgets:
+                w.setVisible(False)
+            self._update_elided_title()
+            return
+
+        self.mode_segment.setVisible(True)
+        tb_w = self.toolbar_card.width() if self.toolbar_card.width() > 100 else self.width()
+        if tb_w <= 100:
+            tb_w = 940
+
+        groups: list[tuple[str, list[QWidget]]] = [
+            ("toc", [self.btn_toc]),
+            ("bookmark", [self.btn_bookmark]),
+            ("badge", [self.status_badge]),
+            ("font_size", [self.btn_font_dec, self.font_size_lbl, self.btn_font_inc]),
+            ("font_family", [self.font_combo]),
+            ("export", [self.btn_export]),
+        ]
+        if self._is_online_book:
+            groups.append(("switch_source", [self.btn_switch_source]))
+            groups.append(("cache_full", [self.btn_cache_full]))
+        else:
+            self.btn_switch_source.setVisible(False)
+            self.btn_cache_full.setVisible(False)
+
+        spacing = 6
+        margins = 20  # left 10 + right 10
+        min_title_w = 96
+        safety_pad = 12
+        core_w = (
+            margins
+            + self._widget_width_need(self.btn_back)
+            + spacing
+            + min_title_w
+            + spacing
+            + self._widget_width_need(self.mode_segment)
+            + safety_pad
+        )
+
+        def _grp_w(widgets: list[QWidget]) -> int:
+            return sum(self._widget_width_need(w) + spacing for w in widgets)
+
+        total_without_more = core_w + sum(_grp_w(ws) for _, ws in groups)
+        folded: set[str] = set()
+        if total_without_more <= tb_w and tb_w >= 760:
+            for _, ws in groups:
+                for w in ws:
+                    w.setVisible(True)
+            self.btn_more.setVisible(False)
+        else:
+            used = core_w + self._widget_width_need(self.btn_more) + spacing
+            overflowing = False
+            for key, ws in groups:
+                need = _grp_w(ws)
+                if not overflowing and used + need <= tb_w:
+                    for w in ws:
+                        w.setVisible(True)
+                    used += need
+                else:
+                    overflowing = True
+                    for w in ws:
+                        w.setVisible(False)
+                    folded.add(key)
+            if tb_w < 760:
+                folded.add("theme")
+            self.btn_more.setVisible(bool(folded))
+
+        show_swatches = "theme" not in folded
+        for sw in self.theme_swatches.values():
+            sw.setVisible(show_swatches)
+
+        self._folded_toolbar_groups = folded
+        self._update_elided_title()
+
+    def _rebuild_more_menu(self) -> None:
+        self.more_menu.clear()
+        folded = self._folded_toolbar_groups
+        if "toc" in folded:
+            act_toc = QAction("目录与批注", self.more_menu)
+            act_toc.setCheckable(True)
+            act_toc.setChecked(self.btn_toc.isChecked())
+            act_toc.triggered.connect(lambda checked: self.btn_toc.setChecked(bool(checked)))
+            self.more_menu.addAction(act_toc)
+        if "bookmark" in folded:
+            act_bm = QAction("书签", self.more_menu)
+            act_bm.setCheckable(True)
+            act_bm.setChecked(self.btn_bookmark.isChecked())
+            act_bm.triggered.connect(lambda _c=False: self.toggle_bookmark())
+            self.more_menu.addAction(act_bm)
+        if "font_size" in folded:
+            act_inc = QAction(f"增大字号 A+ ({self._font_px}px)", self.more_menu)
+            act_inc.triggered.connect(lambda _c=False: self.set_font_size(self._font_px + 1))
+            act_dec = QAction(f"减小字号 A- ({self._font_px}px)", self.more_menu)
+            act_dec.triggered.connect(lambda _c=False: self.set_font_size(self._font_px - 1))
+            self.more_menu.addAction(act_inc)
+            self.more_menu.addAction(act_dec)
+        if "font_family" in folded:
+            if self.more_menu.actions():
+                self.more_menu.addSeparator()
+            for idx, (label, _fam) in enumerate(FONT_CHOICES):
+                act_f = QAction(f"字体：{label}", self.more_menu)
+                act_f.setCheckable(True)
+                act_f.setChecked(self.font_combo.currentIndex() == idx)
+                act_f.triggered.connect(lambda _c=False, i=idx: self.font_combo.setCurrentIndex(i))
+                self.more_menu.addAction(act_f)
+        if "theme" in folded:
+            if self.more_menu.actions():
+                self.more_menu.addSeparator()
+            for tkey, spec in PAPER_THEMES.items():
+                act_t = QAction(f"纸张：{spec['label']}", self.more_menu)
+                act_t.setCheckable(True)
+                act_t.setChecked(self._paper_theme == tkey)
+                act_t.triggered.connect(lambda _c=False, k=tkey: self.set_paper_theme(k))
+                self.more_menu.addAction(act_t)
+        if self._is_online_book and ("switch_source" in folded or "cache_full" in folded):
+            if self.more_menu.actions():
+                self.more_menu.addSeparator()
+            if "switch_source" in folded:
+                act_sw = QAction("换源", self.more_menu)
+                act_sw.triggered.connect(lambda _c=False: self.switch_source_requested.emit())
+                self.more_menu.addAction(act_sw)
+            if "cache_full" in folded:
+                act_cf = QAction("离线全本", self.more_menu)
+                act_cf.setEnabled(self.btn_cache_full.isEnabled())
+                act_cf.triggered.connect(lambda _c=False: self._on_cache_full_clicked())
+                self.more_menu.addAction(act_cf)
+        if "export" in folded:
+            if self.more_menu.actions():
+                self.more_menu.addSeparator()
+            act_ex = QAction("导出格式", self.more_menu)
+            act_ex.triggered.connect(lambda _c=False: self.export_requested.emit())
+            self.more_menu.addAction(act_ex)
+
+    def open_more_menu(self) -> None:
+        self._rebuild_more_menu()
+        visible_actions = [a for a in self.more_menu.actions() if not a.isSeparator() and a.isVisible()]
+        if not visible_actions:
+            return
+        pos = self.btn_more.mapToGlobal(QPoint(0, self.btn_more.height()))
+        self.more_menu.popup(pos)
+        self.more_menu.setActiveAction(visible_actions[0])
+        self.more_menu.setFocus(Qt.PopupFocusReason)
+
     # ------------------------------------------------------------------ Opening Books (Document & Stream)
     def open_document(
         self,
@@ -1398,6 +1709,7 @@ class EbookReflowView(QWidget):
         """Open a complete local or offline-cached ``BookDocument``."""
         self.close_book()
         self._doc = doc
+        self._is_online_book = False
         self._store = store
         meta = getattr(doc, "metadata", None)
         resolved_id = str(book_id or getattr(meta, "book_id", "") or "").strip()
@@ -1412,21 +1724,20 @@ class EbookReflowView(QWidget):
         self._chapter_titles = [str(getattr(ch, "title", "") or f"第 {i + 1} 章") for i, ch in enumerate(chapters)]
         self._loaded_chapters = {i: ch for i, ch in enumerate(chapters)}
 
+        self.bottom_bar.show()
         self._restore_preferences_from_store()
-        self.title_lbl.setText(self._book_title)
         self._refresh_offline_badge(is_online=False)
-        self.btn_switch_source.setVisible(False)
-        self.btn_cache_full.setVisible(False)
+        self._sync_toolbar_overflow()
         self._populate_toc_widget()
         self._refresh_bookmarks_list()
         self._refresh_annotations_list()
 
-        start_ch, start_pg, saved_mode = self._resolve_initial_position(initial_chapter, initial_page)
+        start_ch, start_pg, start_off, saved_mode = self._resolve_initial_position(initial_chapter, initial_page)
         if saved_mode in ("dual", "single", "scroll"):
             self._preferred_mode = saved_mode
         self._sync_responsive_mode()
         self._last_flush_ts = time.monotonic()
-        self.go_to_chapter(start_ch, target_page=start_pg)
+        self.go_to_chapter(start_ch, target_page=start_pg, char_offset=start_off)
 
     def open_stream_session(
         self,
@@ -1439,6 +1750,7 @@ class EbookReflowView(QWidget):
         """Open an online streaming ``EbookStreamSession`` asynchronously via FnWorker + Qt.QueuedConnection."""
         self.close_book()
         self._session = session
+        self._is_online_book = True
         self._store = store if store is not None else getattr(session, "store", None)
 
         reg_fn = getattr(session, "ensure_registered", None)
@@ -1463,21 +1775,20 @@ class EbookReflowView(QWidget):
         if not self._chapter_titles:
             self._chapter_titles = ["第 1 章"]
 
+        self.bottom_bar.show()
         self._restore_preferences_from_store()
-        self.title_lbl.setText(self._book_title)
         self._refresh_offline_badge(is_online=True)
-        self.btn_switch_source.setVisible(True)
-        self.btn_cache_full.setVisible(True)
+        self._sync_toolbar_overflow()
         self._populate_toc_widget()
         self._refresh_bookmarks_list()
         self._refresh_annotations_list()
 
-        start_ch, start_pg, saved_mode = self._resolve_initial_position(initial_chapter, initial_page)
+        start_ch, start_pg, start_off, saved_mode = self._resolve_initial_position(initial_chapter, initial_page)
         if saved_mode in ("dual", "single", "scroll"):
             self._preferred_mode = saved_mode
         self._sync_responsive_mode()
         self._last_flush_ts = time.monotonic()
-        self.go_to_chapter(start_ch, target_page=start_pg)
+        self.go_to_chapter(start_ch, target_page=start_pg, char_offset=start_off)
 
     def _restore_preferences_from_store(self) -> None:
         if self._store is None:
@@ -1510,10 +1821,13 @@ class EbookReflowView(QWidget):
         self,
         initial_chapter: int | None,
         initial_page: int | None,
-    ) -> tuple[int, int, str]:
+    ) -> tuple[int, int, int, str]:
         ch = 0 if initial_chapter is None else int(initial_chapter)
         pg = 0 if initial_page is None else int(initial_page)
+        char_off = 0
         saved_mode = ""
+        self._scroll_ratio = 0.0
+        self._anchor_char_offset = 0
         if initial_chapter is None and self._store is not None and self._book_id:
             get_prog = getattr(self._store, "get_progress", None)
             if callable(get_prog):
@@ -1523,12 +1837,14 @@ class EbookReflowView(QWidget):
                         ch = int(row.get("chapter_index", 0) or 0)
                         if initial_page is None:
                             pg = int(row.get("page_index", 0) or 0)
-                        self._scroll_ratio = float(row.get("scroll_ratio", 0.0) or 0.0)
+                            char_off = max(0, int(row.get("char_offset", 0) or 0))
+                            self._scroll_ratio = max(0.0, min(1.0, float(row.get("scroll_ratio", 0.0) or 0.0)))
+                            self._anchor_char_offset = char_off
                         saved_mode = str(row.get("layout_mode", "") or "")
                 except Exception:
                     pass
         total = max(1, len(self._chapter_titles))
-        return max(0, min(ch, total - 1)), max(0, pg), saved_mode
+        return max(0, min(ch, total - 1)), max(0, pg), max(0, char_off), saved_mode
 
     def _refresh_offline_badge(self, *, is_online: bool) -> None:
         if not is_online:
@@ -1711,52 +2027,321 @@ class EbookReflowView(QWidget):
         try:
             for row in self._store.list_bookmarks(self._book_id) or []:
                 if int(row.get("chapter_index", -1)) == int(chapter_idx):
-                    pages.add(int(row.get("page_index", 0) or 0))
+                    r_off = int(row.get("char_offset", 0) or 0)
+                    if r_off > 0 and chapter_idx == self._current_chapter_idx:
+                        pages.add(self.spread_canvas.page_for_offset(r_off))
+                    else:
+                        pages.add(int(row.get("page_index", 0) or 0))
         except Exception:
             pass
         return pages
+
+    def _measure_single_browser_viewport(self) -> tuple[int, int]:
+        if self._effective_mode == "single" and self._has_open_book():
+            self.single_browser.set_paginated_single(True)
+            if not self.single_footer_lbl.text():
+                self.single_footer_lbl.setText("第 1 页 / 1 页")
+            self.single_footer_lbl.show()
+            for w in (self, self.stage_stack, self.single_container, self.single_paper_card):
+                lay = w.layout()
+                if lay is not None:
+                    lay.activate()
+            vp = self.single_browser.viewport()
+            if vp.width() >= 100 and vp.height() >= 80:
+                return int(vp.width()), int(vp.height())
+
+        st_w = self.stage_stack.width() if self.stage_stack.width() > 100 else max(360, self.width())
+        st_h = self.stage_stack.height() if self.stage_stack.height() > 100 else max(300, self.height() - 92)
+        card_w = max(320, min(780, int((st_w - 32) * 6 / 8)))
+        vp_w = max(160, card_w - 68)
+        vp_h = max(120, st_h - 116)
+        return vp_w, vp_h
 
     def _paginate_single_paragraphs(
         self,
         chapter_title: str,
         paragraphs: list[str],
-    ) -> tuple[list[list[str]], list[int]]:
-        """Paginate paragraphs accurately into single-column pages fitting the current viewport."""
-        view_h = max(260, self.stage_stack.height() - 100)
-        view_w = max(260, min(700, self.stage_stack.width() - 110))
-        chars_per_line = max(14, int(view_w / max(12, self._font_px)))
-        line_px = max(20.0, self._font_px * 1.82)
-        max_lines = max(6, int(view_h / line_px) - 2)
-
+    ) -> tuple[list[list[str]], list[int], list[bool], list[tuple[int, int]]]:
+        """Paginate paragraphs by exact laid-out QTextLine boundaries and character offsets."""
+        clean_title = chapter_title.strip()
         if not paragraphs:
-            return [["本章暂无正文内容。"]], [len(chapter_title) + 1]
+            placeholder = "本章暂无正文内容。"
+            end_off = (len(clean_title) + 1 if clean_title else 0) + len(placeholder)
+            return [[placeholder]], [0], [False], [(0, end_off)]
+
+        vp_w, vp_h = self._measure_single_browser_viewport()
+
+        measure_doc = QTextDocument()
+        _populate_chapter_text_document(
+            measure_doc,
+            chapter_title=clean_title,
+            paragraphs=paragraphs,
+            font_family=self._font_family,
+            font_px=self._font_px,
+            fg_hex="#e4e4e7",
+            muted_hex="#8e8e98",
+            is_dark_paper=True,
+            annotations=[],
+            include_heading=bool(clean_title),
+        )
+        measure_doc.setTextWidth(float(vp_w))
+        lay = measure_doc.documentLayout()
+        _ = lay.documentSize()
+
+        blk = measure_doc.begin()
+        first_body_top = 0.0
+        if clean_title and blk.isValid():
+            blk = blk.next()
+            if blk.isValid():
+                first_body_top = float(lay.blockBoundingRect(blk).top())
+
+        para_records: list[tuple[int, str, list[tuple[int, int, float, float]]]] = []
+        while blk.isValid():
+            b_pos = blk.position()
+            b_txt = blk.text()
+            blay = blk.layout()
+            lines_info: list[tuple[int, int, float, float]] = []
+            if blay is not None and blay.lineCount() > 0:
+                lcnt = blay.lineCount()
+                for i in range(lcnt):
+                    ln = blay.lineAt(i)
+                    ts = ln.textStart()
+                    te = len(b_txt) if (i == lcnt - 1) else (ts + ln.textLength())
+                    lines_info.append((ts, te, float(ln.y()), float(ln.height())))
+            if not lines_info:
+                lines_info.append((0, len(b_txt), 0.0, float(max(18.0, self._font_px * 1.78))))
+            para_records.append((b_pos, b_txt, lines_info))
+            blk = blk.next()
+
+        if not para_records:
+            placeholder = "本章暂无正文内容。"
+            end_off = (len(clean_title) + 1 if clean_title else 0) + len(placeholder)
+            return [[placeholder]], [0], [False], [(0, end_off)]
+
+        verify_doc = QTextDocument()
+        p_bottom_margin = float(max(8, int(round(self._font_px * 0.58))))
+
+        def _fits_viewport(is_first_page: bool, slices: list[str], first_cont: bool) -> bool:
+            _populate_chapter_text_document(
+                verify_doc,
+                chapter_title=clean_title if is_first_page else "",
+                paragraphs=slices,
+                font_family=self._font_family,
+                font_px=self._font_px,
+                fg_hex="#e4e4e7",
+                muted_hex="#8e8e98",
+                is_dark_paper=True,
+                annotations=[],
+                include_heading=(is_first_page and bool(clean_title)),
+                first_para_is_continuation=first_cont,
+            )
+            verify_doc.setTextWidth(float(vp_w))
+            doc_h = float(verify_doc.documentLayout().documentSize().height())
+            return math.ceil(doc_h - 0.05) <= vp_h
 
         pages: list[list[str]] = []
-        offsets: list[int] = []
-        cur_page: list[str] = []
-        cur_lines = 2 if chapter_title else 0
-        running_offset = len(chapter_title.strip()) + (1 if chapter_title.strip() else 0)
-        page_start_offset = 0
+        continuations: list[bool] = []
+        spans: list[tuple[int, int]] = []
+        p_idx = 0
+        line_idx = 0
+        total_paras = len(para_records)
 
-        for para in paragraphs:
-            est_lines = max(1, (len(para) + 2 + chars_per_line - 1) // chars_per_line) + 1
-            if cur_page and (cur_lines + est_lines > max_lines):
-                pages.append(cur_page)
-                offsets.append(page_start_offset)
-                cur_page = [para]
-                page_start_offset = running_offset
-                cur_lines = est_lines
+        while p_idx < total_paras:
+            is_first_page = len(pages) == 0
+            first_cont = line_idx > 0
+            page_slices: list[str] = []
+            if is_first_page and clean_title:
+                page_span_start = 0
             else:
-                if not cur_page:
-                    page_start_offset = running_offset
-                cur_page.append(para)
-                cur_lines += est_lines
-            running_offset += len(para) + 1
+                page_span_start = para_records[p_idx][0] + para_records[p_idx][2][line_idx][0]
+            page_span_end = page_span_start
+            used_h = first_body_top if (is_first_page and clean_title) else 0.0
 
-        if cur_page:
-            pages.append(cur_page)
-            offsets.append(page_start_offset)
-        return pages or [[]], offsets or [0]
+            while p_idx < total_paras:
+                b_pos, b_txt, lines_info = para_records[p_idx]
+                n_lines = len(lines_info)
+                start_y = lines_info[line_idx][2]
+                lj = line_idx - 1
+                for cand in range(line_idx, n_lines):
+                    slice_h = (lines_info[cand][2] + lines_info[cand][3]) - start_y
+                    if used_h + slice_h + p_bottom_margin <= float(vp_h):
+                        lj = cand
+                    else:
+                        break
+
+                if lj < line_idx:
+                    if page_slices:
+                        break
+                    lj = line_idx
+
+                cand_seg = b_txt[lines_info[line_idx][0] : lines_info[lj][1]]
+                while not _fits_viewport(is_first_page, page_slices + [cand_seg], first_cont):
+                    if lj > line_idx:
+                        lj -= 1
+                        cand_seg = b_txt[lines_info[line_idx][0] : lines_info[lj][1]]
+                    else:
+                        if page_slices:
+                            lj = -1
+                        break
+
+                if lj < line_idx:
+                    break
+
+                while lj + 1 < n_lines:
+                    nxt_seg = b_txt[lines_info[line_idx][0] : lines_info[lj + 1][1]]
+                    if _fits_viewport(is_first_page, page_slices + [nxt_seg], first_cont):
+                        lj += 1
+                        cand_seg = nxt_seg
+                    else:
+                        break
+
+                page_slices.append(cand_seg)
+                page_span_end = b_pos + lines_info[lj][1]
+                slice_h = (lines_info[lj][2] + lines_info[lj][3]) - start_y
+                used_h += slice_h + p_bottom_margin
+
+                if lj >= n_lines - 1:
+                    p_idx += 1
+                    line_idx = 0
+                else:
+                    line_idx = lj + 1
+                    break
+
+            pages.append(page_slices or [""])
+            continuations.append(first_cont)
+            spans.append((page_span_start, page_span_end))
+
+        # Widow/orphan guard: avoid leaving a tiny (< 16 chars) continuation fragment alone on the final page
+        if (
+            len(pages) >= 2
+            and continuations[-1]
+            and len(pages[-1]) == 1
+            and 0 < len(pages[-1][0]) < 16
+            and pages[-2]
+            and len(pages[-2][-1]) > 32
+        ):
+            shift = min(16 - len(pages[-1][0]), len(pages[-2][-1]) // 3)
+            if shift > 0:
+                cand_last = [pages[-2][-1][-shift:] + pages[-1][0]]
+                if _fits_viewport(False, cand_last, True):
+                    pages[-2][-1] = pages[-2][-1][:-shift]
+                    pages[-1] = cand_last
+                    prev_s, prev_e = spans[-2]
+                    last_s, last_e = spans[-1]
+                    spans[-2] = (prev_s, prev_e - shift)
+                    spans[-1] = (last_s - shift, last_e)
+
+        offsets = [s for s, _ in spans]
+        return pages or [[]], offsets or [0], continuations or [False], spans or [(0, 0)]
+
+    def _single_page_for_offset(self, char_offset: int) -> int:
+        if char_offset <= 0 or not self._single_page_spans:
+            return 0
+        chosen = 0
+        for idx, (s_off, e_off) in enumerate(self._single_page_spans):
+            if s_off <= char_offset < max(s_off + 1, e_off):
+                return idx
+            if s_off <= char_offset:
+                chosen = idx
+        return chosen
+
+    def _compute_scroll_top_char_offset(self) -> int:
+        sb = self.single_browser.verticalScrollBar()
+        val = sb.value()
+        if val <= 0:
+            return 0
+        doc = self.single_browser.document()
+        lay = doc.documentLayout()
+        _ = lay.documentSize()
+        plain = doc.toPlainText()
+        if not plain:
+            return 0
+        y = float(val)
+        block = doc.begin()
+        best = 0
+        while block.isValid():
+            rect = lay.blockBoundingRect(block)
+            blay = block.layout()
+            if blay is not None:
+                for i in range(blay.lineCount()):
+                    line = blay.lineAt(i)
+                    l_top = rect.top() + line.y()
+                    l_h = max(16.0, line.height())
+                    off = block.position() + line.textStart()
+                    if l_top + l_h * 0.5 >= y:
+                        return max(0, min(off, len(plain) - 1))
+                    best = off
+            block = block.next()
+        return max(0, min(best, len(plain) - 1))
+
+    def _current_char_offset(self) -> int:
+        if not self._has_open_book():
+            return 0
+        if self._effective_mode == "scroll":
+            if self._restoring_view > 0:
+                return max(0, self._anchor_char_offset)
+            sb = self.single_browser.verticalScrollBar()
+            if self._anchor_char_offset <= 0 and sb.maximum() > 0 and sb.value() > 0:
+                self._anchor_char_offset = self._compute_scroll_top_char_offset()
+            return max(0, self._anchor_char_offset)
+        if self._effective_mode == "single":
+            idx = max(0, min(self._current_page_idx, len(self._single_page_spans) - 1))
+            s_off, e_off = self._single_page_spans[idx]
+            if s_off <= self._anchor_char_offset < max(s_off + 1, e_off):
+                return self._anchor_char_offset
+            return max(0, s_off)
+        s_off, e_off = self.spread_canvas.spread_char_span(self.spread_canvas.left_page_index)
+        if s_off <= self._anchor_char_offset < max(s_off + 1, e_off):
+            return self._anchor_char_offset
+        return max(0, s_off)
+
+    def _apply_scroll_anchor_now(self) -> None:
+        if self._effective_mode != "scroll":
+            return
+        self._restoring_view += 1
+        try:
+            for w in (self, self.stage_stack, self.single_container, self.single_paper_card):
+                lay = w.layout()
+                if lay is not None:
+                    lay.activate()
+            vp_w = self.single_browser.viewport().width()
+            doc = self.single_browser.document()
+            if vp_w > 60:
+                doc.setTextWidth(float(vp_w))
+            lay = doc.documentLayout()
+            _ = lay.documentSize()
+            sb = self.single_browser.verticalScrollBar()
+            mx = sb.maximum()
+            plain = doc.toPlainText()
+            plain_len = len(plain)
+            if mx <= 0 or plain_len <= 0:
+                sb.setValue(0)
+                return
+
+            if self._anchor_char_offset > 0:
+                clamped = max(0, min(self._anchor_char_offset, plain_len - 1))
+                block = doc.findBlock(clamped)
+                rect = lay.blockBoundingRect(block)
+                blay = block.layout()
+                target_y = rect.top()
+                line_h = 24.0
+                if blay is not None and blay.lineCount() > 0:
+                    line = blay.lineForTextPosition(max(0, clamped - block.position()))
+                    if line.isValid():
+                        target_y = rect.top() + line.y()
+                        line_h = max(16.0, line.height())
+                if self._scroll_ratio >= 0.999 and target_y >= mx - line_h:
+                    sb.setValue(mx)
+                else:
+                    sb.setValue(max(0, min(int(round(target_y)), mx)))
+                self._scroll_ratio = 0.0 if mx <= 0 else max(0.0, min(1.0, float(sb.value()) / float(mx)))
+            elif self._scroll_ratio > 0.0:
+                sb.setValue(max(0, min(int(round(self._scroll_ratio * mx)), mx)))
+                self._anchor_char_offset = self._compute_scroll_top_char_offset()
+            else:
+                sb.setValue(0)
+        finally:
+            self._restoring_view -= 1
 
     def _render_active_chapter(
         self,
@@ -1766,117 +2351,185 @@ class EbookReflowView(QWidget):
         target_page: int = 0,
         char_offset: int = 0,
     ) -> None:
-        ch_title = str(
-            getattr(chapter, "title", "")
-            or (
-                self._chapter_titles[self._current_chapter_idx]
-                if self._current_chapter_idx < len(self._chapter_titles)
-                else "正文"
+        self._restoring_view += 1
+        try:
+            self._render_generation += 1
+            gen = self._render_generation
+            cur_book_id = self._book_id
+            cur_ch_idx = self._current_chapter_idx
+
+            ch_title = str(
+                getattr(chapter, "title", "")
+                or (
+                    self._chapter_titles[self._current_chapter_idx]
+                    if self._current_chapter_idx < len(self._chapter_titles)
+                    else "正文"
+                )
             )
-        )
-        paragraphs = _extract_paragraphs(chapter)
-        anns = self._chapter_annotations(self._current_chapter_idx)
-        bm_pages = self._chapter_bookmarked_pages(self._current_chapter_idx)
+            paragraphs = _extract_paragraphs(chapter)
+            anns = self._chapter_annotations(self._current_chapter_idx)
 
-        self.spread_canvas.set_bookmarked_pages(bm_pages)
-        self.spread_canvas.set_chapter_content(
-            book_title=self._book_title,
-            chapter_title=ch_title,
-            paragraphs=paragraphs,
-            annotations=anns,
-            theme_key=self._paper_theme,
-            font_family=self._font_family,
-            font_px=self._font_px,
-            target_page=target_page,
-            start_at_end=start_at_end,
-        )
-        if char_offset > 0 and target_page == 0 and not start_at_end:
-            pg = self.spread_canvas.page_for_offset(char_offset)
-            self.spread_canvas.set_spread_page(pg)
+            self.spread_canvas.set_chapter_content(
+                book_title=self._book_title,
+                chapter_title=ch_title,
+                paragraphs=paragraphs,
+                annotations=anns,
+                theme_key=self._paper_theme,
+                font_family=self._font_family,
+                font_px=self._font_px,
+                target_page=target_page,
+                start_at_end=start_at_end,
+            )
+            if char_offset > 0 and not start_at_end:
+                pg = self.spread_canvas.page_for_offset(char_offset)
+                self.spread_canvas.set_spread_page(pg)
+            self.spread_canvas.set_bookmarked_pages(self._chapter_bookmarked_pages(self._current_chapter_idx))
 
-        self._single_pages, self._single_page_offsets = self._paginate_single_paragraphs(ch_title, paragraphs)
-        if start_at_end:
-            self._current_page_idx = max(0, len(self._single_pages) - 1)
-        elif char_offset > 0 and target_page == 0:
-            chosen = 0
-            for i, off in enumerate(self._single_page_offsets):
-                if off <= char_offset:
-                    chosen = i
-            self._current_page_idx = chosen
-        else:
-            self._current_page_idx = max(0, min(int(target_page), max(0, len(self._single_pages) - 1)))
+            (
+                self._single_pages,
+                self._single_page_offsets,
+                self._single_page_continuations,
+                self._single_page_spans,
+            ) = self._paginate_single_paragraphs(ch_title, paragraphs)
 
-        if self._effective_mode == "dual":
-            self._current_page_idx = self.spread_canvas.left_page_index
-        self._render_single_or_scroll_browser(ch_title, paragraphs, anns)
+            full_plain_len = self._single_page_spans[-1][1] if self._single_page_spans else 0
+
+            if start_at_end:
+                self._current_page_idx = max(0, len(self._single_pages) - 1)
+                self._scroll_ratio = 1.0
+                if self._effective_mode == "dual":
+                    self._anchor_char_offset = self.spread_canvas.offset_for_page(self.spread_canvas.left_page_index)
+                elif self._effective_mode == "single":
+                    self._anchor_char_offset = self._single_page_offsets[self._current_page_idx]
+                else:
+                    self._anchor_char_offset = max(0, full_plain_len - 1)
+            elif char_offset > 0:
+                self._anchor_char_offset = int(char_offset)
+                self._current_page_idx = self._single_page_for_offset(self._anchor_char_offset)
+                if self._effective_mode != "scroll" and full_plain_len > 0:
+                    self._scroll_ratio = max(0.0, min(1.0, float(self._anchor_char_offset) / float(full_plain_len)))
+            else:
+                self._current_page_idx = max(0, min(int(target_page), max(0, len(self._single_pages) - 1)))
+                if target_page > 0:
+                    if self._effective_mode == "dual":
+                        self._anchor_char_offset = self.spread_canvas.offset_for_page(
+                            self.spread_canvas.left_page_index
+                        )
+                    else:
+                        self._anchor_char_offset = self._single_page_offsets[self._current_page_idx]
+                    if full_plain_len > 0:
+                        self._scroll_ratio = max(0.0, min(1.0, float(self._anchor_char_offset) / float(full_plain_len)))
+                elif self._effective_mode != "scroll" or self._scroll_ratio <= 0.0:
+                    self._anchor_char_offset = 0
+
+            if self._effective_mode == "dual":
+                self._current_page_idx = self.spread_canvas.left_page_index
+
+            self._render_single_or_scroll_browser(ch_title, paragraphs, anns)
+
+            if self._effective_mode == "scroll" and (self._anchor_char_offset > 0 or self._scroll_ratio > 0.0):
+
+                def _deferred_sync(g=gen, bid=cur_book_id, cidx=cur_ch_idx) -> None:
+                    if (
+                        g != self._render_generation
+                        or bid != self._book_id
+                        or cidx != self._current_chapter_idx
+                        or self._effective_mode != "scroll"
+                        or not self._has_open_book()
+                    ):
+                        return
+                    self._apply_scroll_anchor_now()
+
+                QTimer.singleShot(0, _deferred_sync)
+        finally:
+            self._restoring_view -= 1
+
         self._sync_bookmark_button_state()
         self._update_progress_ui()
         self._schedule_progress_save()
 
     def _render_single_or_scroll_browser(self, ch_title: str, paragraphs: list[str], anns: list) -> None:
-        spec = PAPER_THEMES.get(self._paper_theme, PAPER_THEMES["obsidian"])
-        is_dark = self._paper_theme in ("obsidian", "midnight")
-        self.single_header_lbl.setText(f"{self._book_title}  ·  {ch_title}")
+        self._restoring_view += 1
+        try:
+            spec = PAPER_THEMES.get(self._paper_theme, PAPER_THEMES["obsidian"])
+            is_dark = self._paper_theme in ("obsidian", "midnight")
+            self.single_header_lbl.setText(f"{self._book_title}  ·  {ch_title}")
 
-        is_single = self._effective_mode == "single"
-        self.single_browser.set_paginated_single(is_single)
+            is_single = self._effective_mode == "single"
+            self.single_browser.set_paginated_single(is_single)
 
-        doc = self.single_browser.document()
-        if is_single:
-            page_idx = max(0, min(self._current_page_idx, len(self._single_pages) - 1))
-            slice_paras = self._single_pages[page_idx]
-            _populate_chapter_text_document(
-                doc,
-                chapter_title=ch_title if page_idx == 0 else "",
-                paragraphs=slice_paras,
-                font_family=self._font_family,
-                font_px=self._font_px,
-                fg_hex=spec["fg"],
-                muted_hex=spec["muted"],
-                is_dark_paper=is_dark,
-                annotations=anns,
-                include_heading=(page_idx == 0),
-            )
-            self.single_browser.verticalScrollBar().setValue(0)
-            self.single_footer_lbl.setText(f"第 {page_idx + 1} 页 / {len(self._single_pages)} 页")
-            self.single_footer_lbl.show()
-        else:
-            _populate_chapter_text_document(
-                doc,
-                chapter_title=ch_title,
-                paragraphs=paragraphs,
-                font_family=self._font_family,
-                font_px=self._font_px,
-                fg_hex=spec["fg"],
-                muted_hex=spec["muted"],
-                is_dark_paper=is_dark,
-                annotations=anns,
-                include_heading=True,
-            )
-            self.single_footer_lbl.hide()
-            if self._scroll_ratio > 0.0:
-                sb = self.single_browser.verticalScrollBar()
-                QTimer.singleShot(0, lambda r=self._scroll_ratio: sb.setValue(int(r * sb.maximum())))
+            doc = self.single_browser.document()
+            if is_single:
+                page_idx = max(0, min(self._current_page_idx, len(self._single_pages) - 1))
+                slice_paras = self._single_pages[page_idx]
+                is_cont = (
+                    self._single_page_continuations[page_idx]
+                    if page_idx < len(self._single_page_continuations)
+                    else False
+                )
+                base_off = self._single_page_offsets[page_idx] if page_idx < len(self._single_page_offsets) else 0
+                self.single_footer_lbl.setText(f"第 {page_idx + 1} 页 / {len(self._single_pages)} 页")
+                self.single_footer_lbl.show()
+                _populate_chapter_text_document(
+                    doc,
+                    chapter_title=ch_title if page_idx == 0 else "",
+                    paragraphs=slice_paras,
+                    font_family=self._font_family,
+                    font_px=self._font_px,
+                    fg_hex=spec["fg"],
+                    muted_hex=spec["muted"],
+                    is_dark_paper=is_dark,
+                    annotations=anns,
+                    include_heading=(page_idx == 0),
+                    first_para_is_continuation=is_cont,
+                    base_offset=base_off,
+                )
+                for w in (self.single_container, self.single_paper_card):
+                    lay = w.layout()
+                    if lay is not None:
+                        lay.activate()
+                vp_w = self.single_browser.viewport().width()
+                if vp_w > 60:
+                    doc.setTextWidth(float(vp_w))
+                _ = doc.documentLayout().documentSize()
+                self.single_browser.verticalScrollBar().setValue(0)
+            else:
+                self.single_footer_lbl.hide()
+                _populate_chapter_text_document(
+                    doc,
+                    chapter_title=ch_title,
+                    paragraphs=paragraphs,
+                    font_family=self._font_family,
+                    font_px=self._font_px,
+                    fg_hex=spec["fg"],
+                    muted_hex=spec["muted"],
+                    is_dark_paper=is_dark,
+                    annotations=anns,
+                    include_heading=True,
+                )
+                self._apply_scroll_anchor_now()
 
-        # Also mirror annotations via ExtraSelections so selection highlights look crisp
-        extra_sels: list[QTextEdit.ExtraSelection] = []
-        plain = doc.toPlainText()
-        for ann in anns:
-            quote = str(getattr(ann, "quote_text", "") or "").strip()
-            if not quote:
-                continue
-            pos = plain.find(quote)
-            if pos >= 0:
-                es = QTextEdit.ExtraSelection()
-                cur = QTextCursor(doc)
-                cur.setPosition(pos)
-                cur.setPosition(pos + len(quote), QTextCursor.MoveMode.KeepAnchor)
-                es.cursor = cur
-                fmt = QTextCharFormat()
-                fmt.setBackground(_highlight_qcolor(str(getattr(ann, "color_key", "sand")), is_dark))
-                es.format = fmt
-                extra_sels.append(es)
-        self.single_browser.setExtraSelections(extra_sels)
+            # Also mirror annotations via ExtraSelections so selection highlights look crisp
+            extra_sels: list[QTextEdit.ExtraSelection] = []
+            plain = doc.toPlainText()
+            for ann in anns:
+                quote = str(getattr(ann, "quote_text", "") or "").strip()
+                if not quote:
+                    continue
+                pos = plain.find(quote)
+                if pos >= 0:
+                    es = QTextEdit.ExtraSelection()
+                    cur = QTextCursor(doc)
+                    cur.setPosition(pos)
+                    cur.setPosition(pos + len(quote), QTextCursor.MoveMode.KeepAnchor)
+                    es.cursor = cur
+                    fmt = QTextCharFormat()
+                    fmt.setBackground(_highlight_qcolor(str(getattr(ann, "color_key", "sand")), is_dark))
+                    es.format = fmt
+                    extra_sels.append(es)
+            self.single_browser.setExtraSelections(extra_sels)
+        finally:
+            self._restoring_view -= 1
 
     # ------------------------------------------------------------------ Page & Chapter Turning
     def _on_page_turn_delta(self, direction: int) -> None:
@@ -1887,10 +2540,13 @@ class EbookReflowView(QWidget):
 
     def next_page(self) -> bool:
         """Advance forward by one spread (2 pages in dual mode, 1 page in single mode); advances chapter at end."""
+        if not self._has_open_book():
+            return False
         if self._effective_mode == "dual":
             nxt = self.spread_canvas.left_page_index + 2
             if nxt < self.spread_canvas.total_pages:
                 self._current_page_idx = self.spread_canvas.set_spread_page(nxt)
+                self._anchor_char_offset = self.spread_canvas.offset_for_page(self._current_page_idx)
                 self._sync_bookmark_button_state()
                 self._update_progress_ui()
                 self._schedule_progress_save()
@@ -1900,6 +2556,8 @@ class EbookReflowView(QWidget):
         if self._effective_mode == "single":
             if self._current_page_idx + 1 < len(self._single_pages):
                 self._current_page_idx += 1
+                if self._current_page_idx < len(self._single_page_offsets):
+                    self._anchor_char_offset = self._single_page_offsets[self._current_page_idx]
                 ch = self._loaded_chapters.get(self._current_chapter_idx)
                 if ch is not None:
                     self._render_single_or_scroll_browser(
@@ -1921,10 +2579,13 @@ class EbookReflowView(QWidget):
 
     def prev_page(self) -> bool:
         """Step backward by one spread/page; jumps to the final spread/page of previous chapter at start."""
+        if not self._has_open_book():
+            return False
         if self._effective_mode == "dual":
             prv = self.spread_canvas.left_page_index - 2
             if prv >= 0:
                 self._current_page_idx = self.spread_canvas.set_spread_page(prv)
+                self._anchor_char_offset = self.spread_canvas.offset_for_page(self._current_page_idx)
                 self._sync_bookmark_button_state()
                 self._update_progress_ui()
                 self._schedule_progress_save()
@@ -1937,6 +2598,8 @@ class EbookReflowView(QWidget):
         if self._effective_mode == "single":
             if self._current_page_idx > 0:
                 self._current_page_idx -= 1
+                if self._current_page_idx < len(self._single_page_offsets):
+                    self._anchor_char_offset = self._single_page_offsets[self._current_page_idx]
                 ch = self._loaded_chapters.get(self._current_chapter_idx)
                 if ch is not None:
                     self._render_single_or_scroll_browser(
@@ -1958,6 +2621,8 @@ class EbookReflowView(QWidget):
             sb.setValue(max(0, sb.value() - max(120, self.single_browser.height() - 60)))
             return True
         if self._current_chapter_idx > 0:
+            self._scroll_ratio = 0.0
+            self._anchor_char_offset = 0
             self.go_to_chapter(self._current_chapter_idx - 1, start_at_end=False)
             return True
         return False
@@ -1965,6 +2630,7 @@ class EbookReflowView(QWidget):
     def next_chapter(self) -> bool:
         if self._current_chapter_idx + 1 < len(self._chapter_titles):
             self._scroll_ratio = 0.0
+            self._anchor_char_offset = 0
             self.go_to_chapter(self._current_chapter_idx + 1, target_page=0)
             return True
         return False
@@ -1972,6 +2638,7 @@ class EbookReflowView(QWidget):
     def prev_chapter(self) -> bool:
         if self._current_chapter_idx > 0:
             self._scroll_ratio = 0.0
+            self._anchor_char_offset = 0
             self.go_to_chapter(self._current_chapter_idx - 1, target_page=0)
             return True
         return False
@@ -2001,11 +2668,12 @@ class EbookReflowView(QWidget):
     def set_reading_mode(self, mode: str) -> None:
         if mode not in ("dual", "single", "scroll"):
             return
+        anchor = self._current_char_offset() if self._has_open_book() else 0
         self._preferred_mode = mode
         self._sync_responsive_mode()
         ch = self._loaded_chapters.get(self._current_chapter_idx)
-        if ch is not None:
-            self._render_active_chapter(ch, target_page=self.current_page_index)
+        if ch is not None and self._has_open_book():
+            self._render_active_chapter(ch, char_offset=anchor)
         self._schedule_progress_save()
 
     def _sync_responsive_mode(self) -> None:
@@ -2021,21 +2689,31 @@ class EbookReflowView(QWidget):
         self._syncing_ui = True
         self.mode_segment.set_current(eff, emit=False)
         self._syncing_ui = False
-        self.stage_stack.setCurrentIndex(0 if eff == "dual" else 1)
-        self.single_browser.set_paginated_single(eff == "single")
+        if not self._has_open_book():
+            self.stage_stack.setCurrentWidget(self.empty_state)
+            return
+        self._restoring_view += 1
+        try:
+            self.stage_stack.setCurrentIndex(0 if eff == "dual" else 1)
+            self.single_browser.set_paginated_single(eff == "single")
+        finally:
+            self._restoring_view -= 1
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        prev_eff = self._effective_mode
+        self._sync_toolbar_overflow()
+        if not self._has_open_book():
+            return
+        anchor = self._current_char_offset()
         self._sync_responsive_mode()
-        if prev_eff != self._effective_mode:
-            ch = self._loaded_chapters.get(self._current_chapter_idx)
-            if ch is not None:
-                self._render_active_chapter(ch, target_page=self._current_page_idx)
+        ch = self._loaded_chapters.get(self._current_chapter_idx)
+        if ch is not None:
+            self._render_active_chapter(ch, char_offset=anchor)
 
     def set_paper_theme(self, theme_key: str) -> None:
         if theme_key not in PAPER_THEMES:
             return
+        anchor = self._current_char_offset() if self._has_open_book() else 0
         self._paper_theme = theme_key
         for k, sw in self.theme_swatches.items():
             sw.setChecked(k == theme_key)
@@ -2053,8 +2731,10 @@ class EbookReflowView(QWidget):
             font_px=self._font_px,
             annotations=anns,
         )
+        if anchor > 0:
+            self.spread_canvas.set_spread_page(self.spread_canvas.page_for_offset(anchor))
         ch = self._loaded_chapters.get(self._current_chapter_idx)
-        if ch is not None:
+        if ch is not None and self._has_open_book():
             self._render_single_or_scroll_browser(
                 str(getattr(ch, "title", "") or ""),
                 _extract_paragraphs(ch),
@@ -2081,6 +2761,7 @@ class EbookReflowView(QWidget):
         clamped = max(12, min(30, int(size_px)))
         if clamped == self._font_px:
             return
+        anchor = self._current_char_offset() if self._has_open_book() else 0
         self._font_px = clamped
         self.font_size_lbl.setText(f"{self._font_px}px")
         if self._store is not None and hasattr(self._store, "set_pref"):
@@ -2089,8 +2770,8 @@ class EbookReflowView(QWidget):
             except Exception:
                 pass
         ch = self._loaded_chapters.get(self._current_chapter_idx)
-        if ch is not None:
-            self._render_active_chapter(ch, target_page=self.current_page_index)
+        if ch is not None and self._has_open_book():
+            self._render_active_chapter(ch, char_offset=anchor)
         else:
             self.spread_canvas.update_style(
                 theme_key=self._paper_theme,
@@ -2101,6 +2782,7 @@ class EbookReflowView(QWidget):
     def _on_font_combo_changed(self, idx: int) -> None:
         if self._syncing_ui or idx < 0 or idx >= len(FONT_CHOICES):
             return
+        anchor = self._current_char_offset() if self._has_open_book() else 0
         lbl, fam = FONT_CHOICES[idx]
         self._font_label = lbl
         self._font_family = fam
@@ -2110,8 +2792,8 @@ class EbookReflowView(QWidget):
             except Exception:
                 pass
         ch = self._loaded_chapters.get(self._current_chapter_idx)
-        if ch is not None:
-            self._render_active_chapter(ch, target_page=self.current_page_index)
+        if ch is not None and self._has_open_book():
+            self._render_active_chapter(ch, char_offset=anchor)
 
     # ------------------------------------------------------------------ Highlights, Annotations & Bookmarks
     def _select_highlight_color(self, color_key: str) -> None:
@@ -2218,11 +2900,12 @@ class EbookReflowView(QWidget):
                 self._store.add_annotation(item)
             except Exception:
                 pass
+        anchor = self._current_char_offset()
         self._hide_selection_bar()
         self._refresh_annotations_list()
         ch = self._loaded_chapters.get(self._current_chapter_idx)
         if ch is not None:
-            self._render_active_chapter(ch, target_page=self.current_page_index)
+            self._render_active_chapter(ch, char_offset=anchor)
         self.annotation_added.emit(item)
         return item
 
@@ -2283,36 +2966,91 @@ class EbookReflowView(QWidget):
             target.write_text("\n".join(lines), encoding="utf-8")
             return target
 
+    def _chapter_full_plain_text(self, chapter_idx: int) -> str:
+        ch_title = (
+            self._chapter_titles[chapter_idx].strip()
+            if 0 <= chapter_idx < len(self._chapter_titles)
+            else ""
+        )
+        ch_obj = self._loaded_chapters.get(chapter_idx)
+        paras = _extract_paragraphs(ch_obj)
+        body = "\n".join(paras)
+        if ch_title and body:
+            return f"{ch_title}\n{body}"
+        return ch_title or body
+
+    def _find_matching_bookmark_id(self, cur_ch: int, cur_pg: int, cur_off: int) -> str:
+        if self._store is None or not self._book_id or not hasattr(self._store, "list_bookmarks"):
+            return ""
+        try:
+            rows = self._store.list_bookmarks(self._book_id) or []
+        except Exception:
+            return ""
+        for row in rows:
+            r_ch = int(row.get("chapter_index", -1))
+            if r_ch != cur_ch:
+                continue
+            r_pg = int(row.get("page_index", -1))
+            r_off = int(row.get("char_offset", 0) or 0)
+            bm_id = str(row.get("bookmark_id") or row.get("id") or "")
+            if not bm_id:
+                continue
+            if self._effective_mode == "scroll":
+                if abs(r_off - cur_off) <= 36:
+                    return bm_id
+            elif self._effective_mode == "single":
+                idx = max(0, min(cur_pg, len(self._single_page_spans) - 1))
+                s_off, e_off = self._single_page_spans[idx]
+                if r_off > 0:
+                    if s_off <= r_off < max(s_off + 1, e_off):
+                        return bm_id
+                elif r_pg == cur_pg:
+                    return bm_id
+            else:
+                left_pg = self.spread_canvas.left_page_index
+                bm_pg = self.spread_canvas.page_for_offset(r_off) if r_off > 0 else r_pg
+                if bm_pg in (left_pg, left_pg + 1):
+                    return bm_id
+        return ""
+
     def toggle_bookmark(self) -> bool:
-        """Toggle a bookmark on the current ``(chapter_index, page_index)`` in ``EbookStore``."""
-        if self._store is None or not self._book_id:
+        """Toggle a bookmark at the current reading anchor ``(chapter_index, char_offset, page_index)``."""
+        if self._store is None or not self._book_id or not self._has_open_book():
             self.btn_bookmark.setChecked(False)
             return False
         cur_ch = self._current_chapter_idx
-        cur_pg = self.current_page_index
-        existing_id = ""
+        cur_off = self._current_char_offset()
+        if self._effective_mode == "dual":
+            cur_pg = self.spread_canvas.page_for_offset(cur_off)
+        elif self._effective_mode == "single":
+            cur_pg = self._current_page_idx
+        else:
+            cur_pg = self._single_page_for_offset(cur_off)
+
+        existing_id = self._find_matching_bookmark_id(cur_ch, cur_pg, cur_off)
         try:
-            for row in self._store.list_bookmarks(self._book_id) or []:
-                r_ch = int(row.get("chapter_index", -1))
-                r_pg = int(row.get("page_index", -1))
-                if r_ch == cur_ch and (r_pg == cur_pg or (self._effective_mode == "dual" and r_pg == cur_pg + 1)):
-                    existing_id = str(row.get("bookmark_id") or row.get("id") or "")
-                    break
             if existing_id and hasattr(self._store, "delete_bookmark"):
                 self._store.delete_bookmark(existing_id)
                 added = False
             else:
                 ch_title = self._chapter_titles[cur_ch] if cur_ch < len(self._chapter_titles) else f"第 {cur_ch + 1} 章"
-                ch_obj = self._loaded_chapters.get(cur_ch)
-                paras = _extract_paragraphs(ch_obj)
-                excerpt = paras[0][:48] if paras else ch_title
+                full_plain = self._chapter_full_plain_text(cur_ch)
+                if full_plain and 0 <= cur_off < len(full_plain):
+                    excerpt = full_plain[cur_off : cur_off + 48].replace("\n", " ").strip()
+                else:
+                    excerpt = ch_title
+                if self._effective_mode == "scroll":
+                    pct_mark = int(round(self._scroll_ratio * 100.0))
+                    bm_title = f"{ch_title} · {pct_mark}%"
+                else:
+                    bm_title = f"{ch_title} · 第 {cur_pg + 1} 页"
                 self._store.add_bookmark(
                     self._book_id,
                     chapter_index=cur_ch,
                     page_index=cur_pg,
-                    char_offset=0,
-                    title=f"{ch_title} · 第 {cur_pg + 1} 页",
-                    excerpt=excerpt,
+                    char_offset=cur_off,
+                    title=bm_title,
+                    excerpt=excerpt or ch_title,
                 )
                 added = True
         except Exception:
@@ -2324,9 +3062,13 @@ class EbookReflowView(QWidget):
         return added
 
     def _sync_bookmark_button_state(self) -> None:
-        pages = self._chapter_bookmarked_pages(self._current_chapter_idx)
-        pg = self.current_page_index
-        active = pg in pages or (self._effective_mode == "dual" and (pg + 1) in pages)
+        if not self._has_open_book():
+            self.btn_bookmark.setChecked(False)
+            return
+        cur_ch = self._current_chapter_idx
+        cur_off = self._current_char_offset()
+        cur_pg = self.current_page_index
+        active = bool(self._find_matching_bookmark_id(cur_ch, cur_pg, cur_off))
         self.btn_bookmark.setChecked(active)
 
     # ------------------------------------------------------------------ Drawer Lists & Full-Text Search
@@ -2366,6 +3108,8 @@ class EbookReflowView(QWidget):
     def _on_toc_item_activated(self, item: QListWidgetItem) -> None:
         idx = item.data(Qt.UserRole)
         if isinstance(idx, int):
+            self._scroll_ratio = 0.0
+            self._anchor_char_offset = 0
             self.go_to_chapter(idx, target_page=0)
 
     def _refresh_bookmarks_list(self) -> None:
@@ -2380,16 +3124,20 @@ class EbookReflowView(QWidget):
             bm_id = str(row.get("bookmark_id") or row.get("id") or "")
             ch_idx = int(row.get("chapter_index", 0) or 0)
             pg_idx = int(row.get("page_index", 0) or 0)
+            char_off = int(row.get("char_offset", 0) or 0)
             title = str(row.get("title") or f"第 {ch_idx + 1} 章 · 第 {pg_idx + 1} 页")
             excerpt = str(row.get("excerpt") or "").strip()
             label = f"{title}\n{excerpt}" if excerpt else title
             item = QListWidgetItem(label)
-            item.setData(Qt.UserRole, (bm_id, ch_idx, pg_idx))
+            item.setData(Qt.UserRole, (bm_id, ch_idx, pg_idx, char_off))
             self.bookmark_list.addItem(item)
 
     def _on_bookmark_item_clicked(self, item: QListWidgetItem) -> None:
         data = item.data(Qt.UserRole)
-        if isinstance(data, tuple) and len(data) == 3:
+        if isinstance(data, tuple) and len(data) >= 4:
+            _bm_id, ch_idx, pg_idx, char_off = data[:4]
+            self.go_to_chapter(int(ch_idx), target_page=int(pg_idx), char_offset=int(char_off))
+        elif isinstance(data, tuple) and len(data) == 3:
             _bm_id, ch_idx, pg_idx = data
             self.go_to_chapter(int(ch_idx), target_page=int(pg_idx))
 
@@ -2441,6 +3189,7 @@ class EbookReflowView(QWidget):
             return
         data = item.data(Qt.UserRole)
         if isinstance(data, tuple) and data[0] and hasattr(self._store, "delete_annotation"):
+            anchor = self._current_char_offset()
             try:
                 self._store.delete_annotation(str(data[0]))
             except Exception:
@@ -2448,7 +3197,7 @@ class EbookReflowView(QWidget):
             self._refresh_annotations_list()
             ch = self._loaded_chapters.get(self._current_chapter_idx)
             if ch is not None:
-                self._render_active_chapter(ch, target_page=self.current_page_index)
+                self._render_active_chapter(ch, char_offset=anchor)
 
     def _run_fulltext_search(self) -> int:
         kw = self.search_edit.text().strip()
@@ -2475,6 +3224,7 @@ class EbookReflowView(QWidget):
                 getattr(ch, "title", "")
                 or (self._chapter_titles[c_idx] if c_idx < len(self._chapter_titles) else f"第 {c_idx + 1} 章")
             )
+            heading_pad = (len(title.strip()) + 1) if title.strip() else 0
             body = "\n".join(_extract_paragraphs(ch))
             pos = body.lower().find(kw_lower)
             while pos >= 0 and hits < 200:
@@ -2483,7 +3233,7 @@ class EbookReflowView(QWidget):
                 e_ctx = min(len(body), pos + len(kw) + 22)
                 snippet = body[s_ctx:e_ctx].replace("\n", " ")
                 item = QListWidgetItem(f"{title}\n…{snippet}…")
-                item.setData(Qt.UserRole, (c_idx, pos))
+                item.setData(Qt.UserRole, (c_idx, heading_pad + pos))
                 self.search_results_list.addItem(item)
                 pos = body.lower().find(kw_lower, pos + max(1, len(kw)))
 
@@ -2537,21 +3287,41 @@ class EbookReflowView(QWidget):
         self._cache_worker = worker
         worker.start()
 
-    def _compute_progress_pct(self) -> float:
-        total_ch = max(1, len(self._chapter_titles))
+    def _is_at_chapter_end(self) -> bool:
         if self._effective_mode == "scroll":
-            within = self._scroll_ratio
+            sb = self.single_browser.verticalScrollBar()
+            mx = sb.maximum()
+            if mx > 0:
+                return sb.value() >= mx - 1
+            return self._scroll_ratio >= 0.999
+        if self._effective_mode == "dual":
+            tp = max(1, self.spread_canvas.total_pages)
+            return (self.spread_canvas.left_page_index + 2) >= tp
+        tp = max(1, len(self._single_pages))
+        return (self._current_page_idx + 1) >= tp
+
+    def _compute_progress_pct(self) -> float:
+        total_ch = len(self._chapter_titles)
+        if total_ch <= 0 or not self._has_open_book():
+            return 0.0
+        at_last_ch = self._current_chapter_idx >= total_ch - 1
+        if at_last_ch and self._is_at_chapter_end():
+            return 100.0
+        if self._effective_mode == "scroll":
+            within = max(0.0, min(1.0, self._scroll_ratio))
+        elif self._effective_mode == "dual":
+            tp = max(1, self.spread_canvas.total_pages)
+            within = min(1.0, float(self.spread_canvas.left_page_index + 2) / float(tp))
         else:
-            tp = max(1, self.total_pages)
-            step = 2 if self._effective_mode == "dual" else 1
-            within = min(1.0, float(self.current_page_index + step) / float(tp))
+            tp = max(1, len(self._single_pages))
+            within = min(1.0, float(self._current_page_idx + 1) / float(tp))
         pct = ((float(self._current_chapter_idx) + within) / float(total_ch)) * 100.0
-        return round(max(0.0, min(100.0, pct)), 1)
+        return round(max(0.0, min(99.4, pct)), 1)
 
     def _update_progress_ui(self) -> None:
         total_ch = len(self._chapter_titles)
-        if total_ch <= 0:
-            self.progress_lbl.setText("0 / 0 章 · 0%")
+        if total_ch <= 0 or not self._has_open_book():
+            self.progress_lbl.setText("未打开书籍")
             return
         pct = self._compute_progress_pct()
         self._syncing_ui = True
@@ -2568,7 +3338,7 @@ class EbookReflowView(QWidget):
             return
         total_ch = len(self._chapter_titles)
         idx = max(0, min(int(val), total_ch - 1))
-        pct = ((idx + 1) / max(1, total_ch)) * 100.0
+        pct = min(99.4, ((idx + 1) / max(1, total_ch)) * 100.0) if idx + 1 < total_ch else 100.0
         self.progress_lbl.setText(f"第 {idx + 1}/{total_ch} 章 · {pct:.0f}%")
 
     def _on_slider_released(self) -> None:
@@ -2576,22 +3346,27 @@ class EbookReflowView(QWidget):
             return
         target_ch = max(0, min(self.progress_slider.value(), len(self._chapter_titles) - 1))
         if target_ch != self._current_chapter_idx:
+            self._scroll_ratio = 0.0
+            self._anchor_char_offset = 0
             self.go_to_chapter(target_ch, target_page=0)
 
     def _on_scroll_ratio_changed(self, ratio: float) -> None:
+        if self._restoring_view > 0 or not self._has_open_book() or self._effective_mode != "scroll":
+            return
         self._scroll_ratio = max(0.0, min(1.0, float(ratio)))
+        self._anchor_char_offset = self._compute_scroll_top_char_offset()
         self._update_progress_ui()
         self._schedule_progress_save()
 
     # ------------------------------------------------------------------ Debounced Progress Persistence & Cleanup
     def _schedule_progress_save(self) -> None:
-        if self._store is not None and self._book_id:
+        if self._store is not None and self._book_id and self._has_open_book():
             self._save_timer.start(PROGRESS_DEBOUNCE_MS)
 
     def flush_progress(self) -> None:
         """Immediately persist buffered reading progress and elapsed reading seconds to ``EbookStore``."""
         self._save_timer.stop()
-        if self._store is None or not self._book_id:
+        if self._store is None or not self._book_id or not self._has_open_book():
             return
         save_fn = getattr(self._store, "save_progress", None)
         if not callable(save_fn):
@@ -2599,14 +3374,22 @@ class EbookReflowView(QWidget):
         now = time.monotonic()
         elapsed = max(0, min(300, int(now - self._last_flush_ts)))
         self._last_flush_ts = now
+        cur_off = self._current_char_offset()
+        if self._effective_mode == "scroll":
+            pg_idx = self._single_page_for_offset(cur_off)
+            s_ratio = self._scroll_ratio
+        else:
+            pg_idx = self.current_page_index
+            full_len = self._single_page_spans[-1][1] if self._single_page_spans else 0
+            s_ratio = max(0.0, min(1.0, float(cur_off) / float(full_len))) if full_len > 0 else 0.0
         try:
             save_fn(
                 self._book_id,
                 chapter_index=self._current_chapter_idx,
-                page_index=self.current_page_index,
+                page_index=pg_idx,
                 total_pages=self.total_pages,
-                char_offset=0,
-                scroll_ratio=self._scroll_ratio if self._effective_mode == "scroll" else 0.0,
+                char_offset=cur_off,
+                scroll_ratio=s_ratio,
                 progress_pct=self._compute_progress_pct(),
                 layout_mode=self._preferred_mode,
                 zoom_factor=1.0,
@@ -2623,6 +3406,7 @@ class EbookReflowView(QWidget):
         """Flush reading progress, cancel async chapter/cache workers, and close active stream session."""
         self.flush_progress()
         self._load_generation += 1
+        self._render_generation += 1
         self._cancel_chapter_worker()
         if self._cache_worker is not None:
             self._cache_worker.cancel()
@@ -2637,12 +3421,25 @@ class EbookReflowView(QWidget):
                 except Exception:
                     pass
             self._session = None
-        self._doc = None
-        self._loaded_chapters.clear()
-        self._chapter_titles.clear()
-        self._book_id = ""
-        self.loading_banner.hide()
-        self._hide_selection_bar()
+        self._restoring_view += 1
+        try:
+            self._doc = None
+            self._loaded_chapters.clear()
+            self._chapter_titles.clear()
+            self._book_id = ""
+            self._current_chapter_idx = 0
+            self._current_page_idx = 0
+            self._scroll_ratio = 0.0
+            self._anchor_char_offset = 0
+            self._single_pages = [[]]
+            self._single_page_offsets = [0]
+            self._single_page_continuations = [False]
+            self._single_page_spans = [(0, 0)]
+            self.loading_banner.hide()
+            self._hide_selection_bar()
+            self._enter_empty_state_ui()
+        finally:
+            self._restoring_view -= 1
 
     def shutdown(self) -> None:
         self.close_book()

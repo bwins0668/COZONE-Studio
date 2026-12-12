@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import atexit
+from dataclasses import dataclass
 from datetime import datetime
+import os
 from pathlib import Path
 import re
 import shutil
@@ -38,7 +40,8 @@ def _kill_proc(proc: subprocess.Popen | None) -> None:
             proc.wait(timeout=1.0)
     except Exception:
         pass
-    for stream in (proc.stdin, proc.stdout, proc.stderr):
+    for attr in ("stdin", "stdout", "stderr"):
+        stream = getattr(proc, attr, None)
         if stream is not None:
             try:
                 stream.close()
@@ -60,11 +63,20 @@ atexit.register(cleanup_all_ffmpeg_processes)
 
 
 def resolve_ffmpeg_exe() -> str:
-    """Locate bundled or system ffmpeg executable without triggering network downloads."""
+    """Locate candidate, bundled, or system ffmpeg executable without triggering network downloads."""
+    env_override = os.environ.get("V104_FFMPEG")
+    if env_override is not None and env_override.strip():
+        env_path = Path(env_override.strip())
+        try:
+            return str(env_path) if env_path.is_file() else ""
+        except OSError:
+            return ""
+
     candidates: list[Path] = []
     try:
         exe_dir = Path(sys.executable).resolve().parent
         candidates.append(exe_dir / "_internal" / "ffmpeg" / "ffmpeg.exe")
+        candidates.extend(sorted((exe_dir / "_internal" / "imageio_ffmpeg" / "binaries").glob("ffmpeg*.exe")))
         candidates.append(exe_dir / "ffmpeg" / "ffmpeg.exe")
         candidates.append(exe_dir / "ffmpeg.exe")
     except Exception:
@@ -75,9 +87,6 @@ def resolve_ffmpeg_exe() -> str:
                 return str(cand)
         except OSError:
             pass
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
     try:
         import imageio_ffmpeg
 
@@ -86,7 +95,202 @@ def resolve_ffmpeg_exe() -> str:
             return str(path)
     except Exception:
         pass
+    found = shutil.which("ffmpeg")
+    if found and "\\windowsapps\\" not in found.lower():
+        return found
     return ""
+
+
+@dataclass(frozen=True)
+class MediaProbeResult:
+    exists: bool
+    size_bytes: int
+    playable: bool
+    intact: bool
+    has_video: bool = False
+    has_audio: bool = False
+    duration_us: int = 0
+    error: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.exists and self.size_bytes > 0 and self.playable and self.intact
+
+
+def _parse_ffmpeg_probe_output(stdout_text: str, stderr_text: str) -> tuple[bool, bool, int, bool]:
+    has_video = bool(re.search(r"Stream\s+#\d+:\d+.*Video:", stderr_text))
+    has_audio = bool(re.search(r"Stream\s+#\d+:\d+.*Audio:", stderr_text))
+    has_end = "progress=end" in stdout_text
+    duration_us = 0
+    for m in re.finditer(r"^out_time_us=(-?\d+)\s*$", stdout_text, flags=re.MULTILINE):
+        try:
+            val = int(m.group(1))
+            if val > duration_us:
+                duration_us = val
+        except ValueError:
+            pass
+    return has_video, has_audio, duration_us, has_end
+
+
+def probe_mp4_media(
+    path: str | Path,
+    *,
+    ffmpeg_exe: str | None = None,
+    timeout_s: float = 15.0,
+) -> MediaProbeResult:
+    """Verify MP4 container signature, audio/video stream presence, playability, and packet integrity."""
+    p = Path(path)
+    try:
+        if not p.is_file():
+            return MediaProbeResult(exists=False, size_bytes=0, playable=False, intact=False, error="missing")
+        sz = p.stat().st_size
+        if sz <= 0:
+            return MediaProbeResult(exists=True, size_bytes=0, playable=False, intact=False, error="empty")
+        with p.open("rb") as fh:
+            head = fh.read(12)
+    except OSError as exc:
+        return MediaProbeResult(exists=False, size_bytes=0, playable=False, intact=False, error=str(exc))
+
+    if len(head) < 12 or head[4:8] != b"ftyp":
+        return MediaProbeResult(
+            exists=True,
+            size_bytes=sz,
+            playable=False,
+            intact=False,
+            error="invalid_mp4_header",
+        )
+
+    exe = ffmpeg_exe or resolve_ffmpeg_exe()
+    if not exe:
+        return MediaProbeResult(
+            exists=True,
+            size_bytes=sz,
+            playable=False,
+            intact=False,
+            error="missing_ffmpeg",
+        )
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    strict_cmd = [
+        exe,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-xerror",
+        "-err_detect",
+        "explode",
+        "-f",
+        "mov",
+        "-i",
+        str(p),
+        "-map",
+        "0:v:0?",
+        "-map",
+        "0:a:0?",
+        "-abort_on",
+        "empty_output_stream",
+        "-progress",
+        "pipe:1",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        strict_res = subprocess.run(
+            strict_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            creationflags=flags,
+        )
+    except Exception as exc:
+        return MediaProbeResult(
+            exists=True,
+            size_bytes=sz,
+            playable=False,
+            intact=False,
+            error=f"probe_failed:{exc}",
+        )
+
+    has_v, has_a, dur_us, has_end = _parse_ffmpeg_probe_output(strict_res.stdout, strict_res.stderr)
+    if strict_res.returncode == 0 and has_end and (has_v or has_a) and dur_us > 0:
+        return MediaProbeResult(
+            exists=True,
+            size_bytes=sz,
+            playable=True,
+            intact=True,
+            has_video=has_v,
+            has_audio=has_a,
+            duration_us=dur_us,
+        )
+
+    relaxed_cmd = [
+        exe,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-f",
+        "mov",
+        "-i",
+        str(p),
+        "-map",
+        "0:v:0?",
+        "-map",
+        "0:a:0?",
+        "-abort_on",
+        "empty_output_stream",
+        "-progress",
+        "pipe:1",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        rel_res = subprocess.run(
+            relaxed_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            creationflags=flags,
+        )
+    except Exception as exc:
+        return MediaProbeResult(
+            exists=True,
+            size_bytes=sz,
+            playable=False,
+            intact=False,
+            error=f"relaxed_probe_failed:{exc}",
+        )
+
+    r_v, r_a, r_dur, r_end = _parse_ffmpeg_probe_output(rel_res.stdout, rel_res.stderr)
+    if rel_res.returncode == 0 and r_end and (r_v or r_a) and r_dur > 0:
+        return MediaProbeResult(
+            exists=True,
+            size_bytes=sz,
+            playable=True,
+            intact=False,
+            has_video=r_v,
+            has_audio=r_a,
+            duration_us=r_dur,
+            error="incomplete_stream",
+        )
+
+    return MediaProbeResult(
+        exists=True,
+        size_bytes=sz,
+        playable=False,
+        intact=False,
+        has_video=r_v or has_v,
+        has_audio=r_a or has_a,
+        duration_us=max(dur_us, r_dur),
+        error="unplayable_media",
+    )
 
 
 def _safe_headers_arg(headers: dict[str, str] | None) -> list[str]:
@@ -250,7 +454,19 @@ class LiveMP4Recorder:
         self._proc: subprocess.Popen | None = None
         self._started_at: float = 0.0
         self._stopped = False
+        self._cancelled = False
+        self._exited_before_stop = False
         self._returncode: int | None = None
+
+    @property
+    def cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    @property
+    def exited_before_stop(self) -> bool:
+        with self._lock:
+            return self._exited_before_stop
 
     @property
     def returncode(self) -> int | None:
@@ -273,20 +489,25 @@ class LiveMP4Recorder:
         return max(0.0, time.monotonic() - self._started_at)
 
     def start(self) -> Path:
+        scheme = (urlsplit(self.url).scheme or "").lower()
+        http_opts: list[str] = []
+        if scheme in ("http", "https"):
+            http_opts = [
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-rw_timeout",
+                "8000000",
+                *_safe_headers_arg(self._headers),
+            ]
         cmd = [
             self._exe,
             "-hide_banner",
-            "-nostdin",
             "-loglevel",
             "error",
             "-y",
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-rw_timeout",
-            "8000000",
-            *_safe_headers_arg(self._headers),
+            *http_opts,
             "-i",
             self.url,
             "-map",
@@ -301,6 +522,8 @@ class LiveMP4Recorder:
             "128k",
             "-movflags",
             "+frag_keyframe+empty_moov+default_base_moof",
+            "-f",
+            "mp4",
             str(self.output_path),
         ]
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -315,6 +538,8 @@ class LiveMP4Recorder:
             self._proc = proc
             self._started_at = time.monotonic()
             self._stopped = False
+            self._cancelled = False
+            self._exited_before_stop = False
         _track_proc(proc)
         return self.output_path
 
@@ -327,18 +552,24 @@ class LiveMP4Recorder:
                 pass
         return self.stop()
 
-    def stop(self) -> tuple[Path, int, float]:
+    def stop(self, *, cancel: bool = False) -> tuple[Path, int, float]:
         with self._lock:
             proc = self._proc
             self._proc = None
             dur = max(0.0, time.monotonic() - self._started_at) if self._started_at else 0.0
             self._stopped = True
+            if cancel:
+                self._cancelled = True
         if proc is not None:
+            was_running = proc.poll() is None
+            if not was_running:
+                with self._lock:
+                    self._exited_before_stop = True
             try:
-                if proc.poll() is None and proc.stdin is not None:
+                if was_running and proc.stdin is not None:
                     proc.stdin.write(b"q\n")
                     proc.stdin.flush()
-                    proc.wait(timeout=0.8)
+                    proc.wait(timeout=0.4 if cancel else 2.5)
             except Exception:
                 pass
             _kill_proc(proc)
@@ -354,6 +585,9 @@ class LiveMP4Recorder:
         except OSError:
             size = 0
         return self.output_path, size, dur
+
+    def verify_output(self) -> MediaProbeResult:
+        return probe_mp4_media(self.output_path, ffmpeg_exe=self._exe)
 
 
 def make_live_recording_path(base_out_dir: str | Path, title: str) -> Path:

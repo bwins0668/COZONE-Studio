@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import threading
 import time
 from typing import Callable
@@ -51,13 +52,14 @@ from ...core.settings import app_dir
 from ...core.library import (
     FILE_KINDS,
     KIND_LABELS,
+    library_file,
     normalize_tags,
     page_after,
 )
 from ..library_export import OpWorker, export_posts
 from ..library_organize import LibraryOrganizeDialog
 from ..library_presentation import _label_platform, src_label, tag_list
-from ..library_restore import open_library_restore
+from ..library_restore import damaged_library, open_library_restore
 from ..qthreads import release
 from ..task_model import fmt_bytes
 from ..thumbs import ThumbLoader, rename_cached
@@ -367,6 +369,8 @@ class LibraryPage(QWidget):
 
     open_in_cinema_requested = Signal(str, int)  # (local_video_path, resume_ms)
     enqueue_in_music_requested = Signal(object)  # list[str] of local audio paths
+    open_capture_requested = Signal()
+    repair_index_requested = Signal()
 
     def __init__(self, host_obj, parent: QWidget | None = None):
         super().__init__(parent)
@@ -376,6 +380,7 @@ class LibraryPage(QWidget):
         self._viewer: ViewerDialog | None = None
         self._organize_dlg: LibraryOrganizeDialog | None = None
         self._src_filter: str | None = None
+        self._empty_mode: str = "healthy_empty"
         self._total = 0
         self._current_index = -1
         self._playback_store = LibraryPlaybackStore()
@@ -603,13 +608,13 @@ class LibraryPage(QWidget):
         self.gallery_stack.addWidget(self.view)
 
         self.empty_state = EmptyState(
-            "作品库暂无匹配作品",
-            "下载完成后会显示在这里",
+            "作品库还是空的",
+            "粘贴链接开始首次采集，或导入已有本地作品目录",
             icon_name="grid",
-            action_text="重建索引",
-            on_action=self._rescan,
-            secondary_text="重置筛选条件",
-            on_secondary=self._reset_filters,
+            action_text="去采集",
+            on_action=self._on_empty_primary_action,
+            secondary_text="导入本地目录",
+            on_secondary=self._on_empty_secondary_action,
             parent=self.gallery_stack,
         )
         self.gallery_stack.addWidget(self.empty_state)
@@ -774,6 +779,32 @@ class LibraryPage(QWidget):
     def lib(self):
         return self._host.library
 
+    @property
+    def library(self):
+        return self._host.library
+
+    @property
+    def _lib_problem(self) -> str:
+        return str(getattr(self._host, "_lib_problem", "") or "")
+
+    @property
+    def s(self):
+        return self._host.s
+
+    def _adopt_library(self, lib) -> None:
+        adopt_fn = getattr(self._host, "adopt_library", None)
+        if callable(adopt_fn):
+            adopt_fn(lib)
+        else:
+            self._host.library = lib
+            self._host._lib_problem = ""
+        self.refresh()
+
+    def notify(self, text: str, **_kwargs) -> None:
+        toast_sig = getattr(self._host, "toast_requested", None)
+        if toast_sig is not None and hasattr(toast_sig, "emit"):
+            toast_sig.emit(str(text))
+
     def op_running(self) -> bool:
         return self._op is not None
 
@@ -865,6 +896,117 @@ class LibraryPage(QWidget):
             "sort": self.sort_cb.currentData(),
         }
 
+    def _has_active_filters(self) -> bool:
+        q = self._current_query()
+        return bool(
+            q["text"]
+            or q["platform"]
+            or q["kind"]
+            or q["tag"]
+            or q["favorite"]
+            or q["new"]
+            or q["src"]
+        )
+
+    def _apply_empty_state_mode(self, mode: str, *, all_items_count: int = 0) -> None:
+        self._empty_mode = mode
+        if mode == "damaged":
+            self.empty_state.set_content(
+                "作品库索引异常",
+                "检测到本地索引损坏或无法读取。恢复索引会保留已有作品文件与收藏快照",
+                icon_name="alert-triangle",
+                action_text="恢复索引",
+                secondary_text="",
+            )
+        elif mode == "filtered_empty":
+            sub = (
+                f"作品库共有 {all_items_count} 条作品，清空筛选条件即可查看全部"
+                if all_items_count > 0
+                else "当前筛选条件下没有匹配内容，可清空筛选或前往采集"
+            )
+            sec = "" if all_items_count > 0 else "去采集"
+            self.empty_state.set_content(
+                "没有匹配当前筛选的作品",
+                sub,
+                icon_name="search",
+                action_text="清空筛选条件",
+                secondary_text=sec,
+            )
+        elif mode == "unavailable":
+            self.empty_state.set_content(
+                "作品库暂不可用",
+                "当前未连接作品库索引，可先前往采集任务",
+                icon_name="grid",
+                action_text="去采集",
+                secondary_text="",
+            )
+        else:
+            self.empty_state.set_content(
+                "作品库还是空的",
+                "粘贴链接开始首次采集，或导入已有本地作品目录",
+                icon_name="grid",
+                action_text="去采集",
+                secondary_text="导入本地目录",
+            )
+
+    def _go_capture(self) -> None:
+        self.open_capture_requested.emit()
+        try:
+            win = self.window()
+        except RuntimeError:
+            win = None
+        if win is not None and win is not self:
+            sw = getattr(win, "switch_page", None)
+            if callable(sw):
+                sw("capture")
+
+    def _import_local_directory(self) -> None:
+        if self.lib is None or self._op is not None:
+            return
+        folder = QFileDialog.getExistingDirectory(self, "选择要导入的本地作品目录", str(self._host.s.out_dir or ""))
+        if not folder:
+            return
+        skip = self._host.s.bt_skip_dirs()
+        lib = self.lib
+
+        def _work(stop, report):
+            return lib.scan(folder, progress_cb=lambda n, msg: report(n, 0, msg), stop=stop, skip=skip)
+
+        self._start_op(_work, "正在导入本地目录作品…")
+
+    def _on_empty_primary_action(self) -> None:
+        if self._empty_mode == "damaged":
+            self.repair_index_requested.emit()
+            self._open_restore()
+        elif self._empty_mode == "filtered_empty":
+            self._reset_filters()
+        else:
+            self._go_capture()
+
+    def _on_empty_secondary_action(self) -> None:
+        if self._empty_mode == "filtered_empty":
+            self._go_capture()
+        elif self._empty_mode == "healthy_empty":
+            self._import_local_directory()
+
+    def _mark_runtime_library_damaged(self, reason: str) -> None:
+        idx = getattr(self._host, "_indexer", None)
+        if idx is not None:
+            try:
+                idx.stop()
+            except Exception:
+                pass
+            self._host._indexer = None
+        cur_lib = self.lib
+        if cur_lib is not None:
+            try:
+                close_fn = getattr(cur_lib, "close_all", None) or cur_lib.close
+                close_fn()
+            except Exception:
+                pass
+        self._host.library = None
+        self._host._lib_problem = reason or damaged_library(library_file()) or "数据库索引损坏"
+
     def refresh(self) -> None:
         if self._shut:
             return
@@ -873,6 +1015,8 @@ class LibraryPage(QWidget):
             self.restore_banner.setVisible(has_prob)
             self.stats_badge.set_badge("索引待恢复" if has_prob else "未连接", "warn")
             self.model.reset_rows([], has_more=False)
+            self._apply_empty_state_mode("damaged" if has_prob else "unavailable")
+            self.gallery_stack.setCurrentWidget(self.empty_state)
             self._update_bulk_bar()
             return
         sel_ids = {int(r.get("id") or 0) for r in self._selected_rows()}
@@ -891,9 +1035,22 @@ class LibraryPage(QWidget):
             )
             stats = self.lib.stats()
             n_new = self.lib.count_new()
+        except sqlite3.DatabaseError as exc:
+            msg = str(exc)
+            if userdata.damage_error(msg) or "malformed" in msg.lower() or "not a database" in msg.lower():
+                self._mark_runtime_library_damaged(msg)
+                self.restore_banner.setVisible(True)
+                self.stats_badge.set_badge("索引待恢复", "warn")
+                self.model.reset_rows([], has_more=False)
+                self._apply_empty_state_mode("damaged")
+                self.gallery_stack.setCurrentWidget(self.empty_state)
+                self._update_bulk_bar()
+                return
+            rows, total, stats, n_new = [], 0, {}, 0
         except Exception:
             rows, total, stats, n_new = [], 0, {}, 0
         self._total = int(total)
+        all_items_count = int(stats.get("items") or 0)
         has_more = len(rows) < total and len(rows) == _PAGE_SIZE
         did_reset = self.model.sync_rows(rows, has_more=has_more)
         if did_reset and sel_ids and rows:
@@ -908,6 +1065,11 @@ class LibraryPage(QWidget):
             if not sel.isEmpty():
                 sm.select(sel, QItemSelectionModel.ClearAndSelect)
             sm.blockSignals(False)
+        if not rows:
+            if all_items_count > 0 or self._has_active_filters():
+                self._apply_empty_state_mode("filtered_empty", all_items_count=all_items_count)
+            else:
+                self._apply_empty_state_mode("healthy_empty", all_items_count=0)
         self.gallery_stack.setCurrentWidget(self.view if rows else self.empty_state)
         self.new_btn.setText(f"新内容 ({n_new})")
         self.seen_all_btn.setEnabled(n_new > 0)
@@ -1827,15 +1989,28 @@ class LibraryPage(QWidget):
 
         self._start_op(_work, "正在扫描下载目录重建索引…")
 
-    def _open_restore(self) -> None:
+    def _open_restore(self):
         win = self.window()
-        open_library_restore(win)
+        target = win if (win is not None and hasattr(win, "_adopt_library")) else self
+        return open_library_restore(target)
 
     # ------------------------------------------------------------------ Async Operation runner
     def _start_op(self, fn: Callable, title: str) -> bool:
         if self._op is not None or self._shut:
             return False
-        w = OpWorker(fn)
+        lib = self.lib
+
+        def _wrapped(stop, report):
+            try:
+                return fn(stop, report)
+            finally:
+                if lib is not None:
+                    try:
+                        lib.close()
+                    except Exception:
+                        pass
+
+        w = OpWorker(_wrapped)
         self._op = w
         self.op_lbl.setText(title)
         self.op_prog.setRange(0, 0)
@@ -1923,6 +2098,13 @@ class LibraryPage(QWidget):
             except Exception:
                 pass
             self._organize_dlg = None
+        restore_dlg = getattr(self, "_restore_dlg", None)
+        if restore_dlg is not None:
+            try:
+                restore_dlg.close()
+            except Exception:
+                pass
+            self._restore_dlg = None
         if self._op is not None:
             try:
                 self._op.cancel()

@@ -128,6 +128,17 @@ DEFAULT_MIN_FREE_GB = 2.0
 # v0.17: every save keeps the version it replaces as settings.json.bak (0 = every time)
 SETTINGS_KEEP_BAK = 0
 SETTINGS_LOCKED = "设置文件被占用，本次改动不会保存，关闭占用程序后重启应用"
+MOTION_MODES = ("system", "full", "fluid", "snappy", "reduced")
+
+
+def motion_feel_for(mode: object) -> str:
+    """Map any persisted ``motion_mode`` value (including legacy ``'full'`` / ``'system'``) to Studio's 3-way feel."""
+    norm = str(mode or "system").strip().lower()
+    if norm == "reduced":
+        return "reduced"
+    if norm == "snappy":
+        return "snappy"
+    return "fluid"
 
 
 def quality_label(height: object) -> str:
@@ -432,7 +443,7 @@ class Settings:
     # v0.27: appended to retain the positional layout of all older settings fields.
     audios: bool = True
     documents: bool = True
-    motion_mode: str = "system"                          # system | full | reduced
+    motion_mode: str = "system"                          # system | full | fluid | snappy | reduced
     animation_fps: int = 0                               # 0 follows the screen; 60 is the power-saving ceiling
     notified_v027: bool = False                          # one-time v0.27 capability note; older notices are unchanged
 
@@ -523,7 +534,7 @@ class Settings:
         if s.onboarding_state not in ("", "pending", "done"):
             s.onboarding_state = ""
         motion_mode = s.motion_mode.strip().lower()
-        if motion_mode not in ("system", "full", "reduced"):
+        if motion_mode not in MOTION_MODES:
             errors.append(f"motion_mode = {_short(s.motion_mode)}（已恢复默认 'system'）")
             motion_mode = "system"
         s.motion_mode = motion_mode

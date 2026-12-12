@@ -51,6 +51,7 @@ from ...core.cinema_models import (
     PlayRoute,
     clean_cinema_title,
     detect_quality_badge,
+    extract_episode_number,
     extract_search_queries,
     is_direct_stream_url,
     make_item_key,
@@ -118,6 +119,7 @@ _CINEMA_MEDIA_KEY_ACTIONS: dict[int, str] = {
 }
 
 _EP_CHUNK_SIZE = 30
+_CACHE_TIMEOUT_SECONDS = 600.0
 
 
 def _poster_request_headers(url: str) -> dict[str, str]:
@@ -184,10 +186,11 @@ class CinemaHubPage(QWidget):
         self._playback_workers: list[FnWorker] = []
         self._cache_recorders: set[object] = set()
         self._cache_proxy_urls: set[str] = set()
-        self._failed_route_indices: set[int] = set()
-        self._auto_failover_cross_matched = False
+        self._cache_cancel_events: set[threading.Event] = set()
+        self._failed_routes_by_ep: dict[tuple[str, str], set[int]] = {}
+        self._cross_matched_by_ep: set[tuple[str, str]] = set()
         self._last_ep_pos_ms: int = 0
-        self._last_ep_pos_key: tuple[str, int] = ("", -1)
+        self._last_ep_pos_key: tuple[str, str] = ("", "")
         self._raw_discover_items: list[CinemaItem] = []
         self._watchlist_keys_cache: set[str] = set()
         self._poster_cache = _PosterCache(disk_dir=base_dir / "cinema_posters")
@@ -744,7 +747,7 @@ class CinemaHubPage(QWidget):
         self.player.prefs_changed.connect(self._on_player_prefs_changed)
         self.player.auto_next_changed.connect(self._sync_auto_next_pill)
         self.player.download_episode_requested.connect(self._on_download_episode)
-        self.player.retry_other_source_requested.connect(lambda: self._cross_match_current(silent=False))
+        self.player.retry_other_source_requested.connect(self.retry_current_episode)
         self.player.search_alt_keyword_requested.connect(self._search_alt_keyword_current)
         self.player.search_4k_requested.connect(self._emit_search_4k_current)
         self.player.back_to_discover_requested.connect(lambda: self.set_section("cinema_discover"))
@@ -796,6 +799,16 @@ class CinemaHubPage(QWidget):
         self.local_cache_btn.customContextMenuRequested.connect(self._open_local_cache_menu)
         self.local_cache_btn.clicked.connect(self._cache_current_episode_local)
         action_row.addWidget(self.local_cache_btn, 1)
+
+        self.cancel_cache_btn = QPushButton("取消缓存", side)
+        self.cancel_cache_btn.setProperty("pill", True)
+        self.cancel_cache_btn.setFixedHeight(28)
+        self.cancel_cache_btn.setCursor(Qt.PointingHandCursor)
+        self.cancel_cache_btn.setToolTip("取消当前本地缓存并保留原有缓存文件")
+        self.cancel_cache_btn.clicked.connect(self.cancel_active_episode_cache)
+        self.cancel_cache_btn.setEnabled(False)
+        self.cancel_cache_btn.hide()
+        action_row.addWidget(self.cancel_cache_btn, 0)
 
         self.batch_cache_btn = QPushButton("批量缓存", side)
         self.batch_cache_btn.setProperty("pill", True)
@@ -1215,9 +1228,13 @@ class CinemaHubPage(QWidget):
         pos_i = int(pos_ms or 0)
         if pos_i <= 0:
             return
-        ep_key = (self._cur_item.key, self._cur_ep_idx)
+        cur_ep = self._current_episode_obj()
+        ep_key = self._episode_identity(self._cur_item, cur_ep, self._cur_ep_idx)
         resume_pending = False
         if hasattr(self, "player") and self.player is not None:
+            player_ep = getattr(self.player, "_cur_episode", None)
+            if player_ep is not None and self._episode_identity(self._cur_item, player_ep, -1) != ep_key:
+                return
             fn = getattr(self.player, "_resume_unfinished", None)
             if callable(fn):
                 try:
@@ -1229,6 +1246,8 @@ class CinemaHubPage(QWidget):
         else:
             self._last_ep_pos_key = ep_key
             self._last_ep_pos_ms = pos_i
+
+    _on_cinema_mp_pos_changed = _on_cinema_mp_position_changed
 
     def _on_cinema_mp_state_changed(self, state) -> None:
         if getattr(self, "_shut", False):
@@ -2111,10 +2130,10 @@ class CinemaHubPage(QWidget):
         self.ep_filter_edit.blockSignals(True)
         self.ep_filter_edit.clear()
         self.ep_filter_edit.blockSignals(False)
-        self._failed_route_indices.clear()
-        self._auto_failover_cross_matched = False
+        self._failed_routes_by_ep.clear()
+        self._cross_matched_by_ep.clear()
         self._last_ep_pos_ms = 0
-        self._last_ep_pos_key = ("", -1)
+        self._last_ep_pos_key = ("", "")
         self.set_section("cinema_watch")
         self._store.clear_update_flag(item.key)
         self.watchlist_badge_changed.emit(self._store.count_updates())
@@ -2317,14 +2336,28 @@ class CinemaHubPage(QWidget):
             self._flash_toast(f"已删除本地缓存：{target_ep.name}" if removed else "本集暂无本地缓存")
         return removed
 
+    def cancel_active_episode_cache(self) -> None:
+        """Cancel in-flight episode cache without touching any existing cached MP4."""
+        for ev in list(self._cache_cancel_events):
+            ev.set()
+        for rec in list(self._cache_recorders):
+            try:
+                rec.stop(cancel=True)
+            except TypeError:
+                try:
+                    rec.stop()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
     def recache_current_episode_local(self) -> None:
-        """Delete any existing local cache for the current episode and re-cache from upstream."""
+        """Atomically re-cache the current episode from upstream without pre-deleting existing MP4."""
         item = self._cur_item
         ep = self._current_episode_obj()
         if item is None or ep is None:
             self._flash_toast("选择剧集后可重新缓存")
             return
-        self.delete_episode_cache(item, ep, silent=True)
         self._cache_current_episode_local(force=True)
 
     def _open_local_cache_menu(self, pos: QPoint) -> None:
@@ -2335,7 +2368,7 @@ class CinemaHubPage(QWidget):
         existing = self._has_local_cache(item, ep)
         menu = QMenu(self)
         if existing is not None:
-            menu.addAction("删除并重新缓存本集").triggered.connect(self.recache_current_episode_local)
+            menu.addAction("重新缓存本集").triggered.connect(self.recache_current_episode_local)
             menu.addAction("删除本集本地缓存").triggered.connect(lambda _c=False: self.delete_episode_cache())
         else:
             menu.addAction("缓存本集到本地 MP4").triggered.connect(lambda _c=False: self._cache_current_episode_local())
@@ -2353,10 +2386,9 @@ class CinemaHubPage(QWidget):
         if existing is None:
             return
         menu = QMenu(self)
-        menu.addAction(f"删除并重新缓存「{ep.name}」").triggered.connect(
-            lambda _c=False, it=item, e=ep, ei=ep_idx: (
-                self.delete_episode_cache(it, e, silent=True),
-                self._cache_episode_local(it, self._cur_route_idx, ei, force=True),
+        menu.addAction(f"重新缓存「{ep.name}」").triggered.connect(
+            lambda _c=False, it=item, ei=ep_idx: self._cache_episode_local(
+                it, self._cur_route_idx, ei, force=True
             )
         )
         menu.addAction(f"删除「{ep.name}」本地缓存").triggered.connect(
@@ -2379,6 +2411,9 @@ class CinemaHubPage(QWidget):
         *,
         force: bool = False,
     ) -> None:
+        if not self.local_cache_btn.isEnabled():
+            self._flash_toast("当前已有缓存任务进行中")
+            return
         if item is None or not (0 <= route_idx < len(item.routes)):
             self._flash_toast("选择剧集后可缓存")
             return
@@ -2392,10 +2427,8 @@ class CinemaHubPage(QWidget):
             return
         existing = self._has_local_cache(item, ep)
         if existing is not None and not force:
-            self._flash_toast(f"本集已在本地缓存：{existing.name}（右键按钮可删除重缓）")
+            self._flash_toast(f"本集已在本地缓存：{existing.name}（右键按钮可重新缓存）")
             return
-        if existing is not None and force:
-            self.delete_episode_cache(item, ep, silent=True)
 
         out_path = self._local_cache_path(item, ep)
         part_path = out_path.with_suffix(".mp4.part")
@@ -2403,6 +2436,7 @@ class CinemaHubPage(QWidget):
         hdrs = dict(src.headers) if src is not None and src.headers else None
         proxy_addr = self._proxy_addr()
         dedicated_proxy_url = ""
+        pinned = False
         try:
             dedicated_proxy_url = self.player._proxy.register_stream(
                 ep.url,
@@ -2414,62 +2448,102 @@ class CinemaHubPage(QWidget):
                 public_only=False,
             )
             if hasattr(self.player._proxy, "pin_stream"):
+                pinned = True
                 self.player._proxy.pin_stream(dedicated_proxy_url)
             self._cache_proxy_urls.add(dedicated_proxy_url)
         except Exception as exc:
+            if dedicated_proxy_url:
+                self._cache_proxy_urls.discard(dedicated_proxy_url)
+                try:
+                    if pinned and hasattr(self.player._proxy, "unpin_stream"):
+                        self.player._proxy.unpin_stream(dedicated_proxy_url)
+                    if hasattr(self.player._proxy, "cancel_stream"):
+                        self.player._proxy.cancel_stream(dedicated_proxy_url)
+                except Exception:
+                    pass
             self._flash_toast(f"本地缓存初始化失败：{exc}")
             return
 
+        cancel_ev = threading.Event()
+        self._cache_cancel_events.add(cancel_ev)
         self.local_cache_btn.setEnabled(False)
         self.local_cache_btn.setText("缓存中…")
+        self.cancel_cache_btn.setEnabled(True)
+        self.cancel_cache_btn.show()
         self._flash_toast(f"正在缓存《{item.title} · {ep.name}》…")
+
+        def _stop_rec(recorder, *, is_cancel: bool) -> tuple[Path, int, float]:
+            try:
+                return recorder.stop(cancel=is_cancel)
+            except TypeError:
+                return recorder.stop()
 
         def _work(stop):
             from ...core.live_ffmpeg_bridge import LiveMP4Recorder
 
+            rec = None
+            reason = ""
             try:
-                part_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            rec = LiveMP4Recorder(dedicated_proxy_url, part_path)
-            self._cache_recorders.add(rec)
-            cancelled = False
-            try:
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                rec = LiveMP4Recorder(dedicated_proxy_url, part_path)
+                self._cache_recorders.add(rec)
+                timeout_s = float(_CACHE_TIMEOUT_SECONDS)
                 rec.start()
-                deadline = time.monotonic() + 600.0
+                deadline = time.monotonic() + max(0.0, timeout_s)
+                if timeout_s <= 0:
+                    reason = "timeout"
+                    _stop_rec(rec, is_cancel=True)
                 while rec.active:
-                    if stop() or getattr(self, "_shut", False):
-                        cancelled = True
-                        rec.stop()
+                    if cancel_ev.is_set() or stop() or getattr(self, "_shut", False):
+                        reason = "cancel"
+                        _stop_rec(rec, is_cancel=True)
                         break
                     if time.monotonic() >= deadline:
-                        cancelled = True
-                        rec.stop()
+                        reason = "timeout"
+                        _stop_rec(rec, is_cancel=True)
                         break
-                    time.sleep(0.1)
-                _p, size, dur = rec.stop()
+                    time.sleep(0.05)
+                _p, size, dur = _stop_rec(rec, is_cancel=bool(reason))
                 rc = getattr(rec, "returncode", None)
-                is_stopped = bool(cancelled or stop() or getattr(self, "_shut", False))
-                if is_stopped or rc != 0 or size <= 256 * 1024:
+                if not reason and (cancel_ev.is_set() or stop() or getattr(self, "_shut", False)):
+                    reason = "cancel"
+                elif not reason and timeout_s <= 0:
+                    reason = "timeout"
+                if reason or rc != 0 or size <= 256 * 1024:
                     try:
                         part_path.unlink(missing_ok=True)
                     except OSError:
                         pass
-                    return (out_path, 0, dur, is_stopped, rc)
+                    return (out_path, 0, dur, reason or "incomplete", rc)
+                verify_fn = getattr(rec, "verify_output", None)
+                if callable(verify_fn):
+                    probe = verify_fn()
+                    if not getattr(probe, "ok", False):
+                        try:
+                            part_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        return (out_path, 0, dur, f"corrupt:{getattr(probe, 'error', 'invalid')}", rc)
                 os.replace(part_path, out_path)
-                return (out_path, size, dur, False, rc)
+                return (out_path, size, dur, "", rc)
             except BaseException:
-                try:
-                    rec.stop()
-                except Exception:
-                    pass
+                if rec is not None:
+                    try:
+                        _stop_rec(rec, is_cancel=True)
+                    except Exception:
+                        pass
                 try:
                     part_path.unlink(missing_ok=True)
                 except OSError:
                     pass
                 raise
             finally:
-                self._cache_recorders.discard(rec)
+                self._cache_cancel_events.discard(cancel_ev)
+                if rec is not None:
+                    self._cache_recorders.discard(rec)
                 self._cache_proxy_urls.discard(dedicated_proxy_url)
                 try:
                     if hasattr(self.player._proxy, "unpin_stream"):
@@ -2488,20 +2562,31 @@ class CinemaHubPage(QWidget):
             release(wk)
             if getattr(self, "_shut", False):
                 return
+            self.cancel_cache_btn.hide()
+            self.cancel_cache_btn.setEnabled(False)
             self.local_cache_btn.setEnabled(True)
             self.local_cache_btn.setText("缓存本集")
+            if (
+                self._cur_item is not None
+                and self._cur_item.key == key
+                and 0 <= self._cur_route_idx < len(self._cur_item.routes)
+            ):
+                self._render_episode_buttons(
+                    self._cur_item.routes[self._cur_route_idx],
+                    active_idx=self._cur_ep_idx,
+                )
             if err or not res:
                 self._flash_toast(f"本地缓存失败：{err or '未知错误'}")
                 return
-            path, size, _dur, was_cancelled, _rc = res
-            if size > 256 * 1024 and not was_cancelled:
+            path, size, _dur, fail_reason, _rc = res
+            if size > 256 * 1024 and not fail_reason:
                 self._flash_toast(f"已缓存到本地（{size / (1024 * 1024):.1f} MB）：{path.name}")
-                if self._cur_item is not None and self._cur_item.key == key and 0 <= self._cur_route_idx < len(self._cur_item.routes):
-                    self._render_episode_buttons(self._cur_item.routes[self._cur_route_idx], active_idx=self._cur_ep_idx)
-            elif was_cancelled:
+            elif fail_reason == "cancel":
                 self._flash_toast("本地缓存已取消")
+            elif fail_reason == "timeout":
+                self._flash_toast("本地缓存超时，请稍后重试")
             else:
-                self._flash_toast("本地缓存未生成完整文件，请重试")
+                self._flash_toast("本地缓存未生成完整可播文件，请重试")
 
         QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
@@ -2617,6 +2702,8 @@ class CinemaHubPage(QWidget):
             self._flash_toast(f"《{item.title}》暂无直连线路，可尝试「全源换词检索」或「搜 4K 网盘原盘」")
             return
 
+        self._failed_routes_by_ep.clear()
+        self._cross_matched_by_ep.clear()
         hist = resume_entry or self._store.get_progress(item.key)
         r_idx = 0
         e_idx = 0
@@ -2627,17 +2714,23 @@ class CinemaHubPage(QWidget):
                     r_idx = idx
                     break
             eps = item.routes[r_idx].episodes
-            if 0 <= hist.episode_index < len(eps):
+            if hist.episode_name:
+                e_idx = match_episode_index(
+                    eps,
+                    PlayEpisode(hist.episode_name, hist.episode_url, hist.episode_index),
+                    hist.episode_index if 0 <= hist.episode_index < len(eps) else 0,
+                )
+                resume_ms = hist.position_ms
+            elif 0 <= hist.episode_index < len(eps):
                 e_idx = hist.episode_index
                 resume_ms = hist.position_ms
-            elif hist.episode_name:
-                e_idx = match_episode_index(eps, PlayEpisode(hist.episode_name, hist.episode_url, hist.episode_index), 0)
-                resume_ms = hist.position_ms
             # Smart >95% watched auto-advance: if previous episode was finished, start next episode from 00:00!
-            if hist.duration_ms > 60_000 and resume_ms >= int(hist.duration_ms * 0.95) and e_idx + 1 < len(eps):
-                e_idx += 1
-                resume_ms = 0
-                self._flash_toast(f"上一集已看完，自动从下一集「{eps[e_idx].name}」起播")
+            if hist.duration_ms > 60_000 and resume_ms >= int(hist.duration_ms * 0.95):
+                nxt_e = self._next_episode_index_on_route(item.routes[r_idx], e_idx)
+                if nxt_e is not None:
+                    e_idx = nxt_e
+                    resume_ms = 0
+                    self._flash_toast(f"上一集已看完，自动从下一集「{eps[e_idx].name}」起播")
 
         self._cur_route_idx = r_idx
         self._cur_ep_idx = e_idx
@@ -2761,7 +2854,95 @@ class CinemaHubPage(QWidget):
         if hasattr(self.player, "is_dlna_casting") and self.player.is_dlna_casting():
             self.player.push_current_to_dlna(ep.url, disp_title)
 
-    def _start_episode(self, route_idx: int, ep_idx: int, *, resume_ms: int = 0, preflight: bool = False) -> None:
+    @staticmethod
+    def _episode_identity(
+        item: CinemaItem | None,
+        ep: PlayEpisode | None,
+        fallback_idx: int = 0,
+    ) -> tuple[str, str]:
+        item_key = item.key if item is not None else ""
+        if ep is not None:
+            num = extract_episode_number(ep.name)
+            if num is not None:
+                return (item_key, f"num:{num}")
+            norm = str(ep.name or "").strip().lower()
+            if norm:
+                return (item_key, f"name:{norm}")
+        return (item_key, f"idx:{int(fallback_idx)}")
+
+    def _current_episode_identity(self) -> tuple[str, str]:
+        return self._episode_identity(self._cur_item, self._current_episode_obj(), self._cur_ep_idx)
+
+    @property
+    def _failed_route_indices(self) -> set[int]:
+        return self._failed_routes_by_ep.setdefault(self._current_episode_identity(), set())
+
+    @_failed_route_indices.setter
+    def _failed_route_indices(self, value: set[int]) -> None:
+        self._failed_routes_by_ep[self._current_episode_identity()] = set(value)
+
+    @property
+    def _auto_failover_cross_matched(self) -> bool:
+        return self._current_episode_identity() in self._cross_matched_by_ep
+
+    @_auto_failover_cross_matched.setter
+    def _auto_failover_cross_matched(self, value: bool) -> None:
+        key = self._current_episode_identity()
+        if value:
+            self._cross_matched_by_ep.add(key)
+        else:
+            self._cross_matched_by_ep.discard(key)
+
+    @staticmethod
+    def _next_episode_index_on_route(route: PlayRoute, cur_idx: int) -> int | None:
+        eps = route.episodes
+        if not eps or not (0 <= cur_idx < len(eps)):
+            return None
+        cur_num = extract_episode_number(eps[cur_idx].name)
+        if cur_num is not None:
+            for idx, ep in enumerate(eps):
+                if idx != cur_idx and extract_episode_number(ep.name) == cur_num + 1:
+                    return idx
+            best_idx: int | None = None
+            best_num: int | None = None
+            for idx, ep in enumerate(eps):
+                n = extract_episode_number(ep.name)
+                if n is not None and n > cur_num and (best_num is None or n < best_num):
+                    best_num = n
+                    best_idx = idx
+            if best_idx is not None:
+                return best_idx
+            first_n = extract_episode_number(eps[0].name)
+            last_n = extract_episode_number(eps[-1].name)
+            if first_n is not None and last_n is not None and first_n > last_n:
+                return cur_idx - 1 if cur_idx - 1 >= 0 else None
+        return cur_idx + 1 if cur_idx + 1 < len(eps) else None
+
+    @staticmethod
+    def _prev_episode_index_on_route(route: PlayRoute, cur_idx: int) -> int | None:
+        eps = route.episodes
+        if not eps or not (0 <= cur_idx < len(eps)):
+            return None
+        cur_num = extract_episode_number(eps[cur_idx].name)
+        if cur_num is not None:
+            for idx, ep in enumerate(eps):
+                if idx != cur_idx and extract_episode_number(ep.name) == cur_num - 1:
+                    return idx
+            first_n = extract_episode_number(eps[0].name)
+            last_n = extract_episode_number(eps[-1].name)
+            if first_n is not None and last_n is not None and first_n > last_n:
+                return cur_idx + 1 if cur_idx + 1 < len(eps) else None
+        return cur_idx - 1 if cur_idx - 1 >= 0 else None
+
+    def _start_episode(
+        self,
+        route_idx: int,
+        ep_idx: int,
+        *,
+        resume_ms: int = 0,
+        preflight: bool = False,
+        _from_failover: bool = False,
+    ) -> None:
         item = self._cur_item
         if (
             getattr(self, "_shut", False)
@@ -2773,11 +2954,16 @@ class CinemaHubPage(QWidget):
         route = item.routes[route_idx]
         if not (0 <= ep_idx < len(route.episodes)):
             return
+        ep = route.episodes[ep_idx]
+        ep_id = self._episode_identity(item, ep, ep_idx)
+        if not _from_failover:
+            self._failed_routes_by_ep.pop(ep_id, None)
+            self._cross_matched_by_ep.discard(ep_id)
         self._play_gen += 1
         pgen = self._play_gen
         self._cur_route_idx = route_idx
         self._cur_ep_idx = ep_idx
-        self._last_ep_pos_key = (item.key, ep_idx)
+        self._last_ep_pos_key = ep_id
         self._last_ep_pos_ms = max(0, int(resume_ms or 0))
         if not self._ep_reversed and len(route.episodes) > _EP_CHUNK_SIZE:
             self._ep_chunk_idx = ep_idx // _EP_CHUNK_SIZE
@@ -2785,7 +2971,6 @@ class CinemaHubPage(QWidget):
         self.route_combo.setCurrentIndex(route_idx)
         self.route_combo.blockSignals(False)
         self._render_episode_buttons(route, active_idx=ep_idx)
-        ep = route.episodes[ep_idx]
         cached_fp = self._has_local_cache(item, ep)
         if cached_fp is not None:
             local_ep = replace(ep, url=cached_fp.as_uri())
@@ -2875,39 +3060,59 @@ class CinemaHubPage(QWidget):
         candidates = [0]
         if keep_ms is not None:
             candidates.append(max(0, int(keep_ms)))
+        cur_ep = self._current_episode_obj()
+        cur_id = self._episode_identity(self._cur_item, cur_ep, self._cur_ep_idx)
         if hasattr(self, "player") and self.player is not None:
-            try:
-                candidates.append(max(0, int(self.player.current_position_ms() or 0)))
-            except Exception:
-                pass
-            cur_ep = self._current_episode_obj()
             player_ep = getattr(self.player, "_cur_episode", None)
-            if player_ep is cur_ep or (
-                cur_ep is not None and getattr(player_ep, "index", None) == cur_ep.index
-            ):
+            player_item = getattr(self.player, "_cur_item", self._cur_item)
+            same_ep = player_ep is not None and (
+                player_ep is cur_ep
+                or self._episode_identity(player_item, player_ep, -1) == cur_id
+            )
+            if same_ep:
+                try:
+                    candidates.append(max(0, int(self.player.current_position_ms() or 0)))
+                except Exception:
+                    pass
                 for attr in ("_last_valid_pos_ms", "_pending_seek_ms"):
                     try:
                         candidates.append(max(0, int(getattr(self.player, attr, 0) or 0)))
                     except Exception:
                         pass
-        if (
-            self._cur_item is not None
-            and self._last_ep_pos_key == (self._cur_item.key, self._cur_ep_idx)
-        ):
+        if self._cur_item is not None and self._last_ep_pos_key == cur_id:
             candidates.append(max(0, int(self._last_ep_pos_ms or 0)))
         return max(candidates)
 
+    def retry_current_episode(self) -> None:
+        """Manually reset failed routes for the current episode and perform a bounded retry pass."""
+        item = self._cur_item
+        if item is None or not item.routes:
+            self._cross_match_current(silent=False)
+            return
+        cur_ep = self._current_episode_obj()
+        cur_id = self._episode_identity(item, cur_ep, self._cur_ep_idx)
+        pos = self._effective_failover_resume_ms()
+        self._failed_routes_by_ep.pop(cur_id, None)
+        self._cross_matched_by_ep.discard(cur_id)
+        if self._sources and item.source_id != "direct":
+            self._cross_match_current(silent=True)
+        target_ep = match_episode_index(item.routes[0].episodes, cur_ep, fallback_idx=self._cur_ep_idx)
+        self._flash_toast(f"正在重新尝试播放「{item.routes[0].episodes[target_ep].name}」…")
+        self._start_episode(0, target_ep, resume_ms=pos, preflight=False, _from_failover=True)
+
     def _on_player_failover(self, reason: str, *, keep_ms: int | None = None, silent: bool = False) -> None:
-        """Automatically fail over to the next healthy route with semantic episode alignment."""
+        """Automatically fail over to the next healthy route with per-episode failed route tracking."""
         if not self._can_auto_play_watch(self._play_gen):
             return
         item = self._cur_item
         if item is None or not item.routes:
             return
         cur_ep = self._current_episode_obj()
+        cur_id = self._episode_identity(item, cur_ep, self._cur_ep_idx)
         pos = self._effective_failover_resume_ms(keep_ms)
-        self._failed_route_indices.add(self._cur_route_idx)
-        next_idx = next((i for i in range(len(item.routes)) if i not in self._failed_route_indices), None)
+        failed_set = self._failed_routes_by_ep.setdefault(cur_id, set())
+        failed_set.add(self._cur_route_idx)
+        next_idx = next((i for i in range(len(item.routes)) if i not in failed_set), None)
         if next_idx is None:
             if (
                 len(item.routes) <= 1
@@ -2934,7 +3139,7 @@ class CinemaHubPage(QWidget):
         if not silent:
             self._flash_toast(f"已自动切换至备用线路：{item.routes[next_idx].name}")
             self.player.show_osd(f"切线：{item.routes[next_idx].name}")
-        self._start_episode(next_idx, target_ep, resume_ms=pos, preflight=False)
+        self._start_episode(next_idx, target_ep, resume_ms=pos, preflight=False, _from_failover=True)
 
     def _on_route_changed(self, new_idx: int) -> None:
         item = self._cur_item
@@ -2944,7 +3149,7 @@ class CinemaHubPage(QWidget):
         keep_ms = self._effective_failover_resume_ms()
         target_ep = match_episode_index(item.routes[new_idx].episodes, cur_ep, fallback_idx=self._cur_ep_idx)
         self._failed_route_indices.discard(new_idx)
-        self._start_episode(new_idx, target_ep, resume_ms=keep_ms, preflight=False)
+        self._start_episode(new_idx, target_ep, resume_ms=keep_ms, preflight=False, _from_failover=True)
         self._flash_toast(f"已切换线路：{item.routes[new_idx].name}（保持进度）")
         self.player.show_osd(f"线路：{item.routes[new_idx].name}")
 
@@ -2953,8 +3158,8 @@ class CinemaHubPage(QWidget):
         if item is None or not (0 <= self._cur_route_idx < len(item.routes)):
             return
         route = item.routes[self._cur_route_idx]
-        prv = self._cur_ep_idx - 1
-        if prv >= 0:
+        prv = self._prev_episode_index_on_route(route, self._cur_ep_idx)
+        if prv is not None:
             self._start_episode(self._cur_route_idx, prv, resume_ms=0)
             self._flash_toast(f"切换到上一集：{route.episodes[prv].name}")
             self.player.show_osd(f"上一集：{route.episodes[prv].name}")
@@ -2969,8 +3174,8 @@ class CinemaHubPage(QWidget):
         if item is None or not (0 <= self._cur_route_idx < len(item.routes)):
             return
         route = item.routes[self._cur_route_idx]
-        nxt = self._cur_ep_idx + 1
-        if nxt >= len(route.episodes):
+        nxt = self._next_episode_index_on_route(route, self._cur_ep_idx)
+        if nxt is None:
             return
         next_ep = route.episodes[nxt]
         src = next((s for s in self._sources if s.id == route.source_id), None)
@@ -3002,8 +3207,8 @@ class CinemaHubPage(QWidget):
         if item is None or not (0 <= self._cur_route_idx < len(item.routes)):
             return
         route = item.routes[self._cur_route_idx]
-        nxt = self._cur_ep_idx + 1
-        if nxt < len(route.episodes):
+        nxt = self._next_episode_index_on_route(route, self._cur_ep_idx)
+        if nxt is not None:
             self._start_episode(self._cur_route_idx, nxt, resume_ms=0)
             self._flash_toast(f"自动连播下一集：{route.episodes[nxt].name}")
             self.player.show_osd(f"下一集：{route.episodes[nxt].name}")
@@ -3031,20 +3236,25 @@ class CinemaHubPage(QWidget):
                 self._flash_toast("当前已包含全部可用线路")
             return 0
         merged_routes = old_routes + extra
-        if preserve_failed and self._failed_route_indices:
-            failed_keys = {
-                (old_routes[i].source_id, old_routes[i].name)
-                for i in self._failed_route_indices
-                if 0 <= i < len(old_routes)
-            }
-            self._failed_route_indices = {
-                i
-                for i, rt in enumerate(merged_routes)
-                if i < len(old_routes)
-                and (i in self._failed_route_indices or (rt.source_id, rt.name) in failed_keys)
-            }
+        if preserve_failed and self._failed_routes_by_ep:
+            remapped: dict[tuple[str, str], set[int]] = {}
+            for ep_key, idx_set in self._failed_routes_by_ep.items():
+                if not idx_set:
+                    continue
+                failed_keys = {
+                    (old_routes[i].source_id, old_routes[i].name)
+                    for i in idx_set
+                    if 0 <= i < len(old_routes)
+                }
+                remapped[ep_key] = {
+                    i
+                    for i, rt in enumerate(merged_routes)
+                    if i < len(old_routes)
+                    and (i in idx_set or (rt.source_id, rt.name) in failed_keys)
+                }
+            self._failed_routes_by_ep = remapped
         else:
-            self._failed_route_indices.clear()
+            self._failed_routes_by_ep.clear()
         self._cur_item = replace(self._cur_item, routes=merged_routes)
         self.route_combo.blockSignals(True)
         for rt in extra:
@@ -3128,7 +3338,7 @@ class CinemaHubPage(QWidget):
                     )
                     self._flash_toast(f"已自动跨源切换至备用线路：{self._cur_item.routes[old_len].name}")
                     self.player.show_osd(f"跨源切线：{self._cur_item.routes[old_len].name}")
-                    self._start_episode(old_len, target_ep, resume_ms=pos_ms, preflight=False)
+                    self._start_episode(old_len, target_ep, resume_ms=pos_ms, preflight=False, _from_failover=True)
                 else:
                     self._flash_toast("线路均不可用，可换源重搜或用外置播放器")
                     self.player.show_friendly_error(
@@ -3248,10 +3458,11 @@ class CinemaHubPage(QWidget):
             and self._cur_item is not None
             and item is not None
             and item.key == self._cur_item.key
-            and ep_index == self._cur_ep_idx
         ):
-            self._last_ep_pos_key = (item.key, ep_index)
-            self._last_ep_pos_ms = max(self._last_ep_pos_ms, int(pos_ms))
+            snap_id = self._episode_identity(item, PlayEpisode(ep_name, ep_url, ep_index), ep_index)
+            if snap_id == self._current_episode_identity():
+                self._last_ep_pos_key = snap_id
+                self._last_ep_pos_ms = max(self._last_ep_pos_ms, int(pos_ms))
         try:
             self._store.record_progress(
                 item,
@@ -3613,9 +3824,17 @@ class CinemaHubPage(QWidget):
         self._req_gen += 1
         self._play_gen += 1
         self._cancel_playback_workers()
+        for ev in list(getattr(self, "_cache_cancel_events", ())):
+            ev.set()
+        self._cache_cancel_events.clear()
         for rec in list(getattr(self, "_cache_recorders", ())):
             try:
-                rec.stop()
+                rec.stop(cancel=True)
+            except TypeError:
+                try:
+                    rec.stop()
+                except Exception:
+                    pass
             except Exception:
                 pass
         self._cache_recorders.clear()

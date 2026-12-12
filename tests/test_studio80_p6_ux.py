@@ -132,8 +132,10 @@ def test_p6_control_center_search_highlight_and_reset_defaults(tmp_path, monkeyp
         assert not any(bool(c.property("search_hit")) for c in cards)
 
         assert ctrl.reset_to_defaults(confirm=False) is True
+        assert ctrl._draft.out_dir == str(tmp_path / "dl")
+        assert ctrl._draft.max_tasks != 11
         assert ctrl._host.s.out_dir == str(tmp_path / "dl")
-        assert ctrl._host.s.max_tasks != 11
+        assert ctrl._host.s.max_tasks == 11
         assert ctrl._dirty is True
         ctrl.close()
         ctrl.deleteLater()

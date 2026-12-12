@@ -52,6 +52,7 @@ _log = logging.getLogger("cozone.ebook_hub")
 
 MAX_CUSTOM_IMPORT_BYTES = 4 * 1024 * 1024
 MAX_CUSTOM_SOURCES = 500
+HEALTH_TTL_SECONDS = 86400
 LEGADO_DEFAULT_FORMATS: list[str] = ["在线全本", "TXT", "PDF", "EPUB"]
 
 _DROP_WORDS: tuple[str, ...] = (
@@ -444,7 +445,7 @@ def _normalize_legado_entry(
     except (TypeError, ValueError):
         weight = 60 if builtin else 50
 
-    raw_latency = raw.get("latency_ms")
+    raw_latency = raw.get("preset_latency_ms", raw.get("latency_ms"))
     latency_ms: int | None = None
     if isinstance(raw_latency, (int, float)) and not isinstance(raw_latency, bool) and raw_latency >= 0:
         latency_ms = int(round(raw_latency))
@@ -465,6 +466,7 @@ def _normalize_legado_entry(
         "builtin": builtin,
         "weight": weight,
         "latency_ms": latency_ms,
+        "preset_latency_ms": latency_ms,
         "header": headers,
         "charset": str(raw.get("charset") or "utf-8").strip() or "utf-8",
         "categories": categories,
@@ -621,7 +623,7 @@ class EbookHubService:
                                 if isinstance(k, str) and isinstance(v, dict):
                                     health_map[k] = dict(v)
                 self._enabled_overrides = enabled_map
-                self._health_state.update(health_map)
+                self._health_state = health_map
 
             # 4. Built-in public-domain providers + custom OPDS feeds from SourceStore
             if self._include_public and not self._public_providers:
@@ -734,10 +736,69 @@ class EbookHubService:
         """Return canonical category ``(key, display_label)`` pairs."""
         return list(STANDARD_CATEGORIES)
 
+    def _resolve_source_health_locked(
+        self,
+        sid: str,
+        *,
+        enabled: bool,
+        preset_latency_ms: int | None,
+        now_ts: int | float,
+    ) -> dict:
+        hl = self._health_state.get(sid)
+        if not isinstance(hl, dict):
+            hl = {}
+        raw_checked = hl.get("checked_at")
+        checked_at: int | float | None = (
+            raw_checked
+            if isinstance(raw_checked, (int, float)) and not isinstance(raw_checked, bool) and raw_checked > 0
+            else None
+        )
+        raw_last_ok = hl.get("last_success_at")
+        last_success_at: int | float | None = (
+            raw_last_ok
+            if isinstance(raw_last_ok, (int, float)) and not isinstance(raw_last_ok, bool) and raw_last_ok > 0
+            else None
+        )
+        raw_lat = hl.get("latency_ms")
+        measured_latency: int | None = (
+            int(round(raw_lat))
+            if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and raw_lat >= 0
+            else None
+        )
+        raw_status = str(hl.get("status") or "").strip().lower()
+        error = str(hl.get("error") or "")
+
+        if not enabled:
+            status = "disabled"
+            latency_ms = None
+        elif checked_at is None or raw_status not in ("online", "offline", "degraded", "expired"):
+            status = "untested"
+            latency_ms = None
+        elif (now_ts - checked_at) > HEALTH_TTL_SECONDS or raw_status == "expired":
+            status = "expired"
+            latency_ms = None
+        elif raw_status == "offline":
+            status = "offline"
+            latency_ms = None
+        else:
+            status = raw_status
+            latency_ms = measured_latency
+
+        return {
+            "status": status,
+            "latency_ms": latency_ms,
+            "latency": latency_ms,
+            "preset_latency_ms": preset_latency_ms,
+            "checked_at": checked_at,
+            "last_success_at": last_success_at,
+            "error": error,
+        }
+
     def list_sources(self) -> list[dict]:
         """Return status, category count, latency, group, and enabled flag for all sources."""
         self._ensure_loaded()
         out: list[dict] = []
+        now_ts = time.time()
         with self._lock:
             for cfg in self._all_legado_configs_locked():
                 sid = cfg["source_id"]
@@ -748,14 +809,18 @@ class EbookHubService:
                     for c in cats
                     if isinstance(c, dict)
                 ))
-                hl = self._health_state.get(sid, {})
-                latency = hl.get("latency_ms", cfg.get("latency_ms"))
-                if not enabled:
-                    status = "disabled"
-                elif hl.get("status") in ("online", "offline", "degraded"):
-                    status = str(hl["status"])
-                else:
-                    status = "ready"
+                raw_preset = cfg.get("preset_latency_ms", cfg.get("latency_ms"))
+                preset_lat = (
+                    int(round(raw_preset))
+                    if isinstance(raw_preset, (int, float)) and not isinstance(raw_preset, bool) and raw_preset >= 0
+                    else None
+                )
+                resolved = self._resolve_source_health_locked(
+                    sid,
+                    enabled=enabled,
+                    preset_latency_ms=preset_lat,
+                    now_ts=now_ts,
+                )
                 out.append({
                     "source_id": sid,
                     "name": cfg["bookSourceName"],
@@ -767,9 +832,7 @@ class EbookHubService:
                     "builtin": bool(cfg.get("builtin", False)),
                     "category_count": len(cats),
                     "categories": cat_keys,
-                    "latency_ms": latency,
-                    "latency": latency,
-                    "status": status,
+                    **resolved,
                     "weight": int(cfg.get("weight", 50)),
                     "formats": list(LEGADO_DEFAULT_FORMATS),
                 })
@@ -780,14 +843,12 @@ class EbookHubService:
                     if prov is None:
                         continue
                     enabled = self._is_enabled_locked(sid, True)
-                    hl = self._health_state.get(sid, {})
-                    latency = hl.get("latency_ms")
-                    if not enabled:
-                        status = "disabled"
-                    elif hl.get("status") in ("online", "offline", "degraded"):
-                        status = str(hl["status"])
-                    else:
-                        status = "ready"
+                    resolved = self._resolve_source_health_locked(
+                        sid,
+                        enabled=enabled,
+                        preset_latency_ms=None,
+                        now_ts=now_ts,
+                    )
                     out.append({
                         "source_id": sid,
                         "name": disp_name,
@@ -799,18 +860,19 @@ class EbookHubService:
                         "builtin": True,
                         "category_count": len(cat_tuple),
                         "categories": list(cat_tuple),
-                        "latency_ms": latency,
-                        "latency": latency,
-                        "status": status,
+                        **resolved,
                         "weight": weight,
                         "formats": list(fmts),
                     })
 
                 for sid, (row, prov) in self._opds_providers.items():
                     enabled = self._is_enabled_locked(sid, bool(row.get("enabled", True)))
-                    hl = self._health_state.get(sid, {})
-                    latency = hl.get("latency_ms")
-                    status = "disabled" if not enabled else str(hl.get("status") or "ready")
+                    resolved = self._resolve_source_health_locked(
+                        sid,
+                        enabled=enabled,
+                        preset_latency_ms=None,
+                        now_ts=now_ts,
+                    )
                     out.append({
                         "source_id": sid,
                         "name": prov.info.name,
@@ -822,9 +884,7 @@ class EbookHubService:
                         "builtin": False,
                         "category_count": 2,
                         "categories": ["literature", "academic"],
-                        "latency_ms": latency,
-                        "latency": latency,
-                        "status": status,
+                        **resolved,
                         "weight": 65,
                         "formats": ["EPUB", "PDF"],
                     })
@@ -1867,13 +1927,12 @@ class EbookHubService:
                     "checked_at": time.time(),
                 }
             except Exception as exc:
-                dt_ms = int(round((time.perf_counter() - t0) * 1000))
                 return sid, {
                     "source_id": sid,
                     "name": cfg["bookSourceName"],
                     "ok": False,
                     "status": "offline",
-                    "latency_ms": dt_ms,
+                    "latency_ms": None,
                     "sample_count": 0,
                     "error": str(exc)[:200],
                     "checked_at": time.time(),
@@ -1915,13 +1974,12 @@ class EbookHubService:
                     "checked_at": time.time(),
                 }
             except Exception as exc:
-                dt_ms = int(round((time.perf_counter() - t0) * 1000))
                 return sid, {
                     "source_id": sid,
                     "name": disp_name,
                     "ok": False,
                     "status": "offline",
-                    "latency_ms": dt_ms,
+                    "latency_ms": None,
                     "sample_count": 0,
                     "error": str(exc)[:200],
                     "checked_at": time.time(),
@@ -1941,11 +1999,20 @@ class EbookHubService:
             with self._lock:
                 for sid, rep in reports.items():
                     if rep.get("status") != "cancelled":
+                        prev = self._health_state.get(sid)
+                        prev_last_ok = prev.get("last_success_at") if isinstance(prev, dict) else None
+                        is_online = rep.get("status") == "online"
+                        last_success_at = rep["checked_at"] if is_online else prev_last_ok
+                        measured_lat = rep["latency_ms"] if rep.get("status") in ("online", "degraded") else None
+                        rep["latency_ms"] = measured_lat
+                        rep["last_success_at"] = last_success_at
                         self._health_state[sid] = {
                             "status": rep["status"],
-                            "latency_ms": rep["latency_ms"],
-                            "ok": rep["ok"],
+                            "latency_ms": measured_lat,
+                            "ok": bool(rep["ok"]),
                             "checked_at": rep["checked_at"],
+                            "last_success_at": last_success_at,
+                            "error": str(rep.get("error") or ""),
                         }
                 try:
                     self._persist_state_locked()
