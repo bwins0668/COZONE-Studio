@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field, is_dataclass, replace
+import errno
 import hashlib
 import inspect
 import json
@@ -11,10 +13,10 @@ import os
 from pathlib import Path
 import random
 import shutil
+import tempfile
 import threading
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-import weakref
 
 from PySide6.QtCore import (
     QAbstractListModel,
@@ -44,6 +46,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QBoxLayout,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -58,6 +61,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QStyledItemDelegate,
@@ -69,6 +73,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...core import cue_sheet as _cue_sheet
+from ...core import durable as _durable
 from ...core import settings as _settings
 from ...core.free_music_hub import (
     QUALITY_TIERS,
@@ -92,7 +97,7 @@ from .music_detail_view import _safe_paint_console_hover
 from .page_cnhifi import CnHifiStandalonePage
 from .search_history_bar import SearchHistoryBar
 from .theme import mono_font, studio_theme
-from .widgets import PillSegment, StudioCard
+from .widgets import FlowLayout, PillSegment, StudioCard, _bind_theme_changed
 
 try:
     from . import media_focus as media_focus_mod
@@ -344,11 +349,202 @@ _CARD_H = 266
 _COVER_DRAW = 168
 
 
+_AUDIO_MEDIA_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".mp3",
+        ".flac",
+        ".wav",
+        ".wave",
+        ".ape",
+        ".alac",
+        ".m4a",
+        ".m4b",
+        ".m4r",
+        ".aac",
+        ".ogg",
+        ".oga",
+        ".opus",
+        ".wma",
+        ".dsf",
+        ".dff",
+        ".dsd",
+        ".aiff",
+        ".aif",
+        ".aifc",
+        ".wv",
+        ".mka",
+        ".mp4",
+        ".webm",
+        ".mkv",
+        ".mov",
+        ".avi",
+        ".ts",
+        ".m4s",
+        ".cue",
+    }
+)
+
+
+def _file_identity(path: Path | str, *, follow_symlinks: bool = True) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path, follow_symlinks=follow_symlinks)
+    except OSError:
+        return None
+    if not st.st_ino:
+        return None
+    return (int(st.st_dev), int(st.st_ino))
+
+
+def _unlink_if_owned(path: Path, expected_ident: tuple[int, int] | None) -> None:
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return
+    if expected_ident is not None and st.st_ino and (int(st.st_dev), int(st.st_ino)) != expected_ident:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _describe_fs_error(exc: OSError) -> str:
+    try:
+        return _durable.describe(exc)
+    except Exception:
+        return str(exc) or exc.__class__.__name__
+
+
+def _guard_lyrics_export_target(dest: Path, protected_paths: Iterable[Path | str] = ()) -> None:
+    if dest.exists() and dest.is_dir():
+        raise IsADirectoryError(errno.EISDIR, "目标路径是目录，无法导出歌词", os.fspath(dest))
+
+    # Extension guard on BOTH the supplied path and its resolved symlink target
+    if dest.suffix.lower() in _AUDIO_MEDIA_EXTENSIONS:
+        raise ValueError("禁止覆盖音频媒体文件，请选择 .lrc 歌词路径")
+    try:
+        resolved_dest = Path(os.path.realpath(os.fspath(dest)))
+    except OSError:
+        resolved_dest = dest
+    if resolved_dest.suffix.lower() in _AUDIO_MEDIA_EXTENSIONS:
+        raise ValueError("禁止通过符号链接覆盖音频媒体文件，请选择 .lrc 歌词路径")
+
+    dest_ident = _file_identity(dest, follow_symlinks=True)
+    dest_lident = _file_identity(dest, follow_symlinks=False)
+    dest_norm = os.path.normcase(os.path.normpath(os.fspath(resolved_dest)))
+    for raw_prot in protected_paths:
+        if not raw_prot:
+            continue
+        prot = Path(os.fspath(raw_prot))
+        try:
+            prot_real = os.path.normcase(os.path.normpath(os.path.realpath(os.fspath(prot))))
+        except OSError:
+            prot_real = os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(prot))))
+        if dest_norm == prot_real:
+            raise ValueError("禁止覆盖当前曲目关联的音频媒体文件")
+        prot_ident = _file_identity(prot, follow_symlinks=True)
+        if prot_ident is not None and (dest_ident == prot_ident or dest_lident == prot_ident):
+            raise ValueError("禁止覆盖当前曲目关联的音频媒体文件（检测到同节点链接）")
+        try:
+            if os.path.exists(dest) and os.path.exists(prot) and os.path.samefile(dest, prot):
+                raise ValueError("禁止覆盖当前曲目关联的音频媒体文件")
+        except OSError:
+            pass
+
+
+def _atomic_write_bytes_owned(
+    dest: Path | str,
+    data: bytes,
+    *,
+    require_non_empty: bool = True,
+    protected_paths: Iterable[Path | str] = (),
+    forbid_audio_overwrite: bool = False,
+) -> Path:
+    """Write ``data`` to ``dest`` atomically via a same-dir owned temp file + flush/fsync + os.replace."""
+    target = Path(os.fspath(dest))
+    if forbid_audio_overwrite or protected_paths:
+        _guard_lyrics_export_target(target, protected_paths=protected_paths)
+    payload = bytes(data)
+    if require_non_empty and not payload:
+        raise ValueError("导出内容为空，已中止写入")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(raw_tmp)
+    owned_ident: tuple[int, int] | None = None
+    committed = False
+    try:
+        try:
+            st0 = os.fstat(fd)
+            if st0.st_ino:
+                owned_ident = (int(st0.st_dev), int(st0.st_ino))
+        except OSError:
+            owned_ident = _file_identity(tmp_path, follow_symlinks=False)
+
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError as exc:
+                if exc.errno not in (
+                    errno.EINVAL,
+                    getattr(errno, "ENOTSUP", errno.EINVAL),
+                    getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+                ):
+                    raise
+
+        st_after = os.stat(tmp_path, follow_symlinks=False)
+        if owned_ident is not None and st_after.st_ino and (int(st_after.st_dev), int(st_after.st_ino)) != owned_ident:
+            raise OSError(errno.EEXIST, "临时文件在提交前已被外部替换", os.fspath(tmp_path))
+        if require_non_empty and st_after.st_size <= 0:
+            raise ValueError("临时文件为空，已中止提交")
+        if forbid_audio_overwrite or protected_paths:
+            _guard_lyrics_export_target(target, protected_paths=protected_paths)
+
+        os.replace(tmp_path, target)
+        committed = True
+        return target
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not committed:
+            _unlink_if_owned(tmp_path, owned_ident)
+
+
+def _atomic_write_text_owned(
+    dest: Path | str,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    require_non_empty: bool = True,
+    protected_paths: Iterable[Path | str] = (),
+    forbid_audio_overwrite: bool = False,
+) -> Path:
+    return _atomic_write_bytes_owned(
+        dest,
+        str(text).encode(encoding),
+        require_non_empty=require_non_empty,
+        protected_paths=protected_paths,
+        forbid_audio_overwrite=forbid_audio_overwrite,
+    )
+
+
 def _primary_btn_colors() -> tuple[str, str, str, str]:
-    """Return (bg, fg, hover, pressed) matching theme.py QPushButton[tier='primary'] across all 4 themes."""
-    if studio_theme.is_dark:
-        return ("#ffffff", "#09090b", "#e4e4e7", "#d4d4d8")
-    return ("#09090b", "#ffffff", "#27272a", "#18181b")
+    """Return (bg, fg, hover, pressed) derived dynamically from active studio_theme tokens."""
+    bg = studio_theme.token("text")
+    fg = studio_theme.token("bg") if studio_theme.is_dark else studio_theme.token("card")
+    hover = studio_theme.token("console_rim") if studio_theme.is_dark else studio_theme.token("muted")
+    pressed = studio_theme.token("muted")
+    return (bg, fg, hover, pressed)
 
 
 def _safe_icon(
@@ -394,36 +590,47 @@ def _quality_short_for_tier(tier: str) -> str:
 
 
 def _paint_pearl_disc(painter: QPainter, rect: QRectF, *, seed: str = "") -> None:
-    """Paint a monochrome Pearl-Platinum vinyl disc placeholder (zero blue/cyan)."""
+    """Paint a theme-adaptive monochrome vinyl disc placeholder (zero hardcoded hex / zero blue/cyan)."""
     h_val = sum(ord(c) for c in seed) % 4
-    palettes = (
-        ("#19191d", "#0e0e11", "#141418"),
-        ("#1c1c21", "#101013", "#17171b"),
-        ("#18181b", "#0c0c0f", "#131317"),
-        ("#1b1a1f", "#0f0f12", "#16161a"),
-    )
-    c0, c1, c2 = palettes[h_val]
+    base_top = QColor(studio_theme.token("card2"))
+    base_mid = QColor(studio_theme.token("card"))
+    base_bot = QColor(studio_theme.token("surface"))
+    shift = (100, 104, 96, 102)[h_val]
+    c0 = base_top.lighter(shift) if studio_theme.is_dark else base_top.darker(shift)
+    c1 = base_mid
+    c2 = base_bot
     g = QLinearGradient(rect.topLeft(), rect.bottomRight())
-    g.setColorAt(0.0, QColor(c0))
-    g.setColorAt(0.55, QColor(c1))
-    g.setColorAt(1.0, QColor(c2))
+    g.setColorAt(0.0, c0)
+    g.setColorAt(0.55, c1)
+    g.setColorAt(1.0, c2)
     painter.fillRect(rect, g)
 
     cx, cy = rect.center().x(), rect.center().y()
     rad = min(rect.width(), rect.height()) * 0.34
-    painter.setPen(QPen(QColor(244, 244, 246, 26), 1.0))
-    painter.setBrush(QColor(10, 10, 12, 230))
+    text_col = QColor(studio_theme.token("text"))
+    muted_col = QColor(studio_theme.token("muted"))
+    disc_fill = (
+        QColor(studio_theme.token("bg"))
+        if studio_theme.is_dark
+        else QColor(studio_theme.token("card2")).darker(110)
+    )
+    outer_pen = QColor(text_col)
+    outer_pen.setAlpha(38 if studio_theme.is_dark else 52)
+    painter.setPen(QPen(outer_pen, 1.0))
+    painter.setBrush(disc_fill)
     painter.drawEllipse(QPointF(cx, cy), rad, rad)
 
     painter.setBrush(Qt.NoBrush)
-    painter.setPen(QPen(QColor(212, 212, 216, 20), 0.9))
+    groove_pen = QColor(muted_col)
+    groove_pen.setAlpha(34 if studio_theme.is_dark else 48)
+    painter.setPen(QPen(groove_pen, 0.9))
     for scale in (0.78, 0.56, 0.36):
         painter.drawEllipse(QPointF(cx, cy), rad * scale, rad * scale)
 
     painter.setPen(Qt.NoPen)
-    painter.setBrush(QColor(244, 244, 246))
+    painter.setBrush(QColor(studio_theme.token("console_rim")))
     painter.drawEllipse(QPointF(cx, cy), max(3.5, rad * 0.15), max(3.5, rad * 0.15))
-    painter.setBrush(QColor(9, 9, 11))
+    painter.setBrush(disc_fill)
     painter.drawEllipse(QPointF(cx, cy), max(1.4, rad * 0.055), max(1.4, rad * 0.055))
 
 
@@ -682,27 +889,19 @@ class _AlbumCoverCache:
         return self.decode_image_bytes(raw, dpr=dpr)
 
     def save_disk_bytes(self, url: str, raw_bytes: bytes) -> None:
-        """Worker-safe write of raw cover bytes into the disk cache."""
+        """Worker-safe atomic write of raw cover bytes into the disk cache."""
         if not url or not raw_bytes or self._disk is None:
             return
         dp = self._disk_path(url)
         if dp is None:
             return
-        tmp: Path | None = None
         try:
             self._disk.mkdir(parents=True, exist_ok=True)
             if dp.exists():
                 return
-            tmp = dp.with_name(f"{dp.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_bytes(raw_bytes)
-            os.replace(tmp, dp)
-            tmp = None
-        except OSError:
-            if tmp is not None:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            _atomic_write_bytes_owned(dp, raw_bytes, require_non_empty=True)
+        except (OSError, ValueError):
+            pass
 
     def put_image(
         self,
@@ -739,13 +938,7 @@ class _AlbumCoverCache:
         while len(self._mem) > self._max:
             self._mem.popitem(last=False)
         if raw_bytes and self._disk is not None:
-            try:
-                self._disk.mkdir(parents=True, exist_ok=True)
-                dp = self._disk_path(url)
-                if dp is not None and not dp.exists():
-                    dp.write_bytes(raw_bytes)
-            except OSError:
-                pass
+            self.save_disk_bytes(url, raw_bytes)
 
 
 class _PlaylistGridModel(QAbstractListModel):
@@ -829,7 +1022,7 @@ class _PlaylistCardDelegate(QStyledItemDelegate):
         else:
             _paint_pearl_disc(painter, cover_rect, seed=str(getattr(item, "title", "")))
 
-        # Top-left Pearl-Platinum badge
+        # Top-left theme-adaptive badge (WCAG >= 4.5:1 across all 4 themes)
         badge = str(getattr(item, "badge", "") or "").strip()
         if badge:
             bf = mono_font(7.2, bold=True)
@@ -838,10 +1031,12 @@ class _PlaylistCardDelegate(QStyledItemDelegate):
             btxt = badge[:16]
             bw = min(cover_rect.width() - 12.0, fm.horizontalAdvance(btxt) + 14.0)
             brect = QRectF(cover_rect.x() + 6.0, cover_rect.y() + 6.0, bw, 19.0)
-            painter.setPen(QPen(QColor(244, 244, 246, 70), 0.9))
-            painter.setBrush(QColor(9, 9, 11, 215))
+            badge_bg = QColor(studio_theme.token("card"))
+            badge_bg.setAlpha(238)
+            painter.setPen(QPen(QColor(studio_theme.token("border_strong")), 0.9))
+            painter.setBrush(badge_bg)
             painter.drawRoundedRect(brect, 5.0, 5.0)
-            painter.setPen(QColor(244, 244, 246))
+            painter.setPen(QColor(studio_theme.token("text")))
             painter.drawText(brect, Qt.AlignCenter, btxt)
 
         # Bottom-right source pill
@@ -854,10 +1049,12 @@ class _PlaylistCardDelegate(QStyledItemDelegate):
             fm = painter.fontMetrics()
             sw = fm.horizontalAdvance(src_lbl) + 12.0
             srect = QRectF(cover_rect.right() - sw - 6.0, cover_rect.bottom() - 23.0, sw, 17.0)
-            painter.setPen(QPen(QColor(212, 212, 216, 65), 0.8))
-            painter.setBrush(QColor(12, 12, 15, 218))
+            pill_bg = QColor(studio_theme.token("card2"))
+            pill_bg.setAlpha(238)
+            painter.setPen(QPen(QColor(studio_theme.token("border")), 0.8))
+            painter.setBrush(pill_bg)
             painter.drawRoundedRect(srect, 4.0, 4.0)
-            painter.setPen(QColor(212, 212, 216))
+            painter.setPen(QColor(studio_theme.token("text")))
             painter.drawText(srect, Qt.AlignCenter, src_lbl)
 
         painter.restore()
@@ -902,6 +1099,14 @@ class _PearlCoverFrame(QWidget):
         self._scaled_cache_key: tuple[int, int, int, int] | None = None
         self._scaled_pixmap: QPixmap | None = None
         self._seed: str = "COZONE"
+
+    def set_cover_size(self, px: int) -> None:
+        side = max(120, int(px))
+        if self.width() != side or self.height() != side:
+            self._scaled_cache_key = None
+            self._scaled_pixmap = None
+            self.setFixedSize(side, side)
+            self.update()
 
     def set_artwork(self, pix: QPixmap | None, *, seed: str = "") -> None:
         nxt = pix if (pix is not None and not pix.isNull()) else None
@@ -1104,13 +1309,16 @@ class MusicHubPage(QWidget):
         self._current_is_fav: bool = False
         self._last_download_receipt: MusicDownloadReceipt | None = None
         self._retry_download_state: dict[str, Any] | None = None
-        self._theme_unbind: Any = None
+        self._unbind_theme: Any = None
+        self._narrow_mode: bool | None = None
+        self._ultra_narrow_mode: bool | None = None
         self._search_icon_action: Any = None
         self._lib_search_icon_action: Any = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 12, 18, 10)
         root.setSpacing(10)
+        self._root_layout = root
 
         # Main 4-section stack (NO duplicate top header tabs — left NavRail switches sections!)
         self.stack = QStackedWidget(self)
@@ -1124,55 +1332,133 @@ class MusicHubPage(QWidget):
         self._build_bottom_hifi_bar()
         root.addWidget(self.bottom_bar, 0)
 
-        self._apply_theme()
-        self._bind_theme()
+        self.apply_theme()
+        _bind_theme_changed(self, "apply_theme")
         self._sync_quality_combos(self._preferred_quality)
         self._load_discover_cards(self._active_category)
         self._refresh_favorites_list()
         self._refresh_library_table()
         self._restore_last_session()
         self._sync_add_current_track_ui()
+        self._update_responsive_layout()
 
-    def _bind_theme(self) -> None:
-        if self._theme_unbind is not None:
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_responsive_layout()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._update_responsive_layout()
+
+    def _update_responsive_layout(self) -> None:
+        w = int(self.width() or 0)
+        h = int(self.height() or 0)
+        if w <= 0:
             return
-        ref = weakref.ref(self)
-        bound = [True]
+        narrow = w < 880
+        ultra_narrow = w < 780
+        short_h = 0 < h < 600
 
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
+        if hasattr(self, "_root_layout"):
+            if narrow:
+                self._root_layout.setContentsMargins(10, 8, 10, 8)
+                self._root_layout.setSpacing(8)
+            else:
+                self._root_layout.setContentsMargins(18, 12, 18, 10)
+                self._root_layout.setSpacing(10)
 
-        def _on_theme(_name: str = "") -> None:
-            w = ref()
-            if w is None or getattr(w, "_shut", False):
-                _unbind()
-                return
-            try:
-                _ = w.objectName()
-                w._apply_theme()
-            except RuntimeError:
-                _unbind()
+        # Track table responsive column budgets so title column never crushes
+        if hasattr(self, "track_table"):
+            if narrow:
+                self.track_table.setColumnWidth(0, 36)
+                self.track_table.setColumnWidth(2, 102)
+                self.track_table.setColumnWidth(3, 98)
+                self.track_table.setColumnWidth(4, 104)
+                self.track_table.setColumnWidth(5, 54)
+            else:
+                self.track_table.setColumnWidth(0, 44)
+                self.track_table.setColumnWidth(2, 160)
+                self.track_table.setColumnWidth(3, 180)
+                self.track_table.setColumnWidth(4, 130)
+                self.track_table.setColumnWidth(5, 68)
 
-        studio_theme.theme_changed.connect(_on_theme)
-        self._theme_unbind = _unbind
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
+        # Now Playing stage cover & vertical rhythm
+        if hasattr(self, "stage_cover"):
+            cover_px = 148 if (short_h or ultra_narrow) else (176 if narrow else 240)
+            self.stage_cover.set_cover_size(cover_px)
+        if hasattr(self, "_stage_card"):
+            slay = self._stage_card.body_layout()
+            if short_h or ultra_narrow:
+                slay.setContentsMargins(14, 10, 14, 10)
+                slay.setSpacing(6)
+            else:
+                slay.setContentsMargins(22, 20, 22, 18)
+                slay.setSpacing(12)
+        if hasattr(self, "visualizer"):
+            self.visualizer.setFixedHeight(28 if (short_h or ultra_narrow) else 42)
+            self.visualizer.setMinimumWidth(120 if ultra_narrow else 180)
 
-    def _apply_theme(self, *_args) -> None:
+        # Bottom bar responsive fit at 940x620 (both standalone & inside StudioWindow)
+        if hasattr(self, "bottom_bar"):
+            self._bottom_bar_row.setSpacing(6 if narrow else 10)
+            self._bottom_btn_row.setSpacing(6 if narrow else 10)
+            self.bottom_bar.body_layout().setContentsMargins(10 if narrow else 14, 6 if narrow else 8, 10 if narrow else 14, 6 if narrow else 8)
+            if hasattr(self, "bar_lyric_box"):
+                if ultra_narrow:
+                    self.bar_lyric_box.hide()
+                else:
+                    self.bar_lyric_box.show()
+                    if narrow:
+                        self.bar_lyric_box.setMinimumWidth(96)
+                        self.bar_lyric_box.setMaximumWidth(148)
+                    else:
+                        self.bar_lyric_box.setMinimumWidth(148)
+                        self.bar_lyric_box.setMaximumWidth(260)
+            if hasattr(self, "quality_combo"):
+                self.quality_combo.setMinimumWidth(86 if narrow else 106)
+            if hasattr(self, "vol_slider"):
+                self.vol_slider.setFixedWidth(48 if narrow else 64)
+            self._re_elide_bottom_bar_labels()
+
+        self._narrow_mode = narrow
+        self._ultra_narrow_mode = ultra_narrow
+
+    def _re_elide_bottom_bar_labels(self) -> None:
+        tr = self._active_track()
+        if tr is None:
+            return
+        max_w = max(84, min(180, (self.bar_title_lbl.width() or 120) if self.bar_title_lbl.isVisible() else 120))
+        fm_title = QFontMetrics(self.bar_title_lbl.font())
+        self.bar_title_lbl.setText(fm_title.elidedText(tr.title, Qt.ElideRight, max_w))
+        sub = f"{tr.artist or '未知歌手'} · {tr.spec_badge}"
+        fm_sub = QFontMetrics(self.bar_sub_lbl.font())
+        self.bar_sub_lbl.setText(fm_sub.elidedText(sub, Qt.ElideRight, max_w))
+        if hasattr(self, "bar_lyric_box") and self.bar_lyric_box.isVisible():
+            self._update_bar_lyrics_at(self._active_lrc_idx)
+
+    def _recolor_list_widgets(self) -> None:
+        text_col = QColor(studio_theme.token("text"))
+        muted_col = QColor(studio_theme.token("muted"))
+        for lw in (getattr(self, "fav_list", None), getattr(self, "lib_list", None), getattr(self, "queue_list", None)):
+            if lw is None:
+                continue
+            for idx in range(lw.count()):
+                it = lw.item(idx)
+                if it is None:
+                    continue
+                is_placeholder = it.flags() == Qt.NoItemFlags
+                it.setForeground(muted_col if is_placeholder else text_col)
+
+    def apply_theme(self, *_args) -> None:
         """Bind all music hub widgets, icons, sliders, lyrics & table brushes to active studio_theme tokens."""
+        if getattr(self, "_shut", False):
+            return
         pri_bg, pri_fg, pri_hover, pri_pressed = _primary_btn_colors()
         border = studio_theme.token("border")
         border_strong = studio_theme.token("border_strong")
         hover = studio_theme.token("hover")
         pressed = studio_theme.token("pressed")
+        sel = studio_theme.token("sel")
         text = studio_theme.token("text")
         muted = studio_theme.token("muted")
         card2 = studio_theme.token("card2")
@@ -1180,9 +1466,9 @@ class MusicHubPage(QWidget):
         accent = studio_theme.token("accent")
 
         if self._search_icon_action is not None:
-            self._search_icon_action.setIcon(_safe_icon("search", "subtle", 14))
+            self._search_icon_action.setIcon(_safe_icon("search", "muted", 14))
         if self._lib_search_icon_action is not None:
-            self._lib_search_icon_action.setIcon(_safe_icon("search", "subtle", 14))
+            self._lib_search_icon_action.setIcon(_safe_icon("search", "muted", 14))
 
         if hasattr(self, "back_discover_btn"):
             self.back_discover_btn.setIcon(_safe_icon("chevron_left", "text", 14))
@@ -1194,6 +1480,28 @@ class MusicHubPage(QWidget):
             self.fav_play_all_btn.setIcon(_safe_icon("play", size=14, color_override=pri_fg))
 
         self._recolor_track_table_rows()
+        self._recolor_list_widgets()
+
+        if hasattr(self, "track_table"):
+            self.track_table.setStyleSheet(
+                f"QTableWidget {{ background: transparent; color: {text}; border: none; }}"
+                f"QTableWidget::item:selected, QTableWidget::item:selected:active, QTableWidget::item:selected:!active "
+                f"{{ background: {sel}; color: {text}; }}"
+                f"QTableWidget::item:hover {{ background: {hover}; color: {text}; }}"
+            )
+
+        list_qss = (
+            f"QListWidget {{ background: transparent; color: {text}; border: none; }}"
+            f"QListWidget::item {{ color: {text}; padding: 5px 8px; border-radius: 6px; }}"
+            f"QListWidget::item:disabled {{ color: {muted}; }}"
+            f"QListWidget::item:hover {{ background: {hover}; color: {text}; }}"
+            f"QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active "
+            f"{{ background: {sel}; color: {text}; }}"
+        )
+        for attr in ("fav_list", "lib_list", "queue_list"):
+            lw = getattr(self, attr, None)
+            if lw is not None:
+                lw.setStyleSheet(list_qss)
 
         if hasattr(self, "stage_telemetry_lbl"):
             self.stage_telemetry_lbl.setStyleSheet(
@@ -1211,9 +1519,11 @@ class MusicHubPage(QWidget):
             self.stage_pos_slider.setStyleSheet(slider_qss)
         if hasattr(self, "pos_slider"):
             self.pos_slider.setStyleSheet(slider_qss)
+        if hasattr(self, "vol_slider"):
+            self.vol_slider.setStyleSheet(slider_qss)
 
         ghost_circle_qss = (
-            "QPushButton { padding: 0px; min-width: 34px; max-width: 34px; min-height: 34px; max-height: 34px;"
+            "QPushButton { padding: 0px; min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px;"
             f" border: 1px solid {border}; border-radius: 17px; background: transparent; }}"
             f"QPushButton:hover {{ background: {hover}; border-color: {border_strong}; }}"
             f"QPushButton:pressed {{ background: {pressed}; }}"
@@ -1252,7 +1562,7 @@ class MusicHubPage(QWidget):
 
         if hasattr(self, "mode_btn"):
             self.mode_btn.setStyleSheet(
-                "QPushButton { padding: 0px; min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px;"
+                "QPushButton { padding: 0px; min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px;"
                 f" border: 1px solid {border}; border-radius: 16px; background: transparent; color: {text}; }}"
                 f"QPushButton:hover {{ background: {hover}; border-color: {border_strong}; }}"
                 f"QPushButton:pressed {{ background: {pressed}; }}"
@@ -1268,7 +1578,7 @@ class MusicHubPage(QWidget):
             self._update_fav_button_visual(self._current_is_fav)
 
         icon_btn_qss = (
-            "QPushButton { padding: 0px; min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px;"
+            "QPushButton { padding: 0px; min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px;"
             f" border: 1px solid {border}; border-radius: 8px; background: transparent; }}"
             f"QPushButton:hover {{ background: {hover}; border-color: {border_strong}; }}"
             f"QPushButton:pressed {{ background: {pressed}; }}"
@@ -1284,7 +1594,9 @@ class MusicHubPage(QWidget):
             self.lrc_list.setStyleSheet(
                 "QListWidget { background: transparent; border: none; }"
                 f"QListWidget::item {{ color: {muted}; padding: 5px 8px; border-radius: 6px; }}"
-                f"QListWidget::item:selected {{ color: {text}; background: {hover}; font-weight: 700; }}"
+                f"QListWidget::item:hover {{ color: {text}; background: {hover}; }}"
+                f"QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active "
+                f"{{ color: {text}; background: {sel}; border-left: 3px solid {accent}; font-weight: 700; }}"
             )
 
         if hasattr(self, "bar_lyric_box"):
@@ -1292,6 +1604,18 @@ class MusicHubPage(QWidget):
                 "QFrame { background: transparent; border: none; border-radius: 8px; }"
                 f"QFrame:hover {{ background: {hover}; border: none; }}"
             )
+        if hasattr(self, "bar_title_lbl"):
+            self.bar_title_lbl.setStyleSheet(f"color: {text}; background: transparent; border: none;")
+        if hasattr(self, "bar_sub_lbl"):
+            self.bar_sub_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
+        if hasattr(self, "pos_lbl"):
+            self.pos_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
+        if hasattr(self, "dur_lbl"):
+            self.dur_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
+        if hasattr(self, "stage_pos_lbl"):
+            self.stage_pos_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
+        if hasattr(self, "stage_dur_lbl"):
+            self.stage_dur_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
         if hasattr(self, "bar_lyric_lbl"):
             self.bar_lyric_lbl.setStyleSheet(f"color: {text}; background: transparent; border: none;")
         if hasattr(self, "bar_lyric_next_lbl"):
@@ -1299,12 +1623,18 @@ class MusicHubPage(QWidget):
         if hasattr(self, "lrc_offset_lbl"):
             self.lrc_offset_lbl.setStyleSheet(f"color: {muted}; background: transparent; border: none;")
 
+        self._refresh_active_track_cover(force=True)
+        self._refresh_track_table_covers(force_placeholder=True)
         if hasattr(self, "album_grid"):
             self.album_grid.viewport().update()
         if hasattr(self, "stage_cover"):
             self.stage_cover.update()
         if hasattr(self, "visualizer"):
             self.visualizer.update()
+        if hasattr(self, "bottom_bar"):
+            self.bottom_bar.update()
+
+    _apply_theme = apply_theme
 
     # ── Public StudioWindow Contract ─────────────────────────────────────────
 
@@ -1658,19 +1988,15 @@ class MusicHubPage(QWidget):
             "queue": items,
         }
         path = self._session_file_path()
-        tmp: Path | None = None
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, path)
-            tmp = None
-        except OSError:
-            if tmp is not None:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            _atomic_write_text_owned(
+                path,
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+                require_non_empty=True,
+            )
+        except (OSError, ValueError):
+            pass
 
     def _apply_restored_track_ui(self, tr: _MusicQueueTrack) -> None:
         fm_title = QFontMetrics(self.bar_title_lbl.font())
@@ -1983,10 +2309,10 @@ class MusicHubPage(QWidget):
         self._user_paused_or_stopped = True
         self._stopped_naturally = False
         self._invalidate_active_playback_requests()
-        unbind = getattr(self, "_theme_unbind", None)
+        unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
             unbind()
-        self._theme_unbind = None
+        self._unbind_theme = None
         release_media_focus("music")
         try:
             self.visualizer.set_playing(False)
@@ -2222,9 +2548,8 @@ class MusicHubPage(QWidget):
         self.top_quality_combo.hide()
         top_card.body_layout().addLayout(row1)
 
-        # Row 2: Category pills + status
-        row2 = QHBoxLayout()
-        row2.setSpacing(6)
+        # Row 2: Responsive wrapping Category pills + dedicated status row
+        row2 = FlowLayout(spacing=6)
         self._cat_buttons: dict[str, QPushButton] = {}
         for key, label in CATEGORY_CHIPS:
             btn = QPushButton(label, top_card)
@@ -2235,11 +2560,12 @@ class MusicHubPage(QWidget):
             btn.clicked.connect(lambda _c=False, k=key: self._select_category(k))
             row2.addWidget(btn)
             self._cat_buttons[key] = btn
-        row2.addStretch(1)
-        self.discover_status_lbl = QLabel("", top_card)
-        self.discover_status_lbl.setProperty("role", "subtle")
-        row2.addWidget(self.discover_status_lbl)
         top_card.body_layout().addLayout(row2)
+
+        self.discover_status_lbl = QLabel("", top_card)
+        self.discover_status_lbl.setProperty("role", "muted")
+        self.discover_status_lbl.setWordWrap(True)
+        top_card.body_layout().addWidget(self.discover_status_lbl)
         self.search_history_bar = SearchHistoryBar(top_card, max_visible=8)
         self.search_history_bar.bind_callbacks(
             load_fn=lambda: shared_search_history_store().list_recent("music", limit=8),
@@ -2304,7 +2630,7 @@ class MusicHubPage(QWidget):
         tf.setBold(True)
         self.tracklist_title_lbl.setFont(tf)
         self.tracklist_sub_lbl = QLabel("", head_card)
-        self.tracklist_sub_lbl.setProperty("role", "subtle")
+        self.tracklist_sub_lbl.setProperty("role", "muted")
         self.tracklist_sub_lbl.setWordWrap(True)
         info_box.addWidget(self.tracklist_title_lbl)
         info_box.addWidget(self.tracklist_sub_lbl)
@@ -3056,18 +3382,16 @@ class MusicHubPage(QWidget):
                 if item is not None:
                     item.setForeground(brush_col)
 
-    def _refresh_track_table_covers(self) -> None:
-        """Update 34x34 rounded cover thumbnails on visible track rows once covers arrive."""
+    def _refresh_track_table_covers(self, *, force_placeholder: bool = False) -> None:
+        """Update 34x34 rounded cover thumbnails on visible track rows once covers arrive or theme changes."""
         items: list[Any] = (
             self._tracklist_podcast_episodes if self._tracklist_is_podcast else self._tracklist_tracks
         )
         rows = min(self.track_table.rowCount(), len(items))
         for row in range(rows):
             cov_url = str(getattr(items[row], "cover_url", "") or "").strip()
-            if not cov_url:
-                continue
-            pix = self._cover_cache.get(cov_url)
-            if pix is None or pix.isNull():
+            pix = self._cover_cache.get(cov_url) if cov_url else None
+            if (pix is None or pix.isNull()) and not force_placeholder:
                 continue
             title_item = self.track_table.item(row, 1)
             if title_item is not None:
@@ -3575,6 +3899,7 @@ class MusicHubPage(QWidget):
 
         # Left Stage: Large Pearl Cover + Source/Quality Badge + 16-bar Visualizer
         stage_card = StudioCard(page, padding=(22, 20, 22, 18), spacing=12)
+        self._stage_card = stage_card
         stage_lay = stage_card.body_layout()
 
         self.stage_cover = _PearlCoverFrame(240, stage_card)
@@ -3585,12 +3910,14 @@ class MusicHubPage(QWidget):
         sf.setPointSizeF(15.0)
         sf.setBold(True)
         self.stage_title_lbl.setFont(sf)
+        self.stage_title_lbl.setMinimumWidth(0)
         self.stage_title_lbl.setAlignment(Qt.AlignCenter)
         self.stage_title_lbl.setWordWrap(True)
         stage_lay.addWidget(self.stage_title_lbl)
 
         self.stage_artist_lbl = QLabel("从在线音乐或 CNHiFi 选曲", stage_card)
         self.stage_artist_lbl.setProperty("role", "muted")
+        self.stage_artist_lbl.setMinimumWidth(0)
         self.stage_artist_lbl.setAlignment(Qt.AlignCenter)
         self.stage_artist_lbl.setWordWrap(True)
         stage_lay.addWidget(self.stage_artist_lbl)
@@ -3609,7 +3936,7 @@ class MusicHubPage(QWidget):
         stage_prog.setSpacing(6)
         self.stage_pos_lbl = QLabel("0:00", stage_card)
         self.stage_pos_lbl.setFont(mono_font(7.8))
-        self.stage_pos_lbl.setProperty("role", "subtle")
+        self.stage_pos_lbl.setProperty("role", "muted")
         stage_prog.addWidget(self.stage_pos_lbl)
 
         self.stage_pos_slider = QSlider(Qt.Horizontal, stage_card)
@@ -3620,7 +3947,7 @@ class MusicHubPage(QWidget):
 
         self.stage_dur_lbl = QLabel("0:00", stage_card)
         self.stage_dur_lbl.setFont(mono_font(7.8))
-        self.stage_dur_lbl.setProperty("role", "subtle")
+        self.stage_dur_lbl.setProperty("role", "muted")
         stage_prog.addWidget(self.stage_dur_lbl)
         stage_lay.addLayout(stage_prog)
 
@@ -3668,13 +3995,13 @@ class MusicHubPage(QWidget):
         right_col = QVBoxLayout()
         right_col.setSpacing(10)
 
-        lrc_card = StudioCard(page, padding=(14, 12, 14, 12), spacing=6)
-        lrc_top = QHBoxLayout()
-        lrc_top.setSpacing(6)
+        lrc_card = StudioCard(page, padding=(14, 10, 14, 10), spacing=6)
+        lrc_top = FlowLayout(spacing=6)
         lrc_head = QLabel("同步歌词", lrc_card)
         lrc_head.setProperty("role", "section")
+        lrc_head.setFixedHeight(24)
+        lrc_head.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         lrc_top.addWidget(lrc_head)
-        lrc_top.addStretch(1)
 
         self.lrc_offset_minus_btn = QPushButton("-0.5s", lrc_card)
         self.lrc_offset_minus_btn.setProperty("tier", "ghost")
@@ -3686,7 +4013,9 @@ class MusicHubPage(QWidget):
 
         self.lrc_offset_lbl = QLabel("0.0s", lrc_card)
         self.lrc_offset_lbl.setFont(mono_font(7.6))
-        self.lrc_offset_lbl.setProperty("role", "subtle")
+        self.lrc_offset_lbl.setProperty("role", "muted")
+        self.lrc_offset_lbl.setFixedHeight(24)
+        self.lrc_offset_lbl.setAlignment(Qt.AlignCenter)
         lrc_top.addWidget(self.lrc_offset_lbl)
 
         self.lrc_offset_plus_btn = QPushButton("+0.5s", lrc_card)
@@ -3834,15 +4163,14 @@ class MusicHubPage(QWidget):
         fh.addWidget(self.fav_play_all_btn)
         fav_top.body_layout().addLayout(fh)
 
-        # Compact Pearl-Platinum Custom Playlists toolbar
-        pl_row = QHBoxLayout()
-        pl_row.setSpacing(6)
+        # Compact Custom Playlists toolbar (wrapping FlowLayout + full-width current hint)
+        pl_row = FlowLayout(spacing=6)
         pl_lbl = QLabel("歌单", fav_top)
-        pl_lbl.setProperty("role", "subtle")
+        pl_lbl.setProperty("role", "muted")
         pl_row.addWidget(pl_lbl)
 
         self.playlist_combo = QComboBox(fav_top)
-        self.playlist_combo.setMinimumWidth(180)
+        self.playlist_combo.setMinimumWidth(148)
         self.playlist_combo.setFixedHeight(30)
         self.playlist_combo.setCursor(Qt.PointingHandCursor)
         self.playlist_combo.currentIndexChanged.connect(self._on_playlist_combo_changed)
@@ -3875,12 +4203,12 @@ class MusicHubPage(QWidget):
         self.pl_delete_btn.setEnabled(False)
         self.pl_delete_btn.clicked.connect(self.delete_selected_playlist)
         pl_row.addWidget(self.pl_delete_btn)
+        fav_top.body_layout().addLayout(pl_row)
 
         self.pl_cur_hint_lbl = QLabel("当前未播放曲目", fav_top)
-        self.pl_cur_hint_lbl.setProperty("role", "subtle")
-        pl_row.addWidget(self.pl_cur_hint_lbl)
-        pl_row.addStretch(1)
-        fav_top.body_layout().addLayout(pl_row)
+        self.pl_cur_hint_lbl.setProperty("role", "muted")
+        self.pl_cur_hint_lbl.setWordWrap(True)
+        fav_top.body_layout().addWidget(self.pl_cur_hint_lbl)
         fl.addWidget(fav_top)
 
         fav_list_wrap = QWidget(fav_page)
@@ -3938,7 +4266,7 @@ class MusicHubPage(QWidget):
         top_card.body_layout().addLayout(row)
 
         self.lib_stats_lbl = QLabel("本地曲库：0 首曲目", top_card)
-        self.lib_stats_lbl.setProperty("role", "subtle")
+        self.lib_stats_lbl.setProperty("role", "muted")
         top_card.body_layout().addWidget(self.lib_stats_lbl)
         ll.addWidget(top_card)
 
@@ -4185,15 +4513,18 @@ class MusicHubPage(QWidget):
         if not items:
             empty = QListWidgetItem(empty_msg)
             empty.setFlags(Qt.NoItemFlags)
+            empty.setForeground(QColor(studio_theme.token("muted")))
             self.fav_list.addItem(empty)
             self._sync_fav_remove_button()
             self._sync_add_current_track_ui()
             return
+        text_col = QColor(studio_theme.token("text"))
         for d in items:
             title = str(d.get("title") or "未命名歌曲")
             artist = str(d.get("artist") or "未知歌手")
             src = str(d.get("source_label") or d.get("source") or "在线")
             item = QListWidgetItem(f"{title}  —  {artist}    [{src}]")
+            item.setForeground(text_col)
             item.setData(Qt.UserRole, d)
             self.fav_list.addItem(item)
         self._sync_fav_remove_button()
@@ -4354,13 +4685,16 @@ class MusicHubPage(QWidget):
         if not tracks:
             empty = QListWidgetItem("暂无本地曲目，可扫描音乐目录。")
             empty.setFlags(Qt.NoItemFlags)
+            empty.setForeground(QColor(studio_theme.token("muted")))
             self.lib_list.addItem(empty)
             return
+        text_col = QColor(studio_theme.token("text"))
         for tr in tracks:
             lrc_tag = " [LRC]" if tr.lrc_path else ""
             cue_tag = f" [CUE #{tr.cue_track_index:02d}]" if tr.cue_path else ""
             txt = f"{tr.title}  —  {tr.artist or '未知歌手'}    [{tr.spec_badge}]{cue_tag}{lrc_tag}"
             item = QListWidgetItem(txt)
+            item.setForeground(text_col)
             item.setData(Qt.UserRole, tr)
             self.lib_list.addItem(item)
 
@@ -4414,6 +4748,7 @@ class MusicHubPage(QWidget):
         self.bottom_bar.setFixedHeight(84)
         row = QHBoxLayout()
         row.setSpacing(10)
+        self._bottom_bar_row = row
 
         # Left: Clickable 46x46 rounded cover thumb + elided Title/Artist + Favorite ♡ button
         self.bar_cover_lbl = QLabel(self.bottom_bar)
@@ -4432,9 +4767,13 @@ class MusicHubPage(QWidget):
         bf.setPointSizeF(9.4)
         self.bar_title_lbl.setFont(bf)
         self.bar_title_lbl.hide()
+        self.bar_title_lbl.setMinimumWidth(0)
+        self.bar_title_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.bar_title_lbl.setMaximumWidth(185)
         self.bar_sub_lbl = QLabel("未播放", self.bottom_bar)
-        self.bar_sub_lbl.setProperty("role", "subtle")
+        self.bar_sub_lbl.setProperty("role", "muted")
+        self.bar_sub_lbl.setMinimumWidth(0)
+        self.bar_sub_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.bar_sub_lbl.setMaximumWidth(185)
         info_col.addWidget(self.bar_title_lbl)
         info_col.addWidget(self.bar_sub_lbl)
@@ -4453,6 +4792,7 @@ class MusicHubPage(QWidget):
         ctrl_col.setSpacing(4)
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
+        self._bottom_btn_row = btn_row
         btn_row.addStretch(1)
 
         self.mode_btn = QPushButton("", self.bottom_bar)
@@ -4494,7 +4834,7 @@ class MusicHubPage(QWidget):
         prog_row.setSpacing(6)
         self.pos_lbl = QLabel("0:00", self.bottom_bar)
         self.pos_lbl.setFont(mono_font(7.8))
-        self.pos_lbl.setProperty("role", "subtle")
+        self.pos_lbl.setProperty("role", "muted")
         prog_row.addWidget(self.pos_lbl)
 
         self.pos_slider = QSlider(Qt.Horizontal, self.bottom_bar)
@@ -4505,7 +4845,7 @@ class MusicHubPage(QWidget):
 
         self.dur_lbl = QLabel("0:00", self.bottom_bar)
         self.dur_lbl.setFont(mono_font(7.8))
-        self.dur_lbl.setProperty("role", "subtle")
+        self.dur_lbl.setProperty("role", "muted")
         prog_row.addWidget(self.dur_lbl)
         ctrl_col.addLayout(prog_row)
         row.addLayout(ctrl_col, 3)
@@ -5052,16 +5392,19 @@ class MusicHubPage(QWidget):
         if 0 <= self._queue_index < self.queue_list.count():
             self.queue_list.setCurrentRow(self._queue_index)
 
-    def _refresh_active_track_cover(self) -> None:
+    def _refresh_active_track_cover(self, *, force: bool = False) -> None:
         if not (0 <= self._queue_index < len(self._queue)):
+            if force and hasattr(self, "bar_cover_lbl"):
+                self._bar_cover_cache_key = None
+                self.bar_cover_lbl.setPixmap(_make_pearl_disc_pixmap(46, "COZONE"))
             return
         tr = self._queue[self._queue_index]
         cov = self._cover_cache.get(tr.cover_url) if tr.cover_url else None
         if cov is None and tr.cover_url and not tr.cover_url.startswith(("http://", "https://")):
             self._prefetch_local_cover(tr.cover_url)
         self.stage_cover.set_artwork(cov, seed=tr.title)
-        bar_key = (int(cov.cacheKey()) if (cov is not None and not cov.isNull()) else 0, tr.title)
-        if self._bar_cover_cache_key == bar_key:
+        bar_key = (int(cov.cacheKey()) if (cov is not None and not cov.isNull()) else 0, tr.title, studio_theme.name)
+        if not force and self._bar_cover_cache_key == bar_key:
             return
         self._bar_cover_cache_key = bar_key
         if cov is not None and not cov.isNull():
@@ -5180,8 +5523,19 @@ class MusicHubPage(QWidget):
         if self._lrc_lines:
             self._set_lyrics_lines(self._lrc_lines)
 
+    def _protected_audio_paths(self) -> list[str]:
+        paths: list[str] = []
+        seen: set[str] = set()
+        for tr in self._queue:
+            for cand in (tr.local_path, tr.cache_local_path, tr.cue_path):
+                s = str(cand or "").strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    paths.append(s)
+        return paths
+
     def export_current_lyrics(self, target_path: Path | str | None = None) -> Path | None:
-        """Export current synced lyrics as UTF-8 .lrc (applying sync offset and bilingual setting)."""
+        """Atomically export current synced lyrics as UTF-8 .lrc without risking audio overwrite."""
         if not self._lrc_lines:
             self._emit_toast("当前歌曲暂无可导出的同步歌词")
             return None
@@ -5197,6 +5551,10 @@ class MusicHubPage(QWidget):
             artist=artist,
             album=album,
         )
+        if not content.strip():
+            msg = "当前同步歌词内容为空，无法导出"
+            self._emit_toast(f"导出歌词失败：{msg}")
+            raise ValueError(msg)
         if target_path is None:
             safe = _cue_sheet._sanitize_filename(f"{artist} - {title}" if artist else title, fallback="lyrics")
             default_dest = str(self._music_export_dir() / f"{safe}.lrc")
@@ -5206,16 +5564,30 @@ class MusicHubPage(QWidget):
             dest = Path(picked)
         else:
             dest = Path(target_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(content, encoding="utf-8")
+        protected = self._protected_audio_paths()
+        try:
+            _atomic_write_text_owned(
+                dest,
+                content,
+                encoding="utf-8",
+                require_non_empty=True,
+                protected_paths=protected,
+                forbid_audio_overwrite=True,
+            )
+        except ValueError as exc:
+            self._emit_toast(f"导出歌词失败：{exc}")
+            raise
+        except OSError as exc:
+            self._emit_toast(f"导出歌词失败：{_describe_fs_error(exc)}")
+            raise
         self._emit_toast(f"已导出歌词：{dest.name}")
         return dest
 
     def _on_export_lyrics_clicked(self) -> None:
         try:
             self.export_current_lyrics()
-        except OSError as exc:
-            self._emit_toast(f"导出歌词失败：{exc}")
+        except (OSError, ValueError):
+            pass
 
     def _fetch_online_lyrics_if_needed(self, idx: int, tr: _MusicQueueTrack) -> None:
         if not _widget_alive(self):

@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from typing import Any
-import weakref
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -18,8 +19,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .theme import mono_font, studio_theme
-from .widgets import PillSegment, StatusBadge, StudioCard
+from .theme import TOKENS, mono_font, studio_theme
+from .widgets import FlowLayout, PillSegment, StatusBadge, StudioCard, _bind_theme_changed
 
 CNHIFI_QUALITY_TIERS: tuple[tuple[str, str], ...] = (
     ("exhigh", "试听流畅"),
@@ -28,16 +29,14 @@ CNHIFI_QUALITY_TIERS: tuple[tuple[str, str], ...] = (
 )
 _VALID_QUALITY_TIERS: frozenset[str] = frozenset(k for k, _ in CNHIFI_QUALITY_TIERS)
 
-# Dark-scrim overlay pigments used exclusively over album artwork / dark vinyl discs.
-_ART_SCRIM_PEARL = "#F4F4F6"
-_ART_SCRIM_PLATINUM = "#D4D4D8"
-_ART_SCRIM_MUTED = "#A1A1AA"
-_ART_SCRIM_CHAMPAGNE = "#E7D8B9"
+# Backward-compatible token-backed aliases imported by page_cnhifi cover scrim painter.
+_ART_SCRIM_PEARL: str = TOKENS["obsidian"]["accent"]
+_ART_SCRIM_PLATINUM: str = TOKENS["obsidian"]["accent_pressed"]
 
 
 def _primary_fg() -> str:
     """Foreground color matching theme.py QPushButton[tier='primary'] across all 4 themes."""
-    return "#09090b" if studio_theme.is_dark else "#ffffff"
+    return studio_theme.token("bg") if studio_theme.is_dark else studio_theme.token("card")
 
 
 def _normalize_quality_tier(tier: str) -> str:
@@ -170,14 +169,23 @@ def _quality_telemetry_fields(detail: Any) -> dict[str, str]:
 def _badge_palette(spec_text: str) -> tuple[QColor, QColor]:
     upper = str(spec_text or "").upper()
     if any(tok in upper for tok in ("DSD", "DSF", "DFF", "SACD")):
-        return QColor(_ART_SCRIM_CHAMPAGNE), QColor(24, 22, 18, 220)
+        fg = QColor(studio_theme.token("warn"))
+        bg = QColor(studio_theme.token("warn_bg"))
+        bg.setAlpha(240)
+        return fg, bg
     if any(tok in upper for tok in ("24BIT", "24 BIT", "96KHZ", "192KHZ", "HI-RES")):
-        return QColor(_ART_SCRIM_PEARL), QColor(12, 12, 16, 220)
-    return QColor(_ART_SCRIM_PLATINUM), QColor(14, 14, 18, 220)
+        fg = QColor(studio_theme.token("text"))
+        bg = QColor(studio_theme.token("card2"))
+        bg.setAlpha(240)
+        return fg, bg
+    fg = QColor(studio_theme.token("text"))
+    bg = QColor(studio_theme.token("card"))
+    bg.setAlpha(240)
+    return fg, bg
 
 
 class _AlbumCoverFrame(QWidget):
-    """Crisp 220x220 Hi-Res album cover artwork widget with monochrome pearl disc & platinum badge."""
+    """Crisp Hi-Res album cover artwork widget with theme-adaptive vinyl disc & spec badge."""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -186,6 +194,12 @@ class _AlbumCoverFrame(QWidget):
         self._title: str = ""
         self._artist: str = ""
         self._badge: str = ""
+
+    def set_cover_size(self, px: int) -> None:
+        side = max(128, int(px))
+        if self.width() != side or self.height() != side:
+            self.setFixedSize(side, side)
+            self.update()
 
     def set_artwork(self, pixmap: QPixmap | None, *, title: str = "", artist: str = "", badge: str = "") -> None:
         self._pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
@@ -216,46 +230,65 @@ class _AlbumCoverFrame(QWidget):
             sy = (scaled.height() / self.devicePixelRatioF() - rect.height()) / 2.0
             p.drawPixmap(QPointF(rect.x() - sx, rect.y() - sy), scaled)
         else:
+            c_top = QColor(studio_theme.token("card2"))
+            c_mid = QColor(studio_theme.token("card"))
+            c_bot = QColor(studio_theme.token("surface"))
             grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            grad.setColorAt(0.0, QColor("#1b1b20"))
-            grad.setColorAt(0.55, QColor("#111115"))
-            grad.setColorAt(1.0, QColor("#0a0a0d"))
+            grad.setColorAt(0.0, c_top)
+            grad.setColorAt(0.55, c_mid)
+            grad.setColorAt(1.0, c_bot)
             p.fillRect(rect, grad)
 
-            # Monochrome pearl-platinum vinyl disc motif (zero cyan)
-            cx, cy = rect.center().x(), rect.center().y() - 10
-            p.setPen(QPen(QColor(244, 244, 246, 26), 1.0))
-            p.setBrush(QColor("#0a0a0d"))
-            p.drawEllipse(QPointF(cx, cy), 64, 64)
-            p.setPen(QPen(QColor(212, 212, 216, 18), 1.0))
+            # Theme-adaptive monochrome vinyl disc motif (zero hardcoded hex / zero cyan)
+            side = min(rect.width(), rect.height())
+            disc_r = side * 0.285
+            cx, cy = rect.center().x(), rect.center().y() - side * 0.055
+            text_col = QColor(studio_theme.token("text"))
+            muted_col = QColor(studio_theme.token("muted"))
+            rim_col = QColor(studio_theme.token("console_rim"))
+            disc_fill = (
+                QColor(studio_theme.token("bg"))
+                if studio_theme.is_dark
+                else QColor(studio_theme.token("card2")).darker(108)
+            )
+            outer_pen = QColor(text_col)
+            outer_pen.setAlpha(44 if studio_theme.is_dark else 58)
+            p.setPen(QPen(outer_pen, 1.0))
+            p.setBrush(disc_fill)
+            p.drawEllipse(QPointF(cx, cy), disc_r, disc_r)
+            groove_pen = QColor(muted_col)
+            groove_pen.setAlpha(40 if studio_theme.is_dark else 54)
+            p.setPen(QPen(groove_pen, 1.0))
             p.setBrush(Qt.NoBrush)
-            for r in (48, 36, 24):
-                p.drawEllipse(QPointF(cx, cy), r, r)
-            p.setPen(QPen(QColor(244, 244, 246, 130), 1.0))
-            p.setBrush(QColor(_ART_SCRIM_PLATINUM))
-            p.drawEllipse(QPointF(cx, cy), 10, 10)
+            for ratio in (0.75, 0.56, 0.375):
+                p.drawEllipse(QPointF(cx, cy), disc_r * ratio, disc_r * ratio)
+            hub_pen = QColor(text_col)
+            hub_pen.setAlpha(140)
+            p.setPen(QPen(hub_pen, 1.0))
+            p.setBrush(rim_col)
+            p.drawEllipse(QPointF(cx, cy), max(6.0, disc_r * 0.16), max(6.0, disc_r * 0.16))
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#09090b"))
-            p.drawEllipse(QPointF(cx, cy), 3.2, 3.2)
+            p.setBrush(disc_fill)
+            p.drawEllipse(QPointF(cx, cy), max(2.2, disc_r * 0.05), max(2.2, disc_r * 0.05))
 
-            p.setPen(QColor(_ART_SCRIM_PEARL))
+            p.setPen(text_col)
             f = QFont(self.font())
-            f.setPointSizeF(10.0)
+            f.setPointSizeF(9.8 if side >= 190 else 8.8)
             f.setBold(True)
             p.setFont(f)
             fm = p.fontMetrics()
-            title_box = QRectF(14, rect.bottom() - 48, rect.width() - 28, 22)
+            title_box = QRectF(12, rect.bottom() - 46, rect.width() - 24, 22)
             p.drawText(
                 title_box,
                 Qt.AlignCenter,
                 fm.elidedText(self._title or "Hi-Res Master", Qt.ElideRight, int(title_box.width())),
             )
-            p.setPen(QColor(_ART_SCRIM_MUTED))
+            p.setPen(muted_col)
             f2 = QFont(self.font())
-            f2.setPointSizeF(8.5)
+            f2.setPointSizeF(8.3 if side >= 190 else 7.8)
             p.setFont(f2)
             fm2 = p.fontMetrics()
-            art_box = QRectF(14, rect.bottom() - 26, rect.width() - 28, 18)
+            art_box = QRectF(12, rect.bottom() - 24, rect.width() - 24, 18)
             p.drawText(
                 art_box,
                 Qt.AlignCenter,
@@ -271,7 +304,8 @@ class _AlbumCoverFrame(QWidget):
             bh = 22.0
             brect = QRectF(rect.x() + 10, rect.y() + 10, bw, bh)
             fg_col, bg_col = _badge_palette(badge_text)
-            p.setPen(QPen(fg_col, 0.9))
+            border_col = QColor(studio_theme.token("border_strong"))
+            p.setPen(QPen(border_col, 0.9))
             p.setBrush(bg_col)
             p.drawRoundedRect(brect, 6.0, 6.0)
             p.setPen(fg_col)
@@ -292,6 +326,7 @@ class _TrackRowButton(QFrame):
     def __init__(self, index: int, number_label: str, title: str, spec: str, duration: str, parent: QWidget | None = None):
         super().__init__(parent)
         self._index = index
+        self._raw_title = str(title or "")
         self._hovered = False
         self._pressed = False
         self._cursor: QPointF | None = None
@@ -300,18 +335,19 @@ class _TrackRowButton(QFrame):
         self.setFixedHeight(42)
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 4, 12, 4)
-        lay.setSpacing(10)
+        lay.setContentsMargins(10, 4, 10, 4)
+        lay.setSpacing(8)
 
-        num_lbl = QLabel(number_label, self)
-        num_lbl.setFont(mono_font(8.8, bold=True))
-        num_lbl.setProperty("role", "subtle")
-        num_lbl.setFixedWidth(28)
-        lay.addWidget(num_lbl)
+        self._num_lbl = QLabel(number_label, self)
+        self._num_lbl.setFont(mono_font(8.8, bold=True))
+        self._num_lbl.setProperty("role", "muted")
+        self._num_lbl.setFixedWidth(26)
+        lay.addWidget(self._num_lbl)
 
-        title_lbl = QLabel(title, self)
-        title_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        lay.addWidget(title_lbl, 1)
+        self._title_lbl = QLabel(self._raw_title, self)
+        self._title_lbl.setMinimumWidth(0)
+        self._title_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        lay.addWidget(self._title_lbl, 1)
 
         self._spec_lbl: QLabel | None = None
         if spec:
@@ -320,25 +356,40 @@ class _TrackRowButton(QFrame):
             self._spec_lbl = sp_lbl
             lay.addWidget(sp_lbl)
 
-        dur_lbl = QLabel(duration, self)
-        dur_lbl.setFont(mono_font(8.5))
-        dur_lbl.setProperty("role", "muted")
-        dur_lbl.setFixedWidth(48)
-        dur_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        lay.addWidget(dur_lbl)
+        self._dur_lbl = QLabel(duration, self)
+        self._dur_lbl.setFont(mono_font(8.5))
+        self._dur_lbl.setProperty("role", "muted")
+        self._dur_lbl.setFixedWidth(44)
+        self._dur_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(self._dur_lbl)
 
-        play_btn = QPushButton("播放", self)
-        play_btn.setProperty("tier", "ghost")
-        play_btn.setFixedHeight(26)
-        play_btn.setCursor(Qt.PointingHandCursor)
-        play_btn.clicked.connect(lambda: self.clicked.emit(self._index))
-        lay.addWidget(play_btn)
+        self._play_btn = QPushButton("播放", self)
+        self._play_btn.setProperty("tier", "ghost")
+        self._play_btn.setFixedHeight(26)
+        self._play_btn.setCursor(Qt.PointingHandCursor)
+        self._play_btn.clicked.connect(lambda: self.clicked.emit(self._index))
+        lay.addWidget(self._play_btn)
         self.refresh_theme()
 
+    def _elide_title(self) -> None:
+        avail = max(48, self._title_lbl.width())
+        self._title_lbl.setText(QFontMetrics(self._title_lbl.font()).elidedText(self._raw_title, Qt.ElideRight, avail))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self._spec_lbl is not None:
+            self._spec_lbl.setVisible(self.width() >= 340)
+        self._elide_title()
+
     def refresh_theme(self) -> None:
+        text_c = studio_theme.token("text")
+        muted_c = studio_theme.token("muted")
+        self._title_lbl.setStyleSheet(f"color: {text_c}; background: transparent; border: none;")
+        self._num_lbl.setStyleSheet(f"color: {muted_c}; background: transparent; border: none;")
+        self._dur_lbl.setStyleSheet(f"color: {muted_c}; background: transparent; border: none;")
         if self._spec_lbl is not None:
             self._spec_lbl.setStyleSheet(
-                f"color: {studio_theme.token('text')}; "
+                f"color: {text_c}; "
                 f"background: {studio_theme.token('card2')}; "
                 f"border: 1px solid {studio_theme.token('border')}; "
                 "padding: 2px 7px; border-radius: 5px;"
@@ -410,12 +461,15 @@ class AlbumDetailView(QWidget):
         super().__init__(parent)
         self._detail: Any = None
         self._quality_tier: str = "lossless"
-        self._status_tone: str = "subtle"
+        self._status_tone: str = "muted"
         self._netdisk_auth_map: dict[str, bool] = {}
         self._track_rows: list[_TrackRowButton] = []
         self._mirror_cards: list[QWidget] = []
-        self._mirror_style_refs: list[tuple[QFrame, QLabel | None, QLabel | None]] = []
-        self._theme_unbind: Any = None
+        self._mirror_style_refs: list[tuple[QFrame, QLabel | None, QLabel | None, QLabel | None]] = []
+        self._telemetry_cells: list[QWidget] = []
+        self._telemetry_captions: list[QLabel] = []
+        self._compact_layout: bool | None = None
+        self._unbind_theme: Any = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -435,8 +489,8 @@ class AlbumDetailView(QWidget):
 
         self.breadcrumb_lbl = QLabel("CNHiRes / CNHiFi · 专辑详情", self)
         self.breadcrumb_lbl.setProperty("role", "muted")
-        top_bar.addWidget(self.breadcrumb_lbl)
-        top_bar.addStretch(1)
+        self.breadcrumb_lbl.setMinimumWidth(0)
+        top_bar.addWidget(self.breadcrumb_lbl, 1)
 
         self.copy_source_btn = QPushButton("复制专辑链接", self)
         self.copy_source_btn.setProperty("tier", "ghost")
@@ -458,9 +512,11 @@ class AlbumDetailView(QWidget):
         body_lay.setSpacing(12)
 
         # Hero Card
-        hero_card = StudioCard(body, padding=(18, 16, 18, 16), spacing=12)
-        hero_row = QHBoxLayout()
-        hero_row.setSpacing(20)
+        hero_card = StudioCard(body, padding=(16, 14, 16, 14), spacing=12)
+        self._hero_card = hero_card
+        hero_row = QBoxLayout(QBoxLayout.LeftToRight)
+        hero_row.setSpacing(16)
+        self._hero_row = hero_row
 
         self.cover_frame = _AlbumCoverFrame(hero_card)
         hero_row.addWidget(self.cover_frame, 0, Qt.AlignTop)
@@ -468,35 +524,36 @@ class AlbumDetailView(QWidget):
         meta_col = QVBoxLayout()
         meta_col.setSpacing(8)
 
-        badge_row = QHBoxLayout()
-        badge_row.setSpacing(8)
+        badge_row = FlowLayout(spacing=6)
         self.site_badge = StatusBadge("CNHiRes · 会员库", "muted", hero_card)
-        self.spec_badge_widget = StatusBadge("FLAC 24bit/192kHz", "ok", hero_card)
+        self.spec_badge_widget = StatusBadge("FLAC 24bit/192kHz", "muted", hero_card)
         self.mirror_count_badge = StatusBadge("0 个原盘镜像", "muted", hero_card)
         badge_row.addWidget(self.site_badge)
         badge_row.addWidget(self.spec_badge_widget)
         badge_row.addWidget(self.mirror_count_badge)
-        badge_row.addStretch(1)
         meta_col.addLayout(badge_row)
 
         self.title_lbl = QLabel("专辑名称", hero_card)
         tf = QFont(self.font())
-        tf.setPointSizeF(17.5)
+        tf.setPointSizeF(16.5)
         tf.setBold(True)
         self.title_lbl.setFont(tf)
+        self.title_lbl.setMinimumWidth(0)
         self.title_lbl.setWordWrap(True)
         meta_col.addWidget(self.title_lbl)
 
         self.artist_lbl = QLabel("歌手 · 发行信息", hero_card)
         self.artist_lbl.setProperty("role", "muted")
+        self.artist_lbl.setMinimumWidth(0)
         self.artist_lbl.setWordWrap(True)
         meta_col.addWidget(self.artist_lbl)
 
-        # Audio Spec Telemetry Card
+        # Audio Spec Telemetry Card (responsive grid: 1x5 wide, 3+2 compact)
         self.telemetry_frame = QFrame(hero_card)
-        tel_lay = QHBoxLayout(self.telemetry_frame)
-        tel_lay.setContentsMargins(14, 10, 14, 10)
-        tel_lay.setSpacing(18)
+        self._telemetry_grid = QGridLayout(self.telemetry_frame)
+        self._telemetry_grid.setContentsMargins(12, 8, 12, 8)
+        self._telemetry_grid.setHorizontalSpacing(14)
+        self._telemetry_grid.setVerticalSpacing(6)
         self._telemetry_labels: dict[str, QLabel] = {}
         for key, caption in (
             ("format", "格式"),
@@ -505,26 +562,30 @@ class AlbumDetailView(QWidget):
             ("bitrate", "码率"),
             ("source", "来源"),
         ):
-            col = QVBoxLayout()
+            cell = QWidget(self.telemetry_frame)
+            col = QVBoxLayout(cell)
+            col.setContentsMargins(0, 0, 0, 0)
             col.setSpacing(2)
-            cap = QLabel(caption, self.telemetry_frame)
-            cap.setProperty("role", "subtle")
+            cap = QLabel(caption, cell)
+            cap.setProperty("role", "muted")
             cap.setStyleSheet("border: none; background: transparent;")
-            val = QLabel("--", self.telemetry_frame)
-            val.setFont(mono_font(9.5, bold=True))
+            val = QLabel("--", cell)
+            val.setFont(mono_font(9.2, bold=True))
+            val.setMinimumWidth(0)
             col.addWidget(cap)
             col.addWidget(val)
-            tel_lay.addLayout(col)
+            self._telemetry_cells.append(cell)
+            self._telemetry_captions.append(cap)
             self._telemetry_labels[key] = val
-        tel_lay.addStretch(1)
         meta_col.addWidget(self.telemetry_frame)
 
         # CNHiFi Quality Tier Selector
-        q_row = QHBoxLayout()
-        q_row.setSpacing(10)
-        q_lbl = QLabel("音质档位", hero_card)
-        q_lbl.setProperty("role", "muted")
-        q_row.addWidget(q_lbl)
+        q_row = QBoxLayout(QBoxLayout.LeftToRight)
+        q_row.setSpacing(8)
+        self._q_row = q_row
+        self._q_lbl = QLabel("音质档位", hero_card)
+        self._q_lbl.setProperty("role", "muted")
+        q_row.addWidget(self._q_lbl)
         self.quality_segment = PillSegment(list(CNHIFI_QUALITY_TIERS), hero_card)
         self.quality_segment.set_current(self._quality_tier, emit=False)
         self.quality_segment.changed.connect(self._on_quality_segment_changed)
@@ -532,36 +593,34 @@ class AlbumDetailView(QWidget):
         q_row.addStretch(1)
         meta_col.addLayout(q_row)
 
-        # Primary CTA Buttons
-        cta_row = QHBoxLayout()
-        cta_row.setSpacing(10)
+        # Primary CTA Buttons (responsive flow so narrow viewports never clip/overlap)
+        cta_row = FlowLayout(spacing=8)
 
         self.play_highest_btn = QPushButton("播放最高码率", hero_card)
         self.play_highest_btn.setProperty("tier", "primary")
         self.play_highest_btn.setIconSize(QSize(14, 14))
         self.play_highest_btn.setCursor(Qt.PointingHandCursor)
-        self.play_highest_btn.setMinimumHeight(38)
+        self.play_highest_btn.setMinimumHeight(36)
         self.play_highest_btn.clicked.connect(self._on_play_highest)
         cta_row.addWidget(self.play_highest_btn)
 
         self.download_auto_btn = QPushButton("自动获取提取码并下载", hero_card)
         self.download_auto_btn.setProperty("pill", True)
         self.download_auto_btn.setCursor(Qt.PointingHandCursor)
-        self.download_auto_btn.setMinimumHeight(38)
+        self.download_auto_btn.setMinimumHeight(36)
         self.download_auto_btn.clicked.connect(self._on_download_auto)
         cta_row.addWidget(self.download_auto_btn)
 
         self.audition_btn = QPushButton("站内试听", hero_card)
         self.audition_btn.setProperty("tier", "ghost")
         self.audition_btn.setCursor(Qt.PointingHandCursor)
-        self.audition_btn.setMinimumHeight(38)
+        self.audition_btn.setMinimumHeight(36)
         self.audition_btn.clicked.connect(self._on_audition)
         cta_row.addWidget(self.audition_btn)
-        cta_row.addStretch(1)
         meta_col.addLayout(cta_row)
 
         self.status_lbl = QLabel("", hero_card)
-        self.status_lbl.setProperty("role", "subtle")
+        self.status_lbl.setProperty("role", "muted")
         self.status_lbl.setWordWrap(True)
         self.status_lbl.hide()
         meta_col.addWidget(self.status_lbl)
@@ -570,9 +629,10 @@ class AlbumDetailView(QWidget):
         hero_card.body_layout().addLayout(hero_row)
         body_lay.addWidget(hero_card)
 
-        # Lower two-column section: Tracklist + Netdisk Mirrors
-        lower = QHBoxLayout()
+        # Lower two-column section (stacks vertically when narrow): Tracklist + Netdisk Mirrors
+        lower = QBoxLayout(QBoxLayout.LeftToRight)
         lower.setSpacing(12)
+        self._lower_layout = lower
 
         # Left: Tracklist card
         tracks_card = StudioCard(body, padding=(14, 12, 14, 12), spacing=8)
@@ -581,7 +641,7 @@ class AlbumDetailView(QWidget):
         tr_title.setProperty("role", "section")
         tr_head.addWidget(tr_title)
         self.track_count_lbl = QLabel("0 首", tracks_card)
-        self.track_count_lbl.setProperty("role", "subtle")
+        self.track_count_lbl.setProperty("role", "muted")
         tr_head.addWidget(self.track_count_lbl)
         tr_head.addStretch(1)
         tracks_card.body_layout().addLayout(tr_head)
@@ -617,47 +677,47 @@ class AlbumDetailView(QWidget):
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
         self._sync_quality_cta_copy()
-        self._apply_theme()
-        self._bind_theme()
+        self._apply_responsive_layout()
+        self.apply_theme()
+        _bind_theme_changed(self, "apply_theme")
 
-    def _bind_theme(self) -> None:
-        if self._theme_unbind is not None:
+    def _apply_responsive_layout(self) -> None:
+        w = int(self.width() or 0)
+        compact = 0 < w < 820
+        if self._compact_layout == compact:
             return
-        ref = weakref.ref(self)
-        bound = [True]
+        self._compact_layout = compact
+        self.cover_frame.set_cover_size(156 if compact else 220)
+        self._hero_row.setSpacing(12 if compact else 18)
+        self._q_row.setDirection(QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight)
+        self._lower_layout.setDirection(QBoxLayout.TopToBottom if compact else QBoxLayout.LeftToRight)
 
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
+        # Re-place telemetry cells: 1x5 wide, 3+2 compact
+        while self._telemetry_grid.count():
+            self._telemetry_grid.takeAt(0)
+        if compact:
+            positions = ((0, 0), (0, 1), (0, 2), (1, 0), (1, 1))
+            for idx, cell in enumerate(self._telemetry_cells):
+                r, c = positions[idx]
+                span = 2 if idx == 4 else 1
+                self._telemetry_grid.addWidget(cell, r, c, 1, span)
+            self._telemetry_grid.setColumnStretch(0, 1)
+            self._telemetry_grid.setColumnStretch(1, 1)
+            self._telemetry_grid.setColumnStretch(2, 1)
+        else:
+            for idx, cell in enumerate(self._telemetry_cells):
+                self._telemetry_grid.addWidget(cell, 0, idx)
+                self._telemetry_grid.setColumnStretch(idx, 1 if idx == 4 else 0)
 
-        def _on_theme(_name: str = "") -> None:
-            w = ref()
-            if w is None:
-                _unbind()
-                return
-            try:
-                _ = w.objectName()
-                w._apply_theme()
-            except RuntimeError:
-                _unbind()
-
-        studio_theme.theme_changed.connect(_on_theme)
-        self._theme_unbind = _unbind
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._apply_responsive_layout()
 
     def shutdown(self) -> None:
-        unbind = getattr(self, "_theme_unbind", None)
+        unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
             unbind()
-        self._theme_unbind = None
+        self._unbind_theme = None
 
     def _apply_status_theme(self) -> None:
         if self._status_tone == "accent":
@@ -665,38 +725,52 @@ class AlbumDetailView(QWidget):
         elif self._status_tone == "err":
             self.status_lbl.setStyleSheet(f"color: {studio_theme.token('err')};")
         else:
-            self.status_lbl.setStyleSheet("")
-            self.status_lbl.setProperty("role", "subtle")
+            self.status_lbl.setStyleSheet(f"color: {studio_theme.token('muted')};")
+            self.status_lbl.setProperty("role", "muted")
 
     def _apply_mirror_card_theme(
         self,
         card: QFrame,
         code_lbl: QLabel | None,
         unzip_lbl: QLabel | None,
+        url_lbl: QLabel | None = None,
     ) -> None:
+        text_c = studio_theme.token("text")
+        muted_c = studio_theme.token("muted")
         card.setStyleSheet(
             f"QFrame {{ background: {studio_theme.token('input')}; "
             f"border: 1px solid {studio_theme.token('border')}; border-radius: 10px; }}"
         )
         chip_qss = (
             f"border: none; background: {studio_theme.token('card2')}; "
-            f"color: {studio_theme.token('text')}; padding: 2px 7px; border-radius: 5px;"
+            f"color: {text_c}; padding: 2px 7px; border-radius: 5px;"
         )
         if code_lbl is not None:
             code_lbl.setStyleSheet(chip_qss)
         if unzip_lbl is not None:
             unzip_lbl.setStyleSheet(chip_qss)
+        if url_lbl is not None:
+            url_lbl.setStyleSheet(f"border: none; background: transparent; color: {muted_c};")
 
-    def _apply_theme(self, *_args) -> None:
+    def apply_theme(self, *_args) -> None:
+        text_c = studio_theme.token("text")
+        muted_c = studio_theme.token("muted")
         self.back_btn.setIcon(studio_theme.icon("chevron_left", "text", 14))
         self.play_highest_btn.setIcon(
             studio_theme.icon("play", size=14, color_override=_primary_fg())
         )
+        self.title_lbl.setStyleSheet(f"color: {text_c}; background: transparent; border: none;")
+        self.artist_lbl.setStyleSheet(f"color: {muted_c}; background: transparent; border: none;")
+        self.breadcrumb_lbl.setStyleSheet(f"color: {muted_c}; background: transparent; border: none;")
+        self.track_count_lbl.setStyleSheet(f"color: {muted_c}; background: transparent; border: none;")
         self.telemetry_frame.setStyleSheet(
             f"QFrame {{ background: {studio_theme.token('input')}; "
             f"border: 1px solid {studio_theme.token('border')}; border-radius: 10px; }}"
         )
-        val_qss = f"border: none; background: transparent; color: {studio_theme.token('text')};"
+        cap_qss = f"border: none; background: transparent; color: {muted_c};"
+        for cap_lbl in self._telemetry_captions:
+            cap_lbl.setStyleSheet(cap_qss)
+        val_qss = f"border: none; background: transparent; color: {text_c};"
         for val_lbl in self._telemetry_labels.values():
             val_lbl.setStyleSheet(val_qss)
         self._apply_status_theme()
@@ -705,12 +779,15 @@ class AlbumDetailView(QWidget):
                 row.refresh_theme()
             except RuntimeError:
                 pass
-        for card, c_lbl, u_lbl in self._mirror_style_refs:
+        for card, c_lbl, u_lbl, url_lbl in self._mirror_style_refs:
             try:
-                self._apply_mirror_card_theme(card, c_lbl, u_lbl)
+                self._apply_mirror_card_theme(card, c_lbl, u_lbl, url_lbl)
             except RuntimeError:
                 pass
         self.cover_frame.update()
+        self.update()
+
+    _apply_theme = apply_theme
 
     def current_detail(self) -> Any:
         return self._detail
@@ -896,21 +973,19 @@ class AlbumDetailView(QWidget):
                 meta_row.addStretch(1)
                 cl.addLayout(meta_row)
 
-            self._apply_mirror_card_theme(card, c_lbl, u_lbl)
-            self._mirror_style_refs.append((card, c_lbl, u_lbl))
-
             url_str = str(getattr(m, "url", "") or "")
             url_lbl = QLabel(card)
-            url_lbl.setProperty("role", "subtle")
-            url_lbl.setStyleSheet("border: none; background: transparent;")
+            url_lbl.setProperty("role", "muted")
             url_lbl.setMinimumWidth(0)
             url_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            url_lbl.setText(QFontMetrics(url_lbl.font()).elidedText(url_str, Qt.ElideMiddle, 280))
+            url_lbl.setText(QFontMetrics(url_lbl.font()).elidedText(url_str, Qt.ElideMiddle, 240))
             url_lbl.setToolTip(url_str)
             cl.addWidget(url_lbl)
 
-            btn_row1 = QHBoxLayout()
-            btn_row1.setSpacing(6)
+            self._apply_mirror_card_theme(card, c_lbl, u_lbl, url_lbl)
+            self._mirror_style_refs.append((card, c_lbl, u_lbl, url_lbl))
+
+            btn_flow = FlowLayout(spacing=6)
             play_btn = QPushButton("滚动防爆播放", card)
             if is_connected:
                 play_btn.setProperty("tier", "primary")
@@ -919,7 +994,7 @@ class AlbumDetailView(QWidget):
             play_btn.setFixedHeight(28)
             play_btn.setCursor(Qt.PointingHandCursor)
             play_btn.clicked.connect(lambda _c=False, mir=m: self._on_play_mirror(mir))
-            btn_row1.addWidget(play_btn)
+            btn_flow.addWidget(play_btn)
 
             if not is_connected and plat:
                 login_nd_btn = QPushButton("登录此网盘", card)
@@ -927,34 +1002,23 @@ class AlbumDetailView(QWidget):
                 login_nd_btn.setFixedHeight(28)
                 login_nd_btn.setCursor(Qt.PointingHandCursor)
                 login_nd_btn.clicked.connect(lambda _c=False, pp=plat: self.open_accounts_requested.emit(pp))
-                btn_row1.addWidget(login_nd_btn)
+                btn_flow.addWidget(login_nd_btn)
 
             dl_btn = QPushButton("取码下载", card)
             dl_btn.setProperty("pill", True)
             dl_btn.setFixedHeight(28)
             dl_btn.setCursor(Qt.PointingHandCursor)
             dl_btn.clicked.connect(lambda _c=False, mir=m: self._on_download_mirror(mir))
+            btn_flow.addWidget(dl_btn)
 
             cp_btn = QPushButton("复制链+码", card)
             cp_btn.setProperty("tier", "ghost")
             cp_btn.setFixedHeight(28)
             cp_btn.setCursor(Qt.PointingHandCursor)
             cp_btn.clicked.connect(lambda _c=False, mir=m: self._copy_mirror(mir))
+            btn_flow.addWidget(cp_btn)
 
-            if not is_connected and plat:
-                btn_row1.addStretch(1)
-                cl.addLayout(btn_row1)
-                btn_row2 = QHBoxLayout()
-                btn_row2.setSpacing(6)
-                btn_row2.addWidget(dl_btn)
-                btn_row2.addWidget(cp_btn)
-                btn_row2.addStretch(1)
-                cl.addLayout(btn_row2)
-            else:
-                btn_row1.addWidget(dl_btn)
-                btn_row1.addWidget(cp_btn)
-                btn_row1.addStretch(1)
-                cl.addLayout(btn_row1)
+            cl.addLayout(btn_flow)
 
             self._mirrors_box.addWidget(card)
             self._mirror_cards.append(card)
