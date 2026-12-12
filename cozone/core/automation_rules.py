@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import threading
 import time
 from typing import Any, Callable, Iterable
@@ -19,6 +20,7 @@ import uuid
 from . import durable
 from .archive_extract import (
     collect_candidate_passwords,
+    default_extract_dir,
     extract_archive_with_passwords,
     find_extractable_archive,
 )
@@ -153,6 +155,171 @@ def _is_reparse_or_symlink(path: Path) -> bool:
         return bool(getattr(st, "st_file_attributes", 0) & 0x400)
     except OSError:
         return False
+
+
+def _is_writable_path(path: Path) -> bool:
+    """Return False when an existing file/directory is read-only or lacks write permission."""
+    try:
+        if not os.path.lexists(path):
+            parent = path.parent
+            if parent != path and os.path.lexists(parent):
+                return os.access(parent, os.W_OK)
+            return True
+        st = path.lstat()
+        if not (st.st_mode & stat.S_IWRITE):
+            return False
+        return os.access(path, os.W_OK)
+    except OSError:
+        return False
+
+
+def validate_destination_path(raw_target: str | Path, *, anchor_dir: Path | None = None) -> Path:
+    """Validate an automation destination directory against ``..`` traversal, UNC/device paths and reparse escapes.
+
+    Raises :class:`ValueError` with an actionable reason when the destination is unsafe.
+    """
+    raw = str(raw_target or "").strip()
+    is_relative = False
+    if not raw:
+        if anchor_dir is None:
+            raise ValueError("目标目录不能为空")
+        candidate = Path(anchor_dir)
+        is_relative = True
+    else:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            raise ValueError("目标目录包含非法控制字符")
+        if raw.startswith("\\\\") or raw.startswith("//"):
+            raise ValueError("目标目录不允许使用网络共享或设备路径")
+        raw_segments = [seg for seg in re.split(r"[\\/]+", raw) if seg]
+        if ".." in raw_segments:
+            raise ValueError("目标目录不允许包含上级目录跳转（..）")
+        parsed = Path(raw)
+        if parsed.drive and not parsed.root:
+            raise ValueError("目标目录不支持盘符相对路径，请使用完整目录或相对子目录")
+        if parsed.is_absolute():
+            candidate = parsed
+        else:
+            if anchor_dir is None:
+                raise ValueError("相对目标目录缺少基准目录")
+            candidate = Path(anchor_dir) / parsed
+            is_relative = True
+
+    # Reject symlinks / Windows junctions / reparse points along the entire candidate ancestor chain.
+    cur = candidate
+    while True:
+        if os.path.lexists(cur) and _is_reparse_or_symlink(cur):
+            raise ValueError("目标目录包含符号链接或重解析点，已拒绝写入")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+    # Verify the deepest existing ancestor does not redirect via symlink/reparse to a different realpath.
+    existing = candidate
+    while not os.path.lexists(existing) and existing.parent != existing:
+        existing = existing.parent
+    if os.path.lexists(existing):
+        abs_existing = os.path.normcase(os.path.abspath(str(existing)))
+        real_existing = os.path.normcase(os.path.realpath(str(existing)))
+        if abs_existing != real_existing:
+            raise ValueError("目标目录存在重解析点或符号链接越界，已拒绝写入")
+
+    # Enforce strict containment inside anchor_dir for relative / anchored targets.
+    if anchor_dir is not None and is_relative:
+        anchor_path = Path(anchor_dir)
+        if os.path.lexists(anchor_path) and _is_reparse_or_symlink(anchor_path):
+            raise ValueError("基准目录为符号链接或重解析点，已拒绝写入")
+        real_anchor = Path(os.path.realpath(str(anchor_path)))
+        real_cand = Path(os.path.realpath(str(candidate)))
+        try:
+            in_anchor = real_cand.is_relative_to(real_anchor)
+        except ValueError:
+            in_anchor = False
+        if not in_anchor:
+            raise ValueError("目标目录越出允许基准目录范围，已拒绝写入")
+
+    return candidate
+
+
+def _allocate_unique_unpack_dir(parent_dir: Path, base_name: str) -> Path:
+    """Return a non-existing sibling folder inside *parent_dir* so archive unpack never overwrites existing files."""
+    clean_name = Path(str(base_name or "unpacked").strip()).name
+    if not clean_name or clean_name in (".", ".."):
+        clean_name = "unpacked"
+    first = parent_dir / clean_name
+    if not os.path.lexists(first):
+        return first
+    for idx in range(1, 200):
+        cand = parent_dir / f"{clean_name}_{idx}"
+        if not os.path.lexists(cand):
+            return cand
+    for _ in range(32):
+        cand = parent_dir / f"{clean_name}_{uuid.uuid4().hex[:6]}"
+        if not os.path.lexists(cand):
+            return cand
+    raise FileExistsError("目标目录同名解压目录过多，已取消解压以防覆盖")
+
+
+def _move_file_without_overwrite(src: Path, dest_dir: Path, filename: str) -> Path:
+    """Move *src* into *dest_dir* atomically without ever silently overwriting an existing file or symlink."""
+    clean_name = Path(str(filename or src.name)).name
+    if not clean_name or clean_name in (".", ".."):
+        raise ValueError("源文件名无效")
+    stem = Path(clean_name).stem
+    suffix = Path(clean_name).suffix
+
+    candidates: list[Path] = [dest_dir / clean_name]
+    candidates.extend(dest_dir / f"{stem}_{i}{suffix}" for i in range(1, 200))
+    candidates.extend(dest_dir / f"{stem}_{uuid.uuid4().hex[:6]}{suffix}" for _ in range(32))
+
+    bin_flag = getattr(os, "O_BINARY", 0)
+    for target in candidates:
+        if os.path.lexists(target):
+            continue
+        # Fast path: same-volume hardlink fails atomically with FileExistsError if target appears concurrently.
+        try:
+            os.link(str(src), str(target))
+        except FileExistsError:
+            continue
+        except OSError:
+            pass
+        else:
+            try:
+                os.unlink(str(src))
+            except OSError:
+                try:
+                    os.unlink(str(target))
+                except OSError:
+                    pass
+                raise
+            return target
+
+        # Cross-volume / non-hardlink fallback: exclusive create (O_CREAT | O_EXCL) guarantees zero overwrite.
+        try:
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | bin_flag, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(fd, "wb") as dst_fp, open(src, "rb") as src_fp:
+                shutil.copyfileobj(src_fp, dst_fp, length=256 * 1024)
+                dst_fp.flush()
+                try:
+                    os.fsync(dst_fp.fileno())
+                except OSError:
+                    pass
+            try:
+                shutil.copystat(str(src), str(target))
+            except OSError:
+                pass
+            os.unlink(str(src))
+            return target
+        except BaseException:
+            try:
+                os.unlink(str(target))
+            except OSError:
+                pass
+            raise
+    raise FileExistsError("目标目录存在过多同名文件，已取消移动以防覆盖")
 
 
 class PasswordVaultStore:
@@ -406,6 +573,57 @@ class PasswordVaultStore:
                     break
         return out
 
+    def probe_health(self) -> tuple[str, str]:
+        """Passively inspect vault readability, writability and DPAPI decryption without modifying disk files.
+
+        Returns ``(state, guidance)`` where *state* is ``"ok"``, ``"read_only"``, or ``"decrypt_failed"``.
+        """
+        with self._lock:
+            if not os.path.lexists(self.path):
+                if os.path.lexists(self._dir) and not _is_writable_path(self._dir):
+                    return (
+                        "read_only",
+                        "凭据目录处于只读状态，无法保存解压密码；请检查目录写入权限后重试。",
+                    )
+                return ("ok", "")
+            if _is_reparse_or_symlink(self.path):
+                return (
+                    "decrypt_failed",
+                    "解压密码库为符号链接或重解析点，已拒绝读取；请移除异常链接并在备份后重建。",
+                )
+            read_only = not _is_writable_path(self.path)
+            try:
+                if self.path.stat().st_size > MAX_VAULT_BYTES:
+                    return (
+                        "decrypt_failed",
+                        "解压密码库文件超出安全大小上限；原文件已保留，请检查备份后重新初始化。",
+                    )
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                rows = raw.get("entries") if isinstance(raw, dict) else raw
+                if not isinstance(rows, list):
+                    raise VaultError("结构无效")
+                if rows:
+                    secrets = _PasswordVaultSecrets()
+                    for row in rows[:MAX_VAULT_ENTRIES]:
+                        if not isinstance(row, dict):
+                            raise VaultError("条目无效")
+                        pwd, _legacy = _decode_vault_password(row.get("password"), secrets)
+                        item = dict(row)
+                        item["password"] = pwd
+                        PasswordVaultEntry.from_dict(item)
+            except (VaultError, ValueError, TypeError, UnicodeDecodeError, OSError):
+                return (
+                    "decrypt_failed",
+                    "解压密码库解密校验失败（可能为跨 Windows 用户迁移或文件损坏）；"
+                    "原文件未被修改，请使用原账号登录或备份后移除损坏文件以重建。",
+                )
+            if read_only:
+                return (
+                    "read_only",
+                    "解压密码库文件为只读，无法保存新增或删除操作；请取消文件只读属性后重试。",
+                )
+            return ("ok", "")
+
     def redacted_entries(self) -> list[dict[str, Any]]:
         with self._lock:
             try:
@@ -514,16 +732,50 @@ class AutomationRuleStore:
 
     def __init__(self, base_dir: Path | None = None):
         self._dir = Path(base_dir) if base_dir is not None else app_dir()
+        self._lock = threading.RLock()
+        self.last_load_source: str = ""
+        self.last_load_error: str = ""
 
     @property
     def path(self) -> Path:
         return self._dir / RULES_FILENAME
 
+    def probe_health(self) -> tuple[str, str]:
+        """Passively check whether the rules file is writable or locked."""
+        with self._lock:
+            if not os.path.lexists(self.path):
+                if os.path.lexists(self._dir) and not _is_writable_path(self._dir):
+                    return ("read_only", "规则目录为只读，无法保存自动化规则；请检查写入权限。")
+                return ("ok", "")
+            if _is_reparse_or_symlink(self.path):
+                return ("error", "自动化规则文件为符号链接或重解析点，已拒绝写入。")
+            if not _is_writable_path(self.path):
+                return ("read_only", "自动化规则文件为只读，请取消只读属性后再保存更改。")
+            return ("ok", "")
+
     def load(self) -> tuple[AutomationRule, ...]:
-        if not self.path.is_file():
-            return ()
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        with self._lock:
+            if not os.path.lexists(self.path):
+                bak = durable.bak_path(self.path)
+                if not os.path.lexists(bak):
+                    self.last_load_source = "missing"
+                    self.last_load_error = ""
+                    return ()
+            if os.path.lexists(self.path) and _is_reparse_or_symlink(self.path):
+                self.last_load_source = "error"
+                self.last_load_error = "拒绝读取自动化规则的符号链接或重解析点"
+                return ()
+            res = durable.read_json(
+                self.path,
+                expect=(dict, list),
+                retries=durable.GUI_RETRIES,
+                max_wait=durable.GUI_MAX_WAIT,
+            )
+            self.last_load_source = res.source
+            self.last_load_error = res.error
+            raw = res.data
+            if raw is None:
+                return ()
             rows = raw.get("rules") if isinstance(raw, dict) else raw
             if not isinstance(rows, list):
                 return ()
@@ -540,29 +792,33 @@ class AutomationRuleStore:
                     if len(out) >= MAX_AUTOMATION_RULES:
                         break
             return tuple(out)
-        except Exception:
-            return ()
 
     def save(self, rules: Iterable[AutomationRule]) -> bool:
-        items = list(rules)[:MAX_AUTOMATION_RULES]
-        payload = {"schema": 1, "rules": [r.to_dict() for r in items]}
-        try:
-            durable.atomic_write_text(self.path, json.dumps(payload, ensure_ascii=False, indent=2))
+        """Atomically persist rules via :mod:`cozone.core.durable` and propagate :class:`OSError` cleanly."""
+        with self._lock:
+            if os.path.lexists(self._dir) and _is_reparse_or_symlink(self._dir):
+                raise OSError("拒绝写入自动化规则的符号链接或重解析点目录")
+            if os.path.lexists(self.path) and _is_reparse_or_symlink(self.path):
+                raise OSError("拒绝写入自动化规则的符号链接或重解析点文件")
+            items = list(rules)[:MAX_AUTOMATION_RULES]
+            payload = {"schema": 1, "rules": [r.to_dict() for r in items]}
+            text = json.dumps(payload, ensure_ascii=False, indent=2)
+            durable.atomic_write_text(self.path, text, keep_bak=0)
             return True
-        except OSError:
-            return False
 
     def upsert(self, rule: AutomationRule) -> None:
-        cur = [r for r in self.load() if r.id != rule.id]
-        cur.insert(0, rule)
-        self.save(cur)
+        with self._lock:
+            cur = [r for r in self.load() if r.id != rule.id]
+            cur.insert(0, rule)
+            self.save(cur)
 
     def remove(self, rule_id: str) -> bool:
-        cur = list(self.load())
-        nxt = [r for r in cur if r.id != rule_id]
-        if len(nxt) == len(cur):
-            return False
-        return self.save(nxt)
+        with self._lock:
+            cur = list(self.load())
+            nxt = [r for r in cur if r.id != rule_id]
+            if len(nxt) == len(cur):
+                return False
+            return self.save(nxt)
 
 
 @dataclass(frozen=True)
@@ -735,6 +991,24 @@ class AutomationRuleEngine:
                 arc = find_extractable_archive(ctx.folder, ctx.title)
             if arc is None or not arc.is_file():
                 return AutomationActionResult(rule.id, rule.name, action, "skipped", "未发现可解压压缩包")
+            if _is_reparse_or_symlink(arc):
+                return AutomationActionResult(rule.id, rule.name, action, "error", "拒绝解压符号链接或重解析点压缩包")
+            try:
+                unpack_root = (
+                    validate_destination_path(rule.target_dir, anchor_dir=arc.parent)
+                    if rule.target_dir
+                    else validate_destination_path(arc.parent)
+                )
+                unpack_root.mkdir(parents=True, exist_ok=True)
+                unpack_root = (
+                    validate_destination_path(rule.target_dir, anchor_dir=arc.parent)
+                    if rule.target_dir
+                    else validate_destination_path(arc.parent)
+                )
+                base_folder = default_extract_dir(arc).name
+                dest_target = _allocate_unique_unpack_dir(unpack_root, base_folder)
+            except (ValueError, OSError) as exc:
+                return AutomationActionResult(rule.id, rule.name, action, "error", str(exc))
             vault_pwds = self.vault.candidates_for(
                 task_id=ctx.task_id,
                 folder=ctx.folder or str(arc.parent),
@@ -748,7 +1022,7 @@ class AutomationRuleEngine:
                 vault_passwords=vault_pwds,
             )
             try:
-                dest, cnt, used = extract_archive_with_passwords(arc, passwords=cand_pwds)
+                dest, cnt, used = extract_archive_with_passwords(arc, dest_dir=dest_target, passwords=cand_pwds)
                 if used:
                     self.vault.remember(used, label=arc.name, platform=ctx.platform, task_id=ctx.task_id, folder=str(arc.parent))
                 return AutomationActionResult(rule.id, rule.name, action, "ok", f"已自动解压 {cnt} 个文件到 {dest.name}")
@@ -782,26 +1056,23 @@ class AutomationRuleEngine:
             if _is_reparse_or_symlink(fp):
                 return AutomationActionResult(rule.id, rule.name, action, "error", "拒绝移动符号链接或重解析点文件")
             sub = categorize_takeover_subdir(fp.name)
-            base_root = Path(rule.target_dir) if rule.target_dir else fp.parent
-            if _is_reparse_or_symlink(base_root):
-                return AutomationActionResult(rule.id, rule.name, action, "error", "拒绝写入符号链接或重解析点目录")
-            dest_dir = base_root / sub
-            if dest_dir.exists() and _is_reparse_or_symlink(dest_dir):
-                return AutomationActionResult(rule.id, rule.name, action, "error", "拒绝写入符号链接或重解析点目标目录")
-            if dest_dir == fp.parent:
+            try:
+                base_root = (
+                    validate_destination_path(rule.target_dir, anchor_dir=fp.parent)
+                    if rule.target_dir
+                    else validate_destination_path(fp.parent)
+                )
+                dest_dir = validate_destination_path(sub, anchor_dir=base_root)
+            except ValueError as exc:
+                return AutomationActionResult(rule.id, rule.name, action, "error", str(exc))
+            if os.path.normcase(os.path.realpath(str(dest_dir))) == os.path.normcase(os.path.realpath(str(fp.parent))):
                 return AutomationActionResult(rule.id, rule.name, action, "skipped", "已在目标分类目录内")
             try:
                 dest_dir.mkdir(parents=True, exist_ok=True)
-                if _is_reparse_or_symlink(dest_dir):
-                    return AutomationActionResult(rule.id, rule.name, action, "error", "拒绝写入符号链接或重解析点目标目录")
-                target = dest_dir / fp.name
-                if target.exists():
-                    target = dest_dir / f"{fp.stem}_{uuid.uuid4().hex[:4]}{fp.suffix}"
-                if target.exists() and _is_reparse_or_symlink(target):
-                    return AutomationActionResult(rule.id, rule.name, action, "error", "拒绝覆盖符号链接目标")
-                shutil.move(str(fp), str(target))
+                dest_dir = validate_destination_path(sub, anchor_dir=base_root)
+                target = _move_file_without_overwrite(fp, dest_dir, fp.name)
                 return AutomationActionResult(rule.id, rule.name, action, "ok", f"已归类移动到 {sub}/{target.name}")
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 return AutomationActionResult(rule.id, rule.name, action, "error", str(exc))
 
         if action == "notify":
