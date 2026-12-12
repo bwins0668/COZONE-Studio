@@ -16,9 +16,11 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import base64
+import errno
 import hashlib
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -29,6 +31,7 @@ import threading
 import time
 from typing import Callable, Iterable, Sequence
 from urllib.parse import urlsplit
+import zipfile
 
 import requests
 
@@ -86,6 +89,590 @@ _NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
 
 _CACHE_LOCK = threading.RLock()
 _ACTIVE_TEMP_PATHS: set[Path] = set()
+_log = logging.getLogger("cozone.music_stream_bridge")
+_BUSY_WINERRORS = (5, 32, 33)
+_FULL_WINERRORS = (39, 112)
+_CUE_INDEX_LINE_RE = re.compile(r"^\s*INDEX\s+(\d{1,2})\s+(\d{1,4}):(\d{1,2}):(\d{1,2})\s*$", re.I)
+_CUE_TRACK_LINE_RE = re.compile(r"^\s*TRACK\s+(\d{1,3})\s+([A-Z0-9/_-]+)\s*$", re.I)
+_BINARY_MAGIC_PREFIXES: tuple[bytes, ...] = (
+    b"\x89PNG\r\n\x1a\n",
+    b"PK\x03\x04",
+    b"fLaC",
+    b"Rar!",
+    b"7z\xbc\xaf\x27\x1c",
+    b"RIFF",
+    b"\xff\xd8\xff",
+    b"GIF8",
+    b"ID3",
+)
+_CORRUPT_AUDIO_TEXT_PREFIXES: tuple[bytes, ...] = (
+    b"<!doctype html",
+    b"<html",
+    b"<?xml",
+    b'{"error"',
+    b'{"errno"',
+    b'{"code"',
+)
+
+
+class ArchiveParseError(ValueError):
+    """Structured parse error for CNHiFi archive/CUE inspection with actionable retry metadata."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        action_hint: str = "",
+        missing_volumes: Sequence[str] = (),
+        encoding: str = "",
+        retryable: bool = True,
+    ) -> None:
+        self.code = str(code or "parse_failed")
+        self.detail = str(message or "")
+        self.action_hint = str(action_hint or "")
+        self.missing_volumes = tuple(str(v) for v in missing_volumes if str(v))
+        self.encoding = str(encoding or "")
+        self.retryable = bool(retryable)
+        super().__init__(self.detail)
+
+
+def _is_busy_oserror(exc: BaseException) -> bool:
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in _BUSY_WINERRORS
+
+
+def _is_full_oserror(exc: BaseException) -> bool:
+    return (
+        getattr(exc, "errno", None) in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+        or getattr(exc, "winerror", None) in _FULL_WINERRORS
+    )
+
+
+def _fsync_best_effort(fd: int) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if _is_full_oserror(exc):
+            raise
+        _log.debug("fsync unavailable for stream cache file: %s", exc)
+
+
+def _same_dir_temp_path(target: Path, prefix: str = "") -> Path:
+    stem = prefix or target.name
+    return target.parent / f".{stem}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+
+
+def _atomic_replace_with_retry(tmp: Path, dst: Path, *, retries: int = 3) -> None:
+    waits = (0.02, 0.04, 0.08)[: max(0, int(retries))]
+    for idx in range(len(waits) + 1):
+        try:
+            os.replace(tmp, dst)
+            return
+        except OSError as exc:
+            if idx >= len(waits) or not _is_busy_oserror(exc):
+                raise
+            time.sleep(waits[idx])
+
+
+def _atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    expect_sig: bytes = b"",
+    min_bytes: int = 0,
+    temp_prefix: str = "",
+) -> None:
+    """Atomically validate and persist bytes via same-dir temp file + fsync + os.replace."""
+    raw = bytes(data)
+    if len(raw) < int(min_bytes):
+        raise ValueError(f"缓存写入数据不完整（{len(raw)} < {min_bytes}）")
+    if expect_sig and not raw.startswith(expect_sig):
+        raise ValueError("缓存写入数据签名校验失败")
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _same_dir_temp_path(target, prefix=temp_prefix)
+    with _track_active_temp(tmp):
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                _fsync_best_effort(fh.fileno())
+            if tmp.stat().st_size != len(raw):
+                raise OSError("缓存临时文件写入长度不一致")
+            _atomic_replace_with_retry(tmp, target)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+
+def _atomic_write_json(
+    path: Path,
+    payload: object,
+    *,
+    validate: Callable[[object], bool] | None = None,
+    temp_prefix: str = "",
+) -> None:
+    """Serialize, validate round-trip JSON, and atomically replace target file."""
+    text = json.dumps(payload, ensure_ascii=False)
+    raw = text.encode("utf-8")
+    parsed = json.loads(raw.decode("utf-8"))
+    if callable(validate) and not validate(parsed):
+        raise ValueError("缓存元数据校验失败")
+    _atomic_write_bytes(path, raw, min_bytes=2, temp_prefix=temp_prefix)
+
+
+def _quarantine_corrupt_cache_file(path: Path, reason: str = "") -> Path | None:
+    """Rename a corrupt cache file aside to ``<name>.corrupt.<ts>.bak`` without deadlocking or raising."""
+    target = Path(path)
+    if not os.path.lexists(target):
+        return None
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for idx in range(1, 100):
+        suffix = f".corrupt.{stamp}.bak" if idx == 1 else f".corrupt.{stamp}-{idx}.bak"
+        dest = target.with_name(target.name + suffix)
+        if os.path.lexists(dest):
+            continue
+        try:
+            os.rename(target, dest)
+            _log.warning("Quarantined corrupt stream cache %s -> %s (%s)", target.name, dest.name, reason or "corrupt")
+            return dest
+        except FileExistsError:
+            continue
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            _log.warning("Failed to quarantine corrupt stream cache %s: %s", target.name, exc)
+            return None
+    return None
+
+
+def _is_corrupt_cached_audio_file(path: Path) -> str:
+    """Return empty string when cached audio file looks healthy, else a short corruption reason."""
+    try:
+        st = path.stat()
+    except OSError as exc:
+        return f"stat failed: {exc}"
+    if st.st_size <= 0:
+        return "0-byte audio file"
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(512)
+    except OSError as exc:
+        return f"read failed: {exc}"
+    if not head:
+        return "empty audio payload"
+    if not head.strip(b"\x00"):
+        return "zero-filled audio payload"
+    low_head = head.lstrip()[:64].lower()
+    if low_head.startswith(_CORRUPT_AUDIO_TEXT_PREFIXES):
+        return "non-audio error payload"
+    return ""
+
+
+def _score_sjis_vs_gb18030(raw: bytes, sjis_text: str, gb_text: str) -> int:
+    """Return positive score when Shift-JIS (cp932) fits better than GB18030, else <= 0."""
+    # Byte-level distribution: Shift-JIS full-width kana & JIS L1 kanji use lead 0x81-0x9F
+    # (which GB2312 simplified Chinese never uses), while GB2312 uses 0xB0-0xF7 + 0xA1-0xFE.
+    sjis_byte_hits = 0
+    gb2312_byte_hits = 0
+    i = 0
+    n = len(raw)
+    while i < n:
+        b0 = raw[i]
+        if b0 < 0x80:
+            i += 1
+            continue
+        if i + 1 < n:
+            b1 = raw[i + 1]
+            if 0x81 <= b0 <= 0x9F and ((0x40 <= b1 <= 0x7E) or (0x80 <= b1 <= 0xFC)):
+                sjis_byte_hits += 3 if b0 in (0x82, 0x83) else 1
+                i += 2
+                continue
+            if 0xB0 <= b0 <= 0xF7 and 0xA1 <= b1 <= 0xFE:
+                gb2312_byte_hits += 1
+                i += 2
+                continue
+        i += 1
+
+    def _text_score(txt: str, *, is_sjis: bool) -> int:
+        score = 0
+        for ch in txt:
+            cp = ord(ch)
+            if cp < 0x20 and ch not in ("\r", "\n", "\t"):
+                score -= 20
+            elif cp == 0xFFFD or (0xE000 <= cp <= 0xF8FF):
+                score -= 20
+            elif 0xFF61 <= cp <= 0xFF9F:
+                # Halfwidth katakana in CUE metadata is almost always GB18030 mis-decoded as cp932
+                score -= 12
+            elif (0x3041 <= cp <= 0x3096) or (0x30A1 <= cp <= 0x30FA) or cp == 0x30FC:
+                score += 8 if is_sjis else 2
+            elif 0x3400 <= cp <= 0x4DBF:
+                score -= 4
+            elif 0x4E00 <= cp <= 0x9FFF:
+                score += 1
+        return score
+
+    sjis_total = _text_score(sjis_text, is_sjis=True) + sjis_byte_hits * 4 - gb2312_byte_hits * 2
+    gb_total = _text_score(gb_text, is_sjis=False) + gb2312_byte_hits * 4 - sjis_byte_hits * 2
+    return sjis_total - gb_total
+
+
+def decode_cue_bytes_detected(raw: bytes) -> tuple[str, str]:
+    """Decode raw ``.cue`` bytes with accurate UTF-16 / UTF-8-SIG / UTF-8 / GB18030 / Shift-JIS detection."""
+    if not raw:
+        raise ArchiveParseError("malformed_cue", "CUE 文件为空", action_hint="请检查 .cue 文件是否完整后重试")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16"), "utf-16"
+        except UnicodeDecodeError as exc:
+            raise ArchiveParseError("malformed_cue", f"UTF-16 CUE 解码失败：{exc}") from exc
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeDecodeError:
+            pass
+    sample = raw[:256]
+    if b"\x00" in sample:
+        even_zeros = sum(1 for b in sample[0::2] if b == 0)
+        odd_zeros = sum(1 for b in sample[1::2] if b == 0)
+        for enc in (("utf-16-le", "utf-16-be") if odd_zeros >= even_zeros else ("utf-16-be", "utf-16-le")):
+            try:
+                decoded = raw.decode(enc)
+                if "TRACK" in decoded.upper() or "FILE" in decoded.upper():
+                    return decoded, enc
+            except UnicodeDecodeError:
+                continue
+        raise ArchiveParseError("malformed_cue", "CUE 文件包含异常二进制空字节，格式已损坏")
+
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+
+    sjis_text: str | None = None
+    gb_text: str | None = None
+    try:
+        sjis_text = raw.decode("cp932")
+    except UnicodeDecodeError:
+        sjis_text = None
+    try:
+        gb_text = raw.decode("gb18030")
+    except UnicodeDecodeError:
+        gb_text = None
+
+    if sjis_text is not None and gb_text is None:
+        return sjis_text, "shift_jis"
+    if gb_text is not None and sjis_text is None:
+        return gb_text, "gb18030"
+    if sjis_text is not None and gb_text is not None:
+        if _score_sjis_vs_gb18030(raw, sjis_text, gb_text) > 0:
+            return sjis_text, "shift_jis"
+        return gb_text, "gb18030"
+
+    raise ArchiveParseError(
+        "malformed_cue",
+        "无法识别 CUE 文件编码（支持 UTF-8 / GB18030 / Shift-JIS / UTF-16）",
+        action_hint="请检查 .cue 文件编码或重新下载后重试",
+    )
+
+
+def parse_cue_bytes_strict(
+    raw: bytes,
+    *,
+    cue_path: Path | str | None = None,
+    total_duration_ms: int | None = None,
+) -> tuple[cue_sheet.CueSheet, str]:
+    """Strictly decode and validate ``.cue`` bytes, raising :class:`ArchiveParseError` on malformed input."""
+    if not raw or not raw.strip():
+        raise ArchiveParseError("malformed_cue", "CUE 分轨表为空", action_hint="请检查 .cue 文件内容后重试")
+    if raw.startswith(_BINARY_MAGIC_PREFIXES):
+        raise ArchiveParseError("malformed_cue", "目标文件为二进制媒体或压缩包，不是有效的 CUE 文本")
+    text, enc = decode_cue_bytes_detected(raw)
+    bad_ctrl = sum(1 for ch in text[:2048] if ord(ch) < 0x20 and ch not in ("\r", "\n", "\t"))
+    if bad_ctrl > 0:
+        raise ArchiveParseError("malformed_cue", "CUE 文件包含非法控制字符，可能已损坏", encoding=enc)
+
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        upper = line.upper()
+        if upper.startswith("INDEX ") or upper == "INDEX":
+            m_idx = _CUE_INDEX_LINE_RE.match(line)
+            if not m_idx:
+                raise ArchiveParseError(
+                    "malformed_cue",
+                    f"第 {lineno} 行 CUE INDEX 时间码格式错误：{line[:48]}",
+                    action_hint="请修复 .cue 中的 INDEX MM:SS:FF 时间码后重试",
+                    encoding=enc,
+                )
+            ss = int(m_idx.group(3))
+            ff = int(m_idx.group(4))
+            if ss >= 60 or ff > 75:
+                raise ArchiveParseError(
+                    "malformed_cue",
+                    f"第 {lineno} 行 CUE 时间码超出范围（{m_idx.group(2)}:{ss:02d}:{ff:02d}）",
+                    action_hint="请修复 .cue 中的秒/帧时间码后重试",
+                    encoding=enc,
+                )
+        elif upper.startswith("TRACK ") or upper == "TRACK":
+            if not _CUE_TRACK_LINE_RE.match(line):
+                raise ArchiveParseError(
+                    "malformed_cue",
+                    f"第 {lineno} 行 CUE TRACK 指令格式错误：{line[:48]}",
+                    encoding=enc,
+                )
+
+    sheet = cue_sheet.parse_cue_text(text, cue_path=cue_path, total_duration_ms=total_duration_ms)
+    if not sheet.tracks:
+        raise ArchiveParseError(
+            "malformed_cue",
+            "CUE 分轨表中未找到有效音轨（缺少 TRACK AUDIO 或 INDEX 01）",
+            action_hint="请检查 .cue 分轨定义是否完整后重试",
+            encoding=enc,
+        )
+    return sheet, enc
+
+
+def classify_parse_failure(exc_or_msg: BaseException | str) -> dict[str, object]:
+    """Classify an archive/CUE/stream parse error into an explicit user-actionable retry state."""
+    if isinstance(exc_or_msg, ArchiveParseError):
+        code = exc_or_msg.code
+        detail = exc_or_msg.detail
+        missing = exc_or_msg.missing_volumes
+        hint = exc_or_msg.action_hint
+    elif isinstance(exc_or_msg, archive_extract.SplitArchiveIncompleteError):
+        code = "missing_split_volume"
+        detail = str(exc_or_msg)
+        missing = tuple(exc_or_msg.missing_volumes)
+        hint = "请补齐缺失分卷文件后点击「重试解析」"
+    else:
+        detail = str(exc_or_msg or "解析失败").strip()
+        low = detail.lower()
+        missing = ()
+        hint = ""
+        if any(tok in low for tok in ("缺失分卷", "分卷压缩包不完整", "missing volume", "split archive")):
+            code = "missing_split_volume"
+        elif any(tok in low for tok in ("密码", "password", "decrypt", "hmac", "加密")):
+            code = "wrong_password"
+        elif any(tok in low for tok in ("cue", "时间码", "分轨表")):
+            code = "malformed_cue"
+        elif any(tok in low for tok in ("badzip", "zip", "压缩包", "损坏", "中央目录")):
+            code = "corrupt_archive"
+        else:
+            code = "parse_failed"
+
+    titles = {
+        "wrong_password": "解压密码错误或需要密码",
+        "missing_split_volume": "分卷压缩包缺失分卷",
+        "malformed_cue": "CUE 分轨表格式异常",
+        "corrupt_archive": "压缩包结构损坏或暂不可读",
+        "parse_failed": "专辑资源解析失败",
+    }
+    default_hints = {
+        "wrong_password": "请核对专辑解压密码或网盘说明后点击「重试解析」",
+        "missing_split_volume": "请补齐缺失的分卷文件后点击「重试解析」",
+        "malformed_cue": "请检查 .cue 文件格式及编码（UTF-8/GB18030/Shift-JIS）后重试",
+        "corrupt_archive": "可点击「重试解析」重新拉取缓存，或改用取码下载完整原盘",
+        "parse_failed": "请检查网络或账号状态后点击「重试解析」",
+    }
+    return {
+        "code": code,
+        "title": titles.get(code, titles["parse_failed"]),
+        "detail": detail or titles.get(code, "解析失败"),
+        "action_hint": hint or default_hints.get(code, default_hints["parse_failed"]),
+        "missing_volumes": tuple(missing),
+        "retryable": True,
+    }
+
+
+def _read_zip_member_bytes(zf: zipfile.ZipFile, info: zipfile.ZipInfo, passwords: Sequence[str]) -> bytes:
+    """Read a ZIP member supporting plain, ZipCrypto, and WinZip AES-128/192/256 encryption."""
+    encrypted = bool(info.flag_bits & 0x1)
+    if not encrypted:
+        return zf.read(info)
+    if info.compress_type == 99:
+        for pwd in passwords:
+            try:
+                with tempfile.TemporaryDirectory(prefix="og_cue_aes_") as td:
+                    out_dir = Path(td)
+                    archive_extract.extract_zip_safely(
+                        Path(zf.filename),
+                        out_dir,
+                        password=pwd,
+                        max_files=64,
+                        max_total_bytes=64 * 1024 * 1024,
+                    )
+                    target = out_dir / Path(info.filename).name
+                    if target.is_file():
+                        return target.read_bytes()
+                    for cand in out_dir.rglob("*"):
+                        if cand.is_file() and cand.name.casefold() == Path(info.filename).name.casefold():
+                            return cand.read_bytes()
+            except ValueError as exc:
+                if "密码" in str(exc) or "HMAC" in str(exc) or "加密" in str(exc):
+                    continue
+                raise
+        raise ArchiveParseError(
+            "wrong_password",
+            "压缩包解压密码错误或需要密码，无法读取内部音轨",
+            action_hint="请核对专辑解压密码后点击「重试解析」",
+        )
+    for pwd in passwords:
+        try:
+            return zf.read(info, pwd=pwd.encode("utf-8"))
+        except (RuntimeError, zipfile.BadZipFile):
+            continue
+    raise ArchiveParseError(
+        "wrong_password",
+        "压缩包解压密码错误或需要密码，无法读取内部音轨",
+        action_hint="请核对专辑解压密码后点击「重试解析」",
+    )
+
+
+def inspect_local_archive_or_cue(
+    source_path: Path | str,
+    *,
+    passwords: Iterable[str] = (),
+    stop=None,
+) -> dict[str, object]:
+    """Inspect a local ``.cue`` sheet, split archive, ZIP archive, or folder with strict failure diagnostics."""
+    _check_stop(stop)
+    path = Path(source_path)
+    if not path.exists():
+        raise ArchiveParseError("parse_failed", f"找不到待解析的文件或目录：{path.name}")
+
+    # 1) Direct .cue file
+    if path.is_file() and path.suffix.lower() == ".cue":
+        raw = path.read_bytes()[: 2 * 1024 * 1024]
+        sheet, enc = parse_cue_bytes_strict(raw, cue_path=path)
+        return {
+            "kind": "cue",
+            "encoding": enc,
+            "album": sheet.title,
+            "artist": sheet.performer,
+            "cue_path": str(path),
+            "tracks": [
+                {
+                    "index": int(tr.index),
+                    "title": tr.title,
+                    "performer": tr.performer or sheet.performer,
+                    "start_ms": int(tr.start_ms),
+                    "end_ms": int(tr.end_ms) if tr.end_ms is not None else 0,
+                    "duration_sec": int(round(tr.duration_sec)) if tr.duration_sec > 0 else 0,
+                }
+                for tr in sheet.tracks
+            ],
+        }
+
+    # 2) Directory containing split archives or CUE sheets
+    if path.is_dir():
+        split_grp = archive_extract.detect_split_archive_group(path)
+        if split_grp is not None and split_grp.missing_volumes:
+            raise ArchiveParseError(
+                "missing_split_volume",
+                f"分卷压缩包不完整，缺失分卷：{', '.join(split_grp.missing_volumes)}",
+                action_hint="请补齐缺失分卷后点击「重试解析」",
+                missing_volumes=split_grp.missing_volumes,
+            )
+        cue_files = sorted((p for p in path.rglob("*.cue") if p.is_file()), key=lambda p: str(p).casefold())
+        if cue_files:
+            return inspect_local_archive_or_cue(cue_files[0], passwords=passwords, stop=stop)
+        audios = _scan_extracted_audio(path)
+        if audios:
+            return {
+                "kind": "directory",
+                "encoding": "",
+                "tracks": [
+                    {"index": i + 1, "title": p.stem, "name": p.name, "ext": _ext_of(p.name), "duration_sec": 0}
+                    for i, p in enumerate(audios)
+                ],
+            }
+        raise ArchiveParseError("parse_failed", "目录中未找到可解析的 CUE 分轨或音频文件")
+
+    # 3) Split archive continuity check BEFORE extraction/inspection
+    split_grp = archive_extract.detect_split_archive_group(path)
+    if split_grp is not None and split_grp.missing_volumes:
+        raise ArchiveParseError(
+            "missing_split_volume",
+            f"分卷压缩包不完整，缺失分卷：{', '.join(split_grp.missing_volumes)}",
+            action_hint="请补齐缺失分卷后点击「重试解析」",
+            missing_volumes=split_grp.missing_volumes,
+        )
+
+    # 4) ZIP archive inspection (password validation + embedded UTF-8/GB18030/Shift-JIS CUE parse)
+    cand_pwds: list[str] = []
+    for raw_p in (*passwords, text_unpack_pwd(path.name)):
+        val = str(raw_p or "").strip()
+        if val and val not in cand_pwds:
+            cand_pwds.append(val)
+    if not passwords:
+        for default_p in _DEFAULT_UNPACK_PASSWORDS:
+            if default_p not in cand_pwds:
+                cand_pwds.append(default_p)
+
+    if path.suffix.lower() == ".zip":
+        try:
+            zf = zipfile.ZipFile(path, "r")
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise ArchiveParseError("corrupt_archive", f"ZIP 压缩包无法读取或已损坏：{exc}") from exc
+        with zf:
+            infos = [info for info in zf.infolist() if not info.is_dir()]
+            if not infos:
+                raise ArchiveParseError("corrupt_archive", "ZIP 压缩包内无任何有效文件")
+            cue_infos = [i for i in infos if i.filename.lower().endswith(".cue")]
+            audio_infos = [i for i in infos if _ext_of(i.filename) in ALL_AUDIO_EXTS]
+
+            # Validate password on encrypted entries (prefer CUE or smallest audio entry)
+            probe_info = cue_infos[0] if cue_infos else (audio_infos[0] if audio_infos else infos[0])
+            if probe_info.flag_bits & 0x1:
+                _read_zip_member_bytes(zf, probe_info, cand_pwds)
+
+            if cue_infos:
+                cue_raw = _read_zip_member_bytes(zf, cue_infos[0], cand_pwds)
+                sheet, enc = parse_cue_bytes_strict(cue_raw)
+                return {
+                    "kind": "zip_cue",
+                    "encoding": enc,
+                    "album": sheet.title,
+                    "artist": sheet.performer,
+                    "tracks": [
+                        {
+                            "index": int(tr.index),
+                            "title": tr.title,
+                            "performer": tr.performer or sheet.performer,
+                            "start_ms": int(tr.start_ms),
+                            "end_ms": int(tr.end_ms) if tr.end_ms is not None else 0,
+                            "duration_sec": int(round(tr.duration_sec)) if tr.duration_sec > 0 else 0,
+                        }
+                        for tr in sheet.tracks
+                    ],
+                }
+
+            if audio_infos:
+                audio_infos.sort(key=lambda i: _natural_key(i.filename))
+                return {
+                    "kind": "zip_audio",
+                    "encoding": "",
+                    "tracks": [
+                        {
+                            "index": idx + 1,
+                            "title": Path(info.filename).stem,
+                            "name": Path(info.filename).name,
+                            "ext": _ext_of(info.filename),
+                            "size": int(info.file_size),
+                            "duration_sec": 0,
+                        }
+                        for idx, info in enumerate(audio_infos)
+                    ],
+                }
+            raise ArchiveParseError("corrupt_archive", "ZIP 压缩包中未发现可播放的音频或 CUE 分轨表")
+
+    raise ArchiveParseError("parse_failed", f"暂不支持直接解析此文件类型：{path.suffix or path.name}")
 
 
 def _norm_temp_path(path: Path | str) -> Path:
@@ -796,11 +1383,49 @@ def _save_zip_manifest(job_dir: Path, zip_tracks: list[dict[str, object]]) -> No
             if e.get("is_audio")
         ]
         if audio_names:
-            (job_dir / "tracks_manifest.json").write_text(
-                json.dumps(audio_names, ensure_ascii=False), encoding="utf-8",
+            _atomic_write_json(
+                job_dir / "tracks_manifest.json",
+                audio_names,
+                validate=lambda d: isinstance(d, list) and bool(d),
+                temp_prefix="tracks_manifest",
             )
-    except OSError:
-        pass
+    except (OSError, ValueError) as exc:
+        _log.warning("Failed to persist tracks_manifest.json in %s: %s", job_dir, exc)
+
+
+def _load_zip_manifest(job_dir: Path) -> list[dict[str, object]] | None:
+    """Load validated tracks_manifest.json; quarantine corrupt files cleanly."""
+    manifest_path = job_dir / "tracks_manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        raw = manifest_path.read_bytes()
+        if not raw or not raw.strip(b"\x00 \t\r\n"):
+            _quarantine_corrupt_cache_file(manifest_path, "empty or zero-filled manifest")
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, list) or not data:
+            _quarantine_corrupt_cache_file(manifest_path, "non-list or empty manifest")
+            return None
+        valid_rows: list[dict[str, object]] = []
+        for row in data:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("name") or "").strip()
+            basename = str(row.get("basename") or Path(name).name).strip()
+            if not name or not basename:
+                continue
+            valid_rows.append(row)
+        if not valid_rows:
+            _quarantine_corrupt_cache_file(manifest_path, "manifest missing valid track entries")
+            return None
+        return valid_rows
+    except (ValueError, TypeError) as exc:
+        _quarantine_corrupt_cache_file(manifest_path, f"invalid manifest JSON: {exc}")
+        return None
+    except OSError as exc:
+        _log.debug("Could not read tracks_manifest.json: %s", exc)
+        return None
 
 
 def _save_zip_cd_cache(
@@ -830,11 +1455,14 @@ def _save_zip_cd_cache(
             "file_size": int(file_size or 0),
             "entries": encoded,
         }
-        tmp = job_dir / f".zip_cd_cache.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, job_dir / "zip_cd_cache.json")
-    except OSError:
-        pass
+        _atomic_write_json(
+            job_dir / "zip_cd_cache.json",
+            payload,
+            validate=lambda d: isinstance(d, dict) and d.get("schema") == 1 and isinstance(d.get("entries"), list) and bool(d["entries"]),
+            temp_prefix="zip_cd_cache",
+        )
+    except (OSError, ValueError) as exc:
+        _log.warning("Failed to persist zip_cd_cache.json in %s: %s", job_dir, exc)
 
 
 def _load_zip_cd_cache(job_dir: Path, filename: str, file_size: int) -> list[dict[str, object]] | None:
@@ -843,15 +1471,17 @@ def _load_zip_cd_cache(job_dir: Path, filename: str, file_size: int) -> list[dic
     if not cache_path.is_file():
         return None
     try:
-        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        raw = cache_path.read_bytes()
+        if not raw or not raw.strip(b"\x00 \t\r\n"):
+            _quarantine_corrupt_cache_file(cache_path, "empty or zero-filled CD cache")
+            return None
+        data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict) or data.get("schema") != 1:
-            return None
-        if str(data.get("filename") or "") != str(filename or ""):
-            return None
-        if int(data.get("file_size") or 0) != int(file_size or 0):
+            _quarantine_corrupt_cache_file(cache_path, "invalid CD cache schema")
             return None
         raw_entries = data.get("entries")
         if not isinstance(raw_entries, list) or not raw_entries:
+            _quarantine_corrupt_cache_file(cache_path, "empty CD cache entries")
             return None
         out: list[dict[str, object]] = []
         for row in raw_entries:
@@ -866,8 +1496,19 @@ def _load_zip_cd_cache(job_dir: Path, filename: str, file_size: int) -> list[dic
             item = {k: v for k, v in row.items() if k != "raw_cdfh_b64"}
             item["raw_cdfh"] = raw_cdfh
             out.append(item)
-        return out if out else None
-    except (OSError, ValueError, TypeError):
+        if not out:
+            _quarantine_corrupt_cache_file(cache_path, "no valid CDFH entries in CD cache")
+            return None
+        if str(data.get("filename") or "") != str(filename or ""):
+            return None
+        if int(data.get("file_size") or 0) != int(file_size or 0):
+            return None
+        return out
+    except (ValueError, TypeError) as exc:
+        _quarantine_corrupt_cache_file(cache_path, f"invalid CD cache JSON/base64: {exc}")
+        return None
+    except OSError as exc:
+        _log.debug("Could not read zip_cd_cache.json: %s", exc)
         return None
 
 
@@ -877,11 +1518,14 @@ def _save_extracted_manifest(job_dir: Path, paths: list[Path]) -> None:
         return
     try:
         payload = {"names": [p.name for p in paths], "count": len(paths)}
-        tmp = job_dir / f".extracted_manifest.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, job_dir / "extracted_manifest.json")
-    except OSError:
-        pass
+        _atomic_write_json(
+            job_dir / "extracted_manifest.json",
+            payload,
+            validate=lambda d: isinstance(d, dict) and isinstance(d.get("names"), list) and bool(d["names"]),
+            temp_prefix="extracted_manifest",
+        )
+    except (OSError, ValueError) as exc:
+        _log.warning("Failed to persist extracted_manifest.json in %s: %s", job_dir, exc)
 
 
 def _load_extracted_manifest(job_dir: Path) -> list[str] | None:
@@ -889,12 +1533,23 @@ def _load_extracted_manifest(job_dir: Path) -> list[str] | None:
     if not manifest_path.is_file():
         return None
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        raw = manifest_path.read_bytes()
+        if not raw or not raw.strip(b"\x00 \t\r\n"):
+            _quarantine_corrupt_cache_file(manifest_path, "empty or zero-filled extracted manifest")
+            return None
+        data = json.loads(raw.decode("utf-8"))
         if isinstance(data, dict) and isinstance(data.get("names"), list) and data["names"]:
-            return [str(n) for n in data["names"] if str(n or "").strip()]
-    except (OSError, ValueError, TypeError):
+            names = [str(n) for n in data["names"] if str(n or "").strip()]
+            if names:
+                return names
+        _quarantine_corrupt_cache_file(manifest_path, "invalid extracted manifest schema")
         return None
-    return None
+    except (ValueError, TypeError) as exc:
+        _quarantine_corrupt_cache_file(manifest_path, f"invalid extracted manifest JSON: {exc}")
+        return None
+    except OSError as exc:
+        _log.debug("Could not read extracted_manifest.json: %s", exc)
+        return None
 
 
 def _expected_manifest_basename(names: list[str], detail, track_index: int) -> str:
@@ -909,10 +1564,25 @@ def _expected_manifest_basename(names: list[str], detail, track_index: int) -> s
     return names[idx]
 
 
-def expand_extracted_cue_chapters(extract_dir: Path) -> list[dict[str, object]]:
-    """Expand any ``.cue`` sheet inside an unpacked Hi-Res directory into virtual chapters."""
+def expand_extracted_cue_chapters(extract_dir: Path, *, strict: bool = False) -> list[dict[str, object]]:
+    """Expand any ``.cue`` sheet inside an unpacked Hi-Res directory into virtual chapters (UTF-8/GB18030/Shift-JIS)."""
+    base = Path(extract_dir)
+    if not base.is_dir():
+        return []
     chapters: list[dict[str, object]] = []
-    for sheet in cue_sheet.discover_cue_sheets(extract_dir):
+    for entry in sorted(base.rglob("*.cue"), key=lambda p: str(p).casefold()):
+        if not entry.is_file():
+            continue
+        try:
+            raw = entry.read_bytes()[: 2 * 1024 * 1024]
+            sheet, enc = parse_cue_bytes_strict(raw, cue_path=entry)
+        except (ArchiveParseError, OSError, ValueError) as exc:
+            if strict:
+                if isinstance(exc, ArchiveParseError):
+                    raise
+                raise ArchiveParseError("malformed_cue", f"CUE 解析失败（{entry.name}）：{exc}") from exc
+            _log.warning("Skipping unreadable CUE sheet %s: %s", entry.name, exc)
+            continue
         for tr in sheet.tracks:
             if tr.audio_path is None or not tr.audio_path.is_file():
                 continue
@@ -927,6 +1597,7 @@ def expand_extracted_cue_chapters(extract_dir: Path) -> list[dict[str, object]]:
                     "duration_s": int(round(tr.duration_sec)) if tr.duration_sec > 0 else 0,
                     "local_path": str(tr.audio_path),
                     "cue_path": str(sheet.cue_path) if sheet.cue_path is not None else "",
+                    "encoding": enc,
                 }
             )
     return chapters
@@ -960,14 +1631,13 @@ def _load_cached_track_hit(
     if not existing:
         return None
     want_basename = ""
-    manifest_path = job_dir / "tracks_manifest.json"
-    if manifest_path.is_file():
+    manifest = _load_zip_manifest(job_dir)
+    if manifest:
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(manifest, list) and manifest:
-                _mi, me = _select_zip_audio_entry(manifest, detail, track_index)
-                want_basename = str(me.get("basename") or "")
-        except (OSError, ValueError):
+            _mi, me = _select_zip_audio_entry(manifest, detail, track_index)
+            want_basename = str(me.get("basename") or "")
+        except (ValueError, TypeError) as exc:
+            _quarantine_corrupt_cache_file(job_dir / "tracks_manifest.json", f"unselectable manifest: {exc}")
             want_basename = ""
     if not want_basename:
         ext_names = _load_extracted_manifest(job_dir)
@@ -984,7 +1654,11 @@ def _load_cached_track_hit(
         want_title = _detail_track_title(detail, track_index)
         if want_title:
             matched = next((p for p in existing if _title_matches(want_title, p.stem)), None)
-    if matched is None or not matched.is_file() or matched.stat().st_size <= 0:
+    if matched is None or not matched.is_file():
+        return None
+    bad_reason = _is_corrupt_cached_audio_file(matched)
+    if bad_reason:
+        _quarantine_corrupt_cache_file(matched, bad_reason)
         return None
     try:
         os.utime(matched, None)
@@ -1127,27 +1801,42 @@ def _download_range_parallel(
                 raise RuntimeError(f"HTTP {resp.status_code} while slicing remote track")
 
             if resp.status_code == 200:
-                # Server ignored Range on start==0 -> stream sequentially on this open response
+                # Server ignored Range on start==0 -> stream sequentially into same-dir temp, then os.replace
                 try:
                     cl = int(resp.headers.get("Content-Length") or 0)
                 except ValueError:
                     cl = 0
                 seq_total = cl or known_slice
                 first_checked = not expect_sig
-                with out_path.open("wb") as fh:
-                    for chunk in resp.iter_content(chunk_size=32 * 1024):
-                        _check_stop(stop)
-                        if not chunk:
-                            continue
-                        if not first_checked:
-                            first_checked = True
-                            if not chunk.startswith(expect_sig):
-                                raise ValueError("远程 ZIP 单曲切片缺少本地文件头签名")
-                        written_box[0] += len(chunk)
-                        if written_box[0] > max_total_bytes:
-                            raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
-                        fh.write(chunk)
-                        _check_budget(seq_total, written_box[0], "")
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                stage_path = _same_dir_temp_path(out_path)
+                with _track_active_temp(stage_path):
+                    try:
+                        with open(stage_path, "wb") as fh:
+                            for chunk in resp.iter_content(chunk_size=32 * 1024):
+                                _check_stop(stop)
+                                if not chunk:
+                                    continue
+                                if not first_checked:
+                                    first_checked = True
+                                    if not chunk.startswith(expect_sig):
+                                        raise ValueError("远程 ZIP 单曲切片缺少本地文件头签名")
+                                written_box[0] += len(chunk)
+                                if written_box[0] > max_total_bytes:
+                                    raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
+                                fh.write(chunk)
+                                _check_budget(seq_total, written_box[0], "")
+                            fh.flush()
+                            _fsync_best_effort(fh.fileno())
+                        if expect_sig and not first_checked:
+                            raise ValueError("远程 ZIP 单曲切片缺少本地文件头签名")
+                        _atomic_replace_with_retry(stage_path, out_path)
+                    except BaseException:
+                        try:
+                            stage_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
                 return written_box[0]
 
             # HTTP 206 Partial Content — strictly validate Content-Range start offset
@@ -1177,69 +1866,82 @@ def _download_range_parallel(
 
     if total_len <= 0:
         if len(first_buf) < first_len:
-            out_path.write_bytes(bytes(first_buf))
+            _atomic_write_bytes(out_path, bytes(first_buf), expect_sig=expect_sig)
             return written_box[0]
         # Server returned 206 with unknown total length (bytes 0-262143/* or missing Content-Range)
-        # AND filled the entire 256 KB probe window -> stream remainder sequentially until EOF.
-        with out_path.open("wb") as out_fh:
-            out_fh.write(first_buf)
-            _check_budget(0, written_box[0], " · 单线续传", force_emit=True)
-            sess_rem = _make_http_session(proxy)
+        # AND filled the entire 256 KB probe window -> stream remainder sequentially into temp, then os.replace.
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        stage_path = _same_dir_temp_path(out_path)
+        with _track_active_temp(stage_path):
             try:
-                seq_total = 0
-                while True:
-                    _check_stop(stop)
-                    next_off = start + written_box[0]
-                    rem_hdrs = {**base_hdrs, "Range": f"bytes={next_off}-"}
-                    with sess_rem.get(
-                        clean_urls[0],
-                        headers=rem_hdrs,
-                        stream=True,
-                        timeout=(6.0, read_to),
-                    ) as rem_resp:
-                        if rem_resp.status_code == 416:
-                            break
-                        if rem_resp.status_code == 200:
-                            raise ValueError("上游服务器忽略 Range 请求，无法执行续传")
-                        if rem_resp.status_code != 206:
-                            raise RuntimeError(f"HTTP {rem_resp.status_code} while streaming remote remainder")
-                        rem_cr = rem_resp.headers.get("Content-Range") or ""
-                        m_rem_cr = _CONTENT_RANGE_RE.search(rem_cr)
-                        if m_rem_cr:
-                            if int(m_rem_cr.group(1)) != next_off:
-                                raise ValueError("上游服务器返回的 Range 起始偏移不匹配")
-                            if m_rem_cr.group(3) != "*":
-                                seq_total = max(0, int(m_rem_cr.group(3)) - start)
-                                if seq_total > max_total_bytes:
-                                    raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
-                        try:
-                            resp_cl = int(rem_resp.headers.get("Content-Length") or 0)
-                        except ValueError:
-                            resp_cl = 0
-                        got_this = 0
-                        for chunk in rem_resp.iter_content(chunk_size=32 * 1024):
+                with open(stage_path, "wb") as out_fh:
+                    out_fh.write(first_buf)
+                    _check_budget(0, written_box[0], " · 单线续传", force_emit=True)
+                    sess_rem = _make_http_session(proxy)
+                    try:
+                        seq_total = 0
+                        while True:
                             _check_stop(stop)
-                            if not chunk:
-                                continue
-                            written_box[0] += len(chunk)
-                            got_this += len(chunk)
-                            if written_box[0] > max_total_bytes:
-                                raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
-                            out_fh.write(chunk)
-                            _check_budget(seq_total, written_box[0], " · 单线续传")
-                        if got_this == 0:
-                            break
-                        if seq_total > 0 and written_box[0] >= seq_total:
-                            break
-                        # Open-ended Range returns to EOF unless response ended short of Content-Length or known total
-                        if seq_total == 0 and (resp_cl <= 0 or got_this >= resp_cl):
-                            break
-            finally:
-                sess_rem.close()
+                            next_off = start + written_box[0]
+                            rem_hdrs = {**base_hdrs, "Range": f"bytes={next_off}-"}
+                            with sess_rem.get(
+                                clean_urls[0],
+                                headers=rem_hdrs,
+                                stream=True,
+                                timeout=(6.0, read_to),
+                            ) as rem_resp:
+                                if rem_resp.status_code == 416:
+                                    break
+                                if rem_resp.status_code == 200:
+                                    raise ValueError("上游服务器忽略 Range 请求，无法执行续传")
+                                if rem_resp.status_code != 206:
+                                    raise RuntimeError(f"HTTP {rem_resp.status_code} while streaming remote remainder")
+                                rem_cr = rem_resp.headers.get("Content-Range") or ""
+                                m_rem_cr = _CONTENT_RANGE_RE.search(rem_cr)
+                                if m_rem_cr:
+                                    if int(m_rem_cr.group(1)) != next_off:
+                                        raise ValueError("上游服务器返回的 Range 起始偏移不匹配")
+                                    if m_rem_cr.group(3) != "*":
+                                        seq_total = max(0, int(m_rem_cr.group(3)) - start)
+                                        if seq_total > max_total_bytes:
+                                            raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
+                                try:
+                                    resp_cl = int(rem_resp.headers.get("Content-Length") or 0)
+                                except ValueError:
+                                    resp_cl = 0
+                                got_this = 0
+                                for chunk in rem_resp.iter_content(chunk_size=32 * 1024):
+                                    _check_stop(stop)
+                                    if not chunk:
+                                        continue
+                                    written_box[0] += len(chunk)
+                                    got_this += len(chunk)
+                                    if written_box[0] > max_total_bytes:
+                                        raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
+                                    out_fh.write(chunk)
+                                    _check_budget(seq_total, written_box[0], " · 单线续传")
+                                if got_this == 0:
+                                    break
+                                if seq_total > 0 and written_box[0] >= seq_total:
+                                    break
+                                # Open-ended Range returns to EOF unless response ended short of Content-Length or known total
+                                if seq_total == 0 and (resp_cl <= 0 or got_this >= resp_cl):
+                                    break
+                    finally:
+                        sess_rem.close()
+                    out_fh.flush()
+                    _fsync_best_effort(out_fh.fileno())
+                _atomic_replace_with_retry(stage_path, out_path)
+            except BaseException:
+                try:
+                    stage_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
         return written_box[0]
 
     if written_box[0] >= total_len:
-        out_path.write_bytes(bytes(first_buf))
+        _atomic_write_bytes(out_path, bytes(first_buf[:total_len]), expect_sig=expect_sig)
         return written_box[0]
     if total_len > max_total_bytes:
         raise ValueError("下载体积超过安全上限，请改用下载队列完整下载")
@@ -1264,118 +1966,132 @@ def _download_range_parallel(
     worker_tag = f" · {active_workers}线程" if active_workers > 1 else ""
     _check_budget(total_len, written_box[0], worker_tag, force_emit=True)
 
-    with out_path.open("w+b") as out_fh:
-        out_fh.write(first_buf)
-        out_fh.truncate(total_len)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    stage_path = _same_dir_temp_path(out_path)
+    with _track_active_temp(stage_path):
+        try:
+            with open(stage_path, "w+b") as out_fh:
+                out_fh.write(first_buf)
+                out_fh.truncate(total_len)
 
-        def _fetch_segment(seg_idx: int, s_off: int, e_off: int, sess_reuse: requests.Session | None = None) -> tuple[bool, bool]:
-            """Return (ok, concurrency_refused)."""
-            expected = e_off - s_off + 1
-            for attempt in range(3):
-                if _is_stopped():
-                    return False, False
-                target_url = clean_urls[(seg_idx + attempt) % len(clean_urls)]
-                seg_hdrs = {**base_hdrs, "Range": f"bytes={s_off}-{e_off}"}
-                sess = sess_reuse if sess_reuse is not None else _make_http_session(proxy)
-                got = 0
-                try:
-                    with sess.get(target_url, headers=seg_hdrs, stream=True, timeout=(6.0, read_to)) as resp:
-                        if resp.status_code in (429, 503):
-                            return False, True
-                        if resp.status_code != 206:
-                            if attempt == 2:
-                                return False, resp.status_code in (403, 429, 503)
-                            continue
-                        seg_cr = resp.headers.get("Content-Range") or ""
-                        m_seg_cr = _CONTENT_RANGE_RE.search(seg_cr)
-                        if m_seg_cr and int(m_seg_cr.group(1)) != s_off:
-                            with state_lock:
-                                fatal_err.append(ValueError("上游服务器返回的 Range 起始偏移不匹配"))
-                            cancel_ev.set()
+                def _fetch_segment(seg_idx: int, s_off: int, e_off: int, sess_reuse: requests.Session | None = None) -> tuple[bool, bool]:
+                    """Return (ok, concurrency_refused)."""
+                    expected = e_off - s_off + 1
+                    for attempt in range(3):
+                        if _is_stopped():
                             return False, False
-                        rel_pos = s_off - start
-                        for chunk in resp.iter_content(chunk_size=32 * 1024):
-                            if _is_stopped():
-                                return False, False
-                            if not chunk:
-                                continue
-                            take = chunk[: expected - got]
-                            if not take:
-                                break
-                            with write_lock:
-                                out_fh.seek(rel_pos + got)
-                                out_fh.write(take)
-                            got += len(take)
-                            with state_lock:
-                                written_box[0] += len(take)
-                                try:
-                                    _check_budget(total_len, written_box[0], worker_tag)
-                                except TimeoutError as te:
-                                    fatal_err.append(te)
+                        target_url = clean_urls[(seg_idx + attempt) % len(clean_urls)]
+                        seg_hdrs = {**base_hdrs, "Range": f"bytes={s_off}-{e_off}"}
+                        sess = sess_reuse if sess_reuse is not None else _make_http_session(proxy)
+                        got = 0
+                        try:
+                            with sess.get(target_url, headers=seg_hdrs, stream=True, timeout=(6.0, read_to)) as resp:
+                                if resp.status_code in (429, 503):
+                                    return False, True
+                                if resp.status_code != 206:
+                                    if attempt == 2:
+                                        return False, resp.status_code in (403, 429, 503)
+                                    continue
+                                seg_cr = resp.headers.get("Content-Range") or ""
+                                m_seg_cr = _CONTENT_RANGE_RE.search(seg_cr)
+                                if m_seg_cr and int(m_seg_cr.group(1)) != s_off:
+                                    with state_lock:
+                                        fatal_err.append(ValueError("上游服务器返回的 Range 起始偏移不匹配"))
+                                    cancel_ev.set()
                                     return False, False
-                            if got >= expected:
-                                break
-                    if got == expected:
-                        return True, False
-                    # Roll back partial segment count before retry
-                    with state_lock:
-                        written_box[0] = max(0, written_box[0] - got)
-                except (requests.RequestException, OSError):
-                    with state_lock:
-                        written_box[0] = max(0, written_box[0] - got)
-                    if attempt == 2:
-                        return False, False
-                finally:
-                    if sess_reuse is None:
-                        sess.close()
-            return False, False
+                                rel_pos = s_off - start
+                                for chunk in resp.iter_content(chunk_size=32 * 1024):
+                                    if _is_stopped():
+                                        return False, False
+                                    if not chunk:
+                                        continue
+                                    take = chunk[: expected - got]
+                                    if not take:
+                                        break
+                                    with write_lock:
+                                        out_fh.seek(rel_pos + got)
+                                        out_fh.write(take)
+                                    got += len(take)
+                                    with state_lock:
+                                        written_box[0] += len(take)
+                                        try:
+                                            _check_budget(total_len, written_box[0], worker_tag)
+                                        except TimeoutError as te:
+                                            fatal_err.append(te)
+                                            return False, False
+                                    if got >= expected:
+                                        break
+                            if got == expected:
+                                return True, False
+                            # Roll back partial segment count before retry
+                            with state_lock:
+                                written_box[0] = max(0, written_box[0] - got)
+                        except (requests.RequestException, OSError):
+                            with state_lock:
+                                written_box[0] = max(0, written_box[0] - got)
+                            if attempt == 2:
+                                return False, False
+                        finally:
+                            if sess_reuse is None:
+                                sess.close()
+                    return False, False
 
-        unfinished: list[tuple[int, int, int]] = []
-        if active_workers <= 1:
-            sess_seq = _make_http_session(proxy)
-            try:
-                for idx, (s_off, e_off) in enumerate(segments):
-                    ok, _refused = _fetch_segment(idx, s_off, e_off, sess_reuse=sess_seq)
-                    if not ok:
-                        unfinished.append((idx, s_off, e_off))
-                        break
-            finally:
-                sess_seq.close()
-        else:
-            with ThreadPoolExecutor(max_workers=active_workers) as pool:
-                futs = {
-                    pool.submit(_fetch_segment, idx, s_off, e_off): (idx, s_off, e_off)
-                    for idx, (s_off, e_off) in enumerate(segments)
-                }
-                for fut in as_completed(futs):
-                    seg = futs[fut]
+                unfinished: list[tuple[int, int, int]] = []
+                if active_workers <= 1:
+                    sess_seq = _make_http_session(proxy)
                     try:
-                        ok, _refused = fut.result()
-                    except Exception:  # noqa: BLE001
-                        ok = False
-                    if not ok:
-                        unfinished.append(seg)
+                        for idx, (s_off, e_off) in enumerate(segments):
+                            ok, _refused = _fetch_segment(idx, s_off, e_off, sess_reuse=sess_seq)
+                            if not ok:
+                                unfinished.append((idx, s_off, e_off))
+                                break
+                    finally:
+                        sess_seq.close()
+                else:
+                    with ThreadPoolExecutor(max_workers=active_workers) as pool:
+                        futs = {
+                            pool.submit(_fetch_segment, idx, s_off, e_off): (idx, s_off, e_off)
+                            for idx, (s_off, e_off) in enumerate(segments)
+                        }
+                        for fut in as_completed(futs):
+                            seg = futs[fut]
+                            try:
+                                ok, _refused = fut.result()
+                            except Exception:  # noqa: BLE001
+                                ok = False
+                            if not ok:
+                                unfinished.append(seg)
 
-        if fatal_err:
-            raise fatal_err[0]
-        _check_stop(stop)
+                if fatal_err:
+                    raise fatal_err[0]
+                _check_stop(stop)
 
-        # Graceful sequential recovery if any segments hit transient/concurrency refusal
-        if unfinished and not cancel_ev.is_set():
-            worker_tag = " · 单线续传"
-            unfinished.sort(key=lambda row: row[1])
-            sess_rec = _make_http_session(proxy)
+                # Graceful sequential recovery if any segments hit transient/concurrency refusal
+                if unfinished and not cancel_ev.is_set():
+                    worker_tag = " · 单线续传"
+                    unfinished.sort(key=lambda row: row[1])
+                    sess_rec = _make_http_session(proxy)
+                    try:
+                        for idx, s_off, e_off in unfinished:
+                            _check_stop(stop)
+                            ok, _ = _fetch_segment(idx, s_off, e_off, sess_reuse=sess_rec)
+                            if fatal_err:
+                                raise fatal_err[0]
+                            if not ok:
+                                raise RuntimeError(f"远程 Range 分片 {s_off}-{e_off} 下载失败")
+                    finally:
+                        sess_rec.close()
+                out_fh.flush()
+                _fsync_best_effort(out_fh.fileno())
+            if stage_path.stat().st_size != total_len:
+                raise ValueError("远程分片聚合大小校验不一致")
+            _atomic_replace_with_retry(stage_path, out_path)
+        except BaseException:
             try:
-                for idx, s_off, e_off in unfinished:
-                    _check_stop(stop)
-                    ok, _ = _fetch_segment(idx, s_off, e_off, sess_reuse=sess_rec)
-                    if fatal_err:
-                        raise fatal_err[0]
-                    if not ok:
-                        raise RuntimeError(f"远程 Range 分片 {s_off}-{e_off} 下载失败")
-            finally:
-                sess_rec.close()
-        out_fh.flush()
+                stage_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     return total_len
 
 
@@ -1419,9 +2135,14 @@ def unpack_single_zip_track_via_range(
     # Instant hit when this exact track is already in the rolling cache
     existing = _scan_extracted_audio(extract_dir)
     cached_match = next(
-        (p for p in existing if p.name.casefold() == want_basename.casefold() and p.stat().st_size > 0),
+        (p for p in existing if p.name.casefold() == want_basename.casefold()),
         None,
     )
+    if cached_match is not None:
+        bad_reason = _is_corrupt_cached_audio_file(cached_match)
+        if bad_reason:
+            _quarantine_corrupt_cache_file(cached_match, bad_reason)
+            cached_match = None
     used_pwd = ""
     cache_hit = cached_match is not None
     if cached_match is None:
@@ -1471,9 +2192,8 @@ def unpack_single_zip_track_via_range(
                         data = data[start:end]
                     if not data.startswith(_LFH_SIG):
                         raise ValueError("远程 ZIP 单曲切片缺少本地文件头签名")
-                    with slice_path.open("wb") as fh:
-                        fh.write(data)
-                        written = len(data)
+                    _atomic_write_bytes(slice_path, data, expect_sig=_LFH_SIG, min_bytes=30)
+                    written = len(data)
                 else:
                     written = _download_range_parallel(
                         [url, *mirror_urls],
@@ -1605,8 +2325,15 @@ def progressive_unpack_first_track(
     extract_dir = job_dir / "extracted"
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    # Reuse already-extracted lossless tracks ONLY when the requested track is still present on disk
-    existing = _scan_extracted_audio(extract_dir)
+    # Reuse already-extracted lossless tracks ONLY when the requested track is still present & intact on disk
+    raw_existing = _scan_extracted_audio(extract_dir)
+    existing: list[Path] = []
+    for p in raw_existing:
+        bad_reason = _is_corrupt_cached_audio_file(p)
+        if bad_reason:
+            _quarantine_corrupt_cache_file(p, bad_reason)
+            continue
+        existing.append(p)
     manifest_names = _load_extracted_manifest(job_dir)
     want_basename = ""
     need_extract = not bool(existing)
@@ -1938,6 +2665,7 @@ def resolve_direct_hires_stream(
     base_dir = Path(staging_dir) if staging_dir is not None else default_hires_cache_dir()
     last_failed_platform = ""
     last_error = ""
+    last_error_code = ""
 
     for mirror in ranked:
         _check_stop(stop)
@@ -2117,12 +2845,15 @@ def resolve_direct_hires_stream(
                         except TimeoutError:
                             # Never download the entire ZIP when a single-track slice already hit the speed/ETA cap.
                             raise
+                        except (archive_extract.SplitArchiveIncompleteError, ArchiveParseError):
+                            raise
                         except ValueError as slice_exc:
-                            # Password errors must surface immediately instead of downloading the whole archive.
-                            if "密码" in str(slice_exc):
+                            # Password/split/CUE errors must surface immediately instead of downloading the whole archive.
+                            if "密码" in str(slice_exc) or "分卷" in str(slice_exc):
                                 raise
                             unpacked = None
-                        except Exception:  # noqa: BLE001
+                        except Exception as slice_exc:  # noqa: BLE001
+                            _log.debug("Single-track ZIP Range slice fell back to full unpack: %s", slice_exc)
                             unpacked = None
 
                     if unpacked is None:
@@ -2165,8 +2896,15 @@ def resolve_direct_hires_stream(
             except Exception as exc:  # noqa: BLE001
                 last_failed_platform = plat
                 last_error = str(exc)
+                last_error_code = str(classify_parse_failure(exc).get("code") or "")
                 err_name = type(exc).__name__
-                if err_name in ("NeedLoginError", "PermanentError", "NetdiskPasswordRequired") or "密码" in last_error or "取消" in last_error:
+                if (
+                    err_name in ("NeedLoginError", "PermanentError", "NetdiskPasswordRequired", "SplitArchiveIncompleteError", "ArchiveParseError")
+                    or "密码" in last_error
+                    or "分卷" in last_error
+                    or "CUE" in last_error.upper()
+                    or "取消" in last_error
+                ):
                     break
                 continue
 
@@ -2197,6 +2935,7 @@ def resolve_direct_hires_stream(
         "quality": None,
         "login_hint": last_failed_platform or (ranked[0].platform if ranked else ""),
         "reason": last_error or "暂无可播放的音频流",
+        "error_code": last_error_code,
     }
 
 
@@ -2240,16 +2979,21 @@ def prefetch_next_hires_track(
 __all__ = [
     "ALL_AUDIO_EXTS",
     "ARCHIVE_EXTS",
+    "ArchiveParseError",
     "DEFAULT_PLATFORM_ORDER",
     "FFMPEG_WAV_TRANSCODE_EXTS",
     "LOSSLESS_AUDIO_EXTS",
     "LOSSY_AUDIO_EXTS",
     "MAX_ROLLING_CACHE_BYTES",
     "MAX_ROLLING_CACHE_TRACKS",
+    "classify_parse_failure",
+    "decode_cue_bytes_detected",
     "default_hires_cache_dir",
     "expand_extracted_cue_chapters",
     "has_netdisk_auth",
+    "inspect_local_archive_or_cue",
     "inspect_remote_zip_tracks",
+    "parse_cue_bytes_strict",
     "prefetch_next_hires_track",
     "prepare_auto_download",
     "progressive_unpack_first_track",
