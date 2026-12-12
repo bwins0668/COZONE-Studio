@@ -226,6 +226,21 @@ def ebook_temp_cache_dir(custom_dir: Path | None = None) -> Path:
     return target
 
 
+def chapter_cache_dir(book_id: str, *, cache_dir: Path | None = None, create: bool = False) -> Path:
+    """Return per-book chapter body disk cache directory under ``ebook_cache/chapters``."""
+    base = Path(cache_dir) if cache_dir is not None else settings.cache_dir() / "ebook_cache"
+    book_key = hashlib.sha256(str(book_id or "").encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
+    target = base / "chapters" / book_key
+    if create:
+        target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def chapter_cache_path(book_id: str, chapter_index: int, *, cache_dir: Path | None = None) -> Path:
+    """Build deterministic disk cache path for a chapter body JSON file."""
+    return chapter_cache_dir(book_id, cache_dir=cache_dir, create=False) / f"ch_{max(0, int(chapter_index)):05d}.json"
+
+
 def cover_cache_filename(key: str) -> str:
     """Build deterministic ``sha256(key)[:24].img`` cache filename."""
     digest = hashlib.sha256(key.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
@@ -800,6 +815,140 @@ def _chapter_has_content(node: ChapterNode | None) -> bool:
     return bool((node.content_text and node.content_text.strip()) or (node.content_html and node.content_html.strip()))
 
 
+def _check_invalid_shell(text: str, html_content: str = "") -> tuple[bool, str]:
+    try:
+        from . import ebook_legado_engine as _legado_mod
+    except ImportError:
+        _legado_mod = None  # type: ignore[assignment]
+
+    if _legado_mod is not None and hasattr(_legado_mod, "is_invalid_chapter_content"):
+        invalid, reason = _legado_mod.is_invalid_chapter_content(text, html_content)
+        if invalid:
+            return True, reason
+    if _legado_mod is not None and hasattr(_legado_mod, "is_antibot_challenge_html") and html_content:
+        if _legado_mod.is_antibot_challenge_html(html_content):
+            return True, "检测到反爬或安全验证页面"
+
+    non_ws = _WS_RE.sub("", text or "")
+    if not non_ws:
+        return True, "章节正文为空"
+    return False, ""
+
+
+def validate_chapter_body(
+    node: ChapterNode | str | None,
+    *,
+    content_html: str = "",
+) -> tuple[bool, str]:
+    """Validate chapter body content before caching or trusting a cached chapter.
+
+    Rejects empty shells, Cloudflare/anti-bot challenge HTML or interstitial text,
+    HTTP error shells, and paywall/trial/PUA garble so failed fetches can retry cleanly.
+    """
+    if node is None:
+        return False, "章节对象为空"
+    if isinstance(node, ChapterNode):
+        text = _chapter_plain_text(node)
+        html_body = str(node.content_html or "")
+    else:
+        text = str(node or "")
+        html_body = str(content_html or "")
+
+    invalid_shell, reason = _check_invalid_shell(text, html_body)
+    if invalid_shell:
+        return False, reason
+    if is_trial_or_truncated_text(text):
+        return False, "章节为试读截断或乱码"
+    return True, ""
+
+
+def is_valid_chapter_body(
+    node: ChapterNode | str | None,
+    *,
+    content_html: str = "",
+) -> bool:
+    """Return True iff ``node`` holds a valid, cache-worthy chapter body."""
+    return validate_chapter_body(node, content_html=content_html)[0]
+
+
+def write_chapter_disk_cache(
+    book_id: str,
+    chapter: ChapterNode,
+    *,
+    cache_dir: Path | None = None,
+) -> Path | None:
+    """Validate and atomically persist a chapter body JSON file via same-dir temp + ``os.replace``.
+
+    Returns the written ``Path`` on success, or ``None`` (writing nothing) if validation fails.
+    """
+    bid = str(book_id or "").strip()
+    if not bid or chapter is None:
+        return None
+    ok, _reason = validate_chapter_body(chapter)
+    if not ok:
+        return None
+
+    target = chapter_cache_path(bid, chapter.index, cache_dir=cache_dir)
+    payload = {
+        "version": 1,
+        "book_id": bid,
+        "index": max(0, int(chapter.index)),
+        "title": str(chapter.title or ""),
+        "content_text": str(chapter.content_text or ""),
+        "content_html": str(chapter.content_html or ""),
+        "level": max(1, int(chapter.level or 1)),
+        "source_url": str(chapter.source_url or ""),
+        "href": str(chapter.href or ""),
+        "word_count": _chapter_word_count(chapter),
+        "cached_at": time.time(),
+    }
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return _atomic_write_bytes(target, raw)
+
+
+def read_chapter_disk_cache(
+    book_id: str,
+    chapter_index: int,
+    *,
+    cache_dir: Path | None = None,
+) -> ChapterNode | None:
+    """Load and validate a cached chapter body from disk, ignoring corrupt or poisoned files."""
+    bid = str(book_id or "").strip()
+    if not bid:
+        return None
+    target = chapter_cache_path(bid, chapter_index, cache_dir=cache_dir)
+    try:
+        if not target.is_file():
+            return None
+        loaded = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(loaded, Mapping):
+        return None
+    if str(loaded.get("book_id") or "").strip() != bid:
+        return None
+    try:
+        idx = int(loaded.get("index", -1))
+    except (TypeError, ValueError):
+        return None
+    if idx != int(chapter_index):
+        return None
+
+    node = ChapterNode(
+        index=idx,
+        title=str(loaded.get("title") or ""),
+        content_text=str(loaded.get("content_text") or ""),
+        content_html=str(loaded.get("content_html") or ""),
+        level=max(1, int(loaded.get("level") or 1)),
+        source_url=str(loaded.get("source_url") or ""),
+        href=str(loaded.get("href") or ""),
+        word_count=max(0, int(loaded.get("word_count") or 0)),
+    )
+    if not is_valid_chapter_body(node):
+        return None
+    return node
+
+
 class _HostPacer:
     """Thread-safe per-host semaphore and polite minimum-interval pacer."""
 
@@ -911,6 +1060,7 @@ class EbookStreamSession:
         | None = None,
         fallback_cover_finder: Callable[..., Any] | None = None,
         host_delay_s: float = DEFAULT_HOST_DELAY_S,
+        chapter_cache_root: Path | None = None,
     ) -> None:
         resolved_meta = metadata if metadata is not None else meta
         if resolved_meta is None:
@@ -925,6 +1075,7 @@ class EbookStreamSession:
         self._alternative_engines_fn = alternative_engines_fn
         self._fallback_cover_finder = fallback_cover_finder
         self._host_delay_s = max(0.0, float(host_delay_s))
+        self._chapter_cache_root: Path | None = Path(chapter_cache_root) if chapter_cache_root is not None else None
 
         self._lock = threading.RLock()
         self._alt_lock = threading.Lock()
@@ -1001,12 +1152,38 @@ class EbookStreamSession:
     def _needs_healing(self, node: ChapterNode | None) -> bool:
         if node is None or not _chapter_has_content(node):
             return True
-        text = _chapter_plain_text(node)
-        if is_trial_or_truncated_text(text):
+        ok, _reason = validate_chapter_body(node)
+        if not ok:
             return True
         if len(self.toc) > NOVEL_TOC_THRESHOLD and _chapter_word_count(node) < MIN_NOVEL_CHAPTER_WORDS:
             return True
         return False
+
+    def _persist_chapter(self, book_id: str, node: ChapterNode) -> bool:
+        ok, reason = validate_chapter_body(node)
+        if not ok:
+            _log.debug("拒绝持久化无效章节 (%s #%d): %s", book_id, getattr(node, "index", -1), reason)
+            return False
+        try:
+            write_chapter_disk_cache(book_id, node, cache_dir=self._chapter_cache_root)
+        except OSError as exc:
+            _log.debug("原子写入章节磁盘缓存失败 (%s #%d): %s", book_id, node.index, exc)
+        self.store.save_single_chapter(book_id, node)
+        return True
+
+    def _persist_chapter_batch(self, book_id: str, nodes: Sequence[ChapterNode]) -> list[ChapterNode]:
+        valid_nodes: list[ChapterNode] = []
+        for node in nodes:
+            if not is_valid_chapter_body(node):
+                continue
+            try:
+                write_chapter_disk_cache(book_id, node, cache_dir=self._chapter_cache_root)
+            except OSError as exc:
+                _log.debug("批量原子写入章节磁盘缓存失败 (%s #%d): %s", book_id, node.index, exc)
+            valid_nodes.append(node)
+        if valid_nodes:
+            self.store.save_chapters(book_id, valid_nodes)
+        return valid_nodes
 
     def _get_alternative_sources(self) -> list[tuple[Any, list[Any]]]:
         if self._alternative_engines_fn is None:
@@ -1119,16 +1296,21 @@ class EbookStreamSession:
         ch_title = str(getattr(ref, "title", "") or f"第{index + 1}章")
 
         primary_error: Exception | None = None
+        invalid_reason: str = ""
         best_fallback: ChapterNode | None = None
-        best_score: tuple[int, int] = (-1, -1)  # (is_non_trial, word_count)
+        best_score: tuple[int, int] = (-1, -1)  # (is_valid_body, word_count)
 
         def _consider_candidate(candidate: ChapterNode | None) -> bool:
-            nonlocal best_fallback, best_score
+            nonlocal best_fallback, best_score, invalid_reason
             if candidate is None or not _chapter_has_content(candidate):
+                invalid_reason = invalid_reason or "章节正文为空"
                 return False
-            non_trial = 0 if is_trial_or_truncated_text(_chapter_plain_text(candidate)) else 1
+            valid_ok, reason = validate_chapter_body(candidate)
+            if not valid_ok:
+                invalid_reason = reason or invalid_reason
+                return False
             wc = _chapter_word_count(candidate)
-            score = (non_trial, wc)
+            score = (1, wc)
             if score > best_score:
                 best_score = score
                 best_fallback = candidate
@@ -1201,6 +1383,8 @@ class EbookStreamSession:
             return best_fallback
         if primary_error is not None:
             raise EbookStreamError(f"章节获取失败（{ch_title}）：{primary_error}") from primary_error
+        if invalid_reason:
+            raise EbookStreamError(f"章节内容无效（{ch_title}）：{invalid_reason}")
         raise EbookStreamError(f"章节内容为空或无法读取：{ch_title}")
 
     def _spawn_prefetch(self, book_id: str, next_start: int, prefetch_ahead: int, gen: int) -> None:
@@ -1223,10 +1407,15 @@ class EbookStreamSession:
                         cached = self.store.get_chapter(book_id, idx)
                     except Exception:
                         cached = None
-                    if cached is not None and _chapter_has_content(cached):
+                    if cached is not None and is_valid_chapter_body(cached):
                         continue
                     if _is_stale():
                         return
+                    disk_cached = read_chapter_disk_cache(book_id, idx, cache_dir=self._chapter_cache_root)
+                    if disk_cached is not None:
+                        if not _is_stale():
+                            self.store.save_single_chapter(book_id, disk_cached)
+                        continue
                     node = self._fetch_and_heal_chapter(
                         idx,
                         retries=1,
@@ -1236,8 +1425,8 @@ class EbookStreamSession:
                     )
                     if _is_stale():
                         return
-                    if _chapter_has_content(node):
-                        self.store.save_single_chapter(book_id, node)
+                    if is_valid_chapter_body(node):
+                        self._persist_chapter(book_id, node)
             except EbookStreamCancelled:
                 return
             except Exception as exc:
@@ -1275,9 +1464,15 @@ class EbookStreamSession:
             gen = self._generation_id
 
         cached = self.store.get_chapter(book_id, index)
-        if cached is not None and _chapter_has_content(cached):
+        if cached is not None and is_valid_chapter_body(cached):
             self._spawn_prefetch(book_id, index + 1, prefetch_ahead, gen)
             return cached
+
+        disk_cached = read_chapter_disk_cache(book_id, index, cache_dir=self._chapter_cache_root)
+        if disk_cached is not None:
+            self.store.save_single_chapter(book_id, disk_cached)
+            self._spawn_prefetch(book_id, index + 1, prefetch_ahead, gen)
+            return disk_cached
 
         node = self._fetch_and_heal_chapter(
             index,
@@ -1285,7 +1480,10 @@ class EbookStreamSession:
             pace=False,
             cancel=cancel,
         )
-        self.store.save_single_chapter(book_id, node)
+        ok, reason = validate_chapter_body(node)
+        if not ok:
+            raise EbookStreamError(f"章节内容未通过校验（{node.title}）：{reason}")
+        self._persist_chapter(book_id, node)
         self._spawn_prefetch(book_id, index + 1, prefetch_ahead, gen)
         return node
 
@@ -1344,18 +1542,18 @@ class EbookStreamSession:
                     batch.append(node)
                     done_count += 1
                     if len(batch) >= BATCH_PERSIST_SIZE:
-                        self.store.save_chapters(book_id, list(batch))
+                        self._persist_chapter_batch(book_id, list(batch))
                         batch.clear()
                     if progress_cb is not None:
                         progress_cb(done_count, total_count, node.title)
                 if batch:
-                    self.store.save_chapters(book_id, list(batch))
+                    self._persist_chapter_batch(book_id, list(batch))
                     batch.clear()
             except Exception:
                 abort_event.set()
                 if batch:
                     try:
-                        self.store.save_chapters(book_id, list(batch))
+                        self._persist_chapter_batch(book_id, list(batch))
                     except Exception:
                         pass
                     batch.clear()
@@ -1788,6 +1986,8 @@ __all__ = [
     "EbookStreamCancelled",
     "EbookStreamError",
     "EbookStreamSession",
+    "chapter_cache_dir",
+    "chapter_cache_path",
     "cover_cache_dir",
     "cover_cache_filename",
     "detect_image_mime",
@@ -1795,8 +1995,12 @@ __all__ = [
     "ebook_temp_cache_dir",
     "is_placeholder_cover_url",
     "is_trial_or_truncated_text",
+    "is_valid_chapter_body",
     "is_valid_cover_bytes",
     "normalize_chapter_title",
+    "read_chapter_disk_cache",
     "resolve_and_cache_cover",
+    "validate_chapter_body",
     "validate_public_http_url",
+    "write_chapter_disk_cache",
 ]
