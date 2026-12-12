@@ -22,11 +22,12 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from PySide6.QtCore import SIGNAL, QEvent, QObject, QPoint, QPointF, QRectF, QSize, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QCursor, QKeySequence, QPainter, QShortcut
+from PySide6.QtCore import SIGNAL, QBuffer, QByteArray, QEvent, QIODevice, QObject, QPoint, QPointF, QRectF, QSize, QTimer, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QCursor, QImage, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -63,9 +64,62 @@ from ...core.cinema_subtitles import (
 from ...core.settings import app_dir
 from ..qthreads import FnWorker, disconnect_all, release
 from . import media_focus as _media_focus_mod
-from .player_tools import AbLoop, BookmarkList, FrameStepper, FrameTransform, SleepTimer, sanitize_storage_key
+from .player_tools import (
+    AbLoop,
+    BookmarkList,
+    FrameStepper,
+    FrameTransform,
+    SleepTimer,
+    atomic_write_bytes,
+    atomic_write_text,
+    plan_nonconflicting_path,
+    sanitize_storage_key,
+)
 from .theme import mono_font, studio_theme
-from .widgets import polish_studio_dialog, style_dialog_buttons
+from .widgets import _bind_theme_changed, polish_studio_dialog, style_dialog_buttons
+
+_log = logging.getLogger("cozone.cinema_player")
+
+
+def _qt_valid(obj: object) -> bool:
+    if obj is None:
+        return False
+    try:
+        from shiboken6 import isValid
+
+        return bool(isValid(obj))
+    except (ImportError, TypeError):
+        return True
+
+
+def _diag_log(code: str, detail: object, *, warn: bool = True) -> None:
+    if warn:
+        _log.warning("[%s] %s", code, detail)
+    else:
+        _log.debug("[%s] %s", code, detail)
+
+
+def _fmt_srt_ms(ms: int) -> str:
+    clamped = max(0, int(ms or 0))
+    hours, rem = divmod(clamped, 3_600_000)
+    mins, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1000)
+    return f"{hours:02d}:{mins:02d}:{secs:02d},{millis:03d}"
+
+
+def _encode_qimage_png(img: QImage) -> bytes:
+    if img is None or img.isNull():
+        return b""
+    ba = QByteArray()
+    buf = QBuffer(ba)
+    if not buf.open(QIODevice.WriteOnly):
+        return b""
+    try:
+        ok = bool(img.save(buf, "PNG"))
+    finally:
+        buf.close()
+    raw = bytes(ba)
+    return raw if (ok and raw.startswith(b"\x89PNG\r\n\x1a\n")) else b""
 
 
 def _connect_worker_done(worker: FnWorker, receiver: QObject, slot: Callable[..., object]) -> None:
@@ -236,6 +290,7 @@ class _FloatingOSD(QLabel):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self._shut = False
         self.setWindowFlags(
             Qt.Tool
             | Qt.FramelessWindowHint
@@ -247,31 +302,41 @@ class _FloatingOSD(QLabel):
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setAlignment(Qt.AlignCenter)
         self.setTextFormat(Qt.PlainText)
+        self.hide()
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setInterval(1200)
+        self._hide_timer.timeout.connect(self.hide)
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        t = studio_theme.token
+        bg = QColor(t("card2"))
+        bd = QColor(t("border_strong"))
         self.setStyleSheet(
             "QLabel {"
-            "  background: rgba(8, 8, 10, 232);"
-            "  color: #f5f5f7;"
-            "  border: 1px solid rgba(255, 255, 255, 42);"
+            f"  background: rgba({bg.red()}, {bg.green()}, {bg.blue()}, 236);"
+            f"  color: {t('text')};"
+            f"  border: 1px solid rgba({bd.red()}, {bd.green()}, {bd.blue()}, 190);"
             "  border-radius: 10px;"
             "  padding: 7px 16px;"
             "  font-size: 13px;"
             "  font-weight: 600;"
             "}"
         )
-        self.hide()
-        self._hide_timer = QTimer(self)
-        self._hide_timer.setSingleShot(True)
-        self._hide_timer.setInterval(1200)
-        self._hide_timer.timeout.connect(self.hide)
 
     def flash(self, anchor_widget: QWidget, text: str, *, duration_ms: int = 1200) -> None:
-        if not text or not anchor_widget.isVisible():
+        if self._shut or not text or not _qt_valid(self) or not _qt_valid(anchor_widget) or not anchor_widget.isVisible():
             return
         self.setText(str(text))
         self.adjustSize()
         # Avoid spawning floating top-level tool windows under offscreen headless QPA tests
         if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
-            self._hide_timer.start(duration_ms)
+            if _qt_valid(self._hide_timer):
+                self._hide_timer.start(duration_ms)
             return
         win = anchor_widget.window()
         if win is not None and not win.isActiveWindow():
@@ -280,7 +345,27 @@ class _FloatingOSD(QLabel):
         self.move(top_center.x() - self.width() // 2, top_center.y())
         self.show()
         self.raise_()
-        self._hide_timer.start(duration_ms)
+        if _qt_valid(self._hide_timer):
+            self._hide_timer.start(duration_ms)
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
+        if _qt_valid(self._hide_timer):
+            try:
+                self._hide_timer.stop()
+                self._hide_timer.timeout.disconnect(self.hide)
+            except (RuntimeError, TypeError):
+                pass
+        if _qt_valid(self):
+            try:
+                self.hide()
+            except RuntimeError:
+                pass
 
 
 class _SubtitleOverlay(QLabel):
@@ -288,6 +373,7 @@ class _SubtitleOverlay(QLabel):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self._shut = False
         self.setWindowFlags(
             Qt.Tool
             | Qt.FramelessWindowHint
@@ -300,20 +386,32 @@ class _SubtitleOverlay(QLabel):
         self.setAlignment(Qt.AlignHCenter | Qt.AlignBottom)
         self.setWordWrap(True)
         self.setTextFormat(Qt.PlainText)
+        self.hide()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        t = studio_theme.token
+        bg = QColor(t("bg") if studio_theme.is_dark else t("text"))
+        fg = t("text") if studio_theme.is_dark else t("surface")
+        bd = QColor(t("border_strong"))
         self.setStyleSheet(
             "QLabel {"
-            "  background: rgba(0, 0, 0, 185);"
-            "  color: #ffffff;"
-            "  border: 1px solid rgba(255, 255, 255, 28);"
+            f"  background: rgba({bg.red()}, {bg.green()}, {bg.blue()}, 212);"
+            f"  color: {fg};"
+            f"  border: 1px solid rgba({bd.red()}, {bd.green()}, {bd.blue()}, 120);"
             "  border-radius: 6px;"
             "  padding: 5px 14px;"
             "  font-size: 16px;"
             "  font-weight: 700;"
             "}"
         )
-        self.hide()
 
     def set_cue(self, anchor_widget: QWidget, text: str) -> None:
+        if self._shut or not _qt_valid(self) or not _qt_valid(anchor_widget):
+            return
         clean = str(text or "").strip()
         if not clean:
             if self.text():
@@ -340,6 +438,19 @@ class _SubtitleOverlay(QLabel):
         self.move(bottom_center.x() - self.width() // 2, bottom_center.y() - self.height())
         self.show()
         self.raise_()
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
+        if _qt_valid(self):
+            try:
+                self.hide()
+            except RuntimeError:
+                pass
 
 
 def find_external_video_player() -> tuple[str, str]:
@@ -475,6 +586,8 @@ class CinemaPlayerWidget(QFrame):
         self._prewarmed_next: tuple[str, str] = ("", "")  # (episode_url, prewarmed_proxy_url)
         self._prewarmed_pool: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
         self._shut = False
+        self._shutdown_done = False
+        self._last_diag_code = ""
         self._user_paused_or_stopped = False
         self._last_hud_refresh = 0.0
         self._last_stall_pos = -1
@@ -594,7 +707,6 @@ class CinemaPlayerWidget(QFrame):
         self._stage_stack = QStackedWidget(self)
         self._stage_stack.setMinimumHeight(340)
         self._stage_stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self._stage_stack.setStyleSheet("background: #060608; border-radius: 10px;")
         self._stage_stack.setMouseTracking(True)
 
         self._placeholder = QLabel(
@@ -920,6 +1032,7 @@ class CinemaPlayerWidget(QFrame):
         self._frame_stepper = FrameStepper(lambda: self)
         self._frame_transform = FrameTransform(lambda: self, self)
         self._bookmarks.changed.connect(self._on_bookmarks_changed)
+        self._bookmarks.io_error.connect(self._on_bookmarks_io_error)
         self._frame_transform.transform_changed.connect(self._on_frame_transform_changed)
 
         self._setup_shortcuts()
@@ -945,8 +1058,8 @@ class CinemaPlayerWidget(QFrame):
         ):
             child_ctrl.installEventFilter(self)
         self._theme_bound = True
-        studio_theme.theme_changed.connect(self._refresh_icons)
-        self._refresh_icons()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
         self.set_live_mode(self._live_mode)
 
     def _setup_shortcuts(self) -> None:
@@ -1137,16 +1250,19 @@ class CinemaPlayerWidget(QFrame):
                 except TypeError:
                     try:
                         abort_fn(base_u)
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
+                    except Exception as exc:
+                        _diag_log("E_LIVE_TIMESHIFT_ABORT", exc, warn=False)
+                except Exception as exc:
+                    _diag_log("E_LIVE_TIMESHIFT_ABORT", exc, warn=False)
             try:
                 self._mp.stop()
                 self._mp.setSource(QUrl(target_u))
                 self._mp.play()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_diag_code = "E_LIVE_TIMESHIFT_SEEK"
+                _diag_log("E_LIVE_TIMESHIFT_SEEK", exc)
+                self.show_osd("时移切换失败")
+                self.status_message.emit(f"时移切换失败（E_LIVE_TIMESHIFT_SEEK）：{exc}")
         return clamped
 
     def set_live_proxy(self, proxy_url: str | None) -> None:
@@ -1187,10 +1303,11 @@ class CinemaPlayerWidget(QFrame):
         self._live_lines_wrap.show()
 
     def video_sink(self):
-        if self._mp is not None and hasattr(self._mp, "videoSink"):
+        if self._mp is not None and _qt_valid(self._mp) and hasattr(self._mp, "videoSink"):
             try:
                 return self._mp.videoSink()
-            except Exception:
+            except Exception as exc:
+                _diag_log("E_VIDEO_SINK", exc, warn=False)
                 return None
         return None
 
@@ -1328,8 +1445,8 @@ class CinemaPlayerWidget(QFrame):
         if callable(cancel_fn):
             try:
                 cancel_fn(url)
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log("E_PROXY_CANCEL", exc, warn=False)
 
     def _pin_proxy_stream(self, proxy_url: str) -> None:
         if self._proxy is None:
@@ -1342,8 +1459,8 @@ class CinemaPlayerWidget(QFrame):
             try:
                 pin_fn(url)
                 self._pinned_proxy_url = url
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log("E_PROXY_PIN", exc, warn=False)
 
     def _unpin_proxy_stream(self, proxy_url: str = "") -> None:
         if self._proxy is None:
@@ -1357,8 +1474,8 @@ class CinemaPlayerWidget(QFrame):
         if callable(unpin_fn):
             try:
                 unpin_fn(url)
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log("E_PROXY_UNPIN", exc, warn=False)
 
     # ------------------------------------------------------------------ Theater Pro Toolkit
     def _has_db_player_window_ancestor(self) -> bool:
@@ -1451,8 +1568,10 @@ class CinemaPlayerWidget(QFrame):
         self.time_lbl.setText(f"{_fmt_ms(clamped)} / {_fmt_ms(self._dur_ms)}")
         try:
             self._mp.setPosition(clamped)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._last_diag_code = "E_AB_SEEK"
+            _diag_log("E_AB_SEEK", exc)
+            self.status_message.emit(f"A-B 循环回跳失败（E_AB_SEEK）：{exc}")
 
     def set_ab_point_a(self, pos_ms: int | None = None) -> str:
         if self._live_mode:
@@ -1559,7 +1678,32 @@ class CinemaPlayerWidget(QFrame):
         self.show_osd("已清空本集书签")
 
     def _on_bookmarks_changed(self, _key: str = "") -> None:
+        if self._shut or not _qt_valid(self):
+            return
         self._sync_slider_bookmarks()
+
+    def _on_bookmarks_io_error(self, code: str, detail: str) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        self._last_diag_code = str(code or "E_BOOKMARKS_SAVE")
+        self.status_message.emit(f"书签存取失败（{self._last_diag_code}）：{detail}")
+
+    def export_bookmarks(self, dest_path: Path | str) -> str:
+        """Atomically export current item's bookmarks (or all bookmarks) without overwriting existing files."""
+        if self._shut or not _qt_valid(self):
+            return ""
+        key = self._current_bookmark_key() or None
+        try:
+            out_path = self._bookmarks.export_json(dest_path, key=key, allow_overwrite=False)
+        except Exception as exc:
+            self._last_diag_code = "E_BOOKMARK_EXPORT"
+            _diag_log("E_BOOKMARK_EXPORT", exc)
+            self.show_osd("导出书签失败")
+            self.status_message.emit(f"导出书签失败（E_BOOKMARK_EXPORT）：{exc}")
+            return ""
+        self.show_osd(f"已导出书签：{out_path.name}", duration_ms=1800)
+        self.status_message.emit(f"书签已导出：{out_path}")
+        return str(out_path)
 
     def _sync_slider_bookmarks(self) -> None:
         if self._live_mode:
@@ -1580,8 +1724,8 @@ class CinemaPlayerWidget(QFrame):
                 wk.cancel()
                 disconnect_all(wk.done)
                 release(wk)
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log("E_DLNA_CLEANUP", exc, warn=False)
         self._dlna_workers.clear()
 
     def _update_dlna_banner(self) -> None:
@@ -1633,7 +1777,7 @@ class CinemaPlayerWidget(QFrame):
                 self._dlna_workers.remove(wk)
             disconnect_all(wk.done)
             release(wk)
-            if self._shut:
+            if self._shut or not _qt_valid(self):
                 return
             if err or not res:
                 self.show_osd(f"投屏失败：{err or '连接电视失败'}", duration_ms=2200)
@@ -1674,12 +1818,16 @@ class CinemaPlayerWidget(QFrame):
             _connect_worker_done(worker, self, _on_stop_done)
             worker.start()
             self.status_message.emit(f"已停止投屏至 {dev.friendly_name}")
-        if resume_local and not self._shut and self._mp is not None and not self.is_playing():
+        if resume_local and not self._shut and _qt_valid(self) and self._mp is not None and _qt_valid(self._mp) and not self.is_playing():
             self._user_paused_or_stopped = False
             try:
                 self._mp.play()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_diag_code = "E_DLNA_RESUME_LOCAL"
+                _diag_log("E_DLNA_RESUME_LOCAL", exc)
+                self.show_osd("切回本机播放失败")
+                self.status_message.emit(f"切回本机播放失败（E_DLNA_RESUME_LOCAL）：{exc}")
+                return
             self._sync_player_media_focus()
             self._arm_playback_watchdogs_on_resume()
             self._refresh_icons()
@@ -1748,7 +1896,7 @@ class CinemaPlayerWidget(QFrame):
                 scan_slot[0] = None
             disconnect_all(wk.done)
             release(wk)
-            if closed_flag[0]:
+            if closed_flag[0] or self._shut or not _qt_valid(self) or not _qt_valid(dlg):
                 return
             rescan_btn.setEnabled(True)
             if err:
@@ -1952,20 +2100,29 @@ class CinemaPlayerWidget(QFrame):
                     self._auto_next = bool(data["auto_next"])
                 if "filter_ads" in data:
                     self._filter_ads = bool(data["filter_ads"])
-        except Exception:
-            pass
+        except Exception as exc:
+            self._last_diag_code = "E_PREFS_LOAD"
+            _diag_log("E_PREFS_LOAD", exc)
 
     def _save_toggle_prefs(self) -> None:
         try:
             fp = self._prefs_file_path()
-            fp.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "auto_next": bool(self._auto_next),
                 "filter_ads": bool(self._filter_ads),
             }
-            fp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
+            atomic_write_text(
+                fp,
+                json.dumps(payload, ensure_ascii=False),
+                encoding="utf-8",
+                allow_overwrite=True,
+                min_bytes=2,
+            )
+        except Exception as exc:
+            self._last_diag_code = "E_PREFS_SAVE"
+            _diag_log("E_PREFS_SAVE", exc)
+            if not self._shut and _qt_valid(self):
+                self.status_message.emit(f"保存播放偏好失败（E_PREFS_SAVE）：{exc}")
 
     def set_auto_next(self, enabled: bool, *, announce: bool = True) -> None:
         val = bool(enabled)
@@ -1995,8 +2152,8 @@ class CinemaPlayerWidget(QFrame):
         if not self._live_mode and self._mp is not None and hasattr(self._mp, "setPlaybackRate"):
             try:
                 self._mp.setPlaybackRate(self._RATES[best_idx])
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log("E_PREFS_APPLY_RATE", exc, warn=False)
         want_aspect = str(prefs.get("aspect_mode") or "fit")
         for idx, (mode, _lbl) in enumerate(self._ASPECTS):
             if mode == want_aspect:
@@ -2011,8 +2168,8 @@ class CinemaPlayerWidget(QFrame):
             if self._audio_out is not None:
                 try:
                     self._audio_out.setVolume(vol / 100.0)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _diag_log("E_PREFS_APPLY_VOL", exc, warn=False)
         if "muted" in prefs:
             is_m = bool(prefs.get("muted"))
             self.mute_btn.blockSignals(True)
@@ -2021,8 +2178,8 @@ class CinemaPlayerWidget(QFrame):
             if self._audio_out is not None:
                 try:
                     self._audio_out.setMuted(is_m)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _diag_log("E_PREFS_APPLY_MUTE", exc, warn=False)
             self._refresh_icons()
 
     def _emit_prefs(self) -> None:
@@ -2084,14 +2241,14 @@ class CinemaPlayerWidget(QFrame):
                             lang = md.stringValue(md.Key.Language) if hasattr(md, "Key") else ""
                             title = md.stringValue(md.Key.Title) if hasattr(md, "Key") else ""
                             t_lbl = " · ".join(x for x in (title, lang) if x) or t_lbl
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _diag_log("E_TRACKS_ENUM", exc, warn=False)
                         act = am.addAction(t_lbl)
                         act.setCheckable(True)
                         act.setChecked(idx == cur_a)
                         act.triggered.connect(lambda _c=False, i=idx, name=t_lbl: self._select_audio_track(i, name))
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log("E_TRACKS_ENUM", exc, warn=False)
             try:
                 sub_tracks = list(self._mp.subtitleTracks()) if hasattr(self._mp, "subtitleTracks") else []
                 cur_s = self._mp.activeSubtitleTrack() if hasattr(self._mp, "activeSubtitleTrack") else -1
@@ -2107,14 +2264,14 @@ class CinemaPlayerWidget(QFrame):
                             lang = md.stringValue(md.Key.Language) if hasattr(md, "Key") else ""
                             title = md.stringValue(md.Key.Title) if hasattr(md, "Key") else ""
                             s_lbl = " · ".join(x for x in (title, lang) if x) or s_lbl
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _diag_log("E_TRACKS_ENUM", exc, warn=False)
                         act = sm.addAction(s_lbl)
                         act.setCheckable(True)
                         act.setChecked(idx == cur_s)
                         act.triggered.connect(lambda _c=False, i=idx, name=s_lbl: self._select_subtitle_track(i, name))
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log("E_TRACKS_ENUM", exc, warn=False)
         if self._ext_sub_tracks:
             em = menu.addMenu(f"外挂字幕 ({len(self._ext_sub_tracks)})")
             off_ext = em.addAction("关闭外挂字幕")
@@ -2247,24 +2404,30 @@ class CinemaPlayerWidget(QFrame):
                 self._video_widget.setAspectRatioMode(Qt.IgnoreAspectRatio)
             else:
                 self._video_widget.setAspectRatioMode(Qt.KeepAspectRatio)
-        except Exception:
-            pass
+        except Exception as exc:
+            _diag_log("E_ASPECT_APPLY", exc, warn=False)
 
     def _select_audio_track(self, idx: int, name: str) -> None:
-        if self._mp is not None and hasattr(self._mp, "setActiveAudioTrack"):
+        if self._mp is not None and _qt_valid(self._mp) and hasattr(self._mp, "setActiveAudioTrack"):
             try:
                 self._mp.setActiveAudioTrack(idx)
                 self.show_osd(f"音轨：{name}")
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_diag_code = "E_AUDIO_TRACK_SELECT"
+                _diag_log("E_AUDIO_TRACK_SELECT", exc)
+                self.show_osd("切换音轨失败")
+                self.status_message.emit(f"切换音轨失败（E_AUDIO_TRACK_SELECT）：{exc}")
 
     def _select_subtitle_track(self, idx: int, name: str) -> None:
-        if self._mp is not None and hasattr(self._mp, "setActiveSubtitleTrack"):
+        if self._mp is not None and _qt_valid(self._mp) and hasattr(self._mp, "setActiveSubtitleTrack"):
             try:
                 self._mp.setActiveSubtitleTrack(idx)
                 self.show_osd(f"字幕：{name}")
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_diag_code = "E_SUBTITLE_TRACK_SELECT"
+                _diag_log("E_SUBTITLE_TRACK_SELECT", exc)
+                self.show_osd("切换字幕轨道失败")
+                self.status_message.emit(f"切换字幕轨道失败（E_SUBTITLE_TRACK_SELECT）：{exc}")
 
     @property
     def external_subtitles(self) -> list[tuple[str, str, str]]:
@@ -2288,7 +2451,8 @@ class CinemaPlayerWidget(QFrame):
         if self._host is not None and hasattr(self._host, "s"):
             try:
                 return self._host.s.proxy_for("sites") or None
-            except Exception:
+            except Exception as exc:
+                _diag_log("E_PROXY_ADDR", exc, warn=False)
                 return None
         return None
 
@@ -2372,8 +2536,10 @@ class CinemaPlayerWidget(QFrame):
             try:
                 track = load_subtitle_file(local_path)
             except Exception as exc:
+                self._last_diag_code = "E_SUBTITLE_LOAD"
+                _diag_log("E_SUBTITLE_LOAD", exc)
                 self.show_osd(f"字幕加载失败：{exc}")
-                self.status_message.emit(f"字幕加载失败：{exc}")
+                self.status_message.emit(f"字幕加载失败（E_SUBTITLE_LOAD）：{exc}")
                 return False
             self._ext_sub_path = str(local_path)
             self._active_ext_sub_idx = idx
@@ -2419,10 +2585,15 @@ class CinemaPlayerWidget(QFrame):
             self._ext_sub_worker = None
         disconnect_all(worker.done)
         release(worker)
+        if self._shut or not _qt_valid(self):
+            return
         if sub_gen != self._ext_sub_gen or play_gen != self._playback_generation:
             return
         if err or track is None:
-            self.status_message.emit(f"字幕加载失败：{err or '无有效字幕内容'}")
+            self._last_diag_code = "E_SUBTITLE_REMOTE"
+            _diag_log("E_SUBTITLE_REMOTE", err or "empty subtitle")
+            self.show_osd("外挂字幕加载失败")
+            self.status_message.emit(f"字幕加载失败（E_SUBTITLE_REMOTE）：{err or '无有效字幕内容'}")
             return
         self._ext_sub_path = ""
         self._active_ext_sub_idx = idx
@@ -2434,12 +2605,45 @@ class CinemaPlayerWidget(QFrame):
         try:
             track = load_subtitle_file(path)
         except Exception as exc:
+            self._last_diag_code = "E_SUBTITLE_LOAD"
+            _diag_log("E_SUBTITLE_LOAD", exc)
             self.show_osd(f"字幕加载失败：{exc}")
-            self.status_message.emit(f"字幕加载失败：{exc}")
+            self.status_message.emit(f"字幕加载失败（E_SUBTITLE_LOAD）：{exc}")
             return False
         self._ext_sub_path = str(path)
         self.set_subtitle_track(track, Path(path).name)
         return True
+
+    def export_subtitle(self, dest_path: Path | str) -> str:
+        """Atomically export the mounted subtitle track as UTF-8 SRT without overwriting existing files."""
+        if self._shut or not _qt_valid(self):
+            return ""
+        track = self._sub_track
+        cues = list(getattr(track, "cues", ()) or ()) if track is not None else []
+        if not cues:
+            self._last_diag_code = "E_SUBTITLE_EXPORT"
+            _diag_log("E_SUBTITLE_EXPORT", "no mounted subtitle cues")
+            self.show_osd("当前没有可导出的字幕")
+            self.status_message.emit("导出字幕失败（E_SUBTITLE_EXPORT）：当前未挂载字幕")
+            return ""
+        offset = int(self._sub_offset_ms or 0)
+        blocks: list[str] = []
+        for idx, cue in enumerate(cues, 1):
+            start = max(0, int(cue.start_ms) + offset)
+            end = max(start + 1, int(cue.end_ms) + offset)
+            blocks.append(f"{idx}\n{_fmt_srt_ms(start)} --> {_fmt_srt_ms(end)}\n{cue.text}\n")
+        payload = "\n".join(blocks)
+        try:
+            out_path = atomic_write_text(dest_path, payload, encoding="utf-8", allow_overwrite=False, min_bytes=1)
+        except Exception as exc:
+            self._last_diag_code = "E_SUBTITLE_EXPORT"
+            _diag_log("E_SUBTITLE_EXPORT", exc)
+            self.show_osd("导出字幕失败")
+            self.status_message.emit(f"导出字幕失败（E_SUBTITLE_EXPORT）：{exc}")
+            return ""
+        self.show_osd(f"已导出字幕：{out_path.name}", duration_ms=1800)
+        self.status_message.emit(f"字幕已导出：{out_path}")
+        return str(out_path)
 
     def set_subtitle_track(self, track: SubtitleTrack | None, name: str = "") -> None:
         self._sub_track = track
@@ -2561,7 +2765,7 @@ class CinemaPlayerWidget(QFrame):
                 search_slot[0] = None
             disconnect_all(worker.done)
             release(worker)
-            if closed_flag[0]:
+            if closed_flag[0] or self._shut or not _qt_valid(self) or not _qt_valid(dlg):
                 return
             search_btn.setEnabled(True)
             if err:
@@ -2601,7 +2805,7 @@ class CinemaPlayerWidget(QFrame):
                 dl_slot[0] = None
             disconnect_all(worker.done)
             release(worker)
-            if closed_flag[0]:
+            if closed_flag[0] or self._shut or not _qt_valid(self) or not _qt_valid(dlg):
                 return
             mount_btn.setEnabled(True)
             hit_list.setEnabled(True)
@@ -2670,12 +2874,17 @@ class CinemaPlayerWidget(QFrame):
         self.widescreen_btn.setText("退出宽屏" if self._widescreen else "宽屏")
         self.widescreen_toggled.emit(self._widescreen)
 
+    def apply_theme(self) -> None:
+        """Apply current 4-theme tokens across player chrome, overlays, stage, and icons."""
+        self._refresh_icons()
+
     def _refresh_icons(self, *_args) -> None:
-        if self._shut:
+        if self._shut or not _qt_valid(self):
             return
         try:
             playing = self.is_playing()
-            play_fg = "#09090b" if studio_theme.is_dark else "#ffffff"
+            t = studio_theme.token
+            play_fg = t("bg") if studio_theme.is_dark else t("surface")
             self.play_btn.setIcon(
                 studio_theme.icon("pause" if playing else "play", "accent_fg", 14, color_override=play_fg)
             )
@@ -2684,7 +2893,17 @@ class CinemaPlayerWidget(QFrame):
             self.settings_btn.setIcon(studio_theme.icon("sliders", "text", 15))
             self.pip_btn.setIcon(studio_theme.icon("pip", "text", 15))
             self.fs_btn.setIcon(studio_theme.icon("minimize" if self._is_fullscreen else "maximize", "text", 14))
-            t = studio_theme.token
+            if hasattr(self, "_stage_stack") and _qt_valid(self._stage_stack):
+                if self._is_fullscreen:
+                    self._stage_stack.setStyleSheet(f"background: {t('bg')}; border-radius: 0px;")
+                else:
+                    self._stage_stack.setStyleSheet(
+                        f"background: {t('surface')}; border: 1px solid {t('qss_border')}; border-radius: 10px;"
+                    )
+            if hasattr(self, "_osd") and _qt_valid(self._osd):
+                self._osd.apply_theme()
+            if hasattr(self, "_subtitle_overlay") and _qt_valid(self._subtitle_overlay):
+                self._subtitle_overlay.apply_theme()
             self._top_bar.setStyleSheet(f"QWidget#cinemaTopBar {{ background: {t('bg')}; }}")
             self._ctrl_bar.setStyleSheet(
                 f"QWidget#cinemaCtrlBar {{ background: {t('bg')}; }}"
@@ -2976,7 +3195,9 @@ class CinemaPlayerWidget(QFrame):
                 self._video_widget = vw
                 mp.setVideoOutput(vw)
                 self._apply_aspect_mode()
-            except Exception:
+            except Exception as exc:
+                self._last_diag_code = "E_VIDEO_WIDGET_INIT"
+                _diag_log("E_VIDEO_WIDGET_INIT", exc)
                 self._video_widget = None
             return mp
         except Exception as exc:
@@ -2994,8 +3215,12 @@ class CinemaPlayerWidget(QFrame):
         if hasattr(self._mp, "setPlaybackRate"):
             try:
                 self._mp.setPlaybackRate(boost_rate)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_diag_code = "E_PLAYBACK_RATE"
+                _diag_log("E_PLAYBACK_RATE", exc)
+                self._temp_boost_active = False
+                self.status_message.emit(f"临时快进失败（E_PLAYBACK_RATE）：{exc}")
+                return
         self.show_osd(f"{boost_rate:g}x 临时快进中（松开恢复）", duration_ms=3000)
 
     def _end_temp_boost(self) -> None:
@@ -3004,11 +3229,14 @@ class CinemaPlayerWidget(QFrame):
         if not self._temp_boost_active:
             return
         self._temp_boost_active = False
-        if self._mp is not None and hasattr(self._mp, "setPlaybackRate"):
+        if self._mp is not None and _qt_valid(self._mp) and hasattr(self._mp, "setPlaybackRate"):
             try:
                 self._mp.setPlaybackRate(self._pre_boost_rate)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_diag_code = "E_PLAYBACK_RATE"
+                _diag_log("E_PLAYBACK_RATE", exc)
+                self.status_message.emit(f"恢复倍速失败（E_PLAYBACK_RATE）：{exc}")
+                return
         self.show_osd(f"恢复 {self._pre_boost_rate:g}x")
 
     def _handle_player_key_press(self, ev) -> bool:
@@ -3110,8 +3338,8 @@ class CinemaPlayerWidget(QFrame):
                                 self._mp.play()
                             else:
                                 self._mp.pause()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _diag_log("E_PLAYBACK_STATE", exc)
                         self._refresh_icons()
                     if want_playing and not prev_paused_flag:
                         if prev_wd_rem > 0:
@@ -3270,10 +3498,11 @@ class CinemaPlayerWidget(QFrame):
         self.widescreen_btn.setVisible(
             not self._is_fullscreen and not self._live_mode and not self._hides("widescreen")
         )
+        t = studio_theme.token
         if self._is_fullscreen:
             self._root_lay.setContentsMargins(0, 0, 0, 0)
             self._root_lay.setSpacing(4)
-            self._stage_stack.setStyleSheet("background: #000000; border-radius: 0px;")
+            self._stage_stack.setStyleSheet(f"background: {t('bg')}; border-radius: 0px;")
             self._reveal_fullscreen_chrome()
         else:
             self._fs_hide_timer.stop()
@@ -3283,7 +3512,9 @@ class CinemaPlayerWidget(QFrame):
             self._ctrl_bar.show()
             self._root_lay.setContentsMargins(10, 10, 10, 10)
             self._root_lay.setSpacing(4)
-            self._stage_stack.setStyleSheet("background: #060608; border-radius: 10px;")
+            self._stage_stack.setStyleSheet(
+                f"background: {t('surface')}; border: 1px solid {t('qss_border')}; border-radius: 10px;"
+            )
 
     def _cursor_over_chrome(self) -> bool:
         try:
@@ -3291,8 +3522,8 @@ class CinemaPlayerWidget(QFrame):
             for bar in (self._top_bar, self._ctrl_bar):
                 if bar.isVisible() and bar.rect().contains(bar.mapFromGlobal(gpos)):
                     return True
-        except Exception:
-            pass
+        except Exception as exc:
+            _diag_log("E_CURSOR_CHECK", exc, warn=False)
         return False
 
     def _reveal_fullscreen_chrome(self) -> None:
@@ -3334,11 +3565,12 @@ class CinemaPlayerWidget(QFrame):
         return 0 if self._live_mode else max(0, int(self._last_valid_pos_ms or 0))
 
     def _raw_mp_position_ms(self) -> int:
-        if self._mp is None:
+        if self._mp is None or not _qt_valid(self._mp):
             return 0
         try:
             return max(0, int(self._mp.position()))
-        except Exception:
+        except Exception as exc:
+            _diag_log("E_PLAYBACK_QUERY", exc, warn=False)
             return 0
 
     def current_position_ms(self) -> int:
@@ -3368,7 +3600,7 @@ class CinemaPlayerWidget(QFrame):
         )
 
     def is_playing(self) -> bool:
-        if self._mp is None:
+        if self._mp is None or not _qt_valid(self._mp):
             return False
         from ..music_player import multimedia
 
@@ -3378,7 +3610,8 @@ class CinemaPlayerWidget(QFrame):
         QMediaPlayer, _ = mm
         try:
             return self._mp.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        except Exception:
+        except Exception as exc:
+            _diag_log("E_PLAYBACK_QUERY", exc, warn=False)
             return False
 
     def _open_video_context_menu(self, global_pos: QPoint) -> None:
@@ -3418,30 +3651,56 @@ class CinemaPlayerWidget(QFrame):
             self.show_osd("已复制视频流地址")
             self.status_message.emit("已复制当前视频流地址到剪贴板")
 
-    def capture_screenshot(self) -> str:
-        """Capture current video frame cleanly (prefers QVideoSink frame, falls back to widget grab)."""
-        if self._cur_item is None or self._video_widget is None:
-            self.show_osd("当前没有可截图的视频画面")
-            return ""
+    def _grab_current_frame_image(self) -> QImage | None:
         img = None
         try:
-            if self._mp is not None and hasattr(self._mp, "videoSink") and self._mp.videoSink() is not None:
+            if (
+                self._mp is not None
+                and _qt_valid(self._mp)
+                and hasattr(self._mp, "videoSink")
+                and self._mp.videoSink() is not None
+            ):
                 vf = self._mp.videoSink().videoFrame()
                 if vf is not None and vf.isValid():
                     cand = vf.toImage()
                     if not cand.isNull():
                         img = cand
-        except Exception:
+        except Exception as exc:
+            _diag_log("E_SCREENSHOT_SINK", exc)
             img = None
-        if img is None:
+        if img is None and self._video_widget is not None and _qt_valid(self._video_widget):
             try:
                 pix = self._video_widget.grab()
                 if not pix.isNull():
                     img = pix.toImage()
-            except Exception:
+            except Exception as exc:
+                _diag_log("E_SCREENSHOT_GRAB", exc)
                 img = None
+        return img
+
+    def capture_screenshot(self) -> str:
+        """Capture current video frame atomically without overwriting existing screenshots."""
+        if self._shut or not _qt_valid(self):
+            return ""
+        if self._cur_item is None or self._video_widget is None:
+            self._last_diag_code = "E_SCREENSHOT_EMPTY"
+            _diag_log("E_SCREENSHOT_EMPTY", "no active video item or video widget")
+            self.show_osd("当前没有可截图的视频画面")
+            self.status_message.emit("截图失败（E_SCREENSHOT_EMPTY）：当前没有可截图的视频画面")
+            return ""
+        img = self._grab_current_frame_image()
         if img is None or img.isNull():
+            self._last_diag_code = "E_SCREENSHOT_EMPTY"
+            _diag_log("E_SCREENSHOT_EMPTY", "video frame not ready")
             self.show_osd("截图失败：画面尚未就绪")
+            self.status_message.emit("截图失败（E_SCREENSHOT_EMPTY）：画面尚未就绪")
+            return ""
+        png_bytes = _encode_qimage_png(img)
+        if not png_bytes:
+            self._last_diag_code = "E_SCREENSHOT_ENCODE"
+            _diag_log("E_SCREENSHOT_ENCODE", "QImage PNG encoding returned empty bytes")
+            self.show_osd("截图保存失败")
+            self.status_message.emit("保存截图失败（E_SCREENSHOT_ENCODE）：无法编码 PNG 图像")
             return ""
         base_out = None
         if self._host is not None and hasattr(self._host, "s") and getattr(self._host.s, "out_dir", ""):
@@ -3449,8 +3708,6 @@ class CinemaPlayerWidget(QFrame):
         if base_out is None:
             base_out = Path.home() / "Pictures" / "COZONE"
         try:
-            if self.screenshot_confirm is None:
-                base_out.mkdir(parents=True, exist_ok=True)
             safe_title = (
                 "".join(c if c.isalnum() or "\u4e00" <= c <= "\u9fff" else "_" for c in self._cur_item.title)[:32]
                 .strip("_")
@@ -3460,17 +3717,80 @@ class CinemaPlayerWidget(QFrame):
             if self.screenshot_name_for is not None:
                 raw_name = str(self.screenshot_name_for() or "")
                 safe_title = "".join(c if c.isalnum() or c in "-_" else "_" for c in raw_name)[:64].strip("_") or "shot"
-            fp = base_out / f"{safe_title}_{ts_str}_{int(time.time()) % 10000}.png"
-            if self.screenshot_confirm is not None and not self.screenshot_confirm(str(fp)):
+            raw_fp = base_out / f"{safe_title}_{ts_str}_{int(time.time()) % 10000}.png"
+            planned_fp = plan_nonconflicting_path(raw_fp)
+            if self.screenshot_confirm is not None and not self.screenshot_confirm(str(planned_fp)):
                 return ""
-            base_out.mkdir(parents=True, exist_ok=True)
-            if img.save(str(fp), "PNG"):
-                self.show_osd(f"已保存截图：{fp.name}", duration_ms=1800)
-                self.status_message.emit(f"截图已保存：{fp}")
-                return str(fp)
+            final_fp = atomic_write_bytes(planned_fp, png_bytes, allow_overwrite=False, min_bytes=8)
+            self.show_osd(f"已保存截图：{final_fp.name}", duration_ms=1800)
+            self.status_message.emit(f"截图已保存：{final_fp}")
+            return str(final_fp)
         except Exception as exc:
-            self.status_message.emit(f"保存截图失败：{exc}")
+            self._last_diag_code = "E_SCREENSHOT_SAVE"
+            _diag_log("E_SCREENSHOT_SAVE", exc)
+            self.show_osd("保存截图失败")
+            self.status_message.emit(f"保存截图失败（E_SCREENSHOT_SAVE）：{exc}")
         return ""
+
+    def export_contact_sheet(
+        self,
+        dest_path: Path | str,
+        frames: Sequence[QImage] | None = None,
+        *,
+        cols: int = 3,
+    ) -> str:
+        """Atomically render and export a contact-sheet PNG without overwriting existing files."""
+        if self._shut or not _qt_valid(self):
+            return ""
+        imgs = [im for im in (frames or ()) if isinstance(im, QImage) and not im.isNull()]
+        if not imgs:
+            cur = self._grab_current_frame_image()
+            if cur is not None and not cur.isNull():
+                imgs = [cur]
+        if not imgs:
+            self._last_diag_code = "E_CONTACT_SHEET_EXPORT"
+            _diag_log("E_CONTACT_SHEET_EXPORT", "no valid frames available")
+            self.show_osd("导出缩略图失败：无有效画面")
+            self.status_message.emit("导出缩略图失败（E_CONTACT_SHEET_EXPORT）：无有效画面")
+            return ""
+        col_n = max(1, min(6, int(cols or 3)))
+        row_n = (len(imgs) + col_n - 1) // col_n
+        cell_w = max(80, min(480, imgs[0].width()))
+        cell_h = max(45, min(270, imgs[0].height()))
+        gap = 8
+        sheet_w = col_n * cell_w + (col_n + 1) * gap
+        sheet_h = row_n * cell_h + (row_n + 1) * gap
+        sheet = QImage(sheet_w, sheet_h, QImage.Format_ARGB32)
+        sheet.fill(QColor(studio_theme.token("bg")))
+        p = QPainter(sheet)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        for idx, frame_img in enumerate(imgs):
+            r, c = divmod(idx, col_n)
+            x = gap + c * (cell_w + gap)
+            y = gap + r * (cell_h + gap)
+            scaled = frame_img.scaled(cell_w, cell_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            ox = x + (cell_w - scaled.width()) // 2
+            oy = y + (cell_h - scaled.height()) // 2
+            p.drawImage(ox, oy, scaled)
+        p.end()
+        png_bytes = _encode_qimage_png(sheet)
+        if not png_bytes:
+            self._last_diag_code = "E_CONTACT_SHEET_EXPORT"
+            _diag_log("E_CONTACT_SHEET_EXPORT", "failed to encode contact sheet PNG")
+            self.show_osd("导出缩略图失败")
+            self.status_message.emit("导出缩略图失败（E_CONTACT_SHEET_EXPORT）：PNG 编码失败")
+            return ""
+        try:
+            out_path = atomic_write_bytes(dest_path, png_bytes, allow_overwrite=False, min_bytes=8)
+        except Exception as exc:
+            self._last_diag_code = "E_CONTACT_SHEET_EXPORT"
+            _diag_log("E_CONTACT_SHEET_EXPORT", exc)
+            self.show_osd("导出缩略图失败")
+            self.status_message.emit(f"导出缩略图失败（E_CONTACT_SHEET_EXPORT）：{exc}")
+            return ""
+        self.show_osd(f"已导出缩略图：{out_path.name}", duration_ms=1800)
+        self.status_message.emit(f"缩略图已导出：{out_path}")
+        return str(out_path)
 
     def prewarm_next_episode(self, ep_url: str, *, headers: dict[str, str] | None = None) -> str:
         """Background-prewarm the next episode's manifest + first 2 TS segments for 0s autoplay transition."""
@@ -3487,7 +3807,8 @@ class CinemaPlayerWidget(QFrame):
         elif self._host is not None and hasattr(self._host, "s"):
             try:
                 proxy_addr = self._host.s.proxy_for("sites") or None
-            except Exception:
+            except Exception as exc:
+                _diag_log("E_PREWARM_PROXY", exc, warn=False)
                 proxy_addr = None
         purl = self._proxy.prewarm_next_stream(
             u, headers=headers, proxy=proxy_addr, filter_ads=self._filter_ads, ad_strip=self._filter_ads,
@@ -3540,8 +3861,8 @@ class CinemaPlayerWidget(QFrame):
                         self._prewarmed_pool.popitem(last=False)
                     self._prewarmed_next = (u, purl)
                 result_box[0] = purl
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log("E_PREWARM_BG", exc, warn=False)
             finally:
                 with self._prewarm_lock:
                     self._prewarm_inflight.discard(pool_key)
@@ -3616,6 +3937,8 @@ class CinemaPlayerWidget(QFrame):
         raw_url: str | None = None,
         _is_retry: bool = False,
     ) -> bool:
+        if self._shut or not _qt_valid(self):
+            return False
         same_vod_episode = (
             not self._live_mode
             and self._cur_item is not None
@@ -3709,7 +4032,8 @@ class CinemaPlayerWidget(QFrame):
         elif self._host is not None and hasattr(self._host, "s"):
             try:
                 proxy_addr = self._host.s.proxy_for("sites") or None
-            except Exception:
+            except Exception as exc:
+                _diag_log("E_PREWARM_PROXY", exc, warn=False)
                 proxy_addr = None
 
         # Local cached MP4 fast-path: bypass HTTP proxy completely for 0ms local playback
@@ -3800,8 +4124,8 @@ class CinemaPlayerWidget(QFrame):
         if hasattr(mp, "setPlaybackRate"):
             try:
                 mp.setPlaybackRate(1.0 if self._live_mode else self._RATES[self._rate_idx])
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log("E_PLAYBACK_RATE", exc, warn=False)
         self._accept_live_callbacks = self._live_mode
         mp.play()
         self._sync_player_media_focus(register_on_start=True)
@@ -3856,12 +4180,12 @@ class CinemaPlayerWidget(QFrame):
             self._cancel_proxy_stream(prev_proxy_url)
         if prev_base_url and prev_base_url != prev_proxy_url:
             self._cancel_proxy_stream(prev_base_url)
-        if self._mp is not None:
+        if self._mp is not None and _qt_valid(self._mp):
             try:
                 self._mp.stop()
                 self._mp.setSource(QUrl())
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log("E_PLAYBACK_STOP", exc, warn=False)
         self._release_player_media_focus()
         self._dur_ms = 0
         self._video_res_hint = ""
@@ -3894,8 +4218,8 @@ class CinemaPlayerWidget(QFrame):
             elif not hasattr(self._mp, "playbackState") and hasattr(self._mp, "pause"):
                 if not getattr(self._mp, "paused", False):
                     self._mp.pause()
-        except Exception:
-            pass
+        except Exception as exc:
+            _diag_log("E_PLAYBACK_PAUSE", exc, warn=False)
 
     def toggle_play(self) -> None:
         if self._mp is None:
@@ -3987,10 +4311,14 @@ class CinemaPlayerWidget(QFrame):
         self._stall_since = now
         try:
             self._mp.setPosition(target)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._last_diag_code = "E_AUTO_SEEK"
+            _diag_log("E_AUTO_SEEK", exc)
+            self.status_message.emit(f"自动定位失败（E_AUTO_SEEK）：{exc}")
 
     def _jump_to_ms(self, target_ms: int) -> None:
+        if self._shut or not _qt_valid(self):
+            return
         self._cancel_auto_seek()  # the user's own seek wins over a pending resume
         self._failover_pending = False
         self._dragging = False
@@ -4004,12 +4332,18 @@ class CinemaPlayerWidget(QFrame):
         self.seek_slider.setValue(clamped)
         self.seek_slider.blockSignals(False)
         self.time_lbl.setText(f"{_fmt_ms(clamped)} / {_fmt_ms(self._dur_ms)}")
-        if self._mp is not None:
+        seek_ok = True
+        if self._mp is not None and _qt_valid(self._mp):
             try:
                 self._mp.setPosition(clamped)
-            except Exception:
-                pass
-        self.show_osd(f"跳转至 {_fmt_ms(clamped)}", duration_ms=900)
+            except Exception as exc:
+                seek_ok = False
+                self._last_diag_code = "E_PLAYBACK_SEEK"
+                _diag_log("E_PLAYBACK_SEEK", exc)
+                self.show_osd("跳转进度失败")
+                self.status_message.emit(f"跳转进度失败（E_PLAYBACK_SEEK）：{exc}")
+        if seek_ok:
+            self.show_osd(f"跳转至 {_fmt_ms(clamped)}", duration_ms=900)
         if self._is_fullscreen:
             self._reveal_fullscreen_chrome()
 
@@ -4017,10 +4351,12 @@ class CinemaPlayerWidget(QFrame):
         self._jump_to_ms(int(self.seek_slider.value()))
 
     def _on_buffer_progress(self, progress: float) -> None:
+        if self._shut or not _qt_valid(self):
+            return
         self.seek_slider.set_buffer_progress(float(progress or 0.0))
 
     def _refresh_media_info(self) -> None:
-        if self._mp is None or (self._live_mode and not self._accept_live_callbacks):
+        if self._shut or not _qt_valid(self) or self._mp is None or not _qt_valid(self._mp) or (self._live_mode and not self._accept_live_callbacks):
             return
         bits: list[str] = []
         try:
@@ -4053,8 +4389,8 @@ class CinemaPlayerWidget(QFrame):
                             self._video_bitrate_bps = br_val
                     except (TypeError, ValueError):
                         pass
-        except Exception:
-            pass
+        except Exception as exc:
+            _diag_log("E_MEDIA_METADATA", exc, warn=False)
         if self._video_res_hint:
             bits.append(self._video_res_hint)
         elif self._cur_route and self._cur_route.quality:
@@ -4120,6 +4456,8 @@ class CinemaPlayerWidget(QFrame):
         self._stage_stack.setCurrentWidget(self._error_card)
 
     def _on_pos(self, pos: int) -> None:
+        if self._shut or not _qt_valid(self):
+            return
         if self._live_mode and not self._accept_live_callbacks:
             return
         now = time.monotonic()
@@ -4187,6 +4525,8 @@ class CinemaPlayerWidget(QFrame):
             self.episode_finished.emit()
 
     def _on_dur(self, dur: int) -> None:
+        if self._shut or not _qt_valid(self):
+            return
         if self._live_mode and not self._accept_live_callbacks:
             return
         self._dur_ms = max(0, int(dur))
@@ -4215,6 +4555,8 @@ class CinemaPlayerWidget(QFrame):
             self._arm_auto_seek("intro", self._skip_intro_sec * 1000)
 
     def _on_state(self, _state) -> None:
+        if self._shut or not _qt_valid(self):
+            return
         if self._live_mode and not self._accept_live_callbacks:
             return
         self._refresh_icons()
@@ -4231,6 +4573,8 @@ class CinemaPlayerWidget(QFrame):
             self.state_badge.setText("已暂停")
 
     def _on_media_status(self, status) -> None:
+        if self._shut or not _qt_valid(self):
+            return
         from ..music_player import multimedia
 
         if self._live_mode and not self._accept_live_callbacks:
@@ -4247,8 +4591,8 @@ class CinemaPlayerWidget(QFrame):
                 if self._mp is not None and self.is_playing():
                     try:
                         self._mp.pause()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _diag_log("E_PLAYBACK_PAUSE", exc, warn=False)
                 return
             has_video = self._mp is not None and self._mp.hasVideo()
             if self._live_mode:
@@ -4290,7 +4634,7 @@ class CinemaPlayerWidget(QFrame):
 
     def _check_mid_playback_stall(self) -> None:
         """Detect dead initial live manifests (<=2s fast-fail) and silent mid-stream freezes."""
-        if self._mp is None or self._dragging or self._user_paused_or_stopped:
+        if self._shut or not _qt_valid(self) or self._mp is None or not _qt_valid(self._mp) or self._dragging or self._user_paused_or_stopped:
             return
         if self._live_mode and not self._accept_live_callbacks:
             return
@@ -4347,7 +4691,7 @@ class CinemaPlayerWidget(QFrame):
             self._on_error(None, "播中节点缓冲超时")
 
     def _on_load_timeout(self) -> None:
-        if self._mp is None or self._user_paused_or_stopped or (self._live_mode and not self._accept_live_callbacks):
+        if self._shut or not _qt_valid(self) or self._mp is None or not _qt_valid(self._mp) or self._user_paused_or_stopped or (self._live_mode and not self._accept_live_callbacks):
             return
         try:
             from ..music_player import multimedia
@@ -4357,8 +4701,8 @@ class CinemaPlayerWidget(QFrame):
                 QMediaPlayer, _ = mm
                 if self._mp.playbackState() == QMediaPlayer.PlaybackState.PausedState:
                     return
-        except Exception:
-            pass
+        except Exception as exc:
+            _diag_log("E_LOAD_TIMEOUT_CHECK", exc, warn=False)
         if self._live_mode:
             if self._playback_started:
                 return
@@ -4367,13 +4711,13 @@ class CinemaPlayerWidget(QFrame):
         try:
             if self._mp.hasVideo() and (self._dur_ms > 0 or self._mp.position() > 0):
                 return
-        except Exception:
-            pass
+        except Exception as exc:
+            _diag_log("E_LOAD_TIMEOUT_CHECK", exc, warn=False)
         self._last_valid_pos_ms = self._vod_failover_pos_ms()
         self._on_error(None, "线路缓冲超时")
 
     def _on_error(self, _err, err_str: str = "") -> None:
-        if self._user_paused_or_stopped:
+        if self._shut or not _qt_valid(self) or self._user_paused_or_stopped:
             return
         if self._live_mode and not self._accept_live_callbacks:
             return
@@ -4417,7 +4761,8 @@ class CinemaPlayerWidget(QFrame):
                     if not self._live_mode and self._host is not None and hasattr(self._host, "s"):
                         try:
                             trusted_proxy = self._host.s.proxy_for("sites") or None
-                        except Exception:
+                        except Exception as exc:
+                            _diag_log("E_PROXY_ADDR", exc, warn=False)
                             trusted_proxy = None
                     if not self._live_mode:
                         self._dur_ms = 0
@@ -4446,7 +4791,8 @@ class CinemaPlayerWidget(QFrame):
                     self.show_osd("正在切换兼容解码…", duration_ms=1800)
                     self.status_message.emit("解码失败，正在切换兼容模式…")
                     return
-                except Exception:
+                except Exception as exc:
+                    _diag_log("E_REMUX_FALLBACK", exc)
                     self._remux_retried = True
         gen = self._playback_generation
         self._load_watchdog.stop()
@@ -4458,12 +4804,12 @@ class CinemaPlayerWidget(QFrame):
             self._cur_proxy_url = ""
             if prev_proxy_url:
                 self._cancel_proxy_stream(prev_proxy_url)
-            if self._mp is not None:
+            if self._mp is not None and _qt_valid(self._mp):
                 try:
                     self._mp.stop()
                     self._mp.setSource(QUrl())
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _diag_log("E_LIVE_STOP", exc, warn=False)
         else:
             self._failover_pending = True
             self._last_valid_pos_ms = saved_pos
@@ -4501,15 +4847,23 @@ class CinemaPlayerWidget(QFrame):
         self._apply_current_rate()
 
     def _apply_current_rate(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
         rate = self._RATES[self._rate_idx]
         self.rate_btn.setText(f"{rate:g}x")
-        if self._mp is not None and hasattr(self._mp, "setPlaybackRate"):
+        rate_ok = True
+        if self._mp is not None and _qt_valid(self._mp) and hasattr(self._mp, "setPlaybackRate"):
             try:
                 self._mp.setPlaybackRate(rate)
-            except Exception:
-                pass
+            except Exception as exc:
+                rate_ok = False
+                self._last_diag_code = "E_PLAYBACK_RATE"
+                _diag_log("E_PLAYBACK_RATE", exc)
+                self.show_osd("切换倍速失败")
+                self.status_message.emit(f"切换倍速失败（E_PLAYBACK_RATE）：{exc}")
         self._emit_prefs()
-        self.show_osd(f"倍速：{rate:g}x")
+        if rate_ok:
+            self.show_osd(f"倍速：{rate:g}x")
 
     def _step_volume(self, delta: int) -> None:
         nxt = max(0, min(100, self.vol_slider.value() + int(delta)))
@@ -4518,31 +4872,31 @@ class CinemaPlayerWidget(QFrame):
             self.mute_btn.blockSignals(True)
             self.mute_btn.setChecked(False)
             self.mute_btn.blockSignals(False)
-            if self._audio_out is not None:
+            if self._audio_out is not None and _qt_valid(self._audio_out):
                 try:
                     self._audio_out.setMuted(False)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _diag_log("E_AUDIO_OUT", exc, warn=False)
             self._refresh_icons()
             self._emit_prefs()
         self.show_osd(f"音量 {nxt}%")
 
     def _on_mute_toggled(self, muted: bool) -> None:
         self._refresh_icons()
-        if self._audio_out is not None:
+        if self._audio_out is not None and _qt_valid(self._audio_out):
             try:
                 self._audio_out.setMuted(bool(muted))
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log("E_AUDIO_OUT", exc, warn=False)
         self._emit_prefs()
         self.show_osd("已静音" if muted else f"音量 {self.vol_slider.value()}%")
 
     def _on_volume_changed(self, val: int) -> None:
-        if self._audio_out is not None:
+        if self._audio_out is not None and _qt_valid(self._audio_out):
             try:
                 self._audio_out.setVolume(max(0.0, min(1.0, val / 100.0)))
-            except Exception:
-                pass
+            except Exception as exc:
+                _diag_log("E_AUDIO_OUT", exc, warn=False)
         self._vol_save_timer.start()
 
     def _on_ad_filter_toggled(self, checked: bool) -> None:
@@ -4617,42 +4971,110 @@ class CinemaPlayerWidget(QFrame):
         except Exception as exc:
             self.status_message.emit(f"启动外部播放器失败：{exc}")
 
+    def _disconnect_media_player_signals(self) -> None:
+        mp = self._mp
+        if mp is None or not _qt_valid(mp):
+            return
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for sig_name, slot in (
+                ("positionChanged", self._on_pos),
+                ("durationChanged", self._on_dur),
+                ("playbackStateChanged", self._on_state),
+                ("mediaStatusChanged", self._on_media_status),
+                ("errorOccurred", self._on_error),
+                ("bufferProgressChanged", self._on_buffer_progress),
+                ("metaDataChanged", self._refresh_media_info),
+            ):
+                sig = getattr(mp, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(slot)
+                    except (RuntimeError, TypeError):
+                        pass
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.shutdown()
+        super().closeEvent(event)
+
     def shutdown(self) -> None:
+        if self._shutdown_done:
+            return
         self._shut = True
-        self._hide_scrub_bubble()
+        self._shutdown_done = True
+        if _qt_valid(self):
+            self._hide_scrub_bubble()
         self._cleanup_dlna_workers()
         self._dlna_device = None
-        try:
-            self._dlna_banner.hide()
-        except RuntimeError:
-            pass
+        if hasattr(self, "_dlna_banner") and _qt_valid(self._dlna_banner):
+            try:
+                self._dlna_banner.hide()
+            except RuntimeError:
+                pass
+        self._disconnect_media_player_signals()
         if not self._tools_shut:
             self._tools_shut = True
-            for tool in (self._sleep_timer, self._ab_loop, self._bookmarks, self._frame_transform):
+            for obj, sig_name, slot in (
+                (self._bookmarks, "changed", self._on_bookmarks_changed),
+                (self._bookmarks, "io_error", self._on_bookmarks_io_error),
+                (self._frame_transform, "transform_changed", self._on_frame_transform_changed),
+            ):
+                if _qt_valid(obj):
+                    sig = getattr(obj, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect(slot)
+                        except (RuntimeError, TypeError):
+                            pass
+            for tool in (self._sleep_timer, self._ab_loop, self._bookmarks, self._frame_stepper, self._frame_transform):
                 try:
                     tool.shutdown()
                 except RuntimeError:
                     pass
         if getattr(self, "_theme_bound", False):
             self._theme_bound = False
-            try:
-                studio_theme.theme_changed.disconnect(self._refresh_icons)
-            except (RuntimeError, TypeError):
-                pass
-        try:
-            self._vol_save_timer.stop()
-            self._osd._hide_timer.stop()
-        except RuntimeError:
-            pass
+            unbind = getattr(self, "_unbind_theme", None)
+            if callable(unbind):
+                unbind()
+            else:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    try:
+                        studio_theme.theme_changed.disconnect(self._refresh_icons)
+                    except (RuntimeError, TypeError):
+                        pass
+        for timer in (
+            self._record_timer,
+            self._vol_save_timer,
+            self._save_timer,
+            self._load_watchdog,
+            self._stall_timer,
+            self._fs_hide_timer,
+            self._boost_hold_timer,
+            getattr(self, "_next_countdown_timer", None),
+        ):
+            if _qt_valid(timer):
+                try:
+                    timer.stop()
+                except RuntimeError:
+                    pass
+        for overlay in (getattr(self, "_osd", None), getattr(self, "_subtitle_overlay", None)):
+            if _qt_valid(overlay):
+                try:
+                    overlay.shutdown()
+                except RuntimeError:
+                    pass
         with self._prewarm_lock:
             self._prewarmed_pool.clear()
             self._prewarm_inflight.clear()
             self._prewarmed_next = ("", "")
-        self.stop_playback()
-        if self._audio_out is not None:
+        if _qt_valid(self):
+            self.stop_playback()
+        if self._audio_out is not None and _qt_valid(self._audio_out):
             from ..audio_routing import unfollow_default_audio_output
 
             unfollow_default_audio_output(self._audio_out)
         self._release_player_media_focus()
         self._cancel_proxy_stream()
-        self._proxy.stop()
+        if self._proxy is not None:
+            self._proxy.stop()
