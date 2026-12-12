@@ -23,6 +23,7 @@ from .task_results import ResultOwnerRef
 from .task_state import (
     AUTO_UPDATE_NOTE,
     CANCELED,
+    CLOCK_TOLERANCE,
     DONE,
     FAILED,
     GB,
@@ -47,6 +48,7 @@ from .task_state import (
     gb_text,
     no_login,
     parse_rate_limit_wait,
+    redact_sensitive_text,
     size_text,
 )
 
@@ -209,6 +211,12 @@ def _sched_mod():
 class _SchedulerRunnerMixin:
     """Worker execution lifecycle, outcome resolution, throttling & platform auto-update mixin."""
 
+    def _monotonic(self) -> float:
+        fn = getattr(self, "monotonic_clock", None)
+        if callable(fn):
+            return float(fn())
+        return float(_sched_mod().time.monotonic())
+
     def _log(self, st: TaskState, level: str, msg: str) -> None:
         st.logs.append((_sched_mod().time.strftime("%H:%M:%S"), level, _diagnostic_message(st.spec, msg)))
         if len(st.logs) > 3000:
@@ -228,13 +236,14 @@ class _SchedulerRunnerMixin:
             total = 0
         if total > 0:
             st._file_totals[name] = total
-        now = _sched_mod().time.monotonic()
+        now = self._monotonic()
         st.last_bytes_at = now
         st._hist.append((now, st.bytes_done))
-        while len(st._hist) > 2 and now - st._hist[0][0] > SPEED_WINDOW:
+        while len(st._hist) > 2 and now - st._hist[0][0] > SPEED_WINDOW + CLOCK_TOLERANCE:
             st._hist.pop(0)
         t0, b0 = st._hist[0]
-        st.speed = (st.bytes_done - b0) / (now - t0) if now - t0 > 0.2 else st.speed
+        dt = now - t0
+        st.speed = (st.bytes_done - b0) / dt if dt > 0.0 and dt + CLOCK_TOLERANCE >= 0.2 else st.speed
 
     def _track_transfer(self, st: TaskState, ev: dict) -> None:
         """v0.14 (contract C2): a ``transfer`` event: the ``xfer_*`` fields (never the message), the torrent's folder as
@@ -258,7 +267,7 @@ class _SchedulerRunnerMixin:
         if got > st.xfer_got:
             st.bytes_done += got - st.xfer_got
             st.xfer_got = got
-        st.xfer_at = _sched_mod().time.monotonic()
+        st.xfer_at = self._monotonic()
         folder = str(ev.get("folder") or "")
         if folder:
             st.folder = folder
@@ -290,7 +299,7 @@ class _SchedulerRunnerMixin:
                     run["finished"] = True
                     self._release_control_process_locked(run)
             if current and not finished:
-                self._finish_guard(st, [f"内部启动错误：{error}"], False, kind=ErrorKind.TRANSIENT)
+                self._finish_guard(st, [_diagnostic_message(st.spec, f"内部启动错误：{error}")], False, kind=ErrorKind.TRANSIENT)
 
     def _stop_failed_run(self, run: dict) -> None:
         """An event reader that failed cannot leave its original media process unowned."""
@@ -581,9 +590,9 @@ class _SchedulerRunnerMixin:
                         return
                 _sched_mod().feed_spec(proc, spec)
             last_push = 0.0
-            st.last_event_at = _sched_mod().time.monotonic()
+            st.last_event_at = self._monotonic()
             for ev in _sched_mod().iter_events(proc):
-                st.last_event_at = _sched_mod().time.monotonic()      # any output, even a blank line, keeps the watchdog away
+                st.last_event_at = self._monotonic()      # any output, even a blank line, keeps the watchdog away
                 t = ev.get("t")
                 dirty = True
                 if t == "bandwidth_wait":
@@ -603,11 +612,12 @@ class _SchedulerRunnerMixin:
                     if not msg.strip():
                         continue
                     lvl = ev.get("level", "info")
-                    self._log(st, lvl, msg)
+                    safe_msg = _diagnostic_message(st.spec, msg)
+                    self._log(st, lvl, safe_msg)
                     if lvl == "error":
-                        last_err_log = msg.splitlines()[-1][:300]
+                        last_err_log = safe_msg.splitlines()[-1][:300]
                     if lvl in ("info", "warn") and not st.stopping:     # (v0.14: a stopping task keeps its note)
-                        st.message = msg.splitlines()[0][:200]
+                        st.message = safe_msg.splitlines()[0][:200]
                     wait = parse_rate_limit_wait(msg, platform=st.spec.platform) if lvl in ("info", "warn") else None
                     if wait is not None:          # gallery-dl waits out a 429 inside the worker (soak F7)
                         self._rate_limit_wait(st, wait)
@@ -673,7 +683,7 @@ class _SchedulerRunnerMixin:
                 elif t == "bytes":
                     st.cur_name, st.cur_done, st.cur_total = ev.get("name", ""), ev.get("done", 0), ev.get("total")
                     self._track_bytes(st, ev)
-                    dirty = _sched_mod().time.monotonic() - last_push > 0.3
+                    dirty = self._monotonic() - last_push + CLOCK_TOLERANCE >= 0.3
                 elif t == "transfer":
                     self._track_transfer(st, ev)        # v0.14 (C2): at most about once a second
                     if long and not attempt_dry_run and ev.get("folder"):
@@ -712,7 +722,7 @@ class _SchedulerRunnerMixin:
                             soft = str(ev.get("section") or "") or "主页"
                             soft_n = self._soft_block(st, soft)
                 if dirty:
-                    last_push = _sched_mod().time.monotonic()
+                    last_push = self._monotonic()
                     self.on_change(st)
             rc = proc.wait()
             with self._lock:
@@ -729,7 +739,7 @@ class _SchedulerRunnerMixin:
                     control_run["proc"] = orphan
                     st.proc = orphan
             self._stop_failed_run(control_run)
-            errors.append(f"无法启动下载进程: {e}")
+            errors.append(_diagnostic_message(st.spec, f"无法启动下载进程: {e}"))
             kind = ErrorKind.TRANSIENT
             self._log(st, "error", errors[-1])
         if need_verify and kind != ErrorKind.NEED_LOGIN:
@@ -841,7 +851,7 @@ class _SchedulerRunnerMixin:
                 _log.warning("%s 限流：任务 %s 的列表被截断，平台冷却至 %s", self._rate_label(p), st.id, clock)
             return
         run = getattr(st, "_control_run_record", None) or {}
-        if ((platform == "sites" or self._download_policy.yield_long_waits) and wait >= 300
+        if ((platform == "sites" or self._download_policy.yield_long_waits) and wait + CLOCK_TOLERANCE >= 300
                 and not run.get("protected_wait_error")
                 and st.proc is not None and not (st.canceled or st.pausing or st.stopping or self._stop)):
             with self._lock:
@@ -894,9 +904,8 @@ class _SchedulerRunnerMixin:
         block cut ('' = none; ``_run`` cooled the platform down already), ``soft_n`` = how many in a row; ``lost``
         for every task, ``exit_code`` = its worker's, ``begun`` = clock() when the attempt began.  ``error_reason`` is
         set here (after ``_requeue`` on a retry), the rest of an Instagram listing (pacing) starts after the lock."""
-        if getattr(st.spec.options, "media", None):
-            errors = [_diagnostic_message(st.spec, error) for error in errors]
-            last_err_log = _diagnostic_message(st.spec, last_err_log)
+        errors = [_diagnostic_message(st.spec, error) for error in errors]
+        last_err_log = _diagnostic_message(st.spec, last_err_log)
         long = st.spec.platform in LONG_PLATFORMS
         if no_login(st.spec.platform):
             need_login = False
@@ -1283,9 +1292,13 @@ class _SchedulerRunnerMixin:
             elif self._platform_failure(st, err):
                 return
 
-        _sched_mod()._write_log(st)
+        try:
+            _sched_mod()._write_log(st)
+        except OSError as exc:
+            _log.warning("写入任务 %s 日志失败（已忽略）：%s", st.id, redact_sensitive_text(str(exc)))
         _log.log(logging.INFO if st.status in (DONE, CANCELED) else logging.WARNING, "任务 %s %s：%s（%s）",
-                 st.id, STATUS_LABELS.get(st.status, st.status), st.message[:200], _platform_label(st.spec.platform))
+                 st.id, STATUS_LABELS.get(st.status, st.status),
+                 _diagnostic_message(st.spec, st.message)[:200], _platform_label(st.spec.platform))
         self.on_change(st)
         self._wake.set()
 
@@ -1329,8 +1342,9 @@ class _SchedulerRunnerMixin:
         """v0.12: announce this machine's problem ``what`` (disk / root / net) once (``_announce``): ``on_local``,
         outside the lock and exception-safe; ``new`` False: the problem told already says ``text`` now
         (``on_local_text``, ``_tell_disk``)."""
+        safe_text = _diagnostic_message(st.spec, text) if st is not None else redact_sensitive_text(text)
         _log.warning("本机问题（%s）%s%s：%s", LOCAL_LABELS.get(what, what),
-                     f"，任务 {st.id}" if st is not None else "", "" if new else "（通知改为）", (text or "")[:200])
+                     f"，任务 {st.id}" if st is not None else "", "" if new else "（通知改为）", (safe_text or "")[:200])
         try:
             (self.on_local if new else self.on_local_text)(what, text)
         except Exception:  # noqa: BLE001 - a hook must never break the scheduler
@@ -1352,7 +1366,7 @@ class _SchedulerRunnerMixin:
                 self._log(st, "error", PLATFORM_FAIL_NOTE)
                 notify = self._may_notify(p, now)
             else:
-                hist = [h for h in self._failures.get(p, []) if now - h[0] <= _sched_mod().FAILURE_WINDOW]
+                hist = [h for h in self._failures.get(p, []) if now - h[0] <= _sched_mod().FAILURE_WINDOW + CLOCK_TOLERANCE]
                 hist.append((now, cls, st.id))
                 self._failures[p] = hist[-100:]
                 same_ids = {tid for _, c, tid in hist if c == cls}
@@ -1386,7 +1400,7 @@ class _SchedulerRunnerMixin:
         """v0.16: 「平台多次失败」 for ``platform`` may be said now - at most once per ``NOTICE_EVERY`` (a success in
         between no longer re-arms it at once; a clock set back does).  Records it (under the lock)."""
         last = self._notified_at.get(platform)
-        if last is not None and 0.0 <= now - last < _sched_mod().NOTICE_EVERY:
+        if last is not None and -CLOCK_TOLERANCE <= now - last < _sched_mod().NOTICE_EVERY - CLOCK_TOLERANCE:
             return False
         self._notified_at[platform] = now
         self._notified.add(platform)
@@ -1406,9 +1420,9 @@ class _SchedulerRunnerMixin:
                 return False
             if not self.check_updates() or self._updating:
                 return False
-            if now - self._last_auto_update.get(kernel, 0.0) < _sched_mod().UPDATE_COOLDOWN:
+            if now - self._last_auto_update.get(kernel, 0.0) + CLOCK_TOLERANCE < _sched_mod().UPDATE_COOLDOWN:
                 return False
-            return now - float(self.last_update_time() or 0.0) >= _sched_mod().UPDATE_COOLDOWN
+            return now - float(self.last_update_time() or 0.0) + CLOCK_TOLERANCE >= _sched_mod().UPDATE_COOLDOWN
         except Exception:  # noqa: BLE001
             return False
 

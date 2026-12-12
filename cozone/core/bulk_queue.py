@@ -112,6 +112,7 @@ SITES_IMPORT = True
 # bulk_queue_sources\<batch id>.json, one per batch (sources_manifest): the batch row's own fields
 SOURCES_MANIFEST_KEYS = ("v", "name", "kind", "source_path", "size", "mtime_ns", "encoding", "template", "created")
 SOURCES_MANIFEST_VERSION = 1
+CLOCK_TOLERANCE = 1e-6          # tolerance (seconds) for Windows 15.625ms timer granularity & float drift
 _log = logging.getLogger("cozone.bulk_queue")
 
 
@@ -182,13 +183,17 @@ class _Halted(Exception):
 class BulkQueue:
     """A persistent queue; pass an explicit database path in tests and benchmarks."""
 
-    def __init__(self, db_path: str | Path | None = None):
+    def __init__(self, db_path: str | Path | None = None, *,
+                 clock: Callable[[], float] | None = None,
+                 monotonic_clock: Callable[[], float] | None = None):
         if db_path is None:
             from .settings import app_dir
             db_path = app_dir() / "bulk_queue.sqlite3"
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.sources_dir = self.path.parent / (self.path.stem + "_sources")
+        self._clock = clock
+        self._monotonic_clock = monotonic_clock
         self._v016_all: dict | None = None      # schema_v016() once every part exists (parts never go away)
         self.last_ready = 0                      # ready batches with rows, as the last claim saw them
         self._held_index = False                 # HELD_INDEX exists (it never goes away)
@@ -201,6 +206,7 @@ class BulkQueue:
         self._connection_lock = threading.Lock()
         self._connections: set = set()
         self._generation = 0
+        self._conn_epoch = 0
         self._has_sites_column = False
         self._op_stamp_ready = None
         self._recovering = False
@@ -210,6 +216,18 @@ class BulkQueue:
         except sqlite3.DatabaseError:
             if not self.recovery:
                 raise
+
+    def _now(self) -> float:
+        return float(self._clock()) if self._clock is not None else time.time()
+
+    def _monotonic(self) -> float:
+        return float(self._monotonic_clock()) if self._monotonic_clock is not None else time.monotonic()
+
+    def __enter__(self) -> "BulkQueue":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def _initialize(self) -> None:
         with self._connection() as conn:
@@ -300,11 +318,16 @@ class BulkQueue:
     def _kept(self, tls):
         """The connection this thread keeps (``keep_connection``): one commit per outermost use; a database error
         that is no lock drops it (the next use opens a new one)."""
-        if getattr(tls, "generation", -1) != self._generation:
-            tls.conn, tls.generation = None, self._generation
+        if (getattr(tls, "generation", -1) != self._generation
+                or getattr(tls, "conn_epoch", -1) != self._conn_epoch):
+            tls.conn = None
+            tls.generation = self._generation
+            tls.conn_epoch = self._conn_epoch
         conn = getattr(tls, "conn", None)
         if conn is None:
             conn = tls.conn = self._open()
+            tls.generation = self._generation
+            tls.conn_epoch = self._conn_epoch
         if getattr(tls, "depth", 0):
             yield conn                            # (inside another use on this thread: that one commits)
             return
@@ -327,15 +350,13 @@ class BulkQueue:
             tls.depth = 0
 
     def _drop_kept(self, tls) -> None:
-        conn = getattr(tls, "conn", None)
-        tls.conn = None
-        if conn is not None:
-            with self._connection_lock:
-                self._connections.discard(conn)
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+        with self._db_lock:
+            conn = getattr(tls, "conn", None)
+            tls.conn = None
+            if conn is not None:
+                with self._connection_lock:
+                    self._connections.discard(conn)
+                self._close_sqlite_connection(conn, checkpoint=False)
 
     def keep_connection(self) -> None:
         """v0.17: the calling thread (the dispatcher's) keeps one connection for all its work until
@@ -347,16 +368,91 @@ class BulkQueue:
         self._tls.keep = False
         self._drop_kept(self._tls)
 
-    def close(self) -> None:
-        """Close the bulk manager's reader and the calling thread's kept connection (both open again when used)."""
-        with self._read_lock:
-            conn, self._read_conn = self._read_conn, None
-        if conn is not None:
+    @staticmethod
+    def _exec_finalize(conn: sqlite3.Connection, sql: str) -> None:
+        cur = conn.execute(sql)
+        try:
+            cur.fetchall()
+        finally:
+            cur.close()
+
+    @classmethod
+    def _close_sqlite_connection(cls, conn: sqlite3.Connection, *, checkpoint: bool = False) -> None:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:
+            pass
+        if checkpoint:
             try:
-                conn.close()
+                cls._exec_finalize(conn, "PRAGMA busy_timeout=0")
             except sqlite3.Error:
                 pass
-        self.drop_connection()
+            try:
+                cls._exec_finalize(conn, "PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+        try:
+            cls._exec_finalize(conn, "PRAGMA mmap_size=0")
+        except sqlite3.Error:
+            pass
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+    def _best_effort_wal_truncate_on_disk(self) -> None:
+        wal_path = Path(f"{self.path}-wal")
+        try:
+            if not self.path.is_file() or not wal_path.is_file():
+                return
+        except OSError:
+            return
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(self.path), timeout=0.0, check_same_thread=False)
+            self._close_sqlite_connection(conn, checkpoint=True)
+            conn = None
+        except (sqlite3.Error, OSError):
+            if conn is not None:
+                self._close_sqlite_connection(conn, checkpoint=False)
+
+    def close(self) -> None:
+        """Idempotently run best-effort non-blocking WAL truncation and close all tracked SQLite connections."""
+        with self._db_lock, self._read_lock:
+            self._conn_epoch += 1
+            read_conn, self._read_conn = self._read_conn, None
+            self._tls.keep = False
+            tls_conn = getattr(self._tls, "conn", None)
+            self._tls.conn = None
+            self._tls.depth = 0
+            with self._connection_lock:
+                connections = list(self._connections)
+                self._connections.clear()
+                if read_conn is not None and read_conn not in connections:
+                    connections.append(read_conn)
+                if tls_conn is not None and tls_conn not in connections:
+                    connections.append(tls_conn)
+
+            rw_conns: list[sqlite3.Connection] = []
+            ro_conns: list[sqlite3.Connection] = []
+            for conn in connections:
+                if conn is read_conn:
+                    ro_conns.append(conn)
+                else:
+                    rw_conns.append(conn)
+
+            # Close read-only handles and secondary RW handles first so the final RW handle can
+            # deterministically truncate WAL and release -wal/-shm locks on Windows.
+            for conn in ro_conns:
+                self._close_sqlite_connection(conn, checkpoint=False)
+            checkpoint_conn = rw_conns.pop() if rw_conns else None
+            for conn in rw_conns:
+                self._close_sqlite_connection(conn, checkpoint=False)
+            if checkpoint_conn is not None:
+                self._close_sqlite_connection(checkpoint_conn, checkpoint=True)
+            else:
+                self._best_effort_wal_truncate_on_disk()
 
     @staticmethod
     def is_damage(exc) -> bool:
@@ -387,15 +483,14 @@ class BulkQueue:
             moved = []
             try:
                 if self._read_conn is not None:
-                    self._read_conn.close()
+                    with self._connection_lock:
+                        self._connections.discard(self._read_conn)
+                    self._close_sqlite_connection(self._read_conn, checkpoint=False)
                     self._read_conn = None
                 with self._connection_lock:
                     connections, self._connections = self._connections, set()
                 for conn in connections:
-                    try:
-                        conn.close()
-                    except sqlite3.Error:
-                        pass
+                    self._close_sqlite_connection(conn, checkpoint=False)
                 target = self.path.with_name(self.path.stem + ".damaged-" + time.strftime("%Y%m%d-%H%M%S")
                                              + "-" + uuid.uuid4().hex[:6] + ".db")
                 assert target.parent.resolve() == self.path.parent.resolve()
@@ -410,6 +505,7 @@ class BulkQueue:
                         os.rename(new, old)
                     raise
                 self._generation += 1
+                self._conn_epoch += 1
                 self._tls.conn, self._tls.depth = None, 0
                 self._v016_all, self._v017_all = None, False
                 self._has_sites_column = False
@@ -434,7 +530,7 @@ class BulkQueue:
         result["counts"] = {s: result[s] for s in ITEM_STATUSES}
         result["counts"]["leased"] = result["claimed"]  # older dialog terminology
         if result.get("hold") == "startup" and "hold_at" in result and \
-                float(result.get("updated_at") or 0) > float(result.get("hold_at") or 0):
+                float(result.get("updated_at") or 0) > float(result.get("hold_at") or 0) + CLOCK_TOLERANCE:
             result["hold"] = ""                         # (changed since by v0.15: the user's own, see _startup)
         return result
 
@@ -496,7 +592,7 @@ class BulkQueue:
         self.ensure_import_metadata()
         st = source.stat()
         batch_id = batch_id or uuid.uuid4().hex
-        now = time.time()
+        now = self._now()
         if receipt_context is not None:
             from .receipt_store import ReceiptStore
 
@@ -754,7 +850,7 @@ class BulkQueue:
             if row is None or row["status"] != "interrupted":
                 raise ValueError("只有中断的导入可以恢复")
             self._batch_change(conn, "UPDATE bulk_batches SET status='importing',error='',updated_at=? WHERE id=?",
-                         (time.time(), batch_id))
+                         (self._now(), batch_id))
         return self._import(batch_id, cancel, progress, halt)
 
     def _notify(self, batch_id: str, progress) -> dict:
@@ -855,7 +951,7 @@ class BulkQueue:
                     raise _Canceled()
                 self._batch_change(conn, "UPDATE bulk_batches SET status=?,error=?,updated_at=? WHERE id=?",
                              (("paused" if batch["template"].get("_start_paused") else "ready")
-                              if row["accepted"] else "complete", "；".join(warnings), time.time(), batch_id))
+                              if row["accepted"] else "complete", "；".join(warnings), self._now(), batch_id))
         except _Halted:
             return self.get_batch(batch_id)
         except _Canceled:
@@ -892,7 +988,7 @@ class BulkQueue:
                 undecided=undecided+?,updated_at=? WHERE id=?""",
                 (cursor, scanned, added, added, len(rows) - added + (receipt_chunk['pre_duplicates'] if receipt_chunk else 0),
                  invalid, _json(platforms), undecided,
-                 time.time(), batch_id))
+                 self._now(), batch_id))
             if receipt_chunk is not None:
                 from .receipt_store import ReceiptStore
 
@@ -965,7 +1061,7 @@ class BulkQueue:
                 return
             conn.execute("UPDATE bulk_items SET status='canceled' WHERE batch_id=? AND status='pending'", (batch_id,))
             self._batch_change(conn, """UPDATE bulk_batches SET status='failed',error=?,canceled=canceled+pending,
-                pending=0,updated_at=? WHERE id=?""", (error[:4000], time.time(), batch_id))
+                pending=0,updated_at=? WHERE id=?""", (error[:4000], self._now(), batch_id))
 
     @staticmethod
     def _item(row, templates: dict | None = None) -> BulkItem:
@@ -1012,7 +1108,7 @@ class BulkQueue:
             for row in rows:
                 conn.execute("UPDATE bulk_items SET status='claimed' WHERE id=?", (row["id"],))
                 groups[row["batch_id"]] = groups.get(row["batch_id"], 0) + 1
-            now = time.time()
+            now = self._now()
             for bid, count in groups.items():
                 self._batch_change(conn, "UPDATE bulk_batches SET pending=pending-?,claimed=claimed+?,updated_at=? "
                                    "WHERE id=?",
@@ -1197,7 +1293,7 @@ class BulkQueue:
     def pause_ready_batches(self) -> int:
         with self._connection() as conn:
             return self._batch_change(conn, "UPDATE bulk_batches SET status='paused',updated_at=? WHERE status='ready'",
-                                (time.time(),)).rowcount
+                                (self._now(),)).rowcount
 
     def save_state(self, item_id: int, snapshot: dict):
         with self._connection() as conn:
@@ -1232,7 +1328,7 @@ class BulkQueue:
                          (status, error[:4000], _snapshot(snapshot), item_id))
             self._batch_change(conn, f"UPDATE bulk_batches SET claimed=claimed-1,{status}={status}+1,updated_at=? "
                                "WHERE id=?",
-                         (time.time(), row["batch_id"]))
+                         (self._now(), row["batch_id"]))
             self._complete(conn, row["batch_id"])
             return True
 
@@ -1245,7 +1341,7 @@ class BulkQueue:
             conn.execute("BEGIN IMMEDIATE")
             self._batch_change(conn, "UPDATE bulk_batches SET status='paused',updated_at=? "
                                "WHERE id=? AND status='ready'",
-                         (time.time(), batch_id))
+                         (self._now(), batch_id))
             return [r[0] for r in conn.execute("SELECT task_id FROM bulk_items WHERE batch_id=? AND status='claimed'",
                                               (batch_id,))]
 
@@ -1256,7 +1352,7 @@ class BulkQueue:
             hold = ",hold=''" if self._v016(conn)["batches_hold"] else ""
             self._batch_change(conn, f"UPDATE bulk_batches SET status='ready'{hold},updated_at=? "
                                "WHERE id=? AND status='paused'",
-                         (time.time(), batch_id))
+                         (self._now(), batch_id))
             self._complete(conn, batch_id)
             return [r[0] for r in conn.execute("SELECT task_id FROM bulk_items WHERE batch_id=? AND status='claimed'",
                                               (batch_id,))]
@@ -1279,7 +1375,7 @@ class BulkQueue:
             self._batch_change(conn, "UPDATE bulk_batches SET status='interrupted',"
                                "error='导入被中断，可恢复',updated_at=? "
                                "WHERE status='importing'",
-                         (time.time(),))
+                         (self._now(),))
             # Only the bounded scheduler window can be claimed, never the million-row backlog.
             for row in conn.execute("SELECT i.id,i.task_id,i.batch_id,i.snapshot,b.status AS batch_status "
                                     "FROM bulk_items i JOIN bulk_batches b ON b.id=i.batch_id "
@@ -1307,7 +1403,7 @@ class BulkQueue:
                              (status, _snapshot(snapshot), error, row["id"]))
                 self._batch_change(conn, f"UPDATE bulk_batches SET claimed=claimed-1,{status}={status}+1,updated_at=? "
                                    "WHERE id=?",
-                             (time.time(), row["batch_id"]))
+                             (self._now(), row["batch_id"]))
                 self._complete(conn, row["batch_id"])
                 recovered += 1
         return recovered
@@ -1331,7 +1427,7 @@ class BulkQueue:
                 if platform != "bt" and _repair_empty_media(options, selection):
                     changed = True
             if changed:
-                now = time.time()
+                now = self._now()
                 keep = self._keep_hold(conn)
                 self._batch_change(conn, f"UPDATE bulk_batches SET template=?,updated_at=?{keep} WHERE id=?",
                              (_json(template), now, *((now,) if keep else ()), batch_id))
@@ -1384,7 +1480,7 @@ class BulkQueue:
         if op not in BULK_OPS:
             raise ValueError(f"unknown bulk operation: {op}")
         self.ensure_op_metadata()
-        now = time.time()
+        now = self._now()
         state = {"batch_id": batch_id, "op": op, "platform": platform, "cursor": 0, "done": 0, "total": 0,
                  "claimed": [], "finished": False, "source": None, "marked": False}
         with self._connection() as conn:
@@ -1462,10 +1558,12 @@ class BulkQueue:
                     path.unlink(missing_ok=True)
         return finished
 
-    def run_op(self, state: dict) -> dict:
-        """Every chunk of an operation, one after another; returns ``state``."""
-        while not self.step_op(state):
-            pass
+    def run_op(self, state: dict, *, timeout: float | None = None, rows: int | None = None) -> dict:
+        """Every chunk of an operation, one after another (or until optional monotonic ``timeout``); returns ``state``."""
+        deadline = None if timeout is None else self._monotonic() + max(0.0, float(timeout))
+        while not self.step_op(state, rows=rows):
+            if deadline is not None and self._monotonic() + CLOCK_TOLERANCE >= deadline:
+                break
         return state
 
     def begin_control_retry(self, batch_id: str, platform: str | None, generation: int,
@@ -1492,12 +1590,12 @@ class BulkQueue:
                         changed = True
                 if changed:
                     self._batch_change(conn, 'UPDATE bulk_batches SET template=?,updated_at=? WHERE id=?',
-                                       (_json(template), time.time(), batch_id))
+                                       (_json(template), self._now(), batch_id))
             clause, values = self._platform_where(platform) if platform else ('1', ())
             total = conn.execute("SELECT COUNT(*) FROM bulk_items WHERE batch_id=? AND status='failed' AND "
                                  + clause, (batch_id, *values)).fetchone()[0]
             marked = platform is None and self._v017(conn)
-            now = time.time()
+            now = self._now()
             if marked:
                 stamp = conn.execute('SELECT updated_at FROM bulk_batches WHERE id=?', (batch_id,)).fetchone()[0]
                 conn.execute("INSERT INTO bulk_ops(batch_id,op,cursor,started,batch_updated) VALUES (?,'retry',0,?,?)",
@@ -1519,7 +1617,8 @@ class BulkQueue:
             row = conn.execute('SELECT op,started,cursor,batch_updated FROM bulk_ops WHERE batch_id=?',
                                (state['batch_id'],)).fetchone()
             if (not batch or (tuple(row)[:2] if row else None) != identity
-                    or row and (row['cursor'] != state['cursor'] or row['batch_updated'] != batch[0])):
+                    or row and (row['cursor'] != state['cursor']
+                                or abs(float(row['batch_updated']) - float(batch[0])) > CLOCK_TOLERANCE)):
                 raise ControlStaleError('重试断点已变化')
             finished = self._retry_chunk(conn, working, OP_CHUNK_ROWS)
             if state['marked']:
@@ -1550,10 +1649,11 @@ class BulkQueue:
             if actual != identity:
                 return False
             if state.get('marked') and (mark is None or mark['op'] != 'retry'
-                    or mark['cursor'] != state['cursor'] or mark['batch_updated'] != batch['updated_at']):
+                    or mark['cursor'] != state['cursor']
+                    or abs(float(mark['batch_updated']) - float(batch['updated_at'])) > CLOCK_TOLERANCE):
                 return False
             self._batch_change(conn, "UPDATE bulk_batches SET status='paused',updated_at=? WHERE id=?",
-                               (time.time(), state['batch_id']))
+                               (self._now(), state['batch_id']))
             if state.get('marked'):
                 conn.execute('DELETE FROM bulk_ops WHERE batch_id=? AND op=? AND started=?',
                              (state['batch_id'], *identity))
@@ -1569,7 +1669,7 @@ class BulkQueue:
             if not row or row[0] not in ('ready', 'paused', 'complete'):
                 return None
             if paused:
-                return self._insert_platform_hold(conn, batch_id, platform, 'user')
+                return self._insert_platform_hold(conn, batch_id, platform, 'user', now=self._now())
             return conn.execute("DELETE FROM bulk_platform_holds WHERE batch_id=? AND platform=? AND reason='user'",
                                 (batch_id, platform)).rowcount
 
@@ -1591,7 +1691,7 @@ class BulkQueue:
             self._batch_change(conn, "UPDATE bulk_batches SET canceled=canceled+?,pending=MAX(0,pending-?),"
                                "updated_at=? "
                                "WHERE id=?",
-                         (n, n, time.time(), batch_id))
+                         (n, n, self._now(), batch_id))
             state["cursor"] = ids[-1]
             if state["op"] == "cancel":
                 state["done"] += n
@@ -1602,7 +1702,7 @@ class BulkQueue:
             return False
         # (as v0.16: whatever the count still says is canceled)
         self._batch_change(conn, "UPDATE bulk_batches SET canceled=canceled+pending,pending=0,updated_at=? WHERE id=?",
-                     (time.time(), batch_id))
+                     (self._now(), batch_id))
         return True
 
     def _delete_chunk(self, conn, state: dict, rows: int) -> bool:
@@ -1639,7 +1739,7 @@ class BulkQueue:
             conn.execute(f"UPDATE bulk_items SET error='{RETRY_CONFLICT}' WHERE {where} AND id<=?",
                          (*args, ids[-1]))
         if n:
-            now = time.time()
+            now = self._now()
             keep = self._keep_hold(conn)
             self._batch_change(conn, "UPDATE bulk_batches SET failed=MAX(0,failed-?),pending=pending+?,status=?,"
                          f"updated_at=?{keep} WHERE id=?",
@@ -1663,7 +1763,7 @@ class BulkQueue:
                                   "b.source_path FROM bulk_ops o JOIN bulk_batches b ON b.id=o.batch_id "
                                   "ORDER BY o.started").fetchall():
                 if (r["op"] == "retry" and r["batch_updated"] <= 0
-                        or r["batch_updated"] > 0 and abs(r["updated_at"] - r["batch_updated"]) > 0.000001
+                        or r["batch_updated"] > 0 and abs(r["updated_at"] - r["batch_updated"]) > CLOCK_TOLERANCE
                         or r["op"] in ("cancel", "delete") and r["status"] != "canceled"):
                     conn.execute("DELETE FROM bulk_ops WHERE batch_id=?", (r["batch_id"],))
                     _log.warning("批次 %s 的旧操作无法确认仍适用，不再自动继续；失败链接保留，可在批量管理重试",
@@ -1745,7 +1845,7 @@ class BulkQueue:
             if self._v017(conn):
                 conn.execute("INSERT OR REPLACE INTO bulk_told(batch_id,at) SELECT ?,? "
                              "WHERE EXISTS(SELECT 1 FROM bulk_batches WHERE id=?)",
-                             (batch_id, time.time() if at is None else float(at), batch_id))
+                             (batch_id, self._now() if at is None else float(at), batch_id))
 
     def clear_streak(self, batch_id: str | None = None, platform: str | None = None) -> None:
         """The breaker's runs end (a batch's platform lifted, a login saved): their rows go."""
@@ -1900,14 +2000,14 @@ class BulkQueue:
         batch it resumed and paused again (after a rollback) is the user's own paused batch."""
         if not self._hold_at:
             self._hold_at = "hold_at" in {r["name"] for r in conn.execute("PRAGMA table_info(bulk_batches)")}
-        return "hold='startup' AND updated_at<=hold_at" if self._hold_at else "hold='startup'"
+        return f"hold='startup' AND updated_at<=hold_at+{CLOCK_TOLERANCE}" if self._hold_at else "hold='startup'"
 
     def _keep_hold(self, conn) -> str:
         """`` ,hold_at=...`` for an UPDATE that sets ``updated_at=?`` on a batch the user did not resume (重试失败,
         the media repair): a start-up hold stays one.  Takes one more ``?`` (the same time), '' without the column."""
         if "hold_at" not in self._startup(conn):
             return ""
-        return ",hold_at=CASE WHEN hold='startup' AND updated_at<=hold_at THEN ? ELSE hold_at END"
+        return f",hold_at=CASE WHEN hold='startup' AND updated_at<=hold_at+{CLOCK_TOLERANCE} THEN ? ELSE hold_at END"
 
     def _held(self, conn) -> str:
         """`` INDEXED BY bulk_item_held`` when that partial index exists (without statistics SQLite may prefer a
@@ -1972,11 +2072,15 @@ class BulkQueue:
         cache stays warm, so counting a million rows takes about half as long as on a fresh connection."""
         if self._read_conn is None:
             conn = sqlite3.connect(str(self.path), timeout=30, check_same_thread=False)
+            with self._connection_lock:
+                self._connections.add(conn)
             try:
                 conn.execute("PRAGMA busy_timeout=30000")
                 conn.execute("PRAGMA query_only=1")
                 conn.execute("PRAGMA cache_size=-65536")
             except BaseException:
+                with self._connection_lock:
+                    self._connections.discard(conn)
                 conn.close()
                 raise
             self._read_conn = conn
@@ -1998,9 +2102,9 @@ class BulkQueue:
         return out
 
     @staticmethod
-    def _insert_platform_hold(conn, batch_id: str, platform: str, reason: str) -> int:
+    def _insert_platform_hold(conn, batch_id: str, platform: str, reason: str, *, now: float | None = None) -> int:
         """Insert in the caller's write transaction; equal/backwards clocks must not reorder reasons."""
-        since = time.time()
+        since = time.time() if now is None else float(now)
         latest = conn.execute('SELECT MAX(since) FROM bulk_platform_holds WHERE batch_id=? AND platform=?',
                               (batch_id, platform)).fetchone()[0]
         if latest is not None and since <= latest:
@@ -2019,7 +2123,7 @@ class BulkQueue:
             conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT 1 FROM bulk_batches WHERE id=?", (batch_id,)).fetchone() is None:
                 return 0
-            self._insert_platform_hold(conn, batch_id, str(platform), reason)
+            self._insert_platform_hold(conn, batch_id, str(platform), reason, now=self._now())
             if str(platform).startswith(sites.RATE_KEY_PREFIX) and self._site_column(conn):
                 return conn.execute("SELECT COUNT(*) FROM bulk_items WHERE batch_id=? AND platform='sites' AND site=? "
                                     "AND status IN ('pending','claimed')",
@@ -2108,7 +2212,7 @@ class BulkQueue:
                     conn.execute("UPDATE bulk_items SET hold=? WHERE id=?", (hold, item_id))
                 self._batch_change(conn, f"UPDATE bulk_batches SET claimed=claimed-1,{status}={status}+1,updated_at=? "
                                    "WHERE id=?",
-                             (time.time(), row["batch_id"]))
+                             (self._now(), row["batch_id"]))
                 touched.add(row["batch_id"])
                 back += status == "pending"
             for batch_id in touched:
@@ -2141,7 +2245,7 @@ class BulkQueue:
                                                       "ORDER BY created_at,id")]
             if held:
                 column = self._v016(conn)["batches_hold"]
-                now = time.time()
+                now = self._now()
                 if column and "hold_at" in self._startup(conn):
                     self._batch_change(conn, "UPDATE bulk_batches SET status='paused',hold='startup',"
                                        "hold_at=?,updated_at=? "
@@ -2200,7 +2304,7 @@ class BulkQueue:
             cond = "status='paused' AND (" + " OR ".join(where) + ")"
             found = conn.execute(f"SELECT id,pending FROM bulk_batches WHERE {cond}", args).fetchall()
             self._batch_change(conn, "UPDATE bulk_batches SET status='ready'" + (",hold=''" if column else "") +
-                         f",updated_at=? WHERE {cond}", (time.time(), *args))
+                         f",updated_at=? WHERE {cond}", (self._now(), *args))
             for bid, _pending in found:
                 self._complete(conn, bid)
             return sum(int(p) for _bid, p in found)
