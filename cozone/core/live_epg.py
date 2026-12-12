@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -16,8 +17,11 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+import zlib
 
 from . import live_catalog
+
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_EPG_TTL_SEC = 6 * 3600  # 6 hours (>=6h requirement)
 MAX_EPG_COMPRESSED_BYTES = 16 * 1024 * 1024
@@ -112,7 +116,70 @@ EPG_FALLBACK_MIRRORS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-_XMLTV_TS_RE = re.compile(r"^\s*(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?(?:\s*([+-])(\d{2})(\d{2}))?")
+_XMLTV_TS_RE = re.compile(
+    r"^\s*(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?"
+    r"(?:\s*(?:(Z|UTC|GMT)|([+-])(\d{2}):?(\d{2})))?",
+    re.IGNORECASE,
+)
+_XML_CTRL_BYTES_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_XML_CTRL_STR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_XML_CTRL_CHARREF_BYTES_RE = re.compile(
+    rb"&#(?:0*(?:[0-8]|1[12]|1[4-9]|2\d|3[01]|127)|[xX]0*(?:[0-8bBcCeEfF]|1[0-9a-fA-F]|7[fF]));"
+)
+_XML_FORBIDDEN_DECL_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_URL_REDACT_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_SECRET_REDACT_RE = re.compile(
+    r"(?i)\b(cookie|authorization|token|password|账号|密码)\s*[:=]\s*\S+"
+)
+_GZIP_IN_CHUNK = 16384
+
+
+class EpgDecompressionError(ValueError):
+    """Raised when an EPG gzip payload is corrupt, truncated, or exceeds byte limits."""
+
+
+class EpgSecurityError(ValueError):
+    """Raised when an EPG XML payload contains forbidden DTD or XXE declarations."""
+
+
+class EpgParseError(ValueError):
+    """Raised when an EPG XML payload is truncated or malformed under strict parsing."""
+
+
+def _sanitize_diag_error(err: BaseException | str) -> str:
+    text = " ".join(str(err or "").split())
+    text = _URL_REDACT_RE.sub("[链接已省略]", text)
+    text = _SECRET_REDACT_RE.sub(r"\1=[已省略]", text)
+    return text[:240]
+
+
+def _sanitize_xml_text(text: str | None, max_len: int) -> str:
+    if not text:
+        return ""
+    cleaned = _XML_CTRL_STR_RE.sub("", str(text))
+    return " ".join(cleaned.split())[:max_len]
+
+
+def sanitize_xml_control_chars(data: bytes) -> bytes:
+    """Strip XML 1.0 illegal control bytes and numeric char references while preserving UTF-8."""
+    if not data:
+        return b""
+    raw = data
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            decoded = raw.decode("utf-16")
+            decoded = re.sub(r'encoding\s*=\s*["\']utf-16[^"\']*["\']', 'encoding="UTF-8"', decoded, count=1, flags=re.IGNORECASE)
+            raw = decoded.encode("utf-8")
+        except UnicodeError:
+            pass
+    cleaned = _XML_CTRL_BYTES_RE.sub(b"", raw)
+    cleaned = _XML_CTRL_CHARREF_BYTES_RE.sub(b"", cleaned)
+    return cleaned
+
+
+def _reject_unsafe_xml_declarations(xml_bytes: bytes) -> None:
+    if _XML_FORBIDDEN_DECL_RE.search(xml_bytes):
+        raise EpgSecurityError("EPG XML rejected: DTD/ENTITY declarations are forbidden")
 _SUFFIX_NOISE_RE = re.compile(
     r"(?:\s*(?:\(\s*(?:\d{3,4}[pi]|f?hd|sd|uhd|4k|english|french|spanish|chinese|cantonese|mandarin)\s*\)"
     r"|\[\s*[^\]]+\s*\]|线路\s*\d+|备用\s*\d*|\d{3,4}[pPiI]|4[kK]|F?HD|UHD|SD))+\s*$",
@@ -435,7 +502,7 @@ def normalize_epg_name(name: str) -> str:
 
 
 def parse_xmltv_timestamp(value: str) -> float | None:
-    """Parse XMLTV timestamp 'YYYYMMDDHHMMSS [+|-HHMM]' into UTC epoch seconds."""
+    """Parse XMLTV timestamp 'YYYYMMDDHHMMSS [+|-HH[:]MM|Z]' into UTC epoch seconds."""
     if not value:
         return None
     m = _XMLTV_TS_RE.match(str(value))
@@ -448,14 +515,20 @@ def parse_xmltv_timestamp(value: str) -> float | None:
         hour = int(m.group(4))
         minute = int(m.group(5))
         second = int(m.group(6) or 0)
-        if m.group(7) and m.group(8) and m.group(9):
-            sign = 1 if m.group(7) == "+" else -1
-            tz = timezone(timedelta(hours=sign * int(m.group(8)), minutes=sign * int(m.group(9))))
+        if m.group(7):
+            tz = timezone.utc
+        elif m.group(8) and m.group(9) and m.group(10):
+            sign = 1 if m.group(8) == "+" else -1
+            off_h = int(m.group(9))
+            off_m = int(m.group(10))
+            if off_h > 23 or off_m > 59:
+                return None
+            tz = timezone(timedelta(hours=sign * off_h, minutes=sign * off_m))
         else:
             tz = timezone.utc
-        # Handle 24:00:00 edge notation cleanly
-        if hour == 24 and minute == 0 and second == 0:
-            dt = datetime(year, month, day, 0, 0, 0, tzinfo=tz) + timedelta(days=1)
+        # Handle 24:00..29:59 late-night broadcast clock notation cleanly
+        if 24 <= hour <= 29 and 0 <= minute <= 59 and 0 <= second <= 59:
+            dt = datetime(year, month, day, hour - 24, minute, second, tzinfo=tz) + timedelta(days=1)
         else:
             dt = datetime(year, month, day, hour, minute, second, tzinfo=tz)
         return dt.timestamp()
@@ -566,18 +639,110 @@ def epg_urls_for_region(key: str, primary_url: str = "") -> tuple[str, ...]:
     return tuple(ordered)
 
 
-def _gunzip_bounded(raw: bytes, max_bytes: int = MAX_EPG_XML_BYTES) -> bytes:
+@dataclass(frozen=True)
+class EpgFeedStatus:
+    feed_key: str
+    state: str
+    channel_count: int = 0
+    program_count: int = 0
+    attempted_urls: tuple[str, ...] = ()
+    succeeded_url: str = ""
+    error: str = ""
+    updated_at: float = 0.0
+    cache_preserved: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "feed_key": self.feed_key,
+            "state": self.state,
+            "channel_count": self.channel_count,
+            "program_count": self.program_count,
+            "attempted_urls": list(self.attempted_urls),
+            "succeeded_url": self.succeeded_url,
+            "error": self.error,
+            "updated_at": self.updated_at,
+            "cache_preserved": self.cache_preserved,
+        }
+
+
+@dataclass(frozen=True)
+class EpgRefreshReport:
+    state: str = "idle"
+    updated_at: float = 0.0
+    feeds: dict[str, EpgFeedStatus] = field(default_factory=dict)
+    total_channels: int = 0
+    total_programs: int = 0
+    cache_saved: bool = False
+    cache_preserved: bool = False
+    last_error: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "state": self.state,
+            "updated_at": self.updated_at,
+            "feeds": {k: v.to_dict() for k, v in self.feeds.items()},
+            "total_channels": self.total_channels,
+            "total_programs": self.total_programs,
+            "cache_saved": self.cache_saved,
+            "cache_preserved": self.cache_preserved,
+            "last_error": self.last_error,
+        }
+
+
+def _gunzip_bounded(raw: bytes, max_bytes: int | None = None) -> bytes:
+    """Stream-decompress plain or .xml.gz bytes with a strict output byte ceiling."""
+    limit = MAX_EPG_XML_BYTES if max_bytes is None else max(1, int(max_bytes))
     if not raw:
         return b""
     if raw[:2] != b"\x1f\x8b":
-        return raw[:max_bytes]
+        if len(raw) > limit:
+            raise EpgDecompressionError(f"EPG XML payload exceeded {limit} byte limit")
+        return raw
+
     buf = bytearray()
-    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
-        while len(buf) < max_bytes:
-            chunk = gz.read(min(131072, max_bytes - len(buf)))
-            if not chunk:
-                break
-            buf.extend(chunk)
+    view = memoryview(raw)
+    pos = 0
+    total_len = len(raw)
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        while pos < total_len:
+            chunk = bytes(view[pos : pos + _GZIP_IN_CHUNK])
+            pos += len(chunk)
+            pending = chunk
+            while pending:
+                remaining = limit - len(buf)
+                out = decomp.decompress(pending, remaining + 1)
+                if out:
+                    buf.extend(out)
+                if len(buf) > limit:
+                    raise EpgDecompressionError(
+                        f"EPG gzip decompression exceeded {limit} byte limit"
+                    )
+                if decomp.eof:
+                    tail = decomp.unused_data
+                    if tail.startswith(b"\x1f\x8b"):
+                        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        pending = tail
+                    elif not tail and pos < total_len and bytes(view[pos : pos + 2]) == b"\x1f\x8b":
+                        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        pending = b""
+                    else:
+                        pending = b""
+                        pos = total_len
+                else:
+                    pending = decomp.unconsumed_tail
+        remaining = limit - len(buf)
+        tail_out = decomp.flush(remaining + 1)
+        if tail_out:
+            buf.extend(tail_out)
+        if len(buf) > limit:
+            raise EpgDecompressionError(f"EPG gzip decompression exceeded {limit} byte limit")
+        if not decomp.eof:
+            raise EpgDecompressionError("EPG gzip stream is truncated or incomplete")
+    except EpgDecompressionError:
+        raise
+    except (zlib.error, EOFError, OSError) as exc:
+        raise EpgDecompressionError(f"EPG gzip decompression failed: {exc}") from exc
     return bytes(buf)
 
 
@@ -587,15 +752,21 @@ def parse_xmltv_bytes(
     now_ts: float | None = None,
     window_past_sec: float = 14400.0,
     window_future_sec: float = 108000.0,
+    max_xml_bytes: int | None = None,
+    strict: bool = False,
 ) -> tuple[dict[str, dict], dict[str, list[EpgProgram]]]:
     """Stream-parse XMLTV (plain or .gz) into (channels_meta, programmes_by_id).
 
-    Handles arbitrary timezone offsets, cross-midnight programmes, missing ``stop``
-    attributes, and malformed nodes without loading full DOM trees into memory.
+    Enforces streaming gzip byte limits, strips illegal XML 1.0 control characters,
+    blocks DTD/XXE declarations, handles arbitrary timezone offsets and cross-midnight
+    programmes, and rejects truncated XML under ``strict=True``.
     """
-    xml_bytes = _gunzip_bounded(raw)
+    xml_bytes = _gunzip_bounded(raw, max_bytes=max_xml_bytes)
     if not xml_bytes:
         return {}, {}
+    xml_bytes = sanitize_xml_control_chars(xml_bytes)
+    _reject_unsafe_xml_declarations(xml_bytes)
+
     now = time.time() if now_ts is None else float(now_ts)
     win_start = now - max(0.0, float(window_past_sec))
     win_end = now + max(3600.0, float(window_future_sec))
@@ -610,12 +781,12 @@ def parse_xmltv_bytes(
             if "}" in tag:
                 tag = tag.rsplit("}", 1)[1]
             if tag == "channel":
-                cid = (elem.attrib.get("id") or "").strip()
+                cid = _sanitize_xml_text(elem.attrib.get("id"), 128)
                 if cid:
                     names = [
-                        " ".join(dn.text.split())
+                        clean_name
                         for dn in elem.findall("display-name")
-                        if dn.text and dn.text.strip()
+                        if (clean_name := _sanitize_xml_text(dn.text, 128))
                     ]
                     icon_el = elem.find("icon")
                     icon_url = _safe_public_logo(icon_el.attrib.get("src", "")) if icon_el is not None else ""
@@ -630,13 +801,17 @@ def parse_xmltv_bytes(
                             existing["icon"] = icon_url
                 elem.clear()
             elif tag == "programme":
-                cid = (elem.attrib.get("channel") or "").strip()
+                cid = _sanitize_xml_text(elem.attrib.get("channel"), 128)
                 st = parse_xmltv_timestamp(elem.attrib.get("start", ""))
                 en = parse_xmltv_timestamp(elem.attrib.get("stop", ""))
+                # Fix broken cross-midnight XMLTV feeds where stop forgot to advance date (+1d)
+                if st is not None and en is not None and en <= st:
+                    rolled = en + 86400.0
+                    if 0.0 < (rolled - st) <= 12 * 3600.0:
+                        en = rolled
                 title_el = elem.find("title")
-                title = " ".join(title_el.text.split())[:160] if (title_el is not None and title_el.text) else ""
+                title = _sanitize_xml_text(title_el.text if title_el is not None else "", 160)
                 if cid and st is not None and title:
-                    # Quick window check when stop is known
                     if en is not None and (en < win_start or st > win_end):
                         elem.clear()
                         continue
@@ -644,14 +819,16 @@ def parse_xmltv_bytes(
                         elem.clear()
                         continue
                     desc_el = elem.find("desc")
-                    desc = " ".join(desc_el.text.split())[:240] if (desc_el is not None and desc_el.text) else ""
+                    desc = _sanitize_xml_text(desc_el.text if desc_el is not None else "", 240)
                     cat_el = elem.find("category")
-                    cat = " ".join(cat_el.text.split())[:64] if (cat_el is not None and cat_el.text) else ""
+                    cat = _sanitize_xml_text(cat_el.text if cat_el is not None else "", 64)
                     raw_progs.setdefault(cid, []).append((st, en, title, desc, cat))
                 elem.clear()
-    except ET.ParseError:
-        # Tolerate truncated feeds: keep everything parsed prior to the syntax error.
-        pass
+    except ET.ParseError as exc:
+        if strict:
+            raise EpgParseError(f"EPG XML truncated or malformed: {exc}") from exc
+        _LOG.warning("Discarding malformed/truncated XMLTV feed: %s", exc)
+        return {}, {}
 
     programmes: dict[str, list[EpgProgram]] = {}
     for cid, items in raw_progs.items():
@@ -739,10 +916,22 @@ class LiveLogoStore:
     def _put_disk(self, url: str, data: bytes) -> None:
         if not data or len(data) > MAX_LOGO_BYTES:
             return
+        tmp_path = None
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             fp = self.cache_dir / self._disk_name(url)
-            fp.write_bytes(data)
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=self.cache_dir,
+                prefix=fp.name + ".",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                fh.write(data)
+                fh.flush()
+            os.replace(tmp_path, fp)
+            tmp_path = None
             # Prune oldest files if exceeding disk file bound
             entries = sorted(self.cache_dir.glob("*.img"), key=lambda p: p.stat().st_mtime)
             if len(entries) > MAX_LOGO_DISK_FILES:
@@ -751,8 +940,14 @@ class LiveLogoStore:
                         old.unlink(missing_ok=True)
                     except OSError:
                         pass
-        except OSError:
-            pass
+        except OSError as exc:
+            _LOG.debug("Logo disk cache write failed: %s", _sanitize_diag_error(exc))
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def prefetch(self, url: str, *, proxy: str | None = None, on_ready=None) -> None:
         clean = _safe_public_logo(url)
@@ -880,6 +1075,9 @@ class LiveEpgService:
         self._norm_index: dict[str, list[str]] = {}
         self._id_lower_index: dict[str, str] = {}
         self._feed_fetched_at: dict[str, float] = {}
+        self._feed_statuses: dict[str, EpgFeedStatus] = {}
+        self._last_refresh_report = EpgRefreshReport()
+        self.last_cache_error: str = ""
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="og-live-epg")
         self._inflight_feeds: set[str] = set()
         self._closed = False
@@ -997,17 +1195,59 @@ class LiveEpgService:
             self._rebuild_indices_locked()
         return bool(parsed_chans or parsed_progs)
 
-    def save_cache(self) -> None:
+    def last_refresh_status(self) -> EpgRefreshReport:
+        """Return structured diagnostic status of the most recent EPG refresh/cache action."""
+        with self._lock:
+            return self._last_refresh_report
+
+    @property
+    def refresh_status(self) -> EpgRefreshReport:
+        return self.last_refresh_status()
+
+    def feed_diagnostics(self) -> dict[str, dict[str, object]]:
+        with self._lock:
+            return {k: v.to_dict() for k, v in self._feed_statuses.items()}
+
+    def _existing_valid_disk_program_count(self) -> int:
+        try:
+            if not self.cache_path.is_file() or self.cache_path.stat().st_size > MAX_EPG_CACHE_BYTES:
+                return 0
+            payload = json.loads(self.cache_path.read_text("utf-8"))
+        except (OSError, ValueError, TypeError, UnicodeError):
+            return 0
+        if not isinstance(payload, dict) or payload.get("version") != 1:
+            return 0
+        progs = payload.get("programmes", {})
+        if not isinstance(progs, dict):
+            return 0
+        count = 0
+        for rows in progs.values():
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if EpgProgram.from_compact(row) is not None:
+                    count += 1
+        return count
+
+    def _has_valid_cache_locked(self) -> bool:
+        if any(bool(items) for items in self._programmes.values()):
+            return True
+        return self._existing_valid_disk_program_count() > 0
+
+    def save_cache(self, *, now_ts: float | None = None, min_program_count: int = 1) -> bool:
+        """Atomically persist EPG cache only when valid program count check passes."""
         if not self._cache_loaded.is_set() and not self._closed:
             self._cache_loaded.wait(timeout=5.0)
+        now = time.time() if now_ts is None else float(now_ts)
         with self._lock:
-            now = time.time()
             cutoff = now - 3600.0
             compact_progs: dict[str, list] = {}
+            total_progs = 0
             for cid, items in self._programmes.items():
                 kept = [p.to_compact() for p in items if p.stop_ts >= cutoff][:120]
                 if kept:
                     compact_progs[cid] = kept
+                    total_progs += len(kept)
             # Keep channels that either have programmes or a logo
             compact_chans = {
                 cid: meta for cid, meta in self._channels.items()
@@ -1020,18 +1260,64 @@ class LiveEpgService:
                 "channels": compact_chans,
                 "programmes": compact_progs,
             }
+
+        min_required = max(1, int(min_program_count))
+        existing_disk_progs = self._existing_valid_disk_program_count()
+        if total_progs < min_required:
+            preserved = existing_disk_progs > 0
+            reason = (
+                f"EPG cache write skipped: valid program count {total_progs} < {min_required}"
+                + (" (existing valid cache preserved)" if preserved else "")
+            )
+            _LOG.warning("%s", reason)
+            with self._lock:
+                self.last_cache_error = reason
+                prev = self._last_refresh_report
+                self._last_refresh_report = EpgRefreshReport(
+                    state=prev.state if prev.state != "idle" else ("cached" if preserved else "failed"),
+                    updated_at=now,
+                    feeds=dict(self._feed_statuses),
+                    total_channels=len(compact_chans),
+                    total_programs=existing_disk_progs if preserved else total_progs,
+                    cache_saved=False,
+                    cache_preserved=preserved,
+                    last_error=prev.last_error or reason,
+                )
+            return False
+
+        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        encoded = serialized.encode("utf-8")
+        if len(encoded) > MAX_EPG_CACHE_BYTES:
+            reason = f"EPG cache payload ({len(encoded)} bytes) exceeds {MAX_EPG_CACHE_BYTES} byte cap"
+            _LOG.warning("%s", reason)
+            with self._lock:
+                self.last_cache_error = reason
+            return False
+
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = None
         try:
             with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.cache_path.parent,
-                prefix=self.cache_path.name + ".", suffix=".tmp", delete=False,
+                mode="wb",
+                dir=self.cache_path.parent,
+                prefix=self.cache_path.name + ".",
+                suffix=".tmp",
+                delete=False,
             ) as fh:
                 tmp_path = Path(fh.name)
-                json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+                fh.write(encoded)
+                fh.flush()
             os.replace(tmp_path, self.cache_path)
-        except OSError:
-            pass
+            tmp_path = None
+            with self._lock:
+                self.last_cache_error = ""
+            return True
+        except OSError as exc:
+            err_msg = _sanitize_diag_error(exc)
+            _LOG.warning("EPG atomic cache write failed: %s", err_msg)
+            with self._lock:
+                self.last_cache_error = err_msg
+            return False
         finally:
             if tmp_path is not None:
                 try:
@@ -1039,9 +1325,18 @@ class LiveEpgService:
                 except OSError:
                     pass
 
-    def ingest_xmltv_bytes(self, raw: bytes, *, feed_key: str = "custom", now_ts: float | None = None) -> int:
+    def ingest_xmltv_bytes(
+        self,
+        raw: bytes,
+        *,
+        feed_key: str = "custom",
+        now_ts: float | None = None,
+        strict: bool = False,
+    ) -> int:
         """Parse XMLTV bytes and merge into the in-memory index. Returns count of channels with programmes."""
-        chans, progs = parse_xmltv_bytes(raw, now_ts=now_ts)
+        chans, progs = parse_xmltv_bytes(raw, now_ts=now_ts, strict=strict)
+        if not progs:
+            return 0
         with self._lock:
             for cid, meta in chans.items():
                 existing = self._channels.get(cid)
@@ -1088,15 +1383,17 @@ class LiveEpgService:
             )
             try:
                 if resp.status_code != 200:
-                    return b""
+                    raise OSError(f"EPG upstream HTTP {resp.status_code}")
                 buf = bytearray()
                 for chunk in resp.iter_content(chunk_size=65536):
                     if time.monotonic() > deadline:
-                        break
+                        raise TimeoutError("EPG feed download timed out")
                     if chunk:
                         buf.extend(chunk)
-                        if len(buf) >= MAX_EPG_COMPRESSED_BYTES:
-                            break
+                        if len(buf) > MAX_EPG_COMPRESSED_BYTES:
+                            raise EpgDecompressionError(
+                                f"EPG compressed feed exceeded {MAX_EPG_COMPRESSED_BYTES} byte limit"
+                            )
                 return bytes(buf)
             finally:
                 resp.close()
@@ -1105,8 +1402,8 @@ class LiveEpgService:
             if sess is not None:
                 try:
                     sess.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOG.debug("EPG session close failed: %s", _sanitize_diag_error(exc))
 
     def _fetch_region_with_fallback(
         self,
@@ -1122,23 +1419,129 @@ class LiveEpgService:
             if primary_url in default_urls
             else ((_safe_public_logo(primary_url),) if _safe_public_logo(primary_url) else ())
         )
-        ingested_any = False
+        attempted: list[str] = []
+        last_state = "empty" if candidate_urls else "fetch_error"
+        last_error = "" if candidate_urls else "no valid public EPG URL"
         best_count = 0
+        now_ts = time.time()
+
         for cand_url in candidate_urls:
             if self._closed:
                 break
+            attempted.append(cand_url)
             try:
                 raw = self._fetch_feed_bytes(cand_url, proxy=proxy)
-            except Exception:
+            except EpgDecompressionError as exc:
+                last_state = "decompression_error"
+                last_error = _sanitize_diag_error(exc)
+                _LOG.warning("EPG feed %s decompression limit/error: %s", key, last_error)
+                continue
+            except Exception as exc:
+                last_state = "fetch_error"
+                last_error = _sanitize_diag_error(exc)
+                _LOG.warning("EPG feed %s fetch failed: %s", key, last_error)
                 continue
             if not raw or self._closed:
+                last_state = "empty"
+                last_error = "empty upstream response"
                 continue
-            cnt = self.ingest_xmltv_bytes(raw, feed_key=key)
-            ingested_any = True
+            try:
+                cnt = self.ingest_xmltv_bytes(raw, feed_key=key, strict=True)
+            except EpgSecurityError as exc:
+                last_state = "security_blocked"
+                last_error = _sanitize_diag_error(exc)
+                _LOG.warning("EPG feed %s blocked by XML security guard: %s", key, last_error)
+                continue
+            except EpgDecompressionError as exc:
+                last_state = "decompression_error"
+                last_error = _sanitize_diag_error(exc)
+                _LOG.warning("EPG feed %s decompression rejected: %s", key, last_error)
+                continue
+            except EpgParseError as exc:
+                last_state = "truncated"
+                last_error = _sanitize_diag_error(exc)
+                _LOG.warning("EPG feed %s XML truncated/malformed: %s", key, last_error)
+                continue
+            except Exception as exc:
+                last_state = "parse_error"
+                last_error = _sanitize_diag_error(exc)
+                _LOG.warning("EPG feed %s ingest error: %s", key, last_error)
+                continue
             best_count = max(best_count, cnt)
             if cnt > 0:
+                with self._lock:
+                    prog_cnt = sum(len(v) for v in self._programmes.values())
+                    self._feed_statuses[key] = EpgFeedStatus(
+                        feed_key=key,
+                        state="ok",
+                        channel_count=cnt,
+                        program_count=prog_cnt,
+                        attempted_urls=tuple(attempted),
+                        succeeded_url=cand_url,
+                        error="",
+                        updated_at=now_ts,
+                        cache_preserved=False,
+                    )
                 return cnt, True
-        return best_count, ingested_any
+            last_state = "empty"
+            last_error = "feed contained 0 valid programmes"
+
+        with self._lock:
+            preserved = self._has_valid_cache_locked()
+            self._feed_statuses[key] = EpgFeedStatus(
+                feed_key=key,
+                state=last_state,
+                channel_count=0,
+                program_count=0,
+                attempted_urls=tuple(attempted),
+                succeeded_url="",
+                error=last_error,
+                updated_at=now_ts,
+                cache_preserved=preserved,
+            )
+        return best_count, False
+
+    def _record_refresh_report(
+        self,
+        *,
+        attempted_keys: list[str],
+        updated_keys: list[str],
+        cache_saved: bool,
+        now_ts: float,
+    ) -> EpgRefreshReport:
+        with self._lock:
+            feeds_copy = dict(self._feed_statuses)
+            total_channels = len(self._programmes)
+            total_programs = sum(len(v) for v in self._programmes.values())
+            has_existing_cache = total_programs > 0 or self._existing_valid_disk_program_count() > 0
+            errors = [
+                f"{k}: {feeds_copy[k].error or feeds_copy[k].state}"
+                for k in attempted_keys
+                if k in feeds_copy and feeds_copy[k].state != "ok"
+            ]
+            if self.last_cache_error and not cache_saved:
+                errors.append(self.last_cache_error)
+            if not attempted_keys:
+                state = "cached" if has_existing_cache else "idle"
+            elif updated_keys and not errors:
+                state = "ok"
+            elif updated_keys:
+                state = "partial"
+            else:
+                state = "failed"
+            cache_preserved = (not cache_saved) and has_existing_cache
+            report = EpgRefreshReport(
+                state=state,
+                updated_at=now_ts,
+                feeds=feeds_copy,
+                total_channels=total_channels,
+                total_programs=total_programs,
+                cache_saved=cache_saved,
+                cache_preserved=cache_preserved,
+                last_error="; ".join(errors)[:240],
+            )
+            self._last_refresh_report = report
+            return report
 
     def refresh_feeds_sync(
         self,
@@ -1147,7 +1550,7 @@ class LiveEpgService:
         force: bool = False,
         proxy: str | None = None,
     ) -> dict[str, int]:
-        """Fetch stale EPG guides synchronously (for scripts/tests) and persist cache."""
+        """Fetch stale EPG guides synchronously (for scripts/tests) and persist cache atomically."""
         if not self._cache_loaded.is_set() and not self._closed:
             self._cache_loaded.wait(timeout=10.0)
         now = time.time()
@@ -1157,7 +1560,8 @@ class LiveEpgService:
             if u and not any(k == region for k, _ in targets):
                 targets.append((region, u))
         counts: dict[str, int] = {}
-        updated = False
+        attempted_keys: list[str] = []
+        updated_keys: list[str] = []
         for key, url in targets:
             if self._closed:
                 break
@@ -1165,15 +1569,35 @@ class LiveEpgService:
                 last_at = self._feed_fetched_at.get(key, 0.0)
             if not force and last_at > 0 and (now - last_at) < self.ttl_sec:
                 continue
+            attempted_keys.append(key)
             try:
                 cnt, ingested = self._fetch_region_with_fallback(key, url, proxy=proxy)
-                if ingested:
+                if ingested and cnt > 0:
                     counts[key] = cnt
-                    updated = True
-            except Exception:
+                    updated_keys.append(key)
+                else:
+                    counts[key] = 0
+            except Exception as exc:
+                err_msg = _sanitize_diag_error(exc)
+                _LOG.warning("EPG sync refresh failed for %s: %s", key, err_msg)
                 counts[key] = 0
-        if updated:
-            self.save_cache()
+                with self._lock:
+                    self._feed_statuses[key] = EpgFeedStatus(
+                        feed_key=key,
+                        state="fetch_error",
+                        error=err_msg,
+                        updated_at=now,
+                        cache_preserved=self._has_valid_cache_locked(),
+                    )
+        cache_saved = False
+        if updated_keys:
+            cache_saved = self.save_cache(now_ts=now)
+        self._record_refresh_report(
+            attempted_keys=attempted_keys,
+            updated_keys=updated_keys,
+            cache_saved=cache_saved,
+            now_ts=now,
+        )
         return counts
 
     def refresh_async(
@@ -1199,8 +1623,8 @@ class LiveEpgService:
                 if self._cache_loaded_any and not self._closed and callable(on_updated):
                     try:
                         on_updated()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _LOG.debug("EPG cache loaded callback failed: %s", _sanitize_diag_error(exc))
             if self._closed:
                 return
             now = time.time()
@@ -1214,28 +1638,48 @@ class LiveEpgService:
                         self._inflight_feeds.add(key)
                         due.append((key, url))
             if not due:
+                self._record_refresh_report(attempted_keys=[], updated_keys=[], cache_saved=False, now_ts=now)
                 return
-            any_ok = False
+            attempted_keys: list[str] = []
+            updated_keys: list[str] = []
             try:
                 for key, url in due:
                     if self._closed:
                         break
+                    attempted_keys.append(key)
                     try:
-                        cnt, _ingested = self._fetch_region_with_fallback(key, url, proxy=proxy)
-                        if cnt > 0:
-                            any_ok = True
-                    except Exception:
-                        pass
+                        cnt, ingested = self._fetch_region_with_fallback(key, url, proxy=proxy)
+                        if ingested and cnt > 0:
+                            updated_keys.append(key)
+                    except Exception as exc:
+                        err_msg = _sanitize_diag_error(exc)
+                        _LOG.warning("EPG async refresh failed for %s: %s", key, err_msg)
+                        with self._lock:
+                            self._feed_statuses[key] = EpgFeedStatus(
+                                feed_key=key,
+                                state="fetch_error",
+                                error=err_msg,
+                                updated_at=time.time(),
+                                cache_preserved=self._has_valid_cache_locked(),
+                            )
                     finally:
                         with self._lock:
                             self._inflight_feeds.discard(key)
-                if any_ok and not self._closed:
-                    self.save_cache()
+                cache_saved = False
+                if updated_keys and not self._closed:
+                    cache_saved = self.save_cache()
                     if callable(on_updated):
                         try:
                             on_updated()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _LOG.debug("EPG refresh callback failed: %s", _sanitize_diag_error(exc))
+                if not self._closed:
+                    self._record_refresh_report(
+                        attempted_keys=attempted_keys,
+                        updated_keys=updated_keys,
+                        cache_saved=cache_saved,
+                        now_ts=time.time(),
+                    )
             finally:
                 with self._lock:
                     for key, _ in due:
@@ -1243,8 +1687,8 @@ class LiveEpgService:
 
         try:
             self._pool.submit(_worker)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("EPG async worker submission failed: %s", _sanitize_diag_error(exc))
 
     def _has_schedule_at_locked(self, cid: str, now: float) -> bool:
         for prog in self._programmes.get(cid, ()):
@@ -1352,8 +1796,10 @@ class LiveEpgService:
             for idx, prog in enumerate(progs):
                 if prog.start_ts <= now < prog.stop_ts:
                     now_prog = prog
-                    if idx + 1 < len(progs):
-                        next_prog = progs[idx + 1]
+                    for cand in progs[idx + 1 :]:
+                        if cand.start_ts >= prog.stop_ts or cand.start_ts > now:
+                            next_prog = cand
+                            break
                     break
                 if prog.start_ts > now:
                     next_prog = prog

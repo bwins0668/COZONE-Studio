@@ -6,6 +6,7 @@ from dataclasses import dataclass, fields
 from enum import Enum
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -16,8 +17,15 @@ import threading
 import time
 import weakref
 
+_LOG = logging.getLogger(__name__)
+
 MAX_HEALTH_RECORDS = 10_000
 MAX_HEALTH_FILE_BYTES = 32 * 1024 * 1024
+MAX_PREFS_FILE_BYTES = 2 * 1024 * 1024
+LOCAL_MEASURED_LABEL = "本机实测"
+UNPROBED_LABEL = "未测速"
+LATENCY_FAST_MAX_MS = 300
+LATENCY_MEDIUM_MAX_MS = 900
 _DEFAULT_FLUSH_DELAY_SEC = 2.5
 _URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _HTTP_STATUS = re.compile(r"(?<![A-Z0-9])HTTP\s*(\d{3})(?!\d)", re.IGNORECASE)
@@ -91,6 +99,51 @@ class LiveHealth:
     codec: str = ""
     bitrate: int = 0
     verified_at: float = 0
+    tested_at: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.tested_at is None:
+            checked = _number(self.checked_at)
+            latency = max(0, _integer(self.latency_ms))
+            inferred = (
+                checked
+                if (
+                    checked > 0
+                    and latency > 0
+                    and self.status not in {LiveHealthStatus.UNKNOWN, LiveHealthStatus.CHECKING}
+                )
+                else 0.0
+            )
+            object.__setattr__(self, "tested_at", inferred)
+        else:
+            object.__setattr__(self, "tested_at", max(0.0, _number(self.tested_at)))
+
+    @property
+    def is_tested(self) -> bool:
+        return _number(self.tested_at) > 0
+
+    @property
+    def has_local_latency(self) -> bool:
+        return _number(self.tested_at) > 0 and _integer(self.latency_ms) > 0
+
+    def latency_source_label(self) -> str:
+        return LOCAL_MEASURED_LABEL if self.has_local_latency else UNPROBED_LABEL
+
+    def latency_tier(self) -> str:
+        if not self.has_local_latency:
+            return "unprobed"
+        lat = _integer(self.latency_ms)
+        if lat <= LATENCY_FAST_MAX_MS:
+            return "fast"
+        if lat <= LATENCY_MEDIUM_MAX_MS:
+            return "medium"
+        return "slow"
+
+    def latency_display(self, *, include_source: bool = True) -> str:
+        if not self.has_local_latency:
+            return UNPROBED_LABEL
+        lat = _integer(self.latency_ms)
+        return f"{LOCAL_MEASURED_LABEL} {lat}ms" if include_source else f"{lat}ms"
 
     def is_expired(self, now=None) -> bool:
         current = time.time() if now is None else _number(now)
@@ -105,6 +158,7 @@ class LiveHealth:
     def to_dict(self) -> dict:
         value = self.__dict__.copy()
         value["status"] = self.status.value
+        value["tested_at"] = max(0.0, _number(self.tested_at))
         return value
 
     @classmethod
@@ -116,6 +170,7 @@ class LiveHealth:
             status = LiveHealthStatus(raw.get("status", LiveHealthStatus.UNKNOWN.value))
         except (TypeError, ValueError):
             status = LiveHealthStatus.UNKNOWN
+        tested_at = max(0.0, _number(raw.get("tested_at"))) if "tested_at" in raw else 0.0
         return cls(
             key=_safe_key(raw.get("key", "")),
             status=status,
@@ -128,7 +183,21 @@ class LiveHealth:
             codec=str(raw.get("codec") or "")[:128],
             bitrate=max(0, _integer(raw.get("bitrate"))),
             verified_at=_number(raw.get("verified_at")),
+            tested_at=tested_at,
         )
+
+
+def format_latency_badge(latency_ms: int, tested_at: float) -> tuple[str, str]:
+    """Return ``(badge_text, tier)`` distinguishing local measured latency from unprobed."""
+    lat = max(0, _integer(latency_ms))
+    ts = max(0.0, _number(tested_at))
+    if ts <= 0.0 or lat <= 0:
+        return UNPROBED_LABEL, "unprobed"
+    if lat <= LATENCY_FAST_MAX_MS:
+        return f"{lat}ms", "fast"
+    if lat <= LATENCY_MEDIUM_MAX_MS:
+        return f"{lat}ms", "medium"
+    return f"{lat}ms", "slow"
 
 
 _HEALTH_FIELDS: frozenset[str] = frozenset(item.name for item in fields(LiveHealth))
@@ -148,6 +217,7 @@ def _sanitize_record(record: LiveHealth) -> LiveHealth:
         codec=str(record.codec or "")[:128],
         bitrate=max(0, _integer(record.bitrate)),
         verified_at=_number(record.verified_at),
+        tested_at=max(0.0, _number(record.tested_at)),
     )
 
 
@@ -161,42 +231,64 @@ def default_prefs_path() -> Path:
     return (Path(base) if base else Path.home() / "AppData" / "Local") / "COZONE" / "live-prefs.json"
 
 
+def _atomic_write_json(target: Path, payload: dict) -> tuple[bool, str]:
+    """Serialize ``payload`` to a sibling temp file and atomically swap into ``target``."""
+    try:
+        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+    except (TypeError, ValueError) as exc:
+        err = _safe_error(exc)
+        _LOG.warning("Live JSON serialization failed for %s: %s", target.name, err)
+        return False, err
+    temporary = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=target.name + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(serialized)
+            handle.flush()
+        os.replace(temporary, target)
+        temporary = None
+        return True, ""
+    except OSError as exc:
+        err = _safe_error(exc)
+        _LOG.warning("Live atomic JSON write failed for %s: %s", target.name, err)
+        return False, err
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def load_live_prefs(path: str | Path | None = None) -> dict:
     try:
         target = Path(path) if path is not None else default_prefs_path()
-        value = json.loads(target.read_text("utf-8-sig"))
+        with target.open("rb") as handle:
+            raw = handle.read(MAX_PREFS_FILE_BYTES + 1)
+        if len(raw) > MAX_PREFS_FILE_BYTES:
+            return {}
+        value = json.loads(raw.decode("utf-8-sig"))
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
         return {}
 
 
-def save_live_prefs(prefs: dict, path: str | Path | None = None) -> None:
+def save_live_prefs(prefs: dict, path: str | Path | None = None) -> bool:
     target = Path(path) if path is not None else default_prefs_path()
     patch = dict(prefs) if isinstance(prefs, dict) else {}
     with _PREFS_LOCK:
         merged = load_live_prefs(target)
         merged.update(patch)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=target.parent,
-                prefix=target.name + ".", suffix=".tmp", delete=False
-            ) as handle:
-                temporary = Path(handle.name)
-                json.dump(merged, handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-                handle.write("\n")
-                handle.flush()
-            os.replace(temporary, target)
-            temporary = None
-        except OSError:
-            pass
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        ok, _err = _atomic_write_json(target, merged)
+        return ok
 
 
 class LiveHealthStore:
@@ -211,6 +303,7 @@ class LiveHealthStore:
         self._dirty = False
         self._closed = False
         self._flush_timer: threading.Timer | None = None
+        self.last_write_error: str = ""
         if flush_delay_sec is None:
             self._flush_delay_sec = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else _DEFAULT_FLUSH_DELAY_SEC
         else:
@@ -242,47 +335,32 @@ class LiveHealthStore:
                     continue
                 record = LiveHealth.from_dict({**raw, "key": raw.get("key") or key})
                 valid.append(record)
-            valid.sort(key=lambda item: (item.checked_at, item.key), reverse=True)
+            valid.sort(key=lambda item: (max(item.checked_at, _number(item.tested_at)), item.key), reverse=True)
             self._records = {item.key: item for item in valid[:MAX_HEALTH_RECORDS]}
         favorites = value.get("favorites", [])
         if isinstance(favorites, list) and len(favorites) <= MAX_HEALTH_RECORDS:
             self._favorites = {_safe_key(item) for item in favorites if isinstance(item, str)}
 
     def _build_payload_locked(self) -> dict:
-        records = sorted(self._records.values(), key=lambda item: (item.checked_at, item.key), reverse=True)
+        records = sorted(
+            self._records.values(),
+            key=lambda item: (max(item.checked_at, _number(item.tested_at)), item.key),
+            reverse=True,
+        )
         serialized: dict[str, dict] = {}
         for item in records[:MAX_HEALTH_RECORDS]:
-            row = item.__dict__.copy()
-            row["status"] = item.status.value
-            serialized[item.key] = row
+            serialized[item.key] = item.to_dict()
         return {
             "version": 1,
             "records": serialized,
             "favorites": sorted(self._favorites),
         }
 
-    def _write_payload_unlocked(self, payload: dict) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.path.parent,
-                prefix=self.path.name + ".", suffix=".tmp", delete=False
-            ) as handle:
-                temporary = Path(handle.name)
-                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-                handle.write("\n")
-                handle.flush()
-            os.replace(temporary, self.path)
-            temporary = None
-        except OSError:
-            pass
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
+    def _write_payload_unlocked(self, payload: dict) -> bool:
+        ok, err = _atomic_write_json(self.path, payload)
+        with self._lock:
+            self.last_write_error = "" if ok else err
+        return ok
 
     def _persist_locked(self) -> None:
         payload = self._build_payload_locked()
@@ -348,6 +426,50 @@ class LiveHealthStore:
 
     def update(self, record: LiveHealth) -> None:
         self.update_many((record,))
+
+    def record_probe(
+        self,
+        key,
+        *,
+        status: LiveHealthStatus,
+        latency_ms: int = 0,
+        tested_at: float | None = None,
+        ttl_sec: float = 900.0,
+        resolution: str = "",
+        codec: str = "",
+        bitrate: int = 0,
+        last_error: str = "",
+    ) -> LiveHealth:
+        """Record a local channel probe with an explicit ``tested_at`` timestamp and persist atomically."""
+        safe = _safe_key(key)
+        ts = time.time() if tested_at is None else max(0.0, _number(tested_at))
+        prev = self.get(safe)
+        is_fail = status in {
+            LiveHealthStatus.FAILED,
+            LiveHealthStatus.UNSTABLE,
+            LiveHealthStatus.RESTRICTED,
+            LiveHealthStatus.AUTH_REQUIRED,
+        }
+        fail_count = (prev.fail_count + 1) if is_fail else 0
+        verified_at = ts if status == LiveHealthStatus.VERIFIED else prev.verified_at
+        record = _sanitize_record(
+            LiveHealth(
+                key=safe,
+                status=status,
+                checked_at=ts,
+                expires_at=ts + max(0.0, _number(ttl_sec, 900.0)),
+                latency_ms=max(0, _integer(latency_ms)),
+                fail_count=fail_count,
+                last_error=_safe_error(last_error) if is_fail else "",
+                resolution=str(resolution or prev.resolution)[:64],
+                codec=str(codec or prev.codec)[:128],
+                bitrate=max(0, _integer(bitrate)) or prev.bitrate,
+                verified_at=verified_at,
+                tested_at=ts,
+            )
+        )
+        self.update(record)
+        return record
 
     def update_many(self, records) -> None:
         cleaned: list[LiveHealth] = []

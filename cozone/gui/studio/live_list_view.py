@@ -6,11 +6,13 @@ from dataclasses import dataclass
 import re
 import time
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QLabel, QListView, QStyle, QStyledItemDelegate, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QListView, QStyle, QStyledItemDelegate, QWidget
 
+from ...core.live_health import LOCAL_MEASURED_LABEL, UNPROBED_LABEL, format_latency_badge
 from .theme import mono_font, studio_theme
+from .widgets import _bind_theme_changed
 
 try:
     from .motion import paint_console_hover as _paint_console_hover
@@ -41,10 +43,121 @@ class VirtualChannelRow:
     requires_proxy: bool = False
     line_count: int = 1
     category_label: str = ""
+    latency_ms: int = 0
+    tested_at: float = 0.0
 
     @property
     def display_text(self) -> str:
         return f"[{self.status_label}] {self.channel.name} · {self.channel.country}"
+
+
+def _srgb_linear(channel: int) -> float:
+    c = max(0.0, min(1.0, float(channel) / 255.0))
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def relative_luminance(color: QColor) -> float:
+    return (
+        0.2126 * _srgb_linear(color.red())
+        + 0.7152 * _srgb_linear(color.green())
+        + 0.0722 * _srgb_linear(color.blue())
+    )
+
+
+def _composite_over(fg: QColor, bg: QColor) -> QColor:
+    alpha = fg.alphaF()
+    if alpha >= 0.999:
+        return QColor(fg.red(), fg.green(), fg.blue())
+    inv = 1.0 - alpha
+    return QColor(
+        int(round(fg.red() * alpha + bg.red() * inv)),
+        int(round(fg.green() * alpha + bg.green() * inv)),
+        int(round(fg.blue() * alpha + bg.blue() * inv)),
+    )
+
+
+def contrast_ratio(fg: QColor, bg: QColor) -> float:
+    """Compute WCAG 2.1 contrast ratio between ``fg`` and ``bg``."""
+    solid_bg = QColor(bg.red(), bg.green(), bg.blue())
+    solid_fg = _composite_over(fg, solid_bg)
+    l1 = relative_luminance(solid_fg)
+    l2 = relative_luminance(solid_bg)
+    lighter = max(l1, l2)
+    darker = min(l1, l2)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def _ensure_min_contrast(fg: QColor, bg: QColor, min_ratio: float = 4.6) -> QColor:
+    """Adjust ``fg`` lightness along its hue until WCAG contrast against ``bg`` >= ``min_ratio``."""
+    if contrast_ratio(fg, bg) >= min_ratio:
+        return QColor(fg)
+    bg_lum = relative_luminance(bg)
+    go_lighter = bg_lum < 0.5
+    h = fg.hslHueF()
+    s = max(0.0, fg.hslSaturationF())
+    cur_l = max(0.0, min(1.0, fg.lightnessF()))
+    lo, hi = (cur_l, 1.0) if go_lighter else (0.0, cur_l)
+    best: QColor | None = None
+    for _ in range(18):
+        mid = (lo + hi) * 0.5
+        cand = QColor.fromHslF(h if h >= 0.0 else 0.0, s if h >= 0.0 else 0.0, mid)
+        if contrast_ratio(cand, bg) >= min_ratio:
+            best = cand
+            if go_lighter:
+                hi = mid
+            else:
+                lo = mid
+        else:
+            if go_lighter:
+                lo = mid
+            else:
+                hi = mid
+    if best is not None:
+        return best
+    extreme = QColor(255, 255, 255) if go_lighter else QColor(0, 0, 0)
+    if contrast_ratio(extreme, bg) >= min_ratio:
+        return extreme
+    return QColor(0, 0, 0) if go_lighter else QColor(255, 255, 255)
+
+
+def _ensure_min_contrast_all(fg: QColor, backgrounds: tuple[QColor, ...], min_ratio: float = 4.6) -> QColor:
+    if not backgrounds:
+        return QColor(fg)
+    adjusted = QColor(fg)
+    for _ in range(len(backgrounds) + 1):
+        worst_bg = min(backgrounds, key=lambda bg: contrast_ratio(adjusted, bg))
+        if contrast_ratio(adjusted, worst_bg) >= min_ratio:
+            return adjusted
+        adjusted = _ensure_min_contrast(adjusted, worst_bg, min_ratio)
+    return adjusted
+
+
+@dataclass(frozen=True)
+class RowLayoutMetrics:
+    row_height: int
+    min_width: int
+    pad_v: int
+    line_gap: int
+    title_height: int
+    epg_height: int
+    badge_height: int
+    top_slot_height: int
+    badge_pad_x: int
+    badge_pad_y: int
+    title_top: int
+    epg_top: int
+    progress_top: int
+    progress_height: int
+    star_width: int
+    num_width: int
+    tile_width: int
+    tile_height: int
+    text_left_offset: int
+    title_font: QFont
+    epg_font: QFont
+    badge_font: QFont
+    num_font: QFont
+    star_font: QFont
 
 
 class _VirtualItemProxy:
@@ -79,6 +192,8 @@ def _row_visual_equal(a: VirtualChannelRow, b: VirtualChannelRow) -> bool:
         and a.requires_proxy == b.requires_proxy
         and a.line_count == b.line_count
         and a.category_label == b.category_label
+        and getattr(a, "latency_ms", 0) == getattr(b, "latency_ms", 0)
+        and getattr(a, "tested_at", 0.0) == getattr(b, "tested_at", 0.0)
     )
 
 
@@ -147,7 +262,7 @@ class LiveChannelListModel(QAbstractListModel):
 
 
 class LiveChannelDelegate(QStyledItemDelegate):
-    """Monochrome Design #02 + Pearl-Platinum custom row renderer (zero QWidget allocations)."""
+    """4-theme WCAG-safe and HiDPI-aware custom row renderer (zero QWidget allocations)."""
 
     ROW_HEIGHT = 48
     STAR_WIDTH = 30
@@ -156,6 +271,213 @@ class LiveChannelDelegate(QStyledItemDelegate):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._logo_cache: OrderedDict[str, QPixmap] = OrderedDict()
+        self._palette_sig: tuple[str, str] | None = None
+        self._palette_cache: dict[str, QColor] = {}
+        self._metrics_key: tuple[str, float, int] | None = None
+        self._metrics_cache: RowLayoutMetrics | None = None
+
+    def invalidate_theme_cache(self) -> None:
+        self._palette_sig = None
+        self._palette_cache = {}
+        self._metrics_key = None
+        self._metrics_cache = None
+
+    @staticmethod
+    def _semantic_badge_pair(
+        fg_token: str,
+        bg_token: str,
+        fallback_hue_deg: float,
+        is_dark: bool,
+    ) -> tuple[QColor, QColor]:
+        tok_fg = studio_theme.color(fg_token)
+        tok_bg = studio_theme.color(bg_token)
+        if tok_fg.hslSaturationF() < 0.18:
+            hue = (fallback_hue_deg % 360.0) / 360.0
+            if is_dark:
+                fg = QColor.fromHslF(hue, 0.72, 0.68)
+                bg = QColor.fromHslF(hue, 0.48, 0.14)
+            else:
+                fg = QColor.fromHslF(hue, 0.78, 0.27)
+                bg = QColor.fromHslF(hue, 0.58, 0.93)
+        else:
+            fg = QColor(tok_fg)
+            bg = QColor(tok_bg)
+        fg = _ensure_min_contrast(fg, bg, 4.7)
+        return fg, bg
+
+    def resolved_palette(self) -> dict[str, QColor]:
+        """Resolve all painted row/badge colors dynamically from ``studio_theme`` with WCAG >= 4.5:1."""
+        sig = (studio_theme.name, studio_theme.accent_key)
+        if self._palette_sig == sig and self._palette_cache:
+            return self._palette_cache
+
+        is_dark = bool(studio_theme.is_dark)
+        row_bg = studio_theme.color("card")
+        hover_bg = studio_theme.color("hover")
+        selected_bg = studio_theme.color("sel")
+        active_bg = studio_theme.color("accent_bg")
+        card2_bg = studio_theme.color("card2")
+        all_row_bgs = (row_bg, hover_bg, selected_bg, active_bg)
+
+        title_fg = _ensure_min_contrast_all(studio_theme.color("text"), all_row_bgs, 4.6)
+        dead_title_fg = _ensure_min_contrast_all(studio_theme.color("muted"), all_row_bgs, 4.6)
+        epg_fg = _ensure_min_contrast_all(studio_theme.color("muted"), all_row_bgs, 4.6)
+        epg_empty_fg = _ensure_min_contrast_all(studio_theme.color("subtle"), all_row_bgs, 4.6)
+        accent_fg = _ensure_min_contrast_all(studio_theme.color("accent"), all_row_bgs, 4.6)
+        num_fg = _ensure_min_contrast_all(studio_theme.color("subtle"), all_row_bgs, 4.6)
+        monogram_fg = _ensure_min_contrast(studio_theme.color("muted"), card2_bg, 4.6)
+
+        fast_fg, fast_bg = self._semantic_badge_pair("ok", "ok_bg", 148.0, is_dark)
+        medium_fg, medium_bg = self._semantic_badge_pair("warn", "warn_bg", 36.0, is_dark)
+        slow_fg, slow_bg = self._semantic_badge_pair("err", "err_bg", 354.0, is_dark)
+        unprobed_bg = QColor(card2_bg)
+        unprobed_fg = _ensure_min_contrast(studio_theme.color("muted"), unprobed_bg, 4.6)
+        badge_4k_bg = QColor(active_bg)
+        badge_4k_fg = _ensure_min_contrast(studio_theme.color("accent"), badge_4k_bg, 4.6)
+
+        pal = {
+            "row_bg": row_bg,
+            "hover_bg": hover_bg,
+            "selected_bg": selected_bg,
+            "active_bg": active_bg,
+            "card2_bg": card2_bg,
+            "border_strong": studio_theme.color("border_strong"),
+            "accent": studio_theme.color("accent"),
+            "accent_fg": accent_fg,
+            "title_fg": title_fg,
+            "dead_title_fg": dead_title_fg,
+            "epg_fg": epg_fg,
+            "epg_empty_fg": epg_empty_fg,
+            "num_fg": num_fg,
+            "monogram_fg": monogram_fg,
+            "star_inactive_fg": epg_empty_fg,
+            "track": studio_theme.color("track"),
+            "dot_ok": fast_fg,
+            "dot_reachable": epg_fg,
+            "dot_dead": slow_fg,
+            "dot_unknown": epg_empty_fg,
+            "latency_fast_fg": fast_fg,
+            "latency_fast_bg": fast_bg,
+            "latency_medium_fg": medium_fg,
+            "latency_medium_bg": medium_bg,
+            "latency_slow_fg": slow_fg,
+            "latency_slow_bg": slow_bg,
+            "latency_unprobed_fg": unprobed_fg,
+            "latency_unprobed_bg": unprobed_bg,
+            "badge_4k_fg": badge_4k_fg,
+            "badge_4k_bg": badge_4k_bg,
+        }
+        self._palette_sig = sig
+        self._palette_cache = pal
+        return pal
+
+    def latency_badge_spec(
+        self,
+        row: VirtualChannelRow,
+        palette: dict[str, QColor] | None = None,
+    ) -> tuple[str, str, QColor, QColor] | None:
+        """Return ``(label, tier, fg_color, bg_color)`` for a row's latency badge, or None if not shown."""
+        pal = palette if palette is not None else self.resolved_palette()
+        lat = int(getattr(row, "latency_ms", 0) or 0)
+        tested = float(getattr(row, "tested_at", 0.0) or 0.0)
+        if tested > 0.0 and lat > 0:
+            text, tier = format_latency_badge(lat, tested)
+            if tier == "fast":
+                return text, tier, pal["latency_fast_fg"], pal["latency_fast_bg"]
+            if tier == "medium":
+                return text, tier, pal["latency_medium_fg"], pal["latency_medium_bg"]
+            return text, tier, pal["latency_slow_fg"], pal["latency_slow_bg"]
+        if row.status_key in {"unknown", "checking"}:
+            return UNPROBED_LABEL, "unprobed", pal["latency_unprobed_fg"], pal["latency_unprobed_bg"]
+        return None
+
+    def compute_metrics(self, base_font: QFont | None = None) -> RowLayoutMetrics:
+        """Compute HiDPI-safe vertical & horizontal layout metrics directly from ``QFontMetrics``."""
+        src_font = QFont(base_font) if isinstance(base_font, QFont) else QFont(QApplication.font())
+        base_pt = src_font.pointSizeF()
+        if base_pt <= 0:
+            px_sz = src_font.pixelSize()
+            base_pt = (px_sz * 72.0 / 96.0) if px_sz > 0 else 9.5
+            src_font.setPointSizeF(base_pt)
+        key = (src_font.family(), round(base_pt, 2), src_font.pixelSize())
+        if self._metrics_key == key and self._metrics_cache is not None:
+            return self._metrics_cache
+
+        title_font = QFont(src_font)
+        title_font.setPointSizeF(base_pt)
+        title_fm = QFontMetrics(title_font)
+
+        epg_font = QFont(src_font)
+        epg_font.setPointSizeF(max(7.8, round(base_pt * 0.88, 2)))
+        epg_fm = QFontMetrics(epg_font)
+
+        badge_font = QFont(src_font)
+        badge_font.setPointSizeF(max(7.5, round(base_pt * 0.82, 2)))
+        badge_font.setWeight(QFont.DemiBold)
+        badge_fm = QFontMetrics(badge_font)
+
+        num_font = mono_font(max(7.8, round(base_pt * 0.82, 2)))
+        num_fm = QFontMetrics(num_font)
+
+        star_font = QFont(src_font)
+        star_font.setPointSizeF(max(10.0, round(base_pt + 1.0, 2)))
+        star_fm = QFontMetrics(star_font)
+
+        title_h = max(title_fm.height(), title_fm.boundingRect("中央电视台综合频道·中国Ag").height()) + 2
+        epg_h = max(epg_fm.height(), epg_fm.boundingRect("新闻资讯 · 本机实测 · 跨夜报道Ag").height()) + 2
+        badge_pad_y = max(2, round(badge_fm.height() * 0.16))
+        badge_pad_x = max(6, round(badge_fm.height() * 0.42))
+        badge_glyph_h = max(badge_fm.height(), badge_fm.boundingRect("未测速1450ms4K").height())
+        badge_h = badge_glyph_h + 2 * badge_pad_y
+        top_slot_h = max(title_h, badge_h)
+
+        pad_v = max(4, round(title_fm.height() * 0.20))
+        line_gap = max(2, round(epg_fm.height() * 0.14))
+        progress_gap = max(3, round(epg_fm.height() * 0.18))
+        progress_h = 2
+        bottom_pad = max(3, pad_v - 1)
+
+        # Coordinates relative to inner rect (option.rect.adjusted(2, 1, -2, -1))
+        title_top = 1 + pad_v
+        epg_top = title_top + top_slot_h + line_gap
+        progress_top = epg_top + epg_h + progress_gap
+        row_height = max(self.ROW_HEIGHT, progress_top + progress_h + bottom_pad + 1)
+
+        num_width = max(26, num_fm.horizontalAdvance("000") + 6)
+        tile_width = max(26, round(title_fm.height() * 1.45))
+        tile_height = max(18, min(top_slot_h + epg_h - 4, round(title_fm.height() * 1.05)))
+        star_width = max(self.STAR_WIDTH, star_fm.horizontalAdvance("★") + 14)
+        text_left_offset = 14 + num_width + 4 + tile_width + 6
+
+        metrics = RowLayoutMetrics(
+            row_height=row_height,
+            min_width=max(260, text_left_offset + star_width + 120),
+            pad_v=pad_v,
+            line_gap=line_gap,
+            title_height=title_h,
+            epg_height=epg_h,
+            badge_height=badge_h,
+            top_slot_height=top_slot_h,
+            badge_pad_x=badge_pad_x,
+            badge_pad_y=badge_pad_y,
+            title_top=title_top,
+            epg_top=epg_top,
+            progress_top=progress_top,
+            progress_height=progress_h,
+            star_width=star_width,
+            num_width=num_width,
+            tile_width=tile_width,
+            tile_height=tile_height,
+            text_left_offset=text_left_offset,
+            title_font=title_font,
+            epg_font=epg_font,
+            badge_font=badge_font,
+            num_font=num_font,
+            star_font=star_font,
+        )
+        self._metrics_key = key
+        self._metrics_cache = metrics
+        return metrics
 
     def _resolve_logo_pixmap(self, key: str, raw: bytes | None) -> QPixmap | None:
         if not key:
@@ -175,8 +497,10 @@ class LiveChannelDelegate(QStyledItemDelegate):
             self._logo_cache.popitem(last=False)
         return None if stored.isNull() else stored
 
-    def sizeHint(self, _option, _index) -> QSize:  # noqa: N802
-        return QSize(260, self.ROW_HEIGHT)
+    def sizeHint(self, option, _index) -> QSize:  # noqa: N802
+        font = option.font if option is not None else None
+        metrics = self.compute_metrics(font)
+        return QSize(metrics.min_width, metrics.row_height)
 
     def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
         row: VirtualChannelRow | None = index.model().row_at(index.row()) if hasattr(index.model(), "row_at") else None
@@ -185,34 +509,23 @@ class LiveChannelDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing, True)
 
-        c_text = studio_theme.color("text")
-        c_muted = studio_theme.color("muted")
-        c_subtle = studio_theme.color("subtle")
-        c_accent = studio_theme.color("accent")
-        c_accent_bg = studio_theme.color("accent_bg")
-        c_card2 = studio_theme.color("card2")
-        c_hover = studio_theme.color("hover")
-        c_sel = studio_theme.color("sel")
-        c_border_strong = studio_theme.color("border_strong")
-        c_ok = studio_theme.color("ok")
-        c_track = studio_theme.color("track")
+        pal = self.resolved_palette()
+        metrics = self.compute_metrics(option.font)
 
         rect = option.rect.adjusted(2, 1, -2, -1)
         selected = bool(option.state & QStyle.State_Selected)
         hovered = bool(option.state & QStyle.State_MouseOver)
         is_dead_row = row.status_key in {"failed", "restricted", "auth_required"}
-        if is_dead_row and not row.is_active:
-            painter.setOpacity(0.55)
 
         if row.is_active or selected:
-            bg = QColor(c_accent_bg if row.is_active else c_sel)
-            border = QColor(c_accent if row.is_active else c_border_strong)
+            bg = QColor(pal["active_bg"] if row.is_active else pal["selected_bg"])
+            border = QColor(pal["accent"] if row.is_active else pal["border_strong"])
             border.setAlpha(72 if row.is_active else 96)
             painter.setBrush(bg)
             painter.setPen(QPen(border, 1))
             painter.drawRoundedRect(rect, 6, 6)
             if row.is_active:
-                painter.setBrush(c_accent)
+                painter.setBrush(pal["accent"])
                 painter.setPen(Qt.NoPen)
                 painter.drawRoundedRect(
                     QRectF(rect.left() + 1.0, rect.top() + 8.0, 2.0, max(12.0, rect.height() - 16.0)),
@@ -233,7 +546,7 @@ class LiveChannelDelegate(QStyledItemDelegate):
                 except Exception:
                     pass
         elif hovered:
-            painter.setBrush(c_hover)
+            painter.setBrush(pal["hover_bg"])
             painter.setPen(Qt.NoPen)
             painter.drawRoundedRect(rect, 6, 6)
             if _paint_console_hover is not None:
@@ -254,100 +567,119 @@ class LiveChannelDelegate(QStyledItemDelegate):
         dot_cx = rect.left() + 8
         dot_cy = rect.center().y()
         if row.status_key in {"verified", "web"}:
-            painter.setBrush(c_ok)
+            painter.setBrush(pal["dot_ok"])
             painter.setPen(Qt.NoPen)
             painter.drawEllipse(QPoint(dot_cx, dot_cy), 3.0, 3.0)
         elif row.status_key == "reachable":
-            painter.setBrush(c_muted)
+            painter.setBrush(pal["dot_reachable"])
             painter.setPen(Qt.NoPen)
             painter.drawEllipse(QPoint(dot_cx, dot_cy), 3.0, 3.0)
         elif row.status_key in {"unstable", "failed", "restricted", "auth_required"}:
             painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(c_subtle, 1.2))
+            painter.setPen(QPen(pal["dot_dead"], 1.2))
             painter.drawEllipse(QPoint(dot_cx, dot_cy), 2.8, 2.8)
         else:
-            painter.setBrush(c_subtle)
+            painter.setBrush(pal["dot_unknown"])
             painter.setPen(Qt.NoPen)
             painter.drawEllipse(QPoint(dot_cx, dot_cy), 2.8, 2.8)
 
         # Tabular 3-digit channel number (001..999)
         num_idx = index.row() + 1
         num_text = f"{num_idx:03d}" if num_idx <= 999 else str(num_idx)
-        num_rect = QRect(rect.left() + 14, rect.top(), 26, rect.height())
-        nf = mono_font(7.8)
+        num_rect = QRect(rect.left() + 14, rect.top(), metrics.num_width, rect.height())
+        nf = QFont(metrics.num_font)
         nf.setWeight(QFont.DemiBold if row.is_active else QFont.Normal)
         painter.setFont(nf)
-        painter.setPen(c_accent if row.is_active else c_subtle)
+        painter.setPen(pal["accent_fg"] if row.is_active else pal["num_fg"])
         painter.drawText(num_rect, Qt.AlignCenter, num_text)
 
-        # 26x18 flat tonal station logo tile (borderless)
-        tile_rect = QRect(rect.left() + 43, rect.center().y() - 9, 26, 18)
-        painter.setBrush(c_card2)
+        # Tonal station logo tile scaled to font metrics
+        tile_x = num_rect.right() + 4
+        tile_y = rect.center().y() - metrics.tile_height // 2
+        tile_rect = QRect(tile_x, tile_y, metrics.tile_width, metrics.tile_height)
+        painter.setBrush(pal["card2_bg"])
         painter.setPen(Qt.NoPen)
         painter.drawRoundedRect(tile_rect, 4, 4)
         pm = self._resolve_logo_pixmap(str(getattr(row.channel, "key", "") or ""), row.logo_bytes)
         if pm is not None:
-            scaled = pm.scaled(24, 16, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            scaled = pm.scaled(
+                max(12, metrics.tile_width - 2),
+                max(10, metrics.tile_height - 2),
+                Qt.KeepAspectRatio,
+                Qt.SmoothTransformation,
+            )
             px = tile_rect.x() + (tile_rect.width() - scaled.width()) // 2
             py = tile_rect.y() + (tile_rect.height() - scaled.height()) // 2
             painter.drawPixmap(px, py, scaled)
         else:
             monogram = re.sub(r"\s+", "", str(getattr(row.channel, "name", "") or ""))[:2].upper() or "TV"
-            mf = QFont(option.font)
-            mf.setPointSizeF(7.5)
-            mf.setWeight(QFont.DemiBold)
+            mf = QFont(metrics.badge_font)
             painter.setFont(mf)
-            painter.setPen(c_muted)
+            painter.setPen(pal["monogram_fg"])
             painter.drawText(tile_rect, Qt.AlignCenter, monogram)
 
         # Star hit-zone on far right
-        star_rect = QRect(rect.right() - self.STAR_WIDTH, rect.top(), self.STAR_WIDTH, rect.height())
-        star_font = QFont(option.font)
-        star_base = star_font.pointSizeF() if star_font.pointSizeF() > 0 else 10.0
-        star_font.setPointSizeF(max(10.0, star_base + 1.0))
-        painter.setFont(star_font)
-        painter.setPen(c_accent if row.is_favorite else c_subtle)
+        star_rect = QRect(rect.right() - metrics.star_width, rect.top(), metrics.star_width, rect.height())
+        painter.setFont(metrics.star_font)
+        painter.setPen(pal["accent_fg"] if row.is_favorite else pal["star_inactive_fg"])
         painter.drawText(star_rect, Qt.AlignCenter, "★" if row.is_favorite else "☆")
 
         right_edge = star_rect.left() - 4
+        top_y = option.rect.top() + metrics.title_top
+        badge_y = top_y + max(0, (metrics.top_slot_height - metrics.badge_height) // 2)
+        badge_fm = QFontMetrics(metrics.badge_font)
 
-        # At most one subtle borderless 4K badge before star
+        # Semantic green/amber/red measured latency badge or unprobed pill
+        lat_spec = self.latency_badge_spec(row, pal)
+        if lat_spec is not None and rect.width() >= 220:
+            lat_text, _tier, lat_fg, lat_bg = lat_spec
+            lat_w = badge_fm.horizontalAdvance(lat_text) + 2 * metrics.badge_pad_x
+            if right_edge - lat_w > tile_rect.right() + 68:
+                lat_rect = QRect(right_edge - lat_w, badge_y, lat_w, metrics.badge_height)
+                painter.setBrush(lat_bg)
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(lat_rect, 4, 4)
+                painter.setFont(metrics.badge_font)
+                painter.setPen(lat_fg)
+                painter.drawText(lat_rect, Qt.AlignCenter, lat_text)
+                right_edge = lat_rect.left() - 5
+
+        # Optional 4K badge before latency badge
         res_low = str(row.resolution or "").lower()
         if "2160" in res_low or "4k" in res_low:
-            bf = QFont(option.font)
-            bf.setPointSizeF(7.5)
-            bf.setBold(True)
-            painter.setFont(bf)
-            bw = QFontMetrics(bf).horizontalAdvance("4K") + 10
-            brect = QRect(right_edge - bw, rect.top() + 6, bw, 17)
-            painter.setBrush(c_accent_bg)
-            painter.setPen(Qt.NoPen)
-            painter.drawRoundedRect(brect, 4, 4)
-            painter.setPen(c_accent)
-            painter.drawText(brect, Qt.AlignCenter, "4K")
-            right_edge = brect.left() - 6
+            bw = badge_fm.horizontalAdvance("4K") + 2 * metrics.badge_pad_x
+            if right_edge - bw > tile_rect.right() + 56:
+                brect = QRect(right_edge - bw, badge_y, bw, metrics.badge_height)
+                painter.setBrush(pal["badge_4k_bg"])
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(brect, 4, 4)
+                painter.setFont(metrics.badge_font)
+                painter.setPen(pal["badge_4k_fg"])
+                painter.drawText(brect, Qt.AlignCenter, "4K")
+                right_edge = brect.left() - 5
 
-        text_left = rect.left() + 75
+        text_left = tile_rect.right() + 6
         text_width = max(40, right_edge - text_left)
 
-        # Top text line: channel name + country
-        top_rect = QRect(text_left, rect.top() + 5, text_width, 20)
-        tf = QFont(option.font)
+        # Top text line: channel name + country (HiDPI-sized, never clips CJK glyphs)
+        top_rect = QRect(text_left, top_y, text_width, metrics.top_slot_height)
+        tf = QFont(metrics.title_font)
         tf.setWeight(QFont.DemiBold if row.is_active else QFont.Normal)
         painter.setFont(tf)
-        fg = c_subtle if is_dead_row else c_text
-        painter.setPen(fg)
+        painter.setPen(pal["dead_title_fg"] if (is_dead_row and not row.is_active) else pal["title_fg"])
         title_str = f"{row.channel.name} · {row.channel.country}" if row.channel.country else str(row.channel.name)
         elided_title = QFontMetrics(tf).elidedText(title_str, Qt.ElideRight, top_rect.width())
         painter.drawText(top_rect, Qt.AlignVCenter | Qt.AlignLeft, elided_title)
 
-        # Second text line: clean dot-separated muted metadata (分类 · 3线 · EPG) with zero micro-pills
+        # Second text line: dot-separated WCAG-safe metadata (分类 · 3线 · 本机实测 · EPG)
         meta_bits: list[str] = []
         cat_txt = str(row.category_label or "").strip()
         if cat_txt:
             meta_bits.append(cat_txt)
         if row.line_count > 1:
             meta_bits.append(f"{int(row.line_count)}线")
+        if int(getattr(row, "latency_ms", 0) or 0) > 0 and float(getattr(row, "tested_at", 0.0) or 0.0) > 0.0:
+            meta_bits.append(LOCAL_MEASURED_LABEL)
         if row.requires_proxy:
             meta_bits.append("需代理")
         elif row.status_key == "web":
@@ -357,26 +689,24 @@ class LiveChannelDelegate(QStyledItemDelegate):
             meta_bits.append(row.epg_now)
         sub_text = " · ".join(meta_bits) if meta_bits else "暂无节目单"
 
-        epg_rect = QRect(text_left, rect.top() + 25, max(40, star_rect.left() - 6 - text_left), 16)
-        ef = QFont(option.font)
-        base_pt = option.font.pointSizeF() if option.font.pointSizeF() > 0 else 9.5
-        ef.setPointSizeF(max(7.8, base_pt - 1.2))
-        painter.setFont(ef)
-        painter.setPen(c_muted if (has_epg or meta_bits) else c_subtle)
-        elided_sub = QFontMetrics(ef).elidedText(sub_text, Qt.ElideRight, epg_rect.width())
+        epg_y = option.rect.top() + metrics.epg_top
+        epg_rect = QRect(text_left, epg_y, max(40, star_rect.left() - 6 - text_left), metrics.epg_height)
+        painter.setFont(metrics.epg_font)
+        painter.setPen(pal["epg_fg"] if (has_epg or meta_bits) else pal["epg_empty_fg"])
+        elided_sub = QFontMetrics(metrics.epg_font).elidedText(sub_text, Qt.ElideRight, epg_rect.width())
         painter.drawText(epg_rect, Qt.AlignVCenter | Qt.AlignLeft, elided_sub)
 
         # Bottom 2px hairline progress bar when 0.0 <= row.epg_progress <= 1.0
         if 0.0 <= row.epg_progress <= 1.0:
             bar_w = max(40, star_rect.left() - 6 - text_left)
-            bar_y = rect.bottom() - 4
+            bar_y = option.rect.top() + metrics.progress_top
             painter.setPen(Qt.NoPen)
-            painter.setBrush(c_track)
-            painter.drawRoundedRect(QRect(text_left, bar_y, bar_w, 2), 1, 1)
+            painter.setBrush(pal["track"])
+            painter.drawRoundedRect(QRect(text_left, bar_y, bar_w, metrics.progress_height), 1, 1)
             fill_w = int(round(bar_w * row.epg_progress))
             if fill_w > 0:
-                painter.setBrush(c_accent)
-                painter.drawRoundedRect(QRect(text_left, bar_y, max(2, fill_w), 2), 1, 1)
+                painter.setBrush(pal["accent"])
+                painter.drawRoundedRect(QRect(text_left, bar_y, max(2, fill_w), metrics.progress_height), 1, 1)
 
         painter.restore()
 
@@ -405,10 +735,33 @@ class VirtualChannelListView(QListView):
         self.setMouseTracking(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollMode(QListView.ScrollPerPixel)
-        self.verticalScrollBar().setSingleStep(LiveChannelDelegate.ROW_HEIGHT)
         self.setSelectionMode(QListView.SingleSelection)
         self.verticalScrollBar().sliderPressed.connect(self._mark_user_scroll)
         self.verticalScrollBar().sliderMoved.connect(self._mark_user_scroll)
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+
+    def current_row_height(self) -> int:
+        return self._delegate.compute_metrics(self.font()).row_height
+
+    def apply_theme(self) -> None:
+        self._delegate.invalidate_theme_cache()
+        row_h = self.current_row_height()
+        vbar = self.verticalScrollBar()
+        if vbar is not None:
+            vbar.setSingleStep(row_h)
+        self.scheduleDelayedItemsLayout()
+        if self.viewport() is not None:
+            self.viewport().update()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event is not None and event.type() in {
+            QEvent.Type.FontChange,
+            QEvent.Type.StyleChange,
+            QEvent.Type.PaletteChange,
+        }:
+            self.apply_theme()
 
     @property
     def channel_model(self) -> LiveChannelListModel:
@@ -464,14 +817,17 @@ class VirtualChannelListView(QListView):
         vbar = self.verticalScrollBar()
         if vbar is None:
             return
+        if vbar.maximum() == 0 and self._model.rowCount() > 0:
+            self.doItemsLayout()
         saved_val, anchor_key, top_offset = state
+        row_h = self.current_row_height()
         target_val = 0
         if saved_val > 0:
             if anchor_key:
                 for idx, row in enumerate(self._model._rows):
                     if str(getattr(row.channel, "key", "") or "") == anchor_key:
                         if self.verticalScrollMode() == QListView.ScrollPerPixel:
-                            target_val = max(0, idx * LiveChannelDelegate.ROW_HEIGHT - top_offset)
+                            target_val = max(0, idx * row_h - top_offset)
                         else:
                             target_val = idx
                         break
@@ -584,7 +940,8 @@ class VirtualChannelListView(QListView):
 
     def _is_star_hit(self, pos: QPoint, index: QModelIndex) -> bool:
         rect = self.visualRect(index)
-        return pos.x() >= rect.right() - LiveChannelDelegate.STAR_WIDTH - 4
+        star_w = self._delegate.compute_metrics(self.font()).star_width
+        return pos.x() >= rect.right() - star_w - 4
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
