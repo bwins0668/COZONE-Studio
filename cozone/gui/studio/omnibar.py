@@ -4,8 +4,19 @@ from __future__ import annotations
 import sys
 import weakref
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QKeySequence, QLinearGradient, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QImage,
+    QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QPalette,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -25,10 +36,52 @@ from ...core.path_preview import describe_path
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ...engines.netdisk import text_pwd
 from ..task_model import fmt_bytes
-from .motion import animate_property, attach_console_hover, motion_enabled, spring_curve
+from .motion import _qt_valid, animate_property, attach_console_hover, motion_enabled, spring_curve, stop_animations_for
 from .search_history_bar import SearchHistoryBar
 from .theme import format_shortcut_display, mono_font, studio_theme
-from .widgets import PlatformAvatar, StatusBadge, attach_elevation
+from .widgets import PlatformAvatar, StatusBadge, _bind_theme_changed, attach_elevation
+
+
+def _rel_luminance(col: QColor) -> float:
+    def _lin(ch: float) -> float:
+        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(col.redF()) + 0.7152 * _lin(col.greenF()) + 0.0722 * _lin(col.blueF())
+
+
+def _wcag_contrast(fg: QColor, bg: QColor) -> float:
+    l1, l2 = _rel_luminance(fg), _rel_luminance(bg)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ensure_contrast(fg_hex: str, bg_hex: str, *, min_ratio: float = 4.5, fallback_hex: str = "") -> str:
+    fg = QColor(fg_hex)
+    bg = QColor(bg_hex)
+    if fg.isValid() and bg.isValid() and _wcag_contrast(fg, bg) >= min_ratio:
+        return fg.name()
+    if fallback_hex:
+        fb = QColor(fallback_hex)
+        if fb.isValid() and bg.isValid() and _wcag_contrast(fb, bg) >= min_ratio:
+            return fb.name()
+    light = QColor("#ffffff")
+    dark = QColor("#09090b")
+    if not bg.isValid():
+        return fg.name() if fg.isValid() else "#ffffff"
+    return light.name() if _wcag_contrast(light, bg) >= _wcag_contrast(dark, bg) else dark.name()
+
+
+def _measure_text_height(font: QFont, sample: str = "粘贴下载链接中文Agqy0123") -> int:
+    fm = QFontMetrics(font)
+    return max(int(fm.height()), int(fm.boundingRect(sample).height()))
+
+
+def _scaled_mono_font(widget: QWidget, ratio: float = 0.90, *, bold: bool = False) -> QFont:
+    app = QApplication.instance()
+    base_pt = float(app.font().pointSizeF()) if isinstance(app, QApplication) and app.font().pointSizeF() > 0 else float(widget.font().pointSizeF())
+    if base_pt <= 0:
+        base_pt = 9.5 * max(85, min(130, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
+    return mono_font(round(max(7.8, base_pt * ratio), 2), bold=bold)
 
 _MUSIC_DOMAIN_MARKERS: tuple[str, ...] = (
     "hires.cnhifi.net",
@@ -114,6 +167,7 @@ class IntentPopover(QFrame):
     def __init__(self, host: QWidget, anchor: QWidget):
         super().__init__(host)
         self.setObjectName("studioPopover")
+        self.setAccessibleName("链接解析浮层")
         attach_elevation(self, blur=28, y_offset=8, alpha=110)
         self._anchor = anchor
         self._raw = ""
@@ -155,8 +209,12 @@ class IntentPopover(QFrame):
 
         close_btn = QPushButton("收起", self)
         close_btn.setProperty("tier", "ghost")
+        close_btn.setFocusPolicy(Qt.StrongFocus)
+        close_btn.setAccessibleName("收起链接解析浮层")
+        close_btn.setToolTip("收起浮层")
         close_btn.setCursor(Qt.PointingHandCursor)
         close_btn.clicked.connect(self.dismiss)
+        self._close_btn = close_btn
         top.addWidget(close_btn)
         root.addLayout(top)
 
@@ -164,12 +222,17 @@ class IntentPopover(QFrame):
         bottom.setSpacing(8)
         self.pwd_edit = QLineEdit(self)
         self.pwd_edit.setPlaceholderText("提取码（若有）")
-        self.pwd_edit.setFixedWidth(130)
+        self.pwd_edit.setAccessibleName("网盘提取码")
+        self.pwd_edit.setFocusPolicy(Qt.StrongFocus)
+        self.pwd_edit.setMinimumWidth(130)
+        self.pwd_edit.returnPressed.connect(self._on_submit)
         self.pwd_edit.hide()
         bottom.addWidget(self.pwd_edit)
 
         self.login_hint_btn = QPushButton("", self)
         self.login_hint_btn.setProperty("tier", "ghost")
+        self.login_hint_btn.setFocusPolicy(Qt.StrongFocus)
+        self.login_hint_btn.setAccessibleName("平台登录状态")
         self.login_hint_btn.setCursor(Qt.PointingHandCursor)
         self.login_hint_btn.hide()
         self._login_plat = ""
@@ -179,6 +242,8 @@ class IntentPopover(QFrame):
         bottom.addStretch(1)
         self.discover_all_btn = QPushButton("三源齐搜", self)
         self.discover_all_btn.setProperty("tier", "ghost")
+        self.discover_all_btn.setFocusPolicy(Qt.StrongFocus)
+        self.discover_all_btn.setAccessibleName("三源齐搜")
         self.discover_all_btn.setCursor(Qt.PointingHandCursor)
         self.discover_all_btn.setToolTip("同时搜索磁力、网盘和电子书")
         self.discover_all_btn.clicked.connect(self._on_discover_all_clicked)
@@ -187,6 +252,8 @@ class IntentPopover(QFrame):
 
         self.discover_btn = QPushButton("搜磁力 / 网盘 / 电子书", self)
         self.discover_btn.setProperty("tier", "secondary")
+        self.discover_btn.setFocusPolicy(Qt.StrongFocus)
+        self.discover_btn.setAccessibleName("搜磁力网盘或电子书")
         self.discover_btn.setCursor(Qt.PointingHandCursor)
         self.discover_btn.clicked.connect(self._on_discover_clicked)
         self.discover_btn.hide()
@@ -194,6 +261,8 @@ class IntentPopover(QFrame):
 
         self.discover_netdisk_btn = QPushButton("搜网盘", self)
         self.discover_netdisk_btn.setProperty("tier", "primary")
+        self.discover_netdisk_btn.setFocusPolicy(Qt.StrongFocus)
+        self.discover_netdisk_btn.setAccessibleName("搜索网盘资源")
         self.discover_netdisk_btn.setCursor(Qt.PointingHandCursor)
         self.discover_netdisk_btn.clicked.connect(self._on_discover_netdisk_clicked)
         self.discover_netdisk_btn.hide()
@@ -201,6 +270,8 @@ class IntentPopover(QFrame):
 
         self.scrape_web_btn = QPushButton("提取网页分享…", self)
         self.scrape_web_btn.setProperty("tier", "secondary")
+        self.scrape_web_btn.setFocusPolicy(Qt.StrongFocus)
+        self.scrape_web_btn.setAccessibleName("提取网页分享链接")
         self.scrape_web_btn.setCursor(Qt.PointingHandCursor)
         self.scrape_web_btn.setToolTip("提取网页中的网盘和磁力链接")
         self._scrape_target = ""
@@ -212,6 +283,8 @@ class IntentPopover(QFrame):
 
         self.open_music_btn = QPushButton("在音乐 / CNHiFi 打开", self)
         self.open_music_btn.setProperty("tier", "primary")
+        self.open_music_btn.setFocusPolicy(Qt.StrongFocus)
+        self.open_music_btn.setAccessibleName("在音乐或CNHiFi打开")
         self.open_music_btn.setCursor(Qt.PointingHandCursor)
         self.open_music_btn.setToolTip("在音乐或 CNHiFi 打开")
         self.open_music_btn.clicked.connect(
@@ -222,10 +295,23 @@ class IntentPopover(QFrame):
 
         self.submit_btn = QPushButton("加入传输队列", self)
         self.submit_btn.setProperty("tier", "primary")
+        self.submit_btn.setFocusPolicy(Qt.StrongFocus)
+        self.submit_btn.setAccessibleName("加入传输队列")
         self.submit_btn.setCursor(Qt.PointingHandCursor)
         self.submit_btn.clicked.connect(self._on_submit)
         bottom.addWidget(self.submit_btn)
         root.addLayout(bottom)
+
+        self._action_btns: tuple[QPushButton, ...] = (
+            self._close_btn,
+            self.login_hint_btn,
+            self.discover_all_btn,
+            self.discover_btn,
+            self.discover_netdisk_btn,
+            self.scrape_web_btn,
+            self.open_music_btn,
+            self.submit_btn,
+        )
 
         self.history_bar = SearchHistoryBar(
             self,
@@ -241,7 +327,208 @@ class IntentPopover(QFrame):
             clear_fn=self._clear_history_queries,
         )
         root.addWidget(self.history_bar)
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
         self.hide()
+
+    def apply_theme(self) -> None:
+        if not _qt_valid(self):
+            return
+        card_hex = studio_theme.token("card")
+        input_hex = studio_theme.token("input")
+        border_strong = studio_theme.token("border_strong")
+        accent_hex = studio_theme.token("accent")
+        hover_hex = studio_theme.token("hover")
+        text_fg = _ensure_contrast(studio_theme.token("text"), card_hex)
+        muted_fg = _ensure_contrast(studio_theme.token("muted"), card_hex, fallback_hex=text_fg)
+        inp_fg = _ensure_contrast(studio_theme.token("text"), input_hex)
+        inp_ph = _ensure_contrast(studio_theme.token("muted"), input_hex, fallback_hex=inp_fg)
+
+        self.title_lbl.setStyleSheet(f"color: {text_fg}; background: transparent;")
+        self.path_lbl.setStyleSheet(f"color: {muted_fg}; background: transparent;")
+        self._apply_probe_label_contrast()
+
+        pwd_pal = self.pwd_edit.palette()
+        pwd_pal.setColor(QPalette.Text, QColor(inp_fg))
+        pwd_pal.setColor(QPalette.PlaceholderText, QColor(inp_ph))
+        pwd_pal.setColor(QPalette.Base, QColor(input_hex))
+        self.pwd_edit.setPalette(pwd_pal)
+
+        btn_py = max(4, studio_theme.metric("btn_py"))
+        btn_px = max(10, studio_theme.metric("btn_px"))
+        ghost_qss = (
+            f"QPushButton {{ background: transparent; color: {muted_fg}; border: 1px solid transparent; "
+            f"border-radius: 8px; padding: {btn_py}px {btn_px}px; font-weight: 500; }}"
+            f"QPushButton:hover {{ background: {hover_hex}; color: {text_fg}; }}"
+            f"QPushButton:focus {{ border: 1.5px solid {accent_hex}; color: {text_fg}; }}"
+        )
+        for gb in (self._close_btn, self.login_hint_btn, self.discover_all_btn):
+            gb.setStyleSheet(ghost_qss)
+
+        pwd_th = _measure_text_height(self.pwd_edit.font(), "缺码兜底提取码Agqy")
+        pwd_pv = max(4, round(pwd_th * 0.22))
+        self.pwd_edit.setStyleSheet(
+            f"QLineEdit {{ background: {input_hex}; color: {inp_fg}; border: 1px solid {border_strong}; "
+            f"border-radius: 8px; padding: {pwd_pv}px 10px; }}"
+            f"QLineEdit:focus {{ border: 1.5px solid {accent_hex}; }}"
+        )
+
+        self._sync_metrics_layout()
+        self._harden_history_bar()
+        if self.isVisible():
+            self.place()
+        self.update()
+
+    def _apply_probe_label_contrast(self) -> None:
+        card_hex = studio_theme.token("card")
+        role = str(self.probe_lbl.property("role") or "muted").strip()
+        tok = "err" if role == "err_strong" else ("warn" if role == "warn_strong" else "muted")
+        fg = _ensure_contrast(studio_theme.token(tok), card_hex, fallback_hex=studio_theme.token("text"))
+        weight = " font-weight: 600;" if role in ("err_strong", "warn_strong") else ""
+        self.probe_lbl.setStyleSheet(f"color: {fg}; background: transparent;{weight}")
+
+    def _sync_metrics_layout(self) -> None:
+        if not _qt_valid(self):
+            return
+        title_h = _measure_text_height(self.title_lbl.font(), "已识别链接中文Agqy")
+        path_h = _measure_text_height(self.path_lbl.font(), "预计保存路径中文Agqy")
+        self.title_lbl.setMinimumHeight(title_h + 2)
+        self.path_lbl.setMinimumHeight(path_h + 2)
+
+        pwd_fm = QFontMetrics(self.pwd_edit.font())
+        pwd_th = _measure_text_height(self.pwd_edit.font(), "缺码兜底提取码Agqy")
+        pwd_pv = max(4, round(pwd_th * 0.22))
+        self.pwd_edit.setMinimumHeight(max(32, pwd_th + 2 * pwd_pv + 6))
+        self.pwd_edit.setMinimumWidth(max(130, pwd_fm.boundingRect("缺码兜底提取码").width() + 28))
+
+        btn_py = max(4, studio_theme.metric("btn_py"))
+        for btn in self._action_btns:
+            sample = btn.text().strip() or "加入传输队列Agqy"
+            bt_h = _measure_text_height(btn.font(), sample)
+            btn.setMinimumHeight(max(30, bt_h + 2 * btn_py + 6))
+
+    def _harden_history_bar(self) -> None:
+        """Ensure embedded search history chips maintain WCAG >= 4.5:1 contrast & HiDPI zero-clip heights."""
+        if not _qt_valid(self.history_bar):
+            return
+        card_hex = studio_theme.token("card")
+        card2_hex = studio_theme.token("card2")
+        hover_hex = studio_theme.token("hover")
+        border_hex = studio_theme.token("border")
+        border_strong = studio_theme.token("border_strong")
+        accent_hex = studio_theme.token("accent")
+
+        card_text = _ensure_contrast(studio_theme.token("text"), card_hex)
+        card_muted = _ensure_contrast(studio_theme.token("muted"), card_hex, fallback_hex=card_text)
+        chip_text = _ensure_contrast(studio_theme.token("text"), card2_hex)
+        chip_muted = _ensure_contrast(studio_theme.token("muted"), card2_hex, fallback_hex=chip_text)
+
+        app = QApplication.instance()
+        ui_font = QFont(app.font()) if isinstance(app, QApplication) else QFont(self.font())
+        base_pt = ui_font.pointSizeF() if ui_font.pointSizeF() > 0 else 9.5
+        chip_pt = round(max(8.5, base_pt * 0.92), 1)
+        chip_font = QFont(ui_font)
+        chip_font.setPointSizeF(chip_pt)
+
+        chip_th = _measure_text_height(chip_font, "最近搜源中文Agqy×")
+        chip_h = max(26, chip_th + 10)
+        del_sz = max(20, chip_h - 6)
+        rad = chip_h // 2
+
+        frame_qss = (
+            f"QFrame#studioSearchHistoryChip {{ background: {card2_hex}; border: 1px solid {border_hex}; "
+            f"border-radius: {rad}px; }}"
+            f"QFrame#studioSearchHistoryChip:hover {{ background: {hover_hex}; border-color: {border_strong}; }}"
+        )
+        pick_qss = (
+            f"QPushButton#studioSearchHistoryPickBtn {{ background: transparent; border: none; color: {chip_muted}; "
+            f"font-size: {chip_pt}pt; padding: 2px 3px 2px 8px; }}"
+            f"QPushButton#studioSearchHistoryPickBtn:hover {{ color: {chip_text}; }}"
+            f"QPushButton#studioSearchHistoryPickBtn:focus {{ color: {chip_text}; }}"
+        )
+        del_qss = (
+            f"QPushButton#studioSearchHistoryDelBtn {{ background: transparent; border: none; border-radius: {del_sz // 2}px; "
+            f"color: {chip_muted}; font-size: {chip_pt}pt; padding: 0px; }}"
+            f"QPushButton#studioSearchHistoryDelBtn:hover {{ background: {border_hex}; color: {chip_text}; }}"
+            f"QPushButton#studioSearchHistoryDelBtn:focus {{ border: 1px solid {accent_hex}; color: {chip_text}; }}"
+        )
+        clear_qss = (
+            f"QPushButton#studioSearchHistoryClearBtn {{ background: transparent; border: 1px solid transparent; "
+            f"border-radius: {rad}px; color: {card_muted}; font-size: {chip_pt}pt; padding: 2px 8px; }}"
+            f"QPushButton#studioSearchHistoryClearBtn:hover {{ background: {hover_hex}; border-color: {border_hex}; color: {card_text}; }}"
+            f"QPushButton#studioSearchHistoryClearBtn:focus {{ border-color: {accent_hex}; color: {card_text}; }}"
+        )
+
+        lbl_total_w = 0
+        for lbl in self.history_bar.findChildren(QLabel):
+            lbl.setFont(chip_font)
+            lbl.setMinimumHeight(chip_th + 2)
+            lw = QFontMetrics(chip_font).horizontalAdvance(lbl.text()) + 6
+            lbl.setMinimumWidth(lw)
+            lbl.setStyleSheet(f"color: {card_muted}; background: transparent;")
+            lbl_total_w += lw
+
+        chip_widths: list[int] = []
+        for chip in self.history_bar.findChildren(QFrame, "studioSearchHistoryChip"):
+            chip.setFixedHeight(chip_h)
+            chip.setStyleSheet(frame_qss)
+            pb = chip.findChild(QPushButton, "studioSearchHistoryPickBtn")
+            db = chip.findChild(QPushButton, "studioSearchHistoryDelBtn")
+            pb_w = 0
+            if pb is not None:
+                q = str(pb.property("_history_query") or pb.text() or "").strip()
+                pb.setFont(chip_font)
+                pb.setFixedHeight(max(chip_th + 4, chip_h - 2))
+                pb_w = QFontMetrics(chip_font).horizontalAdvance(pb.text()) + 16
+                pb.setMinimumWidth(pb_w)
+                pb.setFocusPolicy(Qt.StrongFocus)
+                if not pb.accessibleName().strip():
+                    pb.setAccessibleName(f"搜索历史 {q}")
+                pb.setStyleSheet(pick_qss)
+            if db is not None:
+                q = str(db.property("_history_query") or "").strip()
+                db.setFont(chip_font)
+                db.setFixedSize(del_sz, del_sz)
+                db.setFocusPolicy(Qt.StrongFocus)
+                if not db.accessibleName().strip():
+                    db.setAccessibleName(f"删除 {q}")
+                db.setStyleSheet(del_qss)
+            if pb_w > 0:
+                cw = pb_w + del_sz + 8
+                chip.setMinimumWidth(cw)
+                chip_widths.append(cw)
+            if chip.layout() is not None:
+                chip.layout().activate()
+            chip.updateGeometry()
+
+        clr_w = 0
+        clr_btn = self.history_bar.findChild(QPushButton, "studioSearchHistoryClearBtn")
+        if clr_btn is not None:
+            clr_btn.setFont(chip_font)
+            clr_btn.setFixedHeight(chip_h)
+            clr_w = QFontMetrics(chip_font).horizontalAdvance(clr_btn.text()) + 20
+            clr_btn.setMinimumWidth(clr_w)
+            clr_btn.setFocusPolicy(Qt.StrongFocus)
+            clr_btn.setAccessibleName("清空最近搜源历史")
+            clr_btn.setStyleSheet(clear_qss)
+
+        lay_sp = self.history_bar.layout().spacing() if self.history_bar.layout() is not None else 5
+        item_cnt = (1 if lbl_total_w else 0) + len(chip_widths) + (1 if clr_w else 0)
+        self._history_bar_needed_w = lbl_total_w + sum(chip_widths) + clr_w + max(0, item_cnt - 1) * max(4, lay_sp) + 8
+        self.history_bar.setMinimumHeight(chip_h + 4)
+        if self.history_bar.layout() is not None:
+            self.history_bar.layout().activate()
+        self.history_bar.updateGeometry()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        et = event.type()
+        dpr_ev = getattr(QEvent, "DevicePixelRatioChange", None)
+        if et in (QEvent.FontChange, QEvent.ApplicationFontChange, QEvent.StyleChange) or (dpr_ev is not None and et == dpr_ev):
+            self._sync_metrics_layout()
+            self._harden_history_bar()
+            if self.isVisible():
+                self.place()
 
     def _record_omnibar_raw(self) -> str:
         kw = str(self._raw or "").strip()
@@ -281,25 +568,28 @@ class IntentPopover(QFrame):
     def _remove_history_query(self, query: str) -> None:
         shared_search_history_store().remove("omnibar", query)
         self.history_bar.refresh()
+        self._harden_history_bar()
         if self.isVisible():
             self.place()
 
     def _clear_history_queries(self) -> None:
         shared_search_history_store().clear("omnibar")
         self.history_bar.refresh()
+        self._harden_history_bar()
         if self.isVisible():
             self.place()
 
     def show_recent_history(self) -> bool:
         self.history_bar.set_suppressed(False)
         self.history_bar.refresh()
+        self._harden_history_bar()
         if not self.history_bar.chip_queries():
             return False
         self._raw = ""
         self._probe_gen += 1
         self.probe_lbl.hide()
         self.probe_lbl.clear()
-        self.probe_lbl.setStyleSheet("")
+        self._apply_probe_label_contrast()
         self.avatar.set_platform("unknown", "史")
         self.title_lbl.setText("最近搜索历史")
         self.kind_badge.set_badge(f"{len(self.history_bar.chip_queries())} 条记录", "muted")
@@ -313,6 +603,7 @@ class IntentPopover(QFrame):
         self.discover_all_btn.hide()
         self.submit_btn.hide()
         self.history_bar.show()
+        self._sync_metrics_layout()
         self.place()
         self.show()
         self.raise_()
@@ -335,7 +626,7 @@ class IntentPopover(QFrame):
             return
         self.probe_lbl.hide()
         self.probe_lbl.clear()
-        self.probe_lbl.setStyleSheet("")
+        self._apply_probe_label_contrast()
         count = int(info.get("count", 0))
         plats = list(info.get("platforms") or ())
         if count == 0:
@@ -435,6 +726,8 @@ class IntentPopover(QFrame):
 
         self.history_bar.set_suppressed(count != 0)
         self.history_bar.refresh()
+        self._harden_history_bar()
+        self._sync_metrics_layout()
         was_visible = self.isVisible()
         self.place()
         if not was_visible and motion_enabled(self.parentWidget()):
@@ -487,6 +780,9 @@ class IntentPopover(QFrame):
     def _on_probe_done(self, gen: int, worker, res, err, host_obj) -> None:
         from ..qthreads import release
 
+        if not _qt_valid(self):
+            release(worker)
+            return
         if worker is self._probe_worker:
             self._probe_worker = None
         release(worker)
@@ -518,21 +814,42 @@ class IntentPopover(QFrame):
                 self.probe_lbl.setProperty("role", "muted")
             self.probe_lbl.style().unpolish(self.probe_lbl)
             self.probe_lbl.style().polish(self.probe_lbl)
+            self._apply_probe_label_contrast()
             self.probe_lbl.show()
+        self._sync_metrics_layout()
         self.place()
 
     def place(self) -> None:
         host = self.parentWidget()
-        if host is None:
+        if not _qt_valid(host) or not _qt_valid(self._anchor):
             return
         pos = self._anchor.mapTo(host, QPoint(0, self._anchor.height() + 6))
-        w = max(460, min(680, self._anchor.width() + 60, host.width() - 32))
+        max_w = max(280, host.width() - 32)
+        w = min(max_w, max(min(460, max_w), min(680, self._anchor.width() + 60)))
+        hist_w = 0
+        if not self.history_bar.isHidden():
+            if self.history_bar.layout() is not None:
+                self.history_bar.layout().activate()
+            self.history_bar.updateGeometry()
+            hist_w = max(
+                self.history_bar.sizeHint().width(),
+                self.history_bar.minimumSizeHint().width(),
+                int(getattr(self, "_history_bar_needed_w", 0) or 0),
+            ) + 36
+        if self.layout() is not None:
+            self.layout().activate()
         self.adjustSize()
-        h = max(112, self.sizeHint().height())
-        x = max(16, min(pos.x(), host.width() - w - 16))
-        self.setGeometry(x, pos.y(), w, h)
+        sh = self.sizeHint()
+        w = min(max_w, max(w, min(max(sh.width(), hist_w), max_w)))
+        max_h = max(112, host.height() - 24)
+        h = min(max_h, max(112, sh.height()))
+        x = max(16, min(pos.x(), max(16, host.width() - w - 16)))
+        y = max(8, min(pos.y(), max(8, host.height() - h - 12)))
+        self.setGeometry(x, y, w, h)
 
     def dismiss(self) -> None:
+        if not _qt_valid(self):
+            return
         self._probe_gen += 1
         pw = self._probe_worker
         if pw is not None:
@@ -548,9 +865,19 @@ class IntentPopover(QFrame):
         if motion_enabled(self) and self.isVisible():
             cur = self.geometry()
             end_r = QRect(cur.x(), max(40, cur.y() - 8), cur.width(), cur.height())
-            animate_property(self, b"geometry", cur, end_r, duration=110, curve=QEasingCurve.InCubic, on_finished=self.hide)
+
+            def _hide_self() -> None:
+                if _qt_valid(self):
+                    self.hide()
+
+            animate_property(self, b"geometry", cur, end_r, duration=110, curve=QEasingCurve.InCubic, on_finished=_hide_self)
         else:
+            stop_animations_for(self)
             self.hide()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        stop_animations_for(self)
+        super().closeEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
@@ -608,28 +935,37 @@ class WorkspaceSwitcherPopover(QFrame):
     def __init__(self, host: QWidget, anchor: QWidget):
         super().__init__(host)
         self.setObjectName("studioWorkspacePopover")
+        self.setAccessibleName("切换工作区菜单")
+        self.setFocusPolicy(Qt.StrongFocus)
         attach_elevation(self, blur=28, y_offset=8, alpha=110)
         self._anchor = anchor
         self._watching = False
         self._active_ws = "cinema"
+        self._ws_order: list[str] = [m[0] for m in self._MODULES]
         self._item_btns: dict[str, QPushButton] = {}
+        self._item_labels: dict[str, tuple[QLabel, QLabel, QLabel]] = {}
         self._dot_lbls: dict[str, tuple[QLabel, str]] = {}
         self._check_lbls: dict[str, QLabel] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(6)
+        self._root_lay = root
 
         hdr = QLabel("切换工作区", self)
-        hdr.setProperty("role", "heading")
+        hdr.setProperty("role", "muted")
         hdr.setContentsMargins(6, 2, 6, 2)
+        self._hdr_lbl = hdr
         root.addWidget(hdr)
 
+        prev_btn: QPushButton | None = None
         for ws_id, title, icon_key, desc, shortcut in self._MODULES:
             btn = _WorkspaceItemButton(self)
             btn.setObjectName("studioWorkspaceItem")
+            btn.setFocusPolicy(Qt.StrongFocus)
+            btn.setAccessibleName(f"切换到{title}工作区，{desc}")
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setFixedHeight(56)
+            btn.setMinimumHeight(56)
             btn.setProperty("active", ws_id == self._active_ws)
             bl = QHBoxLayout(btn)
             bl.setContentsMargins(10, 8, 10, 8)
@@ -646,7 +982,7 @@ class WorkspaceSwitcherPopover(QFrame):
 
             txt_col = QVBoxLayout()
             txt_col.setContentsMargins(0, 0, 0, 0)
-            txt_col.setSpacing(1)
+            txt_col.setSpacing(2)
             top_line = QHBoxLayout()
             top_line.setContentsMargins(0, 0, 0, 0)
             top_line.setSpacing(6)
@@ -654,8 +990,8 @@ class WorkspaceSwitcherPopover(QFrame):
             t_lbl.setProperty("role", "section")
             t_lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             sc_lbl = QLabel(format_shortcut_display(shortcut), btn)
-            sc_lbl.setFont(mono_font(7.8))
-            sc_lbl.setProperty("role", "subtle")
+            sc_lbl.setFont(_scaled_mono_font(self, 0.84))
+            sc_lbl.setProperty("role", "muted")
             sc_lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             top_line.addWidget(t_lbl)
             top_line.addStretch(1)
@@ -676,43 +1012,69 @@ class WorkspaceSwitcherPopover(QFrame):
 
             btn.clicked.connect(lambda _c=False, w=ws_id: self._choose(w))
             root.addWidget(btn)
+            if prev_btn is not None:
+                QWidget.setTabOrder(prev_btn, btn)
+            prev_btn = btn
             self._item_btns[ws_id] = btn
+            self._item_labels[ws_id] = (t_lbl, d_lbl, sc_lbl)
             self._check_lbls[ws_id] = chk
 
-        self._bind_theme()
-        self._refresh_checks()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
         self.hide()
 
-    def _bind_theme(self) -> None:
-        ref = weakref.ref(self)
-        bound = [True]
+    def apply_theme(self) -> None:
+        if not _qt_valid(self):
+            return
+        card_hex = studio_theme.token("card")
+        sel_hex = studio_theme.token("sel")
+        text_fg = _ensure_contrast(studio_theme.token("text"), card_hex)
+        muted_card = _ensure_contrast(studio_theme.token("muted"), card_hex, fallback_hex=text_fg)
+        text_sel = _ensure_contrast(studio_theme.token("text"), sel_hex)
+        muted_sel = _ensure_contrast(studio_theme.token("muted"), sel_hex, fallback_hex=text_sel)
 
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
+        self._hdr_lbl.setStyleSheet(f"color: {muted_card}; background: transparent; font-weight: 600;")
+        sc_font = _scaled_mono_font(self, 0.84)
+        for ws_id, (t_lbl, d_lbl, sc_lbl) in self._item_labels.items():
+            active = ws_id == self._active_ws
+            tfg = text_sel if active else text_fg
+            mfg = muted_sel if active else muted_card
+            sc_lbl.setFont(sc_font)
+            t_lbl.setStyleSheet(f"color: {tfg}; background: transparent;")
+            d_lbl.setStyleSheet(f"color: {mfg}; background: transparent;")
+            sc_lbl.setStyleSheet(f"color: {mfg}; background: transparent;")
 
-        def _on_theme(_name: str = "") -> None:
-            w = ref()
-            if w is None:
-                _unbind()
-                return
-            try:
-                _ = w.objectName()
-                w._refresh_checks()
-            except RuntimeError:
-                _unbind()
+        self._sync_metrics_layout()
+        self._refresh_checks()
+        if self.isVisible():
+            self.place()
+        self.update()
 
-        self._unbind_theme = _unbind
-        studio_theme.theme_changed.connect(_on_theme)
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
+    def _sync_metrics_layout(self) -> None:
+        if not _qt_valid(self):
+            return
+        hdr_h = _measure_text_height(self._hdr_lbl.font(), "切换工作区Agqy")
+        self._hdr_lbl.setMinimumHeight(hdr_h + 6)
+        for ws_id, btn in self._item_btns.items():
+            t_lbl, d_lbl, sc_lbl = self._item_labels[ws_id]
+            t_h = _measure_text_height(t_lbl.font(), t_lbl.text())
+            d_h = _measure_text_height(d_lbl.font(), d_lbl.text())
+            sc_h = _measure_text_height(sc_lbl.font(), sc_lbl.text())
+            row1_h = max(t_h, sc_h)
+            t_lbl.setMinimumHeight(row1_h + 2)
+            sc_lbl.setMinimumHeight(row1_h + 2)
+            d_lbl.setMinimumHeight(d_h + 2)
+            item_h = max(56, row1_h + d_h + 22)
+            btn.setFixedHeight(item_h)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        et = event.type()
+        dpr_ev = getattr(QEvent, "DevicePixelRatioChange", None)
+        if et in (QEvent.FontChange, QEvent.ApplicationFontChange, QEvent.StyleChange) or (dpr_ev is not None and et == dpr_ev):
+            self._sync_metrics_layout()
+            if self.isVisible():
+                self.place()
 
     def _choose(self, ws_id: str) -> None:
         self.dismiss()
@@ -724,7 +1086,7 @@ class WorkspaceSwitcherPopover(QFrame):
             btn.setProperty("active", k == ws_id)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
-        self._refresh_checks()
+        self.apply_theme()
 
     def _refresh_checks(self, *_args) -> None:
         pix = studio_theme.icon("check", "accent", 14).pixmap(14, 14)
@@ -737,32 +1099,84 @@ class WorkspaceSwitcherPopover(QFrame):
 
     def place(self) -> None:
         host = self.parentWidget()
-        if host is None:
+        if not _qt_valid(host) or not _qt_valid(self._anchor):
             return
         pos = self._anchor.mapTo(host, QPoint(0, self._anchor.height() + 6))
-        w = min(464, max(380, host.width() - 32))
+        max_w = max(280, host.width() - 24)
+        w = min(464, max(min(380, max_w), max_w))
+        w = min(w, max_w)
         self.adjustSize()
-        h = max(154, self.sizeHint().height())
-        x = max(12, min(pos.x(), host.width() - w - 12))
-        self.setGeometry(x, pos.y(), w, h)
+        max_h = max(154, host.height() - 20)
+        h = min(max_h, max(154, self.sizeHint().height()))
+        x = max(12, min(pos.x(), max(12, host.width() - w - 12)))
+        y = max(8, min(pos.y(), max(8, host.height() - h - 12)))
+        self.setGeometry(x, y, w, h)
 
     def popup(self) -> None:
+        self._sync_metrics_layout()
         self.place()
         self.show()
         self.raise_()
         if not self._watching and QApplication.instance() is not None:
             QApplication.instance().installEventFilter(self)
             self._watching = True
+        cur_btn = self._item_btns.get(self._active_ws)
+        if cur_btn is not None and _qt_valid(cur_btn):
+            cur_btn.setFocus(Qt.OtherFocusReason)
         self.visibility_changed.emit(True)
+
+    def _move_focus(self, step: int) -> None:
+        if not self._ws_order:
+            return
+        fw = QApplication.focusWidget()
+        cur_idx = 0
+        for idx, ws_id in enumerate(self._ws_order):
+            if self._item_btns.get(ws_id) is fw:
+                cur_idx = idx
+                break
+        else:
+            if self._active_ws in self._ws_order:
+                cur_idx = self._ws_order.index(self._active_ws)
+        nxt = self._item_btns.get(self._ws_order[(cur_idx + step) % len(self._ws_order)])
+        if nxt is not None and _qt_valid(nxt):
+            nxt.setFocus(Qt.TabFocusReason)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self.dismiss()
+            event.accept()
+            return
+        if key == Qt.Key_Down:
+            self._move_focus(1)
+            event.accept()
+            return
+        if key == Qt.Key_Up:
+            self._move_focus(-1)
+            event.accept()
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            fw = QApplication.focusWidget()
+            for ws_id, btn in self._item_btns.items():
+                if btn is fw:
+                    self._choose(ws_id)
+                    event.accept()
+                    return
+        super().keyPressEvent(event)
 
     def dismiss(self) -> None:
         was_vis = self.isVisible()
         if self._watching and QApplication.instance() is not None:
             QApplication.instance().removeEventFilter(self)
             self._watching = False
+        stop_animations_for(self)
         self.hide()
         if was_vis:
             self.visibility_changed.emit(False)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        stop_animations_for(self)
+        super().closeEvent(event)
 
     def toggle(self) -> None:
         if self.isVisible():
@@ -803,6 +1217,7 @@ class OmniBar(QWidget):
     def __init__(self, host_obj, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("studioTopBar")
+        self.setAccessibleName("顶部命令与导航栏")
         self.setFixedHeight(48)
         self._host = host_obj
         self._compact = False
@@ -815,10 +1230,13 @@ class OmniBar(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 7, 10, 7)
         lay.setSpacing(6)
+        self._root_lay = lay
 
         # Left brand & collapse trigger
         self.rail_btn = QPushButton(self)
         self.rail_btn.setProperty("tier", "ghost")
+        self.rail_btn.setFocusPolicy(Qt.StrongFocus)
+        self.rail_btn.setAccessibleName("折叠或展开导航栏")
         self.rail_btn.setFixedSize(32, 32)
         self.rail_btn.setCursor(Qt.PointingHandCursor)
         self.rail_btn.setToolTip("折叠 / 展开导航栏")
@@ -829,6 +1247,8 @@ class OmniBar(QWidget):
         self.workspace_btn = QPushButton(self)
         self.workspace_btn.setObjectName("studioWorkspaceBtn")
         self.workspace_btn.setCheckable(True)
+        self.workspace_btn.setFocusPolicy(Qt.StrongFocus)
+        self.workspace_btn.setAccessibleName("切换工作区")
         self.workspace_btn.setFixedHeight(34)
         self.workspace_btn.setCursor(Qt.PointingHandCursor)
         self.workspace_btn.setToolTip("切换工作区")
@@ -869,7 +1289,7 @@ class OmniBar(QWidget):
         lay.addWidget(self.workspace_btn, 0, Qt.AlignVCenter)
 
         ver = QLabel(f"v{__version__}", self)
-        ver.setProperty("role", "subtle")
+        ver.setProperty("role", "muted")
         ver.hide()
         self._ver_lbl = ver
         lay.addWidget(ver, 0, Qt.AlignVCenter)
@@ -878,10 +1298,12 @@ class OmniBar(QWidget):
         # Center Universal Spotlight OmniBar input (visible only in grab workspace to avoid double search bars)
         self.input = QLineEdit(self)
         self.input.setObjectName("studioOmniInput")
+        self.input.setFocusPolicy(Qt.StrongFocus)
+        self.input.setMinimumWidth(140)
         self.input.setFixedHeight(34)
         self.input.setMaximumWidth(620)
         self.input.setAccessibleName("粘贴下载链接")
-        self._search_act = self.input.addAction(studio_theme.icon("search", "subtle", 14), QLineEdit.LeadingPosition)
+        self._search_act = self.input.addAction(studio_theme.icon("search", "muted", 14), QLineEdit.LeadingPosition)
         self.input.returnPressed.connect(self._on_return)
         self._debounce = QTimer(self, singleShot=True, interval=180, timeout=self._emit_analyse)
         self.input.textChanged.connect(lambda _t: self._debounce.start())
@@ -893,7 +1315,9 @@ class OmniBar(QWidget):
         cmd_label = format_shortcut_display("Ctrl+K") if sys.platform == "darwin" else "Ctrl K"
         self.cmd_btn = QPushButton(cmd_label, self)
         self.cmd_btn.setProperty("pill", True)
-        self.cmd_btn.setFont(mono_font(8.2))
+        self.cmd_btn.setFocusPolicy(Qt.StrongFocus)
+        self.cmd_btn.setAccessibleName("打开命令面板")
+        self.cmd_btn.setFont(_scaled_mono_font(self, 0.86))
         self.cmd_btn.setFixedHeight(30)
         self.cmd_btn.setCursor(Qt.PointingHandCursor)
         self.cmd_btn.setToolTip(format_shortcut_display("命令面板（Ctrl+K）"))
@@ -905,6 +1329,8 @@ class OmniBar(QWidget):
         self.bridge_btn = QPushButton("伴侣", self)
         self.bridge_btn.setProperty("pill", True)
         self.bridge_btn.setProperty("bridge", "active")
+        self.bridge_btn.setFocusPolicy(Qt.StrongFocus)
+        self.bridge_btn.setAccessibleName("浏览器桥接状态")
         self.bridge_btn.setFixedHeight(30)
         self.bridge_btn.setCursor(Qt.PointingHandCursor)
         self.bridge_btn.setToolTip("浏览器桥接运行中")
@@ -912,10 +1338,12 @@ class OmniBar(QWidget):
         self.bridge_btn.hide()
         lay.addWidget(self.bridge_btn, 0, Qt.AlignVCenter)
 
-        # Right status & controls (uniform 30px baseline; status capsules auto-hidden when idle / 0 unread)
+        # Right status & controls (uniform baseline; status capsules auto-hidden when idle / 0 unread)
         self.speed_btn = QPushButton("空闲", self)
         self.speed_btn.setProperty("pill", True)
-        self.speed_btn.setFont(mono_font(8.5))
+        self.speed_btn.setFocusPolicy(Qt.StrongFocus)
+        self.speed_btn.setAccessibleName("当前下载速度与队列控制")
+        self.speed_btn.setFont(_scaled_mono_font(self, 0.90))
         self.speed_btn.setFixedHeight(30)
         self.speed_btn.setCursor(Qt.PointingHandCursor)
         self.speed_btn.clicked.connect(self.pause_clicked)
@@ -924,6 +1352,8 @@ class OmniBar(QWidget):
 
         self.notify_btn = QPushButton("", self)
         self.notify_btn.setProperty("pill", True)
+        self.notify_btn.setFocusPolicy(Qt.StrongFocus)
+        self.notify_btn.setAccessibleName("通知与异常中心")
         self.notify_btn.setFixedHeight(30)
         self.notify_btn.setCursor(Qt.PointingHandCursor)
         self.notify_btn.setToolTip("通知与异常中心")
@@ -937,6 +1367,8 @@ class OmniBar(QWidget):
 
         self.mini_btn = QPushButton(self)
         self.mini_btn.setProperty("tier", "ghost")
+        self.mini_btn.setFocusPolicy(Qt.StrongFocus)
+        self.mini_btn.setAccessibleName("切换下载浮条")
         self.mini_btn.setFixedSize(30, 30)
         self.mini_btn.setCursor(Qt.PointingHandCursor)
         self.mini_btn.setToolTip("切换下载浮条")
@@ -945,6 +1377,7 @@ class OmniBar(QWidget):
 
         self.help_btn = QPushButton(self)
         self.help_btn.setProperty("tier", "ghost")
+        self.help_btn.setFocusPolicy(Qt.StrongFocus)
         self.help_btn.setFixedSize(30, 30)
         self.help_btn.setCursor(Qt.PointingHandCursor)
         self.help_btn.setAccessibleName("问号")
@@ -957,6 +1390,8 @@ class OmniBar(QWidget):
 
         self.theme_btn = QPushButton(self)
         self.theme_btn.setProperty("tier", "ghost")
+        self.theme_btn.setFocusPolicy(Qt.StrongFocus)
+        self.theme_btn.setAccessibleName("切换主题")
         self.theme_btn.setFixedSize(30, 30)
         self.theme_btn.setCursor(Qt.PointingHandCursor)
         self.theme_btn.setToolTip("切换主题")
@@ -978,6 +1413,8 @@ class OmniBar(QWidget):
 
         self.win_min_btn = QPushButton(self._win_ctrl_box)
         self.win_min_btn.setProperty("tier", "win")
+        self.win_min_btn.setFocusPolicy(Qt.StrongFocus)
+        self.win_min_btn.setAccessibleName("最小化窗口")
         self.win_min_btn.setFixedSize(34, 30)
         self.win_min_btn.setToolTip("最小化")
         self.win_min_btn.clicked.connect(self.win_minimize_clicked)
@@ -986,6 +1423,8 @@ class OmniBar(QWidget):
 
         self.win_max_btn = QPushButton(self._win_ctrl_box)
         self.win_max_btn.setProperty("tier", "win")
+        self.win_max_btn.setFocusPolicy(Qt.StrongFocus)
+        self.win_max_btn.setAccessibleName("最大化或还原窗口")
         self.win_max_btn.setFixedSize(34, 30)
         self.win_max_btn.setToolTip("最大化 / 还原")
         self.win_max_btn.clicked.connect(self.win_maximize_clicked)
@@ -994,6 +1433,8 @@ class OmniBar(QWidget):
 
         self.win_close_btn = QPushButton(self._win_ctrl_box)
         self.win_close_btn.setProperty("tier", "win_close")
+        self.win_close_btn.setFocusPolicy(Qt.StrongFocus)
+        self.win_close_btn.setAccessibleName("关闭窗口")
         self.win_close_btn.setFixedSize(36, 30)
         self.win_close_btn.setToolTip("关闭窗口")
         self.win_close_btn.clicked.connect(self.win_close_clicked)
@@ -1002,51 +1443,211 @@ class OmniBar(QWidget):
         self._win_ctrl_box.hide()
         lay.addWidget(self._win_ctrl_box, 0, Qt.AlignVCenter)
 
+        tab_chain = (
+            self.rail_btn,
+            self.workspace_btn,
+            self.input,
+            self.cmd_btn,
+            self.bridge_btn,
+            self.speed_btn,
+            self.notify_btn,
+            self.mini_btn,
+            self.help_btn,
+            self.theme_btn,
+            self.win_min_btn,
+            self.win_max_btn,
+            self.win_close_btn,
+        )
+        for a, b in zip(tab_chain, tab_chain[1:]):
+            QWidget.setTabOrder(a, b)
+
         self.popover: IntentPopover | None = None
-        self._bind_theme()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        if not _qt_valid(self):
+            return
+        surf_hex = studio_theme.token("surface")
+        input_hex = studio_theme.token("input")
+        card_hex = studio_theme.token("card")
+        card2_hex = studio_theme.token("card2")
+        hover_hex = studio_theme.token("hover")
+        border_hex = studio_theme.token("border")
+        border_strong = studio_theme.token("border_strong")
+        accent_hex = studio_theme.token("accent")
+
+        surf_text = _ensure_contrast(studio_theme.token("text"), surf_hex)
+        surf_muted = _ensure_contrast(studio_theme.token("muted"), surf_hex, fallback_hex=surf_text)
+        inp_text = _ensure_contrast(studio_theme.token("text"), input_hex)
+        inp_ph = _ensure_contrast(studio_theme.token("muted"), input_hex, fallback_hex=inp_text)
+        bridge_text = _ensure_contrast(studio_theme.token("text"), card2_hex)
+
+        self._brand_title.setStyleSheet(f"color: {surf_text}; background: transparent;")
+        self._ver_lbl.setStyleSheet(f"color: {surf_muted}; background: transparent;")
+
+        inp_pal = self.input.palette()
+        inp_pal.setColor(QPalette.Text, QColor(inp_text))
+        inp_pal.setColor(QPalette.PlaceholderText, QColor(inp_ph))
+        inp_pal.setColor(QPalette.Base, QColor(input_hex))
+        self.input.setPalette(inp_pal)
+
+        self._sync_metrics_layout(
+            surf_text=surf_text,
+            surf_muted=surf_muted,
+            inp_text=inp_text,
+            input_hex=input_hex,
+            card_hex=card_hex,
+            card2_hex=card2_hex,
+            bridge_text=bridge_text,
+            hover_hex=hover_hex,
+            border_hex=border_hex,
+            border_strong=border_strong,
+            accent_hex=accent_hex,
+        )
         self._refresh_icons()
+        if self.popover is not None and _qt_valid(self.popover):
+            self.popover.apply_theme()
+        self.update()
 
-    def _bind_theme(self) -> None:
-        ref = weakref.ref(self)
-        bound = [True]
+    def _sync_metrics_layout(
+        self,
+        *,
+        surf_text: str | None = None,
+        surf_muted: str | None = None,
+        inp_text: str | None = None,
+        input_hex: str | None = None,
+        card_hex: str | None = None,
+        card2_hex: str | None = None,
+        bridge_text: str | None = None,
+        hover_hex: str | None = None,
+        border_hex: str | None = None,
+        border_strong: str | None = None,
+        accent_hex: str | None = None,
+    ) -> None:
+        if not _qt_valid(self):
+            return
+        surf_hex = studio_theme.token("surface")
+        s_txt = surf_text or _ensure_contrast(studio_theme.token("text"), surf_hex)
+        s_mut = surf_muted or _ensure_contrast(studio_theme.token("muted"), surf_hex, fallback_hex=s_txt)
+        i_bg = input_hex or studio_theme.token("input")
+        i_txt = inp_text or _ensure_contrast(studio_theme.token("text"), i_bg)
+        c_bg = card_hex or studio_theme.token("card")
+        c2_bg = card2_hex or studio_theme.token("card2")
+        b_txt = bridge_text or _ensure_contrast(studio_theme.token("text"), c2_bg)
+        hov = hover_hex or studio_theme.token("hover")
+        brd = border_hex or studio_theme.token("border")
+        brd_s = border_strong or studio_theme.token("border_strong")
+        acc = accent_hex or studio_theme.token("accent")
 
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
+        self.cmd_btn.setFont(_scaled_mono_font(self, 0.86))
+        self.speed_btn.setFont(_scaled_mono_font(self, 0.90))
 
-        def _on_theme(_name: str = "") -> None:
-            w = ref()
-            if w is None:
-                _unbind()
-                return
-            try:
-                _ = w.objectName()
-                w._refresh_icons()
-            except RuntimeError:
-                _unbind()
+        app = QApplication.instance()
+        ui_font = QFont(app.font()) if isinstance(app, QApplication) else QFont(self.font())
+        scale_k = max(85, min(130, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
+        base_pt = ui_font.pointSizeF() if ui_font.pointSizeF() > 0 else round(9.5 * scale_k, 2)
+        input_pt = round(max(9.8 * scale_k, base_pt * 1.03), 1)
+        input_font = QFont(ui_font)
+        input_font.setPointSizeF(input_pt)
+        self.input.setFont(input_font)
 
-        self._unbind_theme = _unbind
-        studio_theme.theme_changed.connect(_on_theme)
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
+        brand_pt = round(max(10.6 * scale_k, base_pt * 1.11), 1)
+        brand_font = QFont(ui_font)
+        brand_font.setPointSizeF(brand_pt)
+        brand_font.setWeight(QFont.Weight.Bold)
+        self._brand_title.setFont(brand_font)
+        self._brand_title.setStyleSheet(
+            f"color: {s_txt}; background: transparent; font-size: {brand_pt}pt; font-weight: 700;"
+        )
+
+        input_th = max(
+            _measure_text_height(input_font, "粘贴下载链接中文Agqy0123"),
+            _measure_text_height(self.input.font(), "粘贴下载链接中文Agqy0123"),
+        )
+        input_pv = max(2, round(input_th * 0.14))
+        input_h = max(34, input_th + 2 * input_pv + 6)
+        input_rad = min(20, input_h // 2)
+        self.input.setFixedHeight(input_h)
+        self.input.setStyleSheet(
+            f"QLineEdit#studioOmniInput {{ background: {i_bg}; color: {i_txt}; border: 1px solid {brd_s}; "
+            f"border-radius: {input_rad}px; padding: {input_pv}px 14px; font-size: {input_pt}pt; }}"
+            f"QLineEdit#studioOmniInput:hover {{ border-color: {brd_s}; }}"
+            f"QLineEdit#studioOmniInput:focus {{ background: {c_bg}; border: 1.5px solid {acc}; }}"
+        )
+
+        title_th = max(
+            _measure_text_height(brand_font, "电子书影院Agqy"),
+            _measure_text_height(self._brand_title.font(), "电子书影院Agqy"),
+        )
+        self._brand_title.setMinimumHeight(title_th + 2)
+        ws_h = max(34, title_th + 12)
+        self.workspace_btn.setFixedHeight(ws_h)
+        ws_min_w = max(84, QFontMetrics(brand_font).horizontalAdvance(self._brand_title.text() or "电子书") + 50)
+        if not self._nav_rail_visible:
+            ws_min_w = max(112, ws_min_w + 18)
+        self.workspace_btn.setMinimumWidth(ws_min_w)
+
+        pill_th = max(
+            _measure_text_height(self.speed_btn.font(), "↓ 999.9 MB/s 队列已暂停Agqy"),
+            _measure_text_height(self.cmd_btn.font(), "Ctrl K"),
+            _measure_text_height(self.bridge_btn.font(), "伴侣"),
+        )
+        pill_py = max(3, studio_theme.metric("pill_py"))
+        pill_px = max(10, studio_theme.metric("pill_px"))
+        pill_h = max(30, pill_th + 2 * pill_py + 6)
+        pill_rad = min(18, pill_h // 2)
+        pill_qss = (
+            f"QPushButton {{ background: transparent; color: {s_mut}; border: 1px solid {brd}; "
+            f"border-radius: {pill_rad}px; padding: {pill_py}px {pill_px}px; font-weight: 500; }}"
+            f"QPushButton:hover {{ background: {hov}; color: {s_txt}; border-color: {brd_s}; }}"
+            f"QPushButton:focus {{ border: 1.5px solid {acc}; color: {s_txt}; }}"
+        )
+        bridge_qss = (
+            f"QPushButton {{ background: {c2_bg}; color: {b_txt}; border: 1px solid {brd_s}; "
+            f"border-radius: {pill_rad}px; padding: {pill_py}px {pill_px}px; font-weight: 600; }}"
+            f"QPushButton:hover {{ border-color: {acc}; color: {s_txt}; }}"
+            f"QPushButton:focus {{ border: 1.5px solid {acc}; }}"
+        )
+        for pb in (self.cmd_btn, self.speed_btn, self.notify_btn):
+            pb.setFixedHeight(pill_h)
+            pb.setStyleSheet(pill_qss)
+        self.bridge_btn.setFixedHeight(pill_h)
+        self.bridge_btn.setStyleSheet(bridge_qss)
+
+        icon_h = max(30, min(40, pill_h))
+        rail_sz = max(32, icon_h)
+        self.rail_btn.setFixedSize(rail_sz, rail_sz)
+        for tb in (self.mini_btn, self.help_btn, self.theme_btn):
+            tb.setFixedSize(icon_h, icon_h)
+        self.win_min_btn.setFixedSize(max(34, icon_h + 2), icon_h)
+        self.win_max_btn.setFixedSize(max(34, icon_h + 2), icon_h)
+        self.win_close_btn.setFixedSize(max(36, icon_h + 4), icon_h)
+
+        bar_h = max(48, max(input_h, ws_h, pill_h, rail_sz) + 14)
+        if self.height() != bar_h:
+            self.setFixedHeight(bar_h)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        et = event.type()
+        dpr_ev = getattr(QEvent, "DevicePixelRatioChange", None)
+        if et in (QEvent.FontChange, QEvent.ApplicationFontChange, QEvent.StyleChange) or (dpr_ev is not None and et == dpr_ev):
+            self._sync_metrics_layout()
 
     def shutdown(self) -> None:
         unbind_fn = getattr(self, "_unbind_theme", None)
         if callable(unbind_fn):
             unbind_fn()
         for tmr in (getattr(self, "_debounce", None), getattr(self, "_help_reset", None)):
-            if tmr is not None:
+            if tmr is not None and _qt_valid(tmr):
                 try:
                     tmr.stop()
                 except RuntimeError:
                     pass
+        stop_animations_for(self)
+        if self.popover is not None and _qt_valid(self.popover):
+            stop_animations_for(self.popover)
 
     def set_frameless_controls(self, enabled: bool) -> None:
         self._frameless = bool(enabled) and sys.platform != "darwin"
@@ -1116,13 +1717,14 @@ class OmniBar(QWidget):
                 self.popover.dismiss()
         else:
             self.input.show()
+        self._sync_metrics_layout()
 
     def set_nav_rail_visible(self, visible: bool) -> None:
         self._nav_rail_visible = bool(visible)
         show_chev = not self._nav_rail_visible
         if hasattr(self, "_brand_chev"):
             self._brand_chev.setVisible(show_chev)
-        self.workspace_btn.setMinimumWidth(112 if show_chev else 84)
+        self._sync_metrics_layout()
         if show_chev:
             self._refresh_workspace_chevron(self.workspace_btn.isChecked())
 
@@ -1226,7 +1828,7 @@ class OmniBar(QWidget):
         return is_music_url(text)
 
     def _emit_analyse(self) -> None:
-        if self.popover is None:
+        if not _qt_valid(self) or self.popover is None or not _qt_valid(self.popover):
             return
         text = self.input.text().strip()
         if not text:
@@ -1353,7 +1955,10 @@ class OmniBar(QWidget):
         self.help_btn.setIcon(studio_theme.icon("help", "accent" if pressed else "muted", 14))
 
     def _reset_help_clicks(self) -> None:
-        self._help_reset.stop()
+        if not _qt_valid(self):
+            return
+        if _qt_valid(self._help_reset):
+            self._help_reset.stop()
         self._help_clicks = 0
 
     def _count_help_click(self) -> None:
@@ -1383,7 +1988,7 @@ class OmniBar(QWidget):
         self.mini_btn.setIcon(studio_theme.icon("pin", "muted", 14))
         self._set_help_icon(self.help_btn.isDown())
         if hasattr(self, "_search_act"):
-            self._search_act.setIcon(studio_theme.icon("search", "subtle", 14))
+            self._search_act.setIcon(studio_theme.icon("search", "muted", 14))
         is_dark = studio_theme.is_dark
         self.theme_btn.setIcon(studio_theme.icon("sun" if is_dark else "moon", "muted", 15))
         self.win_min_btn.setIcon(studio_theme.icon("win_min", "muted", 13))

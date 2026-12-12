@@ -3,8 +3,19 @@ from __future__ import annotations
 
 import weakref
 
-from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QGuiApplication, QLinearGradient, QPainter, QPen
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QDragEnterEvent,
+    QDropEvent,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QLinearGradient,
+    QPainter,
+    QPalette,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -12,18 +23,69 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
 from ..task_model import fmt_bytes
-from .motion import AnimatedProgressTracker, animate_property, animate_variant, motion_enabled, spring_curve
+from .motion import (
+    AnimatedProgressTracker,
+    _qt_valid,
+    animate_property,
+    animate_variant,
+    motion_enabled,
+    spring_curve,
+    stop_animations_for,
+)
 from .theme import mono_font, studio_theme
-from .widgets import _BackdropScrim, attach_elevation
+from .widgets import _BackdropScrim, _bind_theme_changed, attach_elevation
+
+
+def _rel_luminance(col: QColor) -> float:
+    def _lin(ch: float) -> float:
+        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(col.redF()) + 0.7152 * _lin(col.greenF()) + 0.0722 * _lin(col.blueF())
+
+
+def _wcag_contrast(fg: QColor, bg: QColor) -> float:
+    l1, l2 = _rel_luminance(fg), _rel_luminance(bg)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ensure_contrast(fg_hex: str, bg_hex: str, *, min_ratio: float = 4.5, fallback_hex: str = "") -> str:
+    fg = QColor(fg_hex)
+    bg = QColor(bg_hex)
+    if fg.isValid() and bg.isValid() and _wcag_contrast(fg, bg) >= min_ratio:
+        return fg.name()
+    if fallback_hex:
+        fb = QColor(fallback_hex)
+        if fb.isValid() and bg.isValid() and _wcag_contrast(fb, bg) >= min_ratio:
+            return fb.name()
+    light = QColor("#ffffff")
+    dark = QColor("#09090b")
+    if not bg.isValid():
+        return fg.name() if fg.isValid() else "#ffffff"
+    return light.name() if _wcag_contrast(light, bg) >= _wcag_contrast(dark, bg) else dark.name()
+
+
+def _measure_text_height(font: QFont, sample: str = "中文下载Agqy0123456789") -> int:
+    fm = QFontMetrics(font)
+    return max(int(fm.height()), int(fm.boundingRect(sample).height()))
+
+
+def _scaled_mono_font(widget: QWidget, ratio: float = 0.96, *, bold: bool = False) -> QFont:
+    app = QApplication.instance()
+    base_pt = float(app.font().pointSizeF()) if isinstance(app, QApplication) and app.font().pointSizeF() > 0 else float(widget.font().pointSizeF())
+    if base_pt <= 0:
+        base_pt = 9.5 * max(85, min(130, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
+    return mono_font(round(max(8.0, base_pt * ratio), 2), bold=bold)
 
 
 class _RingGauge(QWidget):
-    """32x32 circular progress ring indicator with smooth damped arc interpolation."""
+    """Circular progress ring indicator with smooth damped arc interpolation."""
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -31,9 +93,12 @@ class _RingGauge(QWidget):
         self._display_pct: float = 0.0
         self._active: bool = False
         self._paused: bool = False
+        self.setAccessibleName("下载进度环")
         self.setFixedSize(32, 32)
 
     def set_state(self, pct: float, *, active: bool, paused: bool) -> None:
+        if not _qt_valid(self):
+            return
         target = max(0.0, min(100.0, float(pct or 0.0)))
         self._active = bool(active)
         self._paused = bool(paused)
@@ -44,30 +109,41 @@ class _RingGauge(QWidget):
             return
         self._pct = target
         if motion_enabled(self):
+            def _apply_pct(v) -> None:
+                if _qt_valid(self):
+                    self._display_pct = float(v)
+                    self.update()
+
             animate_variant(
                 self,
                 "ring_pct",
                 self._display_pct,
                 target,
-                lambda v: (setattr(self, "_display_pct", float(v)), self.update()),
+                _apply_pct,
                 duration=240,
                 curve=QEasingCurve.OutCubic,
             )
         else:
+            stop_animations_for(self, recursive=False)
             self._display_pct = target
             self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        r = QRectF(3.5, 3.5, self.width() - 7.0, self.height() - 7.0)
-        p.setPen(QPen(QColor(studio_theme.token("track")), 3.0))
+        w = float(self.width())
+        h = float(self.height())
+        side = max(16.0, min(w, h))
+        stroke = max(2.8, min(4.2, side * 0.095))
+        inset = stroke * 0.5 + 2.0
+        r = QRectF(inset, inset, max(4.0, w - inset * 2.0), max(4.0, h - inset * 2.0))
+        p.setPen(QPen(QColor(studio_theme.token("track")), stroke))
         p.setBrush(Qt.NoBrush)
         p.drawEllipse(r)
 
         if self._active or self._display_pct > 0.2:
             col_key = "warn" if self._paused else ("ok" if self._display_pct >= 99.5 else "accent")
-            pen = QPen(QColor(studio_theme.token(col_key)), 3.2)
+            pen = QPen(QColor(studio_theme.token(col_key)), stroke + 0.2)
             pen.setCapStyle(Qt.RoundCap)
             p.setPen(pen)
             span = int(-max(10.0, self._display_pct) * 3.6 * 16)
@@ -76,7 +152,8 @@ class _RingGauge(QWidget):
         dot_col = QColor(studio_theme.token("warn" if self._paused else ("ok" if self._active else "muted")))
         p.setPen(Qt.NoPen)
         p.setBrush(dot_col)
-        p.drawEllipse(QRectF(12.5, 12.5, 7.0, 7.0))
+        dot_d = max(6.0, min(10.0, side * 0.22))
+        p.drawEllipse(QRectF((w - dot_d) * 0.5, (h - dot_d) * 0.5, dot_d, dot_d))
         p.end()
 
 
@@ -91,6 +168,8 @@ class MiniFloatingPill(QFrame):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setObjectName("studioMiniPill")
+        self.setAccessibleName("迷你下载浮条")
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAcceptDrops(True)
         self.setFixedSize(348, 56)
@@ -104,22 +183,29 @@ class MiniFloatingPill(QFrame):
         self._speed_bps: float = 0.0
         self._running: int = 0
         self._queued: int = 0
+        self._avg_pct: float = 0.0
+        self._icon_sz: int = 13
         self._tracker = AnimatedProgressTracker(0.26)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 7, 10, 7)
         lay.setSpacing(8)
+        self._root_lay = lay
 
         self.ring = _RingGauge(self)
         lay.addWidget(self.ring)
 
         info = QVBoxLayout()
         info.setContentsMargins(0, 0, 0, 0)
-        info.setSpacing(1)
+        info.setSpacing(2)
+        self._info_lay = info
         self.speed_lbl = QLabel("空闲", self)
-        self.speed_lbl.setFont(mono_font(9.2, bold=True))
+        self.speed_lbl.setProperty("role", "strong")
+        self.speed_lbl.setAccessibleName("当前下载速度")
+        self.speed_lbl.setFont(_scaled_mono_font(self, 0.97, bold=True))
         self.sub_lbl = QLabel("拖拽链接至此下载", self)
         self.sub_lbl.setProperty("role", "muted")
+        self.sub_lbl.setAccessibleName("当前队列状态")
         info.addWidget(self.speed_lbl)
         info.addWidget(self.sub_lbl)
         lay.addLayout(info, 1)
@@ -131,9 +217,9 @@ class MiniFloatingPill(QFrame):
         self.pause_btn = QPushButton("", self)
         self.pause_btn.setProperty("tier", "ghost")
         self.pause_btn.setProperty("roundIcon", True)
+        self.pause_btn.setFocusPolicy(Qt.StrongFocus)
         self.pause_btn.setFixedSize(28, 28)
         self.pause_btn.setIconSize(QSize(13, 13))
-        self.pause_btn.setIcon(studio_theme.icon("pause", "text", 13))
         self.pause_btn.setCursor(Qt.PointingHandCursor)
         self.pause_btn.setToolTip("暂停 / 继续全局队列")
         self.pause_btn.setAccessibleName("暂停或继续队列")
@@ -143,9 +229,9 @@ class MiniFloatingPill(QFrame):
         self.restore_btn = QPushButton("", self)
         self.restore_btn.setProperty("tier", "ghost")
         self.restore_btn.setProperty("roundIcon", True)
+        self.restore_btn.setFocusPolicy(Qt.StrongFocus)
         self.restore_btn.setFixedSize(28, 28)
         self.restore_btn.setIconSize(QSize(13, 13))
-        self.restore_btn.setIcon(studio_theme.icon("win_restore", "muted", 13))
         self.restore_btn.setCursor(Qt.PointingHandCursor)
         self.restore_btn.setToolTip("返回主窗口")
         self.restore_btn.setAccessibleName("返回主窗口")
@@ -155,54 +241,147 @@ class MiniFloatingPill(QFrame):
         self._close_btn = QPushButton("", self)
         self._close_btn.setProperty("tier", "ghost")
         self._close_btn.setProperty("roundIcon", True)
+        self._close_btn.setFocusPolicy(Qt.StrongFocus)
         self._close_btn.setFixedSize(28, 28)
         self._close_btn.setIconSize(QSize(13, 13))
-        self._close_btn.setIcon(studio_theme.icon("x", "muted", 13))
         self._close_btn.setCursor(Qt.PointingHandCursor)
         self._close_btn.setToolTip("关闭迷你浮条")
         self._close_btn.setAccessibleName("关闭迷你浮条")
         self._close_btn.clicked.connect(self.hide)
         btn_row.addWidget(self._close_btn)
         lay.addLayout(btn_row)
-        self._bind_theme()
 
-    def _bind_theme(self) -> None:
-        ref = weakref.ref(self)
-        bound = [True]
+        QWidget.setTabOrder(self.pause_btn, self.restore_btn)
+        QWidget.setTabOrder(self.restore_btn, self._close_btn)
 
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
 
-        def _on_theme(_name: str = "") -> None:
-            w = ref()
-            if w is None:
-                _unbind()
-                return
-            try:
-                _ = w.objectName()
-                w._sync_pill_icons()
-            except RuntimeError:
-                _unbind()
+    def apply_theme(self) -> None:
+        if not _qt_valid(self):
+            return
+        card_hex = studio_theme.token("accent_bg" if self._drag_hover else "card")
+        text_fg = _ensure_contrast(studio_theme.token("text"), card_hex)
+        muted_fg = _ensure_contrast(studio_theme.token("muted"), card_hex, fallback_hex=text_fg)
+        hover_hex = studio_theme.token("hover")
+        pressed_hex = studio_theme.token("pressed")
+        accent_hex = studio_theme.token("accent")
 
-        self._unbind_theme = _unbind
-        studio_theme.theme_changed.connect(_on_theme)
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
+        pal = self.palette()
+        pal.setColor(QPalette.Window, QColor(card_hex))
+        pal.setColor(QPalette.WindowText, QColor(text_fg))
+        self.setPalette(pal)
+
+        self.speed_lbl.setStyleSheet(f"color: {text_fg}; background: transparent; border: none;")
+        self.sub_lbl.setStyleSheet(f"color: {muted_fg}; background: transparent; border: none;")
+        self._sync_metrics_layout(
+            text_fg=text_fg,
+            hover_hex=hover_hex,
+            pressed_hex=pressed_hex,
+            accent_hex=accent_hex,
+        )
+        self._sync_pill_icons()
+        if _qt_valid(self.ring):
+            self.ring.update()
+        self.update()
+
+    def _sync_metrics_layout(
+        self,
+        *,
+        text_fg: str | None = None,
+        hover_hex: str | None = None,
+        pressed_hex: str | None = None,
+        accent_hex: str | None = None,
+    ) -> None:
+        if not _qt_valid(self):
+            return
+        app = QApplication.instance()
+        ui_font = QFont(app.font()) if isinstance(app, QApplication) else QFont(self.font())
+        speed_font = _scaled_mono_font(self, 0.97, bold=True)
+        self.speed_lbl.setFont(speed_font)
+        self.sub_lbl.setFont(ui_font)
+
+        speed_h = _measure_text_height(speed_font, "↓ 999.9 MB/s 空闲解析准备中Agqy")
+        sub_h = _measure_text_height(ui_font, "拖拽链接至此下载 99% Agqy")
+        self.speed_lbl.setMinimumHeight(speed_h + 2)
+        self.sub_lbl.setMinimumHeight(sub_h + 2)
+
+        v_pad = max(7, round(max(speed_h, sub_h) * 0.35))
+        info_gap = max(2, round(sub_h * 0.12))
+        self._info_lay.setSpacing(info_gap)
+        self._root_lay.setContentsMargins(12, v_pad, 10, v_pad)
+
+        pill_h = max(56, speed_h + sub_h + info_gap + 2 * v_pad + 8)
+        ring_sz = max(32, min(44, pill_h - 2 * v_pad))
+        self.ring.setFixedSize(ring_sz, ring_sz)
+
+        btn_sz = max(28, min(38, round(pill_h * 0.50)))
+        self._icon_sz = max(13, round(btn_sz * 0.46))
+        rad = btn_sz // 2
+        card_hex = studio_theme.token("card")
+        fg_c = text_fg or _ensure_contrast(studio_theme.token("text"), card_hex)
+        hov_c = hover_hex or studio_theme.token("hover")
+        prs_c = pressed_hex or studio_theme.token("pressed")
+        acc_c = accent_hex or studio_theme.token("accent")
+        btn_qss = (
+            f"QPushButton {{ background: transparent; color: {fg_c}; border: 1px solid transparent; "
+            f"border-radius: {rad}px; padding: 0px; }}"
+            f"QPushButton:hover {{ background: {hov_c}; }}"
+            f"QPushButton:pressed {{ background: {prs_c}; }}"
+            f"QPushButton:focus {{ border: 1.5px solid {acc_c}; }}"
+        )
+        for btn in (self.pause_btn, self.restore_btn, self._close_btn):
+            btn.setFixedSize(btn_sz, btn_sz)
+            btn.setIconSize(QSize(self._icon_sz, self._icon_sz))
+            btn.setStyleSheet(btn_qss)
+
+        speed_w = QFontMetrics(speed_font).horizontalAdvance("↓ 99.9 MB/s")
+        sub_w = QFontMetrics(ui_font).horizontalAdvance("2 进行 · 9 排队 · 99%")
+        text_w = max(speed_w, sub_w)
+        pill_w = max(348, min(520, 12 + ring_sz + 8 + text_w + 14 + 3 * btn_sz + 8 + 10))
+        if self.width() != pill_w or self.height() != pill_h:
+            self.setFixedSize(pill_w, pill_h)
+            if self.isVisible():
+                self.clamp_to_screen(margin=8)
 
     def _sync_pill_icons(self, _name: str = "") -> None:
-        self._close_btn.setIcon(studio_theme.icon("x", "muted", 13))
-        self.restore_btn.setIcon(studio_theme.icon("win_restore", "muted", 13))
+        if not _qt_valid(self):
+            return
+        card_hex = studio_theme.token("card")
+        muted_col = _ensure_contrast(studio_theme.token("muted"), card_hex)
+        text_col = _ensure_contrast(studio_theme.token("text"), card_hex)
+        warn_col = _ensure_contrast(studio_theme.token("warn"), card_hex, fallback_hex=text_col)
+        sz = self._icon_sz
+        self._close_btn.setIcon(studio_theme.icon("x", "muted", sz, color_override=muted_col))
+        self.restore_btn.setIcon(studio_theme.icon("win_restore", "muted", sz, color_override=muted_col))
         self.pause_btn.setIcon(
-            studio_theme.icon("play" if self._paused else "pause", "warn" if self._paused else "text", 13)
+            studio_theme.icon(
+                "play" if self._paused else "pause",
+                "warn" if self._paused else "text",
+                sz,
+                color_override=warn_col if self._paused else text_col,
+            )
         )
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        et = event.type()
+        dpr_ev = getattr(QEvent, "DevicePixelRatioChange", None)
+        if et in (QEvent.FontChange, QEvent.ApplicationFontChange, QEvent.StyleChange) or (dpr_ev is not None and et == dpr_ev):
+            self._sync_metrics_layout()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_metrics_layout()
+        self.clamp_to_screen(margin=8)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        stop_animations_for(self)
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        stop_animations_for(self)
+        super().closeEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -292,23 +471,75 @@ class MiniFloatingPill(QFrame):
         self._refresh_status()
         super().leaveEvent(event)
 
-    def snap_to_screen_edge(self, *, margin: int = 8, threshold: int = 24) -> None:
-        scr = QGuiApplication.screenAt(self.frameGeometry().center()) or QGuiApplication.primaryScreen()
+    def _target_screen_geometry(self, center: QPoint | None = None) -> QRect | None:
+        pt = center if center is not None else self.frameGeometry().center()
+        scr = QGuiApplication.screenAt(pt) or QGuiApplication.primaryScreen()
         if scr is None:
+            try:
+                scr = self.screen()
+            except Exception:
+                scr = None
+        if scr is None:
+            screens = QGuiApplication.screens()
+            scr = screens[0] if screens else None
+        if scr is None:
+            return None
+        return scr.availableGeometry()
+
+    def clamp_to_screen(self, pos: QPoint | None = None, *, margin: int = 8) -> QPoint:
+        """Clamp pill geometry strictly within the active screen's ``availableGeometry``."""
+        cur = QPoint(pos) if pos is not None else self.pos()
+        avail = self._target_screen_geometry(
+            QPoint(cur.x() + self.width() // 2, cur.y() + self.height() // 2)
+        )
+        if avail is None or avail.isEmpty():
+            return cur
+        eff_mx = max(0, min(int(margin), max(0, (avail.width() - self.width()) // 2)))
+        eff_my = max(0, min(int(margin), max(0, (avail.height() - self.height()) // 2)))
+        min_x = avail.left() + eff_mx
+        max_x = max(min_x, avail.right() + 1 - self.width() - eff_mx)
+        min_y = avail.top() + eff_my
+        max_y = max(min_y, avail.bottom() + 1 - self.height() - eff_my)
+        clamped = QPoint(
+            max(min_x, min(max_x, cur.x())),
+            max(min_y, min(max_y, cur.y())),
+        )
+        if clamped != self.pos():
+            self.move(clamped)
+        return clamped
+
+    def snap_to_screen_edge(self, *, margin: int = 8, threshold: int = 24) -> None:
+        avail = self._target_screen_geometry()
+        if avail is None or avail.isEmpty():
             return
-        avail = scr.availableGeometry()
+        eff_mx = max(0, min(int(margin), max(0, (avail.width() - self.width()) // 2)))
+        eff_my = max(0, min(int(margin), max(0, (avail.height() - self.height()) // 2)))
         x, y = self.x(), self.y()
         if abs(x - avail.left()) <= threshold:
-            x = avail.left() + margin
+            x = avail.left() + eff_mx
         elif abs((avail.right() + 1) - (x + self.width())) <= threshold:
-            x = avail.right() + 1 - self.width() - margin
+            x = avail.right() + 1 - self.width() - eff_mx
         if abs(y - avail.top()) <= threshold:
-            y = avail.top() + margin
+            y = avail.top() + eff_my
         elif abs((avail.bottom() + 1) - (y + self.height())) <= threshold:
-            y = avail.bottom() + 1 - self.height() - margin
-        x = max(avail.left() + margin, min(avail.right() + 1 - self.width() - margin, x))
-        y = max(avail.top() + margin, min(avail.bottom() + 1 - self.height() - margin, y))
-        self.move(x, y)
+            y = avail.bottom() + 1 - self.height() - eff_my
+        self.clamp_to_screen(QPoint(x, y), margin=eff_mx if eff_mx == eff_my else margin)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self.hide()
+            event.accept()
+            return
+        if key == Qt.Key_Space:
+            self.toggle_pause_requested.emit()
+            event.accept()
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            self.restore_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
@@ -319,7 +550,8 @@ class MiniFloatingPill(QFrame):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            target = event.globalPosition().toPoint() - self._drag_offset
+            self.clamp_to_screen(target, margin=0)
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -340,19 +572,20 @@ class MiniFloatingPill(QFrame):
         if md is not None and (md.hasUrls() or md.hasText()):
             self._drag_hover = True
             self.speed_lbl.setText("松手立即加入下载")
-            self.update()
+            self.apply_theme()
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
         self._drag_hover = False
-        self.update()
+        self._refresh_status()
+        self.apply_theme()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
         self._drag_hover = False
-        self.update()
+        self.apply_theme()
         md = event.mimeData()
         if md is not None and md.hasUrls():
             paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile() and u.toLocalFile()]
@@ -404,6 +637,8 @@ class QuickHelpOverlay(QFrame):
     def __init__(self, host: QWidget):
         super().__init__(host)
         self.setObjectName("studioModalCard")
+        self.setAccessibleName("快捷键与操作指引")
+        self.setFocusPolicy(Qt.StrongFocus)
         self._host_ref = weakref.ref(host)
         self._prior_focus_ref: weakref.ReferenceType[QWidget] | None = None
         self._scrim = _BackdropScrim(host)
@@ -417,16 +652,22 @@ class QuickHelpOverlay(QFrame):
         head = QHBoxLayout()
         t = QLabel("快捷键与操作指引", self)
         t.setProperty("role", "title")
+        self._title_lbl = t
         close_b = QPushButton("关闭 (Esc)", self)
         close_b.setProperty("tier", "ghost")
+        close_b.setFocusPolicy(Qt.StrongFocus)
+        close_b.setAccessibleName("关闭快捷键指引")
+        close_b.setToolTip("关闭快捷键指引")
         close_b.setCursor(Qt.PointingHandCursor)
         close_b.clicked.connect(self.dismiss)
+        self._close_btn = close_b
         head.addWidget(t, 1)
         head.addWidget(close_b)
         root.addLayout(head)
 
         ctx_box = QFrame(self)
         ctx_box.setObjectName("studioHelpContextBox")
+        self._ctx_box = ctx_box
         ctx_lay = QVBoxLayout(ctx_box)
         ctx_lay.setContentsMargins(12, 8, 12, 8)
         ctx_lay.setSpacing(3)
@@ -436,14 +677,25 @@ class QuickHelpOverlay(QFrame):
         self._ws_sub_lbl.setProperty("role", "muted")
         self._ws_sub_lbl.setWordWrap(True)
         self._ws_tip_lbl = QLabel("", ctx_box)
-        self._ws_tip_lbl.setProperty("role", "subtle")
+        self._ws_tip_lbl.setProperty("role", "muted")
         self._ws_tip_lbl.setWordWrap(True)
         ctx_lay.addWidget(self._ws_title_lbl)
         ctx_lay.addWidget(self._ws_sub_lbl)
         ctx_lay.addWidget(self._ws_tip_lbl)
         root.addWidget(ctx_box)
 
-        grid = QGridLayout()
+        scroll = QScrollArea(self)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFocusPolicy(Qt.NoFocus)
+        scroll.setStyleSheet("background: transparent; border: none;")
+        self._scroll = scroll
+
+        body = QWidget(scroll)
+        body.setStyleSheet("background: transparent;")
+        grid = QGridLayout(body)
+        grid.setContentsMargins(0, 2, 4, 2)
         grid.setHorizontalSpacing(18)
         grid.setVerticalSpacing(6)
         grid.setColumnStretch(1, 1)
@@ -457,46 +709,130 @@ class QuickHelpOverlay(QFrame):
             ("F / Delete", "在作品库收藏 / 移入回收站"),
             ("双击网盘行", "加入传输队列，单击提取码可复制"),
         ]
+        self._key_lbls: list[QLabel] = []
+        self._desc_lbls: list[QLabel] = []
         for row, (k, desc) in enumerate(shortcuts):
-            kl = QLabel(k, self)
-            kl.setFont(mono_font(9.0, bold=True))
+            kl = QLabel(k, body)
+            kl.setFont(_scaled_mono_font(self, 0.95, bold=True))
             kl.setProperty("role", "section")
-            dl = QLabel(desc, self)
+            dl = QLabel(desc, body)
             dl.setProperty("role", "muted")
             dl.setWordWrap(True)
             grid.addWidget(kl, row, 0, Qt.AlignTop)
             grid.addWidget(dl, row, 1)
-        root.addLayout(grid)
+            self._key_lbls.append(kl)
+            self._desc_lbls.append(dl)
+        scroll.setWidget(body)
+        self._grid_body = body
+        root.addWidget(scroll, 1)
 
         foot = QLabel("提示：随时按 F1 或在 Ctrl+K 命令面板输入“快捷键”即可查看当前工作台指引。", self)
-        foot.setProperty("role", "subtle")
+        foot.setProperty("role", "muted")
         foot.setWordWrap(True)
+        self._foot_lbl = foot
         root.addWidget(foot)
 
+        _bind_theme_changed(self, "apply_theme")
         self.refresh_context()
+        self.apply_theme()
         self.hide()
+
+    def apply_theme(self) -> None:
+        if not _qt_valid(self):
+            return
+        card_hex = studio_theme.token("card")
+        card2_hex = studio_theme.token("card2")
+        border_hex = studio_theme.token("border")
+        hover_hex = studio_theme.token("hover")
+        accent_hex = studio_theme.token("accent")
+
+        card_text = _ensure_contrast(studio_theme.token("text"), card_hex)
+        card_muted = _ensure_contrast(studio_theme.token("muted"), card_hex, fallback_hex=card_text)
+        ctx_text = _ensure_contrast(studio_theme.token("text"), card2_hex)
+        ctx_muted = _ensure_contrast(studio_theme.token("muted"), card2_hex, fallback_hex=ctx_text)
+
+        self._ctx_box.setStyleSheet(
+            f"QFrame#studioHelpContextBox {{ background: {card2_hex}; border: 1px solid {border_hex}; border-radius: 10px; }}"
+        )
+        self._title_lbl.setStyleSheet(f"color: {card_text}; background: transparent;")
+        self._ws_title_lbl.setStyleSheet(f"color: {ctx_text}; background: transparent;")
+        self._ws_sub_lbl.setStyleSheet(f"color: {ctx_muted}; background: transparent;")
+        self._ws_tip_lbl.setStyleSheet(f"color: {ctx_muted}; background: transparent;")
+        self._foot_lbl.setStyleSheet(f"color: {card_muted}; background: transparent;")
+
+        btn_py = max(4, studio_theme.metric("btn_py"))
+        btn_px = max(10, studio_theme.metric("btn_px"))
+        self._close_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {card_muted}; border: 1px solid transparent; "
+            f"border-radius: 8px; padding: {btn_py}px {btn_px}px; font-weight: 500; }}"
+            f"QPushButton:hover {{ background: {hover_hex}; color: {card_text}; }}"
+            f"QPushButton:focus {{ border: 1.5px solid {accent_hex}; color: {card_text}; }}"
+        )
+
+        key_font = _scaled_mono_font(self, 0.95, bold=True)
+        for kl in self._key_lbls:
+            kl.setFont(key_font)
+            kl.setStyleSheet(f"color: {card_text}; background: transparent;")
+        for dl in self._desc_lbls:
+            dl.setStyleSheet(f"color: {card_muted}; background: transparent;")
+
+        self._sync_metrics_layout()
+        if self.isVisible():
+            self.place()
+        self.update()
+
+    def _sync_metrics_layout(self) -> None:
+        if not _qt_valid(self):
+            return
+        btn_py = max(4, studio_theme.metric("btn_py"))
+        close_h = _measure_text_height(self._close_btn.font(), self._close_btn.text())
+        self._close_btn.setMinimumHeight(max(30, close_h + 2 * btn_py + 6))
+        title_h = _measure_text_height(self._title_lbl.font(), self._title_lbl.text())
+        self._title_lbl.setMinimumHeight(title_h + 2)
+        for kl in self._key_lbls:
+            kh = _measure_text_height(kl.font(), kl.text())
+            kl.setMinimumHeight(kh + 2)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        et = event.type()
+        dpr_ev = getattr(QEvent, "DevicePixelRatioChange", None)
+        if et in (QEvent.FontChange, QEvent.ApplicationFontChange, QEvent.StyleChange) or (dpr_ev is not None and et == dpr_ev):
+            self._sync_metrics_layout()
+            if self.isVisible():
+                self.place()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key_Escape:
+            self.dismiss()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def refresh_context(self) -> None:
         host = self._host_ref()
         owner = host
-        if owner is not None and not hasattr(owner, "_current_workspace"):
+        if owner is not None and _qt_valid(owner) and not hasattr(owner, "_current_workspace"):
             owner = owner.window()
-        ws = str(getattr(owner, "_current_workspace", "cinema") or "cinema")
+        ws = str(getattr(owner, "_current_workspace", "cinema") or "cinema") if owner is not None else "cinema"
         title_txt, sub_txt, tip_txt = _WORKSPACE_HELP_CONTEXT.get(ws, _WORKSPACE_HELP_CONTEXT["cinema"])
         self._ws_title_lbl.setText(title_txt)
         self._ws_sub_lbl.setText(sub_txt)
         self._ws_tip_lbl.setText(tip_txt)
 
     def popup(self) -> None:
+        if not _qt_valid(self):
+            return
         fw = QApplication.focusWidget()
-        if fw is not None and fw is not self and not self.isAncestorOf(fw) and fw.isVisible():
+        if fw is not None and _qt_valid(fw) and fw is not self and not self.isAncestorOf(fw) and fw.isVisible():
             self._prior_focus_ref = weakref.ref(fw)
         self.refresh_context()
+        self._sync_metrics_layout()
         self.place()
         self._scrim.fade_in()
         if motion_enabled(self.parentWidget()):
             end_r = self.geometry()
-            start_r = QRect(end_r.x(), max(28, end_r.y() - 14), end_r.width(), end_r.height())
+            start_r = QRect(end_r.x(), max(20, end_r.y() - 14), end_r.width(), end_r.height())
             self.setGeometry(start_r)
             self.show()
             self.raise_()
@@ -504,6 +840,8 @@ class QuickHelpOverlay(QFrame):
         else:
             self.show()
             self.raise_()
+        if _qt_valid(self._close_btn):
+            self._close_btn.setFocus(Qt.OtherFocusReason)
 
     def toggle(self) -> None:
         if self.isVisible():
@@ -512,32 +850,56 @@ class QuickHelpOverlay(QFrame):
             self.popup()
 
     def dismiss(self) -> None:
-        self._scrim.fade_out()
+        if not _qt_valid(self):
+            return
+        if _qt_valid(self._scrim):
+            self._scrim.fade_out()
         if motion_enabled(self) and self.isVisible():
             cur = self.geometry()
-            end_r = QRect(cur.x(), max(20, cur.y() - 10), cur.width(), cur.height())
-            animate_property(self, b"geometry", cur, end_r, duration=115, curve=QEasingCurve.InCubic, on_finished=self.hide)
+            end_r = QRect(cur.x(), max(16, cur.y() - 10), cur.width(), cur.height())
+
+            def _hide_self() -> None:
+                if _qt_valid(self):
+                    self.hide()
+
+            animate_property(self, b"geometry", cur, end_r, duration=115, curve=QEasingCurve.InCubic, on_finished=_hide_self)
         else:
+            stop_animations_for(self)
             self.hide()
         ref = self._prior_focus_ref
         self._prior_focus_ref = None
         if ref is not None:
             prev = ref()
             try:
-                if prev is not None and prev.isVisible() and prev.isEnabled():
+                if prev is not None and _qt_valid(prev) and prev.isVisible() and prev.isEnabled():
                     prev.setFocus(Qt.OtherFocusReason)
             except RuntimeError:
                 pass
 
+    def closeEvent(self, event) -> None:  # noqa: N802
+        stop_animations_for(self)
+        super().closeEvent(event)
+
     def place(self) -> None:
         p = self.parentWidget()
-        if p is None:
+        if not _qt_valid(p):
             return
-        self._scrim.setGeometry(0, 0, p.width(), p.height())
-        w = min(660, max(440, p.width() - 72))
+        if _qt_valid(self._scrim):
+            self._scrim.setGeometry(0, 0, p.width(), p.height())
+        max_w = max(280, p.width() - 32)
+        w = min(660, max(min(440, max_w), p.width() - 72))
+        w = min(w, max_w)
+        self._grid_body.adjustSize()
         self.adjustSize()
-        max_h = max(320, p.height() - 56)
-        h = min(max_h, max(320, self.sizeHint().height()))
-        y = max(28, (p.height() - h) // 2)
-        self.setGeometry((p.width() - w) // 2, y, w, h)
-
+        max_h = max(240, p.height() - 40)
+        ideal_h = (
+            self._title_lbl.sizeHint().height()
+            + self._ctx_box.sizeHint().height()
+            + self._grid_body.sizeHint().height()
+            + self._foot_lbl.sizeHint().height()
+            + 78
+        )
+        h = min(max_h, max(min(320, max_h), max(self.sizeHint().height(), ideal_h)))
+        x = max(16, (p.width() - w) // 2)
+        y = max(20, min((p.height() - h) // 2, max(20, p.height() - h - 16)))
+        self.setGeometry(x, y, w, h)
