@@ -71,6 +71,7 @@ PAUSED_QUEUED_NOTE = "已暂停"                    # a QUEUED task parked by th
 
 SPEED_WINDOW = 3.0      # seconds of history used for the speed estimate
 XFER_SPEED_WINDOW = 5.0     # v0.14: a transfer task's rates count this long after its last transfer event
+CLOCK_TOLERANCE = 1e-6      # monotonic/wall clock comparison tolerance for Windows 15.625ms timer granularity
 SHARE_MAX = 0.999           # v0.14 review core-4: a file downloading counts below a whole one until its file event
 XFER_FIELDS = ("name", "state", "done", "total", "uploaded", "files")     # v0.14: the saved snapshot (``xfer``)
 PLATFORM_FAIL_NOTE = "多次失败，可能是平台改版，请稍后再试或等待程序更新"
@@ -233,16 +234,20 @@ class ProbeCache:
     one), and a caller that passes ``wait`` gets the last known result (None when there is none) once that many
     seconds passed -- the probe goes on in the background and fills the cache.  A probe that raises gives None."""
 
-    def __init__(self, ttl: float = PROBE_TTL):
+    def __init__(self, ttl: float = PROBE_TTL, *, clock: Optional[Callable[[], float]] = None):
         self.ttl = ttl
+        self._clock = clock
         self._lock = threading.Lock()
         self._vals: dict = {}               # key -> (monotonic time, value)
         self._busy: dict = {}               # key -> threading.Event of the probe running for it
 
+    def _now(self) -> float:
+        return float(self._clock()) if self._clock is not None else time.monotonic()
+
     def get(self, key, fn: Callable[[], object], wait: Optional[float] = None):
         with self._lock:
             hit = self._vals.get(key)
-            if hit is not None and time.monotonic() - hit[0] < self.ttl:
+            if hit is not None and self._now() - hit[0] + CLOCK_TOLERANCE < self.ttl:
                 return hit[1]
             ev = self._busy.get(key)
             mine = ev is None
@@ -262,14 +267,14 @@ class ProbeCache:
         except Exception:  # noqa: BLE001 - a probe that fails is "unknown"
             v = None
         with self._lock:
-            self._vals[key] = (time.monotonic(), v)
+            self._vals[key] = (self._now(), v)
             self._busy.pop(key, None)
         ev.set()
 
     def put(self, key, value) -> None:
         """A result some other check just found (fresh: the next ``get`` reuses it)."""
         with self._lock:
-            self._vals[key] = (time.monotonic(), value)
+            self._vals[key] = (self._now(), value)
 
     def peek(self, key, default=None):
         """The last known result of ``key`` (any age), without probing."""
@@ -526,18 +531,20 @@ class TaskState:
         self._bar = 0.0
         self._tracked = False
 
-    def current_speed(self) -> float:
+    def current_speed(self, *, now: Optional[float] = None) -> float:
         """Speed for display: drops to 0 when no bytes arrived recently.  v0.14: a transfer task's (a torrent's) is the
         download rate of its last transfer event, for ``XFER_SPEED_WINDOW`` seconds."""
+        now_m = time.monotonic() if now is None else float(now)
         if self.status == RUNNING and self.xfer_at:
-            return float(self.xfer_down) if time.monotonic() - self.xfer_at <= XFER_SPEED_WINDOW else 0.0
-        if self.status != RUNNING or time.monotonic() - self.last_bytes_at > SPEED_WINDOW:
+            return float(self.xfer_down) if now_m - self.xfer_at <= XFER_SPEED_WINDOW + CLOCK_TOLERANCE else 0.0
+        if self.status != RUNNING or now_m - self.last_bytes_at > SPEED_WINDOW + CLOCK_TOLERANCE:
             return 0.0
         return self.speed
 
-    def current_up_speed(self) -> float:
+    def current_up_speed(self, *, now: Optional[float] = None) -> float:
         """v0.14: a transfer task's upload rate (its last transfer event, ``XFER_SPEED_WINDOW``); 0 for every other."""
-        if self.status != RUNNING or not self.xfer_at or time.monotonic() - self.xfer_at > XFER_SPEED_WINDOW:
+        now_m = time.monotonic() if now is None else float(now)
+        if self.status != RUNNING or not self.xfer_at or now_m - self.xfer_at > XFER_SPEED_WINDOW + CLOCK_TOLERANCE:
             return 0.0
         return float(self.xfer_up)
 
@@ -595,7 +602,7 @@ class TaskState:
             nb = float(d.get("not_before") or 0.0)
         except (TypeError, ValueError):
             nb = 0.0
-        st.not_before = nb if 0.0 < nb - time.time() <= RESTORED_WAIT_MAX else 0.0
+        st.not_before = nb if 0.0 < nb - time.time() <= RESTORED_WAIT_MAX + CLOCK_TOLERANCE else 0.0
         status = d.get("status", QUEUED)
         if status == RUNNING:          # interrupted by the previous exit (crash: shutdown() re-queues itself)
             status, st.message = QUEUED, INTERRUPTED_NOTE
@@ -714,34 +721,171 @@ def _url_key(url: str) -> str:
 
 
 _MEDIA_LOG_URL = re.compile(r"""https?://[^\s<>"'，；。！？、（）【】]+""", re.IGNORECASE)
+SENSITIVE_URL_TOKEN_KEYS = frozenset({"token", "auth", "sig", "key", "cookie", "jwt", "session"})
+_SENSITIVE_PARAM_WORDS = frozenset({
+    "token", "auth", "authorization", "oauth", "sig", "signature",
+    "key", "apikey", "cookie", "cookies", "jwt", "session", "sessionid", "sessid", "phpsessid",
+})
+_REDACTED_TAG = "[redacted]"
+_ANY_URL_RE = re.compile(r"""[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>"'`，；。！？、（）【】]+""")
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_AUTH_HEADER_RE = re.compile(
+    r"""(?i)\b(Authorization|Proxy-Authorization)\s*:\s*(?:(Bearer|Basic|Digest|Token)\s+)?([^\s,;'"\r\n]+)"""
+)
+_COOKIE_HEADER_RE = re.compile(r"""(?i)\b(Cookie|Set-Cookie)\s*:\s*([^\r\n]+)""")
+_INLINE_SENSITIVE_KV_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])((?:[A-Za-z0-9_-]*[_-])?(?:token|auth|authorization|sig|signature|key|cookie|cookies|jwt|session|sessionid|sessid|apikey)(?:[_-](?:id|key|token|value|secret))?)\s*=\s*([^\s&;,"'<>()\[\]{}，；。！？、（）【】]+)""",
+    re.IGNORECASE,
+)
+_CAMEL_SENSITIVE_KV_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])([a-z][a-z0-9]*(?:Token|Auth|Sig|Signature|Key|Cookie|Jwt|JWT|Session)(?:Id|Key|Token|Value|Secret)?)\s*=\s*([^\s&;,"'<>()\[\]{}，；。！？、（）【】]+)"""
+)
+_BARE_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+
+
+def _is_sensitive_param(name: str) -> bool:
+    if not name:
+        return False
+    from urllib.parse import unquote
+
+    decoded = unquote(name).strip()
+    if not decoded:
+        return False
+    split = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", decoded).lower()
+    words = [w for w in _NON_ALNUM_RE.split(split) if w]
+    if any(w in _SENSITIVE_PARAM_WORDS for w in words):
+        return True
+    return "".join(words) in _SENSITIVE_PARAM_WORDS
+
+
+def _redact_kv_segment(segment: str) -> str:
+    if not segment or "=" not in segment:
+        return segment
+    out = []
+    for part in segment.split("&"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if _is_sensitive_param(k) and v:
+                out.append(f"{k}={_REDACTED_TAG}")
+                continue
+        out.append(part)
+    return "&".join(out)
+
+
+def _split_url_trailing_punct(raw: str) -> tuple[str, str]:
+    tail = ""
+    s = raw
+    while s:
+        ch = s[-1]
+        if ch in ".,;:":
+            tail = ch + tail
+            s = s[:-1]
+        elif ch == ")" and s.count(")") > s.count("("):
+            tail = ch + tail
+            s = s[:-1]
+        elif ch == "]" and s.count("]") > s.count("["):
+            tail = ch + tail
+            s = s[:-1]
+        elif ch == "}" and s.count("}") > s.count("{"):
+            tail = ch + tail
+            s = s[:-1]
+        else:
+            break
+    return s, tail
+
+
+def redact_sensitive_url(url: str) -> str:
+    """Redact proxy/URL userinfo credentials and sensitive query/fragment tokens without mutating safe URLs."""
+    if not isinstance(url, str) or not url or "://" not in url:
+        return url
+    core, tail = _split_url_trailing_punct(url)
+    scheme_sep = core.find("://")
+    if scheme_sep <= 0:
+        return url
+    scheme = core[:scheme_sep]
+    rest = core[scheme_sep + 3:]
+    slash_idx = rest.find("/")
+    head = rest if slash_idx < 0 else rest[:slash_idx]
+    if "@" in head and ("?" not in head or head.rfind("@") < head.find("?")):
+        at_pos = head.rfind("@")
+        after_at = rest[at_pos + 1:]
+        auth_tail_end = len(after_at)
+        for sep in ("/", "?", "#"):
+            idx = after_at.find(sep)
+            if 0 <= idx < auth_tail_end:
+                auth_tail_end = idx
+        authority = f"{_REDACTED_TAG}@{after_at[:auth_tail_end]}"
+        suffix = after_at[auth_tail_end:]
+    else:
+        auth_end = len(rest)
+        for sep in ("/", "?", "#"):
+            idx = rest.find(sep)
+            if 0 <= idx < auth_end:
+                auth_end = idx
+        authority = rest[:auth_end]
+        suffix = rest[auth_end:]
+        if "@" in authority:
+            _userinfo, hostport = authority.rsplit("@", 1)
+            authority = f"{_REDACTED_TAG}@{hostport}"
+    frag = ""
+    if "#" in suffix:
+        suffix, frag = suffix.split("#", 1)
+        frag = "#" + _redact_kv_segment(frag)
+    query = ""
+    if "?" in suffix:
+        suffix, query = suffix.split("?", 1)
+        query = "?" + _redact_kv_segment(query)
+    return f"{scheme}://{authority}{suffix}{query}{frag}{tail}"
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Redact proxy credentials, sensitive URL tokens, auth/cookie headers, and bare JWTs in logs/errors."""
+    if not isinstance(text, str) or not text:
+        return text
+    out = _ANY_URL_RE.sub(lambda match: redact_sensitive_url(match.group(0)), text)
+    out = _AUTH_HEADER_RE.sub(
+        lambda match: (
+            f"{match.group(1)}: {match.group(2)} {_REDACTED_TAG}"
+            if match.group(2)
+            else f"{match.group(1)}: {_REDACTED_TAG}"
+        ),
+        out,
+    )
+    out = _COOKIE_HEADER_RE.sub(lambda match: f"{match.group(1)}: {_REDACTED_TAG}", out)
+    out = _INLINE_SENSITIVE_KV_RE.sub(lambda match: f"{match.group(1)}={_REDACTED_TAG}", out)
+    out = _CAMEL_SENSITIVE_KV_RE.sub(lambda match: f"{match.group(1)}={_REDACTED_TAG}", out)
+    out = _BARE_JWT_RE.sub(_REDACTED_TAG, out)
+    return out
 
 
 def _diagnostic_url(spec: TaskSpec) -> str:
-    """Keep captured-media signatures out of diagnostics, never out of executable task data."""
+    """Keep captured-media signatures, proxy credentials, and sensitive tokens out of diagnostics."""
     if getattr(spec.options, "media", None):
         from .media_discovery import redact_url
 
         return redact_url(spec.url)
-    return spec.url
+    return redact_sensitive_url(spec.url)
 
 
 def _diagnostic_message(spec: TaskSpec, message):
-    """Redact current and redirect URLs only for explicit media diagnostic text."""
-    if not getattr(spec.options, "media", None) or not isinstance(message, str):
+    """Redact captured-media URLs plus proxy credentials and sensitive URL tokens in diagnostic text."""
+    if not isinstance(message, str):
         return message
-    from .media_discovery import redact_url
+    if getattr(spec.options, "media", None):
+        from .media_discovery import redact_url
 
-    if isinstance(spec.url, str) and spec.url:
-        message = message.replace(spec.url, redact_url(spec.url))
-    return _MEDIA_LOG_URL.sub(lambda match: redact_url(match.group(0)), message)
+        if isinstance(spec.url, str) and spec.url:
+            message = message.replace(spec.url, redact_url(spec.url))
+        message = _MEDIA_LOG_URL.sub(lambda match: redact_url(match.group(0)), message)
+    return redact_sensitive_text(message)
 
 
 def _write_log(st: TaskState) -> None:
-    """One text file per finished task, for troubleshooting."""
+    """One text file per finished task, for troubleshooting. OSErrors are isolated from the task FSM."""
     try:
         day = time.strftime("%Y-%m-%d", time.localtime(st.ended or time.time()))
         folder = logs_dir() / day
-        folder.mkdir(parents=True, exist_ok=True)
         if getattr(st.spec.options, "media", None):
             ident = "media"  # paths and router identifiers can themselves contain a signature
         else:
@@ -752,11 +896,19 @@ def _write_log(st: TaskState) -> None:
         lines = [f"链接: {_diagnostic_url(st.spec)}",
                  f"状态: {STATUS_LABELS.get(st.status, st.status)}  {_diagnostic_message(st.spec, st.message)}",
                  f"文件: 新下载 {st.ok} / 已存在 {st.skip} / 失败 {st.fail}   流量 {st.bytes_done / 1048576:.1f} MB",
-                 f"目录: {st.folder}", f"用时: {max(0.0, st.ended - st.started):.0f} 秒", ""]
+                 f"目录: {redact_sensitive_text(st.folder)}", f"用时: {max(0.0, st.ended - st.started):.0f} 秒", ""]
         lines += [f"{ts} [{lvl}] {_diagnostic_message(st.spec, msg)}" for ts, lvl, msg in st.logs]
-        (folder / name).write_text("\n".join(lines), "utf-8", errors="replace")
-    except Exception:  # noqa: BLE001 - logging must never break a task
-        pass
+        payload = "\n".join(lines)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(payload, "utf-8", errors="replace")
+        except OSError as exc:
+            _log.warning("写入任务日志失败（已忽略，不影响任务状态）：%s (%s)", name, redact_sensitive_text(str(exc)))
+    except Exception as exc:  # noqa: BLE001 - logging must never break a task
+        try:
+            _log.warning("生成任务日志失败（已忽略，不影响任务状态）：%s", redact_sensitive_text(str(exc)))
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def prune_logs(days: int = 14) -> int:
