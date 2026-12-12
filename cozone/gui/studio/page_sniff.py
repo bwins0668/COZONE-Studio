@@ -1,22 +1,106 @@
-"""Embedded Sniff Studio page: live web browser + stream/MSE sniffer radar."""
+"""Embedded Sniff page: live web browser + stream/MSE sniffer radar with 4-theme adaptation."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
+import re
+
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from .widgets import StatusBadge, StudioCard, StudioPageHeader
+from .theme import studio_theme
+from .widgets import EmptyState, FlowLayout, StatusBadge, StudioCard, StudioPageHeader, _bind_theme_changed
+
+_TYPE_FILTER_SPECS: tuple[tuple[str, str], ...] = (
+    ("all", "全部"),
+    ("video", "视频"),
+    ("audio", "音频"),
+    ("hls", "清单"),
+    ("image", "图片"),
+)
+_RES_FILTER_SPECS: tuple[tuple[int, str], ...] = (
+    (0, "不限画质"),
+    (1080, "1080p+"),
+    (720, "720p+"),
+)
+_HEIGHT_P_RE = re.compile(r"(?<!\d)(2160|1440|1080|720|480|360)p\b", re.IGNORECASE)
+_DIM_RE = re.compile(r"(?<!\d)(\d{3,4})\s*[x×]\s*(\d{3,4})(?!\d)", re.IGNORECASE)
+
+
+def _rel_luminance(hex_color: str) -> float:
+    c = QColor(hex_color)
+    rgb = (c.redF(), c.greenF(), c.blueF())
+    lin = tuple(v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb)
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def _contrast_ratio(fg_hex: str, bg_hex: str) -> float:
+    l1, l2 = _rel_luminance(fg_hex), _rel_luminance(bg_hex)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ensure_wcag_fg(fg_hex: str, bg_hex: str, min_ratio: float = 4.5) -> str:
+    if _contrast_ratio(fg_hex, bg_hex) >= min_ratio:
+        return QColor(fg_hex).name()
+    bg_dark = _rel_luminance(bg_hex) < 0.5
+    target = QColor("#ffffff" if bg_dark else "#09090b")
+    base = QColor(fg_hex)
+    lo, hi = 0.0, 1.0
+    best = target
+    for _ in range(16):
+        mid = (lo + hi) * 0.5
+        cand = QColor(
+            int(round(base.red() + (target.red() - base.red()) * mid)),
+            int(round(base.green() + (target.green() - base.green()) * mid)),
+            int(round(base.blue() + (target.blue() - base.blue()) * mid)),
+        )
+        if _contrast_ratio(cand.name(), bg_hex) >= min_ratio:
+            best = cand
+            hi = mid
+        else:
+            lo = mid
+    return best.name()
+
+
+def _set_label_fg(label: QLabel | None, hex_color: str) -> None:
+    if label is None:
+        return
+    pal = label.palette()
+    col = QColor(hex_color)
+    pal.setColor(QPalette.ColorRole.WindowText, col)
+    pal.setColor(QPalette.ColorRole.Text, col)
+    label.setPalette(pal)
+
+
+def _candidate_height(candidate) -> int:
+    h = getattr(candidate, "height", None)
+    if isinstance(h, int) and h > 0:
+        return h
+    w = getattr(candidate, "width", None)
+    if isinstance(w, int) and w > 0 and isinstance(h, int) and h > 0:
+        return min(w, h)
+    text = f"{getattr(candidate, 'quality', '')} {getattr(candidate, 'title', '')}"
+    m_p = _HEIGHT_P_RE.search(text)
+    if m_p:
+        return int(m_p.group(1))
+    m_dim = _DIM_RE.search(text)
+    if m_dim:
+        return min(int(m_dim.group(1)), int(m_dim.group(2)))
+    if "4k" in text.lower() or "uhd" in text.lower():
+        return 2160
+    return 0
 
 
 class SniffStudioPage(QWidget):
-    """Wraps MediaCaptureDialog into the single-window Studio workspace using real create_media_spec."""
+    """Wraps MediaCapturePanel into the single-window workspace using real create_media_spec."""
 
     submitted = Signal()
     route_platform_url = Signal(str)
@@ -30,10 +114,18 @@ class SniffStudioPage(QWidget):
         self._built = False
         self._proxy = None
         self._proxy_dirty = False
+        self._type_filter: str = "all"
+        self._min_height: int = 0
+        self._type_chip_buttons: dict[str, QPushButton] = {}
+        self._res_chip_buttons: dict[int, QPushButton] = {}
+        self._syncing_filters = False
+        self._applied_theme: str = ""
+        self._contrast_pairs: list[tuple[str, str, str]] = []
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 18, 24, 16)
-        lay.setSpacing(12)
+        lay.setContentsMargins(20, 14, 20, 14)
+        lay.setSpacing(10)
+        self._root_lay = lay
 
         self.status_badge = StatusBadge("尚未启动", "muted", self)
         self.status_badge.hide()
@@ -42,6 +134,7 @@ class SniffStudioPage(QWidget):
         self.queue_fallback_btn.setProperty("chrome", "tool")
         self.queue_fallback_btn.setProperty("tier", "ghost")
         self.queue_fallback_btn.setFixedHeight(28)
+        self.queue_fallback_btn.setIconSize(QSize(13, 13))
         self.queue_fallback_btn.setCursor(Qt.PointingHandCursor)
         self.queue_fallback_btn.setToolTip("将当前链接加入下载")
         self.queue_fallback_btn.clicked.connect(self._send_to_queue_fallback)
@@ -54,6 +147,7 @@ class SniffStudioPage(QWidget):
         self.scrape_page_btn = QPushButton("提取网页分享…", self)
         self.scrape_page_btn.setProperty("tier", "subtle")
         self.scrape_page_btn.setFixedHeight(28)
+        self.scrape_page_btn.setIconSize(QSize(13, 13))
         self.scrape_page_btn.setCursor(Qt.PointingHandCursor)
         self.scrape_page_btn.setToolTip("提取当前页网盘、磁力及密码")
         self.scrape_page_btn.clicked.connect(self._scrape_current_page)
@@ -73,23 +167,342 @@ class SniffStudioPage(QWidget):
         p_row.addWidget(self.pwd_bar_lbl, 1)
         self.pwd_copy_btn = QPushButton("复制提取码", self.pwd_bar)
         self.pwd_copy_btn.setProperty("tier", "primary")
+        self.pwd_copy_btn.setIconSize(QSize(13, 13))
+        self.pwd_copy_btn.setCursor(Qt.PointingHandCursor)
+        self.pwd_copy_btn.setToolTip("复制当前提取码")
         self.pwd_copy_btn.clicked.connect(self._copy_active_pwd)
         p_row.addWidget(self.pwd_copy_btn)
         pwd_close_btn = QPushButton("收起", self.pwd_bar)
         pwd_close_btn.setProperty("tier", "ghost")
+        pwd_close_btn.setCursor(Qt.PointingHandCursor)
         pwd_close_btn.clicked.connect(self.pwd_bar.hide)
         p_row.addWidget(pwd_close_btn)
         self.pwd_bar.body_layout().addLayout(p_row)
         self.pwd_bar.hide()
         lay.addWidget(self.pwd_bar)
 
+        # Responsive quick filter + selection counter toolbar (wraps cleanly at 940x620)
+        self.filter_bar = StudioCard(self, padding=(10, 7, 10, 7), spacing=6)
+        self.filter_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        bar_top = QWidget(self.filter_bar)
+        self._filter_flow = FlowLayout(bar_top, margin=0, spacing=6)
+        for key, lbl in _TYPE_FILTER_SPECS:
+            btn = QPushButton(lbl, bar_top)
+            btn.setProperty("pill", True)
+            btn.setCheckable(True)
+            btn.setChecked(key == "all")
+            btn.setFixedHeight(26)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(f"仅显示{lbl}资源" if key != "all" else "显示全部媒体类型")
+            btn.clicked.connect(lambda _c=False, k=key: self.set_type_filter(k))
+            self._type_chip_buttons[key] = btn
+            self._filter_flow.addWidget(btn)
+        for min_h, lbl in _RES_FILTER_SPECS:
+            btn = QPushButton(lbl, bar_top)
+            btn.setProperty("pill", True)
+            btn.setCheckable(True)
+            btn.setChecked(min_h == 0)
+            btn.setFixedHeight(26)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip("筛选清晰度范围" if min_h else "不限制清晰度")
+            btn.clicked.connect(lambda _c=False, h=min_h: self.set_resolution_filter(h))
+            self._res_chip_buttons[min_h] = btn
+            self._filter_flow.addWidget(btn)
+        self.filter_bar.body_layout().addWidget(bar_top)
+
+        sel_row = QHBoxLayout()
+        sel_row.setContentsMargins(0, 0, 0, 0)
+        sel_row.setSpacing(6)
+        self.selection_counter_lbl = QLabel("已选 0 / 0（筛选显示 0）", self.filter_bar)
+        self.selection_counter_lbl.setProperty("role", "muted")
+        sel_row.addWidget(self.selection_counter_lbl, 1)
+        self.btn_select_all = QPushButton("全选当前", self.filter_bar)
+        self.btn_select_all.setProperty("pill", True)
+        self.btn_select_all.setFixedHeight(26)
+        self.btn_select_all.setCursor(Qt.PointingHandCursor)
+        self.btn_select_all.setToolTip("全选当前筛选媒体")
+        self.btn_select_all.clicked.connect(self.select_all_visible)
+        self.btn_invert = QPushButton("反选", self.filter_bar)
+        self.btn_invert.setProperty("pill", True)
+        self.btn_invert.setFixedHeight(26)
+        self.btn_invert.setCursor(Qt.PointingHandCursor)
+        self.btn_invert.setToolTip("反选当前筛选媒体")
+        self.btn_invert.clicked.connect(self.invert_selection)
+        self.btn_select_none = QPushButton("清空勾选", self.filter_bar)
+        self.btn_select_none.setProperty("pill", True)
+        self.btn_select_none.setFixedHeight(26)
+        self.btn_select_none.setCursor(Qt.PointingHandCursor)
+        self.btn_select_none.setToolTip("取消全部已勾选项")
+        self.btn_select_none.clicked.connect(self.clear_selection)
+        sel_row.addWidget(self.btn_select_all)
+        sel_row.addWidget(self.btn_invert)
+        sel_row.addWidget(self.btn_select_none)
+        self.filter_bar.body_layout().addLayout(sel_row)
+        lay.addWidget(self.filter_bar)
+
         self._container = StudioCard(self, padding=(4, 4, 4, 4), spacing=0)
         self._container_lay = self._container.body_layout()
-        self._placeholder = QLabel("浏览器尚未打开", self._container)
-        self._placeholder.setAlignment(Qt.AlignCenter)
-        self._placeholder.setProperty("role", "muted")
-        self._container_lay.addWidget(self._placeholder, 1)
+        self.empty_guidance = EmptyState(
+            "准备嗅探网页媒体",
+            "粘贴网页链接后点击「分析页面」，或开启浏览器嗅探播放视频；也可点击右上角「提取网页分享…」批量抓取网盘链接。",
+            icon_name="globe",
+            action_text="启动嗅探",
+            on_action=self.ensure_initialized,
+            secondary_text="提取网页分享…",
+            on_secondary=self._scrape_current_page,
+            parent=self._container,
+        )
+        self._placeholder = self.empty_guidance.sub_lbl
+        self._container_lay.addWidget(self.empty_guidance, 1)
         lay.addWidget(self._container, 1)
+
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+        self._sync_selection_counter()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        narrow = self.width() <= 980
+        m = (14, 10, 14, 10) if narrow else (20, 14, 20, 14)
+        self._root_lay.setContentsMargins(*m)
+        self._root_lay.setSpacing(8 if narrow else 10)
+
+    def theme_contrast_pairs(self) -> list[tuple[str, str, str]]:
+        """Return (label, fg_hex, bg_hex) pairs applied for the active theme."""
+        return list(self._contrast_pairs)
+
+    def apply_theme(self, *_args) -> None:
+        """Re-apply theme tokens, contrast-safe colors, and crisp icons across all 4 themes."""
+        bg_hex = studio_theme.token("bg")
+        card_hex = studio_theme.token("card")
+        card2_hex = studio_theme.token("card2")
+        input_hex = studio_theme.token("input")
+
+        text_on_card = _ensure_wcag_fg(studio_theme.token("text"), card_hex)
+        muted_on_card = _ensure_wcag_fg(studio_theme.token("muted"), card_hex)
+        text_on_bg = _ensure_wcag_fg(studio_theme.token("text"), bg_hex)
+        muted_on_bg = _ensure_wcag_fg(studio_theme.token("muted"), bg_hex)
+        icon_on_btn = _ensure_wcag_fg(studio_theme.token("text"), card2_hex)
+        icon_on_input = _ensure_wcag_fg(studio_theme.token("muted"), input_hex)
+        pri_bg = "#ffffff" if studio_theme.is_dark else "#09090b"
+        pri_fg = "#09090b" if studio_theme.is_dark else "#ffffff"
+
+        self._contrast_pairs = [
+            ("header_text_on_bg", text_on_bg, bg_hex),
+            ("muted_on_bg", muted_on_bg, bg_hex),
+            ("card_text_on_card", text_on_card, card_hex),
+            ("counter_on_card", muted_on_card, card_hex),
+            ("empty_title_on_card", text_on_card, card_hex),
+            ("empty_sub_on_card", muted_on_card, card_hex),
+            ("button_icon_on_card2", icon_on_btn, card2_hex),
+            ("primary_fg_on_primary_bg", pri_fg, pri_bg),
+        ]
+
+        _set_label_fg(self.pwd_bar_lbl, text_on_card)
+        _set_label_fg(self.selection_counter_lbl, muted_on_card)
+        _set_label_fg(self.empty_guidance.title_lbl, text_on_card)
+        _set_label_fg(self.empty_guidance.sub_lbl, muted_on_card)
+
+        self.scrape_page_btn.setIcon(studio_theme.icon("link", color_override=icon_on_btn, size=13))
+        self.queue_fallback_btn.setIcon(studio_theme.icon("download", color_override=icon_on_btn, size=13))
+        self.pwd_copy_btn.setIcon(studio_theme.icon("copy", color_override=pri_fg, size=13))
+
+        for widget in (
+            self.page_header,
+            self.status_badge,
+            self.bridge_badge,
+            self.scrape_page_btn,
+            self.queue_fallback_btn,
+            self.pwd_bar,
+            self.filter_bar,
+            self._container,
+            self.empty_guidance,
+            self.btn_select_all,
+            self.btn_invert,
+            self.btn_select_none,
+            *self._type_chip_buttons.values(),
+            *self._res_chip_buttons.values(),
+        ):
+            style = widget.style()
+            if style is not None:
+                style.unpolish(widget)
+                style.polish(widget)
+            widget.update()
+
+        dlg = self._embedded
+        if dlg is not None:
+            self._sync_embedded_theme(dlg, text_on_card, muted_on_card, icon_on_input, pri_fg)
+
+        self._applied_theme = studio_theme.name
+
+    def _sync_embedded_theme(
+        self,
+        dlg: QWidget,
+        text_on_card: str,
+        muted_on_card: str,
+        icon_on_input: str,
+        pri_fg: str,
+    ) -> None:
+        url_edit = getattr(dlg, "url_edit", None)
+        if url_edit is not None:
+            acts = url_edit.actions()
+            if acts:
+                acts[0].setIcon(studio_theme.icon("link", color_override=icon_on_input, size=14))
+        search_edit = getattr(dlg, "search_edit", None)
+        if search_edit is not None:
+            acts = search_edit.actions()
+            if acts:
+                acts[0].setIcon(studio_theme.icon("search", color_override=icon_on_input, size=14))
+        analyze_btn = getattr(dlg, "analyze_button", None)
+        if analyze_btn is not None:
+            analyze_btn.setIcon(studio_theme.icon("search", color_override=pri_fg, size=14))
+        for attr in ("empty_label", "network_label", "selection_label", "status_label"):
+            lbl = getattr(dlg, attr, None)
+            if isinstance(lbl, QLabel):
+                _set_label_fg(lbl, muted_on_card if attr != "empty_label" else text_on_card)
+        table = getattr(dlg, "table", None)
+        if table is not None:
+            model = table.model()
+            if model is not None and model.rowCount() > 0:
+                model.dataChanged.emit(
+                    model.index(0, 0),
+                    model.index(model.rowCount() - 1, max(0, model.columnCount() - 1)),
+                    [Qt.ForegroundRole],
+                )
+            table.viewport().update()
+        dock = getattr(dlg, "_action_dock", None)
+        for target in (dlg, dock):
+            if target is not None:
+                st = target.style()
+                if st is not None:
+                    st.unpolish(target)
+                    st.polish(target)
+                target.update()
+
+    def set_type_filter(self, type_key: str) -> None:
+        key = type_key if type_key in dict(_TYPE_FILTER_SPECS) else "all"
+        self._type_filter = key
+        for k, btn in self._type_chip_buttons.items():
+            btn.setChecked(k == key)
+        dlg = self._embedded
+        if dlg is not None and not self._syncing_filters:
+            self._syncing_filters = True
+            try:
+                combo = getattr(dlg, "kind_filter", None)
+                if combo is not None:
+                    target_kind = "" if key in ("all", "hls") else key
+                    idx = combo.findData(target_kind)
+                    if idx >= 0 and combo.currentIndex() != idx:
+                        combo.setCurrentIndex(idx)
+                self._reapply_embedded_filter()
+            finally:
+                self._syncing_filters = False
+        else:
+            self._sync_selection_counter()
+
+    def set_resolution_filter(self, min_height: int) -> None:
+        val = int(min_height or 0)
+        if val not in self._res_chip_buttons:
+            val = 0
+        self._min_height = val
+        for h, btn in self._res_chip_buttons.items():
+            btn.setChecked(h == val)
+        self._reapply_embedded_filter()
+
+    def _reapply_embedded_filter(self) -> None:
+        dlg = self._embedded
+        if dlg is None:
+            self._sync_selection_counter()
+            return
+        model = getattr(dlg, "model", None)
+        if model is not None:
+            kind = getattr(dlg, "kind_filter", None)
+            search = getattr(dlg, "search_edit", None)
+            model.set_filter(kind.currentData() if kind is not None else "", search.text() if search is not None else "")
+        refresh = getattr(dlg, "_refresh_results", None)
+        if callable(refresh):
+            refresh()
+        self._sync_selection_counter()
+
+    def select_all_visible(self) -> None:
+        dlg = self._embedded
+        model = getattr(dlg, "model", None) if dlg is not None else None
+        if model is not None:
+            model.select_all()
+        self._sync_selection_counter()
+
+    def invert_selection(self) -> None:
+        dlg = self._embedded
+        model = getattr(dlg, "model", None) if dlg is not None else None
+        if model is not None:
+            visible_keys = [c.key for c in getattr(model, "visible", ())]
+            for key in visible_keys:
+                if key in model.checked:
+                    model.checked.discard(key)
+                else:
+                    model.checked.add(key)
+            reset_fn = getattr(model, "_checked_reset", None)
+            if callable(reset_fn):
+                reset_fn()
+            else:
+                model.checked_changed.emit()
+        self._sync_selection_counter()
+
+    def clear_selection(self) -> None:
+        dlg = self._embedded
+        model = getattr(dlg, "model", None) if dlg is not None else None
+        if model is not None:
+            model.clear_checked()
+        self._sync_selection_counter()
+
+    def _sync_selection_counter(self, *_args) -> None:
+        dlg = self._embedded
+        model = getattr(dlg, "model", None) if dlg is not None else None
+        if model is None:
+            total = visible = selected = 0
+        else:
+            total = len(getattr(model, "candidates", ()))
+            visible = len(getattr(model, "visible", ()))
+            selected = len(model.selected())
+        self.selection_counter_lbl.setText(f"已选 {selected} / {total}（筛选显示 {visible}）")
+        has_vis = visible > 0
+        self.btn_select_all.setEnabled(has_vis)
+        self.btn_invert.setEnabled(has_vis)
+        self.btn_select_none.setEnabled(selected > 0)
+
+    def _install_panel_hooks(self, panel: QWidget) -> None:
+        model = getattr(panel, "model", None)
+        if model is not None and not getattr(model, "_s16_filter_wrapped", False):
+            orig_filtered = model._filtered
+
+            def _filtered_with_sniff_filters():
+                rows = orig_filtered()
+                if self._type_filter == "hls":
+                    rows = tuple(c for c in rows if getattr(c, "kind", "") in ("hls", "dash"))
+                elif self._type_filter != "all":
+                    rows = tuple(c for c in rows if getattr(c, "kind", "") == self._type_filter)
+                if self._min_height > 0:
+                    rows = tuple(c for c in rows if _candidate_height(c) >= self._min_height)
+                return rows
+
+            model._filtered = _filtered_with_sniff_filters
+            model._s16_filter_wrapped = True
+            model.checked_changed.connect(self._sync_selection_counter)
+            model.modelReset.connect(self._sync_selection_counter)
+
+        combo = getattr(panel, "kind_filter", None)
+        if combo is not None:
+            def _on_combo_changed(_idx: int = 0) -> None:
+                if self._syncing_filters:
+                    return
+                val = str(combo.currentData() or "")
+                mapped = "all" if not val else ("hls" if val in ("hls", "dash") else (val if val in self._type_chip_buttons else "all"))
+                self._type_filter = mapped
+                for k, btn in self._type_chip_buttons.items():
+                    btn.setChecked(k == mapped)
+                self._sync_selection_counter()
+
+            combo.currentIndexChanged.connect(_on_combo_changed)
 
     def set_bridge_status(self, port: int, *, active: bool = True) -> None:
         if int(port or 0) > 0 and active:
@@ -145,15 +558,19 @@ class SniffStudioPage(QWidget):
             panel.platform_requested.connect(self.route_platform_url.emit)
             if hasattr(panel, "browser_download_requested"):
                 panel.browser_download_requested.connect(self._on_browser_download_takeover)
-            self._placeholder.hide()
+            self._install_panel_hooks(panel)
+            self.empty_guidance.hide()
             self._container_lay.addWidget(panel, 1)
             panel.show()
             self._embedded = panel
             self.status_badge.set_badge("浏览器已打开", "ok")
             self.status_badge.show()
+            self.apply_theme()
+            self._sync_selection_counter()
         except Exception as exc:
-            self._placeholder.setText(f"浏览器启动失败：{exc}。可尝试直接下载。")
-            self._placeholder.show()
+            self.empty_guidance.title_lbl.setText("嗅探组件不可用")
+            self._placeholder.setText(f"浏览器启动失败：{exc}。可尝试直接下载或提取网页分享。")
+            self.empty_guidance.show()
             self.status_badge.set_badge("不可用", "warn")
             self.status_badge.show()
 
@@ -197,7 +614,7 @@ class SniffStudioPage(QWidget):
             self._host.toast_requested.emit(f"打开网页失败：{exc}。可尝试直接下载。")
 
     def _on_browser_download_takeover(self, payload: dict) -> None:
-        """Intercept a browser-triggered free download and hand it to COZONE's transfer queue."""
+        """Intercept a browser-triggered free download and hand it to the transfer queue."""
         if not isinstance(payload, dict):
             return
         url = str(payload.get("url") or "").strip()
@@ -352,6 +769,14 @@ class SniffStudioPage(QWidget):
                 dlg.deleteLater()
             except Exception:
                 pass
-            self._placeholder.show()
+            self.empty_guidance.title_lbl.setText("准备嗅探网页媒体")
+            self._placeholder.setText(
+                "粘贴网页链接后点击「分析页面」，或开启浏览器嗅探播放视频；也可点击右上角「提取网页分享…」批量抓取网盘链接。"
+            )
+            self.empty_guidance.show()
             self.status_badge.set_badge("尚未启动", "muted")
             self.status_badge.hide()
+            self._sync_selection_counter()
+
+
+SniffPage = SniffStudioPage
