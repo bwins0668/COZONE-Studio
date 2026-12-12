@@ -13,14 +13,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import ipaddress
+import logging
 import re
+import threading
+import time
 from typing import Callable, Optional
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+
+_log = logging.getLogger(__name__)
 
 MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
 MAX_SEGMENTS = 20000
 MAX_REDIRECTS = 5
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_SENSITIVE_QUERY_TOKENS = ("token", "auth", "sig", "key", "cookie", "jwt", "session")
 _NUMERIC_LABEL = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
 _IPV6_NAT64 = ipaddress.ip_network("64:ff9b::/96")
 PREVIEW_SECONDS = 30.0
@@ -62,6 +68,61 @@ class ProbeInfo:
 
 
 Fetch = Callable[..., FetchReply]
+
+
+class _CancelGuard:
+    """Wrap caller cancellation callbacks so exceptions raised inside fetch are never swallowed."""
+
+    def __init__(self, check: Optional[Callable]):
+        self._check = check
+        self.triggered: Optional[BaseException] = None
+
+    def __call__(self) -> None:
+        if self.triggered is not None:
+            raise self.triggered
+        if self._check is None:
+            return
+        try:
+            self._check()
+        except BaseException as exc:
+            self.triggered = exc
+            raise
+
+
+def _is_sensitive_query_key(name: str) -> bool:
+    low = str(name or "").strip().lower()
+    return bool(low) and any(tok in low for tok in _SENSITIVE_QUERY_TOKENS)
+
+
+def redact_url_for_log(url: str) -> str:
+    """Redact credentials, fragments, and sensitive query parameters before logging any URL."""
+    if not isinstance(url, str):
+        return "[invalid-url]"
+    raw = url.strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        scheme = parts.scheme.lower()
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return "[invalid-url]"
+    if host:
+        authority = f"[{host}]" if ":" in host else host
+        if port is not None:
+            authority += f":{port}"
+    else:
+        authority = ""
+    redacted_query = ""
+    if parts.query:
+        pairs = [
+            (k, "REDACTED" if _is_sensitive_query_key(k) else v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        ]
+        redacted_query = urlencode(pairs, doseq=True)
+    path = parts.path or ("/" if authority else "")
+    return urlunsplit((scheme, authority, path, redacted_query, ""))
 
 
 def _origin_referer(source_url: str) -> str:
@@ -129,8 +190,13 @@ def _validate_probe_url(url: str) -> tuple[str, str]:
     return normalized, scheme
 
 
-def default_fetcher(*, proxy: Optional[str] = None, timeout: float = 12.0) -> Fetch:
-    """A bounded requests fetcher for probing (HEAD or Range GET); validates URLs & redirects."""
+def default_fetcher(
+    *,
+    proxy: Optional[str] = None,
+    timeout: float = 12.0,
+    check: Optional[Callable] = None,
+) -> Fetch:
+    """A bounded requests fetcher for probing (HEAD or Range GET); validates URLs, redirects & deadlines."""
     import requests
 
     session = requests.Session()
@@ -138,23 +204,95 @@ def default_fetcher(*, proxy: Optional[str] = None, timeout: float = 12.0) -> Fe
     if proxy:
         session.proxies = {"http": proxy, "https": proxy}
 
-    def fetch(method: str, url: str, *, headers: Optional[dict] = None,
-              range_header: Optional[str] = None) -> FetchReply:
+    cancelled = threading.Event()
+    base_guard = check if isinstance(check, _CancelGuard) else _CancelGuard(check)
+
+    def _abort_if_needed(local_guard: Optional[_CancelGuard] = None) -> None:
+        if cancelled.is_set():
+            raise TimeoutError("探测请求已取消")
+        base_guard()
+        if local_guard is not None and local_guard is not base_guard:
+            local_guard()
+
+    def fetch(
+        method: str,
+        url: str,
+        *,
+        headers: Optional[dict] = None,
+        range_header: Optional[str] = None,
+        check: Optional[Callable] = None,
+        timeout_override: Optional[float] = None,
+    ) -> FetchReply:
+        eff_timeout = float(timeout if timeout_override is None else timeout_override)
+        if eff_timeout <= 0:
+            raise TimeoutError("探测请求超时")
+        deadline = time.monotonic() + eff_timeout
+        local_guard = (
+            check
+            if isinstance(check, _CancelGuard)
+            else (_CancelGuard(check) if check is not None else None)
+        )
+        _abort_if_needed(local_guard)
         current_url, current_scheme = _validate_probe_url(url)
         cur_method = method
         for hop in range(MAX_REDIRECTS + 1):
+            _abort_if_needed(local_guard)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _log.debug("probe timeout before request url=%s", redact_url_for_log(current_url))
+                raise TimeoutError("探测请求超时")
             sent = dict(headers or {})
             if range_header:
                 sent["Range"] = range_header
-            with session.request(cur_method, current_url, headers=sent, allow_redirects=False, stream=True,
-                                 timeout=timeout) as response:
+            req_timeout = (remaining, remaining)
+            with session.request(
+                cur_method,
+                current_url,
+                headers=sent,
+                allow_redirects=False,
+                stream=True,
+                timeout=req_timeout,
+            ) as response:
+                _abort_if_needed(local_guard)
                 location = response.headers.get("Location")
                 if response.status_code in _REDIRECT_STATUSES and location:
+                    raw_next = urljoin(current_url, location)
                     if hop >= MAX_REDIRECTS:
+                        _log.warning(
+                            "probe redirect limit exceeded hop=%d status=%d from=%s to=%s",
+                            hop + 1,
+                            response.status_code,
+                            redact_url_for_log(current_url),
+                            redact_url_for_log(raw_next),
+                        )
                         raise ValueError("探测重定向次数超过限制")
-                    next_url, next_scheme = _validate_probe_url(urljoin(current_url, location))
+                    try:
+                        next_url, next_scheme = _validate_probe_url(raw_next)
+                    except ValueError:
+                        _log.warning(
+                            "probe redirect blocked hop=%d status=%d from=%s to=%s",
+                            hop + 1,
+                            response.status_code,
+                            redact_url_for_log(current_url),
+                            redact_url_for_log(raw_next),
+                        )
+                        raise
                     if current_scheme == "https" and next_scheme != "https":
+                        _log.warning(
+                            "probe redirect downgrade blocked hop=%d status=%d from=%s to=%s",
+                            hop + 1,
+                            response.status_code,
+                            redact_url_for_log(current_url),
+                            redact_url_for_log(next_url),
+                        )
                         raise ValueError("探测拒绝从 HTTPS 降级重定向到 HTTP")
+                    _log.debug(
+                        "probe redirect hop=%d status=%d from=%s to=%s",
+                        hop + 1,
+                        response.status_code,
+                        redact_url_for_log(current_url),
+                        redact_url_for_log(next_url),
+                    )
                     if response.status_code == 303 and cur_method != "HEAD":
                         cur_method = "GET"
                     current_url, current_scheme = next_url, next_scheme
@@ -166,19 +304,53 @@ def default_fetcher(*, proxy: Optional[str] = None, timeout: float = 12.0) -> Fe
                         # whole media file; we only need response headers, so stop without reading body.
                         if response.status_code == 206:
                             for chunk in response.iter_content(1024):
+                                _abort_if_needed(local_guard)
+                                if time.monotonic() >= deadline:
+                                    _log.debug(
+                                        "probe range read timeout url=%s",
+                                        redact_url_for_log(current_url),
+                                    )
+                                    response.close()
+                                    raise TimeoutError("探测读取超时")
                                 body.extend(chunk)
                                 if len(body) >= 1024:
                                     break
                     else:
                         for chunk in response.iter_content(64 * 1024):
+                            _abort_if_needed(local_guard)
+                            if time.monotonic() >= deadline:
+                                _log.debug(
+                                    "probe playlist read timeout url=%s",
+                                    redact_url_for_log(current_url),
+                                )
+                                response.close()
+                                raise TimeoutError("探测读取超时")
                             body.extend(chunk)
                             if len(body) > MAX_PLAYLIST_BYTES:
                                 break
                 return FetchReply(response.status_code, dict(response.headers), bytes(body), response.url)
         raise ValueError("探测重定向次数超过限制")
 
+    def cancel() -> None:
+        cancelled.set()
+        try:
+            session.close()
+        except Exception:
+            pass
+
+    fetch.cancel = cancel
     fetch.close = session.close
+    fetch._cancel_guard = base_guard
     return fetch
+
+
+def _reraise_if_cancelled(guard: _CancelGuard, fetch: Fetch) -> None:
+    fetch_guard = getattr(fetch, "_cancel_guard", None)
+    if isinstance(fetch_guard, _CancelGuard) and fetch_guard.triggered is not None:
+        raise fetch_guard.triggered
+    if guard.triggered is not None:
+        raise guard.triggered
+    guard()
 
 
 def _content_range_total(value: str) -> Optional[int]:
@@ -201,21 +373,23 @@ def _size_from_headers(reply: FetchReply) -> Optional[int]:
     return None
 
 
-def _probe_file(url: str, fetch: Fetch, headers: dict, check: Callable) -> ProbeInfo:
-    check()
+def _probe_file(url: str, fetch: Fetch, headers: dict, guard: _CancelGuard) -> ProbeInfo:
+    guard()
     try:
         reply = fetch("HEAD", url, headers=headers)
     except Exception:
+        _reraise_if_cancelled(guard, fetch)
         return ProbeInfo(failed=True)
     if reply.status >= 400:
         return ProbeInfo(failed=True)
     size = _size_from_headers(reply)
     if size is not None:
         return ProbeInfo(size_bytes=size)
-    check()
+    guard()
     try:
         reply = fetch("GET", url, headers=headers, range_header="bytes=0-0")
     except Exception:
+        _reraise_if_cancelled(guard, fetch)
         return ProbeInfo(failed=True)
     if reply.status == 206:
         return ProbeInfo(size_bytes=_content_range_total(reply.header("Content-Range")))
@@ -289,11 +463,12 @@ def _parse_playlist(text: str, base_url: str) -> dict:
             "drm": drm, "has_key": has_key, "endlist": endlist, "playlist_type": playlist_type}
 
 
-def _probe_hls(url: str, fetch: Fetch, headers: dict, check: Callable) -> ProbeInfo:
-    check()
+def _probe_hls(url: str, fetch: Fetch, headers: dict, guard: _CancelGuard) -> ProbeInfo:
+    guard()
     try:
         reply = fetch("GET", url, headers=headers)
     except Exception:
+        _reraise_if_cancelled(guard, fetch)
         return ProbeInfo(failed=True)
     if reply.status >= 400 or "text/html" in reply.header("Content-Type").lower():
         return ProbeInfo(failed=True)
@@ -310,7 +485,7 @@ def _probe_hls(url: str, fetch: Fetch, headers: dict, check: Callable) -> ProbeI
         best = max(facts["variants"], key=lambda v: v["bandwidth"])
         height = best["height"]
         bandwidth = best["bandwidth"]
-        check()
+        guard()
         try:
             sub = fetch("GET", best["url"], headers=headers)
             sub_text = sub.body.decode("utf-8", "replace")
@@ -321,7 +496,7 @@ def _probe_hls(url: str, fetch: Fetch, headers: dict, check: Callable) -> ProbeI
                 facts = sub_facts
                 live = not facts["endlist"] and facts["playlist_type"] != "VOD" and bool(facts["segments"])
         except Exception:
-            pass
+            _reraise_if_cancelled(guard, fetch)
     duration = facts["duration"] or None
     size = None
     estimated = False
@@ -329,7 +504,7 @@ def _probe_hls(url: str, fetch: Fetch, headers: dict, check: Callable) -> ProbeI
         size = int(bandwidth * duration / 8)
         estimated = True
     elif facts["segments"]:
-        check()
+        guard()
         try:
             first = fetch("GET", facts["segments"][0], headers=headers, range_header="bytes=0-0")
             seg_size = _content_range_total(first.header("Content-Range")) if first.status == 206 else None
@@ -337,19 +512,19 @@ def _probe_hls(url: str, fetch: Fetch, headers: dict, check: Callable) -> ProbeI
                 size = seg_size * len(facts["segments"])
                 estimated = True
         except Exception:
-            pass
+            _reraise_if_cancelled(guard, fetch)
     return ProbeInfo(size_bytes=size, estimated=estimated, duration=duration, height=height, live=live)
 
 
 def probe(url: str, kind: str, *, fetch: Fetch, headers: Optional[dict] = None,
           check: Optional[Callable] = None) -> ProbeInfo:
     """Size / duration / resolution facts for one candidate; never a transfer verdict."""
-    check = check or (lambda: None)
+    guard = check if isinstance(check, _CancelGuard) else _CancelGuard(check)
     headers = dict(headers or {})
     if kind == "hls":
-        return _probe_hls(url, fetch, headers, check)
+        return _probe_hls(url, fetch, headers, guard)
     if kind in ("video", "audio", "unknown", ""):
-        return _probe_file(url, fetch, headers, check)
+        return _probe_file(url, fetch, headers, guard)
     return ProbeInfo()
 
 
@@ -386,23 +561,44 @@ def rank(items: list[tuple[str, str, ProbeInfo]]) -> tuple[list[RankedItem], lis
     return main, previews
 
 
-def probe_candidates(candidates, *, proxy: Optional[str] = None, check: Optional[Callable] = None,
-                     timeout: float = 12.0):
+def probe_candidates(
+    candidates,
+    *,
+    proxy: Optional[str] = None,
+    check: Optional[Callable] = None,
+    timeout: float = 12.0,
+    total_timeout: Optional[float] = None,
+):
     """Probe each candidate's size/duration/resolution and return them ranked (weight descending).
 
     Observation only: a candidate's DRM/live flags are reinforced from the probe, never a transfer
     verdict.  Candidates are returned in main-feature-first order; callers group previews with
-    :func:`is_preview`.  Bounded by the candidate list itself.
+    :func:`is_preview`.  Bounded by the candidate list itself and optional overall timeout.
     """
     from dataclasses import replace as _replace
     from .media_discovery import MediaCandidate
 
-    fetch = default_fetcher(proxy=proxy, timeout=timeout)
-    check = check or (lambda: None)
+    guard = check if isinstance(check, _CancelGuard) else _CancelGuard(check)
+    overall_deadline = (
+        time.monotonic() + max(0.05, float(total_timeout))
+        if total_timeout is not None
+        else None
+    )
+
+    def _effective_check() -> None:
+        guard()
+        if overall_deadline is not None and time.monotonic() >= overall_deadline:
+            raise TimeoutError("媒体批量探测总超时")
+
+    eff_guard = _CancelGuard(_effective_check)
+    try:
+        fetch = default_fetcher(proxy=proxy, timeout=timeout, check=eff_guard)
+    except TypeError:
+        fetch = default_fetcher(proxy=proxy, timeout=timeout)
     probed = []
     try:
         for candidate in candidates:
-            check()
+            eff_guard()
             if not isinstance(candidate, MediaCandidate):
                 continue
             if candidate.redacted:
@@ -410,7 +606,7 @@ def probe_candidates(candidates, *, proxy: Optional[str] = None, check: Optional
                 continue
             referer = _origin_referer(candidate.source_url)
             headers = {"Referer": referer} if referer else None
-            info = probe(candidate.url, candidate.kind, fetch=fetch, headers=headers, check=check)
+            info = probe(candidate.url, candidate.kind, fetch=fetch, headers=headers, check=eff_guard)
             updates = {}
             if info.size_bytes is not None and candidate.size_bytes is None:
                 updates["size_bytes"] = info.size_bytes
@@ -424,7 +620,11 @@ def probe_candidates(candidates, *, proxy: Optional[str] = None, check: Optional
                 updates["live"] = True
             probed.append(_replace(candidate, **updates) if updates else candidate)
     finally:
-        close = getattr(fetch, "close", None)
-        if callable(close):
-            close()
+        cancel_fn = getattr(fetch, "cancel", None)
+        if callable(cancel_fn):
+            cancel_fn()
+        else:
+            close = getattr(fetch, "close", None)
+            if callable(close):
+                close()
     return tuple(sorted(probed, key=lambda c: weight(c.duration, c.size_bytes), reverse=True))
