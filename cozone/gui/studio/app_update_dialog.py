@@ -5,12 +5,13 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtCore import QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QProgressBar,
@@ -26,13 +27,21 @@ from ...core.app_updater import (
     AppReleaseInfo,
     apply_staged_update,
     check_latest_release,
+    cleanup_partial_downloads,
     download_and_stage_release,
 )
 from ..guards import settle_default
 from ..qthreads import disconnect_all, release
-from .widgets import StatusBadge, StudioCard, polish_studio_dialog, style_dialog_buttons
+from .theme import mono_font, studio_theme
+from .widgets import (
+    StatusBadge,
+    StudioCard,
+    _bind_theme_changed,
+    polish_studio_dialog,
+    style_dialog_buttons,
+)
 
-CLOSE_WHILE_APPLYING = "正在下载或校验新版本，请等待完成后再关闭（或先取消更新）。"
+CLOSE_WHILE_APPLYING = "正在下载或校验新版本，关闭窗口将立即取消并清理临时文件。"
 
 
 def _fmt_size(size_bytes: int) -> str:
@@ -46,28 +55,69 @@ def _fmt_size(size_bytes: int) -> str:
     return f"{n} B"
 
 
+def _relative_luminance(color: QColor) -> float:
+    def _lin(ch: float) -> float:
+        return ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4
+
+    return (
+        0.2126 * _lin(color.redF())
+        + 0.7152 * _lin(color.greenF())
+        + 0.0722 * _lin(color.blueF())
+    )
+
+
+def _contrast_ratio(fg_hex: str, bg_hex: str) -> float:
+    l1 = _relative_luminance(QColor(fg_hex))
+    l2 = _relative_luminance(QColor(bg_hex))
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ensure_min_contrast(fg_hex: str, bg_hex: str, *, dark_bg: bool, minimum: float = 4.5) -> str:
+    if _contrast_ratio(fg_hex, bg_hex) >= minimum:
+        return fg_hex
+    fallback = "#fca5a5" if dark_bg else "#b91c1c"
+    if _contrast_ratio(fallback, bg_hex) >= minimum:
+        return fallback
+    return "#ffffff" if dark_bg else "#111827"
+
+
 class _CheckWorker(QThread):
-    """Queries GitHub Releases off the GUI thread."""
+    """Queries GitHub Releases off the GUI thread with immediate cancellation support."""
 
     checked = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, *, proxy: str | None = None):
+    def __init__(
+        self,
+        *,
+        proxy: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ):
         super().__init__(None)
         self._proxy = proxy
+        self._cancel_event = cancel_event or threading.Event()
+
+    def _is_cancelled(self) -> bool:
+        return self._cancel_event.is_set() or self.isInterruptionRequested()
 
     def run(self) -> None:
+        if self._is_cancelled():
+            return
         try:
             info = check_latest_release(proxy=self._proxy)
-            self.checked.emit(info)
+            if not self._is_cancelled():
+                self.checked.emit(info)
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(str(exc))
+            if not self._is_cancelled():
+                self.failed.emit(str(exc))
 
 
 class _ApplyWorker(QThread):
-    """Downloads, verifies, extracts, and self-checks a release archive off the GUI thread."""
+    """Downloads, verifies SHA-256 + ZIP integrity, extracts, and self-checks a release archive."""
 
     progress = Signal(int, str, int, int)
+    sha256_ready = Signal(str)
     staged = Signal(object)
     failed = Signal(str)
 
@@ -78,29 +128,50 @@ class _ApplyWorker(QThread):
         variant: str = "full",
         proxy: str | None = None,
         cancel_event: threading.Event | None = None,
+        staging_root: Path | None = None,
     ):
         super().__init__(None)
         self._info = info
         self._variant = variant
         self._proxy = proxy
         self._cancel_event = cancel_event or threading.Event()
+        self._staging_root = staging_root
+
+    def _is_cancelled(self) -> bool:
+        return self._cancel_event.is_set() or self.isInterruptionRequested()
 
     def run(self) -> None:
+        if self._is_cancelled():
+            cleanup_partial_downloads(self._staging_root)
+            return
         try:
             staged_dir = download_and_stage_release(
                 self._info,
                 variant=self._variant,
                 proxy=self._proxy,
-                progress_cb=lambda pct, msg, done_b, total_b: self.progress.emit(pct, msg, done_b, total_b),
-                cancel_check=self._cancel_event.is_set,
+                progress_cb=lambda pct, msg, done_b, total_b: (
+                    None if self._is_cancelled() else self.progress.emit(pct, msg, done_b, total_b)
+                ),
+                cancel_check=self._is_cancelled,
+                staging_root=self._staging_root,
+                sha256_cb=lambda digest: (
+                    None if self._is_cancelled() else self.sha256_ready.emit(digest)
+                ),
             )
-            self.staged.emit(staged_dir)
+            if not self._is_cancelled():
+                self.staged.emit(staged_dir)
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(str(exc))
+            if self._is_cancelled():
+                cleanup_partial_downloads(self._staging_root)
+            else:
+                self.failed.emit(str(exc))
+        finally:
+            if self._is_cancelled():
+                cleanup_partial_downloads(self._staging_root)
 
 
 class AppUpdateDialog(QDialog):
-    """Compact Full-only self-update dialog (monochrome Pearl UI)."""
+    """4-theme Full-only self-update dialog with SHA-256 display, error diagnostics, retry, and immediate cancel."""
 
     release_checked = Signal(object)
 
@@ -111,18 +182,25 @@ class AppUpdateDialog(QDialog):
         *,
         preloaded_info: AppReleaseInfo | None = None,
         request_app_quit: Callable[[], None] | None = None,
+        staging_root: Path | None = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("检查更新")
-        self.setMinimumWidth(420)
-        self.resize(440, 235)
+        self.setMinimumWidth(480)
+        self.resize(520, 316)
 
         self._host = host_obj
         self._request_app_quit = request_app_quit
+        self._staging_root = Path(staging_root) if staging_root is not None else None
         self._info: AppReleaseInfo | None = preloaded_info
         self._worker: QThread | None = None
         self._worker_mode: str = ""
         self._cancel_event = threading.Event()
+        self._closed = False
+        self._last_apply_failed = False
+        self._last_error_text = ""
+        self._verified_sha256 = str(getattr(preloaded_info, "expected_sha256", "") or "").strip()
+        self._applied_theme = studio_theme.name
         self._current_version = (
             preloaded_info.current_version if preloaded_info is not None else _APP_VERSION
         )
@@ -132,19 +210,19 @@ class AppUpdateDialog(QDialog):
             self,
             root,
             "检查更新",
-            "下载校验完成后自动重启",
+            "下载并校验 SHA-256 后自动重启",
         )
 
-        # Compact summary card: prominent version headline + current version + status badge
-        summary_card = StudioCard(self, padding=(14, 12, 14, 12), spacing=8)
-        sc_lay = summary_card.body_layout()
+        # Summary card: headline + current/target versions + status badge + SHA-256 digest
+        self.summary_card = StudioCard(self, padding=(14, 12, 14, 12), spacing=10)
+        sc_lay = self.summary_card.body_layout()
 
         top_row = QHBoxLayout()
         top_row.setSpacing(10)
 
         ver_col = QVBoxLayout()
         ver_col.setSpacing(4)
-        self.headline_label = QLabel("正在检查更新…", summary_card)
+        self.headline_label = QLabel("正在检查更新…", self.summary_card)
         self.headline_label.setTextFormat(Qt.PlainText)
         hf = QFont(self.headline_label.font())
         hf.setPointSize(14)
@@ -152,17 +230,43 @@ class AppUpdateDialog(QDialog):
         self.headline_label.setFont(hf)
         ver_col.addWidget(self.headline_label)
 
-        self.current_label = QLabel(f"当前版本：v{self._current_version}", summary_card)
+        ver_meta_row = QHBoxLayout()
+        ver_meta_row.setContentsMargins(0, 0, 0, 0)
+        ver_meta_row.setSpacing(14)
+
+        self.current_label = QLabel(f"当前版本：v{self._current_version}", self.summary_card)
         self.current_label.setTextFormat(Qt.PlainText)
         self.current_label.setProperty("role", "muted")
-        ver_col.addWidget(self.current_label)
+        ver_meta_row.addWidget(self.current_label)
+
+        self.target_label = QLabel("目标版本：检测中…", self.summary_card)
+        self.target_label.setTextFormat(Qt.PlainText)
+        self.target_label.setProperty("role", "muted")
+        ver_meta_row.addWidget(self.target_label)
+        ver_meta_row.addStretch(1)
+        ver_col.addLayout(ver_meta_row)
         top_row.addLayout(ver_col, 1)
 
-        self.latest_badge = StatusBadge("检查中…", role="muted", parent=summary_card)
+        self.latest_badge = StatusBadge("检查中…", role="muted", parent=self.summary_card)
         top_row.addWidget(self.latest_badge, 0, Qt.AlignVCenter)
         sc_lay.addLayout(top_row)
 
-        root.addWidget(summary_card)
+        # SHA-256 verification strip
+        self.sha256_frame = QFrame(self.summary_card)
+        self.sha256_frame.setObjectName("appUpdateShaStrip")
+        sha_lay = QHBoxLayout(self.sha256_frame)
+        sha_lay.setContentsMargins(10, 6, 10, 6)
+        sha_lay.setSpacing(6)
+        self.sha256_label = QLabel("SHA-256：--", self.sha256_frame)
+        self.sha256_label.setTextFormat(Qt.PlainText)
+        self.sha256_label.setFont(mono_font(8))
+        self.sha256_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.sha256_label.setWordWrap(True)
+        self.sha256_label.setToolTip("安装包 SHA-256 摘要")
+        sha_lay.addWidget(self.sha256_label, 1)
+        sc_lay.addWidget(self.sha256_frame)
+
+        root.addWidget(self.summary_card)
 
         # Hidden legacy child widgets (Full-only & zero changelog clutter)
         self.variant_row_widget = QWidget(self)
@@ -181,7 +285,8 @@ class AppUpdateDialog(QDialog):
         self.progress_bar = QProgressBar(self)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(8)
         self.progress_bar.hide()
         root.addWidget(self.progress_bar)
 
@@ -191,33 +296,71 @@ class AppUpdateDialog(QDialog):
         self.status_label.setProperty("role", "muted")
         root.addWidget(self.status_label)
 
+        # Error diagnostics panel (hidden until a check/download/verify/apply error occurs)
+        self.error_panel = QFrame(self)
+        self.error_panel.setObjectName("appUpdateErrorPanel")
+        err_lay = QVBoxLayout(self.error_panel)
+        err_lay.setContentsMargins(12, 8, 12, 8)
+        err_lay.setSpacing(4)
+        self.error_title_label = QLabel("错误诊断", self.error_panel)
+        self.error_title_label.setTextFormat(Qt.PlainText)
+        etf = QFont(self.error_title_label.font())
+        etf.setPointSize(9)
+        etf.setWeight(QFont.Weight.DemiBold)
+        self.error_title_label.setFont(etf)
+        err_lay.addWidget(self.error_title_label)
+
+        self.error_label = QLabel("", self.error_panel)
+        self.error_label.setTextFormat(Qt.PlainText)
+        self.error_label.setWordWrap(True)
+        self.error_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        err_lay.addWidget(self.error_label)
+        self.error_panel.hide()
+        root.addWidget(self.error_panel)
+
         root.addStretch(1)
 
         # Action buttons
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         self.btn_check = QPushButton("重新检查", self)
+        self.btn_check.setToolTip("重新检查最新版本")
         self.btn_github = QPushButton("前往 GitHub", self)
+        self.btn_github.setToolTip("打开发布页面")
         self.btn_github.hide()
+        self.btn_cancel = QPushButton("取消下载", self)
+        self.btn_cancel.setToolTip("取消并清理临时文件")
+        self.btn_cancel.hide()
+        self.btn_retry = QPushButton("重试下载", self)
+        self.btn_retry.setToolTip("重新下载并校验安装包")
+        self.btn_retry.hide()
         self.btn_close = QPushButton("关闭", self)
         self.btn_install = QPushButton("一键更新", self)
+        self.btn_install.setToolTip("下载校验后自动重启")
         self.btn_install.setEnabled(False)
 
         style_dialog_buttons(
-            primary=(self.btn_install,),
-            pill=(self.btn_check, self.btn_github, self.btn_close),
+            primary=(self.btn_install, self.btn_retry),
+            pill=(self.btn_check, self.btn_github, self.btn_cancel, self.btn_close),
         )
         btn_row.addWidget(self.btn_check)
         btn_row.addWidget(self.btn_github)
+        btn_row.addWidget(self.btn_cancel)
         btn_row.addStretch(1)
         btn_row.addWidget(self.btn_close)
+        btn_row.addWidget(self.btn_retry)
         btn_row.addWidget(self.btn_install)
         root.addLayout(btn_row)
 
         self.btn_check.clicked.connect(self.check)
         self.btn_install.clicked.connect(self.start_install)
+        self.btn_retry.clicked.connect(self.retry_download)
+        self.btn_cancel.clicked.connect(self.cancel_apply)
         self.btn_github.clicked.connect(self.open_github)
         self.btn_close.clicked.connect(self.close)
+
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
         settle_default(self, None)
         self._sync_install_button()
 
@@ -225,6 +368,108 @@ class AppUpdateDialog(QDialog):
             self._apply_release_info(preloaded_info)
         else:
             self.check()
+
+    # ------------------------------------------------------------------ theming
+    def theme_palette_tokens(self) -> dict[str, str]:
+        """Return resolved theme color tokens guaranteed to meet >= 4.5:1 WCAG contrast."""
+        is_dark = studio_theme.is_dark
+        bg = studio_theme.token("bg")
+        card = studio_theme.token("card")
+        card2 = studio_theme.token("card2")
+        border = studio_theme.token("border")
+        border_strong = studio_theme.token("border_strong")
+        text = _ensure_min_contrast(studio_theme.token("text"), card, dark_bg=is_dark)
+        muted = _ensure_min_contrast(studio_theme.token("muted"), card, dark_bg=is_dark)
+        sha_bg = card2
+        sha_fg = _ensure_min_contrast(text, sha_bg, dark_bg=is_dark)
+        err_bg = studio_theme.token("err_bg")
+        err_fg = _ensure_min_contrast(studio_theme.token("err"), err_bg, dark_bg=is_dark)
+        accent = studio_theme.token("accent")
+        track = studio_theme.token("track")
+        return {
+            "theme": studio_theme.name,
+            "bg": bg,
+            "card": card,
+            "card2": card2,
+            "border": border,
+            "border_strong": border_strong,
+            "text": text,
+            "muted": muted,
+            "sha_bg": sha_bg,
+            "sha_fg": sha_fg,
+            "err_bg": err_bg,
+            "err_fg": err_fg,
+            "accent": accent,
+            "track": track,
+        }
+
+    def apply_theme(self, *_args) -> None:
+        """Apply current ``studio_theme`` tokens across all 4 themes with >= 4.5:1 contrast."""
+        self._applied_theme = studio_theme.name
+        c = self.theme_palette_tokens()
+        pal = self.palette()
+        pal.setColor(QPalette.Window, QColor(c["bg"]))
+        pal.setColor(QPalette.WindowText, QColor(c["text"]))
+        pal.setColor(QPalette.Base, QColor(c["card"]))
+        pal.setColor(QPalette.Text, QColor(c["text"]))
+        self.setPalette(pal)
+        self.setAutoFillBackground(True)
+
+        self.headline_label.setStyleSheet(f"color: {c['text']}; background: transparent;")
+        self.current_label.setStyleSheet(f"color: {c['muted']}; background: transparent;")
+        self.target_label.setStyleSheet(f"color: {c['muted']}; background: transparent;")
+        self.status_label.setStyleSheet(f"color: {c['muted']}; background: transparent;")
+
+        self.sha256_frame.setStyleSheet(
+            f"QFrame#appUpdateShaStrip {{"
+            f" background: {c['sha_bg']};"
+            f" border: 1px solid {c['border']};"
+            f" border-radius: 8px;"
+            f"}}"
+        )
+        self.sha256_label.setStyleSheet(f"color: {c['sha_fg']}; background: transparent;")
+
+        self.error_panel.setStyleSheet(
+            f"QFrame#appUpdateErrorPanel {{"
+            f" background: {c['err_bg']};"
+            f" border: 1px solid {c['err_fg']};"
+            f" border-radius: 10px;"
+            f"}}"
+        )
+        self.error_title_label.setStyleSheet(f"color: {c['err_fg']}; background: transparent;")
+        self.error_label.setStyleSheet(f"color: {c['err_fg']}; background: transparent;")
+
+        self.progress_bar.setStyleSheet(
+            f"QProgressBar {{"
+            f" background: {c['track']};"
+            f" border: 1px solid {c['border']};"
+            f" border-radius: 4px;"
+            f"}}"
+            f"QProgressBar::chunk {{"
+            f" background: {c['accent']};"
+            f" border-radius: 3px;"
+            f"}}"
+        )
+
+        # Refresh crisp vector icons for buttons across dark/light themes
+        ico_sz = QSize(14, 14)
+        pri_ico_role = "accent_fg" if studio_theme.is_dark else "accent_fg"
+        pri_ico_color = "#09090b" if studio_theme.is_dark else "#ffffff"
+        self.btn_install.setIcon(studio_theme.icon("download", pri_ico_role, 14, color_override=pri_ico_color))
+        self.btn_install.setIconSize(ico_sz)
+        self.btn_retry.setIcon(studio_theme.icon("sync", pri_ico_role, 14, color_override=pri_ico_color))
+        self.btn_retry.setIconSize(ico_sz)
+        self.btn_check.setIcon(studio_theme.icon("sync", "text", 14))
+        self.btn_check.setIconSize(ico_sz)
+        self.btn_cancel.setIcon(studio_theme.icon("x", "text", 14))
+        self.btn_cancel.setIconSize(ico_sz)
+
+        self.latest_badge._apply()
+        style = self.style()
+        if style is not None:
+            style.unpolish(self)
+            style.polish(self)
+        self.update()
 
     # ------------------------------------------------------------------ helpers
     def _proxy(self) -> str | None:
@@ -257,12 +502,45 @@ class AppUpdateDialog(QDialog):
     def _has_selected_asset(self) -> bool:
         return bool(self._info is not None and self._info.full_asset_url)
 
+    def _update_sha256_display(self) -> None:
+        digest = self._verified_sha256.strip()
+        if digest:
+            self.sha256_label.setText(f"SHA-256：{digest}")
+        elif self._info is not None and self._info.sha256_url:
+            self.sha256_label.setText("SHA-256：下载时强制校验（SHA256SUMS）")
+        elif self._info is not None and self._info.update_available:
+            self.sha256_label.setText("SHA-256：缺少校验清单（将拒绝安装）")
+        else:
+            self.sha256_label.setText("SHA-256：--")
+
+    def _set_error_diagnostics(self, title: str, detail: str) -> None:
+        self._last_error_text = str(detail or "").strip()
+        self.error_title_label.setText(title or "错误诊断")
+        self.error_label.setText(self._last_error_text)
+        self.error_panel.setVisible(bool(self._last_error_text))
+
+    def _clear_error_diagnostics(self) -> None:
+        self._last_error_text = ""
+        self.error_label.setText("")
+        self.error_panel.hide()
+
     def _sync_install_button(self) -> None:
         has_update = bool(self._info is not None and self._info.update_available)
-        show_install_ui = has_update or self._applying()
-        self.btn_install.setVisible(show_install_ui)
-        self.btn_check.setVisible(not show_install_ui)
-        self.btn_close.setText("稍后" if has_update else "关闭")
+        show_retry = (
+            not self._running()
+            and has_update
+            and self._has_selected_asset()
+            and self._last_apply_failed
+        )
+        show_install = (has_update or self._applying()) and not show_retry
+        self.btn_retry.setVisible(show_retry)
+        self.btn_retry.setEnabled(show_retry)
+        self.btn_install.setVisible(show_install)
+        self.btn_check.setVisible(not (has_update or self._applying()))
+        self.btn_cancel.setVisible(self._applying())
+        self.btn_cancel.setEnabled(self._applying())
+        self.btn_close.setText("稍后" if (has_update and not self._applying()) else "关闭")
+        self.btn_close.setEnabled(True)
         self.variant_row_widget.hide()
         self.notes_view.hide()
         self.progress_bar.setVisible(self._checking() or self._applying())
@@ -273,6 +551,7 @@ class AppUpdateDialog(QDialog):
         self.btn_check.setEnabled(not busy)
         if busy:
             self.btn_install.setEnabled(False)
+            self.btn_retry.setEnabled(False)
             if mode == "check":
                 self.progress_bar.setRange(0, 0)
             else:
@@ -280,20 +559,32 @@ class AppUpdateDialog(QDialog):
         else:
             self.progress_bar.setRange(0, 100)
         self._sync_install_button()
-        self.btn_close.setEnabled(not (busy and mode == "apply"))
 
     def _detach_worker(self) -> None:
         worker, self._worker, self._worker_mode = self._worker, None, ""
         if worker is None:
             return
-        sigs = [getattr(worker, name, None) for name in ("checked", "failed", "progress", "staged", "finished")]
+        try:
+            worker.requestInterruption()
+        except RuntimeError:
+            pass
+        sigs = [
+            getattr(worker, name, None)
+            for name in ("checked", "failed", "progress", "sha256_ready", "staged", "finished")
+        ]
         disconnect_all(*(sig for sig in sigs if sig is not None))
         release(worker)
 
     def _apply_release_info(self, info: AppReleaseInfo) -> None:
         self._info = info
         self._current_version = info.current_version
+        self._last_apply_failed = False
+        self._verified_sha256 = str(getattr(info, "expected_sha256", "") or "").strip()
+        self._clear_error_diagnostics()
+
         self.current_label.setText(f"当前版本：v{info.current_version}")
+        self.target_label.setText(f"目标版本：v{info.version}")
+        self._update_sha256_display()
 
         if info.update_available:
             self.headline_label.setText(f"发布了 v{info.version}")
@@ -318,10 +609,14 @@ class AppUpdateDialog(QDialog):
     def check(self) -> None:
         if self._running():
             return
+        self._cancel_event.clear()
+        self._last_apply_failed = False
+        self._clear_error_diagnostics()
         self.headline_label.setText("正在检查更新…")
+        self.target_label.setText("目标版本：检测中…")
         self.latest_badge.set_badge("检查中…", "muted")
         self.status_label.setText("正在检查最新版本…")
-        worker = _CheckWorker(proxy=self._proxy())
+        worker = _CheckWorker(proxy=self._proxy(), cancel_event=self._cancel_event)
         self._worker = worker
         self._worker_mode = "check"
         worker.checked.connect(self._on_checked)
@@ -339,59 +634,106 @@ class AppUpdateDialog(QDialog):
         ):
             return
         self._cancel_event.clear()
+        self._last_apply_failed = False
+        self._clear_error_diagnostics()
         self.progress_bar.setValue(0)
+        self.latest_badge.set_badge("下载中", "accent")
         self.status_label.setText(f"正在准备下载 v{self._info.version}…")
         worker = _ApplyWorker(
             self._info,
             variant="full",
             proxy=self._proxy(),
             cancel_event=self._cancel_event,
+            staging_root=self._staging_root,
         )
         self._worker = worker
         self._worker_mode = "apply"
         worker.progress.connect(self._on_progress)
+        worker.sha256_ready.connect(self._on_sha256_ready)
         worker.staged.connect(self._on_staged)
         worker.failed.connect(self._on_apply_failed)
         worker.finished.connect(self._on_worker_finished)
         self._set_busy(True, mode="apply")
         worker.start()
 
+    def retry_download(self) -> None:
+        """Retry downloading and verifying the update archive after failure or cancellation."""
+        if self._running():
+            return
+        if self._info is not None and self._info.update_available and self._has_selected_asset():
+            self.start_install()
+        else:
+            self.check()
+
     def cancel_apply(self) -> None:
-        """Request cancellation of an in-flight download/staging operation."""
-        if self._applying():
-            self._cancel_event.set()
-            self.status_label.setText("正在取消更新…")
+        """Immediately cancel any in-flight check/download worker and clean up ``.part`` files."""
+        was_applying = self._applying()
+        was_running = self._running()
+        self._cancel_event.set()
+        if was_running:
+            self._detach_worker()
+        cleanup_partial_downloads(self._staging_root)
+        if was_applying and not self._closed:
+            self._last_apply_failed = True
+            self.latest_badge.set_badge("已取消", "warn")
+            self.status_label.setText("已取消更新，临时下载文件已清理。")
+            self._set_busy(False)
+        elif was_running and not self._closed:
+            self.latest_badge.set_badge("已取消", "muted")
+            self.status_label.setText("已取消检查更新。")
+            self._set_busy(False)
 
     def open_github(self) -> None:
-        url = (self._info.html_url if self._info and self._info.html_url else RELEASES_WEB_URL)
+        url = self._info.html_url if self._info and self._info.html_url else RELEASES_WEB_URL
         QDesktopServices.openUrl(QUrl(url))
 
     # ------------------------------------------------------------------ slots
     def _on_checked(self, info: AppReleaseInfo) -> None:
+        if self._closed or self._cancel_event.is_set():
+            return
         self._apply_release_info(info)
 
     def _on_check_failed(self, msg: str) -> None:
+        if self._closed or self._cancel_event.is_set():
+            return
         self.headline_label.setText("检查更新失败")
+        self.target_label.setText("目标版本：--")
         self.latest_badge.set_badge("检查失败", "err")
-        self.status_label.setText(f"检查更新失败：{msg}")
+        self.status_label.setText("检查更新未完成，请查看下方诊断信息。")
+        self._set_error_diagnostics("检查失败诊断", msg)
+
+    def _on_sha256_ready(self, digest: str) -> None:
+        if self._closed or self._cancel_event.is_set():
+            return
+        clean = str(digest or "").strip()
+        if clean:
+            self._verified_sha256 = clean
+            self._update_sha256_display()
 
     def _on_progress(self, pct: int, msg: str, done_bytes: int, total_bytes: int) -> None:
+        if self._closed or self._cancel_event.is_set():
+            return
+        val = max(0, min(100, int(pct)))
         self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(max(0, min(100, int(pct))))
+        self.progress_bar.setValue(val)
         if total_bytes > 0 and done_bytes > 0:
-            self.status_label.setText(f"{msg} ({_fmt_size(done_bytes)} / {_fmt_size(total_bytes)})")
+            self.status_label.setText(f"{msg} {val}% ({_fmt_size(done_bytes)} / {_fmt_size(total_bytes)})")
         elif msg:
-            self.status_label.setText(msg)
+            self.status_label.setText(f"{msg} ({val}%)")
 
     def _on_staged(self, staged_dir: Path) -> None:
-        if self._info is None:
+        if self._closed or self._cancel_event.is_set() or self._info is None:
             return
         try:
-            self.status_label.setText("新版本自检通过，正在启动更新助手并重启应用…")
+            self.latest_badge.set_badge("已校验", "ok")
+            self.status_label.setText("校验与自检通过，正在启动更新助手并重启应用…")
             apply_staged_update(Path(staged_dir), version=self._info.version)
         except Exception as exc:  # noqa: BLE001
+            self._last_apply_failed = True
             self.latest_badge.set_badge("应用失败", "err")
-            self.status_label.setText(f"启动更新助手失败：{exc}")
+            self.status_label.setText("启动更新助手失败，请重试下载或稍后再试。")
+            self._set_error_diagnostics("应用更新失败诊断", str(exc))
+            self._sync_install_button()
             return
 
         self._worker = None
@@ -406,8 +748,14 @@ class AppUpdateDialog(QDialog):
                 app.quit()
 
     def _on_apply_failed(self, msg: str) -> None:
+        if self._closed or self._cancel_event.is_set():
+            return
+        cleanup_partial_downloads(self._staging_root)
+        self._last_apply_failed = True
         self.latest_badge.set_badge("更新失败", "err")
-        self.status_label.setText(f"更新失败：{msg}")
+        self.status_label.setText("下载或校验失败，已清理临时文件，可点击「重试下载」。")
+        self._set_error_diagnostics("下载 / 校验失败诊断", msg)
+        self._sync_install_button()
 
     def _on_worker_finished(self) -> None:
         worker = self._worker
@@ -418,20 +766,21 @@ class AppUpdateDialog(QDialog):
                 worker.deleteLater()
             except RuntimeError:
                 pass
-        self._set_busy(False)
+        if not self._closed:
+            self._set_busy(False)
 
     # ------------------------------------------------------------------ close guards
-    def done(self, result: int) -> None:  # noqa: N802
-        if self._applying() and not self._cancel_event.is_set():
-            self.status_label.setText(CLOSE_WHILE_APPLYING)
-            return
+    def _cancel_and_cleanup_for_close(self) -> None:
+        self._closed = True
+        self._cancel_event.set()
         if self._running():
             self._detach_worker()
+        cleanup_partial_downloads(self._staging_root)
+
+    def done(self, result: int) -> None:  # noqa: N802
+        self._cancel_and_cleanup_for_close()
         super().done(result)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._applying() and not self._cancel_event.is_set():
-            self.status_label.setText(CLOSE_WHILE_APPLYING)
-            event.ignore()
-            return
+        self._cancel_and_cleanup_for_close()
         super().closeEvent(event)
