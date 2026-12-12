@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from .durable import is_busy, is_full
 from .legacy_names import legacy_schema
 from datetime import datetime, timezone
+import errno
 import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
-from typing import Iterable
+import tempfile
+import time
+from typing import Callable, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
 from .netdisk_search_models import (
@@ -30,6 +34,228 @@ MAX_SOURCE_PACK_BYTES = 512 * 1024
 MAX_HISTORY = 10
 _PACK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _PRIVATE_ENDPOINT_KINDS = frozenset(("custom_json", "pansou_api"))
+_IGNORABLE_FSYNC_ERRNOS = frozenset(
+    e for e in (errno.EINVAL, getattr(errno, "ENOTSUP", None), getattr(errno, "ENOSYS", None)) if e is not None
+)
+
+
+def _file_identity(path: Path | str, *, follow_symlinks: bool = True) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path, follow_symlinks=follow_symlinks)
+    except OSError:
+        return None
+    if not st.st_ino:
+        return None
+    return (int(st.st_dev), int(st.st_ino))
+
+
+def _file_identity_fd(fd: int) -> tuple[int, int] | None:
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return None
+    if not st.st_ino:
+        return None
+    return (int(st.st_dev), int(st.st_ino))
+
+
+def _canonical_parent_and_name(path: Path | str) -> tuple[str, str]:
+    p = Path(os.fspath(path))
+    try:
+        real_parent = os.path.realpath(os.fspath(p.parent))
+    except OSError:
+        real_parent = os.path.abspath(os.fspath(p.parent))
+    return (os.path.normcase(os.path.normpath(real_parent)), p.name.casefold())
+
+
+def _matches_protected_path(target: Path, protected_paths: Iterable[Path | str] | None) -> Path | None:
+    """Return the first protected path conflicting with *target* via canonical name, symlink, or (st_dev, st_ino)."""
+    if not protected_paths:
+        return None
+    target_key = _canonical_parent_and_name(target)
+    target_ident = _file_identity(target, follow_symlinks=True)
+    target_resolved_key: tuple[str, str] | None = None
+    try:
+        real_target = Path(os.path.realpath(os.fspath(target)))
+        target_resolved_key = _canonical_parent_and_name(real_target)
+    except OSError:
+        target_resolved_key = None
+
+    for raw_prot in protected_paths:
+        if not raw_prot:
+            continue
+        prot = Path(os.fspath(raw_prot))
+        prot_key = _canonical_parent_and_name(prot)
+        if target_key == prot_key or (target_resolved_key is not None and target_resolved_key == prot_key):
+            return prot
+        prot_ident = _file_identity(prot, follow_symlinks=True)
+        if target_ident is not None and prot_ident is not None and target_ident == prot_ident:
+            return prot
+        try:
+            if os.path.exists(target) and os.path.exists(prot) and os.path.samefile(target, prot):
+                return prot
+        except OSError:
+            pass
+    return None
+
+
+def _unlink_if_owned(
+    tmp_path: Path,
+    expected_ident: tuple[int, int] | None,
+    *,
+    forbidden_ident: tuple[int, int] | None = None,
+) -> None:
+    try:
+        st = os.stat(tmp_path, follow_symlinks=False)
+    except OSError:
+        return
+    cur_ident = (int(st.st_dev), int(st.st_ino)) if st.st_ino else None
+    if expected_ident is not None and cur_ident is not None and cur_ident != expected_ident:
+        return
+    if forbidden_ident is not None and cur_ident is not None and cur_ident == forbidden_ident:
+        return
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+
+
+def _fsync_strict(fd: int) -> None:
+    """Call os.fsync(fd); propagate disk-full/permission/I/O failures while tolerating unsupported virtual volumes."""
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if is_full(exc) or is_busy(exc) or exc.errno not in _IGNORABLE_FSYNC_ERRNOS:
+            raise
+
+
+def format_write_error(exc: BaseException) -> str:
+    """Return a clear user-facing write error message affirming existing target preservation."""
+    if is_full(exc):
+        return "磁盘空间不足（ENOSPC），写入已中止，原文件保持完整"
+    if isinstance(exc, PermissionError) and "受保护" in str(exc):
+        return str(exc)
+    if is_busy(exc):
+        return "无写入权限或目标文件被占用，写入已中止，原文件保持完整"
+    if isinstance(exc, ValueError):
+        return f"写入内容校验失败，原文件保持完整：{exc}"
+    return f"写入失败，原文件保持完整：{exc}"
+
+
+def atomic_write_validated_text(
+    target_path: Path | str,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    validator: Callable[[Path, bytes], None] | None = None,
+    protected_paths: Iterable[Path | str] | None = None,
+    retries: int = 2,
+    max_wait: float = 0.08,
+) -> Path:
+    """Atomically write *text* via owned same-dir temp + flush + os.fsync + validation + os.replace.
+
+    Refuses to overwrite any path matching *protected_paths* by canonical path, symlink, or ``(st_dev, st_ino)``.
+    On any failure (e.g. ENOSPC, PermissionError, validation failure), cleans up only the owned temp file and
+    preserves existing target bytes & SHA-256 100%.
+    """
+    target = Path(os.fspath(target_path))
+    conflict = _matches_protected_path(target, protected_paths)
+    if conflict is not None:
+        raise PermissionError(f"目标路径指向受保护文件，已拒绝覆盖：{conflict.name}")
+
+    raw_bytes = str(text or "").encode(encoding)
+    if not raw_bytes.strip():
+        raise ValueError("待写入内容为空，已中止写入")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target_ident_before = _file_identity(target, follow_symlinks=False)
+    fd, raw_tmp = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(raw_tmp)
+    owned_ident = _file_identity_fd(fd)
+    committed = False
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            _fsync_strict(fh.fileno())
+        fd = -1
+
+        st = os.stat(tmp_path, follow_symlinks=False)
+        cur_ident = (int(st.st_dev), int(st.st_ino)) if st.st_ino else None
+        if owned_ident is not None and cur_ident is not None and cur_ident != owned_ident:
+            raise OSError(errno.EEXIST, "临时文件在提交前被外部替换", os.fspath(tmp_path))
+        if st.st_size <= 0:
+            raise ValueError("临时文件为空，已中止提交")
+
+        verified = tmp_path.read_bytes()
+        if len(verified) != len(raw_bytes):
+            raise ValueError("临时文件字节数校验不一致，已中止提交")
+        verified.decode(encoding)
+        if validator is not None:
+            validator(tmp_path, verified)
+
+        conflict_late = _matches_protected_path(target, protected_paths)
+        if conflict_late is not None:
+            raise PermissionError(f"目标路径指向受保护文件，已拒绝覆盖：{conflict_late.name}")
+
+        n_retries = max(0, int(retries))
+        wait_step = (max(0.0, float(max_wait)) / n_retries) if n_retries else 0.0
+        for attempt in range(n_retries + 1):
+            try:
+                os.replace(tmp_path, target)
+                committed = True
+                return target
+            except OSError as exc:
+                if attempt >= n_retries or not is_busy(exc):
+                    raise
+                if wait_step > 0:
+                    time.sleep(wait_step)
+        return target
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not committed:
+            _unlink_if_owned(tmp_path, owned_ident, forbidden_ident=target_ident_before)
+
+
+def _validate_store_json_bytes(_tmp_path: Path, raw: bytes) -> None:
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("网盘源配置文件根结构无效")
+    if data.get("schema") != STORE_SCHEMA:
+        raise ValueError("网盘源配置 schema 版本不匹配")
+    if not isinstance(data.get("sources"), list):
+        raise ValueError("网盘源配置缺少 sources 数组")
+    if not isinstance(data.get("history"), list):
+        raise ValueError("网盘源配置缺少 history 数组")
+
+
+def _validate_sources_export_json_bytes(_tmp_path: Path, raw: bytes) -> None:
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("sources"), list):
+        raise ValueError("导出的网盘源 JSON 结构不完整")
+
+
+def _validate_source_pack_bytes(_tmp_path: Path, raw: bytes) -> None:
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("源包 JSON 根结构无效")
+    if data.get("schema") != SOURCE_PACK_SCHEMA:
+        raise ValueError("源包 schema 校验失败")
+    rows = data.get("sources")
+    if not isinstance(rows, list):
+        raise ValueError("源包缺少 sources 数组")
+    declared = str(data.get("sha256") or "")
+    actual = compute_source_pack_checksum(rows)
+    if declared.lower() != actual.lower():
+        raise ValueError("源包 SHA-256 自检失败")
 
 
 def default_netdisk_sources() -> tuple[NetdiskSource, ...]:
@@ -284,6 +510,7 @@ class NetdiskSourceStore:
 
     def __init__(self, base_dir: Path | None = None):
         self._dir = Path(base_dir) if base_dir is not None else app_dir()
+        self.last_error: str = ""
 
     @property
     def path(self) -> Path:
@@ -372,12 +599,17 @@ class NetdiskSourceStore:
         hist = list(history)[:MAX_HISTORY] if history is not None else list(self.load_history())
         payload = {"schema": STORE_SCHEMA, "sources": [s.to_dict() for s in items], "history": hist}
         try:
-            self._dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
+            text = json.dumps(payload, ensure_ascii=False, indent=2)
+            atomic_write_validated_text(
+                self.path,
+                text,
+                encoding="utf-8",
+                validator=_validate_store_json_bytes,
+            )
+            self.last_error = ""
             return True
-        except OSError:
+        except (OSError, ValueError) as exc:
+            self.last_error = format_write_error(exc)
             return False
 
     def reset_defaults(self) -> tuple[NetdiskSource, ...]:
@@ -681,4 +913,203 @@ def import_source_pack(
         skipped=skipped,
         checksum=checksum,
         warnings=tuple(warnings),
+    )
+
+
+@dataclass(frozen=True)
+class SourceImportPreflightResult:
+    merged: tuple[NetdiskSource, ...]
+    added: int
+    updated: int
+    unchanged: int
+    rejected: int
+    rejected_reasons: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def summary_text(self) -> str:
+        return f"新增 {self.added} / 更新 {self.updated} / 拒绝非法 {self.rejected}"
+
+
+def preflight_merge_sources_json(
+    raw_text: str | bytes,
+    *,
+    existing: Iterable[NetdiskSource] = (),
+    allow_private: bool = False,
+    max_sources: int = MAX_NETDISK_SOURCES,
+) -> SourceImportPreflightResult:
+    """Preflight-validate JSON source entries, isolate malformed ones, and idempotently merge into *existing*."""
+    if isinstance(raw_text, (bytes, bytearray)):
+        if len(raw_text) > MAX_SOURCE_PACK_BYTES:
+            raise ValueError("导入文件超过大小上限 (512 KiB)")
+        text = bytes(raw_text).decode("utf-8-sig")
+    elif isinstance(raw_text, str):
+        if len(raw_text.encode("utf-8")) > MAX_SOURCE_PACK_BYTES:
+            raise ValueError("导入文件超过大小上限 (512 KiB)")
+        text = raw_text.lstrip("\ufeff")
+    else:
+        raise ValueError("导入内容必须为 JSON 文本或字节")
+
+    cap = min(MAX_NETDISK_SOURCES, max(1, int(max_sources)))
+    try:
+        data = json.loads(text)
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise ValueError("导入文件不是有效的 JSON") from exc
+
+    if isinstance(data, dict):
+        schema = data.get("schema")
+        if schema is not None and schema not in (SOURCE_PACK_SCHEMA, legacy_schema(SOURCE_PACK_SCHEMA), STORE_SCHEMA, 1, 2, 3):
+            raise ValueError(f"不支持的配置 schema: {schema}")
+        rows = data.get("sources")
+        declared_sha = data.get("sha256")
+        if declared_sha is not None:
+            if not isinstance(declared_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", declared_sha):
+                raise ValueError("源包 sha256 校验格式无效")
+            if not isinstance(rows, list):
+                raise ValueError("导入 JSON 缺少 sources 数组")
+            if compute_source_pack_checksum(rows).lower() != declared_sha.lower():
+                raise ValueError("源包 SHA-256 校验失败，内容已被修改或损坏")
+    elif isinstance(data, list):
+        rows = data
+    else:
+        raise ValueError("导入 JSON 顶层必须是对象或数组")
+
+    if not isinstance(rows, list):
+        raise ValueError("导入 JSON 缺少 sources 数组")
+
+    merged: list[NetdiskSource] = []
+    id_to_idx: dict[str, int] = {}
+    ep_to_idx: dict[tuple[str, str], int] = {}
+    existing_private_exact: set[tuple[str, str, str]] = set()
+    for src in existing:
+        if src.id in id_to_idx:
+            continue
+        idx = len(merged)
+        merged.append(src)
+        id_to_idx[src.id] = idx
+        ep_key = _canonical_endpoint_key(src)
+        if ep_key:
+            ep_to_idx[(src.kind, ep_key)] = idx
+        if src.kind in _PRIVATE_ENDPOINT_KINDS and ep_key:
+            existing_private_exact.add((src.id, src.kind, ep_key))
+
+    added = 0
+    updated = 0
+    unchanged = 0
+    rejected = 0
+    rejected_reasons: list[str] = []
+    warnings: list[str] = []
+    seen_batch_targets: set[str] = set()
+
+    for idx, row in enumerate(rows):
+        row_allow_private = allow_private
+        if (
+            not row_allow_private
+            and isinstance(row, dict)
+            and "allow_private" not in row
+            and str(row.get("kind") or "").strip() in _PRIVATE_ENDPOINT_KINDS
+        ):
+            try:
+                probe_src = NetdiskSource.from_dict(row)
+                probe_ep = _canonical_endpoint_key(probe_src)
+                if (probe_src.id, probe_src.kind, probe_ep) in existing_private_exact:
+                    row_allow_private = True
+            except (ValueError, TypeError):
+                pass
+        try:
+            cand = validate_source_pack_entry(row, allow_private=row_allow_private)
+        except (ValueError, TypeError) as exc:
+            rejected += 1
+            rejected_reasons.append(f"第 {idx + 1} 项：{exc}")
+            continue
+
+        ep_key = _canonical_endpoint_key(cand)
+        match_idx = id_to_idx.get(cand.id)
+        if match_idx is None and ep_key:
+            match_idx = ep_to_idx.get((cand.kind, ep_key))
+
+        if match_idx is not None:
+            prev = merged[match_idx]
+            normalized = replace(cand, id=prev.id)
+            if prev.id in seen_batch_targets:
+                unchanged += 1
+                continue
+            seen_batch_targets.add(prev.id)
+            if normalized == prev:
+                unchanged += 1
+                continue
+            old_ep = _canonical_endpoint_key(prev)
+            if old_ep and ep_to_idx.get((prev.kind, old_ep)) == match_idx:
+                ep_to_idx.pop((prev.kind, old_ep), None)
+            merged[match_idx] = normalized
+            if ep_key:
+                ep_to_idx[(normalized.kind, ep_key)] = match_idx
+            updated += 1
+            continue
+
+        if len(merged) >= cap:
+            rejected += 1
+            msg = f"第 {idx + 1} 项：已达到最大源数量上限 ({cap})"
+            rejected_reasons.append(msg)
+            warnings.append(msg)
+            continue
+
+        new_idx = len(merged)
+        merged.append(cand)
+        id_to_idx[cand.id] = new_idx
+        if ep_key:
+            ep_to_idx[(cand.kind, ep_key)] = new_idx
+        seen_batch_targets.add(cand.id)
+        added += 1
+
+    return SourceImportPreflightResult(
+        merged=tuple(merged),
+        added=added,
+        updated=updated,
+        unchanged=unchanged,
+        rejected=rejected,
+        rejected_reasons=tuple(rejected_reasons),
+        warnings=tuple(warnings),
+    )
+
+
+def export_sources_json_to_file(
+    sources: Iterable[NetdiskSource],
+    dest_path: Path | str,
+    *,
+    protected_paths: Iterable[Path | str] | None = None,
+) -> Path:
+    """Atomically export netdisk sources JSON with structure verification and protected-path guard."""
+    payload = NetdiskSourceStore.export_json(sources)
+    return atomic_write_validated_text(
+        dest_path,
+        payload,
+        encoding="utf-8",
+        validator=_validate_sources_export_json_bytes,
+        protected_paths=protected_paths,
+    )
+
+
+def export_source_pack_to_file(
+    sources: Iterable[NetdiskSource],
+    dest_path: Path | str,
+    *,
+    pack_name: str = "COZONE Netdisk Source Pack",
+    redact_tokens: bool = True,
+    include_disabled: bool = True,
+    protected_paths: Iterable[Path | str] | None = None,
+) -> Path:
+    """Atomically export a SHA-256 checksummed netdisk source pack with verification and protected-path guard."""
+    payload = export_source_pack(
+        sources,
+        pack_name=pack_name,
+        redact_tokens=redact_tokens,
+        include_disabled=include_disabled,
+    )
+    return atomic_write_validated_text(
+        dest_path,
+        payload,
+        encoding="utf-8",
+        validator=_validate_source_pack_bytes,
+        protected_paths=protected_paths,
     )
