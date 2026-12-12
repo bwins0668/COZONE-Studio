@@ -11,10 +11,11 @@ import inspect
 import logging
 from pathlib import Path
 import re
+import threading
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QObject, SIGNAL, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, SIGNAL, Qt, QTimer, QUrl, Signal
 from PySide6.QtWidgets import QWidget
 
 from ...core.cinema_models import CinemaItem
@@ -24,7 +25,9 @@ from ...core.vhub_missav import COVER_UA as DEFAULT_DESKTOP_UA
 from ..qthreads import FnWorker, disconnect_all, release
 from .javdb_player_window import JavdbPlayerWindow
 from .player_tools import sanitize_storage_key
-from .vhub_browser import should_block_vhub_request
+from .theme import studio_theme
+from .vhub_browser import redact_log_text, redact_sensitive_url, should_block_vhub_request
+from .widgets import _bind_theme_changed
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ...core.vhub_models import VhubStreamResult, VhubVideoItem
@@ -144,7 +147,7 @@ def _build_candidates(
 
     for cand in raw_cands:
         url = str(getattr(cand, "url", "") or "").strip()
-        if not url or url in seen:
+        if not url or url in seen or should_block_vhub_request(url):
             continue
         seen.add(url)
         is_hls = bool(getattr(cand, "is_hls", ".m3u8" in url.lower()))
@@ -161,7 +164,7 @@ def _build_candidates(
         )
 
     primary_url = str(getattr(stream, "url", "") or "").strip()
-    if primary_url and primary_url not in seen:
+    if primary_url and primary_url not in seen and not should_block_vhub_request(primary_url):
         is_hls = bool(getattr(stream, "is_hls", ".m3u8" in primary_url.lower()))
         mapped.insert(
             0,
@@ -199,9 +202,22 @@ class VhubPlayerBridge(QObject):
         self._item_by_vod_id: dict[str, Any] = {}
         self._vod_id_by_identity: dict[tuple[str, str, str], str] = {}
         self._sub_worker: FnWorker | None = None
+        self._resolve_worker: FnWorker | None = None
+        self._pending_item: Any | None = None
+        self._pending_cancels: list[Callable[[], None]] = []
+        self._attached_gates: list[Any] = []
         self._subtitle_fetcher: Callable[..., Any] = download_online_subtitle
         self._play_gen = 0
         self._shut = False
+        self._applied_theme_name = ""
+        self._unbind_theme: Callable[[], None] | None = None
+
+        self._resolve_timer = QTimer(self)
+        self._resolve_timer.setSingleShot(True)
+        self._resolve_timer.timeout.connect(self._on_resolve_timeout)
+
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
 
     # ------------------------------------------------------------------ properties
     @property
@@ -212,6 +228,205 @@ class VhubPlayerBridge(QObject):
     def current_item(self) -> Any | None:
         return self._current_item
 
+    @property
+    def playback_generation(self) -> int:
+        return self._play_gen
+
+    @property
+    def applied_theme_name(self) -> str:
+        return self._applied_theme_name
+
+    # ------------------------------------------------------------------ theme
+    def apply_theme(self) -> None:
+        """Synchronize the standalone player window with the active Studio theme."""
+        if self._shut:
+            return
+        self._applied_theme_name = studio_theme.name
+        win = self._window
+        if win is None:
+            return
+        fn = getattr(win, "apply_theme", None) or getattr(win, "_apply_theme", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub player bridge theme sync skipped: %s", redact_log_text(str(exc)))
+
+    # ------------------------------------------------------------------ cancellation & async resolution
+    def begin_resolve_generation(
+        self,
+        item: Any = None,
+        *,
+        cancel_cb: Callable[[], None] | None = None,
+    ) -> int:
+        """Advance playback generation and cancel any stale resolvers/timers before a new selection."""
+        if self._shut:
+            return self._play_gen
+        self.cancel_pending(bump_generation=True)
+        self._pending_item = item
+        if callable(cancel_cb):
+            self._pending_cancels.append(cancel_cb)
+        return self._play_gen
+
+    def register_pending_cancellation(
+        self,
+        cancel_cb: Callable[[], None],
+        *,
+        gen: int | None = None,
+    ) -> None:
+        """Register ``cancel_cb`` for the active generation; runs immediately if stale or shut down."""
+        if not callable(cancel_cb):
+            return
+        if self._shut or (gen is not None and gen != self._play_gen):
+            try:
+                cancel_cb()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub player bridge stale cancel hook ignored: %s", redact_log_text(str(exc)))
+            return
+        self._pending_cancels.append(cancel_cb)
+
+    def attach_gate_dialog(self, gate_dialog: Any) -> None:
+        """Bind a verification gate dialog so closing/cancelling it immediately cancels pending resolvers."""
+        if self._shut or gate_dialog is None or gate_dialog in self._attached_gates:
+            return
+        self._attached_gates.append(gate_dialog)
+        cancelled_sig = getattr(gate_dialog, "cancelled", None)
+        if cancelled_sig is not None and hasattr(cancelled_sig, "connect"):
+            try:
+                cancelled_sig.connect(self._on_gate_cancelled)
+            except (RuntimeError, TypeError):
+                pass
+        reg_hook = getattr(gate_dialog, "register_cancel_hook", None)
+        if callable(reg_hook):
+            try:
+                reg_hook(self._on_gate_cancelled)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_gate_cancelled(self) -> None:
+        if not self._shut:
+            logger.debug("vhub verification gate closed; cancelling pending playback generation=%s", self._play_gen)
+            self.cancel_pending(bump_generation=True)
+
+    def cancel_pending(self, *, bump_generation: bool = True) -> int:
+        """Immediately cancel any pending stream resolver, resolve timeout timer, subtitle fetch, and hooks."""
+        if bump_generation:
+            self._play_gen += 1
+        try:
+            self._resolve_timer.stop()
+        except (RuntimeError, TypeError):
+            pass
+        self._cancel_resolve_worker()
+        self._cancel_subtitle_worker()
+        self._pending_item = None
+        hooks = list(self._pending_cancels)
+        self._pending_cancels.clear()
+        for cb in hooks:
+            try:
+                cb()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub player bridge cancel hook ignored: %s", redact_log_text(str(exc)))
+        return self._play_gen
+
+    def resolve_and_play_async(
+        self,
+        item: "VhubVideoItem",
+        resolve_fn: Callable[[Callable[[], bool]], Any],
+        *,
+        queue: Sequence["VhubVideoItem"] = (),
+        timeout_ms: int = 15_000,
+    ) -> int:
+        """Resolve a stream off-thread bound to a strict playback generation token."""
+        if self._shut or item is None or not callable(resolve_fn):
+            return self._play_gen
+        cancel_ev = threading.Event()
+        gen = self.begin_resolve_generation(item, cancel_cb=cancel_ev.set)
+        q_snapshot = tuple(queue or ())
+
+        def _work(stop) -> Any:
+            def _is_cancelled() -> bool:
+                return bool(cancel_ev.is_set() or stop() or self._shut or gen != self._play_gen)
+
+            if _is_cancelled():
+                return None
+            return resolve_fn(_is_cancelled)
+
+        worker = FnWorker(_work, abandon=True)
+        self._resolve_worker = worker
+        QObject.connect(
+            worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda stream, err, wk=worker, it=item, q=q_snapshot, g=gen: self._on_resolve_finished(
+                wk, it, stream, err, q, g
+            ),
+            Qt.QueuedConnection,
+        )
+        if timeout_ms > 0:
+            self._resolve_timer.start(int(timeout_ms))
+        worker.start()
+        return gen
+
+    def _on_resolve_timeout(self) -> None:
+        if self._shut:
+            return
+        logger.debug("vhub stream resolve timed out for generation=%s", self._play_gen)
+        self.cancel_pending(bump_generation=True)
+
+    def _on_resolve_finished(
+        self,
+        worker: FnWorker,
+        item: Any,
+        stream: Any,
+        err: Any,
+        queue: Sequence[Any],
+        play_gen: int,
+    ) -> None:
+        if worker is self._resolve_worker:
+            self._resolve_worker = None
+            try:
+                self._resolve_timer.stop()
+            except (RuntimeError, TypeError):
+                pass
+        disconnect_all(worker.done)
+        release(worker)
+        if self._shut or play_gen != self._play_gen:
+            logger.debug(
+                "vhub player bridge dropped stale resolved stream gen=%s active=%s url=%s",
+                play_gen,
+                self._play_gen,
+                redact_sensitive_url(getattr(stream, "url", "")),
+            )
+            return
+        if err is not None or stream is None:
+            logger.debug(
+                "vhub stream resolve failed gen=%s err=%s",
+                play_gen,
+                redact_log_text(str(err or "empty")),
+            )
+            return
+        self.play_stream(item, stream, queue=queue, expected_gen=play_gen)
+
+    def _cancel_resolve_worker(self) -> None:
+        worker = self._resolve_worker
+        self._resolve_worker = None
+        if worker is None:
+            return
+        disconnect_all(worker.done)
+        worker.cancel()
+        release(worker)
+
+    def play_if_current(
+        self,
+        play_gen: int,
+        item: "VhubVideoItem",
+        stream: "VhubStreamResult",
+        *,
+        queue: Sequence["VhubVideoItem"] = (),
+    ) -> bool:
+        """Start playback strictly if ``play_gen`` matches the current generation."""
+        return self.play_stream(item, stream, queue=queue, expected_gen=play_gen)
+
     # ------------------------------------------------------------------ public api
     def play_stream(
         self,
@@ -219,9 +434,18 @@ class VhubPlayerBridge(QObject):
         stream: "VhubStreamResult",
         *,
         queue: Sequence["VhubVideoItem"] = (),
+        expected_gen: int | None = None,
     ) -> bool:
         """Start native playback for ``item`` using resolved ``stream`` and optional ``queue``."""
         if self._shut or item is None or stream is None:
+            return False
+        if expected_gen is not None and expected_gen != self._play_gen:
+            logger.debug(
+                "vhub player bridge ignored stale play_stream gen=%s current=%s url=%s",
+                expected_gen,
+                self._play_gen,
+                redact_sensitive_url(getattr(stream, "url", "")),
+            )
             return False
 
         headers = _normalize_stream_headers(stream)
@@ -229,9 +453,7 @@ class VhubPlayerBridge(QObject):
         if not candidates:
             return False
 
-        self._play_gen += 1
-        play_gen = self._play_gen
-        self._cancel_subtitle_worker()
+        play_gen = self.cancel_pending(bump_generation=True)
 
         window = self._ensure_window()
         cinema_item = self._to_cinema_item(item)
@@ -258,6 +480,10 @@ class VhubPlayerBridge(QObject):
             )
         )
         if not started:
+            logger.debug(
+                "vhub player bridge failed to start stream url=%s",
+                redact_sensitive_url(candidates[0].url),
+            )
             return False
 
         self._current_item = item
@@ -267,8 +493,7 @@ class VhubPlayerBridge(QObject):
 
     def stop_and_close(self) -> None:
         """Stop active playback and hide the player window without permanently shutting down the bridge."""
-        self._play_gen += 1
-        self._cancel_subtitle_worker()
+        self.cancel_pending(bump_generation=True)
         self._current_item = None
         win = self._window
         if win is None:
@@ -277,8 +502,8 @@ class VhubPlayerBridge(QObject):
             if hasattr(win, "stop_and_close"):
                 win.stop_and_close()
                 return
-        except Exception:  # noqa: BLE001
-            logger.debug("vhub player bridge stop_and_close ignored error", exc_info=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub player bridge stop_and_close ignored error: %s", redact_log_text(str(exc)))
         self.stop()
         try:
             if hasattr(win, "hide"):
@@ -288,8 +513,7 @@ class VhubPlayerBridge(QObject):
 
     def stop(self) -> None:
         """Stop active playback without destroying the standalone player window."""
-        self._play_gen += 1
-        self._cancel_subtitle_worker()
+        self.cancel_pending(bump_generation=True)
         self._current_item = None
         win = self._window
         if win is None:
@@ -302,16 +526,24 @@ class VhubPlayerBridge(QObject):
             player = getattr(win, "player", None)
             if player is not None and hasattr(player, "stop_playback"):
                 player.stop_playback()
-        except Exception:  # noqa: BLE001
-            logger.debug("vhub player bridge stop ignored error", exc_info=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub player bridge stop ignored error: %s", redact_log_text(str(exc)))
 
     def shutdown(self) -> None:
         """Idempotently shut down and close the player window, releasing all references."""
-        if self._shut and self._window is None and self._sub_worker is None:
+        if self._shut and self._window is None and self._sub_worker is None and self._resolve_worker is None:
             return
         self._shut = True
-        self._play_gen += 1
-        self._cancel_subtitle_worker()
+        unbind = getattr(self, "_unbind_theme", None)
+        self._unbind_theme = None
+        if callable(unbind):
+            unbind()
+        self.cancel_pending(bump_generation=True)
+        _safe_disconnect(getattr(self._resolve_timer, "timeout", None), self._on_resolve_timeout)
+        gates = list(self._attached_gates)
+        self._attached_gates.clear()
+        for gate in gates:
+            _safe_disconnect(getattr(gate, "cancelled", None), self._on_gate_cancelled)
 
         win = self._window
         self._window = None
@@ -328,8 +560,8 @@ class VhubPlayerBridge(QObject):
                     win.shutdown()
                 elif hasattr(win, "close"):
                     win.close()
-            except Exception:  # noqa: BLE001
-                logger.debug("vhub player bridge shutdown ignored error", exc_info=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub player bridge shutdown ignored error: %s", redact_log_text(str(exc)))
 
     # ------------------------------------------------------------------ internals
     def _resolve_proxy(self) -> str | None:
@@ -366,6 +598,7 @@ class VhubPlayerBridge(QObject):
             win.resolve_requested.connect(self._on_player_resolve_requested)
             win.closed.connect(self._on_player_closed)
             self._window = win
+            self.apply_theme()
         return self._window
 
     def _allocate_vod_id(self, item: Any) -> str:
@@ -533,8 +766,8 @@ class VhubPlayerBridge(QObject):
             try:
                 self._call_set_external_subtitles(set_ext, tracks, pref_idx)
                 return
-            except Exception:  # noqa: BLE001
-                logger.debug("vhub set_external_subtitles failed; falling back to single track", exc_info=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub set_external_subtitles failed: %s", redact_log_text(str(exc)))
 
         try:
             load_url = getattr(player, "load_subtitle_url", None)
@@ -555,8 +788,8 @@ class VhubPlayerBridge(QObject):
                 set_track = getattr(player, "set_subtitle_track", None)
                 if callable(set_track):
                     self._start_subtitle_download(window, pref_url, pref_label, play_gen)
-        except Exception:  # noqa: BLE001
-            logger.debug("vhub subtitle wiring skipped due to error", exc_info=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub subtitle wiring skipped: %s", redact_log_text(str(exc)))
 
     _wire_first_subtitle = _wire_subtitles
 
@@ -571,7 +804,9 @@ class VhubPlayerBridge(QObject):
         proxy = self._resolve_proxy()
         fetcher = self._subtitle_fetcher
 
-        def _fetch(_stop) -> Any:
+        def _fetch(stop) -> Any:
+            if stop() or self._shut or play_gen != self._play_gen:
+                return None
             return fetcher(sub_url, source_name=sub_label, proxy=proxy)
 
         worker = FnWorker(_fetch, abandon=True)
@@ -605,14 +840,16 @@ class VhubPlayerBridge(QObject):
         if self._shut or play_gen != self._play_gen or self._window is not window:
             return
         if err or not track:
+            if err:
+                logger.debug("vhub subtitle fetch ignored error: %s", redact_log_text(str(err)))
             return
         player = getattr(window, "player", None)
         set_track = getattr(player, "set_subtitle_track", None)
         if callable(set_track):
             try:
                 set_track(track, label or getattr(track, "source_name", ""))
-            except Exception:  # noqa: BLE001
-                logger.debug("vhub subtitle mount skipped", exc_info=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub subtitle mount skipped: %s", redact_log_text(str(exc)))
 
     def _cancel_subtitle_worker(self) -> None:
         worker = self._sub_worker
@@ -648,11 +885,10 @@ class VhubPlayerBridge(QObject):
             self.resolve_item_requested.emit(vhub_item)
 
     def _on_player_closed(self) -> None:
-        self._play_gen += 1
-        self._cancel_subtitle_worker()
+        self.cancel_pending(bump_generation=True)
         self._current_item = None
         if not self._shut:
             self.player_closed.emit()
 
 
-__all__ = ["VhubPlayerBridge"]
+__all__ = ["VhubPlayerBridge", "redact_sensitive_url", "redact_log_text"]

@@ -20,11 +20,11 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+import logging
 import math
 import os
 import time
 from typing import Any
-import weakref
 
 from PySide6.QtCore import (
     QAbstractListModel,
@@ -84,7 +84,10 @@ from .motion import (
 )
 from .theme import mono_font, studio_theme
 from .section_kit import ElidedLabel
-from .widgets import StudioCard, apply_studio_chrome
+from .vhub_browser import _ensure_wcag_contrast, redact_log_text
+from .widgets import StudioCard, _bind_theme_changed, apply_studio_chrome
+
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- shared grid metrics
 
@@ -163,14 +166,43 @@ def _kind_badge_label(entry: Any) -> str:
     return "直连网页"
 
 
-def _latency_color(ok: bool, ms: int | None) -> QColor:
+def _latency_color(ok: bool, ms: int | None, *, bg: QColor | None = None) -> QColor:
+    bg_col = bg if bg is not None else studio_theme.color("input")
     if not ok or ms is None or ms < 0:
-        return studio_theme.color("err")
-    if ms < 400:
-        return studio_theme.color("subtle")
-    if ms < 2500:
-        return QColor("#d9a24c" if studio_theme.is_dark else "#b45309")
-    return studio_theme.color("muted")
+        raw = studio_theme.color("err")
+    elif ms < 400:
+        raw = studio_theme.color("ok")
+    elif ms < 2500:
+        raw = studio_theme.color("warn")
+    else:
+        raw = studio_theme.color("muted")
+    return _ensure_wcag_contrast(raw, bg_col, 4.5)
+
+
+def _pill_text_color(*, checked: bool, hovered: bool, bg: QColor | None = None) -> QColor:
+    if bg is None:
+        if checked:
+            bg = studio_theme.color("card2" if studio_theme.is_dark else "card")
+        else:
+            bg = studio_theme.color("hover" if hovered else "input")
+    raw = studio_theme.color("text" if (checked or hovered) else "muted")
+    return _ensure_wcag_contrast(raw, bg, 4.5)
+
+
+def _scrim_colors() -> tuple[QColor, QColor, QColor, QColor]:
+    """Return ``(scrim_bg, strong_scrim_bg, fg_primary, fg_warm)`` derived strictly from studio_theme."""
+    ink = studio_theme.color("bg") if studio_theme.is_dark else studio_theme.color("text")
+    fg_base = studio_theme.color("text") if studio_theme.is_dark else studio_theme.color("surface")
+    fg = _ensure_wcag_contrast(fg_base, ink, 7.0)
+    warm_mix = (
+        lerp_color(fg, studio_theme.color("warn"), 0.30)
+        if studio_theme.is_dark
+        else lerp_color(fg, studio_theme.color("card2"), 0.25)
+    )
+    warm = _ensure_wcag_contrast(warm_mix, ink, 7.0)
+    scrim = QColor(ink.red(), ink.green(), ink.blue(), 184)
+    strong = QColor(ink.red(), ink.green(), ink.blue(), 202)
+    return scrim, strong, fg, warm
 
 
 def _latency_role(ok: bool, ms: int | None) -> str:
@@ -252,6 +284,13 @@ class _SourcePillButton(QPushButton):
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         checked = self.isChecked()
 
+        if checked:
+            pill_bg = studio_theme.color("card2" if studio_theme.is_dark else "card")
+        elif self._hovered:
+            pill_bg = studio_theme.color("hover")
+        else:
+            pill_bg = studio_theme.color("input")
+
         if not checked and self._hovered:
             hov = studio_theme.color("hover")
             hov.setAlpha(175 if studio_theme.is_dark else 200)
@@ -262,7 +301,7 @@ class _SourcePillButton(QPushButton):
         f = QFont(self.font())
         f.setWeight(QFont.Weight.DemiBold if checked else QFont.Weight.Medium)
         p.setFont(f)
-        fg = studio_theme.color("text" if (checked or self._hovered) else "muted")
+        fg = _pill_text_color(checked=checked, hovered=self._hovered, bg=pill_bg)
         p.setPen(fg)
 
         lat = self._latency_text()
@@ -285,13 +324,14 @@ class _SourcePillButton(QPushButton):
         p.drawText(title_rect, Qt.AlignVCenter | Qt.AlignLeft | Qt.TextSingleLine, self.text())
 
         dot_x = x + tw + 6.0
-        dot_col = _latency_color(bool(self._latency_ok), self._latency_ms)
+        dot_col = _latency_color(bool(self._latency_ok), self._latency_ms, bg=pill_bg)
         p.setPen(Qt.NoPen)
         p.setBrush(dot_col)
         p.drawEllipse(QRectF(dot_x, cy - dot_d * 0.5, dot_d, dot_d))
 
         p.setFont(mf)
-        p.setPen(dot_col if not self._latency_ok else studio_theme.color("subtle"))
+        lat_fg = dot_col if not self._latency_ok else _ensure_wcag_contrast(studio_theme.color("muted"), pill_bg, 4.5)
+        p.setPen(lat_fg)
         lat_rect = QRectF(dot_x + dot_d + 4.0, r.top(), lw + 4.0, r.height())
         p.drawText(lat_rect, Qt.AlignVCenter | Qt.AlignLeft | Qt.TextSingleLine, lat)
         p.end()
@@ -609,7 +649,8 @@ class _SourceStripViewport(QWidget):
         p = QPainter(self)
         p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform, True)
         track_r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        track_edge = QColor(255, 255, 255, 18) if studio_theme.is_dark else QColor(9, 9, 11, 18)
+        track_edge = QColor(studio_theme.color("text"))
+        track_edge.setAlpha(18)
         p.setBrush(studio_theme.color("input"))
         p.setPen(QPen(track_edge, 1.0))
         p.drawRoundedRect(track_r, 10.0, 10.0)
@@ -623,7 +664,8 @@ class _SourceStripViewport(QWidget):
                 0.5, 0.5, -0.5, -0.5
             )
             fill = studio_theme.color("card2" if studio_theme.is_dark else "card")
-            edge = QColor(244, 244, 246, 24) if studio_theme.is_dark else QColor(24, 24, 27, 16)
+            edge = QColor(studio_theme.color("text"))
+            edge.setAlpha(24 if studio_theme.is_dark else 16)
             p.setBrush(fill)
             p.setPen(QPen(edge, 1.0))
             p.drawRoundedRect(cap_r, 8.0, 8.0)
@@ -662,42 +704,18 @@ class VhubSourceBar(QWidget):
         self.manage_button.clicked.connect(self.manage_requested)
         lay.addWidget(self.manage_button, 0, Qt.AlignVCenter)
 
-        self._bind_theme()
-        self._restyle()
+        self._unbind_theme: Callable[[], None] | None = None
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
 
-    def _bind_theme(self) -> None:
-        ref = weakref.ref(self)
-        bound = [True]
-
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
-
-        def _on_theme(_name: str = "") -> None:
-            w = ref()
-            if w is None:
-                _unbind()
-                return
-            try:
-                _ = w.objectName()
-                w._restyle()
-            except RuntimeError:
-                _unbind()
-
-        studio_theme.theme_changed.connect(_on_theme)
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-
-    def _restyle(self) -> None:
+    def apply_theme(self) -> None:
         self.manage_button.setIcon(studio_theme.icon("sliders", "muted", 14))
         self._strip.update()
+        self._strip._fade.update()
+        for btn in self._strip._buttons.values():
+            btn.update()
+
+    _restyle = apply_theme
 
     def _on_pill_clicked(self, key: str) -> None:
         self.select(key, emit=True, animate=True)
@@ -760,6 +778,10 @@ class VhubSourceBar(QWidget):
         return self._strip.is_animating()
 
     def shutdown(self) -> None:
+        unbind = getattr(self, "_unbind_theme", None)
+        self._unbind_theme = None
+        if callable(unbind):
+            unbind()
         self._strip.shutdown()
 
 
@@ -829,67 +851,57 @@ class VhubSourceDrawer(QDialog):
         self._archived_toggle_btn: QPushButton | None = None
         self._archived_expanded = False
         self._revive_key: str | None = None
+        self._probe_gen: int = 0
         self._shut = False
         self._unbind_theme: Callable[[], None] | None = None
 
         self._build_ui()
-        self._bind_theme()
-        self._apply_drawer_styles()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
         self.reload()
 
-    def _bind_theme(self) -> None:
-        ref = weakref.ref(self)
-        bound = [True]
-
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
-
-        def _on_theme(_name: str = "") -> None:
-            w = ref()
-            if w is None or w._shut:
-                _unbind()
-                return
-            try:
-                _ = w.objectName()
-                w._apply_drawer_styles()
-            except RuntimeError:
-                _unbind()
-
-        self._unbind_theme = _unbind
-        studio_theme.theme_changed.connect(_on_theme)
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-
-    def _apply_drawer_styles(self) -> None:
+    def apply_theme(self) -> None:
+        if self._shut:
+            return
         t = studio_theme.token
+        bg_c = studio_theme.color("bg")
+        card_c = studio_theme.color("card")
+        accent_c = studio_theme.color("accent")
+        accent_hover_c = studio_theme.color("accent_hover")
+        text_c = _ensure_wcag_contrast(studio_theme.color("text"), bg_c, 4.5)
+        ok_c = _ensure_wcag_contrast(studio_theme.color("ok"), card_c, 4.5)
+        warn_c = _ensure_wcag_contrast(studio_theme.color("warn"), card_c, 4.5)
+        err_c = _ensure_wcag_contrast(studio_theme.color("err"), card_c, 4.5)
+        muted_c = _ensure_wcag_contrast(studio_theme.color("muted"), card_c, 4.5)
+        subtle_c = _ensure_wcag_contrast(studio_theme.color("subtle"), card_c, 4.5)
+        primary_fg_c = _ensure_wcag_contrast(studio_theme.color("accent_fg"), accent_c, 4.5)
+        primary_hover_fg_c = _ensure_wcag_contrast(studio_theme.color("accent_fg"), accent_hover_c, 4.5)
         self.setStyleSheet(
+            f"QDialog#vhubSourceDrawer {{ background: {bg_c.name()}; color: {text_c.name()}; }}"
             f"QFrame#vhubSourceGroup, QFrame#vhubArchivedGroup {{"
-            f" background: {t('card')}; border: 1px solid {t('qss_border')}; border-radius: 10px; }}"
+            f" background: {card_c.name()}; border: 1px solid {t('qss_border')}; border-radius: 10px; }}"
             f"QFrame[vhubSourceRow=\"true\"] {{"
             f" background: transparent; border: none; border-bottom: 1px solid {t('divider')}; border-radius: 0px; }}"
             f"QFrame[vhubSourceRow=\"true\"][lastRow=\"true\"] {{ border-bottom: none; }}"
-            f"QPushButton#vhubArchivedToggleBtn {{ text-align: left; padding: 0px 6px; }}"
-            f"QLabel[role=\"ok\"] {{ color: {t('ok')}; }}"
-            f"QLabel[role=\"warn\"] {{ color: {t('warn')}; }}"
-            f"QLabel[role=\"err\"] {{ color: {t('err')}; }}"
-            f"QLabel[role=\"muted\"] {{ color: {t('muted')}; }}"
-            f"QLabel[role=\"subtle\"] {{ color: {t('subtle')}; }}"
+            f"QPushButton#vhubArchivedToggleBtn {{ text-align: left; padding: 0px 6px; color: {text_c.name()}; }}"
+            f"QPushButton[tier=\"primary\"] {{ background: {accent_c.name()}; color: {primary_fg_c.name()}; }}"
+            f"QPushButton[tier=\"primary\"]:hover {{ background: {accent_hover_c.name()}; color: {primary_hover_fg_c.name()}; }}"
+            f"QLabel[role=\"ok\"] {{ color: {ok_c.name()}; }}"
+            f"QLabel[role=\"warn\"] {{ color: {warn_c.name()}; }}"
+            f"QLabel[role=\"err\"] {{ color: {err_c.name()}; }}"
+            f"QLabel[role=\"err_strong\"] {{ color: {err_c.name()}; }}"
+            f"QLabel[role=\"muted\"] {{ color: {muted_c.name()}; }}"
+            f"QLabel[role=\"subtle\"] {{ color: {subtle_c.name()}; }}"
         )
-        self.probe_all_btn.setIcon(studio_theme.icon("gauge", "accent_fg", 14))
+        self.probe_all_btn.setIcon(studio_theme.icon("gauge", "accent_fg", 14, color_override=primary_fg_c.name()))
         if self._archived_toggle_btn is not None:
             try:
                 icon_name = "chevron_down" if self._archived_expanded else "chevron_right"
                 self._archived_toggle_btn.setIcon(studio_theme.icon(icon_name, "muted", 14))
             except RuntimeError:
                 self._archived_toggle_btn = None
+
+    _apply_drawer_styles = apply_theme
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -1272,14 +1284,20 @@ class VhubSourceDrawer(QDialog):
             lbl.setText("测速中…")
             self._set_label_role(lbl, "muted")
 
-        def _work(_stop) -> tuple[bool, int, str]:
+        gen = self._probe_gen
+
+        def _work(stop) -> tuple[bool, int, str]:
+            if stop() or self._shut or gen != self._probe_gen:
+                return (False, -1, "已取消")
             return self._probe_source(key)
 
-        wk = FnWorker(_work)
+        wk = FnWorker(_work, abandon=True)
         self._workers[key] = wk
 
-        def _done(result, error, k=key, worker=wk) -> None:
-            if self._shut or self._workers.get(k) is not worker:
+        def _done(result, error, k=key, worker=wk, expected_gen=gen) -> None:
+            if self._shut or expected_gen != self._probe_gen or self._workers.get(k) is not worker:
+                disconnect_all(worker.done)
+                release(worker)
                 return
             self._workers.pop(k, None)
             release(worker)
@@ -1296,25 +1314,26 @@ class VhubSourceDrawer(QDialog):
         wk.done.connect(_done, Qt.QueuedConnection)
         wk.start()
 
-    def shutdown(self) -> None:
-        if self._shut:
-            return
-        self._shut = True
-        if self._unbind_theme is not None:
-            self._unbind_theme()
-            self._unbind_theme = None
+    def _cancel_all_probes(self) -> None:
+        self._probe_gen += 1
         for key in list(self._workers.keys()):
             wk = self._workers.pop(key)
             wk.cancel()
             disconnect_all(wk.done)
             release(wk)
 
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        unbind = getattr(self, "_unbind_theme", None)
+        self._unbind_theme = None
+        if callable(unbind):
+            unbind()
+        self._cancel_all_probes()
+
     def closeEvent(self, event) -> None:  # noqa: N802
-        for key in list(self._workers.keys()):
-            wk = self._workers.pop(key)
-            wk.cancel()
-            disconnect_all(wk.done)
-            release(wk)
+        self._cancel_all_probes()
         super().closeEvent(event)
 
 
@@ -1406,6 +1425,20 @@ class VhubCardModel(QAbstractListModel):
         self._fade_start: dict[str, float] = {}
         self._url_rows: dict[str, list[int]] = {}
         self._resolving_url: str = ""
+        self._resolve_gen: int = 0
+
+    @property
+    def resolve_generation(self) -> int:
+        return self._resolve_gen
+
+    def is_resolve_generation_current(self, gen: int) -> bool:
+        return bool(self._resolving_url) and int(gen) == self._resolve_gen
+
+    def clear_resolving_if_generation(self, gen: int) -> bool:
+        if int(gen) != self._resolve_gen:
+            return False
+        self.set_resolving_url("")
+        return True
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
         return 0 if parent.isValid() else len(self._items)
@@ -1434,6 +1467,7 @@ class VhubCardModel(QAbstractListModel):
         self.beginResetModel()
         self._items = list(items or ())
         self._url_rows.clear()
+        self._resolve_gen += 1
         for row, it in enumerate(self._items):
             curl = str(getattr(it, "cover_url", "") or "")
             if curl:
@@ -1549,6 +1583,7 @@ class VhubCardModel(QAbstractListModel):
             return
         old = self._resolving_url
         self._resolving_url = clean
+        self._resolve_gen += 1
         for target in (old, clean):
             if target:
                 r = self.row_for_url(target)
@@ -1609,6 +1644,9 @@ class VhubCardDelegate(QStyledItemDelegate):
         self._pixmap_cache.clear()
         self._title_cache.clear()
 
+    def apply_theme(self) -> None:
+        self._title_cache.clear()
+
     def sizeHint(self, _option, _index) -> QSize:  # noqa: N802
         return QSize(self._cell_w, self._cell_h)
 
@@ -1650,15 +1688,13 @@ class VhubCardDelegate(QStyledItemDelegate):
 
     @staticmethod
     def _badge_palette(badge_text: str) -> tuple[QColor, QColor, QColor]:
-        """Return (bg, border, fg) using borderless dark scrim tokens (strictly zero cyan)."""
+        """Return (bg, border, fg) using borderless theme-derived scrim tokens (strictly zero cyan)."""
         low = badge_text.lower()
-        scrim = QColor(10, 10, 14, 172)
+        scrim, _strong, fg, warm = _scrim_colors()
         clear = QColor(0, 0, 0, 0)
-        if any(tok in low for tok in ("字幕", "4k", "uhd", "中文")):
-            return (scrim, clear, QColor("#E7D8B9"))
-        if any(tok in low for tok in ("无码", "破解")):
-            return (scrim, clear, QColor("#F0D9B5"))
-        return (scrim, clear, QColor("#F4F4F6"))
+        if any(tok in low for tok in ("字幕", "4k", "uhd", "中文", "无码", "破解")):
+            return (scrim, clear, warm)
+        return (scrim, clear, fg)
 
     def paint(self, painter: QPainter, option, index: QModelIndex) -> None:  # noqa: N802
         item = index.data(VhubCardModel.ITEM_ROLE)
@@ -1735,7 +1771,9 @@ class VhubCardDelegate(QStyledItemDelegate):
         scrim_g.setColorAt(1.0, QColor(0, 0, 0, 175))
         painter.fillRect(scrim_r, scrim_g)
 
-        # Bottom-right duration scrim (mono_font 8.5pt bold, borderless dark scrim)
+        scrim_bg, strong_scrim_bg, scrim_fg, scrim_warm = _scrim_colors()
+
+        # Bottom-right duration scrim (mono_font 8.5pt bold, borderless theme scrim)
         duration = str(getattr(item, "duration", "") or "").strip()
         dur_w = 0.0
         if duration:
@@ -1746,13 +1784,13 @@ class VhubCardDelegate(QStyledItemDelegate):
             dur_r = QRectF(aligned_cover.right() - dw - 8.0, aligned_cover.bottom() - dh - 7.0, dw, dh)
             dur_path = QPainterPath()
             dur_path.addRoundedRect(dur_r, 5.0, 5.0)
-            painter.fillPath(dur_path, QColor(10, 10, 14, 172))
+            painter.fillPath(dur_path, scrim_bg)
             painter.setFont(mf)
-            painter.setPen(QColor("#f5f5f7"))
+            painter.setPen(scrim_fg)
             painter.drawText(dur_r, Qt.AlignCenter | Qt.TextSingleLine, duration)
             dur_w = dw
 
-        # Bottom-left badge scrim ("中文字幕" / "4K" / "HD" / "无码", borderless dark scrim)
+        # Bottom-left badge scrim ("中文字幕" / "4K" / "HD" / "无码", borderless theme scrim)
         badge = str(getattr(item, "badge", "") or "").strip()
         if badge:
             bf = QFont(option.font)
@@ -1796,9 +1834,9 @@ class VhubCardDelegate(QStyledItemDelegate):
             sr = QRectF(aligned_cover.right() - sw - 8.0, aligned_cover.top() + 8.0, sw, sh)
             sp_path = QPainterPath()
             sp_path.addRoundedRect(sr, 5.0, 5.0)
-            painter.fillPath(sp_path, QColor(10, 10, 14, 172))
+            painter.fillPath(sp_path, scrim_bg)
             painter.setFont(sf)
-            painter.setPen(QColor("#F4F4F6"))
+            painter.setPen(scrim_fg)
             painter.drawText(sr, Qt.AlignCenter | Qt.TextSingleLine, shown_site)
 
         active_preview_row = (
@@ -1810,14 +1848,17 @@ class VhubCardDelegate(QStyledItemDelegate):
 
         # Hover micro-play cue (hidden while live hover preview occupies the cover)
         if hover_t > 0.02 and not resolving and not preview_running:
-            painter.fillRect(aligned_cover, QColor(6, 6, 10, int(round(38 * hover_t))))
+            hover_tint = QColor(strong_scrim_bg.red(), strong_scrim_bg.green(), strong_scrim_bg.blue(), int(round(38 * hover_t)))
+            painter.fillRect(aligned_cover, hover_tint)
             painter.save()
             painter.setOpacity(hover_t)
             cx = aligned_cover.center().x()
             cy = aligned_cover.center().y()
             rad = 19.0
-            painter.setBrush(QColor(10, 10, 14, 198))
-            painter.setPen(QPen(QColor(244, 244, 246, 175), 1.4))
+            ring_fg = QColor(scrim_fg)
+            ring_fg.setAlpha(175)
+            painter.setBrush(strong_scrim_bg)
+            painter.setPen(QPen(ring_fg, 1.4))
             painter.drawEllipse(QPointF(cx, cy), rad, rad)
             tri = QPolygonF([
                 QPointF(cx - 4.8, cy - 7.4),
@@ -1825,7 +1866,7 @@ class VhubCardDelegate(QStyledItemDelegate):
                 QPointF(cx + 8.0, cy),
             ])
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#ffffff"))
+            painter.setBrush(scrim_fg)
             painter.drawPolygon(tri)
             painter.restore()
 
@@ -1841,31 +1882,33 @@ class VhubCardDelegate(QStyledItemDelegate):
             pr = QRectF(aligned_cover.left() + 8.0, aligned_cover.top() + 8.0, pw, ph)
             pp = QPainterPath()
             pp.addRoundedRect(pr, 5.0, 5.0)
-            painter.fillPath(pp, QColor(10, 10, 14, 172))
+            painter.fillPath(pp, scrim_bg)
             painter.setFont(pf)
-            painter.setPen(QColor("#E7D8B9"))
+            painter.setPen(scrim_warm)
             painter.drawText(pr, Qt.AlignCenter | Qt.TextSingleLine, ptxt)
 
         # In-place stream resolving overlay
         if resolving:
-            painter.fillRect(aligned_cover, QColor(6, 6, 10, 194))
+            painter.fillRect(aligned_cover, strong_scrim_bg)
             cx = aligned_cover.center().x()
             cy = aligned_cover.center().y() - 10.0
             sp_r = QRectF(cx - 13.0, cy - 13.0, 26.0, 26.0)
             painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor(255, 255, 255, 42), 2.2))
+            track_fg = QColor(scrim_fg)
+            track_fg.setAlpha(48)
+            painter.setPen(QPen(track_fg, 2.2))
             painter.drawEllipse(sp_r)
             phase = float(self._resolve_phase_provider()) if callable(self._resolve_phase_provider) else 0.0
             start_angle = int(round((phase * 360.0) * 16.0))
             span_angle = -110 * 16
-            painter.setPen(QPen(QColor("#f5f5f7"), 2.4, Qt.SolidLine, Qt.RoundCap))
+            painter.setPen(QPen(scrim_fg, 2.4, Qt.SolidLine, Qt.RoundCap))
             painter.drawArc(sp_r, start_angle, span_angle)
 
             rf = QFont(option.font)
             rf.setPointSizeF(8.6)
             rf.setWeight(QFont.Weight.DemiBold)
             painter.setFont(rf)
-            painter.setPen(QColor("#f5f5f7"))
+            painter.setPen(scrim_fg)
             label_r = QRectF(aligned_cover.left() + 8.0, cy + 20.0, aligned_cover.width() - 16.0, 22.0)
             painter.drawText(label_r, Qt.AlignCenter | Qt.TextSingleLine, "解析媒体流… · 点击取消")
 
@@ -1876,13 +1919,17 @@ class VhubCardDelegate(QStyledItemDelegate):
             border_col = studio_theme.color("accent")
             border_w = 1.4
         else:
-            rest_col = QColor(255, 255, 255, 26) if studio_theme.is_dark else QColor(9, 9, 11, 24)
-            glow_col = QColor(244, 244, 246, 128) if studio_theme.is_dark else QColor(24, 24, 27, 108)
+            ink_edge = studio_theme.color("text")
+            rest_col = QColor(ink_edge.red(), ink_edge.green(), ink_edge.blue(), 26 if studio_theme.is_dark else 24)
+            glow_col = QColor(ink_edge.red(), ink_edge.green(), ink_edge.blue(), 128 if studio_theme.is_dark else 108)
             border_col = lerp_color(rest_col, glow_col, hover_t)
             border_w = 1.0
             if hover_t > 0.02:
-                halo = QColor(244, 244, 246, int(round(26 * hover_t))) if studio_theme.is_dark else QColor(
-                    24, 24, 27, int(round(20 * hover_t))
+                halo = QColor(
+                    ink_edge.red(),
+                    ink_edge.green(),
+                    ink_edge.blue(),
+                    int(round((26 if studio_theme.is_dark else 20) * hover_t)),
                 )
                 painter.setBrush(Qt.NoBrush)
                 painter.setPen(QPen(halo, 2.6))
@@ -1899,7 +1946,7 @@ class VhubCardDelegate(QStyledItemDelegate):
         title_h = max(36.0, float(self._footer_h - 8))
         title_rect = QRectF(float(card_left + 2), title_top, float(card_w - 4), title_h)
         title_text = str(getattr(item, "title", "") or getattr(item, "code", "") or getattr(item, "video_id", ""))
-        title_col = studio_theme.color("text")
+        title_col = _ensure_wcag_contrast(studio_theme.color("text"), studio_theme.color("bg"), 4.5)
         cached_lines = self._cached_two_line_title(title_text, title_rect.width(), title_font)
         _paint_two_line_title(painter, title_rect, title_text, title_font, title_col, cached_lines=cached_lines)
 
@@ -1950,8 +1997,15 @@ class VhubCardView(QListView):
             hover_provider=self._hover_value_for,
             resolve_phase_provider=lambda: self._resolve_phase,
         )
+        self._unbind_theme: Callable[[], None] | None = None
+        _bind_theme_changed(self, "apply_theme")
         self.viewport().installEventFilter(self)
         self._sync_grid_metrics()
+
+    def apply_theme(self) -> None:
+        self._card_delegate.apply_theme()
+        self.viewport().update()
+        self.update()
 
     def _hover_value_for(self, row: int) -> float:
         return self._hover_vals.get(row, 0.0)
@@ -2160,6 +2214,12 @@ class VhubCardView(QListView):
         super().hideEvent(event)
 
     def shutdown(self) -> None:
+        unbind = getattr(self, "_unbind_theme", None)
+        self._unbind_theme = None
+        if callable(unbind):
+            unbind()
+        self._hovered_row = -1
+        self._hover_vals.clear()
         self._clock.close()
         self._card_delegate.clear_cache()
 
@@ -2207,8 +2267,10 @@ class _VhubHoverPreviewOverlay(QObject):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(self.DELAY_MS)
-        self._timer.timeout.connect(self._on_delay_elapsed)
+        self._timer.timeout.connect(self._on_timer_timeout)
 
+        self._preview_gen: int = 0
+        self._pending_gen: int = 0
         self._pending_row: int = -1
         self._pending_url: str = ""
         self._active: bool = False
@@ -2264,13 +2326,20 @@ class _VhubHoverPreviewOverlay(QObject):
             return
         self._pending_row = row
         self._pending_url = preview_url
+        self._pending_gen = self._preview_gen
         self._timer.start(self.DELAY_MS)
 
-    def _on_delay_elapsed(self) -> None:
+    def _on_timer_timeout(self) -> None:
+        self._on_delay_elapsed(gen=self._pending_gen)
+
+    def _on_delay_elapsed(self, *, gen: int | None = None) -> None:
+        if gen is not None and gen != self._preview_gen:
+            return
+        expected_gen = self._preview_gen
         row = self._pending_row
         self._pending_row = -1
         self._pending_url = ""
-        if self._shut or row < 0:
+        if self._shut or row < 0 or expected_gen != self._preview_gen:
             return
         if not self._is_enabled() or not self._owner.isVisible() or not self._view.isVisible():
             return
@@ -2290,7 +2359,8 @@ class _VhubHoverPreviewOverlay(QObject):
             return
         try:
             headers, allow_lb = self._headers_fn(item)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub preview headers fallback: %s", redact_log_text(str(exc)))
             headers, allow_lb = {}, False
         try:
             safe_url = validate_vhub_url(raw_url, allow_loopback_for_tests=allow_lb)
@@ -2298,7 +2368,12 @@ class _VhubHoverPreviewOverlay(QObject):
             return
 
         proxied_url = self._register_proxy_stream(safe_url, headers)
-        if not proxied_url:
+        if not proxied_url or self._shut or expected_gen != self._preview_gen:
+            if proxied_url and self._proxy is not None and hasattr(self._proxy, "cancel_stream"):
+                try:
+                    self._proxy.cancel_stream(proxied_url)
+                except Exception:  # noqa: BLE001
+                    pass
             return
 
         self._active = True
@@ -2420,6 +2495,7 @@ class _VhubHoverPreviewOverlay(QObject):
 
     def stop(self) -> None:
         """Immediate 0ms teardown of timer, player source, video surface, and state."""
+        self._preview_gen += 1
         self._timer.stop()
         self._pending_row = -1
         self._pending_url = ""
@@ -2531,6 +2607,11 @@ class VhubGridSkeleton(QWidget):
         self._rows = max(1, int(rows))
         self._phase: float = -0.35
         self._clock = bind_frame_clock(self, self._on_frame_tick)
+        self._unbind_theme: Callable[[], None] | None = None
+        _bind_theme_changed(self, "apply_theme")
+
+    def apply_theme(self) -> None:
+        self.update()
 
     def is_animating(self) -> bool:
         return bool(self._clock._active)
@@ -2554,6 +2635,10 @@ class VhubGridSkeleton(QWidget):
         super().hideEvent(event)
 
     def shutdown(self) -> None:
+        unbind = getattr(self, "_unbind_theme", None)
+        self._unbind_theme = None
+        if callable(unbind):
+            unbind()
         self._clock.close()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
@@ -2571,7 +2656,8 @@ class VhubGridSkeleton(QWidget):
         cover_col = studio_theme.color("card2")
         bar_col = studio_theme.color("card2")
         border_col = studio_theme.color("border")
-        hi_col = QColor(255, 255, 255, 22 if studio_theme.is_dark else 115)
+        hi_col = QColor(studio_theme.color("text" if studio_theme.is_dark else "surface"))
+        hi_col.setAlpha(22 if studio_theme.is_dark else 115)
         animate_shimmer = motion_enabled(self)
 
         for r in range(vis_rows):
