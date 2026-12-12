@@ -8,8 +8,9 @@ pure-Python incremental PDF update with safe fallback.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
+import errno
 import html
 import os
 from pathlib import Path
@@ -1264,39 +1265,246 @@ def _inject_pdf_outlines(pdf_bytes: bytes, bookmarks: list[tuple[str, int]]) -> 
         return pdf_bytes
 
 
+# ---------------------------------------------------------------------------
+# Atomic, source-protecting export writer (shared by the PDF reader view)
+# ---------------------------------------------------------------------------
+
+_NO_SPACE_ERRNOS = frozenset(
+    code for code in (errno.ENOSPC, getattr(errno, "EDQUOT", None)) if code is not None
+)
+_MAX_RENAME_ATTEMPTS = 999
+
+
+class ExportWriteError(OSError):
+    """Raised when an export cannot be committed safely (protected target, disk full, ...)."""
+
+
+def file_identity(path: Path | str, *, follow_symlinks: bool = True) -> tuple[int, int] | None:
+    """Return ``(st_dev, st_ino)`` for ``path`` or ``None`` when it is missing / has no inode number."""
+    try:
+        st = os.stat(os.fspath(path), follow_symlinks=follow_symlinks)
+    except (OSError, ValueError):
+        return None
+    if not st.st_ino:
+        return None
+    return (int(st.st_dev), int(st.st_ino))
+
+
+def _canonical_path_key(path: Path | str) -> str:
+    try:
+        resolved = os.path.realpath(os.fspath(path))
+    except (OSError, ValueError):
+        resolved = os.path.abspath(os.fspath(path))
+    return os.path.normcase(os.path.normpath(resolved))
+
+
+def _protected_identities(
+    protected_paths: Iterable[Path | str | None] | None,
+) -> tuple[set[tuple[int, int]], set[str]]:
+    idents: set[tuple[int, int]] = set()
+    keys: set[str] = set()
+    for item in protected_paths or ():
+        if not item:
+            continue
+        for follow in (True, False):
+            ident = file_identity(item, follow_symlinks=follow)
+            if ident is not None:
+                idents.add(ident)
+        keys.add(_canonical_path_key(item))
+        keys.add(os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(item)))))
+    return idents, keys
+
+
+def _is_protected_target(
+    candidate: Path,
+    idents: set[tuple[int, int]],
+    keys: set[str],
+) -> bool:
+    if not idents and not keys:
+        return False
+    if _canonical_path_key(candidate) in keys:
+        return True
+    for follow in (True, False):
+        ident = file_identity(candidate, follow_symlinks=follow)
+        if ident is not None and ident in idents:
+            return True
+    return False
+
+
+def resolve_export_target(
+    out_path: Path | str,
+    *,
+    protected_paths: Iterable[Path | str | None] | None = None,
+    on_conflict: str = "rename",
+) -> Path:
+    """Return the path an export may replace without touching any protected (open source) file.
+
+    The requested path is kept when it is not a protected file (an ordinary existing file is
+    replaced atomically, as the save dialog already confirmed). When it resolves - directly, via a
+    hardlink (same ``(st_dev, st_ino)``) or via a symlink - to a protected file, the export is
+    redirected to the first free ``stem (N).ext`` sibling, or rejected when ``on_conflict='reject'``.
+    """
+    target = Path(os.fspath(out_path))
+    idents, keys = _protected_identities(protected_paths)
+    if not _is_protected_target(target, idents, keys):
+        if target.is_dir():
+            raise ExportWriteError(errno.EISDIR, "导出目标是一个文件夹", os.fspath(target))
+        return target
+    if on_conflict != "rename":
+        raise ExportWriteError(
+            errno.EEXIST,
+            "导出目标指向正在阅读的源文件，已拒绝覆盖",
+            os.fspath(target),
+        )
+    for counter in range(2, _MAX_RENAME_ATTEMPTS + 2):
+        candidate = target.with_name(f"{target.stem} ({counter}){target.suffix}")
+        if os.path.lexists(candidate):
+            continue
+        if _is_protected_target(candidate, idents, keys):
+            continue
+        return candidate
+    raise ExportWriteError(errno.EEXIST, "无法分配不冲突的导出文件名", os.fspath(target))
+
+
+def _unlink_owned_temp(path: Path, ident: tuple[int, int] | None) -> None:
+    """Delete ``path`` only when it is still the temp file this writer created."""
+    current = file_identity(path, follow_symlinks=False)
+    if current is None:
+        if not os.path.lexists(path):
+            return
+    elif ident is not None and current != ident:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _fsync_directory(folder: Path) -> None:
+    if os.name == "nt":
+        return
+    try:
+        dfd = os.open(os.fspath(folder), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def validate_utf8_text_file(path: Path | str) -> None:
+    """Format check for Markdown / TXT exports: non-empty valid UTF-8."""
+    raw = Path(os.fspath(path)).read_bytes()
+    if not raw.strip():
+        raise ValueError("导出文本为空，已中止写入")
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("导出文本不是有效的 UTF-8，已中止写入") from exc
+
+
+def validate_pdf_file(path: Path | str) -> None:
+    """Format check for PDF exports: header + structural validation."""
+    p = Path(os.fspath(path))
+    with open(p, "rb") as fh:
+        head = fh.read(8)
+    if not head.startswith(b"%PDF-"):
+        raise ValueError("生成的 PDF 内容无效")
+    validate_ebook_file(p, "pdf")
+
+
+def atomic_write_export_bytes(
+    payload: bytes,
+    out_path: Path | str,
+    *,
+    protected_paths: Iterable[Path | str | None] | None = None,
+    validator: Callable[[Path], None] | None = None,
+    on_conflict: str = "rename",
+    cancel: Callable[[], bool] | object | None = None,
+) -> Path:
+    """Atomically publish ``payload`` without ever overwriting a protected (open source) file.
+
+    Writes into an owned ``mkstemp`` sibling, flushes + fsyncs it, verifies it is non-empty and
+    passes ``validator``, then commits with ``os.replace``. On any failure only the owned temp file
+    is removed; a full disk is reported as :class:`ExportWriteError` with ``errno.ENOSPC``.
+    """
+    _check_cancel(cancel)
+    data = bytes(payload or b"")
+    if not data:
+        raise ValueError("导出内容为空，已中止写入")
+    final = resolve_export_target(out_path, protected_paths=protected_paths, on_conflict=on_conflict)
+    final.parent.mkdir(parents=True, exist_ok=True)
+
+    tmp_path: Path | None = None
+    tmp_ident: tuple[int, int] | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(final.parent),
+            prefix=f".{final.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            st = os.fstat(fd)
+            tmp_ident = (int(st.st_dev), int(st.st_ino)) if st.st_ino else None
+        except OSError:
+            tmp_ident = None
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(data)
+            fp.flush()
+            os.fsync(fp.fileno())
+        _check_cancel(cancel)
+        size = os.stat(tmp_path, follow_symlinks=False).st_size
+        if size != len(data) or size <= 0:
+            raise ValueError("导出临时文件大小校验失败，已中止写入")
+        if validator is not None:
+            validator(tmp_path)
+        _check_cancel(cancel)
+        idents, keys = _protected_identities(protected_paths)
+        if _is_protected_target(final, idents, keys):
+            # The target turned into a protected file while we were writing: never replace it.
+            final = resolve_export_target(final, protected_paths=protected_paths, on_conflict=on_conflict)
+        if tmp_ident is not None and file_identity(tmp_path, follow_symlinks=False) != tmp_ident:
+            raise ExportWriteError(errno.EEXIST, "导出临时文件在提交前已被外部替换", os.fspath(tmp_path))
+        os.replace(os.fspath(tmp_path), os.fspath(final))
+    except BaseException as exc:
+        if tmp_path is not None:
+            _unlink_owned_temp(tmp_path, tmp_ident)
+        if isinstance(exc, OSError) and not isinstance(exc, ExportWriteError) and exc.errno in _NO_SPACE_ERRNOS:
+            raise ExportWriteError(
+                errno.ENOSPC,
+                "磁盘空间不足，导出未完成；已清理临时文件，原有文件未改动",
+                os.fspath(final),
+            ) from exc
+        raise
+    _fsync_directory(final.parent)
+    return final
+
+
 def _atomic_write_verified_pdf(
     pdf_bytes: bytes,
     out_path: Path | str,
     *,
     cancel: Callable[[], bool] | object | None = None,
+    protected_paths: Iterable[Path | str | None] | None = None,
 ) -> Path:
     _check_cancel(cancel)
     if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-"):
         raise ValueError("生成的 PDF 内容无效")
 
-    target = Path(out_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    def _validate(tmp: Path) -> None:
+        validate_ebook_file(tmp, "pdf", cancel=cancel)
 
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(target.parent),
-        prefix=f".{target.stem}.",
-        suffix=".pdf.tmp",
+    return atomic_write_export_bytes(
+        pdf_bytes,
+        out_path,
+        protected_paths=protected_paths,
+        validator=_validate,
+        cancel=cancel,
     )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fp:
-            fp.write(pdf_bytes)
-            fp.flush()
-            os.fsync(fp.fileno())
-        validate_ebook_file(tmp_path, "pdf", cancel=cancel)
-        os.replace(str(tmp_path), str(target))
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return target
 
 
 # ---------------------------------------------------------------------------
@@ -1312,6 +1520,7 @@ def export_pdf(
     annotations: list[AnnotationItem] | None = None,
     progress_cb: Callable[..., None] | None = None,
     cancel: Callable[[], bool] | object | None = None,
+    protected_paths: Iterable[Path | str | None] | None = None,
 ) -> Path:
     """Export ``BookDocument`` into a publication-grade 300-DPI PDF with ``/Outlines`` bookmarks."""
     _check_cancel(cancel)
@@ -1537,7 +1746,7 @@ def export_pdf(
         raise ValueError("PDF 导出失败：文件头无效")
 
     final_pdf = _inject_pdf_outlines(base_pdf, bookmarks)
-    return _atomic_write_verified_pdf(final_pdf, out_path, cancel=cancel)
+    return _atomic_write_verified_pdf(final_pdf, out_path, cancel=cancel, protected_paths=protected_paths)
 
 
 def _format_annotation_timestamp(ts: float) -> str:
@@ -1557,6 +1766,7 @@ def export_annotations_pdf(
     options: ExportOptions | None = None,
     progress_cb: Callable[..., None] | None = None,
     cancel: Callable[[], bool] | object | None = None,
+    protected_paths: Iterable[Path | str | None] | None = None,
 ) -> Path:
     """Export a formatted Reading Notes & Highlights PDF booklet for ``meta`` and ``annotations``."""
     _check_cancel(cancel)
@@ -1729,12 +1939,18 @@ def export_annotations_pdf(
 
     base_pdf = bytes(qbuf.data())
     final_pdf = _inject_pdf_outlines(base_pdf, bookmarks)
-    return _atomic_write_verified_pdf(final_pdf, out_path, cancel=cancel)
+    return _atomic_write_verified_pdf(final_pdf, out_path, cancel=cancel, protected_paths=protected_paths)
 
 
 __all__ = [
     "PAGE_PRESETS",
+    "ExportWriteError",
     "_inject_pdf_outlines",
+    "atomic_write_export_bytes",
     "export_annotations_pdf",
     "export_pdf",
+    "file_identity",
+    "resolve_export_target",
+    "validate_pdf_file",
+    "validate_utf8_text_file",
 ]

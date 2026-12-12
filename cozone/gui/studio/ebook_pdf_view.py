@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterable
+import errno
+import os
 from pathlib import Path
 import re
 import time
@@ -55,9 +58,14 @@ except ImportError:  # pragma: no cover - minimal environment without QtPdf
     HAS_QTPDF = False
 
 from ...core import settings as _settings
+from ...core.ebook_pdf_exporter import (
+    ExportWriteError,
+    atomic_write_export_bytes,
+    validate_utf8_text_file,
+)
 from ..qthreads import FnWorker, disconnect_all, release
-from .theme import mono_font
-from .widgets import PillSegment, StatusBadge
+from .theme import DARK_THEMES, STUDIO_THEMES, TOKENS, mono_font, resolved_tokens, studio_theme
+from .widgets import PillSegment, StatusBadge, _bind_theme_changed
 
 PDF_CACHE_BUDGET_BYTES = 128 * 1024 * 1024  # 128 MB LRU pixmap cache
 PROGRESS_DEBOUNCE_MS = 800
@@ -73,6 +81,100 @@ def _format_file_size(num_bytes: int) -> str:
     if val < 1024 * 1024:
         return f"{val / 1024.0:.1f} KB"
     return f"{val / (1024.0 * 1024.0):.1f} MB"
+
+
+def contrast_ratio(fg_hex: str, bg_hex: str) -> float:
+    """Compute WCAG 2.1 contrast ratio between two color strings."""
+
+    def _luminance(color_str: str) -> float:
+        col = QColor(color_str)
+        chans: list[float] = []
+        for ch in (col.redF(), col.greenF(), col.blueF()):
+            chans.append(ch / 12.92 if ch <= 0.03928 else ((ch + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * chans[0] + 0.7152 * chans[1] + 0.0722 * chans[2]
+
+    lum_a = _luminance(fg_hex)
+    lum_b = _luminance(bg_hex)
+    hi, lo = (lum_a, lum_b) if lum_a >= lum_b else (lum_b, lum_a)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ensure_min_contrast(fg_hex: str, bg_hex: str, fallback_hex: str, *, min_ratio: float = 4.5) -> str:
+    if contrast_ratio(fg_hex, bg_hex) >= min_ratio:
+        return fg_hex
+    return fallback_hex
+
+
+def pdf_reader_palette(theme_key: str | None = None, accent_key: str | None = None) -> dict[str, str]:
+    """Resolve dynamic PDF reader chrome and companion-pane color roles for a theme."""
+    th = theme_key if theme_key in STUDIO_THEMES else studio_theme.name
+    if th not in TOKENS:
+        th = "obsidian"
+    acc = accent_key if accent_key is not None else studio_theme.accent_key
+    t = resolved_tokens(th, acc)
+    is_dark = th in DARK_THEMES
+
+    chrome_bg = t["surface"]
+    chrome_text = t["text"]
+    chrome_muted = _ensure_min_contrast(t["muted"], chrome_bg, chrome_text)
+
+    dock_bg = t["surface"]
+    dock_text = t["text"]
+    dock_muted = _ensure_min_contrast(t["muted"], dock_bg, dock_text)
+
+    sel_bg = t["sel"]
+    sel_text = _ensure_min_contrast(t["text"], sel_bg, t["accent_fg"])
+
+    input_bg = t["input"]
+    input_text = _ensure_min_contrast(t["text"], input_bg, chrome_text)
+
+    reflow_bg = t["card"]
+    reflow_text = _ensure_min_contrast(t["text"], reflow_bg, chrome_text)
+    reflow_muted = _ensure_min_contrast(t["muted"], reflow_bg, reflow_text)
+
+    canvas_bg = t["bg"] if is_dark else t["card2"]
+    canvas_hint = _ensure_min_contrast(t["muted"], canvas_bg, t["text"])
+
+    pri_bg = t["text"]
+    pri_fg = t["bg"] if contrast_ratio(t["bg"], pri_bg) >= 4.5 else t["accent_fg"]
+    pri_hover = t["muted"] if is_dark else t["accent_hover"]
+    if contrast_ratio(pri_fg, pri_hover) < 4.5:
+        pri_hover = pri_bg
+
+    return {
+        "theme": th,
+        "is_dark": "1" if is_dark else "0",
+        "chrome_bg": chrome_bg,
+        "chrome_text": chrome_text,
+        "chrome_muted": chrome_muted,
+        "border": t["border"],
+        "border_strong": t["border_strong"],
+        "divider": t["divider"],
+        "dock_bg": dock_bg,
+        "dock_text": dock_text,
+        "dock_muted": dock_muted,
+        "hover_bg": t["hover"],
+        "pressed_bg": t["pressed"],
+        "sel_bg": sel_bg,
+        "sel_text": sel_text,
+        "accent": t["accent"],
+        "accent_fg": t["accent_fg"],
+        "pri_bg": pri_bg,
+        "pri_fg": pri_fg,
+        "pri_hover": pri_hover,
+        "disabled_fg": t["disabled"],
+        "track": t["track"],
+        "input_bg": input_bg,
+        "input_text": input_text,
+        "status_bg": t["surface"],
+        "reflow_bg": reflow_bg,
+        "reflow_text": reflow_text,
+        "reflow_muted": reflow_muted,
+        "canvas_bg": canvas_bg,
+        "canvas_hint": canvas_hint,
+        "page_border": t["border_strong"],
+        "thumb_placeholder": t["card2"],
+    }
 
 
 def apply_eyecare_dark_inversion(raw_img: QImage, *, invert: bool) -> QImage:
@@ -195,8 +297,24 @@ class PdfVectorCanvas(QAbstractScrollArea):
         self._pan_scroll_start = QPoint()
         self._wheel_overscroll: int = 0
 
+        pal = pdf_reader_palette()
+        self._backdrop_color = QColor(pal["canvas_bg"])
+        self._hint_color = QColor(pal["canvas_hint"])
+        self._page_border_color = QColor(pal["page_border"])
+        self._is_dark_chrome: bool = pal["is_dark"] == "1"
+
         self.horizontalScrollBar().valueChanged.connect(lambda _v: self.viewport().update())
         self.verticalScrollBar().valueChanged.connect(lambda _v: self.viewport().update())
+
+    def backdrop_color(self) -> QColor:
+        return QColor(self._backdrop_color)
+
+    def apply_palette(self, pal: dict[str, str]) -> None:
+        self._backdrop_color = QColor(pal["canvas_bg"])
+        self._hint_color = QColor(pal["canvas_hint"])
+        self._page_border_color = QColor(pal["page_border"])
+        self._is_dark_chrome = pal.get("is_dark", "1") == "1"
+        self.viewport().update()
 
     @property
     def zoom_factor(self) -> float:
@@ -355,11 +473,10 @@ class PdfVectorCanvas(QAbstractScrollArea):
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
 
-        bg = QColor("#0b0b0e" if self._dark_invert else "#16161b")
-        p.fillRect(self.viewport().rect(), bg)
+        p.fillRect(self.viewport().rect(), self._backdrop_color)
 
         if not HAS_QTPDF:
-            p.setPen(QColor("#a1a1aa"))
+            p.setPen(self._hint_color)
             p.drawText(
                 self.viewport().rect(),
                 Qt.AlignCenter,
@@ -369,27 +486,28 @@ class PdfVectorCanvas(QAbstractScrollArea):
             return
 
         if self._pdf_doc is None or self._pdf_doc.pageCount() <= 0:
-            p.setPen(QColor("#8e8e98"))
+            p.setPen(self._hint_color)
             p.drawText(self.viewport().rect(), Qt.AlignCenter, "未打开 PDF 文档")
             p.end()
             return
 
         ox = float(self.horizontalScrollBar().value())
         oy = float(self.verticalScrollBar().value())
-        border_col = QColor("#2a2a33" if self._dark_invert else "#32323c")
+        border_col = self._page_border_color
+        shadow_alpha = 110 if self._is_dark_chrome else 42
 
         for p_idx, rect in self._layout_page_rects():
             draw_r = rect.translated(-ox, -oy)
             # Outer soft shadow rim
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(0, 0, 0, 110))
+            p.setBrush(QColor(0, 0, 0, shadow_alpha))
             p.drawRoundedRect(draw_r.adjusted(-1.5, 2.0, 2.5, 4.5), 4.0, 4.0)
 
             pm = self._render_cached_pixmap(p_idx, draw_r.width(), draw_r.height())
             if pm is not None:
                 p.drawPixmap(draw_r.topLeft(), pm)
             else:
-                p.setBrush(QColor("#151419" if self._dark_invert else "#ffffff"))
+                p.setBrush(QColor(21, 20, 25) if self._dark_invert else QColor(255, 255, 255))
                 p.drawRect(draw_r)
 
             p.setBrush(Qt.NoBrush)
@@ -403,7 +521,7 @@ class PdfVectorCanvas(QAbstractScrollArea):
                 sx = draw_r.width() / max(1.0, float(pt_sz.width()))
                 sy = draw_r.height() / max(1.0, float(pt_sz.height()))
                 hl_fill = QColor(231, 216, 185, 110 if self._dark_invert else 145)
-                hl_pen = QPen(QColor("#d6b982"), 1.1)
+                hl_pen = QPen(QColor(214, 185, 130), 1.1)
                 p.setBrush(hl_fill)
                 p.setPen(hl_pen)
                 for pt_rect in hl_list:
@@ -543,8 +661,12 @@ class EbookPdfView(QWidget):
         self._thumb_timer.timeout.connect(self._render_next_thumbnail_batch)
 
         self._export_worker: FnWorker | None = None
+        self._last_export_error: str = ""
         self._last_flush_ts: float = time.monotonic()
         self._syncing_ui: bool = False
+        self._theme_key: str = studio_theme.name
+        self._palette: dict[str, str] = pdf_reader_palette(self._theme_key)
+        self._toolbar_narrow: bool | None = None
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -552,31 +674,35 @@ class EbookPdfView(QWidget):
         self._save_timer.timeout.connect(self.flush_progress)
 
         self._build_ui()
-        self._apply_reflow_style()
+        self.apply_theme()
+        _bind_theme_changed(self, "apply_theme")
 
     # ------------------------------------------------------------------ UI Construction
     def _build_ui(self) -> None:
+        self.setAttribute(Qt.WA_StyledBackground, True)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # 1. Top PDF Toolbar
+        # 1. Top PDF Toolbar (adapts to two clean rows on narrow viewports)
         self.toolbar_card = QFrame(self)
         self.toolbar_card.setObjectName("ebookPdfToolbar")
+        self.toolbar_card.setAttribute(Qt.WA_StyledBackground, True)
         self.toolbar_card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.toolbar_card.setStyleSheet(
-            "QFrame#ebookPdfToolbar { background: #111115; border-bottom: 1px solid #24242b; }"
-        )
-        tb = QHBoxLayout(self.toolbar_card)
-        tb.setContentsMargins(10, 7, 10, 7)
-        tb.setSpacing(6)
+        tb_outer = QVBoxLayout(self.toolbar_card)
+        tb_outer.setContentsMargins(10, 6, 10, 6)
+        tb_outer.setSpacing(6)
+
+        self._tb_row1 = QHBoxLayout()
+        self._tb_row1.setContentsMargins(0, 0, 0, 0)
+        self._tb_row1.setSpacing(6)
 
         self.btn_back = QPushButton("< 返回书架", self.toolbar_card)
         self.btn_back.setProperty("pill", True)
         self.btn_back.setCursor(Qt.PointingHandCursor)
         self.btn_back.setToolTip("返回书架")
         self.btn_back.clicked.connect(self._on_back_clicked)
-        tb.addWidget(self.btn_back)
+        self._tb_row1.addWidget(self.btn_back)
 
         self.btn_dock_toggle = QPushButton("目录栏", self.toolbar_card)
         self.btn_dock_toggle.setProperty("pill", True)
@@ -585,54 +711,62 @@ class EbookPdfView(QWidget):
         self.btn_dock_toggle.setCursor(Qt.PointingHandCursor)
         self.btn_dock_toggle.setToolTip("收起或展开侧栏")
         self.btn_dock_toggle.toggled.connect(self._on_dock_toggled)
-        tb.addWidget(self.btn_dock_toggle)
+        self._tb_row1.addWidget(self.btn_dock_toggle)
 
         self.title_lbl = QLabel("未打开 PDF", self.toolbar_card)
+        self.title_lbl.setObjectName("ebookPdfTitle")
         self.title_lbl.setTextFormat(Qt.PlainText)
         tf = QFont(self.title_lbl.font())
         tf.setWeight(QFont.Weight.DemiBold)
         self.title_lbl.setFont(tf)
         self.title_lbl.setMinimumWidth(40)
         self.title_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        tb.addWidget(self.title_lbl, 1)
+        self._tb_row1.addWidget(self.title_lbl, 1)
 
         self.size_badge = StatusBadge("0 KB", "muted", self.toolbar_card)
-        tb.addWidget(self.size_badge)
+        self._tb_row1.addWidget(self.size_badge)
+
+        # Collapsible/relocatable tools cluster: zoom, view mode, night invert, search
+        self._tb_tools_cluster = QWidget(self.toolbar_card)
+        self._tb_tools_cluster.setObjectName("ebookPdfToolsCluster")
+        tc = QHBoxLayout(self._tb_tools_cluster)
+        tc.setContentsMargins(0, 0, 0, 0)
+        tc.setSpacing(5)
 
         # Zoom controls: -, 100%, +, 适合宽度
-        self.btn_zoom_out = QPushButton("-", self.toolbar_card)
+        self.btn_zoom_out = QPushButton("-", self._tb_tools_cluster)
         self.btn_zoom_out.setProperty("pill", True)
-        self.btn_zoom_out.setMinimumWidth(36)
+        self.btn_zoom_out.setMinimumWidth(30)
         self.btn_zoom_out.setCursor(Qt.PointingHandCursor)
         self.btn_zoom_out.setToolTip("缩小页面")
         self.btn_zoom_out.clicked.connect(lambda: self.set_zoom(self._zoom / 1.15, fit_width=False))
-        tb.addWidget(self.btn_zoom_out)
+        tc.addWidget(self.btn_zoom_out)
 
-        self.btn_zoom_reset = QPushButton("100%", self.toolbar_card)
+        self.btn_zoom_reset = QPushButton("100%", self._tb_tools_cluster)
         self.btn_zoom_reset.setProperty("pill", True)
         self.btn_zoom_reset.setFont(mono_font(8.8, bold=True))
-        self.btn_zoom_reset.setMinimumWidth(58)
+        self.btn_zoom_reset.setMinimumWidth(52)
         self.btn_zoom_reset.setCursor(Qt.PointingHandCursor)
         self.btn_zoom_reset.setToolTip("重置缩放比例")
         self.btn_zoom_reset.clicked.connect(lambda: self.set_zoom(1.0, fit_width=False))
-        tb.addWidget(self.btn_zoom_reset)
+        tc.addWidget(self.btn_zoom_reset)
 
-        self.btn_zoom_in = QPushButton("+", self.toolbar_card)
+        self.btn_zoom_in = QPushButton("+", self._tb_tools_cluster)
         self.btn_zoom_in.setProperty("pill", True)
-        self.btn_zoom_in.setMinimumWidth(36)
+        self.btn_zoom_in.setMinimumWidth(30)
         self.btn_zoom_in.setCursor(Qt.PointingHandCursor)
         self.btn_zoom_in.setToolTip("放大页面")
         self.btn_zoom_in.clicked.connect(lambda: self.set_zoom(self._zoom * 1.15, fit_width=False))
-        tb.addWidget(self.btn_zoom_in)
+        tc.addWidget(self.btn_zoom_in)
 
-        self.btn_fit_width = QPushButton("适合宽度", self.toolbar_card)
+        self.btn_fit_width = QPushButton("适合宽度", self._tb_tools_cluster)
         self.btn_fit_width.setProperty("pill", True)
         self.btn_fit_width.setCheckable(True)
         self.btn_fit_width.setChecked(True)
         self.btn_fit_width.setCursor(Qt.PointingHandCursor)
         self.btn_fit_width.setToolTip("自适应页面宽度")
         self.btn_fit_width.clicked.connect(self._on_fit_width_clicked)
-        tb.addWidget(self.btn_fit_width)
+        tc.addWidget(self.btn_fit_width)
 
         # View Mode PillSegment (Plan 09 default: dual_reflow)
         self.view_mode_segment = PillSegment(
@@ -641,56 +775,71 @@ class EbookPdfView(QWidget):
                 ("pdf_only", "原版单页"),
                 ("facing", "双页并排"),
             ],
-            self.toolbar_card,
+            self._tb_tools_cluster,
         )
         self.view_mode_segment.changed.connect(self.set_view_mode)
-        tb.addWidget(self.view_mode_segment)
+        tc.addWidget(self.view_mode_segment)
 
         # Eye-care dark luminance inversion toggle
-        self.btn_dark_invert = QPushButton("暗夜反色", self.toolbar_card)
+        self.btn_dark_invert = QPushButton("暗夜反色", self._tb_tools_cluster)
         self.btn_dark_invert.setProperty("pill", True)
         self.btn_dark_invert.setCheckable(True)
         self.btn_dark_invert.setCursor(Qt.PointingHandCursor)
         self.btn_dark_invert.setToolTip("护眼暗色反相渲染")
         self.btn_dark_invert.toggled.connect(self.set_dark_invert)
-        tb.addWidget(self.btn_dark_invert)
+        tc.addWidget(self.btn_dark_invert)
 
         # In-document keyword search QLineEdit + prev/next match
-        self.search_edit = QLineEdit(self.toolbar_card)
+        self.search_edit = QLineEdit(self._tb_tools_cluster)
+        self.search_edit.setObjectName("ebookPdfSearch")
         self.search_edit.setPlaceholderText("")
         self.search_edit.setAccessibleName("搜索 PDF 全文")
-        self.search_edit.setFixedWidth(136)
+        self.search_edit.setFixedWidth(124)
         self.search_edit.returnPressed.connect(self.find_next_match)
         self.search_edit.textChanged.connect(self._on_search_text_changed)
-        tb.addWidget(self.search_edit)
+        tc.addWidget(self.search_edit)
 
-        self.search_match_lbl = QLabel("", self.toolbar_card)
+        self.search_match_lbl = QLabel("", self._tb_tools_cluster)
+        self.search_match_lbl.setObjectName("ebookPdfSearchMatch")
         self.search_match_lbl.setFont(mono_font(8.5))
         self.search_match_lbl.hide()
-        tb.addWidget(self.search_match_lbl)
+        tc.addWidget(self.search_match_lbl)
 
-        self.btn_search_prev = QPushButton("‹", self.toolbar_card)
+        self.btn_search_prev = QPushButton("‹", self._tb_tools_cluster)
         self.btn_search_prev.setProperty("pill", True)
-        self.btn_search_prev.setMinimumWidth(34)
+        self.btn_search_prev.setMinimumWidth(30)
         self.btn_search_prev.setCursor(Qt.PointingHandCursor)
         self.btn_search_prev.setToolTip("上一处匹配")
         self.btn_search_prev.clicked.connect(self.find_prev_match)
-        tb.addWidget(self.btn_search_prev)
+        tc.addWidget(self.btn_search_prev)
 
-        self.btn_search_next = QPushButton("›", self.toolbar_card)
+        self.btn_search_next = QPushButton("›", self._tb_tools_cluster)
         self.btn_search_next.setProperty("pill", True)
-        self.btn_search_next.setMinimumWidth(34)
+        self.btn_search_next.setMinimumWidth(30)
         self.btn_search_next.setCursor(Qt.PointingHandCursor)
         self.btn_search_next.setToolTip("下一处匹配")
         self.btn_search_next.clicked.connect(self.find_next_match)
-        tb.addWidget(self.btn_search_next)
+        tc.addWidget(self.btn_search_next)
+
+        self._tb_row1.addWidget(self._tb_tools_cluster)
 
         self.btn_export = QPushButton("导出格式", self.toolbar_card)
         self.btn_export.setProperty("tier", "primary")
         self.btn_export.setCursor(Qt.PointingHandCursor)
         self.btn_export.setToolTip("TXT / EPUB / MD / PDF")
         self.btn_export.clicked.connect(self._on_top_export_clicked)
-        tb.addWidget(self.btn_export)
+        self._tb_row1.addWidget(self.btn_export)
+
+        tb_outer.addLayout(self._tb_row1)
+
+        self._tb_row2_host = QWidget(self.toolbar_card)
+        self._tb_row2_host.setObjectName("ebookPdfToolbarRow2")
+        self._tb_row2 = QHBoxLayout(self._tb_row2_host)
+        self._tb_row2.setContentsMargins(0, 0, 0, 0)
+        self._tb_row2.setSpacing(6)
+        self._tb_row2.addStretch(1)
+        self._tb_row2_host.hide()
+        tb_outer.addWidget(self._tb_row2_host)
 
         root.addWidget(self.toolbar_card, 0)
 
@@ -702,10 +851,8 @@ class EbookPdfView(QWidget):
         # Left Collapsible Dock (190px): 缩略图 | 大纲
         self.left_dock = QFrame(self)
         self.left_dock.setObjectName("ebookPdfLeftDock")
+        self.left_dock.setAttribute(Qt.WA_StyledBackground, True)
         self.left_dock.setFixedWidth(LEFT_DOCK_WIDTH)
-        self.left_dock.setStyleSheet(
-            "QFrame#ebookPdfLeftDock { background: #111115; border-right: 1px solid #24242b; }"
-        )
         dk_lay = QVBoxLayout(self.left_dock)
         dk_lay.setContentsMargins(8, 8, 8, 8)
         dk_lay.setSpacing(8)
@@ -717,8 +864,10 @@ class EbookPdfView(QWidget):
         self.dock_stack = QStackedWidget(self.left_dock)
 
         self.thumb_list = QListWidget(self.dock_stack)
+        self.thumb_list.setObjectName("ebookPdfThumbs")
         self.thumb_list.setAccessibleName("PDF 页面缩略图")
-        self.thumb_list.setIconSize(QSize(96, 132))
+        self.thumb_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.thumb_list.setIconSize(QSize(88, 120))
         self.thumb_list.setSpacing(6)
         self.thumb_list.currentRowChanged.connect(self._on_thumb_row_selected)
         self.thumb_list.verticalScrollBar().valueChanged.connect(lambda _v: self._prioritize_visible_thumbnails())
@@ -726,6 +875,7 @@ class EbookPdfView(QWidget):
 
         outline_wrap = QStackedWidget(self.dock_stack)
         self.outline_tree = QTreeView(outline_wrap)
+        self.outline_tree.setObjectName("ebookPdfOutline")
         self.outline_tree.setAccessibleName("PDF 目录大纲")
         self.outline_tree.setHeaderHidden(True)
         if self._bookmark_model is not None:
@@ -734,6 +884,7 @@ class EbookPdfView(QWidget):
         outline_wrap.addWidget(self.outline_tree)
 
         self.outline_empty_lbl = QLabel("该文档未包含目录大纲", outline_wrap)
+        self.outline_empty_lbl.setObjectName("ebookPdfOutlineEmpty")
         self.outline_empty_lbl.setAlignment(Qt.AlignCenter)
         self.outline_empty_lbl.setWordWrap(True)
         self.outline_empty_lbl.setProperty("role", "muted")
@@ -756,14 +907,16 @@ class EbookPdfView(QWidget):
         # Center-Right Pane (Signature Plan 09 feature): 流式纯文本重排对照面板
         self.reflow_pane = QFrame(self.center_splitter)
         self.reflow_pane.setObjectName("ebookPdfReflowPane")
-        self.reflow_pane.setMinimumWidth(300)
+        self.reflow_pane.setAttribute(Qt.WA_StyledBackground, True)
+        self.reflow_pane.setMinimumWidth(280)
         rf_lay = QVBoxLayout(self.reflow_pane)
-        rf_lay.setContentsMargins(18, 14, 18, 12)
+        rf_lay.setContentsMargins(14, 12, 14, 10)
         rf_lay.setSpacing(10)
 
         rf_hdr = QHBoxLayout()
         rf_hdr.setSpacing(8)
         self.reflow_title_lbl = QLabel("纯文本重排对照", self.reflow_pane)
+        self.reflow_title_lbl.setObjectName("ebookPdfReflowTitle")
         rtf = QFont(self.reflow_title_lbl.font())
         rtf.setWeight(QFont.Weight.DemiBold)
         self.reflow_title_lbl.setFont(rtf)
@@ -775,7 +928,7 @@ class EbookPdfView(QWidget):
 
         self.btn_rf_dec = QPushButton("A-", self.reflow_pane)
         self.btn_rf_dec.setProperty("pill", True)
-        self.btn_rf_dec.setMinimumWidth(44)
+        self.btn_rf_dec.setMinimumWidth(40)
         self.btn_rf_dec.setCursor(Qt.PointingHandCursor)
         self.btn_rf_dec.setToolTip("减小重排字号")
         self.btn_rf_dec.clicked.connect(lambda: self.set_reflow_font_size(self._reflow_font_px - 1))
@@ -783,7 +936,7 @@ class EbookPdfView(QWidget):
 
         self.btn_rf_inc = QPushButton("A+", self.reflow_pane)
         self.btn_rf_inc.setProperty("pill", True)
-        self.btn_rf_inc.setMinimumWidth(44)
+        self.btn_rf_inc.setMinimumWidth(40)
         self.btn_rf_inc.setCursor(Qt.PointingHandCursor)
         self.btn_rf_inc.setToolTip("增大重排字号")
         self.btn_rf_inc.clicked.connect(lambda: self.set_reflow_font_size(self._reflow_font_px + 1))
@@ -798,16 +951,18 @@ class EbookPdfView(QWidget):
         rf_lay.addWidget(self.reflow_browser, 1)
 
         self.reflow_status_lbl = QLabel("", self.reflow_pane)
+        self.reflow_status_lbl.setObjectName("ebookPdfReflowStatus")
         self.reflow_status_lbl.setProperty("role", "muted")
         self.reflow_status_lbl.hide()
         rf_lay.addWidget(self.reflow_status_lbl)
 
         # Bottom quick export row inside Reflow Companion Pane
         rf_actions = QHBoxLayout()
-        rf_actions.setSpacing(8)
+        rf_actions.setSpacing(6)
 
         self.btn_export_txt = QPushButton("导出整书 TXT", self.reflow_pane)
         self.btn_export_txt.setProperty("pill", True)
+        self.btn_export_txt.setProperty("compact", True)
         self.btn_export_txt.setCursor(Qt.PointingHandCursor)
         self.btn_export_txt.setToolTip("提取全书纯文本")
         self.btn_export_txt.clicked.connect(lambda: self._trigger_quick_export("txt"))
@@ -815,6 +970,7 @@ class EbookPdfView(QWidget):
 
         self.btn_export_epub = QPushButton("重排导出 EPUB", self.reflow_pane)
         self.btn_export_epub.setProperty("pill", True)
+        self.btn_export_epub.setProperty("compact", True)
         self.btn_export_epub.setCursor(Qt.PointingHandCursor)
         self.btn_export_epub.setToolTip("重排转换为电子书")
         self.btn_export_epub.clicked.connect(lambda: self._trigger_quick_export("epub"))
@@ -822,6 +978,7 @@ class EbookPdfView(QWidget):
 
         self.btn_export_page_md = QPushButton("导出当前页 MD", self.reflow_pane)
         self.btn_export_page_md.setProperty("pill", True)
+        self.btn_export_page_md.setProperty("compact", True)
         self.btn_export_page_md.setCursor(Qt.PointingHandCursor)
         self.btn_export_page_md.setToolTip("保存本页为笔记")
         self.btn_export_page_md.clicked.connect(lambda: self.export_current_page_md())
@@ -839,10 +996,8 @@ class EbookPdfView(QWidget):
         # 3. Bottom Page Navigation Scrubber Bar
         self.bottom_bar = QFrame(self)
         self.bottom_bar.setObjectName("ebookPdfBottomBar")
+        self.bottom_bar.setAttribute(Qt.WA_StyledBackground, True)
         self.bottom_bar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.bottom_bar.setStyleSheet(
-            "QFrame#ebookPdfBottomBar { background: #111115; border-top: 1px solid #24242b; }"
-        )
         bb = QHBoxLayout(self.bottom_bar)
         bb.setContentsMargins(14, 7, 14, 7)
         bb.setSpacing(10)
@@ -868,11 +1023,179 @@ class EbookPdfView(QWidget):
         bb.addWidget(self.page_slider, 1)
 
         self.page_lbl = QLabel("第 0 / 0 页", self.bottom_bar)
+        self.page_lbl.setObjectName("ebookPdfPageLabel")
         self.page_lbl.setFont(mono_font(9.0))
         self.page_lbl.setMinimumWidth(118)
         bb.addWidget(self.page_lbl)
 
         root.addWidget(self.bottom_bar, 0)
+        self._sync_toolbar_layout()
+
+    def _sync_toolbar_layout(self) -> None:
+        narrow = self.width() > 0 and self.width() < 1160
+        if narrow == self._toolbar_narrow:
+            return
+        self._toolbar_narrow = narrow
+        if narrow:
+            self._tb_row1.removeWidget(self._tb_tools_cluster)
+            self._tb_row2.insertWidget(0, self._tb_tools_cluster)
+            self._tb_row2_host.show()
+        else:
+            self._tb_row2.removeWidget(self._tb_tools_cluster)
+            idx = max(0, self._tb_row1.indexOf(self.btn_export))
+            self._tb_row1.insertWidget(idx, self._tb_tools_cluster)
+            self._tb_row2_host.hide()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_toolbar_layout()
+
+    # ------------------------------------------------------------------ Four-Theme Live Styling
+    @property
+    def theme_key(self) -> str:
+        return self._theme_key
+
+    @property
+    def last_export_error(self) -> str:
+        return self._last_export_error
+
+    def apply_theme(self, theme_key: str | None = None) -> None:
+        """Apply dynamic four-theme tokens to toolbar, dock, outline, thumbs, reflow and status bar."""
+        th = theme_key if theme_key in STUDIO_THEMES else studio_theme.name
+        if th not in TOKENS:
+            th = "obsidian"
+        self._theme_key = th
+        pal = pdf_reader_palette(th, studio_theme.accent_key)
+        self._palette = pal
+
+        qss = (
+            f"QWidget#ebookPdfView {{"
+            f" background: {pal['chrome_bg']}; color: {pal['chrome_text']};"
+            f" }}"
+            f"QWidget#ebookPdfToolsCluster, QWidget#ebookPdfToolbarRow2 {{"
+            f" background: transparent;"
+            f" }}"
+            f"QFrame#ebookPdfToolbar {{"
+            f" background: {pal['chrome_bg']}; border-bottom: 1px solid {pal['border']};"
+            f" }}"
+            f"QFrame#ebookPdfLeftDock {{"
+            f" background: {pal['dock_bg']}; border-right: 1px solid {pal['border']};"
+            f" }}"
+            f"QFrame#ebookPdfBottomBar {{"
+            f" background: {pal['status_bg']}; border-top: 1px solid {pal['border']};"
+            f" }}"
+            f"QLabel#ebookPdfTitle, QLabel#ebookPdfPageLabel {{"
+            f" color: {pal['chrome_text']}; background: transparent;"
+            f" }}"
+            f"QLabel#ebookPdfReflowTitle {{"
+            f" color: {pal['reflow_text']}; background: transparent;"
+            f" }}"
+            f"QLabel#ebookPdfSearchMatch {{"
+            f" color: {pal['chrome_muted']}; background: transparent;"
+            f" }}"
+            f"QLabel#ebookPdfOutlineEmpty {{"
+            f" color: {pal['dock_muted']}; background: transparent;"
+            f" }}"
+            f"QLabel#ebookPdfReflowStatus {{"
+            f" color: {pal['reflow_muted']}; background: transparent;"
+            f" }}"
+            f"QLineEdit#ebookPdfSearch {{"
+            f" background: {pal['input_bg']}; color: {pal['input_text']};"
+            f" border: 1px solid {pal['border_strong']}; border-radius: 8px;"
+            f" padding: 4px 8px;"
+            f" selection-background-color: {pal['sel_bg']}; selection-color: {pal['sel_text']};"
+            f" }}"
+            f"QLineEdit#ebookPdfSearch:focus {{"
+            f" border: 1px solid {pal['accent']};"
+            f" }}"
+            f"QListWidget#ebookPdfThumbs, QTreeView#ebookPdfOutline {{"
+            f" background: {pal['dock_bg']}; color: {pal['dock_text']};"
+            f" border: none; outline: none;"
+            f" }}"
+            f"QListWidget#ebookPdfThumbs::item, QTreeView#ebookPdfOutline::item {{"
+            f" color: {pal['dock_text']}; padding: 4px 6px; border-radius: 6px;"
+            f" }}"
+            f"QListWidget#ebookPdfThumbs::item:hover, QTreeView#ebookPdfOutline::item:hover {{"
+            f" background: {pal['hover_bg']}; color: {pal['dock_text']};"
+            f" }}"
+            f"QListWidget#ebookPdfThumbs::item:selected, QTreeView#ebookPdfOutline::item:selected {{"
+            f" background: {pal['sel_bg']}; color: {pal['sel_text']};"
+            f" }}"
+            f"QWidget#ebookPdfView QPushButton[pill=\"true\"] {{"
+            f" background: transparent; color: {pal['chrome_muted']};"
+            f" border: 1px solid {pal['border']}; border-radius: 12px;"
+            f" padding: 4px 10px; font-weight: 500;"
+            f" }}"
+            f"QWidget#ebookPdfView QPushButton[pill=\"true\"][compact=\"true\"] {{"
+            f" padding: 4px 8px;"
+            f" }}"
+            f"QWidget#ebookPdfView QPushButton[pill=\"true\"]:hover {{"
+            f" background: {pal['hover_bg']}; color: {pal['chrome_text']};"
+            f" border-color: {pal['border_strong']};"
+            f" }}"
+            f"QWidget#ebookPdfView QPushButton[pill=\"true\"]:checked {{"
+            f" background: {pal['pri_bg']}; color: {pal['pri_fg']};"
+            f" border-color: {pal['pri_bg']}; font-weight: 600;"
+            f" }}"
+            f"QWidget#ebookPdfView QPushButton[pill=\"true\"]:disabled {{"
+            f" color: {pal['disabled_fg']}; border-color: {pal['border']};"
+            f" }}"
+            f"QWidget#ebookPdfView QPushButton[tier=\"primary\"] {{"
+            f" background: {pal['pri_bg']}; color: {pal['pri_fg']};"
+            f" border: 1px solid {pal['pri_bg']}; border-radius: 8px;"
+            f" padding: 5px 12px; font-weight: 600;"
+            f" }}"
+            f"QWidget#ebookPdfView QPushButton[tier=\"primary\"]:hover {{"
+            f" background: {pal['pri_hover']}; border-color: {pal['pri_hover']};"
+            f" }}"
+            f"QWidget#ebookPdfView QFrame#studioSegmentBox {{"
+            f" background: {pal['input_bg']}; border: 1px solid {pal['border']}; border-radius: 8px;"
+            f" }}"
+            f"QWidget#ebookPdfView QFrame#studioSegmentBox QPushButton {{"
+            f" background: transparent; color: {pal['chrome_muted']}; border: none; padding: 4px 10px;"
+            f" }}"
+            f"QWidget#ebookPdfView QFrame#studioSegmentBox QPushButton:hover,"
+            f"QWidget#ebookPdfView QFrame#studioSegmentBox QPushButton:checked {{"
+            f" color: {pal['chrome_text']};"
+            f" }}"
+            f"QWidget#ebookPdfView QSplitter::handle {{"
+            f" background: {pal['divider']}; width: 1px;"
+            f" }}"
+            f"QWidget#ebookPdfView QSplitter::handle:hover {{"
+            f" background: {pal['border_strong']};"
+            f" }}"
+            f"QWidget#ebookPdfView QSlider::groove:horizontal {{"
+            f" height: 4px; background: {pal['track']}; border-radius: 2px;"
+            f" }}"
+            f"QWidget#ebookPdfView QSlider::sub-page:horizontal {{"
+            f" height: 4px; background: {pal['accent']}; border-radius: 2px;"
+            f" }}"
+            f"QWidget#ebookPdfView QSlider::handle:horizontal {{"
+            f" width: 12px; height: 12px; margin: -4px 0; border-radius: 6px;"
+            f" background: {pal['pri_bg']}; border: 2px solid {pal['accent']};"
+            f" }}"
+        )
+        self.setStyleSheet(qss)
+        self.canvas.apply_palette(pal)
+        self._apply_reflow_style()
+        self._refresh_unrendered_thumb_placeholders()
+        if self._page_count > 0:
+            vscroll = self.reflow_browser.verticalScrollBar().value()
+            self._refresh_reflow_pane()
+            self.reflow_browser.verticalScrollBar().setValue(vscroll)
+        self.update()
+
+    def _refresh_unrendered_thumb_placeholders(self) -> None:
+        if self.thumb_list.count() <= 0:
+            return
+        pm = QPixmap(84, 116)
+        pm.fill(QColor(self._palette["thumb_placeholder"]))
+        placeholder_icon = QIcon(pm)
+        for i in range(self.thumb_list.count()):
+            if i not in self._thumb_rendered:
+                item = self.thumb_list.item(i)
+                if item is not None:
+                    item.setIcon(placeholder_icon)
 
     # ------------------------------------------------------------------ Properties
     @property
@@ -1027,7 +1350,7 @@ class EbookPdfView(QWidget):
         self.thumb_list.clear()
 
         pm = QPixmap(84, 116)
-        pm.fill(QColor("#1c1c22"))
+        pm.fill(QColor(self._palette["thumb_placeholder"]))
         placeholder_icon = QIcon(pm)
 
         self._syncing_ui = True
@@ -1206,10 +1529,10 @@ class EbookPdfView(QWidget):
         self._refresh_reflow_pane()
 
     def _apply_reflow_style(self) -> None:
-        if self._dark_invert:
-            bg, fg, border = "#131317", "#e4e4e7", "#24242b"
-        else:
-            bg, fg, border = "#15151a", "#e4e4e7", "#26262f"
+        pal = self._palette
+        bg = pal["reflow_bg"]
+        fg = pal["reflow_text"]
+        border = pal["border"]
         self.reflow_pane.setStyleSheet(
             f"QFrame#ebookPdfReflowPane {{ background: {bg}; border-left: 1px solid {border}; }}"
         )
@@ -1259,7 +1582,7 @@ class EbookPdfView(QWidget):
         if not paragraphs:
             m_fmt = QTextCharFormat()
             m_fmt.setFont(base_font)
-            m_fmt.setForeground(QColor("#8e8e98"))
+            m_fmt.setForeground(QColor(self._palette["reflow_muted"]))
             cur.setCharFormat(m_fmt)
             cur.insertText("当前页未提取到可重排文本（可能为扫描图片页或空白页）。")
         else:
@@ -1269,7 +1592,7 @@ class EbookPdfView(QWidget):
             b_fmt.setLineHeight(178.0, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
             c_fmt = QTextCharFormat()
             c_fmt.setFont(base_font)
-            c_fmt.setForeground(QColor("#e4e4e7"))
+            c_fmt.setForeground(QColor(self._palette["reflow_text"]))
 
             for idx, para in enumerate(paragraphs):
                 if idx > 0:
@@ -1300,8 +1623,7 @@ class EbookPdfView(QWidget):
             c.setPosition(pos + len(kw), QTextCursor.MoveMode.KeepAnchor)
             es.cursor = c
             fmt = QTextCharFormat()
-            bg = QColor("#e7d8b9")
-            bg.setAlpha(90)
+            bg = QColor(231, 216, 185, 95 if self._palette.get("is_dark") == "1" else 160)
             fmt.setBackground(bg)
             es.format = fmt
             sels.append(es)
@@ -1450,8 +1772,35 @@ class EbookPdfView(QWidget):
         else:
             self.export_requested.emit(fmt)
 
-    def export_current_page_md(self, out_path: Path | str | None = None) -> Path | None:
-        """Export the current PDF page's reflowed text to a clean Markdown file."""
+    def _protected_export_paths(
+        self,
+        extra: Iterable[Path | str | None] | None = None,
+    ) -> list[Path]:
+        paths: list[Path] = []
+        if self._file_path is not None:
+            paths.append(self._file_path)
+        for item in extra or ():
+            if item:
+                paths.append(Path(os.fspath(item)))
+        return paths
+
+    @staticmethod
+    def _format_export_error(exc: BaseException) -> str:
+        if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
+            if isinstance(exc, ExportWriteError) and exc.strerror:
+                return str(exc.strerror)
+            return "磁盘空间不足，导出未完成；已清理临时文件，原有文件未改动"
+        if isinstance(exc, ExportWriteError) and exc.strerror:
+            return str(exc.strerror)
+        return str(exc) or exc.__class__.__name__
+
+    def export_current_page_md(
+        self,
+        out_path: Path | str | None = None,
+        *,
+        protected_paths: Iterable[Path | str | None] | None = None,
+    ) -> Path | None:
+        """Export the current PDF page's reflowed text atomically to a clean Markdown file."""
         target: Path
         if out_path is not None:
             target = Path(out_path)
@@ -1481,19 +1830,50 @@ class EbookPdfView(QWidget):
         else:
             lines.append("> 当前页未提取到可重排文本。")
             lines.append("")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("\n".join(lines), encoding="utf-8")
-        self.reflow_status_lbl.setText(f"已导出：{target.name}")
+        payload = "\n".join(lines).encode("utf-8")
+        try:
+            saved = atomic_write_export_bytes(
+                payload,
+                target,
+                protected_paths=self._protected_export_paths(protected_paths),
+                validator=validate_utf8_text_file,
+            )
+        except (ExportWriteError, OSError, ValueError) as exc:
+            msg = self._format_export_error(exc)
+            self._last_export_error = msg
+            self.reflow_status_lbl.setText(f"导出失败：{msg}")
+            self.reflow_status_lbl.show()
+            return None
+        self._last_export_error = ""
+        self.reflow_status_lbl.setText(f"已导出：{saved.name}")
         self.reflow_status_lbl.show()
-        return target
+        return saved
 
-    def export_whole_txt(self, out_path: Path | str | None = None) -> Path | None:
-        """Export the entire PDF's reflowed text to UTF-8 TXT."""
+    export_current_page_markdown = export_current_page_md
+
+    def export_whole_txt(
+        self,
+        out_path: Path | str | None = None,
+        *,
+        protected_paths: Iterable[Path | str | None] | None = None,
+    ) -> Path | None:
+        """Export the entire PDF's reflowed text atomically to UTF-8 TXT."""
         target: Path
         if out_path is not None:
             target = Path(out_path)
             doc = self.build_reflow_book_document()
-            return self._write_doc_export_sync(doc, target, "txt")
+            try:
+                saved = self._write_doc_export_sync(doc, target, "txt", protected_paths=protected_paths)
+            except (ExportWriteError, OSError, ValueError) as exc:
+                msg = self._format_export_error(exc)
+                self._last_export_error = msg
+                self.reflow_status_lbl.setText(f"导出失败：{msg}")
+                self.reflow_status_lbl.show()
+                return None
+            self._last_export_error = ""
+            self.reflow_status_lbl.setText(f"已导出：{saved.name}")
+            self.reflow_status_lbl.show()
+            return saved
 
         default_dir = _settings.default_download_dir() / "Ebooks"
         default_dir.mkdir(parents=True, exist_ok=True)
@@ -1507,16 +1887,32 @@ class EbookPdfView(QWidget):
         if not chosen:
             return None
         target = Path(chosen)
-        self._run_async_doc_export(target, "txt")
+        self._run_async_doc_export(target, "txt", protected_paths=protected_paths)
         return target
 
-    def export_reflow_epub(self, out_path: Path | str | None = None) -> Path | None:
+    def export_reflow_epub(
+        self,
+        out_path: Path | str | None = None,
+        *,
+        protected_paths: Iterable[Path | str | None] | None = None,
+    ) -> Path | None:
         """Reflow and export the entire PDF into a standard EPUB 3 package."""
         target: Path
         if out_path is not None:
             target = Path(out_path)
             doc = self.build_reflow_book_document()
-            return self._write_doc_export_sync(doc, target, "epub")
+            try:
+                saved = self._write_doc_export_sync(doc, target, "epub", protected_paths=protected_paths)
+            except (ExportWriteError, OSError, ValueError) as exc:
+                msg = self._format_export_error(exc)
+                self._last_export_error = msg
+                self.reflow_status_lbl.setText(f"导出失败：{msg}")
+                self.reflow_status_lbl.show()
+                return None
+            self._last_export_error = ""
+            self.reflow_status_lbl.setText(f"已导出：{saved.name}")
+            self.reflow_status_lbl.show()
+            return saved
 
         default_dir = _settings.default_download_dir() / "Ebooks"
         default_dir.mkdir(parents=True, exist_ok=True)
@@ -1530,42 +1926,74 @@ class EbookPdfView(QWidget):
         if not chosen:
             return None
         target = Path(chosen)
-        self._run_async_doc_export(target, "epub")
+        self._run_async_doc_export(target, "epub", protected_paths=protected_paths)
         return target
 
-    def _write_doc_export_sync(self, doc, target: Path, fmt: str) -> Path:
+    def _write_doc_export_sync(
+        self,
+        doc,
+        target: Path,
+        fmt: str,
+        *,
+        protected_paths: Iterable[Path | str | None] | None = None,
+    ) -> Path:
+        protected = self._protected_export_paths(protected_paths)
         try:
             from ...core.ebook_ast import ExportOptions
             from ...core.ebook_exporter import export_book
 
             opts = ExportOptions(fmt=fmt)
-            return export_book(doc, target, options=opts)
+            return export_book(doc, target, options=opts, protected_paths=protected)
+        except OSError as exc:
+            if exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
+                raise ExportWriteError(
+                    errno.ENOSPC,
+                    "磁盘空间不足，导出未完成；已清理临时文件，原有文件未改动",
+                    os.fspath(target),
+                ) from exc
+            raise
         except Exception:
-            target.parent.mkdir(parents=True, exist_ok=True)
+            if fmt != "txt":
+                raise
             chunks = [f"《{self._book_title}》", ""]
             for ch in getattr(doc, "chapters", None) or []:
                 chunks.append(str(getattr(ch, "title", "")))
                 chunks.append(str(getattr(ch, "content_text", "")))
                 chunks.append("")
-            target.write_text("\n".join(chunks), encoding="utf-8")
-            return target
+            payload = "\n".join(chunks).encode("utf-8")
+            return atomic_write_export_bytes(
+                payload,
+                target,
+                protected_paths=protected,
+                validator=validate_utf8_text_file,
+            )
 
-    def _run_async_doc_export(self, target: Path, fmt: str) -> None:
+    def _run_async_doc_export(
+        self,
+        target: Path,
+        fmt: str,
+        *,
+        protected_paths: Iterable[Path | str | None] | None = None,
+    ) -> None:
         if self._export_worker is not None:
             return
         # Extract text on the QPdfDocument-owning thread first, then write EPUB/TXT off the GUI thread
         doc = self.build_reflow_book_document()
+        protected = self._protected_export_paths(protected_paths)
         self.reflow_status_lbl.setText(f"正在导出 {target.name} …")
         self.reflow_status_lbl.show()
 
         def _job(_stop):
-            return self._write_doc_export_sync(doc, target, fmt)
+            return self._write_doc_export_sync(doc, target, fmt, protected_paths=protected)
 
         def _on_done(res, err) -> None:
             self._export_worker = None
             if err:
-                self.reflow_status_lbl.setText(f"导出未完成：{str(err)[:48]}")
+                msg = self._format_export_error(err) if isinstance(err, BaseException) else str(err)
+                self._last_export_error = msg
+                self.reflow_status_lbl.setText(f"导出失败：{msg[:60]}")
             elif res is not None:
+                self._last_export_error = ""
                 self.reflow_status_lbl.setText(f"已导出：{Path(res).name}")
 
         worker = FnWorker(_job, parent=None)
@@ -1661,7 +2089,9 @@ __all__ = [
     "HAS_QTPDF",
     "PDF_CACHE_BUDGET_BYTES",
     "apply_eyecare_dark_inversion",
+    "contrast_ratio",
     "normalize_reflow_paragraphs",
+    "pdf_reader_palette",
     "PdfVectorCanvas",
     "EbookPdfView",
 ]
