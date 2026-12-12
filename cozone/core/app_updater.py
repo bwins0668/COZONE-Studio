@@ -28,8 +28,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.parse
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterable
@@ -62,6 +65,19 @@ _ASSET_HREF_RE = re.compile(r'href="(/[^"]*/releases/download/[^"]+)"')
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+# User-customizable files located inside an install directory (never %APPDATA%\COZONE)
+# that are preserved across transactional in-place directory swaps.
+PRESERVED_INSTALL_CUSTOM_FILES: tuple[str, ...] = (
+    "aggregation_sources.json",
+    "cinema_sources.json",
+    "resource_sources.json",
+    "vhub_sources.json",
+    "vhub_modules.json",
+    "netdisk_sources.json",
+    "custom_sources.json",
+)
 
 
 class AppUpdateError(RuntimeError):
@@ -85,6 +101,7 @@ class AppReleaseInfo:
     update_available: bool
     current_version: str
     current_variant: str
+    expected_sha256: str = ""
 
 
 # ====================================================================== version, variant & platform helpers
@@ -102,14 +119,28 @@ def parse_version_tuple(ver: str) -> tuple[int, ...]:
     return tuple(nums) if nums else (0,)
 
 
+def compare_versions(a: str, b: str) -> int:
+    """Compare two version strings; return 1 if ``a > b``, -1 if ``a < b``, else 0."""
+    va = parse_version_tuple(a)
+    vb = parse_version_tuple(b)
+    width = max(len(va), len(vb))
+    a_pad = va + (0,) * (width - len(va))
+    b_pad = vb + (0,) * (width - len(vb))
+    if a_pad > b_pad:
+        return 1
+    if a_pad < b_pad:
+        return -1
+    return 0
+
+
 def is_newer_version(latest: str, current: str) -> bool:
     """Return True when ``latest`` is strictly newer than ``current``."""
-    a = parse_version_tuple(latest)
-    b = parse_version_tuple(current)
-    width = max(len(a), len(b))
-    a_pad = a + (0,) * (width - len(a))
-    b_pad = b + (0,) * (width - len(b))
-    return a_pad > b_pad
+    return compare_versions(latest, current) > 0
+
+
+def is_downgrade_version(target: str, current: str) -> bool:
+    """Return True when ``target`` is strictly older than ``current``."""
+    return compare_versions(target, current) < 0
 
 
 def detect_running_variant() -> str:
@@ -422,12 +453,14 @@ def _select_sha256_url(
             elif "win" not in low:
                 sums.append((4, url))
         else:
-            if low == "sha256sums.txt":
+            if low == "sha256sums-win64.txt":
                 sums.append((0, url))
-            elif "win64" in low or "win" in low:
+            elif low == "sha256sums.txt":
                 sums.append((1, url))
-            elif "macos" not in low and "darwin" not in low:
+            elif "win64" in low or "win" in low:
                 sums.append((2, url))
+            elif "macos" not in low and "darwin" not in low:
+                sums.append((3, url))
 
     if not sums:
         return ""
@@ -718,9 +751,50 @@ def _parse_sha256sums(text: str) -> dict[str, str]:
     return table
 
 
-def _download_to_file_once(
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    """Atomically write ``data`` to ``dest`` via a sibling temp file + fsync + os.replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def cleanup_partial_downloads(staging_root: Path | None = None) -> int:
+    """Remove leftover ``*.part`` temporary download files under ``staging_root``."""
+    root = Path(staging_root) if staging_root is not None else _default_staging_root()
+    if not root.exists():
+        return 0
+    removed = 0
+    try:
+        for part in list(root.rglob("*.part")):
+            try:
+                if part.is_file() or part.is_symlink():
+                    part.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return removed
+
+
+def _download_to_part_once(
     url: str,
-    dest: Path,
+    part: Path,
     *,
     proxy: str | None = None,
     timeout: float = 30.0,
@@ -728,32 +802,51 @@ def _download_to_file_once(
     fetcher: Callable[..., Any] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_chunk: Callable[[int, int], None] | None = None,
-) -> str:
-    part = dest.with_name(dest.name + ".part")
+) -> tuple[str, int]:
+    """Stream ``url`` into ``part`` (.part file) without renaming; clean ``part`` on cancel/error."""
     hasher = hashlib.sha256()
+    if callable(cancel_check) and cancel_check():
+        raise AppUpdateError("已取消更新")
 
     if fetcher is not None:
         resp = _call_custom_fetcher(fetcher, url, proxy=proxy, timeout=timeout, stream=True)
     else:
         resp = _http_get_validated(url, proxy=proxy, timeout=timeout, stream=True)
 
+    done = 0
     try:
         if isinstance(resp, (bytes, bytearray)):
             data = bytes(resp)
             if callable(cancel_check) and cancel_check():
                 raise AppUpdateError("已取消更新")
-            hasher.update(data)
-            part.write_bytes(data)
+            with part.open("wb") as fh:
+                if data:
+                    fh.write(data)
+                    hasher.update(data)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            done = len(data)
             if on_chunk:
-                on_chunk(len(data), len(data) or expected_size)
+                on_chunk(done, done or expected_size)
         elif isinstance(resp, str):
             data = resp.encode("utf-8")
             if callable(cancel_check) and cancel_check():
                 raise AppUpdateError("已取消更新")
-            hasher.update(data)
-            part.write_bytes(data)
+            with part.open("wb") as fh:
+                if data:
+                    fh.write(data)
+                    hasher.update(data)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            done = len(data)
             if on_chunk:
-                on_chunk(len(data), len(data) or expected_size)
+                on_chunk(done, done or expected_size)
         else:
             status = int(getattr(resp, "status_code", 200))
             if status >= 400:
@@ -767,7 +860,6 @@ def _download_to_file_once(
             except (TypeError, ValueError):
                 pass
 
-            done = 0
             iter_content = getattr(resp, "iter_content", None)
             with part.open("wb") as fh:
                 if callable(iter_content):
@@ -799,13 +891,20 @@ def _download_to_file_once(
                         raw = raw.encode("utf-8")
                     if callable(cancel_check) and cancel_check():
                         raise AppUpdateError("已取消更新")
-                    fh.write(raw)
-                    hasher.update(raw)
+                    if raw:
+                        fh.write(raw)
+                        hasher.update(raw)
                     done = len(raw)
                     if on_chunk:
                         on_chunk(done, total or done)
-        os.replace(part, dest)
-        return hasher.hexdigest()
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+        if callable(cancel_check) and cancel_check():
+            raise AppUpdateError("已取消更新")
+        return hasher.hexdigest(), done
     except Exception:
         try:
             if part.exists():
@@ -819,9 +918,9 @@ def _download_to_file_once(
             close_fn()
 
 
-def _download_to_file(
+def _download_to_part(
     url: str,
-    dest: Path,
+    part: Path,
     *,
     proxy: str | None = None,
     timeout: float = 30.0,
@@ -829,16 +928,16 @@ def _download_to_file(
     fetcher: Callable[..., Any] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_chunk: Callable[[int, int], None] | None = None,
-) -> str:
-    """Stream ``url`` to ``dest`` atomically and return its hex SHA-256 digest."""
+) -> tuple[str, int]:
+    """Stream ``url`` into ``part`` with direct-HTTPS fallback on proxy failure."""
     _validate_url(url)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    part.parent.mkdir(parents=True, exist_ok=True)
     has_proxy = bool(str(proxy or "").strip())
 
     try:
-        return _download_to_file_once(
+        return _download_to_part_once(
             url,
-            dest,
+            part,
             proxy=proxy,
             timeout=timeout,
             expected_size=expected_size,
@@ -849,9 +948,9 @@ def _download_to_file(
     except Exception as exc:  # noqa: BLE001
         if fetcher is None and has_proxy and not (callable(cancel_check) and cancel_check()):
             log.warning("Proxy download failed for %s (%s); retrying direct HTTPS", url, exc)
-            return _download_to_file_once(
+            return _download_to_part_once(
                 url,
-                dest,
+                part,
                 proxy=None,
                 timeout=timeout,
                 expected_size=expected_size,
@@ -862,52 +961,150 @@ def _download_to_file(
         raise
 
 
+def _download_to_file(
+    url: str,
+    dest: Path,
+    *,
+    proxy: str | None = None,
+    timeout: float = 30.0,
+    expected_size: int = 0,
+    fetcher: Callable[..., Any] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    on_chunk: Callable[[int, int], None] | None = None,
+    allow_empty: bool = False,
+) -> str:
+    """Stream ``url`` to ``dest`` via a ``.part`` temp file, atomically rename, and return SHA-256."""
+    part = dest.with_name(dest.name + ".part")
+    digest, written = _download_to_part(
+        url,
+        part,
+        proxy=proxy,
+        timeout=timeout,
+        expected_size=expected_size,
+        fetcher=fetcher,
+        cancel_check=cancel_check,
+        on_chunk=on_chunk,
+    )
+    try:
+        if not allow_empty and (written <= 0 or not part.is_file() or part.stat().st_size <= 0):
+            raise AppUpdateError(f"下载的文件为空 (0 字节): {dest.name}")
+        if callable(cancel_check) and cancel_check():
+            raise AppUpdateError("已取消更新")
+        os.replace(part, dest)
+        return digest
+    except Exception:
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _validate_zip_member_path(raw_name: str, *, is_symlink: bool = False) -> PurePosixPath:
+    """Validate a single ZIP member path against ZipSlip, drive roots, UNC paths, and symlinks."""
+    if "\x00" in raw_name:
+        raise AppUpdateError(f"检测到非法空字节路径 (ZipSlip): {raw_name!r}")
+    norm_posix = raw_name.replace("\\", "/")
+    if raw_name.startswith(("/", "\\")) or norm_posix.startswith(("/", "//")):
+        raise AppUpdateError(f"检测到非法绝对路径 (ZipSlip): {raw_name}")
+    win_path = PureWindowsPath(raw_name)
+    posix_path = PurePosixPath(norm_posix)
+    if (
+        _WIN_DRIVE_RE.match(raw_name)
+        or win_path.drive
+        or win_path.is_absolute()
+        or posix_path.is_absolute()
+    ):
+        raise AppUpdateError(f"检测到非法盘符或绝对路径 (ZipSlip): {raw_name}")
+    if (
+        any(part == ".." for part in posix_path.parts)
+        or any(part == ".." for part in win_path.parts)
+        or ".." in norm_posix.split("/")
+    ):
+        raise AppUpdateError(f"检测到路径穿越 (ZipSlip): {raw_name}")
+    if is_symlink:
+        raise AppUpdateError(f"拒绝包含符号链接的安装包条目: {raw_name}")
+    return posix_path
+
+
+def _validate_zip_archive(zip_path: Path, *, cancel_check: Callable[[], bool] | None = None) -> None:
+    """Verify non-empty size, ZipSlip safety, and full CRC integrity (``testzip()``) on ``zip_path``."""
+    try:
+        size = zip_path.stat().st_size
+    except OSError as exc:
+        raise AppUpdateError(f"无法读取安装包文件: {exc}") from exc
+    if size <= 0:
+        raise AppUpdateError("安装包为空文件 (0 字节)，已拒绝")
+
+    try:
+        zf_ctx = zipfile.ZipFile(zip_path, "r")
+    except (zipfile.BadZipFile, OSError, EOFError, zlib.error) as exc:
+        raise AppUpdateError(f"安装包不是有效的 ZIP 文件: {exc}") from exc
+
+    with zf_ctx as zf:
+        infos = zf.infolist()
+        if not infos:
+            raise AppUpdateError("安装包 ZIP 不包含任何文件条目")
+        for info in infos:
+            if callable(cancel_check) and cancel_check():
+                raise AppUpdateError("已取消更新")
+            if not info.filename:
+                continue
+            _validate_zip_member_path(
+                info.filename,
+                is_symlink=stat.S_ISLNK(info.external_attr >> 16),
+            )
+        if callable(cancel_check) and cancel_check():
+            raise AppUpdateError("已取消更新")
+        try:
+            bad_entry = zf.testzip()
+        except (zipfile.BadZipFile, zlib.error, RuntimeError, EOFError, OSError) as exc:
+            raise AppUpdateError(f"安装包 ZIP 完整性校验失败: {exc}") from exc
+        if bad_entry is not None:
+            raise AppUpdateError(f"安装包 ZIP 完整性校验失败 (损坏条目: {bad_entry})")
+
+
 def _safe_extract_zip(zip_path: Path, dest_dir: Path, *, cancel_check: Callable[[], bool] | None = None) -> None:
-    """Extract ``zip_path`` into ``dest_dir`` rejecting ZipSlip, absolute/drive paths, and symlinks."""
+    """Validate and extract ``zip_path`` into ``dest_dir`` rejecting corrupt ZIPs, ZipSlip, drive roots, and symlinks."""
+    _validate_zip_archive(zip_path, cancel_check=cancel_check)
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     base_real = os.path.normcase(os.path.realpath(str(dest_dir)))
 
     try:
-        zf_ctx = zipfile.ZipFile(zip_path, "r")
-    except zipfile.BadZipFile as exc:
-        raise AppUpdateError(f"安装包不是有效的 ZIP 文件: {exc}") from exc
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                if callable(cancel_check) and cancel_check():
+                    raise AppUpdateError("已取消更新")
+                raw_name = info.filename
+                if not raw_name:
+                    continue
+                norm_posix = raw_name.replace("\\", "/")
+                posix_path = _validate_zip_member_path(
+                    raw_name,
+                    is_symlink=stat.S_ISLNK(info.external_attr >> 16),
+                )
 
-    with zf_ctx as zf:
-        for info in zf.infolist():
-            if callable(cancel_check) and cancel_check():
-                raise AppUpdateError("已取消更新")
-            raw_name = info.filename
-            if not raw_name:
-                continue
-            norm_posix = raw_name.replace("\\", "/")
-            if norm_posix.startswith("/") or norm_posix.startswith("//"):
-                raise AppUpdateError(f"检测到非法绝对路径 (ZipSlip): {raw_name}")
-            win_path = PureWindowsPath(raw_name)
-            posix_path = PurePosixPath(norm_posix)
-            if win_path.drive or win_path.is_absolute() or posix_path.is_absolute():
-                raise AppUpdateError(f"检测到非法盘符或绝对路径 (ZipSlip): {raw_name}")
-            if any(part == ".." for part in posix_path.parts):
-                raise AppUpdateError(f"检测到路径穿越 (ZipSlip): {raw_name}")
-            if stat.S_ISLNK(info.external_attr >> 16):
-                raise AppUpdateError(f"拒绝包含符号链接的安装包条目: {raw_name}")
+                target = dest_dir.joinpath(*posix_path.parts)
+                target_real = os.path.normcase(os.path.realpath(str(target)))
+                try:
+                    common = os.path.commonpath([base_real, target_real])
+                except ValueError as exc:
+                    raise AppUpdateError(f"检测到越界解压路径 (ZipSlip): {raw_name}") from exc
+                if common != base_real:
+                    raise AppUpdateError(f"检测到越界解压路径 (ZipSlip): {raw_name}")
 
-            target = dest_dir.joinpath(*posix_path.parts)
-            target_real = os.path.normcase(os.path.realpath(str(target)))
-            try:
-                common = os.path.commonpath([base_real, target_real])
-            except ValueError as exc:
-                raise AppUpdateError(f"检测到越界解压路径 (ZipSlip): {raw_name}") from exc
-            if common != base_real:
-                raise AppUpdateError(f"检测到越界解压路径 (ZipSlip): {raw_name}")
-
-            if info.is_dir() or norm_posix.endswith("/"):
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src, target.open("wb") as dst:
-                shutil.copyfileobj(src, dst, length=_CHUNK_BYTES)
+                if info.is_dir() or norm_posix.endswith("/"):
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=_CHUNK_BYTES)
+    except Exception:
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        raise
 
 
 def _run_staged_selfcheck(exe_path: Path, expected_version: str) -> dict[str, Any]:
@@ -1095,16 +1292,27 @@ def download_and_stage_release(
     staging_root: Path | None = None,
     fetcher: Callable[..., Any] | None = None,
     run_selfcheck: bool = True,
+    allow_downgrade: bool = False,
+    current_version: str | None = None,
+    sha256_cb: Callable[[str], None] | None = None,
     sys_platform: str | None = None,
     machine: str | None = None,
 ) -> Path:
-    """Download, verify SHA-256, safely stage, and self-check a COZONE release archive.
+    """Download into ``.part``, strictly verify SHA-256 + ZIP integrity, atomically rename, stage, and self-check.
 
-    Returns the staged ``COZONE`` directory (Windows) or ``COZONE.app`` / verified ``.dmg`` (macOS).
+    Rejects missing ``SHA256SUMS-win64.txt`` / ``SHA256SUMS*.txt``, SHA-256 mismatch,
+    0-byte archives, corrupt ZIPs (``testzip()``), ZipSlip/drive-root paths, and
+    downgrades (unless ``allow_downgrade=True``).
     """
     ver = str(info.version or "").strip().lstrip("vV")
     if not ver or not _SAFE_VERSION_RE.fullmatch(ver):
         raise AppUpdateError(f"无效的目标版本号: {info.version!r}")
+
+    cur_ver = str(
+        current_version if current_version is not None else (info.current_version or _APP_VERSION)
+    ).strip().lstrip("vV")
+    if not allow_downgrade and cur_ver and is_downgrade_version(ver, cur_ver):
+        raise AppUpdateError(f"拒绝降级安装：目标版本 v{ver} 低于当前版本 v{cur_ver}")
 
     plat = str(sys_platform if sys_platform is not None else sys.platform).strip().lower()
     is_darwin = plat == "darwin"
@@ -1132,11 +1340,18 @@ def download_and_stage_release(
 
     if not asset_url:
         raise AppUpdateError(f"当前发布缺少 {chosen} 版本安装包")
+    _validate_url(asset_url)
 
     safe_name = os.path.basename(asset_name.replace("\\", "/"))
     expected_ext = ".dmg" if is_darwin else ".zip"
     if not _SAFE_FILENAME_RE.fullmatch(safe_name) or not safe_name.lower().endswith(expected_ext):
         raise AppUpdateError(f"安装包文件名非法: {asset_name!r}")
+
+    sha_url = str(info.sha256_url or "").strip()
+    if not sha_url:
+        manifest_label = f"SHA256SUMS-macos-{arch}.txt" if is_darwin else "SHA256SUMS-win64.txt"
+        raise AppUpdateError(f"发布缺少 {manifest_label} 校验清单，已拒绝未经校验的安装包")
+    _validate_url(sha_url)
 
     def _emit(pct: int, msg: str, done_b: int = 0, total_b: int = 0) -> None:
         if callable(progress_cb):
@@ -1151,34 +1366,45 @@ def download_and_stage_release(
     stage_dir.mkdir(parents=True, exist_ok=True)
 
     _check_cancel()
-    expected_sha256: str | None = None
-    if info.sha256_url:
-        _emit(2, "正在下载 SHA256SUMS 校验清单…", 0, 0)
-        sha_path = stage_dir / "SHA256SUMS.txt"
-        _download_to_file(
-            info.sha256_url,
-            sha_path,
-            proxy=proxy,
-            timeout=20.0,
-            fetcher=fetcher,
-            cancel_check=cancel_check,
-        )
-        sums = _parse_sha256sums(sha_path.read_text(encoding="utf-8", errors="replace"))
-        expected_sha256 = sums.get(safe_name) or sums.get(safe_name.lower())
-        if not expected_sha256:
-            raise AppUpdateError(f"SHA256SUMS.txt 中未找到 {safe_name} 的校验值")
+    _emit(2, "正在下载 SHA256SUMS 校验清单…", 0, 0)
+    sha_path = stage_dir / "SHA256SUMS.txt"
+    _download_to_file(
+        sha_url,
+        sha_path,
+        proxy=proxy,
+        timeout=20.0,
+        fetcher=fetcher,
+        cancel_check=cancel_check,
+        allow_empty=False,
+    )
+    sums = _parse_sha256sums(sha_path.read_text(encoding="utf-8", errors="replace"))
+    expected_sha256 = sums.get(safe_name) or sums.get(safe_name.lower())
+    if not expected_sha256:
+        raise AppUpdateError(f"SHA256SUMS 校验清单中未找到 {safe_name} 的校验值")
+    if callable(sha256_cb):
+        try:
+            sha256_cb(expected_sha256)
+        except Exception:  # noqa: BLE001
+            pass
 
     _check_cancel()
     archive_path = stage_dir / safe_name
+    part_path = archive_path.with_name(archive_path.name + ".part")
+    try:
+        if part_path.exists():
+            part_path.unlink()
+    except OSError:
+        pass
+
     _emit(5, f"正在下载 {safe_name}…", 0, asset_size)
 
     def _on_chunk(done_b: int, total_b: int) -> None:
         pct = 5 + int(75 * done_b / total_b) if total_b > 0 else 40
         _emit(min(80, pct), f"正在下载 {safe_name}…", done_b, total_b)
 
-    actual_sha256 = _download_to_file(
+    actual_sha256, bytes_written = _download_to_part(
         asset_url,
-        archive_path,
+        part_path,
         proxy=proxy,
         timeout=60.0,
         expected_size=asset_size,
@@ -1187,16 +1413,30 @@ def download_and_stage_release(
         on_chunk=_on_chunk,
     )
 
-    if expected_sha256 is not None:
-        _emit(82, "正在校验 SHA-256…", asset_size, asset_size)
+    try:
+        _check_cancel()
+        if bytes_written <= 0 or not part_path.is_file() or part_path.stat().st_size <= 0:
+            raise AppUpdateError("下载的安装包为空文件 (0 字节)，已拒绝")
+
+        _emit(82, "正在校验 SHA-256…", bytes_written, asset_size or bytes_written)
         if actual_sha256.lower() != expected_sha256.lower():
-            try:
-                archive_path.unlink()
-            except OSError:
-                pass
             raise AppUpdateError(
                 f"SHA-256 校验失败: 期望 {expected_sha256[:16]}…，实际 {actual_sha256[:16]}…"
             )
+
+        if not is_darwin:
+            _emit(84, "正在校验 ZIP 完整性…", bytes_written, asset_size or bytes_written)
+            _validate_zip_archive(part_path, cancel_check=cancel_check)
+
+        _check_cancel()
+        os.replace(part_path, archive_path)
+    except Exception:
+        try:
+            if part_path.exists():
+                part_path.unlink()
+        except OSError:
+            pass
+        raise
 
     _check_cancel()
     if is_darwin:
@@ -1382,37 +1622,143 @@ def _build_macos_sh(
     return "\n".join(lines)
 
 
+def _safe_preserved_relpath(raw: str) -> Path | None:
+    rel = str(raw or "").strip().replace("\\", "/")
+    if not rel or rel.startswith("/") or _WIN_DRIVE_RE.match(rel):
+        return None
+    parts = PurePosixPath(rel).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return None
+    return Path(*parts)
+
+
+def transactional_swap_install_dir(
+    staged_dir: Path,
+    target_dir: Path,
+    *,
+    preserved_files: Iterable[str] = PRESERVED_INSTALL_CUSTOM_FILES,
+    timestamp: str | None = None,
+    post_deploy_hook: Callable[[Path], None] | None = None,
+) -> dict[str, Any]:
+    """Transactionally swap ``target_dir`` with ``staged_dir`` via ``.rollback-<ts>``.
+
+    - Moves existing ``target_dir`` to ``<target_dir>.rollback-<ts>`` before deploying.
+    - Preserves whitelisted custom files (e.g. ``aggregation_sources.json``) from the
+      prior install directory without touching ``%APPDATA%\\COZONE``.
+    - On ANY file/DLL lock or mid-swap error, removes any partial deployment and
+      automatically rolls back ``.rollback-<ts>`` 100% intact.
+    """
+    staged = Path(staged_dir).resolve()
+    target = Path(target_dir).resolve()
+    if not staged.is_dir() or staged.is_symlink() or not (staged / "COZONE.exe").is_file():
+        raise AppUpdateError(f"更新暂存目录无效或缺少主程序：{staged}")
+
+    ts = re.sub(r"[^0-9A-Za-z_-]", "", str(timestamp or time.strftime("%Y%m%d%H%M%S"))) or "0"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rollback_dir = target.parent / f"{target.name}.rollback-{ts}"
+    suffix = 1
+    while rollback_dir.exists():
+        rollback_dir = target.parent / f"{target.name}.rollback-{ts}-{suffix}"
+        suffix += 1
+
+    moved_old = False
+    preserved_copied: list[str] = []
+
+    if target.exists():
+        try:
+            os.replace(str(target), str(rollback_dir))
+            moved_old = True
+        except OSError as exc:
+            raise AppUpdateError(f"安装目录文件被占用，已中止更新并保留原版本: {exc}") from exc
+
+    try:
+        shutil.copytree(staged, target)
+
+        if moved_old:
+            for raw_rel in preserved_files:
+                rel_p = _safe_preserved_relpath(raw_rel)
+                if rel_p is None:
+                    continue
+                src_file = rollback_dir / rel_p
+                if src_file.is_symlink() or not src_file.is_file():
+                    continue
+                dst_file = target / rel_p
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+                preserved_copied.append(rel_p.as_posix())
+
+        exe_file = target / "COZONE.exe"
+        if exe_file.is_symlink() or not exe_file.is_file():
+            raise AppUpdateError("新版本部署不完整：缺少主程序 COZONE.exe")
+
+        if callable(post_deploy_hook):
+            post_deploy_hook(target)
+    except Exception as exc:  # noqa: BLE001
+        if moved_old and rollback_dir.exists():
+            try:
+                if target.exists():
+                    shutil.rmtree(target)
+                os.replace(str(rollback_dir), str(target))
+            except OSError as rb_exc:
+                raise AppUpdateError(
+                    f"应用更新失败 ({exc})，且回滚 {rollback_dir} 失败: {rb_exc}"
+                ) from exc
+            raise AppUpdateError(f"应用更新失败，已自动回滚至原版本: {exc}") from exc
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+        if isinstance(exc, AppUpdateError):
+            raise
+        raise AppUpdateError(f"部署新版本失败: {exc}") from exc
+
+    if moved_old and rollback_dir.exists():
+        shutil.rmtree(rollback_dir, ignore_errors=True)
+
+    return {
+        "target_dir": str(target),
+        "rollback_dir": str(rollback_dir),
+        "preserved_files": preserved_copied,
+        "rolled_back": False,
+    }
+
+
 def _build_standard_ps1(*, wait_pid: int, target_dir: Path, target_exe: Path, version: str) -> str:
     q_dir = _ps_quote(str(target_dir))
     q_exe = _ps_quote(str(target_exe))
     q_ver = _ps_quote(version)
     return (
+        "param(\r\n"
+        "    [switch]$SkipLaunch,\r\n"
+        "    [switch]$SkipShortcuts,\r\n"
+        "    [int]$WaitSeconds = 25\r\n"
+        ")\r\n"
         "$ErrorActionPreference = 'Stop'\r\n"
         f"$TargetPid = {int(wait_pid)}\r\n"
         f"$TargetDir = {q_dir}\r\n"
         f"$TargetExe = {q_exe}\r\n"
         f"$Version = {q_ver}\r\n"
-        "$deadline = (Get-Date).AddSeconds(25)\r\n"
+        "$deadline = (Get-Date).AddSeconds($WaitSeconds)\r\n"
         "while ((Get-Date) -lt $deadline) {\r\n"
         "    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }\r\n"
         "    Start-Sleep -Milliseconds 300\r\n"
         "}\r\n"
-        "try {\r\n"
-        "    $desktop = [Environment]::GetFolderPath('Desktop')\r\n"
-        "    if ($desktop -and (Test-Path -LiteralPath $desktop)) {\r\n"
-        "        $wsh = New-Object -ComObject WScript.Shell\r\n"
-        "        $names = @('COZONE.lnk', \"COZONE v$Version.lnk\", 'COZONE 最新版.lnk')\r\n"
-        "        foreach ($lnkName in $names) {\r\n"
-        "            $lnkPath = Join-Path $desktop $lnkName\r\n"
-        "            $sc = $wsh.CreateShortcut($lnkPath)\r\n"
-        "            $sc.TargetPath = $TargetExe\r\n"
-        "            $sc.WorkingDirectory = $TargetDir\r\n"
-        "            $sc.IconLocation = \"$TargetExe,0\"\r\n"
-        "            $sc.Description = \"COZONE v$Version\"\r\n"
-        "            $sc.Save()\r\n"
+        "if (-not $SkipShortcuts) {\r\n"
+        "    try {\r\n"
+        "        $desktop = [Environment]::GetFolderPath('Desktop')\r\n"
+        "        if ($desktop -and (Test-Path -LiteralPath $desktop)) {\r\n"
+        "            $wsh = New-Object -ComObject WScript.Shell\r\n"
+        "            $names = @('COZONE.lnk', \"COZONE v$Version.lnk\", 'COZONE 最新版.lnk')\r\n"
+        "            foreach ($lnkName in $names) {\r\n"
+        "                $lnkPath = Join-Path $desktop $lnkName\r\n"
+        "                $sc = $wsh.CreateShortcut($lnkPath)\r\n"
+        "                $sc.TargetPath = $TargetExe\r\n"
+        "                $sc.WorkingDirectory = $TargetDir\r\n"
+        "                $sc.IconLocation = \"$TargetExe,0\"\r\n"
+        "                $sc.Description = \"COZONE v$Version\"\r\n"
+        "                $sc.Save()\r\n"
+        "            }\r\n"
         "        }\r\n"
-        "    }\r\n"
-        "} catch {}\r\n"
+        "    } catch {}\r\n"
+        "}\r\n"
         "try {\r\n"
         "    Push-Location -LiteralPath $TargetDir\r\n"
         "    try {\r\n"
@@ -1421,95 +1767,170 @@ def _build_standard_ps1(*, wait_pid: int, target_dir: Path, target_exe: Path, ve
         "        Pop-Location\r\n"
         "    }\r\n"
         "} catch {}\r\n"
-        "Start-Process -FilePath $TargetExe -WorkingDirectory $TargetDir\r\n"
+        "if (-not $SkipLaunch) {\r\n"
+        "    Start-Process -FilePath $TargetExe -WorkingDirectory $TargetDir\r\n"
+        "}\r\n"
     )
 
 
-def _build_portable_ps1(*, wait_pid: int, staged_dir: Path, target_dir: Path, target_exe: Path) -> str:
-    backup_dir = target_dir.parent / f"{target_dir.name}._bak"
+def _build_portable_ps1(
+    *,
+    wait_pid: int,
+    staged_dir: Path,
+    target_dir: Path,
+    target_exe: Path,
+    timestamp: str | None = None,
+    preserved_files: Iterable[str] = PRESERVED_INSTALL_CUSTOM_FILES,
+) -> str:
+    ts = re.sub(r"[^0-9A-Za-z_-]", "", str(timestamp or time.strftime("%Y%m%d%H%M%S"))) or "0"
+    rollback_dir = target_dir.parent / f"{target_dir.name}.rollback-{ts}"
+    legacy_bak_dir = target_dir.parent / f"{target_dir.name}._bak"
     q_staged = _ps_quote(str(staged_dir))
     q_target = _ps_quote(str(target_dir))
-    q_backup = _ps_quote(str(backup_dir))
+    q_rollback = _ps_quote(str(rollback_dir))
+    q_legacy_bak = _ps_quote(str(legacy_bak_dir))
     q_exe = _ps_quote(str(target_exe))
+    safe_preserved = [
+        _ps_quote(str(p).replace("/", "\\"))
+        for raw in preserved_files
+        if (p := _safe_preserved_relpath(raw)) is not None
+    ]
+    preserved_literal = "@(" + ", ".join(safe_preserved) + ")"
     return (
+        "param(\r\n"
+        "    [switch]$SkipLaunch,\r\n"
+        "    [switch]$SkipShortcuts,\r\n"
+        "    [int]$WaitSeconds = 25,\r\n"
+        "    [int]$RetryAttempts = 8,\r\n"
+        "    [int]$RetryDelayMs = 400\r\n"
+        ")\r\n"
         "$ErrorActionPreference = 'Stop'\r\n"
         f"$TargetPid = {int(wait_pid)}\r\n"
         f"$StagedDir = {q_staged}\r\n"
         f"$TargetDir = {q_target}\r\n"
-        f"$BackupDir = {q_backup}\r\n"
+        f"$RollbackDir = {q_rollback}\r\n"
+        f"$LegacyBakDir = {q_legacy_bak}\r\n"
         f"$TargetExe = {q_exe}\r\n"
-        "$deadline = (Get-Date).AddSeconds(25)\r\n"
+        f"$PreservedFiles = {preserved_literal}\r\n"
+        "$deadline = (Get-Date).AddSeconds($WaitSeconds)\r\n"
         "while ((Get-Date) -lt $deadline) {\r\n"
         "    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }\r\n"
         "    Start-Sleep -Milliseconds 300\r\n"
         "}\r\n"
-        "if (Test-Path -LiteralPath $BackupDir) {\r\n"
-        "    Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+        "if (Test-Path -LiteralPath $LegacyBakDir) {\r\n"
+        "    Remove-Item -LiteralPath $LegacyBakDir -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+        "}\r\n"
+        "if (Test-Path -LiteralPath $RollbackDir) {\r\n"
+        "    Remove-Item -LiteralPath $RollbackDir -Recurse -Force -ErrorAction SilentlyContinue\r\n"
         "}\r\n"
         "$movedOld = $false\r\n"
         "try {\r\n"
+        "    if (-not (Test-Path -LiteralPath $StagedDir -PathType Container)) {\r\n"
+        "        throw \"Staged directory not found: $StagedDir\"\r\n"
+        "    }\r\n"
         "    if (Test-Path -LiteralPath $TargetDir) {\r\n"
         "        $moveErr = $null\r\n"
-        "        for ($attempt = 0; $attempt -lt 8; $attempt++) {\r\n"
+        "        for ($attempt = 0; $attempt -lt $RetryAttempts; $attempt++) {\r\n"
         "            try {\r\n"
-        "                Move-Item -LiteralPath $TargetDir -Destination $BackupDir -Force\r\n"
+        "                [System.IO.Directory]::Move($TargetDir, $RollbackDir)\r\n"
         "                $movedOld = $true\r\n"
         "                $moveErr = $null\r\n"
         "                break\r\n"
         "            } catch {\r\n"
         "                $moveErr = $_\r\n"
-        "                if ($attempt -lt 7) {\r\n"
-        "                    Start-Sleep -Milliseconds 400\r\n"
+        "                if ($attempt -lt ($RetryAttempts - 1)) {\r\n"
+        "                    Start-Sleep -Milliseconds $RetryDelayMs\r\n"
         "                }\r\n"
         "            }\r\n"
         "        }\r\n"
         "        if (-not $movedOld) {\r\n"
         "            if ($null -ne $moveErr) { throw $moveErr }\r\n"
-        "            throw \"Failed to move $TargetDir to $BackupDir\"\r\n"
+        "            throw \"Failed to move $TargetDir to $RollbackDir\"\r\n"
         "        }\r\n"
         "    }\r\n"
-        "    Move-Item -LiteralPath $StagedDir -Destination $TargetDir -Force\r\n"
+        "    $sameVolume = [IO.Path]::GetPathRoot($StagedDir) -ieq [IO.Path]::GetPathRoot($TargetDir)\r\n"
+        "    if ($sameVolume) {\r\n"
+        "        [System.IO.Directory]::Move($StagedDir, $TargetDir)\r\n"
+        "    } else {\r\n"
+        "        Copy-Item -LiteralPath $StagedDir -Destination $TargetDir -Recurse -Force\r\n"
+        "    }\r\n"
+        "    if ($movedOld -and (Test-Path -LiteralPath $RollbackDir)) {\r\n"
+        "        foreach ($rel in $PreservedFiles) {\r\n"
+        "            $srcFile = Join-Path $RollbackDir $rel\r\n"
+        "            if (Test-Path -LiteralPath $srcFile -PathType Leaf) {\r\n"
+        "                $item = Get-Item -LiteralPath $srcFile -Force\r\n"
+        "                if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {\r\n"
+        "                    $dstFile = Join-Path $TargetDir $rel\r\n"
+        "                    $dstParent = Split-Path -Parent $dstFile\r\n"
+        "                    if ($dstParent -and (-not (Test-Path -LiteralPath $dstParent))) {\r\n"
+        "                        New-Item -ItemType Directory -Path $dstParent -Force | Out-Null\r\n"
+        "                    }\r\n"
+        "                    Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force\r\n"
+        "                }\r\n"
+        "            }\r\n"
+        "        }\r\n"
+        "    }\r\n"
+        "    if (-not (Test-Path -LiteralPath $TargetExe -PathType Leaf)) {\r\n"
+        "        throw \"Deployed target missing executable: $TargetExe\"\r\n"
+        "    }\r\n"
         "} catch {\r\n"
-        "    if ($movedOld -and (-not (Test-Path -LiteralPath $TargetDir)) -and (Test-Path -LiteralPath $BackupDir)) {\r\n"
-        "        Move-Item -LiteralPath $BackupDir -Destination $TargetDir -Force\r\n"
+        "    $origErr = $_\r\n"
+        "    if ($movedOld -and (Test-Path -LiteralPath $RollbackDir)) {\r\n"
+        "        if (Test-Path -LiteralPath $TargetDir) {\r\n"
+        "            Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+        "        }\r\n"
+        "        for ($rb = 0; $rb -lt $RetryAttempts; $rb++) {\r\n"
+        "            try {\r\n"
+        "                [System.IO.Directory]::Move($RollbackDir, $TargetDir)\r\n"
+        "                break\r\n"
+        "            } catch {\r\n"
+        "                if ($rb -lt ($RetryAttempts - 1)) {\r\n"
+        "                    Start-Sleep -Milliseconds $RetryDelayMs\r\n"
+        "                }\r\n"
+        "            }\r\n"
+        "        }\r\n"
         "    }\r\n"
-        "    throw\r\n"
+        "    throw $origErr\r\n"
         "}\r\n"
-        "if (Test-Path -LiteralPath $BackupDir) {\r\n"
-        "    Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+        "if (Test-Path -LiteralPath $RollbackDir) {\r\n"
+        "    Remove-Item -LiteralPath $RollbackDir -Recurse -Force -ErrorAction SilentlyContinue\r\n"
         "}\r\n"
-        "try {\r\n"
-        "    $desktop = [Environment]::GetFolderPath('Desktop')\r\n"
-        "    if ($desktop -and (Test-Path -LiteralPath $desktop)) {\r\n"
-        "        $lnkPath = Join-Path $desktop 'COZONE 最新版.lnk'\r\n"
-        "        $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { "
+        "if (-not $SkipShortcuts) {\r\n"
+        "    try {\r\n"
+        "        $desktop = [Environment]::GetFolderPath('Desktop')\r\n"
+        "        if ($desktop -and (Test-Path -LiteralPath $desktop)) {\r\n"
+        "            $lnkPath = Join-Path $desktop 'COZONE 最新版.lnk'\r\n"
+        "            $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { "
         "[Environment]::GetFolderPath('LocalApplicationData') }\r\n"
-        "        $defaultDir = Join-Path $localAppData 'Programs\\COZONE'\r\n"
-        "        $isDefaultDir = [IO.Path]::GetFullPath($TargetDir).TrimEnd('\\') -ieq "
+        "            $defaultDir = Join-Path $localAppData 'Programs\\COZONE'\r\n"
+        "            $isDefaultDir = [IO.Path]::GetFullPath($TargetDir).TrimEnd('\\') -ieq "
         "[IO.Path]::GetFullPath($defaultDir).TrimEnd('\\')\r\n"
-        "        $shouldRefresh = $isDefaultDir\r\n"
-        "        $wsh = $null\r\n"
-        "        if (-not $shouldRefresh -and (Test-Path -LiteralPath $lnkPath)) {\r\n"
-        "            $wsh = New-Object -ComObject WScript.Shell\r\n"
-        "            $existing = $wsh.CreateShortcut($lnkPath)\r\n"
-        "            if ($existing.TargetPath -and "
-        "([IO.Path]::GetFullPath($existing.TargetPath) -ieq [IO.Path]::GetFullPath($TargetExe))) {\r\n"
-        "                $shouldRefresh = $true\r\n"
-        "            }\r\n"
-        "        }\r\n"
-        "        if ($shouldRefresh) {\r\n"
-        "            if ($null -eq $wsh) {\r\n"
+        "            $shouldRefresh = $isDefaultDir\r\n"
+        "            $wsh = $null\r\n"
+        "            if (-not $shouldRefresh -and (Test-Path -LiteralPath $lnkPath)) {\r\n"
         "                $wsh = New-Object -ComObject WScript.Shell\r\n"
+        "                $existing = $wsh.CreateShortcut($lnkPath)\r\n"
+        "                if ($existing.TargetPath -and "
+        "([IO.Path]::GetFullPath($existing.TargetPath) -ieq [IO.Path]::GetFullPath($TargetExe))) {\r\n"
+        "                    $shouldRefresh = $true\r\n"
+        "                }\r\n"
         "            }\r\n"
-        "            $sc = $wsh.CreateShortcut($lnkPath)\r\n"
-        "            $sc.TargetPath = $TargetExe\r\n"
-        "            $sc.WorkingDirectory = $TargetDir\r\n"
-        "            $sc.IconLocation = \"$TargetExe,0\"\r\n"
-        "            $sc.Save()\r\n"
+        "            if ($shouldRefresh) {\r\n"
+        "                if ($null -eq $wsh) {\r\n"
+        "                    $wsh = New-Object -ComObject WScript.Shell\r\n"
+        "                }\r\n"
+        "                $sc = $wsh.CreateShortcut($lnkPath)\r\n"
+        "                $sc.TargetPath = $TargetExe\r\n"
+        "                $sc.WorkingDirectory = $TargetDir\r\n"
+        "                $sc.IconLocation = \"$TargetExe,0\"\r\n"
+        "                $sc.Save()\r\n"
+        "            }\r\n"
         "        }\r\n"
-        "    }\r\n"
-        "} catch {}\r\n"
-        "Start-Process -FilePath $TargetExe -WorkingDirectory $TargetDir\r\n"
+        "    } catch {}\r\n"
+        "}\r\n"
+        "if (-not $SkipLaunch) {\r\n"
+        "    Start-Process -FilePath $TargetExe -WorkingDirectory $TargetDir\r\n"
+        "}\r\n"
     )
 
 
@@ -1568,7 +1989,7 @@ def apply_staged_update(
             is_dmg=is_dmg,
             target_app=target_app,
         )
-        script_path.write_bytes(script_text.encode("utf-8"))
+        _atomic_write_bytes(script_path, script_text.encode("utf-8"))
         try:
             os.chmod(script_path, 0o700)
         except OSError:
@@ -1615,10 +2036,17 @@ def apply_staged_update(
         target_exe = target_dir / "COZONE.exe"
 
         if not dry_run:
-            target_dir.parent.mkdir(parents=True, exist_ok=True)
-            if target_dir.exists():
-                shutil.rmtree(target_dir)
-            shutil.copytree(staged, target_dir)
+            transactional_swap_install_dir(staged, target_dir)
+            if cur_exe is not None and cur_exe.parent.is_dir() and cur_exe.parent.resolve() != target_dir.resolve():
+                for raw_rel in PRESERVED_INSTALL_CUSTOM_FILES:
+                    rel_p = _safe_preserved_relpath(raw_rel)
+                    if rel_p is None:
+                        continue
+                    src_f = cur_exe.parent / rel_p
+                    dst_f = target_dir / rel_p
+                    if not src_f.is_symlink() and src_f.is_file() and not dst_f.exists():
+                        dst_f.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_f, dst_f)
 
         script_text = _build_standard_ps1(
             wait_pid=wait_pid,
@@ -1638,7 +2066,7 @@ def apply_staged_update(
             target_exe=target_exe,
         )
 
-    script_path.write_text(script_text, encoding="utf-8-sig")
+    _atomic_write_bytes(script_path, script_text.encode("utf-8-sig"))
 
     if not dry_run:
         cmd = [
