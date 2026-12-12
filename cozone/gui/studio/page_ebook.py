@@ -1,0 +1,2275 @@
+"""电子书总控工作台：聚合书城（05）、离线书架（02）、双模阅读器（03/09）与书源健康及批量转码台。"""
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+import inspect
+import logging
+from pathlib import Path
+import time
+import unicodedata
+from typing import Any
+from urllib.parse import urlsplit
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QSizePolicy,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core import settings as _settings
+from ...core.ebook_ast import BookDocument, BookMetadata, ChapterNode, normalize_category_key
+from ...core.ebook_hub import EbookHubService
+from ...core.ebook_importer import SUPPORTED_EBOOK_EXTS, import_local_ebooks
+from ...core.ebook_store import EbookStore, shared_ebook_store
+from ...core.ebook_stream_reader import (
+    download_whole_file_book,
+    normalize_chapter_title,
+)
+from ..qthreads import FnWorker, disconnect_all, release
+from .ebook_discover_section import EbookDiscoverSection
+from .ebook_export_dialog import EbookExportDialog
+from .ebook_pdf_view import EbookPdfView
+from .ebook_reflow_view import EbookReflowView
+from .ebook_shelf_section import EbookShelfSection
+from .ebook_widgets import AsyncCoverPool, normalize_book_card_dict
+from .motion import FadeSlideStack
+from .theme import mono_font
+from .widgets import (
+    EmptyState,
+    PillSegment,
+    StatusBadge,
+    StudioCard,
+    polish_studio_dialog,
+    style_dialog_buttons,
+)
+
+_log = logging.getLogger("cozone.page_ebook")
+
+_SECTION_KEYS: tuple[str, ...] = (
+    "ebook_discover",
+    "ebook_shelf",
+    "ebook_reader",
+    "ebook_sources",
+)
+
+_SECTION_ALIASES: dict[str, str] = {
+    "discover": "ebook_discover",
+    "ebook_discover": "ebook_discover",
+    "shelf": "ebook_shelf",
+    "ebook_shelf": "ebook_shelf",
+    "reader": "ebook_reader",
+    "ebook_reader": "ebook_reader",
+    "sources": "ebook_sources",
+    "ebook_sources": "ebook_sources",
+}
+
+_QUICK_EXPORT_FORMATS: tuple[tuple[str, str], ...] = (
+    ("txt", "导出 TXT"),
+    ("pdf", "导出 PDF"),
+    ("epub", "导出 EPUB"),
+    ("azw3", "导出 AZW3"),
+    ("mobi", "导出 MOBI"),
+    ("md", "导出 MD"),
+    ("html", "导出 HTML5"),
+    ("fb2", "导出 FB2"),
+)
+
+_PUBLIC_PROVIDER_IDS: frozenset[str] = frozenset(
+    {
+        "wikisource",
+        "wikisource_zh",
+        "wikisource_en",
+        "standard_ebooks",
+        "gutenberg",
+        "archive_books",
+        "doab_books",
+        "arxiv_books",
+    }
+)
+
+
+def _norm_book_token(text: str) -> str:
+    cleaned = unicodedata.normalize("NFC", str(text or "").strip()).casefold()
+    for ch in "《》〈〉「」『』【】[]()（） \t\r\n·•:：-—_":
+        cleaned = cleaned.replace(ch, "")
+    return cleaned
+
+
+def _norm_author_token(author: str) -> str:
+    raw = unicodedata.normalize("NFC", str(author or "").strip())
+    for prefix in ("作者:", "作者：", "著:", "著："):
+        if raw.startswith(prefix):
+            raw = raw[len(prefix) :].strip()
+    for sep in ("、", ",", "，", ";", "；", "/", "&"):
+        if sep in raw:
+            raw = raw.split(sep, 1)[0].strip()
+    low = _norm_book_token(raw)
+    if low in {"", "佚名", "未知", "不详", "unknown", "anonymous"}:
+        return ""
+    return low
+
+
+def _direct_url_extension(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        path = urlsplit(raw).path or ""
+    except ValueError:
+        return ""
+    low_path = path.lower()
+    if low_path.endswith(".kepub.epub"):
+        return "epub"
+    ext = Path(low_path).suffix.lower()
+    if ext in SUPPORTED_EBOOK_EXTS:
+        norm = ext.lstrip(".")
+        if norm == "markdown":
+            return "md"
+        if norm == "htm":
+            return "html"
+        return norm
+    return ""
+
+
+def _infer_preferred_download_format(item: dict[str, Any]) -> str:
+    for key in ("format_pref", "format", "format_name", "format_hint"):
+        val = str(item.get(key) or "").strip().lower().lstrip(".")
+        if val in {"epub", "pdf", "txt", "mobi", "azw3", "fb2", "md", "markdown", "html", "htm"}:
+            if val == "markdown":
+                return "md"
+            if val == "htm":
+                return "html"
+            return val
+    for url_key in ("download_url", "file_url", "url", "book_url", "source_url"):
+        ext = _direct_url_extension(str(item.get(url_key) or ""))
+        if ext:
+            return ext
+    fmts = item.get("formats")
+    if isinstance(fmts, (list, tuple)):
+        for entry in fmts:
+            low = str(entry or "").strip().lower().lstrip(".")
+            if low in {"epub", "pdf", "txt", "mobi", "azw3", "fb2", "md", "html"}:
+                return low
+    return "epub"
+
+
+def _item_to_book_metadata(item: dict[str, Any]) -> BookMetadata:
+    norm = normalize_book_card_dict(item)
+    return BookMetadata(
+        title=str(norm.get("title") or "未命名书籍"),
+        authors=tuple(norm.get("authors") or ()),
+        book_id=str(norm.get("book_id") or ""),
+        isbn=str(norm.get("isbn") or ""),
+        language=str(norm.get("language") or "zh"),
+        publisher=str(norm.get("publisher") or ""),
+        pub_year=str(norm.get("pub_year") or ""),
+        category=normalize_category_key(str(norm.get("category_key") or norm.get("category") or "literature")),
+        description=str(norm.get("intro") or norm.get("description") or ""),
+        source_id=str(norm.get("source_id") or ""),
+        source_name=str(norm.get("source_name") or ""),
+        source_url=str(
+            norm.get("book_url")
+            or norm.get("source_url")
+            or norm.get("download_url")
+            or norm.get("file_url")
+            or norm.get("url")
+            or ""
+        ),
+        cover_url=str(norm.get("cover_url") or ""),
+        cover_bytes=bytes(norm.get("cover_bytes") or b""),
+        format_hint=_infer_preferred_download_format(norm),
+    )
+
+
+def _book_row_to_online_item(row: dict[str, Any]) -> dict[str, Any]:
+    source_url = str(row.get("source_url") or row.get("book_url") or "").strip()
+    source_id = str(row.get("provider_id") or row.get("source_id") or "").strip()
+    fmt = str(row.get("format_name") or row.get("format") or "").strip().lower()
+    is_public = source_id in _PUBLIC_PROVIDER_IDS or (
+        fmt not in {"", "stream", "online"} and bool(_direct_url_extension(source_url))
+    )
+    return {
+        "book_id": str(row.get("book_id") or ""),
+        "title": str(row.get("title") or "未命名书籍"),
+        "author": str(row.get("author") or "佚名"),
+        "authors": list(row.get("authors") or ()),
+        "category": str(row.get("category") or ""),
+        "category_key": normalize_category_key(str(row.get("category") or "literature")),
+        "intro": str(row.get("description") or row.get("intro") or ""),
+        "cover_url": str(row.get("cover_url") or ""),
+        "cover_path": str(row.get("cover_path") or ""),
+        "book_url": source_url,
+        "source_url": source_url,
+        "source_id": source_id,
+        "source_name": str(row.get("source_name") or source_id),
+        "format": fmt,
+        "kind": "public" if is_public else "legado",
+    }
+
+
+class _PublicDownloadSessionAdapter:
+    """Adapts a direct-file / public-domain item to ``download_full_book`` for ``EbookExportDialog``."""
+
+    def __init__(
+        self,
+        downloader_fn: Callable[[dict[str, Any], Callable[[], bool] | None, Any], tuple[str, Path]],
+        item: dict[str, Any],
+        store: EbookStore,
+    ) -> None:
+        self._downloader_fn = downloader_fn
+        self._item = dict(item)
+        self._store = store
+        self.metadata = _item_to_book_metadata(self._item)
+        self.book_id: str = str(self._item.get("book_id") or "")
+
+    def download_full_book(
+        self,
+        *,
+        max_workers: int = 1,
+        progress_cb: Callable[..., Any] | None = None,
+        cancel: Callable[[], bool] | None = None,
+    ) -> BookDocument:
+        _ = max_workers
+        book_id, final_path = self._downloader_fn(self._item, cancel, progress_cb)
+        self.book_id = book_id
+        doc = self._store.load_book_document(book_id)
+        if doc is not None and doc.chapters:
+            return doc
+        from ...core.ebook_parser import parse_ebook_file
+
+        parsed = parse_ebook_file(final_path, cancel=cancel)
+        parsed.metadata.book_id = book_id
+        return parsed
+
+
+class _AlternativeSourceDialog(QDialog):
+    """Modal picker allowing the reader to switch to an alternative full-book source."""
+
+    source_chosen = Signal(dict)
+
+    def __init__(
+        self,
+        book_title: str,
+        current_source_name: str,
+        alternatives: Sequence[dict[str, Any]],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("ebookAltSourceDialog")
+        self.setWindowTitle("切换书源")
+        self.setMinimumWidth(480)
+        self._alternatives: list[dict[str, Any]] = [dict(a) for a in alternatives if isinstance(a, dict)]
+        self._chosen: dict[str, Any] | None = None
+
+        root = QVBoxLayout(self)
+        sub_parts = [f"《{book_title or '当前书籍'}》"]
+        if current_source_name:
+            sub_parts.append(f"当前书源：{current_source_name}")
+        sub_parts.append(f"共找到 {len(self._alternatives)} 个备用书源")
+        polish_studio_dialog(
+            self,
+            root,
+            "切换书源",
+            " · ".join(sub_parts),
+            margins=(18, 16, 18, 16),
+            spacing=10,
+        )
+
+        self.list_widget = QListWidget(self)
+        self.list_widget.setAccessibleName("备用书源列表")
+        self.list_widget.setMinimumHeight(210)
+        self.list_widget.itemDoubleClicked.connect(lambda _it: self._confirm_current())
+
+        for idx, alt in enumerate(self._alternatives):
+            src_name = str(alt.get("source_name") or alt.get("source_id") or f"备用源 {idx + 1}").strip()
+            author = str(alt.get("author") or "").strip()
+            latest = str(alt.get("latest_chapter") or "").strip()
+            raw_url = str(alt.get("book_url") or alt.get("source_url") or "").strip()
+            host = (urlsplit(raw_url).hostname or "").strip()
+
+            line1 = src_name + (f"  ({host})" if host else "")
+            meta_bits: list[str] = []
+            if author:
+                meta_bits.append(f"作者：{author}")
+            if latest:
+                meta_bits.append(f"最新：{latest}")
+            label = f"{line1}\n{' · '.join(meta_bits)}" if meta_bits else line1
+
+            lw_item = QListWidgetItem(label)
+            lw_item.setData(Qt.UserRole, idx)
+            self.list_widget.addItem(lw_item)
+
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(0)
+        root.addWidget(self.list_widget, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 4, 0, 0)
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+
+        self.cancel_btn = QPushButton("取消", self)
+        self.cancel_btn.setToolTip("关闭窗口")
+        self.cancel_btn.clicked.connect(self.reject)
+
+        self.switch_btn = QPushButton("切换至此书源", self)
+        self.switch_btn.setToolTip("切换到所选书源")
+        self.switch_btn.setEnabled(bool(self._alternatives))
+        self.switch_btn.setDefault(True)
+        self.switch_btn.clicked.connect(self._confirm_current)
+
+        style_dialog_buttons(primary=(self.switch_btn,), ghost=(self.cancel_btn,))
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.switch_btn)
+        root.addLayout(btn_row)
+
+    def chosen_source(self) -> dict[str, Any] | None:
+        return dict(self._chosen) if self._chosen is not None else None
+
+    def _confirm_current(self) -> None:
+        row = self.list_widget.currentRow()
+        if 0 <= row < len(self._alternatives):
+            self._chosen = dict(self._alternatives[row])
+            self.source_chosen.emit(dict(self._chosen))
+            self.accept()
+
+
+class EbookHubPage(QWidget):
+    """电子书工作区主页面：统合聚合书城、离线书架、双模阅读器与书源及批量转码台。"""
+
+    section_changed = Signal(str)
+    fullscreen_requested = Signal(bool)
+    _status_message = Signal(str)
+
+    def __init__(
+        self,
+        host_obj: Any = None,
+        parent: QWidget | None = None,
+        *,
+        store: EbookStore | None = None,
+        hub: EbookHubService | None = None,
+        cover_pool: AsyncCoverPool | None = None,
+    ) -> None:
+        if isinstance(host_obj, QWidget) and parent is None:
+            parent = host_obj
+            host_obj = None
+        super().__init__(parent)
+        self.setObjectName("ebookHubPage")
+        self._host = host_obj
+
+        self.store: EbookStore = store if store is not None else shared_ebook_store()
+        self.hub: EbookHubService = hub if hub is not None else EbookHubService()
+        self.cover_pool: AsyncCoverPool = cover_pool if cover_pool is not None else AsyncCoverPool(self)
+
+        self._current_section: str = "ebook_discover"
+        self._open_gen: int = 0
+        self._switch_src_gen: int = 0
+        self._probe_gen: int = 0
+        self._shutting_down: bool = False
+
+        self._open_worker: FnWorker | None = None
+        self._probe_worker: FnWorker | None = None
+        self._import_worker: FnWorker | None = None
+        self._switch_src_worker: FnWorker | None = None
+        self._bg_workers: set[FnWorker] = set()
+        self._caching_keys: set[str] = set()
+
+        self._active_session: Any | None = None
+        self._active_online_item: dict[str, Any] | None = None
+        self._sources_cache: list[dict[str, Any]] = []
+        self._source_kind_filter: str = "all"
+
+        self._last_export_dialog: EbookExportDialog | None = None
+        self._last_source_dialog: _AlternativeSourceDialog | None = None
+        self._last_alternative_sources: list[dict[str, Any]] = []
+
+        self._status_message.connect(self._on_background_status_message, Qt.QueuedConnection)
+
+        self._build_ui()
+        self._wire_signals()
+        self.refresh_sources()
+
+    # ------------------------------------------------------------------ UI Construction
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self.stack = FadeSlideStack(self)
+        self.stack.setObjectName("ebookHubStack")
+        root.addWidget(self.stack, 1)
+
+        # 1) "ebook_discover" -> EbookDiscoverSection (方案 05)
+        self.discover_sec = EbookDiscoverSection(self.hub, self.store, self.cover_pool, self)
+
+        # 2) "ebook_shelf" -> EbookShelfSection (方案 02)
+        self.shelf_sec = EbookShelfSection(self.hub, self.store, self.cover_pool, self)
+
+        # 3) "ebook_reader" -> QStackedWidget hosting EbookReflowView (03) & EbookPdfView (09)
+        self.reader_stack = QStackedWidget(self)
+        self.reader_stack.setObjectName("ebookReaderStack")
+        self.reflow_view = EbookReflowView(self)
+        self.pdf_view = EbookPdfView(self)
+        self.reader_stack.addWidget(self.reflow_view)
+        self.reader_stack.addWidget(self.pdf_view)
+        self.reader_stack.setCurrentWidget(self.reflow_view)
+
+        # 4) "ebook_sources" -> 书源健康管理与批量转码台
+        self.sources_sec = self._build_sources_section()
+
+        self._section_widgets: dict[str, QWidget] = {
+            "ebook_discover": self.discover_sec,
+            "ebook_shelf": self.shelf_sec,
+            "ebook_reader": self.reader_stack,
+            "ebook_sources": self.sources_sec,
+        }
+        for sec_key in _SECTION_KEYS:
+            self.stack.addWidget(self._section_widgets[sec_key])
+        self.stack.setCurrentWidget(self.discover_sec)
+
+    def _build_sources_section(self) -> QWidget:
+        sec = QWidget(self)
+        sec.setObjectName("ebookSourcesSection")
+        lay = QVBoxLayout(sec)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(10)
+
+        # Top header & action toolbar card
+        self.sources_header_card = StudioCard(sec, padding=(16, 12, 16, 12), spacing=10)
+        hl = self.sources_header_card.body_layout()
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(10)
+
+        title_lbl = QLabel("书源健康管理与批量转码台", self.sources_header_card)
+        tf = QFont(title_lbl.font())
+        tf.setPointSize(max(11, tf.pointSize() + 2))
+        tf.setWeight(QFont.Weight.DemiBold)
+        title_lbl.setFont(tf)
+        title_row.addWidget(title_lbl)
+
+        self.sources_summary_badge = StatusBadge("0 个书源", "muted", self.sources_header_card)
+        title_row.addWidget(self.sources_summary_badge)
+
+        self.sources_status_lbl = QLabel(
+            "管理免登录全本章节书源、公版馆藏与离线多格式批量转换",
+            self.sources_header_card,
+        )
+        self.sources_status_lbl.setProperty("role", "muted")
+        self.sources_status_lbl.setTextFormat(Qt.PlainText)
+        self.sources_status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        title_row.addWidget(self.sources_status_lbl, 1)
+
+        hl.addLayout(title_row)
+
+        toolbar_row = QHBoxLayout()
+        toolbar_row.setContentsMargins(0, 0, 0, 0)
+        toolbar_row.setSpacing(8)
+
+        filter_lbl = QLabel("筛选", self.sources_header_card)
+        filter_lbl.setProperty("role", "muted")
+        toolbar_row.addWidget(filter_lbl)
+
+        self.source_filter_edit = QLineEdit(self.sources_header_card)
+        self.source_filter_edit.setPlaceholderText("")
+        self.source_filter_edit.setAccessibleName("筛选书源名称或地址")
+        self.source_filter_edit.setClearButtonEnabled(True)
+        self.source_filter_edit.setMinimumWidth(180)
+        self.source_filter_edit.setMaximumWidth(290)
+        self.source_filter_edit.textChanged.connect(self._on_source_filter_changed)
+        toolbar_row.addWidget(self.source_filter_edit, 1)
+
+        self.source_kind_segment = PillSegment(
+            [
+                ("all", "全部"),
+                ("legado", "全本章节源"),
+                ("public", "公版馆藏"),
+                ("enabled", "已启用"),
+            ],
+            self.sources_header_card,
+        )
+        self.source_kind_segment.changed.connect(self._on_source_kind_changed)
+        toolbar_row.addWidget(self.source_kind_segment)
+
+        toolbar_row.addStretch(1)
+
+        self.btn_probe_sources = QPushButton("并发测速探活", self.sources_header_card)
+        self.btn_probe_sources.setProperty("pill", True)
+        self.btn_probe_sources.setCursor(Qt.PointingHandCursor)
+        self.btn_probe_sources.setToolTip("并发检测书源延迟")
+        self.btn_probe_sources.clicked.connect(lambda: self.probe_sources_health())
+        toolbar_row.addWidget(self.btn_probe_sources)
+
+        self.btn_import_legado = QPushButton("导入阅读3.0书源", self.sources_header_card)
+        self.btn_import_legado.setProperty("pill", True)
+        self.btn_import_legado.setCursor(Qt.PointingHandCursor)
+        self.btn_import_legado.setToolTip("导入阅读3.0书源文件")
+        self.btn_import_legado.clicked.connect(self._on_import_legado_clicked)
+        toolbar_row.addWidget(self.btn_import_legado)
+
+        self.btn_open_exporter = QPushButton("打开多格式导出弹窗", self.sources_header_card)
+        self.btn_open_exporter.setProperty("tier", "primary")
+        self.btn_open_exporter.setCursor(Qt.PointingHandCursor)
+        self.btn_open_exporter.setToolTip("打开多格式导出窗口")
+        self.btn_open_exporter.clicked.connect(lambda: self._open_batch_export_dialog("epub"))
+        toolbar_row.addWidget(self.btn_open_exporter)
+
+        hl.addLayout(toolbar_row)
+        lay.addWidget(self.sources_header_card)
+
+        # Quick 8-format batch transcode strip card
+        self.transcode_strip_card = StudioCard(sec, padding=(14, 9, 14, 9), spacing=8)
+        tl = self.transcode_strip_card.body_layout()
+        tr_row = QHBoxLayout()
+        tr_row.setContentsMargins(0, 0, 0, 0)
+        tr_row.setSpacing(6)
+
+        tr_lbl = QLabel("批量离线转码", self.transcode_strip_card)
+        tr_lbl.setProperty("role", "muted")
+        tr_row.addWidget(tr_lbl)
+
+        self.quick_export_buttons: dict[str, QPushButton] = {}
+        for fmt_key, fmt_label in _QUICK_EXPORT_FORMATS:
+            btn = QPushButton(fmt_label, self.transcode_strip_card)
+            btn.setProperty("pill", True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(f"批量{fmt_label}")
+            btn.clicked.connect(lambda _c=False, f=fmt_key: self._open_batch_export_dialog(f))
+            tr_row.addWidget(btn)
+            self.quick_export_buttons[fmt_key] = btn
+
+        tr_row.addStretch(1)
+
+        self.btn_pick_local_transcode = QPushButton("选择本地书籍转码", self.transcode_strip_card)
+        self.btn_pick_local_transcode.setProperty("pill", True)
+        self.btn_pick_local_transcode.setCursor(Qt.PointingHandCursor)
+        self.btn_pick_local_transcode.setToolTip("导入文件并转换格式")
+        self.btn_pick_local_transcode.clicked.connect(self._on_pick_local_files_for_transcode)
+        tr_row.addWidget(self.btn_pick_local_transcode)
+
+        tl.addLayout(tr_row)
+        lay.addWidget(self.transcode_strip_card)
+
+        # Sources table container
+        self.sources_table_stack = QStackedWidget(sec)
+
+        self.sources_table = QTableWidget(0, 7, self.sources_table_stack)
+        self.sources_table.setObjectName("ebookSourcesTable")
+        self.sources_table.setAccessibleName("书源健康管理列表")
+        self.sources_table.setHorizontalHeaderLabels(
+            ["启用", "书源名称", "分组", "分类数", "支持格式", "延迟与状态", "操作"]
+        )
+        self.sources_table.verticalHeader().setVisible(False)
+        self.sources_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.sources_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.sources_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.sources_table.setShowGrid(False)
+        self.sources_table.setFocusPolicy(Qt.StrongFocus)
+        self.sources_table.setStyleSheet(
+            "QTableWidget#ebookSourcesTable {"
+            " background: #111115; border: 1px solid #24242b; border-radius: 10px;"
+            " gridline-color: #24242b; selection-background-color: #24242b; selection-color: #f4f4f6;"
+            "}"
+            "QTableWidget#ebookSourcesTable::item { padding: 6px 8px; border-bottom: 1px solid #1c1c22; }"
+        )
+
+        hdr = self.sources_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.Fixed)
+        self.sources_table.setColumnWidth(0, 58)
+        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeToContents)
+
+        self.sources_empty_state = EmptyState(
+            "暂无匹配书源",
+            "可清空筛选条件，或导入阅读 3.0 声明式 JSON 书源文件",
+            icon_name="layers",
+            action_text="导入阅读3.0书源",
+            on_action=self._on_import_legado_clicked,
+            secondary_text="清空筛选",
+            on_secondary=lambda: self.source_filter_edit.setText(""),
+            parent=self.sources_table_stack,
+        )
+
+        self.sources_table_stack.addWidget(self.sources_table)
+        self.sources_table_stack.addWidget(self.sources_empty_state)
+        lay.addWidget(self.sources_table_stack, 1)
+
+        return sec
+
+    # ------------------------------------------------------------------ Signal Wiring
+    def _wire_signals(self) -> None:
+        # Discover section (方案 05)
+        if hasattr(self.discover_sec, "open_book_requested"):
+            self.discover_sec.open_book_requested.connect(self._on_discover_open_book)
+        if hasattr(self.discover_sec, "cache_book_requested"):
+            self.discover_sec.cache_book_requested.connect(self._on_discover_cache_book)
+        if hasattr(self.discover_sec, "export_book_requested"):
+            self.discover_sec.export_book_requested.connect(self._on_discover_export_book)
+        if hasattr(self.discover_sec, "manage_sources_requested"):
+            self.discover_sec.manage_sources_requested.connect(lambda: self.switch_section("ebook_sources"))
+
+        # Shelf section (方案 02)
+        if hasattr(self.shelf_sec, "open_book_requested"):
+            self.shelf_sec.open_book_requested.connect(self._on_shelf_open_book)
+        if hasattr(self.shelf_sec, "cache_online_book_requested"):
+            self.shelf_sec.cache_online_book_requested.connect(self.cache_book_by_id)
+        if hasattr(self.shelf_sec, "export_book_requested"):
+            self.shelf_sec.export_book_requested.connect(self._on_shelf_export_books)
+        if hasattr(self.shelf_sec, "go_discover_requested"):
+            self.shelf_sec.go_discover_requested.connect(lambda: self.switch_section("ebook_discover"))
+
+        # Reflow reader view (方案 03)
+        self.reflow_view.back_requested.connect(lambda: self.switch_section("ebook_shelf"))
+        self.reflow_view.export_requested.connect(self._on_reflow_export_requested)
+        self.reflow_view.cache_full_requested.connect(self._on_reflow_cache_full_requested)
+        self.reflow_view.switch_source_requested.connect(self._on_reflow_switch_source_requested)
+
+        # PDF reader view (方案 09): hook top export + companion pane quick-export actions directly
+        self.pdf_view.back_requested.connect(lambda: self.switch_section("ebook_shelf"))
+        self.pdf_view.export_requested.connect(self._on_pdf_export_requested)
+        if hasattr(self.pdf_view, "btn_export_txt"):
+            disconnect_all(self.pdf_view.btn_export_txt.clicked)
+            self.pdf_view.btn_export_txt.clicked.connect(lambda: self._on_pdf_export_requested("txt"))
+        if hasattr(self.pdf_view, "btn_export_epub"):
+            disconnect_all(self.pdf_view.btn_export_epub.clicked)
+            self.pdf_view.btn_export_epub.clicked.connect(lambda: self._on_pdf_export_requested("epub"))
+        if hasattr(self.pdf_view, "btn_export_page_md"):
+            disconnect_all(self.pdf_view.btn_export_page_md.clicked)
+            self.pdf_view.btn_export_page_md.clicked.connect(self._on_pdf_export_current_page_md)
+
+    # ------------------------------------------------------------------ Toast & Helpers
+    def _flash_toast(self, message: str, *, level: str | None = None, duration_ms: int = 2800) -> None:
+        text = str(message or "").strip()
+        if not text or self._shutting_down:
+            return
+        win = self.window()
+        toast = getattr(win, "toast", None) if win is not None else None
+        if toast is None and self._host is not None:
+            toast = getattr(self._host, "toast", None)
+        if toast is not None and hasattr(toast, "flash"):
+            try:
+                toast.flash(text, duration_ms=duration_ms, level=level)
+            except Exception:
+                pass
+
+    def _on_background_status_message(self, message: str) -> None:
+        if self._shutting_down or not message:
+            return
+        self.sources_status_lbl.setText(message)
+        if self._current_section == "ebook_reader" and self.reader_stack.currentWidget() is self.reflow_view:
+            if not self.reflow_view.loading_banner.isHidden():
+                self.reflow_view.loading_lbl.setText(message)
+
+    def _refresh_shelf(self, *, select_book_id: str = "") -> None:
+        if self._shutting_down:
+            return
+        fn = getattr(self.shelf_sec, "refresh_shelf", None)
+        if not callable(fn):
+            return
+        try:
+            fn(select_book_id=select_book_id)
+        except TypeError:
+            try:
+                fn(select_book_id) if select_book_id else fn()
+            except TypeError:
+                fn()
+
+    def _track_bg_worker(self, worker: FnWorker) -> None:
+        self._bg_workers.add(worker)
+
+    def _release_bg_worker(self, worker: FnWorker) -> None:
+        self._bg_workers.discard(worker)
+        release(worker)
+
+    def _is_direct_or_public_item(self, item: dict[str, Any]) -> bool:
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind in {"public", "public_provider", "opds", "direct", "file", "direct_file"}:
+            return True
+        if kind == "legado":
+            return False
+        if isinstance(item.get("catalog_item"), dict):
+            return True
+        sid = str(item.get("source_id") or item.get("provider_id") or "").strip().lower()
+        if sid in _PUBLIC_PROVIDER_IDS:
+            return True
+        if sid:
+            for src in self._sources_cache or self.hub.list_sources():
+                if str(src.get("source_id") or "").strip().lower() == sid:
+                    return str(src.get("kind") or "") in {"public_provider", "opds"}
+        for url_key in ("download_url", "file_url", "url", "book_url", "source_url"):
+            if _direct_url_extension(str(item.get(url_key) or "")):
+                return True
+        return False
+
+    def _download_direct_or_public_item(
+        self,
+        item: dict[str, Any],
+        stop: Callable[[], bool] | None,
+        progress_cb: Callable[..., Any] | None = None,
+    ) -> tuple[str, Path]:
+        fmt_pref = _infer_preferred_download_format(item)
+        direct_url = ""
+        for key in ("download_url", "file_url", "url"):
+            cand = str(item.get(key) or "").strip()
+            if cand:
+                direct_url = cand
+                break
+        book_url = str(item.get("book_url") or item.get("source_url") or "").strip()
+        if not direct_url and _direct_url_extension(book_url):
+            direct_url = book_url
+
+        sid = str(item.get("source_id") or item.get("provider_id") or "").strip()
+        can_use_public_hub = bool(
+            not direct_url
+            and (
+                isinstance(item.get("catalog_item"), dict)
+                or str(item.get("kind") or "").lower() in {"public", "public_provider", "opds"}
+                or sid.lower() in _PUBLIC_PROVIDER_IDS
+            )
+        )
+        if can_use_public_hub and hasattr(self.hub, "download_public_ebook"):
+            try:
+                return self.hub.download_public_ebook(
+                    item,
+                    self.store,
+                    format_pref=fmt_pref,
+                    progress_cb=progress_cb,
+                    cancel=stop,
+                )
+            except Exception:
+                if not book_url:
+                    raise
+
+        target_url = direct_url or book_url
+        if not target_url:
+            raise ValueError("缺少可下载的公开书籍文件地址")
+        meta = _item_to_book_metadata(item)
+        return download_whole_file_book(
+            target_url,
+            meta,
+            self.store,
+            fmt=fmt_pref,
+            referer=str(item.get("referer") or item.get("source_url") or target_url),
+            proxy=getattr(self.hub, "_proxy", None),
+            progress_cb=progress_cb,
+            cancel=stop,
+            fetch_fn=getattr(self.hub, "_fetch_fn", None),
+        )
+
+    def _export_stream_factory(self, payload: Any, store: Any) -> Any:
+        eff_store = store if store is not None else self.store
+        if isinstance(payload, dict) and self._is_direct_or_public_item(payload):
+            return _PublicDownloadSessionAdapter(self._download_direct_or_public_item, payload, eff_store)
+        return self.hub.open_online_session(payload, eff_store)
+
+    # ------------------------------------------------------------------ Public API for StudioWindow
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._current_section == "ebook_discover" and hasattr(self.discover_sec, "ensure_initial_load"):
+            self.discover_sec.ensure_initial_load()
+
+    def switch_section(self, key: str) -> None:
+        norm = _SECTION_ALIASES.get(str(key or "").strip().lower(), "ebook_discover")
+        if self._current_section == "ebook_reader" and norm != "ebook_reader":
+            self.reflow_view.flush_progress()
+            self.pdf_view.flush_progress()
+
+        self._current_section = norm
+        target = self._section_widgets.get(norm, self.discover_sec)
+        self.stack.setCurrentWidget(target)
+
+        if norm == "ebook_discover":
+            if hasattr(self.discover_sec, "ensure_initial_load"):
+                self.discover_sec.ensure_initial_load()
+        elif norm == "ebook_shelf":
+            self._refresh_shelf()
+        elif norm == "ebook_sources":
+            self.refresh_sources()
+
+        self.section_changed.emit(norm)
+
+    def current_section(self) -> str:
+        return self._current_section
+
+    def open_book_by_id(self, book_id: str, *, chapter_index: int = -1) -> None:
+        bid = str(book_id or "").strip()
+        if not bid or self._shutting_down:
+            return
+        row = self.store.get_book(bid)
+        if not isinstance(row, dict):
+            self._flash_toast("未在书架数据库中找到该书籍", level="warn")
+            return
+
+        self._cancel_open_worker()
+        self._open_gen += 1
+        title = str(row.get("title") or "未命名书籍")
+        file_path_str = str(row.get("file_path") or "").strip()
+        fmt = str(row.get("format_name") or row.get("format") or "").strip().lower().lstrip(".")
+        file_path = Path(file_path_str) if file_path_str else None
+        has_local_file = bool(file_path is not None and file_path.is_file())
+
+        # 1. Native PDF reader (方案 09)
+        if fmt == "pdf" or (has_local_file and file_path is not None and file_path.suffix.lower() == ".pdf"):
+            if not has_local_file or file_path is None:
+                self._flash_toast(f"PDF 文件不存在：《{title}》", level="err")
+                return
+            init_page = chapter_index if chapter_index >= 0 else None
+            self.pdf_view.open_pdf(
+                file_path,
+                book_id=bid,
+                title=title,
+                store=self.store,
+                initial_page=init_page,
+            )
+            self.reader_stack.setCurrentWidget(self.pdf_view)
+            self.switch_section("ebook_reader")
+            return
+
+        # 2. Online streaming chapter book not yet 100% cached -> resume live EbookStreamSession with offline fallback
+        source_url = str(row.get("source_url") or "").strip()
+        total_ch = int(row.get("total_chapters") or 0)
+        cached_ch = int(row.get("cached_chapter_count") or 0)
+        status = str(row.get("status") or "").strip().lower()
+        is_fully_offline = (status == "offline" and cached_ch > 0 and (total_ch <= 0 or cached_ch >= total_ch))
+
+        if not has_local_file and source_url and not is_fully_offline:
+            online_item = _book_row_to_online_item(row)
+            self._open_online_item_internal(
+                online_item,
+                initial_chapter=(chapter_index if chapter_index >= 0 else None),
+                fallback_book_id=bid,
+            )
+            return
+
+        # 3. Local or offline-cached reflowable book (方案 03)
+        self._active_online_item = _book_row_to_online_item(row) if source_url else None
+        self._active_session = None
+        init_ch = chapter_index if chapter_index >= 0 else None
+        file_size = int(row.get("file_size") or 0)
+
+        self.reader_stack.setCurrentWidget(self.reflow_view)
+        self.switch_section("ebook_reader")
+
+        if cached_ch > 0 or (has_local_file and file_size <= 8 * 1024 * 1024):
+            try:
+                doc = self.store.load_book_document(bid)
+            except Exception as exc:
+                self._flash_toast(f"打开《{title}》失败：{exc}", level="err")
+                return
+            if doc is None:
+                self._flash_toast(f"无法读取《{title}》正文内容", level="err")
+                return
+            self.reflow_view.open_document(
+                doc,
+                book_id=bid,
+                store=self.store,
+                initial_chapter=init_ch,
+            )
+            if source_url:
+                self.reflow_view.btn_switch_source.setVisible(True)
+            return
+
+        # Large uncached local file (> 8 MB) -> parse off the GUI thread
+        self._open_gen += 1
+        gen = self._open_gen
+        self.reflow_view.title_lbl.setText(title)
+        self.reflow_view.loading_lbl.setText(f"正在解析《{title}》章节结构…")
+        self.reflow_view.loading_banner.show()
+
+        def _parse_job(_stop: Callable[[], bool]) -> BookDocument | None:
+            return self.store.load_book_document(bid)
+
+        worker = FnWorker(_parse_job, self)
+        self._open_worker = worker
+        worker.done.connect(
+            lambda doc, err, g=gen, w=worker: self._on_local_doc_loaded(g, w, bid, title, init_ch, doc, err),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def _on_local_doc_loaded(
+        self,
+        gen: int,
+        worker: FnWorker,
+        book_id: str,
+        title: str,
+        init_ch: int | None,
+        doc: Any,
+        error: Any,
+    ) -> None:
+        if self._open_worker is worker:
+            self._open_worker = None
+        release(worker)
+        if self._shutting_down or gen != self._open_gen:
+            return
+        self.reflow_view.loading_banner.hide()
+        if error is not None or doc is None:
+            msg = str(error) if error is not None else "未能解析到有效章节"
+            self._flash_toast(f"打开《{title}》失败：{msg}", level="err")
+            return
+        self.reflow_view.open_document(
+            doc,
+            book_id=book_id,
+            store=self.store,
+            initial_chapter=init_ch,
+        )
+
+    def open_online_item(self, item: dict[str, Any], *, start_download: bool = False) -> None:
+        if not isinstance(item, dict) or self._shutting_down:
+            return
+        self._open_online_item_internal(item, start_download=start_download)
+
+    def _open_online_item_internal(
+        self,
+        item: dict[str, Any],
+        *,
+        start_download: bool = False,
+        initial_chapter: int | None = None,
+        fallback_book_id: str = "",
+    ) -> None:
+        self._cancel_open_worker()
+        self._open_gen += 1
+        gen = self._open_gen
+
+        norm_item = dict(item)
+        title = str(norm_item.get("title") or "在线书籍").strip()
+
+        # Check if already downloaded as a valid local file in store
+        existing_bid = str(norm_item.get("book_id") or "").strip()
+        if existing_bid:
+            existing_row = self.store.get_book(existing_bid)
+            if isinstance(existing_row, dict):
+                fp = str(existing_row.get("file_path") or "").strip()
+                if fp and Path(fp).is_file():
+                    self.open_book_by_id(
+                        existing_bid,
+                        chapter_index=(initial_chapter if initial_chapter is not None else -1),
+                    )
+                    return
+
+        self.reader_stack.setCurrentWidget(self.reflow_view)
+        self.reflow_view.title_lbl.setText(title)
+        self.reflow_view.loading_lbl.setText(f"正在获取《{title}》内容…")
+        self.reflow_view.loading_banner.show()
+        self.switch_section("ebook_reader")
+
+        is_direct = self._is_direct_or_public_item(norm_item)
+
+        if is_direct:
+            last_emit = [0.0]
+
+            def _on_dl_prog(done_b: int, total_b: int, _label: str = "") -> None:
+                now = time.monotonic()
+                if now - last_emit[0] < 0.18 and done_b < total_b:
+                    return
+                last_emit[0] = now
+                if total_b > 0:
+                    pct = min(100, int((done_b * 100) / max(1, total_b)))
+                    self._status_message.emit(f"正在下载并校验《{title}》 ({pct}%)…")
+                else:
+                    kb = max(1, int(done_b // 1024))
+                    self._status_message.emit(f"正在下载并校验《{title}》 ({kb} KB)…")
+
+            def _direct_job(stop: Callable[[], bool]) -> tuple[str, Path, BookDocument | None]:
+                bid, fpath = self._download_direct_or_public_item(norm_item, stop, progress_cb=_on_dl_prog)
+                preloaded_doc: BookDocument | None = None
+                if fpath.suffix.lower() != ".pdf" and not stop():
+                    preloaded_doc = self.store.load_book_document(bid)
+                return bid, fpath, preloaded_doc
+
+            worker = FnWorker(_direct_job, self)
+            self._open_worker = worker
+            worker.done.connect(
+                lambda res, err, g=gen, w=worker: self._on_direct_book_opened(
+                    g, w, title, initial_chapter, res, err
+                ),
+                Qt.QueuedConnection,
+            )
+            worker.start()
+            return
+
+        # Legado chaptered full-book streaming session
+        def _legado_job(stop: Callable[[], bool]) -> tuple[Any, BookDocument | None]:
+            if stop():
+                return None, None
+            try:
+                sess = self.hub.open_online_session(norm_item, self.store)
+                return sess, None
+            except Exception:
+                if fallback_book_id:
+                    cached_doc = self.store.load_book_document(fallback_book_id)
+                    if cached_doc is not None and cached_doc.chapters:
+                        return None, cached_doc
+                raise
+
+        worker = FnWorker(_legado_job, self)
+        self._open_worker = worker
+        worker.done.connect(
+            lambda res, err, g=gen, w=worker: self._on_online_session_opened(
+                g,
+                w,
+                norm_item,
+                title,
+                start_download,
+                initial_chapter,
+                fallback_book_id,
+                res,
+                err,
+            ),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def _on_direct_book_opened(
+        self,
+        gen: int,
+        worker: FnWorker,
+        title: str,
+        initial_chapter: int | None,
+        result: Any,
+        error: Any,
+    ) -> None:
+        if self._open_worker is worker:
+            self._open_worker = None
+        release(worker)
+        if self._shutting_down or gen != self._open_gen:
+            return
+        self.reflow_view.loading_banner.hide()
+        if error is not None or not isinstance(result, tuple) or len(result) != 3:
+            msg = str(error) if error is not None else "下载校验未通过"
+            self._flash_toast(f"打开《{title}》失败：{msg}", level="err")
+            return
+
+        book_id, final_path, preloaded_doc = result
+        self._refresh_shelf(select_book_id=book_id)
+
+        if Path(final_path).suffix.lower() == ".pdf":
+            self.pdf_view.open_pdf(
+                final_path,
+                book_id=book_id,
+                title=title,
+                store=self.store,
+                initial_page=initial_chapter,
+            )
+            self.reader_stack.setCurrentWidget(self.pdf_view)
+        else:
+            doc = preloaded_doc if preloaded_doc is not None else self.store.load_book_document(book_id)
+            if doc is None:
+                self._flash_toast(f"解析《{title}》失败", level="err")
+                return
+            self.reflow_view.open_document(
+                doc,
+                book_id=book_id,
+                store=self.store,
+                initial_chapter=initial_chapter,
+            )
+            self.reader_stack.setCurrentWidget(self.reflow_view)
+
+        self.switch_section("ebook_reader")
+        self._flash_toast(f"已下载并打开《{title}》", level="ok")
+
+    def _on_online_session_opened(
+        self,
+        gen: int,
+        worker: FnWorker,
+        item: dict[str, Any],
+        title: str,
+        start_download: bool,
+        initial_chapter: int | None,
+        fallback_book_id: str,
+        result: Any,
+        error: Any,
+    ) -> None:
+        if self._open_worker is worker:
+            self._open_worker = None
+        release(worker)
+
+        sess = result[0] if isinstance(result, tuple) and len(result) == 2 else None
+        fallback_doc = result[1] if isinstance(result, tuple) and len(result) == 2 else None
+
+        if self._shutting_down or gen != self._open_gen:
+            if sess is not None and hasattr(sess, "close"):
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            return
+
+        if error is not None or (sess is None and fallback_doc is None):
+            self.reflow_view.loading_banner.hide()
+            msg = str(error) if error is not None else "未获取到可用章节目录"
+            self._flash_toast(f"打开《{title}》失败：{msg}", level="err")
+            return
+
+        if sess is None and fallback_doc is not None:
+            self.reflow_view.loading_banner.hide()
+            self._active_session = None
+            self._active_online_item = dict(item)
+            self.reflow_view.open_document(
+                fallback_doc,
+                book_id=fallback_book_id,
+                store=self.store,
+                initial_chapter=initial_chapter,
+            )
+            self.reflow_view.btn_switch_source.setVisible(True)
+            self.reader_stack.setCurrentWidget(self.reflow_view)
+            self.switch_section("ebook_reader")
+            self._flash_toast("书源暂不可达，已打开本地已缓存章节", level="warn")
+            return
+
+        self._active_session = sess
+        book_id = str(getattr(sess, "book_id", "") or "")
+        enriched = dict(item)
+        if book_id:
+            enriched["book_id"] = book_id
+        meta = getattr(sess, "metadata", None)
+        if meta is not None:
+            if getattr(meta, "source_id", ""):
+                enriched["source_id"] = meta.source_id
+            if getattr(meta, "source_name", ""):
+                enriched["source_name"] = meta.source_name
+            if getattr(meta, "source_url", ""):
+                enriched["book_url"] = meta.source_url
+        self._active_online_item = enriched
+
+        self.reflow_view.open_stream_session(
+            sess,
+            store=self.store,
+            initial_chapter=initial_chapter,
+        )
+        self.reader_stack.setCurrentWidget(self.reflow_view)
+        self.switch_section("ebook_reader")
+        self._refresh_shelf(select_book_id=book_id)
+
+        if start_download:
+            self.reflow_view.start_offline_cache()
+            self._bind_reflow_cache_worker_watcher(book_id, title)
+
+    def import_and_open_paths(self, paths: list[str | Path]) -> None:
+        clean_paths = [Path(p) for p in (paths or ()) if p]
+        if not clean_paths or self._shutting_down:
+            return
+        self._cancel_open_worker()
+        self._open_gen += 1
+        if self._import_worker is not None:
+            self._import_worker.cancel()
+            disconnect_all(self._import_worker.done)
+            release(self._import_worker)
+            self._import_worker = None
+
+        def _import_job(stop: Callable[[], bool]) -> list[str]:
+            return import_local_ebooks(clean_paths, self.store, cancel=stop)
+
+        worker = FnWorker(_import_job, self)
+        self._import_worker = worker
+        worker.done.connect(
+            lambda ids, err, w=worker: self._on_paths_imported_and_open(w, ids, err, open_after=True),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def _on_paths_imported_and_open(
+        self,
+        worker: FnWorker,
+        book_ids: Any,
+        error: Any,
+        *,
+        open_after: bool = True,
+        export_after: bool = False,
+    ) -> None:
+        if self._import_worker is worker:
+            self._import_worker = None
+        release(worker)
+        if self._shutting_down:
+            return
+        if error is not None:
+            self._flash_toast(f"导入本地电子书失败：{error}", level="err")
+            return
+        ids = [str(x) for x in (book_ids or ()) if x]
+        if not ids:
+            self._flash_toast("未找到受支持的电子书文件", level="warn")
+            return
+
+        self._refresh_shelf(select_book_id=ids[0])
+        if len(ids) == 1:
+            row = self.store.get_book(ids[0]) or {}
+            self._flash_toast(f"已导入《{row.get('title') or '电子书'}》", level="ok")
+        else:
+            self._flash_toast(f"已导入 {len(ids)} 本电子书", level="ok")
+
+        if export_after:
+            rows = [r for r in (self.store.get_book(bid) for bid in ids) if isinstance(r, dict)]
+            if rows:
+                self.open_export_dialog(rows, initial_format="epub")
+            return
+
+        if open_after:
+            self.open_book_by_id(ids[0])
+
+    def search_books(self, query: str) -> None:
+        kw = str(query or "").strip()
+        self.switch_section("ebook_discover")
+        if hasattr(self.discover_sec, "search_edit"):
+            self.discover_sec.search_edit.setText(kw)
+        if kw and hasattr(self.discover_sec, "run_search"):
+            self.discover_sec.run_search(kw)
+
+    def focus_search(self) -> None:
+        sec = self._current_section
+        if sec == "ebook_discover" and hasattr(self.discover_sec, "focus_search"):
+            self.discover_sec.focus_search()
+        elif sec == "ebook_shelf" and hasattr(self.shelf_sec, "focus_search"):
+            self.shelf_sec.focus_search()
+        elif sec == "ebook_sources":
+            self.source_filter_edit.setFocus()
+            self.source_filter_edit.selectAll()
+        elif sec == "ebook_reader":
+            if self.reader_stack.currentWidget() is self.pdf_view:
+                self.pdf_view.search_edit.setFocus()
+                self.pdf_view.search_edit.selectAll()
+            else:
+                self.reflow_view.btn_toc.setChecked(True)
+                self.reflow_view.drawer_tabs.set_current("search", emit=True)
+                self.reflow_view.search_edit.setFocus()
+                self.reflow_view.search_edit.selectAll()
+
+    def _cancel_open_worker(self) -> None:
+        if self._open_worker is not None:
+            self._open_worker.cancel()
+            disconnect_all(self._open_worker.done)
+            release(self._open_worker)
+            self._open_worker = None
+
+    def shutdown(self) -> None:
+        self._shutting_down = True
+        self._open_gen += 1
+        self._switch_src_gen += 1
+        self._probe_gen += 1
+
+        for attr in ("_open_worker", "_probe_worker", "_import_worker", "_switch_src_worker"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.cancel()
+                disconnect_all(w.done)
+                release(w)
+                setattr(self, attr, None)
+
+        for bg_w in list(self._bg_workers):
+            bg_w.cancel()
+            disconnect_all(bg_w.done)
+            release(bg_w)
+        self._bg_workers.clear()
+        self._caching_keys.clear()
+
+        for dlg_attr in ("_last_export_dialog", "_last_source_dialog"):
+            dlg = getattr(self, dlg_attr, None)
+            if dlg is not None:
+                try:
+                    dlg.close()
+                except Exception:
+                    pass
+                setattr(self, dlg_attr, None)
+
+        for sub in (self.reflow_view, self.pdf_view, self.discover_sec, self.shelf_sec, self.cover_pool):
+            fn = getattr(sub, "shutdown", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+
+        if self._active_session is not None:
+            close_fn = getattr(self._active_session, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            self._active_session = None
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.reflow_view.flush_progress()
+        self.pdf_view.flush_progress()
+        super().closeEvent(event)
+
+    # ------------------------------------------------------------------ End-to-End Sub-Page Signal Handlers
+    def _on_discover_open_book(self, item: Any) -> None:
+        if isinstance(item, dict):
+            self.open_online_item(item, start_download=False)
+
+    def _on_discover_cache_book(self, item: Any) -> None:
+        if isinstance(item, dict):
+            self.cache_online_item(item)
+
+    def _on_discover_export_book(self, payload: Any, preset_fmt: str = "") -> None:
+        fmt = str(preset_fmt or "").strip().lower()
+        item = payload
+        if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], dict):
+            item, fmt = payload[0], str(payload[1] or fmt).strip().lower()
+        if isinstance(item, dict):
+            self.open_export_dialog([item], initial_format=(fmt or "epub"))
+
+    def _on_shelf_open_book(self, book_id: str, chapter_index: int = -1) -> None:
+        self.open_book_by_id(book_id, chapter_index=int(chapter_index))
+
+    def _on_shelf_export_books(self, book_ids: list[str], preset_fmt: str = "") -> None:
+        entries: list[Any] = []
+        for bid in book_ids or ():
+            clean_id = str(bid or "").strip()
+            if not clean_id:
+                continue
+            if (
+                self.pdf_view.current_book_id == clean_id
+                and self.pdf_view.page_count > 0
+            ):
+                entries.append(self._build_enriched_pdf_document(clean_id))
+                continue
+            row = self.store.get_book(clean_id)
+            if isinstance(row, dict):
+                entries.append(row)
+
+        if not entries:
+            sel_id = ""
+            if hasattr(self.shelf_sec, "selected_book_id"):
+                sel_id = str(self.shelf_sec.selected_book_id() or "").strip()
+            if sel_id:
+                row = self.store.get_book(sel_id)
+                if isinstance(row, dict):
+                    entries.append(row)
+        if not entries:
+            entries = list(self.store.list_books())
+
+        if not entries:
+            self._flash_toast("书架暂无可导出的藏书", level="warn")
+            return
+        self.open_export_dialog(entries, initial_format=(str(preset_fmt or "").strip().lower() or "epub"))
+
+    # ------------------------------------------------------------------ Background Full-Book Offline Caching
+    def cache_online_item(self, item: dict[str, Any]) -> None:
+        if not isinstance(item, dict) or self._shutting_down:
+            return
+        norm_item = dict(item)
+        title = str(norm_item.get("title") or "在线书籍").strip()
+        cache_key = "|".join(
+            (
+                str(norm_item.get("book_id") or ""),
+                str(norm_item.get("source_id") or ""),
+                str(norm_item.get("book_url") or norm_item.get("source_url") or title),
+            )
+        )
+        if cache_key in self._caching_keys:
+            self._flash_toast(f"《{title}》正在后台缓存中", level="info")
+            return
+        self._caching_keys.add(cache_key)
+        self._flash_toast(f"开始后台离线缓存《{title}》…", level="info")
+
+        is_direct = self._is_direct_or_public_item(norm_item)
+
+        def _cache_job(stop: Callable[[], bool]) -> str:
+            if is_direct:
+                bid, _fpath = self._download_direct_or_public_item(norm_item, stop)
+                self.store.set_book_status(bid, "offline")
+                return bid
+            sess = self.hub.open_online_session(norm_item, self.store)
+            try:
+                doc = sess.download_full_book(max_workers=6, cancel=stop)
+                bid = str(getattr(sess, "book_id", "") or doc.metadata.book_id or "")
+                if bid:
+                    self.store.set_book_status(bid, "offline", total_chapters=len(doc.chapters))
+                return bid
+            finally:
+                sess.close()
+
+        worker = FnWorker(_cache_job, self, abandon=True)
+        self._track_bg_worker(worker)
+        worker.done.connect(
+            lambda bid, err, k=cache_key, t=title, w=worker: self._on_background_cache_done(k, t, w, bid, err),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def cache_book_by_id(self, book_id: str) -> None:
+        bid = str(book_id or "").strip()
+        if not bid or self._shutting_down:
+            return
+        # If currently active in reflow_view with a live stream session, delegate & watch completion
+        if (
+            self.reflow_view.current_book_id == bid
+            and getattr(self.reflow_view, "_session", None) is not None
+        ):
+            row = self.store.get_book(bid) or {}
+            title = str(row.get("title") or "当前书籍")
+            if getattr(self.reflow_view, "_cache_worker", None) is None:
+                self.reflow_view.start_offline_cache()
+            self._bind_reflow_cache_worker_watcher(bid, title)
+            return
+
+        row = self.store.get_book(bid)
+        if not isinstance(row, dict):
+            return
+        if str(row.get("status") or "").lower() == "offline":
+            total_ch = int(row.get("total_chapters") or 0)
+            cached_ch = int(row.get("cached_chapter_count") or 0)
+            fp = str(row.get("file_path") or "").strip()
+            if (fp and Path(fp).is_file()) or (total_ch > 0 and cached_ch >= total_ch):
+                self._flash_toast(f"《{row.get('title') or '该书'}》已完成全本离线缓存", level="ok")
+                self._refresh_shelf(select_book_id=bid)
+                return
+
+        online_item = _book_row_to_online_item(row)
+        if not online_item.get("book_url"):
+            self._flash_toast("该书籍未关联在线书源地址", level="warn")
+            return
+        self.cache_online_item(online_item)
+
+    def _on_reflow_cache_full_requested(self) -> None:
+        QTimer.singleShot(0, self._sync_reflow_cache_request)
+
+    def _sync_reflow_cache_request(self) -> None:
+        if self._shutting_down:
+            return
+        bid = self.reflow_view.current_book_id
+        title = str(self.reflow_view.title_lbl.text() or "当前书籍")
+        cw = getattr(self.reflow_view, "_cache_worker", None)
+        if cw is not None:
+            self._bind_reflow_cache_worker_watcher(bid, title)
+            return
+        if bid:
+            self.cache_book_by_id(bid)
+
+    def _bind_reflow_cache_worker_watcher(self, book_id: str, title: str) -> None:
+        cw = getattr(self.reflow_view, "_cache_worker", None)
+        if cw is None or getattr(cw, "_og_hub_watched", False):
+            return
+        cw._og_hub_watched = True
+        cw.done.connect(
+            lambda res, err, bid=book_id, t=title: self._on_reflow_internal_cache_finished(bid, t, res, err),
+            Qt.QueuedConnection,
+        )
+
+    def _on_reflow_internal_cache_finished(self, book_id: str, title: str, result: Any, error: Any) -> None:
+        if self._shutting_down:
+            return
+        if error is not None:
+            self._flash_toast(f"离线缓存《{title}》未完成：{error}", level="err")
+            return
+        if book_id:
+            total_ch = len(getattr(result, "chapters", ()) or ()) if result is not None else None
+            self.store.set_book_status(book_id, "offline", total_chapters=total_ch)
+        self._refresh_shelf(select_book_id=book_id)
+        self._flash_toast(f"已完成《{title}》全本离线缓存", level="ok")
+
+    def _on_background_cache_done(
+        self,
+        cache_key: str,
+        title: str,
+        worker: FnWorker,
+        book_id: Any,
+        error: Any,
+    ) -> None:
+        self._caching_keys.discard(cache_key)
+        self._release_bg_worker(worker)
+        if self._shutting_down:
+            return
+        if error is not None:
+            self._flash_toast(f"离线缓存《{title}》失败：{error}", level="err")
+            return
+        bid = str(book_id or "")
+        self._refresh_shelf(select_book_id=bid)
+        self._flash_toast(f"已离线缓存《{title}》", level="ok")
+
+    # ------------------------------------------------------------------ Multi-Format Export Wiring
+    def open_export_dialog(
+        self,
+        books: Sequence[Any] | Any,
+        *,
+        initial_format: str = "epub",
+        initial_mode: str = "full",
+    ) -> EbookExportDialog:
+        if self._last_export_dialog is not None:
+            try:
+                self._last_export_dialog.close()
+            except Exception:
+                pass
+            self._last_export_dialog = None
+
+        clean_fmt = str(initial_format or "epub").strip().lower().lstrip(".")
+        if clean_fmt == "html5":
+            clean_fmt = "html"
+        if clean_fmt not in {"txt", "pdf", "epub", "azw3", "mobi", "md", "html", "fb2"}:
+            clean_fmt = "epub"
+
+        dlg = EbookExportDialog(
+            books,
+            store=self.store,
+            stream_factory=self._export_stream_factory,
+            parent=self,
+            initial_format=clean_fmt,
+            initial_mode=initial_mode,
+        )
+        dlg.setModal(True)
+        dlg.export_completed.connect(self._on_export_dialog_completed)
+        self._last_export_dialog = dlg
+        dlg.open()
+        return dlg
+
+    def _on_export_dialog_completed(self, paths: list[str]) -> None:
+        count = len(paths or ())
+        if count == 1:
+            self._flash_toast(f"导出完成：{Path(paths[0]).name}", level="ok")
+        elif count > 1:
+            self._flash_toast(f"批量导出完成：共生成 {count} 个文件", level="ok")
+        self._refresh_shelf()
+
+    def _on_reflow_export_requested(self) -> None:
+        doc = self.reflow_view.current_document()
+        if doc is not None:
+            self.open_export_dialog([doc], initial_format="epub")
+            return
+        sess = getattr(self.reflow_view, "_session", None) or self._active_session
+        bid = self.reflow_view.current_book_id
+        if sess is not None:
+            payload = dict(self._active_online_item or {})
+            payload["book_id"] = bid or str(getattr(sess, "book_id", "") or "")
+            payload["session"] = sess
+            if not payload.get("title"):
+                payload["title"] = str(self.reflow_view.title_lbl.text() or "在线书籍")
+            self.open_export_dialog([payload], initial_format="epub")
+            return
+        if bid:
+            row = self.store.get_book(bid)
+            if isinstance(row, dict):
+                self.open_export_dialog([row], initial_format="epub")
+                return
+        self._flash_toast("当前没有已打开的书籍可导出", level="warn")
+
+    def _build_enriched_pdf_document(self, book_id: str = "") -> BookDocument:
+        doc = self.pdf_view.build_reflow_book_document()
+        bid = str(book_id or self.pdf_view.current_book_id or "").strip()
+        if bid:
+            row = self.store.get_book(bid)
+            if isinstance(row, dict):
+                meta = self.store._metadata_from_book_dict(row)
+                doc.metadata = replace(
+                    meta,
+                    title=meta.title or doc.metadata.title,
+                    book_id=bid,
+                    format_hint="pdf",
+                )
+        return doc
+
+    def _on_pdf_export_requested(self, fmt: str = "pdf") -> None:
+        if self.pdf_view.page_count <= 0:
+            self._flash_toast("请先打开 PDF 文档后再导出", level="warn")
+            return
+        doc = self._build_enriched_pdf_document()
+        self.open_export_dialog([doc], initial_format=(str(fmt or "pdf").strip().lower() or "pdf"))
+
+    def _on_pdf_export_current_page_md(self) -> None:
+        if self.pdf_view.page_count <= 0:
+            self._flash_toast("请先打开 PDF 文档后再导出", level="warn")
+            return
+        page_no = self.pdf_view.current_page_index + 1
+        paras = self.pdf_view.current_page_reflow_paragraphs()
+        body = "\n\n".join(paras) if paras else "当前页未提取到可重排文本。"
+        base_doc = self._build_enriched_pdf_document()
+        page_meta = replace(
+            base_doc.metadata,
+            title=f"{base_doc.metadata.title} - 第{page_no}页",
+        )
+        page_doc = BookDocument(
+            metadata=page_meta,
+            chapters=[
+                ChapterNode(
+                    index=0,
+                    title=f"第 {page_no} 页",
+                    content_text=body,
+                )
+            ],
+        )
+        self.open_export_dialog([page_doc], initial_format="md")
+
+    def _open_batch_export_dialog(self, preset_fmt: str = "epub") -> None:
+        books: list[Any] = list(self.store.list_books())
+        if not books and self.reflow_view.current_document() is not None:
+            books = [self.reflow_view.current_document()]
+        elif not books and self.pdf_view.page_count > 0:
+            books = [self._build_enriched_pdf_document()]
+        self.open_export_dialog(books, initial_format=preset_fmt)
+
+    def _on_pick_local_files_for_transcode(self) -> None:
+        exts = " ".join(f"*{e}" for e in sorted(SUPPORTED_EBOOK_EXTS))
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择要转换格式的本地电子书",
+            str(_settings.default_download_dir()),
+            f"电子书文件 ({exts});;全部文件 (*.*)",
+        )
+        if not files:
+            return
+        if self._import_worker is not None:
+            self._import_worker.cancel()
+            disconnect_all(self._import_worker.done)
+            release(self._import_worker)
+            self._import_worker = None
+
+        clean_paths = [Path(f) for f in files if f]
+
+        def _job(stop: Callable[[], bool]) -> list[str]:
+            return import_local_ebooks(clean_paths, self.store, cancel=stop)
+
+        worker = FnWorker(_job, self)
+        self._import_worker = worker
+        worker.done.connect(
+            lambda ids, err, w=worker: self._on_paths_imported_and_open(
+                w, ids, err, open_after=False, export_after=True
+            ),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    # ------------------------------------------------------------------ Alternative Source Switching (换源)
+    @staticmethod
+    def _query_alternative_sources(
+        hub: EbookHubService,
+        title: str,
+        author: str,
+        exclude_source_id: str,
+        *,
+        pre_attached: Sequence[dict[str, Any]] = (),
+        cancel: Callable[[], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_title = str(title or "").strip()
+        clean_author = str(author or "").strip()
+        excl_sid = str(exclude_source_id or "").strip()
+
+        # 1. Prefer hub.find_alternative_sources(title, author, exclude_source_id) when implemented/mocked
+        finder = getattr(hub, "find_alternative_sources", None)
+        if callable(finder):
+            sig = inspect.signature(finder)
+            params = sig.parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if "cancel" in params or accepts_kw:
+                raw_res = finder(clean_title, clean_author, excl_sid, cancel=cancel)
+            else:
+                raw_res = finder(clean_title, clean_author, excl_sid)
+            return [
+                dict(it)
+                for it in (raw_res or ())
+                if isinstance(it, dict) and str(it.get("source_id") or "") != excl_sid
+            ]
+
+        # 2. Federated cross-source search via hub.search_all
+        target_t = _norm_book_token(clean_title)
+        target_a = _norm_author_token(clean_author)
+        seen: set[tuple[str, str]] = set()
+        candidates: list[dict[str, Any]] = []
+
+        def _consider(entry: dict[str, Any]) -> None:
+            sid = str(entry.get("source_id") or "").strip()
+            b_url = str(entry.get("book_url") or entry.get("source_url") or "").strip()
+            kind = str(entry.get("kind") or "legado").strip().lower()
+            if not sid or sid == excl_sid or not b_url or kind not in {"legado", ""}:
+                return
+            cand_t = _norm_book_token(str(entry.get("title") or ""))
+            cand_a = _norm_author_token(str(entry.get("author") or ""))
+            if target_t and cand_t and cand_t != target_t and target_t not in cand_t and cand_t not in target_t:
+                return
+            if target_a and cand_a and cand_a != target_a:
+                return
+            key = (sid, b_url)
+            if key in seen:
+                return
+            seen.add(key)
+            candidates.append(dict(entry))
+
+        for pre in pre_attached or ():
+            if isinstance(pre, dict):
+                _consider(pre)
+
+        if clean_title and hasattr(hub, "search_all"):
+            res = hub.search_all(clean_title, cancel=cancel)
+            for item in (res.get("items") if isinstance(res, dict) else ()) or ():
+                if not isinstance(item, dict):
+                    continue
+                _consider(item)
+                for alt in item.get("alternative_hits") or ():
+                    if isinstance(alt, dict):
+                        _consider(alt)
+
+        return candidates
+
+    def _on_reflow_switch_source_requested(self) -> None:
+        if self._shutting_down:
+            return
+        sess = getattr(self.reflow_view, "_session", None) or self._active_session
+        meta = getattr(sess, "metadata", None) if sess is not None else None
+        active_item = self._active_online_item or {}
+
+        bid = self.reflow_view.current_book_id
+        db_row = self.store.get_book(bid) if bid else None
+
+        title = (
+            str(getattr(meta, "title", "") or "")
+            or str(active_item.get("title") or "")
+            or str((db_row or {}).get("title") or "")
+            or str(self.reflow_view.title_lbl.text() or "")
+        ).strip()
+        author = (
+            str(getattr(meta, "primary_author", "") or "")
+            or str(active_item.get("author") or "")
+            or str((db_row or {}).get("author") or "")
+        ).strip()
+        exclude_sid = (
+            str(getattr(meta, "source_id", "") or "")
+            or str(active_item.get("source_id") or "")
+            or str((db_row or {}).get("provider_id") or "")
+        ).strip()
+        current_src_name = (
+            str(getattr(meta, "source_name", "") or "")
+            or str(active_item.get("source_name") or "")
+            or str((db_row or {}).get("source_name") or exclude_sid)
+        ).strip()
+
+        if not title or title == "未打开书籍":
+            self._flash_toast("请先打开在线书籍后再切换书源", level="warn")
+            return
+
+        cur_ch_idx = self.reflow_view.current_chapter_index
+        ch_titles = getattr(self.reflow_view, "_chapter_titles", []) or []
+        cur_ch_title = ch_titles[cur_ch_idx] if 0 <= cur_ch_idx < len(ch_titles) else ""
+        pre_alts = list(active_item.get("alternative_hits") or ())
+
+        if self._switch_src_worker is not None:
+            self._switch_src_worker.cancel()
+            disconnect_all(self._switch_src_worker.done)
+            release(self._switch_src_worker)
+            self._switch_src_worker = None
+
+        self._switch_src_gen += 1
+        gen = self._switch_src_gen
+        self.reflow_view.loading_lbl.setText(f"正在检索《{title}》备用书源…")
+        self.reflow_view.loading_banner.show()
+
+        def _find_job(stop: Callable[[], bool]) -> list[dict[str, Any]]:
+            return self._query_alternative_sources(
+                self.hub,
+                title,
+                author,
+                exclude_sid,
+                pre_attached=pre_alts,
+                cancel=stop,
+            )
+
+        worker = FnWorker(_find_job, self)
+        self._switch_src_worker = worker
+        worker.done.connect(
+            lambda alts, err, g=gen, w=worker: self._on_alternative_sources_found(
+                g,
+                w,
+                title,
+                current_src_name,
+                cur_ch_idx,
+                cur_ch_title,
+                alts,
+                err,
+            ),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def _on_alternative_sources_found(
+        self,
+        gen: int,
+        worker: FnWorker,
+        title: str,
+        current_src_name: str,
+        cur_ch_idx: int,
+        cur_ch_title: str,
+        alternatives: Any,
+        error: Any,
+    ) -> None:
+        if self._switch_src_worker is worker:
+            self._switch_src_worker = None
+        release(worker)
+        if self._shutting_down or gen != self._switch_src_gen:
+            return
+        self.reflow_view.loading_banner.hide()
+
+        if error is not None:
+            self._flash_toast(f"检索备用书源失败：{error}", level="err")
+            return
+
+        alts = [dict(a) for a in (alternatives or ()) if isinstance(a, dict)]
+        self._last_alternative_sources = alts
+        if not alts:
+            self._flash_toast("暂未检索到其他可用备用书源", level="warn")
+            return
+
+        if self._last_source_dialog is not None:
+            try:
+                self._last_source_dialog.close()
+            except Exception:
+                pass
+            self._last_source_dialog = None
+
+        dlg = _AlternativeSourceDialog(title, current_src_name, alts, parent=self)
+        dlg.setModal(True)
+        dlg.source_chosen.connect(
+            lambda chosen, idx=cur_ch_idx, ct=cur_ch_title: self.apply_alternative_source(
+                chosen,
+                target_chapter=idx,
+                target_chapter_title=ct,
+            )
+        )
+        self._last_source_dialog = dlg
+        dlg.open()
+
+    def apply_alternative_source(
+        self,
+        alt_item: dict[str, Any],
+        *,
+        target_chapter: int | None = None,
+        target_chapter_title: str = "",
+    ) -> None:
+        if not isinstance(alt_item, dict) or self._shutting_down:
+            return
+        ch_idx = self.reflow_view.current_chapter_index if target_chapter is None else max(0, int(target_chapter))
+        if not target_chapter_title:
+            ch_titles = getattr(self.reflow_view, "_chapter_titles", []) or []
+            if 0 <= ch_idx < len(ch_titles):
+                target_chapter_title = ch_titles[ch_idx]
+
+        self._cancel_open_worker()
+        self._open_gen += 1
+        gen = self._open_gen
+
+        src_name = str(alt_item.get("source_name") or alt_item.get("source_id") or "新书源").strip()
+        title = str(alt_item.get("title") or self.reflow_view.title_lbl.text() or "在线书籍").strip()
+        merged_item = dict(alt_item)
+        if self._last_alternative_sources and not merged_item.get("alternative_hits"):
+            merged_item["alternative_hits"] = [
+                a
+                for a in self._last_alternative_sources
+                if a.get("source_id") != merged_item.get("source_id")
+            ]
+
+        self.reflow_view.loading_lbl.setText(f"正在切换至书源「{src_name}」…")
+        self.reflow_view.loading_banner.show()
+
+        def _switch_job(stop: Callable[[], bool]) -> tuple[Any, int]:
+            if stop():
+                return None, ch_idx
+            sess = self.hub.open_online_session(merged_item, self.store)
+            toc = list(getattr(sess, "toc", ()) or ())
+            resolved_idx = self._match_chapter_index_across_toc(toc, ch_idx, target_chapter_title)
+            return sess, resolved_idx
+
+        worker = FnWorker(_switch_job, self)
+        self._open_worker = worker
+        worker.done.connect(
+            lambda res, err, g=gen, w=worker: self._on_alternative_source_applied(
+                g, w, merged_item, title, src_name, res, err
+            ),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    @staticmethod
+    def _match_chapter_index_across_toc(toc: Sequence[Any], fallback_idx: int, target_title: str) -> int:
+        total = len(toc)
+        if total <= 0:
+            return 0
+        clamped = max(0, min(int(fallback_idx), total - 1))
+        want_token = str(normalize_chapter_title(target_title or "") or "").strip()
+        if not want_token:
+            return clamped
+
+        want_head, _, want_tail = (
+            want_token.partition(":") if want_token.startswith("#") else ("", "", want_token)
+        )
+        # Search near current chapter index first, then scan full TOC
+        window = range(max(0, clamped - 15), min(total, clamped + 16))
+        for idx in (*window, *range(total)):
+            cand_title = str(getattr(toc[idx], "title", "") or "")
+            cand_token = str(normalize_chapter_title(cand_title) or "").strip()
+            if not cand_token:
+                continue
+            if cand_token == want_token:
+                return idx
+            c_head, _, c_tail = (
+                cand_token.partition(":") if cand_token.startswith("#") else ("", "", cand_token)
+            )
+            if want_head and want_head == c_head and (
+                not want_tail or not c_tail or want_tail in c_tail or c_tail in want_tail
+            ):
+                return idx
+            if want_tail and c_tail and want_tail == c_tail:
+                return idx
+        return clamped
+
+    def _on_alternative_source_applied(
+        self,
+        gen: int,
+        worker: FnWorker,
+        item: dict[str, Any],
+        title: str,
+        src_name: str,
+        result: Any,
+        error: Any,
+    ) -> None:
+        if self._open_worker is worker:
+            self._open_worker = None
+        release(worker)
+
+        sess = result[0] if isinstance(result, tuple) and len(result) == 2 else None
+        resolved_idx = int(result[1]) if isinstance(result, tuple) and len(result) == 2 else 0
+
+        if self._shutting_down or gen != self._open_gen:
+            if sess is not None and hasattr(sess, "close"):
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            return
+
+        if error is not None or sess is None:
+            self.reflow_view.loading_banner.hide()
+            msg = str(error) if error is not None else "备用书源目录为空"
+            self._flash_toast(f"切换至「{src_name}」失败：{msg}", level="err")
+            return
+
+        self._active_session = sess
+        self._active_online_item = dict(item)
+        self.reflow_view.open_stream_session(
+            sess,
+            store=self.store,
+            initial_chapter=resolved_idx,
+        )
+        self.reader_stack.setCurrentWidget(self.reflow_view)
+        self.switch_section("ebook_reader")
+        self._refresh_shelf(select_book_id=str(getattr(sess, "book_id", "") or ""))
+        self._flash_toast(f"《{title}》已切换至书源：{src_name}", level="ok")
+
+    # ------------------------------------------------------------------ Sources Health & Legado Import (ebook_sources)
+    def refresh_sources(self) -> None:
+        if self._shutting_down:
+            return
+        try:
+            self._sources_cache = list(self.hub.list_sources() or [])
+        except Exception as exc:
+            _log.warning("加载电子书源列表异常: %s", exc)
+            self._sources_cache = []
+        self._populate_sources_table()
+
+    def _on_source_filter_changed(self, _text: str = "") -> None:
+        self._populate_sources_table()
+
+    def _on_source_kind_changed(self, kind_key: str) -> None:
+        self._source_kind_filter = str(kind_key or "all").strip().lower()
+        self._populate_sources_table()
+
+    def _populate_sources_table(self) -> None:
+        all_rows = self._sources_cache
+        total_cnt = len(all_rows)
+        enabled_cnt = sum(1 for r in all_rows if r.get("enabled", True))
+        online_cnt = sum(1 for r in all_rows if r.get("enabled", True) and r.get("status") == "online")
+
+        badge_txt = f"共 {total_cnt} 源 · 启用 {enabled_cnt}"
+        if online_cnt > 0:
+            badge_txt += f" · 在线 {online_cnt}"
+        self.sources_summary_badge.set_badge(badge_txt, "ok" if online_cnt > 0 else "accent")
+
+        kw = self.source_filter_edit.text().strip().lower()
+        kind_f = self._source_kind_filter
+
+        filtered: list[dict[str, Any]] = []
+        for row in all_rows:
+            r_kind = str(row.get("kind") or "").lower()
+            if kind_f == "legado" and r_kind != "legado":
+                continue
+            if kind_f == "public" and r_kind not in {"public_provider", "opds"}:
+                continue
+            if kind_f == "enabled" and not row.get("enabled", True):
+                continue
+            if kw:
+                haystack = " ".join(
+                    (
+                        str(row.get("name") or ""),
+                        str(row.get("group") or ""),
+                        str(row.get("url") or ""),
+                        str(row.get("source_id") or ""),
+                    )
+                ).lower()
+                if kw not in haystack:
+                    continue
+            filtered.append(row)
+
+        self.sources_table.setRowCount(0)
+        if not filtered:
+            self.sources_table_stack.setCurrentWidget(self.sources_empty_state)
+            return
+
+        self.sources_table_stack.setCurrentWidget(self.sources_table)
+        self.sources_table.setRowCount(len(filtered))
+
+        for r_idx, row in enumerate(filtered):
+            sid = str(row.get("source_id") or "")
+            name = str(row.get("name") or row.get("source_name") or sid)
+            group = str(row.get("group") or "内置书源")
+            url_str = str(row.get("url") or "")
+            enabled = bool(row.get("enabled", True))
+            cat_count = int(row.get("category_count") or 0)
+            formats = [str(f) for f in (row.get("formats") or ()) if f]
+            latency = row.get("latency_ms")
+            status = str(row.get("status") or ("ready" if enabled else "disabled")).lower()
+            is_custom_legado = (not bool(row.get("builtin", True))) and str(row.get("kind") or "") == "legado"
+
+            self.sources_table.setRowHeight(r_idx, 42)
+
+            # Col 0: Enable checkbox
+            chk_wrap = QWidget(self.sources_table)
+            chk_lay = QHBoxLayout(chk_wrap)
+            chk_lay.setContentsMargins(0, 0, 0, 0)
+            chk_lay.setAlignment(Qt.AlignCenter)
+            chk = QCheckBox(chk_wrap)
+            chk.setAccessibleName(f"启用书源 {name}")
+            chk.setToolTip("启用或停用此书源")
+            chk.setChecked(enabled)
+            chk.toggled.connect(lambda checked, s_id=sid: self._on_source_enabled_toggled(s_id, checked))
+            chk_lay.addWidget(chk)
+            self.sources_table.setCellWidget(r_idx, 0, chk_wrap)
+
+            # Col 1: Source name + host
+            host = (urlsplit(url_str).hostname or "").strip()
+            disp_name = f"{name}  ({host})" if host else name
+            name_item = QTableWidgetItem(disp_name)
+            name_item.setData(Qt.UserRole, sid)
+            self.sources_table.setItem(r_idx, 1, name_item)
+
+            # Col 2: Group
+            grp_item = QTableWidgetItem(group)
+            self.sources_table.setItem(r_idx, 2, grp_item)
+
+            # Col 3: Category count
+            cat_item = QTableWidgetItem(f"{cat_count} 类")
+            cat_item.setFont(mono_font(9.0))
+            cat_item.setTextAlignment(Qt.AlignCenter)
+            self.sources_table.setItem(r_idx, 3, cat_item)
+
+            # Col 4: Formats
+            fmt_item = QTableWidgetItem(" / ".join(formats) if formats else "在线全本")
+            self.sources_table.setItem(r_idx, 4, fmt_item)
+
+            # Col 5: Latency & status badge
+            badge_wrap = QWidget(self.sources_table)
+            bw_lay = QHBoxLayout(badge_wrap)
+            bw_lay.setContentsMargins(6, 4, 6, 4)
+            bw_lay.setAlignment(Qt.AlignCenter)
+            b_txt, b_role = self._format_source_status_badge(status, latency, enabled)
+            bw_lay.addWidget(StatusBadge(b_txt, b_role, badge_wrap))
+            self.sources_table.setCellWidget(r_idx, 5, badge_wrap)
+
+            # Col 6: Single-source probe + optional custom remove button
+            act_wrap = QWidget(self.sources_table)
+            act_lay = QHBoxLayout(act_wrap)
+            act_lay.setContentsMargins(4, 2, 6, 2)
+            act_lay.setSpacing(4)
+
+            btn_one_probe = QPushButton("测速", act_wrap)
+            btn_one_probe.setProperty("tier", "ghost")
+            btn_one_probe.setCursor(Qt.PointingHandCursor)
+            btn_one_probe.setToolTip("测试该书源延迟")
+            btn_one_probe.clicked.connect(lambda _c=False, s_id=sid: self.probe_sources_health([s_id]))
+            act_lay.addWidget(btn_one_probe)
+
+            if is_custom_legado:
+                btn_rm = QPushButton("移除", act_wrap)
+                btn_rm.setProperty("tier", "ghost")
+                btn_rm.setCursor(Qt.PointingHandCursor)
+                btn_rm.setToolTip("移除自定义书源")
+                btn_rm.clicked.connect(lambda _c=False, s_id=sid, s_n=name: self._remove_custom_source(s_id, s_n))
+                act_lay.addWidget(btn_rm)
+
+            self.sources_table.setCellWidget(r_idx, 6, act_wrap)
+
+    @staticmethod
+    def _format_source_status_badge(status: str, latency_ms: Any, enabled: bool) -> tuple[str, str]:
+        if not enabled or status == "disabled":
+            return "已停用", "muted"
+        lat_str = f" · {int(latency_ms)}ms" if isinstance(latency_ms, (int, float)) else ""
+        if status == "online":
+            return f"在线{lat_str}", "ok"
+        if status == "degraded":
+            return f"响应为空{lat_str}", "warn"
+        if status == "offline":
+            return "不可达", "err"
+        return f"就绪{lat_str}", "accent"
+
+    def _on_source_enabled_toggled(self, source_id: str, enabled: bool) -> None:
+        if not source_id or self._shutting_down:
+            return
+        try:
+            self.hub.set_source_enabled(source_id, bool(enabled))
+        except Exception as exc:
+            self._flash_toast(f"更新书源状态失败：{exc}", level="err")
+            return
+        self.refresh_sources()
+        if hasattr(self.discover_sec, "refresh_sources"):
+            try:
+                self.discover_sec.refresh_sources()
+            except Exception:
+                pass
+
+    def _remove_custom_source(self, source_id: str, name: str) -> None:
+        if not source_id or self._shutting_down:
+            return
+        removed = False
+        if hasattr(self.hub, "remove_custom_source"):
+            removed = bool(self.hub.remove_custom_source(source_id))
+        if removed:
+            self.refresh_sources()
+            self._flash_toast(f"已移除自定义书源：{name}", level="ok")
+
+    def probe_sources_health(self, source_ids: list[str] | None = None) -> None:
+        if self._shutting_down:
+            return
+        if self._probe_worker is not None:
+            self._probe_worker.cancel()
+            disconnect_all(self._probe_worker.done)
+            release(self._probe_worker)
+            self._probe_worker = None
+
+        self._probe_gen += 1
+        gen = self._probe_gen
+        target_ids = list(source_ids) if source_ids is not None else None
+
+        self.btn_probe_sources.setEnabled(False)
+        self.btn_probe_sources.setText("测速探活中…")
+        scope_txt = f"{len(target_ids)} 个书源" if target_ids else "全部书源"
+        self.sources_status_lbl.setText(f"正在并发探测 {scope_txt} 延迟与可用性…")
+
+        def _probe_job(stop: Callable[[], bool]) -> dict[str, dict[str, Any]]:
+            return self.hub.probe_sources_health(target_ids, max_workers=12, cancel=stop)
+
+        worker = FnWorker(_probe_job, self)
+        self._probe_worker = worker
+        worker.done.connect(
+            lambda reports, err, g=gen, w=worker: self._on_sources_probed(g, w, reports, err),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def _on_sources_probed(
+        self,
+        gen: int,
+        worker: FnWorker,
+        reports: Any,
+        error: Any,
+    ) -> None:
+        if self._probe_worker is worker:
+            self._probe_worker = None
+        release(worker)
+        if self._shutting_down or gen != self._probe_gen:
+            return
+
+        self.btn_probe_sources.setEnabled(True)
+        self.btn_probe_sources.setText("并发测速探活")
+
+        if error is not None:
+            self.sources_status_lbl.setText(f"测速探活未完成：{error}")
+            self._flash_toast(f"书源测速失败：{error}", level="err")
+            return
+
+        rep_dict = reports if isinstance(reports, dict) else {}
+        total = len(rep_dict)
+        online = sum(1 for r in rep_dict.values() if isinstance(r, dict) and r.get("status") == "online")
+        offline = sum(1 for r in rep_dict.values() if isinstance(r, dict) and r.get("status") == "offline")
+
+        summary = f"测速完成：共探测 {total} 个书源 · 在线 {online} 个 · 不可达 {offline} 个"
+        self.sources_status_lbl.setText(summary)
+        self.refresh_sources()
+        self._flash_toast(summary, level=("ok" if online > 0 else "warn"))
+
+    def _on_import_legado_clicked(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入阅读3.0书源",
+            str(_settings.default_download_dir()),
+            "阅读3.0书源 JSON (*.json);;全部文件 (*.*)",
+        )
+        if not chosen:
+            return
+        self.import_legado_json_file(chosen)
+
+    def import_legado_json_file(self, path: Path | str) -> dict[str, Any]:
+        p = Path(path)
+        try:
+            raw_text = p.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            raw_text = p.read_text(encoding="gb18030", errors="replace")
+        except OSError as exc:
+            self._flash_toast(f"读取书源文件失败：{exc}", level="err")
+            return {"imported_count": 0, "rejected_count": 0}
+        return self.import_legado_json_text(raw_text)
+
+    def import_legado_json_text(self, raw_text: str) -> dict[str, Any]:
+        try:
+            summary = self.hub.import_legado_sources_json(raw_text)
+        except Exception as exc:
+            self.sources_status_lbl.setText(f"导入书源未通过校验：{exc}")
+            self._flash_toast(f"导入书源失败：{exc}", level="err")
+            return {"imported_count": 0, "rejected_count": 0, "error": str(exc)}
+
+        imported = int(summary.get("imported_count") or 0)
+        rejected = int(summary.get("rejected_count") or 0)
+        if rejected > 0:
+            first_reason = ""
+            rej_list = summary.get("rejected") or []
+            if rej_list and isinstance(rej_list[0], dict):
+                first_reason = str(rej_list[0].get("reason") or "")
+            if first_reason:
+                tail = f"（已过滤 {rejected} 条需登录或含脚本条目：{first_reason}）"
+            else:
+                tail = f"（已过滤 {rejected} 条不合规条目）"
+            msg = f"成功导入 {imported} 条阅读 3.0 书源{tail}"
+        else:
+            msg = f"成功导入 {imported} 条阅读 3.0 书源"
+
+        self.sources_status_lbl.setText(msg)
+        self.refresh_sources()
+        if hasattr(self.discover_sec, "refresh_sources"):
+            try:
+                self.discover_sec.refresh_sources()
+            except Exception:
+                pass
+        self._flash_toast(
+            f"已导入 {imported} 条书源" + (f"（过滤 {rejected} 条）" if rejected else ""),
+            level=("ok" if imported > 0 else "warn"),
+        )
+        return summary
+
+
+__all__ = ["EbookHubPage"]

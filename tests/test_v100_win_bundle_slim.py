@@ -458,12 +458,22 @@ def test_closure_covers_all_cli_entrypoints_dynamic_registries_and_shared_helper
         "cozone.engines.youtube_engine",
         "cozone.engines.douyin_engine",
         "cozone.core.book_providers",
+        "cozone.core.ebook_exporter",
+        "cozone.core.ebook_hub",
+        "cozone.core.ebook_store",
         "cozone.core.opds_provider",
         "cozone.core.wikisource_provider",
         "cozone.gui.studio.accounts_overlay",
+        "cozone.gui.studio.ebook_discover_section",
+        "cozone.gui.studio.ebook_export_dialog",
+        "cozone.gui.studio.ebook_pdf_view",
+        "cozone.gui.studio.ebook_reflow_view",
+        "cozone.gui.studio.ebook_shelf_section",
+        "cozone.gui.studio.ebook_widgets",
         "cozone.gui.studio.page_capture",
         "cozone.gui.studio.page_control_center",
         "cozone.gui.studio.page_discover",
+        "cozone.gui.studio.page_ebook",
         "cozone.gui.studio.page_library",
         "cozone.gui.studio.page_live",
         "cozone.gui.studio.page_sniff",
@@ -746,6 +756,25 @@ def test_cozone_spec_compiles_and_preserves_variant_invariants(
         assert not (bt_mods & excludes)
         assert not (webengine_excludes & excludes)
         assert "qt6webenginecore.dll" in ns["WEBENGINE_DLLS"]
+    # 5. Ebook workspace & Scheme 09 vector PDF reading (QtPdf / QtPdfWidgets) intentionally enabled
+    assert "cozone.gui.studio.page_ebook" in hidden
+    assert "cozone.gui.studio.page_ebook" not in excludes
+    qtpdf_mods = {"PySide6.QtPdf", "PySide6.QtPdfWidgets"}
+    assert not (qtpdf_mods & excludes)
+    common_drop = set(ns["COMMON_DROP"])
+    assert "qt6pdf" not in common_drop
+    assert "pyside6/qtpdf" not in common_drop
+    keep_fn = ns["_keep"]
+    for qtpdf_entry in (
+        ("PySide6/QtPdf.pyd", "", "EXTENSION"),
+        ("PySide6/QtPdfWidgets.pyd", "", "EXTENSION"),
+        ("Qt6Pdf.dll", "", "BINARY"),
+        ("Qt6PdfWidgets.dll", "", "BINARY"),
+    ):
+        assert keep_fn(qtpdf_entry) is True, f"_keep unexpectedly dropped {qtpdf_entry[0]}"
+    if (ROOT / "cozone/resources/builtin_ebook_sources.json").is_file():
+        assert ("cozone/resources/builtin_ebook_sources.json", "cozone/resources") in ns["datas"]
+
     assert analysis.kwargs["optimize"] == 2
 
 

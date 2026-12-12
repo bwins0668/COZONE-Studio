@@ -92,6 +92,8 @@ datas = collect_data_files("imageio_ffmpeg", include_py_files=False) + [
     ("assets/cozone.ico", "assets"),
 ]
 datas.append(("cozone/resources/support-summary.json", "cozone/resources"))
+if (HERE / "cozone/resources/builtin_ebook_sources.json").is_file():
+    datas.append(("cozone/resources/builtin_ebook_sources.json", "cozone/resources"))
 # Full and lite share audited runtime assets; the native source ZIP is a separate deliverable.
 datas += packaging_inputs(HERE)
 
@@ -159,7 +161,7 @@ excludes = ["tkinter", "matplotlib", "PySide6.Qt3DCore", "PySide6.Qt3DRender", "
             "PySide6.QtQuick3D", "PySide6.QtBluetooth", "PySide6.QtSensors", "PySide6.QtSerialPort",
             "PySide6.QtSerialBus", "PySide6.QtDesigner", "PySide6.QtQuick", "PySide6.QtQuickWidgets",
             "PySide6.QtQuickControls2", "PySide6.QtQml", "PySide6.QtPositioning", "PySide6.QtLocation",
-            "PySide6.QtPdf", "PySide6.QtPdfWidgets", "PySide6.QtWebEngineQuick", "PySide6.QtWebSockets",
+            "PySide6.QtWebEngineQuick", "PySide6.QtWebSockets",
             "PySide6.QtWebView", "PySide6.QtRemoteObjects", "PySide6.QtScxml", "PySide6.QtStateMachine",
             "PySide6.QtSql", "PySide6.QtTest", "PySide6.QtTextToSpeech", "PySide6.QtNfc", "PySide6.QtHelp",
             "PySide6.QtHttpServer", "PySide6.QtSpatialAudio", "PySide6.QtUiTools", "PySide6.QtXml",
@@ -204,7 +206,7 @@ else:
 # Network/Widgets/Gui/Core/Svg/OpenGL (+ the GL/ANGLE helpers Chromium needs).
 COMMON_DROP = (
     "/qml/", "qmltooling", "qt6qml", "qt6quick", "qt6labs", "qt63d", "qt6charts", "qt6graphs",
-    "qt6datavisualization", "qt6multimediaquick", "qt6spatialaudio", "qt6positioning", "qt6location", "qt6pdf",
+    "qt6datavisualization", "qt6multimediaquick", "qt6spatialaudio", "qt6positioning", "qt6location",
     "qt6sensors", "qt6serialport", "qt6serialbus", "qt6scxml", "qt6statemachine", "qt6remoteobjects",
     "qt6test", "qt6texttospeech", "qt6websockets", "qt6webview", "qt6webenginequick", "qt6sql", "qt6nfc",
     "qt6bluetooth", "qt6help", "qt6httpserver", "qt6uitools", "qt6xml", "qt6concurrent", "qt6dbus",
@@ -218,7 +220,7 @@ COMMON_DROP = (
     "/plugins/tls/", "/plugins/generic/",
     "pyside6/qml", "pyside6/qtquick", "pyside6/qtqml", "pyside6/qt3d", "pyside6/qtcharts", "pyside6/qtgraphs",
     "pyside6/qtdatavisualization", "pyside6/qtpositioning", "pyside6/qtlocation",
-    "pyside6/qtpdf", "pyside6/qtsensors", "pyside6/qtserial", "pyside6/qtscxml", "pyside6/qtstatemachine",
+    "pyside6/qtsensors", "pyside6/qtserial", "pyside6/qtscxml", "pyside6/qtstatemachine",
     "pyside6/qtremoteobjects", "pyside6/qttest", "pyside6/qttexttospeech", "pyside6/qtwebsockets",
     "pyside6/qtwebview", "pyside6/qtwebenginequick", "pyside6/qtsql", "pyside6/qtnfc", "pyside6/qtbluetooth",
     "pyside6/qthelp", "pyside6/qthttpserver", "pyside6/qtspatialaudio", "pyside6/qtuitools", "pyside6/qtxml",

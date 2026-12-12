@@ -106,9 +106,11 @@ def _teardown_window(qapp: QApplication, win: StudioWindow) -> None:
         ("Alt+Enter", "⌥Enter"),
         ("Shift+Tab", "⇧Tab"),
         ("Ctrl+Shift+1", "⌘⇧1"),
+        ("Ctrl+Shift+5", "⌘⇧5"),
         ("Ctrl+Alt+Shift+P", "⌘⌥⇧P"),
         ("命令面板（Ctrl+K）", "命令面板（⌘K）"),
         ("切换到 影院（Ctrl+Shift+1）", "切换到 影院（⌘⇧1）"),
+        ("切换到 电子书（Ctrl+Shift+5）", "切换到 电子书（⌘⇧5）"),
         ("F1", "F1"),
         ("", ""),
     ],
@@ -187,6 +189,7 @@ def test_omnibar_and_window_native_chrome_on_simulated_darwin(
         # Cold-boot lazy pages & overlays stay None
         assert win._page_capture is None
         assert win._page_transfers is None
+        assert win._page_ebook is None
         assert win._pip_window is None
         assert win._cmd_palette is None
         assert win._quick_help is None
@@ -206,6 +209,7 @@ def test_omnibar_and_window_native_chrome_on_simulated_darwin(
         assert bar.cmd_btn.text() == "⌘K"
         assert bar.cmd_btn.toolTip() == "命令面板（⌘K）"
         assert win._ws_rail_buttons["cinema"].toolTip() == "切换到 影院（⌘⇧1）"
+        assert win._ws_rail_buttons["ebook"].toolTip() == "切换到 电子书（⌘⇧5）"
         assert win._nav_buttons["control"].toolTip() == "控制中心（⌘7）"
 
         for w in win.findChildren(QWidget):
@@ -213,10 +217,10 @@ def test_omnibar_and_window_native_chrome_on_simulated_darwin(
             if tip:
                 assert len(re.sub(r"\s+", "", tip)) <= 20, f"Tooltip exceeds 20 chars: {tip!r}"
 
-        # WorkspaceSwitcherPopover renders ⌘⇧1..⌘⇧4 on darwin
+        # WorkspaceSwitcherPopover renders ⌘⇧1..⌘⇧5 on darwin
         pop = WorkspaceSwitcherPopover(win._central, bar.workspace_btn)
         lbl_texts = [lbl.text() for lbl in pop.findChildren(QLabel) if lbl.text()]
-        for expected in ("⌘⇧1", "⌘⇧2", "⌘⇧3", "⌘⇧4"):
+        for expected in ("⌘⇧1", "⌘⇧2", "⌘⇧3", "⌘⇧4", "⌘⇧5"):
             assert expected in lbl_texts
         pop.dismiss()
         pop.deleteLater()
@@ -224,6 +228,7 @@ def test_omnibar_and_window_native_chrome_on_simulated_darwin(
         # Palette commands also expose formatted macOS shortcuts
         pal_hints = {title: hint for title, hint, _cb in win._palette_commands()}
         assert pal_hints["影院"] == "⌘⇧1"
+        assert pal_hints["电子书"] == "⌘⇧5"
         assert pal_hints["控制中心"] == "⌘7"
     finally:
         _teardown_window(qapp, win)
@@ -247,6 +252,7 @@ def test_omnibar_win32_frameless_controls_unchanged(
         assert bar.cmd_btn.text() == "Ctrl K"
         assert bar.cmd_btn.toolTip() == "命令面板（Ctrl+K）"
         assert win._ws_rail_buttons["cinema"].toolTip() == "切换到 影院"
+        assert win._ws_rail_buttons["ebook"].toolTip() == "切换到 电子书"
         assert win._nav_buttons["control"].toolTip() == "控制中心"
 
         bar.set_frameless_controls(True)

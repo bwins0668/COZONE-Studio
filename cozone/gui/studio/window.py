@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from .page_capture import CapturePage
     from .page_control_center import ControlCenterPage
     from .page_discover import DiscoverHubPage
+    from .page_ebook import EbookHubPage
     from .page_library import LibraryPage
     from .page_live import LiveHubPage
     from .page_sniff import SniffStudioPage
@@ -84,6 +85,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "CapturePage": (".page_capture", "CapturePage"),
     "ControlCenterPage": (".page_control_center", "ControlCenterPage"),
     "DiscoverHubPage": (".page_discover", "DiscoverHubPage"),
+    "EbookHubPage": (".page_ebook", "EbookHubPage"),
     "LibraryPage": (".page_library", "LibraryPage"),
     "LiveHubPage": (".page_live", "LiveHubPage"),
     "SniffStudioPage": (".page_sniff", "SniffStudioPage"),
@@ -130,11 +132,19 @@ _MUSIC_NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("music_library", "本地与收藏", "heart"),
 )
 
+_EBOOK_NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("ebook_discover", "聚合书城", "globe"),
+    ("ebook_shelf", "离线书架", "bookmark"),
+    ("ebook_reader", "正在阅读", "file"),
+    ("ebook_sources", "书源与导出", "layers"),
+)
+
 _WORKSPACE_RAIL_ITEMS: tuple[tuple[str, str, str, str], ...] = (
     ("cinema", "影院", "影院", "film"),
     ("live", "直播", "直播", "tv"),
     ("music", "音乐", "音乐", "music"),
     ("grab", "采集", "采集", "download"),
+    ("ebook", "电子书", "电子书", "book"),
 )
 
 _SHORT_NAV_LABELS: dict[str, str] = {
@@ -150,6 +160,10 @@ _SHORT_NAV_LABELS: dict[str, str] = {
     "music_player": "播放",
     "music_library": "曲库",
     "music_sources": "CNHiFi",
+    "ebook_discover": "书城",
+    "ebook_shelf": "书架",
+    "ebook_reader": "阅读",
+    "ebook_sources": "书源",
     "capture": "采集",
     "discover": "搜源",
     "sniff": "嗅探",
@@ -162,6 +176,15 @@ _GRAB_NAV_KEYS: frozenset[str] = frozenset(k for k, _l, _i in _NAV_ITEMS)
 _CINEMA_NAV_KEYS: frozenset[str] = frozenset(k for k, _l, _i in _CINEMA_NAV_ITEMS)
 _LIVE_NAV_KEYS: frozenset[str] = frozenset(k for k, _l, _i in _LIVE_NAV_ITEMS)
 _MUSIC_NAV_KEYS: frozenset[str] = frozenset(k for k, _l, _i in _MUSIC_NAV_ITEMS)
+_EBOOK_NAV_KEYS: frozenset[str] = frozenset(k for k, _l, _i in _EBOOK_NAV_ITEMS)
+_DROPPED_EBOOK_EXTS: frozenset[str] = frozenset({
+    ".epub",
+    ".pdf",
+    ".txt",
+    ".mobi",
+    ".azw3",
+    ".fb2",
+})
 _LAZY_PAGE_KEYS: frozenset[str] = frozenset(
     {"capture", "transfers", "discover", "sniff", "subscriptions", "library", "control"}
 )
@@ -344,11 +367,13 @@ class StudioWindow(QMainWindow):
             "grab": "capture",
             "live": "live_home",
             "music": "music_discover",
+            "ebook": "ebook_discover",
         }
         self._current_page = "cinema_discover"
         self.page_cinema: CinemaHubPage | None = None
         self.page_live: LiveHubPage | None = None
         self.page_music = None
+        self._page_ebook: EbookHubPage | None = None
         self._page_capture: CapturePage | None = None
         self._page_transfers: TransfersPage | None = None
         self._page_discover: DiscoverHubPage | None = None
@@ -367,6 +392,7 @@ class StudioWindow(QMainWindow):
         self._bridge_active: bool = False
         self._cinema_fullscreen = False
         self._live_fullscreen = False
+        self._ebook_fullscreen = False
         self._db_fullscreen = False
         self._live_restore_pending = False
         self._live_radio_keep_alive = False
@@ -501,7 +527,7 @@ class StudioWindow(QMainWindow):
             self._nav_labels[key] = label
             btn.setProperty("_icon_name", icon_name)
 
-        for items in (_CINEMA_NAV_ITEMS, _LIVE_NAV_ITEMS, _MUSIC_NAV_ITEMS):
+        for items in (_CINEMA_NAV_ITEMS, _LIVE_NAV_ITEMS, _MUSIC_NAV_ITEMS, _EBOOK_NAV_ITEMS):
             for key, label, icon_name in items:
                 btn = NavRailButton(f"  {label}", self.nav_rail)
                 btn.setCheckable(True)
@@ -893,6 +919,28 @@ class StudioWindow(QMainWindow):
         if value is not None:
             self._pages["control"] = value
 
+    @property
+    def page_ebook(self) -> EbookHubPage:
+        if self._page_ebook is None:
+            cls = globals().get("EbookHubPage")
+            if cls is None:
+                from .page_ebook import EbookHubPage as cls
+            pg = cls(self.host, self.stack)
+            if hasattr(pg, "section_changed"):
+                pg.section_changed.connect(self._sync_ebook_nav_selection)
+            if hasattr(pg, "fullscreen_requested"):
+                pg.fullscreen_requested.connect(self._set_ebook_fullscreen)
+            self.stack.addWidget(pg)
+            self._pages["ebook"] = pg
+            self._page_ebook = pg
+        return self._page_ebook
+
+    @page_ebook.setter
+    def page_ebook(self, value: EbookHubPage | None) -> None:
+        self._page_ebook = value
+        if value is not None:
+            self._pages["ebook"] = value
+
     def _ensure_lazy_page(self, key: str) -> QWidget | None:
         if key == "capture":
             return self.page_capture
@@ -947,6 +995,8 @@ class StudioWindow(QMainWindow):
         self.omnibar.cinema_search_requested.connect(self._search_in_cinema)
         self.omnibar.live_search_requested.connect(self._search_in_live)
         self.omnibar.music_search_requested.connect(self._search_in_music)
+        if hasattr(self.omnibar, "ebook_search_requested"):
+            self.omnibar.ebook_search_requested.connect(self._search_in_ebook)
         self.omnibar.command_palette_clicked.connect(self._popup_cmd_palette)
         self.omnibar.bridge_clicked.connect(
             lambda: (self.switch_page("control"), self.page_control.select_tab("general"))
@@ -1053,6 +1103,7 @@ class StudioWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Shift+2"), self, lambda: self.switch_workspace("live"))
         QShortcut(QKeySequence("Ctrl+Shift+3"), self, lambda: self.switch_workspace("music"))
         QShortcut(QKeySequence("Ctrl+Shift+4"), self, lambda: self.switch_workspace("grab"))
+        QShortcut(QKeySequence("Ctrl+Shift+5"), self, lambda: self.switch_workspace("ebook"))
         QShortcut(QKeySequence(Qt.Key_Escape), self, self._handle_escape)
 
     def _workspace_nav_items(self, ws_id: str | None = None) -> tuple[tuple[str, str, str], ...]:
@@ -1062,6 +1113,7 @@ class StudioWindow(QMainWindow):
             "live": _LIVE_NAV_ITEMS,
             "music": _MUSIC_NAV_ITEMS,
             "grab": _NAV_ITEMS,
+            "ebook": _EBOOK_NAV_ITEMS,
         }.get(ws, _NAV_ITEMS)
 
     def _switch_workspace_nav_index(self, one_based_index: int) -> None:
@@ -1078,6 +1130,9 @@ class StudioWindow(QMainWindow):
         ):
             self.toast.flash("请先在片库选择影片")
             self.switch_page("cinema_discover")
+            return
+        if key in _EBOOK_NAV_KEYS and self._current_workspace != "ebook":
+            self.switch_workspace("ebook", target_page=key)
             return
         self.switch_page(key)
 
@@ -1114,8 +1169,16 @@ class StudioWindow(QMainWindow):
                 self._set_live_fullscreen(False)
             self.page_live.search_edit.setFocus()
             self.page_live.search_edit.selectAll()
+        elif (cur in _EBOOK_NAV_KEYS or self._current_workspace == "ebook") and self._page_ebook is not None:
+            if self._ebook_fullscreen:
+                self._set_ebook_fullscreen(False)
+            if hasattr(self._page_ebook, "focus_search"):
+                self._page_ebook.focus_search()
 
     def _handle_escape(self) -> None:
+        if self._ebook_fullscreen:
+            self._set_ebook_fullscreen(False)
+            return
         if self._live_fullscreen:
             self._set_live_fullscreen(False)
             return
@@ -1338,7 +1401,7 @@ class StudioWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def _cycle_workspace(self) -> None:
-        order = ("cinema", "live", "music", "grab")
+        order = ("cinema", "live", "music", "grab", "ebook")
         index = order.index(self._current_workspace) if self._current_workspace in order else 0
         self.switch_workspace(order[(index + 1) % len(order)])
 
@@ -1358,6 +1421,8 @@ class StudioWindow(QMainWindow):
             return
         if want and self._cinema_fullscreen:
             self._set_cinema_fullscreen(False)
+        if want and self._ebook_fullscreen:
+            self._set_ebook_fullscreen(False)
         self._live_fullscreen = want
         if want:
             self._live_restore_pending = False
@@ -1407,6 +1472,8 @@ class StudioWindow(QMainWindow):
             return
         if want and self._live_fullscreen:
             self._set_live_fullscreen(False)
+        if want and self._ebook_fullscreen:
+            self._set_ebook_fullscreen(False)
         self._cinema_fullscreen = want
         if want:
             self._live_restore_pending = False
@@ -1443,6 +1510,8 @@ class StudioWindow(QMainWindow):
                 self._set_cinema_fullscreen(False)
             if self._live_fullscreen:
                 self._set_live_fullscreen(False)
+            if self._ebook_fullscreen:
+                self._set_ebook_fullscreen(False)
             self._pre_fs_maximized = self.isMaximized()
             self.showFullScreen()
         else:
@@ -1497,6 +1566,59 @@ class StudioWindow(QMainWindow):
             return
         self.switch_workspace("grab", target_page="discover")
         self.page_discover.search_keyword(kw, tab="netdisk")
+
+    def _set_ebook_fullscreen(self, active: bool) -> None:
+        want = bool(active)
+        if want == self._ebook_fullscreen:
+            return
+        if want and self._cinema_fullscreen:
+            self._set_cinema_fullscreen(False)
+        if want and self._live_fullscreen:
+            self._set_live_fullscreen(False)
+        self._ebook_fullscreen = want
+        if want:
+            self._live_restore_pending = False
+            self._pre_fs_maximized = self.isMaximized()
+            self.omnibar.hide()
+            self.nav_rail.hide()
+            self.omnibar.set_nav_rail_visible(False)
+            if self._workspace_popover is not None:
+                self._workspace_popover.dismiss()
+            if self._page_ebook is not None and hasattr(self._page_ebook, "set_fullscreen_mode"):
+                self._page_ebook.set_fullscreen_mode(True)
+            self.showFullScreen()
+        else:
+            self.omnibar.show()
+            self.nav_rail.show()
+            self.omnibar.set_nav_rail_visible(True)
+            if self._page_ebook is not None and hasattr(self._page_ebook, "set_fullscreen_mode"):
+                self._page_ebook.set_fullscreen_mode(False)
+            if self.isVisible() and not self.isMinimized() and not getattr(self, "_in_hide_event", False):
+                if self._pre_fs_maximized:
+                    self.showMaximized()
+                else:
+                    self.showNormal()
+            elif self.windowState() & Qt.WindowFullScreen:
+                self.setWindowState(self.windowState() & ~Qt.WindowFullScreen)
+
+    def _sync_ebook_nav_selection(self, section: str) -> None:
+        if self._current_workspace != "ebook" or section not in _EBOOK_NAV_KEYS:
+            return
+        btn_target = self._nav_buttons.get(section)
+        if self._current_page == section and btn_target is not None and btn_target.isChecked():
+            return
+        self._current_page = section
+        self._workspace_last_page["ebook"] = section
+        for k, btn in self._nav_buttons.items():
+            btn.setChecked(k == section)
+        self.nav_rail.set_active_button(btn_target, animate=True)
+        self._refresh_nav_icons()
+
+    def _search_in_ebook(self, keyword: str) -> None:
+        self.switch_workspace("ebook", target_page="ebook_discover")
+        pg = self.page_ebook
+        if pg is not None and hasattr(pg, "search_books"):
+            pg.search_books(keyword)
 
     def _sync_music_nav_selection(self, section: str) -> None:
         if section == "music_sources":
@@ -1674,15 +1796,34 @@ class StudioWindow(QMainWindow):
             "grab": _GRAB_NAV_KEYS,
             "live": _LIVE_NAV_KEYS,
             "music": _MUSIC_NAV_KEYS,
+            "ebook": _EBOOK_NAV_KEYS,
         }
         visible_keys = nav_sets.get(ws_id, _GRAB_NAV_KEYS)
         for wk, wbtn in self._ws_rail_buttons.items():
             wbtn.setChecked(wk == ws_id)
         for k, btn in self._nav_buttons.items():
             btn.setVisible(k in visible_keys or k == "control")
-        next_workspace = {"cinema": "live", "live": "music", "music": "grab", "grab": "cinema"}.get(ws_id, "cinema")
-        next_labels = {"cinema": "影院", "live": "直播", "music": "音乐", "grab": "采集"}
-        next_icons = {"cinema": "film", "live": "tv", "music": "music", "grab": "download"}
+        next_workspace = {
+            "cinema": "live",
+            "live": "music",
+            "music": "grab",
+            "grab": "ebook",
+            "ebook": "cinema",
+        }.get(ws_id, "cinema")
+        next_labels = {
+            "cinema": "影院",
+            "live": "直播",
+            "music": "音乐",
+            "grab": "采集",
+            "ebook": "电子书",
+        }
+        next_icons = {
+            "cinema": "film",
+            "live": "tv",
+            "music": "music",
+            "grab": "download",
+            "ebook": "book",
+        }
         if hasattr(self, "ws_quick_btn"):
             self.ws_quick_btn.set_short_label(next_labels[next_workspace])
             self.ws_quick_btn.setProperty("_icon_name", next_icons[next_workspace])
@@ -1693,10 +1834,11 @@ class StudioWindow(QMainWindow):
         self.omnibar.set_nav_rail_visible(not self.nav_rail.isHidden())
         if self._workspace_popover is not None:
             self._workspace_popover.set_active_workspace(ws_id)
+        self._apply_adaptive_rail_metrics()
 
     def switch_workspace(self, ws_id: str, *, target_page: str | None = None) -> None:
         norm = str(ws_id or "").strip().lower()
-        if norm not in {"cinema", "grab", "live", "music"}:
+        if norm not in {"cinema", "grab", "live", "music", "ebook"}:
             norm = "grab"
         # E5 清场守卫：门户活着时切页先收门户（仿 cinema 全屏清场模式）
         if self._db_portal_active:
@@ -1705,6 +1847,8 @@ class StudioWindow(QMainWindow):
             self._stop_live_playback()
         if self._current_workspace == "cinema" and norm != "cinema":
             self._pause_cinema_for_exit()
+        if self._current_workspace == "ebook" and norm != "ebook" and self._ebook_fullscreen:
+            self._set_ebook_fullscreen(False)
         if norm != "grab":
             self._stop_library_lightbox()
         self._current_workspace = norm
@@ -1714,12 +1858,15 @@ class StudioWindow(QMainWindow):
             self._ensure_live_page()
         elif norm == "music":
             self._ensure_music_page()
+        elif norm == "ebook":
+            _ = self.page_ebook
         self._apply_workspace_rail(norm)
         defaults = {
             "cinema": "cinema_discover",
             "grab": "capture",
             "live": "live_home",
             "music": "music_discover",
+            "ebook": "ebook_discover",
         }
         dest = target_page or self._workspace_last_page.get(norm) or defaults[norm]
         self.switch_page(dest)
@@ -1732,6 +1879,8 @@ class StudioWindow(QMainWindow):
             key = "music_cnhifi"
         if key != "library":
             self._stop_library_lightbox()
+        if self._ebook_fullscreen and key not in _EBOOK_NAV_KEYS:
+            self._set_ebook_fullscreen(False)
         if key in _LIVE_NAV_KEYS:
             if self._current_workspace != "live":
                 self._pause_cinema_for_exit()
@@ -1755,6 +1904,25 @@ class StudioWindow(QMainWindow):
             return
         if self._current_workspace == "live" and key not in _LIVE_NAV_KEYS:
             self._stop_live_playback()
+        if key in _EBOOK_NAV_KEYS:
+            if self._current_workspace != "ebook":
+                self._pause_cinema_for_exit()
+                self._current_workspace = "ebook"
+                self._apply_workspace_rail("ebook")
+            pg = self.page_ebook
+            self._current_page = key
+            self._workspace_last_page["ebook"] = key
+            for k, btn in self._nav_buttons.items():
+                btn.setChecked(k == key)
+            self.nav_rail.set_active_button(self._nav_buttons.get(key), animate=True)
+            self.stack.setCurrentWidget(pg)
+            if hasattr(pg, "switch_section"):
+                pg.switch_section(key)
+            elif hasattr(pg, "set_section"):
+                pg.set_section(key)
+            self._refresh_nav_icons()
+            self._refresh_mini_player()
+            return
         if key in _MUSIC_NAV_KEYS:
             if self._current_workspace != "music":
                 self._pause_cinema_for_exit()
@@ -1928,6 +2096,14 @@ class StudioWindow(QMainWindow):
     def _refresh_mini_player(self) -> None:
         if not hasattr(self, "mini_player"):
             return
+        was_hidden = self.mini_player.isHidden()
+        try:
+            self._refresh_mini_player_inner()
+        finally:
+            if self.mini_player.isHidden() != was_hidden:
+                self._apply_adaptive_rail_metrics()
+
+    def _refresh_mini_player_inner(self) -> None:
         if self.page_music is not None:
             pg = self.page_music
             playing = bool(pg.is_playing()) if hasattr(pg, "is_playing") else False
@@ -2004,68 +2180,114 @@ class StudioWindow(QMainWindow):
     def _mini_open_music(self) -> None:
         self.switch_workspace("music")
 
+    def _apply_adaptive_rail_metrics(self) -> None:
+        if not hasattr(self, "nav_rail") or not hasattr(self, "_nav_lay"):
+            return
+        win_h = max(0, int(self.height() or 0))
+        collapsed = bool(self._rail_collapsed)
+        if win_h < 670:
+            btn_h = 34 if collapsed else 31
+            spacing = 2
+            margins = (8, 6, 8, 6)
+        elif win_h < 760:
+            btn_h = 38 if collapsed else 34
+            spacing = 2
+            margins = (8, 6, 8, 6)
+        else:
+            btn_h = _RAIL_BTN_H_COLLAPSED if collapsed else _RAIL_BTN_H_EXPANDED
+            spacing = 4
+            margins = (8, 10, 8, 10) if collapsed else (12, 12, 10, 12)
+
+        all_btns: list[NavRailButton] = list(self._ws_rail_buttons.values()) + list(self._nav_buttons.values())
+        if hasattr(self, "ws_quick_btn"):
+            all_btns.append(self.ws_quick_btn)
+        if hasattr(self, "app_update_btn"):
+            all_btns.append(self.app_update_btn)
+        if hasattr(self, "accounts_btn"):
+            all_btns.append(self.accounts_btn)
+
+        if hasattr(self, "disk_card"):
+            self.disk_card.setVisible(not collapsed)
+
+        self._nav_lay.setContentsMargins(*margins)
+        self._nav_lay.setSpacing(spacing)
+        for b in all_btns:
+            b.setFixedHeight(btn_h)
+        self._nav_lay.activate()
+
+        rail_h = int(self.nav_rail.height() or 0)
+        bar_h = int(self.omnibar.height() or 48) if (hasattr(self, "omnibar") and not self.omnibar.isHidden()) else 0
+        avail_h = rail_h if rail_h >= 200 else max(200, win_h - bar_h)
+        vis_btn_count = sum(1 for b in all_btns if not b.isHidden())
+        min_needed = int(self._nav_lay.totalMinimumSize().height() or 0)
+        if avail_h > 0 and min_needed > avail_h:
+            if not collapsed and hasattr(self, "disk_card") and not self.disk_card.isHidden():
+                self.disk_card.hide()
+                self._nav_lay.activate()
+                min_needed = int(self._nav_lay.totalMinimumSize().height() or 0)
+            if vis_btn_count > 0 and min_needed > avail_h:
+                excess = min_needed - avail_h
+                reduce_per = (excess + vis_btn_count - 1) // vis_btn_count
+                clamped_h = max(22, btn_h - reduce_per)
+                for b in all_btns:
+                    b.setFixedHeight(clamped_h)
+                self._nav_lay.activate()
+
     def _set_rail_collapsed(self, collapsed: bool) -> None:
         self._rail_collapsed = bool(collapsed)
         target_w = 68 if self._rail_collapsed else 208
-        btn_h = _RAIL_BTN_H_COLLAPSED if self._rail_collapsed else _RAIL_BTN_H_EXPANDED
         was_updates = self.updatesEnabled()
         self.setUpdatesEnabled(False)
         try:
-            if hasattr(self, "_nav_lay"):
-                if self._rail_collapsed:
-                    self._nav_lay.setContentsMargins(8, 10, 8, 10)
-                    self._nav_lay.setSpacing(4)
-                else:
-                    self._nav_lay.setContentsMargins(12, 12, 10, 12)
-                    self._nav_lay.setSpacing(4)
             if self._rail_collapsed:
-                self.disk_card.hide()
                 for wbtn in self._ws_rail_buttons.values():
                     wbtn.setText("")
-                    wbtn.setFixedHeight(btn_h)
                     wbtn.set_collapsed(True)
                 for btn in self._nav_buttons.values():
                     btn.setText("")
-                    btn.setFixedHeight(btn_h)
                     btn.set_collapsed(True)
                 if hasattr(self, "ws_quick_btn"):
                     self.ws_quick_btn.setText("")
-                    self.ws_quick_btn.setFixedHeight(btn_h)
                     self.ws_quick_btn.set_collapsed(True)
                 if hasattr(self, "app_update_btn"):
                     self.app_update_btn.setText("")
-                    self.app_update_btn.setFixedHeight(btn_h)
                     self.app_update_btn.set_collapsed(True)
                 self.accounts_btn.setText("")
-                self.accounts_btn.setFixedHeight(btn_h)
                 self.accounts_btn.set_collapsed(True)
             else:
-                self.disk_card.show()
                 for wk, wlbl in self._ws_rail_labels.items():
                     wbtn = self._ws_rail_buttons[wk]
                     wbtn.setText(f"  {wlbl}")
-                    wbtn.setFixedHeight(btn_h)
                     wbtn.set_collapsed(False)
                 for k, base_lbl in self._nav_labels.items():
                     self._nav_buttons[k].setText(f"  {base_lbl}")
-                    self._nav_buttons[k].setFixedHeight(btn_h)
                     self._nav_buttons[k].set_collapsed(False)
                 if hasattr(self, "ws_quick_btn"):
-                    next_workspace = {"cinema": "live", "live": "music", "music": "grab", "grab": "cinema"}.get(self._current_workspace, "cinema")
-                    next_labels = {"cinema": "影院", "live": "直播", "music": "音乐", "grab": "采集"}
+                    next_workspace = {
+                        "cinema": "live",
+                        "live": "music",
+                        "music": "grab",
+                        "grab": "ebook",
+                        "ebook": "cinema",
+                    }.get(self._current_workspace, "cinema")
+                    next_labels = {
+                        "cinema": "影院",
+                        "live": "直播",
+                        "music": "音乐",
+                        "grab": "采集",
+                        "ebook": "电子书",
+                    }
                     self.ws_quick_btn.setText(f"  {next_labels[next_workspace]}")
-                    self.ws_quick_btn.setFixedHeight(btn_h)
                     self.ws_quick_btn.set_collapsed(False)
                 if hasattr(self, "app_update_btn"):
                     self.app_update_btn.setText("  检查更新")
-                    self.app_update_btn.setFixedHeight(btn_h)
                     self.app_update_btn.set_collapsed(False)
                 self.accounts_btn.setText("  账号与会员")
-                self.accounts_btn.setFixedHeight(btn_h)
                 self.accounts_btn.set_collapsed(False)
             if hasattr(self, "mini_player"):
                 self.mini_player.set_collapsed(self._rail_collapsed)
             self.nav_rail.setFixedWidth(target_w)
+            self._apply_adaptive_rail_metrics()
             self.nav_rail.set_active_button(
                 self._nav_buttons.get(self._current_page),
                 animate=motion_enabled(self),
@@ -2073,7 +2295,7 @@ class StudioWindow(QMainWindow):
             self._refresh_nav_icons()
         finally:
             self.setUpdatesEnabled(was_updates)
-        if not self._rail_collapsed:
+        if not self._rail_collapsed and not self.disk_card.isHidden():
             self._refresh_disk_bar()
 
     def _toggle_rail(self) -> None:
@@ -2205,6 +2427,8 @@ class StudioWindow(QMainWindow):
             if self.isMinimized():
                 if self._db_portal_active:
                     self._close_db_portal()
+                if self._ebook_fullscreen:
+                    self._set_ebook_fullscreen(False)
                 if self._live_fullscreen or self._current_workspace == "live":
                     self._stop_live_playback()
                 self._pause_cinema_for_exit()
@@ -2223,6 +2447,8 @@ class StudioWindow(QMainWindow):
             try:
                 if self._db_portal_active:
                     self._close_db_portal()
+                if self._ebook_fullscreen:
+                    self._set_ebook_fullscreen(False)
                 self._stop_live_playback()
                 self._pause_cinema_for_exit()
                 self._stop_library_lightbox()
@@ -2264,6 +2490,10 @@ class StudioWindow(QMainWindow):
             self.omnibar.set_compact(narrow)
         if self._user_rail_override is False and narrow and not self._rail_collapsed:
             self._set_rail_collapsed(True)
+        else:
+            self._apply_adaptive_rail_metrics()
+            if hasattr(self, "nav_rail"):
+                self.nav_rail.set_active_button(self._nav_buttons.get(self._current_page), animate=False)
         if hasattr(self, "drawer") and self.drawer.isVisible():
             self.drawer.place()
         if hasattr(self, "popover") and self.popover.isVisible():
@@ -2345,11 +2575,15 @@ class StudioWindow(QMainWindow):
                     pass
         pm = getattr(self, "page_music", None)
         cnhifi_pg = getattr(pm, "cnhifi_page", None) if pm is not None else None
+        pe = getattr(self, "_page_ebook", None)
+        pe_disc = getattr(pe, "discover_sec", None) if pe is not None else None
         pages = (
             getattr(self, "page_cinema", None),
             getattr(self, "page_live", None),
             pm,
             cnhifi_pg,
+            pe,
+            pe_disc,
             getattr(self, "_page_cinema", None),
             getattr(self, "_page_live", None),
             getattr(self, "_page_music", None),
@@ -2367,6 +2601,12 @@ class StudioWindow(QMainWindow):
                     fn()
                 except Exception:
                     pass
+        pe_hbar = getattr(pe_disc, "history_bar", None) if pe_disc is not None else None
+        if pe_hbar is not None and hasattr(pe_hbar, "refresh"):
+            try:
+                pe_hbar.refresh()
+            except Exception:
+                pass
         pop = getattr(self, "popover", None)
         hbar = getattr(pop, "history_bar", None) if pop is not None else None
         if hbar is not None and hasattr(hbar, "refresh"):
@@ -2395,6 +2635,9 @@ class StudioWindow(QMainWindow):
             cnhifi_pg = getattr(pm, "cnhifi_page", None) if pm is not None else None
             if cnhifi_pg is not None and hasattr(cnhifi_pg, "search_keyword"):
                 cnhifi_pg.search_keyword(kw)
+        elif sc == "ebook":
+            self.switch_workspace("ebook", target_page="ebook_discover")
+            self.page_ebook.search_books(kw)
         elif sc == "library":
             self.switch_page("library")
             pg = self.page_library
@@ -2787,6 +3030,10 @@ class StudioWindow(QMainWindow):
             ("直播", fmt("Ctrl+Shift+2"), lambda: self.switch_workspace("live")),
             ("音乐", fmt("Ctrl+Shift+3"), lambda: self.switch_workspace("music", target_page="music_discover")),
             ("采集工作区", fmt("Ctrl+Shift+4"), lambda: self.switch_workspace("grab")),
+            ("电子书", fmt("Ctrl+Shift+5"), lambda: self.switch_workspace("ebook")),
+            ("聚合书城", "电子书 · 多源全本检索与分类浏览", lambda: self.switch_workspace("ebook", target_page="ebook_discover")),
+            ("离线书架", "电子书 · 本地藏书管理与离线阅读", lambda: self.switch_workspace("ebook", target_page="ebook_shelf")),
+            ("书源与导出", "电子书 · 书源测速与多格式离线导出", lambda: self.switch_workspace("ebook", target_page="ebook_sources")),
             ("采集", fmt("Ctrl+1"), lambda: self.switch_page("capture")),
             ("全网搜源", fmt("Ctrl+2"), lambda: self.switch_page("discover")),
             ("网页嗅探", fmt("Ctrl+3"), lambda: self.switch_page("sniff")),
@@ -3042,6 +3289,11 @@ class StudioWindow(QMainWindow):
                 lambda kw=q_raw: self._search_in_music(kw),
             ))
             out.append((
+                f"在电子书搜『{short_q}』",
+                "聚合书城全本检索",
+                lambda kw=q_raw: self._search_in_ebook(kw),
+            ))
+            out.append((
                 f"全网三源齐搜『{short_q}』",
                 "磁力 · 网盘 · 电子书齐搜",
                 lambda kw=q_raw: self._search_all_in_discover(kw),
@@ -3125,17 +3377,7 @@ class StudioWindow(QMainWindow):
             return
         try:
             apply_windows_titlebar(self)
-            btn_h = _RAIL_BTN_H_COLLAPSED if self._rail_collapsed else _RAIL_BTN_H_EXPANDED
-            for wbtn in self._ws_rail_buttons.values():
-                wbtn.setFixedHeight(btn_h)
-            for btn in self._nav_buttons.values():
-                btn.setFixedHeight(btn_h)
-            if hasattr(self, "ws_quick_btn"):
-                self.ws_quick_btn.setFixedHeight(btn_h)
-            if hasattr(self, "app_update_btn"):
-                self.app_update_btn.setFixedHeight(btn_h)
-            if hasattr(self, "accounts_btn"):
-                self.accounts_btn.setFixedHeight(btn_h)
+            self._apply_adaptive_rail_metrics()
             self._refresh_nav_icons()
             self.nav_rail.update()
             if self._page_transfers is not None:
@@ -3297,13 +3539,79 @@ class StudioWindow(QMainWindow):
             self.drop_overlay.dismiss()
         super().dragLeaveEvent(event)
 
+    @staticmethod
+    def _is_ebook_drop_candidate(path_str: str) -> bool:
+        fp = Path(str(path_str or ""))
+        ext = fp.suffix.lower()
+        if ext not in _DROPPED_EBOOK_EXTS:
+            return False
+        try:
+            if fp.exists() and fp.is_dir():
+                return False
+        except OSError:
+            return False
+        if ext != ".txt":
+            return True
+        name_low = fp.name.lower()
+        if "cookie" in name_low:
+            return False
+        try:
+            if not fp.is_file():
+                return name_low not in {"urls.txt", "links.txt"}
+            with fp.open("rb") as fh:
+                raw_head = fh.read(16384)
+        except OSError:
+            return False
+        text_head = ""
+        for enc in ("utf-8-sig", "gb18030", "latin-1"):
+            try:
+                text_head = raw_head.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        head_low = text_head.lower()
+        if "netscape http cookie" in head_low or "# http cookie file" in head_low:
+            return False
+        non_comment: list[str] = []
+        for raw_ln in text_head.splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            if ln.count("\t") >= 6:
+                up = f"\t{ln.upper()}\t"
+                if "\tTRUE\t" in up or "\tFALSE\t" in up:
+                    return False
+            non_comment.append(ln)
+        if not non_comment:
+            return True
+        url_markers = ("http://", "https://", "magnet:?", "thunder://", "ed2k://", "ftp://")
+        url_lines = sum(1 for ln in non_comment if any(m in ln.lower() for m in url_markers))
+        if url_lines == len(non_comment):
+            return False
+        if url_lines >= 1 and (url_lines * 2 >= len(non_comment)) and sum(len(ln) for ln in non_comment) < 600:
+            return False
+        return True
+
+    def _is_pure_ebook_file_drop(self, paths: list[str], urls: list) -> bool:
+        if not paths or not urls:
+            return False
+        if not all(u.isLocalFile() and u.toLocalFile() for u in urls):
+            return False
+        return all(self._is_ebook_drop_candidate(p) for p in paths)
+
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
         if hasattr(self, "drop_overlay"):
             self.drop_overlay.dismiss()
         md = event.mimeData()
         if md.hasUrls():
-            paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile() and u.toLocalFile()]
+            urls = list(md.urls())
+            paths = [u.toLocalFile() for u in urls if u.isLocalFile() and u.toLocalFile()]
             if paths:
+                if self._is_pure_ebook_file_drop(paths, urls):
+                    self.switch_workspace("ebook")
+                    self.page_ebook.import_and_open_paths(paths)
+                    event.acceptProposedAction()
+                    return
                 self.page_capture.handle_dropped_files(paths)
                 self.switch_page("capture")
                 event.acceptProposedAction()
@@ -3824,6 +4132,7 @@ class StudioWindow(QMainWindow):
             self._page_sniff,
             self._page_subscriptions,
             self._page_control,
+            self._page_ebook,
             self.page_cinema,
             self.page_live,
             self.page_music,

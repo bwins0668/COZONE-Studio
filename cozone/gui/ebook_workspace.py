@@ -22,6 +22,7 @@ def _book_label(option, item, repeated):
 
 class EbookWorkspace(SimpleCollectionWorkspace):
     zlib_account_requested = Signal()
+    open_ebook_reader_requested = Signal(str)
     KIND = 'ebooks'
     OBJECT_NAME = 'ebookWorkspace'
     PLACEHOLDER = '搜索书名或作者'
@@ -54,6 +55,15 @@ class EbookWorkspace(SimpleCollectionWorkspace):
         row.addWidget(label)
         row.addWidget(self.format_combo)
         row.addStretch(1)
+        self.reader_hub_button = QPushButton('打开电子书架', bar)
+        self.reader_hub_button.setObjectName('ebookOpenHub')
+        self.reader_hub_button.setToolTip('打开电子书阅读与导出')
+        self.reader_hub_button.clicked.connect(
+            lambda: self.open_ebook_reader_requested.emit(
+                self.query_edit.text().strip() if hasattr(self, 'query_edit') else ''
+            )
+        )
+        row.addWidget(self.reader_hub_button)
         self.account_button = QPushButton('Z-Library 账号', bar)
         self.account_button.setObjectName('ebookZlibAccount')
         self.account_button.clicked.connect(lambda: self.zlib_account_requested.emit())
@@ -65,12 +75,13 @@ class EbookWorkspace(SimpleCollectionWorkspace):
         if self._embedded:
             label.setProperty('role', 'muted')
             self.format_combo.setFixedHeight(30)
-            self.account_button.setProperty('chrome', 'tool')
-            self.account_button.setProperty('tier', 'ghost')
-            self.account_button.setFixedHeight(28)
-            self.account_button.setCursor(Qt.PointingHandCursor)
-            self.account_button.style().unpolish(self.account_button)
-            self.account_button.style().polish(self.account_button)
+            for btn in (self.reader_hub_button, self.account_button):
+                btn.setProperty('chrome', 'tool')
+                btn.setProperty('tier', 'ghost')
+                btn.setFixedHeight(28)
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
         self.refresh_account_button()
 
     def refresh_account_button(self):

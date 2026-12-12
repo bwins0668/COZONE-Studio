@@ -7,8 +7,9 @@ Provides:
   ``GetCompressedFileSizeW`` on Windows when available.
 - ``compact_sqlite_databases``: checkpoints SQLite WAL journals (``TRUNCATE``) and runs
   non-destructive ``VACUUM`` when unlocked.
-- ``purge_ephemeral_caches``: safely clears ephemeral poster / EPG / media_temp /
-  update_staging caches and checkpoints SQLite WAL files (NEVER touches user downloads,
+- ``purge_ephemeral_caches``: safely clears ephemeral poster / ebook_covers / EPG /
+  media_temp / ebook_cache / update_staging caches and checkpoints SQLite WAL files
+  (including ``ebook_library.db``; NEVER touches user downloads, offline ebooks,
   library records, cookies, favorites/watchlist, or settings).
 - ``compress_install_dir_lzx``: invokes Windows ``compact.exe /c /s /exe:LZX`` with
   ``CREATE_NO_WINDOW`` on Windows NTFS, and cleanly reports ``supported=False`` on macOS.
@@ -34,16 +35,25 @@ _ORIG_APP_DIR = app_dir
 _INVALID_FILE_SIZE = 0xFFFFFFFF
 _SQLITE_HEADER = b"SQLite format 3\x00"
 _SQLITE_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
+KNOWN_SQLITE_DATABASES: tuple[str, ...] = (
+    "library.db",
+    "cinema_state.db",
+    "music_library.db",
+    "comic_state.db",
+    "ebook_library.db",
+)
 _NAMED_CACHE_ENTRIES = frozenset(
     {
         "live-logos",
         "cinema_posters",
         "thumbs",
         "poster_cache",
+        "ebook_covers",
         "live-epg-cache.json",
         "epg_cache",
         "media_temp",
         "probe_tmp",
+        "ebook_cache",
         "QtWebEngine",
         "WebKit",
         "com.cozone.app",
@@ -217,6 +227,7 @@ def _ephemeral_targets() -> dict[str, list[Path]]:
         app / "thumbs",
         app / "poster_cache",
         croot / "live-logos",
+        croot / "ebook_covers",
     ]
     epg_paths = [
         croot / "live-epg-cache.json",
@@ -228,6 +239,7 @@ def _ephemeral_targets() -> dict[str, list[Path]]:
         app / "probe_tmp",
         croot / "media_temp",
         croot / "probe_tmp",
+        croot / "ebook_cache",
     ]
     webengine_paths = [
         croot / "QtWebEngine",
@@ -333,11 +345,25 @@ def compact_sqlite_databases(db_dir: Path | None = None, *, vacuum: bool = True)
             "errors": [f"{root}: {exc}"],
         }
 
+    seen_names = {e.name.lower() for e in entries}
+    for db_name in KNOWN_SQLITE_DATABASES:
+        if db_name.lower() not in seen_names:
+            cand = root / db_name
+            if cand.is_file():
+                entries.append(cand)
+                seen_names.add(db_name.lower())
+
     for fp in entries:
         if fp.suffix.lower() not in _SQLITE_SUFFIXES:
             continue
         low_name = fp.name.lower()
-        if "-damaged-" in low_name or "-backup-" in low_name or low_name.endswith(".restoring"):
+        if (
+            "-damaged-" in low_name
+            or "-backup-" in low_name
+            or "-corrupt-" in low_name
+            or ".corrupt-" in low_name
+            or low_name.endswith(".restoring")
+        ):
             continue
         if not _is_valid_sqlite_file(fp):
             continue

@@ -72,7 +72,7 @@ def test_clean_omnibar_workspace_labels_and_ctrl_f(qapp, tmp_path: Path, monkeyp
 
     # Workspace rail labels must drop redundant "COZONE " prefix
     rail_labels = [item[1] for item in win_mod._WORKSPACE_RAIL_ITEMS]
-    assert rail_labels == ["影院", "直播", "音乐", "采集"]
+    assert rail_labels == ["影院", "直播", "音乐", "采集", "电子书"]
     for lbl in rail_labels:
         assert "COZONE" not in lbl
 
@@ -80,7 +80,7 @@ def test_clean_omnibar_workspace_labels_and_ctrl_f(qapp, tmp_path: Path, monkeyp
     if hasattr(WorkspaceSwitcherPopover, "_MODULES"):
         pop_labels = [m[1] for m in WorkspaceSwitcherPopover._MODULES]
         assert all("COZONE" not in x for x in pop_labels)
-        assert {"影院", "直播", "音乐", "采集"} <= set(pop_labels)
+        assert {"影院", "直播", "音乐", "采集", "电子书"} <= set(pop_labels)
 
     win = _make_studio_window(qapp, tmp_path, monkeypatch)
     try:
@@ -137,19 +137,21 @@ def test_clean_omnibar_workspace_labels_and_ctrl_f(qapp, tmp_path: Path, monkeyp
         qapp.processEvents()
         assert bar.notify_btn.isHidden() is True
 
-        # OmniBar.input hidden in cinema/live/music and visible in grab
-        for ws in ("cinema", "live", "music"):
+        # OmniBar.input hidden in cinema/live/music/ebook and visible in grab
+        for ws in ("cinema", "live", "music", "ebook"):
             win.switch_workspace(ws)
             qapp.processEvents()
             assert bar.input.isVisible() is False, f"OmniBar.input should be hidden in {ws}"
             ws_btn_text = bar.ws_btn.text() if hasattr(bar, "ws_btn") else ""
             assert "COZONE" not in ws_btn_text
+            if hasattr(bar, "_brand_title"):
+                assert "COZONE" not in bar._brand_title.text()
 
         win.switch_workspace("grab")
         qapp.processEvents()
         assert bar.input.isVisible() is True
 
-        # Ctrl+F (_focus_page_search) focuses search in Cinema and Music
+        # Ctrl+F (_focus_page_search) focuses search in Cinema, Music, and Ebook
         win.switch_workspace("cinema")
         qapp.processEvents()
         win._focus_page_search()
@@ -163,6 +165,14 @@ def test_clean_omnibar_workspace_labels_and_ctrl_f(qapp, tmp_path: Path, monkeyp
         music_search = getattr(win.page_music, "search_input", None)
         assert music_search is not None
         assert music_search.hasFocus() or qapp.focusWidget() is music_search
+
+        win.switch_workspace("ebook", target_page="ebook_discover")
+        qapp.processEvents()
+        win._focus_page_search()
+        qapp.processEvents()
+        ebook_search = getattr(win.page_ebook.discover_sec, "search_edit", None)
+        assert ebook_search is not None
+        assert ebook_search.hasFocus() or qapp.focusWidget() is ebook_search
 
         # _check_network_recovery offloads DNS when probe_fn is None, keeps sync path when probe_fn provided
         called_sync = []

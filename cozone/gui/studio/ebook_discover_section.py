@@ -1,0 +1,1069 @@
+"""方案 05 · 全网多源聚合寻书台（免登录分类直达、并发多源检索、实时书源矩阵与双列封面流）。"""
+from __future__ import annotations
+
+from collections.abc import Callable
+import inspect
+import os
+import unicodedata
+from typing import TYPE_CHECKING, Any
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core.ebook_ast import (
+    CATEGORY_LABELS,
+    STANDARD_CATEGORIES,
+    normalize_category_key,
+)
+from ...core.search_history_store import (
+    sanitize_search_query,
+    shared_search_history_store,
+    should_record_query,
+)
+from ..qthreads import FnWorker, disconnect_all, release
+from .ebook_widgets import AsyncCoverPool, EbookCatalogCard, normalize_book_card_dict
+from .search_history_bar import SearchHistoryBar
+from .theme import studio_theme
+from .widgets import EmptyState, FlowLayout, StudioCard, _bind_theme_changed
+
+if TYPE_CHECKING:
+    from ...core.ebook_hub import EbookHubService
+    from ...core.ebook_store import EbookStore
+
+_FORMAT_FILTER_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("全部格式", ""),
+    ("在线全本", "stream"),
+    ("EPUB", "epub"),
+    ("PDF", "pdf"),
+    ("TXT", "txt"),
+    ("MOBI / AZW3", "mobi"),
+)
+
+_DEFAULT_COLLAPSED_SOURCE_PILLS = 12
+
+
+def _norm_identity_part(text: str) -> str:
+    cleaned = unicodedata.normalize("NFC", str(text or "").strip()).casefold()
+    return "".join(ch for ch in cleaned if ch.isalnum())
+
+
+def _call_hub_method(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Invoke a hub method passing only keyword arguments accepted by its signature."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **filtered)
+
+
+class EbookDiscoverSection(QWidget):
+    """方案 05 · 全网多源聚合寻书台。"""
+
+    open_book_requested = Signal(object)
+    cache_book_requested = Signal(object)
+    export_book_requested = Signal(object)
+    manage_sources_requested = Signal()
+
+    def __init__(
+        self,
+        hub: EbookHubService,
+        store: EbookStore,
+        cover_pool: AsyncCoverPool,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("ebookDiscoverSection")
+        self.hub = hub
+        self.store = store
+        self.cover_pool = cover_pool
+
+        self._shut = False
+        self._initial_loaded = False
+        self._req_gen = 0
+        self._active_worker: FnWorker | None = None
+
+        self._mode: str = "category"  # "category" | "search"
+        self._active_category: str = "all"
+        self._active_query: str = ""
+        self._active_source_id: str = ""
+        self._sources_expanded: bool = False
+
+        self._raw_items: list[dict[str, Any]] = []
+        self._source_counts: dict[str, int] = {}
+        self._queried_source_count: int = 0
+        self._last_error: str = ""
+
+        self._cards: list[EbookCatalogCard] = []
+        self._grid_cols: int = 2
+        self.category_buttons: dict[str, QPushButton] = {}
+        self.source_buttons: dict[str, QPushButton] = {}
+
+        self._build_ui()
+        self._sync_icons()
+        _bind_theme_changed(self, "_sync_icons")
+        self.refresh_sources()
+        self._show_idle_empty_state()
+
+    # ------------------------------------------------------------------ UI construction
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(10)
+
+        # 1. Top Header Row: Title + Search Edit + Primary Pearl Search + Format Filter + Source Mgmt
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(10)
+
+        self.title_label = QLabel("聚合书城", self)
+        self.title_label.setTextFormat(Qt.PlainText)
+        self.title_label.setProperty("role", "title")
+        header_row.addWidget(self.title_label, 0, Qt.AlignVCenter)
+
+        header_row.addSpacing(6)
+
+        self.search_edit = QLineEdit(self)
+        self.search_edit.setObjectName("ebookDiscoverSearchEdit")
+        self.search_edit.setPlaceholderText("")
+        self.search_edit.setAccessibleName("搜索书名、作者或 ISBN")
+        self.search_edit.setToolTip("输入书名、作者或 ISBN")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setMinimumHeight(34)
+        self.search_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._search_lead_action = self.search_edit.addAction(
+            studio_theme.icon("search", "subtle", 14),
+            QLineEdit.LeadingPosition,
+        )
+        self.search_edit.returnPressed.connect(self._on_search_submitted)
+        header_row.addWidget(self.search_edit, 1)
+
+        self.search_btn = QPushButton("全源搜索", self)
+        self.search_btn.setObjectName("ebookDiscoverSearchBtn")
+        self.search_btn.setProperty("tier", "primary")
+        self.search_btn.setCursor(Qt.PointingHandCursor)
+        self.search_btn.setMinimumHeight(34)
+        self.search_btn.setToolTip("检索全部已启用书源")
+        self.search_btn.clicked.connect(self._on_search_submitted)
+        header_row.addWidget(self.search_btn, 0)
+
+        self.format_combo = QComboBox(self)
+        self.format_combo.setObjectName("ebookDiscoverFormatCombo")
+        self.format_combo.setAccessibleName("按电子书格式筛选")
+        self.format_combo.setToolTip("筛选书籍格式")
+        self.format_combo.setMinimumHeight(34)
+        self.format_combo.setMinimumWidth(124)
+        for label, code in _FORMAT_FILTER_OPTIONS:
+            self.format_combo.addItem(label, code)
+        self.format_combo.currentIndexChanged.connect(self._on_format_filter_changed)
+        header_row.addWidget(self.format_combo, 0)
+
+        self.manage_sources_btn = QPushButton("书源管理", self)
+        self.manage_sources_btn.setObjectName("ebookDiscoverManageSourcesBtn")
+        self.manage_sources_btn.setProperty("tier", "ghost")
+        self.manage_sources_btn.setCursor(Qt.PointingHandCursor)
+        self.manage_sources_btn.setMinimumHeight(34)
+        self.manage_sources_btn.setToolTip("管理书源与测速")
+        self.manage_sources_btn.clicked.connect(self.manage_sources_requested.emit)
+        header_row.addWidget(self.manage_sources_btn, 0)
+
+        root.addLayout(header_row)
+
+        # 2. Recent Search History Strip (scope="ebook")
+        self.history_bar = SearchHistoryBar(self, max_visible=8, compact=True)
+        self.search_history_bar = self.history_bar
+        self.history_bar.bind_callbacks(
+            load_fn=lambda: shared_search_history_store().list_recent("ebook", limit=8),
+            on_select=self._on_history_selected,
+            remove_fn=self._on_history_removed,
+            clear_fn=self._on_history_cleared,
+        )
+        root.addWidget(self.history_bar)
+
+        # 3. Category Pill Bar + Live Source Matrix Strip inside a calm surface card
+        self.filter_card = StudioCard(self, padding=(14, 10, 14, 10), spacing=8)
+        self.filter_card.setObjectName("studioSurfaceCard")
+        fc_body = self.filter_card.body_layout()
+
+        # 3a. Category Pill Bar (全面接入分类 · 点击即看)
+        cat_row = QHBoxLayout()
+        cat_row.setContentsMargins(0, 0, 0, 0)
+        cat_row.setSpacing(10)
+
+        cat_caption = QLabel("题材分类", self.filter_card)
+        cat_caption.setTextFormat(Qt.PlainText)
+        cat_caption.setProperty("role", "subtle")
+        cat_row.addWidget(cat_caption, 0, Qt.AlignTop)
+
+        self._cat_pills_host = QWidget(self.filter_card)
+        self._cat_flow = FlowLayout(self._cat_pills_host, margin=0, spacing=6)
+        self._cat_group = QButtonGroup(self)
+        self._cat_group.setExclusive(True)
+
+        categories = self._resolve_categories()
+        for cat_key, cat_label in categories:
+            btn = QPushButton(cat_label, self._cat_pills_host)
+            btn.setObjectName(f"ebookCatPill_{cat_key}")
+            btn.setProperty("pill", True)
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setMinimumHeight(28)
+            btn.setToolTip(f"浏览{cat_label}")
+            if cat_key == "all":
+                btn.setChecked(True)
+            self._cat_group.addButton(btn)
+            btn.clicked.connect(lambda _c=False, k=cat_key: self.load_category(k))
+            self._cat_flow.addWidget(btn)
+            self.category_buttons[cat_key] = btn
+
+        cat_row.addWidget(self._cat_pills_host, 1)
+        fc_body.addLayout(cat_row)
+
+        div = QFrame(self.filter_card)
+        div.setObjectName("studioDialogDivider")
+        div.setFixedHeight(1)
+        fc_body.addWidget(div)
+
+        # 3b. Live Source Matrix Strip + Status Summary Label
+        src_row = QHBoxLayout()
+        src_row.setContentsMargins(0, 0, 0, 0)
+        src_row.setSpacing(10)
+
+        src_caption = QLabel("实时书源", self.filter_card)
+        src_caption.setTextFormat(Qt.PlainText)
+        src_caption.setProperty("role", "subtle")
+        src_row.addWidget(src_caption, 0, Qt.AlignTop)
+
+        self._src_pills_host = QWidget(self.filter_card)
+        self._src_flow = FlowLayout(self._src_pills_host, margin=0, spacing=6)
+        src_row.addWidget(self._src_pills_host, 1)
+
+        self.status_label = QLabel("已检索 0 个书源 · 共 0 本", self.filter_card)
+        self.status_label.setObjectName("ebookDiscoverStatusLabel")
+        self.status_label.setTextFormat(Qt.PlainText)
+        self.status_label.setProperty("role", "muted")
+        self.status_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        src_row.addWidget(self.status_label, 0, Qt.AlignTop)
+
+        fc_body.addLayout(src_row)
+        root.addWidget(self.filter_card, 0)
+
+        # 4. Main Content Switcher: Page 0 = EmptyState, Page 1 = 2-Column Scrollable Results Grid
+        self.content_stack = QStackedWidget(self)
+
+        self.empty_state = EmptyState(
+            "点击分类或搜索书籍",
+            "支持免登录在线阅读、整书离线缓存与多格式转换导出",
+            icon_name="book",
+            action_text="浏览全部精选",
+            on_action=self._on_empty_primary_action,
+            secondary_text="书源管理",
+            on_secondary=self.manage_sources_requested.emit,
+            parent=self.content_stack,
+        )
+        self._empty_action_mode = "browse_all"
+        self.content_stack.addWidget(self.empty_state)
+
+        self.scroll_area = QScrollArea(self.content_stack)
+        self.scroll_area.setObjectName("ebookDiscoverScrollArea")
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.NoFrame)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        self.grid_container = QWidget(self.scroll_area)
+        grid_outer = QVBoxLayout(self.grid_container)
+        grid_outer.setContentsMargins(2, 2, 6, 12)
+        grid_outer.setSpacing(0)
+
+        self.grid_layout = QGridLayout()
+        self.grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.grid_layout.setHorizontalSpacing(12)
+        self.grid_layout.setVerticalSpacing(12)
+        self.grid_layout.setColumnStretch(0, 1)
+        self.grid_layout.setColumnStretch(1, 1)
+        grid_outer.addLayout(self.grid_layout)
+        grid_outer.addStretch(1)
+
+        self.scroll_area.setWidget(self.grid_container)
+        self.content_stack.addWidget(self.scroll_area)
+
+        root.addWidget(self.content_stack, 1)
+
+    def _resolve_categories(self) -> list[tuple[str, str]]:
+        try:
+            cats = list(self.hub.list_categories())
+            if cats:
+                return cats
+        except Exception:
+            pass
+        return list(STANDARD_CATEGORIES)
+
+    def _sync_icons(self) -> None:
+        try:
+            self._search_lead_action.setIcon(studio_theme.icon("search", "subtle", 14))
+            self.search_btn.setIcon(studio_theme.icon("search", "accent_fg", 14))
+            self.manage_sources_btn.setIcon(studio_theme.icon("sliders", "muted", 14))
+        except RuntimeError:
+            pass
+
+    # ------------------------------------------------------------------ Lifecycle & initial auto-load
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.ensure_initial_load()
+        self._maybe_reflow_columns()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._maybe_reflow_columns()
+
+    def ensure_initial_load(self) -> None:
+        """Auto-load ``load_category('all')`` once on first show in normal user runtime."""
+        if self._shut or self._initial_loaded:
+            return
+        if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("OG_SKIP_UPDATE_CHECK") == "1":
+            return
+        self._initial_loaded = True
+        self.load_category("all")
+
+    def focus_search(self) -> None:
+        """Focus and select the discover search input box."""
+        self.search_edit.setFocus(Qt.ShortcutFocusReason)
+        self.search_edit.selectAll()
+
+    def shutdown(self) -> None:
+        """Cancel any running discovery worker cleanly without blocking GUI teardown."""
+        if self._shut:
+            return
+        self._shut = True
+        self._req_gen += 1
+        self._cancel_active_worker()
+        self._clear_cards()
+
+    # ------------------------------------------------------------------ Public actions
+
+    def current_category(self) -> str:
+        return self._active_category
+
+    def current_source_filter(self) -> str:
+        return self._active_source_id
+
+    def current_format_filter(self) -> str:
+        return str(self.format_combo.currentData() or "").strip().lower()
+
+    def result_cards(self) -> list[EbookCatalogCard]:
+        return list(self._cards)
+
+    def result_items(self) -> list[dict[str, Any]]:
+        return [card.item() for card in self._cards]
+
+    def refresh_search_history(self) -> None:
+        self.history_bar.refresh()
+
+    def load_category(self, category_key: str = "all", *, source_id: str = "") -> None:
+        """Browse books in ``category_key`` immediately without requiring login or search keywords."""
+        if self._shut:
+            return
+        self._initial_loaded = True
+        raw_cat = str(category_key or "all").strip().lower()
+        cat_key = raw_cat if raw_cat in CATEGORY_LABELS else normalize_category_key(raw_cat)
+        target_sid = str(source_id or "").strip()
+
+        self._mode = "category"
+        self._active_category = cat_key
+        self._active_query = ""
+        self._active_source_id = target_sid
+        self._last_error = ""
+
+        self._set_checked_category_pill(cat_key)
+        self._sync_source_pill_checked()
+
+        self._req_gen += 1
+        gen = self._req_gen
+        self._cancel_active_worker()
+        self._enter_loading_feedback(
+            f"正在加载「{CATEGORY_LABELS.get(cat_key, '全部精选')}」书目…"
+        )
+
+        hub_ref = self.hub
+
+        def _job(stop: Callable[[], bool]) -> dict[str, Any]:
+            if stop():
+                return {"items": [], "enabled_sources": []}
+            sources = hub_ref.list_sources()
+            items = _call_hub_method(
+                hub_ref.browse_category,
+                cat_key,
+                source_id=target_sid,
+                page=1,
+                max_sources=8,
+                cancel=stop,
+            )
+            return {
+                "items": list(items or ()),
+                "sources": list(sources or ()),
+            }
+
+        worker = FnWorker(_job, abandon=True)
+        self._active_worker = worker
+        worker.done.connect(
+            lambda res, err, g=gen, w=worker: self._on_category_done(g, w, res, err),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def run_search(self, query: str | None = None) -> None:
+        """Fan out multi-source federated search across all enabled Legado and public providers."""
+        if self._shut:
+            return
+        raw_q = self.search_edit.text() if query is None else str(query or "")
+        clean_q = sanitize_search_query(raw_q)
+        if self.search_edit.text().strip() != clean_q:
+            self.search_edit.setText(clean_q)
+        if not clean_q:
+            self.load_category(self._active_category or "all")
+            return
+
+        self._initial_loaded = True
+        if should_record_query(clean_q):
+            try:
+                shared_search_history_store().record("ebook", clean_q)
+                self.history_bar.refresh()
+            except Exception:
+                pass
+
+        self._mode = "search"
+        self._active_query = clean_q
+        self._active_source_id = ""
+        self._last_error = ""
+
+        self._set_checked_category_pill("")
+        self._sync_source_pill_checked()
+
+        self._req_gen += 1
+        gen = self._req_gen
+        self._cancel_active_worker()
+        self._enter_loading_feedback(f"正在检索「{clean_q}」…")
+
+        hub_ref = self.hub
+
+        def _job(stop: Callable[[], bool]) -> dict[str, Any]:
+            if stop():
+                return {"items": [], "source_counts": {}, "sources": []}
+            sources = hub_ref.list_sources()
+            payload = _call_hub_method(
+                hub_ref.search_all,
+                clean_q,
+                page=1,
+                max_workers=10,
+                cancel=stop,
+            )
+            if isinstance(payload, dict):
+                items = list(payload.get("items") or ())
+                raw_counts = payload.get("source_counts")
+                counts = dict(raw_counts) if isinstance(raw_counts, dict) else {}
+            elif isinstance(payload, (list, tuple)):
+                items = list(payload)
+                counts = {}
+            else:
+                items = []
+                counts = {}
+            return {
+                "items": items,
+                "source_counts": counts,
+                "sources": list(sources or ()),
+            }
+
+        worker = FnWorker(_job, abandon=True)
+        self._active_worker = worker
+        worker.done.connect(
+            lambda res, err, g=gen, w=worker: self._on_search_done(g, w, res, err),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    search_books = run_search
+
+    # ------------------------------------------------------------------ Worker callbacks
+
+    def _cancel_active_worker(self) -> None:
+        worker = self._active_worker
+        self._active_worker = None
+        if worker is not None:
+            worker.cancel()
+            disconnect_all(worker.done)
+            release(worker)
+
+    def _enter_loading_feedback(self, status_text: str) -> None:
+        self.status_label.setText(status_text)
+        if not self._cards:
+            self._empty_action_mode = ""
+            self.empty_state.set_content(
+                "正在检索书源…",
+                "正在并发获取书目信息与封面，请稍候",
+                icon_name="globe",
+                action_text="",
+                secondary_text="",
+            )
+            self.content_stack.setCurrentWidget(self.empty_state)
+
+    def _on_category_done(
+        self,
+        gen: int,
+        worker: FnWorker,
+        result: Any,
+        error: Any,
+    ) -> None:
+        if self._active_worker is worker:
+            self._active_worker = None
+        release(worker)
+        if self._shut or gen != self._req_gen:
+            return
+
+        if error is not None:
+            self._last_error = str(error)
+            self._raw_items = []
+            self._source_counts = {}
+            self._queried_source_count = 0
+            self.refresh_sources()
+            self._render_filtered_results()
+            return
+
+        payload = result if isinstance(result, dict) else {}
+        items = [dict(it) for it in (payload.get("items") or ()) if isinstance(it, dict)]
+        sources = [dict(s) for s in (payload.get("sources") or ()) if isinstance(s, dict)]
+
+        counts = self._tally_item_sources(items)
+        enabled_sources = [s for s in sources if s.get("enabled", True)]
+        if self._active_source_id:
+            queried_n = 1
+        elif enabled_sources:
+            queried_n = max(len(counts), min(8, len(enabled_sources)))
+        else:
+            queried_n = len(counts)
+
+        self._last_error = ""
+        self._raw_items = items
+        self._source_counts = counts
+        self._queried_source_count = queried_n
+        self.refresh_sources(sources_snapshot=sources)
+        self._render_filtered_results()
+
+    def _on_search_done(
+        self,
+        gen: int,
+        worker: FnWorker,
+        result: Any,
+        error: Any,
+    ) -> None:
+        if self._active_worker is worker:
+            self._active_worker = None
+        release(worker)
+        if self._shut or gen != self._req_gen:
+            return
+
+        if error is not None:
+            self._last_error = str(error)
+            self._raw_items = []
+            self._source_counts = {}
+            self._queried_source_count = 0
+            self.refresh_sources()
+            self._render_filtered_results()
+            return
+
+        payload = result if isinstance(result, dict) else {}
+        items = [dict(it) for it in (payload.get("items") or ()) if isinstance(it, dict)]
+        sources = [dict(s) for s in (payload.get("sources") or ()) if isinstance(s, dict)]
+        raw_counts = payload.get("source_counts")
+        if isinstance(raw_counts, dict) and raw_counts:
+            counts = {str(k): max(0, int(v or 0)) for k, v in raw_counts.items()}
+        else:
+            counts = self._tally_item_sources(items)
+
+        queried_n = len(counts) if counts else sum(1 for s in sources if s.get("enabled", True))
+        self._last_error = ""
+        self._raw_items = items
+        self._source_counts = counts
+        self._queried_source_count = queried_n
+        self.refresh_sources(sources_snapshot=sources)
+        self._render_filtered_results()
+
+    @staticmethod
+    def _tally_item_sources(items: list[dict[str, Any]]) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for item in items:
+            seen_for_book: set[str] = set()
+            sid = str(item.get("source_id") or "").strip()
+            if sid:
+                seen_for_book.add(sid)
+            for alt in item.get("alternative_hits") or ():
+                if isinstance(alt, dict):
+                    asid = str(alt.get("source_id") or "").strip()
+                    if asid:
+                        seen_for_book.add(asid)
+            for matched_sid in seen_for_book:
+                counts[matched_sid] = counts.get(matched_sid, 0) + 1
+        return counts
+
+    # ------------------------------------------------------------------ Source matrix & filters
+
+    def refresh_sources(self, *, sources_snapshot: list[dict[str, Any]] | None = None) -> None:
+        """Rebuild the Live Source Matrix Strip from ``hub.list_sources()`` and hit counts."""
+        if sources_snapshot is None:
+            try:
+                sources = [dict(s) for s in (self.hub.list_sources() or ()) if isinstance(s, dict)]
+            except Exception:
+                sources = []
+        else:
+            sources = list(sources_snapshot)
+
+        while self._src_flow.count():
+            li = self._src_flow.takeAt(0)
+            w = li.widget() if li is not None else None
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self.source_buttons.clear()
+
+        enabled_sources = [s for s in sources if s.get("enabled", True)]
+        name_by_id: dict[str, str] = {}
+        weight_by_id: dict[str, int] = {}
+        for s in sources:
+            sid = str(s.get("source_id") or "").strip()
+            if sid:
+                name_by_id[sid] = str(s.get("name") or s.get("source_name") or sid).strip()
+                try:
+                    weight_by_id[sid] = int(s.get("weight", 50))
+                except (TypeError, ValueError):
+                    weight_by_id[sid] = 50
+
+        # Include any hit source_id even if dynamically discovered
+        candidate_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for sid, cnt in sorted(
+            self._source_counts.items(),
+            key=lambda kv: (-int(kv[1]), -weight_by_id.get(kv[0], 50), kv[0]),
+        ):
+            if cnt > 0 and sid not in seen_ids:
+                seen_ids.add(sid)
+                candidate_ids.append(sid)
+
+        for s in sorted(enabled_sources, key=lambda row: -int(row.get("weight", 50) or 50)):
+            sid = str(s.get("source_id") or "").strip()
+            if sid and sid not in seen_ids:
+                seen_ids.add(sid)
+                candidate_ids.append(sid)
+
+        if self._active_source_id and self._active_source_id not in seen_ids:
+            candidate_ids.insert(0, self._active_source_id)
+            seen_ids.add(self._active_source_id)
+
+        total_count = len(self._raw_items)
+        all_label = f"全部书源 · {total_count}" if total_count > 0 and not self._active_source_id else "全部书源"
+        all_btn = QPushButton(all_label, self._src_pills_host)
+        all_btn.setObjectName("ebookSrcPill_all")
+        all_btn.setProperty("pill", True)
+        all_btn.setCheckable(True)
+        all_btn.setChecked(not self._active_source_id)
+        all_btn.setCursor(Qt.PointingHandCursor)
+        all_btn.setMinimumHeight(26)
+        all_btn.setToolTip("显示全部书源结果")
+        all_btn.clicked.connect(lambda _c=False: self._on_source_pill_clicked(""))
+        self._src_flow.addWidget(all_btn)
+        self.source_buttons[""] = all_btn
+
+        hit_count_positive = sum(1 for sid in candidate_ids if self._source_counts.get(sid, 0) > 0)
+        visible_cap = max(_DEFAULT_COLLAPSED_SOURCE_PILLS, hit_count_positive)
+        need_toggle = len(candidate_ids) > visible_cap
+        shown_ids = candidate_ids if (self._sources_expanded or not need_toggle) else candidate_ids[:visible_cap]
+        if self._active_source_id and self._active_source_id not in shown_ids:
+            shown_ids = [*shown_ids, self._active_source_id]
+
+        for sid in shown_ids:
+            disp = name_by_id.get(sid, sid)
+            cnt = int(self._source_counts.get(sid, 0) or 0)
+            pill_text = f"{disp} · {cnt}" if cnt > 0 else disp
+            btn = QPushButton(pill_text, self._src_pills_host)
+            btn.setObjectName(f"ebookSrcPill_{sid}")
+            btn.setProperty("pill", True)
+            btn.setCheckable(True)
+            btn.setChecked(self._active_source_id == sid)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setMinimumHeight(26)
+            btn.setToolTip("按此书源筛选结果")
+            btn.clicked.connect(lambda _c=False, s=sid: self._on_source_pill_clicked(s))
+            self._src_flow.addWidget(btn)
+            self.source_buttons[sid] = btn
+
+        if need_toggle:
+            hidden_n = max(0, len(candidate_ids) - len(shown_ids))
+            toggle_txt = "收起书源" if self._sources_expanded else f"更多书源 (+{hidden_n})"
+            toggle_btn = QPushButton(toggle_txt, self._src_pills_host)
+            toggle_btn.setObjectName("ebookSrcPillToggle")
+            toggle_btn.setProperty("tier", "ghost")
+            toggle_btn.setProperty("pill", True)
+            toggle_btn.setCursor(Qt.PointingHandCursor)
+            toggle_btn.setMinimumHeight(26)
+            toggle_btn.setToolTip("展开或收起书源")
+            toggle_btn.clicked.connect(self._toggle_sources_expanded)
+            self._src_flow.addWidget(toggle_btn)
+
+        if not self._initial_loaded and not self._raw_items and self._active_worker is None:
+            self.status_label.setText(f"已检索 {len(enabled_sources)} 个书源 · 共 0 本")
+
+    def _toggle_sources_expanded(self) -> None:
+        self._sources_expanded = not self._sources_expanded
+        self.refresh_sources()
+
+    def _set_checked_category_pill(self, cat_key: str) -> None:
+        self._cat_group.setExclusive(False)
+        for key, btn in self.category_buttons.items():
+            btn.setChecked(bool(cat_key) and key == cat_key)
+        self._cat_group.setExclusive(True)
+
+    def _sync_source_pill_checked(self) -> None:
+        for sid, btn in self.source_buttons.items():
+            btn.setChecked(sid == self._active_source_id)
+
+    def _on_source_pill_clicked(self, source_id: str) -> None:
+        sid = str(source_id or "").strip()
+        if self._mode == "search" and self._active_query:
+            self._active_source_id = sid
+            self._sync_source_pill_checked()
+            self._render_filtered_results()
+            return
+        self.load_category(self._active_category or "all", source_id=sid)
+
+    def _on_format_filter_changed(self, _index: int = 0) -> None:
+        if self._active_worker is not None:
+            return
+        if not self._initial_loaded and not self._raw_items:
+            return
+        self._render_filtered_results()
+
+    def _on_search_submitted(self) -> None:
+        clean_q = sanitize_search_query(self.search_edit.text())
+        if clean_q:
+            self.run_search(clean_q)
+        else:
+            self.load_category(self._active_category or "all")
+
+    def _on_history_selected(self, query: str) -> None:
+        self.search_edit.setText(query)
+        self.run_search(query)
+
+    def _on_history_removed(self, query: str) -> None:
+        shared_search_history_store().remove("ebook", query)
+        self.history_bar.refresh()
+
+    def _on_history_cleared(self) -> None:
+        shared_search_history_store().clear("ebook")
+        self.history_bar.refresh()
+
+    # ------------------------------------------------------------------ Filtering & store enrichment
+
+    def _filter_items(self) -> list[dict[str, Any]]:
+        fmt_pref = self.current_format_filter()
+        target_sid = self._active_source_id
+        out: list[dict[str, Any]] = []
+
+        for raw in self._raw_items:
+            candidate = self._project_item_for_source(raw, target_sid)
+            if candidate is None:
+                continue
+            if fmt_pref and not self._matches_format_filter(candidate, fmt_pref):
+                continue
+            out.append(candidate)
+        return out
+
+    @staticmethod
+    def _project_item_for_source(item: dict[str, Any], target_sid: str) -> dict[str, Any] | None:
+        if not target_sid:
+            return dict(item)
+        if str(item.get("source_id") or "").strip() == target_sid:
+            return dict(item)
+        alts = [a for a in (item.get("alternative_hits") or ()) if isinstance(a, dict)]
+        matched_alt: dict[str, Any] | None = None
+        remaining_alts: list[dict[str, Any]] = []
+        for alt in alts:
+            if matched_alt is None and str(alt.get("source_id") or "").strip() == target_sid:
+                matched_alt = alt
+            else:
+                remaining_alts.append(alt)
+        if matched_alt is None:
+            return None
+
+        primary_snapshot = {k: v for k, v in item.items() if k != "alternative_hits"}
+        projected = dict(item)
+        projected.update(
+            {
+                "source_id": matched_alt.get("source_id") or item.get("source_id"),
+                "source_name": matched_alt.get("source_name") or item.get("source_name"),
+                "book_url": matched_alt.get("book_url") or item.get("book_url"),
+                "formats": list(matched_alt.get("formats") or item.get("formats") or ()),
+                "kind": matched_alt.get("kind") or item.get("kind"),
+                "alternative_hits": [primary_snapshot, *remaining_alts],
+            }
+        )
+        if matched_alt.get("cover_url"):
+            projected["cover_url"] = matched_alt["cover_url"]
+        if matched_alt.get("catalog_item"):
+            projected["catalog_item"] = matched_alt["catalog_item"]
+        if matched_alt.get("item_id"):
+            projected["item_id"] = matched_alt["item_id"]
+        return projected
+
+    @staticmethod
+    def _matches_format_filter(item: dict[str, Any], fmt_pref: str) -> bool:
+        if not fmt_pref:
+            return True
+        fmts_upper = {str(f or "").strip().upper() for f in (item.get("formats") or ())}
+        badge_upper = str(item.get("format_badge") or item.get("format") or "").strip().upper()
+        if badge_upper:
+            fmts_upper.add(badge_upper)
+        is_legado = str(item.get("kind") or "").strip().lower() == "legado"
+
+        if fmt_pref == "stream":
+            return is_legado or bool(fmts_upper & {"在线全本", "在线", "STREAM", "ONLINE"})
+        if fmt_pref == "epub":
+            return bool(fmts_upper & {"EPUB", "EPUB3"}) or is_legado
+        if fmt_pref == "pdf":
+            return "PDF" in fmts_upper or is_legado
+        if fmt_pref == "txt":
+            return "TXT" in fmts_upper or is_legado
+        if fmt_pref in ("mobi", "azw3"):
+            return bool(fmts_upper & {"MOBI", "AZW3", "KF8"}) or is_legado
+        return fmt_pref.upper() in fmts_upper
+
+    def _build_store_lookup(
+        self,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+        by_id: dict[str, dict[str, Any]] = {}
+        by_url: dict[str, dict[str, Any]] = {}
+        by_identity: dict[tuple[str, str], dict[str, Any]] = {}
+        try:
+            rows = self.store.list_books()
+        except Exception:
+            rows = []
+        for row in rows or ():
+            if not isinstance(row, dict):
+                continue
+            norm_row = normalize_book_card_dict(row)
+            bid = str(norm_row.get("book_id") or "").strip()
+            if bid:
+                by_id[bid] = norm_row
+            surl = str(row.get("source_url") or norm_row.get("book_url") or "").strip()
+            if surl:
+                by_url[surl] = norm_row
+            t_key = _norm_identity_part(norm_row.get("title") or "")
+            a_key = _norm_identity_part(norm_row.get("author") or "")
+            if t_key:
+                by_identity.setdefault((t_key, a_key), norm_row)
+                by_identity.setdefault((t_key, ""), norm_row)
+        return by_id, by_url, by_identity
+
+    def _enrich_with_store_state(
+        self,
+        item: dict[str, Any],
+        by_id: dict[str, dict[str, Any]],
+        by_url: dict[str, dict[str, Any]],
+        by_identity: dict[tuple[str, str], dict[str, Any]],
+    ) -> dict[str, Any]:
+        enriched = dict(item)
+        norm_preview = normalize_book_card_dict(enriched)
+        bid = str(norm_preview.get("book_id") or "").strip()
+        burl = str(enriched.get("book_url") or enriched.get("source_url") or "").strip()
+        t_key = _norm_identity_part(norm_preview.get("title") or "")
+        a_key = _norm_identity_part(norm_preview.get("author") or "")
+
+        matched = (
+            by_id.get(bid)
+            or (by_url.get(burl) if burl else None)
+            or (by_identity.get((t_key, a_key)) if t_key and a_key else None)
+            or (by_identity.get((t_key, "")) if t_key else None)
+        )
+        if matched is not None:
+            if matched.get("offline"):
+                enriched["offline"] = True
+                enriched["status"] = "offline"
+            if matched.get("cover_path") and not enriched.get("cover_path"):
+                enriched["cover_path"] = matched["cover_path"]
+            if float(matched.get("progress_pct") or 0.0) > 0.0:
+                enriched["progress_pct"] = matched["progress_pct"]
+            if int(matched.get("total_chapters") or 0) > 0 and not int(enriched.get("total_chapters") or 0):
+                enriched["total_chapters"] = matched["total_chapters"]
+        return enriched
+
+    def refresh_offline_states(self) -> None:
+        """Sync offline/progress badges on currently displayed cards from ``EbookStore``."""
+        if not self._cards:
+            return
+        by_id, by_url, by_identity = self._build_store_lookup()
+        for card in self._cards:
+            updated = self._enrich_with_store_state(card.item(), by_id, by_url, by_identity)
+            card.set_item(updated)
+
+    # ------------------------------------------------------------------ Grid rendering & EmptyState
+
+    def _compute_column_count(self) -> int:
+        vp = self.scroll_area.viewport()
+        vw = vp.width() if vp is not None else self.width()
+        if vw < 240:
+            vw = max(vw, self.content_stack.width(), self.width() - 48)
+        if self.isVisible() and 0 < vw < 656:
+            return 1
+        return 2
+
+    def _maybe_reflow_columns(self) -> None:
+        if not self._cards:
+            return
+        new_cols = self._compute_column_count()
+        if new_cols == self._grid_cols:
+            return
+        self._grid_cols = new_cols
+        self._place_cards_in_grid()
+
+    def _clear_cards(self) -> None:
+        while self.grid_layout.count():
+            li = self.grid_layout.takeAt(0)
+            w = li.widget() if li is not None else None
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._cards.clear()
+
+    def _place_cards_in_grid(self) -> None:
+        while self.grid_layout.count():
+            self.grid_layout.takeAt(0)
+        cols = max(1, self._grid_cols)
+        self.grid_layout.setColumnStretch(0, 1)
+        self.grid_layout.setColumnStretch(1, 1 if cols > 1 else 0)
+        for idx, card in enumerate(self._cards):
+            row, col = divmod(idx, cols)
+            self.grid_layout.addWidget(card, row, col)
+
+    def _render_filtered_results(self) -> None:
+        filtered = self._filter_items()
+        n_sources = (
+            1
+            if self._active_source_id
+            else max(self._queried_source_count, len(self._source_counts))
+        )
+        self.status_label.setText(f"已检索 {n_sources} 个书源 · 共 {len(filtered)} 本")
+
+        self._clear_cards()
+
+        if not filtered:
+            self._show_contextual_empty_state()
+            return
+
+        by_id, by_url, by_identity = self._build_store_lookup()
+        self.content_stack.setCurrentWidget(self.scroll_area)
+        self._grid_cols = self._compute_column_count()
+
+        for raw_item in filtered:
+            enriched = self._enrich_with_store_state(raw_item, by_id, by_url, by_identity)
+            card = EbookCatalogCard(
+                enriched,
+                self.grid_container,
+                mode="horizontal",
+                cover_pool=self.cover_pool,
+                store=self.store,
+            )
+            card.read_requested.connect(self.open_book_requested.emit)
+            card.cache_requested.connect(self.cache_book_requested.emit)
+            card.export_requested.connect(self.export_book_requested.emit)
+            card.cover_widget.clicked.connect(card._emit_read)
+            self._cards.append(card)
+
+        self._place_cards_in_grid()
+        self.scroll_area.verticalScrollBar().setValue(0)
+
+    def _show_idle_empty_state(self) -> None:
+        self._empty_action_mode = "browse_all"
+        self.empty_state.set_content(
+            "点击分类或搜索书籍",
+            "支持免登录在线阅读、整书离线缓存与多格式转换导出",
+            icon_name="book",
+            action_text="浏览全部精选",
+            secondary_text="书源管理",
+        )
+        self.content_stack.setCurrentWidget(self.empty_state)
+
+    def _show_contextual_empty_state(self) -> None:
+        if self._last_error:
+            self._empty_action_mode = "retry"
+            self.empty_state.set_content(
+                "书源检索暂时不可用",
+                "请检查网络连接，或在书源管理中测速探活并切换可用书源",
+                icon_name="alert",
+                action_text="重试检索",
+                secondary_text="书源管理",
+            )
+        elif self._raw_items and (self._active_source_id or self.current_format_filter()):
+            self._empty_action_mode = "reset_filters"
+            self.empty_state.set_content(
+                "当前筛选条件下暂无书籍",
+                "可重置格式与书源筛选条件，查看本次检索到的其余书目",
+                icon_name="layers",
+                action_text="重置筛选",
+                secondary_text="书源管理",
+            )
+        elif self._mode == "search" and self._active_query:
+            self._empty_action_mode = "browse_all"
+            self.empty_state.set_content(
+                "未找到匹配书籍",
+                "可尝试更换书名或作者关键词，或在书源管理中导入更多书源",
+                icon_name="search",
+                action_text="浏览全部精选",
+                secondary_text="书源管理",
+            )
+        else:
+            self._empty_action_mode = "retry"
+            self.empty_state.set_content(
+                "该分类下暂无可用书目",
+                "可切换其他题材分类，或在书源管理中启用并导入更多书源",
+                icon_name="book",
+                action_text="重新加载",
+                secondary_text="书源管理",
+            )
+        self.content_stack.setCurrentWidget(self.empty_state)
+
+    def _on_empty_primary_action(self) -> None:
+        if self._empty_action_mode == "reset_filters":
+            self._active_source_id = ""
+            self._sync_source_pill_checked()
+            if self.format_combo.currentIndex() != 0:
+                self.format_combo.blockSignals(True)
+                self.format_combo.setCurrentIndex(0)
+                self.format_combo.blockSignals(False)
+            self._render_filtered_results()
+            return
+        if self._empty_action_mode == "retry":
+            if self._mode == "search" and self._active_query:
+                self.run_search(self._active_query)
+            else:
+                self.load_category(self._active_category or "all", source_id=self._active_source_id)
+            return
+        self.load_category("all")
+
+
+__all__ = ["EbookDiscoverSection"]

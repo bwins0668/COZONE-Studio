@@ -89,6 +89,8 @@ datas = collect_data_files("imageio_ffmpeg", include_py_files=False) + [
     (str(_icns_path), "assets"),
     ("cozone/resources/support-summary.json", "cozone/resources"),
 ]
+if (HERE / "cozone/resources/builtin_ebook_sources.json").is_file():
+    datas.append(("cozone/resources/builtin_ebook_sources.json", "cozone/resources"))
 # Include audited cross-platform runtime resources (cozone/resources/*, _vendor/*, notices) while
 # omitting Windows-only .exe binaries so macOS codesign --deep --strict stays clean and lean.
 datas += [
@@ -180,8 +182,6 @@ excludes = [
     "PySide6.QtQml",
     "PySide6.QtPositioning",
     "PySide6.QtLocation",
-    "PySide6.QtPdf",
-    "PySide6.QtPdfWidgets",
     "PySide6.QtWebEngineQuick",
     "PySide6.QtWebSockets",
     "PySide6.QtWebView",
@@ -262,7 +262,6 @@ COMMON_DROP = (
     "qtmultimediaquick",
     "qtspatialaudio",
     "qtlocation",
-    "qtpdf",
     "qtsensors",
     "qtserialport",
     "qtserialbus",
@@ -319,7 +318,6 @@ COMMON_DROP = (
     "pyside6/qtdatavisualization",
     "pyside6/qtpositioning",
     "pyside6/qtlocation",
-    "pyside6/qtpdf",
     "pyside6/qtsensors",
     "pyside6/qtserial",
     "pyside6/qtscxml",
@@ -379,8 +377,13 @@ LITE_DROP = (
     "qtwebengine_locales",
     "qtwebengineprocess",
 )
-# Keep C++ frameworks needed unconditionally on macOS (e.g. QtMultimedia.framework links @rpath/QtConcurrent).
-CORE_KEEP_FRAMEWORKS = ("qtconcurrent.framework",)
+# Keep C++ frameworks needed unconditionally on macOS (e.g. QtMultimedia.framework links @rpath/QtConcurrent,
+# and native PDFium reader uses QtPdf.framework + QtPdfWidgets.framework in both full and lite bundles).
+CORE_KEEP_FRAMEWORKS = (
+    "qtconcurrent.framework",
+    "qtpdf.framework",
+    "qtpdfwidgets.framework",
+)
 # Keep QtWebEngineCore.framework's transitive C++ framework dependencies intact in the full build.
 WEBENGINE_KEEP_FRAMEWORKS = (
     "qtwebenginecore.framework",

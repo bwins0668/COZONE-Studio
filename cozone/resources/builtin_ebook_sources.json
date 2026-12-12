@@ -1,0 +1,5738 @@
+[
+  {
+    "source_id": "legado_wenshuoge",
+    "bookSourceName": "文硕阁",
+    "bookSourceGroup": "古籍名著",
+    "bookSourceUrl": "https://www.wenshuoge.com",
+    "enabled": true,
+    "weight": 100,
+    "latency_ms": 344,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.wenshuoge.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "诗词文赋",
+        "standard_cat": "classic",
+        "url": "https://www.wenshuoge.com/?category=%E8%AF%97%E8%AF%8D%E6%96%87%E8%B5%8B"
+      },
+      {
+        "name": "章回小说",
+        "standard_cat": "classic",
+        "url": "https://www.wenshuoge.com/tag/%E7%AB%A0%E5%9B%9E%E5%B0%8F%E8%AF%B4"
+      },
+      {
+        "name": "小说笔记",
+        "standard_cat": "literature",
+        "url": "https://www.wenshuoge.com/?category=%E5%B0%8F%E8%AF%B4%E7%AC%94%E8%AE%B0"
+      },
+      {
+        "name": "散文名篇",
+        "standard_cat": "literature",
+        "url": "https://www.wenshuoge.com/tag/%E6%95%A3%E6%96%87%E9%9B%86"
+      },
+      {
+        "name": "武侠小说",
+        "standard_cat": "xianxia",
+        "url": "https://www.wenshuoge.com/tag/%E6%AD%A6%E4%BE%A0%E5%B0%8F%E8%AF%B4"
+      },
+      {
+        "name": "历史地理",
+        "standard_cat": "lishi",
+        "url": "https://www.wenshuoge.com/?category=%E5%8E%86%E5%8F%B2%E5%9C%B0%E7%90%86"
+      },
+      {
+        "name": "历史演义",
+        "standard_cat": "lishi",
+        "url": "https://www.wenshuoge.com/tag/%E5%8E%86%E5%8F%B2%E6%BC%94%E4%B9%89"
+      },
+      {
+        "name": "志怪小说",
+        "standard_cat": "kehuan",
+        "url": "https://www.wenshuoge.com/tag/%E5%BF%97%E6%80%AA%E5%B0%8F%E8%AF%B4"
+      },
+      {
+        "name": "经学礼制",
+        "standard_cat": "classic",
+        "url": "https://www.wenshuoge.com/?category=%E7%BB%8F%E5%AD%A6%E7%A4%BC%E5%88%B6"
+      },
+      {
+        "name": "诸子哲学",
+        "standard_cat": "classic",
+        "url": "https://www.wenshuoge.com/?category=%E8%AF%B8%E5%AD%90%E5%93%B2%E5%AD%A6"
+      },
+      {
+        "name": "医药科技",
+        "standard_cat": "academic",
+        "url": "https://www.wenshuoge.com/?category=%E5%8C%BB%E8%8D%AF%E5%85%BB%E7%94%9F"
+      }
+    ],
+    "searchUrl": "https://www.wenshuoge.com/search?q={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:article.book-card",
+      "name": "@css:a.book-card-link@text",
+      "author": "@css:.book-author@text##^著者\\s*[·・]\\s*",
+      "kind": "@css:.book-tags span@text",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:a.book-card-link@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:a.search-result-link[href^=/book/]",
+      "name": "@css:.result-title@text",
+      "author": "@css:.result-author@text",
+      "kind": "@css:.result-category@text",
+      "intro": "@css:.result-snippet@text",
+      "coverUrl": "",
+      "bookUrl": "href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:h1#book-title@text||@css:.reader-title strong@text##《|》",
+      "author": "@css:.book-byline a@text",
+      "kind": "@css:.book-genre@text",
+      "intro": "@css:.book-intro@text",
+      "coverUrl": "@css:meta[property='og:image']@content",
+      "tocUrl": "@css:section#book-directory@all##(?s)^.*?data-index-url=\"([^\"]+)\".*$##$1||@css:script#reader-data@all##(?s)^.*?\"indexUrl\"\\s*:\\s*\"([^\"]+)\".*$##$1"
+    },
+    "ruleToc": {
+      "chapterList": "$.chapters[*]",
+      "chapterName": "$.title",
+      "chapterUrl": "$.bodyUrl",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:p[id^=b-]@text",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "红楼梦",
+      "chapters_total": 120,
+      "ch1_len": 7782,
+      "mid_len": 5267,
+      "end_len": 7733,
+      "has_cover": true,
+      "categories_count": 11
+    }
+  },
+  {
+    "source_id": "legado_ttks",
+    "bookSourceName": "天天看小说",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://ttks.tw",
+    "enabled": true,
+    "weight": 99,
+    "latency_ms": 186,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://ttks.tw/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://ttks.tw/novel/class/xuanhuan"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://ttks.tw/novel/class/wuxia"
+      },
+      {
+        "name": "现代都市",
+        "standard_cat": "dushi",
+        "url": "https://ttks.tw/novel/class/dushi"
+      },
+      {
+        "name": "言情青春",
+        "standard_cat": "dushi",
+        "url": "https://ttks.tw/novel/class/yaniqng"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://ttks.tw/novel/class/lishi"
+      },
+      {
+        "name": "科幻末世",
+        "standard_cat": "kehuan",
+        "url": "https://ttks.tw/novel/class/kehuan"
+      },
+      {
+        "name": "悬疑灵异",
+        "standard_cat": "kehuan",
+        "url": "https://ttks.tw/novel/class/kongbu"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "https://ttks.tw/novel/class/youxi"
+      },
+      {
+        "name": "二次元同人",
+        "standard_cat": "qingxs",
+        "url": "https://ttks.tw/novel/class/tongren"
+      },
+      {
+        "name": "综合小说",
+        "standard_cat": "literature",
+        "url": "https://ttks.tw/novel/class/qita"
+      }
+    ],
+    "searchUrl": "https://ttks.tw/novel/search?q={{key}}&searchtype=all",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:div.novel_cell",
+      "name": "@css:h3@text",
+      "author": "@css:ul li:nth-child(2)@text##^作者[：:]\\s*",
+      "kind": "",
+      "intro": "@css:ul li:nth-child(3)@text##^[簡简]介[：:]\\s*",
+      "coverUrl": "@css:amp-img@src",
+      "bookUrl": "@css:ul li a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:div.novel_cell",
+      "name": "@css:h3@text",
+      "author": "@css:ul li:nth-child(2)@text##^作者[：:]\\s*",
+      "kind": "",
+      "intro": "@css:ul li:nth-child(3)@text##^[簡简]介[：:]\\s*",
+      "coverUrl": "@css:amp-img@src",
+      "bookUrl": "@css:ul li a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[name=\"og:novel:book_name\"]@content",
+      "author": "@css:meta[name=\"og:novel:author\"]@content",
+      "kind": "@css:meta[name=\"og:novel:category\"]@content",
+      "intro": "@css:.description p@text",
+      "coverUrl": "@css:meta[name=\"og:image\"]@content",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:div.chapters_frame ~ div.chapters_frame .chapter_cell a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:.content p@text",
+      "nextContentUrl": "",
+      "replaceRegex": "##(?:讀小說就上|本書首發).*?(?:超順暢|閱讀體驗)|.*Google搜索閱讀.*|\\(本章完\\)"
+    },
+    "verified_sample": {
+      "book": "斗羅絕世：霍雨浩之邪神傳說",
+      "chapters_total": 241,
+      "ch1_len": 3761,
+      "mid_len": 2435,
+      "end_len": 4504,
+      "has_cover": true,
+      "categories_count": 10
+    }
+  },
+  {
+    "source_id": "legado_luoxiadushu",
+    "bookSourceName": "落霞小说",
+    "bookSourceGroup": "出版名著",
+    "bookSourceUrl": "https://luoxiadushu.com",
+    "enabled": true,
+    "weight": 98,
+    "latency_ms": 205,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://luoxiadushu.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "古典文学",
+        "standard_cat": "classic",
+        "url": "https://luoxiadushu.com/jingdian/"
+      },
+      {
+        "name": "世界名著",
+        "standard_cat": "literature",
+        "url": "https://luoxiadushu.com/mingzhu/"
+      },
+      {
+        "name": "现代文学",
+        "standard_cat": "literature",
+        "url": "https://luoxiadushu.com/xiandai/"
+      },
+      {
+        "name": "当代文学",
+        "standard_cat": "literature",
+        "url": "https://luoxiadushu.com/dangdai/"
+      },
+      {
+        "name": "武侠小说",
+        "standard_cat": "xianxia",
+        "url": "https://luoxiadushu.com/wuxia/"
+      },
+      {
+        "name": "言情穿越",
+        "standard_cat": "dushi",
+        "url": "https://luoxiadushu.com/yanqing/"
+      },
+      {
+        "name": "悬疑推理",
+        "standard_cat": "kehuan",
+        "url": "https://luoxiadushu.com/xuanyi/"
+      },
+      {
+        "name": "科幻小说",
+        "standard_cat": "kehuan",
+        "url": "https://luoxiadushu.com/kehuan/"
+      },
+      {
+        "name": "历史传记",
+        "standard_cat": "lishi",
+        "url": "https://luoxiadushu.com/lishi/"
+      },
+      {
+        "name": "影视原著",
+        "standard_cat": "literature",
+        "url": "https://luoxiadushu.com/yuanzhu/"
+      }
+    ],
+    "searchUrl": "https://luoxiadushu.com/?s={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:li.pop-book2",
+      "name": "@css:h2.pop-tit@text",
+      "author": "@css:span.pop-intro@text##^.*/",
+      "kind": "@css:span.pop-intro@text##/.*$",
+      "intro": "@css:span.pop-intro@text",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:li.cat-search-item",
+      "name": "@css:a@text",
+      "author": "",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.book-describe h1@text",
+      "author": "@css:.book-describe > p:nth-of-type(1)@text##^作者[：:]\\s*",
+      "kind": "@css:.book-describe > p:nth-of-type(2)@text##^类型[：:]\\s*",
+      "intro": "@css:.describe-html@text",
+      "coverUrl": "@css:.book-img img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:.book-list li a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#nr1@text",
+      "nextContentUrl": "",
+      "replaceRegex": "落霞读书[^\\n]*"
+    },
+    "verified_sample": {
+      "book": "红楼梦",
+      "chapters_total": 120,
+      "ch1_len": 6805,
+      "mid_len": 5148,
+      "end_len": 7841,
+      "has_cover": true,
+      "categories_count": 10
+    }
+  },
+  {
+    "source_id": "legado_guoxue_wunpu",
+    "bookSourceName": "国学经典",
+    "bookSourceGroup": "古籍名著",
+    "bookSourceUrl": "https://guoxue.wunpu.com",
+    "enabled": true,
+    "weight": 97,
+    "latency_ms": 372,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://guoxue.wunpu.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "诸子百家",
+        "standard_cat": "classic",
+        "url": "https://guoxue.wunpu.com/zzbj/"
+      },
+      {
+        "name": "史书典籍",
+        "standard_cat": "classic",
+        "url": "https://guoxue.wunpu.com/shishu/"
+      },
+      {
+        "name": "历史演义",
+        "standard_cat": "lishi",
+        "url": "https://guoxue.wunpu.com/lsyy/"
+      },
+      {
+        "name": "神魔志怪",
+        "standard_cat": "classic",
+        "url": "https://guoxue.wunpu.com/smzg/"
+      },
+      {
+        "name": "武侠小说",
+        "standard_cat": "xianxia",
+        "url": "https://guoxue.wunpu.com/wuxia/"
+      },
+      {
+        "name": "外国名著",
+        "standard_cat": "literature",
+        "url": "https://guoxue.wunpu.com/waiguo/"
+      },
+      {
+        "name": "盗墓悬疑",
+        "standard_cat": "kehuan",
+        "url": "https://guoxue.wunpu.com/daomu/"
+      },
+      {
+        "name": "都市现代",
+        "standard_cat": "dushi",
+        "url": "https://guoxue.wunpu.com/dushi/"
+      },
+      {
+        "name": "言情小说",
+        "standard_cat": "dushi",
+        "url": "https://guoxue.wunpu.com/yanqing/"
+      }
+    ],
+    "searchUrl": "https://guoxue.wunpu.com/e/search/index.php",
+    "searchMethod": "POST",
+    "searchBody": "keyboard={{key}}&show=title&tempid=1&tbname=sinfo",
+    "ruleExplore": {
+      "bookList": "@css:ul.notes-style-list li",
+      "name": "@css:.title a@text",
+      "author": "@css:.meta@text##在线阅读",
+      "kind": "",
+      "intro": "@css:.text@text",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:.title a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:.excerpts li.excerpt",
+      "name": "@css:a@text##《|》",
+      "author": "",
+      "kind": "@css:ownText##更新时间：",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property=\"og:novel:book_name\"]@content",
+      "author": "@css:meta[property=\"og:novel:author\"]@content",
+      "kind": "@css:meta[property=\"og:novel:category\"]@content",
+      "intro": "@css:meta[property=\"og:description\"]@content",
+      "coverUrl": "@css:meta[property=\"og:image\"]@content||@css:img.shadow-img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:.excerpts article.excerpt a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:article.article-content@text",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "嫌疑犯X的献身",
+      "chapters_total": 19,
+      "ch1_len": 8266,
+      "mid_len": 6570,
+      "end_len": 7492,
+      "has_cover": true,
+      "categories_count": 9
+    }
+  },
+  {
+    "source_id": "legado_lnovel",
+    "bookSourceName": "轻说百科",
+    "bookSourceGroup": "轻小说",
+    "bookSourceUrl": "https://lnovel.tw",
+    "enabled": true,
+    "weight": 96,
+    "latency_ms": 442,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://lnovel.tw/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "全部文库",
+        "standard_cat": "qingxs",
+        "url": "https://lnovel.tw/books?page={{page}}"
+      },
+      {
+        "name": "奇幻轻小",
+        "standard_cat": "xuanhuan",
+        "url": "https://lnovel.tw/books?page={{page}}&q%5Bgenres_id_eq%5D=2"
+      },
+      {
+        "name": "校园轻小",
+        "standard_cat": "qingxs",
+        "url": "https://lnovel.tw/books?page={{page}}&q%5Bgenres_id_eq%5D=3"
+      },
+      {
+        "name": "恋爱青春",
+        "standard_cat": "dushi",
+        "url": "https://lnovel.tw/books?page={{page}}&q%5Bgenres_id_eq%5D=1"
+      },
+      {
+        "name": "科幻轻小",
+        "standard_cat": "kehuan",
+        "url": "https://lnovel.tw/books?page={{page}}&q%5Bgenres_id_eq%5D=6"
+      },
+      {
+        "name": "推理悬疑",
+        "standard_cat": "kehuan",
+        "url": "https://lnovel.tw/books?page={{page}}&q%5Bgenres_id_eq%5D=8"
+      },
+      {
+        "name": "异界冒险",
+        "standard_cat": "xuanhuan",
+        "url": "https://lnovel.tw/books?page={{page}}&q%5Bgenres_id_eq%5D=4"
+      }
+    ],
+    "searchUrl": "https://lnovel.tw/books?page={{page}}&q%5Bname_cont%5D={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:.card-body a[href^=\"/books-\"]",
+      "name": "text",
+      "author": "",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:.card-body a[href^=\"/books-\"]",
+      "name": "text",
+      "author": "",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:main h1@text",
+      "author": "@css:dl:first-of-type dd a@text",
+      "kind": "@css:dl:nth-of-type(2) dd@text",
+      "intro": "@css:main article.card:first-of-type .card-body p@text",
+      "coverUrl": "@css:main article.card:first-of-type .row.mb-3 img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:.accordion-collapse a[href^=\"/chapters-\"]",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#chaptersShowContent p@text",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "一週一次買同學的那些事～兩個人的時間，藉口的五千元～",
+      "chapters_total": 133,
+      "ch1_len": 4493,
+      "mid_len": 6417,
+      "end_len": 3792,
+      "has_cover": true,
+      "categories_count": 7
+    }
+  },
+  {
+    "source_id": "legado_biquge345",
+    "bookSourceName": "笔趣阁 345",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.biquge345.com",
+    "enabled": true,
+    "weight": 95,
+    "latency_ms": 450,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.biquge345.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻魔法",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.biquge345.com/sort/1_{{page}}/"
+      },
+      {
+        "name": "仙侠修真",
+        "standard_cat": "xianxia",
+        "url": "https://www.biquge345.com/sort/2_{{page}}/"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "https://www.biquge345.com/sort/3_{{page}}/"
+      },
+      {
+        "name": "网游动漫",
+        "standard_cat": "qingxs",
+        "url": "https://www.biquge345.com/sort/4_{{page}}/"
+      },
+      {
+        "name": "科幻小说",
+        "standard_cat": "kehuan",
+        "url": "https://www.biquge345.com/sort/5_{{page}}/"
+      },
+      {
+        "name": "恐怖灵异",
+        "standard_cat": "kehuan",
+        "url": "https://www.biquge345.com/sort/6_{{page}}/"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://www.biquge345.com/sort/7_{{page}}/"
+      },
+      {
+        "name": "综合其他",
+        "standard_cat": "literature",
+        "url": "https://www.biquge345.com/sort/8_{{page}}/"
+      },
+      {
+        "name": "完本小说",
+        "standard_cat": "literature",
+        "url": "https://www.biquge345.com/full/"
+      }
+    ],
+    "searchUrl": "https://www.biquge345.com/s.php",
+    "searchMethod": "POST",
+    "searchBody": "type=articlename&s={{key}}&submit=",
+    "ruleExplore": {
+      "bookList": "@css:ul.wanben li&&@css:ul.gengxin li",
+      "name": "@css:.p2 a@text||@css:.name a@text",
+      "author": "@css:.zuo@text",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:.p2 a@href||@css:.name a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:ul.search li:has(.name a)",
+      "name": "@css:.name a@text",
+      "author": "@css:.zuo a@text",
+      "kind": "@css:.lei a@text##\\[|\\]",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:.name a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property='og:novel:book_name']@content||@css:.right_border h1@text",
+      "author": "@css:meta[property='og:novel:author']@content||@css:.xinxi a[href^=/author/]@text",
+      "kind": "@css:meta[property='og:novel:category']@content",
+      "intro": "@css:meta[property='og:description']@content",
+      "coverUrl": "@css:meta[property='og:image']@content||@css:.zhutu img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:ul.info li a[href^=/chapter/]",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#txt@textNodes",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "斗破苍穹",
+      "chapters_total": 1652,
+      "ch1_len": 2727,
+      "mid_len": 1811,
+      "end_len": 5527,
+      "has_cover": true,
+      "categories_count": 9
+    }
+  },
+  {
+    "source_id": "legado_sudugu",
+    "bookSourceName": "速读谷",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.sudugu.cc",
+    "enabled": true,
+    "weight": 94,
+    "latency_ms": 582,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.sudugu.cc/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.sudugu.cc/fenlei/1/{{page}}/"
+      },
+      {
+        "name": "奇幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.sudugu.cc/fenlei/11/{{page}}/"
+      },
+      {
+        "name": "仙侠小说",
+        "standard_cat": "xianxia",
+        "url": "https://www.sudugu.cc/fenlei/2/{{page}}/"
+      },
+      {
+        "name": "武侠小说",
+        "standard_cat": "xianxia",
+        "url": "https://www.sudugu.cc/fenlei/15/{{page}}/"
+      },
+      {
+        "name": "都市小说",
+        "standard_cat": "dushi",
+        "url": "https://www.sudugu.cc/fenlei/3/{{page}}/"
+      },
+      {
+        "name": "言情小说",
+        "standard_cat": "dushi",
+        "url": "https://www.sudugu.cc/fenlei/7/{{page}}/"
+      },
+      {
+        "name": "历史小说",
+        "standard_cat": "lishi",
+        "url": "https://www.sudugu.cc/fenlei/4/{{page}}/"
+      },
+      {
+        "name": "军事小说",
+        "standard_cat": "lishi",
+        "url": "https://www.sudugu.cc/fenlei/5/{{page}}/"
+      },
+      {
+        "name": "科幻小说",
+        "standard_cat": "kehuan",
+        "url": "https://www.sudugu.cc/fenlei/6/{{page}}/"
+      },
+      {
+        "name": "悬疑小说",
+        "standard_cat": "kehuan",
+        "url": "https://www.sudugu.cc/fenlei/12/{{page}}/"
+      },
+      {
+        "name": "轻小说",
+        "standard_cat": "qingxs",
+        "url": "https://www.sudugu.cc/fenlei/8/{{page}}/"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "https://www.sudugu.cc/fenlei/10/{{page}}/"
+      },
+      {
+        "name": "完本精选",
+        "standard_cat": "literature",
+        "url": "https://www.sudugu.cc/quanben/{{page}}.html"
+      }
+    ],
+    "searchUrl": "https://www.sudugu.cc/modules/article/search.php",
+    "searchMethod": "POST",
+    "searchBody": "searchkey={{key}}&action=login&searchtype=articlename&submit=",
+    "ruleExplore": {
+      "bookList": "@css:div.item:has(.itemtxt h3 a)",
+      "name": "@css:.itemtxt h3 a@text",
+      "author": "@css:.itemtxt p:nth-of-type(2) a@text##^作者：",
+      "kind": "@css:.itemtxt p:nth-of-type(1) span@text",
+      "intro": "",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:.itemtxt h3 a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:div.item:has(.itemtxt)",
+      "name": "@css:.itemtxt h3 a@text||@css:.itemtxt h1 a@text",
+      "author": "@css:.itemtxt ul li:first-child@text##^作者：||@css:.itemtxt p:nth-of-type(2) a@text##^作者：",
+      "kind": "@css:.itemtxt p:nth-of-type(1) span@text",
+      "intro": "@css:.itemtxt ul + p@text##^简介：\\s*",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:.itemtxt h3 a@href||@css:.itemtxt h1 a@href##/#dir$##/"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.itemtxt h1 a@text||@css:div.item img@alt",
+      "author": "@css:.itemtxt p:nth-of-type(2) a@text##^作者：",
+      "kind": "@css:.itemtxt p:nth-of-type(1) span@text",
+      "intro": "@css:div.des@text",
+      "coverUrl": "@css:div.item img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:#list li a[href^=http]",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": "@css:#pages a.gr[href^=http]@href"
+    },
+    "ruleContent": {
+      "content": "@css:div.con@textNodes",
+      "nextContentUrl": "@css:.prenext a[href^=/]:matchesOwn(^下一页$)@href||@css:.prenext a[href^=http]:matchesOwn(^下一页$)@href",
+      "replaceRegex": "[\\(（]本章完[\\)）]$"
+    },
+    "verified_sample": {
+      "book": "道诡异仙",
+      "chapters_total": 1024,
+      "ch1_len": 2492,
+      "mid_len": 2137,
+      "end_len": 2248,
+      "has_cover": true,
+      "categories_count": 13
+    }
+  },
+  {
+    "source_id": "legado_fengdu",
+    "bookSourceName": "疯读小说",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://fiction.fengduxiaoshuo.com",
+    "enabled": true,
+    "weight": 93,
+    "latency_ms": 775,
+    "header": {
+      "User-Agent": "okhttp/3.12.0",
+      "Referer": "https://fiction.fengduxiaoshuo.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "都市完结",
+        "standard_cat": "dushi",
+        "url": "https://fiction.fengduxiaoshuo.com/doReader/get_book_info_by_tab?_token=d2a094ff-b75f-4b60-ba2c-19e1cfe6cf73&gender=0&classificationId=4&wordsNum=-1&bookIsFinished=1&sortTitle=0&page={{page}}&count=10&_sv=v2&_ts=1615569717&_sign=ZjQ2YTY0Zjg1N2FhNTQxMWZlNTcyODg3ZjRjYjliNj"
+      },
+      {
+        "name": "玄幻完结",
+        "standard_cat": "xuanhuan",
+        "url": "https://fiction.fengduxiaoshuo.com/doReader/get_book_info_by_tab?_token=d2a094ff-b75f-4b60-ba2c-19e1cfe6cf73&gender=0&classificationId=13&wordsNum=-1&bookIsFinished=1&sortTitle=0&page={{page}}&count=10&_sv=v2&_ts=1615569717&_sign=ZjQ2YTY0Zjg1N2FhNTQxMWZlNTcyODg3ZjRjYjliNj"
+      },
+      {
+        "name": "仙侠完结",
+        "standard_cat": "xianxia",
+        "url": "https://fiction.fengduxiaoshuo.com/doReader/get_book_info_by_tab?_token=d2a094ff-b75f-4b60-ba2c-19e1cfe6cf73&gender=0&classificationId=12&wordsNum=-1&bookIsFinished=1&sortTitle=0&page={{page}}&count=10&_sv=v2&_ts=1615569717&_sign=ZjQ2YTY0Zjg1N2FhNTQxMWZlNTcyODg3ZjRjYjliNj"
+      },
+      {
+        "name": "历史完结",
+        "standard_cat": "lishi",
+        "url": "https://fiction.fengduxiaoshuo.com/doReader/get_book_info_by_tab?_token=d2a094ff-b75f-4b60-ba2c-19e1cfe6cf73&gender=0&classificationId=17&wordsNum=-1&bookIsFinished=1&sortTitle=0&page={{page}}&count=10&_sv=v2&_ts=1615569717&_sign=ZjQ2YTY0Zjg1N2FhNTQxMWZlNTcyODg3ZjRjYjliNj"
+      },
+      {
+        "name": "科幻完结",
+        "standard_cat": "kehuan",
+        "url": "https://fiction.fengduxiaoshuo.com/doReader/get_book_info_by_tab?_token=d2a094ff-b75f-4b60-ba2c-19e1cfe6cf73&gender=0&classificationId=16&wordsNum=-1&bookIsFinished=1&sortTitle=0&page={{page}}&count=10&_sv=v2&_ts=1615569717&_sign=ZjQ2YTY0Zjg1N2FhNTQxMWZlNTcyODg3ZjRjYjliNj"
+      },
+      {
+        "name": "游戏完结",
+        "standard_cat": "qingxs",
+        "url": "https://fiction.fengduxiaoshuo.com/doReader/get_book_info_by_tab?_token=d2a094ff-b75f-4b60-ba2c-19e1cfe6cf73&gender=0&classificationId=18&wordsNum=-1&bookIsFinished=1&sortTitle=0&page={{page}}&count=10&_sv=v2&_ts=1615569717&_sign=ZjQ2YTY0Zjg1N2FhNTQxMWZlNTcyODg3ZjRjYjliNj"
+      },
+      {
+        "name": "现代言情",
+        "standard_cat": "dushi",
+        "url": "https://fiction.fengduxiaoshuo.com/doReader/get_book_info_by_tab?_token=7cbd25c8-07fa-4d93-8b0f-fe09908e3d28&gender=1&classificationId=10&wordsNum=-1&bookIsFinished=-1&sortTitle=0&page={{page}}&count=10&ntu=1201805000&nid=30ddfb4846022b495872a142c9371fc0&api_version=v1&_sv=v1&_ts=1602870028&_sign=NWJkYTNjZDQ3OGQ0ZDkzNGUxMDdiNjhlMTYxMTdlMG"
+      },
+      {
+        "name": "古代言情",
+        "standard_cat": "dushi",
+        "url": "https://fiction.fengduxiaoshuo.com/doReader/get_book_info_by_tab?_token=7cbd25c8-07fa-4d93-8b0f-fe09908e3d28&gender=1&classificationId=5&wordsNum=-1&bookIsFinished=-1&sortTitle=0&page={{page}}&count=10&ntu=1201805000&nid=1546e2d86a13ed58a044f176c1d21a8e&api_version=v1&_sv=v1&_ts=1602870140&_sign=OTVkYzVhZjg2ZDZiNmM5M2U1YjdiZjY3OGI3ZTI3YT"
+      }
+    ],
+    "searchUrl": "https://fiction.fengduxiaoshuo.com/doReader/search/result?_token=d2a094ff-b75f-4b60-ba2c-19e1cfe6cf73&key_words={{key}}&api_version=v6&nid=f0439a4f53b774fa0b4d90b48738e4f1&_sv=v2",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "$.result.classficationBooks[*]",
+      "name": "$.bookTitle",
+      "author": "$.bookAuthor",
+      "kind": "$.c_class_name",
+      "intro": "$.bookDesc",
+      "coverUrl": "$.bookCoverImage",
+      "bookUrl": "https://fiction.fengduxiaoshuo.com/doReader/enter_bookinfo_index?_token=d2a094ff-b75f-4b60-ba2c-19e1cfe6cf73&bookId={$.bookId}&_sv=v2"
+    },
+    "ruleSearch": {
+      "bookList": "$.result.sections[*].books[*]",
+      "name": "$.bookTitle",
+      "author": "$.bookAuthor",
+      "kind": "$.c_class_name",
+      "intro": "$.bookDesc",
+      "coverUrl": "$.bookCoverImage",
+      "bookUrl": "https://fiction.fengduxiaoshuo.com/doReader/enter_bookinfo_index?_token=d2a094ff-b75f-4b60-ba2c-19e1cfe6cf73&bookId={$.bookId}&_sv=v2"
+    },
+    "ruleBookInfo": {
+      "name": "$.result.detailedBookInfo.bookTitle",
+      "author": "$.result.detailedBookInfo.bookAuthor",
+      "kind": "$.result.detailedBookInfo.c_class_name",
+      "intro": "$.result.detailedBookInfo.bookDesc",
+      "coverUrl": "$.result.detailedBookInfo.bookCoverImage",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "$.result.detailedBookInfo.bookChapterAllInfo[*]",
+      "chapterName": "$.chapterTitle",
+      "chapterUrl": "https://fiction.fengduxiaoshuo.com/doReader/get_content_by_chapterId?_token=d2a094ff-b75f-4b60-ba2c-19e1cfe6cf73&bookId={$.bookId}&chapterId={$.chapterId}&chapterCount=1&_sv=v2",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "$.result.content[0].chapterContent",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "重生之资本教父",
+      "chapters_total": 278,
+      "ch1_len": 2627,
+      "mid_len": 2622,
+      "end_len": 3075,
+      "has_cover": true,
+      "categories_count": 8
+    }
+  },
+  {
+    "source_id": "legado_ptwxz",
+    "bookSourceName": "飘天文学",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.ptwxz.org",
+    "enabled": true,
+    "weight": 92,
+    "latency_ms": 847,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      "Referer": "https://www.ptwxz.org/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.ptwxz.org/sort/xuanhuan/{{page}}.html"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://www.ptwxz.org/sort/wuxia/{{page}}.html"
+      },
+      {
+        "name": "都市生活",
+        "standard_cat": "dushi",
+        "url": "https://www.ptwxz.org/sort/dushi/{{page}}.html"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://www.ptwxz.org/sort/lishi/{{page}}.html"
+      },
+      {
+        "name": "科幻未来",
+        "standard_cat": "kehuan",
+        "url": "https://www.ptwxz.org/sort/kehuan/{{page}}.html"
+      },
+      {
+        "name": "恐怖悬疑",
+        "standard_cat": "kehuan",
+        "url": "https://www.ptwxz.org/sort/xuanyi/{{page}}.html"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "https://www.ptwxz.org/sort/youxi/{{page}}.html"
+      },
+      {
+        "name": "古代言情",
+        "standard_cat": "dushi",
+        "url": "https://www.ptwxz.org/sort/guyan/{{page}}.html"
+      },
+      {
+        "name": "现代言情",
+        "standard_cat": "dushi",
+        "url": "https://www.ptwxz.org/sort/xianyan/{{page}}.html"
+      }
+    ],
+    "searchUrl": "https://www.ptwxz.org/so/",
+    "searchMethod": "POST",
+    "searchBody": "searchtype=novelname&369koolearn={{key}}",
+    "ruleExplore": {
+      "bookList": "@css:.featured-card",
+      "name": "@css:dl dt > a@text",
+      "author": "@css:dl dt span a@text",
+      "kind": "",
+      "intro": "@css:dd.intro-clamp6@text",
+      "coverUrl": "@css:.card-cover img@src##[A-Za-z0-9_-]+\\.cdndu\\.com##ptwxz.cdndu.com",
+      "bookUrl": "@css:dl dt > a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:#sitembox dl, #bookinfo",
+      "name": "@css:dd h3 a@text||@css:.booktitle h1@text",
+      "author": "@css:dd.book_other span:nth-of-type(1)@text||@css:#author a@text",
+      "kind": "@css:dd.book_other span:nth-of-type(3)@text",
+      "intro": "@css:dd.book_des@text||@css:#bookintro@text",
+      "coverUrl": "@css:dt img@src##[A-Za-z0-9_-]+\\.cdndu\\.com##ptwxz.cdndu.com||@css:#bookimg img@src##[A-Za-z0-9_-]+\\.cdndu\\.com##ptwxz.cdndu.com",
+      "bookUrl": "@css:dd h3 a@href||@css:.motion a:nth-of-type(1)@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.booktitle h1@text",
+      "author": "@css:#author a@text",
+      "kind": "@css:.tabstit a:nth-of-type(2)@text",
+      "intro": "@css:#bookintro@text",
+      "coverUrl": "@css:#bookimg img@src##[A-Za-z0-9_-]+\\.cdndu\\.com##ptwxz.cdndu.com",
+      "tocUrl": "@css:a[href$=\"index.html\"]@href"
+    },
+    "ruleToc": {
+      "chapterList": "@css:#list dl dd a",
+      "chapterName": "@css:@text",
+      "chapterUrl": "@css:@href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#content@html",
+      "nextContentUrl": "@css:a#pager_next[href*=\"_\"]@href",
+      "replaceRegex": "##『加入书签，方便阅读』|本章节未完，请点击下一页继续阅读。"
+    },
+    "verified_sample": {
+      "book": "至尊武魂",
+      "chapters_total": 4044,
+      "ch1_len": 2016,
+      "mid_len": 2088,
+      "end_len": 2110,
+      "has_cover": true,
+      "categories_count": 9
+    }
+  },
+  {
+    "source_id": "legado_qb5",
+    "bookSourceName": "全本小说网",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.qb5.io",
+    "enabled": true,
+    "weight": 91,
+    "latency_ms": 858,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.qb5.io/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "奇幻玄幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.qb5.io/shuku-1-{{page}}.html"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://www.qb5.io/shuku-2-{{page}}.html"
+      },
+      {
+        "name": "都市官场",
+        "standard_cat": "dushi",
+        "url": "https://www.qb5.io/shuku-3-{{page}}.html"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://www.qb5.io/shuku-4-{{page}}.html"
+      },
+      {
+        "name": "言情穿越",
+        "standard_cat": "dushi",
+        "url": "https://www.qb5.io/shuku-5-{{page}}.html"
+      },
+      {
+        "name": "灵异悬疑",
+        "standard_cat": "kehuan",
+        "url": "https://www.qb5.io/shuku-6-{{page}}.html"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "https://www.qb5.io/shuku-7-{{page}}.html"
+      },
+      {
+        "name": "科幻同人",
+        "standard_cat": "kehuan",
+        "url": "https://www.qb5.io/shuku-9-{{page}}.html"
+      },
+      {
+        "name": "经典畅销",
+        "standard_cat": "literature",
+        "url": "https://www.qb5.io/shuku-10-{{page}}.html"
+      }
+    ],
+    "searchUrl": "https://www.qb5.io/?c=xs&a=sou&q={{key}}&page={{page}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:dl.hot dd",
+      "name": "@css:h4 a@text",
+      "author": "@css:p:first-of-type span@text",
+      "kind": "",
+      "intro": "@css:p:nth-of-type(2)@text",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:h4 a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:dl.hot dd",
+      "name": "@css:h4 a@text",
+      "author": "@css:p:first-of-type span@text",
+      "kind": "",
+      "intro": "@css:p:nth-of-type(2)@text",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:h4 a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property$=book_name]@content||@css:.book h1@text",
+      "author": "@css:meta[property$=author]@content||@css:.book p:first-of-type span@text",
+      "kind": "@css:meta[property$=category]@content",
+      "intro": "@css:.description p@text",
+      "coverUrl": "@css:.book img@src",
+      "tocUrl": "@css:meta[property$=read_url]@content"
+    },
+    "ruleToc": {
+      "chapterList": "@css:ul.list li a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#content p@text",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "斗罗大陆",
+      "chapters_total": 47,
+      "ch1_len": 2473,
+      "mid_len": 1757,
+      "end_len": 8707,
+      "has_cover": true,
+      "categories_count": 9
+    }
+  },
+  {
+    "source_id": "legado_diancang",
+    "bookSourceName": "中华典藏",
+    "bookSourceGroup": "古籍名著",
+    "bookSourceUrl": "https://www.diancang.xyz",
+    "enabled": true,
+    "weight": 90,
+    "latency_ms": 1205,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      "Referer": "https://www.diancang.xyz/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "历史传记",
+        "standard_cat": "lishi",
+        "url": "https://www.diancang.xyz/lishizhuanji/"
+      },
+      {
+        "name": "诗词戏曲",
+        "standard_cat": "classic",
+        "url": "https://www.diancang.xyz/shicixiqu/"
+      },
+      {
+        "name": "儒理哲学",
+        "standard_cat": "classic",
+        "url": "https://www.diancang.xyz/rulizhexue/"
+      },
+      {
+        "name": "文学艺术",
+        "standard_cat": "literature",
+        "url": "https://www.diancang.xyz/wenxueyishu/"
+      },
+      {
+        "name": "国学知识",
+        "standard_cat": "classic",
+        "url": "https://www.diancang.xyz/guoxuezhishi/"
+      },
+      {
+        "name": "类书文集",
+        "standard_cat": "classic",
+        "url": "https://www.diancang.xyz/leishuwenji/"
+      },
+      {
+        "name": "外国名著",
+        "standard_cat": "literature",
+        "url": "https://www.diancang.xyz/waiguomingzhu/"
+      },
+      {
+        "name": "学术杂记",
+        "standard_cat": "academic",
+        "url": "https://www.diancang.xyz/xueshuzaji/"
+      },
+      {
+        "name": "天文地理",
+        "standard_cat": "academic",
+        "url": "https://www.diancang.xyz/tianwendili/"
+      }
+    ],
+    "searchUrl": "https://www.diancang.xyz/e/search/index.php",
+    "searchMethod": "POST",
+    "searchBody": "tbname=bookname&show=title,writer&tempid=1&keyboard={{key}}",
+    "ruleExplore": {
+      "bookList": "tag.tbody@tag.tr",
+      "name": "tag.td.0@tag.a.0@text",
+      "author": "tag.td.1@text",
+      "kind": "",
+      "intro": "tag.td.2@text",
+      "coverUrl": "",
+      "bookUrl": "tag.td.0@tag.a.0@href"
+    },
+    "ruleSearch": {
+      "bookList": "tag.tbody@tag.tr",
+      "name": "tag.td.0@tag.a.0@text",
+      "author": "tag.td.2@text",
+      "kind": "",
+      "intro": "tag.td.1@text",
+      "coverUrl": "",
+      "bookUrl": "tag.td.0@tag.a.0@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.panel-heading h1@ownText",
+      "author": "@css:.panel-heading h1 small a@text",
+      "kind": "@css:.breadcrumb li:nth-child(2) a@text",
+      "intro": "@css:p.m-summary@text##^.*?https?://www\\.diancang\\.xyz/\\S+\\s*|/?www\\.diancang\\.xyz/?|\\s*原创内容\\s*禁止转载\\s*",
+      "coverUrl": "@css:.fmpic img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:#booklist li a[href$=\".html\"]",
+      "chapterName": "text##\\s*/?www\\.diancang\\.xyz/?\\s*",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "id.content@html||class.message@html",
+      "nextContentUrl": "",
+      "replaceRegex": "##(?m)^\\s*\\d\\s*$\\n?|/?www\\.diancang\\.xyz/?"
+    },
+    "verified_sample": {
+      "book": "史记选",
+      "chapters_total": 21,
+      "ch1_len": 11076,
+      "mid_len": 17633,
+      "end_len": 21230,
+      "has_cover": true,
+      "categories_count": 9
+    }
+  },
+  {
+    "source_id": "legado_kuwo",
+    "bookSourceName": "酷我小说",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://appi.kuwo.cn",
+    "enabled": true,
+    "weight": 89,
+    "latency_ms": 1552,
+    "header": {
+      "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 12; Pixel 6 Build/SD1A.210817.036)",
+      "Referer": "https://appi.kuwo.cn/",
+      "Accept": "application/json, */*"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://appi.kuwo.cn/novels/api/book/search?keyword=%E7%8E%84%E5%B9%BB&pi={{page}}&ps=30"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://appi.kuwo.cn/novels/api/book/search?keyword=%E4%BB%99%E4%BE%A0&pi={{page}}&ps=30"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "https://appi.kuwo.cn/novels/api/book/search?keyword=%E9%83%BD%E5%B8%82&pi={{page}}&ps=30"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://appi.kuwo.cn/novels/api/book/search?keyword=%E5%8E%86%E5%8F%B2&pi={{page}}&ps=30"
+      },
+      {
+        "name": "科幻悬疑",
+        "standard_cat": "kehuan",
+        "url": "https://appi.kuwo.cn/novels/api/book/search?keyword=%E7%A7%91%E5%B9%BB&pi={{page}}&ps=30"
+      },
+      {
+        "name": "游戏轻小",
+        "standard_cat": "qingxs",
+        "url": "https://appi.kuwo.cn/novels/api/book/search?keyword=%E7%BD%91%E6%B8%B8&pi={{page}}&ps=30"
+      },
+      {
+        "name": "古典国学",
+        "standard_cat": "classic",
+        "url": "https://appi.kuwo.cn/novels/api/book/search?keyword=%E5%8F%A4%E5%85%B8&pi={{page}}&ps=30"
+      },
+      {
+        "name": "出版文学",
+        "standard_cat": "literature",
+        "url": "https://appi.kuwo.cn/novels/api/book/search?keyword=%E6%96%87%E5%AD%A6&pi={{page}}&ps=30"
+      },
+      {
+        "name": "社科科普",
+        "standard_cat": "academic",
+        "url": "https://appi.kuwo.cn/novels/api/book/search?keyword=%E7%A7%91%E6%99%AE&pi={{page}}&ps=30"
+      }
+    ],
+    "searchUrl": "https://appi.kuwo.cn/novels/api/book/search?keyword={{key}}&pi={{page}}&ps=30",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "$.data[*]",
+      "name": "$.title",
+      "author": "$.author_name",
+      "kind": "$.category_name",
+      "intro": "$.intro",
+      "coverUrl": "$.cover_url",
+      "bookUrl": "$.book_id##^(.+)$##https://appi.kuwo.cn/novels/api/book/$1"
+    },
+    "ruleSearch": {
+      "bookList": "$.data[*]",
+      "name": "$.title",
+      "author": "$.author_name",
+      "kind": "$.category_name",
+      "intro": "$.intro",
+      "coverUrl": "$.cover_url",
+      "bookUrl": "$.book_id##^(.+)$##https://appi.kuwo.cn/novels/api/book/$1"
+    },
+    "ruleBookInfo": {
+      "name": "$.data.title",
+      "author": "$.data.author_name",
+      "kind": "$.data.category_name",
+      "intro": "$.data.intro",
+      "coverUrl": "$.data.cover_url",
+      "tocUrl": "$.data.book_id##^(.+)$##https://appi.kuwo.cn/novels/api/book/$1/chapters?paging=0"
+    },
+    "ruleToc": {
+      "chapterList": "$.data[*]",
+      "chapterName": "$.chapter_title",
+      "chapterUrl": "https://appi.kuwo.cn/novels/api/book/{$.book_id}/chapters/{$.chapter_id}",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "$.data.content",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "斗破之无上之境",
+      "chapters_total": 5501,
+      "ch1_len": 3200,
+      "mid_len": 1067,
+      "end_len": 2048,
+      "has_cover": true,
+      "categories_count": 9
+    }
+  },
+  {
+    "source_id": "legado_midukanshu",
+    "bookSourceName": "米读小说",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://api.midukanshu.com",
+    "enabled": true,
+    "weight": 88,
+    "latency_ms": 1637,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://api.midukanshu.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://api.midukanshu.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=3&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "奇幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://api.midukanshu.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=39&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "仙侠修真",
+        "standard_cat": "xianxia",
+        "url": "https://api.midukanshu.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=15&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "武侠江湖",
+        "standard_cat": "xianxia",
+        "url": "https://api.midukanshu.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=32&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "现代都市",
+        "standard_cat": "dushi",
+        "url": "https://api.midukanshu.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=5&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://api.midukanshu.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=35&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "科幻末世",
+        "standard_cat": "kehuan",
+        "url": "https://api.midukanshu.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=27&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "悬疑推理",
+        "standard_cat": "kehuan",
+        "url": "https://api.midukanshu.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=7&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "https://api.midukanshu.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=30&status=0&page={{page-1}}&rank=\"}"
+      }
+    ],
+    "searchUrl": "https://api.midukanshu.com/fiction/search/search",
+    "searchMethod": "POST",
+    "searchBody": "device=865166023475380&app=midu&keyword={{key}}&page={{page}}",
+    "ruleExplore": {
+      "bookList": "$.data[*]",
+      "name": "$.title",
+      "author": "$.ornaments.leftTags[0].text##\\s*·.*",
+      "kind": "$.ornaments.leftTags[0].text##^[^·]*·\\s*",
+      "intro": "$.description",
+      "coverUrl": "$.coverImage.original||$.cover",
+      "bookUrl": "https://book.midukanshu.com/book/chapter_list/100/{$.book_id}.txt"
+    },
+    "ruleSearch": {
+      "bookList": "$.data[*]",
+      "name": "$.title",
+      "author": "$.author",
+      "kind": "$.category",
+      "intro": "$.description",
+      "coverUrl": "$.coverImage.original||$.cover",
+      "bookUrl": "https://book.midukanshu.com/book/chapter_list/100/{$.book_id}.txt"
+    },
+    "ruleBookInfo": {
+      "name": "",
+      "author": "",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "$[*]",
+      "chapterName": "$.title",
+      "chapterUrl": "https://book.midukanshu.com/book/chapter/segment/master/{$.bookId}_{$.chapterId}.txt?md5={$.content_md5}",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "$[*].content",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "剑雨楼",
+      "chapters_total": 594,
+      "ch1_len": 3401,
+      "mid_len": 3681,
+      "end_len": 6637,
+      "has_cover": true,
+      "categories_count": 9
+    }
+  },
+  {
+    "source_id": "legado_xhwx8",
+    "bookSourceName": "玄幻文学",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.xhwx8.com",
+    "enabled": true,
+    "weight": 87,
+    "latency_ms": 238,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      "Referer": "https://www.xhwx8.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.xhwx8.com/xuanhuan.html?page={{page}}"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://www.xhwx8.com/xianxia.html?page={{page}}"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "https://www.xhwx8.com/dushi.html?page={{page}}"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://www.xhwx8.com/lishi.html?page={{page}}"
+      },
+      {
+        "name": "科幻传奇",
+        "standard_cat": "kehuan",
+        "url": "https://www.xhwx8.com/kehuan.html?page={{page}}"
+      },
+      {
+        "name": "恐怖灵异",
+        "standard_cat": "kehuan",
+        "url": "https://www.xhwx8.com/kongbu.html?page={{page}}"
+      },
+      {
+        "name": "完本小说",
+        "standard_cat": "literature",
+        "url": "https://www.xhwx8.com/quanben.html?page={{page}}"
+      }
+    ],
+    "searchUrl": "https://www.xhwx8.com/search/",
+    "searchMethod": "POST",
+    "searchBody": "kw={{key}}",
+    "ruleExplore": {
+      "bookList": "@css:ul.tableList li:has(a)",
+      "name": "@css:div:nth-of-type(1) a@text",
+      "author": "@css:div:nth-of-type(3)@text",
+      "kind": "",
+      "intro": "@css:div:nth-of-type(2) a@text",
+      "coverUrl": "@css:div:nth-of-type(1) a@href##^.*?/((\\d+)\\d{3})\\.html$##https://img.xhwx8.com/$2/$1/$1s.jpg||@css:div:nth-of-type(1) a@href##^.*?/(\\d{1,3})\\.html$##https://img.xhwx8.com/0/$1/$1s.jpg",
+      "bookUrl": "@css:div:nth-of-type(1) a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:ul.tableList li:has(a)",
+      "name": "@css:div:nth-of-type(1) a@text",
+      "author": "@css:div:nth-of-type(3)@text",
+      "kind": "",
+      "intro": "@css:div:nth-of-type(2) a@text",
+      "coverUrl": "@css:div:nth-of-type(1) a@href##^.*?/((\\d+)\\d{3})\\.html$##https://img.xhwx8.com/$2/$1/$1s.jpg||@css:div:nth-of-type(1) a@href##^.*?/(\\d{1,3})\\.html$##https://img.xhwx8.com/0/$1/$1s.jpg",
+      "bookUrl": "@css:div:nth-of-type(1) a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:#info h1@text",
+      "author": "@css:#info .options span a@text",
+      "kind": "@css:.box > .title a:nth-of-type(2)@text",
+      "intro": "@css:meta[property=\"og:description\"]@content",
+      "coverUrl": "@css:.book_info .pic img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:div.book_list ~ div.book_list ul li a",
+      "chapterName": "@css:@text",
+      "chapterUrl": "@css:@href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#htmlContent@html",
+      "nextContentUrl": "@css:a.pager_next[href*=\"_\"]@href",
+      "replaceRegex": "##，最快更新.*|.*最快更新最新章节.*|「如章节缺失.*」"
+    },
+    "verified_sample": {
+      "book": "开局敲门鬼，你管这叫治愈系游戏",
+      "chapters_total": 43,
+      "ch1_len": 2136,
+      "mid_len": 1343,
+      "end_len": 1475,
+      "has_cover": true,
+      "categories_count": 7
+    }
+  },
+  {
+    "source_id": "legado_vikbook",
+    "bookSourceName": "维克书库",
+    "bookSourceGroup": "出版名著",
+    "bookSourceUrl": "https://www.vikbook.com",
+    "enabled": true,
+    "weight": 86,
+    "latency_ms": 256,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.vikbook.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "出版文学",
+        "standard_cat": "literature",
+        "url": "https://www.vikbook.com/?tag=%E6%96%87%E5%AD%A6"
+      },
+      {
+        "name": "精选小说",
+        "standard_cat": "literature",
+        "url": "https://www.vikbook.com/?tag=%E5%B0%8F%E8%AF%B4"
+      },
+      {
+        "name": "古典国学",
+        "standard_cat": "classic",
+        "url": "https://www.vikbook.com/?tag=%E5%8F%A4%E5%85%B8"
+      },
+      {
+        "name": "历史人文",
+        "standard_cat": "lishi",
+        "url": "https://www.vikbook.com/?tag=%E5%8E%86%E5%8F%B2"
+      },
+      {
+        "name": "科幻佳作",
+        "standard_cat": "kehuan",
+        "url": "https://www.vikbook.com/?tag=%E7%A7%91%E5%B9%BB"
+      },
+      {
+        "name": "哲学思想",
+        "standard_cat": "academic",
+        "url": "https://www.vikbook.com/?tag=%E5%93%B2%E5%AD%A6"
+      },
+      {
+        "name": "经济管理",
+        "standard_cat": "academic",
+        "url": "https://www.vikbook.com/?tag=%E7%BB%8F%E6%B5%8E"
+      },
+      {
+        "name": "科学新知",
+        "standard_cat": "academic",
+        "url": "https://www.vikbook.com/?tag=%E7%A7%91%E5%AD%A6"
+      }
+    ],
+    "searchUrl": "https://www.vikbook.com/search.php?s={{key}}&p={{page}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:#page div:has(a[href*='?id='])",
+      "name": "@css:a@text##-[^-]+$##",
+      "author": "@css:a@title##^[^-]+$####^.*-([^-]+)$##$1",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "@css:a@href##.*\\?id=(\\d+).*##https://www.vikbook.com/contents/$1/cover.jpeg",
+      "bookUrl": "@css:a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:#page div[itemscope]",
+      "name": "@css:a@text##-[^-]+$##",
+      "author": "@css:a@title##^[^-]+$####^.*-([^-]+)$##$1",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "@css:a@href##.*\\?id=(\\d+).*##https://www.vikbook.com/contents/$1/cover.jpeg",
+      "bookUrl": "@css:a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:h1.title@text",
+      "author": "@css:[itemprop=author]@text",
+      "kind": "@css:#tags a@text",
+      "intro": "@css:[itemprop=description]@text",
+      "coverUrl": "@css:#cover img@src",
+      "tocUrl": "@css:a[href*='display=menu']@href"
+    },
+    "ruleToc": {
+      "chapterList": "@css:#menu-list span.page a:has(span.chapter-title:not(:matchesOwn(^(?:目录|爱看豆出品|封面|版权.*|参考文献)$)))",
+      "chapterName": "@css:span.chapter-title@text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:div.calibre@html",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "西游记",
+      "chapters_total": 101,
+      "ch1_len": 6974,
+      "mid_len": 6844,
+      "end_len": 6219,
+      "has_cover": true,
+      "categories_count": 8
+    }
+  },
+  {
+    "source_id": "legado_115wx",
+    "bookSourceName": "115文学",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.115wx.biz",
+    "enabled": true,
+    "weight": 85,
+    "latency_ms": 267,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.115wx.biz/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.115wx.biz/xuanhuan/"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://www.115wx.biz/xianxia/"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "https://www.115wx.biz/dushi/"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://www.115wx.biz/lishi/"
+      },
+      {
+        "name": "科幻传奇",
+        "standard_cat": "kehuan",
+        "url": "https://www.115wx.biz/kehuan/"
+      },
+      {
+        "name": "恐怖灵异",
+        "standard_cat": "kehuan",
+        "url": "https://www.115wx.biz/kongbu/"
+      },
+      {
+        "name": "全本小说",
+        "standard_cat": "literature",
+        "url": "https://www.115wx.biz/quanben/"
+      }
+    ],
+    "searchUrl": "https://www.115wx.biz/search",
+    "searchMethod": "POST",
+    "searchBody": "keyword={{key}}&page={{page}}",
+    "ruleExplore": {
+      "bookList": "@css:.secd-rank-list dl",
+      "name": "@css:a.bigpic-book-name@text",
+      "author": "@css:dd p a[href*=\"/author/\"]@text",
+      "kind": "",
+      "intro": "@css:p.big-book-info@text",
+      "coverUrl": "@css:img@data-original##.*default\\.jpg.*",
+      "bookUrl": "@css:a.bigpic-book-name@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:.secd-rank-list dl",
+      "name": "@css:a.bigpic-book-name@text",
+      "author": "@css:dd p a[href*=\"/author/\"]@text",
+      "kind": "",
+      "intro": "@css:p.big-book-info@text",
+      "coverUrl": "@css:img@data-original##.*default\\.jpg.*",
+      "bookUrl": "@css:a.bigpic-book-name@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property=\"og:novel:book_name\"]@content",
+      "author": "@css:meta[property=\"og:novel:author\"]@content",
+      "kind": "@css:meta[property=\"og:novel:category\"]@content",
+      "intro": "@css:meta[property=\"og:description\"]@content",
+      "coverUrl": "@css:meta[property=\"og:image\"]@content##.*default\\.jpg.*",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:.cate-list ul li a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:.read-content p@text",
+      "nextContentUrl": "@css:a:matchesOwn(^下一页$)@href",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "万古第一神",
+      "chapters_total": 7775,
+      "ch1_len": 3916,
+      "mid_len": 3263,
+      "end_len": 3511,
+      "has_cover": true,
+      "categories_count": 7
+    }
+  },
+  {
+    "source_id": "legado_hwtxt",
+    "bookSourceName": "华文小说",
+    "bookSourceGroup": "网络小说",
+    "bookSourceUrl": "https://m.hwtxt.com",
+    "enabled": true,
+    "weight": 84,
+    "latency_ms": 295,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+      "Referer": "https://m.hwtxt.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://m.hwtxt.com/xuanhuanxiaoshuo/"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://m.hwtxt.com/xiuzhenxiaoshuo/"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "https://m.hwtxt.com/dushixiaoshuo/"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://m.hwtxt.com/lishixiaoshuo/"
+      },
+      {
+        "name": "网游竞技",
+        "standard_cat": "qingxs",
+        "url": "https://m.hwtxt.com/wangyouxiaoshuo/"
+      },
+      {
+        "name": "科幻灵异",
+        "standard_cat": "kehuan",
+        "url": "https://m.hwtxt.com/kehuanxiaoshuo/"
+      },
+      {
+        "name": "悬疑恐怖",
+        "standard_cat": "kehuan",
+        "url": "https://m.hwtxt.com/kongbuxiaoshuo/"
+      }
+    ],
+    "searchUrl": "https://m.hwtxt.com/search?kw={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:ul.lis li",
+      "name": "@css:.s2 a@text",
+      "author": "@css:.s3@text",
+      "kind": "@css:.s1@text##\\[|\\]",
+      "intro": "",
+      "coverUrl": "@css:.s2 a@href##.*/(\\d+)_(\\d+)/?##https://m.hwtxt.com/images/$1/$2/$2s.jpg",
+      "bookUrl": "@css:.s2 a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:ul.lis li",
+      "name": "@css:.s2 a@text",
+      "author": "@css:.s3@text",
+      "kind": "@css:.s1@text##\\[|\\]",
+      "intro": "",
+      "coverUrl": "@css:.s2 a@href##.*/(\\d+)_(\\d+)/?##https://m.hwtxt.com/images/$1/$2/$2s.jpg",
+      "bookUrl": "@css:.s2 a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property='og:novel:book_name']@content",
+      "author": "@css:meta[property='og:novel:author']@content",
+      "kind": "@css:meta[property='og:novel:category']@content",
+      "intro": "@css:meta[property='og:description']@content",
+      "coverUrl": "@css:meta[property='og:image']@content",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "class.chapter.1@tag.a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": "@css:option@value"
+    },
+    "ruleContent": {
+      "content": "@css:#nr1@html",
+      "nextContentUrl": "//script[contains(text(), '?page=')]/text()##[\\s\\S]*?next_page_ye=\"https?://[^/]+(/[^\"]+\\?page=\\d+)\"[\\s\\S]*##https://m.hwtxt.com$1",
+      "replaceRegex": "##.*牢记网址.*|本章未完.*"
+    },
+    "verified_sample": {
+      "book": "万相之王",
+      "chapters_total": 1945,
+      "ch1_len": 5503,
+      "mid_len": 3174,
+      "end_len": 6331,
+      "has_cover": true,
+      "categories_count": 7
+    }
+  },
+  {
+    "source_id": "legado_dameishuwang",
+    "bookSourceName": "大美书网",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.dameishuwang.net",
+    "enabled": true,
+    "weight": 83,
+    "latency_ms": 336,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.dameishuwang.net/"
+    },
+    "charset": "gbk",
+    "categories": [
+      {
+        "name": "玄幻仙侠",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.dameishuwang.net/xuanhuan.html"
+      },
+      {
+        "name": "现代都市",
+        "standard_cat": "dushi",
+        "url": "https://www.dameishuwang.net/xiandai.html"
+      },
+      {
+        "name": "古代架空",
+        "standard_cat": "lishi",
+        "url": "https://www.dameishuwang.net/gudai.html"
+      },
+      {
+        "name": "推理悬疑",
+        "standard_cat": "kehuan",
+        "url": "https://www.dameishuwang.net/xuanyi.html"
+      },
+      {
+        "name": "网游竞技",
+        "standard_cat": "qingxs",
+        "url": "https://www.dameishuwang.net/wangyou.html"
+      },
+      {
+        "name": "全本书库",
+        "standard_cat": "literature",
+        "url": "https://www.dameishuwang.net/wanben/"
+      }
+    ],
+    "searchUrl": "https://www.dameishuwang.net/modules/article/search.php",
+    "searchMethod": "POST",
+    "searchBody": "searchkey={{key}}&action=login&submit=",
+    "ruleExplore": {
+      "bookList": "@css:div.bookbox",
+      "name": "@css:h4.bookname a@text",
+      "author": "@css:div.author:first-of-type@text##^作者：",
+      "kind": "",
+      "intro": "@css:div.update@text##^简介：",
+      "coverUrl": "@css:h4.bookname a@href##.*/book/(\\d{2})(\\d*)/?##https://fm.dameishuwang.net/$1/$1$2/$1$2s.jpg",
+      "bookUrl": "@css:h4.bookname a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:div.bookbox",
+      "name": "@css:h4.bookname a@text",
+      "author": "@css:div.author:first-of-type@text##^作者：",
+      "kind": "",
+      "intro": "@css:div.update@text##^简介：",
+      "coverUrl": "@css:h4.bookname a@href##.*/book/(\\d{2})(\\d*)/?##https://fm.dameishuwang.net/$1/$1$2/$1$2s.jpg",
+      "bookUrl": "@css:h4.bookname a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:h1.booktitle@text",
+      "author": "@css:p.booktag a.red@text",
+      "kind": "@css:p.booktag span.red@text",
+      "intro": "@css:p.bookintro@text",
+      "coverUrl": "@css:p.bookintro img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:#list-chapterAll dd a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:div.readcontent@html",
+      "nextContentUrl": "@css:a:matchesOwn(下一页)@href",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "我不是天生欧皇",
+      "chapters_total": 350,
+      "ch1_len": 2599,
+      "mid_len": 2482,
+      "end_len": 2559,
+      "has_cover": true,
+      "categories_count": 6
+    }
+  },
+  {
+    "source_id": "legado_quexs",
+    "bookSourceName": "缺小说",
+    "bookSourceGroup": "网络小说",
+    "bookSourceUrl": "https://www.quexs.xyz",
+    "enabled": true,
+    "weight": 82,
+    "latency_ms": 338,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.quexs.xyz/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.quexs.xyz/xuanhuan/"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://www.quexs.xyz/xianxia/"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "https://www.quexs.xyz/dushi/"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://www.quexs.xyz/lishi/"
+      },
+      {
+        "name": "科幻灵异",
+        "standard_cat": "kehuan",
+        "url": "https://www.quexs.xyz/kehuan/"
+      },
+      {
+        "name": "悬疑推理",
+        "standard_cat": "kehuan",
+        "url": "https://www.quexs.xyz/kongbu/"
+      },
+      {
+        "name": "全本完结",
+        "standard_cat": "literature",
+        "url": "https://www.quexs.xyz/quanben/"
+      }
+    ],
+    "searchUrl": "https://www.quexs.xyz/search",
+    "searchMethod": "POST",
+    "searchBody": "keyword={{key}}",
+    "ruleExplore": {
+      "bookList": "@css:li.list-group-item:has(a[href*='/kan/'])",
+      "name": "@css:a[href*='/kan/']@text",
+      "author": "@css:small.text-muted@text##^\\s*/\\s*",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:a[href*='/kan/']@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:div.panel:has(h4.bookTitle)",
+      "name": "@css:h4.bookTitle a@text",
+      "author": "@css:p.booktag a@text",
+      "kind": "",
+      "intro": "@css:#bookIntro@text",
+      "coverUrl": "@css:a.thumbnail img@src",
+      "bookUrl": "@css:h4.bookTitle a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:h1.bookTitle@text||@css:meta[property='og:novel:book_name']@content",
+      "author": "@css:p.booktag a.red@text||@css:meta[property='og:novel:author']@content",
+      "kind": "@css:meta[property='og:novel:category']@content",
+      "intro": "@css:#bookIntro@text",
+      "coverUrl": "@css:img.img-thumbnail@src||@css:meta[property='og:image']@content",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "class.panel-chapterlist.-1@tag.dd@tag.a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#htmlContent@html",
+      "nextContentUrl": "//script[contains(text(), '.split')]/text()##[\\s\\S]*?'(\\d+_\\d+)\\|__u[a-z0-9]+\\|xyz\\|([^|]+)\\|html[\\s\\S]*##https://www.quexs.xyz/kan/$2/$1.html",
+      "replaceRegex": "##「如章节[^」]*」|你看到的#内容[^\\n]*|.*向你推荐他的其他作品[\\s\\S]+"
+    },
+    "verified_sample": {
+      "book": "斗破：破境大礼包，开局白虎血脉",
+      "chapters_total": 312,
+      "ch1_len": 2954,
+      "mid_len": 2601,
+      "end_len": 3073,
+      "has_cover": true,
+      "categories_count": 7
+    }
+  },
+  {
+    "source_id": "legado_ijjxsxzw",
+    "bookSourceName": "久久小说网",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.ijjxsxzw.com",
+    "enabled": true,
+    "weight": 81,
+    "latency_ms": 483,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.ijjxsxzw.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻魔法",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.ijjxsxzw.com/txt/xuanhuan/"
+      },
+      {
+        "name": "仙侠修真",
+        "standard_cat": "xianxia",
+        "url": "https://www.ijjxsxzw.com/txt/wuxia/"
+      },
+      {
+        "name": "都市异能",
+        "standard_cat": "dushi",
+        "url": "https://www.ijjxsxzw.com/txt/dushi/"
+      },
+      {
+        "name": "现代言情",
+        "standard_cat": "dushi",
+        "url": "https://www.ijjxsxzw.com/txt/young/"
+      },
+      {
+        "name": "总裁豪门",
+        "standard_cat": "dushi",
+        "url": "https://www.ijjxsxzw.com/txt/qinggan/"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://www.ijjxsxzw.com/txt/tiexue/"
+      },
+      {
+        "name": "古代架空",
+        "standard_cat": "lishi",
+        "url": "https://www.ijjxsxzw.com/txt/lsjs/"
+      },
+      {
+        "name": "惊悚悬疑",
+        "standard_cat": "kehuan",
+        "url": "https://www.ijjxsxzw.com/txt/kongbu/"
+      },
+      {
+        "name": "无限流派",
+        "standard_cat": "kehuan",
+        "url": "https://www.ijjxsxzw.com/txt/wuxianliu/"
+      },
+      {
+        "name": "网游小说",
+        "standard_cat": "qingxs",
+        "url": "https://www.ijjxsxzw.com/txt/juben/"
+      },
+      {
+        "name": "同人衍生",
+        "standard_cat": "qingxs",
+        "url": "https://www.ijjxsxzw.com/txt/tongrenxiaoshuo/"
+      },
+      {
+        "name": "文学名著",
+        "standard_cat": "literature",
+        "url": "https://www.ijjxsxzw.com/txt/gdmz/"
+      }
+    ],
+    "searchUrl": "https://www.ijjxsxzw.com/e/search/index.php",
+    "searchMethod": "POST",
+    "searchBody": "show=title,writer&keyboard={{key}}&Submit22=搜索",
+    "ruleExplore": {
+      "bookList": "@css:div.listbg",
+      "name": "@css:span.title a@text",
+      "author": "class.mainGreen@tag.a.0@text",
+      "kind": "@css:a.sr-cls@text",
+      "intro": "tag.div.0@text",
+      "coverUrl": "@css:a.img img@src",
+      "bookUrl": "@css:span.title a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:div.listbg",
+      "name": "@css:span.title a@text",
+      "author": "class.mainGreen@tag.a.0@text",
+      "kind": "@css:a.sr-cls@text",
+      "intro": "@css:div.sr-intro@text",
+      "coverUrl": "@css:a.img img@src",
+      "bookUrl": "@css:span.title a@href"
+    },
+    "ruleBookInfo": {
+      "name": "class.panel.0@tag.h3.0@text##^《|》$",
+      "author": "class.kv@tag.a.0@text",
+      "kind": "@css:nav.bd-crumb a:nth-of-type(2)@text",
+      "intro": "@css:article.intro-panel div.desc@text",
+      "coverUrl": "@css:div.pic img@src",
+      "tocUrl": "@css:a[href^=\"/read/\"]@href"
+    },
+    "ruleToc": {
+      "chapterList": "class.chapter-list@tag.li!0@tag.a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#view_content_txt p@text",
+      "nextContentUrl": "",
+      "replaceRegex": "##^-+用户上传之内容(?:开始|结束)-+"
+    },
+    "verified_sample": {
+      "book": "崩仙逆道",
+      "chapters_total": 3985,
+      "ch1_len": 3300,
+      "mid_len": 3014,
+      "end_len": 2811,
+      "has_cover": true,
+      "categories_count": 12
+    }
+  },
+  {
+    "source_id": "legado_douxsw",
+    "bookSourceName": "抖音小说",
+    "bookSourceGroup": "网络小说",
+    "bookSourceUrl": "https://m.douxsw.com",
+    "enabled": true,
+    "weight": 80,
+    "latency_ms": 510,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+      "Referer": "https://m.douxsw.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://m.douxsw.com/fenlei/1/{{page}}/"
+      },
+      {
+        "name": "武侠高武",
+        "standard_cat": "xianxia",
+        "url": "https://m.douxsw.com/fenlei/2/{{page}}/"
+      },
+      {
+        "name": "仙侠修真",
+        "standard_cat": "xianxia",
+        "url": "https://m.douxsw.com/fenlei/3/{{page}}/"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "https://m.douxsw.com/fenlei/4/{{page}}/"
+      },
+      {
+        "name": "军事战争",
+        "standard_cat": "lishi",
+        "url": "https://m.douxsw.com/fenlei/5/{{page}}/"
+      },
+      {
+        "name": "历史架空",
+        "standard_cat": "lishi",
+        "url": "https://m.douxsw.com/fenlei/6/{{page}}/"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "https://m.douxsw.com/fenlei/7/{{page}}/"
+      },
+      {
+        "name": "科幻未来",
+        "standard_cat": "kehuan",
+        "url": "https://m.douxsw.com/fenlei/8/{{page}}/"
+      },
+      {
+        "name": "悬疑惊悚",
+        "standard_cat": "kehuan",
+        "url": "https://m.douxsw.com/fenlei/9/{{page}}/"
+      },
+      {
+        "name": "轻小次元",
+        "standard_cat": "qingxs",
+        "url": "https://m.douxsw.com/fenlei/10/{{page}}/"
+      },
+      {
+        "name": "女生频道",
+        "standard_cat": "dushi",
+        "url": "https://m.douxsw.com/fenlei/11/{{page}}/"
+      }
+    ],
+    "searchUrl": "https://m.douxsw.com/search/",
+    "searchMethod": "POST",
+    "searchBody": "searchkey={{key}}",
+    "ruleExplore": {
+      "bookList": "class.hot_sale",
+      "name": "class.title@text",
+      "author": "class.author@text##作者：|\\s*（.*）",
+      "kind": "",
+      "intro": "class.review@text##^简介：\\s*",
+      "coverUrl": "",
+      "bookUrl": "tag.a.0@href"
+    },
+    "ruleSearch": {
+      "bookList": "class.bookbox",
+      "name": "tag.h4@text",
+      "author": "class.author.0@text##作者：",
+      "kind": "class.author.1@text##类型：",
+      "intro": "class.update@text",
+      "coverUrl": "tag.img.0@src",
+      "bookUrl": "class.bookname@tag.a.0@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:[property=\"og:novel:book_name\"]@content",
+      "author": "@css:[property=\"og:novel:author\"]@content",
+      "kind": "@css:[property=\"og:novel:category\"]@content",
+      "intro": "@css:[property=\"og:description\"]@content",
+      "coverUrl": "@css:[property=\"og:image\"]@content",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "class.directoryArea.1@tag.p",
+      "chapterName": "tag.a.0@text",
+      "chapterUrl": "tag.a.0@href",
+      "nextTocUrl": "text.下一页@href"
+    },
+    "ruleContent": {
+      "content": "id.chaptercontent@html",
+      "nextContentUrl": "text.下一页@href",
+      "replaceRegex": "##『加入书签，方便阅读』|本章未完，点击下一页继续阅读.*"
+    },
+    "verified_sample": {
+      "book": "次神1：诡秘之主，新沪怪谈",
+      "chapters_total": 356,
+      "ch1_len": 2199,
+      "mid_len": 2148,
+      "end_len": 3346,
+      "has_cover": true,
+      "categories_count": 11
+    }
+  },
+  {
+    "source_id": "legado_dbxsn",
+    "bookSourceName": "独步小说网",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.dbxsn.com",
+    "enabled": true,
+    "weight": 79,
+    "latency_ms": 524,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36 EdgA/127.0.0.0",
+      "Referer": "https://www.dbxsn.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.dbxsn.com/nav/xh-qh-{{page}}.html"
+      },
+      {
+        "name": "仙侠武侠",
+        "standard_cat": "xianxia",
+        "url": "https://www.dbxsn.com/nav/xx-wx-{{page}}.html"
+      },
+      {
+        "name": "都市娱乐",
+        "standard_cat": "dushi",
+        "url": "https://www.dbxsn.com/nav/ds-yl-{{page}}.html"
+      },
+      {
+        "name": "女生言情",
+        "standard_cat": "dushi",
+        "url": "https://www.dbxsn.com/nav/ns-yq-{{page}}.html"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://www.dbxsn.com/nav/ls-js-{{page}}.html"
+      },
+      {
+        "name": "科幻游戏",
+        "standard_cat": "kehuan",
+        "url": "https://www.dbxsn.com/nav/kh-yx-{{page}}.html"
+      },
+      {
+        "name": "悬疑灵异",
+        "standard_cat": "kehuan",
+        "url": "https://www.dbxsn.com/nav/xy-ly-{{page}}.html"
+      },
+      {
+        "name": "轻小说",
+        "standard_cat": "qingxs",
+        "url": "https://www.dbxsn.com/nav/qxs-{{page}}.html"
+      }
+    ],
+    "searchUrl": "https://www.dbxsn.com/plus/search.php?q={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:.media",
+      "name": "@css:.media-title a@text",
+      "author": "",
+      "kind": "",
+      "intro": "@css:.media-info@text",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:.media-title a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:tbody tr:has(td a)",
+      "name": "@css:td:first-child a@text##《|》",
+      "author": "@css:td:nth-child(2)@text",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:td:first-child a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property$=book_name]@content",
+      "author": "@css:meta[property$=author]@content",
+      "kind": "@css:meta[property$=category]@content",
+      "intro": "@css:meta[property$=description]@content",
+      "coverUrl": "@css:meta[property$=image]@content",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:#all-chapter .item a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#cont-body p@text",
+      "nextContentUrl": "@css:ul.pagination li.active + li a@href",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "星武通神",
+      "chapters_total": 1538,
+      "ch1_len": 3084,
+      "mid_len": 3002,
+      "end_len": 2335,
+      "has_cover": true,
+      "categories_count": 8
+    }
+  },
+  {
+    "source_id": "legado_95kxs",
+    "bookSourceName": "就爱读小说网",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.95kxs.net",
+    "enabled": true,
+    "weight": 78,
+    "latency_ms": 617,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.95kxs.net/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻魔法",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.95kxs.net/list/1.html?page={{page}}"
+      },
+      {
+        "name": "武侠修真",
+        "standard_cat": "xianxia",
+        "url": "https://www.95kxs.net/list/2.html?page={{page}}"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "https://www.95kxs.net/list/3.html?page={{page}}"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://www.95kxs.net/list/4.html?page={{page}}"
+      },
+      {
+        "name": "侦探推理",
+        "standard_cat": "kehuan",
+        "url": "https://www.95kxs.net/list/5.html?page={{page}}"
+      },
+      {
+        "name": "网游动漫",
+        "standard_cat": "qingxs",
+        "url": "https://www.95kxs.net/list/6.html?page={{page}}"
+      },
+      {
+        "name": "科幻小说",
+        "standard_cat": "kehuan",
+        "url": "https://www.95kxs.net/list/7.html?page={{page}}"
+      },
+      {
+        "name": "散文诗词",
+        "standard_cat": "classic",
+        "url": "https://www.95kxs.net/list/9.html?page={{page}}"
+      },
+      {
+        "name": "全本完结",
+        "standard_cat": "literature",
+        "url": "https://www.95kxs.net/wanben/index.html"
+      }
+    ],
+    "searchUrl": "https://www.95kxs.net/search/{{key}}.html",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:#jieqi_page_contents .c_row",
+      "name": "@css:.c_subject a:first-child@text",
+      "author": "@css:.c_tag span.c_value:first-of-type@text",
+      "kind": "@css:.c_tag@text",
+      "intro": "@css:.c_description@text",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:.c_subject a:first-child@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:#jieqi_page_contents .c_row",
+      "name": "@css:.c_subject a:first-child@text",
+      "author": "@css:.c_tag span.c_value:first-of-type@text",
+      "kind": "@css:.c_tag@text",
+      "intro": "@css:.c_description@text",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:.c_subject a:first-child@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property$=book_name]@content",
+      "author": "@css:meta[property$=author]@content",
+      "kind": "@css:meta[property$=category]@content",
+      "intro": "@css:meta[property$=description]@content",
+      "coverUrl": "@css:#content img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:dl.index dd a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#acontent p@text",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "修真界之龟丝逆袭",
+      "chapters_total": 50,
+      "ch1_len": 4262,
+      "mid_len": 1161,
+      "end_len": 540,
+      "has_cover": true,
+      "categories_count": 9
+    }
+  },
+  {
+    "source_id": "legado_isu8",
+    "bookSourceName": "五六中文",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.isu8.com",
+    "enabled": true,
+    "weight": 77,
+    "latency_ms": 656,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.isu8.com/"
+    },
+    "charset": "gbk",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://m.isu8.com/sort/1_{{page}}/"
+      },
+      {
+        "name": "武侠修真",
+        "standard_cat": "xianxia",
+        "url": "https://m.isu8.com/sort/2_{{page}}/"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "https://m.isu8.com/sort/3_{{page}}/"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://m.isu8.com/sort/4_{{page}}/"
+      },
+      {
+        "name": "网游竞技",
+        "standard_cat": "qingxs",
+        "url": "https://m.isu8.com/sort/5_{{page}}/"
+      },
+      {
+        "name": "科幻灵异",
+        "standard_cat": "kehuan",
+        "url": "https://m.isu8.com/sort/6_{{page}}/"
+      },
+      {
+        "name": "完本精选",
+        "standard_cat": "literature",
+        "url": "https://m.isu8.com/wanben/{{page}}.html"
+      },
+      {
+        "name": "热门总榜",
+        "standard_cat": "literature",
+        "url": "https://m.isu8.com/ph/all_{{page}}.html"
+      }
+    ],
+    "searchUrl": "https://m.isu8.com/s.php",
+    "searchMethod": "POST",
+    "searchBody": "keyword={{key}}&t=1",
+    "ruleExplore": {
+      "bookList": "@css:div.hot_sale",
+      "name": "@css:p.title@text",
+      "author": "@css:p.author@text##^.*作者[：:]\\s*",
+      "kind": "",
+      "intro": "@css:p.review@text##^\\s*简介[：:]\\s*",
+      "coverUrl": "@css:img@data-original",
+      "bookUrl": "@css:a@href##^/##https://www.isu8.com/"
+    },
+    "ruleSearch": {
+      "bookList": "@css:div.hot_sale",
+      "name": "@css:p.title@text",
+      "author": "@css:p.author:nth-of-type(2)@text##^.*作者[：:]\\s*",
+      "kind": "@css:p.author:nth-of-type(2)@text##\\s*\\|.*$",
+      "intro": "@css:p.author:nth-of-type(3)@text",
+      "coverUrl": "@css:a@href##^/(\\d+)_(\\d+)/$##https://www.isu8.com/files/article/image/$1/$2/$2s.jpg",
+      "bookUrl": "@css:a@href##^/##https://www.isu8.com/"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property=\"og:novel:book_name\"]@content",
+      "author": "@css:meta[property=\"og:novel:author\"]@content",
+      "kind": "@css:meta[property=\"og:novel:category\"]@content",
+      "intro": "@css:meta[property=\"og:description\"]@content",
+      "coverUrl": "@css:#pic img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:#list dt:nth-of-type(2) ~ dd a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#content@textNodes",
+      "nextContentUrl": "",
+      "replaceRegex": "##各位书友要是觉得.*推荐.*哦[！!]?"
+    },
+    "verified_sample": {
+      "book": "众仙俯首",
+      "chapters_total": 1286,
+      "ch1_len": 4283,
+      "mid_len": 2124,
+      "end_len": 2484,
+      "has_cover": true,
+      "categories_count": 8
+    }
+  },
+  {
+    "source_id": "legado_jyacg",
+    "bookSourceName": "鲸云轻小说",
+    "bookSourceGroup": "轻小说",
+    "bookSourceUrl": "https://jyapi.jyacg.com",
+    "enabled": true,
+    "weight": 76,
+    "latency_ms": 759,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://jyapi.jyacg.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "人气最高",
+        "standard_cat": "qingxs",
+        "url": "https://jyapi.jyacg.com/web/book_room?channel=0&tag=rqzg&page={{page}}&charge_type=&serial_status="
+      },
+      {
+        "name": "收藏最高",
+        "standard_cat": "qingxs",
+        "url": "https://jyapi.jyacg.com/web/book_room?channel=0&tag=sczd&page={{page}}&charge_type=&serial_status="
+      },
+      {
+        "name": "最新更新",
+        "standard_cat": "qingxs",
+        "url": "https://jyapi.jyacg.com/web/book_room?channel=0&tag=zxgx&page={{page}}&charge_type=&serial_status="
+      },
+      {
+        "name": "月票最高",
+        "standard_cat": "xuanhuan",
+        "url": "https://jyapi.jyacg.com/web/book_room?channel=0&tag=ypzg&page={{page}}&charge_type=&serial_status="
+      },
+      {
+        "name": "打赏最多",
+        "standard_cat": "dushi",
+        "url": "https://jyapi.jyacg.com/web/book_room?channel=0&tag=xlzg&page={{page}}&charge_type=&serial_status="
+      }
+    ],
+    "searchUrl": "https://jyapi.jyacg.com/web/search?name={{key}}&page={{page}}&type=1",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "$.data[*]",
+      "name": "$.name",
+      "author": "$.author",
+      "kind": "$.book_label",
+      "intro": "$.intro",
+      "coverUrl": "$.cover_image",
+      "bookUrl": "https://jyapi.jyacg.com/web/books/detail?id={$.id}"
+    },
+    "ruleSearch": {
+      "bookList": "$.data[*]",
+      "name": "$.name",
+      "author": "$.author",
+      "kind": "$.book_label",
+      "intro": "$.intro",
+      "coverUrl": "$.cover_image",
+      "bookUrl": "https://jyapi.jyacg.com/web/books/detail?id={$.id}"
+    },
+    "ruleBookInfo": {
+      "name": "$.data.name",
+      "author": "$.data.author",
+      "kind": "$.data.book_label",
+      "intro": "$.data.intro",
+      "coverUrl": "$.data.cover_image",
+      "tocUrl": "https://jyapi.jyacg.com/web/books/directory?books_id={$.data.id}"
+    },
+    "ruleToc": {
+      "chapterList": "$.data[*].directory[*]",
+      "chapterName": "$.title",
+      "chapterUrl": "https://jyapi.jyacg.com/web/books/read?page={$.page}&books_id={$.books_id}",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "$.data.content",
+      "nextContentUrl": "",
+      "replaceRegex": "##^o:"
+    },
+    "verified_sample": {
+      "book": "反派干部在异世界收集圣女",
+      "chapters_total": 60,
+      "ch1_len": 3565,
+      "mid_len": 3477,
+      "end_len": 3124,
+      "has_cover": true,
+      "categories_count": 5
+    }
+  },
+  {
+    "source_id": "legado_luoxia123",
+    "bookSourceName": "落霞读书",
+    "bookSourceGroup": "出版名著",
+    "bookSourceUrl": "https://www.luoxia123.com",
+    "enabled": true,
+    "weight": 75,
+    "latency_ms": 790,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      "Referer": "https://www.luoxia123.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "文学经典",
+        "standard_cat": "literature",
+        "url": "https://www.luoxia123.com/wenxue/"
+      },
+      {
+        "name": "玄幻仙侠",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.luoxia123.com/xuanhuan/"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "https://www.luoxia123.com/yanqing/"
+      },
+      {
+        "name": "穿越架空",
+        "standard_cat": "xianxia",
+        "url": "https://www.luoxia123.com/chuanyue/"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://www.luoxia123.com/lishi/"
+      },
+      {
+        "name": "科幻灵异",
+        "standard_cat": "kehuan",
+        "url": "https://www.luoxia123.com/lingyi/"
+      },
+      {
+        "name": "网游竞技",
+        "standard_cat": "qingxs",
+        "url": "https://www.luoxia123.com/wangyou/"
+      }
+    ],
+    "searchUrl": "https://www.luoxia123.com/e/search/index.php",
+    "searchMethod": "POST",
+    "searchBody": "tbname=bookname&show=title,writer&tempid=1&keyboard={{key}}",
+    "ruleExplore": {
+      "bookList": "@css:table.table tbody tr",
+      "name": "@css:td:nth-of-type(1) a@text",
+      "author": "@css:td:nth-of-type(2)@text",
+      "kind": "@css:td:nth-of-type(3)@text",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:td:nth-of-type(1) a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:table.table tbody tr",
+      "name": "@css:td:nth-of-type(1) a@text",
+      "author": "@css:td:nth-of-type(3)@text",
+      "kind": "@css:td:nth-of-type(4)@text",
+      "intro": "@css:td:nth-of-type(2) a@text",
+      "coverUrl": "",
+      "bookUrl": "@css:td:nth-of-type(1) a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.m-cover h1@ownText",
+      "author": "@css:.m-cover h1 small a@text||@css:.m-cover h1 small@text##作者:",
+      "kind": "@css:ul.navbar-nav li.on a@text",
+      "intro": "@css:p.m-summary@text",
+      "coverUrl": "@css:.m-cover .pic img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:.list-group a[href$=\".html\"]",
+      "chapterName": "@css:@text",
+      "chapterUrl": "@css:@href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#content@html",
+      "nextContentUrl": "",
+      "replaceRegex": "##落霞小说.*luoxia123\\.com.*"
+    },
+    "verified_sample": {
+      "book": "撒哈拉的故事",
+      "chapters_total": 14,
+      "ch1_len": 1588,
+      "mid_len": 4989,
+      "end_len": 17082,
+      "has_cover": true,
+      "categories_count": 7
+    }
+  },
+  {
+    "source_id": "legado_52shuku",
+    "bookSourceName": "52书库",
+    "bookSourceGroup": "现代言情",
+    "bookSourceUrl": "https://www.52shuku123.org",
+    "enabled": true,
+    "weight": 75,
+    "latency_ms": 790,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      "Referer": "https://www.52shuku123.org/"
+    },
+    "charset": "gbk",
+    "categories": [
+      {
+        "name": "玄幻灵异",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.52shuku123.org/xuanhuan-{{page}}.html"
+      },
+      {
+        "name": "近代现代",
+        "standard_cat": "dushi",
+        "url": "https://www.52shuku123.org/xiandai-{{page}}.html"
+      },
+      {
+        "name": "古代穿越",
+        "standard_cat": "lishi",
+        "url": "https://www.52shuku123.org/gudai-{{page}}.html"
+      },
+      {
+        "name": "推理悬疑",
+        "standard_cat": "kehuan",
+        "url": "https://www.52shuku123.org/xuanyi-{{page}}.html"
+      },
+      {
+        "name": "网游竞技",
+        "standard_cat": "qingxs",
+        "url": "https://www.52shuku123.org/wangyou-{{page}}.html"
+      },
+      {
+        "name": "全本小说",
+        "standard_cat": "literature",
+        "url": "https://www.52shuku123.org/wanben/{{page}}"
+      }
+    ],
+    "searchUrl": "https://www.52shuku123.org/modules/article/search.php",
+    "searchMethod": "POST",
+    "searchBody": "searchkey={{key}}&action=login",
+    "ruleExplore": {
+      "bookList": "@css:.bookbox",
+      "name": "@css:h4.bookname a@text",
+      "author": "@css:div.author:nth-of-type(1)@text##作者：",
+      "kind": "@css:div.author:nth-of-type(2)@text##字数：",
+      "intro": "@css:div.update@ownText",
+      "coverUrl": "@css:h4.bookname a@href##^.*/go/((\\d+)\\d{3})/?$##https://tu.52shuku123.org/$2/$1/$1s.jpg||@css:h4.bookname a@href##^.*/go/(\\d{1,3})/?$##https://tu.52shuku123.org/0/$1/$1s.jpg",
+      "bookUrl": "@css:h4.bookname a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:.bookbox",
+      "name": "@css:h4.bookname a@text",
+      "author": "@css:div.author:nth-of-type(1)@text##作者：",
+      "kind": "@css:div.author:nth-of-type(2)@text##字数：",
+      "intro": "@css:div.update@ownText",
+      "coverUrl": "@css:h4.bookname a@href##^.*/go/((\\d+)\\d{3})/?$##https://tu.52shuku123.org/$2/$1/$1s.jpg||@css:h4.bookname a@href##^.*/go/(\\d{1,3})/?$##https://tu.52shuku123.org/0/$1/$1s.jpg",
+      "bookUrl": "@css:h4.bookname a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:h1.booktitle@text",
+      "author": "@css:p.booktag a@text",
+      "kind": "@css:p.booktag span:last-of-type@text",
+      "intro": "@css:p.bookintro@text",
+      "coverUrl": "@css:.bookcover img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:#list-chapterAll dd a",
+      "chapterName": "@css:@text",
+      "chapterUrl": "@css:@href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:.readcontent@html",
+      "nextContentUrl": "@css:a#linkNext[href*=\"_\"]@href",
+      "replaceRegex": "##本章未完.*点击下一页继续阅读.*"
+    },
+    "verified_sample": {
+      "book": "第八道门[西幻]",
+      "chapters_total": 1092,
+      "ch1_len": 2545,
+      "mid_len": 2685,
+      "end_len": 2532,
+      "has_cover": true,
+      "categories_count": 6
+    }
+  },
+  {
+    "source_id": "legado_1001p",
+    "bookSourceName": "新小书亭",
+    "bookSourceGroup": "网络小说",
+    "bookSourceUrl": "https://app.1001p.com",
+    "enabled": true,
+    "weight": 74,
+    "latency_ms": 825,
+    "header": {
+      "User-Agent": "okhttp/3.14.9",
+      "Referer": "https://app.1001p.com/",
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://app.1001p.com/api/book/bookList,{\"method\":\"POST\",\"body\":\"bookTypeId=2&pageSize=20&pageNum={{page}}\"}"
+      },
+      {
+        "name": "奇幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://app.1001p.com/api/book/bookList,{\"method\":\"POST\",\"body\":\"bookTypeId=10&pageSize=20&pageNum={{page}}\"}"
+      },
+      {
+        "name": "都市小说",
+        "standard_cat": "dushi",
+        "url": "https://app.1001p.com/api/book/bookList,{\"method\":\"POST\",\"body\":\"bookTypeId=1&pageSize=20&pageNum={{page}}\"}"
+      },
+      {
+        "name": "历史小说",
+        "standard_cat": "lishi",
+        "url": "https://app.1001p.com/api/book/bookList,{\"method\":\"POST\",\"body\":\"bookTypeId=3&pageSize=20&pageNum={{page}}\"}"
+      },
+      {
+        "name": "军事小说",
+        "standard_cat": "lishi",
+        "url": "https://app.1001p.com/api/book/bookList,{\"method\":\"POST\",\"body\":\"bookTypeId=9&pageSize=20&pageNum={{page}}\"}"
+      },
+      {
+        "name": "悬疑推理",
+        "standard_cat": "kehuan",
+        "url": "https://app.1001p.com/api/book/bookList,{\"method\":\"POST\",\"body\":\"bookTypeId=4&pageSize=20&pageNum={{page}}\"}"
+      },
+      {
+        "name": "科幻末世",
+        "standard_cat": "kehuan",
+        "url": "https://app.1001p.com/api/book/bookList,{\"method\":\"POST\",\"body\":\"bookTypeId=6&pageSize=20&pageNum={{page}}\"}"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "https://app.1001p.com/api/book/bookList,{\"method\":\"POST\",\"body\":\"bookTypeId=7&pageSize=20&pageNum={{page}}\"}"
+      },
+      {
+        "name": "现代言情",
+        "standard_cat": "dushi",
+        "url": "https://app.1001p.com/api/book/bookList,{\"method\":\"POST\",\"body\":\"bookTypeId=20&pageSize=20&pageNum={{page}}\"}"
+      },
+      {
+        "name": "古代言情",
+        "standard_cat": "dushi",
+        "url": "https://app.1001p.com/api/book/bookList,{\"method\":\"POST\",\"body\":\"bookTypeId=21&pageSize=20&pageNum={{page}}\"}"
+      }
+    ],
+    "searchUrl": "https://app.1001p.com/api/book/bookSearch",
+    "searchMethod": "POST",
+    "searchBody": "searchTerms={{key}}&pageSize=20&pageNum={{page}}",
+    "ruleExplore": {
+      "bookList": "$.bookList[*]",
+      "name": "$.bookName",
+      "author": "$.authorName",
+      "kind": "$.categoryName",
+      "intro": "$.introduction",
+      "coverUrl": "$.coverImageUrl",
+      "bookUrl": "https://app.1001p.com/api/book/bookDetail,{\"method\":\"POST\",\"body\":\"bookId={$.bookId}\"}"
+    },
+    "ruleSearch": {
+      "bookList": "$.bookList[*]",
+      "name": "$.bookName",
+      "author": "$.authorName",
+      "kind": "$.categoryName",
+      "intro": "$.introduction",
+      "coverUrl": "$.coverImageUrl",
+      "bookUrl": "https://app.1001p.com/api/book/bookDetail,{\"method\":\"POST\",\"body\":\"bookId={$.bookId}\"}"
+    },
+    "ruleBookInfo": {
+      "name": "$.bookName",
+      "author": "$.authorName",
+      "kind": "$.categoryName",
+      "intro": "$.introduction",
+      "coverUrl": "$.coverImageUrl",
+      "tocUrl": "https://app.1001p.com/api/book/bookChapterList,{\"method\":\"POST\",\"body\":\"bookId={$.bookId}\"}"
+    },
+    "ruleToc": {
+      "chapterList": "$.chapterList[*]",
+      "chapterName": "$.chapterName",
+      "chapterUrl": "https://app.1001p.com/api/book/bookChapterDetail,{\"method\":\"POST\",\"body\":\"chapterId={$.chapterId}&bookId={$.bookId}\"}",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "$.chapter.chapterContent",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "邪神破世",
+      "chapters_total": 249,
+      "ch1_len": 3543,
+      "mid_len": 1752,
+      "end_len": 2422,
+      "has_cover": true,
+      "categories_count": 10
+    }
+  },
+  {
+    "source_id": "legado_bqquge",
+    "bookSourceName": "笔趣阁 BQ",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.bqquge.org",
+    "enabled": true,
+    "weight": 73,
+    "latency_ms": 881,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.bqquge.org/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.bqquge.org/xuanhuan"
+      },
+      {
+        "name": "奇幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.bqquge.org/qihuan"
+      },
+      {
+        "name": "武侠小说",
+        "standard_cat": "xianxia",
+        "url": "https://www.bqquge.org/wuxia"
+      },
+      {
+        "name": "仙侠小说",
+        "standard_cat": "xianxia",
+        "url": "https://www.bqquge.org/xianxia"
+      },
+      {
+        "name": "都市小说",
+        "standard_cat": "dushi",
+        "url": "https://www.bqquge.org/dushi"
+      },
+      {
+        "name": "言情小说",
+        "standard_cat": "dushi",
+        "url": "https://www.bqquge.org/yanqing"
+      },
+      {
+        "name": "历史小说",
+        "standard_cat": "lishi",
+        "url": "https://www.bqquge.org/lishi"
+      },
+      {
+        "name": "军事小说",
+        "standard_cat": "lishi",
+        "url": "https://www.bqquge.org/junshi"
+      },
+      {
+        "name": "科幻小说",
+        "standard_cat": "kehuan",
+        "url": "https://www.bqquge.org/kehuan"
+      },
+      {
+        "name": "悬疑小说",
+        "standard_cat": "kehuan",
+        "url": "https://www.bqquge.org/xuanyi"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "https://www.bqquge.org/youxi"
+      },
+      {
+        "name": "轻小说",
+        "standard_cat": "qingxs",
+        "url": "https://www.bqquge.org/qing"
+      },
+      {
+        "name": "完结精选",
+        "standard_cat": "literature",
+        "url": "https://www.bqquge.org/wanjie"
+      },
+      {
+        "name": "热门排行",
+        "standard_cat": "literature",
+        "url": "https://www.bqquge.org/paihang"
+      }
+    ],
+    "searchUrl": "https://www.bqquge.org/so/{{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:div.item:has(.itemtxt h3 a)",
+      "name": "@css:.itemtxt h3 a@text",
+      "author": "@css:.itemtxt p:nth-of-type(2) a@text##^作者：",
+      "kind": "@css:.itemtxt p:nth-of-type(1) span@text",
+      "intro": "",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:.itemtxt h3 a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:div.item:has(.itemtxt h3 a)",
+      "name": "@css:.itemtxt h3 a@text",
+      "author": "@css:.itemtxt p:nth-of-type(2) a@text##^作者：",
+      "kind": "@css:.itemtxt p:nth-of-type(1) span@text",
+      "intro": "",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:.itemtxt h3 a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.booktxt h1@text",
+      "author": "@css:.booktxt a[href^=/zuozhe/]@text##^作者：",
+      "kind": "@css:.menu a:nth-of-type(2)@text",
+      "intro": "@css:.des p@text",
+      "coverUrl": "@css:.bookdetail img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:#list li a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:.con p@text",
+      "nextContentUrl": "@css:a:matchesOwn(^下一页$)@href",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "斗破苍穹",
+      "chapters_total": 1663,
+      "ch1_len": 2706,
+      "mid_len": 1783,
+      "end_len": 5516,
+      "has_cover": true,
+      "categories_count": 14
+    }
+  },
+  {
+    "source_id": "legado_cootek",
+    "bookSourceName": "追光阅读",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://touchlife.cootekservice.com",
+    "enabled": true,
+    "weight": 72,
+    "latency_ms": 930,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://touchlife.cootekservice.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "东方玄幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://touchlife.cootekservice.com/doReader/get_books_by_classificationId?_token=e72ca407-9caa-475d-a829-46e15d3d4834&classificationId=13"
+      },
+      {
+        "name": "西方奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://touchlife.cootekservice.com/doReader/get_books_by_classificationId?_token=e72ca407-9caa-475d-a829-46e15d3d4834&classificationId=9"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://touchlife.cootekservice.com/doReader/get_books_by_classificationId?_token=e72ca407-9caa-475d-a829-46e15d3d4834&classificationId=12"
+      },
+      {
+        "name": "现代都市",
+        "standard_cat": "dushi",
+        "url": "https://touchlife.cootekservice.com/doReader/get_books_by_classificationId?_token=e72ca407-9caa-475d-a829-46e15d3d4834&classificationId=4"
+      },
+      {
+        "name": "现代言情",
+        "standard_cat": "dushi",
+        "url": "https://touchlife.cootekservice.com/doReader/get_books_by_classificationId?_token=e72ca407-9caa-475d-a829-46e15d3d4834&classificationId=10"
+      },
+      {
+        "name": "古代言情",
+        "standard_cat": "dushi",
+        "url": "https://touchlife.cootekservice.com/doReader/get_books_by_classificationId?_token=e72ca407-9caa-475d-a829-46e15d3d4834&classificationId=5"
+      },
+      {
+        "name": "历史架空",
+        "standard_cat": "lishi",
+        "url": "https://touchlife.cootekservice.com/doReader/get_books_by_classificationId?_token=e72ca407-9caa-475d-a829-46e15d3d4834&classificationId=17"
+      },
+      {
+        "name": "科幻末世",
+        "standard_cat": "kehuan",
+        "url": "https://touchlife.cootekservice.com/doReader/get_books_by_classificationId?_token=e72ca407-9caa-475d-a829-46e15d3d4834&classificationId=16"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "https://touchlife.cootekservice.com/doReader/get_books_by_classificationId?_token=e72ca407-9caa-475d-a829-46e15d3d4834&classificationId=18"
+      }
+    ],
+    "searchUrl": "https://touchlife.cootekservice.com/doReader/search_book?_token=e72ca407-9caa-475d-a829-46e15d3d4834&action=search_book&search_keyword={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "$.result.classificationInfoBooks[*]",
+      "name": "$.bookTitle",
+      "author": "$.bookAuthor",
+      "kind": "$.bookBClassificationName",
+      "intro": "$.bookDesc",
+      "coverUrl": "$.bookCoverImage",
+      "bookUrl": "https://touchlife.cootekservice.com/doReader/enter_bookinfo_index?_token=e72ca407-9caa-475d-a829-46e15d3d4834&bookId={$.bookId}"
+    },
+    "ruleSearch": {
+      "bookList": "$.result[*]",
+      "name": "$.bookTitle",
+      "author": "$.bookAuthor",
+      "kind": "$.bookBClassificationName",
+      "intro": "$.bookDesc||$.bookRecommendWords",
+      "coverUrl": "$.bookCoverImage",
+      "bookUrl": "https://touchlife.cootekservice.com/doReader/enter_bookinfo_index?_token=e72ca407-9caa-475d-a829-46e15d3d4834&bookId={$.bookId}"
+    },
+    "ruleBookInfo": {
+      "name": "$.result.detailedBookInfo.bookTitle",
+      "author": "$.result.detailedBookInfo.bookAuthor",
+      "kind": "$.result.detailedBookInfo.bookBClassificationName",
+      "intro": "$.result.detailedBookInfo.bookDesc",
+      "coverUrl": "$.result.detailedBookInfo.bookCoverImage",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "$.result.detailedBookInfo.bookChapterAllInfo[*]",
+      "chapterName": "$.chapterTitle",
+      "chapterUrl": "https://touchlife.cootekservice.com/doReader/get_content_by_chapterId?_token=e72ca407-9caa-475d-a829-46e15d3d4834&bookId={$.bookId}&chapterId={$.chapterId}",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "$.result.content[*].chapterContent",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "玄幻之狂暴升级系统",
+      "chapters_total": 302,
+      "ch1_len": 2738,
+      "mid_len": 2129,
+      "end_len": 2544,
+      "has_cover": true,
+      "categories_count": 9
+    }
+  },
+  {
+    "source_id": "legado_xxtxt",
+    "bookSourceName": "星星小说",
+    "bookSourceGroup": "网络小说",
+    "bookSourceUrl": "https://www.xxtxt.com",
+    "enabled": true,
+    "weight": 71,
+    "latency_ms": 938,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.xxtxt.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.xxtxt.com/list1/"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://www.xxtxt.com/list2/"
+      },
+      {
+        "name": "现代都市",
+        "standard_cat": "dushi",
+        "url": "https://www.xxtxt.com/list3/"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "https://www.xxtxt.com/list7/"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://www.xxtxt.com/list4/"
+      },
+      {
+        "name": "网游竞技",
+        "standard_cat": "qingxs",
+        "url": "https://www.xxtxt.com/list5/"
+      },
+      {
+        "name": "科幻灵异",
+        "standard_cat": "kehuan",
+        "url": "https://www.xxtxt.com/list6/"
+      },
+      {
+        "name": "完本精选",
+        "standard_cat": "literature",
+        "url": "https://www.xxtxt.com/full/"
+      }
+    ],
+    "searchUrl": "https://www.xxtxt.com/search.php?q={{key}}&p={{page}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:div.col-12.col-md-6:has(dl h3 a)",
+      "name": "@css:h3 a@text##^\\[[^\\]]+\\]",
+      "author": "@css:dd.book_other span@text",
+      "kind": "@css:h3 a@text##^\\[([^\\]]+)\\].*##$1",
+      "intro": "",
+      "coverUrl": "@css:dt img@src",
+      "bookUrl": "@css:h3 a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:div.col-12.col-md-6:has(dl h3 a)",
+      "name": "@css:h3 a@text##^\\[[^\\]]+\\]",
+      "author": "@css:dd.book_other span@text",
+      "kind": "@css:h3 a@text##^\\[([^\\]]+)\\].*##$1",
+      "intro": "",
+      "coverUrl": "@css:dt img@src",
+      "bookUrl": "@css:h3 a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property='og:novel:book_name']@content",
+      "author": "@css:meta[property='og:novel:author']@content",
+      "kind": "@css:meta[property='og:novel:category']@content",
+      "intro": "@css:meta[property='og:description']@content",
+      "coverUrl": "@css:meta[property='og:image']@content",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:.book_list2 li a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": "@css:a.page-link:not([href$='index_1.html'])@href"
+    },
+    "ruleContent": {
+      "content": "@css:.font_max@html",
+      "nextContentUrl": "//a[@id='next' and contains(@href, '_')]/@data",
+      "replaceRegex": "##第\\(\\d+/\\d+\\)页"
+    },
+    "verified_sample": {
+      "book": "凡人修仙：从提纯万物开始",
+      "chapters_total": 413,
+      "ch1_len": 2838,
+      "mid_len": 1993,
+      "end_len": 1888,
+      "has_cover": true,
+      "categories_count": 8
+    }
+  },
+  {
+    "source_id": "legado_yueyouxs",
+    "bookSourceName": "阅友小说",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://m.yueyouxs.com",
+    "enabled": true,
+    "weight": 70,
+    "latency_ms": 949,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://m.yueyouxs.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://m.yueyouxs.com/api/book/classify?site_id=&classify_id=1101&page={{page}}"
+      },
+      {
+        "name": "仙侠武侠",
+        "standard_cat": "xianxia",
+        "url": "https://m.yueyouxs.com/api/book/classify?site_id=&classify_id=1102&page={{page}}"
+      },
+      {
+        "name": "都市人生",
+        "standard_cat": "dushi",
+        "url": "https://m.yueyouxs.com/api/book/classify?site_id=&classify_id=1100&page={{page}}"
+      },
+      {
+        "name": "军事历史",
+        "standard_cat": "lishi",
+        "url": "https://m.yueyouxs.com/api/book/classify?site_id=&classify_id=1103&page={{page}}"
+      },
+      {
+        "name": "科幻末世",
+        "standard_cat": "kehuan",
+        "url": "https://m.yueyouxs.com/api/book/classify?site_id=&classify_id=1104&page={{page}}"
+      },
+      {
+        "name": "悬疑灵异",
+        "standard_cat": "kehuan",
+        "url": "https://m.yueyouxs.com/api/book/classify?site_id=&classify_id=1107&page={{page}}"
+      },
+      {
+        "name": "游戏体育",
+        "standard_cat": "qingxs",
+        "url": "https://m.yueyouxs.com/api/book/classify?site_id=&classify_id=1105&page={{page}}"
+      },
+      {
+        "name": "现代言情",
+        "standard_cat": "dushi",
+        "url": "https://m.yueyouxs.com/api/book/classify?site_id=&classify_id=2100&page={{page}}"
+      },
+      {
+        "name": "古代言情",
+        "standard_cat": "classic",
+        "url": "https://m.yueyouxs.com/api/book/classify?site_id=&classify_id=2101&page={{page}}"
+      }
+    ],
+    "searchUrl": "https://m.yueyouxs.com/api/book/search?keyword={{key}}&page={{page}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "$.data.list[*]",
+      "name": "$.bookName",
+      "author": "$.authorName",
+      "kind": "$.classifySecondName",
+      "intro": "$.intro",
+      "coverUrl": "$.bookPic##^http://##https://",
+      "bookUrl": "https://m.yueyouxs.com/b/{$.wapBookId}.html"
+    },
+    "ruleSearch": {
+      "bookList": "$.data.list[*]",
+      "name": "$.bookName",
+      "author": "$.authorName",
+      "kind": "$.classifySecondName",
+      "intro": "$.intro",
+      "coverUrl": "$.bookPic##^http://##https://",
+      "bookUrl": "https://m.yueyouxs.com/b/{$.wapBookId}.html"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.face-info-title@text",
+      "author": "@css:.face-info .v-words:first-of-type span@text##^作者：",
+      "kind": "@css:.content-tag span@text",
+      "intro": "@css:#intro@text",
+      "coverUrl": "@css:.face-cover img@src",
+      "tocUrl": "@css:.sumchapter a@href"
+    },
+    "ruleToc": {
+      "chapterList": "@css:ul.catalog_ls li a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:.con p@text",
+      "nextContentUrl": "",
+      "replaceRegex": "##（本章未完，请翻页）|（本章完）"
+    },
+    "verified_sample": {
+      "book": "合租医仙",
+      "chapters_total": 7360,
+      "ch1_len": 2350,
+      "mid_len": 2255,
+      "end_len": 6217,
+      "has_cover": true,
+      "categories_count": 9
+    }
+  },
+  {
+    "source_id": "legado_biquluo",
+    "bookSourceName": "壁落小说",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.biquluo.la",
+    "enabled": true,
+    "weight": 69,
+    "latency_ms": 1111,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.biquluo.la/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.biquluo.la/xuanhuan_{{page}}.html"
+      },
+      {
+        "name": "仙侠小说",
+        "standard_cat": "xianxia",
+        "url": "https://www.biquluo.la/xianxia_{{page}}.html"
+      },
+      {
+        "name": "都市小说",
+        "standard_cat": "dushi",
+        "url": "https://www.biquluo.la/dushi_{{page}}.html"
+      },
+      {
+        "name": "历史小说",
+        "standard_cat": "lishi",
+        "url": "https://www.biquluo.la/lishi_{{page}}.html"
+      },
+      {
+        "name": "网游小说",
+        "standard_cat": "qingxs",
+        "url": "https://www.biquluo.la/wangyou_{{page}}.html"
+      },
+      {
+        "name": "科幻小说",
+        "standard_cat": "kehuan",
+        "url": "https://www.biquluo.la/kehuan_{{page}}.html"
+      },
+      {
+        "name": "灵异小说",
+        "standard_cat": "kehuan",
+        "url": "https://www.biquluo.la/lingyi_{{page}}.html"
+      },
+      {
+        "name": "完本小说",
+        "standard_cat": "literature",
+        "url": "https://www.biquluo.la/wanben/1_{{page}}"
+      }
+    ],
+    "searchUrl": "https://www.biquluo.la/search.html?name={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:#newscontent .l ul li",
+      "name": "@css:.s2 a@text",
+      "author": "@css:.s4 a@text||@css:.s4@text",
+      "kind": "@css:.s1@text##\\[|\\]",
+      "intro": "@css:.s3 a@text",
+      "coverUrl": "@css:.s2 a@href##^/?(\\d+)/(\\d+)/?$##https://www.biquluo.la/files/article/image/$1/$2/$2s.jpg",
+      "bookUrl": "@css:.s2 a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:.novelslist2 ul li:has(.s2 a)",
+      "name": "@css:.s2 a@text",
+      "author": "@css:.s4 a@text||@css:.s4@text",
+      "kind": "@css:.s6@text",
+      "intro": "@css:.s3 a@text",
+      "coverUrl": "@css:.s2 a@href##^/?(\\d+)/(\\d+)/?$##https://www.biquluo.la/files/article/image/$1/$2/$2s.jpg",
+      "bookUrl": "@css:.s2 a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property=\"og:novel:book_name\"]@content||@css:#info h1@text",
+      "author": "@css:meta[property=\"og:novel:author\"]@content",
+      "kind": "@css:meta[property=\"og:novel:category\"]@content",
+      "intro": "@css:meta[property=\"og:description\"]@content||@css:#intro@text",
+      "coverUrl": "@css:meta[property=\"og:image\"]@content||@css:#fmimg img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:#list dt:nth-of-type(2) ~ dd a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#content@textNodes",
+      "nextContentUrl": "",
+      "replaceRegex": "##天才一秒记住本站地址.*无广告！|最新网址：www\\.biquluo\\.la"
+    },
+    "verified_sample": {
+      "book": "剑来",
+      "chapters_total": 1313,
+      "ch1_len": 3026,
+      "mid_len": 3144,
+      "end_len": 1965,
+      "has_cover": true,
+      "categories_count": 8
+    }
+  },
+  {
+    "source_id": "legado_suixkan",
+    "bookSourceName": "随心看小说",
+    "bookSourceGroup": "出版与网文",
+    "bookSourceUrl": "https://m.suixkan.com",
+    "enabled": true,
+    "weight": 68,
+    "latency_ms": 1222,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://m.suixkan.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://m.suixkan.com/l/f/1101/{{page}}.html"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://m.suixkan.com/l/f/1102/{{page}}.html"
+      },
+      {
+        "name": "都市人生",
+        "standard_cat": "dushi",
+        "url": "https://m.suixkan.com/l/f/1100/{{page}}.html"
+      },
+      {
+        "name": "现代言情",
+        "standard_cat": "dushi",
+        "url": "https://m.suixkan.com/l/f/2100/{{page}}.html"
+      },
+      {
+        "name": "古代言情",
+        "standard_cat": "dushi",
+        "url": "https://m.suixkan.com/l/f/2101/{{page}}.html"
+      },
+      {
+        "name": "军事历史",
+        "standard_cat": "lishi",
+        "url": "https://m.suixkan.com/l/f/1103/{{page}}.html"
+      },
+      {
+        "name": "科幻末世",
+        "standard_cat": "kehuan",
+        "url": "https://m.suixkan.com/l/f/1104/{{page}}.html"
+      },
+      {
+        "name": "悬疑灵异",
+        "standard_cat": "kehuan",
+        "url": "https://m.suixkan.com/l/f/1107/{{page}}.html"
+      },
+      {
+        "name": "游戏体育",
+        "standard_cat": "qingxs",
+        "url": "https://m.suixkan.com/l/f/1105/{{page}}.html"
+      },
+      {
+        "name": "古代典籍",
+        "standard_cat": "classic",
+        "url": "https://m.suixkan.com/l/f/3103/{{page}}.html"
+      },
+      {
+        "name": "文学小说",
+        "standard_cat": "literature",
+        "url": "https://m.suixkan.com/l/f/3102/{{page}}.html"
+      },
+      {
+        "name": "出版读物",
+        "standard_cat": "literature",
+        "url": "https://m.suixkan.com/l/f/3101/{{page}}.html"
+      },
+      {
+        "name": "重磅推荐",
+        "standard_cat": "literature",
+        "url": "https://m.suixkan.com/l/s/28/{{page}}.html"
+      }
+    ],
+    "searchUrl": "https://m.suixkan.com/s/1.html?keyword={{key}}&page={{page}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:.v-list-item",
+      "name": "@css:.v-title@text",
+      "author": "@css:.v-author@text##\\s+",
+      "kind": "@css:.base-label@text",
+      "intro": "@css:.v-intro@text",
+      "coverUrl": "@css:img.v-cover-img@src",
+      "bookUrl": "@css:img.v-cover-img@src##^.*/wap/(\\d+)/.*$##https://m.suixkan.com/b/$1.html"
+    },
+    "ruleSearch": {
+      "bookList": "@css:.v-list-item",
+      "name": "@css:.v-title@text",
+      "author": "@css:.v-author@text##\\s+",
+      "kind": "@css:.base-label@text",
+      "intro": "@css:.v-intro@text",
+      "coverUrl": "@css:img.v-cover-img@src",
+      "bookUrl": "@css:img.v-cover-img@src##^.*/wap/(\\d+)/.*$##https://m.suixkan.com/b/$1.html"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.face-info-title@text",
+      "author": "@css:.face-info span@text##^作者：",
+      "kind": "@css:.content-label@text",
+      "intro": "@css:#intro@text",
+      "coverUrl": "@css:.face-cover img@src",
+      "tocUrl": "@css:.sumchapter a@href"
+    },
+    "ruleToc": {
+      "chapterList": "@css:.catalog_ls li a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:.con p@text",
+      "nextContentUrl": "",
+      "replaceRegex": "[\\(（]本章未完[^）\\)]*[）\\)]|[\\(（]本章完[）\\)]"
+    },
+    "verified_sample": {
+      "book": "破天",
+      "chapters_total": 1436,
+      "ch1_len": 2997,
+      "mid_len": 2907,
+      "end_len": 1856,
+      "has_cover": true,
+      "categories_count": 13
+    }
+  },
+  {
+    "source_id": "legado_17bxwx",
+    "bookSourceName": "笔下文学",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.17bxwx.com",
+    "enabled": true,
+    "weight": 67,
+    "latency_ms": 1429,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.17bxwx.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.17bxwx.com/shuku/0_1_0_{{page}}.html"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://www.17bxwx.com/shuku/0_2_0_{{page}}.html"
+      },
+      {
+        "name": "都市生活",
+        "standard_cat": "dushi",
+        "url": "https://www.17bxwx.com/shuku/0_3_0_{{page}}.html"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "https://www.17bxwx.com/shuku/0_4_0_{{page}}.html"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "https://www.17bxwx.com/shuku/0_5_0_{{page}}.html"
+      },
+      {
+        "name": "科幻未来",
+        "standard_cat": "kehuan",
+        "url": "https://www.17bxwx.com/shuku/0_6_0_{{page}}.html"
+      },
+      {
+        "name": "恐怖悬疑",
+        "standard_cat": "kehuan",
+        "url": "https://www.17bxwx.com/shuku/0_7_0_{{page}}.html"
+      },
+      {
+        "name": "古代言情",
+        "standard_cat": "dushi",
+        "url": "https://www.17bxwx.com/shuku/0_9_0_{{page}}.html"
+      },
+      {
+        "name": "现代言情",
+        "standard_cat": "dushi",
+        "url": "https://www.17bxwx.com/shuku/0_10_0_{{page}}.html"
+      },
+      {
+        "name": "完本精品",
+        "standard_cat": "literature",
+        "url": "https://www.17bxwx.com/shuku/0_0_2_{{page}}.html"
+      }
+    ],
+    "searchUrl": "https://www.17bxwx.com/search.html",
+    "searchMethod": "POST",
+    "searchBody": "searchtype=all&369koolearn={{key}}",
+    "ruleExplore": {
+      "bookList": "@css:dl:has(dd.book_other)",
+      "name": "@css:h3 a@text",
+      "author": "@css:dd.book_other span:first-child@text",
+      "kind": "@css:span.uptime@text",
+      "intro": "@css:dd.book_des@text",
+      "coverUrl": "@css:dt img@src##https://[0-9a-z]+_com\\.cdndu\\.com##https://17bxwx-com.cdndu.com",
+      "bookUrl": "@css:h3 a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:dl:has(dd.book_other)||@css:#bookinfo",
+      "name": "@css:h3 a@text||@css:.booktitle h1@text",
+      "author": "@css:dd.book_other span:first-child@text||@css:#author a@text",
+      "kind": "@css:span.uptime@text",
+      "intro": "@css:dd.book_des@text||@css:#bookintro p@text",
+      "coverUrl": "@css:dt img@src##https://[0-9a-z]+_com\\.cdndu\\.com##https://17bxwx-com.cdndu.com||@css:#bookimg img@src##https://[0-9a-z]+_com\\.cdndu\\.com##https://17bxwx-com.cdndu.com",
+      "bookUrl": "@css:h3 a@href||@css:.motion a.tgcj:first-child@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.booktitle h1@text",
+      "author": "@css:#author a@text",
+      "kind": "@css:.tabstit a:nth-of-type(2)@text",
+      "intro": "@css:#bookintro p@text",
+      "coverUrl": "@css:#bookimg img@src##https://[0-9a-z]+_com\\.cdndu\\.com##https://17bxwx-com.cdndu.com",
+      "tocUrl": "@css:a[href^=/dir/]@href"
+    },
+    "ruleToc": {
+      "chapterList": "@css:#list dl dt:nth-of-type(2) ~ dd a||@css:ul.chapter-list-h li a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#content p@text",
+      "nextContentUrl": "@css:a#pager_next:matchesOwn(^下一页$)@href",
+      "replaceRegex": "这章没有结束.*?继续阅读[！!]?"
+    },
+    "verified_sample": {
+      "book": "异仙乱古劫",
+      "chapters_total": 63,
+      "ch1_len": 2026,
+      "mid_len": 2345,
+      "end_len": 2163,
+      "has_cover": true,
+      "categories_count": 10
+    }
+  },
+  {
+    "source_id": "legado_cread",
+    "bookSourceName": "中文书城",
+    "bookSourceGroup": "出版与网文",
+    "bookSourceUrl": "https://cxb-pro.cread.com",
+    "enabled": true,
+    "weight": 66,
+    "latency_ms": 1833,
+    "header": {
+      "User-Agent": "okhttp/4.12.0",
+      "Referer": "https://cxb-pro.cread.com/",
+      "uid": "110496550",
+      "cnid": "10005",
+      "version": "7.6.0",
+      "packname": "com.mianfeizs.book",
+      "oscode": "30",
+      "vcode": "134",
+      "channelId": "10005",
+      "platform": "android",
+      "appname": "mfzs"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "文学小说",
+        "standard_cat": "literature",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=3100&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "经典名著",
+        "standard_cat": "classic",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=3200&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "经管励志",
+        "standard_cat": "academic",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=3300&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "科普教育",
+        "standard_cat": "academic",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=3600&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "纪实传记",
+        "standard_cat": "lishi",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=3700&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "东方玄幻",
+        "standard_cat": "xuanhuan",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=1100&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=1400&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "都市小说",
+        "standard_cat": "dushi",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=1200&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "架空历史",
+        "standard_cat": "lishi",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=1500&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "科幻未来",
+        "standard_cat": "kehuan",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=1600&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "悬疑惊悚",
+        "standard_cat": "kehuan",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=1800&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "网游竞技",
+        "standard_cat": "qingxs",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=1700&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=2300&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      },
+      {
+        "name": "古代言情",
+        "standard_cat": "dushi",
+        "url": "https://cxb-pro.cread.com/cx/new/catelistnew?uid=110496550&cnid=10005&version=7.6.0&flid=2100&thirdCateId=0&sortType=1&bookStatus=0&pageSize=20&curpage={{page}}"
+      }
+    ],
+    "searchUrl": "https://cxb-pro.cread.com/cx/searchbooks",
+    "searchMethod": "POST",
+    "searchBody": "keyword={{key}}&pageNo={{page}}",
+    "ruleExplore": {
+      "bookList": "$.dataList[*]",
+      "name": "$.newBookName",
+      "author": "$.authorName",
+      "kind": "$.categoryName",
+      "intro": "$.intro",
+      "coverUrl": "$.cover##^http://##https://",
+      "bookUrl": "https://readbook-service-freebook.cread.com/cx/bookDetailYS?bookid={$.bookid}"
+    },
+    "ruleSearch": {
+      "bookList": "$.list[*]",
+      "name": "$.name",
+      "author": "$.author",
+      "kind": "$.categoryName",
+      "intro": "$.summary",
+      "coverUrl": "$.cover##^http://##https://",
+      "bookUrl": "https://readbook-service-freebook.cread.com/cx/bookDetailYS?bookid={$.id}"
+    },
+    "ruleBookInfo": {
+      "name": "$.data.bookVo.bookName",
+      "author": "$.data.bookVo.authorName",
+      "kind": "$.data.bookVo.categoryName",
+      "intro": "$.data.bookVo.introduction",
+      "coverUrl": "$.data.bookVo.bookImg##^http://##https://",
+      "tocUrl": "https://readbook-service-freebook.cread.com/cx/itf/getvolume?bookId={$.data.bookVo.bookId}"
+    },
+    "ruleToc": {
+      "chapterList": "$.list[*].bookChapters[*]",
+      "chapterName": "$.name",
+      "chapterUrl": "https://readbook-service-freebook.cread.com/cx/itf/chapterRead?bookId={$.bookid}&chapterId={$.id}&full=0",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "$.chapterList[0].content",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "西游机甲",
+      "chapters_total": 21,
+      "ch1_len": 2532,
+      "mid_len": 2128,
+      "end_len": 2194,
+      "has_cover": true,
+      "categories_count": 14
+    }
+  },
+  {
+    "source_id": "legado_midureader",
+    "bookSourceName": "米读阅读",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://api.midureader.com",
+    "enabled": true,
+    "weight": 65,
+    "latency_ms": 4727,
+    "header": {
+      "User-Agent": "okhttp/3.12.1",
+      "Referer": "https://api.midureader.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=3&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "奇幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=39&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "仙侠修真",
+        "standard_cat": "xianxia",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=15&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "传统武侠",
+        "standard_cat": "xianxia",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=32&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "都市生活",
+        "standard_cat": "dushi",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=5&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "现代言情",
+        "standard_cat": "dushi",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=13&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "古代言情",
+        "standard_cat": "dushi",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=17&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "历史小说",
+        "standard_cat": "lishi",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=35&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "军事战争",
+        "standard_cat": "lishi",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=93&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "科幻空间",
+        "standard_cat": "kehuan",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=27&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "悬疑推理",
+        "standard_cat": "kehuan",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=7&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=30&status=0&page={{page-1}}&rank=\"}"
+      },
+      {
+        "name": "现实文学",
+        "standard_cat": "literature",
+        "url": "https://api.midureader.com/fiction/search/channel,{\"method\":\"POST\",\"body\":\"app=midu&second_channel=79&status=0&page={{page-1}}&rank=\"}"
+      }
+    ],
+    "searchUrl": "https://api.midureader.com/fiction/search/search",
+    "searchMethod": "POST",
+    "searchBody": "app=midu&keyword={{key}}&page={{page-1}}",
+    "ruleExplore": {
+      "bookList": "$.data[*]",
+      "name": "$.title",
+      "author": "$.ornaments.leftTags[0].text##^\\s*|\\s*·.*$",
+      "kind": "$.ornaments.leftTags[0].text##^[^·]*·\\s*|\\s*·.*$",
+      "intro": "$.description",
+      "coverUrl": "$.coverImage.original",
+      "bookUrl": "$.book_id##^(.+)$##https://book.midureader.com/book/chapter_list/100/$1.txt"
+    },
+    "ruleSearch": {
+      "bookList": "$.data[*]",
+      "name": "$.title",
+      "author": "$.author",
+      "kind": "$.category",
+      "intro": "$.description",
+      "coverUrl": "$.coverImage.original",
+      "bookUrl": "$.book_id##^(.+)$##https://book.midureader.com/book/chapter_list/100/$1.txt"
+    },
+    "ruleBookInfo": {
+      "name": "",
+      "author": "",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@json:$[*]",
+      "chapterName": "$.title",
+      "chapterUrl": "https://book.midureader.com/book/chapter/segment/master/{$.bookId}/{$.chapterId}/{$.content_md5}.txt",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@json:$[*].content",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "镇魂法师",
+      "chapters_total": 255,
+      "ch1_len": 2912,
+      "mid_len": 2211,
+      "end_len": 2042,
+      "has_cover": true,
+      "categories_count": 13
+    }
+  },
+  {
+    "source_id": "legado_51shucheng",
+    "bookSourceName": "无忧书城",
+    "bookSourceGroup": "出版名著",
+    "bookSourceUrl": "https://www.51shucheng.net",
+    "enabled": true,
+    "weight": 64,
+    "latency_ms": 282,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.51shucheng.net/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "科幻小说",
+        "standard_cat": "kehuan",
+        "url": "https://www.51shucheng.net/kehuan"
+      },
+      {
+        "name": "悬疑推理",
+        "standard_cat": "kehuan",
+        "url": "https://www.51shucheng.net/xuanyituili"
+      },
+      {
+        "name": "现代文学",
+        "standard_cat": "literature",
+        "url": "https://www.51shucheng.net/xiandai"
+      },
+      {
+        "name": "外国文学",
+        "standard_cat": "literature",
+        "url": "https://www.51shucheng.net/waiguo"
+      },
+      {
+        "name": "古典文学",
+        "standard_cat": "classic",
+        "url": "https://www.51shucheng.net/gudian"
+      },
+      {
+        "name": "武侠小说",
+        "standard_cat": "xianxia",
+        "url": "https://www.51shucheng.net/wuxia"
+      },
+      {
+        "name": "历史小说",
+        "standard_cat": "lishi",
+        "url": "https://www.51shucheng.net/lishi"
+      },
+      {
+        "name": "言情小说",
+        "standard_cat": "dushi",
+        "url": "https://www.51shucheng.net/yanqing"
+      },
+      {
+        "name": "网络小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.51shucheng.net/wangluo"
+      },
+      {
+        "name": "哲学社科",
+        "standard_cat": "academic",
+        "url": "https://www.51shucheng.net/zhexue"
+      }
+    ],
+    "searchUrl": "https://www.51shucheng.net/search?q={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:ul.root-book-grid > li",
+      "name": "@css:h3@text",
+      "author": "@css:span@text##^作者：",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:a.root-book-card@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:ol.book-search-results > li",
+      "name": "@css:h3 a@text",
+      "author": "@css:.search-book-author a@text",
+      "kind": "@css:.search-book-type a@text",
+      "intro": "@css:.search-book-intro@text",
+      "coverUrl": "",
+      "bookUrl": "@css:h3 a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:h1@text",
+      "author": "@css:.book-author a@text",
+      "kind": "",
+      "intro": "@css:meta[name=\"description\"]@content",
+      "coverUrl": "",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:ul.category-toc-list li a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#neirong@text",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "三体",
+      "chapters_total": 135,
+      "ch1_len": 6951,
+      "mid_len": 1271,
+      "end_len": 3846,
+      "has_cover": false,
+      "categories_count": 10
+    }
+  },
+  {
+    "source_id": "legado_bgnovel",
+    "bookSourceName": "言情书吧",
+    "bookSourceGroup": "现代言情",
+    "bookSourceUrl": "https://m.bgnovel.com",
+    "enabled": true,
+    "weight": 63,
+    "latency_ms": 351,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+      "Referer": "https://m.bgnovel.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "现代情感",
+        "standard_cat": "dushi",
+        "url": "https://m.bgnovel.com/xiandaixiaoshuo/index_{{page}}.html"
+      },
+      {
+        "name": "古装迷情",
+        "standard_cat": "dushi",
+        "url": "https://m.bgnovel.com/gudaixiaoshuo/index_{{page}}.html"
+      },
+      {
+        "name": "穿越重生",
+        "standard_cat": "lishi",
+        "url": "https://m.bgnovel.com/chuanyuechongsheng/index_{{page}}.html"
+      },
+      {
+        "name": "仙侠魔幻",
+        "standard_cat": "xianxia",
+        "url": "https://m.bgnovel.com/xianxiamohuan/index_{{page}}.html"
+      },
+      {
+        "name": "网游竞技",
+        "standard_cat": "qingxs",
+        "url": "https://m.bgnovel.com/wangyoujingji/index_{{page}}.html"
+      },
+      {
+        "name": "无限流派",
+        "standard_cat": "kehuan",
+        "url": "https://m.bgnovel.com/wuxianliu/index_{{page}}.html"
+      },
+      {
+        "name": "热门排行",
+        "standard_cat": "literature",
+        "url": "https://m.bgnovel.com/bzremen/"
+      }
+    ],
+    "searchUrl": "https://m.bgnovel.com/e/search/index.php",
+    "searchMethod": "POST",
+    "searchBody": "keyboard={{key}}&show=title&tempid=1&tbname=article",
+    "ruleExplore": {
+      "bookList": "@css:li.book-li:has(a.book-layout)",
+      "name": "@css:h4.book-title@text",
+      "author": "@css:.list-content span:nth-of-type(1)@text##^作者：",
+      "kind": "@css:.list-content span:nth-of-type(2)@text##^类型：",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:a.book-layout@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:h2.r:has(a.l)",
+      "name": "@css:a.l@text",
+      "author": "@css:span:last-child@text",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:a.l@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:table.title_info h1@text",
+      "author": "@css:td.info_text span:nth-of-type(1)@text##^作者：",
+      "kind": "@css:td.info_text span:nth-of-type(2)@text##^状态：",
+      "intro": "",
+      "coverUrl": "@css:.title_info_left img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:select[name=titleselect] option",
+      "chapterName": "text",
+      "chapterUrl": "@css:@value||./@value||value",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:td#text@html",
+      "nextContentUrl": "",
+      "replaceRegex": "(?:点击前往捐助页面|上一页[\\s\\S]*?下一页)[\\s\\S]*$|墨香书阁[^\\n]*|自愿捐助网站|网站无广告收入[^\\n]*|怕迷路，可前往捐助页面[^\\n]*"
+    },
+    "verified_sample": {
+      "book": "闪婚撩人：帝国总裁太危险",
+      "chapters_total": 170,
+      "ch1_len": 3920,
+      "mid_len": 3861,
+      "end_len": 1591,
+      "has_cover": false,
+      "categories_count": 7
+    }
+  },
+  {
+    "source_id": "legado_sjks88",
+    "bookSourceName": "手机看书",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "https://www.sjks88.com",
+    "enabled": true,
+    "weight": 62,
+    "latency_ms": 582,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.sjks88.com/"
+    },
+    "charset": "gbk",
+    "categories": [
+      {
+        "name": "玄幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.sjks88.com/xuanhuan/"
+      },
+      {
+        "name": "奇幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "https://www.sjks88.com/Direct3/"
+      },
+      {
+        "name": "仙侠修真",
+        "standard_cat": "xianxia",
+        "url": "https://www.sjks88.com/xiuzhen/"
+      },
+      {
+        "name": "传统武侠",
+        "standard_cat": "xianxia",
+        "url": "https://www.sjks88.com/wuxia/"
+      },
+      {
+        "name": "都市生活",
+        "standard_cat": "dushi",
+        "url": "https://www.sjks88.com/ds/"
+      },
+      {
+        "name": "浪漫言情",
+        "standard_cat": "dushi",
+        "url": "https://www.sjks88.com/Direct7/"
+      },
+      {
+        "name": "历史架空",
+        "standard_cat": "lishi",
+        "url": "https://www.sjks88.com/Direct6/"
+      },
+      {
+        "name": "军事战争",
+        "standard_cat": "lishi",
+        "url": "https://www.sjks88.com/Direct5/"
+      },
+      {
+        "name": "科幻星际",
+        "standard_cat": "kehuan",
+        "url": "https://www.sjks88.com/kehuan/"
+      },
+      {
+        "name": "悬疑推理",
+        "standard_cat": "kehuan",
+        "url": "https://www.sjks88.com/Suspense/"
+      },
+      {
+        "name": "网游竞技",
+        "standard_cat": "qingxs",
+        "url": "https://www.sjks88.com/wangyou/"
+      },
+      {
+        "name": "二次元同人",
+        "standard_cat": "qingxs",
+        "url": "https://www.sjks88.com/erciyuan/"
+      }
+    ],
+    "searchUrl": "https://www.sjks88.com/e/search/indexsearch.php",
+    "searchMethod": "POST",
+    "searchBody": "keyboard={{key}}&show=title&classid=0",
+    "ruleExplore": {
+      "bookList": "@css:ul.list li",
+      "name": "@css:b@text##[（(].*$",
+      "author": "@css:.bookWriter span:first-child@text##^作者[:：]",
+      "kind": "@css:.pubdate@text",
+      "intro": "@css:p.desc@text",
+      "coverUrl": "",
+      "bookUrl": "@css:a.title@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:ul.list li",
+      "name": "@css:b@text##[（(].*$",
+      "author": "@css:.bookWriter span:first-child@text##^作者[:：]",
+      "kind": "@css:.pubdate@text",
+      "intro": "@css:p.desc@text",
+      "coverUrl": "",
+      "bookUrl": "@css:a.title@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.box-artic h1@text##[（(].*$",
+      "author": "@css:.box-artic .autor2:first-of-type@text##^作者[:：]",
+      "kind": "@css:.box-artic .autor2:nth-of-type(3)@text##^类别[:：]",
+      "intro": "@css:.box-artic .desc@text",
+      "coverUrl": "",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:div.list li a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:div.content p@text",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "斗破：娶妻曹颖，奖励吞噬祖符",
+      "chapters_total": 324,
+      "ch1_len": 2486,
+      "mid_len": 2723,
+      "end_len": 2136,
+      "has_cover": false,
+      "categories_count": 12
+    }
+  },
+  {
+    "source_id": "legado_zhenhun",
+    "bookSourceName": "镇魂小说网",
+    "bookSourceGroup": "都市纯爱",
+    "bookSourceUrl": "https://www.zhenhunxiaoshuo.com",
+    "enabled": true,
+    "weight": 61,
+    "latency_ms": 939,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "https://www.zhenhunxiaoshuo.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "纯爱精选",
+        "standard_cat": "dushi",
+        "url": "https://www.zhenhunxiaoshuo.com/chunai/"
+      },
+      {
+        "name": "纯爱二辑",
+        "standard_cat": "dushi",
+        "url": "https://www.zhenhunxiaoshuo.com/chunai2/"
+      },
+      {
+        "name": "纯爱三辑",
+        "standard_cat": "dushi",
+        "url": "https://www.zhenhunxiaoshuo.com/chunai3/"
+      },
+      {
+        "name": "纯爱书库",
+        "standard_cat": "dushi",
+        "url": "https://www.zhenhunxiaoshuo.com/chunaixiaoshuo/"
+      },
+      {
+        "name": "言情小说",
+        "standard_cat": "dushi",
+        "url": "https://www.zhenhunxiaoshuo.com/yanqing/"
+      },
+      {
+        "name": "言情二辑",
+        "standard_cat": "dushi",
+        "url": "https://www.zhenhunxiaoshuo.com/yanqing2/"
+      },
+      {
+        "name": "百合小说",
+        "standard_cat": "dushi",
+        "url": "https://www.zhenhunxiaoshuo.com/baihexiaoshuo/"
+      }
+    ],
+    "searchUrl": "https://www.zhenhunxiaoshuo.com/{{key}}/",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:.article-content tbody td:has(a)",
+      "name": "@css:a@text",
+      "author": "",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:.article-content tbody td:has(a)",
+      "name": "@css:a@text",
+      "author": "",
+      "kind": "",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:h1.focusbox-title@text",
+      "author": "",
+      "kind": "",
+      "intro": "@css:.focusbox-text p@text",
+      "coverUrl": "",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:.excerpts article + article a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:article.article-content p@text",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "山河表里",
+      "chapters_total": 80,
+      "ch1_len": 1600,
+      "mid_len": 3938,
+      "end_len": 4203,
+      "has_cover": false,
+      "categories_count": 7
+    }
+  },
+  {
+    "source_id": "legado_2kk",
+    "bookSourceName": "爱看小说",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "http://m.2kk.la",
+    "enabled": true,
+    "weight": 60,
+    "latency_ms": 202,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "http://m.2kk.la/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "http://m.2kk.la/xs1.html"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "http://m.2kk.la/xs2.html"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "http://m.2kk.la/xs3.html"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "http://m.2kk.la/xs4.html"
+      },
+      {
+        "name": "科幻灵异",
+        "standard_cat": "kehuan",
+        "url": "http://m.2kk.la/xs5.html"
+      },
+      {
+        "name": "网游竞技",
+        "standard_cat": "qingxs",
+        "url": "http://m.2kk.la/xs6.html"
+      },
+      {
+        "name": "女频言情",
+        "standard_cat": "dushi",
+        "url": "http://m.2kk.la/xs7.html"
+      },
+      {
+        "name": "全本小说",
+        "standard_cat": "literature",
+        "url": "http://m.2kk.la/quanben.html"
+      }
+    ],
+    "searchUrl": "http://m.2kk.la/search.php",
+    "searchMethod": "POST",
+    "searchBody": "searchkey={{key}}",
+    "ruleExplore": {
+      "bookList": "@css:.hot_sale",
+      "name": "@css:p.title@text",
+      "author": "@css:p.author@text##^作者：",
+      "kind": "",
+      "intro": "@css:p.review@text##^简介：",
+      "coverUrl": "@css:img@data-original||@css:img@src",
+      "bookUrl": "@css:a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:.hot_sale",
+      "name": "@css:p.title@text",
+      "author": "@css:p.author@text##^作者：",
+      "kind": "",
+      "intro": "@css:p.review@text##^简介：",
+      "coverUrl": "@css:img@data-original||@css:img@src",
+      "bookUrl": "@css:a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:header span.title@text",
+      "author": "@css:.synopsisArea_detail p.author@text##^作者：",
+      "kind": "@css:.synopsisArea_detail p.sort@text##^类别：",
+      "intro": "@css:p.review@text",
+      "coverUrl": "@css:.synopsisArea_detail img@src",
+      "tocUrl": "@css:a[href$=\"all.html\"]@href"
+    },
+    "ruleToc": {
+      "chapterList": "@css:#chapterlist p a[href^=\"/ks\"]",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#chaptercontent p@text",
+      "nextContentUrl": "@css:p.Readpage a:matchesOwn(^下一页$)@href",
+      "replaceRegex": "##（本章未完.*继续阅读）|最新网址：m\\.2kk\\.la|\\(第\\d+/\\d+页\\)"
+    },
+    "verified_sample": {
+      "book": "剑来",
+      "chapters_total": 1315,
+      "ch1_len": 3010,
+      "mid_len": 3137,
+      "end_len": 1943,
+      "has_cover": true,
+      "categories_count": 8
+    }
+  },
+  {
+    "source_id": "legado_35ge",
+    "bookSourceName": "35中文网",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "http://www.35ge.info",
+    "enabled": true,
+    "weight": 59,
+    "latency_ms": 206,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      "Referer": "http://www.35ge.info/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻魔法",
+        "standard_cat": "xuanhuan",
+        "url": "http://www.35ge.info/xs/1-default-0-0-0-0-0-0-{{page}}.html"
+      },
+      {
+        "name": "武侠修真",
+        "standard_cat": "xianxia",
+        "url": "http://www.35ge.info/xs/2-default-0-0-0-0-0-0-{{page}}.html"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "http://www.35ge.info/xs/3-default-0-0-0-0-0-0-{{page}}.html"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "http://www.35ge.info/xs/4-default-0-0-0-0-0-0-{{page}}.html"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "http://www.35ge.info/xs/5-default-0-0-0-0-0-0-{{page}}.html"
+      },
+      {
+        "name": "科幻恐怖",
+        "standard_cat": "kehuan",
+        "url": "http://www.35ge.info/xs/6-default-0-0-0-0-0-0-{{page}}.html"
+      },
+      {
+        "name": "完本小说",
+        "standard_cat": "literature",
+        "url": "http://www.35ge.info/xs/0-default-0-0-0-0-2-0-{{page}}.html"
+      }
+    ],
+    "searchUrl": "http://www.35ge.info/modules/article/search.php?searchkey={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:#newscontent .l ul li, .novelslist2 ul li:has(a)",
+      "name": "@css:.s2 a@text",
+      "author": "@css:.s4@text",
+      "kind": "@css:.s1@text##\\[|\\]",
+      "intro": "@css:.s3 a@text",
+      "coverUrl": "@css:.s2 a@href##^/(?:xs/)?(\\d+)/(\\d+)/$##http://www.35ge.info/files/article/image/$1/$2/$2s.jpg",
+      "bookUrl": "@css:.s2 a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:.novelslist2 ul li:has(a)",
+      "name": "@css:.s2 a@text",
+      "author": "@css:.s4@text",
+      "kind": "@css:.s1@text##\\[|\\]",
+      "intro": "@css:.s3 a@text",
+      "coverUrl": "@css:.s2 a@href##^/(?:xs/)?(\\d+)/(\\d+)/$##http://www.35ge.info/files/article/image/$1/$2/$2s.jpg",
+      "bookUrl": "@css:.s2 a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:#info h1@text",
+      "author": "@css:#info p:nth-of-type(1)@text##作\\s*者：",
+      "kind": "@css:meta[property=\"og:novel:category\"]@content",
+      "intro": "@css:#intro@text",
+      "coverUrl": "@css:#fmimg img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:#list dl dt:last-of-type ~ dd a",
+      "chapterName": "@css:@text",
+      "chapterUrl": "@css:@href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#content@html",
+      "nextContentUrl": "",
+      "replaceRegex": "##35中文网.*35ge\\.info.*"
+    },
+    "verified_sample": {
+      "book": "赤心巡天",
+      "chapters_total": 2928,
+      "ch1_len": 6429,
+      "mid_len": 2570,
+      "end_len": 3448,
+      "has_cover": true,
+      "categories_count": 7
+    }
+  },
+  {
+    "source_id": "legado_rulianshi",
+    "bookSourceName": "晚怒小说网",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "http://www.rulianshi.cc",
+    "enabled": true,
+    "weight": 58,
+    "latency_ms": 232,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "http://www.rulianshi.cc/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "http://www.rulianshi.cc/fenlei/1/{{page}}.html"
+      },
+      {
+        "name": "仙侠小说",
+        "standard_cat": "xianxia",
+        "url": "http://www.rulianshi.cc/fenlei/2/{{page}}.html"
+      },
+      {
+        "name": "都市小说",
+        "standard_cat": "dushi",
+        "url": "http://www.rulianshi.cc/fenlei/3/{{page}}.html"
+      },
+      {
+        "name": "军史小说",
+        "standard_cat": "lishi",
+        "url": "http://www.rulianshi.cc/fenlei/4/{{page}}.html"
+      },
+      {
+        "name": "网游小说",
+        "standard_cat": "qingxs",
+        "url": "http://www.rulianshi.cc/fenlei/5/{{page}}.html"
+      },
+      {
+        "name": "科幻小说",
+        "standard_cat": "kehuan",
+        "url": "http://www.rulianshi.cc/fenlei/6/{{page}}.html"
+      },
+      {
+        "name": "悬疑恐怖",
+        "standard_cat": "kehuan",
+        "url": "http://www.rulianshi.cc/fenlei/7/{{page}}.html"
+      },
+      {
+        "name": "完本小说",
+        "standard_cat": "literature",
+        "url": "http://www.rulianshi.cc/wanben/"
+      }
+    ],
+    "searchUrl": "http://www.rulianshi.cc/s.php?q={{key}}&submit=",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:div.item",
+      "name": "@css:dl dt a@text",
+      "author": "@css:dl dt span@text",
+      "kind": "",
+      "intro": "@css:dl dd@text",
+      "coverUrl": "@css:div.image img@src",
+      "bookUrl": "@css:dl dt a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:div.bookbox",
+      "name": "@css:h4.bookname a@text",
+      "author": "@css:div.author@text##^作者[：:]\\s*",
+      "kind": "@css:div.cat@text##^分类[：:]\\s*",
+      "intro": "",
+      "coverUrl": "@css:div.bookimg img@src",
+      "bookUrl": "@css:h4.bookname a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property=\"og:novel:book_name\"]@content",
+      "author": "@css:meta[property=\"og:novel:author\"]@content",
+      "kind": "@css:meta[property=\"og:novel:category\"]@content",
+      "intro": "@css:meta[property=\"og:description\"]@content",
+      "coverUrl": "@css:meta[property=\"og:image\"]@content",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:div.listmain dl dt:nth-of-type(2) ~ dd a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:div#content@textNodes",
+      "nextContentUrl": "",
+      "replaceRegex": "https?://[A-Za-z0-9._/-]*rulianshi\\.cc[^\\s]*|请记住本书首发域名[^\\n]*"
+    },
+    "verified_sample": {
+      "book": "斗破苍穹",
+      "chapters_total": 1914,
+      "ch1_len": 2693,
+      "mid_len": 1831,
+      "end_len": 1036,
+      "has_cover": true,
+      "categories_count": 8
+    }
+  },
+  {
+    "source_id": "legado_xyetianlian",
+    "bookSourceName": "夜天连看",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "http://www.xyetianlian.com",
+    "enabled": true,
+    "weight": 57,
+    "latency_ms": 315,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "http://www.xyetianlian.com/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "http://www.xyetianlian.com/fenlei/1/{{page}}.html"
+      },
+      {
+        "name": "仙侠小说",
+        "standard_cat": "xianxia",
+        "url": "http://www.xyetianlian.com/fenlei/2/{{page}}.html"
+      },
+      {
+        "name": "都市小说",
+        "standard_cat": "dushi",
+        "url": "http://www.xyetianlian.com/fenlei/3/{{page}}.html"
+      },
+      {
+        "name": "军史小说",
+        "standard_cat": "lishi",
+        "url": "http://www.xyetianlian.com/fenlei/4/{{page}}.html"
+      },
+      {
+        "name": "网游小说",
+        "standard_cat": "qingxs",
+        "url": "http://www.xyetianlian.com/fenlei/5/{{page}}.html"
+      },
+      {
+        "name": "科幻小说",
+        "standard_cat": "kehuan",
+        "url": "http://www.xyetianlian.com/fenlei/6/{{page}}.html"
+      },
+      {
+        "name": "悬疑恐怖",
+        "standard_cat": "kehuan",
+        "url": "http://www.xyetianlian.com/fenlei/7/{{page}}.html"
+      },
+      {
+        "name": "完本小说",
+        "standard_cat": "literature",
+        "url": "http://www.xyetianlian.com/wanben/"
+      }
+    ],
+    "searchUrl": "http://www.xyetianlian.com/s.php?ie=utf-8&q={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:.hot .item",
+      "name": "@css:dl dt a@text",
+      "author": "@css:dl dt span@text",
+      "kind": "",
+      "intro": "@css:dl dd@text",
+      "coverUrl": "@css:.image img@src",
+      "bookUrl": "@css:dl dt a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:.bookbox",
+      "name": "@css:.bookname a@text",
+      "author": "@css:.author@text##^作者：",
+      "kind": "@css:.cat@text##^分类：",
+      "intro": "@css:.bookinfo p@text",
+      "coverUrl": "@css:.bookimg img@src",
+      "bookUrl": "@css:.bookname a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.info h2@text",
+      "author": "@css:.info .small span:first-child@text##^作者：",
+      "kind": "@css:.info .small span:nth-child(2)@text##^分类：",
+      "intro": "@css:.intro@text",
+      "coverUrl": "@css:.info .cover img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:dl dt:nth-of-type(2) ~ dd a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#content@textNodes",
+      "nextContentUrl": "",
+      "replaceRegex": ""
+    },
+    "verified_sample": {
+      "book": "江湖，江湖",
+      "chapters_total": 19,
+      "ch1_len": 1692,
+      "mid_len": 2471,
+      "end_len": 3113,
+      "has_cover": true,
+      "categories_count": 8
+    }
+  },
+  {
+    "source_id": "legado_23uswx",
+    "bookSourceName": "二三中文",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "http://www.23uswx.la",
+    "enabled": true,
+    "weight": 56,
+    "latency_ms": 337,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "http://www.23uswx.la/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻小说",
+        "standard_cat": "xuanhuan",
+        "url": "http://www.23uswx.la/xuanhuanxiaoshuo/"
+      },
+      {
+        "name": "修真小说",
+        "standard_cat": "xianxia",
+        "url": "http://www.23uswx.la/xiuzhenxiaoshuo/"
+      },
+      {
+        "name": "都市小说",
+        "standard_cat": "dushi",
+        "url": "http://www.23uswx.la/dushixiaoshuo/"
+      },
+      {
+        "name": "穿越历史",
+        "standard_cat": "lishi",
+        "url": "http://www.23uswx.la/chuanyuexiaoshuo/"
+      },
+      {
+        "name": "网游小说",
+        "standard_cat": "qingxs",
+        "url": "http://www.23uswx.la/wangyouxiaoshuo/"
+      },
+      {
+        "name": "科幻小说",
+        "standard_cat": "kehuan",
+        "url": "http://www.23uswx.la/kehuanxiaoshuo/"
+      },
+      {
+        "name": "完本小说",
+        "standard_cat": "literature",
+        "url": "http://www.23uswx.la/wanben/"
+      }
+    ],
+    "searchUrl": "http://www.23uswx.la/modules/article/search.php?q={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:div.item",
+      "name": "@css:dl dt a@text",
+      "author": "@css:dl dt span@text",
+      "kind": "",
+      "intro": "@css:dl dd@text",
+      "coverUrl": "@css:.image img@src",
+      "bookUrl": "@css:dl dt a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:tr#nr",
+      "name": "@css:td:nth-of-type(1) a@text",
+      "author": "@css:td:nth-of-type(3)@text",
+      "kind": "@css:td:nth-of-type(6)@text",
+      "intro": "",
+      "coverUrl": "@css:td:nth-of-type(1) a@href##^.*/(\\d+)_(\\d+)/?$##http://www.23uswx.la/files/article/image/$1/$2/$2s.jpg",
+      "bookUrl": "@css:td:nth-of-type(1) a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:#info h1@text||@css:meta[property$=title]@content",
+      "author": "@css:meta[property$=author]@content",
+      "kind": "@css:meta[property$=category]@content",
+      "intro": "@css:#intro@text||@css:meta[property$=description]@content",
+      "coverUrl": "@css:meta[property$=image]@content",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:#list dd a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#content@text",
+      "nextContentUrl": "",
+      "replaceRegex": "二三中文[^\\n]*"
+    },
+    "verified_sample": {
+      "book": "万相之王",
+      "chapters_total": 1838,
+      "ch1_len": 5287,
+      "mid_len": 3050,
+      "end_len": 7539,
+      "has_cover": true,
+      "categories_count": 7
+    }
+  },
+  {
+    "source_id": "legado_kk169",
+    "bookSourceName": "穿越小说网",
+    "bookSourceGroup": "综合与古籍",
+    "bookSourceUrl": "http://www.kk169.la",
+    "enabled": true,
+    "weight": 55,
+    "latency_ms": 343,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "http://www.kk169.la/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻魔法",
+        "standard_cat": "xuanhuan",
+        "url": "http://www.kk169.la/book/sort1/0/{{page}}.html"
+      },
+      {
+        "name": "武侠修真",
+        "standard_cat": "xianxia",
+        "url": "http://www.kk169.la/book/sort2/0/{{page}}.html"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "http://www.kk169.la/book/sort3/0/{{page}}.html"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "http://www.kk169.la/book/sort4/0/{{page}}.html"
+      },
+      {
+        "name": "侦探推理",
+        "standard_cat": "kehuan",
+        "url": "http://www.kk169.la/book/sort5/0/{{page}}.html"
+      },
+      {
+        "name": "网游动漫",
+        "standard_cat": "qingxs",
+        "url": "http://www.kk169.la/book/sort6/0/{{page}}.html"
+      },
+      {
+        "name": "科幻小说",
+        "standard_cat": "kehuan",
+        "url": "http://www.kk169.la/book/sort7/0/{{page}}.html"
+      },
+      {
+        "name": "恐怖灵异",
+        "standard_cat": "kehuan",
+        "url": "http://www.kk169.la/book/sort8/0/{{page}}.html"
+      },
+      {
+        "name": "古典书籍",
+        "standard_cat": "classic",
+        "url": "http://www.kk169.la/book/sort16/0/{{page}}.html"
+      },
+      {
+        "name": "经部典籍",
+        "standard_cat": "classic",
+        "url": "http://www.kk169.la/book/sort11/0/{{page}}.html"
+      },
+      {
+        "name": "史书典籍",
+        "standard_cat": "classic",
+        "url": "http://www.kk169.la/book/sort12/0/{{page}}.html"
+      },
+      {
+        "name": "子部典籍",
+        "standard_cat": "classic",
+        "url": "http://www.kk169.la/book/sort13/0/{{page}}.html"
+      },
+      {
+        "name": "集部典籍",
+        "standard_cat": "classic",
+        "url": "http://www.kk169.la/book/sort14/0/{{page}}.html"
+      },
+      {
+        "name": "全本排行",
+        "standard_cat": "literature",
+        "url": "http://www.kk169.la/fulltop/allvisit/{{page}}.html"
+      }
+    ],
+    "searchUrl": "http://www.kk169.la/modules/article/search.php?q={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:div.c_row",
+      "name": "@css:div.c_subject a[href*=\"/book/info/\"]@text",
+      "author": "@css:div.c_tag:nth-of-type(2) span:nth-child(2)@text",
+      "kind": "",
+      "intro": "@css:div.c_description@text",
+      "coverUrl": "@css:div.fl img@src",
+      "bookUrl": "@css:div.c_subject a[href*=\"/book/info/\"]@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:div.c_row",
+      "name": "@css:span.c_subject a@text",
+      "author": "@css:div.c_tag:nth-of-type(2) span:nth-child(2)@text",
+      "kind": "@css:div.c_tag:nth-of-type(2) span:nth-child(4)@text",
+      "intro": "@css:div.c_description@text",
+      "coverUrl": "@css:div.fl img@src",
+      "bookUrl": "@css:span.c_subject a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property=\"og:novel:book_name\"]@content",
+      "author": "@css:meta[property=\"og:novel:author\"]@content",
+      "kind": "@css:div.tabvalue table tr:first-child td:first-child@text##^作品分类[：:]\\s*",
+      "intro": "@css:meta[property=\"og:description\"]@content",
+      "coverUrl": "@css:meta[property=\"og:image\"]@content",
+      "tocUrl": "@css:a.btnlink[href*=\"/html/\"]@href"
+    },
+    "ruleToc": {
+      "chapterList": "@css:ul.chapters li.chapter a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:div#acontent@textNodes",
+      "nextContentUrl": "",
+      "replaceRegex": "^\\(穿越小说[^)]*\\)|穿越小说推荐各位书友阅读[^\\n]*|『章节错误,点此举报』"
+    },
+    "verified_sample": {
+      "book": "看见血条的我，选择打爆世界",
+      "chapters_total": 1651,
+      "ch1_len": 2135,
+      "mid_len": 2078,
+      "end_len": 2042,
+      "has_cover": true,
+      "categories_count": 14
+    }
+  },
+  {
+    "source_id": "legado_xbotaodz",
+    "bookSourceName": "快眼看书",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "http://www.xbotaodz.info",
+    "enabled": true,
+    "weight": 54,
+    "latency_ms": 381,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "http://www.xbotaodz.info/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "http://www.xbotaodz.info/category/xuanhuan/?page={{page}}"
+      },
+      {
+        "name": "武侠小说",
+        "standard_cat": "xianxia",
+        "url": "http://www.xbotaodz.info/category/wuxia/?page={{page}}"
+      },
+      {
+        "name": "仙侠修真",
+        "standard_cat": "xianxia",
+        "url": "http://www.xbotaodz.info/category/xianxia/?page={{page}}"
+      },
+      {
+        "name": "都市生活",
+        "standard_cat": "dushi",
+        "url": "http://www.xbotaodz.info/category/dushi/?page={{page}}"
+      },
+      {
+        "name": "女生言情",
+        "standard_cat": "dushi",
+        "url": "http://www.xbotaodz.info/category/nvsheng/?page={{page}}"
+      },
+      {
+        "name": "历史小说",
+        "standard_cat": "lishi",
+        "url": "http://www.xbotaodz.info/category/lishi/?page={{page}}"
+      },
+      {
+        "name": "军事战争",
+        "standard_cat": "lishi",
+        "url": "http://www.xbotaodz.info/category/junshi/?page={{page}}"
+      },
+      {
+        "name": "科幻末世",
+        "standard_cat": "kehuan",
+        "url": "http://www.xbotaodz.info/category/kehuan/?page={{page}}"
+      },
+      {
+        "name": "悬疑灵异",
+        "standard_cat": "kehuan",
+        "url": "http://www.xbotaodz.info/category/lingyi/?page={{page}}"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "http://www.xbotaodz.info/category/youxi/?page={{page}}"
+      },
+      {
+        "name": "二次元同人",
+        "standard_cat": "qingxs",
+        "url": "http://www.xbotaodz.info/category/tongren/?page={{page}}"
+      },
+      {
+        "name": "完本小说",
+        "standard_cat": "literature",
+        "url": "http://www.xbotaodz.info/over/?page={{page}}"
+      }
+    ],
+    "searchUrl": "http://www.xbotaodz.info/search.html?searchkey={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:ul.librarylist li",
+      "name": "@css:a.novelname@text",
+      "author": "@css:p.info span:nth-child(2)@text##^作者[：:]\\s*",
+      "kind": "",
+      "intro": "@css:p.intro@text",
+      "coverUrl": "@css:.pt-ll-l img@src",
+      "bookUrl": "@css:a.novelname@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:ul.librarylist li",
+      "name": "@css:a.novelname@text",
+      "author": "@css:p.info span:nth-child(2)@text##^作者[：:]\\s*",
+      "kind": "",
+      "intro": "@css:p.intro@text",
+      "coverUrl": "@css:.pt-ll-l img@src",
+      "bookUrl": "@css:a.novelname@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.w-left h1@text",
+      "author": "@css:.novelinfo-l li:first-child@text##^作者[：:]\\s*",
+      "kind": "",
+      "intro": "@css:.novelintro@text",
+      "coverUrl": "@css:.novelinfo-r img@src",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:.fulldir ul li a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#chaptercontent@textNodes",
+      "nextContentUrl": "",
+      "replaceRegex": "##最新网址[：:]\\s*www\\.xbotaodz\\.info"
+    },
+    "verified_sample": {
+      "book": "琉璃碎：卷帘以身渡苍生",
+      "chapters_total": 47,
+      "ch1_len": 4102,
+      "mid_len": 1873,
+      "end_len": 1777,
+      "has_cover": true,
+      "categories_count": 12
+    }
+  },
+  {
+    "source_id": "legado_8xiaoshuo",
+    "bookSourceName": "年代小说",
+    "bookSourceGroup": "网络小说",
+    "bookSourceUrl": "http://www.8xiaoshuo.net",
+    "enabled": true,
+    "weight": 53,
+    "latency_ms": 385,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      "Referer": "http://www.8xiaoshuo.net/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻奇幻",
+        "standard_cat": "xuanhuan",
+        "url": "http://www.8xiaoshuo.net/xuanhuan_{{page}}.html"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "http://www.8xiaoshuo.net/wuxia_{{page}}.html"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "http://www.8xiaoshuo.net/dushi_{{page}}.html"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "http://www.8xiaoshuo.net/lishi_{{page}}.html"
+      },
+      {
+        "name": "网游竞技",
+        "standard_cat": "qingxs",
+        "url": "http://www.8xiaoshuo.net/wangyou_{{page}}.html"
+      },
+      {
+        "name": "科幻悬疑",
+        "standard_cat": "kehuan",
+        "url": "http://www.8xiaoshuo.net/kehuan_{{page}}.html"
+      },
+      {
+        "name": "女生频道",
+        "standard_cat": "dushi",
+        "url": "http://www.8xiaoshuo.net/mm_{{page}}.html"
+      }
+    ],
+    "searchUrl": "http://www.8xiaoshuo.net/search.php?searchkey={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:.l ul li",
+      "name": "@css:.s2 a@text",
+      "author": "@css:.s4@text",
+      "kind": "@css:.s1@text##\\[|\\]",
+      "intro": "@css:.s3 a@text",
+      "coverUrl": "@css:.s2 a@href##^/(\\d+)/(\\d+)/?$##http://www.8xiaoshuo.net/headimgs/$1/$2/s$2.jpg",
+      "bookUrl": "@css:.s2 a@href"
+    },
+    "ruleSearch": {
+      "bookList": "class.bookbox",
+      "name": "class.bookname@tag.a.0@text",
+      "author": "class.author@text##作者：",
+      "kind": "class.cat@text##分类：",
+      "intro": "class.update@tag.a.0@text",
+      "coverUrl": "class.bookimg@tag.img.0@src",
+      "bookUrl": "class.bookname@tag.a.0@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:[property=\"og:novel:book_name\"]@content",
+      "author": "@css:[property=\"og:novel:author\"]@content",
+      "kind": "@css:[property=\"og:novel:category\"]@content",
+      "intro": "@css:[property=\"og:description\"]@content",
+      "coverUrl": "@css:[property=\"og:image\"]@content",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "class.listmain@tag.dd!0:1:2:3:4:5:6:7:8:9:10:11",
+      "chapterName": "tag.a.0@text",
+      "chapterUrl": "tag.a.0@href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "id.content@html",
+      "nextContentUrl": "",
+      "replaceRegex": "##请记住本书首发域名.*|4小说网手机版阅读网址.*"
+    },
+    "verified_sample": {
+      "book": "万相之王",
+      "chapters_total": 1838,
+      "ch1_len": 5251,
+      "mid_len": 3014,
+      "end_len": 7503,
+      "has_cover": true,
+      "categories_count": 7
+    }
+  },
+  {
+    "source_id": "legado_quduwx",
+    "bookSourceName": "去读书",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "http://www.quduwx.net",
+    "enabled": true,
+    "weight": 52,
+    "latency_ms": 566,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "http://www.quduwx.net/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻魔法",
+        "standard_cat": "xuanhuan",
+        "url": "http://www.quduwx.net/book/sort1/0/{{page}}.html"
+      },
+      {
+        "name": "武侠修真",
+        "standard_cat": "xianxia",
+        "url": "http://www.quduwx.net/book/sort2/0/{{page}}.html"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "http://www.quduwx.net/book/sort3/0/{{page}}.html"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "http://www.quduwx.net/book/sort4/0/{{page}}.html"
+      },
+      {
+        "name": "穿越架空",
+        "standard_cat": "lishi",
+        "url": "http://www.quduwx.net/book/sort5/0/{{page}}.html"
+      },
+      {
+        "name": "游戏竞技",
+        "standard_cat": "qingxs",
+        "url": "http://www.quduwx.net/book/sort6/0/{{page}}.html"
+      },
+      {
+        "name": "完本排行",
+        "standard_cat": "literature",
+        "url": "http://www.quduwx.net/fulltop/allvisit/{{page}}.html"
+      }
+    ],
+    "searchUrl": "http://www.quduwx.net/modules/article/search.php?q={{key}}",
+    "searchMethod": "GET",
+    "searchBody": "",
+    "ruleExplore": {
+      "bookList": "@css:#jieqi_page_contents .c_row",
+      "name": "@css:.c_subject a[href*=\"/book/info/\"]@text",
+      "author": "@css:.c_tag span.c_value:first-of-type@text",
+      "kind": "",
+      "intro": "@css:.c_description@text",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:.c_subject a[href*=\"/book/info/\"]@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:#jieqi_page_contents .c_row",
+      "name": "@css:.c_subject a@text",
+      "author": "@css:.c_tag span.c_value:first-of-type@text",
+      "kind": "",
+      "intro": "@css:.c_description@text",
+      "coverUrl": "@css:img@src",
+      "bookUrl": "@css:.c_subject a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:meta[property=\"og:novel:book_name\"]@content",
+      "author": "@css:meta[property=\"og:novel:author\"]@content",
+      "kind": "@css:meta[property=\"og:novel:category\"]@content",
+      "intro": "@css:meta[property=\"og:description\"]@content",
+      "coverUrl": "@css:meta[property=\"og:image\"]@content||@css:.divbox img@src",
+      "tocUrl": "@css:meta[property=\"og:novel:read_url\"]@content||@css:a.b_hot@href"
+    },
+    "ruleToc": {
+      "chapterList": "@css:.index li.chapter a",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:#acontent@textNodes",
+      "nextContentUrl": "",
+      "replaceRegex": "##去读书推荐各位书友阅读：.*|\\(去读书\\s*www\\.quduwx\\.net\\)"
+    },
+    "verified_sample": {
+      "book": "元尊",
+      "chapters_total": 1501,
+      "ch1_len": 5256,
+      "mid_len": 2099,
+      "end_len": 666,
+      "has_cover": true,
+      "categories_count": 7
+    }
+  },
+  {
+    "source_id": "legado_80ge",
+    "bookSourceName": "八零电子书",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "http://wap.80ge.info",
+    "enabled": true,
+    "weight": 51,
+    "latency_ms": 758,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+      "Referer": "http://wap.80ge.info/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "异术超能",
+        "standard_cat": "xuanhuan",
+        "url": "http://wap.80ge.info/class1-{{page}}.html"
+      },
+      {
+        "name": "奇幻修真",
+        "standard_cat": "xianxia",
+        "url": "http://wap.80ge.info/class3-{{page}}.html"
+      },
+      {
+        "name": "江湖武侠",
+        "standard_cat": "xianxia",
+        "url": "http://wap.80ge.info/class15-{{page}}.html"
+      },
+      {
+        "name": "都市婚姻",
+        "standard_cat": "dushi",
+        "url": "http://wap.80ge.info/class4-{{page}}.html"
+      },
+      {
+        "name": "历史传记",
+        "standard_cat": "lishi",
+        "url": "http://wap.80ge.info/class6-{{page}}.html"
+      },
+      {
+        "name": "未来幻想",
+        "standard_cat": "kehuan",
+        "url": "http://wap.80ge.info/class9-{{page}}.html"
+      },
+      {
+        "name": "虚拟网游",
+        "standard_cat": "qingxs",
+        "url": "http://wap.80ge.info/class16-{{page}}.html"
+      },
+      {
+        "name": "诗歌文集",
+        "standard_cat": "literature",
+        "url": "http://wap.80ge.info/class25-{{page}}.html"
+      },
+      {
+        "name": "完本小说",
+        "standard_cat": "literature",
+        "url": "http://wap.80ge.info/top/full-{{page}}.html"
+      }
+    ],
+    "searchUrl": "http://wap.80ge.info/modules/article/search.php",
+    "searchMethod": "POST",
+    "searchBody": "searchkey={{key}}",
+    "ruleExplore": {
+      "bookList": "@css:p.line",
+      "name": "@css:a.blue@text||@css:a@text",
+      "author": "@css:@ownText##^.*/",
+      "kind": "@css:@ownText##^\\[|\\].*$",
+      "intro": "",
+      "coverUrl": "@css:a@href##^/((\\d+)\\d{3})/$##http://wap.80ge.info/$2/$1/$1s.jpg||@css:a@href##^/(\\d{1,3})/$##http://wap.80ge.info/0/$1/$1s.jpg",
+      "bookUrl": "@css:a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:p.line",
+      "name": "@css:a.blue@text||@css:a@text",
+      "author": "@css:@ownText##^.*/",
+      "kind": "@css:@ownText##^\\[|\\].*$",
+      "intro": "",
+      "coverUrl": "@css:a@href##^/((\\d+)\\d{3})/$##http://wap.80ge.info/$2/$1/$1s.jpg||@css:a@href##^/(\\d{1,3})/$##http://wap.80ge.info/0/$1/$1s.jpg",
+      "bookUrl": "@css:a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.block_txt2 h2@text",
+      "author": "@css:.block_txt2 p:nth-of-type(2)@text##作者：",
+      "kind": "@css:.block_txt2 p:nth-of-type(3) a@text",
+      "intro": "@css:.intro_info@text##最新章节推荐地址.*",
+      "coverUrl": "@css:.block_img2 img@src",
+      "tocUrl": "@css:.book_more a@href"
+    },
+    "ruleToc": {
+      "chapterList": "@css:.book_last dl dd a",
+      "chapterName": "@css:@text",
+      "chapterUrl": "@css:@href",
+      "nextTocUrl": "@css:span.right a.onclick[href]@href"
+    },
+    "ruleContent": {
+      "content": "@css:#nr1@html",
+      "nextContentUrl": "@css:a#pt_next[href*=\"_\"]@href",
+      "replaceRegex": "##八零电子书.*|最新网址.*|本章未完.*"
+    },
+    "verified_sample": {
+      "book": "斗破苍穹",
+      "chapters_total": 1200,
+      "ch1_len": 2768,
+      "mid_len": 1824,
+      "end_len": 3085,
+      "has_cover": true,
+      "categories_count": 9
+    }
+  },
+  {
+    "source_id": "legado_xianqihaotianmi",
+    "bookSourceName": "言情小说阁",
+    "bookSourceGroup": "全本小说",
+    "bookSourceUrl": "http://www.xianqihaotianmi.org",
+    "enabled": true,
+    "weight": 50,
+    "latency_ms": 998,
+    "header": {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Referer": "http://www.xianqihaotianmi.org/"
+    },
+    "charset": "utf-8",
+    "categories": [
+      {
+        "name": "玄幻魔法",
+        "standard_cat": "xuanhuan",
+        "url": "http://www.xianqihaotianmi.org/list/1-{{page}}.html"
+      },
+      {
+        "name": "武侠仙侠",
+        "standard_cat": "xianxia",
+        "url": "http://www.xianqihaotianmi.org/list/2-{{page}}.html"
+      },
+      {
+        "name": "都市言情",
+        "standard_cat": "dushi",
+        "url": "http://www.xianqihaotianmi.org/list/3-{{page}}.html"
+      },
+      {
+        "name": "历史军事",
+        "standard_cat": "lishi",
+        "url": "http://www.xianqihaotianmi.org/list/4-{{page}}.html"
+      },
+      {
+        "name": "网游竞技",
+        "standard_cat": "qingxs",
+        "url": "http://www.xianqihaotianmi.org/list/5-{{page}}.html"
+      },
+      {
+        "name": "科幻灵异",
+        "standard_cat": "kehuan",
+        "url": "http://www.xianqihaotianmi.org/list/6-{{page}}.html"
+      },
+      {
+        "name": "悬疑恐怖",
+        "standard_cat": "kehuan",
+        "url": "http://www.xianqihaotianmi.org/list/7-{{page}}.html"
+      },
+      {
+        "name": "总排行榜",
+        "standard_cat": "literature",
+        "url": "http://www.xianqihaotianmi.org/book/allvisit-{{page}}.html"
+      }
+    ],
+    "searchUrl": "http://www.xianqihaotianmi.org/modules/article/search.php",
+    "searchMethod": "POST",
+    "searchBody": "searchkey={{key}}",
+    "ruleExplore": {
+      "bookList": "@css:div.media",
+      "name": "@css:.book-title a@text",
+      "author": "@css:.book_author a@text",
+      "kind": "",
+      "intro": "@css:p.book-intro-index@text",
+      "coverUrl": "@css:.media-left img@src",
+      "bookUrl": "@css:.book-title a@href"
+    },
+    "ruleSearch": {
+      "bookList": "@css:#bookcon tr:has(td)",
+      "name": "@css:td:nth-of-type(2) a@text",
+      "author": "@css:td:nth-of-type(3) a@text",
+      "kind": "@css:td:nth-of-type(5)@text",
+      "intro": "",
+      "coverUrl": "",
+      "bookUrl": "@css:td:nth-of-type(2) a@href"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.info2 h1@text||@css:meta[property$=title]@content",
+      "author": "@css:meta[property$=author]@content",
+      "kind": "@css:meta[property$=category]@content",
+      "intro": "@css:.info2 p@text||@css:meta[property$=description]@content",
+      "coverUrl": "@css:meta[property$=image]@content",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@css:ul.list-charts li a[href^=/read/]",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "nextTocUrl": ""
+    },
+    "ruleContent": {
+      "content": "@css:.content-body@text",
+      "nextContentUrl": "",
+      "replaceRegex": "正在手打中，请稍等片刻[^\\n]*"
+    },
+    "verified_sample": {
+      "book": "万相之王",
+      "chapters_total": 1838,
+      "ch1_len": 5251,
+      "mid_len": 3014,
+      "end_len": 7503,
+      "has_cover": true,
+      "categories_count": 8
+    }
+  }
+]

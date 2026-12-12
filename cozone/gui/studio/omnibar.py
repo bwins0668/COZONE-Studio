@@ -602,6 +602,7 @@ class WorkspaceSwitcherPopover(QFrame):
         ("live", "直播", "tv", "电视、电台和节目表", "Ctrl+Shift+2"),
         ("music", "音乐", "music", "搜索、播放和下载音乐", "Ctrl+Shift+3"),
         ("grab", "采集", "download", "链接采集、搜索和传输", "Ctrl+Shift+4"),
+        ("ebook", "电子书", "book", "在线阅读、离线书架与多格式导出", "Ctrl+Shift+5"),
     )
 
     def __init__(self, host: QWidget, anchor: QWidget):
@@ -787,6 +788,7 @@ class OmniBar(QWidget):
     cinema_search_requested = Signal(str)
     live_search_requested = Signal(str)
     music_search_requested = Signal(str)
+    ebook_search_requested = Signal(str)
     command_palette_clicked = Signal()
     pause_clicked = Signal()
     notifications_clicked = Signal()
@@ -1095,6 +1097,11 @@ class OmniBar(QWidget):
             self._brand_dot.setPixmap(studio_theme.icon("music", "accent", 16).pixmap(16, 16))
             self._brand_title.setText("音乐")
             self.input.setAccessibleName("搜索音乐或粘贴链接")
+        elif self._active_workspace == "ebook":
+            self._brand_dot.setText("")
+            self._brand_dot.setPixmap(studio_theme.icon("book", "accent", 16).pixmap(16, 16))
+            self._brand_title.setText("电子书")
+            self.input.setAccessibleName("搜索电子书或粘贴链接")
         else:
             self._brand_dot.setText("")
             if has_logo:
@@ -1103,7 +1110,7 @@ class OmniBar(QWidget):
                 self._brand_dot.setPixmap(studio_theme.icon("download", "accent", 16).pixmap(16, 16))
             self._brand_title.setText("采集")
             self.input.setAccessibleName("粘贴下载链接")
-        if self._active_workspace in ("cinema", "live", "music"):
+        if self._active_workspace in ("cinema", "live", "music", "ebook"):
             self.input.hide()
             if self.popover is not None and self.popover.isVisible():
                 self.popover.dismiss()
@@ -1242,6 +1249,14 @@ class OmniBar(QWidget):
                     return
             self.popover.dismiss()
             return
+        if self._active_workspace == "ebook":
+            if self._looks_like_downloadable_link(text):
+                info = self._host.analyse_text(text)
+                if info.get("count", 0) > 0:
+                    self.popover.show_analysis(text, info, self._host)
+                    return
+            self.popover.dismiss()
+            return
         info = self._host.analyse_text(text)
         self.popover.show_analysis(text, info, self._host)
 
@@ -1269,6 +1284,15 @@ class OmniBar(QWidget):
                     return
             self.popover.dismiss()
             self.music_search_requested.emit(text)
+            return
+        if self._active_workspace == "ebook":
+            if self._looks_like_downloadable_link(text):
+                info = self._host.analyse_text(text)
+                if info.get("count", 0) > 0:
+                    self.popover.show_analysis(text, info, self._host)
+                    return
+            self.popover.dismiss()
+            self.ebook_search_requested.emit(text)
             return
         info = self._host.analyse_text(text)
         cands = list(info.get("candidates") or ())
@@ -1346,10 +1370,11 @@ class OmniBar(QWidget):
         self._refresh_workspace_chevron(self.workspace_btn.isChecked() if hasattr(self, "workspace_btn") else False)
         if hasattr(self, "_brand_dot"):
             has_logo = hasattr(self, "_brand_logo_pix") and not self._brand_logo_pix.isNull()
-            if self._active_workspace in ("live", "music") or not has_logo:
+            if self._active_workspace in ("live", "music", "ebook") or not has_logo:
                 fallback_key = {
                     "live": "tv",
                     "music": "music",
+                    "ebook": "book",
                     "cinema": "film",
                 }.get(self._active_workspace, "download")
                 self._brand_dot.setText("")

@@ -1,0 +1,2655 @@
+"""双页仿真对开电子书阅读器（方案 03）：支持双页对开、单页分页与连续滚动三种模式，支持本地与流式阅读。"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+import re
+import time
+import uuid
+
+from PySide6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QAbstractTextDocumentLayout,
+    QColor,
+    QFont,
+    QKeyEvent,
+    QLinearGradient,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QTextBlockFormat,
+    QTextCharFormat,
+    QTextCursor,
+    QTextDocument,
+    QWheelEvent,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QSizePolicy,
+    QSlider,
+    QStackedWidget,
+    QTextBrowser,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core import settings as _settings
+from ..qthreads import FnWorker, disconnect_all, release
+from .theme import mono_font, studio_theme
+from .widgets import PillSegment, StatusBadge
+
+PAPER_THEMES: dict[str, dict[str, str]] = {
+    "obsidian": {
+        "label": "暗夜黑",
+        "bg": "#131317",
+        "fg": "#e4e4e7",
+        "muted": "#8e8e98",
+        "border": "#26262f",
+    },
+    "midnight": {
+        "label": "深空灰",
+        "bg": "#181920",
+        "fg": "#dcdfe4",
+        "muted": "#8b909a",
+        "border": "#2a2c36",
+    },
+    "paper": {
+        "label": "暖羊皮",
+        "bg": "#f4efe4",
+        "fg": "#1c1917",
+        "muted": "#6b6356",
+        "border": "#d6cfc0",
+    },
+    "alabaster": {
+        "label": "纯白纸",
+        "bg": "#fafafa",
+        "fg": "#18181b",
+        "muted": "#71717a",
+        "border": "#e4e4e7",
+    },
+}
+
+HIGHLIGHT_PALETTE: dict[str, tuple[str, str]] = {
+    "sand": ("#e7d8b9", "暖沙"),
+    "sage": ("#a7b8b0", "雾苔"),
+    "lavender": ("#c4b5fd", "浅紫"),
+    "clay": ("#d9a7a7", "陶红"),
+}
+
+FONT_CHOICES: tuple[tuple[str, str], ...] = (
+    ("宋体", "SimSun"),
+    ("楷体", "KaiTi"),
+    ("微软雅黑", "Microsoft YaHei"),
+)
+
+DUAL_FALLBACK_WIDTH = 860
+PROGRESS_DEBOUNCE_MS = 800
+
+_TAG_RE = re.compile(r"<[^>]+>")
+_BR_BLOCK_RE = re.compile(r"(?i)<\s*(?:br\s*/?|/p|/div|/li|/h[1-6]|/blockquote)\s*>")
+
+
+@dataclass
+class _FallbackAnnotation:
+    annotation_id: str
+    book_id: str
+    chapter_index: int
+    chapter_title: str = ""
+    page_index: int = 0
+    start_offset: int = 0
+    end_offset: int = 0
+    quote_text: str = ""
+    note_text: str = ""
+    color_key: str = "sand"
+    created_at: float = 0.0
+    updated_at: float = 0.0
+
+
+@dataclass
+class _FallbackChapter:
+    index: int
+    title: str
+    content_text: str = ""
+    content_html: str = ""
+    level: int = 1
+    source_url: str = ""
+    href: str = ""
+    word_count: int = 0
+    blocks: list = field(default_factory=list)
+
+
+def _make_annotation_item(**kwargs):
+    try:
+        from ...core.ebook_ast import AnnotationItem
+
+        return AnnotationItem(**kwargs)
+    except Exception:
+        return _FallbackAnnotation(**kwargs)
+
+
+_HEADING_NORM_RE = re.compile(r"[\s\u3000·•:：—\-–_《》「」『』【】()（）.、，,]+")
+
+
+def _strip_duplicate_leading_title(lines: list[str], chapter_title: str) -> list[str]:
+    if not lines:
+        return lines
+    raw_title = str(chapter_title or "").strip()
+    if not raw_title:
+        return lines
+    first = lines[0].strip()
+    if first == raw_title:
+        return lines[1:]
+    norm_t = _HEADING_NORM_RE.sub("", raw_title).lower()
+    norm_f = _HEADING_NORM_RE.sub("", first).lower()
+    if norm_t and norm_f == norm_t:
+        return lines[1:]
+    return lines
+
+
+def _extract_paragraphs(chapter) -> list[str]:
+    """Extract clean normalized paragraphs from a ChapterNode, dropping a duplicate leading heading."""
+    if chapter is None:
+        return []
+    ch_title = str(getattr(chapter, "title", "") or "").strip()
+    plain_fn = getattr(chapter, "plain_paragraphs", None)
+    if callable(plain_fn):
+        try:
+            paras = [str(p).strip() for p in plain_fn() if str(p).strip()]
+            if paras:
+                return _strip_duplicate_leading_title(paras, ch_title)
+        except Exception:
+            pass
+    raw_text = str(getattr(chapter, "content_text", "") or "")
+    if not raw_text.strip():
+        raw_html = str(getattr(chapter, "content_html", "") or "")
+        if raw_html.strip():
+            step = _BR_BLOCK_RE.sub("\n", raw_html)
+            raw_text = _TAG_RE.sub("", step)
+    lines: list[str] = []
+    for line in raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        cleaned = line.replace("\u3000", " ").strip()
+        if cleaned:
+            lines.append(cleaned)
+    return _strip_duplicate_leading_title(lines, ch_title)
+
+
+def _highlight_qcolor(color_key: str, is_dark_paper: bool) -> QColor:
+    hex_col = HIGHLIGHT_PALETTE.get(color_key, HIGHLIGHT_PALETTE["sand"])[0]
+    col = QColor(hex_col)
+    col.setAlpha(78 if is_dark_paper else 128)
+    return col
+
+
+def _populate_chapter_text_document(
+    doc: QTextDocument,
+    *,
+    chapter_title: str,
+    paragraphs: list[str],
+    font_family: str,
+    font_px: int,
+    fg_hex: str,
+    muted_hex: str,
+    is_dark_paper: bool,
+    annotations: list,
+    include_heading: bool = True,
+) -> tuple[int, str]:
+    """Populate ``doc`` using QTextCursor blocks with 2-em CJK paragraph indentation and highlight ranges.
+
+    Returns ``(body_char_start_offset, full_plain_text)``.
+    """
+    doc.clear()
+    doc.setDocumentMargin(0.0)
+    base_font = QFont(font_family)
+    base_font.setPixelSize(max(12, int(font_px)))
+    doc.setDefaultFont(base_font)
+
+    cursor = QTextCursor(doc)
+    cursor.beginEditBlock()
+
+    fg_color = QColor(fg_hex)
+    body_start = 0
+
+    if include_heading and chapter_title.strip():
+        h_block = QTextBlockFormat()
+        h_block.setTopMargin(4.0)
+        h_block.setBottomMargin(float(max(14, int(font_px * 0.95))))
+        h_block.setLineHeight(135.0, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+        h_char = QTextCharFormat()
+        h_font = QFont(font_family)
+        h_font.setPixelSize(max(16, int(round(font_px * 1.32))))
+        h_font.setWeight(QFont.Weight.DemiBold)
+        h_char.setFont(h_font)
+        h_char.setForeground(fg_color)
+        cursor.setBlockFormat(h_block)
+        cursor.setCharFormat(h_char)
+        cursor.insertText(chapter_title.strip())
+        if paragraphs:
+            cursor.insertBlock()
+        body_start = cursor.position()
+
+    p_block = QTextBlockFormat()
+    p_block.setTextIndent(float(font_px * 2.0))
+    p_block.setTopMargin(0.0)
+    p_block.setBottomMargin(float(max(8, int(round(font_px * 0.58)))))
+    p_block.setLineHeight(178.0, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+
+    p_char = QTextCharFormat()
+    p_char.setFont(base_font)
+    p_char.setForeground(fg_color)
+
+    if not paragraphs:
+        empty_block = QTextBlockFormat()
+        empty_block.setTopMargin(12.0)
+        empty_char = QTextCharFormat()
+        empty_char.setFont(base_font)
+        empty_char.setForeground(QColor(muted_hex))
+        cursor.setBlockFormat(empty_block)
+        cursor.setCharFormat(empty_char)
+        cursor.insertText("本章暂无正文内容。")
+    else:
+        for idx, para in enumerate(paragraphs):
+            if idx > 0:
+                cursor.insertBlock()
+            cursor.setBlockFormat(p_block)
+            cursor.setCharFormat(p_char)
+            cursor.insertText(para)
+
+    full_plain = doc.toPlainText()
+    doc_len = len(full_plain)
+
+    for ann in annotations or ():
+        color_key = str(getattr(ann, "color_key", "sand") or "sand")
+        bg = _highlight_qcolor(color_key, is_dark_paper)
+        start = int(getattr(ann, "start_offset", -1) or -1)
+        end = int(getattr(ann, "end_offset", -1) or -1)
+        quote = str(getattr(ann, "quote_text", "") or "").strip()
+
+        matched_s = -1
+        matched_e = -1
+        if 0 <= start < end <= doc_len:
+            if not quote or full_plain[start:end] == quote:
+                matched_s, matched_e = start, end
+        if matched_s < 0 and quote:
+            pos = full_plain.find(quote)
+            if pos >= 0:
+                matched_s, matched_e = pos, pos + len(quote)
+        if 0 <= matched_s < matched_e <= doc_len:
+            hl_cur = QTextCursor(doc)
+            hl_cur.setPosition(matched_s)
+            hl_cur.setPosition(matched_e, QTextCursor.MoveMode.KeepAnchor)
+            hl_fmt = QTextCharFormat()
+            hl_fmt.setBackground(bg)
+            hl_cur.mergeCharFormat(hl_fmt)
+
+    cursor.endEditBlock()
+    return body_start, full_plain
+
+
+class _PaperSwatchButton(QPushButton):
+    """Clickable paper theme pill swatch for the bottom reader bar."""
+
+    def __init__(self, theme_key: str, label: str, parent: QWidget | None = None):
+        super().__init__(label, parent)
+        self.theme_key = theme_key
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(26)
+        self.setMinimumWidth(64)
+        self.setToolTip(f"{label}纸张"[:18])
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        spec = PAPER_THEMES.get(self.theme_key, PAPER_THEMES["obsidian"])
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        p.setBrush(QColor(spec["bg"]))
+        edge = QColor("#f4f4f6" if self.isChecked() else spec["border"])
+        p.setPen(QPen(edge, 1.7 if self.isChecked() else 1.0))
+        p.drawRoundedRect(r, 7.0, 7.0)
+
+        dot_r = QRectF(r.left() + 7.0, r.center().y() - 4.0, 8.0, 8.0)
+        p.setPen(QPen(QColor(spec["border"]), 0.8))
+        p.setBrush(QColor(spec["fg"]))
+        p.drawEllipse(dot_r)
+
+        f = QFont(self.font())
+        f.setPointSizeF(8.5)
+        f.setWeight(QFont.Weight.DemiBold if self.isChecked() else QFont.Weight.Normal)
+        p.setFont(f)
+        p.setPen(QColor(spec["fg"]))
+        text_rect = QRectF(dot_r.right() + 4.0, r.top(), r.right() - dot_r.right() - 8.0, r.height())
+        p.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, self.text())
+        p.end()
+
+
+class _ColorDotButton(QPushButton):
+    """Low-saturation annotation highlight color dot."""
+
+    def __init__(self, color_key: str, hex_color: str, label: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.color_key = color_key
+        self._hex = hex_color
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(22, 22)
+        self.setToolTip(f"{label}高亮"[:18])
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        col = QColor(self._hex)
+        if self.isChecked():
+            p.setPen(QPen(QColor(studio_theme.token("text")), 1.6))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QRectF(cx - 9.5, cy - 9.5, 19.0, 19.0))
+        p.setPen(QPen(QColor(0, 0, 0, 55), 0.8))
+        p.setBrush(col)
+        p.drawEllipse(QRectF(cx - 6.5, cy - 6.5, 13.0, 13.0))
+        p.end()
+
+
+class DualSpreadCanvas(QWidget):
+    """Two-page open-book spread stage with vertical center spine gradient, headers, footers, and text selection."""
+
+    page_turn_requested = Signal(int)  # -1 backward, +1 forward
+    selection_changed = Signal(str, int, int)  # (quote_text, start_offset, end_offset)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setMouseTracking(True)
+        self.setAccessibleName("双页对开阅读画布")
+
+        self._doc = QTextDocument(self)
+        self._book_title: str = ""
+        self._chapter_title: str = ""
+        self._paragraphs: list[str] = []
+        self._annotations: list = []
+        self._theme_key: str = "obsidian"
+        self._font_family: str = "Microsoft YaHei"
+        self._font_px: int = 17
+        self._spread_left_page: int = 0
+        self._total_pages: int = 1
+        self._bookmarked_pages: set[int] = set()
+
+        self._sel_anchor: int = -1
+        self._sel_pos: int = -1
+        self._dragging: bool = False
+        self._press_pt = QPointF()
+
+        self._book_rect = QRectF()
+        self._left_text_rect = QRectF()
+        self._right_text_rect = QRectF()
+        self._page_inner_size = QSizeF(320.0, 440.0)
+
+    @property
+    def total_pages(self) -> int:
+        return max(1, self._total_pages)
+
+    @property
+    def left_page_index(self) -> int:
+        return self._spread_left_page
+
+    def text_document(self) -> QTextDocument:
+        return self._doc
+
+    def selected_range(self) -> tuple[str, int, int]:
+        if self._sel_anchor < 0 or self._sel_pos < 0 or self._sel_anchor == self._sel_pos:
+            return "", 0, 0
+        s = min(self._sel_anchor, self._sel_pos)
+        e = max(self._sel_anchor, self._sel_pos)
+        plain = self._doc.toPlainText()
+        s = max(0, min(s, len(plain)))
+        e = max(s, min(e, len(plain)))
+        return plain[s:e].strip(), s, e
+
+    def clear_selection(self) -> None:
+        if self._sel_anchor != -1 or self._sel_pos != -1:
+            self._sel_anchor = -1
+            self._sel_pos = -1
+            self.selection_changed.emit("", 0, 0)
+            self.update()
+
+    def set_bookmarked_pages(self, pages: set[int]) -> None:
+        self._bookmarked_pages = set(pages or ())
+        self.update()
+
+    def set_spread_page(self, page_index: int) -> int:
+        total = max(1, self._total_pages)
+        clamped = max(0, min(int(page_index), total - 1))
+        even_left = clamped - (clamped % 2)
+        if even_left != self._spread_left_page:
+            self._spread_left_page = even_left
+            self.clear_selection()
+            self.update()
+        return self._spread_left_page
+
+    def page_for_offset(self, char_offset: int) -> int:
+        if char_offset <= 0 or self._total_pages <= 1:
+            return 0
+        plain_len = max(1, len(self._doc.toPlainText()))
+        block = self._doc.findBlock(max(0, min(int(char_offset), plain_len - 1)))
+        if block.isValid():
+            rect = self._doc.documentLayout().blockBoundingRect(block)
+            ph = max(1.0, self._page_inner_size.height())
+            return max(0, min(int(rect.top() // ph), self._total_pages - 1))
+        ratio = max(0.0, min(1.0, float(char_offset) / float(plain_len)))
+        return max(0, min(int(ratio * self._total_pages), self._total_pages - 1))
+
+    def set_chapter_content(
+        self,
+        *,
+        book_title: str,
+        chapter_title: str,
+        paragraphs: list[str],
+        annotations: list,
+        theme_key: str,
+        font_family: str,
+        font_px: int,
+        target_page: int = 0,
+        start_at_end: bool = False,
+    ) -> None:
+        self._book_title = str(book_title or "")
+        self._chapter_title = str(chapter_title or "")
+        self._paragraphs = list(paragraphs or [])
+        self._annotations = list(annotations or [])
+        self._theme_key = theme_key if theme_key in PAPER_THEMES else "obsidian"
+        self._font_family = str(font_family or "Microsoft YaHei")
+        self._font_px = max(12, min(32, int(font_px)))
+        self._sel_anchor = -1
+        self._sel_pos = -1
+        self._rebuild_and_paginate()
+        if start_at_end:
+            last_idx = max(0, self._total_pages - 1)
+            self._spread_left_page = last_idx - (last_idx % 2)
+        else:
+            clamped = max(0, min(int(target_page), max(0, self._total_pages - 1)))
+            self._spread_left_page = clamped - (clamped % 2)
+        self.update()
+
+    def update_style(self, *, theme_key: str, font_family: str, font_px: int, annotations: list | None = None) -> None:
+        plain_len = max(1, len(self._doc.toPlainText()))
+        approx_ratio = float(self._spread_left_page) / float(max(1, self._total_pages))
+        approx_char = int(approx_ratio * plain_len)
+        self._theme_key = theme_key if theme_key in PAPER_THEMES else self._theme_key
+        self._font_family = str(font_family or self._font_family)
+        self._font_px = max(12, min(32, int(font_px)))
+        if annotations is not None:
+            self._annotations = list(annotations)
+        self._rebuild_and_paginate()
+        new_page = self.page_for_offset(approx_char)
+        self._spread_left_page = new_page - (new_page % 2)
+        self.update()
+
+    def _compute_geometry(self) -> None:
+        w = max(320.0, float(self.width()))
+        h = max(240.0, float(self.height()))
+        margin_x = max(18.0, min(44.0, w * 0.03))
+        margin_y = max(12.0, min(28.0, h * 0.025))
+        avail_w = max(280.0, w - margin_x * 2.0)
+        avail_h = max(210.0, h - margin_y * 2.0)
+        book_w = min(avail_w, max(640.0, avail_h * 1.48))
+        book_w = min(book_w, avail_w)
+        book_h = avail_h
+        bx = (w - book_w) * 0.5
+        by = (h - book_h) * 0.5
+        self._book_rect = QRectF(bx, by, book_w, book_h)
+
+        half_w = book_w * 0.5
+        pad_outer = max(24.0, min(46.0, half_w * 0.085))
+        pad_spine = max(26.0, min(48.0, half_w * 0.092))
+        header_h = 42.0
+        footer_h = 38.0
+        inner_w = max(120.0, half_w - pad_outer - pad_spine)
+        inner_h = max(120.0, book_h - header_h - footer_h)
+
+        self._left_text_rect = QRectF(bx + pad_outer, by + header_h, inner_w, inner_h)
+        self._right_text_rect = QRectF(bx + half_w + pad_spine, by + header_h, inner_w, inner_h)
+        self._page_inner_size = QSizeF(inner_w, inner_h)
+
+    def _rebuild_and_paginate(self) -> None:
+        self._compute_geometry()
+        spec = PAPER_THEMES.get(self._theme_key, PAPER_THEMES["obsidian"])
+        is_dark = self._theme_key in ("obsidian", "midnight")
+        _populate_chapter_text_document(
+            self._doc,
+            chapter_title=self._chapter_title,
+            paragraphs=self._paragraphs,
+            font_family=self._font_family,
+            font_px=self._font_px,
+            fg_hex=spec["fg"],
+            muted_hex=spec["muted"],
+            is_dark_paper=is_dark,
+            annotations=self._annotations,
+            include_heading=(self._spread_left_page == 0 or True),
+        )
+        self._doc.setPageSize(self._page_inner_size)
+        self._total_pages = max(1, int(self._doc.pageCount()))
+        if self._spread_left_page >= self._total_pages:
+            last_idx = max(0, self._total_pages - 1)
+            self._spread_left_page = last_idx - (last_idx % 2)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        old_size = QSizeF(self._page_inner_size)
+        self._compute_geometry()
+        if (
+            abs(old_size.width() - self._page_inner_size.width()) >= 1.5
+            or abs(old_size.height() - self._page_inner_size.height()) >= 1.5
+        ):
+            self._doc.setPageSize(self._page_inner_size)
+            self._total_pages = max(1, int(self._doc.pageCount()))
+            if self._spread_left_page >= self._total_pages:
+                last_idx = max(0, self._total_pages - 1)
+                self._spread_left_page = last_idx - (last_idx % 2)
+
+    def _hit_test_doc_pos(self, pos: QPointF) -> int:
+        ph = self._page_inner_size.height()
+        if self._left_text_rect.adjusted(-12, -8, 12, 8).contains(pos):
+            page_idx = self._spread_left_page
+            local_x = pos.x() - self._left_text_rect.left()
+            local_y = (pos.y() - self._left_text_rect.top()) + page_idx * ph
+            return self._doc.documentLayout().hitTest(QPointF(local_x, local_y), Qt.FuzzyHit)
+        right_page = self._spread_left_page + 1
+        if right_page < self._total_pages and self._right_text_rect.adjusted(-12, -8, 12, 8).contains(pos):
+            local_x = pos.x() - self._right_text_rect.left()
+            local_y = (pos.y() - self._right_text_rect.top()) + right_page * ph
+            return self._doc.documentLayout().hitTest(QPointF(local_x, local_y), Qt.FuzzyHit)
+        return -1
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self.setFocus()
+            pt = event.position()
+            self._press_pt = pt
+            hit = self._hit_test_doc_pos(pt)
+            if hit >= 0:
+                self._sel_anchor = hit
+                self._sel_pos = hit
+                self._dragging = True
+                self.update()
+            else:
+                self.clear_selection()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._dragging and (event.buttons() & Qt.LeftButton):
+            hit = self._hit_test_doc_pos(event.position())
+            if hit >= 0 and hit != self._sel_pos:
+                self._sel_pos = hit
+                self.update()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            was_dragging = self._dragging
+            self._dragging = False
+            pt = event.position()
+            moved = (pt - self._press_pt).manhattanLength()
+            quote, s, e = self.selected_range()
+            if was_dragging and moved >= 5.0 and quote:
+                self.selection_changed.emit(quote, s, e)
+                super().mouseReleaseEvent(event)
+                return
+            self.clear_selection()
+            if self._book_rect.contains(pt):
+                rel_x = (pt.x() - self._book_rect.left()) / max(1.0, self._book_rect.width())
+                if rel_x <= 0.26:
+                    self.page_turn_requested.emit(-1)
+                elif rel_x >= 0.74:
+                    self.page_turn_requested.emit(1)
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if delta < 0:
+            self.page_turn_requested.emit(1)
+            event.accept()
+            return
+        if delta > 0:
+            self.page_turn_requested.emit(-1)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        key = event.key()
+        is_fwd_space = key == Qt.Key_Space and not (event.modifiers() & Qt.ShiftModifier)
+        if key in (Qt.Key_Right, Qt.Key_PageDown) or is_fwd_space:
+            self.page_turn_requested.emit(1)
+            event.accept()
+            return
+        if key in (Qt.Key_Left, Qt.Key_PageUp) or (key == Qt.Key_Space and (event.modifiers() & Qt.ShiftModifier)):
+            self.page_turn_requested.emit(-1)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _draw_single_page_slice(
+        self,
+        painter: QPainter,
+        target_rect: QRectF,
+        page_idx: int,
+        spec: dict[str, str],
+    ) -> None:
+        if page_idx < 0 or page_idx >= self._total_pages:
+            return
+        ph = self._page_inner_size.height()
+        pw = self._page_inner_size.width()
+        clip_doc_rect = QRectF(0.0, page_idx * ph, pw, ph)
+
+        painter.save()
+        painter.translate(target_rect.left(), target_rect.top() - page_idx * ph)
+        painter.setClipRect(clip_doc_rect)
+
+        ctx = QAbstractTextDocumentLayout.PaintContext()
+        ctx.clip = clip_doc_rect
+        pal = QPalette()
+        pal.setColor(QPalette.ColorRole.Text, QColor(spec["fg"]))
+        ctx.palette = pal
+
+        if self._sel_anchor >= 0 and self._sel_pos >= 0 and self._sel_anchor != self._sel_pos:
+            sel = QAbstractTextDocumentLayout.Selection()
+            cur = QTextCursor(self._doc)
+            cur.setPosition(min(self._sel_anchor, self._sel_pos))
+            cur.setPosition(max(self._sel_anchor, self._sel_pos), QTextCursor.MoveMode.KeepAnchor)
+            sel.cursor = cur
+            fmt = QTextCharFormat()
+            is_dark = self._theme_key in ("obsidian", "midnight")
+            sel_bg = QColor("#e4e4e7" if is_dark else "#27272a")
+            sel_bg.setAlpha(65 if is_dark else 42)
+            fmt.setBackground(sel_bg)
+            sel.format = fmt
+            ctx.selections = [sel]
+
+        self._doc.documentLayout().draw(painter, ctx)
+        painter.restore()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        if self._book_rect.isEmpty():
+            self._compute_geometry()
+        spec = PAPER_THEMES.get(self._theme_key, PAPER_THEMES["obsidian"])
+        is_dark = self._theme_key in ("obsidian", "midnight")
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+
+        # Stage ambient backdrop
+        stage_bg = QColor("#0c0c0f" if is_dark else "#e7e3da")
+        p.fillRect(self.rect(), stage_bg)
+
+        br = self._book_rect
+        # Subtle layered book block edge / outer drop rim
+        shadow_r = br.adjusted(-2.0, 2.0, 2.0, 5.0)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 95 if is_dark else 36))
+        p.drawRoundedRect(shadow_r, 12.0, 12.0)
+
+        # Stacked page-edge thickness cue
+        stack_r = br.adjusted(2.0, 2.0, 2.0, 2.5)
+        p.setBrush(QColor(spec["border"]))
+        p.drawRoundedRect(stack_r, 10.5, 10.5)
+
+        # Open book spread paper card
+        p.setBrush(QColor(spec["bg"]))
+        p.setPen(QPen(QColor(spec["border"]), 1.1))
+        p.drawRoundedRect(br, 10.0, 10.0)
+
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(br, 10.0, 10.0)
+        p.save()
+        p.setClipPath(clip_path)
+
+        # Vertical center book-spine crease & realistic 3D page curvature gradient
+        cx = br.center().x()
+        spine_half = max(24.0, min(42.0, br.width() * 0.036))
+        grad = QLinearGradient(cx - spine_half, br.top(), cx + spine_half, br.top())
+        if is_dark:
+            grad.setColorAt(0.0, QColor(0, 0, 0, 0))
+            grad.setColorAt(0.34, QColor(0, 0, 0, 52))
+            grad.setColorAt(0.485, QColor(0, 0, 0, 148))
+            grad.setColorAt(0.50, QColor(255, 255, 255, 18))
+            grad.setColorAt(0.515, QColor(0, 0, 0, 136))
+            grad.setColorAt(0.66, QColor(0, 0, 0, 44))
+            grad.setColorAt(1.0, QColor(0, 0, 0, 0))
+        else:
+            grad.setColorAt(0.0, QColor(36, 30, 22, 0))
+            grad.setColorAt(0.35, QColor(36, 30, 22, 22))
+            grad.setColorAt(0.488, QColor(36, 30, 22, 76))
+            grad.setColorAt(0.50, QColor(255, 255, 255, 110))
+            grad.setColorAt(0.512, QColor(36, 30, 22, 68))
+            grad.setColorAt(0.65, QColor(36, 30, 22, 18))
+            grad.setColorAt(1.0, QColor(36, 30, 22, 0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(grad)
+        p.drawRect(QRectF(cx - spine_half, br.top(), spine_half * 2.0, br.height()))
+
+        # Center binding seam hairline
+        seam_col = QColor(spec["border"])
+        seam_col.setAlpha(210)
+        p.setPen(QPen(seam_col, 1.0))
+        p.drawLine(QPointF(cx, br.top() + 6.0), QPointF(cx, br.bottom() - 6.0))
+        p.restore()
+
+        # Running headers & hairline dividers
+        meta_font = QFont(self._font_family)
+        meta_font.setPixelSize(11)
+        p.setFont(meta_font)
+        muted_col = QColor(spec["muted"])
+        rule_col = QColor(spec["border"])
+        rule_col.setAlpha(120)
+        fm = p.fontMetrics()
+
+        lr = self._left_text_rect
+        rr = self._right_text_rect
+        left_page = self._spread_left_page
+        right_page = left_page + 1
+
+        # Left header (Book Title) & Right header (Chapter Title)
+        p.setPen(muted_col)
+        left_hdr = fm.elidedText(self._book_title or "阅读视图", Qt.ElideRight, int(lr.width()))
+        right_hdr = fm.elidedText(self._chapter_title or "正文", Qt.ElideRight, int(rr.width()))
+        p.drawText(QRectF(lr.left(), br.top() + 14.0, lr.width(), 18.0), Qt.AlignLeft | Qt.AlignVCenter, left_hdr)
+        p.drawText(QRectF(rr.left(), br.top() + 14.0, rr.width(), 18.0), Qt.AlignRight | Qt.AlignVCenter, right_hdr)
+
+        p.setPen(QPen(rule_col, 0.8))
+        p.drawLine(QPointF(lr.left(), lr.top() - 7.0), QPointF(lr.right(), lr.top() - 7.0))
+        p.drawLine(QPointF(rr.left(), rr.top() - 7.0), QPointF(rr.right(), rr.top() - 7.0))
+
+        # Bookmark ribbon indicator if page in spread is bookmarked
+        if left_page in self._bookmarked_pages or right_page in self._bookmarked_pages:
+            rib_x = rr.right() - 14.0 if right_page in self._bookmarked_pages else lr.left() + 4.0
+            rib = QPainterPath()
+            rib.moveTo(rib_x, br.top() + 1.0)
+            rib.lineTo(rib_x + 12.0, br.top() + 1.0)
+            rib.lineTo(rib_x + 12.0, br.top() + 24.0)
+            rib.lineTo(rib_x + 6.0, br.top() + 18.5)
+            rib.lineTo(rib_x, br.top() + 24.0)
+            rib.closeSubpath()
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#d9a7a7" if is_dark else "#b45309"))
+            p.drawPath(rib)
+
+        # Render Left & Right page slices from QTextDocument
+        self._draw_single_page_slice(p, lr, left_page, spec)
+        if right_page < self._total_pages:
+            self._draw_single_page_slice(p, rr, right_page, spec)
+        else:
+            p.setPen(muted_col)
+            end_note = "— 本章完 · 翻页进入下一章 —"
+            p.drawText(rr, Qt.AlignCenter, end_note)
+
+        # Page footers: 第 X 页 / Y 页
+        foot_font = mono_font(8.5)
+        p.setFont(foot_font)
+        p.setPen(muted_col)
+        left_footer = f"第 {left_page + 1} 页 / {self._total_pages} 页"
+        p.drawText(
+            QRectF(lr.left(), lr.bottom() + 10.0, lr.width(), 20.0),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            left_footer,
+        )
+        if right_page < self._total_pages:
+            right_footer = f"第 {right_page + 1} 页 / {self._total_pages} 页"
+            p.drawText(
+                QRectF(rr.left(), rr.bottom() + 10.0, rr.width(), 20.0),
+                Qt.AlignRight | Qt.AlignVCenter,
+                right_footer,
+            )
+
+        p.end()
+
+
+class _ReaderTextBrowser(QTextBrowser):
+    """Read-only single-column QTextBrowser supporting both paginated 'single' mode and continuous 'scroll' mode."""
+
+    page_turn_requested = Signal(int)
+    user_scrolled = Signal(float)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self.setOpenExternalLinks(False)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setAccessibleName("单栏阅读正文")
+        self._paginated_single: bool = False
+        self.verticalScrollBar().valueChanged.connect(self._on_scroll)
+
+    def set_paginated_single(self, enabled: bool) -> None:
+        self._paginated_single = bool(enabled)
+        policy = Qt.ScrollBarAlwaysOff if self._paginated_single else Qt.ScrollBarAsNeeded
+        self.setVerticalScrollBarPolicy(policy)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+    def scroll_ratio(self) -> float:
+        sb = self.verticalScrollBar()
+        mx = sb.maximum()
+        return 0.0 if mx <= 0 else max(0.0, min(1.0, float(sb.value()) / float(mx)))
+
+    def _on_scroll(self, _val: int) -> None:
+        if not self._paginated_single:
+            self.user_scrolled.emit(self.scroll_ratio())
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        if self._paginated_single:
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            if delta < 0:
+                self.page_turn_requested.emit(1)
+                event.accept()
+                return
+            if delta > 0:
+                self.page_turn_requested.emit(-1)
+                event.accept()
+                return
+        super().wheelEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        key = event.key()
+        if self._paginated_single:
+            if key in (Qt.Key_Right, Qt.Key_PageDown) or (
+                key == Qt.Key_Space and not (event.modifiers() & Qt.ShiftModifier)
+            ):
+                self.page_turn_requested.emit(1)
+                event.accept()
+                return
+            if key in (Qt.Key_Left, Qt.Key_PageUp) or (
+                key == Qt.Key_Space and (event.modifiers() & Qt.ShiftModifier)
+            ):
+                self.page_turn_requested.emit(-1)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+
+class EbookReflowView(QWidget):
+    """方案 03 · 双页仿真对开阅读器 + 单页/连续滚动切换视图。"""
+
+    back_requested = Signal()
+    switch_source_requested = Signal()
+    cache_full_requested = Signal()
+    export_requested = Signal()
+    chapter_changed = Signal(int)
+    progress_changed = Signal(float)
+    annotation_added = Signal(object)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("ebookReflowView")
+        self.setFocusPolicy(Qt.StrongFocus)
+
+        self._doc = None
+        self._session = None
+        self._store = None
+        self._book_id: str = ""
+        self._book_title: str = "未打开书籍"
+        self._chapter_titles: list[str] = []
+        self._loaded_chapters: dict[int, object] = {}
+        self._current_chapter_idx: int = 0
+        self._current_page_idx: int = 0
+        self._single_pages: list[list[str]] = [[]]
+        self._single_page_offsets: list[int] = [0]
+        self._scroll_ratio: float = 0.0
+
+        self._preferred_mode: str = "dual"
+        self._effective_mode: str = "dual"
+        self._paper_theme: str = "obsidian"
+        self._font_label: str = "微软雅黑"
+        self._font_family: str = "Microsoft YaHei"
+        self._font_px: int = 17
+        self._active_highlight_color: str = "sand"
+
+        self._pending_quote: str = ""
+        self._pending_start: int = 0
+        self._pending_end: int = 0
+
+        self._chapter_worker: FnWorker | None = None
+        self._cache_worker: FnWorker | None = None
+        self._load_generation: int = 0
+        self._last_flush_ts: float = time.monotonic()
+        self._syncing_ui: bool = False
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(PROGRESS_DEBOUNCE_MS)
+        self._save_timer.timeout.connect(self.flush_progress)
+
+        self._build_ui()
+        self._apply_paper_chrome()
+
+    # ------------------------------------------------------------------ UI Construction
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # 1. Top toolbar (#111115 Studio card)
+        self.toolbar_card = QFrame(self)
+        self.toolbar_card.setObjectName("ebookReflowToolbar")
+        self.toolbar_card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.toolbar_card.setStyleSheet(
+            "QFrame#ebookReflowToolbar { background: #111115; border-bottom: 1px solid #24242b; }"
+        )
+        tb = QHBoxLayout(self.toolbar_card)
+        tb.setContentsMargins(10, 7, 10, 7)
+        tb.setSpacing(6)
+
+        self.btn_back = QPushButton("< 返回书架", self.toolbar_card)
+        self.btn_back.setProperty("pill", True)
+        self.btn_back.setCursor(Qt.PointingHandCursor)
+        self.btn_back.setToolTip("返回书架")
+        self.btn_back.clicked.connect(self._on_back_clicked)
+        tb.addWidget(self.btn_back)
+
+        self.title_lbl = QLabel("未打开书籍", self.toolbar_card)
+        self.title_lbl.setTextFormat(Qt.PlainText)
+        tf = QFont(self.title_lbl.font())
+        tf.setWeight(QFont.Weight.DemiBold)
+        self.title_lbl.setFont(tf)
+        self.title_lbl.setMinimumWidth(40)
+        self.title_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        tb.addWidget(self.title_lbl, 1)
+
+        self.status_badge = StatusBadge("未加载", "muted", self.toolbar_card)
+        tb.addWidget(self.status_badge)
+
+        self.mode_segment = PillSegment(
+            [("dual", "双页对开"), ("single", "单页"), ("scroll", "连续滚动")],
+            self.toolbar_card,
+        )
+        self.mode_segment.changed.connect(self._on_mode_segment_changed)
+        tb.addWidget(self.mode_segment)
+
+        # Font & size controls: A-, size label, A+, font combo
+        self.btn_font_dec = QPushButton("A-", self.toolbar_card)
+        self.btn_font_dec.setProperty("pill", True)
+        self.btn_font_dec.setMinimumWidth(44)
+        self.btn_font_dec.setCursor(Qt.PointingHandCursor)
+        self.btn_font_dec.setToolTip("减小字号")
+        self.btn_font_dec.clicked.connect(lambda: self.set_font_size(self._font_px - 1))
+        tb.addWidget(self.btn_font_dec)
+
+        self.font_size_lbl = QLabel(f"{self._font_px}px", self.toolbar_card)
+        self.font_size_lbl.setFont(mono_font(9.0, bold=True))
+        self.font_size_lbl.setAlignment(Qt.AlignCenter)
+        self.font_size_lbl.setFixedWidth(40)
+        tb.addWidget(self.font_size_lbl)
+
+        self.btn_font_inc = QPushButton("A+", self.toolbar_card)
+        self.btn_font_inc.setProperty("pill", True)
+        self.btn_font_inc.setMinimumWidth(44)
+        self.btn_font_inc.setCursor(Qt.PointingHandCursor)
+        self.btn_font_inc.setToolTip("增大字号")
+        self.btn_font_inc.clicked.connect(lambda: self.set_font_size(self._font_px + 1))
+        tb.addWidget(self.btn_font_inc)
+
+        self.font_combo = QComboBox(self.toolbar_card)
+        self.font_combo.setAccessibleName("正文字体")
+        self.font_combo.setToolTip("选择字体")
+        for label, fam in FONT_CHOICES:
+            self.font_combo.addItem(label, fam)
+        self.font_combo.setCurrentIndex(2)  # 微软雅黑
+        self.font_combo.currentIndexChanged.connect(self._on_font_combo_changed)
+        tb.addWidget(self.font_combo)
+
+        self.btn_toc = QPushButton("目录", self.toolbar_card)
+        self.btn_toc.setProperty("pill", True)
+        self.btn_toc.setCheckable(True)
+        self.btn_toc.setCursor(Qt.PointingHandCursor)
+        self.btn_toc.setToolTip("目录与批注")
+        self.btn_toc.toggled.connect(self._on_drawer_toggled)
+        tb.addWidget(self.btn_toc)
+
+        self.btn_bookmark = QPushButton("书签", self.toolbar_card)
+        self.btn_bookmark.setProperty("pill", True)
+        self.btn_bookmark.setCheckable(True)
+        self.btn_bookmark.setCursor(Qt.PointingHandCursor)
+        self.btn_bookmark.setToolTip("添加或移除书签")
+        self.btn_bookmark.clicked.connect(self.toggle_bookmark)
+        tb.addWidget(self.btn_bookmark)
+
+        self.btn_switch_source = QPushButton("换源", self.toolbar_card)
+        self.btn_switch_source.setProperty("pill", True)
+        self.btn_switch_source.setCursor(Qt.PointingHandCursor)
+        self.btn_switch_source.setToolTip("切换书源")
+        self.btn_switch_source.clicked.connect(self.switch_source_requested.emit)
+        tb.addWidget(self.btn_switch_source)
+
+        self.btn_cache_full = QPushButton("离线全本", self.toolbar_card)
+        self.btn_cache_full.setProperty("pill", True)
+        self.btn_cache_full.setCursor(Qt.PointingHandCursor)
+        self.btn_cache_full.setToolTip("缓存全本章节")
+        self.btn_cache_full.clicked.connect(self._on_cache_full_clicked)
+        tb.addWidget(self.btn_cache_full)
+
+        self.btn_export = QPushButton("导出格式", self.toolbar_card)
+        self.btn_export.setProperty("tier", "primary")
+        self.btn_export.setCursor(Qt.PointingHandCursor)
+        self.btn_export.setToolTip("导出其他格式")
+        self.btn_export.clicked.connect(self.export_requested.emit)
+        tb.addWidget(self.btn_export)
+
+        root.addWidget(self.toolbar_card, 0)
+
+        # Calm loading indicator strip for online chapter fetching / caching
+        self.loading_banner = QFrame(self)
+        self.loading_banner.setObjectName("ebookLoadingBanner")
+        self.loading_banner.setStyleSheet(
+            "QFrame#ebookLoadingBanner { background: #17171c; border-bottom: 1px solid #26262f; }"
+        )
+        lb_lay = QHBoxLayout(self.loading_banner)
+        lb_lay.setContentsMargins(16, 6, 16, 6)
+        lb_lay.setSpacing(10)
+        self.loading_lbl = QLabel("正在加载章节正文…", self.loading_banner)
+        self.loading_lbl.setTextFormat(Qt.PlainText)
+        lb_lay.addWidget(self.loading_lbl, 1)
+        self.loading_banner.hide()
+        root.addWidget(self.loading_banner, 0)
+
+        # Text Selection Action Bar (persisting highlights & notes to EbookStore)
+        self.selection_bar = QFrame(self)
+        self.selection_bar.setObjectName("ebookSelectionBar")
+        self.selection_bar.setStyleSheet(
+            "QFrame#ebookSelectionBar { background: #16161b; border-bottom: 1px solid #2a2a34; }"
+        )
+        sb_lay = QHBoxLayout(self.selection_bar)
+        sb_lay.setContentsMargins(14, 6, 14, 6)
+        sb_lay.setSpacing(8)
+
+        self.sel_preview_lbl = QLabel("已选文本", self.selection_bar)
+        self.sel_preview_lbl.setTextFormat(Qt.PlainText)
+        sb_lay.addWidget(self.sel_preview_lbl)
+
+        self.color_dots: dict[str, _ColorDotButton] = {}
+        for idx, (ckey, (chex, clabel)) in enumerate(HIGHLIGHT_PALETTE.items()):
+            dot = _ColorDotButton(ckey, chex, clabel, self.selection_bar)
+            dot.setChecked(idx == 0)
+            dot.clicked.connect(lambda _c=False, k=ckey: self._select_highlight_color(k))
+            sb_lay.addWidget(dot)
+            self.color_dots[ckey] = dot
+
+        self.btn_add_highlight = QPushButton("添加高亮", self.selection_bar)
+        self.btn_add_highlight.setProperty("pill", True)
+        self.btn_add_highlight.setCursor(Qt.PointingHandCursor)
+        self.btn_add_highlight.setToolTip("保存高亮标记")
+        self.btn_add_highlight.clicked.connect(self._on_add_highlight_clicked)
+        sb_lay.addWidget(self.btn_add_highlight)
+
+        self.note_edit = QLineEdit(self.selection_bar)
+        self.note_edit.setPlaceholderText("")
+        self.note_edit.setAccessibleName("读书批注内容")
+        self.note_edit.setMaximumWidth(220)
+        self.note_edit.hide()
+        self.note_edit.returnPressed.connect(self._on_commit_note)
+        sb_lay.addWidget(self.note_edit)
+
+        self.btn_add_note = QPushButton("写批注", self.selection_bar)
+        self.btn_add_note.setProperty("pill", True)
+        self.btn_add_note.setCursor(Qt.PointingHandCursor)
+        self.btn_add_note.setToolTip("添加文字批注")
+        self.btn_add_note.clicked.connect(self._on_write_note_clicked)
+        sb_lay.addWidget(self.btn_add_note)
+
+        self.btn_copy_sel = QPushButton("复制文本", self.selection_bar)
+        self.btn_copy_sel.setProperty("pill", True)
+        self.btn_copy_sel.setCursor(Qt.PointingHandCursor)
+        self.btn_copy_sel.setToolTip("复制所选文本")
+        self.btn_copy_sel.clicked.connect(self._on_copy_selected_text)
+        sb_lay.addWidget(self.btn_copy_sel)
+
+        self.btn_export_notes = QPushButton("导出笔记", self.selection_bar)
+        self.btn_export_notes.setProperty("pill", True)
+        self.btn_export_notes.setCursor(Qt.PointingHandCursor)
+        self.btn_export_notes.setToolTip("导出全部批注")
+        self.btn_export_notes.clicked.connect(lambda: self.export_notes())
+        sb_lay.addWidget(self.btn_export_notes)
+
+        sb_lay.addStretch(1)
+
+        self.btn_dismiss_sel = QPushButton("关闭", self.selection_bar)
+        self.btn_dismiss_sel.setProperty("tier", "ghost")
+        self.btn_dismiss_sel.setCursor(Qt.PointingHandCursor)
+        self.btn_dismiss_sel.setToolTip("收起工具条")
+        self.btn_dismiss_sel.clicked.connect(self._hide_selection_bar)
+        sb_lay.addWidget(self.btn_dismiss_sel)
+
+        self.selection_bar.hide()
+        root.addWidget(self.selection_bar, 0)
+
+        # 2. Center body: Collapsible Drawer + Book Spread / Single-Column Stage
+        center_row = QHBoxLayout()
+        center_row.setContentsMargins(0, 0, 0, 0)
+        center_row.setSpacing(0)
+
+        # Collapsible Drawer (目录 / 书签 / 批注 / 全文搜索)
+        self.drawer_panel = QFrame(self)
+        self.drawer_panel.setObjectName("ebookReaderDrawer")
+        self.drawer_panel.setFixedWidth(286)
+        self.drawer_panel.setStyleSheet(
+            "QFrame#ebookReaderDrawer { background: #111115; border-right: 1px solid #24242b; }"
+        )
+        dr_lay = QVBoxLayout(self.drawer_panel)
+        dr_lay.setContentsMargins(10, 10, 10, 10)
+        dr_lay.setSpacing(8)
+
+        self.drawer_tabs = PillSegment(
+            [("toc", "目录"), ("bookmarks", "书签"), ("annotations", "批注"), ("search", "全文搜索")],
+            self.drawer_panel,
+        )
+        self.drawer_tabs.changed.connect(self._on_drawer_tab_changed)
+        dr_lay.addWidget(self.drawer_tabs)
+
+        self.drawer_stack = QStackedWidget(self.drawer_panel)
+
+        # Tab 0: 目录
+        toc_page = QWidget(self.drawer_stack)
+        toc_lay = QVBoxLayout(toc_page)
+        toc_lay.setContentsMargins(0, 0, 0, 0)
+        toc_lay.setSpacing(6)
+        self.toc_list = QListWidget(toc_page)
+        self.toc_list.setAccessibleName("章节目录列表")
+        self.toc_list.itemActivated.connect(self._on_toc_item_activated)
+        self.toc_list.itemClicked.connect(self._on_toc_item_activated)
+        toc_lay.addWidget(self.toc_list, 1)
+        self.drawer_stack.addWidget(toc_page)
+
+        # Tab 1: 书签
+        bm_page = QWidget(self.drawer_stack)
+        bm_lay = QVBoxLayout(bm_page)
+        bm_lay.setContentsMargins(0, 0, 0, 0)
+        bm_lay.setSpacing(6)
+        self.bookmark_list = QListWidget(bm_page)
+        self.bookmark_list.setAccessibleName("书签列表")
+        self.bookmark_list.itemClicked.connect(self._on_bookmark_item_clicked)
+        bm_lay.addWidget(self.bookmark_list, 1)
+        bm_btns = QHBoxLayout()
+        bm_btns.setSpacing(6)
+        self.btn_bm_add = QPushButton("添加书签", bm_page)
+        self.btn_bm_add.setProperty("pill", True)
+        self.btn_bm_add.setCursor(Qt.PointingHandCursor)
+        self.btn_bm_add.clicked.connect(self.toggle_bookmark)
+        self.btn_bm_del = QPushButton("删除选中", bm_page)
+        self.btn_bm_del.setProperty("pill", True)
+        self.btn_bm_del.setCursor(Qt.PointingHandCursor)
+        self.btn_bm_del.clicked.connect(self._delete_selected_bookmark)
+        bm_btns.addWidget(self.btn_bm_add)
+        bm_btns.addWidget(self.btn_bm_del)
+        bm_lay.addLayout(bm_btns)
+        self.drawer_stack.addWidget(bm_page)
+
+        # Tab 2: 批注
+        ann_page = QWidget(self.drawer_stack)
+        ann_lay = QVBoxLayout(ann_page)
+        ann_lay.setContentsMargins(0, 0, 0, 0)
+        ann_lay.setSpacing(6)
+        self.annotation_list = QListWidget(ann_page)
+        self.annotation_list.setAccessibleName("高亮与批注列表")
+        self.annotation_list.itemClicked.connect(self._on_annotation_item_clicked)
+        ann_lay.addWidget(self.annotation_list, 1)
+        ann_btns = QHBoxLayout()
+        ann_btns.setSpacing(6)
+        self.btn_ann_export = QPushButton("导出笔记", ann_page)
+        self.btn_ann_export.setProperty("pill", True)
+        self.btn_ann_export.setCursor(Qt.PointingHandCursor)
+        self.btn_ann_export.clicked.connect(lambda: self.export_notes())
+        self.btn_ann_del = QPushButton("删除批注", ann_page)
+        self.btn_ann_del.setProperty("pill", True)
+        self.btn_ann_del.setCursor(Qt.PointingHandCursor)
+        self.btn_ann_del.clicked.connect(self._delete_selected_annotation)
+        ann_btns.addWidget(self.btn_ann_export)
+        ann_btns.addWidget(self.btn_ann_del)
+        ann_lay.addLayout(ann_btns)
+        self.drawer_stack.addWidget(ann_page)
+
+        # Tab 3: 全文搜索
+        srch_page = QWidget(self.drawer_stack)
+        srch_lay = QVBoxLayout(srch_page)
+        srch_lay.setContentsMargins(0, 0, 0, 0)
+        srch_lay.setSpacing(6)
+        s_row = QHBoxLayout()
+        s_row.setSpacing(6)
+        self.search_edit = QLineEdit(srch_page)
+        self.search_edit.setPlaceholderText("")
+        self.search_edit.setAccessibleName("搜索全书正文")
+        self.search_edit.returnPressed.connect(self._run_fulltext_search)
+        self.btn_search_go = QPushButton("查找", srch_page)
+        self.btn_search_go.setProperty("pill", True)
+        self.btn_search_go.setCursor(Qt.PointingHandCursor)
+        self.btn_search_go.setToolTip("搜索已缓存章节")
+        self.btn_search_go.clicked.connect(self._run_fulltext_search)
+        s_row.addWidget(self.search_edit, 1)
+        s_row.addWidget(self.btn_search_go)
+        srch_lay.addLayout(s_row)
+        self.search_count_lbl = QLabel("输入关键词后按回车查找", srch_page)
+        self.search_count_lbl.setProperty("role", "muted")
+        srch_lay.addWidget(self.search_count_lbl)
+        self.search_results_list = QListWidget(srch_page)
+        self.search_results_list.setAccessibleName("全文搜索结果")
+        self.search_results_list.itemClicked.connect(self._on_search_result_clicked)
+        srch_lay.addWidget(self.search_results_list, 1)
+        self.drawer_stack.addWidget(srch_page)
+
+        dr_lay.addWidget(self.drawer_stack, 1)
+        self.drawer_panel.hide()
+        center_row.addWidget(self.drawer_panel, 0)
+
+        # Stage Stack: index 0 = DualSpreadCanvas ("dual"), index 1 = single/scroll container
+        self.stage_stack = QStackedWidget(self)
+
+        self.spread_canvas = DualSpreadCanvas(self.stage_stack)
+        self.spread_canvas.page_turn_requested.connect(self._on_page_turn_delta)
+        self.spread_canvas.selection_changed.connect(self._on_dual_selection_changed)
+        self.stage_stack.addWidget(self.spread_canvas)
+
+        self.single_container = QFrame(self.stage_stack)
+        self.single_container.setObjectName("ebookSingleStage")
+        sc_outer = QVBoxLayout(self.single_container)
+        sc_outer.setContentsMargins(0, 12, 0, 10)
+        sc_outer.setSpacing(6)
+
+        sc_center = QHBoxLayout()
+        sc_center.setContentsMargins(16, 0, 16, 0)
+        sc_center.addStretch(1)
+
+        self.single_paper_card = QFrame(self.single_container)
+        self.single_paper_card.setObjectName("ebookSinglePaperCard")
+        self.single_paper_card.setMinimumWidth(320)
+        self.single_paper_card.setMaximumWidth(780)
+        sp_lay = QVBoxLayout(self.single_paper_card)
+        sp_lay.setContentsMargins(34, 22, 34, 16)
+        sp_lay.setSpacing(8)
+
+        self.single_header_lbl = QLabel("", self.single_paper_card)
+        self.single_header_lbl.setTextFormat(Qt.PlainText)
+        sp_lay.addWidget(self.single_header_lbl, 0)
+
+        self.single_browser = _ReaderTextBrowser(self.single_paper_card)
+        self.single_browser.page_turn_requested.connect(self._on_page_turn_delta)
+        self.single_browser.user_scrolled.connect(self._on_scroll_ratio_changed)
+        self.single_browser.selectionChanged.connect(self._on_browser_selection_changed)
+        sp_lay.addWidget(self.single_browser, 1)
+
+        self.single_footer_lbl = QLabel("", self.single_paper_card)
+        self.single_footer_lbl.setFont(mono_font(8.5))
+        self.single_footer_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        sp_lay.addWidget(self.single_footer_lbl, 0)
+
+        sc_center.addWidget(self.single_paper_card, 6)
+        sc_center.addStretch(1)
+        sc_outer.addLayout(sc_center, 1)
+
+        self.stage_stack.addWidget(self.single_container)
+        center_row.addWidget(self.stage_stack, 1)
+        root.addLayout(center_row, 1)
+
+        # 3. Bottom progress scrubber bar
+        self.bottom_bar = QFrame(self)
+        self.bottom_bar.setObjectName("ebookReflowBottomBar")
+        self.bottom_bar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.bottom_bar.setStyleSheet(
+            "QFrame#ebookReflowBottomBar { background: #111115; border-top: 1px solid #24242b; }"
+        )
+        bb = QHBoxLayout(self.bottom_bar)
+        bb.setContentsMargins(14, 8, 14, 8)
+        bb.setSpacing(10)
+
+        self.btn_prev_chapter = QPushButton("上一章", self.bottom_bar)
+        self.btn_prev_chapter.setProperty("pill", True)
+        self.btn_prev_chapter.setCursor(Qt.PointingHandCursor)
+        self.btn_prev_chapter.setToolTip("上一章")
+        self.btn_prev_chapter.clicked.connect(self.prev_chapter)
+        bb.addWidget(self.btn_prev_chapter)
+
+        self.btn_next_chapter = QPushButton("下一章", self.bottom_bar)
+        self.btn_next_chapter.setProperty("pill", True)
+        self.btn_next_chapter.setCursor(Qt.PointingHandCursor)
+        self.btn_next_chapter.setToolTip("下一章")
+        self.btn_next_chapter.clicked.connect(self.next_chapter)
+        bb.addWidget(self.btn_next_chapter)
+
+        self.progress_slider = QSlider(Qt.Horizontal, self.bottom_bar)
+        self.progress_slider.setAccessibleName("章节阅读进度")
+        self.progress_slider.setRange(0, 100)
+        self.progress_slider.setValue(0)
+        self.progress_slider.sliderReleased.connect(self._on_slider_released)
+        self.progress_slider.valueChanged.connect(self._on_slider_value_changed)
+        bb.addWidget(self.progress_slider, 1)
+
+        self.progress_lbl = QLabel("0 / 0 章 · 0%", self.bottom_bar)
+        self.progress_lbl.setFont(mono_font(9.0))
+        self.progress_lbl.setMinimumWidth(125)
+        bb.addWidget(self.progress_lbl)
+
+        self.theme_swatches: dict[str, _PaperSwatchButton] = {}
+        for tkey in ("obsidian", "midnight", "paper", "alabaster"):
+            sw = _PaperSwatchButton(tkey, PAPER_THEMES[tkey]["label"], self.bottom_bar)
+            sw.setChecked(tkey == self._paper_theme)
+            sw.clicked.connect(lambda _c=False, k=tkey: self.set_paper_theme(k))
+            bb.addWidget(sw)
+            self.theme_swatches[tkey] = sw
+
+        root.addWidget(self.bottom_bar, 0)
+
+    # ------------------------------------------------------------------ Properties
+    @property
+    def current_book_id(self) -> str:
+        return self._book_id
+
+    @property
+    def current_chapter_index(self) -> int:
+        return self._current_chapter_idx
+
+    @property
+    def current_page_index(self) -> int:
+        if self._effective_mode == "dual":
+            return self.spread_canvas.left_page_index
+        return self._current_page_idx
+
+    @property
+    def total_pages(self) -> int:
+        if self._effective_mode == "dual":
+            return self.spread_canvas.total_pages
+        if self._effective_mode == "single":
+            return max(1, len(self._single_pages))
+        return 1
+
+    @property
+    def total_chapters(self) -> int:
+        return len(self._chapter_titles)
+
+    @property
+    def reading_mode(self) -> str:
+        return self._effective_mode
+
+    @property
+    def preferred_reading_mode(self) -> str:
+        return self._preferred_mode
+
+    @property
+    def paper_theme(self) -> str:
+        return self._paper_theme
+
+    def current_document(self):
+        return self._doc
+
+    # ------------------------------------------------------------------ Opening Books (Document & Stream)
+    def open_document(
+        self,
+        doc,
+        *,
+        book_id: str = "",
+        store=None,
+        initial_chapter: int | None = None,
+        initial_page: int | None = None,
+    ) -> None:
+        """Open a complete local or offline-cached ``BookDocument``."""
+        self.close_book()
+        self._doc = doc
+        self._store = store
+        meta = getattr(doc, "metadata", None)
+        resolved_id = str(book_id or getattr(meta, "book_id", "") or "").strip()
+        if not resolved_id and meta is not None and hasattr(meta, "stable_book_id"):
+            resolved_id = str(meta.stable_book_id())
+        self._book_id = resolved_id
+        self._book_title = str(getattr(meta, "title", "") or "未命名图书").strip()
+
+        chapters = list(getattr(doc, "chapters", None) or [])
+        if not chapters:
+            chapters = [_FallbackChapter(index=0, title="正文", content_text="本书暂无章节内容。")]
+        self._chapter_titles = [str(getattr(ch, "title", "") or f"第 {i + 1} 章") for i, ch in enumerate(chapters)]
+        self._loaded_chapters = {i: ch for i, ch in enumerate(chapters)}
+
+        self._restore_preferences_from_store()
+        self.title_lbl.setText(self._book_title)
+        self._refresh_offline_badge(is_online=False)
+        self.btn_switch_source.setVisible(False)
+        self.btn_cache_full.setVisible(False)
+        self._populate_toc_widget()
+        self._refresh_bookmarks_list()
+        self._refresh_annotations_list()
+
+        start_ch, start_pg, saved_mode = self._resolve_initial_position(initial_chapter, initial_page)
+        if saved_mode in ("dual", "single", "scroll"):
+            self._preferred_mode = saved_mode
+        self._sync_responsive_mode()
+        self._last_flush_ts = time.monotonic()
+        self.go_to_chapter(start_ch, target_page=start_pg)
+
+    def open_stream_session(
+        self,
+        session,
+        *,
+        store=None,
+        initial_chapter: int | None = None,
+        initial_page: int | None = None,
+    ) -> None:
+        """Open an online streaming ``EbookStreamSession`` asynchronously via FnWorker + Qt.QueuedConnection."""
+        self.close_book()
+        self._session = session
+        self._store = store if store is not None else getattr(session, "store", None)
+
+        reg_fn = getattr(session, "ensure_registered", None)
+        if callable(reg_fn):
+            try:
+                self._book_id = str(reg_fn() or "")
+            except Exception:
+                self._book_id = str(getattr(session, "book_id", "") or "")
+        else:
+            self._book_id = str(getattr(session, "book_id", "") or "")
+
+        meta = getattr(session, "metadata", None) or getattr(session, "meta", None)
+        self._book_title = str(getattr(meta, "title", "") or "在线书籍").strip()
+
+        toc = (
+            getattr(session, "toc", None)
+            or getattr(session, "chapter_refs", None)
+            or getattr(session, "chapters", None)
+            or []
+        )
+        self._chapter_titles = [str(getattr(item, "title", "") or f"第 {i + 1} 章") for i, item in enumerate(toc)]
+        if not self._chapter_titles:
+            self._chapter_titles = ["第 1 章"]
+
+        self._restore_preferences_from_store()
+        self.title_lbl.setText(self._book_title)
+        self._refresh_offline_badge(is_online=True)
+        self.btn_switch_source.setVisible(True)
+        self.btn_cache_full.setVisible(True)
+        self._populate_toc_widget()
+        self._refresh_bookmarks_list()
+        self._refresh_annotations_list()
+
+        start_ch, start_pg, saved_mode = self._resolve_initial_position(initial_chapter, initial_page)
+        if saved_mode in ("dual", "single", "scroll"):
+            self._preferred_mode = saved_mode
+        self._sync_responsive_mode()
+        self._last_flush_ts = time.monotonic()
+        self.go_to_chapter(start_ch, target_page=start_pg)
+
+    def _restore_preferences_from_store(self) -> None:
+        if self._store is None:
+            return
+        get_pref = getattr(self._store, "get_pref", None)
+        if not callable(get_pref):
+            return
+        try:
+            saved_theme = str(get_pref("paper_theme", "") or "").strip()
+            if saved_theme in PAPER_THEMES:
+                self._paper_theme = saved_theme
+            saved_font_px = str(get_pref("reader_font_px", "") or "").strip()
+            if saved_font_px.isdigit():
+                self._font_px = max(12, min(30, int(saved_font_px)))
+            saved_font_lbl = str(get_pref("reader_font_label", "") or "").strip()
+            for idx, (lbl, fam) in enumerate(FONT_CHOICES):
+                if lbl == saved_font_lbl:
+                    self._font_label = lbl
+                    self._font_family = fam
+                    self._syncing_ui = True
+                    self.font_combo.setCurrentIndex(idx)
+                    self._syncing_ui = False
+                    break
+        except Exception:
+            self._syncing_ui = False
+        self.font_size_lbl.setText(f"{self._font_px}px")
+        self._apply_paper_chrome()
+
+    def _resolve_initial_position(
+        self,
+        initial_chapter: int | None,
+        initial_page: int | None,
+    ) -> tuple[int, int, str]:
+        ch = 0 if initial_chapter is None else int(initial_chapter)
+        pg = 0 if initial_page is None else int(initial_page)
+        saved_mode = ""
+        if initial_chapter is None and self._store is not None and self._book_id:
+            get_prog = getattr(self._store, "get_progress", None)
+            if callable(get_prog):
+                try:
+                    row = get_prog(self._book_id)
+                    if isinstance(row, dict):
+                        ch = int(row.get("chapter_index", 0) or 0)
+                        if initial_page is None:
+                            pg = int(row.get("page_index", 0) or 0)
+                        self._scroll_ratio = float(row.get("scroll_ratio", 0.0) or 0.0)
+                        saved_mode = str(row.get("layout_mode", "") or "")
+                except Exception:
+                    pass
+        total = max(1, len(self._chapter_titles))
+        return max(0, min(ch, total - 1)), max(0, pg), saved_mode
+
+    def _refresh_offline_badge(self, *, is_online: bool) -> None:
+        if not is_online:
+            self.status_badge.set_badge("已离线", "ok")
+            return
+        status_txt = "在线连载"
+        role = "accent"
+        if self._store is not None and self._book_id:
+            try:
+                bk = self._store.get_book(self._book_id)
+                if isinstance(bk, dict) and str(bk.get("status", "")) == "offline":
+                    status_txt, role = "已离线", "ok"
+                elif hasattr(self._store, "cached_chapter_indices"):
+                    cached_n = len(self._store.cached_chapter_indices(self._book_id))
+                    if cached_n >= len(self._chapter_titles) > 0:
+                        status_txt, role = "已离线", "ok"
+                    elif cached_n > 0:
+                        status_txt = f"已缓存 {cached_n}/{len(self._chapter_titles)}"
+            except Exception:
+                pass
+        self.status_badge.set_badge(status_txt, role)
+
+    # ------------------------------------------------------------------ Chapter Navigation & Async Streaming
+    def go_to_chapter(
+        self,
+        index: int,
+        *,
+        start_at_end: bool = False,
+        target_page: int = 0,
+        char_offset: int = 0,
+    ) -> None:
+        if not self._chapter_titles:
+            return
+        idx = max(0, min(int(index), len(self._chapter_titles) - 1))
+        chapter_switched = idx != self._current_chapter_idx
+        self._current_chapter_idx = idx
+        self._hide_selection_bar()
+        self._sync_toc_selection()
+
+        # Check in-memory loaded chapters first
+        if idx in self._loaded_chapters:
+            self.loading_banner.hide()
+            self._render_active_chapter(
+                self._loaded_chapters[idx],
+                start_at_end=start_at_end,
+                target_page=target_page,
+                char_offset=char_offset,
+            )
+            if chapter_switched:
+                self.chapter_changed.emit(idx)
+            return
+
+        # Check EbookStore local chapter cache before spawning network worker
+        if self._store is not None and self._book_id and hasattr(self._store, "get_chapter"):
+            try:
+                cached_ch = self._store.get_chapter(self._book_id, idx)
+                if cached_ch is not None and (
+                    getattr(cached_ch, "content_text", "") or getattr(cached_ch, "content_html", "")
+                ):
+                    self._loaded_chapters[idx] = cached_ch
+                    self.loading_banner.hide()
+                    self._render_active_chapter(
+                        cached_ch,
+                        start_at_end=start_at_end,
+                        target_page=target_page,
+                        char_offset=char_offset,
+                    )
+                    if chapter_switched:
+                        self.chapter_changed.emit(idx)
+                    # Trigger polite prefetch ahead via session in background if session exists
+                    if self._session is not None:
+                        self._spawn_chapter_fetch(idx, start_at_end=False, target_page=0, silent_prefetch_only=True)
+                    return
+            except Exception:
+                pass
+
+        if self._session is None:
+            fallback = _FallbackChapter(
+                index=idx,
+                title=self._chapter_titles[idx],
+                content_text="该章节尚未缓存。",
+            )
+            self._render_active_chapter(fallback, start_at_end=start_at_end, target_page=target_page)
+            return
+
+        self._spawn_chapter_fetch(
+            idx,
+            start_at_end=start_at_end,
+            target_page=target_page,
+            char_offset=char_offset,
+            emit_switched=chapter_switched,
+        )
+
+    def _cancel_chapter_worker(self) -> None:
+        if self._chapter_worker is not None:
+            self._chapter_worker.cancel()
+            disconnect_all(self._chapter_worker.done)
+            release(self._chapter_worker)
+            self._chapter_worker = None
+
+    def _spawn_chapter_fetch(
+        self,
+        chapter_idx: int,
+        *,
+        start_at_end: bool = False,
+        target_page: int = 0,
+        char_offset: int = 0,
+        emit_switched: bool = False,
+        silent_prefetch_only: bool = False,
+    ) -> None:
+        session = self._session
+        if session is None:
+            return
+        self._cancel_chapter_worker()
+        self._load_generation += 1
+        gen = self._load_generation
+        ch_title = (
+            self._chapter_titles[chapter_idx]
+            if chapter_idx < len(self._chapter_titles)
+            else f"第 {chapter_idx + 1} 章"
+        )
+
+        if not silent_prefetch_only:
+            self.loading_lbl.setText(f"正在加载：{ch_title} …")
+            self.loading_banner.show()
+
+        def _fetch_job(stop):
+            return session.get_chapter(chapter_idx, prefetch_ahead=2, cancel=stop)
+
+        def _on_fetched(result, error) -> None:
+            if gen != self._load_generation:
+                return
+            self._chapter_worker = None
+            if silent_prefetch_only:
+                self._refresh_offline_badge(is_online=True)
+                return
+            if error or result is None:
+                err_msg = str(error or "网络请求未返回正文")
+                self.loading_lbl.setText(f"章节加载失败（{err_msg[:48]}），可点击上方「换源」重试")
+                self.loading_banner.show()
+                placeholder = _FallbackChapter(
+                    index=chapter_idx,
+                    title=ch_title,
+                    content_text="当前书源未能返回本章内容，可点击工具栏「换源」切换备用书源。",
+                )
+                self._render_active_chapter(placeholder, start_at_end=False, target_page=0)
+                return
+            self.loading_banner.hide()
+            self._loaded_chapters[chapter_idx] = result
+            self._refresh_offline_badge(is_online=True)
+            self._populate_toc_widget()
+            self._render_active_chapter(
+                result,
+                start_at_end=start_at_end,
+                target_page=target_page,
+                char_offset=char_offset,
+            )
+            if emit_switched:
+                self.chapter_changed.emit(chapter_idx)
+
+        worker = FnWorker(_fetch_job, parent=None, abandon=True)
+        worker.done.connect(_on_fetched, Qt.QueuedConnection)
+        self._chapter_worker = worker
+        worker.start()
+
+    # ------------------------------------------------------------------ Rendering & Pagination
+    def _chapter_annotations(self, chapter_idx: int) -> list:
+        if self._store is None or not self._book_id or not hasattr(self._store, "list_annotations"):
+            return []
+        try:
+            items = self._store.list_annotations(self._book_id) or []
+            return [a for a in items if int(getattr(a, "chapter_index", -1)) == int(chapter_idx)]
+        except Exception:
+            return []
+
+    def _chapter_bookmarked_pages(self, chapter_idx: int) -> set[int]:
+        if self._store is None or not self._book_id or not hasattr(self._store, "list_bookmarks"):
+            return set()
+        pages: set[int] = set()
+        try:
+            for row in self._store.list_bookmarks(self._book_id) or []:
+                if int(row.get("chapter_index", -1)) == int(chapter_idx):
+                    pages.add(int(row.get("page_index", 0) or 0))
+        except Exception:
+            pass
+        return pages
+
+    def _paginate_single_paragraphs(
+        self,
+        chapter_title: str,
+        paragraphs: list[str],
+    ) -> tuple[list[list[str]], list[int]]:
+        """Paginate paragraphs accurately into single-column pages fitting the current viewport."""
+        view_h = max(260, self.stage_stack.height() - 100)
+        view_w = max(260, min(700, self.stage_stack.width() - 110))
+        chars_per_line = max(14, int(view_w / max(12, self._font_px)))
+        line_px = max(20.0, self._font_px * 1.82)
+        max_lines = max(6, int(view_h / line_px) - 2)
+
+        if not paragraphs:
+            return [["本章暂无正文内容。"]], [len(chapter_title) + 1]
+
+        pages: list[list[str]] = []
+        offsets: list[int] = []
+        cur_page: list[str] = []
+        cur_lines = 2 if chapter_title else 0
+        running_offset = len(chapter_title.strip()) + (1 if chapter_title.strip() else 0)
+        page_start_offset = 0
+
+        for para in paragraphs:
+            est_lines = max(1, (len(para) + 2 + chars_per_line - 1) // chars_per_line) + 1
+            if cur_page and (cur_lines + est_lines > max_lines):
+                pages.append(cur_page)
+                offsets.append(page_start_offset)
+                cur_page = [para]
+                page_start_offset = running_offset
+                cur_lines = est_lines
+            else:
+                if not cur_page:
+                    page_start_offset = running_offset
+                cur_page.append(para)
+                cur_lines += est_lines
+            running_offset += len(para) + 1
+
+        if cur_page:
+            pages.append(cur_page)
+            offsets.append(page_start_offset)
+        return pages or [[]], offsets or [0]
+
+    def _render_active_chapter(
+        self,
+        chapter,
+        *,
+        start_at_end: bool = False,
+        target_page: int = 0,
+        char_offset: int = 0,
+    ) -> None:
+        ch_title = str(
+            getattr(chapter, "title", "")
+            or (
+                self._chapter_titles[self._current_chapter_idx]
+                if self._current_chapter_idx < len(self._chapter_titles)
+                else "正文"
+            )
+        )
+        paragraphs = _extract_paragraphs(chapter)
+        anns = self._chapter_annotations(self._current_chapter_idx)
+        bm_pages = self._chapter_bookmarked_pages(self._current_chapter_idx)
+
+        self.spread_canvas.set_bookmarked_pages(bm_pages)
+        self.spread_canvas.set_chapter_content(
+            book_title=self._book_title,
+            chapter_title=ch_title,
+            paragraphs=paragraphs,
+            annotations=anns,
+            theme_key=self._paper_theme,
+            font_family=self._font_family,
+            font_px=self._font_px,
+            target_page=target_page,
+            start_at_end=start_at_end,
+        )
+        if char_offset > 0 and target_page == 0 and not start_at_end:
+            pg = self.spread_canvas.page_for_offset(char_offset)
+            self.spread_canvas.set_spread_page(pg)
+
+        self._single_pages, self._single_page_offsets = self._paginate_single_paragraphs(ch_title, paragraphs)
+        if start_at_end:
+            self._current_page_idx = max(0, len(self._single_pages) - 1)
+        elif char_offset > 0 and target_page == 0:
+            chosen = 0
+            for i, off in enumerate(self._single_page_offsets):
+                if off <= char_offset:
+                    chosen = i
+            self._current_page_idx = chosen
+        else:
+            self._current_page_idx = max(0, min(int(target_page), max(0, len(self._single_pages) - 1)))
+
+        if self._effective_mode == "dual":
+            self._current_page_idx = self.spread_canvas.left_page_index
+        self._render_single_or_scroll_browser(ch_title, paragraphs, anns)
+        self._sync_bookmark_button_state()
+        self._update_progress_ui()
+        self._schedule_progress_save()
+
+    def _render_single_or_scroll_browser(self, ch_title: str, paragraphs: list[str], anns: list) -> None:
+        spec = PAPER_THEMES.get(self._paper_theme, PAPER_THEMES["obsidian"])
+        is_dark = self._paper_theme in ("obsidian", "midnight")
+        self.single_header_lbl.setText(f"{self._book_title}  ·  {ch_title}")
+
+        is_single = self._effective_mode == "single"
+        self.single_browser.set_paginated_single(is_single)
+
+        doc = self.single_browser.document()
+        if is_single:
+            page_idx = max(0, min(self._current_page_idx, len(self._single_pages) - 1))
+            slice_paras = self._single_pages[page_idx]
+            _populate_chapter_text_document(
+                doc,
+                chapter_title=ch_title if page_idx == 0 else "",
+                paragraphs=slice_paras,
+                font_family=self._font_family,
+                font_px=self._font_px,
+                fg_hex=spec["fg"],
+                muted_hex=spec["muted"],
+                is_dark_paper=is_dark,
+                annotations=anns,
+                include_heading=(page_idx == 0),
+            )
+            self.single_browser.verticalScrollBar().setValue(0)
+            self.single_footer_lbl.setText(f"第 {page_idx + 1} 页 / {len(self._single_pages)} 页")
+            self.single_footer_lbl.show()
+        else:
+            _populate_chapter_text_document(
+                doc,
+                chapter_title=ch_title,
+                paragraphs=paragraphs,
+                font_family=self._font_family,
+                font_px=self._font_px,
+                fg_hex=spec["fg"],
+                muted_hex=spec["muted"],
+                is_dark_paper=is_dark,
+                annotations=anns,
+                include_heading=True,
+            )
+            self.single_footer_lbl.hide()
+            if self._scroll_ratio > 0.0:
+                sb = self.single_browser.verticalScrollBar()
+                QTimer.singleShot(0, lambda r=self._scroll_ratio: sb.setValue(int(r * sb.maximum())))
+
+        # Also mirror annotations via ExtraSelections so selection highlights look crisp
+        extra_sels: list[QTextEdit.ExtraSelection] = []
+        plain = doc.toPlainText()
+        for ann in anns:
+            quote = str(getattr(ann, "quote_text", "") or "").strip()
+            if not quote:
+                continue
+            pos = plain.find(quote)
+            if pos >= 0:
+                es = QTextEdit.ExtraSelection()
+                cur = QTextCursor(doc)
+                cur.setPosition(pos)
+                cur.setPosition(pos + len(quote), QTextCursor.MoveMode.KeepAnchor)
+                es.cursor = cur
+                fmt = QTextCharFormat()
+                fmt.setBackground(_highlight_qcolor(str(getattr(ann, "color_key", "sand")), is_dark))
+                es.format = fmt
+                extra_sels.append(es)
+        self.single_browser.setExtraSelections(extra_sels)
+
+    # ------------------------------------------------------------------ Page & Chapter Turning
+    def _on_page_turn_delta(self, direction: int) -> None:
+        if direction > 0:
+            self.next_page()
+        elif direction < 0:
+            self.prev_page()
+
+    def next_page(self) -> bool:
+        """Advance forward by one spread (2 pages in dual mode, 1 page in single mode); advances chapter at end."""
+        if self._effective_mode == "dual":
+            nxt = self.spread_canvas.left_page_index + 2
+            if nxt < self.spread_canvas.total_pages:
+                self._current_page_idx = self.spread_canvas.set_spread_page(nxt)
+                self._sync_bookmark_button_state()
+                self._update_progress_ui()
+                self._schedule_progress_save()
+                return True
+            return self.next_chapter()
+
+        if self._effective_mode == "single":
+            if self._current_page_idx + 1 < len(self._single_pages):
+                self._current_page_idx += 1
+                ch = self._loaded_chapters.get(self._current_chapter_idx)
+                if ch is not None:
+                    self._render_single_or_scroll_browser(
+                        str(getattr(ch, "title", "") or ""),
+                        _extract_paragraphs(ch),
+                        self._chapter_annotations(self._current_chapter_idx),
+                    )
+                self._sync_bookmark_button_state()
+                self._update_progress_ui()
+                self._schedule_progress_save()
+                return True
+            return self.next_chapter()
+
+        sb = self.single_browser.verticalScrollBar()
+        if sb.value() < sb.maximum():
+            sb.setValue(min(sb.maximum(), sb.value() + max(120, self.single_browser.height() - 60)))
+            return True
+        return self.next_chapter()
+
+    def prev_page(self) -> bool:
+        """Step backward by one spread/page; jumps to the final spread/page of previous chapter at start."""
+        if self._effective_mode == "dual":
+            prv = self.spread_canvas.left_page_index - 2
+            if prv >= 0:
+                self._current_page_idx = self.spread_canvas.set_spread_page(prv)
+                self._sync_bookmark_button_state()
+                self._update_progress_ui()
+                self._schedule_progress_save()
+                return True
+            if self._current_chapter_idx > 0:
+                self.go_to_chapter(self._current_chapter_idx - 1, start_at_end=True)
+                return True
+            return False
+
+        if self._effective_mode == "single":
+            if self._current_page_idx > 0:
+                self._current_page_idx -= 1
+                ch = self._loaded_chapters.get(self._current_chapter_idx)
+                if ch is not None:
+                    self._render_single_or_scroll_browser(
+                        str(getattr(ch, "title", "") or ""),
+                        _extract_paragraphs(ch),
+                        self._chapter_annotations(self._current_chapter_idx),
+                    )
+                self._sync_bookmark_button_state()
+                self._update_progress_ui()
+                self._schedule_progress_save()
+                return True
+            if self._current_chapter_idx > 0:
+                self.go_to_chapter(self._current_chapter_idx - 1, start_at_end=True)
+                return True
+            return False
+
+        sb = self.single_browser.verticalScrollBar()
+        if sb.value() > 0:
+            sb.setValue(max(0, sb.value() - max(120, self.single_browser.height() - 60)))
+            return True
+        if self._current_chapter_idx > 0:
+            self.go_to_chapter(self._current_chapter_idx - 1, start_at_end=False)
+            return True
+        return False
+
+    def next_chapter(self) -> bool:
+        if self._current_chapter_idx + 1 < len(self._chapter_titles):
+            self._scroll_ratio = 0.0
+            self.go_to_chapter(self._current_chapter_idx + 1, target_page=0)
+            return True
+        return False
+
+    def prev_chapter(self) -> bool:
+        if self._current_chapter_idx > 0:
+            self._scroll_ratio = 0.0
+            self.go_to_chapter(self._current_chapter_idx - 1, target_page=0)
+            return True
+        return False
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        key = event.key()
+        if key in (Qt.Key_Right, Qt.Key_PageDown) or (
+            key == Qt.Key_Space and not (event.modifiers() & Qt.ShiftModifier)
+        ):
+            self.next_page()
+            event.accept()
+            return
+        if key in (Qt.Key_Left, Qt.Key_PageUp) or (
+            key == Qt.Key_Space and (event.modifiers() & Qt.ShiftModifier)
+        ):
+            self.prev_page()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    # ------------------------------------------------------------------ Modes, Responsive Fallback & Styling
+    def _on_mode_segment_changed(self, mode: str) -> None:
+        if self._syncing_ui:
+            return
+        self.set_reading_mode(mode)
+
+    def set_reading_mode(self, mode: str) -> None:
+        if mode not in ("dual", "single", "scroll"):
+            return
+        self._preferred_mode = mode
+        self._sync_responsive_mode()
+        ch = self._loaded_chapters.get(self._current_chapter_idx)
+        if ch is not None:
+            self._render_active_chapter(ch, target_page=self.current_page_index)
+        self._schedule_progress_save()
+
+    def _sync_responsive_mode(self) -> None:
+        # Auto-fallback from "dual" to "single" when width < 860px
+        w = self.width()
+        # Only force narrow fallback when widget actually has a laid-out width > 0 and < 860
+        narrow = 0 < w < DUAL_FALLBACK_WIDTH
+        if self._preferred_mode == "dual" and narrow:
+            eff = "single"
+        else:
+            eff = self._preferred_mode
+        self._effective_mode = eff
+        self._syncing_ui = True
+        self.mode_segment.set_current(eff, emit=False)
+        self._syncing_ui = False
+        self.stage_stack.setCurrentIndex(0 if eff == "dual" else 1)
+        self.single_browser.set_paginated_single(eff == "single")
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        prev_eff = self._effective_mode
+        self._sync_responsive_mode()
+        if prev_eff != self._effective_mode:
+            ch = self._loaded_chapters.get(self._current_chapter_idx)
+            if ch is not None:
+                self._render_active_chapter(ch, target_page=self._current_page_idx)
+
+    def set_paper_theme(self, theme_key: str) -> None:
+        if theme_key not in PAPER_THEMES:
+            return
+        self._paper_theme = theme_key
+        for k, sw in self.theme_swatches.items():
+            sw.setChecked(k == theme_key)
+            sw.update()
+        self._apply_paper_chrome()
+        if self._store is not None and hasattr(self._store, "set_pref"):
+            try:
+                self._store.set_pref("paper_theme", theme_key)
+            except Exception:
+                pass
+        anns = self._chapter_annotations(self._current_chapter_idx)
+        self.spread_canvas.update_style(
+            theme_key=self._paper_theme,
+            font_family=self._font_family,
+            font_px=self._font_px,
+            annotations=anns,
+        )
+        ch = self._loaded_chapters.get(self._current_chapter_idx)
+        if ch is not None:
+            self._render_single_or_scroll_browser(
+                str(getattr(ch, "title", "") or ""),
+                _extract_paragraphs(ch),
+                anns,
+            )
+
+    def _apply_paper_chrome(self) -> None:
+        spec = PAPER_THEMES.get(self._paper_theme, PAPER_THEMES["obsidian"])
+        is_dark = self._paper_theme in ("obsidian", "midnight")
+        stage_bg = "#0c0c0f" if is_dark else "#e7e3da"
+        self.single_container.setStyleSheet(f"QFrame#ebookSingleStage {{ background: {stage_bg}; }}")
+        self.single_paper_card.setStyleSheet(
+            f"QFrame#ebookSinglePaperCard {{ background: {spec['bg']}; "
+            f"border: 1px solid {spec['border']}; border-radius: 10px; }}"
+        )
+        self.single_header_lbl.setStyleSheet(f"color: {spec['muted']}; font-size: 12px;")
+        self.single_footer_lbl.setStyleSheet(f"color: {spec['muted']};")
+        self.single_browser.setStyleSheet(
+            f"QTextBrowser {{ background: {spec['bg']}; color: {spec['fg']}; border: none; }}"
+        )
+        self.spread_canvas.update()
+
+    def set_font_size(self, size_px: int) -> None:
+        clamped = max(12, min(30, int(size_px)))
+        if clamped == self._font_px:
+            return
+        self._font_px = clamped
+        self.font_size_lbl.setText(f"{self._font_px}px")
+        if self._store is not None and hasattr(self._store, "set_pref"):
+            try:
+                self._store.set_pref("reader_font_px", str(self._font_px))
+            except Exception:
+                pass
+        ch = self._loaded_chapters.get(self._current_chapter_idx)
+        if ch is not None:
+            self._render_active_chapter(ch, target_page=self.current_page_index)
+        else:
+            self.spread_canvas.update_style(
+                theme_key=self._paper_theme,
+                font_family=self._font_family,
+                font_px=self._font_px,
+            )
+
+    def _on_font_combo_changed(self, idx: int) -> None:
+        if self._syncing_ui or idx < 0 or idx >= len(FONT_CHOICES):
+            return
+        lbl, fam = FONT_CHOICES[idx]
+        self._font_label = lbl
+        self._font_family = fam
+        if self._store is not None and hasattr(self._store, "set_pref"):
+            try:
+                self._store.set_pref("reader_font_label", lbl)
+            except Exception:
+                pass
+        ch = self._loaded_chapters.get(self._current_chapter_idx)
+        if ch is not None:
+            self._render_active_chapter(ch, target_page=self.current_page_index)
+
+    # ------------------------------------------------------------------ Highlights, Annotations & Bookmarks
+    def _select_highlight_color(self, color_key: str) -> None:
+        if color_key not in HIGHLIGHT_PALETTE:
+            return
+        self._active_highlight_color = color_key
+        for k, dot in self.color_dots.items():
+            dot.setChecked(k == color_key)
+            dot.update()
+
+    def _on_dual_selection_changed(self, quote: str, start: int, end: int) -> None:
+        if not quote.strip():
+            self._hide_selection_bar()
+            return
+        self._show_selection_bar(quote.strip(), start, end)
+
+    def _on_browser_selection_changed(self) -> None:
+        cur = self.single_browser.textCursor()
+        if not cur.hasSelection():
+            return
+        quote = cur.selectedText().replace("\u2029", "\n").strip()
+        if not quote:
+            return
+        start = min(cur.selectionStart(), cur.selectionEnd())
+        end = max(cur.selectionStart(), cur.selectionEnd())
+        if self._effective_mode == "single" and self._current_page_idx < len(self._single_page_offsets):
+            base_off = self._single_page_offsets[self._current_page_idx]
+            start += base_off
+            end += base_off
+        self._show_selection_bar(quote, start, end)
+
+    def _show_selection_bar(self, quote: str, start: int, end: int) -> None:
+        self._pending_quote = quote
+        self._pending_start = max(0, int(start))
+        self._pending_end = max(self._pending_start + len(quote), int(end))
+        preview = quote.replace("\n", " ")
+        if len(preview) > 22:
+            preview = preview[:22] + "…"
+        self.sel_preview_lbl.setText(f"「{preview}」")
+        self.note_edit.clear()
+        self.note_edit.hide()
+        self.selection_bar.show()
+
+    def _hide_selection_bar(self) -> None:
+        self._pending_quote = ""
+        self.note_edit.hide()
+        self.selection_bar.hide()
+        self.spread_canvas.clear_selection()
+
+    def _on_add_highlight_clicked(self) -> None:
+        self.add_highlight(self._active_highlight_color, note_text="")
+
+    def _on_write_note_clicked(self) -> None:
+        if self.note_edit.isHidden():
+            self.note_edit.show()
+            self.note_edit.setFocus()
+            return
+        self._on_commit_note()
+
+    def _on_commit_note(self) -> None:
+        note = self.note_edit.text().strip()
+        self.add_highlight(self._active_highlight_color, note_text=note)
+
+    def add_highlight(
+        self,
+        color_key: str | None = None,
+        note_text: str = "",
+        *,
+        quote_text: str | None = None,
+        start_offset: int | None = None,
+        end_offset: int | None = None,
+    ):
+        """Create and persist a low-saturation highlight/annotation via ``EbookStore.add_annotation``."""
+        chosen_color = color_key if color_key in HIGHLIGHT_PALETTE else self._active_highlight_color
+        quote = (quote_text if quote_text is not None else self._pending_quote).strip()
+        if not quote:
+            return None
+        s_off = self._pending_start if start_offset is None else int(start_offset)
+        e_off = self._pending_end if end_offset is None else int(end_offset)
+        if e_off <= s_off:
+            e_off = s_off + len(quote)
+        now = time.time()
+        ch_title = (
+            self._chapter_titles[self._current_chapter_idx]
+            if self._current_chapter_idx < len(self._chapter_titles)
+            else ""
+        )
+        item = _make_annotation_item(
+            annotation_id=f"ann_{uuid.uuid4().hex[:16]}",
+            book_id=self._book_id or "temp_book",
+            chapter_index=self._current_chapter_idx,
+            chapter_title=ch_title,
+            page_index=self.current_page_index,
+            start_offset=s_off,
+            end_offset=e_off,
+            quote_text=quote,
+            note_text=str(note_text or "").strip(),
+            color_key=chosen_color,
+            created_at=now,
+            updated_at=now,
+        )
+        if self._store is not None and self._book_id and hasattr(self._store, "add_annotation"):
+            try:
+                self._store.add_annotation(item)
+            except Exception:
+                pass
+        self._hide_selection_bar()
+        self._refresh_annotations_list()
+        ch = self._loaded_chapters.get(self._current_chapter_idx)
+        if ch is not None:
+            self._render_active_chapter(ch, target_page=self.current_page_index)
+        self.annotation_added.emit(item)
+        return item
+
+    def _on_copy_selected_text(self) -> None:
+        if self._pending_quote:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(self._pending_quote)
+        self._hide_selection_bar()
+
+    def export_notes(self, out_path: Path | str | None = None, *, fmt: str = "md") -> Path | None:
+        """Export current book highlights & reading notes to Markdown / TXT / PDF."""
+        anns = []
+        if self._store is not None and self._book_id and hasattr(self._store, "list_annotations"):
+            try:
+                anns = list(self._store.list_annotations(self._book_id) or [])
+            except Exception:
+                anns = []
+        target: Path
+        if out_path is not None:
+            target = Path(out_path)
+        else:
+            default_dir = _settings.default_download_dir() / "Ebooks"
+            default_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = re.sub(r'[<>:"/\\|?*]+', "_", self._book_title).strip() or "读书笔记"
+            chosen, _ = QFileDialog.getSaveFileName(
+                self,
+                "导出读书笔记",
+                str(default_dir / f"{safe_name}-笔记.md"),
+                "Markdown (*.md);;纯文本 (*.txt);;PDF (*.pdf)",
+            )
+            if not chosen:
+                return None
+            target = Path(chosen)
+            ext = target.suffix.lstrip(".").lower()
+            if ext in ("md", "txt", "pdf"):
+                fmt = ext
+
+        try:
+            from ...core.ebook_ast import BookMetadata
+            from ...core.ebook_exporter import export_annotations
+
+            meta = getattr(self._doc, "metadata", None) or getattr(self._session, "metadata", None)
+            if meta is None:
+                meta = BookMetadata(title=self._book_title, book_id=self._book_id)
+            return export_annotations(meta, anns, target, fmt=fmt)
+        except Exception:
+            lines = [f"# {self._book_title} · 读书笔记", ""]
+            for a in anns:
+                ch_t = getattr(a, "chapter_title", "") or f"第 {int(getattr(a, 'chapter_index', 0)) + 1} 章"
+                lines.append(f"## {ch_t}")
+                lines.append(f"> {getattr(a, 'quote_text', '')}")
+                nt = str(getattr(a, "note_text", "") or "").strip()
+                if nt:
+                    lines.append(f"\n批注：{nt}")
+                lines.append("")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("\n".join(lines), encoding="utf-8")
+            return target
+
+    def toggle_bookmark(self) -> bool:
+        """Toggle a bookmark on the current ``(chapter_index, page_index)`` in ``EbookStore``."""
+        if self._store is None or not self._book_id:
+            self.btn_bookmark.setChecked(False)
+            return False
+        cur_ch = self._current_chapter_idx
+        cur_pg = self.current_page_index
+        existing_id = ""
+        try:
+            for row in self._store.list_bookmarks(self._book_id) or []:
+                r_ch = int(row.get("chapter_index", -1))
+                r_pg = int(row.get("page_index", -1))
+                if r_ch == cur_ch and (r_pg == cur_pg or (self._effective_mode == "dual" and r_pg == cur_pg + 1)):
+                    existing_id = str(row.get("bookmark_id") or row.get("id") or "")
+                    break
+            if existing_id and hasattr(self._store, "delete_bookmark"):
+                self._store.delete_bookmark(existing_id)
+                added = False
+            else:
+                ch_title = self._chapter_titles[cur_ch] if cur_ch < len(self._chapter_titles) else f"第 {cur_ch + 1} 章"
+                ch_obj = self._loaded_chapters.get(cur_ch)
+                paras = _extract_paragraphs(ch_obj)
+                excerpt = paras[0][:48] if paras else ch_title
+                self._store.add_bookmark(
+                    self._book_id,
+                    chapter_index=cur_ch,
+                    page_index=cur_pg,
+                    char_offset=0,
+                    title=f"{ch_title} · 第 {cur_pg + 1} 页",
+                    excerpt=excerpt,
+                )
+                added = True
+        except Exception:
+            added = False
+
+        self.spread_canvas.set_bookmarked_pages(self._chapter_bookmarked_pages(cur_ch))
+        self._sync_bookmark_button_state()
+        self._refresh_bookmarks_list()
+        return added
+
+    def _sync_bookmark_button_state(self) -> None:
+        pages = self._chapter_bookmarked_pages(self._current_chapter_idx)
+        pg = self.current_page_index
+        active = pg in pages or (self._effective_mode == "dual" and (pg + 1) in pages)
+        self.btn_bookmark.setChecked(active)
+
+    # ------------------------------------------------------------------ Drawer Lists & Full-Text Search
+    def _on_drawer_toggled(self, visible: bool) -> None:
+        self.drawer_panel.setVisible(bool(visible))
+        if visible:
+            self._refresh_bookmarks_list()
+            self._refresh_annotations_list()
+
+    def _on_drawer_tab_changed(self, key: str) -> None:
+        mapping = {"toc": 0, "bookmarks": 1, "annotations": 2, "search": 3}
+        self.drawer_stack.setCurrentIndex(mapping.get(key, 0))
+        if key == "search":
+            self.search_edit.setFocus()
+
+    def _populate_toc_widget(self) -> None:
+        self.toc_list.clear()
+        cached_set: set[int] = set(self._loaded_chapters.keys())
+        if self._store is not None and self._book_id and hasattr(self._store, "cached_chapter_indices"):
+            try:
+                cached_set |= set(self._store.cached_chapter_indices(self._book_id) or set())
+            except Exception:
+                pass
+        is_online = self._session is not None and self._doc is None
+        for idx, title in enumerate(self._chapter_titles):
+            prefix = f"{idx + 1}. " if not title.startswith("第") else ""
+            suffix = "  [已缓存]" if (is_online and idx in cached_set) else ""
+            item = QListWidgetItem(f"{prefix}{title}{suffix}")
+            item.setData(Qt.UserRole, idx)
+            self.toc_list.addItem(item)
+        self._sync_toc_selection()
+
+    def _sync_toc_selection(self) -> None:
+        if 0 <= self._current_chapter_idx < self.toc_list.count():
+            self.toc_list.setCurrentRow(self._current_chapter_idx)
+
+    def _on_toc_item_activated(self, item: QListWidgetItem) -> None:
+        idx = item.data(Qt.UserRole)
+        if isinstance(idx, int):
+            self.go_to_chapter(idx, target_page=0)
+
+    def _refresh_bookmarks_list(self) -> None:
+        self.bookmark_list.clear()
+        if self._store is None or not self._book_id or not hasattr(self._store, "list_bookmarks"):
+            return
+        try:
+            rows = self._store.list_bookmarks(self._book_id) or []
+        except Exception:
+            rows = []
+        for row in rows:
+            bm_id = str(row.get("bookmark_id") or row.get("id") or "")
+            ch_idx = int(row.get("chapter_index", 0) or 0)
+            pg_idx = int(row.get("page_index", 0) or 0)
+            title = str(row.get("title") or f"第 {ch_idx + 1} 章 · 第 {pg_idx + 1} 页")
+            excerpt = str(row.get("excerpt") or "").strip()
+            label = f"{title}\n{excerpt}" if excerpt else title
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, (bm_id, ch_idx, pg_idx))
+            self.bookmark_list.addItem(item)
+
+    def _on_bookmark_item_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.UserRole)
+        if isinstance(data, tuple) and len(data) == 3:
+            _bm_id, ch_idx, pg_idx = data
+            self.go_to_chapter(int(ch_idx), target_page=int(pg_idx))
+
+    def _delete_selected_bookmark(self) -> None:
+        item = self.bookmark_list.currentItem()
+        if item is None or self._store is None:
+            return
+        data = item.data(Qt.UserRole)
+        if isinstance(data, tuple) and data[0] and hasattr(self._store, "delete_bookmark"):
+            try:
+                self._store.delete_bookmark(str(data[0]))
+            except Exception:
+                pass
+            self._refresh_bookmarks_list()
+            self.spread_canvas.set_bookmarked_pages(self._chapter_bookmarked_pages(self._current_chapter_idx))
+            self._sync_bookmark_button_state()
+
+    def _refresh_annotations_list(self) -> None:
+        self.annotation_list.clear()
+        if self._store is None or not self._book_id or not hasattr(self._store, "list_annotations"):
+            return
+        try:
+            items = self._store.list_annotations(self._book_id) or []
+        except Exception:
+            items = []
+        for ann in items:
+            ann_id = str(getattr(ann, "annotation_id", "") or "")
+            ch_idx = int(getattr(ann, "chapter_index", 0) or 0)
+            s_off = int(getattr(ann, "start_offset", 0) or 0)
+            ckey = str(getattr(ann, "color_key", "sand") or "sand")
+            cname = HIGHLIGHT_PALETTE.get(ckey, HIGHLIGHT_PALETTE["sand"])[1]
+            ch_t = str(getattr(ann, "chapter_title", "") or f"第 {ch_idx + 1} 章")
+            quote = str(getattr(ann, "quote_text", "") or "").replace("\n", " ")[:46]
+            note = str(getattr(ann, "note_text", "") or "").strip()
+            txt = f"[{cname}] {ch_t}\n「{quote}」" + (f"\n批注：{note}" if note else "")
+            lw_item = QListWidgetItem(txt)
+            lw_item.setData(Qt.UserRole, (ann_id, ch_idx, s_off))
+            self.annotation_list.addItem(lw_item)
+
+    def _on_annotation_item_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.UserRole)
+        if isinstance(data, tuple) and len(data) == 3:
+            _ann_id, ch_idx, s_off = data
+            self.go_to_chapter(int(ch_idx), char_offset=int(s_off))
+
+    def _delete_selected_annotation(self) -> None:
+        item = self.annotation_list.currentItem()
+        if item is None or self._store is None:
+            return
+        data = item.data(Qt.UserRole)
+        if isinstance(data, tuple) and data[0] and hasattr(self._store, "delete_annotation"):
+            try:
+                self._store.delete_annotation(str(data[0]))
+            except Exception:
+                pass
+            self._refresh_annotations_list()
+            ch = self._loaded_chapters.get(self._current_chapter_idx)
+            if ch is not None:
+                self._render_active_chapter(ch, target_page=self.current_page_index)
+
+    def _run_fulltext_search(self) -> int:
+        kw = self.search_edit.text().strip()
+        self.search_results_list.clear()
+        if not kw:
+            self.search_count_lbl.setText("请输入搜索关键词")
+            return 0
+
+        chapters_pool: dict[int, object] = dict(self._loaded_chapters)
+        if self._store is not None and self._book_id and hasattr(self._store, "list_chapters"):
+            try:
+                for ch in self._store.list_chapters(self._book_id, include_content=True) or []:
+                    c_idx = int(getattr(ch, "index", 0) or 0)
+                    if c_idx not in chapters_pool:
+                        chapters_pool[c_idx] = ch
+            except Exception:
+                pass
+
+        kw_lower = kw.lower()
+        hits = 0
+        for c_idx in sorted(chapters_pool.keys()):
+            ch = chapters_pool[c_idx]
+            title = str(
+                getattr(ch, "title", "")
+                or (self._chapter_titles[c_idx] if c_idx < len(self._chapter_titles) else f"第 {c_idx + 1} 章")
+            )
+            body = "\n".join(_extract_paragraphs(ch))
+            pos = body.lower().find(kw_lower)
+            while pos >= 0 and hits < 200:
+                hits += 1
+                s_ctx = max(0, pos - 14)
+                e_ctx = min(len(body), pos + len(kw) + 22)
+                snippet = body[s_ctx:e_ctx].replace("\n", " ")
+                item = QListWidgetItem(f"{title}\n…{snippet}…")
+                item.setData(Qt.UserRole, (c_idx, pos))
+                self.search_results_list.addItem(item)
+                pos = body.lower().find(kw_lower, pos + max(1, len(kw)))
+
+        self.search_count_lbl.setText(f"找到 {hits} 处匹配")
+        return hits
+
+    def _on_search_result_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.UserRole)
+        if isinstance(data, tuple) and len(data) == 2:
+            c_idx, char_off = data
+            self.go_to_chapter(int(c_idx), char_offset=int(char_off))
+
+    # ------------------------------------------------------------------ Offline Full-Book Cache & Scrubber
+    def _on_cache_full_clicked(self) -> None:
+        self.cache_full_requested.emit()
+        if self._session is not None and self._cache_worker is None:
+            self.start_offline_cache()
+
+    def start_offline_cache(self) -> None:
+        """Download remaining online chapters off the GUI thread via ``FnWorker`` + ``Qt.QueuedConnection``."""
+        session = self._session
+        if session is None or self._cache_worker is not None:
+            return
+        dl_fn = getattr(session, "download_full_book", None)
+        if not callable(dl_fn):
+            return
+
+        self.btn_cache_full.setEnabled(False)
+        self.loading_lbl.setText("正在后台离线缓存全本章节…")
+        self.loading_banner.show()
+
+        def _job(stop):
+            return dl_fn(max_workers=6, cancel=stop)
+
+        def _on_done(result, error) -> None:
+            self._cache_worker = None
+            self.btn_cache_full.setEnabled(True)
+            if error:
+                self.loading_lbl.setText(f"全本离线缓存未完成：{str(error)[:48]}")
+                return
+            self.loading_banner.hide()
+            if result is not None:
+                self._doc = result
+                for i, ch in enumerate(getattr(result, "chapters", None) or []):
+                    self._loaded_chapters[i] = ch
+            self._refresh_offline_badge(is_online=True)
+            self._populate_toc_widget()
+
+        worker = FnWorker(_job, parent=None, abandon=True)
+        worker.done.connect(_on_done, Qt.QueuedConnection)
+        self._cache_worker = worker
+        worker.start()
+
+    def _compute_progress_pct(self) -> float:
+        total_ch = max(1, len(self._chapter_titles))
+        if self._effective_mode == "scroll":
+            within = self._scroll_ratio
+        else:
+            tp = max(1, self.total_pages)
+            step = 2 if self._effective_mode == "dual" else 1
+            within = min(1.0, float(self.current_page_index + step) / float(tp))
+        pct = ((float(self._current_chapter_idx) + within) / float(total_ch)) * 100.0
+        return round(max(0.0, min(100.0, pct)), 1)
+
+    def _update_progress_ui(self) -> None:
+        total_ch = len(self._chapter_titles)
+        if total_ch <= 0:
+            self.progress_lbl.setText("0 / 0 章 · 0%")
+            return
+        pct = self._compute_progress_pct()
+        self._syncing_ui = True
+        self.progress_slider.setRange(0, max(1, total_ch - 1))
+        self.progress_slider.setValue(self._current_chapter_idx)
+        self._syncing_ui = False
+        self.progress_lbl.setText(f"第 {self._current_chapter_idx + 1}/{total_ch} 章 · {pct:.0f}%")
+        self.btn_prev_chapter.setEnabled(self._current_chapter_idx > 0)
+        self.btn_next_chapter.setEnabled(self._current_chapter_idx + 1 < total_ch)
+        self.progress_changed.emit(pct)
+
+    def _on_slider_value_changed(self, val: int) -> None:
+        if self._syncing_ui or not self._chapter_titles:
+            return
+        total_ch = len(self._chapter_titles)
+        idx = max(0, min(int(val), total_ch - 1))
+        pct = ((idx + 1) / max(1, total_ch)) * 100.0
+        self.progress_lbl.setText(f"第 {idx + 1}/{total_ch} 章 · {pct:.0f}%")
+
+    def _on_slider_released(self) -> None:
+        if not self._chapter_titles:
+            return
+        target_ch = max(0, min(self.progress_slider.value(), len(self._chapter_titles) - 1))
+        if target_ch != self._current_chapter_idx:
+            self.go_to_chapter(target_ch, target_page=0)
+
+    def _on_scroll_ratio_changed(self, ratio: float) -> None:
+        self._scroll_ratio = max(0.0, min(1.0, float(ratio)))
+        self._update_progress_ui()
+        self._schedule_progress_save()
+
+    # ------------------------------------------------------------------ Debounced Progress Persistence & Cleanup
+    def _schedule_progress_save(self) -> None:
+        if self._store is not None and self._book_id:
+            self._save_timer.start(PROGRESS_DEBOUNCE_MS)
+
+    def flush_progress(self) -> None:
+        """Immediately persist buffered reading progress and elapsed reading seconds to ``EbookStore``."""
+        self._save_timer.stop()
+        if self._store is None or not self._book_id:
+            return
+        save_fn = getattr(self._store, "save_progress", None)
+        if not callable(save_fn):
+            return
+        now = time.monotonic()
+        elapsed = max(0, min(300, int(now - self._last_flush_ts)))
+        self._last_flush_ts = now
+        try:
+            save_fn(
+                self._book_id,
+                chapter_index=self._current_chapter_idx,
+                page_index=self.current_page_index,
+                total_pages=self.total_pages,
+                char_offset=0,
+                scroll_ratio=self._scroll_ratio if self._effective_mode == "scroll" else 0.0,
+                progress_pct=self._compute_progress_pct(),
+                layout_mode=self._preferred_mode,
+                zoom_factor=1.0,
+                add_reading_seconds=elapsed,
+            )
+        except Exception:
+            pass
+
+    def _on_back_clicked(self) -> None:
+        self.flush_progress()
+        self.back_requested.emit()
+
+    def close_book(self) -> None:
+        """Flush reading progress, cancel async chapter/cache workers, and close active stream session."""
+        self.flush_progress()
+        self._load_generation += 1
+        self._cancel_chapter_worker()
+        if self._cache_worker is not None:
+            self._cache_worker.cancel()
+            disconnect_all(self._cache_worker.done)
+            release(self._cache_worker)
+            self._cache_worker = None
+        if self._session is not None:
+            close_fn = getattr(self._session, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            self._session = None
+        self._doc = None
+        self._loaded_chapters.clear()
+        self._chapter_titles.clear()
+        self._book_id = ""
+        self.loading_banner.hide()
+        self._hide_selection_bar()
+
+    def shutdown(self) -> None:
+        self.close_book()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.close_book()
+        super().closeEvent(event)
+
+
+__all__ = ["PAPER_THEMES", "HIGHLIGHT_PALETTE", "DualSpreadCanvas", "EbookReflowView"]

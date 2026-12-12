@@ -1,0 +1,1745 @@
+"""电子书离线书架与右侧速览导出双栏工作台（方案 02 · 左书库·右速览双栏版）。"""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+import inspect
+from pathlib import Path
+import time
+from typing import TYPE_CHECKING, Any
+
+from PySide6.QtCore import QRectF, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QColor, QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent, QFont, QPainter, QPen
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...core.ebook_importer import SUPPORTED_EBOOK_EXTS, import_local_ebooks, is_ebook_path
+from ..qthreads import FnWorker, disconnect_all, release
+from .ebook_widgets import (
+    AsyncCoverPool,
+    EbookCoverWidget,
+    normalize_book_card_dict,
+    shared_cover_pool,
+)
+from .motion import attach_console_hover
+from .theme import mono_font, studio_theme
+from .widgets import (
+    EmptyState,
+    PillSegment,
+    StatusBadge,
+    StudioCard,
+    _bind_theme_changed,
+)
+
+if TYPE_CHECKING:
+    from ...core.ebook_hub import EbookHubService
+    from ...core.ebook_store import EbookStore
+
+SHELF_SCOPE_ITEMS: tuple[tuple[str, str], ...] = (
+    ("all", "全部"),
+    ("reading", "在读"),
+    ("offline", "已离线"),
+    ("local", "本地导入"),
+    ("fav", "收藏"),
+)
+
+SHELF_FORMAT_ITEMS: tuple[tuple[str, str], ...] = (
+    ("all", "全部格式"),
+    ("epub", "EPUB"),
+    ("pdf", "PDF"),
+    ("txt", "TXT"),
+    ("mobi_azw3", "MOBI/AZW3"),
+    ("online", "在线章节"),
+)
+
+SHELF_VIEW_ITEMS: tuple[tuple[str, str], ...] = (
+    ("grid", "封面网格"),
+    ("list", "紧凑列表"),
+)
+
+QUICK_EXPORT_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("txt", "导出 TXT", "导出为 TXT"),
+    ("pdf", "导出 PDF", "导出为 PDF"),
+    ("epub", "导出 EPUB", "导出为 EPUB"),
+    ("azw3", "导出 AZW3", "导出为 AZW3"),
+    ("mobi", "导出 MOBI", "导出为 MOBI"),
+    ("md", "导出 MD", "导出为 MD"),
+    ("html", "导出 HTML5", "导出为 HTML5"),
+    ("fb2", "导出 FB2", "导出为 FB2"),
+)
+
+_GRID_COLUMNS = 4
+_PEARL_ACTIVE_HEX = "#f4f4f6"
+_INSPECTOR_DARK_HEX = "#111115"
+_FILE_DIALOG_FILTER = (
+    "电子书文件 (*.epub *.pdf *.txt *.mobi *.azw3 *.fb2 *.md *.markdown *.html *.htm);;所有文件 (*)"
+)
+
+
+def _has_local_file(book: dict[str, Any]) -> bool:
+    fp = str(book.get("file_path") or "").strip()
+    if not fp:
+        return False
+    try:
+        return Path(fp).is_file()
+    except OSError:
+        return False
+
+
+def _is_online_book(book: dict[str, Any]) -> bool:
+    src_type = str(book.get("source_type") or "").strip().lower()
+    if src_type == "local":
+        return False
+    if src_type == "online":
+        return True
+    fmt = str(book.get("format") or book.get("format_name") or "").strip().lower().lstrip(".")
+    if fmt in {"stream", "online", "legado"}:
+        return True
+    return bool(str(book.get("source_url") or book.get("book_url") or "").strip()) and not _has_local_file(book)
+
+
+def _is_fully_offline(book: dict[str, Any]) -> bool:
+    status = str(book.get("status") or "").strip().lower()
+    if status in {"offline", "local", "downloaded", "cached"}:
+        return True
+    src_type = str(book.get("source_type") or "").strip().lower()
+    if src_type == "local":
+        return True
+    if _has_local_file(book):
+        return True
+    total_ch = max(0, int(book.get("total_chapters") or 0))
+    cached_ch = max(0, int(book.get("cached_chapter_count") or 0))
+    if total_ch > 0 and cached_ch >= total_ch:
+        return True
+    return bool(book.get("offline"))
+
+
+def _is_reading_book(book: dict[str, Any]) -> bool:
+    status = str(book.get("status") or "").strip().lower()
+    if status == "reading":
+        return True
+    pct = float(book.get("progress_pct") or 0.0)
+    if 0.0 < pct < 99.95:
+        return True
+    updated_at = float(book.get("progress_updated_at") or 0.0)
+    if updated_at > 0.0 and pct < 99.95:
+        return True
+    if int(book.get("chapter_index") or 0) > 0 or int(book.get("page_index") or 0) > 0:
+        return pct < 99.95
+    return False
+
+
+def _matches_format_filter(book: dict[str, Any], fmt_key: str) -> bool:
+    key = str(fmt_key or "all").strip().lower()
+    if not key or key == "all":
+        return True
+    raw_fmt = str(book.get("format") or book.get("format_name") or "").strip().lower().lstrip(".")
+    badge = str(book.get("format_badge") or "").strip().upper()
+    if key == "epub":
+        return raw_fmt in {"epub", "epub3"} or badge == "EPUB"
+    if key == "pdf":
+        return raw_fmt == "pdf" or badge == "PDF"
+    if key == "txt":
+        return raw_fmt == "txt" or badge == "TXT"
+    if key == "mobi_azw3":
+        return raw_fmt in {"mobi", "azw3", "kf8"} or badge in {"MOBI", "AZW3"}
+    if key == "online":
+        return raw_fmt in {"stream", "online", "legado"} or badge == "在线" or _is_online_book(book)
+    return raw_fmt == key
+
+
+def _matches_scope_filter(book: dict[str, Any], scope_key: str) -> bool:
+    key = str(scope_key or "all").strip().lower()
+    if not key or key == "all":
+        return True
+    if key == "reading":
+        return _is_reading_book(book)
+    if key == "offline":
+        return _is_fully_offline(book)
+    if key == "local":
+        src_type = str(book.get("source_type") or "").strip().lower()
+        status = str(book.get("status") or "").strip().lower()
+        prov = str(book.get("provider_id") or book.get("source_id") or "").strip().lower()
+        return src_type == "local" or status == "local" or prov == "local"
+    if key == "fav":
+        return bool(book.get("is_favorite"))
+    return True
+
+
+def _matches_keyword(book: dict[str, Any], keyword: str) -> bool:
+    kw = str(keyword or "").strip().lower()
+    if not kw:
+        return True
+    haystack = " ".join(
+        str(book.get(field) or "")
+        for field in (
+            "title",
+            "subtitle",
+            "author",
+            "isbn",
+            "publisher",
+            "source_name",
+            "category",
+            "format_badge",
+            "format",
+        )
+    ).lower()
+    return all(token in haystack for token in kw.split())
+
+
+def _status_display(book: dict[str, Any]) -> tuple[str, str]:
+    src_type = str(book.get("source_type") or "").strip().lower()
+    if src_type == "local" or str(book.get("status") or "").strip().lower() == "local":
+        return ("本地导入", "ok")
+    if _is_fully_offline(book):
+        return ("已离线", "ok")
+    cached_ch = max(0, int(book.get("cached_chapter_count") or 0))
+    total_ch = max(0, int(book.get("total_chapters") or 0))
+    if cached_ch > 0 and (total_ch <= 0 or cached_ch < total_ch):
+        return (f"已缓存 {cached_ch} 章", "accent")
+    return ("在线章节", "muted")
+
+
+def _progress_display(book: dict[str, Any]) -> str:
+    pct = max(0.0, min(100.0, float(book.get("progress_pct") or 0.0)))
+    if pct >= 99.5:
+        return "已读完"
+    if pct >= 0.5:
+        return f"已读 {int(round(pct))}%"
+    if _is_reading_book(book):
+        ch_idx = max(0, int(book.get("chapter_index") or 0))
+        return f"第 {ch_idx + 1} 章"
+    return "未读"
+
+
+class EbookShelfGridCard(QFrame):
+    """4-column shelf cover card with progress bar, offline badge, and 2px #f4f4f6 Pearl active border."""
+
+    clicked = Signal(str, bool)
+    double_clicked = Signal(str)
+    context_action_requested = Signal(str, str)
+
+    def __init__(
+        self,
+        book: dict[str, Any],
+        *,
+        cover_pool: AsyncCoverPool,
+        store: Any | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("ebookShelfGridCard")
+        self._book: dict[str, Any] = dict(book)
+        self._cover_pool = cover_pool
+        self._store = store
+        self._selected = False
+        self._batch_checked = False
+        self._raw_title = ""
+        self._raw_author = ""
+
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMinimumWidth(128)
+        self.setMaximumWidth(260)
+        self._console_hover = attach_console_hover(self, radius=12.0)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(6)
+
+        cov_row = QHBoxLayout()
+        cov_row.setContentsMargins(0, 0, 0, 0)
+        cov_row.addStretch(1)
+        self.cover_widget = EbookCoverWidget(self, size=(96, 134), radius=7.0)
+        self.cover_widget.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        cov_row.addWidget(self.cover_widget)
+        cov_row.addStretch(1)
+        lay.addLayout(cov_row)
+
+        self.title_label = QLabel(self)
+        self.title_label.setTextFormat(Qt.PlainText)
+        self.title_label.setProperty("role", "strong")
+        tf = QFont(self.title_label.font())
+        tf.setWeight(QFont.Weight.DemiBold)
+        self.title_label.setFont(tf)
+        lay.addWidget(self.title_label)
+
+        self.author_label = QLabel(self)
+        self.author_label.setTextFormat(Qt.PlainText)
+        self.author_label.setProperty("role", "muted")
+        lay.addWidget(self.author_label)
+
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(4)
+        self.offline_badge = StatusBadge("", role="muted", parent=self)
+        self.progress_label = QLabel(self)
+        self.progress_label.setFont(mono_font(8.0))
+        self.progress_label.setProperty("role", "subtle")
+        meta_row.addWidget(self.offline_badge)
+        meta_row.addStretch(1)
+        meta_row.addWidget(self.progress_label)
+        lay.addLayout(meta_row)
+
+        self.progress_bar = QProgressBar(self)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(4)
+        lay.addWidget(self.progress_bar)
+
+        _bind_theme_changed(self, "_on_theme_changed")
+        self.set_book(book)
+
+    @property
+    def book_id(self) -> str:
+        return str(self._book.get("book_id") or "")
+
+    def book(self) -> dict[str, Any]:
+        return dict(self._book)
+
+    def is_selected(self) -> bool:
+        return self._selected
+
+    def set_selected(self, selected: bool, *, batch_checked: bool = False) -> None:
+        sel = bool(selected)
+        chk = bool(batch_checked)
+        if sel == self._selected and chk == self._batch_checked:
+            return
+        self._selected = sel
+        self._batch_checked = chk
+        self.setProperty("selected", sel)
+        self.update()
+
+    def set_book(self, book: dict[str, Any]) -> None:
+        self._book = dict(book)
+        self._raw_title = str(book.get("title") or "未命名书籍")
+        fav_prefix = "★ " if book.get("is_favorite") else ""
+        self._raw_title = f"{fav_prefix}{self._raw_title}"
+        self._raw_author = str(book.get("author") or "佚名")
+
+        offline = _is_fully_offline(book)
+        if offline:
+            src_local = str(book.get("source_type") or "").strip().lower() == "local"
+            self.offline_badge.set_badge("本地" if src_local else "已离线", "ok")
+        else:
+            self.offline_badge.set_badge("在线", "muted")
+
+        pct = max(0.0, min(100.0, float(book.get("progress_pct") or 0.0)))
+        self.progress_bar.setValue(int(round(pct)))
+        self.progress_label.setText(f"{int(round(pct))}%" if pct >= 0.5 else "未读")
+
+        card_payload = dict(book)
+        card_payload["offline"] = offline
+        self._cover_pool.bind_widget(self.cover_widget, card_payload, store=self._store)
+        self._elide_labels()
+        self.update()
+
+    def _elide_labels(self) -> None:
+        avail = max(96, self.width() - 22)
+        t_fm = self.title_label.fontMetrics()
+        a_fm = self.author_label.fontMetrics()
+        self.title_label.setText(t_fm.elidedText(self._raw_title, Qt.ElideRight, avail))
+        self.author_label.setText(a_fm.elidedText(self._raw_author, Qt.ElideRight, avail))
+
+    def _on_theme_changed(self) -> None:
+        self.update()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._elide_labels()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            ctrl = bool(event.modifiers() & Qt.ControlModifier)
+            self.clicked.emit(self.book_id, ctrl)
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self.double_clicked.emit(self.book_id)
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        bid = self.book_id
+        if not bid:
+            return
+        menu = QMenu(self)
+        act_read = menu.addAction("继续阅读")
+        act_cache = None
+        if _is_online_book(self._book) and not _is_fully_offline(self._book):
+            act_cache = menu.addAction("缓存全本")
+        fav_txt = "取消收藏" if self._book.get("is_favorite") else "收藏书籍"
+        act_fav = menu.addAction(fav_txt)
+        act_export = menu.addAction("导出格式")
+        menu.addSeparator()
+        act_remove = menu.addAction("移出书架")
+
+        chosen = menu.exec(event.globalPos())
+        if chosen is None:
+            return
+        if chosen is act_read:
+            self.context_action_requested.emit(bid, "read")
+        elif act_cache is not None and chosen is act_cache:
+            self.context_action_requested.emit(bid, "cache")
+        elif chosen is act_fav:
+            self.context_action_requested.emit(bid, "fav")
+        elif chosen is act_export:
+            self.context_action_requested.emit(bid, "export")
+        elif chosen is act_remove:
+            self.context_action_requested.emit(bid, "remove")
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w, h = float(self.width()), float(self.height())
+        if w <= 4.0 or h <= 4.0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        radius = float(studio_theme.metric("card_r"))
+        is_dark = studio_theme.is_dark
+
+        if self._selected:
+            fill = QColor("#17171d") if is_dark else QColor(studio_theme.token("sel"))
+            border_col = QColor(_PEARL_ACTIVE_HEX) if is_dark else QColor(studio_theme.token("accent"))
+            rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+            p.setBrush(fill)
+            p.setPen(QPen(border_col, 2.0))
+            p.drawRoundedRect(rect, radius, radius)
+        else:
+            fill = QColor(_INSPECTOR_DARK_HEX) if is_dark else QColor(studio_theme.token("card"))
+            if self._batch_checked:
+                border_col = QColor("#d4d4d8") if is_dark else QColor(studio_theme.token("border_strong"))
+                pen_w = 1.5
+            else:
+                border_col = QColor(255, 255, 255, 22) if is_dark else QColor(9, 9, 11, 22)
+                pen_w = 1.0
+            rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+            p.setBrush(fill)
+            p.setPen(QPen(border_col, pen_w))
+            p.drawRoundedRect(rect, radius, radius)
+
+        ch = getattr(self, "_console_hover", None)
+        if ch is not None and (ch.hover_t > 0.005 or ch.pressed or ch.focused):
+            ch.paint(p, QRectF(0.0, 0.0, w, h), radius=radius)
+        p.end()
+
+
+class _ShelfDropBar(QFrame):
+    """Calm drag-and-drop import strip for local ebook files and folders."""
+
+    browse_files_requested = Signal()
+    browse_folder_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ebookShelfDropBar")
+        self._drag_active = False
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 7, 10, 7)
+        lay.setSpacing(8)
+
+        self.icon_label = QLabel(self)
+        self.icon_label.setFixedSize(16, 16)
+        lay.addWidget(self.icon_label)
+
+        self.hint_label = QLabel(
+            "拖入 EPUB / PDF / TXT / MOBI / AZW3 / FB2 / MD / HTML 文件或文件夹即可导入",
+            self,
+        )
+        self.hint_label.setTextFormat(Qt.PlainText)
+        self.hint_label.setProperty("role", "muted")
+        lay.addWidget(self.hint_label, 1)
+
+        self.status_label = QLabel("", self)
+        self.status_label.setTextFormat(Qt.PlainText)
+        self.status_label.setProperty("role", "subtle")
+        self.status_label.setVisible(False)
+        lay.addWidget(self.status_label)
+
+        self.folder_btn = QPushButton("导入文件夹", self)
+        self.folder_btn.setProperty("tier", "ghost")
+        self.folder_btn.setCursor(Qt.PointingHandCursor)
+        self.folder_btn.setToolTip("选择文件夹导入")
+        self.folder_btn.setMinimumHeight(26)
+        self.folder_btn.clicked.connect(self.browse_folder_requested.emit)
+        lay.addWidget(self.folder_btn)
+
+        _bind_theme_changed(self, "_sync_visuals")
+        self._sync_visuals()
+
+    def set_drag_active(self, active: bool) -> None:
+        flag = bool(active)
+        if flag == self._drag_active:
+            return
+        self._drag_active = flag
+        self.update()
+
+    def set_status_text(self, text: str) -> None:
+        cleaned = str(text or "").strip()
+        self.status_label.setText(cleaned)
+        self.status_label.setVisible(bool(cleaned))
+
+    def _sync_visuals(self) -> None:
+        self.icon_label.setPixmap(studio_theme.pixmap("download", "muted", 15))
+        self.folder_btn.setIcon(studio_theme.icon("folder", "muted", 13))
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w, h = float(self.width()), float(self.height())
+        if w <= 4.0 or h <= 4.0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        is_dark = studio_theme.is_dark
+        rect = QRectF(0.75, 0.75, w - 1.5, h - 1.5)
+        if self._drag_active:
+            bg = QColor("#18181f") if is_dark else QColor(studio_theme.token("sel"))
+            pen = QPen(
+                QColor(_PEARL_ACTIVE_HEX) if is_dark else QColor(studio_theme.token("accent")),
+                1.5,
+                Qt.DashLine,
+            )
+        else:
+            bg = QColor("#0e0e12") if is_dark else QColor(studio_theme.token("surface"))
+            pen = QPen(
+                QColor(255, 255, 255, 24) if is_dark else QColor(9, 9, 11, 24),
+                1.0,
+                Qt.DashLine,
+            )
+        p.setBrush(bg)
+        p.setPen(pen)
+        p.drawRoundedRect(rect, 9.0, 9.0)
+        p.end()
+
+
+class EbookShelfSection(QWidget):
+    """方案 02 · 左书库·右速览双栏版（63% 左侧藏书目录 + 37% 右侧常驻速览与多格式导出台）。"""
+
+    open_book_requested = Signal(str, int)
+    cache_online_book_requested = Signal(str)
+    export_book_requested = Signal(list, str)
+    go_discover_requested = Signal()
+
+    _import_progress_sig = Signal(int, int, str)
+
+    def __init__(
+        self,
+        hub: EbookHubService,
+        store: EbookStore,
+        cover_pool: AsyncCoverPool,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.hub = hub
+        self.store = store
+        self.cover_pool = cover_pool if cover_pool is not None else shared_cover_pool()
+        self._hub = self.hub
+        self._store = self.store
+        self._cover_pool = self.cover_pool
+
+        self._shut = False
+        self._all_books: list[dict[str, Any]] = []
+        self._visible_books: list[dict[str, Any]] = []
+        self._books_by_id: dict[str, dict[str, Any]] = {}
+        self._selected_book_id: str = ""
+        self._batch_checked_ids: set[str] = set()
+        self._grid_cards: dict[str, EbookShelfGridCard] = {}
+        self._workers: list[FnWorker] = []
+        self._toc_worker: FnWorker | None = None
+        self._toc_gen: int = 0
+        self._local_toc_cache: dict[str, list[tuple[int, str, int]]] = {}
+        self._last_toc_emit_ts: float = 0.0
+        self._last_toc_emit_target: tuple[str, int] = ("", -999)
+
+        self.setAcceptDrops(True)
+        self._import_progress_sig.connect(self._on_import_progress, Qt.QueuedConnection)
+
+        self._build_ui()
+        _bind_theme_changed(self, "_apply_theme_styles")
+        self._apply_theme_styles()
+        self.refresh_shelf()
+
+    # ------------------------------------------------------------------ UI construction
+
+    def _build_ui(self) -> None:
+        root = QHBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(14)
+
+        # 1. Left Pane (63%): Header, Filter Toolbar, Drag-Drop Bar, Stacked Grid/List/Empty
+        self.left_pane = QWidget(self)
+        self.left_pane.setMinimumWidth(420)
+        left_lay = QVBoxLayout(self.left_pane)
+        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setSpacing(10)
+
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(8)
+
+        self.title_label = QLabel("离线书架", self.left_pane)
+        self.title_label.setProperty("role", "section")
+        self.count_badge = StatusBadge("0 本", role="muted", parent=self.left_pane)
+        header_row.addWidget(self.title_label)
+        header_row.addWidget(self.count_badge)
+        header_row.addStretch(1)
+
+        self.view_segment = PillSegment(list(SHELF_VIEW_ITEMS), self.left_pane)
+        self.view_segment.set_icons({"grid": "grid", "list": "list"}, 13)
+        self.view_segment.setToolTip("切换书架视图")
+        self.view_segment.changed.connect(self._on_view_mode_changed)
+        header_row.addWidget(self.view_segment)
+
+        self.import_btn = QPushButton("导入本地书籍", self.left_pane)
+        self.import_btn.setCursor(Qt.PointingHandCursor)
+        self.import_btn.setMinimumHeight(30)
+        self.import_btn.setToolTip("导入本地电子书")
+        self.import_btn.clicked.connect(self._prompt_import_files)
+        header_row.addWidget(self.import_btn)
+
+        self.batch_export_btn = QPushButton("批量导出", self.left_pane)
+        self.batch_export_btn.setProperty("tier", "primary")
+        self.batch_export_btn.setCursor(Qt.PointingHandCursor)
+        self.batch_export_btn.setMinimumHeight(30)
+        self.batch_export_btn.setToolTip("批量导出藏书")
+        self.batch_export_btn.clicked.connect(self._on_batch_export_clicked)
+        header_row.addWidget(self.batch_export_btn)
+
+        left_lay.addLayout(header_row)
+
+        toolbar_row = QHBoxLayout()
+        toolbar_row.setContentsMargins(0, 0, 0, 0)
+        toolbar_row.setSpacing(8)
+
+        self.scope_segment = PillSegment(list(SHELF_SCOPE_ITEMS), self.left_pane)
+        self.scope_segment.changed.connect(lambda _k: self._apply_filters_and_render())
+        toolbar_row.addWidget(self.scope_segment)
+
+        self.format_combo = QComboBox(self.left_pane)
+        self.format_combo.setMinimumHeight(30)
+        self.format_combo.setMinimumWidth(106)
+        self.format_combo.setToolTip("按文件格式筛选")
+        for fmt_key, fmt_label in SHELF_FORMAT_ITEMS:
+            self.format_combo.addItem(fmt_label, fmt_key)
+        self.format_combo.currentIndexChanged.connect(lambda _idx: self._apply_filters_and_render())
+        toolbar_row.addWidget(self.format_combo)
+
+        self.search_box = QFrame(self.left_pane)
+        self.search_box.setObjectName("cinemaSearchBox")
+        sb_lay = QHBoxLayout(self.search_box)
+        sb_lay.setContentsMargins(9, 0, 6, 0)
+        sb_lay.setSpacing(6)
+        self.search_icon_lbl = QLabel(self.search_box)
+        self.search_icon_lbl.setFixedSize(14, 14)
+        sb_lay.addWidget(self.search_icon_lbl)
+
+        self.filter_edit = QLineEdit(self.search_box)
+        self.filter_edit.setPlaceholderText("")
+        self.filter_edit.setAccessibleName("筛选书架藏书")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.setMinimumHeight(28)
+        self.filter_edit.setToolTip("按条件筛选藏书")
+        self.filter_edit.textChanged.connect(lambda _txt: self._apply_filters_and_render())
+        sb_lay.addWidget(self.filter_edit, 1)
+        toolbar_row.addWidget(self.search_box, 1)
+
+        left_lay.addLayout(toolbar_row)
+
+        self.drop_bar = _ShelfDropBar(self.left_pane)
+        self.drop_bar.browse_files_requested.connect(self._prompt_import_files)
+        self.drop_bar.browse_folder_requested.connect(self._prompt_import_folder)
+        left_lay.addWidget(self.drop_bar)
+
+        self.catalog_stack = QStackedWidget(self.left_pane)
+
+        # Page 0: 4-column cover grid
+        self.grid_scroll = QScrollArea(self.catalog_stack)
+        self.grid_scroll.setWidgetResizable(True)
+        self.grid_scroll.setFrameShape(QFrame.NoFrame)
+        self.grid_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        self.grid_host = QWidget(self.grid_scroll)
+        grid_outer = QVBoxLayout(self.grid_host)
+        grid_outer.setContentsMargins(2, 2, 6, 8)
+        grid_outer.setSpacing(0)
+
+        self.grid_layout = QGridLayout()
+        self.grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.grid_layout.setHorizontalSpacing(12)
+        self.grid_layout.setVerticalSpacing(12)
+        for col in range(_GRID_COLUMNS):
+            self.grid_layout.setColumnStretch(col, 1)
+        grid_outer.addLayout(self.grid_layout)
+        grid_outer.addStretch(1)
+        self.grid_scroll.setWidget(self.grid_host)
+        self.catalog_stack.addWidget(self.grid_scroll)
+
+        # Page 1: Compact list QTableWidget
+        self.list_table = QTableWidget(0, 5, self.catalog_stack)
+        self.list_table.setHorizontalHeaderLabels(["书名", "作者", "格式", "阅读进度", "状态"])
+        self.list_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.list_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.list_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.list_table.setAlternatingRowColors(True)
+        self.list_table.setShowGrid(False)
+        self.list_table.verticalHeader().setVisible(False)
+        self.list_table.verticalHeader().setDefaultSectionSize(36)
+        hdr = self.list_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.Interactive)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.list_table.setColumnWidth(1, 130)
+        self.list_table.itemSelectionChanged.connect(self._on_table_selection_changed)
+        self.list_table.cellDoubleClicked.connect(self._on_table_cell_double_clicked)
+        self.list_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list_table.customContextMenuRequested.connect(self._on_table_context_menu)
+        self.catalog_stack.addWidget(self.list_table)
+
+        # Page 2: EmptyState
+        self.empty_state = EmptyState(
+            "书架暂无藏书",
+            "可前往书城挑选书籍，或将本地电子书拖入上方区域导入",
+            icon_name="book",
+            action_text="前往书城找书",
+            on_action=self.go_discover_requested.emit,
+            secondary_text="导入本地书籍",
+            on_secondary=self._prompt_import_files,
+            parent=self.catalog_stack,
+        )
+        self.catalog_stack.addWidget(self.empty_state)
+
+        left_lay.addWidget(self.catalog_stack, 1)
+
+        # 2. Right Docked Inspector Card (37%, #111115 StudioCard — 方案 02 signature)
+        self.inspector_card = StudioCard(self, padding=(16, 15, 16, 15), spacing=10)
+        self.inspector_card.setObjectName("ebookShelfInspector")
+        self.inspector_card.setMinimumWidth(296)
+
+        self.inspector_stack = QStackedWidget(self.inspector_card)
+        self.inspector_card.body_layout().addWidget(self.inspector_stack, 1)
+
+        # Inspector Page 0: Idle / No book selected
+        idle_page = QWidget(self.inspector_stack)
+        idle_lay = QVBoxLayout(idle_page)
+        idle_lay.setContentsMargins(18, 28, 18, 28)
+        idle_lay.setSpacing(8)
+        idle_lay.addStretch(1)
+        self.idle_icon_lbl = QLabel(idle_page)
+        self.idle_icon_lbl.setFixedSize(36, 36)
+        self.idle_icon_lbl.setAlignment(Qt.AlignCenter)
+        idle_lay.addWidget(self.idle_icon_lbl, 0, Qt.AlignCenter)
+        idle_title = QLabel("未选择藏书", idle_page)
+        idle_title.setProperty("role", "section")
+        idle_title.setAlignment(Qt.AlignCenter)
+        idle_lay.addWidget(idle_title)
+        idle_sub = QLabel("在左侧书架选择任意藏书，即可在此速览章节目录并导出离线格式", idle_page)
+        idle_sub.setProperty("role", "muted")
+        idle_sub.setWordWrap(True)
+        idle_sub.setAlignment(Qt.AlignCenter)
+        idle_lay.addWidget(idle_sub)
+        idle_lay.addStretch(1)
+        self.inspector_stack.addWidget(idle_page)
+
+        # Inspector Page 1: Active Book Detail + Chapter Quick-List + 2x4 Export Matrix
+        detail_page = QWidget(self.inspector_stack)
+        detail_lay = QVBoxLayout(detail_page)
+        detail_lay.setContentsMargins(0, 0, 0, 0)
+        detail_lay.setSpacing(10)
+
+        top_info_row = QHBoxLayout()
+        top_info_row.setContentsMargins(0, 0, 0, 0)
+        top_info_row.setSpacing(14)
+
+        self.inspector_cover = EbookCoverWidget(detail_page, size=(96, 134), radius=8.0)
+        self.inspector_cover.clicked.connect(self._on_continue_reading_clicked)
+        top_info_row.addWidget(self.inspector_cover, 0, Qt.AlignTop)
+
+        meta_col = QVBoxLayout()
+        meta_col.setContentsMargins(0, 0, 0, 0)
+        meta_col.setSpacing(6)
+
+        self.inspector_title_lbl = QLabel("未命名书籍", detail_page)
+        self.inspector_title_lbl.setTextFormat(Qt.PlainText)
+        self.inspector_title_lbl.setWordWrap(True)
+        self.inspector_title_lbl.setProperty("role", "section")
+        meta_col.addWidget(self.inspector_title_lbl)
+
+        self.inspector_author_lbl = QLabel("佚名", detail_page)
+        self.inspector_author_lbl.setTextFormat(Qt.PlainText)
+        self.inspector_author_lbl.setWordWrap(True)
+        self.inspector_author_lbl.setProperty("role", "muted")
+        meta_col.addWidget(self.inspector_author_lbl)
+
+        badges_row = QHBoxLayout()
+        badges_row.setContentsMargins(0, 2, 0, 0)
+        badges_row.setSpacing(5)
+        self.inspector_format_badge = StatusBadge("EPUB", role="accent", parent=detail_page)
+        self.inspector_offline_badge = StatusBadge("已离线", role="ok", parent=detail_page)
+        self.inspector_progress_badge = StatusBadge("未读", role="muted", parent=detail_page)
+        badges_row.addWidget(self.inspector_format_badge)
+        badges_row.addWidget(self.inspector_offline_badge)
+        badges_row.addWidget(self.inspector_progress_badge)
+        badges_row.addStretch(1)
+        meta_col.addLayout(badges_row)
+
+        self.inspector_stats_lbl = QLabel("共 0 章 · 已缓存 0 章", detail_page)
+        self.inspector_stats_lbl.setTextFormat(Qt.PlainText)
+        self.inspector_stats_lbl.setProperty("role", "subtle")
+        meta_col.addWidget(self.inspector_stats_lbl)
+        meta_col.addStretch(1)
+
+        top_info_row.addLayout(meta_col, 1)
+        detail_lay.addLayout(top_info_row)
+
+        # Action row: primary Pearl "继续阅读", secondary "缓存全本", ghost "收藏", ghost "移出"
+        action_row = QHBoxLayout()
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(6)
+
+        self.read_btn = QPushButton("继续阅读", detail_page)
+        self.read_btn.setProperty("tier", "primary")
+        self.read_btn.setCursor(Qt.PointingHandCursor)
+        self.read_btn.setMinimumHeight(32)
+        self.read_btn.setToolTip("继续上次阅读进度")
+        self.read_btn.clicked.connect(self._on_continue_reading_clicked)
+        action_row.addWidget(self.read_btn, 1)
+
+        self.cache_btn = QPushButton("缓存全本", detail_page)
+        self.cache_btn.setCursor(Qt.PointingHandCursor)
+        self.cache_btn.setMinimumHeight(32)
+        self.cache_btn.setToolTip("离线缓存全部章节")
+        self.cache_btn.clicked.connect(self._on_cache_book_clicked)
+        action_row.addWidget(self.cache_btn)
+
+        self.fav_btn = QPushButton("收藏", detail_page)
+        self.fav_btn.setProperty("tier", "ghost")
+        self.fav_btn.setCheckable(True)
+        self.fav_btn.setCursor(Qt.PointingHandCursor)
+        self.fav_btn.setMinimumHeight(32)
+        self.fav_btn.setToolTip("切换收藏状态")
+        self.fav_btn.clicked.connect(self._on_toggle_favorite_clicked)
+        action_row.addWidget(self.fav_btn)
+
+        self.remove_btn = QPushButton("移出", detail_page)
+        self.remove_btn.setProperty("tier", "ghost")
+        self.remove_btn.setCursor(Qt.PointingHandCursor)
+        self.remove_btn.setMinimumHeight(32)
+        self.remove_btn.setToolTip("从书架移出此书")
+        self.remove_btn.clicked.connect(self._on_remove_book_clicked)
+        action_row.addWidget(self.remove_btn)
+
+        detail_lay.addLayout(action_row)
+
+        div_top = QFrame(detail_page)
+        div_top.setObjectName("studioDialogDivider")
+        div_top.setFixedHeight(1)
+        detail_lay.addWidget(div_top)
+
+        # 章节目录速览 (QListWidget)
+        toc_hdr_row = QHBoxLayout()
+        toc_hdr_row.setContentsMargins(0, 0, 0, 0)
+        toc_hdr_row.setSpacing(6)
+        toc_title = QLabel("章节目录速览", detail_page)
+        toc_title.setProperty("role", "strong")
+        self.toc_hint_lbl = QLabel("点击章节直达阅读", detail_page)
+        self.toc_hint_lbl.setProperty("role", "subtle")
+        toc_hdr_row.addWidget(toc_title)
+        toc_hdr_row.addStretch(1)
+        toc_hdr_row.addWidget(self.toc_hint_lbl)
+        detail_lay.addLayout(toc_hdr_row)
+
+        self.toc_list = QListWidget(detail_page)
+        self.chapter_list = self.toc_list
+        self.toc_list.setMinimumHeight(110)
+        self.toc_list.setUniformItemSizes(True)
+        self.toc_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.toc_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.toc_list.itemClicked.connect(self._on_toc_item_activated)
+        self.toc_list.itemDoubleClicked.connect(self._on_toc_item_activated)
+        detail_lay.addWidget(self.toc_list, 1)
+
+        div_bot = QFrame(detail_page)
+        div_bot.setObjectName("studioDialogDivider")
+        div_bot.setFixedHeight(1)
+        detail_lay.addWidget(div_bot)
+
+        # 多格式离线导出区 (2×4 Button Grid)
+        export_hdr = QLabel("多格式离线导出", detail_page)
+        export_hdr.setProperty("role", "strong")
+        detail_lay.addWidget(export_hdr)
+
+        export_grid = QGridLayout()
+        export_grid.setContentsMargins(0, 0, 0, 0)
+        export_grid.setHorizontalSpacing(6)
+        export_grid.setVerticalSpacing(6)
+
+        self.export_format_buttons: dict[str, QPushButton] = {}
+        for idx, (fmt_code, btn_text, tip_text) in enumerate(QUICK_EXPORT_SPECS):
+            row_idx, col_idx = divmod(idx, 4)
+            btn = QPushButton(btn_text, detail_page)
+            btn.setProperty("ebookExportCell", True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setMinimumHeight(29)
+            btn.setToolTip(tip_text)
+            btn.clicked.connect(lambda _c=False, f=fmt_code: self._on_quick_export_format(f))
+            export_grid.addWidget(btn, row_idx, col_idx)
+            export_grid.setColumnStretch(col_idx, 1)
+            self.export_format_buttons[fmt_code] = btn
+
+        detail_lay.addLayout(export_grid)
+        self.inspector_stack.addWidget(detail_page)
+
+        root.addWidget(self.left_pane, 63)
+        root.addWidget(self.inspector_card, 37)
+
+    def _apply_theme_styles(self) -> None:
+        is_dark = studio_theme.is_dark
+        self.import_btn.setIcon(studio_theme.icon("folder", "text", 13))
+        self.batch_export_btn.setIcon(studio_theme.icon("layers", "accent_fg", 13))
+        self.search_icon_lbl.setPixmap(studio_theme.pixmap("search", "muted", 13))
+        self.idle_icon_lbl.setPixmap(studio_theme.pixmap("book", "muted", 28))
+
+        self.read_btn.setIcon(studio_theme.icon("play", "accent_fg", 13))
+        self.cache_btn.setIcon(studio_theme.icon("download", "text", 13))
+        self._sync_fav_button_icon()
+        self.remove_btn.setIcon(studio_theme.icon("trash", "muted", 13))
+
+        if is_dark:
+            inspector_bg = _INSPECTOR_DARK_HEX
+            inspector_border = "rgba(255, 255, 255, 0.10)"
+            toc_bg = "#0c0c10"
+            toc_border = "#1e1e26"
+            cell_bg = "#17171d"
+            cell_hover = "#202028"
+            cell_border = "rgba(255, 255, 255, 0.09)"
+            cell_hover_border = _PEARL_ACTIVE_HEX
+            cell_fg = "#f4f4f6"
+        else:
+            inspector_bg = studio_theme.token("card")
+            inspector_border = studio_theme.token("qss_border_strong")
+            toc_bg = studio_theme.token("surface")
+            toc_border = studio_theme.token("border")
+            cell_bg = studio_theme.token("card2")
+            cell_hover = studio_theme.token("hover")
+            cell_border = studio_theme.token("qss_border")
+            cell_hover_border = studio_theme.token("accent")
+            cell_fg = studio_theme.token("text")
+
+        self.inspector_card.setStyleSheet(
+            f"""
+            QFrame#ebookShelfInspector {{
+                background: {inspector_bg};
+                border: 1px solid {inspector_border};
+                border-radius: 12px;
+            }}
+            QFrame#ebookShelfInspector QListWidget {{
+                background: {toc_bg};
+                border: 1px solid {toc_border};
+                border-radius: 8px;
+                padding: 3px;
+            }}
+            QFrame#ebookShelfInspector QPushButton[ebookExportCell="true"] {{
+                background: {cell_bg};
+                color: {cell_fg};
+                border: 1px solid {cell_border};
+                border-radius: 7px;
+                padding: 4px 6px;
+                font-weight: 500;
+            }}
+            QFrame#ebookShelfInspector QPushButton[ebookExportCell="true"]:hover {{
+                background: {cell_hover};
+                border-color: {cell_hover_border};
+            }}
+            QFrame#ebookShelfInspector QPushButton[ebookExportCell="true"]:disabled {{
+                color: {studio_theme.token("disabled")};
+            }}
+            """
+        )
+
+    def _sync_fav_button_icon(self) -> None:
+        checked = self.fav_btn.isChecked()
+        self.fav_btn.setIcon(studio_theme.icon("star", "accent" if checked else "muted", 13))
+
+    # ------------------------------------------------------------------ Public API
+
+    def refresh_shelf(self, *, select_book_id: str = "") -> None:
+        """Reload all shelf books from EbookStore and refresh grid, table, and right inspector."""
+        if self._shut:
+            return
+        try:
+            raw_rows = self._store.list_books()
+        except Exception:
+            raw_rows = []
+
+        normalized_rows: list[dict[str, Any]] = []
+        by_id: dict[str, dict[str, Any]] = {}
+        for row in raw_rows:
+            norm = normalize_book_card_dict(row)
+            norm["offline"] = _is_fully_offline(norm)
+            bid = str(norm.get("book_id") or "").strip()
+            if not bid:
+                continue
+            normalized_rows.append(norm)
+            by_id[bid] = norm
+
+        self._all_books = normalized_rows
+        self._books_by_id = by_id
+        self._batch_checked_ids.intersection_update(by_id.keys())
+
+        explicit_id = str(select_book_id or "").strip()
+        if explicit_id and explicit_id in by_id:
+            target = by_id[explicit_id]
+            cur_scope = self.scope_segment.current
+            cur_fmt = str(self.format_combo.currentData() or "all")
+            cur_kw = self.filter_edit.text()
+            if not (
+                _matches_scope_filter(target, cur_scope)
+                and _matches_format_filter(target, cur_fmt)
+                and _matches_keyword(target, cur_kw)
+            ):
+                with QSignalBlocker(self.scope_segment):
+                    self.scope_segment.set_current("all", emit=False)
+                with QSignalBlocker(self.format_combo):
+                    self.format_combo.setCurrentIndex(0)
+                with QSignalBlocker(self.filter_edit):
+                    self.filter_edit.setText("")
+
+        self._apply_filters_and_render(select_book_id=explicit_id)
+
+    def selected_book_id(self) -> str:
+        """Return currently inspected book_id (or empty string if none)."""
+        return str(self._selected_book_id or "")
+
+    def import_paths(
+        self,
+        paths: Iterable[str | Path],
+        *,
+        on_done: Callable[..., Any] | None = None,
+    ) -> None:
+        """Import local ebook files or directories off the GUI thread and refresh the shelf."""
+        if self._shut:
+            return
+        clean_paths: list[Path] = []
+        for raw in paths or ():
+            s = str(raw or "").strip()
+            if s:
+                clean_paths.append(Path(s))
+        if not clean_paths:
+            if callable(on_done):
+                self._invoke_on_done(on_done, [])
+            return
+
+        self.drop_bar.set_status_text("正在导入本地书籍…")
+        self.import_btn.setEnabled(False)
+        store = self._store
+        prog_sig = self._import_progress_sig
+
+        def _job(stop: Callable[[], bool]) -> list[str]:
+            def _on_prog(done_cnt: int, total_cnt: int, cur_name: str = "") -> None:
+                if not stop():
+                    prog_sig.emit(int(done_cnt), int(total_cnt), str(cur_name or ""))
+
+            return import_local_ebooks(
+                clean_paths,
+                store,
+                progress_cb=_on_prog,
+                cancel=stop,
+            )
+
+        worker = FnWorker(_job)
+        self._workers.append(worker)
+        worker.done.connect(
+            lambda res, err, w=worker, cb=on_done: self._on_import_worker_done(w, res, err, cb),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def focus_search(self) -> None:
+        """Focus and select the shelf filter input."""
+        self.filter_edit.setFocus(Qt.ShortcutFocusReason)
+        self.filter_edit.selectAll()
+
+    def shutdown(self) -> None:
+        """Cancel and release all background workers cleanly."""
+        if self._shut:
+            return
+        self._shut = True
+        self._cancel_toc_worker()
+        workers = list(self._workers)
+        self._workers.clear()
+        for w in workers:
+            w.cancel()
+            disconnect_all(w.done)
+            release(w)
+
+    # ------------------------------------------------------------------ Filtering & Rendering
+
+    def _apply_filters_and_render(self, *, select_book_id: str = "") -> None:
+        scope_key = self.scope_segment.current
+        fmt_key = str(self.format_combo.currentData() or "all")
+        kw = self.filter_edit.text()
+
+        visible = [
+            b
+            for b in self._all_books
+            if _matches_scope_filter(b, scope_key)
+            and _matches_format_filter(b, fmt_key)
+            and _matches_keyword(b, kw)
+        ]
+        self._visible_books = visible
+
+        total_cnt = len(self._all_books)
+        vis_cnt = len(visible)
+        if vis_cnt == total_cnt:
+            self.count_badge.set_badge(f"{total_cnt} 本", "muted")
+        else:
+            self.count_badge.set_badge(f"{vis_cnt} / {total_cnt} 本", "accent")
+
+        self.batch_export_btn.setEnabled(vis_cnt > 0)
+
+        visible_ids = {str(b["book_id"]) for b in visible}
+        desired_id = str(select_book_id or "").strip() or self._selected_book_id
+        if desired_id and desired_id in visible_ids:
+            next_selected = desired_id
+        elif visible:
+            next_selected = str(visible[0]["book_id"])
+        else:
+            next_selected = ""
+
+        self._rebuild_grid_cards(visible, next_selected)
+        self._rebuild_list_table(visible, next_selected)
+        self._sync_catalog_stack_page()
+        self._set_selected_book(next_selected, sync_views=False)
+
+    def _sync_catalog_stack_page(self) -> None:
+        if not self._visible_books:
+            if self._all_books:
+                self.empty_state.sub_lbl.setText("当前筛选条件下没有匹配的藏书，可切换分类或清空筛选词")
+                self.empty_state.sub_lbl.setVisible(True)
+            else:
+                self.empty_state.sub_lbl.setText("可前往书城挑选书籍，或将本地电子书拖入上方区域导入")
+                self.empty_state.sub_lbl.setVisible(True)
+            self.catalog_stack.setCurrentWidget(self.empty_state)
+            return
+
+        if self.view_segment.current == "list":
+            self.catalog_stack.setCurrentWidget(self.list_table)
+        else:
+            self.catalog_stack.setCurrentWidget(self.grid_scroll)
+
+    def _on_view_mode_changed(self, _mode: str) -> None:
+        self._sync_catalog_stack_page()
+
+    def _rebuild_grid_cards(self, books: list[dict[str, Any]], selected_id: str) -> None:
+        while self.grid_layout.count():
+            li = self.grid_layout.takeAt(0)
+            w = li.widget()
+            if w is not None:
+                w.hide()
+
+        keep_ids = {str(b["book_id"]) for b in books}
+        for stale_id in [bid for bid in self._grid_cards if bid not in keep_ids]:
+            old_card = self._grid_cards.pop(stale_id)
+            old_card.deleteLater()
+
+        for idx, book in enumerate(books):
+            bid = str(book["book_id"])
+            card = self._grid_cards.get(bid)
+            if card is None:
+                card = EbookShelfGridCard(
+                    book,
+                    cover_pool=self._cover_pool,
+                    store=self._store,
+                    parent=self.grid_host,
+                )
+                card.clicked.connect(self._on_grid_card_clicked)
+                card.double_clicked.connect(self._on_grid_card_double_clicked)
+                card.context_action_requested.connect(self._on_book_context_action)
+                self._grid_cards[bid] = card
+            else:
+                card.set_book(book)
+            card.set_selected(bid == selected_id, batch_checked=(bid in self._batch_checked_ids))
+            row_idx, col_idx = divmod(idx, _GRID_COLUMNS)
+            self.grid_layout.addWidget(card, row_idx, col_idx)
+            card.show()
+
+    def _rebuild_list_table(self, books: list[dict[str, Any]], selected_id: str) -> None:
+        with QSignalBlocker(self.list_table):
+            self.list_table.setRowCount(len(books))
+            selected_row = -1
+            for row_idx, book in enumerate(books):
+                bid = str(book["book_id"])
+                title_txt = ("★ " if book.get("is_favorite") else "") + str(book.get("title") or "未命名书籍")
+                author_txt = str(book.get("author") or "佚名")
+                fmt_txt = str(book.get("format_badge") or "EPUB")
+                prog_txt = _progress_display(book)
+                st_txt, _st_role = _status_display(book)
+
+                it_title = QTableWidgetItem(title_txt)
+                it_title.setData(Qt.UserRole, bid)
+                it_author = QTableWidgetItem(author_txt)
+                it_fmt = QTableWidgetItem(fmt_txt)
+                it_fmt.setTextAlignment(Qt.AlignCenter)
+                it_prog = QTableWidgetItem(prog_txt)
+                it_prog.setTextAlignment(Qt.AlignCenter)
+                it_status = QTableWidgetItem(st_txt)
+                it_status.setTextAlignment(Qt.AlignCenter)
+
+                self.list_table.setItem(row_idx, 0, it_title)
+                self.list_table.setItem(row_idx, 1, it_author)
+                self.list_table.setItem(row_idx, 2, it_fmt)
+                self.list_table.setItem(row_idx, 3, it_prog)
+                self.list_table.setItem(row_idx, 4, it_status)
+
+                if bid == selected_id:
+                    selected_row = row_idx
+
+            if selected_row >= 0:
+                self.list_table.selectRow(selected_row)
+            else:
+                self.list_table.clearSelection()
+
+    # ------------------------------------------------------------------ Selection & Right Inspector
+
+    def _on_grid_card_clicked(self, book_id: str, ctrl_held: bool) -> None:
+        if not book_id:
+            return
+        if ctrl_held:
+            if book_id in self._batch_checked_ids:
+                self._batch_checked_ids.discard(book_id)
+            else:
+                self._batch_checked_ids.add(book_id)
+        else:
+            self._batch_checked_ids.clear()
+        self._set_selected_book(book_id, sync_views=True)
+
+    def _on_grid_card_double_clicked(self, book_id: str) -> None:
+        if not book_id:
+            return
+        self._set_selected_book(book_id, sync_views=True)
+        self.open_book_requested.emit(book_id, -1)
+
+    def _on_table_selection_changed(self) -> None:
+        sel_rows = sorted({idx.row() for idx in self.list_table.selectedIndexes()})
+        if not sel_rows:
+            return
+        chosen_ids: list[str] = []
+        for r in sel_rows:
+            it = self.list_table.item(r, 0)
+            if it is not None:
+                bid = str(it.data(Qt.UserRole) or "").strip()
+                if bid:
+                    chosen_ids.append(bid)
+        if not chosen_ids:
+            return
+        if len(chosen_ids) > 1:
+            self._batch_checked_ids = set(chosen_ids)
+        else:
+            self._batch_checked_ids.clear()
+        primary_id = chosen_ids[-1]
+        self._set_selected_book(primary_id, sync_views=False)
+        for bid, card in self._grid_cards.items():
+            card.set_selected(bid == primary_id, batch_checked=(bid in self._batch_checked_ids))
+
+    def _on_table_cell_double_clicked(self, row: int, _col: int) -> None:
+        it = self.list_table.item(row, 0)
+        if it is None:
+            return
+        bid = str(it.data(Qt.UserRole) or "").strip()
+        if bid:
+            self._set_selected_book(bid, sync_views=True)
+            self.open_book_requested.emit(bid, -1)
+
+    def _on_table_context_menu(self, pos) -> None:
+        it = self.list_table.itemAt(pos)
+        if it is None:
+            return
+        row_it = self.list_table.item(it.row(), 0)
+        if row_it is None:
+            return
+        bid = str(row_it.data(Qt.UserRole) or "").strip()
+        book = self._books_by_id.get(bid)
+        if not bid or book is None:
+            return
+        self._set_selected_book(bid, sync_views=True)
+
+        menu = QMenu(self)
+        act_read = menu.addAction("继续阅读")
+        act_cache = None
+        if _is_online_book(book) and not _is_fully_offline(book):
+            act_cache = menu.addAction("缓存全本")
+        act_fav = menu.addAction("取消收藏" if book.get("is_favorite") else "收藏书籍")
+        act_export = menu.addAction("导出格式")
+        menu.addSeparator()
+        act_remove = menu.addAction("移出书架")
+
+        chosen = menu.exec(self.list_table.viewport().mapToGlobal(pos))
+        if chosen is act_read:
+            self._on_book_context_action(bid, "read")
+        elif act_cache is not None and chosen is act_cache:
+            self._on_book_context_action(bid, "cache")
+        elif chosen is act_fav:
+            self._on_book_context_action(bid, "fav")
+        elif chosen is act_export:
+            self._on_book_context_action(bid, "export")
+        elif chosen is act_remove:
+            self._on_book_context_action(bid, "remove")
+
+    def _on_book_context_action(self, book_id: str, action: str) -> None:
+        if not book_id:
+            return
+        self._set_selected_book(book_id, sync_views=True)
+        if action == "read":
+            self.open_book_requested.emit(book_id, -1)
+        elif action == "cache":
+            self.cache_online_book_requested.emit(book_id)
+        elif action == "fav":
+            self._on_toggle_favorite_clicked()
+        elif action == "export":
+            self.export_book_requested.emit([book_id], "")
+        elif action == "remove":
+            self._on_remove_book_clicked()
+
+    def _set_selected_book(self, book_id: str, *, sync_views: bool = True) -> None:
+        bid = str(book_id or "").strip()
+        if bid not in self._books_by_id:
+            bid = ""
+        self._selected_book_id = bid
+
+        if sync_views:
+            for card_id, card in self._grid_cards.items():
+                card.set_selected(card_id == bid, batch_checked=(card_id in self._batch_checked_ids))
+            with QSignalBlocker(self.list_table):
+                self.list_table.clearSelection()
+                if bid:
+                    for r in range(self.list_table.rowCount()):
+                        it = self.list_table.item(r, 0)
+                        if it is not None and str(it.data(Qt.UserRole) or "") == bid:
+                            self.list_table.selectRow(r)
+                            break
+
+        self._populate_inspector(self._books_by_id.get(bid) if bid else None)
+
+    def _populate_inspector(self, book: dict[str, Any] | None) -> None:
+        self._cancel_toc_worker()
+        has_book = book is not None and bool(book.get("book_id"))
+        for btn in self.export_format_buttons.values():
+            btn.setEnabled(has_book)
+
+        if not has_book or book is None:
+            self.inspector_stack.setCurrentIndex(0)
+            with QSignalBlocker(self.toc_list):
+                self.toc_list.clear()
+            return
+
+        self.inspector_stack.setCurrentIndex(1)
+        bid = str(book["book_id"])
+        title = str(book.get("title") or "未命名书籍")
+        author = str(book.get("author") or "佚名")
+        source_name = str(book.get("source_name") or "").strip()
+        author_line = f"{author} · {source_name}" if (source_name and source_name != author) else author
+
+        self.inspector_title_lbl.setText(title)
+        self.inspector_author_lbl.setText(author_line)
+
+        fmt_badge = str(book.get("format_badge") or "EPUB")
+        self.inspector_format_badge.set_badge(fmt_badge, "accent")
+
+        st_txt, st_role = _status_display(book)
+        self.inspector_offline_badge.set_badge(st_txt, st_role)
+
+        prog_txt = _progress_display(book)
+        prog_role = "accent" if float(book.get("progress_pct") or 0.0) >= 0.5 else "muted"
+        self.inspector_progress_badge.set_badge(prog_txt, prog_role)
+
+        offline = _is_fully_offline(book)
+        is_online = _is_online_book(book)
+        self.cache_btn.setVisible(is_online and not offline)
+        self.cache_btn.setEnabled(is_online and not offline)
+
+        is_fav = bool(book.get("is_favorite"))
+        with QSignalBlocker(self.fav_btn):
+            self.fav_btn.setChecked(is_fav)
+            self.fav_btn.setText("已收藏" if is_fav else "收藏")
+        self._sync_fav_button_icon()
+
+        cover_payload = dict(book)
+        cover_payload["offline"] = offline
+        self._cover_pool.bind_widget(self.inspector_cover, cover_payload, store=self._store)
+
+        # Populate chapter quick-view list from EbookStore
+        try:
+            chapters = self._store.list_chapters(bid, include_content=False)
+        except Exception:
+            chapters = []
+        try:
+            cached_indices = self._store.cached_chapter_indices(bid)
+        except Exception:
+            cached_indices = set()
+
+        has_local = _has_local_file(book) or str(book.get("source_type") or "").strip().lower() == "local"
+        saved_ch_idx = max(0, int(book.get("chapter_index") or 0))
+
+        if chapters:
+            total_ch = max(int(book.get("total_chapters") or 0), len(chapters))
+            cached_ch = total_ch if offline else len(cached_indices)
+            self.inspector_stats_lbl.setText(f"共 {total_ch} 章 · 已缓存 {cached_ch} 章")
+            entries = [
+                (int(ch.index), str(ch.title or f"第 {int(ch.index) + 1} 章"), int(ch.level or 1))
+                for ch in chapters
+            ]
+            all_cached = offline or has_local
+            self._fill_toc_list_widget(
+                entries,
+                cached_indices=cached_indices,
+                all_cached=all_cached,
+                current_idx=saved_ch_idx,
+            )
+            return
+
+        # Fallback for locally imported files whose chapters were not persisted into book_chapters
+        raw_fmt = str(book.get("format") or book.get("format_name") or "").strip().lower().lstrip(".")
+        total_ch = max(0, int(book.get("total_chapters") or 0))
+        total_pages = max(0, int(book.get("total_pages") or 0))
+        cached_ch = total_ch if offline else max(0, int(book.get("cached_chapter_count") or 0))
+
+        if raw_fmt == "pdf" or (total_ch == 0 and total_pages > 0):
+            stats = f"共 {total_ch} 章 · 已缓存 {cached_ch} 章"
+            if total_pages > 0:
+                stats = f"{stats} · {total_pages} 页"
+            self.inspector_stats_lbl.setText(stats)
+            pdf_entries = [(0, f"原版 PDF 全文（共 {total_pages} 页）" if total_pages > 0 else "原版 PDF 全文", 1)]
+            self._fill_toc_list_widget(pdf_entries, cached_indices={0}, all_cached=True, current_idx=0)
+            return
+
+        self.inspector_stats_lbl.setText(f"共 {total_ch} 章 · 已缓存 {cached_ch} 章")
+
+        if bid in self._local_toc_cache:
+            cached_entries = self._local_toc_cache[bid]
+            eff_total = max(total_ch, len(cached_entries))
+            self.inspector_stats_lbl.setText(f"共 {eff_total} 章 · 已缓存 {eff_total} 章")
+            self._fill_toc_list_widget(cached_entries, cached_indices=set(), all_cached=True, current_idx=saved_ch_idx)
+            return
+
+        fp_str = str(book.get("file_path") or "").strip()
+        if fp_str and _has_local_file(book):
+            with QSignalBlocker(self.toc_list):
+                self.toc_list.clear()
+                loading_it = QListWidgetItem("正在读取本地章节目录…")
+                loading_it.setFlags(Qt.NoItemFlags)
+                self.toc_list.addItem(loading_it)
+            self._start_local_toc_preview(bid, Path(fp_str), saved_ch_idx)
+        else:
+            with QSignalBlocker(self.toc_list):
+                self.toc_list.clear()
+                empty_it = QListWidgetItem("打开阅读后自动同步章节目录")
+                empty_it.setData(Qt.UserRole, 0)
+                self.toc_list.addItem(empty_it)
+
+    def _fill_toc_list_widget(
+        self,
+        entries: list[tuple[int, str, int]],
+        *,
+        cached_indices: set[int],
+        all_cached: bool,
+        current_idx: int,
+    ) -> None:
+        with QSignalBlocker(self.toc_list):
+            self.toc_list.clear()
+            select_row = -1
+            for row_i, (ch_idx, ch_title, level) in enumerate(entries):
+                is_cached = all_cached or (ch_idx in cached_indices)
+                mark = "✓" if is_cached else "·"
+                indent = "  " * max(0, min(2, int(level or 1) - 1))
+                clean_title = str(ch_title or "").strip() or f"第 {ch_idx + 1} 章"
+                item = QListWidgetItem(f"{indent}{mark}  {clean_title}")
+                item.setData(Qt.UserRole, int(ch_idx))
+                self.toc_list.addItem(item)
+                if ch_idx == current_idx and select_row < 0:
+                    select_row = row_i
+            if select_row >= 0:
+                self.toc_list.setCurrentRow(select_row)
+
+    def _cancel_toc_worker(self) -> None:
+        self._toc_gen += 1
+        if self._toc_worker is not None:
+            w = self._toc_worker
+            self._toc_worker = None
+            w.cancel()
+            disconnect_all(w.done)
+            release(w)
+
+    def _start_local_toc_preview(self, book_id: str, file_path: Path, current_idx: int) -> None:
+        self._cancel_toc_worker()
+        gen = self._toc_gen
+
+        def _job(stop: Callable[[], bool]) -> list[tuple[int, str, int]]:
+            if stop():
+                return []
+            from ...core.ebook_parser import parse_ebook_file
+
+            doc = parse_ebook_file(file_path, cancel=stop)
+            if stop():
+                return []
+            return [
+                (int(ch.index), str(ch.title or f"第 {int(ch.index) + 1} 章"), int(ch.level or 1))
+                for ch in (doc.chapters or ())
+            ]
+
+        worker = FnWorker(_job)
+        self._toc_worker = worker
+        worker.done.connect(
+            lambda res, err, w=worker, bid=book_id, g=gen, cidx=current_idx: self._on_local_toc_done(
+                w, bid, g, cidx, res, err
+            ),
+            Qt.QueuedConnection,
+        )
+        worker.start()
+
+    def _on_local_toc_done(
+        self,
+        worker: FnWorker,
+        book_id: str,
+        gen: int,
+        current_idx: int,
+        result: Any,
+        error: Any,
+    ) -> None:
+        if self._toc_worker is worker:
+            self._toc_worker = None
+        release(worker)
+        if self._shut or gen != self._toc_gen or book_id != self._selected_book_id:
+            return
+        if error is None and isinstance(result, list) and result:
+            if len(self._local_toc_cache) >= 64:
+                self._local_toc_cache.clear()
+            self._local_toc_cache[book_id] = result
+            self.inspector_stats_lbl.setText(f"共 {len(result)} 章 · 已缓存 {len(result)} 章")
+            self._fill_toc_list_widget(result, cached_indices=set(), all_cached=True, current_idx=current_idx)
+        else:
+            self._fill_toc_list_widget([(0, "开始阅读全文", 1)], cached_indices={0}, all_cached=True, current_idx=0)
+
+    # ------------------------------------------------------------------ Inspector & Toolbar Actions
+
+    def _on_continue_reading_clicked(self) -> None:
+        if self._selected_book_id:
+            self.open_book_requested.emit(self._selected_book_id, -1)
+
+    def _on_cache_book_clicked(self) -> None:
+        if self._selected_book_id:
+            self.cache_online_book_requested.emit(self._selected_book_id)
+
+    def _on_toggle_favorite_clicked(self) -> None:
+        bid = self._selected_book_id
+        book = self._books_by_id.get(bid)
+        if not bid or book is None:
+            return
+        new_fav = not bool(book.get("is_favorite"))
+        try:
+            self._store.set_favorite(bid, new_fav)
+        except Exception:
+            return
+        self.refresh_shelf(select_book_id=bid)
+
+    def _on_remove_book_clicked(self) -> None:
+        bid = self._selected_book_id
+        if not bid:
+            return
+        self._local_toc_cache.pop(bid, None)
+        self._batch_checked_ids.discard(bid)
+        try:
+            self._store.delete_book(bid)
+        except Exception:
+            return
+        self._selected_book_id = ""
+        self.refresh_shelf()
+
+    def _on_toc_item_activated(self, item: QListWidgetItem | None) -> None:
+        if item is None or not self._selected_book_id:
+            return
+        raw_idx = item.data(Qt.UserRole)
+        if raw_idx is None:
+            return
+        try:
+            ch_idx = int(raw_idx)
+        except (TypeError, ValueError):
+            return
+        now = time.monotonic()
+        target = (self._selected_book_id, ch_idx)
+        if target == self._last_toc_emit_target and (now - self._last_toc_emit_ts) < 0.25:
+            return
+        self._last_toc_emit_ts = now
+        self._last_toc_emit_target = target
+        self.open_book_requested.emit(self._selected_book_id, ch_idx)
+
+    def _on_quick_export_format(self, fmt_code: str) -> None:
+        if self._selected_book_id:
+            self.export_book_requested.emit([self._selected_book_id], str(fmt_code or "").strip().lower())
+
+    def _on_batch_export_clicked(self) -> None:
+        visible_ids = [str(b["book_id"]) for b in self._visible_books if b.get("book_id")]
+        if not visible_ids:
+            return
+        if self._batch_checked_ids:
+            chosen = [bid for bid in visible_ids if bid in self._batch_checked_ids]
+            if chosen:
+                self.export_book_requested.emit(chosen, "")
+                return
+        self.export_book_requested.emit(visible_ids, "")
+
+    # ------------------------------------------------------------------ Local File Import & Drag-Drop
+
+    def _prompt_import_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择本地电子书",
+            "",
+            _FILE_DIALOG_FILTER,
+        )
+        if files:
+            self.import_paths(files)
+
+    def _prompt_import_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "选择电子书文件夹", "")
+        if folder:
+            self.import_paths([folder])
+
+    def _on_import_progress(self, done_cnt: int, total_cnt: int, current_name: str) -> None:
+        if self._shut:
+            return
+        if total_cnt > 0:
+            short_name = current_name[:22]
+            suffix = f" · {short_name}" if short_name else ""
+            self.drop_bar.set_status_text(f"正在导入 ({done_cnt}/{total_cnt}){suffix}")
+
+    def _on_import_worker_done(
+        self,
+        worker: FnWorker,
+        result: Any,
+        error: Any,
+        on_done: Callable[..., Any] | None,
+    ) -> None:
+        if worker in self._workers:
+            self._workers.remove(worker)
+        release(worker)
+        if self._shut:
+            return
+
+        self.import_btn.setEnabled(True)
+        imported_ids: list[str] = [str(x) for x in result if x] if (error is None and isinstance(result, list)) else []
+
+        if error is not None:
+            self.drop_bar.set_status_text("部分文件未能导入")
+        elif imported_ids:
+            self.drop_bar.set_status_text(f"已导入 {len(imported_ids)} 本书籍")
+        else:
+            self.drop_bar.set_status_text("未发现受支持的电子书文件")
+
+        first_id = imported_ids[0] if imported_ids else ""
+        self.refresh_shelf(select_book_id=first_id)
+
+        if callable(on_done):
+            self._invoke_on_done(on_done, imported_ids)
+
+    @staticmethod
+    def _invoke_on_done(cb: Callable[..., Any], imported_ids: list[str]) -> None:
+        try:
+            sig = inspect.signature(cb)
+            params = list(sig.parameters.values())
+            accepts_arg = any(
+                p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                for p in params
+            )
+        except (TypeError, ValueError):
+            accepts_arg = True
+        if accepts_arg:
+            cb(imported_ids)
+        else:
+            cb()
+
+    @staticmethod
+    def _extract_droppable_paths(mime_data) -> list[Path]:
+        if mime_data is None or not mime_data.hasUrls():
+            return []
+        accepted: list[Path] = []
+        for url in mime_data.urls():
+            if not url.isLocalFile():
+                continue
+            local_str = str(url.toLocalFile() or "").strip()
+            if not local_str:
+                continue
+            p = Path(local_str)
+            try:
+                if p.is_dir():
+                    accepted.append(p)
+                elif p.is_file() and (is_ebook_path(p) or p.suffix.lower() in SUPPORTED_EBOOK_EXTS):
+                    accepted.append(p)
+            except OSError:
+                continue
+        return accepted
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        paths = self._extract_droppable_paths(event.mimeData())
+        if paths:
+            self.drop_bar.set_drag_active(True)
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        paths = self._extract_droppable_paths(event.mimeData())
+        if paths:
+            self.drop_bar.set_drag_active(True)
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:  # noqa: N802
+        self.drop_bar.set_drag_active(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        self.drop_bar.set_drag_active(False)
+        paths = self._extract_droppable_paths(event.mimeData())
+        if paths:
+            event.acceptProposedAction()
+            self.import_paths(paths)
+            return
+        super().dropEvent(event)
+
+
+__all__ = [
+    "EbookShelfGridCard",
+    "EbookShelfSection",
+    "QUICK_EXPORT_SPECS",
+    "SHELF_FORMAT_ITEMS",
+    "SHELF_SCOPE_ITEMS",
+    "SHELF_VIEW_ITEMS",
+]

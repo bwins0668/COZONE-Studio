@@ -154,27 +154,34 @@ def test_four_workspaces_music_hub_and_lazy_hydration(qapp, tmp_path: Path, monk
     monkeypatch.setenv("OG_DISABLE_BRIDGE", "1")
     monkeypatch.setenv("OG_SKIP_ONBOARDING", "1")
     monkeypatch.setenv("OG_INTENT_PROBE", "0")
+    monkeypatch.setenv("OG_SKIP_UPDATE_CHECK", "1")
     monkeypatch.setattr("cozone.gui.studio.page_live.probe_channels", lambda *a, **kw: [])
 
+    from cozone.core import settings as settings_mod
     from cozone.core.settings import Settings
     from cozone.gui.studio.omnibar import WorkspaceSwitcherPopover
     from cozone.gui.studio.window import StudioWindow
 
+    monkeypatch.setattr(settings_mod, "app_dir", lambda: tmp_path)
+
     mod_keys = [m[0] for m in WorkspaceSwitcherPopover._MODULES]
-    assert mod_keys == ["cinema", "live", "music", "grab"]
+    assert mod_keys == ["cinema", "live", "music", "grab", "ebook"]
+    assert WorkspaceSwitcherPopover._MODULES[4][:2] == ("ebook", "电子书")
 
     s = Settings(out_dir=str(tmp_path))
     win = StudioWindow(s)
     if win.page_cinema is not None:
         win.page_cinema._init_load_timer.stop()
     try:
-        assert set(win._ws_rail_buttons.keys()) == {"cinema", "live", "music", "grab"}
+        assert set(win._ws_rail_buttons.keys()) == {"cinema", "live", "music", "grab", "ebook"}
+        assert win._ws_rail_labels["ebook"] == "电子书"
 
         # Cold-start lazy hydration: off-screen pages should not be built yet
         assert getattr(win, "_page_discover", None) is None
         assert getattr(win, "_page_library", None) is None
         assert getattr(win, "_page_control", None) is None
         assert win.page_music is None
+        assert getattr(win, "_page_ebook", None) is None
 
         # Accessing @property transparently builds & mounts the page
         disc = win.page_discover
@@ -200,6 +207,22 @@ def test_four_workspaces_music_hub_and_lazy_hydration(qapp, tmp_path: Path, monk
         win.omnibar.input.setText("坂本龙一")
         win.omnibar._on_return()
         assert received == ["坂本龙一"]
+
+        # Switch to 5th workspace: 电子书 ("ebook")
+        win.switch_workspace("ebook")
+        qapp.processEvents()
+        assert win._current_workspace == "ebook"
+        assert getattr(win, "_page_ebook", None) is not None
+        assert win._ws_rail_buttons["ebook"].isChecked() is True
+        for k in ("ebook_discover", "ebook_shelf", "ebook_reader", "ebook_sources"):
+            assert k in win._nav_buttons
+
+        ebook_received: list[str] = []
+        monkeypatch.setattr(win.page_ebook, "search_books", ebook_received.append)
+        win.omnibar.set_workspace_mode("ebook")
+        win.omnibar.input.setText("三体")
+        win.omnibar._on_return()
+        assert ebook_received == ["三体"]
     finally:
         win.shutdown()
         win.close()

@@ -928,6 +928,8 @@ class DiscoverHubPage(QWidget):
             )
         if kind == "ebooks" and hasattr(w, "zlib_account_requested"):
             w.zlib_account_requested.connect(self._open_zlib_login)
+        if kind == "ebooks" and hasattr(w, "open_ebook_reader_requested"):
+            w.open_ebook_reader_requested.connect(self._open_ebook_reader)
         if hasattr(ctrl, "search_finished"):
             ctrl.search_finished.connect(
                 lambda _rid, _pages, wk=w, c=ctrl, k=kind: QTimer.singleShot(
@@ -1105,6 +1107,17 @@ class DiscoverHubPage(QWidget):
             self._open_zlib_login()
         if accepted:
             self.refresh_contexts(reload_sources=True, kinds=(k,))
+
+    def _open_ebook_reader(self, keyword: str = "") -> None:
+        win = self.window()
+        if win is None or not hasattr(win, "switch_workspace"):
+            return
+        win.switch_workspace("ebook", target_page="ebook_discover")
+        kw = str(keyword or "").strip()
+        if kw and hasattr(win, "page_ebook"):
+            ebook_page = win.page_ebook
+            if ebook_page is not None and hasattr(ebook_page, "search_books"):
+                ebook_page.search_books(kw)
 
     def _open_zlib_login(self) -> None:
         from ..zlib_login_dialog import ZlibLoginDialog
