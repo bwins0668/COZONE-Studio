@@ -3,17 +3,19 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dc_replace
 import hashlib
 import inspect
+import logging
 import os
 from pathlib import Path
 import re
+import secrets
+import threading
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, urlsplit
-import weakref
 
 from PySide6.QtCore import (
     QAbstractListModel,
@@ -57,17 +59,16 @@ from ...core.audio_quality import AudioQuality
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ..qthreads import FnWorker, release
 from .music_detail_view import (
-    _ART_SCRIM_PEARL,
-    _ART_SCRIM_PLATINUM,
     CNHIFI_QUALITY_TIERS,
     AlbumDetailView,
-    _badge_palette,
     _normalize_quality_tier,
     _safe_paint_console_hover,
 )
 from .search_history_bar import SearchHistoryBar
 from .theme import mono_font, studio_theme
-from .widgets import PillSegment, StatusBadge, StudioCard
+from .widgets import FlowLayout, PillSegment, StatusBadge, StudioCard, _bind_theme_changed
+
+_log = logging.getLogger("cozone.page_cnhifi")
 
 CNHIFI_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("latest", "最新上架"),
@@ -97,8 +98,8 @@ def _get_cnhires_template():
         tpl = _hst.HiResTemplateStore().get("cnhires")
         if tpl is not None:
             return tpl
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.debug("HiResTemplateStore.get('cnhires') fallback to default template: %s", exc)
     return _hst.CNHIRES_TEMPLATE
 
 
@@ -347,8 +348,148 @@ def _detail_from_showcase(item: _CnHifiShowcaseAlbum) -> Any:
     )
 
 
+_COVER_MAGIC_PREFIXES: tuple[bytes, ...] = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"BM",
+)
+
+
+def _is_valid_image_bytes(raw: bytes) -> bool:
+    if len(raw) < 12:
+        return False
+    if raw.startswith(_COVER_MAGIC_PREFIXES):
+        return True
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return True
+    return False
+
+
+def _quarantine_corrupt_cover(path: Path) -> Path | None:
+    if not os.path.lexists(path):
+        return None
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for idx in range(1, 50):
+        suf = f".corrupt.{stamp}.bak" if idx == 1 else f".corrupt.{stamp}-{idx}.bak"
+        dst = path.with_name(path.name + suf)
+        if os.path.lexists(dst):
+            continue
+        try:
+            os.rename(path, dst)
+            _log.warning("Quarantined corrupt CNHiFi cover cache %s -> %s", path.name, dst.name)
+            return dst
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            _log.debug("Failed to quarantine corrupt cover %s: %s", path.name, exc)
+            return None
+    return None
+
+
+def _srgb_luminance(col: QColor) -> float:
+    def _lin(ch: int) -> float:
+        v = ch / 255.0
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(col.red()) + 0.7152 * _lin(col.green()) + 0.0722 * _lin(col.blue())
+
+
+def _wcag_contrast_ratio(fg: QColor, bg: QColor) -> float:
+    l1 = _srgb_luminance(fg)
+    l2 = _srgb_luminance(bg)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ensure_wcag_fg(fg: QColor, bg: QColor, *, min_ratio: float = 4.5) -> QColor:
+    """Adjust ``fg`` strictly from theme tokens so WCAG contrast against ``bg`` is >= ``min_ratio``."""
+    cand = QColor(fg)
+    bg_opaque = QColor(bg.red(), bg.green(), bg.blue())
+    if _wcag_contrast_ratio(cand, bg_opaque) >= min_ratio:
+        return cand
+    bg_is_light = _srgb_luminance(bg_opaque) > 0.35
+    for factor in (115, 130, 150, 175, 210):
+        step = cand.darker(factor) if bg_is_light else cand.lighter(factor)
+        if _wcag_contrast_ratio(step, bg_opaque) >= min_ratio:
+            return step
+    text_tok = QColor(studio_theme.token("text"))
+    bg_tok = QColor(studio_theme.token("bg"))
+    return text_tok if _wcag_contrast_ratio(text_tok, bg_opaque) >= _wcag_contrast_ratio(bg_tok, bg_opaque) else bg_tok
+
+
+def _themed_placeholder_palette(variant: int) -> tuple[QColor, QColor, QColor, QColor, QColor, QColor, QColor]:
+    """Derive monochrome album placeholder & vinyl disc colors exclusively from ``studio_theme.token``."""
+    v = int(variant) % 4
+    c_top = QColor(studio_theme.token("surface3"))
+    c_mid = QColor(studio_theme.token("surface2"))
+    c_bot = QColor(studio_theme.token("surface1"))
+    if studio_theme.is_dark:
+        c0 = c_top.lighter(102 + v * 3)
+        c1 = c_mid.lighter(100 + v * 2)
+        c2 = c_bot.darker(102 + v * 2)
+        disc_fill = QColor(studio_theme.token("surface0"))
+        disc_fill.setAlpha(232)
+        groove_pen = QColor(studio_theme.token("muted"))
+        groove_pen.setAlpha(38)
+        label_fill = QColor(studio_theme.token("border_strong"))
+        spindle_fill = QColor(studio_theme.token("bg"))
+    else:
+        c0 = c_top.darker(101 + v * 2)
+        c1 = c_mid.darker(103 + v * 2)
+        c2 = c_bot.darker(106 + v * 2)
+        disc_fill = QColor(studio_theme.token("card2")).darker(110)
+        disc_fill.setAlpha(238)
+        groove_pen = QColor(studio_theme.token("muted"))
+        groove_pen.setAlpha(68)
+        label_fill = QColor(studio_theme.token("surface1"))
+        spindle_fill = QColor(studio_theme.token("muted"))
+    return (c0, c1, c2, disc_fill, groove_pen, label_fill, spindle_fill)
+
+
+def _themed_spec_badge_colors(spec_text: str) -> tuple[QColor, QColor, QColor]:
+    """Return WCAG-compliant ``(fg, bg, border)`` badge colors derived from ``studio_theme``."""
+    upper = str(spec_text or "").upper()
+    if any(tok in upper for tok in ("DSD", "DSF", "DFF", "SACD")):
+        bg = QColor(studio_theme.token("warn_bg"))
+        bg.setAlpha(244)
+        fg = _ensure_wcag_fg(QColor(studio_theme.token("warn")), bg, min_ratio=4.5)
+        border = QColor(fg)
+        border.setAlpha(165)
+        return fg, bg, border
+    if any(tok in upper for tok in ("24BIT", "24 BIT", "96KHZ", "192KHZ", "HI-RES")):
+        bg = QColor(studio_theme.token("accent_bg"))
+        bg.setAlpha(244)
+        fg = _ensure_wcag_fg(QColor(studio_theme.token("text")), bg, min_ratio=4.5)
+        border = QColor(studio_theme.token("border_strong"))
+        return fg, bg, border
+    bg = QColor(studio_theme.token("card2"))
+    bg.setAlpha(244)
+    fg = _ensure_wcag_fg(QColor(studio_theme.token("text")), bg, min_ratio=4.5)
+    border = QColor(studio_theme.token("border_strong"))
+    return fg, bg, border
+
+
+def _themed_vip_badge_colors() -> tuple[QColor, QColor, QColor]:
+    """Return WCAG-compliant ``(fg, bg, border)`` VIP badge colors derived from ``studio_theme``."""
+    bg = QColor(studio_theme.token("card"))
+    bg.setAlpha(244)
+    fg = _ensure_wcag_fg(QColor(studio_theme.token("text")), bg, min_ratio=4.5)
+    border = QColor(studio_theme.token("border_strong"))
+    return fg, bg, border
+
+
+def _themed_error_banner_colors() -> tuple[QColor, QColor, QColor]:
+    """Return WCAG-compliant ``(fg, bg, border)`` colors for actionable parse failure banners."""
+    bg = QColor(studio_theme.token("err_bg"))
+    fg = _ensure_wcag_fg(QColor(studio_theme.token("err")), bg, min_ratio=4.5)
+    border = QColor(studio_theme.token("err"))
+    return fg, bg, border
+
+
 class _CnHifiCoverCache:
-    """Bounded HiDPI cover cache (memory LRU + disk cache)."""
+    """Bounded HiDPI cover cache (memory LRU + atomic disk cache with corrupt quarantine)."""
 
     def __init__(self, disk_dir: Path | None = None, max_items: int = 160):
         self._disk = disk_dir
@@ -375,14 +516,19 @@ class _CnHifiCoverCache:
         return None
 
     def load_disk_bytes(self, url: str) -> bytes:
-        """Worker-safe raw disk cache read (call off the GUI thread)."""
+        """Worker-safe raw disk cache read with corrupt-file quarantine (call off the GUI thread)."""
         dp = self._disk_path(url)
         if dp is None or not dp.is_file():
             return b""
         try:
-            return dp.read_bytes()
-        except OSError:
+            raw = dp.read_bytes()
+        except OSError as exc:
+            _log.debug("Failed reading cover disk cache %s: %s", dp.name, exc)
             return b""
+        if not _is_valid_image_bytes(raw):
+            _quarantine_corrupt_cover(dp)
+            return b""
+        return raw
 
     def get(self, url: str, *, dpr: float = 1.0) -> QPixmap | None:
         if not url:
@@ -390,9 +536,9 @@ class _CnHifiCoverCache:
         pix = self.peek(url)
         if pix is not None:
             return pix
-        dp = self._disk_path(url)
-        if dp is not None and dp.is_file():
-            img = QImage(str(dp))
+        raw = self.load_disk_bytes(url)
+        if raw:
+            img = QImage.fromData(raw)
             if not img.isNull():
                 sz = int(round(_COVER_DRAW * max(1.0, min(2.0, dpr))))
                 scaled = img.scaled(sz, sz, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
@@ -400,6 +546,9 @@ class _CnHifiCoverCache:
                 pix.setDevicePixelRatio(max(1.0, min(2.0, dpr)))
                 self.put(url, pix)
                 return pix
+            dp = self._disk_path(url)
+            if dp is not None:
+                _quarantine_corrupt_cover(dp)
         return None
 
     def put(self, url: str, pix: QPixmap, raw_bytes: bytes | None = None) -> None:
@@ -409,14 +558,26 @@ class _CnHifiCoverCache:
         self._mem.move_to_end(url)
         while len(self._mem) > self._max:
             self._mem.popitem(last=False)
-        if raw_bytes and self._disk is not None:
+        if raw_bytes and _is_valid_image_bytes(raw_bytes) and self._disk is not None:
+            tmp: Path | None = None
             try:
                 self._disk.mkdir(parents=True, exist_ok=True)
                 dp = self._disk_path(url)
                 if dp is not None and not dp.exists():
-                    dp.write_bytes(raw_bytes)
-            except OSError:
-                pass
+                    tmp = dp.parent / f".{dp.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+                    with open(tmp, "wb") as fh:
+                        fh.write(raw_bytes)
+                        fh.flush()
+                    os.replace(tmp, dp)
+                    tmp = None
+            except OSError as exc:
+                _log.debug("Cover disk cache atomic persist skipped: %s", exc)
+            finally:
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
 
 class _CnHifiAlbumModel(QAbstractListModel):
@@ -586,38 +747,33 @@ class _CnHifiAlbumDelegate(QStyledItemDelegate):
         if pix is not None and not pix.isNull():
             painter.drawPixmap(cover_rect.toRect(), pix)
         else:
-            # Monochrome pearl-obsidian vinyl disc placeholder (zero cyan dots)
+            # Theme-adaptive vinyl disc placeholder derived exclusively from studio_theme tokens
             h_val = sum(ord(c) for c in str(getattr(item, "title", ""))) % 4
-            palettes = (
-                ("#1c1c21", "#111115", "#0a0a0d"),
-                ("#1a1a1f", "#101014", "#09090c"),
-                ("#1e1d22", "#121216", "#0b0b0e"),
-                ("#19191e", "#0f0f13", "#09090b"),
-            )
-            c0, c1, c2 = palettes[h_val]
+            c0, c1, c2, disc_fill, groove_pen, label_fill, spindle_fill = _themed_placeholder_palette(h_val)
             g = QLinearGradient(cover_rect.topLeft(), cover_rect.bottomRight())
-            g.setColorAt(0.0, QColor(c0))
-            g.setColorAt(0.6, QColor(c1))
-            g.setColorAt(1.0, QColor(c2))
+            g.setColorAt(0.0, c0)
+            g.setColorAt(0.6, c1)
+            g.setColorAt(1.0, c2)
             painter.fillRect(cover_rect, g)
 
             cx, cy = cover_rect.center().x(), cover_rect.center().y() + 2.0
-            painter.setPen(QPen(QColor(244, 244, 246, 26), 1.0))
-            painter.setBrush(QColor(10, 10, 13, 228))
+            rim_pen = QColor(studio_theme.token("border_strong"))
+            painter.setPen(QPen(rim_pen, 1.0))
+            painter.setBrush(disc_fill)
             painter.drawEllipse(QPointF(cx, cy), 46.0, 46.0)
             painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor(212, 212, 216, 18), 1.0))
+            painter.setPen(QPen(groove_pen, 1.0))
             for r in (36.0, 26.0, 16.0):
                 painter.drawEllipse(QPointF(cx, cy), r, r)
-            # Brushed platinum center label + obsidian spindle
-            painter.setPen(QPen(QColor(244, 244, 246, 140), 0.9))
-            painter.setBrush(QColor(_ART_SCRIM_PLATINUM))
+            # Theme-adaptive center label + spindle
+            painter.setPen(QPen(rim_pen, 0.9))
+            painter.setBrush(label_fill)
             painter.drawEllipse(QPointF(cx, cy), 7.5, 7.5)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#09090b"))
+            painter.setBrush(spindle_fill)
             painter.drawEllipse(QPointF(cx, cy), 2.4, 2.4)
 
-        # Top-left Hi-Res Spec Badge (Pearl / Platinum / Champagne)
+        # Top-left Hi-Res Spec Badge (4-theme WCAG >= 4.5:1)
         spec_badge = _item_spec_badge(item)
         if spec_badge:
             bf = mono_font(7.2, bold=True)
@@ -626,22 +782,23 @@ class _CnHifiAlbumDelegate(QStyledItemDelegate):
             btxt = fm.elidedText(spec_badge, Qt.ElideRight, int(cover_rect.width() - 24.0))
             bw = min(cover_rect.width() - 12.0, fm.horizontalAdvance(btxt) + 12.0)
             brect = QRectF(cover_rect.x() + 6.0, cover_rect.y() + 6.0, bw, 19.0)
-            fg_col, bg_col = _badge_palette(spec_badge)
-            painter.setPen(QPen(fg_col, 0.9))
+            fg_col, bg_col, border_col = _themed_spec_badge_colors(spec_badge)
+            painter.setPen(QPen(border_col, 0.9))
             painter.setBrush(bg_col)
             painter.drawRoundedRect(brect, 5.0, 5.0)
             painter.setPen(fg_col)
             painter.drawText(brect, Qt.AlignCenter, btxt)
 
-        # Bottom-right VIP badge (Pearl-Platinum)
+        # Bottom-right VIP badge (4-theme WCAG >= 4.5:1)
         if bool(getattr(item, "vip", True)):
             vf = mono_font(6.8, bold=True)
             painter.setFont(vf)
             vrect = QRectF(cover_rect.right() - 34.0, cover_rect.bottom() - 23.0, 28.0, 17.0)
-            painter.setPen(QPen(QColor(212, 212, 216, 110), 0.8))
-            painter.setBrush(QColor(15, 15, 18, 220))
+            vip_fg, vip_bg, vip_border = _themed_vip_badge_colors()
+            painter.setPen(QPen(vip_border, 0.8))
+            painter.setBrush(vip_bg)
             painter.drawRoundedRect(vrect, 4.0, 4.0)
-            painter.setPen(QColor(_ART_SCRIM_PEARL))
+            painter.setPen(vip_fg)
             painter.drawText(vrect, Qt.AlignCenter, "VIP")
 
         painter.restore()  # end cover clip
@@ -704,17 +861,22 @@ class CnHifiStandalonePage(QWidget):
         self._current_page: int = 1
         self._has_more_pages: bool = False
         self._workers: list[FnWorker] = []
+        self._cover_workers: list[FnWorker] = []
         self._worker_callbacks: dict[FnWorker, Any] = {}
         self._browse_gen: int = 0
         self._browse_worker: FnWorker | None = None
         self._detail_gen: int = 0
         self._detail_worker: FnWorker | None = None
+        self._parse_gen: int = 0
+        self._parse_worker: FnWorker | None = None
         self._play_worker: FnWorker | None = None
         self._play_seq: int = 0
         self._audio_proxy: Any = None
         self._closed: bool = False
-        self._theme_unbind: Any = None
+        self._unbind_theme: Any = None
         self._search_icon_action: Any = None
+        self._last_parse_error_code: str = ""
+        self._last_retry_action: Callable[[], None] | None = None
         self._play_progress_sig.connect(self._on_play_progress, Qt.QueuedConnection)
 
         root = QVBoxLayout(self)
@@ -726,48 +888,34 @@ class CnHifiStandalonePage(QWidget):
         self._build_detail_page()
         root.addWidget(self._stack, 1)
 
-        self._bind_theme()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
         self._refresh_grid()
         self.refresh_account_state()
 
-    def _bind_theme(self) -> None:
-        if self._theme_unbind is not None:
+    def apply_theme(self, *_args) -> None:
+        if self._closed:
             return
-        ref = weakref.ref(self)
-        bound = [True]
-
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
-
-        def _on_theme(_name: str = "") -> None:
-            w = ref()
-            if w is None or getattr(w, "_closed", False):
-                _unbind()
-                return
-            try:
-                _ = w.objectName()
-                w._apply_theme()
-            except RuntimeError:
-                _unbind()
-
-        studio_theme.theme_changed.connect(_on_theme)
-        self._theme_unbind = _unbind
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-
-    def _apply_theme(self, *_args) -> None:
         if self._search_icon_action is not None:
-            self._search_icon_action.setIcon(studio_theme.icon("search", "subtle", 14))
+            self._search_icon_action.setIcon(studio_theme.icon("search", "muted", 14))
+        if hasattr(self, "parse_error_banner"):
+            err_fg, err_bg, err_bd = _themed_error_banner_colors()
+            body_fg = _ensure_wcag_fg(QColor(studio_theme.token("text")), err_bg, min_ratio=4.5)
+            self.parse_error_banner.setStyleSheet(
+                f"QFrame#cnhifiParseErrorBanner {{ background: {err_bg.name()}; "
+                f"border: 1px solid {err_bd.name()}; border-radius: 10px; }}"
+            )
+            self.parse_error_title_lbl.setStyleSheet(
+                f"color: {err_fg.name()}; background: transparent; border: none; font-weight: 700;"
+            )
+            self.parse_error_msg_lbl.setStyleSheet(
+                f"color: {body_fg.name()}; background: transparent; border: none;"
+            )
         if hasattr(self, "album_grid"):
             self.album_grid.viewport().update()
+        self.update()
+
+    _apply_theme = apply_theme
 
     # ── Public Interface Contract ────────────────────────────────────────────
 
@@ -788,7 +936,8 @@ class CnHifiStandalonePage(QWidget):
                 rem = float(acc.cooldown_remaining or 0.0)
                 if rem > 0:
                     cooldown_min = max(1, int((rem + 59) // 60))
-        except Exception:
+        except Exception as exc:
+            _log.debug("CNHiFi active_account lookup unavailable: %s", exc)
             logged = False
 
         if cooldown_min > 0:
@@ -829,7 +978,8 @@ class CnHifiStandalonePage(QWidget):
             s_obj = getattr(self._host, "s", None)
             for key, _lbl in platforms:
                 auth_map[key] = bool(has_netdisk_auth(s_obj, key))
-        except Exception:
+        except Exception as exc:
+            _log.debug("Netdisk auth sync fallback: %s", exc)
             for key, _lbl in platforms:
                 auth_map[key] = False
 
@@ -862,9 +1012,39 @@ class CnHifiStandalonePage(QWidget):
                 and not self._live_loading
             ):
                 self._browse_live_async(self._active_category, page=1)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.debug("CNHiFi showEvent account probe skipped: %s", exc)
         self._hydrate_covers_async(self.album_model.items())
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        if self._closed:
+            return
+        self._cancel_page_workers()
+
+    def _cancel_cover_workers(self) -> None:
+        for wk in list(self._cover_workers):
+            self._worker_callbacks.pop(wk, None)
+            try:
+                wk.cancel()
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("Cover worker cancel skipped: %s", exc)
+            self._release_worker(wk)
+        self._cover_workers.clear()
+        self._cover_inflight.clear()
+
+    def _cancel_page_workers(self) -> None:
+        """Cancel all in-flight browse/detail/parse/play/cover workers and advance generation tokens."""
+        self._browse_gen += 1
+        self._detail_gen += 1
+        self._parse_gen += 1
+        self._live_loading = False
+        self._cancel_slot_worker("_browse_worker")
+        self._cancel_slot_worker("_detail_worker")
+        self._cancel_slot_worker("_parse_worker")
+        self._cancel_active_play_worker()
+        self._cancel_cover_workers()
+        self._sync_pager_ui()
 
     def search_keyword(self, keyword: str) -> None:
         """Search CNHiFi by keyword or open a cnhires.com / hires.cnhifi.net album URL."""
@@ -891,38 +1071,36 @@ class CnHifiStandalonePage(QWidget):
         return self._preferred_quality
 
     def shutdown(self) -> None:
-        """Cancel and release all active FnWorkers and stop LocalCinemaProxy cleanly."""
+        """Idempotently cancel/release all active FnWorkers, unbind theme, and stop LocalCinemaProxy."""
+        if self._closed:
+            return
         self._closed = True
-        self._browse_gen += 1
-        self._detail_gen += 1
-        self._cancel_slot_worker("_browse_worker")
-        self._cancel_slot_worker("_detail_worker")
-        self._cancel_active_play_worker()
-        unbind = getattr(self, "_theme_unbind", None)
+        self._cancel_page_workers()
+        unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
             unbind()
-        self._theme_unbind = None
+        self._unbind_theme = None
         if hasattr(self, "detail_view"):
             try:
                 self.detail_view.shutdown()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("detail_view.shutdown skipped: %s", exc)
         for wk in list(self._workers):
             try:
                 wk.cancel()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("Worker cancel on shutdown skipped: %s", exc)
             try:
                 release(wk)
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("Worker release on shutdown skipped: %s", exc)
         self._workers.clear()
         self._worker_callbacks.clear()
         if self._audio_proxy is not None:
             try:
                 self._audio_proxy.stop()
-            except Exception:
-                pass
+            except (RuntimeError, OSError, AttributeError) as exc:
+                _log.warning("LocalCinemaProxy.stop failed during shutdown: %s", exc)
             self._audio_proxy = None
 
     # ── UI Construction ──────────────────────────────────────────────────────
@@ -933,48 +1111,22 @@ class CnHifiStandalonePage(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
-        # Pearl-Platinum Header Card
-        header_card = StudioCard(page, padding=(16, 14, 16, 14), spacing=10)
+        # Responsive Header Card (fits cleanly at 940x620 without horizontal clipping)
+        header_card = StudioCard(page, padding=(16, 12, 16, 12), spacing=8)
 
         top_row = QHBoxLayout()
         top_row.setSpacing(10)
-
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
-        title_line = QHBoxLayout()
-        title_line.setSpacing(10)
 
         title_lbl = QLabel("CNHiFi 母带专辑", header_card)
         tf = QFont(self.font())
         tf.setPointSizeF(13.5)
         tf.setBold(True)
         title_lbl.setFont(tf)
-        title_line.addWidget(title_lbl)
+        top_row.addWidget(title_lbl)
 
         self.account_badge = StatusBadge("未登录 CNHiFi", "muted", header_card)
-        title_line.addWidget(self.account_badge)
-        title_line.addStretch(1)
-        title_col.addLayout(title_line)
-
-        self.account_hint_lbl = QLabel(
-            "当前显示本地专辑，登录会员可搜索全站。",
-            header_card,
-        )
-        self.account_hint_lbl.setProperty("role", "muted")
-        title_col.addWidget(self.account_hint_lbl)
-        top_row.addLayout(title_col, 1)
-
-        # Quality selector in header
-        q_wrap = QHBoxLayout()
-        q_wrap.setSpacing(6)
-        q_cap = QLabel("音质", header_card)
-        q_cap.setProperty("role", "subtle")
-        q_wrap.addWidget(q_cap)
-        self.quality_segment = PillSegment(list(CNHIFI_QUALITY_TIERS), header_card)
-        self.quality_segment.set_current(self._preferred_quality, emit=False)
-        self.quality_segment.changed.connect(self._on_header_quality_changed)
-        q_wrap.addWidget(self.quality_segment)
-        top_row.addLayout(q_wrap)
+        top_row.addWidget(self.account_badge)
+        top_row.addStretch(1)
 
         self.netdisk_btn = QPushButton("连接百度网盘", header_card)
         self.netdisk_btn.setProperty("pill", True)
@@ -990,6 +1142,29 @@ class CnHifiStandalonePage(QWidget):
         top_row.addWidget(self.login_btn)
         header_card.body_layout().addLayout(top_row)
 
+        # Sub-header row: account hint + quality selector
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(10)
+        self.account_hint_lbl = QLabel(
+            "当前显示本地专辑，登录会员可搜索全站。",
+            header_card,
+        )
+        self.account_hint_lbl.setProperty("role", "muted")
+        self.account_hint_lbl.setWordWrap(True)
+        meta_row.addWidget(self.account_hint_lbl, 1)
+
+        q_wrap = QHBoxLayout()
+        q_wrap.setSpacing(6)
+        q_cap = QLabel("音质", header_card)
+        q_cap.setProperty("role", "muted")
+        q_wrap.addWidget(q_cap)
+        self.quality_segment = PillSegment(list(CNHIFI_QUALITY_TIERS), header_card)
+        self.quality_segment.set_current(self._preferred_quality, emit=False)
+        self.quality_segment.changed.connect(self._on_header_quality_changed)
+        q_wrap.addWidget(self.quality_segment)
+        meta_row.addLayout(q_wrap)
+        header_card.body_layout().addLayout(meta_row)
+
         # Search input row
         search_row = QHBoxLayout()
         search_row.setSpacing(8)
@@ -998,7 +1173,7 @@ class CnHifiStandalonePage(QWidget):
         self.search_input.setToolTip("支持粘贴专辑链接")
         self.search_input.setClearButtonEnabled(True)
         self._search_icon_action = self.search_input.addAction(
-            studio_theme.icon("search", "subtle", 14),
+            studio_theme.icon("search", "muted", 14),
             QLineEdit.LeadingPosition,
         )
         self.search_input.returnPressed.connect(lambda: self._run_search(self.search_input.text()))
@@ -1020,24 +1195,26 @@ class CnHifiStandalonePage(QWidget):
         )
         header_card.body_layout().addWidget(self.search_history_bar)
 
-        # Audiophile Category Pills
-        cat_row = QHBoxLayout()
-        cat_row.setSpacing(6)
+        # Audiophile Category Pills (FlowLayout prevents horizontal clipping at 940px)
+        cat_bar = QHBoxLayout()
+        cat_bar.setSpacing(8)
+        cat_wrap = QWidget(header_card)
+        cat_flow = FlowLayout(cat_wrap, margin=0, spacing=6)
         self._cat_buttons: dict[str, QPushButton] = {}
         for key, label in CNHIFI_CATEGORIES:
-            btn = QPushButton(label, header_card)
+            btn = QPushButton(label, cat_wrap)
             btn.setCheckable(True)
             btn.setChecked(key == self._active_category)
             btn.setProperty("pill", True)
             btn.setCursor(Qt.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, k=key: self._select_category(k))
-            cat_row.addWidget(btn)
+            cat_flow.addWidget(btn)
             self._cat_buttons[key] = btn
-        cat_row.addStretch(1)
+        cat_bar.addWidget(cat_wrap, 1)
         self.status_lbl = QLabel("本地专辑", header_card)
-        self.status_lbl.setProperty("role", "subtle")
-        cat_row.addWidget(self.status_lbl)
-        header_card.body_layout().addLayout(cat_row)
+        self.status_lbl.setProperty("role", "muted")
+        cat_bar.addWidget(self.status_lbl, 0, Qt.AlignTop)
+        header_card.body_layout().addLayout(cat_bar)
 
         lay.addWidget(header_card)
 
@@ -1086,7 +1263,7 @@ class CnHifiStandalonePage(QWidget):
         pager_lay.addWidget(self.prev_page_btn)
 
         self.page_info_lbl = QLabel("第 1 页", self.pager_bar)
-        self.page_info_lbl.setProperty("role", "subtle")
+        self.page_info_lbl.setProperty("role", "muted")
         pager_lay.addWidget(self.page_info_lbl)
 
         self.next_page_btn = QPushButton("下一页", self.pager_bar)
@@ -1104,7 +1281,44 @@ class CnHifiStandalonePage(QWidget):
         self._stack.addWidget(page)
 
     def _build_detail_page(self) -> None:
-        self.detail_view = AlbumDetailView(self._stack)
+        detail_wrap = QWidget(self._stack)
+        detail_lay = QVBoxLayout(detail_wrap)
+        detail_lay.setContentsMargins(0, 0, 0, 0)
+        detail_lay.setSpacing(8)
+
+        # Explicit actionable retry banner for ZIP/CUE/detail parse failures
+        self.parse_error_banner = QFrame(detail_wrap)
+        self.parse_error_banner.setObjectName("cnhifiParseErrorBanner")
+        banner_lay = QHBoxLayout(self.parse_error_banner)
+        banner_lay.setContentsMargins(12, 10, 12, 10)
+        banner_lay.setSpacing(10)
+
+        err_text_col = QVBoxLayout()
+        err_text_col.setSpacing(2)
+        self.parse_error_title_lbl = QLabel("", self.parse_error_banner)
+        err_text_col.addWidget(self.parse_error_title_lbl)
+        self.parse_error_msg_lbl = QLabel("", self.parse_error_banner)
+        self.parse_error_msg_lbl.setWordWrap(True)
+        err_text_col.addWidget(self.parse_error_msg_lbl)
+        banner_lay.addLayout(err_text_col, 1)
+
+        self.retry_parse_btn = QPushButton("重试解析", self.parse_error_banner)
+        self.retry_parse_btn.setProperty("tier", "primary")
+        self.retry_parse_btn.setCursor(Qt.PointingHandCursor)
+        self.retry_parse_btn.setToolTip("重新尝试解析当前专辑")
+        self.retry_parse_btn.clicked.connect(self._on_retry_parse_clicked)
+        banner_lay.addWidget(self.retry_parse_btn)
+
+        self.dismiss_parse_error_btn = QPushButton("关闭", self.parse_error_banner)
+        self.dismiss_parse_error_btn.setProperty("tier", "ghost")
+        self.dismiss_parse_error_btn.setCursor(Qt.PointingHandCursor)
+        self.dismiss_parse_error_btn.clicked.connect(self._clear_parse_error_state)
+        banner_lay.addWidget(self.dismiss_parse_error_btn)
+
+        self.parse_error_banner.hide()
+        detail_lay.addWidget(self.parse_error_banner)
+
+        self.detail_view = AlbumDetailView(detail_wrap)
         self.detail_view.set_quality(self._preferred_quality, emit=False)
         self.detail_view.back_requested.connect(self._on_detail_back)
         self.detail_view.quality_changed.connect(self._on_detail_quality_changed)
@@ -1114,7 +1328,47 @@ class CnHifiStandalonePage(QWidget):
         self.detail_view.download_mirror_requested.connect(self._on_detail_download_mirror)
         self.detail_view.audition_requested.connect(self._on_detail_audition)
         self.detail_view.open_accounts_requested.connect(self.open_accounts_requested.emit)
-        self._stack.addWidget(self.detail_view)
+        detail_lay.addWidget(self.detail_view, 1)
+        self._stack.addWidget(detail_wrap)
+
+    def _clear_parse_error_state(self) -> None:
+        self._last_parse_error_code = ""
+        self._last_retry_action = None
+        if hasattr(self, "parse_error_banner"):
+            self.parse_error_banner.hide()
+            self.parse_error_title_lbl.setText("")
+            self.parse_error_msg_lbl.setText("")
+
+    def _show_parse_error_state(
+        self,
+        exc_or_info: Any,
+        *,
+        retry_fn: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        from ...core.music_stream_bridge import classify_parse_failure
+
+        info = dict(exc_or_info) if isinstance(exc_or_info, dict) else classify_parse_failure(exc_or_info)
+        code = str(info.get("code") or "parse_failed")
+        title = str(info.get("title") or "专辑资源解析失败")
+        detail_txt = str(info.get("detail") or title)
+        hint = str(info.get("action_hint") or "")
+        body = f"{detail_txt} · {hint}" if (hint and hint not in detail_txt) else detail_txt
+        self._last_parse_error_code = code
+        self._last_retry_action = retry_fn
+        if hasattr(self, "parse_error_banner"):
+            self.parse_error_title_lbl.setText(title)
+            self.parse_error_msg_lbl.setText(body)
+            self.retry_parse_btn.setVisible(callable(retry_fn))
+            self.retry_parse_btn.setEnabled(callable(retry_fn))
+            self.parse_error_banner.show()
+        if hasattr(self, "detail_view"):
+            self.detail_view.set_status(f"{title}：{detail_txt}", tone="err")
+        return info
+
+    def _on_retry_parse_clicked(self) -> None:
+        fn = self._last_retry_action
+        if callable(fn):
+            fn()
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if hasattr(self, "album_grid") and obj is self.album_grid.viewport():
@@ -1170,8 +1424,8 @@ class CnHifiStandalonePage(QWidget):
             self._worker_callbacks.pop(prev, None)
             try:
                 prev.cancel()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("Cancel slot worker %s skipped: %s", attr, exc)
             self._release_worker(prev)
 
     def _release_worker(self, wk: FnWorker) -> None:
@@ -1180,9 +1434,13 @@ class CnHifiStandalonePage(QWidget):
         except ValueError:
             pass
         try:
-            release(wk)
-        except Exception:
+            self._cover_workers.remove(wk)
+        except ValueError:
             pass
+        try:
+            release(wk)
+        except (RuntimeError, AttributeError) as exc:
+            _log.debug("Release worker skipped: %s", exc)
 
     def _proxy_for_sites(self) -> str | None:
         s = getattr(self._host, "s", None)
@@ -1215,10 +1473,14 @@ class CnHifiStandalonePage(QWidget):
         self._browse_live_async(self._active_category, page=self._current_page + 1)
 
     def _select_category(self, key: str) -> None:
+        self._browse_gen += 1
+        self._cancel_slot_worker("_browse_worker")
+        self._live_loading = False
         self._active_category = key
         self._current_page = 1
         for k, btn in self._cat_buttons.items():
             btn.setChecked(k == key)
+        self._sync_pager_ui()
         self._refresh_grid()
 
         # If logged in to CNHiFi, also fetch live category shelf safely
@@ -1228,8 +1490,8 @@ class CnHifiStandalonePage(QWidget):
             acc = active_account()
             if acc is not None and acc.logged_in and acc.cooldown_remaining <= 0:
                 self._browse_live_async(key, page=1)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.debug("Category live sync skipped: %s", exc)
 
     def _refresh_grid(self, *, custom_items: list[Any] | None = None) -> None:
         if custom_items is not None:
@@ -1290,6 +1552,8 @@ class CnHifiStandalonePage(QWidget):
             return
 
         proxy = self._proxy_for_sites()
+        browse_gen = self._browse_gen
+        detail_gen = self._detail_gen
 
         def _work(stop, can_network=allow_network):
             from ...core.music_artwork import (
@@ -1391,12 +1655,13 @@ class CnHifiStandalonePage(QWidget):
                 self._cover_cache.put(final_url, pix, raw_bytes=raw_bytes)
                 self._resolved_covers[key] = final_url
                 updated = True
-                if cur_detail_key and key == cur_detail_key:
+                if detail_gen == self._detail_gen and cur_detail_key and key == cur_detail_key:
                     self.detail_view.set_cover_pixmap(pix)
-            if updated:
+            if updated and browse_gen == self._browse_gen:
                 self.album_grid.viewport().update()
 
-        self._spawn_worker(_work, _done, abandon=True)
+        cov_wk = self._spawn_worker(_work, _done, abandon=True)
+        self._cover_workers.append(cov_wk)
 
     def _browse_live_async(self, cat: str, page: int = 1) -> None:
         self._browse_gen += 1
@@ -1500,8 +1765,8 @@ class CnHifiStandalonePage(QWidget):
             if acc is not None and acc.logged_in:
                 self._search_live_async(kw)
                 return
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.debug("Live search account probe skipped: %s", exc)
 
         self._browse_gen += 1
         self._cancel_slot_worker("_browse_worker")
@@ -1582,8 +1847,11 @@ class CnHifiStandalonePage(QWidget):
 
     def _on_detail_back(self) -> None:
         self._detail_gen += 1
+        self._parse_gen += 1
         self._cancel_slot_worker("_detail_worker")
+        self._cancel_slot_worker("_parse_worker")
         self._cancel_active_play_worker()
+        self._clear_parse_error_state()
         self._stack.setCurrentIndex(0)
 
     def _on_play_progress(self, seq: int, message: str) -> None:
@@ -1600,16 +1868,19 @@ class CnHifiStandalonePage(QWidget):
             self._worker_callbacks.pop(prev, None)
             try:
                 prev.cancel()
-            except Exception:
-                pass
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("Play worker cancel skipped: %s", exc)
             self._release_worker(prev)
         return self._play_seq
 
     def open_album(self, item: Any) -> None:
         """Open any showcase album, HiResAlbumDetail, or live CatalogItem in AlbumDetailView."""
         self._detail_gen += 1
+        self._parse_gen += 1
         self._cancel_slot_worker("_detail_worker")
+        self._cancel_slot_worker("_parse_worker")
         self._cancel_active_play_worker()
+        self._clear_parse_error_state()
         if isinstance(item, int):
             item = self.album_model.item_at(item)
         if item is None:
@@ -1687,8 +1958,13 @@ class CnHifiStandalonePage(QWidget):
                 return
             self._detail_worker = None
             if err:
-                self.detail_view.set_status(f"专辑详情加载失败：{err}", tone="err")
+                _log.warning("CNHiFi album detail fetch failed (id=%s): %s", item_id, err)
+                self._show_parse_error_state(
+                    err,
+                    retry_fn=lambda it=item: self._fetch_album_detail_async(it),
+                )
                 return
+            self._clear_parse_error_state()
             if detail is not None:
                 from ...core.cnhifi_music_provider import _is_cnhifi_badge_image
 
@@ -1708,6 +1984,87 @@ class CnHifiStandalonePage(QWidget):
 
         self._detail_worker = self._spawn_worker(_work, _done, abandon=True)
 
+    def inspect_album_archive_or_cue_async(
+        self,
+        source_path: Path | str,
+        *,
+        detail: Any = None,
+        passwords: Iterable[str] = (),
+        on_parsed: Callable[[dict[str, Any]], None] | None = None,
+    ) -> int:
+        """Inspect a local ZIP/split archive or CUE sheet under a level-2 parse generation token."""
+        detail_gen = self._detail_gen
+        self._parse_gen += 1
+        parse_gen = self._parse_gen
+        self._cancel_slot_worker("_parse_worker")
+        self._clear_parse_error_state()
+
+        pwd_tuple = tuple(str(p).strip() for p in passwords if str(p or "").strip())
+        src_p = Path(source_path)
+        target_detail = detail if detail is not None else self.detail_view.current_detail()
+        if hasattr(self, "detail_view"):
+            self.detail_view.set_status("正在解析压缩包与 CUE 分轨…", tone="accent")
+
+        def _retry() -> None:
+            self.inspect_album_archive_or_cue_async(
+                src_p,
+                detail=target_detail,
+                passwords=pwd_tuple,
+                on_parsed=on_parsed,
+            )
+
+        def _work(stop):
+            from ...core.music_stream_bridge import inspect_local_archive_or_cue
+
+            return inspect_local_archive_or_cue(src_p, passwords=pwd_tuple, stop=stop)
+
+        def _done(parsed, err):
+            if detail_gen != self._detail_gen or parse_gen != self._parse_gen or self._closed:
+                return
+            self._parse_worker = None
+            if err:
+                _log.warning("CNHiFi archive/CUE parse failed (%s): %s", src_p.name, err)
+                self._show_parse_error_state(err, retry_fn=_retry)
+                return
+            self._clear_parse_error_state()
+            if isinstance(parsed, dict):
+                self._apply_parsed_tracks_to_detail(parsed, base_detail=target_detail)
+                if callable(on_parsed):
+                    on_parsed(parsed)
+
+        self._parse_worker = self._spawn_worker(_work, _done, abandon=True)
+        return parse_gen
+
+    def _apply_parsed_tracks_to_detail(self, parsed: dict[str, Any], *, base_detail: Any = None) -> None:
+        from ...core.hires_site_template import HiResAlbumDetail, HiResTrack
+
+        raw_tracks = list(parsed.get("tracks") or ())
+        cur = self.detail_view.current_detail() or base_detail
+        spec = str(getattr(cur, "spec_badge", "") or "HI-RES") if cur is not None else "HI-RES"
+        parsed_tracks = tuple(
+            HiResTrack(
+                index=int(row.get("index") or (idx + 1)),
+                title=str(row.get("title") or row.get("name") or f"Track {idx + 1:02d}"),
+                duration_sec=max(0, int(row.get("duration_sec") or row.get("duration_s") or 0)),
+                spec=spec,
+            )
+            for idx, row in enumerate(raw_tracks)
+            if isinstance(row, dict)
+        )
+        if cur is not None and parsed_tracks:
+            if isinstance(cur, HiResAlbumDetail):
+                updated = dc_replace(cur, tracks=parsed_tracks)
+            else:
+                updated = SimpleNamespace(**vars(cur))
+                updated.tracks = parsed_tracks
+            cov = self._cached_cover_for(updated)
+            self.detail_view.set_detail(updated, cover_pixmap=cov)
+        enc = str(parsed.get("encoding") or "").strip()
+        enc_map = {"shift_jis": "Shift-JIS", "gb18030": "GB18030", "utf-8": "UTF-8", "utf-8-sig": "UTF-8", "utf-16": "UTF-16"}
+        enc_lbl = enc_map.get(enc.lower(), enc.upper()) if enc else ""
+        suffix = f"（{enc_lbl}）" if enc_lbl else ""
+        self.detail_view.set_status(f"已解析 {len(parsed_tracks)} 首曲目{suffix}", tone="accent")
+
     # ── Stream Resolution (MusicStreamBridge + LocalCinemaProxy) & Download ──
 
     def _ensure_audio_proxy(self):
@@ -1720,7 +2077,8 @@ class CnHifiStandalonePage(QWidget):
             proxy_srv.start()
             self._audio_proxy = proxy_srv
             return proxy_srv
-        except Exception:
+        except Exception as exc:
+            _log.warning("LocalCinemaProxy start failed: %s", exc)
             return None
 
     def _on_detail_play_mirror(self, detail: Any, mirror: Any) -> None:
@@ -1800,6 +2158,8 @@ class CnHifiStandalonePage(QWidget):
         preferred_platforms: tuple[str, ...] = (),
     ) -> None:
         seq = self._cancel_active_play_worker()
+        detail_gen = self._detail_gen
+        self._clear_parse_error_state()
         tier = self._preferred_quality
         audition_url = str(getattr(detail, "audition_url", "") or "").strip()
         want_title, want_dur = self._clicked_track_info(detail, track_index)
@@ -1911,19 +2271,25 @@ class CnHifiStandalonePage(QWidget):
                                 "stream": stream,
                                 "netdisk_err": netdisk_err,
                             }
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log.debug("Online fallback match skipped: %s", exc)
 
             if netdisk_err and not res.get("stream_url"):
                 res["reason"] = netdisk_err
             return {"kind": "netdisk", "res": res, "preferred_platforms": pref_plats}
 
         def _done(outcome, err):
-            if seq != self._play_seq or self._closed:
+            if seq != self._play_seq or detail_gen != self._detail_gen or self._closed:
                 return
             self._play_worker = None
+            retry_play = lambda: self._on_detail_play_highest(  # noqa: E731
+                detail,
+                track_index,
+                preferred_platforms=pref_plats,
+            )
             try:
                 if err:
+                    _log.warning("CNHiFi stream resolution failed: %s", err)
                     aud_fallback = str(getattr(detail, "audition_url", "") or "").strip()
                     if aud_fallback:
                         self._emit_play_payload(
@@ -1942,7 +2308,7 @@ class CnHifiStandalonePage(QWidget):
                         return
                     if self._preferred_quality == "hires":
                         self.set_preferred_quality("lossless")
-                    self.detail_view.set_status(f"无损流解析失败：{err}", tone="err")
+                    self._show_parse_error_state(err, retry_fn=retry_play)
                     return
 
                 if isinstance(outcome, dict) and outcome.get("kind") == "full_fallback":
@@ -2157,13 +2523,26 @@ class CnHifiStandalonePage(QWidget):
                 return
             if self._preferred_quality == "hires":
                 self.set_preferred_quality("lossless")
-            if login_hint:
+            err_code = str(res.get("error_code") or "").strip()
+            retry_play = lambda: self._on_detail_play_highest(  # noqa: E731
+                detail,
+                track_index,
+                preferred_platforms=preferred_platforms,
+            )
+            if err_code in ("wrong_password", "missing_split_volume", "malformed_cue", "corrupt_archive"):
+                from ...core.music_stream_bridge import ArchiveParseError
+
+                self._show_parse_error_state(
+                    ArchiveParseError(err_code, reason or "压缩包或分轨解析失败"),
+                    retry_fn=retry_play,
+                )
+            elif login_hint:
                 self.detail_view.set_status(
                     f"直连原盘需登录网盘（{login_hint}），请点右侧「登录此网盘」或取码下载。",
                     tone="err",
                 )
             else:
-                self.detail_view.set_status(reason or "未能解析到可直接播放的音频流", tone="err")
+                self._show_parse_error_state(reason or "未能解析到可直接播放的音频流", retry_fn=retry_play)
             return
 
         track_info = res.get("track")
@@ -2358,8 +2737,8 @@ class CnHifiStandalonePage(QWidget):
                 vault = PasswordVaultStore(_settings.app_dir())
                 if not any(e.password == unzip_pwd for e in vault.load()):
                     vault.remember(unzip_pwd, label="CNHiRes 默认解压密码", platform=plat)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.warning("PasswordVaultStore remember failed: %s", exc)
         if not share_url:
             self.detail_view.set_status("该专辑暂无可用的网盘镜像链接", tone="err")
             return
