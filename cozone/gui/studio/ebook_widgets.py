@@ -41,7 +41,7 @@ from ...core.ebook_ast import (
 )
 from ..qthreads import FnWorker, release
 from .motion import attach_console_hover
-from .theme import studio_theme
+from .theme import resolved_tokens, studio_theme
 from .widgets import StatusBadge, _bind_theme_changed
 
 # Editorial hardcover jacket palettes: (top_hex, bottom_hex, rule_hex, title_hex, author_hex)
@@ -362,10 +362,12 @@ class EbookCoverWidget(QWidget):
                 self.setFixedSize(int(size[0]), int(size[1]))
         else:
             self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        _bind_theme_changed(self, "_on_theme_updated")
+        _bind_theme_changed(self, "apply_theme")
 
-    def _on_theme_updated(self) -> None:
+    def apply_theme(self) -> None:
         self.update()
+
+    _on_theme_updated = apply_theme
 
     def sizeHint(self) -> QSize:  # noqa: N802
         return QSize(112, 156)
@@ -742,8 +744,10 @@ class EbookCoverWidget(QWidget):
         self._paint_spine_and_badges(p, QRectF(0.0, 0.0, float(w), float(h)))
         p.restore()
 
-        # Crisp 1px outer border
-        border_color = QColor(255, 255, 255, 36) if studio_theme.is_dark else QColor(9, 9, 11, 34)
+        # Crisp 1px outer border synced with active Studio theme
+        toks = resolved_tokens(studio_theme.name, studio_theme.accent_key)
+        border_color = QColor(toks["border_strong"])
+        border_color.setAlpha(155 if studio_theme.is_dark else 135)
         p.setPen(QPen(border_color, 1.0))
         p.setBrush(Qt.NoBrush)
         p.drawRoundedRect(rect, self._radius, self._radius)
@@ -1086,8 +1090,8 @@ class EbookCatalogCard(QFrame):
 
         self._configure_typography()
         self._rebuild_mode_layout()
-        self._sync_icons()
-        _bind_theme_changed(self, "_sync_icons")
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
         self._apply_item_to_views()
 
     def _configure_typography(self) -> None:
@@ -1102,19 +1106,50 @@ class EbookCatalogCard(QFrame):
         self.author_label.setProperty("role", "muted")
 
         self.intro_label.setTextFormat(Qt.PlainText)
-        self.intro_label.setProperty("role", "subtle")
+        self.intro_label.setProperty("role", "muted")
         self.intro_label.setWordWrap(True)
 
     def _sync_icons(self) -> None:
         is_grid = self._mode == "grid"
-        if is_grid:
-            self.read_btn.setIcon(studio_theme.icon("play", "accent_fg", 12))
-            self.cache_btn.setIcon(studio_theme.icon("download", "text", 12))
-            self.export_btn.setIcon(studio_theme.icon("layers", "muted", 12))
-        else:
-            self.read_btn.setIcon(studio_theme.icon("play", "accent_fg", 13))
-            self.cache_btn.setIcon(studio_theme.icon("download", "text", 13))
-            self.export_btn.setIcon(studio_theme.icon("layers", "muted", 13))
+        sz = 12 if is_grid else 13
+        pri_icon_hex = "#09090b" if studio_theme.is_dark else "#ffffff"
+        self.read_btn.setIcon(studio_theme.icon("play", "accent_fg", sz, color_override=pri_icon_hex))
+        self.cache_btn.setIcon(studio_theme.icon("download", "text", sz))
+        self.export_btn.setIcon(studio_theme.icon("layers", "muted", sz))
+        self.update()
+
+    def apply_theme(self) -> None:
+        t = resolved_tokens(studio_theme.name, studio_theme.accent_key)
+        is_dark = studio_theme.is_dark
+        pri_bg = "#ffffff" if is_dark else "#09090b"
+        pri_fg = "#09090b" if is_dark else "#ffffff"
+        pri_hover = "#e4e4e7" if is_dark else "#27272a"
+        border_col = t["accent"] if self._selected else t["border"]
+        border_w = "1.5px" if self._selected else "1px"
+        card_r = int(studio_theme.metric("card_r"))
+        self.setStyleSheet(
+            f"QFrame#studioCard {{ background: {t['card']}; border: {border_w} solid {border_col}; "
+            f"border-radius: {card_r}px; }}"
+            f" QFrame#studioCard QLabel[role=\"strong\"] {{ color: {t['text']}; background: transparent; }}"
+            f" QFrame#studioCard QLabel[role=\"muted\"] {{ color: {t['muted']}; background: transparent; }}"
+            f" QFrame#studioCard QPushButton[tier=\"primary\"] {{ background: {pri_bg}; color: {pri_fg}; "
+            f"border: 1px solid {pri_bg}; border-radius: 8px; font-weight: 600; }}"
+            f" QFrame#studioCard QPushButton[tier=\"primary\"]:hover {{ background: {pri_hover}; "
+            f"border-color: {pri_hover}; }}"
+            f" QFrame#studioCard QPushButton[pill=\"true\"] {{ background: {t['card2']}; color: {t['text']}; "
+            f"border: 1px solid {t['border_strong']}; border-radius: 13px; }}"
+            f" QFrame#studioCard QPushButton[pill=\"true\"]:hover {{ background: {t['hover']}; }}"
+            f" QFrame#studioCard QPushButton[tier=\"ghost\"] {{ background: transparent; color: {t['muted']}; "
+            f"border: 1px solid transparent; border-radius: 8px; }}"
+            f" QFrame#studioCard QPushButton[tier=\"ghost\"]:hover {{ background: {t['hover']}; color: {t['text']}; }}"
+        )
+        self._sync_icons()
+        self.cover_widget.update()
+        self.category_badge.update()
+        self.source_badge.update()
+        for chip in self._chip_widgets:
+            chip.update()
+        self._refresh_elided_labels()
         self.update()
 
     @property
@@ -1248,6 +1283,7 @@ class EbookCatalogCard(QFrame):
             return
         self._selected = flag
         self.setProperty("search_hit", flag)
+        self.apply_theme()
         style = self.style()
         if style is not None:
             style.unpolish(self)
@@ -1307,7 +1343,9 @@ class EbookCatalogCard(QFrame):
         self._chips_layout.addStretch(1)
         self._chips_host.setVisible(bool(self._chip_widgets))
 
-    def _apply_item_to_views(self) -> None:
+    def _refresh_elided_labels(self) -> None:
+        if not hasattr(self, "_item") or not self._item:
+            return
         title = self._item["title"]
         author = self._item["author"]
         pub_year = _clean_display_token(str(self._item.get("pub_year") or ""))
@@ -1320,13 +1358,33 @@ class EbookCatalogCard(QFrame):
         elif lang:
             meta_parts.append("中文")
 
-        max_title_px = 152 if self._mode == "grid" else 340
+        if self._mode == "grid":
+            avail_w = max(140, self.width() - 28) if self.width() > 120 else 152
+            max_title_px = avail_w
+            max_intro_px = avail_w
+        else:
+            avail_right = max(220, self.width() - 130) if self.width() > 260 else 360
+            max_title_px = max(180, avail_right - 120) if self.width() > 360 else 340
+            max_intro_px = max(240, avail_right) if self.width() > 360 else 460
+
         t_fm = self.title_label.fontMetrics()
         self.title_label.setText(t_fm.elidedText(title, Qt.ElideRight, max_title_px))
 
         a_fm = self.author_label.fontMetrics()
         meta_line = " · ".join(p for p in meta_parts if p)
         self.author_label.setText(a_fm.elidedText(meta_line, Qt.ElideRight, max_title_px))
+
+        intro = self._item.get("intro") or ""
+        if intro and self._mode != "grid":
+            i_fm = self.intro_label.fontMetrics()
+            self.intro_label.setText(i_fm.elidedText(intro, Qt.ElideRight, max_intro_px))
+            self.intro_label.setVisible(True)
+        else:
+            self.intro_label.setText("")
+            self.intro_label.setVisible(False)
+
+    def _apply_item_to_views(self) -> None:
+        self._refresh_elided_labels()
 
         cat = self._item.get("category") or ""
         if cat:
@@ -1342,19 +1400,14 @@ class EbookCatalogCard(QFrame):
         else:
             self.source_badge.setVisible(False)
 
-        intro = self._item.get("intro") or ""
-        if intro and self._mode != "grid":
-            i_fm = self.intro_label.fontMetrics()
-            self.intro_label.setText(i_fm.elidedText(intro, Qt.ElideRight, 460))
-            self.intro_label.setVisible(True)
-        else:
-            self.intro_label.setText("")
-            self.intro_label.setVisible(False)
-
         self._rebuild_chips()
 
         pool = self._cover_pool if self._cover_pool is not None else shared_cover_pool()
         pool.bind_widget(self.cover_widget, self._item, store=self._store)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._refresh_elided_labels()
 
     def _emit_read(self) -> None:
         self.selected.emit(dict(self._item))
