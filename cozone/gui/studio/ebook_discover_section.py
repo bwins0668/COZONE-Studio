@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import inspect
 import os
+import threading
 import unicodedata
 from typing import TYPE_CHECKING, Any
 
@@ -99,15 +100,22 @@ class EbookDiscoverSection(QWidget):
         self._initial_loaded = False
         self._req_gen = 0
         self._active_worker: FnWorker | None = None
+        self._active_cancel_event: threading.Event | None = None
+        self._active_request_key: tuple[int, str, str, str, int] | None = None
+        self._interrupted_request: dict[str, Any] | None = None
+        self._retry_target: dict[str, Any] | None = None
+        self._auto_resume_on_show: bool = False
 
         self._mode: str = "category"  # "category" | "search"
         self._active_category: str = "all"
         self._active_query: str = ""
         self._active_source_id: str = ""
+        self._active_page: int = 1
         self._sources_expanded: bool = False
 
         self._raw_items: list[dict[str, Any]] = []
         self._source_counts: dict[str, int] = {}
+        self._source_names: dict[str, str] = {}
         self._queried_source_count: int = 0
         self._last_error: str = ""
 
@@ -117,8 +125,8 @@ class EbookDiscoverSection(QWidget):
         self.source_buttons: dict[str, QPushButton] = {}
 
         self._build_ui()
-        self._sync_icons()
-        _bind_theme_changed(self, "_sync_icons")
+        self.apply_theme()
+        _bind_theme_changed(self, "apply_theme")
         self.refresh_sources()
         self._show_idle_empty_state()
 
@@ -150,16 +158,18 @@ class EbookDiscoverSection(QWidget):
         self.search_edit.setMinimumHeight(34)
         self.search_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._search_lead_action = self.search_edit.addAction(
-            studio_theme.icon("search", "subtle", 14),
+            studio_theme.icon("search", "muted", 14),
             QLineEdit.LeadingPosition,
         )
         self.search_edit.returnPressed.connect(self._on_search_submitted)
+        self.search_edit.textChanged.connect(self._on_search_text_changed)
         header_row.addWidget(self.search_edit, 1)
 
         self.search_btn = QPushButton("全源搜索", self)
         self.search_btn.setObjectName("ebookDiscoverSearchBtn")
         self.search_btn.setProperty("tier", "primary")
         self.search_btn.setCursor(Qt.PointingHandCursor)
+        self.search_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.search_btn.setMinimumHeight(34)
         self.search_btn.setToolTip("检索全部已启用书源")
         self.search_btn.clicked.connect(self._on_search_submitted)
@@ -170,7 +180,7 @@ class EbookDiscoverSection(QWidget):
         self.format_combo.setAccessibleName("按电子书格式筛选")
         self.format_combo.setToolTip("筛选书籍格式")
         self.format_combo.setMinimumHeight(34)
-        self.format_combo.setMinimumWidth(124)
+        self.format_combo.setMinimumWidth(112)
         for label, code in _FORMAT_FILTER_OPTIONS:
             self.format_combo.addItem(label, code)
         self.format_combo.currentIndexChanged.connect(self._on_format_filter_changed)
@@ -180,6 +190,7 @@ class EbookDiscoverSection(QWidget):
         self.manage_sources_btn.setObjectName("ebookDiscoverManageSourcesBtn")
         self.manage_sources_btn.setProperty("tier", "ghost")
         self.manage_sources_btn.setCursor(Qt.PointingHandCursor)
+        self.manage_sources_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.manage_sources_btn.setMinimumHeight(34)
         self.manage_sources_btn.setToolTip("管理书源与测速")
         self.manage_sources_btn.clicked.connect(self.manage_sources_requested.emit)
@@ -208,10 +219,11 @@ class EbookDiscoverSection(QWidget):
         cat_row.setContentsMargins(0, 0, 0, 0)
         cat_row.setSpacing(10)
 
-        cat_caption = QLabel("题材分类", self.filter_card)
-        cat_caption.setTextFormat(Qt.PlainText)
-        cat_caption.setProperty("role", "subtle")
-        cat_row.addWidget(cat_caption, 0, Qt.AlignTop)
+        self.cat_caption = QLabel("题材分类", self.filter_card)
+        self.cat_caption.setObjectName("ebookDiscoverCatCaption")
+        self.cat_caption.setTextFormat(Qt.PlainText)
+        self.cat_caption.setProperty("role", "muted")
+        cat_row.addWidget(self.cat_caption, 0, Qt.AlignTop)
 
         self._cat_pills_host = QWidget(self.filter_card)
         self._cat_flow = FlowLayout(self._cat_pills_host, margin=0, spacing=6)
@@ -247,10 +259,11 @@ class EbookDiscoverSection(QWidget):
         src_row.setContentsMargins(0, 0, 0, 0)
         src_row.setSpacing(10)
 
-        src_caption = QLabel("实时书源", self.filter_card)
-        src_caption.setTextFormat(Qt.PlainText)
-        src_caption.setProperty("role", "subtle")
-        src_row.addWidget(src_caption, 0, Qt.AlignTop)
+        self.src_caption = QLabel("实时书源", self.filter_card)
+        self.src_caption.setObjectName("ebookDiscoverSrcCaption")
+        self.src_caption.setTextFormat(Qt.PlainText)
+        self.src_caption.setProperty("role", "muted")
+        src_row.addWidget(self.src_caption, 0, Qt.AlignTop)
 
         self._src_pills_host = QWidget(self.filter_card)
         self._src_flow = FlowLayout(self._src_pills_host, margin=0, spacing=6)
@@ -265,6 +278,48 @@ class EbookDiscoverSection(QWidget):
 
         fc_body.addLayout(src_row)
         root.addWidget(self.filter_card, 0)
+
+        # 3c. Contextual Retry Banner bound to current (source_id, keyword)
+        self.retry_banner = QFrame(self)
+        self.retry_banner.setObjectName("ebookDiscoverRetryBanner")
+        retry_row = QHBoxLayout(self.retry_banner)
+        retry_row.setContentsMargins(12, 8, 12, 8)
+        retry_row.setSpacing(10)
+
+        self.retry_icon_label = QLabel(self.retry_banner)
+        self.retry_icon_label.setObjectName("ebookDiscoverRetryIcon")
+        self.retry_icon_label.setFixedSize(16, 16)
+        retry_row.addWidget(self.retry_icon_label, 0, Qt.AlignVCenter)
+
+        self.retry_banner_label = QLabel("", self.retry_banner)
+        self.retry_banner_label.setObjectName("ebookDiscoverRetryLabel")
+        self.retry_banner_label.setTextFormat(Qt.PlainText)
+        self.retry_banner_label.setProperty("role", "body")
+        self.retry_banner_label.setWordWrap(True)
+        retry_row.addWidget(self.retry_banner_label, 1, Qt.AlignVCenter)
+
+        self.retry_banner_btn = QPushButton("重试", self.retry_banner)
+        self.retry_banner_btn.setObjectName("ebookDiscoverRetryBtn")
+        self.retry_banner_btn.setProperty("tier", "primary")
+        self.retry_banner_btn.setCursor(Qt.PointingHandCursor)
+        self.retry_banner_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.retry_banner_btn.setMinimumHeight(28)
+        self.retry_banner_btn.setToolTip("重试当前检索")
+        self.retry_banner_btn.clicked.connect(self._on_retry_banner_clicked)
+        retry_row.addWidget(self.retry_banner_btn, 0, Qt.AlignVCenter)
+
+        self.retry_dismiss_btn = QPushButton("忽略", self.retry_banner)
+        self.retry_dismiss_btn.setObjectName("ebookDiscoverRetryDismissBtn")
+        self.retry_dismiss_btn.setProperty("tier", "ghost")
+        self.retry_dismiss_btn.setCursor(Qt.PointingHandCursor)
+        self.retry_dismiss_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.retry_dismiss_btn.setMinimumHeight(28)
+        self.retry_dismiss_btn.setToolTip("关闭重试提示")
+        self.retry_dismiss_btn.clicked.connect(self._on_retry_banner_dismissed)
+        retry_row.addWidget(self.retry_dismiss_btn, 0, Qt.AlignVCenter)
+
+        self.retry_banner.setVisible(False)
+        root.addWidget(self.retry_banner, 0)
 
         # 4. Main Content Switcher: Page 0 = EmptyState, Page 1 = 2-Column Scrollable Results Grid
         self.content_stack = QStackedWidget(self)
@@ -316,11 +371,33 @@ class EbookDiscoverSection(QWidget):
             pass
         return list(STANDARD_CATEGORIES)
 
+    def apply_theme(self) -> None:
+        """Apply dynamic theme tokens for icons and contextual retry banner."""
+        self._sync_icons()
+        try:
+            card_bg = studio_theme.token("card2")
+            border_c = studio_theme.token("border_strong")
+            text_c = studio_theme.token("text")
+            self.retry_banner.setStyleSheet(
+                f"QFrame#ebookDiscoverRetryBanner {{"
+                f" background: {card_bg};"
+                f" border: 1px solid {border_c};"
+                f" border-radius: 10px;"
+                f"}}"
+                f"QLabel#ebookDiscoverRetryLabel {{ color: {text_c}; background: transparent; }}"
+            )
+            self.retry_icon_label.setPixmap(studio_theme.pixmap("alert", "text", 15))
+            self.update()
+        except RuntimeError:
+            pass
+
     def _sync_icons(self) -> None:
         try:
-            self._search_lead_action.setIcon(studio_theme.icon("search", "subtle", 14))
+            self._search_lead_action.setIcon(studio_theme.icon("search", "muted", 14))
             self.search_btn.setIcon(studio_theme.icon("search", "accent_fg", 14))
             self.manage_sources_btn.setIcon(studio_theme.icon("sliders", "muted", 14))
+            if hasattr(self, "retry_banner_btn"):
+                self.retry_banner_btn.setIcon(studio_theme.icon("rotate_cw", "accent_fg", 13))
         except RuntimeError:
             pass
 
@@ -328,8 +405,19 @@ class EbookDiscoverSection(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        self.ensure_initial_load()
+        if self._shut:
+            return
+        if self._interrupted_request is not None:
+            self._handle_return_with_interrupted_request()
+        else:
+            self.ensure_initial_load()
         self._maybe_reflow_columns()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        if self._shut:
+            return
+        self._cancel_inflight_on_leave()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -353,9 +441,22 @@ class EbookDiscoverSection(QWidget):
         """Cancel any running discovery worker cleanly without blocking GUI teardown."""
         if self._shut:
             return
+        if self._active_worker is not None and self._active_request_key is not None:
+            gen, sid, cat_id, kw, page = self._active_request_key
+            self._interrupted_request = {
+                "mode": self._mode,
+                "source_id": sid,
+                "category_id": cat_id,
+                "keyword": kw,
+                "page": page,
+                "request_gen": gen,
+                "request_key": self._active_request_key,
+            }
         self._shut = True
         self._req_gen += 1
+        self._active_request_key = None
         self._cancel_active_worker()
+        self._hide_retry_banner()
         self._clear_cards()
 
     # ------------------------------------------------------------------ Public actions
@@ -365,6 +466,27 @@ class EbookDiscoverSection(QWidget):
 
     def current_source_filter(self) -> str:
         return self._active_source_id
+
+    def current_page(self) -> int:
+        return self._active_page
+
+    def current_request_key(self) -> tuple[int, str, str, str, int]:
+        """Return active ``(request_gen, source_id, category_id, keyword, page)`` key."""
+        cat_id = self._active_category if self._mode == "category" else ""
+        keyword = self._active_query if self._mode == "search" else ""
+        return (
+            self._req_gen,
+            self._active_source_id,
+            cat_id,
+            keyword,
+            self._active_page,
+        )
+
+    def has_active_request(self) -> bool:
+        return self._active_worker is not None
+
+    def interrupted_request(self) -> dict[str, Any] | None:
+        return dict(self._interrupted_request) if self._interrupted_request is not None else None
 
     def current_format_filter(self) -> str:
         return str(self.format_combo.currentData() or "").strip().lower()
@@ -378,7 +500,7 @@ class EbookDiscoverSection(QWidget):
     def refresh_search_history(self) -> None:
         self.history_bar.refresh()
 
-    def load_category(self, category_key: str = "all", *, source_id: str = "") -> None:
+    def load_category(self, category_key: str = "all", *, source_id: str = "", page: int = 1) -> None:
         """Browse books in ``category_key`` immediately without requiring login or search keywords."""
         if self._shut:
             return
@@ -386,36 +508,45 @@ class EbookDiscoverSection(QWidget):
         raw_cat = str(category_key or "all").strip().lower()
         cat_key = raw_cat if raw_cat in CATEGORY_LABELS else normalize_category_key(raw_cat)
         target_sid = str(source_id or "").strip()
+        safe_page = max(1, int(page or 1))
 
         self._mode = "category"
         self._active_category = cat_key
         self._active_query = ""
         self._active_source_id = target_sid
+        self._active_page = safe_page
         self._last_error = ""
+        self._interrupted_request = None
+        self._hide_retry_banner()
 
         self._set_checked_category_pill(cat_key)
         self._sync_source_pill_checked()
 
         self._req_gen += 1
         gen = self._req_gen
+        req_key: tuple[int, str, str, str, int] = (gen, target_sid, cat_key, "", safe_page)
+        self._active_request_key = req_key
         self._cancel_active_worker()
         self._enter_loading_feedback(
             f"正在加载「{CATEGORY_LABELS.get(cat_key, '全部精选')}」书目…"
         )
 
         hub_ref = self.hub
+        cancel_ev = threading.Event()
+        self._active_cancel_event = cancel_ev
 
         def _job(stop: Callable[[], bool]) -> dict[str, Any]:
-            if stop():
-                return {"items": [], "enabled_sources": []}
+            effective_stop = lambda: cancel_ev.is_set() or stop()
+            if effective_stop():
+                return {"items": [], "sources": []}
             sources = hub_ref.list_sources()
             items = _call_hub_method(
                 hub_ref.browse_category,
                 cat_key,
                 source_id=target_sid,
-                page=1,
+                page=safe_page,
                 max_sources=8,
-                cancel=stop,
+                cancel=effective_stop,
             )
             return {
                 "items": list(items or ()),
@@ -425,21 +556,31 @@ class EbookDiscoverSection(QWidget):
         worker = FnWorker(_job, abandon=True)
         self._active_worker = worker
         worker.done.connect(
-            lambda res, err, g=gen, w=worker: self._on_category_done(g, w, res, err),
+            lambda res, err, rk=req_key, w=worker: self._on_category_done(rk, w, res, err),
             Qt.QueuedConnection,
         )
         worker.start()
 
-    def run_search(self, query: str | None = None) -> None:
+    def run_search(
+        self,
+        query: str | None = None,
+        *,
+        source_id: str = "",
+        page: int = 1,
+    ) -> None:
         """Fan out multi-source federated search across all enabled Legado and public providers."""
         if self._shut:
             return
         raw_q = self.search_edit.text() if query is None else str(query or "")
         clean_q = sanitize_search_query(raw_q)
+        target_sid = str(source_id or "").strip()
+        safe_page = max(1, int(page or 1))
         if self.search_edit.text().strip() != clean_q:
+            self.search_edit.blockSignals(True)
             self.search_edit.setText(clean_q)
+            self.search_edit.blockSignals(False)
         if not clean_q:
-            self.load_category(self._active_category or "all")
+            self.load_category(self._active_category or "all", source_id=target_sid, page=1)
             return
 
         self._initial_loaded = True
@@ -452,29 +593,38 @@ class EbookDiscoverSection(QWidget):
 
         self._mode = "search"
         self._active_query = clean_q
-        self._active_source_id = ""
+        self._active_source_id = target_sid
+        self._active_page = safe_page
         self._last_error = ""
+        self._interrupted_request = None
+        self._hide_retry_banner()
 
         self._set_checked_category_pill("")
         self._sync_source_pill_checked()
 
         self._req_gen += 1
         gen = self._req_gen
+        req_key: tuple[int, str, str, str, int] = (gen, target_sid, "", clean_q, safe_page)
+        self._active_request_key = req_key
         self._cancel_active_worker()
         self._enter_loading_feedback(f"正在检索「{clean_q}」…")
 
         hub_ref = self.hub
+        cancel_ev = threading.Event()
+        self._active_cancel_event = cancel_ev
 
         def _job(stop: Callable[[], bool]) -> dict[str, Any]:
-            if stop():
+            effective_stop = lambda: cancel_ev.is_set() or stop()
+            if effective_stop():
                 return {"items": [], "source_counts": {}, "sources": []}
             sources = hub_ref.list_sources()
             payload = _call_hub_method(
                 hub_ref.search_all,
                 clean_q,
-                page=1,
+                source_id=target_sid,
+                page=safe_page,
                 max_workers=10,
-                cancel=stop,
+                cancel=effective_stop,
             )
             if isinstance(payload, dict):
                 items = list(payload.get("items") or ())
@@ -495,22 +645,223 @@ class EbookDiscoverSection(QWidget):
         worker = FnWorker(_job, abandon=True)
         self._active_worker = worker
         worker.done.connect(
-            lambda res, err, g=gen, w=worker: self._on_search_done(g, w, res, err),
+            lambda res, err, rk=req_key, w=worker: self._on_search_done(rk, w, res, err),
             Qt.QueuedConnection,
         )
         worker.start()
 
     search_books = run_search
 
-    # ------------------------------------------------------------------ Worker callbacks
+    # ------------------------------------------------------------------ Worker callbacks & cancellation
 
     def _cancel_active_worker(self) -> None:
+        cancel_ev = self._active_cancel_event
+        self._active_cancel_event = None
+        if cancel_ev is not None:
+            cancel_ev.set()
         worker = self._active_worker
         self._active_worker = None
         if worker is not None:
             worker.cancel()
             disconnect_all(worker.done)
             release(worker)
+
+    def _cancel_inflight_on_leave(self) -> None:
+        if self._active_worker is None or self._active_request_key is None:
+            return
+        gen, sid, cat_id, kw, page = self._active_request_key
+        interrupted = {
+            "mode": self._mode,
+            "source_id": sid,
+            "category_id": cat_id,
+            "keyword": kw,
+            "page": page,
+            "request_gen": gen,
+            "request_key": self._active_request_key,
+        }
+        self._interrupted_request = interrupted
+        self._req_gen += 1
+        self._active_request_key = None
+        self._cancel_active_worker()
+        self.status_label.setText("已取消进行中的检索")
+        if not self._cards:
+            self._empty_action_mode = "retry"
+            self.empty_state.set_content(
+                "检索已中断",
+                "离开页面时已取消进行中的请求，点击重试继续当前检索",
+                icon_name="alert",
+                action_text="重试",
+                secondary_text="书源管理",
+            )
+            self.content_stack.setCurrentWidget(self.empty_state)
+        self._show_retry_banner(interrupted, reason="interrupted")
+
+    def _request_matches_current_binding(self, req: dict[str, Any] | None) -> bool:
+        if not isinstance(req, dict):
+            return False
+        mode = str(req.get("mode") or "")
+        sid = str(req.get("source_id") or "").strip()
+        if mode != self._mode or sid != self._active_source_id:
+            return False
+        if mode == "search":
+            kw = str(req.get("keyword") or "").strip()
+            edit_kw = sanitize_search_query(self.search_edit.text())
+            bound_kw = edit_kw if edit_kw else self._active_query
+            return bool(kw) and kw == bound_kw
+        cat_id = str(req.get("category_id") or "all").strip()
+        return cat_id == (self._active_category or "all")
+
+    def _handle_return_with_interrupted_request(self) -> None:
+        req = self._interrupted_request
+        if req is None or self._active_worker is not None:
+            return
+        if not self._request_matches_current_binding(req):
+            self._interrupted_request = None
+            self._hide_retry_banner()
+            return
+        if self._auto_resume_on_show:
+            self.resume_interrupted_request()
+            return
+        self._show_retry_banner(req, reason="interrupted")
+
+    def resume_interrupted_request(self) -> bool:
+        """Resume the recorded interrupted request if it still matches current binding."""
+        req = self._interrupted_request
+        if self._shut or req is None or not self._request_matches_current_binding(req):
+            self._interrupted_request = None
+            self._hide_retry_banner()
+            return False
+        self._dispatch_retry_target(req)
+        return True
+
+    def _source_display_name(self, source_id: str) -> str:
+        sid = str(source_id or "").strip()
+        if not sid:
+            return "全部书源"
+        if sid in self._source_names:
+            return self._source_names[sid]
+        try:
+            for s in self.hub.list_sources() or ():
+                if isinstance(s, dict) and str(s.get("source_id") or "").strip() == sid:
+                    name = str(s.get("name") or s.get("source_name") or sid).strip()
+                    self._source_names[sid] = name
+                    return name
+        except Exception:
+            pass
+        return sid
+
+    def _show_retry_banner(self, target: dict[str, Any], *, reason: str = "interrupted") -> None:
+        self._retry_target = dict(target)
+        mode = str(target.get("mode") or "search")
+        sid = str(target.get("source_id") or "").strip()
+        kw = str(target.get("keyword") or "").strip()
+        cat_id = str(target.get("category_id") or "all").strip()
+        src_name = self._source_display_name(sid)
+
+        if mode == "search" and kw:
+            scope_desc = f"「{kw}」（{src_name}）"
+        else:
+            cat_label = CATEGORY_LABELS.get(cat_id, "全部精选")
+            scope_desc = f"「{cat_label}」（{src_name}）"
+
+        if reason == "error":
+            msg = f"检索 {scope_desc} 暂时失败，点击重试再次请求"
+        else:
+            msg = f"上次检索 {scope_desc} 已中断，点击重试继续"
+        self.retry_banner_label.setText(msg)
+        self.retry_banner_btn.setText("重试")
+        self.retry_banner.setVisible(True)
+
+    def _hide_retry_banner(self) -> None:
+        self._retry_target = None
+        if hasattr(self, "retry_banner"):
+            self.retry_banner.setVisible(False)
+
+    def _dispatch_retry_target(self, target: dict[str, Any]) -> None:
+        mode = str(target.get("mode") or "search")
+        sid = str(target.get("source_id") or "").strip()
+        page = max(1, int(target.get("page") or 1))
+        if mode == "search":
+            kw = str(target.get("keyword") or "").strip()
+            if kw:
+                self.run_search(kw, source_id=sid, page=page)
+                return
+        cat_id = str(target.get("category_id") or self._active_category or "all").strip()
+        self.load_category(cat_id, source_id=sid, page=page)
+
+    def _on_retry_banner_clicked(self) -> None:
+        target = self._retry_target or self._interrupted_request
+        if target is None or not self._request_matches_current_binding(target):
+            self._interrupted_request = None
+            self._hide_retry_banner()
+            return
+        self._dispatch_retry_target(target)
+
+    def _on_retry_banner_dismissed(self) -> None:
+        self._interrupted_request = None
+        self._hide_retry_banner()
+
+    def _on_search_text_changed(self, text: str) -> None:
+        target = self._retry_target or self._interrupted_request
+        if target is None or str(target.get("mode") or "") != "search":
+            return
+        expected_kw = str(target.get("keyword") or "").strip()
+        current_kw = sanitize_search_query(text)
+        if current_kw != expected_kw:
+            self._interrupted_request = None
+            self._hide_retry_banner()
+
+    def _validate_callback_key(
+        self,
+        req_key: tuple[int, str, str, str, int] | int,
+        *,
+        expected_mode: str,
+        worker: FnWorker | None,
+    ) -> tuple[int, str, str, str, int] | None:
+        """Strictly validate ``(request_gen, source_id, category_id, keyword, page)``."""
+        if self._shut:
+            return None
+        if self._mode != expected_mode:
+            return None
+        if worker is not None and self._active_worker is not None and worker is not self._active_worker:
+            return None
+        if self._active_request_key is None:
+            return None
+        if isinstance(req_key, tuple):
+            if len(req_key) != 5:
+                return None
+            norm_key = (
+                int(req_key[0]),
+                str(req_key[1] or "").strip(),
+                str(req_key[2] or "").strip(),
+                str(req_key[3] or "").strip(),
+                max(1, int(req_key[4] or 1)),
+            )
+            if norm_key != self._active_request_key or norm_key != self.current_request_key():
+                return None
+            return norm_key
+        try:
+            gen_int = int(req_key)
+        except (TypeError, ValueError):
+            return None
+        if gen_int != self._req_gen or self._active_request_key[0] != gen_int:
+            return None
+        return self._active_request_key
+
+    def _bind_items_to_source(
+        self,
+        items: list[dict[str, Any]],
+        target_sid: str,
+    ) -> list[dict[str, Any]]:
+        """Filter and project returned items strictly onto ``target_sid`` when specified."""
+        if not target_sid:
+            return items
+        bound: list[dict[str, Any]] = []
+        for it in items:
+            proj = self._project_item_for_source(it, target_sid)
+            if proj is not None and str(proj.get("source_id") or "").strip() == target_sid:
+                bound.append(proj)
+        return bound
 
     def _enter_loading_feedback(self, status_text: str) -> None:
         self.status_label.setText(status_text)
@@ -527,16 +878,22 @@ class EbookDiscoverSection(QWidget):
 
     def _on_category_done(
         self,
-        gen: int,
-        worker: FnWorker,
+        req_key: tuple[int, str, str, str, int] | int,
+        worker: FnWorker | None,
         result: Any,
         error: Any,
     ) -> None:
-        if self._active_worker is worker:
-            self._active_worker = None
-        release(worker)
-        if self._shut or gen != self._req_gen:
+        if worker is not None:
+            if self._active_worker is worker:
+                self._active_worker = None
+                self._active_cancel_event = None
+            release(worker)
+        validated = self._validate_callback_key(req_key, expected_mode="category", worker=worker)
+        if validated is None:
             return
+
+        _gen, target_sid, cat_id, _kw, page = validated
+        self._active_request_key = None
 
         if error is not None:
             self._last_error = str(error)
@@ -545,15 +902,26 @@ class EbookDiscoverSection(QWidget):
             self._queried_source_count = 0
             self.refresh_sources()
             self._render_filtered_results()
+            self._show_retry_banner(
+                {
+                    "mode": "category",
+                    "source_id": target_sid,
+                    "category_id": cat_id,
+                    "keyword": "",
+                    "page": page,
+                },
+                reason="error",
+            )
             return
 
         payload = result if isinstance(result, dict) else {}
-        items = [dict(it) for it in (payload.get("items") or ()) if isinstance(it, dict)]
+        raw_items = [dict(it) for it in (payload.get("items") or ()) if isinstance(it, dict)]
+        items = self._bind_items_to_source(raw_items, target_sid)
         sources = [dict(s) for s in (payload.get("sources") or ()) if isinstance(s, dict)]
 
         counts = self._tally_item_sources(items)
         enabled_sources = [s for s in sources if s.get("enabled", True)]
-        if self._active_source_id:
+        if target_sid:
             queried_n = 1
         elif enabled_sources:
             queried_n = max(len(counts), min(8, len(enabled_sources)))
@@ -561,6 +929,7 @@ class EbookDiscoverSection(QWidget):
             queried_n = len(counts)
 
         self._last_error = ""
+        self._hide_retry_banner()
         self._raw_items = items
         self._source_counts = counts
         self._queried_source_count = queried_n
@@ -569,16 +938,22 @@ class EbookDiscoverSection(QWidget):
 
     def _on_search_done(
         self,
-        gen: int,
-        worker: FnWorker,
+        req_key: tuple[int, str, str, str, int] | int,
+        worker: FnWorker | None,
         result: Any,
         error: Any,
     ) -> None:
-        if self._active_worker is worker:
-            self._active_worker = None
-        release(worker)
-        if self._shut or gen != self._req_gen:
+        if worker is not None:
+            if self._active_worker is worker:
+                self._active_worker = None
+                self._active_cancel_event = None
+            release(worker)
+        validated = self._validate_callback_key(req_key, expected_mode="search", worker=worker)
+        if validated is None:
             return
+
+        _gen, target_sid, _cat_id, kw, page = validated
+        self._active_request_key = None
 
         if error is not None:
             self._last_error = str(error)
@@ -587,19 +962,37 @@ class EbookDiscoverSection(QWidget):
             self._queried_source_count = 0
             self.refresh_sources()
             self._render_filtered_results()
+            self._show_retry_banner(
+                {
+                    "mode": "search",
+                    "source_id": target_sid,
+                    "category_id": "",
+                    "keyword": kw,
+                    "page": page,
+                },
+                reason="error",
+            )
             return
 
         payload = result if isinstance(result, dict) else {}
-        items = [dict(it) for it in (payload.get("items") or ()) if isinstance(it, dict)]
+        raw_items = [dict(it) for it in (payload.get("items") or ()) if isinstance(it, dict)]
+        items = self._bind_items_to_source(raw_items, target_sid)
         sources = [dict(s) for s in (payload.get("sources") or ()) if isinstance(s, dict)]
         raw_counts = payload.get("source_counts")
-        if isinstance(raw_counts, dict) and raw_counts:
+        if target_sid:
+            counts = {target_sid: len(items)} if items else {}
+        elif isinstance(raw_counts, dict) and raw_counts:
             counts = {str(k): max(0, int(v or 0)) for k, v in raw_counts.items()}
         else:
             counts = self._tally_item_sources(items)
 
-        queried_n = len(counts) if counts else sum(1 for s in sources if s.get("enabled", True))
+        queried_n = (
+            1
+            if target_sid
+            else (len(counts) if counts else sum(1 for s in sources if s.get("enabled", True)))
+        )
         self._last_error = ""
+        self._hide_retry_banner()
         self._raw_items = items
         self._source_counts = counts
         self._queried_source_count = queried_n
@@ -649,7 +1042,9 @@ class EbookDiscoverSection(QWidget):
         for s in sources:
             sid = str(s.get("source_id") or "").strip()
             if sid:
-                name_by_id[sid] = str(s.get("name") or s.get("source_name") or sid).strip()
+                disp_name = str(s.get("name") or s.get("source_name") or sid).strip()
+                name_by_id[sid] = disp_name
+                self._source_names[sid] = disp_name
                 try:
                     weight_by_id[sid] = int(s.get("weight", 50))
                 except (TypeError, ValueError):
@@ -746,11 +1141,17 @@ class EbookDiscoverSection(QWidget):
     def _on_source_pill_clicked(self, source_id: str) -> None:
         sid = str(source_id or "").strip()
         if self._mode == "search" and self._active_query:
+            if self._active_worker is not None or not self._raw_items:
+                self.run_search(self._active_query, source_id=sid, page=1)
+                return
             self._active_source_id = sid
+            if self._retry_target is not None and str(self._retry_target.get("source_id") or "") != sid:
+                self._interrupted_request = None
+                self._hide_retry_banner()
             self._sync_source_pill_checked()
             self._render_filtered_results()
             return
-        self.load_category(self._active_category or "all", source_id=sid)
+        self.load_category(self._active_category or "all", source_id=sid, page=1)
 
     def _on_format_filter_changed(self, _index: int = 0) -> None:
         if self._active_worker is not None:
@@ -928,7 +1329,7 @@ class EbookDiscoverSection(QWidget):
         vw = vp.width() if vp is not None else self.width()
         if vw < 240:
             vw = max(vw, self.content_stack.width(), self.width() - 48)
-        if self.isVisible() and 0 < vw < 656:
+        if self.isVisible() and 0 < vw < 684:
             return 1
         return 2
 
@@ -1015,7 +1416,7 @@ class EbookDiscoverSection(QWidget):
                 "书源检索暂时不可用",
                 "请检查网络连接，或在书源管理中测速探活并切换可用书源",
                 icon_name="alert",
-                action_text="重试检索",
+                action_text="重试",
                 secondary_text="书源管理",
             )
         elif self._raw_items and (self._active_source_id or self.current_format_filter()):
@@ -1059,9 +1460,13 @@ class EbookDiscoverSection(QWidget):
             return
         if self._empty_action_mode == "retry":
             if self._mode == "search" and self._active_query:
-                self.run_search(self._active_query)
+                self.run_search(self._active_query, source_id=self._active_source_id, page=self._active_page)
             else:
-                self.load_category(self._active_category or "all", source_id=self._active_source_id)
+                self.load_category(
+                    self._active_category or "all",
+                    source_id=self._active_source_id,
+                    page=self._active_page,
+                )
             return
         self.load_category("all")
 

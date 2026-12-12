@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import codecs
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import hashlib
 import html
@@ -160,6 +161,67 @@ _HARD_PAYWALL_RE = re.compile(
     r"网页可能只提供片段|网页字体有变化|请前往.*官方阅读",
     re.IGNORECASE,
 )
+_HTML_TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_HTML_SCRIPT_STYLE_STRIP_RE = re.compile(
+    r"<(head|title|script|style|noscript)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_ANTIBOT_HTML_STRONG_RE = re.compile(
+    r"/cdn-cgi/challenge-platform|/cdn-cgi/l/chk_jschl|"
+    r"\bcf_chl_opt\b|\b_cf_chl_tk\b|window\._cf_chl|"
+    r"\bcf-browser-verification\b|\bcf-challenge-running\b|\bcf-turnstile\b|"
+    r"challenges\.cloudflare\.com|"
+    r"""id\s*=\s*["']challenge-form["']|"""
+    r"""name\s*=\s*["'](?:jschl_vc|jschl_answer)["']|"""
+    r"\bddos-guard\b|\bacw_sc__v2\b",
+    re.IGNORECASE,
+)
+_ANTIBOT_TITLE_STRONG_RE = re.compile(
+    r"just\s+a\s+moment|"
+    r"attention\s+required!\s*\|\s*cloudflare|"
+    r"please\s+wait\.{0,3}\s*\|\s*cloudflare|"
+    r"checking\s+your\s+browser|"
+    r"verify\s+you\s+are\s+human|"
+    r"ddos-guard|"
+    r"error\s+(?:1020|52[0-6])\b|"
+    r"安全验证|人机验证|访问验证|网站防火墙|百度安全验证",
+    re.IGNORECASE,
+)
+_ERROR_TITLE_SHELL_RE = re.compile(
+    r"\b(?:403\s+forbidden|404\s+not\s+found|500\s+internal\s+server\s+error|"
+    r"502\s+bad\s+gateway|503\s+service(?:\s+temporarily)?\s+unavailable|"
+    r"504\s+gateway\s+time-?out|access\s+denied|security\s+check|one\s+more\s+step)\b",
+    re.IGNORECASE,
+)
+_ANTIBOT_TEXT_STRONG_RE = re.compile(
+    r"checking\s+your\s+browser\s+before\s+accessing|"
+    r"checking\s+if\s+the\s+site\s+connection\s+is\s+secure|"
+    r"enable\s+javascript\s+and\s+cookies\s+to\s+continue|"
+    r"ddos\s+protection\s+by\s+cloudflare|"
+    r"performance\s*(?:&amp;|&)\s*security\s+by\s+cloudflare|"
+    r"cloudflare\s+ray\s+id|"
+    r"why\s+do\s+i\s+have\s+to\s+complete\s+a\s+captcha|"
+    r"please\s+stand\s+by,\s*while\s+we\s+are\s+checking\s+your\s+browser|"
+    r"verify\s+you\s+are\s+human\s+by\s+completing\s+the\s+action|"
+    r"just\s+a\s+moment\.\.\.|"
+    r"\bcf-browser-verification\b|\bcf_chl_opt\b|/cdn-cgi/challenge-platform|"
+    r"正在检测您的浏览器|请完成安全验证|请完成人机验证|请开启\s*javascript|请启用\s*javascript|"
+    r"系统检测到异常访问|网站防火墙(?:已)?拦截|访问频率过快.*验证|百度安全验证",
+    re.IGNORECASE,
+)
+_ERROR_SHELL_TEXT_RE = re.compile(
+    r"(?:^|\n)\s*(?:403\s+forbidden|404\s+not\s+found|500\s+internal\s+server\s+error|"
+    r"502\s+bad\s+gateway|503\s+service(?:\s+temporarily)?\s+unavailable|"
+    r"504\s+gateway\s+time-?out|access\s+denied|bad\s+gateway|"
+    r"service\s+(?:temporarily\s+)?unavailable|gateway\s+time-?out|"
+    r"error\s+(?:1020|52[0-6]))\b|"
+    r"(?:^|\n)\s*(?:nginx|openresty|apache|cloudflare|microsoft-iis)(?:/[0-9.]+)?\s*(?:$|\n)|"
+    r"^(?:页面不存在|您访问的页面不存在|未找到该页面|章节不存在|服务器内部错误|"
+    r"系统维护中|站点维护中|服务暂时不可用|拒绝访问)[！!。.\s]*$",
+    re.IGNORECASE,
+)
+_NON_WORD_ONLY_RE = re.compile(r"^[\W_]+$", re.UNICODE)
 _NEXT_PAGE_LABEL_RE = re.compile(r"^(?:下一页|下页|下一頁|next(?:\s+page)?|>|»)$", re.IGNORECASE)
 _STOP_CHAPTER_NAV_RE = re.compile(r"^(?:下一[章节回篇]|上一[章节回页頁]|返回目录|章节目录|目录|书签|加入书架)$")
 
@@ -2589,6 +2651,97 @@ def is_trial_or_truncated_text(text: str) -> bool:
     return False
 
 
+def _strip_html_for_shell_check(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    cleaned = _HTML_SCRIPT_STYLE_STRIP_RE.sub(" ", raw_html)
+    cleaned = _HTML_TAG_STRIP_RE.sub("\n", cleaned)
+    return html.unescape(cleaned).strip()
+
+
+def is_antibot_challenge_html(
+    html_text: str,
+    *,
+    resp_headers: Mapping[str, str] | None = None,
+    status_code: int = 200,
+) -> bool:
+    """Return True if an HTTP response is a Cloudflare/WAF/anti-bot interstitial or error shell."""
+    hdrs = {str(k).lower(): str(v) for k, v in (resp_headers or {}).items()}
+    if hdrs.get("cf-mitigated", "").strip().lower() == "challenge":
+        return True
+
+    raw = str(html_text or "")
+    if not raw.strip():
+        return True
+
+    if _ANTIBOT_HTML_STRONG_RE.search(raw):
+        return True
+
+    # Inspect <title> prefix for interstitial / error pages
+    head_slice = raw[:8192]
+    m_title = _HTML_TITLE_RE.search(head_slice)
+    title_text = html.unescape(m_title.group(1)).strip() if m_title else ""
+    if title_text and _ANTIBOT_TITLE_STRONG_RE.search(title_text):
+        return True
+
+    plain = _strip_html_for_shell_check(raw) if ("<" in raw and ">" in raw) else raw.strip()
+    non_ws = re.sub(r"\s+", "", plain)
+    if not non_ws:
+        return True
+
+    if status_code in (403, 429, 503):
+        server_hdr = hdrs.get("server", "").lower()
+        low_plain = plain.lower()
+        if (
+            "cloudflare" in server_hdr
+            or "ddos-guard" in server_hdr
+            or "cloudflare" in low_plain
+            or "challenge" in low_plain
+            or "captcha" in low_plain
+            or len(non_ws) <= 600
+        ):
+            return True
+
+    if len(non_ws) < 2000 and _ANTIBOT_TEXT_STRONG_RE.search(plain):
+        return True
+
+    if title_text and _ERROR_TITLE_SHELL_RE.search(title_text) and len(non_ws) <= 800:
+        return True
+
+    if len(non_ws) <= 600 and _ERROR_SHELL_TEXT_RE.search(plain):
+        return True
+
+    return False
+
+
+def is_invalid_chapter_content(content_text: str, content_html: str = "") -> tuple[bool, str]:
+    """Validate extracted chapter body so anti-bot challenges or empty error shells are never cached."""
+    raw_text = str(content_text or "")
+    raw_html = str(content_html or "")
+
+    if raw_html and _ANTIBOT_HTML_STRONG_RE.search(raw_html):
+        return True, "检测到反爬或安全验证页面"
+
+    effective_text = raw_text.strip()
+    if not effective_text and raw_html:
+        effective_text = _strip_html_for_shell_check(raw_html)
+
+    non_ws = re.sub(r"\s+", "", effective_text)
+    if not non_ws:
+        return True, "章节正文为空"
+
+    if _NON_WORD_ONLY_RE.match(non_ws):
+        return True, "章节正文仅含无效符号"
+
+    if len(non_ws) < 2000 and _ANTIBOT_TEXT_STRONG_RE.search(effective_text):
+        return True, "检测到 Cloudflare 或反爬校验内容"
+
+    if len(non_ws) <= 600 and _ERROR_SHELL_TEXT_RE.search(effective_text):
+        return True, "检测到错误页空壳内容"
+
+    return False, ""
+
+
 # ---------------------------------------------------------------------------
 # Explore Categories & Source Engine
 # ---------------------------------------------------------------------------
@@ -3324,6 +3477,8 @@ class LegadoSourceEngine:
             visited_urls.add(_strip_fragment(final_url))
 
             page_text = decode_response_bytes(raw, resp_headers, hint_charset=req_charset)
+            if is_antibot_challenge_html(page_text, resp_headers=resp_headers, status_code=status):
+                raise ValueError(f"章节页面触发反爬或错误页校验: {final_url or cur_target}")
             page_json = _try_parse_json(page_text)
             ctx: Any = page_json if page_json is not None else parse_html_dom(page_text)
             doc_root = ctx if isinstance(ctx, _HtmlNode) else None
@@ -3374,6 +3529,9 @@ class LegadoSourceEngine:
         final_title = resolved_title or f"第 {index + 1} 章"
         content_text = "\n\n".join(all_paragraphs)
         content_html = "\n".join(f"<p>{html.escape(p)}</p>" for p in all_paragraphs)
+        invalid_body, invalid_reason = is_invalid_chapter_content(content_text, content_html)
+        if invalid_body:
+            raise ValueError(f"章节正文校验失败（{invalid_reason}）: {first_final_url or chapter_url}")
         blocks = [BlockNode(kind="p", text=p) for p in all_paragraphs]
         return ChapterNode(
             index=index,
