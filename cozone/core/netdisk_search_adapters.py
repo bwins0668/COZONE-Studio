@@ -10,7 +10,7 @@ import os
 import re
 import time
 from typing import TYPE_CHECKING, Callable, Iterable
-from urllib.parse import parse_qs, quote, urljoin, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 
 if TYPE_CHECKING:
@@ -83,7 +83,7 @@ _DEFAULT_UA = (
 _URL_RE = re.compile(r"https?://[^\s<>\"'`\u3000\uff0c\u3002\uff1b\uff09\u3011]+", re.I)
 _MAGNET_RE = re.compile(r"magnet:\?[^\s<>\"'`\u3000\uff0c\u3002\uff1b\uff09\u3011]+", re.I)
 _LANZOU_URL_RE = re.compile(
-    r"https?://[a-z0-9.-]*(?:lanzou[a-z]?|lanzn|woozooo)\.(?:com|cn|net)/[A-Za-z0-9_./?=&%-]+",
+    r"https?://[a-z0-9.-]*(?:lanzou[a-z]?|lanzn|woozooo)\.(?:com|cn|net)/[A-Za-z0-9_./?=&%-]+(?:#[^\s<>\"'`\u3000\uff0c\uff0c\u3002\uff1b\uff09\u3011]+)?",
     re.I,
 )
 _NEXT_DATA_RE = re.compile(r'<script\s+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', re.I | re.S)
@@ -159,6 +159,118 @@ def heal_redirected_endpoint(template: str, request_url: str, final_url: str) ->
     return f"{fsp.scheme}://{fsp.netloc}{tsp.path}{('?' + tsp.query) if tsp.query else ''}"
 
 
+_CODE_QUERY_KEYS: frozenset[str] = frozenset({
+    "pwd", "p", "code", "pass", "passcode", "password", "extract_code", "access_code", "提取码", "密码", "访问码",
+})
+_NON_CODE_TOKENS: frozenset[str] = frozenset({
+    "top", "home", "list", "main", "share", "index", "content", "comments",
+    "footer", "header", "download", "null", "none", "void", "http", "https", "undefined",
+})
+_SHARE_CODE_VALID_RE = re.compile(r"^[A-Za-z0-9]{3,16}$")
+_HASH_LABELED_CODE_RE = re.compile(
+    r"^(?:(?:提取码|访问码|提取密码|访问密码|提取|密码|口令)\s*[:：=\s]*|"
+    r"(?:pwd|code|pass|passcode|password|p)\s*[:：=\s]+)"
+    r"([A-Za-z0-9]{3,16})$",
+    re.I,
+)
+_HASH_BARE_CODE_RE = re.compile(r"^([A-Za-z0-9]{4,8})$")
+_PROSE_HASH_CODE_RE = re.compile(
+    r"#\s*(?:提取码|访问码|提取密码|访问密码|密码|口令|pwd|code)\s*(?:为|是)?\s*[:：=\s]*([A-Za-z0-9]{3,16})(?![A-Za-z0-9/])",
+    re.I,
+)
+
+
+def normalize_share_code(raw: str) -> str:
+    """Normalize a raw share extraction code, stripping labels and rejecting invalid placeholders."""
+    s = html.unescape(str(raw or "")).strip()
+    if not s:
+        return ""
+    s = s.lstrip("#").strip()
+    m = _HASH_LABELED_CODE_RE.fullmatch(s)
+    if m:
+        s = m.group(1)
+    s = s.strip(".,;:!?)]}》】）'\"\u3000\uff0c\uff1b\uff1a")
+    if not _SHARE_CODE_VALID_RE.fullmatch(s):
+        return ""
+    if s.lower() in _NON_CODE_TOKENS:
+        return ""
+    return s[:32]
+
+
+def extract_share_code(url: str, context: str = "") -> str:
+    """Extract share extraction code from query (?pwd=/?p=/?code=), #提取码/#pwd= fragment, SPA hash query, or prose."""
+    raw_url = html.unescape(str(url or "")).strip()
+    if raw_url:
+        try:
+            sp = urlsplit(raw_url)
+            for k, v in parse_qsl(sp.query, keep_blank_values=False):
+                if k.strip().lower() in _CODE_QUERY_KEYS:
+                    cand = normalize_share_code(v)
+                    if cand:
+                        return cand
+            frag = unquote((sp.fragment or "").strip())
+            if frag:
+                if frag.startswith("/") and "?" in frag:
+                    _route, frag_q = frag.split("?", 1)
+                    for k, v in parse_qsl(frag_q, keep_blank_values=False):
+                        if k.strip().lower() in _CODE_QUERY_KEYS:
+                            cand = normalize_share_code(v)
+                            if cand:
+                                return cand
+                m_lbl = _HASH_LABELED_CODE_RE.fullmatch(frag)
+                if m_lbl:
+                    cand = normalize_share_code(m_lbl.group(1))
+                    if cand:
+                        return cand
+                m_bare = _HASH_BARE_CODE_RE.fullmatch(frag)
+                if m_bare:
+                    cand = normalize_share_code(m_bare.group(1))
+                    if cand:
+                        return cand
+        except Exception:
+            pass
+        cand = normalize_share_code(pwd_from_query(raw_url) or "")
+        if cand:
+            return cand
+    if context:
+        ctx_str = str(context)
+        m_hash = _PROSE_HASH_CODE_RE.search(ctx_str)
+        if m_hash:
+            cand = normalize_share_code(m_hash.group(1))
+            if cand:
+                return cand
+        cand = normalize_share_code(text_pwd(ctx_str) or "")
+        if cand:
+            return cand
+    return ""
+
+
+def strip_code_fragment(url: str) -> str:
+    """Remove extraction-code fragments (#提取码:xxxx / #pwd=xxxx / #xxxx) while preserving SPA routes like #/list/share."""
+    raw = str(url or "").strip()
+    if not raw or "#" not in raw:
+        return raw
+    try:
+        sp = urlsplit(raw)
+    except ValueError:
+        return raw.rstrip("#")
+    frag = (sp.fragment or "").strip()
+    if not frag:
+        return urlunsplit((sp.scheme, sp.netloc, sp.path, sp.query, ""))
+    dec_frag = unquote(frag).strip()
+    if dec_frag.startswith("/") and "?" in dec_frag:
+        route_part, frag_q = dec_frag.split("?", 1)
+        kept = [(k, v) for k, v in parse_qsl(frag_q, keep_blank_values=True) if k.strip().lower() not in _CODE_QUERY_KEYS]
+        new_frag = f"{route_part}?{urlencode(kept)}" if kept else route_part
+        return urlunsplit((sp.scheme, sp.netloc, sp.path, sp.query, new_frag))
+    if _HASH_LABELED_CODE_RE.fullmatch(dec_frag):
+        return urlunsplit((sp.scheme, sp.netloc, sp.path, sp.query, ""))
+    m_bare = _HASH_BARE_CODE_RE.fullmatch(dec_frag)
+    if m_bare and normalize_share_code(m_bare.group(1)):
+        return urlunsplit((sp.scheme, sp.netloc, sp.path, sp.query, ""))
+    return raw
+
+
 def _clean_share_url(raw: str) -> str:
     s = html.unescape((raw or "").replace("\u200b", "").replace("\ufeff", "").replace("\xa0", "")).strip()
     s = s.rstrip(".,;:!?)]}》】）'\"#\u3000\uff0c\uff1b\uff1a")
@@ -171,25 +283,29 @@ def _clean_share_url(raw: str) -> str:
     return s
 
 
+def _clean_url_and_code(
+    raw_url: str,
+    *,
+    explicit_pwd: str = "",
+    context: str = "",
+    extract_code: bool = True,
+) -> tuple[str, str]:
+    cleaned = _clean_share_url(raw_url)
+    if not cleaned:
+        return "", ""
+    code = ""
+    if extract_code:
+        code = normalize_share_code(explicit_pwd) or extract_share_code(cleaned, context)
+    final_url = strip_code_fragment(cleaned)
+    return final_url, code
+
+
 def _clean_dt(dt: str) -> str:
     return normalize_date_text(dt)
 
 
 def _extract_pwd(url: str, context: str = "") -> str:
-    pwd = pwd_from_query(url) or ""
-    if not pwd and url:
-        try:
-            qs = parse_qs(urlsplit(url).query)
-            for key in ("pwd", "p", "code", "passcode", "password"):
-                vals = qs.get(key)
-                if vals and vals[0].strip():
-                    pwd = vals[0].strip()[:32]
-                    break
-        except Exception:
-            pass
-    if not pwd and context:
-        pwd = text_pwd(context) or ""
-    return pwd.strip()[:32]
+    return extract_share_code(url, context)
 
 _NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 
@@ -368,18 +484,32 @@ def parse_pansou_response(
         if not isinstance(item, dict):
             return
         from .router import unwrap_share_url
-        url = _clean_share_url(unwrap_share_url(str(item.get("url") or item.get("link") or "")))
-        if not url:
+        raw_u = unwrap_share_url(str(item.get("url") or item.get("link") or ""))
+        cleaned_raw = _clean_share_url(raw_u)
+        if not cleaned_raw:
             return
-        plat = normalize_platform(raw_type, url)
+        plat = normalize_platform(raw_type, cleaned_raw)
         if not plat:
             return
         if target_platforms and plat not in target_platforms:
             return
-        pwd = str(item.get("password") or item.get("pwd") or item.get("code") or "").strip()
+        raw_pwd = str(
+            item.get("password")
+            or item.get("pwd")
+            or item.get("code")
+            or item.get("extract_code")
+            or item.get("passcode")
+            or ""
+        ).strip()
         note = str(item.get("note") or item.get("title") or item.get("name") or "").strip()
-        if not pwd and plat in ALL_NETDISK_FILTER_PLATFORMS:
-            pwd = _extract_pwd(url, note)
+        url, pwd = _clean_url_and_code(
+            cleaned_raw,
+            explicit_pwd=raw_pwd,
+            context=note,
+            extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
+        )
+        if not url:
+            return
         dt = _clean_dt(str(item.get("datetime") or item.get("date") or item.get("time") or ""))
         origin_src = str(item.get("source") or "").strip()
         raw_sz = item.get("size_bytes") if item.get("size_bytes") is not None else item.get("size")
@@ -657,14 +787,20 @@ def parse_pansearch_html(
             line_label = re.sub(r"^(?:\d+[、.)\s]+)?(?:链接|地址|网盘|夸克|百度|阿里|迅雷|UC|123)?\s*[:：]?\s*", "", line_label).strip(" :：-—")
             for raw_u in line_urls:
                 from .router import unwrap_share_url
-                url = _clean_share_url(unwrap_share_url(html.unescape(raw_u)))
-                if not url or url in seen_in_row:
+                cleaned_raw = _clean_share_url(unwrap_share_url(html.unescape(raw_u)))
+                if not cleaned_raw:
                     continue
-                plat = normalize_platform("", url) or normalize_platform(raw_pan, url)
+                plat = normalize_platform("", cleaned_raw) or normalize_platform(raw_pan, cleaned_raw)
                 if not plat or (target_platforms and plat not in target_platforms):
                     continue
+                url, pwd = _clean_url_and_code(
+                    cleaned_raw,
+                    context=scope_text,
+                    extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
+                )
+                if not url or url in seen_in_row:
+                    continue
                 seen_in_row.add(url)
-                pwd = _extract_pwd(url, scope_text) if plat in ALL_NETDISK_FILTER_PLATFORMS else ""
                 hit_title = line_label if (len(line_label) >= 4 and len(lines) > 3) else (title or line_label or url)
                 row_size = size_text or _extract_size_hint(scope_text, plain)
                 hits.append(
@@ -683,14 +819,20 @@ def parse_pansearch_html(
                 )
         for raw_u in _HREF_RE.findall(raw_content):
             from .router import unwrap_share_url
-            url = _clean_share_url(unwrap_share_url(html.unescape(raw_u)))
-            if not url or url in seen_in_row:
+            cleaned_raw = _clean_share_url(unwrap_share_url(html.unescape(raw_u)))
+            if not cleaned_raw:
                 continue
-            plat = normalize_platform("", url) or normalize_platform(raw_pan, url)
+            plat = normalize_platform("", cleaned_raw) or normalize_platform(raw_pan, cleaned_raw)
             if not plat or (target_platforms and plat not in target_platforms):
                 continue
+            url, pwd = _clean_url_and_code(
+                cleaned_raw,
+                context=plain if len(seen_in_row) == 0 else "",
+                extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
+            )
+            if not url or url in seen_in_row:
+                continue
             seen_in_row.add(url)
-            pwd = _extract_pwd(url, plain if len(seen_in_row) == 1 else "") if plat in ALL_NETDISK_FILTER_PLATFORMS else ""
             hits.append(
                 NetdiskHit(
                     platform=plat,
@@ -782,21 +924,27 @@ def parse_wp_json_response(
         candidates = list(dict.fromkeys(_HREF_RE.findall(body_html) + _URL_RE.findall(plain) + _MAGNET_RE.findall(plain)))
         seen_urls: set[str] = set()
         for raw_u in candidates:
-            url = _clean_share_url(html.unescape(raw_u))
-            if not url or url in seen_urls:
+            cleaned_raw = _clean_share_url(html.unescape(raw_u))
+            if not cleaned_raw:
                 continue
-            plat = normalize_platform("", url)
+            plat = normalize_platform("", cleaned_raw)
             if not plat or (target_platforms and plat not in target_platforms):
                 continue
-            seen_urls.add(url)
-            hidx = body_html.find(url)
+            hidx = body_html.find(cleaned_raw)
             if hidx >= 0:
-                ctx_html = body_html[max(0, hidx - 80) : hidx + len(url) + 180]
+                ctx_html = body_html[max(0, hidx - 80) : hidx + len(cleaned_raw) + 180]
                 ctx = html.unescape(_HTML_TAG_RE.sub(" ", ctx_html))
             else:
-                idx = plain.find(url[:32])
-                ctx = plain[max(0, idx - 60) : idx + len(url) + 120] if idx >= 0 else ""
-            pwd = _extract_pwd(url, ctx) if plat in ALL_NETDISK_FILTER_PLATFORMS else ""
+                idx = plain.find(cleaned_raw[:32])
+                ctx = plain[max(0, idx - 60) : idx + len(cleaned_raw) + 120] if idx >= 0 else ""
+            url, pwd = _clean_url_and_code(
+                cleaned_raw,
+                context=ctx,
+                extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
+            )
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
             sz_txt = _extract_size_hint(ctx, title, plain)
             hits.append(
                 NetdiskHit(
@@ -876,20 +1024,26 @@ def parse_detail_page_html(
     hits: list[NetdiskHit] = []
     seen_urls: set[str] = set()
     for raw_u in candidates:
-        url = _clean_share_url(html.unescape(raw_u))
-        if not url or url in seen_urls:
+        cleaned_raw = _clean_share_url(html.unescape(raw_u))
+        if not cleaned_raw:
             continue
-        plat = normalize_platform("", url)
+        plat = normalize_platform("", cleaned_raw)
         if not plat or (target_platforms and plat not in target_platforms):
             continue
-        seen_urls.add(url)
-        hidx = html_text.find(url)
+        hidx = html_text.find(cleaned_raw)
         if hidx >= 0:
-            ctx = html.unescape(_HTML_TAG_RE.sub(" ", html_text[max(0, hidx - 80) : hidx + len(url) + 180]))
+            ctx = html.unescape(_HTML_TAG_RE.sub(" ", html_text[max(0, hidx - 80) : hidx + len(cleaned_raw) + 180]))
         else:
-            idx = plain.find(url[:32])
-            ctx = plain[max(0, idx - 60) : idx + len(url) + 120] if idx >= 0 else ""
-        pwd = _extract_pwd(url, ctx) if plat in ALL_NETDISK_FILTER_PLATFORMS else ""
+            idx = plain.find(cleaned_raw[:32])
+            ctx = plain[max(0, idx - 60) : idx + len(cleaned_raw) + 120] if idx >= 0 else ""
+        url, pwd = _clean_url_and_code(
+            cleaned_raw,
+            context=ctx,
+            extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
+        )
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
         sz_txt = _extract_size_hint(ctx, title, plain[:4000])
         hits.append(
             NetdiskHit(
@@ -1130,13 +1284,19 @@ def parse_tg_channel_html(
             scope_text = line + ("\n" + next_line if (next_line and not _URL_RE.search(next_line)) else "")
             line_size = _extract_size_hint(scope_text) or msg_size_hint
             for raw_url in found_urls:
-                url = raw_url.rstrip(".,;:!?)]}》】）'\"")
-                plat = normalize_platform("", url)
+                cleaned_raw = _clean_share_url(raw_url)
+                if not cleaned_raw:
+                    continue
+                plat = normalize_platform("", cleaned_raw)
                 if not plat or (target_platforms and plat not in target_platforms):
                     continue
-                pwd = ""
-                if plat in ALL_NETDISK_FILTER_PLATFORMS:
-                    pwd = _extract_pwd(url, scope_text)
+                url, pwd = _clean_url_and_code(
+                    cleaned_raw,
+                    context=scope_text,
+                    extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
+                )
+                if not url or url in seen_in_msg:
+                    continue
                 seen_in_msg.add(url)
                 hits.append(
                     NetdiskHit(
@@ -1155,13 +1315,20 @@ def parse_tg_channel_html(
 
         # Anchor-only hrefs that weren't printed verbatim in text
         for href in msg["links"]:
-            url = href.rstrip(".,;:!?)]}'\"")
-            if url in seen_in_msg:
+            cleaned_raw = _clean_share_url(href)
+            if not cleaned_raw:
                 continue
-            plat = normalize_platform("", url)
+            plat = normalize_platform("", cleaned_raw)
             if not plat or (target_platforms and plat not in target_platforms):
                 continue
-            pwd = (_extract_pwd(url, body if len(msg["links"]) == 1 else "")) if plat in ALL_NETDISK_FILTER_PLATFORMS else ""
+            url, pwd = _clean_url_and_code(
+                cleaned_raw,
+                context=body if len(msg["links"]) == 1 else "",
+                extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
+            )
+            if not url or url in seen_in_msg:
+                continue
+            seen_in_msg.add(url)
             hits.append(
                 NetdiskHit(
                     platform=plat,
@@ -1254,8 +1421,9 @@ def parse_github_lanzou_response(payload: dict, source: NetdiskSource) -> list[N
             continue
         title = f"{full_name} — {desc[:90]}" if desc else full_name
         for url in urls:
-            url_clean = url.rstrip(".,;:!?)]}》】）'\"")
-            pwd = pwd_from_query(url_clean) or text_pwd(desc) or ""
+            url_clean, pwd = _clean_url_and_code(url, context=f"{homepage}\n{desc}", extract_code=True)
+            if not url_clean:
+                continue
             hits.append(
                 NetdiskHit(
                     platform="lanzou",
@@ -1324,16 +1492,30 @@ def parse_custom_json_response(
         if not isinstance(row, dict):
             continue
         from .router import unwrap_share_url
-        url = unwrap_share_url(str(row.get("url") or row.get("link") or "").strip())
-        if not url:
+        raw_url = unwrap_share_url(str(row.get("url") or row.get("link") or "").strip())
+        cleaned_raw = _clean_share_url(raw_url)
+        if not cleaned_raw:
             continue
-        plat = normalize_platform(str(row.get("platform") or row.get("type") or ""), url)
+        plat = normalize_platform(str(row.get("platform") or row.get("type") or ""), cleaned_raw)
         if not plat or (target_platforms and plat not in target_platforms):
             continue
-        title = str(row.get("title") or row.get("name") or row.get("note") or url).strip()
-        pwd = str(row.get("password") or row.get("pwd") or row.get("code") or "").strip()
-        if not pwd and plat in ALL_NETDISK_FILTER_PLATFORMS:
-            pwd = _extract_pwd(url, title)
+        title = str(row.get("title") or row.get("name") or row.get("note") or cleaned_raw).strip()
+        raw_pwd = str(
+            row.get("password")
+            or row.get("pwd")
+            or row.get("code")
+            or row.get("extract_code")
+            or row.get("passcode")
+            or ""
+        ).strip()
+        url, pwd = _clean_url_and_code(
+            cleaned_raw,
+            explicit_pwd=raw_pwd,
+            context=title,
+            extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
+        )
+        if not url:
+            continue
         raw_sz = row.get("size_bytes") if row.get("size_bytes") is not None else (row.get("size") or row.get("size_text"))
         sb = parse_size_bytes(raw_sz) if raw_sz is not None else None
         sz_txt = format_size_compact(sb) if sb is not None else (str(row.get("size") or row.get("size_text") or "").strip() or _extract_size_hint(title))
@@ -1451,16 +1633,22 @@ def parse_rss_atom_response(
         for raw_u in candidates:
             from .router import unwrap_share_url
 
-            url = _clean_share_url(unwrap_share_url(html.unescape(raw_u)))
-            if not url or url in seen_urls:
+            cleaned_raw = _clean_share_url(unwrap_share_url(html.unescape(raw_u)))
+            if not cleaned_raw:
                 continue
-            plat = normalize_platform("", url)
+            plat = normalize_platform("", cleaned_raw)
             if not plat or (target_platforms and plat not in target_platforms):
                 continue
+            pos = plain.find(cleaned_raw[:24])
+            ctx = plain[max(0, pos - 60) : pos + len(cleaned_raw) + 120] if pos >= 0 else plain[:300]
+            url, pwd = _clean_url_and_code(
+                cleaned_raw,
+                context=ctx,
+                extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
+            )
+            if not url or url in seen_urls:
+                continue
             seen_urls.add(url)
-            pos = plain.find(url[:24])
-            ctx = plain[max(0, pos - 60) : pos + len(url) + 120] if pos >= 0 else plain[:300]
-            pwd = _extract_pwd(url, ctx) if plat in ALL_NETDISK_FILTER_PLATFORMS else ""
             sz_txt = _extract_size_hint(ctx, title, plain[:600])
             hits.append(
                 NetdiskHit(
@@ -1548,18 +1736,38 @@ def parse_discourse_response(
     seen_urls: set[str] = set()
     for title, dt, blob in records:
         plain = html.unescape(_HTML_TAG_RE.sub(" ", blob))
-        for raw_u in dict.fromkeys(_HREF_RE.findall(blob) + _URL_RE.findall(plain) + _MAGNET_RE.findall(plain)):
+        raw_candidates = list(dict.fromkeys(_HREF_RE.findall(blob) + _URL_RE.findall(plain) + _MAGNET_RE.findall(plain)))
+        for raw_u in raw_candidates:
             from .router import unwrap_share_url
 
-            url = _clean_share_url(unwrap_share_url(html.unescape(raw_u)))
-            if not url or url in seen_urls:
+            cleaned_raw = _clean_share_url(unwrap_share_url(html.unescape(raw_u)))
+            if not cleaned_raw:
                 continue
-            plat = normalize_platform("", url)
+            plat = normalize_platform("", cleaned_raw)
             if not plat or (target_platforms and plat not in target_platforms):
                 continue
+            # Scope context strictly around this link to avoid cross-link extraction code leakage.
+            bidx = blob.find(cleaned_raw)
+            if bidx < 0:
+                bidx = blob.find(raw_u)
+            if bidx >= 0:
+                tail = blob[bidx : bidx + len(cleaned_raw) + 180]
+                next_tag = re.search(r"</(?:p|div|li|br)\b", tail, re.I)
+                if next_tag:
+                    tail = tail[: next_tag.start()]
+                ctx = html.unescape(_HTML_TAG_RE.sub(" ", tail))
+            else:
+                pidx = plain.find(cleaned_raw[:28])
+                ctx = plain[max(0, pidx - 40) : pidx + len(cleaned_raw) + 80] if pidx >= 0 else (plain if len(raw_candidates) == 1 else "")
+            url, pwd = _clean_url_and_code(
+                cleaned_raw,
+                context=ctx,
+                extract_code=(plat in ALL_NETDISK_FILTER_PLATFORMS),
+            )
+            if not url or url in seen_urls:
+                continue
             seen_urls.add(url)
-            pwd = _extract_pwd(url, plain) if plat in ALL_NETDISK_FILTER_PLATFORMS else ""
-            sz_txt = _extract_size_hint(plain, title)
+            sz_txt = _extract_size_hint(ctx or plain, title)
             hits.append(
                 NetdiskHit(
                     platform=plat,

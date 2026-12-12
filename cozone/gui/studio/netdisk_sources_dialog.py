@@ -1,8 +1,9 @@
 """Netdisk virtual table model & Circuit-Breaker source manager dialog."""
 from __future__ import annotations
 
+from dataclasses import dataclass, replace as _dc_replace
+import time
 import uuid
-import weakref
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, QSize, Qt, SIGNAL, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
@@ -28,7 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...core.netdisk_search_adapters import search_netdisk_sources
+from ...core.netdisk_search_adapters import extract_share_code, normalize_share_code, search_netdisk_sources
 from ...core.netdisk_search_models import (
     ALL_NETDISK_FILTER_PLATFORMS,
     ALL_SEARCH_PLATFORMS,
@@ -45,9 +46,14 @@ from ...core.netdisk_search_models import (
 )
 from ...core.netdisk_search_store import (
     NetdiskSourceStore,
+    SourceImportPreflightResult,
     curated_netdisk_source_presets,
-    export_source_pack,
+    default_netdisk_sources,
+    export_source_pack_to_file,
+    export_sources_json_to_file,
+    format_write_error,
     import_source_pack,
+    preflight_merge_sources_json,
 )
 from ...core.netdisk_source_health import (
     NetdiskHitGroup,
@@ -59,6 +65,7 @@ from ..qthreads import FnWorker, disconnect_all, release
 from .theme import mono_font, platform_accent, studio_theme
 from .widgets import (
     StatusBadge,
+    _bind_theme_changed,
     polish_studio_dialog,
     studio_alert,
     studio_prompt,
@@ -78,13 +85,112 @@ _KIND_LABELS = {
     "discourse_api": "Discourse 社区 JSON",
 }
 
+def _srgb_luminance(color: QColor) -> float:
+    rgb = (color.red() / 255.0, color.green() / 255.0, color.blue() / 255.0)
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def _wcag_contrast(fg: QColor, bg: QColor) -> float:
+    l1, l2 = _srgb_luminance(fg), _srgb_luminance(bg)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _theme_table_bg_hexes() -> tuple[str, ...]:
+    return (
+        studio_theme.token("surface"),
+        studio_theme.token("card"),
+        studio_theme.token("card2"),
+    )
+
+
+def _ensure_wcag_fg(fg_hex: str, bg_hexes: tuple[str, ...] | None = None, *, min_ratio: float = 4.6) -> QColor:
+    """Calibrate *fg_hex* toward theme primary text only when needed to satisfy WCAG AA >= 4.5:1."""
+    fg = QColor(fg_hex)
+    bgs = [QColor(b) for b in (bg_hexes if bg_hexes is not None else _theme_table_bg_hexes()) if b]
+    if not bgs or all(_wcag_contrast(fg, bg) >= min_ratio for bg in bgs):
+        return fg
+    anchor = QColor(studio_theme.token("text"))
+    lo, hi = 0.0, 1.0
+    best = anchor
+    for _ in range(12):
+        mid = (lo + hi) * 0.5
+        cand = QColor(
+            int(round(fg.red() + (anchor.red() - fg.red()) * mid)),
+            int(round(fg.green() + (anchor.green() - fg.green()) * mid)),
+            int(round(fg.blue() + (anchor.blue() - fg.blue()) * mid)),
+        )
+        if all(_wcag_contrast(cand, bg) >= min_ratio for bg in bgs):
+            best = cand
+            hi = mid
+        else:
+            lo = mid
+    return best
+
+
+def _resolved_hit_code(hit: NetdiskHit) -> str:
+    return normalize_share_code(hit.password) or extract_share_code(hit.url, hit.title)
+
+
 def _validity_color(validity: str) -> str | None:
     role = {
         VALIDITY_VALID: "ok",
         VALIDITY_EXPIRED: "err",
         VALIDITY_CHALLENGE: "warn",
     }.get(validity)
-    return studio_theme.token(role) if role else None
+    if not role:
+        return None
+    return _ensure_wcag_fg(studio_theme.token(role)).name()
+
+
+@dataclass(frozen=True)
+class SourceProbeRecord:
+    """Explicit real local probe status separated from preset source configuration."""
+
+    state: str = "unprobed"  # "unprobed" | "ok" | "failed"
+    latency_ms: int = 0
+    hit_count: int = 0
+    reason: str = ""
+    probed_at: float = 0.0
+
+    def formatted_time(self) -> str:
+        if self.probed_at <= 0.0:
+            return ""
+        try:
+            return time.strftime("%m-%d %H:%M:%S", time.localtime(self.probed_at))
+        except Exception:
+            return ""
+
+    def badge_spec(self) -> tuple[str, str]:
+        if self.state == "ok":
+            return f"本机实测 {max(1, int(self.latency_ms))} ms", "ok"
+        if self.state == "failed":
+            return "验证失败", "err"
+        return "未实测", "muted"
+
+    def list_tag(self) -> str:
+        if self.state == "ok":
+            return f"实测 {max(1, int(self.latency_ms))} ms"
+        if self.state == "failed":
+            return "验证失败"
+        return "未实测"
+
+    def detail_text(self) -> str:
+        ts = self.formatted_time()
+        if self.state == "ok":
+            parts = []
+            if self.reason:
+                parts.append(self.reason)
+            elif self.hit_count > 0:
+                parts.append(f"示例返回 {self.hit_count} 条")
+            if ts:
+                parts.append(f"实测时间 {ts}")
+            return " · ".join(parts) if parts else f"本机实测 {max(1, int(self.latency_ms))} ms"
+        if self.state == "failed":
+            reason = self.reason or "连接异常"
+            return f"原因：{reason} · 实测时间 {ts}" if ts else f"原因：{reason}"
+        return "尚未本机实测（预设状态不代表本机可达）"
 
 
 _VALIDITY_LABELS = {
@@ -174,6 +280,7 @@ class NetdiskHitTableModel(QAbstractTableModel):
                 return None
             grp = self._groups[row]
             best = grp.best_hit
+            best_code = _resolved_hit_code(best)
             if role == Qt.UserRole and col == 0:
                 return best
             if role == Qt.UserRole + 1 and col == 0:
@@ -188,7 +295,7 @@ class NetdiskHitTableModel(QAbstractTableModel):
                 return (
                     "",
                     grp.title,
-                    best.password or "—",
+                    best_code or "—",
                     f"{len(grp.hits)} 盘镜像 · 点此对比" if len(grp.hits) > 1 else best.source_name,
                     best.date_text or "—",
                     _VALIDITY_LABELS.get(best.validity, best.validity),
@@ -198,8 +305,8 @@ class NetdiskHitTableModel(QAbstractTableModel):
                 )[col]
             if role == Qt.ToolTipRole:
                 if col == 1:
-                    return "\n".join(f"[{h.platform_label}] {h.url} (码:{h.password or '无'})" for h in grp.hits[:6])
-                if col == 2 and best.password:
+                    return "\n".join(f"[{h.platform_label}] {h.url} (码:{_resolved_hit_code(h) or '无'})" for h in grp.hits[:6])
+                if col == 2 and best_code:
                     return "单击立即复制提取码"
                 if col == 3 and len(grp.hits) > 1:
                     return "单击在右侧抽屉对比并选下同组所有镜像"
@@ -207,17 +314,18 @@ class NetdiskHitTableModel(QAbstractTableModel):
                     return best.validity_reason
             if role == Qt.ForegroundRole:
                 if col == 0:
-                    return QColor(studio_theme.token("ok")) if grp.has_login_free else QColor(platform_accent(best.platform, studio_theme.name))
+                    base_hex = studio_theme.token("ok") if grp.has_login_free else platform_accent(best.platform, studio_theme.name)
+                    return _ensure_wcag_fg(base_hex)
                 if col == 2:
-                    return QColor(studio_theme.token("accent" if best.password else "muted"))
+                    return _ensure_wcag_fg(studio_theme.token("accent" if best_code else "muted"))
                 if col == 3 and len(grp.hits) > 1:
-                    return QColor(studio_theme.token("accent"))
+                    return _ensure_wcag_fg(studio_theme.token("accent"))
                 if col == 5:
                     vc = _validity_color(best.validity)
                     return QColor(vc) if vc else None
                 if col == 8:
                     trole = {"L1": "ok", "L2": "accent", "L3": "warn", "L4": "err"}.get(best.availability_tier)
-                    return QColor(studio_theme.token(trole)) if trole else None
+                    return _ensure_wcag_fg(studio_theme.token(trole)) if trole else None
             if role == Qt.FontRole and col == 2:
                 return mono_font(9.0, bold=True)
             if role == Qt.TextAlignmentRole:
@@ -230,6 +338,7 @@ class NetdiskHitTableModel(QAbstractTableModel):
         if not 0 <= row < len(self._hits):
             return None
         hit = self._hits[row]
+        hit_code = _resolved_hit_code(hit)
         if role == Qt.UserRole and col == 0:
             return hit
         is_free = hit.platform in LOGIN_FREE_PLATFORMS
@@ -238,7 +347,7 @@ class NetdiskHitTableModel(QAbstractTableModel):
             return (
                 plat_txt,
                 hit.title,
-                hit.password or "—",
+                hit_code or "—",
                 hit.channel or hit.source_name,
                 hit.date_text or "—",
                 _VALIDITY_LABELS.get(hit.validity, hit.validity),
@@ -250,22 +359,23 @@ class NetdiskHitTableModel(QAbstractTableModel):
             if col == 0 and is_free:
                 return "支持免登录直接下载"
             if col == 1:
-                return f"{hit.url}\n提取码：{hit.password or '无'}"
-            if col == 2 and hit.password:
+                return f"{hit.url}\n提取码：{hit_code or '无'}"
+            if col == 2 and hit_code:
                 return "单击立即复制提取码"
             if col in (5, 8) and hit.validity_reason:
                 return hit.validity_reason
         if role == Qt.ForegroundRole:
             if col == 0:
-                return QColor(studio_theme.token("ok")) if is_free else QColor(platform_accent(hit.platform, studio_theme.name))
+                base_hex = studio_theme.token("ok") if is_free else platform_accent(hit.platform, studio_theme.name)
+                return _ensure_wcag_fg(base_hex)
             if col == 2:
-                return QColor(studio_theme.token("accent" if hit.password else "muted"))
+                return _ensure_wcag_fg(studio_theme.token("accent" if hit_code else "muted"))
             if col == 5:
                 vc = _validity_color(hit.validity)
                 return QColor(vc) if vc else None
             if col == 8:
                 trole = {"L1": "ok", "L2": "accent", "L3": "warn", "L4": "err"}.get(hit.availability_tier)
-                return QColor(studio_theme.token(trole)) if trole else None
+                return _ensure_wcag_fg(studio_theme.token(trole)) if trole else None
         if role == Qt.FontRole and col == 2:
             return mono_font(9.0, bold=True)
         if role == Qt.TextAlignmentRole:
@@ -314,14 +424,18 @@ class NetdiskSourcesDialog(QDialog):
         parent: QWidget | None = None,
         *,
         circuit_breaker: NetdiskSourceCircuitBreaker | None = None,
+        fetcher=None,
     ):
         super().__init__(parent)
         self.setObjectName("ogStudioModal")
         self.setWindowTitle("网盘源管理")
-        self.resize(860, 560)
+        self.resize(880, 580)
         self._store = store
         self._health = NetdiskSourceHealth(store._dir)
         self._circuit_breaker = circuit_breaker or NetdiskSourceCircuitBreaker(health=self._health)
+        self._fetcher = fetcher
+        self._builtin_ids: frozenset[str] = frozenset(s.id for s in default_netdisk_sources())
+        self._probe_records: dict[str, SourceProbeRecord] = {}
         self._sources: list[NetdiskSource] = list(store.load())
         self._current_idx: int = -1
         self._loading = False
@@ -448,9 +562,24 @@ class NetdiskSourcesDialog(QDialog):
         form.addRow("备注说明：", self.ed_note)
         rlay.addLayout(form)
 
+        probe_row = QHBoxLayout()
+        probe_row.setSpacing(6)
+        self.preset_state_badge = StatusBadge("内置预设 · 已启用", "accent", right)
+        self.preset_state_badge.setToolTip("预设配置与启用状态")
+        self.probe_status_badge = StatusBadge("未实测", "muted", right)
+        self.probe_status_badge.setToolTip("本机连接实测结果")
+        self.probe_detail_lbl = QLabel("尚未本机实测（预设状态不代表本机可达）", right)
+        self.probe_detail_lbl.setProperty("role", "muted")
+        self.probe_detail_lbl.setWordWrap(True)
+        probe_row.addWidget(self.preset_state_badge)
+        probe_row.addWidget(self.probe_status_badge)
+        probe_row.addWidget(self.probe_detail_lbl, 1)
+        rlay.addLayout(probe_row)
+
         test_row = QHBoxLayout()
         test_row.setSpacing(6)
         self.cb_status_badge = StatusBadge("健康", "ok", right)
+        self.cb_status_badge.setToolTip("熔断器运行状态")
         test_row.addWidget(self.cb_status_badge)
         self.test_conn_btn = QPushButton("测试连接", right)
         self.test_conn_btn.setProperty("tier", "subtle")
@@ -479,7 +608,7 @@ class NetdiskSourcesDialog(QDialog):
         rlay.addLayout(test_row)
         rlay.addStretch(1)
 
-        split.setSizes([290, 490])
+        split.setSizes([310, 490])
 
         for w in (self.ed_name, self.ed_endpoint, self.ed_token, self.ed_note):
             w.textEdited.connect(self._commit_current)
@@ -503,55 +632,94 @@ class NetdiskSourcesDialog(QDialog):
         self._refresh_list()
         if self._sources:
             self.list_widget.setCurrentRow(0)
-        self._bind_theme_refresh()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
 
-    def _bind_theme_refresh(self) -> None:
-        ref = weakref.ref(self)
-        bound = [True]
-
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
-
-        def _on_theme(_name: str = "") -> None:
-            dlg = ref()
-            if dlg is None:
-                _unbind()
-                return
-            try:
-                for row, src in enumerate(dlg._sources):
-                    it = dlg.list_widget.item(row)
-                    if it is not None:
-                        dlg._apply_source_item(it, src)
-            except RuntimeError:
-                _unbind()
-
-        studio_theme.theme_changed.connect(_on_theme)
+    def apply_theme(self, _name: str = "") -> None:
+        if self._shut:
+            return
         try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
+            for row, src in enumerate(self._sources):
+                it = self.list_widget.item(row)
+                if it is not None:
+                    self._apply_source_item(it, src)
+            if 0 <= self._current_idx < len(self._sources):
+                self._sync_status_badges(self._sources[self._current_idx])
+        except RuntimeError:
             pass
+
+    def _resolve_probe_record(self, source_id: str) -> SourceProbeRecord:
+        rec = self._probe_records.get(source_id)
+        if rec is not None:
+            return rec
+        with self._health._lock:
+            entry = dict(self._health._data.get(source_id) or {})
+        if not entry:
+            return SourceProbeRecord(state="unprobed")
+        ok_n = int(entry.get("ok") or 0)
+        fail_n = int(entry.get("fail") or 0)
+        streak = int(entry.get("streak") or 0)
+        avg_ms = int(round(float(entry.get("avg_ms") or 0.0)))
+        last_ok = float(entry.get("last_ok") or 0.0)
+        last_fail = float(entry.get("last_fail") or 0.0)
+        last_err = str(entry.get("last_error") or "").strip()
+        if ok_n <= 0 and fail_n <= 0:
+            return SourceProbeRecord(state="unprobed")
+        if streak > 0 or (fail_n > 0 and ok_n == 0):
+            return SourceProbeRecord(
+                state="failed",
+                latency_ms=avg_ms,
+                reason=last_err or "最近请求失败",
+                probed_at=last_fail or last_ok,
+            )
+        return SourceProbeRecord(
+            state="ok",
+            latency_ms=max(1, avg_ms),
+            reason=self._health.summary_text(source_id),
+            probed_at=last_ok,
+        )
+
+    def _preset_badge_spec(self, src: NetdiskSource) -> tuple[str, str]:
+        origin = "内置预设" if src.id in self._builtin_ids else "自定义源"
+        if not src.enabled:
+            return f"{origin} · 未启用", "muted"
+        if src.needs_proxy:
+            return f"{origin} · 需代理", "warn"
+        return f"{origin} · 已启用", "accent"
 
     def _sync_cb_badge(self, source_id: str) -> None:
         st = self._circuit_breaker.status(source_id)
         lbl, role = _CB_BADGE.get(st, ("健康", "ok"))
         self.cb_status_badge.set_badge(lbl, role)
 
+    def _sync_status_badges(self, src: NetdiskSource) -> None:
+        p_lbl, p_role = self._preset_badge_spec(src)
+        self.preset_state_badge.set_badge(p_lbl, p_role)
+        rec = self._resolve_probe_record(src.id)
+        pr_lbl, pr_role = rec.badge_spec()
+        self.probe_status_badge.set_badge(pr_lbl, pr_role)
+        self.probe_detail_lbl.setText(rec.detail_text())
+        self._sync_cb_badge(src.id)
+
     def _apply_source_item(self, item: QListWidgetItem, src: NetdiskSource) -> None:
         cb_st = self._circuit_breaker.status(src.id)
+        rec = self._resolve_probe_record(src.id)
+        list_bgs = (studio_theme.token("surface"), studio_theme.token("card"))
         if src.enabled:
-            icon_name, color_role = _CB_ICON_SPEC.get(cb_st, ("check", "ok"))
+            if rec.state == "failed" or cb_st == "open_circuit":
+                icon_name, color_role = ("alert", "err")
+            elif rec.state == "ok":
+                icon_name, color_role = ("check", "ok")
+            elif cb_st == "degraded":
+                icon_name, color_role = ("alert", "warn")
+            else:
+                icon_name, color_role = ("info", "muted")
             item.setIcon(studio_theme.icon(icon_name, color_role, 14))
-            item.setForeground(studio_theme.color("text"))
+            item.setForeground(_ensure_wcag_fg(studio_theme.token("text"), list_bgs))
         else:
-            item.setIcon(studio_theme.icon("pause", "subtle", 14))
-            item.setForeground(studio_theme.color("muted"))
-        item.setText(f"{src.name}  [{_KIND_LABELS.get(src.kind, src.kind)}]")
+            item.setIcon(studio_theme.icon("pause", "muted", 14))
+            item.setForeground(_ensure_wcag_fg(studio_theme.token("muted"), list_bgs))
+        item.setText(f"[{rec.list_tag()}] {src.name}  [{_KIND_LABELS.get(src.kind, src.kind)}]")
 
     def _refresh_list(self) -> None:
         self.list_widget.blockSignals(True)
@@ -579,7 +747,7 @@ class NetdiskSourcesDialog(QDialog):
             self.ed_channels.setPlainText("\n".join(src.channels))
             self.ed_token.setText(src.token)
             self.ed_note.setText(src.note)
-            self._sync_cb_badge(src.id)
+            self._sync_status_badges(src)
             self.test_res_lbl.setText(f"健康度：{self._health.summary_text(src.id)}")
         finally:
             self._loading = False
@@ -607,6 +775,7 @@ class NetdiskSourcesDialog(QDialog):
         it = self.list_widget.item(self._current_idx)
         if it is not None:
             self._apply_source_item(it, updated)
+        self._sync_status_badges(updated)
 
     def _add_preset(self, kind: str) -> None:
         sid = f"{kind}_{uuid.uuid4().hex[:6]}"
@@ -701,17 +870,38 @@ class NetdiskSourcesDialog(QDialog):
         if self._sources:
             self.list_widget.setCurrentRow(0)
 
+    def import_json_text(
+        self,
+        raw_text: str | bytes,
+        *,
+        allow_private: bool = False,
+    ) -> SourceImportPreflightResult:
+        """Preflight-validate and idempotently merge JSON sources without corrupting existing sources."""
+        self._commit_current()
+        res = preflight_merge_sources_json(
+            raw_text,
+            existing=self._sources,
+            allow_private=allow_private,
+        )
+        self._sources = list(res.merged)
+        prev_row = self._current_idx
+        self._refresh_list()
+        if self._sources:
+            self.list_widget.setCurrentRow(prev_row if 0 <= prev_row < len(self._sources) else 0)
+        summary = f"导入完成：{res.summary_text}"
+        if res.rejected_reasons:
+            summary = f"{summary}（首个原因：{res.rejected_reasons[0]}）"
+        self.test_res_lbl.setText(summary)
+        return res
+
     def _import_json(self) -> None:
         fn, _ = QFileDialog.getOpenFileName(self, "导入网盘源配置 JSON", "", "JSON (*.json);;所有文件 (*)")
         if not fn:
             return
         try:
-            with open(fn, encoding="utf-8") as f:
-                imported = NetdiskSourceStore.import_json(f.read())
-            self._sources = list(imported)
-            self._refresh_list()
-            if self._sources:
-                self.list_widget.setCurrentRow(0)
+            with open(fn, "rb") as f:
+                raw = f.read()
+            self.import_json_text(raw)
         except Exception as exc:
             studio_alert(self, "导入失败", str(exc), level="error")
 
@@ -721,10 +911,16 @@ class NetdiskSourcesDialog(QDialog):
             return
         try:
             self._commit_current()
-            with open(fn, "w", encoding="utf-8") as f:
-                f.write(NetdiskSourceStore.export_json(self._sources))
+            export_sources_json_to_file(
+                self._sources,
+                fn,
+                protected_paths=(self._store.path, self._health.path),
+            )
+            self.test_res_lbl.setText(f"已导出网盘源配置到：{fn}")
         except Exception as exc:
-            studio_alert(self, "导出失败", str(exc), level="error")
+            msg = format_write_error(exc)
+            self.test_res_lbl.setText(msg)
+            studio_alert(self, "导出失败", msg, level="error")
 
     def _import_source_pack(self) -> None:
         fn, _ = QFileDialog.getOpenFileName(self, "导入校验分享源包", "", "源包 JSON (*.json);;所有文件 (*)")
@@ -732,14 +928,17 @@ class NetdiskSourcesDialog(QDialog):
             return
         try:
             self._commit_current()
-            with open(fn, encoding="utf-8") as f:
-                res = import_source_pack(f.read(), existing=self._sources)
-            self._sources = list(res.merged)
+            with open(fn, "rb") as f:
+                raw = f.read()
+            res = import_source_pack(raw, existing=self._sources, strict=False)
+            self._sources = list(res.sources)
+            prev_row = self._current_idx
             self._refresh_list()
             if self._sources:
-                self.list_widget.setCurrentRow(0)
+                self.list_widget.setCurrentRow(prev_row if 0 <= prev_row < len(self._sources) else 0)
+            rejected_n = len(res.warnings)
             self.test_res_lbl.setText(
-                f"校验导入完成：合并 +{res.added_count} 个新源，跳过重复 {res.skipped_count} 项"
+                f"源包校验导入完成：新增 {res.added} / 更新 0 / 拒绝非法 {rejected_n}（跳过重复 {max(0, res.skipped - rejected_n)} 项）"
             )
         except Exception as exc:
             studio_alert(self, "源包校验失败", str(exc), level="error")
@@ -755,15 +954,20 @@ class NetdiskSourcesDialog(QDialog):
             return
         try:
             self._commit_current()
-            payload = export_source_pack(self._sources)
-            with open(fn, "w", encoding="utf-8") as f:
-                f.write(payload)
+            export_source_pack_to_file(
+                self._sources,
+                fn,
+                protected_paths=(self._store.path, self._health.path),
+            )
             self.test_res_lbl.setText(f"已导出脱敏校验源包到：{fn}")
         except Exception as exc:
-            studio_alert(self, "导出源包失败", str(exc), level="error")
+            msg = format_write_error(exc)
+            self.test_res_lbl.setText(msg)
+            studio_alert(self, "导出源包失败", msg, level="error")
 
     def _reset_defaults(self) -> None:
         self._sources = list(self._store.reset_defaults())
+        self._probe_records.clear()
         self._refresh_list()
         if self._sources:
             self.list_widget.setCurrentRow(0)
@@ -774,7 +978,8 @@ class NetdiskSourcesDialog(QDialog):
         src = self._sources[self._current_idx]
         self._health.reset_source(src.id)
         self._circuit_breaker.reset(src.id)
-        self._sync_cb_badge(src.id)
+        self._probe_records.pop(src.id, None)
+        self._sync_status_badges(src)
         self._refresh_list()
         self.list_widget.setCurrentRow(self._current_idx)
         self.test_res_lbl.setText(f"已清除熔断与冷却 · 健康度：{self._health.summary_text(src.id)}")
@@ -828,7 +1033,11 @@ class NetdiskSourcesDialog(QDialog):
 
     def _on_save(self) -> None:
         self._commit_current()
-        self._store.save(self._sources)
+        if not self._store.save(self._sources):
+            msg = self._store.last_error or "无法保存网盘源配置，原配置已保持完整"
+            self.test_res_lbl.setText(msg)
+            studio_alert(self, "保存失败", msg, level="error")
+            return
         self.accept()
 
     def _test_current_source(self, *, explicit_retry: bool = False) -> None:
@@ -842,15 +1051,15 @@ class NetdiskSourcesDialog(QDialog):
         self.test_conn_btn.setEnabled(False)
         self.quick_test_btn.setEnabled(False)
         self.force_probe_btn.setEnabled(False)
-        self.test_res_lbl.setText("正在重新连接" if explicit_retry else "正在测试连接…")
-        import time as _time
-        from dataclasses import replace as _replace
+        self.test_res_lbl.setText("正在重新实测…" if explicit_retry else "正在本机实测…")
 
-        probe_src = _replace(src, enabled=True)
+        probe_src = _dc_replace(src, enabled=True)
         cb = self._circuit_breaker
+        fetcher = self._fetcher
 
         def _work(stop):
-            t0 = _time.monotonic()
+            t0 = time.monotonic()
+            extra = {"fetcher": fetcher} if fetcher is not None else {}
             hits, states = search_netdisk_sources(
                 [probe_src],
                 "potplayer",
@@ -858,9 +1067,10 @@ class NetdiskSourcesDialog(QDialog):
                 timeout=15.0,
                 circuit_breaker=cb,
                 explicit_retry=explicit_retry,
+                **extra,
             )
-            ms = int((_time.monotonic() - t0) * 1000)
-            return len(hits), states.get(probe_src.id) or {}, ms, probe_src.id
+            ms = max(1, int(round((time.monotonic() - t0) * 1000)))
+            return len(hits), states.get(probe_src.id) or {}, ms, probe_src.id, time.time()
 
         w = FnWorker(_work)
         self._workers.add(w)
@@ -868,12 +1078,12 @@ class NetdiskSourcesDialog(QDialog):
             w,
             SIGNAL("done(PyObject,PyObject)"),
             self,
-            lambda res, err, wk=w: self._on_test_done(wk, res, err),
+            lambda res, err, wk=w, sid=probe_src.id: self._on_test_done(wk, res, err, fallback_sid=sid),
             Qt.QueuedConnection,
         )
         w.start()
 
-    def _on_test_done(self, worker: FnWorker, res, err) -> None:
+    def _on_test_done(self, worker: FnWorker, res, err, *, fallback_sid: str = "") -> None:
         self._workers.discard(worker)
         release(worker)
         if self._shut:
@@ -882,23 +1092,69 @@ class NetdiskSourcesDialog(QDialog):
             self.test_conn_btn.setEnabled(True)
             self.quick_test_btn.setEnabled(True)
             self.force_probe_btn.setEnabled(True)
+            now = time.time()
             if err or not res:
-                self.test_res_lbl.setText(f"连接失败：{err}")
+                sid = fallback_sid
+                reason = str(err or "连接无响应")[:120]
+                rec = SourceProbeRecord(state="failed", latency_ms=0, hit_count=0, reason=reason, probed_at=now)
+                if sid:
+                    self._probe_records[sid] = rec
+                self._refresh_list()
+                if 0 <= self._current_idx < len(self._sources):
+                    self.list_widget.setCurrentRow(self._current_idx)
+                    self._sync_status_badges(self._sources[self._current_idx])
+                ts = rec.formatted_time()
+                self.test_res_lbl.setText(f"验证失败：{reason}（{ts}）" if ts else f"验证失败：{reason}")
                 return
-            n, st, ms, sid = res
-            self._sync_cb_badge(sid)
+            if len(res) >= 5:
+                n, st, ms, sid, probed_at = res[0], res[1], res[2], res[3], float(res[4])
+            else:
+                n, st, ms, sid = res
+                probed_at = now
+            state = st.get("state")
+            if state == "ok":
+                rec = SourceProbeRecord(
+                    state="ok",
+                    latency_ms=max(1, int(ms)),
+                    hit_count=int(n),
+                    reason=f"示例返回 {int(n)} 条",
+                    probed_at=probed_at,
+                )
+            elif state == "open_circuit":
+                rec = SourceProbeRecord(
+                    state="failed",
+                    latency_ms=int(ms),
+                    hit_count=0,
+                    reason="来源仍在故障冷却期，可立即重试",
+                    probed_at=probed_at,
+                )
+            elif state == "needs_proxy":
+                rec = SourceProbeRecord(
+                    state="failed",
+                    latency_ms=int(ms),
+                    hit_count=0,
+                    reason="此源需要代理，启动搜索代理后重试",
+                    probed_at=probed_at,
+                )
+            else:
+                err_txt = str(st.get("error") or state or "暂不可达")[:120]
+                rec = SourceProbeRecord(
+                    state="failed",
+                    latency_ms=int(ms),
+                    hit_count=0,
+                    reason=err_txt,
+                    probed_at=probed_at,
+                )
+            self._probe_records[sid] = rec
             self._refresh_list()
             if 0 <= self._current_idx < len(self._sources):
                 self.list_widget.setCurrentRow(self._current_idx)
-            state = st.get("state")
-            if state == "ok":
-                self.test_res_lbl.setText(f"连接正常（{ms} ms，示例返回 {n} 条）")
-            elif state == "open_circuit":
-                self.test_res_lbl.setText("来源仍在故障冷却期，可立即重试")
-            elif state == "needs_proxy":
-                self.test_res_lbl.setText("此源需要代理，启动搜索代理后重试")
+                self._sync_status_badges(self._sources[self._current_idx])
+            ts = rec.formatted_time()
+            if rec.state == "ok":
+                self.test_res_lbl.setText(f"本机实测 {rec.latency_ms} ms（示例返回 {rec.hit_count} 条 · {ts}）")
             else:
-                self.test_res_lbl.setText(f"暂不可达：{st.get('error') or state}")
+                self.test_res_lbl.setText(f"验证失败：{rec.reason}（{ts}）")
         except RuntimeError:
             pass
 
@@ -906,6 +1162,12 @@ class NetdiskSourcesDialog(QDialog):
         if self._shut:
             return
         self._shut = True
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            try:
+                unbind()
+            except Exception:
+                pass
         for w in list(self._workers):
             w.cancel()
             disconnect_all(w.done)

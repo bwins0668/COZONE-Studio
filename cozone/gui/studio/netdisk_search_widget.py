@@ -1,7 +1,13 @@
 """Studio Netdisk Aggregation Search Workspace & Source/Channel Manager Dialog."""
 from __future__ import annotations
 
+import csv
+from dataclasses import replace as _dc_replace
+from datetime import datetime, timezone
+import io
+import json
 import os
+from pathlib import Path
 
 from PySide6.QtCore import QObject, SIGNAL, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
@@ -24,7 +30,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...core.netdisk_search_adapters import search_netdisk_sources
+from ...core.input_analysis import apply_netdisk_code
+from ...core.netdisk_search_adapters import (
+    extract_share_code,
+    normalize_share_code,
+    search_netdisk_sources,
+    strip_code_fragment,
+)
 from ...core.share_probe import ShareProbeCache, ShareProbeResult, detect_local_capability, probe_netdisk_batch
 from ...core.netdisk_search_models import (
     ALL_NETDISK_FILTER_PLATFORMS,
@@ -45,6 +57,8 @@ from ...core.netdisk_search_models import (
 )
 from ...core.netdisk_search_store import (
     NetdiskSourceStore,
+    atomic_write_validated_text,
+    format_write_error,
 )
 from ...core.netdisk_source_health import (
     NetdiskHitGroup,
@@ -74,10 +88,98 @@ from .netdisk_sources_dialog import (
     _VALIDITY_LABELS as _VALIDITY_LABELS,
     NetdiskHitTableModel as NetdiskHitTableModel,
     NetdiskSourcesDialog as NetdiskSourcesDialog,
+    SourceProbeRecord as SourceProbeRecord,
     VirtualNetdiskTable as VirtualNetdiskTable,
+    _ensure_wcag_fg as _ensure_wcag_fg,
     _validity_color as _validity_color,
     _VirtualCellProxy as _VirtualCellProxy,
 )
+
+_RESULTS_EXPORT_SCHEMA = "cozone.netdisk-results.v1"
+
+
+def _resolve_hit_password(hit: NetdiskHit) -> str:
+    return normalize_share_code(hit.password) or extract_share_code(hit.url, hit.title)
+
+
+def build_hit_handoff_url(hit: NetdiskHit) -> str:
+    """Return a clean share URL with #提取码 stripped and fragment-safe ?pwd= applied when present."""
+    code = _resolve_hit_password(hit)
+    clean_url = strip_code_fragment(hit.url)
+    if code and hit.platform in ALL_NETDISK_FILTER_PLATFORMS:
+        return apply_netdisk_code(clean_url, code)
+    return clean_url
+
+
+def _normalize_hit_for_handoff(hit: NetdiskHit) -> NetdiskHit:
+    code = _resolve_hit_password(hit)
+    handoff_url = build_hit_handoff_url(hit)
+    if handoff_url == hit.url and code == (hit.password or ""):
+        return hit
+    return _dc_replace(hit, url=handoff_url, password=code)
+
+
+def format_hit_copy_line(hit: NetdiskHit) -> str:
+    """Format one clipboard/export line preserving fragment-safe ?pwd= and explicit 提取码 suffix."""
+    norm = _normalize_hit_for_handoff(hit)
+    if norm.password and norm.platform in ALL_NETDISK_FILTER_PLATFORMS:
+        return f"{norm.url} 提取码: {norm.password}"
+    return norm.url
+
+
+def serialize_netdisk_hits(hits, fmt: str = "txt") -> str:
+    """Serialize hits into txt / csv / json / thunder / markdown with hardened extraction-code propagation."""
+    from ...core.netdisk_export import export_netdisk_hits
+
+    items = [_normalize_hit_for_handoff(h) for h in (hits or ())]
+    kind = str(fmt or "txt").strip().lower()
+    if kind == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(["平台", "资源标题", "提取码", "链接", "来源", "时间", "大小", "状态"])
+        for h in items:
+            writer.writerow([
+                h.platform_label,
+                (h.title or "").replace("\r", " ").replace("\n", " ").strip(),
+                h.password or "",
+                h.url,
+                h.channel or h.source_name or "",
+                h.date_text or "",
+                h.display_size,
+                _VALIDITY_LABELS.get(h.validity, h.validity),
+            ])
+        return buf.getvalue()
+    if kind == "json":
+        payload = {
+            "schema": _RESULTS_EXPORT_SCHEMA,
+            "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "count": len(items),
+            "hits": [h.to_dict() for h in items],
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+    return export_netdisk_hits(items, fmt=kind)
+
+
+def _validate_results_export_bytes(fmt: str):
+    kind = str(fmt or "txt").strip().lower()
+
+    def _validate(_tmp_path: Path, raw: bytes) -> None:
+        text = raw.decode("utf-8")
+        if not text.strip():
+            raise ValueError("导出的结果清单为空")
+        if kind == "json":
+            data = json.loads(text)
+            if not isinstance(data, dict) or not isinstance(data.get("hits"), list):
+                raise ValueError("导出的 JSON 结构无效")
+        elif kind == "csv":
+            rows = list(csv.reader(io.StringIO(text)))
+            if len(rows) < 2:
+                raise ValueError("导出的 CSV 缺少数据行")
+        elif kind == "markdown":
+            if "|" not in text:
+                raise ValueError("导出的 Markdown 表格结构无效")
+
+    return _validate
 
 
 class NetdiskSearchWidget(QWidget):
@@ -469,7 +571,7 @@ class NetdiskSearchWidget(QWidget):
         self.results_stack.addWidget(self.table)
         self.results_stack.setCurrentWidget(self.empty_state)
         lay.addWidget(self.results_stack, 1)
-        _bind_theme_changed(self, "_on_theme_changed")
+        _bind_theme_changed(self, "apply_theme")
 
         # Row 4a: Contextual Floating Action Dock (appears cleanly when >=1 row selected)
         self.action_dock = FloatingActionDock(self)
@@ -586,9 +688,9 @@ class NetdiskSearchWidget(QWidget):
         hover_bg = studio_theme.token("hover")
         border_col = studio_theme.token("border")
         border_strong = studio_theme.token("border_strong")
-        text_col = studio_theme.token("text")
-        muted_col = studio_theme.token("muted")
-        subtle_col = studio_theme.token("subtle")
+        text_col = _ensure_wcag_fg(studio_theme.token("text"), (card_bg, hover_bg)).name()
+        muted_col = _ensure_wcag_fg(studio_theme.token("muted"), (card_bg, hover_bg)).name()
+        del_col = _ensure_wcag_fg(studio_theme.token("muted"), (card_bg, border_col)).name()
         frame_qss = (
             f"QFrame#netdiskHistoryChip {{ "
             f"background: {card_bg}; border: 1px solid {border_col}; border-radius: 12px; }} "
@@ -604,7 +706,7 @@ class NetdiskSearchWidget(QWidget):
         del_qss = (
             f"QPushButton#netdiskHistoryDelBtn {{ "
             f"background: transparent; border: none; border-radius: 9px; "
-            f"color: {subtle_col}; font-size: 12px; padding: 0px; }} "
+            f"color: {del_col}; font-size: 12px; padding: 0px; }} "
             f"QPushButton#netdiskHistoryDelBtn:hover {{ "
             f"background: {border_col}; color: {text_col}; }}"
         )
@@ -1090,11 +1192,13 @@ class NetdiskSearchWidget(QWidget):
             return
         hit = it0.data(Qt.UserRole)
         grp = it0.data(Qt.UserRole + 1)
-        if col == 2 and isinstance(hit, NetdiskHit) and (hit.password or "").strip():
-            cb = QApplication.clipboard()
-            if cb is not None:
-                cb.setText(hit.password.strip())
-            self.status_message.emit(f"已复制提取码：{hit.password.strip()}")
+        if col == 2 and isinstance(hit, NetdiskHit):
+            code = _resolve_hit_password(hit)
+            if code:
+                cb = QApplication.clipboard()
+                if cb is not None:
+                    cb.setText(code)
+                self.status_message.emit(f"已复制提取码：{code}")
         elif col == 3 and self._grouped_view and isinstance(grp, NetdiskHitGroup) and len(grp.hits) > 1:
             self.inspect_group_requested.emit(grp)
 
@@ -1158,14 +1262,15 @@ class NetdiskSearchWidget(QWidget):
         if not sel:
             self.status_message.emit("选择至少一条网盘结果")
             return
-        self.download_requested.emit(sel)
+        normalized = tuple(_normalize_hit_for_handoff(h) for h in sel)
+        self.download_requested.emit(normalized)
 
     def _pick_selected_files(self) -> None:
         sel = self.selected_hits()
         if not sel:
             self.status_message.emit("选择一条分享以预览文件")
             return
-        hit = sel[0]
+        hit = _normalize_hit_for_handoff(sel[0])
         if hit.platform == "bt":
             self.status_message.emit("磁力链接请直接加入 BT 下载或复制")
             return
@@ -1176,18 +1281,20 @@ class NetdiskSearchWidget(QWidget):
         if not sel:
             self.status_message.emit("选择要复制的结果")
             return
-        text = "\n".join(h.admit_line() for h in sel)
+        text = "\n".join(format_hit_copy_line(h) for h in sel)
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(text)
-        self.status_message.emit(f"已复制 {len(sel)} 条网盘链接（含提取码）到剪贴板")
+        has_codes = any(_resolve_hit_password(h) for h in sel)
+        suffix = "（含提取码）" if has_codes else ""
+        self.status_message.emit(f"已复制 {len(sel)} 条网盘链接{suffix}到剪贴板")
 
     def _open_selected_in_sniff(self) -> None:
         sel = self.selected_hits()
         if not sel:
             self.status_message.emit("选择要在内置浏览器中打开的结果")
             return
-        first = sel[0]
+        first = _normalize_hit_for_handoff(sel[0])
         if first.password:
             cb = QApplication.clipboard()
             if cb is not None:
@@ -1249,9 +1356,29 @@ class NetdiskSearchWidget(QWidget):
         else:
             self.status_message.emit(f"「{kw}」已在网盘关键词追更列表中")
 
-    def _export_hits_dialog(self) -> None:
-        from ...core.netdisk_export import export_netdisk_hits
+    def export_hits_to_file(
+        self,
+        dest_path: Path | str,
+        *,
+        fmt: str = "txt",
+        hits=None,
+        protected_paths=(),
+    ) -> Path:
+        """Atomically export netdisk hits (txt/csv/json/thunder/markdown) with fsync, validation & (st_dev, st_ino) guard."""
+        targets = list(hits) if hits is not None else (list(self.selected_hits()) or list(self._visible_hits))
+        if not targets:
+            raise ValueError("当前没有可导出的搜索结果")
+        content = serialize_netdisk_hits(targets, fmt=fmt)
+        protected = (self._store.path, self._health.path, *tuple(protected_paths or ()))
+        return atomic_write_validated_text(
+            dest_path,
+            content,
+            encoding="utf-8",
+            validator=_validate_results_export_bytes(fmt),
+            protected_paths=protected,
+        )
 
+    def _export_hits_dialog(self) -> None:
         targets = list(self.selected_hits()) or list(self._visible_hits)
         if not targets:
             self.status_message.emit("当前没有可导出的搜索结果")
@@ -1260,22 +1387,29 @@ class NetdiskSearchWidget(QWidget):
             self,
             "导出网盘搜索结果清单",
             "netdisk_results.txt",
-            "文本链接 (*.txt);;迅雷批量链接 (*.thunder.txt);;Markdown 表格 (*.md)",
+            "文本链接 (*.txt);;CSV 表格 (*.csv);;JSON 数据 (*.json);;迅雷批量链接 (*.thunder.txt);;Markdown 表格 (*.md)",
         )
         if not fn:
             return
+        sf_low = (selected_filter or "").lower()
+        fn_low = fn.lower()
         fmt = "txt"
-        if "thunder" in selected_filter.lower() or fn.lower().endswith(".thunder.txt"):
+        if "thunder" in sf_low or fn_low.endswith(".thunder.txt"):
             fmt = "thunder"
-        elif "markdown" in selected_filter.lower() or fn.lower().endswith(".md"):
+        elif "csv" in sf_low or fn_low.endswith(".csv"):
+            fmt = "csv"
+        elif "json" in sf_low or fn_low.endswith(".json"):
+            fmt = "json"
+        elif "markdown" in sf_low or fn_low.endswith(".md"):
             fmt = "markdown"
         try:
-            content = export_netdisk_hits(targets, fmt=fmt)
-            with open(fn, "w", encoding="utf-8") as fp:
-                fp.write(content)
+            self.export_hits_to_file(fn, fmt=fmt, hits=targets)
             self.status_message.emit(f"已导出 {len(targets)} 条网盘资源清单到：{fn}")
         except Exception as exc:
-            studio_alert(self, "导出失败", str(exc), level="error")
+            msg = format_write_error(exc)
+            self.status_lbl.setText(msg)
+            self.status_message.emit(msg)
+            studio_alert(self, "导出失败", msg, level="error")
 
     def _show_context_menu(self, pos) -> None:
         sel = self.selected_hits()
@@ -1522,7 +1656,7 @@ class NetdiskSearchWidget(QWidget):
             f"校验完成：{valid_n} 条在线可用，{expired_n} 条已失效并已隐藏，其余未确认或需提取码/验证"
         )
 
-    def _on_theme_changed(self, _name: str = "") -> None:
+    def apply_theme(self, _name: str = "") -> None:
         if self._closed:
             return
         try:
@@ -1540,6 +1674,9 @@ class NetdiskSearchWidget(QWidget):
                 self._render_table()
         except RuntimeError:
             pass
+
+    def _on_theme_changed(self, _name: str = "") -> None:
+        self.apply_theme(_name)
 
     def shutdown(self) -> None:
         self._closed = True
