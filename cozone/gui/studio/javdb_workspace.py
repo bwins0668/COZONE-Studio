@@ -34,7 +34,7 @@ from ...core.javdb_models import (
     sanitize_external_javdb_url,
     state_label,
 )
-from ...core.javdb_session import JavdbSessionStore, redact_sensitive_text
+from ...core.javdb_session import JavdbSessionStore
 from ...core.javdb_streams import build_stream_headers, merge_dynamic_stream_url, parse_detail_html
 from ...core.javdb_api import (
     JavdbApiClient,
@@ -48,18 +48,20 @@ from ...core.javdb_api import (
 from ...core.javdb_transport import JavdbTransport, JavdbTransportError
 from ..qthreads import FnWorker, disconnect_all, release
 from .db_detail_page import DbDetailPage
+from .db_detail_sections import CoverLabel, ElidedLabel, FoldSection, ensure_wcag_fg
 from .db_section import DbSectionPage
 from .javdb_auth_panel import JavdbAuthPanel
 from .javdb_cinema_stage import JavdbCinemaStage
 from .javdb_login_dialog import JavdbLoginDialog
 from .javdb_player_window import JavdbPlayerWindow
-from .javdb_web_bridge import JavdbWebBridge
-from .widgets import studio_confirm
+from .javdb_web_bridge import JavdbWebBridge, redact_portal_text
+from .theme import studio_theme
+from .widgets import _bind_theme_changed, studio_confirm
 
 _LOGIN_URL = LOGIN_URL
 _HOME_URL = HOME_URL
 _SITE_HOSTS = set(SITE_HOSTS)
-_READY = "javdb.com"
+_READY = "官方站点"
 _VIDEO_PATH_RE = re.compile(r"^/v/([A-Za-z0-9]+)$")
 _VIDEO_ID_IN_URL_RE = re.compile(r"/v/([A-Za-z0-9]{1,64})(?=[/?#]|$)")
 _ERR_CLASS_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):\s*")
@@ -126,9 +128,15 @@ def _movie_id_of(item: object) -> str:
     return match.group(1) if match else ""
 
 
+def _log_step(chain: str, step: str, ok: bool = True, detail: object = "") -> None:
+    """Emit a strictly token-redacted step line through ``cozone.db``."""
+    safe_detail = redact_portal_text(detail) if detail not in ("", None) else ""
+    log_step(chain, step, ok, safe_detail)
+
+
 def _clean_err(err: object) -> str:
     """User-facing text of a worker error (drops the ``JavdbApiError:`` class prefix)."""
-    return redact_sensitive_text(_ERR_CLASS_PREFIX_RE.sub("", str(err or ""))).strip()
+    return redact_portal_text(_ERR_CLASS_PREFIX_RE.sub("", str(err or ""))).strip()
 
 
 def _item_for_movie_id(movie_id: str) -> CinemaItem:
@@ -136,7 +144,7 @@ def _item_for_movie_id(movie_id: str) -> CinemaItem:
         key=f"javdb:{movie_id}",
         title=str(movie_id or ""),
         source_id="javdb",
-        source_name="JavDB",
+        source_name="影库",
         vod_id=movie_id,
         detail_url=f"{_HOME_URL.rstrip('/')}/v/{movie_id}",
     )
@@ -161,7 +169,7 @@ def _fallback_item_from_url(current_url: QUrl) -> CinemaItem:
         key=f"javdb:{vid}" if vid else "javdb:web",
         title=str(vid) if vid else "官方网页视频",
         source_id="javdb",
-        source_name="JavDB",
+        source_name="影库",
         vod_id=vid,
         detail_url=detail_url,
     )
@@ -200,6 +208,7 @@ class JavdbSectionPage(DbSectionPage):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("dbJavdbSection")
+        self.setAttribute(Qt.WA_StyledBackground, True)
         self.section_key = _SECTION_KEY
         self._catalog_started = False
         self._detail_page: DbDetailPage | None = None
@@ -209,6 +218,7 @@ class JavdbSectionPage(DbSectionPage):
         self._want_full = False
         self._panel_width = _PANEL_DEFAULT_WIDTH
         self._pending_open = ""  # "first" | "last"：翻页完成后打开该页的首 / 末部
+        self._unbind_theme: Callable[[], None] | None = None
         self.setFocusPolicy(Qt.StrongFocus)
 
         root = QVBoxLayout(self)
@@ -221,6 +231,7 @@ class JavdbSectionPage(DbSectionPage):
         self._splitter = self._controller.cinema_splitter
         self._detail_host = QWidget(self._splitter)
         self._detail_host.setObjectName("javdbDetailHost")
+        self._detail_host.setAttribute(Qt.WA_StyledBackground, True)
         self._detail_host.setMinimumWidth(_PANEL_MIN_WIDTH)
         host_lay = QVBoxLayout(self._detail_host)
         host_lay.setContentsMargins(0, 0, 0, 0)
@@ -232,6 +243,121 @@ class JavdbSectionPage(DbSectionPage):
 
         self._controller.cinema_stage.item_selected.connect(self._on_stage_item_selected)
         self._controller.catalog_applied.connect(self._on_catalog_applied)
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+
+    # --------------------------------------------------------- 4-theme WCAG styling
+
+    @staticmethod
+    def _detail_contrast_override_qss() -> str:
+        """WCAG AA (>= 4.5:1) overrides for detail buttons, badges, and notices across all 4 themes."""
+        t = studio_theme.token
+        bg = t("bg")
+        card2 = t("card2")
+        hover = t("hover")
+        border = t("border")
+        border_strong = t("border_strong")
+        accent = t("accent")
+        accent_bg = t("accent_bg")
+        ok_bg = t("ok_bg")
+        warn_bg = t("warn_bg")
+        err_bg = t("err_bg")
+
+        play_fg = ensure_wcag_fg(t("accent_fg"), accent, min_ratio=5.5)
+        muted_bg = ensure_wcag_fg(t("muted"), bg, min_ratio=5.0)
+        text_card2 = ensure_wcag_fg(t("text"), card2, min_ratio=5.0)
+        tag_fg = ensure_wcag_fg(t("text"), accent_bg, min_ratio=5.2)
+        chip_fg = ensure_wcag_fg(t("muted"), card2, min_ratio=5.2)
+        sub_fg = ensure_wcag_fg(t("warn"), warn_bg, min_ratio=5.5)
+        hd_fg = ensure_wcag_fg(t("ok"), ok_bg, min_ratio=5.5)
+        notice_fg = ensure_wcag_fg(t("text"), card2, min_ratio=5.0)
+        notice_warn_fg = ensure_wcag_fg(t("text"), warn_bg, min_ratio=5.0)
+        notice_err_fg = ensure_wcag_fg(t("err"), err_bg, min_ratio=5.5)
+
+        return (
+            f"QPushButton#dbDetailPlayBtn, QPushButton#dbDetailLoginBtn {{"
+            f" color: {play_fg}; background-color: {accent}; }}"
+            f"QPushButton#dbDetailPreviewBtn, QPushButton#dbDetailQueueBtn {{"
+            f" color: {text_card2}; background-color: {card2}; border: 1px solid {border}; }}"
+            f"QPushButton#dbDetailPreviewBtn:hover, QPushButton#dbDetailQueueBtn:hover {{"
+            f" background-color: {hover}; border: 1px solid {border_strong}; }}"
+            f"QPushButton#dbDetailWantBtn, QPushButton#dbDetailWatchedBtn {{ color: {muted_bg}; }}"
+            f"QLabel#dbDetailTag {{ color: {tag_fg}; background-color: {accent_bg}; }}"
+            f"QLabel#dbDetailChip {{ color: {chip_fg}; background-color: {card2}; }}"
+            f"QLabel#dbDetailChipSub {{ color: {sub_fg}; background-color: {warn_bg}; }}"
+            f"QLabel#dbDetailChipHd {{ color: {hd_fg}; background-color: {ok_bg}; }}"
+            f"QLabel#dbDetailChipPikpak {{ color: {play_fg}; background-color: {accent}; }}"
+            f"QLabel#dbDetailNotice {{ color: {notice_fg}; background-color: {card2}; }}"
+            f'QLabel#dbDetailNotice[level="warn"] {{ color: {notice_warn_fg}; background-color: {warn_bg}; }}'
+            f'QLabel#dbDetailNotice[level="err"] {{ color: {notice_err_fg}; background-color: {err_bg}; }}'
+        )
+
+    def _apply_detail_page_theme(self, page: DbDetailPage) -> None:
+        override = self._detail_contrast_override_qss()
+        base = page.styleSheet()
+        marker = "/* s19-wcag-override */"
+        if marker in base:
+            base = base.split(marker, 1)[0]
+        page.setStyleSheet(f"{base}\n{marker}\n{override}")
+        play_btn = getattr(page, "_play_btn", None)
+        if play_btn is not None:
+            play_fg = ensure_wcag_fg(studio_theme.token("accent_fg"), studio_theme.token("accent"))
+            play_btn.setIcon(studio_theme.icon("play", size=13, color_override=play_fg))
+        for sec in page.findChildren(FoldSection):
+            sec.apply_theme()
+        for elided in page.findChildren(ElidedLabel):
+            elided.apply_theme()
+        for cover in page.findChildren(CoverLabel):
+            cover.apply_theme()
+
+    def _hook_detail_page_theme(self, page: DbDetailPage) -> None:
+        orig_apply = page._apply_qss
+
+        def _wrapped_apply(*args) -> None:
+            orig_apply(*args)
+            if not self._db_section_shut:
+                self._apply_detail_page_theme(page)
+
+        page._apply_qss = _wrapped_apply  # type: ignore[method-assign]
+        self._apply_detail_page_theme(page)
+
+    def apply_theme(self) -> None:
+        """Apply 4-theme WCAG AA (>= 4.5:1) palette across workspace chrome, wall, and detail panel."""
+        if self._db_section_shut:
+            return
+        t = studio_theme.token
+        bg = t("bg")
+        card2 = t("card2")
+        divider = t("divider")
+        border_strong = t("border_strong")
+        text_bg = ensure_wcag_fg(t("text"), bg)
+        muted_bg = ensure_wcag_fg(t("muted"), bg)
+        self.setStyleSheet(
+            f"QWidget#dbJavdbSection, QWidget#javdbDetailHost {{ background-color: {bg}; color: {text_bg}; }}"
+            f"QSplitter#javdbBrowseSplitter::handle {{ background-color: {divider}; }}"
+            f"QSplitter#javdbBrowseSplitter::handle:hover {{ background-color: {border_strong}; }}"
+            f"QLabel#javdbSessionHint {{ color: {muted_bg}; background: transparent; }}"
+            f"QLabel#javdbStatus {{ color: {muted_bg}; background: transparent; }}"
+            f"QComboBox#javdbProxyMode {{ color: {ensure_wcag_fg(t('text'), card2)}; }}"
+        )
+        ctrl = self._controller
+        if ctrl is not None and not ctrl._closed:
+            for refresh_fn in (
+                getattr(ctrl.auth_panel, "_refresh_icons", None),
+                getattr(ctrl.cinema_stage, "_apply_styles", None),
+                getattr(ctrl.web_bridge, "apply_theme", None),
+            ):
+                if callable(refresh_fn):
+                    try:
+                        refresh_fn()
+                    except RuntimeError:
+                        pass
+        if self._detail_page is not None:
+            try:
+                self._detail_page._apply_qss()
+            except RuntimeError:
+                pass
+        self.update()
 
     # --------------------------------------------------------- DbSectionPage protocol
 
@@ -261,13 +387,20 @@ class JavdbSectionPage(DbSectionPage):
         if self._db_section_shut:
             return
         self._db_section_shut = True
+        unbind = self._unbind_theme
+        self._unbind_theme = None
+        if callable(unbind):
+            try:
+                unbind()
+            except Exception:
+                pass
         self._teardown_detail_page()
         ctrl = self._controller
         if ctrl is not None:
             try:
                 ctrl.shutdown()
             except Exception as exc:
-                log_step("section", "shutdown", False, f"{type(exc).__name__}: {exc}")
+                _log_step("section", "shutdown", False, f"{type(exc).__name__}: {exc}")
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.shutdown()
@@ -337,7 +470,7 @@ class JavdbSectionPage(DbSectionPage):
 
     def _on_stage_item_selected(self, item) -> None:
         movie_id = _movie_id_of(item)
-        log_step("cover", "click", bool(movie_id), "" if movie_id else "item has no movie id")
+        _log_step("cover", "click", bool(movie_id), "" if movie_id else "item has no movie id")
         if not movie_id:
             self._controller.auth_panel.set_status_text("影片缺少编号，请刷新目录后重试")
             return
@@ -359,7 +492,7 @@ class JavdbSectionPage(DbSectionPage):
             return
         client = ctrl.api_client
         if client is None:
-            log_step("detail", "open", False, "api client missing")
+            _log_step("detail", "open", False, "api client missing")
             ctrl.auth_panel.set_status_text("官方接口未就绪，请重新进入")
             return
         self._drop_detail_page()
@@ -371,11 +504,12 @@ class JavdbSectionPage(DbSectionPage):
                 item=self._detail_item, image_fetcher=ctrl._fetch_poster_bytes,
             )
         except Exception as exc:  # a broken page must never be a silent black view
-            log_step("detail", "open", False, f"{type(exc).__name__}: {exc}")
+            _log_step("detail", "open", False, f"{type(exc).__name__}: {exc}")
             ctrl.auth_panel.set_status_text("详情打开失败，请重试。详情见运行日志。")
             self._detail_item = None
             self._apply_panel()
             return
+        self._hook_detail_page_theme(detail_page)
         detail_page.request_play.connect(ctrl._on_detail_play_requested)
         detail_page.request_enqueue.connect(ctrl._on_detail_enqueue_requested)
         detail_page.review_action.connect(ctrl._on_detail_review_action)
@@ -396,7 +530,7 @@ class JavdbSectionPage(DbSectionPage):
         ctrl.cinema_stage.ensure_visible(movie_id)
         self._sync_nav()
         detail_page.setFocus()
-        log_step("detail", "open", True, f"panel {self._panel_state}")
+        _log_step("detail", "open", True, f"panel {self._panel_state}")
 
     def _sync_nav(self) -> None:
         page = self._detail_page
@@ -457,7 +591,7 @@ class JavdbSectionPage(DbSectionPage):
         try:
             page.shutdown()
         except Exception as exc:
-            log_step("detail", "shutdown", False, f"{type(exc).__name__}: {exc}")
+            _log_step("detail", "shutdown", False, f"{type(exc).__name__}: {exc}")
         page.hide()
         self._detail_host.layout().removeWidget(page)
         page.deleteLater()
@@ -533,6 +667,7 @@ class _JavdbWorkspaceController(QObject):
 
         # 1. Top auth / navigation / proxy bar（J6：会话提示 label 已并入 auth_panel）
         self.auth_panel = JavdbAuthPanel(surface)
+        self.auth_panel.set_status_text(_READY)
         layout.addWidget(self.auth_panel)
 
         # 2. v0.90：海报墙（左）+ 详情面板（右，由板块页加入）；播放器在独立窗口
@@ -661,6 +796,14 @@ class _JavdbWorkspaceController(QObject):
         # B4 对话框已完成 client.login；controller 侧走既有登录流水线（token RAM-only）
         self._apply_login_success(token, device_uuid, username)
 
+    def _set_auth_state_safe(self, authenticated: bool, account_hint: str = "") -> None:
+        safe_hint = redact_portal_text(account_hint).strip()
+        self.auth_panel.set_auth_state(bool(authenticated), safe_hint)
+        if authenticated:
+            self.auth_panel.set_status_text(f"已登录 · {safe_hint}" if safe_hint else f"已登录 · {_READY}")
+        else:
+            self.auth_panel.set_status_text(f"未登录 · {_READY}")
+
     def _apply_login_success(self, token: str, device_uuid: str, username: str) -> None:
         # 既有登录流水线（原 _on_login_worker_done 成功分支，逐句保留语义）
         if self._closed:
@@ -671,11 +814,11 @@ class _JavdbWorkspaceController(QObject):
         self.session_store.set_api_auth(token, device_uuid=device_uuid, account_hint=username)
         if self.api_client is not None:
             self.api_client.set_token(token)
-        self.auth_panel.set_auth_state(True, self.session_store.account_hint or username)
+        self._set_auth_state_safe(True, self.session_store.account_hint or username)
         self.auth_panel.set_status_text("已登录，可搜索、收藏和播放")
         self._sync_remember_hint()
         self._clear_detail_cache()
-        log_step("auth", "login", True, "token applied (RAM only)")
+        _log_step("auth", "login", True, "token applied (RAM only)")
         page = self._detail_page()
         if page is not None:  # 在详情页里登录：原地重载，不用退回目录再点一次
             page.reload()
@@ -713,10 +856,10 @@ class _JavdbWorkspaceController(QObject):
         try:
             creds = store.load_credentials()
         except Exception as exc:
-            log_step("auth", "load_credentials", False, type(exc).__name__)
+            _log_step("auth", "load_credentials", False, type(exc).__name__)
             return
         if creds is None:
-            log_step("auth", "load_credentials", True, "nothing remembered")
+            _log_step("auth", "load_credentials", True, "nothing remembered")
             return
         username = str(getattr(creds, "username", "") or "")
         device_uuid = str(getattr(creds, "device_uuid", "") or "")
@@ -775,11 +918,11 @@ class _JavdbWorkspaceController(QObject):
         self.auth_panel.set_busy(False)
         if err or not isinstance(res, tuple) or len(res) != 2:
             reason = _clean_err(err) or "接口未返回令牌"
-            log_step("auth", "auto_relogin", False, reason)
+            _log_step("auth", "auto_relogin", False, reason)
             self._login_note = f"自动登录失败（{reason}），可重新登录"
             self.auth_panel.set_status_text(self._login_note)
             return
-        log_step("auth", "auto_relogin", True)
+        _log_step("auth", "auto_relogin", True)
         token, device_uuid = res
         self._apply_login_success(token, device_uuid, username)
 
@@ -801,7 +944,7 @@ class _JavdbWorkspaceController(QObject):
                 self.api_client.clear_token()
             except Exception:
                 pass
-        self.auth_panel.set_auth_state(False, "")
+        self._set_auth_state_safe(False, "")
         self._sync_remember_hint()
         if self.web_bridge.is_available:
             # J6/A12 方案 A：headless profile 卫生（deleteAllCookies 保留），
@@ -886,7 +1029,7 @@ class _JavdbWorkspaceController(QObject):
 
     def _notify(self, text: str, level: str = "info") -> None:
         """Status line plus, when a detail page is open, a notice on that page."""
-        clean = redact_sensitive_text(text)
+        clean = redact_portal_text(text)
         if clean:
             self.auth_panel.set_status_text(clean)
         page = self._detail_page()
@@ -926,7 +1069,7 @@ class _JavdbWorkspaceController(QObject):
     def _on_web_page_state_changed(self, state_code: str, display_text: str) -> None:
         if self._closed:
             return
-        clean_text = redact_sensitive_text(display_text or _READY)
+        clean_text = redact_portal_text(display_text or _READY)
         code = str(state_code or "").strip().lower()
         if code == "loading":
             self.auth_panel.set_busy(True, clean_text)
@@ -940,9 +1083,10 @@ class _JavdbWorkspaceController(QObject):
     def _on_web_auth_changed(self, authenticated: bool, account_hint: str) -> None:
         if self._closed:
             return
-        if account_hint:
-            self.session_store.set_account_hint(account_hint)
-        self.auth_panel.set_auth_state(bool(authenticated), account_hint or self.session_store.account_hint)
+        safe_hint = redact_portal_text(account_hint).strip()
+        if safe_hint:
+            self.session_store.set_account_hint(safe_hint)
+        self._set_auth_state_safe(bool(authenticated), safe_hint or self.session_store.account_hint)
 
     def _handoff_stream_to_player(
         self,
@@ -953,7 +1097,7 @@ class _JavdbWorkspaceController(QObject):
     ) -> bool:
         norm_url = _normalize_candidate_url(stream_url)
         if not norm_url:
-            log_step("play", "handoff", False, "empty stream url")
+            _log_step("play", "handoff", False, "empty stream url")
             self._notify("缺少播放地址，无法播放", "err")
             return False
         base_detail = captured_detail if captured_detail is not None else self._current_detail
@@ -973,7 +1117,7 @@ class _JavdbWorkspaceController(QObject):
             path = urlsplit(norm_url).path
             index = next((i for i, entry in enumerate(pool) if urlsplit(entry.url).path == path), -1)
         if index < 0:
-            log_step("play", "handoff", False, f"stream url rejected: {norm_url}")
+            _log_step("play", "handoff", False, f"stream url rejected: {redact_portal_text(norm_url)}")
             self._notify("播放地址被拒绝，仅支持公网 HTTPS", "err")
             return False
         item = merged.item or item
@@ -986,7 +1130,7 @@ class _JavdbWorkspaceController(QObject):
             is_preview=bool(is_preview),
             headers_for=lambda url: build_stream_headers(self.session_store, url, referer=referer),
         )
-        log_step("play", "handoff", started is not False, f"{want} candidates={len(pool)}")
+        _log_step("play", "handoff", started is not False, f"{want} candidates={len(pool)}")
         self._sync_player_context()
         if started is False:  # 失败原因由播放窗口与 playback_error_classified 展示
             return False
@@ -1012,7 +1156,7 @@ class _JavdbWorkspaceController(QObject):
 
     def _on_player_status(self, text: str) -> None:
         if not self._closed and text:
-            self.auth_panel.set_status_text(redact_sensitive_text(text))
+            self.auth_panel.set_status_text(redact_portal_text(text))
 
     def _on_detail_enqueue_requested(self, _movie_id) -> None:
         item = getattr(self.surface, "_detail_item", None)
@@ -1040,16 +1184,16 @@ class _JavdbWorkspaceController(QObject):
         try:
             added, duplicate, errors = admit(clean)
         except Exception as exc:
-            log_step("magnet", "send", False, type(exc).__name__)
+            _log_step("magnet", "send", False, type(exc).__name__)
             self._notify("发送失败，可复制磁力", "err")
             return
-        log_step("magnet", "send", bool(added or duplicate), f"added={added} dup={duplicate} err={len(errors)}")
+        _log_step("magnet", "send", bool(added or duplicate), f"added={added} dup={duplicate} err={len(errors)}")
         if added:
             self._notify("已加入下载")
         elif duplicate:
             self._notify("此任务已在传输中", "warn")
         else:
-            self._notify(redact_sensitive_text(str(errors[0])) if errors else "下载服务没有接受这条磁力", "err")
+            self._notify(redact_portal_text(str(errors[0])) if errors else "下载服务没有接受这条磁力", "err")
 
     def _confirm_send_magnet(self) -> bool:
         return studio_confirm(
@@ -1076,7 +1220,7 @@ class _JavdbWorkspaceController(QObject):
             detail = parse_detail_html(html_text, status_code=200, final_url=final_url, base_item=base_item)
             self._current_detail = detail
             self.cinema_stage.apply_detail_result(detail)
-            self.auth_panel.set_status_text(redact_sensitive_text(detail.message or state_label(detail.state)))
+            self.auth_panel.set_status_text(redact_portal_text(detail.message or state_label(detail.state)))
             return
 
         gen = self.cinema_stage.next_request_generation()
@@ -1117,7 +1261,7 @@ class _JavdbWorkspaceController(QObject):
         if self._closed:
             return
         if not self._api_available() or not movie_id:
-            log_step("play", "request", False, "api client unavailable or empty movie id")
+            _log_step("play", "request", False, "api client unavailable or empty movie id")
             self._notify("官方接口未就绪，请返回目录后重试", "err")
             return
         shown = getattr(self.surface, "_detail_item", None)
@@ -1152,27 +1296,28 @@ class _JavdbWorkspaceController(QObject):
         self._set_play_busy(False)
         if err or not isinstance(res, JavdbDetailResult):
             msg = _clean_err(err) or state_label(JavdbPageState.NETWORK_ERROR)
-            log_step("play", "resolve", False, msg)
+            _log_step("play", "resolve", False, msg)
             self._notify(f"播放源解析失败：{msg}", "err")
             return
         full = [c for c in res.streams if c.kind != "preview"]
         preview = [c for c in res.streams if c.kind == "preview"]
-        log_step(
+        safe_msg = redact_portal_text(res.message)
+        _log_step(
             "play", "resolve", bool(full or preview),
-            f"state={res.state.value} full={len(full)} preview={len(preview)} {res.message}",
+            f"state={res.state.value} full={len(full)} preview={len(preview)} {safe_msg}",
         )
         if full:
             self._notify("")
             self._handoff_stream_to_player(full[0].url, False, captured_detail=res)
         elif preview:
             # 正片不可用时说明原因再播预告，不把预告冒充正片
-            self._notify(res.message or "暂无在线正片，正在播放预告片", "warn")
+            self._notify(safe_msg or "暂无在线正片，正在播放预告片", "warn")
             self._handoff_stream_to_player(preview[0].url, True, captured_detail=res)
-            if res.message:
-                self.auth_panel.set_status_text(f"{res.message} · 正在播放预告片")
+            if safe_msg:
+                self.auth_panel.set_status_text(f"{safe_msg} · 正在播放预告片")
         else:
             level = "err" if res.state == JavdbPageState.NETWORK_ERROR else "warn"
-            self._notify(res.message or "暂无可用播放源", level)
+            self._notify(safe_msg or "暂无可用播放源", level)
 
     def _on_detail_preview_requested(self, url: str) -> None:
         # 详情页 request_preview → 既有预告片播放入口（_handoff_stream_to_player）
@@ -1242,12 +1387,12 @@ class _JavdbWorkspaceController(QObject):
 
         stage.set_loading(True, "正在加载目录…")
         if self._api_available():
-            self.auth_panel.set_busy(True, "正在加载目录 · JavDB 官方接口")
+            self.auth_panel.set_busy(True, "正在加载目录 · 官方接口")
             work = self._make_api_catalog_work(category_id, keyword=keyword, page=page, gen=gen)
         else:
             url = build_catalog_url(category_id, keyword=keyword, page=page)
             requested_auth = (not keyword.strip()) and (category_id in AUTH_REQUIRED_CATEGORIES)
-            self.auth_panel.set_busy(True, "正在加载目录 · javdb.com")
+            self.auth_panel.set_busy(True, "正在加载目录 · 官方网页")
             work = self._make_html_catalog_work(url, gen=gen, requested_auth=requested_auth)
 
         worker = FnWorker(work, parent=None, abandon=True)
@@ -1283,7 +1428,7 @@ class _JavdbWorkspaceController(QObject):
             except JavdbTransportError as exc:
                 return JavdbCatalogResult(
                     state=exc.state,
-                    message=redact_sensitive_text(str(exc)) or state_label(exc.state),
+                    message=redact_portal_text(str(exc)) or state_label(exc.state),
                 )
             if _cancelled():
                 return JavdbCatalogResult(state=JavdbPageState.NETWORK_ERROR, message="已取消")
@@ -1343,7 +1488,7 @@ class _JavdbWorkspaceController(QObject):
             except JavdbApiError as exc:
                 return JavdbCatalogResult(
                     state=exc.state,
-                    message=redact_sensitive_text(exc.message) or state_label(exc.state),
+                    message=redact_portal_text(exc.message) or state_label(exc.state),
                 )
             return records_to_catalog_result(
                 data,
@@ -1369,10 +1514,10 @@ class _JavdbWorkspaceController(QObject):
         self.auth_panel.set_busy(False)
         self.cinema_stage.set_loading(False)
         ok_result = not err and isinstance(res, JavdbCatalogResult)
-        log_step(
+        _log_step(
             "catalog", "done",
             ok_result and res.state == JavdbPageState.OK,
-            f"state={res.state.value} items={len(res.items)} auth={res.authenticated}"
+            f"state={res.state.value} items={len(res.items)} signed_in={res.authenticated}"
             if ok_result else _clean_err(err),
         )
         if err or not isinstance(res, JavdbCatalogResult):
@@ -1392,13 +1537,14 @@ class _JavdbWorkspaceController(QObject):
         if not self.cinema_stage.apply_catalog_result(result, page=page, generation=generation):
             return
         if result.authenticated:
-            if result.account_hint:
-                self.session_store.set_account_hint(result.account_hint)
-            self.auth_panel.set_auth_state(True, result.account_hint or self.session_store.account_hint)
+            safe_hint = redact_portal_text(result.account_hint).strip()
+            if safe_hint:
+                self.session_store.set_account_hint(safe_hint)
+            self._set_auth_state_safe(True, safe_hint or self.session_store.account_hint)
         elif result.state in (JavdbPageState.UNAUTHENTICATED, JavdbPageState.SESSION_EXPIRED):
-            self.auth_panel.set_auth_state(False, "")
+            self._set_auth_state_safe(False, "")
         self.catalog_applied.emit(result.state == JavdbPageState.OK)
-        status_text = redact_sensitive_text(result.message or state_label(result.state))
+        status_text = redact_portal_text(result.message or state_label(result.state))
         if result.state != JavdbPageState.OK:
             self.auth_panel.set_access_state(result.state, status_text)
         elif not result.authenticated:
@@ -1432,12 +1578,12 @@ class _JavdbWorkspaceController(QObject):
                     return JavdbDetailResult(
                         state=exc.state,
                         item=item,
-                        message=redact_sensitive_text(exc.message) or state_label(exc.state),
+                        message=redact_portal_text(exc.message) or state_label(exc.state),
                     )
                 if not _cancelled():
                     self._cache_detail_payload(movie_id, data)
 
-            log_step("play", "detail_shape", True, describe_shape(data.get("movie", data)))
+            _log_step("play", "detail_shape", True, describe_shape(data.get("movie", data)))
             previews = preview_candidates_from_detail(data)
             full_candidates: list[JavdbStreamCandidate] = []
             extra_message = ""
@@ -1452,7 +1598,10 @@ class _JavdbWorkspaceController(QObject):
                             movie_id, source_id=source_id, cancel_check=_cancelled
                         )
                     except JavdbApiError as exc:
-                        log_step("play", "source", False, f"{exc.state.value} {exc.action} {exc.message}")
+                        _log_step(
+                            "play", "source", False,
+                            f"{exc.state.value} {exc.action} {redact_portal_text(exc.message)}",
+                        )
                         if exc.state == JavdbPageState.PERMISSION_DENIED:
                             vip_denied = True
                             continue
@@ -1461,14 +1610,14 @@ class _JavdbWorkspaceController(QObject):
                             JavdbPageState.SESSION_EXPIRED,
                         ):
                             extra_message = (
-                                redact_sensitive_text(exc.message) or state_label(exc.state)
+                                redact_portal_text(exc.message) or state_label(exc.state)
                             )
                             break
                         if exc.state == JavdbPageState.NETWORK_ERROR:
-                            last_error = redact_sensitive_text(exc.message)
+                            last_error = redact_portal_text(exc.message)
                         continue
                     found = extract_play_candidates(play_data)
-                    log_step("play", "source", bool(found), describe_shape(play_data))
+                    _log_step("play", "source", bool(found), describe_shape(play_data))
                     if found:
                         full_candidates.extend(found)
                         break
@@ -1497,7 +1646,7 @@ class _JavdbWorkspaceController(QObject):
         if self._closed:
             return
         is_preview = bool(getattr(snapshot, "is_preview", False))
-        log_step(
+        _log_step(
             "play", "verified", True,
             f"preview={is_preview} duration_ms={getattr(snapshot, 'duration_ms', 0)}",
         )
@@ -1508,8 +1657,8 @@ class _JavdbWorkspaceController(QObject):
     def _on_playback_error_classified(self, state_code: str, redacted_msg: str) -> None:
         if self._closed:
             return
-        text = redact_sensitive_text(redacted_msg or state_label(state_code))
-        log_step("play", "player_error", False, f"{state_code} {text}")
+        text = redact_portal_text(redacted_msg or state_label(state_code))
+        _log_step("play", "player_error", False, f"{state_code} {text}")
         self.auth_panel.set_status_text(text)
 
     # ------------------------------------------------------------------ Deterministic teardown
@@ -1535,5 +1684,5 @@ class _JavdbWorkspaceController(QObject):
         ):
             try:
                 step()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_step("workspace", "shutdown_step", False, f"{type(exc).__name__}: {exc}")

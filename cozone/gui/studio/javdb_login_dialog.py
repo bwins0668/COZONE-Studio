@@ -43,12 +43,13 @@ from PySide6.QtWidgets import (
 
 from ...core.javdb_api import JavdbApiError
 from ...core.javdb_models import JavdbPageState
-from ...core.javdb_session import redact_sensitive_text
 from ..qthreads import FnWorker, disconnect_all, release
-from .javdb_auth_panel import _bind_theme_refresh, _clean_single_line, _make_button
+from .db_detail_sections import ensure_wcag_fg
+from .javdb_auth_panel import _clean_single_line, _make_button
+from .javdb_web_bridge import redact_portal_text
 from .motion import motion_enabled
 from .theme import studio_theme
-from .widgets import polish_studio_dialog, style_dialog_buttons
+from .widgets import _bind_theme_changed, polish_studio_dialog, style_dialog_buttons
 
 _log = logging.getLogger(__name__)
 
@@ -191,7 +192,7 @@ def _looks_like_2fa(message: str) -> bool:
 
 def _failure_copy(message: str, state: str) -> str:
     """Pick the calm error copy: 2FA placeholder > UNAUTHENTICATED > network."""
-    clean = _clean_single_line(redact_sensitive_text(str(message or "")))
+    clean = _clean_single_line(redact_portal_text(str(message or "")))
     if _looks_like_2fa(clean):
         return _2FA_PLACEHOLDER
     if state == JavdbPageState.UNAUTHENTICATED.value:
@@ -225,7 +226,7 @@ class JavdbLoginDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("javdbAccountLoginDialog")
-        self.setWindowTitle("登录 JavDB 账号")
+        self.setWindowTitle("登录官方账号")
         self.setModal(True)
         self.resize(460, 330)
 
@@ -244,7 +245,7 @@ class JavdbLoginDialog(QDialog):
         polish_studio_dialog(
             self,
             root,
-            "登录 JavDB 账号",
+            "登录官方账号",
             "登录官方接口后可搜索、收藏和播放。",
             margins=(18, 16, 18, 16),
             spacing=10,
@@ -345,23 +346,75 @@ class JavdbLoginDialog(QDialog):
         )
         self._footer.setObjectName("javdbLoginFootnote")
         self._footer.setTextFormat(Qt.TextFormat.PlainText)
-        self._footer.setProperty("role", "subtle")
+        self._footer.setProperty("role", "muted")
         self._footer.setWordWrap(True)
         root.addWidget(self._footer)
 
-        self._unbind_theme = _bind_theme_refresh(self, self._refresh_icons)
-        self._refresh_icons()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
         self._prefill_from_creds()
         self.username_edit.setFocus()
 
     # ------------------------------------------------------------------ ui helpers
 
-    def _refresh_icons(self) -> None:
-        self._user_action.setIcon(studio_theme.icon("user", "subtle", 14))
-        self._pwd_action.setIcon(studio_theme.icon("shield", "subtle", 14))
-        self.saved_hint.setStyleSheet(
-            f"QLabel#javdbSavedHint {{ color: {studio_theme.token('ok')}; }}"
+    def apply_theme(self) -> None:
+        """Apply 4-theme WCAG AA (>= 4.5:1) styling across all dialog surfaces and controls."""
+        if self._closing:
+            return
+        t = studio_theme.token
+        bg = t("bg")
+        card = t("card")
+        card2 = t("card2")
+        inp = t("input")
+        hover = t("hover")
+        border = t("border")
+        border_strong = t("border_strong")
+        divider = t("divider")
+        text_bg = ensure_wcag_fg(t("text"), bg)
+        text_card = ensure_wcag_fg(t("text"), card)
+        text_inp = ensure_wcag_fg(t("text"), inp)
+        text_card2 = ensure_wcag_fg(t("text"), card2)
+        muted_bg = ensure_wcag_fg(t("muted"), bg)
+        ok_card = ensure_wcag_fg(t("ok"), card, min_ratio=5.2)
+        err_bg_fg = ensure_wcag_fg(t("err"), bg, min_ratio=5.2)
+        pri_bg = "#ffffff" if studio_theme.is_dark else "#09090b"
+        pri_fg = "#09090b" if studio_theme.is_dark else "#ffffff"
+        pri_hover = "#e4e4e7" if studio_theme.is_dark else "#27272a"
+
+        self.setStyleSheet(
+            f"QDialog#javdbAccountLoginDialog {{ background: {bg}; color: {text_bg}; }}"
+            f"QFrame#studioSurfaceCard {{ background: {card}; border: 1px solid {border}; border-radius: 12px; }}"
+            f"QFrame#studioSurfaceCard QLabel {{ color: {text_card}; background: transparent; }}"
+            f"QLineEdit#javdbAccountField, QLineEdit#javdbPasswordField {{"
+            f" background: {inp}; color: {text_inp}; border: 1px solid {border_strong};"
+            f" border-radius: 8px; padding: 4px 10px; }}"
+            f"QLineEdit#javdbAccountField:focus, QLineEdit#javdbPasswordField:focus {{"
+            f" border: 1px solid {t('accent')}; }}"
+            f"QCheckBox#javdbRememberPwd {{ color: {text_card}; spacing: 8px; background: transparent; }}"
+            f"QLabel#javdbSavedHint {{ color: {ok_card}; background: transparent; }}"
+            f"QLabel#javdbLoginBusy {{ color: {muted_bg}; background: transparent; }}"
+            f"QLabel#javdbAccountFeedback {{ color: {err_bg_fg}; font-weight: 600; background: transparent; }}"
+            f"QLabel#javdbLoginFootnote {{ color: {muted_bg}; background: transparent; }}"
+            f"QFrame#studioDialogDivider {{ background: {divider}; border: none; }}"
+            f"QPushButton#javdbConfirmAccountLogin {{"
+            f" background: {pri_bg}; color: {pri_fg}; border: none; border-radius: 8px;"
+            f" font-weight: 600; padding: 0px 14px; }}"
+            f"QPushButton#javdbConfirmAccountLogin:hover {{ background: {pri_hover}; }}"
+            f"QPushButton#javdbCancelAccountLogin {{"
+            f" background: {card2}; color: {text_card2}; border: 1px solid {border_strong};"
+            f" border-radius: 8px; padding: 0px 12px; }}"
+            f"QPushButton#javdbCancelAccountLogin:hover {{ background: {hover}; }}"
         )
+        self._refresh_icons()
+
+    def _refresh_icons(self) -> None:
+        self._user_action.setIcon(studio_theme.icon("user", "muted", 14))
+        self._pwd_action.setIcon(studio_theme.icon("shield", "muted", 14))
+        self.saved_hint.setStyleSheet(
+            f"QLabel#javdbSavedHint {{ color: {ensure_wcag_fg(studio_theme.token('ok'), studio_theme.token('card'), min_ratio=5.2)}; }}"
+        )
+        if self._busy and self._spinner is None:
+            self.busy_icon.setPixmap(studio_theme.pixmap("sync", "accent", 14))
 
     def _prefill_from_creds(self) -> None:
         saved = _load_saved(self._creds)
@@ -376,12 +429,12 @@ class JavdbLoginDialog(QDialog):
         if not self._device_uuid and device_uuid:
             self._device_uuid = device_uuid
         if username and password:
-            hint = _clean_single_line(redact_sensitive_text(username))
+            hint = _clean_single_line(redact_portal_text(username))
             self.saved_hint.setText(f"已填入本机记住的账号：{hint}")
             self.saved_hint.show()
 
     def _show_feedback(self, text: str) -> None:
-        clean = _clean_single_line(redact_sensitive_text(text))
+        clean = _clean_single_line(redact_portal_text(text))
         if not clean:
             self._feedback.clear()
             self._feedback.hide()
@@ -393,7 +446,7 @@ class JavdbLoginDialog(QDialog):
         text = str(message or "")
         password = self.password_edit.text()  # defense in depth: never echo the live password
         if password:
-            text = text.replace(password, "••••")
+            text = text.replace(password, "[REDACTED]")
         self._show_feedback(_failure_copy(text, state))
 
     def _on_text_changed(self) -> None:
@@ -489,13 +542,13 @@ class JavdbLoginDialog(QDialog):
                 state = getattr(exc, "state", None)
                 return {
                     "ok": False,
-                    "message": str(getattr(exc, "message", "") or exc),
+                    "message": redact_portal_text(str(getattr(exc, "message", "") or exc)),
                     "state": str(getattr(state, "value", state) or ""),
                 }
             except Exception as exc:  # transport/network layer
                 return {
                     "ok": False,
-                    "message": f"{type(exc).__name__}: {exc}",
+                    "message": redact_portal_text(f"{type(exc).__name__}: {exc}"),
                     "state": JavdbPageState.NETWORK_ERROR.value,
                 }
             if not isinstance(token, str) or not token:

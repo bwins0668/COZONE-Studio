@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping
 from urllib.request import Request, urlopen
 
 from PySide6.QtCore import QDateTime, QObject, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QImage, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -24,8 +24,10 @@ from PySide6.QtWidgets import (
 
 from ..qthreads import FnWorker, disconnect_all, release
 from .cinema_poster_wall import _PosterCache
+from .javdb_web_bridge import redact_portal_text
 from .motion import CollapsibleSection
 from .theme import studio_theme
+from .widgets import _bind_theme_changed
 
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_ACTIVE = 4                        # concurrent image fetches
@@ -52,10 +54,178 @@ def field(src, key: str, default=None):
 _ERR_PREFIX_RE = re.compile(r"^(?:[A-Za-z_][\w.]*(?:Error|Exception|Timeout|Warning)\s*:\s*)+")
 
 
+def relative_luminance(color: QColor | str) -> float:
+    """Compute WCAG 2.1 relative luminance for a QColor or hex color string."""
+    c = color if isinstance(color, QColor) else QColor(str(color or "#000000"))
+
+    def _ch(v: int) -> float:
+        s = v / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _ch(c.red()) + 0.7152 * _ch(c.green()) + 0.0722 * _ch(c.blue())
+
+
+def contrast_ratio(fg: QColor | str, bg: QColor | str) -> float:
+    """Compute WCAG 2.1 contrast ratio between two colors."""
+    l1, l2 = relative_luminance(fg), relative_luminance(bg)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def ensure_wcag_fg(fg_hex: str, bg_hex: str, *, min_ratio: float = 4.5) -> str:
+    """Return ``fg_hex`` if it meets ``min_ratio`` against ``bg_hex``, else shift toward high-contrast ink."""
+    fg = QColor(str(fg_hex or "#ffffff"))
+    bg = QColor(str(bg_hex or "#000000"))
+    if not fg.isValid() or not bg.isValid():
+        return fg_hex
+    if contrast_ratio(fg, bg) >= min_ratio:
+        return fg.name()
+    dark_ink = QColor("#09090b")
+    light_ink = QColor("#ffffff")
+    target = light_ink if contrast_ratio(light_ink, bg) >= contrast_ratio(dark_ink, bg) else dark_ink
+    for step in range(1, 21):
+        t = step / 20.0
+        cand = QColor(
+            round(fg.red() + (target.red() - fg.red()) * t),
+            round(fg.green() + (target.green() - fg.green()) * t),
+            round(fg.blue() + (target.blue() - fg.blue()) * t),
+        )
+        if contrast_ratio(cand, bg) >= min_ratio:
+            return cand.name()
+    return target.name()
+
+
+def build_detail_section_qss(section_object_name: str = "") -> str:
+    """Build WCAG AA (>= 4.5:1) stylesheet for detail fold sections, tables, badges, and source rows."""
+    t = studio_theme.token
+    r = studio_theme.metric("card_r")
+    scale = max(85, min(130, int(getattr(studio_theme, "scale_pct", 100) or 100))) / 100.0
+
+    def _px(base: int) -> int:
+        return max(9, int(round(base * scale)))
+
+    f11, f12, f13 = _px(11), _px(12), _px(13)
+    bg = t("bg")
+    card2 = t("card2")
+    hover = t("hover")
+    divider = t("divider")
+    border = t("border")
+    border_strong = t("border_strong")
+    accent = t("accent")
+    accent_bg = t("accent_bg")
+    ok_bg = t("ok_bg")
+    warn_bg = t("warn_bg")
+
+    text_bg = ensure_wcag_fg(t("text"), bg, min_ratio=5.0)
+    muted_bg = ensure_wcag_fg(t("muted"), bg, min_ratio=5.0)
+    text_card2 = ensure_wcag_fg(t("text"), card2, min_ratio=5.0)
+    muted_card2 = ensure_wcag_fg(t("muted"), card2, min_ratio=5.0)
+    tag_fg = ensure_wcag_fg(t("text"), accent_bg, min_ratio=5.2)
+    sub_fg = ensure_wcag_fg(t("warn"), warn_bg, min_ratio=5.5)
+    hd_fg = ensure_wcag_fg(t("ok"), ok_bg, min_ratio=5.5)
+    pikpak_fg = ensure_wcag_fg(t("accent_fg"), accent, min_ratio=5.5)
+    stars_fg = ensure_wcag_fg(t("accent"), bg, min_ratio=5.0)
+    scope = f"QFrame#{section_object_name}" if section_object_name else "QFrame"
+
+    return f"""
+        {scope} {{
+            background-color: {bg};
+            border: none;
+            border-top: 1px solid {divider};
+        }}
+        QWidget#dbDetailFoldBody, QWidget#dbDetailFoldClip, QWidget#dbDetailTagsHost,
+        QWidget#dbDetailMagnetBar, QWidget#dbDetailReviewsList,
+        QWidget#dbDetailMagnetsList, QWidget#dbDetailListsList, QWidget#dbDetailStripInner {{
+            background: transparent;
+        }}
+        QFrame#dbDetailMetaTable, QFrame#dbDetailActorMovies {{
+            background: transparent; border: none;
+        }}
+        QPushButton#dbDetailFoldHeader {{
+            background: transparent; border: 1px solid transparent; border-radius: {r}px; padding: 0px;
+        }}
+        QPushButton#dbDetailFoldHeader:hover {{ background-color: {hover}; }}
+        QPushButton#dbDetailFoldHeader:focus {{ border: 1px solid {border_strong}; }}
+        QLabel#dbDetailFoldChevron {{ background: transparent; border: none; }}
+        QLabel#dbDetailSectionTitle {{
+            color: {text_bg}; font-size: {f13}px; font-weight: bold;
+            background: transparent; border: none;
+        }}
+        QLabel#dbDetailFoldSummary, QLabel#dbDetailKey, QLabel#dbDetailSummary,
+        QLabel#dbDetailRelatedMsg, QLabel#dbDetailReviewsMsg,
+        QLabel#dbDetailMagnetsMsg, QLabel#dbDetailListsMsg {{
+            color: {muted_bg}; font-size: {f12}px; background: transparent; border: none;
+        }}
+        QLabel#dbDetailValue, QLabel#dbDetailRelease, QLabel#dbDetailDuration,
+        QLabel#dbDetailScore, QLabel#dbDetailDirector, QLabel#dbDetailMaker,
+        QLabel#dbDetailSeries, QLabel#dbDetailPublisher, QLabel#dbDetailActors,
+        QLabel#dbDetailReviewBody {{
+            color: {text_bg}; font-size: {f12}px; background: transparent; border: none;
+        }}
+        QLabel#dbDetailMagnetName, QLabel#dbDetailReviewUser, QLabel#dbDetailListName {{
+            color: {text_bg}; font-size: {f12}px; font-weight: bold;
+            background: transparent; border: none;
+        }}
+        QLabel#dbDetailMagnetMeta, QLabel#dbDetailReviewTime,
+        QLabel#dbDetailReviewLikes, QLabel#dbDetailListMeta {{
+            color: {muted_bg}; font-size: {f11}px; background: transparent; border: none;
+        }}
+        QLabel#dbDetailReviewStars {{
+            color: {stars_fg}; font-size: {f12}px; background: transparent; border: none;
+        }}
+        QLabel#dbDetailTag {{
+            color: {tag_fg}; background-color: {accent_bg};
+            border: 1px solid {border}; border-radius: 9px; padding: 2px 9px; font-size: {f11}px;
+        }}
+        QLabel#dbDetailChip {{
+            color: {muted_card2}; background-color: {card2};
+            border: 1px solid {border}; border-radius: 8px; padding: 1px 8px; font-size: {f11}px;
+        }}
+        QLabel#dbDetailChipSub {{
+            color: {sub_fg}; background-color: {warn_bg};
+            border: none; border-radius: 8px; padding: 1px 8px; font-size: {f11}px;
+        }}
+        QLabel#dbDetailChipHd {{
+            color: {hd_fg}; background-color: {ok_bg};
+            border: none; border-radius: 8px; padding: 1px 8px; font-size: {f11}px;
+        }}
+        QLabel#dbDetailChipPikpak {{
+            color: {pikpak_fg}; background-color: {accent};
+            border: none; border-radius: 8px; padding: 1px 8px; font-size: {f11}px;
+        }}
+        QFrame#dbDetailMagnetItem, QFrame#dbDetailReviewItem, QFrame#dbDetailListCard {{
+            background-color: transparent;
+            border: none; border-bottom: 1px solid {divider}; border-radius: 0px;
+        }}
+        QFrame#dbDetailRelatedCard, QFrame#dbDetailActorCard {{
+            background-color: {card2}; border: 1px solid {border}; border-radius: 8px;
+        }}
+        QLabel#dbDetailCardNumber {{
+            color: {muted_card2}; font-size: {f11}px; background: transparent; border: none;
+        }}
+        QLabel#dbDetailCardTitle {{
+            color: {text_card2}; font-size: {f11}px; background: transparent; border: none;
+        }}
+        QPushButton#dbDetailMagnetSortBtn, QPushButton#dbDetailSectionRetryBtn,
+        QPushButton#dbDetailSendBtn, QPushButton#dbDetailMoreBtn,
+        QPushButton#dbDetailMagnetsMoreBtn, QPushButton#dbDetailCopyBtn {{
+            color: {text_card2}; background-color: {card2};
+            border: 1px solid {border}; border-radius: 8px;
+            padding: 4px 10px; font-size: {f12}px;
+        }}
+        QPushButton#dbDetailMagnetSortBtn:hover, QPushButton#dbDetailSectionRetryBtn:hover,
+        QPushButton#dbDetailSendBtn:hover, QPushButton#dbDetailMoreBtn:hover,
+        QPushButton#dbDetailMagnetsMoreBtn:hover, QPushButton#dbDetailCopyBtn:hover {{
+            background-color: {hover}; border: 1px solid {border_strong};
+        }}
+    """
+
+
 def err_text(err) -> str:
-    """FnWorker flattens exceptions to ``Type: message``; users only get the message."""
+    """FnWorker flattens exceptions to ``Type: message``; users only get the redacted message."""
     text = str(err or "").strip()
-    return _ERR_PREFIX_RE.sub("", text) or "未知错误"
+    stripped = _ERR_PREFIX_RE.sub("", text)
+    return redact_portal_text(stripped).strip() or "未知错误"
 
 
 def err_kind(err) -> str:
@@ -175,6 +345,14 @@ def plain(text: str, name: str, *, wrap: bool = False) -> QLabel:
     return lbl
 
 
+_MUTED_ELIDED_NAMES = frozenset({
+    "dbDetailFoldSummary",
+    "dbDetailNumber",
+    "dbDetailCardNumber",
+    "dbDetailMagnetMeta",
+})
+
+
 class ElidedLabel(QLabel):
     """One line that gives way to its neighbours and ends in … when it does not fit."""
 
@@ -183,6 +361,21 @@ class ElidedLabel(QLabel):
         self.setTextFormat(Qt.PlainText)
         self.setObjectName(name)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        """Sync foreground palette color with WCAG >= 4.5:1 across all 4 studio themes."""
+        name = self.objectName()
+        bg_role = "card2" if name == "dbDetailCardNumber" else "bg"
+        fg_role = "muted" if name in _MUTED_ELIDED_NAMES else "text"
+        fg_hex = ensure_wcag_fg(studio_theme.token(fg_role), studio_theme.token(bg_role))
+        pal = self.palette()
+        col = QColor(fg_hex)
+        pal.setColor(QPalette.WindowText, col)
+        pal.setColor(QPalette.Text, col)
+        self.setPalette(pal)
+        self.update()
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt override
         return QSize(0, super().minimumSizeHint().height())
@@ -227,6 +420,12 @@ class CoverLabel(ClickableLabel):
         super().__init__()
         self.setMinimumSize(1, 1)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        """Trigger immediate repaint against the active theme card surface."""
+        self.update()
 
     def resizeEvent(self, e) -> None:  # noqa: N802 - Qt override
         super().resizeEvent(e)
@@ -270,6 +469,7 @@ class FoldSection(QFrame):
         super().__init__()
         self.key = key
         self.setObjectName(name)
+        self.setAttribute(Qt.WA_StyledBackground, True)
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
@@ -304,7 +504,15 @@ class FoldSection(QFrame):
         self._fold.setObjectName("dbDetailFoldClip")
         v.addWidget(self._fold)
         self.header.clicked.connect(lambda: self.set_expanded(not self.expanded))
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        """Re-apply WCAG-verified 4-theme QSS, chevron icon, and elided summary palette."""
+        self.setStyleSheet(build_detail_section_qss(self.objectName()))
         self.refresh_icon()
+        self.summary_label.apply_theme()
+        self.update()
 
     @property
     def expanded(self) -> bool:

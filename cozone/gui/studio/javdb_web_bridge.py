@@ -6,6 +6,7 @@ unit tests can import it cleanly without loading Chromium DLLs.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import re
 import sys
@@ -28,16 +29,73 @@ from PySide6.QtWidgets import (
 from ...core.javdb_models import HOME_URL, LOGIN_URL, STATE_MESSAGES, JavdbPageState
 from ...core.javdb_session import ALLOWED_SITE_HOSTS, JavdbSessionStore, redact_sensitive_text
 from .theme import mono_font, studio_theme
-from .widgets import EmptyState
+from .widgets import EmptyState, _bind_theme_changed
 
-_READY_TEXT = "javdb.com"
-_LOADING_TEXT = "正在加载 · javdb.com"
-_LOAD_FAILED_TEXT = "页面未能加载 · javdb.com"
+_log = logging.getLogger("cozone.db.bridge")
+_REDACT_MARK = "[REDACTED]"
+_READY_TEXT = "官方站点"
+_LOADING_TEXT = "正在加载 · 官方站点"
+_LOAD_FAILED_TEXT = "页面未能加载"
 _VARIANT_MARKER = "cozone_variant.txt"
 _ALLOWED_SUBFRAME_SCHEMES = frozenset({"https", "about", "blob", "data"})
 _MAX_URL_LENGTH = 8192
 _MAX_HTML_SNAPSHOT_CHARS = 3 * 1024 * 1024
 _MAX_OBSERVED_MEDIA = 128
+
+_RE_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
+_SENSITIVE_KEY_CORE = (
+    r"(?:cf_clearance|authorization|password|session|cookies|cookie|secret|"
+    r"token|auth|passwd|pass|pwd|jwt|signature|sign|sig|apikey|key)"
+)
+_SENSITIVE_CAMEL = (
+    r"(?:accessToken|refreshToken|authToken|apiKey|clientSecret|sessionId|userPass|userPassword)"
+)
+_SENSITIVE_KEY_NAME = (
+    rf"(?:(?:_?[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*[_-]|_)?{_SENSITIVE_KEY_CORE}"
+    rf"(?:[_-][A-Za-z0-9]+)*|{_SENSITIVE_CAMEL})"
+)
+_RE_AUTH_SCHEME = re.compile(
+    r"(?i)\b((?:Bearer|Basic|Digest|Token)[ \t]+)(?!\[REDACTED\])([^\s\"';,<>)\]]+)"
+)
+_RE_BARE_JWT = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]+)?"
+)
+_RE_QUERY_SECRET = re.compile(
+    rf"(?i)([?&#])({_SENSITIVE_KEY_NAME})(=)([^&#\s\"'<>)\]]+)"
+)
+_RE_DQUOTED_KV_SECRET = re.compile(
+    rf'(?i)(?<![A-Za-z0-9_-])("?{_SENSITIVE_KEY_NAME}"?\s*[:=]\s*")(?!\[REDACTED\])(?:[^"\\]|\\.)*(")'
+)
+_RE_SQUOTED_KV_SECRET = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_-])('?{_SENSITIVE_KEY_NAME}'?\s*[:=]\s*')(?!\[REDACTED\])(?:[^'\\]|\\.)*(')"
+)
+_RE_INLINE_KV_SECRET = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_-])({_SENSITIVE_KEY_NAME}(?:\s*=\s*|\s*:\s*(?!//)))(?!\[REDACTED\])([^\s,;}}\])&\"'<>#]+)"
+)
+
+
+def redact_portal_text(text: Any) -> str:
+    """Strictly redact query params, headers, JWTs, and inline secrets to ``[REDACTED]``."""
+    raw = "" if text is None else str(text)
+    if not raw:
+        return ""
+    out = redact_sensitive_text(raw)
+    out = _RE_AUTH_SCHEME.sub(r"\1" + _REDACT_MARK, out)
+    out = _RE_BARE_JWT.sub(_REDACT_MARK, out)
+    out = _RE_QUERY_SECRET.sub(r"\1\2\3" + _REDACT_MARK, out)
+    out = _RE_DQUOTED_KV_SECRET.sub(r"\1" + _REDACT_MARK + r"\2", out)
+    out = _RE_SQUOTED_KV_SECRET.sub(r"\1" + _REDACT_MARK + r"\2", out)
+    out = _RE_INLINE_KV_SECRET.sub(r"\1" + _REDACT_MARK, out)
+    return out
+
+
+def redact_portal_url(url: Any) -> str:
+    """Redact credentials, tokens, and sensitive query/fragment parameters in a URL."""
+    if isinstance(url, QUrl):
+        raw = url.toString(QUrl.FullyEncoded)
+    else:
+        raw = "" if url is None else str(url)
+    return redact_portal_text(raw)
 
 _IGNORED_MEDIA_EXTENSIONS = (
     ".ts",
@@ -314,7 +372,7 @@ class JavdbWebBridge(QWidget):
         self._interceptor: Any = None
         self._cookie_store: Any = None
         self._action_links: list[tuple[Any, Any]] = []
-        self._theme_unbind: Any = None
+        self._unbind_theme: Any = None
         self._media_ui_connected = False
 
         self._toolbar: QFrame | None = None
@@ -347,12 +405,12 @@ class JavdbWebBridge(QWidget):
         self._init_webengine()
         if self._available:
             self._build_toolbar()
-            self._bind_theme()
             self.media_url_observed.connect(self._on_media_observed_ui)
             self._media_ui_connected = True
-            self._refresh_icons()
         else:
             self._build_lite_fallback()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
 
     @staticmethod
     def _make_nav_button(
@@ -436,7 +494,7 @@ class JavdbWebBridge(QWidget):
         url_input.setMinimumWidth(160)
         url_input.setFont(mono_font())
         url_input.setStyleSheet("QLineEdit { background: transparent; border: none; padding: 0px; }")
-        url_input.setText(HOME_URL)
+        url_input.setText("")
         url_input.setAccessibleName("官方站点地址栏")
         url_input.setToolTip("只允许官方 HTTPS 地址")
         url_input.returnPressed.connect(self._on_address_submitted)
@@ -538,35 +596,51 @@ class JavdbWebBridge(QWidget):
         self._lite_empty_state = self.lite_empty_state = card
         self._layout.addWidget(card, 1)
 
-    def _bind_theme(self) -> None:
-        if self._theme_unbind is not None:
+    def apply_theme(self) -> None:
+        """Apply current 4-theme tokens to bridge chrome and refresh toolbar icons."""
+        if self._shut:
             return
-        ref = weakref.ref(self)
-        bound = [True]
+        bg = studio_theme.token("bg")
+        card = studio_theme.token("card")
+        inp = studio_theme.token("input")
+        border = studio_theme.token("border")
+        border_strong = studio_theme.token("border_strong")
+        text = studio_theme.token("text")
+        self.setStyleSheet(
+            f"QWidget#javdbWebBridge {{ background: {bg}; color: {text}; }}"
+            f"QFrame#studioSurfaceCard {{ background: {card}; border: 1px solid {border}; border-radius: 10px; }}"
+            f"QFrame#cinemaSearchBox {{ background: {inp}; border: 1px solid {border_strong}; border-radius: 8px; }}"
+            f"QLineEdit#javdbWebAddress {{ background: transparent; border: none; color: {text}; padding: 0px; }}"
+        )
+        if self._available:
+            self._refresh_icons()
 
-        def _unbind(*_args: Any) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            _safe_disconnect(studio_theme.theme_changed, _on_theme)
-
-        def _on_theme(_name: str = "") -> None:
-            w = ref()
-            if w is None or w._shut:
-                _unbind()
-                return
-            try:
-                _ = w.objectName()
-                w._refresh_icons()
-            except RuntimeError:
-                _unbind()
-
-        studio_theme.theme_changed.connect(_on_theme)
-        self._theme_unbind = _unbind
+    @staticmethod
+    def sanitize_console_message(level: Any, message: Any, line: Any = 0, source: Any = "") -> str:
+        """Redact sensitive tokens from a WebEngine JS console message and log a safe debug trace."""
+        safe_msg = _RE_CTRL_CHARS.sub(" ", redact_portal_text(message)).strip()
+        safe_src = _RE_CTRL_CHARS.sub(" ", redact_portal_url(source)).strip()
         try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
+            line_no = int(line or 0)
+        except (TypeError, ValueError):
+            line_no = 0
+        formatted = f"console[{level}] {safe_src}:{line_no} {safe_msg}".strip()
+        _log.debug("%s", formatted)
+        return formatted
+
+    def _log_bridge_event(self, step: str, detail: Any = "", *, level: int = logging.DEBUG) -> str:
+        safe_step = _RE_CTRL_CHARS.sub(" ", redact_portal_text(step)).strip() or "bridge"
+        safe_detail = _RE_CTRL_CHARS.sub(" ", redact_portal_text(detail)).strip()
+        line = f"[bridge] {safe_step} | {safe_detail}" if safe_detail else f"[bridge] {safe_step}"
+        _log.log(level, "%s", line)
+        return line
+
+    def _emit_page_state(self, state_code: str, display_text: str) -> None:
+        if self._shut:
+            return
+        safe_code = _RE_CTRL_CHARS.sub(" ", redact_portal_text(state_code)).strip()
+        safe_text = _RE_CTRL_CHARS.sub(" ", redact_portal_text(display_text)).strip()
+        self.page_state_changed.emit(safe_code, safe_text)
 
     def _refresh_icons(self) -> None:
         if self._shut:
@@ -599,7 +673,7 @@ class JavdbWebBridge(QWidget):
         is_official = _is_site_url(url)
         self._address_is_secure = is_official
         if is_official:
-            display = redact_sensitive_text(url.toString(QUrl.FullyEncoded))
+            display = redact_portal_url(url)
         else:
             display = _READY_TEXT
         if self._url_input.text() != display:
@@ -712,9 +786,11 @@ class JavdbWebBridge(QWidget):
             return
 
         class SitePage(QWebEnginePage):
-            def javaScriptConsoleMessage(self, _level, _message, _line, _source):  # noqa: N802
-                # WebEngine's default handler forwards page messages and URLs into the app log.
-                pass
+            def javaScriptConsoleMessage(self, level, message, line, source):  # noqa: N802
+                # Never forward raw page console output or URLs into Qt's default app log.
+                self._last_console_event = JavdbWebBridge.sanitize_console_message(
+                    level, message, line, source
+                )
 
             def acceptNavigationRequest(self, url, _navigation_type, is_main_frame):  # noqa: N802
                 if is_main_frame:
@@ -923,8 +999,8 @@ class JavdbWebBridge(QWidget):
         self._observed_media.clear()
         self._latest_media = None
 
-        theme_unbind = self._theme_unbind
-        self._theme_unbind = None
+        theme_unbind = self._unbind_theme
+        self._unbind_theme = None
         if callable(theme_unbind):
             theme_unbind()
 
@@ -1026,15 +1102,15 @@ class JavdbWebBridge(QWidget):
     def _on_download_requested(self, request: Any) -> None:
         try:
             request.cancel()
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log_bridge_event("download_cancel", f"{type(exc).__name__}: {exc}")
 
     @Slot(object)
     def _on_permission_requested(self, permission: Any) -> None:
         try:
             permission.deny()
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log_bridge_event("permission_deny", f"{type(exc).__name__}: {exc}")
 
     @Slot(object)
     def _on_new_window_requested(self, request: Any) -> None:
@@ -1043,8 +1119,8 @@ class JavdbWebBridge(QWidget):
         try:
             if request.isUserInitiated() and _is_site_url(request.requestedUrl()):
                 request.openIn(self._page)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log_bridge_event("new_window", f"{type(exc).__name__}: {exc}")
 
     @Slot(object)
     def _on_fullscreen_requested(self, request: Any) -> None:
@@ -1084,8 +1160,8 @@ class JavdbWebBridge(QWidget):
                 has_session = self._session_store.has_session_cookie()
                 if has_session != had_session:
                     self._emit_auth_if_changed(has_session, self._session_store.account_hint)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log_bridge_event("cookie_added", f"{type(exc).__name__}: {exc}")
 
     def sync_cookies_to_webengine(self) -> int:
         """Write all cookies from ``JavdbSessionStore`` into QtWebEngine's cookie store.
@@ -1142,7 +1218,8 @@ class JavdbWebBridge(QWidget):
                         )
                     self._cookie_store.setCookie(www_cookie, www_url)
                 synced += 1
-            except Exception:
+            except Exception as exc:
+                self._log_bridge_event("sync_cookie", f"{type(exc).__name__}: {exc}")
                 continue
 
         return synced
@@ -1183,8 +1260,8 @@ class JavdbWebBridge(QWidget):
                     if not has_session:
                         self._session_store.set_account_hint("")
                     self._emit_auth_if_changed(has_session, self._session_store.account_hint)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log_bridge_event("cookie_removed", f"{type(exc).__name__}: {exc}")
 
     @Slot(str)
     def _on_intercepted_media_url(self, raw_url: str) -> None:
@@ -1206,7 +1283,8 @@ class JavdbWebBridge(QWidget):
         self.media_url_observed.emit(clean_url, is_preview)
 
     def _emit_auth_if_changed(self, authenticated: bool, account_hint: str) -> None:
-        state = (bool(authenticated), str(account_hint or "").strip())
+        safe_hint = _RE_CTRL_CHARS.sub(" ", redact_portal_text(account_hint)).strip()
+        state = (bool(authenticated), safe_hint)
         if state != self._last_auth_state:
             self._last_auth_state = state
             self.auth_changed.emit(state[0], state[1])
@@ -1218,7 +1296,7 @@ class JavdbWebBridge(QWidget):
         self._generation += 1
         self._observed_media.clear()
         self._clear_observed_media_ui()
-        self.page_state_changed.emit("loading", _LOADING_TEXT)
+        self._emit_page_state("loading", _LOADING_TEXT)
 
     @Slot(bool)
     def _on_load_finished(self, ok: bool) -> None:
@@ -1226,12 +1304,13 @@ class JavdbWebBridge(QWidget):
             return
         self._generation += 1
         if not ok:
-            self.page_state_changed.emit(
+            self._log_bridge_event("load_finished", "network_error", level=logging.WARNING)
+            self._emit_page_state(
                 JavdbPageState.NETWORK_ERROR.value,
                 _LOAD_FAILED_TEXT,
             )
             return
-        self.page_state_changed.emit(JavdbPageState.OK.value, _READY_TEXT)
+        self._emit_page_state(JavdbPageState.OK.value, _READY_TEXT)
         if not self.is_available:
             return
         self._sync_address_bar()
@@ -1248,7 +1327,7 @@ class JavdbWebBridge(QWidget):
         if self._shut or generation != self._generation:
             return
         if result is True:
-            self.page_state_changed.emit(
+            self._emit_page_state(
                 JavdbPageState.REGION_BLOCKED.value,
                 STATE_MESSAGES[JavdbPageState.REGION_BLOCKED],
             )
@@ -1257,22 +1336,22 @@ class JavdbWebBridge(QWidget):
             return
 
         if result.get("region_blocked"):
-            self.page_state_changed.emit(
+            self._emit_page_state(
                 JavdbPageState.REGION_BLOCKED.value,
                 STATE_MESSAGES[JavdbPageState.REGION_BLOCKED],
             )
         elif result.get("human_challenge"):
-            self.page_state_changed.emit(
+            self._emit_page_state(
                 JavdbPageState.HUMAN_CHALLENGE_REQUIRED.value,
                 STATE_MESSAGES[JavdbPageState.HUMAN_CHALLENGE_REQUIRED],
             )
         elif result.get("age_gate"):
-            self.page_state_changed.emit(
+            self._emit_page_state(
                 JavdbPageState.AGE_GATE_REQUIRED.value,
                 STATE_MESSAGES[JavdbPageState.AGE_GATE_REQUIRED],
             )
         elif result.get("login_form") and not result.get("authenticated"):
-            self.page_state_changed.emit(
+            self._emit_page_state(
                 JavdbPageState.UNAUTHENTICATED.value,
                 STATE_MESSAGES[JavdbPageState.UNAUTHENTICATED],
             )
@@ -1302,5 +1381,7 @@ class JavdbWebBridge(QWidget):
 
 __all__ = [
     "JavdbWebBridge",
+    "redact_portal_text",
+    "redact_portal_url",
     "webengine_available",
 ]
