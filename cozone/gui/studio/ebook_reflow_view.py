@@ -1,19 +1,24 @@
 """双页仿真对开电子书阅读器（方案 03）：支持双页对开、单页分页与连续滚动三种模式，支持本地与流式阅读。"""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+import errno
 import math
+import os
 from pathlib import Path
 import re
+import tempfile
 import time
 import uuid
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSizeF, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout,
     QAction,
     QColor,
     QFont,
+    QFontMetrics,
     QKeyEvent,
     QLinearGradient,
     QMouseEvent,
@@ -50,8 +55,8 @@ from PySide6.QtWidgets import (
 
 from ...core import settings as _settings
 from ..qthreads import FnWorker, disconnect_all, release
-from .theme import mono_font, studio_theme
-from .widgets import EmptyState, PillSegment, StatusBadge
+from .theme import DARK_THEMES, STUDIO_THEMES, TOKENS, mono_font, resolved_tokens, studio_theme
+from .widgets import EmptyState, PillSegment, StatusBadge, _bind_theme_changed
 
 PAPER_THEMES: dict[str, dict[str, str]] = {
     "obsidian": {
@@ -83,6 +88,186 @@ PAPER_THEMES: dict[str, dict[str, str]] = {
         "border": "#e4e4e7",
     },
 }
+
+EXTRA_PAPER_PRESETS: dict[str, dict[str, str]] = {
+    "eye_green": {
+        "label": "护眼绿",
+        "bg": "#e4f0e2",
+        "fg": "#172518",
+        "muted": "#3a523c",
+        "border": "#b6cfb3",
+    },
+}
+
+PAPER_PRESET_ALIASES: dict[str, str] = {
+    "parchment": "paper",
+    "warm": "paper",
+    "warm_paper": "paper",
+    "eye-green": "eye_green",
+    "eye_green": "eye_green",
+    "eyegreen": "eye_green",
+    "ink-dark": "obsidian",
+    "ink_dark": "obsidian",
+    "ink": "obsidian",
+}
+
+
+def _normalize_paper_key(raw: str | None) -> str:
+    key = str(raw or "").strip().lower()
+    if not key:
+        return ""
+    if key in PAPER_THEMES or key in EXTRA_PAPER_PRESETS:
+        return key
+    return PAPER_PRESET_ALIASES.get(key, "")
+
+
+def _paper_spec(theme_key: str) -> dict[str, str]:
+    norm = _normalize_paper_key(theme_key)
+    if norm in PAPER_THEMES:
+        return PAPER_THEMES[norm]
+    if norm in EXTRA_PAPER_PRESETS:
+        return EXTRA_PAPER_PRESETS[norm]
+    return PAPER_THEMES["obsidian"]
+
+
+def _is_dark_paper(theme_key: str) -> bool:
+    return _normalize_paper_key(theme_key) in DARK_THEMES
+
+
+def _default_paper_for_studio_theme(theme_name: str | None) -> str:
+    name = str(theme_name or "").strip().lower()
+    if name in PAPER_THEMES and name in STUDIO_THEMES:
+        return name
+    return "obsidian"
+
+
+def _shell_selection_hex(theme_name: str) -> str:
+    base = TOKENS.get(theme_name, {})
+    if theme_name == "midnight":
+        return str(base.get("sel") or studio_theme.token("sel"))
+    if theme_name in ("paper", "alabaster"):
+        return str(base.get("pressed") or studio_theme.token("hover"))
+    return str(base.get("sel") or studio_theme.token("sel"))
+
+
+def _file_dev_ino(path: Path | str, *, follow_symlinks: bool = True) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path, follow_symlinks=follow_symlinks)
+    except OSError:
+        return None
+    if not st.st_ino:
+        return None
+    return (int(st.st_dev), int(st.st_ino))
+
+
+def _canonical_norm_path(path: Path | str) -> str:
+    raw = os.fspath(path)
+    try:
+        resolved = os.path.realpath(raw)
+    except OSError:
+        resolved = os.path.abspath(raw)
+    return os.path.normcase(os.path.normpath(resolved))
+
+
+def _matches_protected_source(target: Path, protected_paths: Sequence[Path]) -> Path | None:
+    if not protected_paths:
+        return None
+    target_ident = _file_dev_ino(target, follow_symlinks=True)
+    target_norm = _canonical_norm_path(target)
+    for src in protected_paths:
+        src_ident = _file_dev_ino(src, follow_symlinks=True)
+        if target_ident is not None and src_ident is not None and target_ident == src_ident:
+            return src
+        try:
+            if os.path.exists(target) and os.path.exists(src) and os.path.samefile(target, src):
+                return src
+        except OSError:
+            pass
+        if _canonical_norm_path(src) == target_norm:
+            return src
+    return None
+
+
+def _unlink_owned_temp(path: Path, expected_ident: tuple[int, int] | None) -> None:
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return
+    if expected_ident is not None and st.st_ino and (int(st.st_dev), int(st.st_ino)) != expected_ident:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _atomic_write_text_safe(
+    target: Path,
+    text: str,
+    *,
+    protected_paths: Sequence[Path] = (),
+    encoding: str = "utf-8",
+) -> Path:
+    """Write non-empty text via same-dir owned temp + flush + fsync + os.replace with source-file protection."""
+    conflict = _matches_protected_source(target, protected_paths)
+    if conflict is not None:
+        raise PermissionError(
+            errno.EPERM,
+            f"目标与电子书原文件「{conflict.name}」相同，已阻止覆盖",
+            os.fspath(target),
+        )
+    payload = text.encode(encoding)
+    if not payload or not text.strip():
+        raise ValueError("导出内容为空，已中止写入")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(raw_tmp)
+    tmp_ident: tuple[int, int] | None = None
+    committed = False
+    try:
+        try:
+            st_fd = os.fstat(fd)
+            if st_fd.st_ino:
+                tmp_ident = (int(st_fd.st_dev), int(st_fd.st_ino))
+        except OSError:
+            tmp_ident = None
+
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        st_tmp = os.stat(tmp_path, follow_symlinks=False)
+        if tmp_ident is not None and st_tmp.st_ino and (int(st_tmp.st_dev), int(st_tmp.st_ino)) != tmp_ident:
+            raise OSError(errno.EEXIST, "导出临时文件已被外部替换", os.fspath(tmp_path))
+        if st_tmp.st_size <= 0:
+            raise ValueError("导出临时文件为空，已中止写入")
+
+        conflict_commit = _matches_protected_source(target, protected_paths)
+        if conflict_commit is not None:
+            raise PermissionError(
+                errno.EPERM,
+                f"目标与电子书原文件「{conflict_commit.name}」相同，已阻止覆盖",
+                os.fspath(target),
+            )
+
+        os.replace(tmp_path, target)
+        committed = True
+        return target
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not committed:
+            _unlink_owned_temp(tmp_path, tmp_ident)
 
 HIGHLIGHT_PALETTE: dict[str, tuple[str, str]] = {
     "sand": ("#e7d8b9", "暖沙"),
@@ -316,18 +501,40 @@ class _PaperSwatchButton(QPushButton):
         self.theme_key = theme_key
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedHeight(26)
-        self.setMinimumWidth(64)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.setToolTip(f"{label}纸张"[:18])
+        _bind_theme_changed(self, "_sync_metrics")
+        self._sync_metrics()
+
+    def _swatch_font(self) -> QFont:
+        f = QFont(self.font())
+        scale = max(90, min(120, int(getattr(studio_theme, "scale_pct", 100) or 100)))
+        f.setPointSizeF(round(8.5 * scale / 100.0, 2))
+        f.setWeight(QFont.Weight.DemiBold if self.isChecked() else QFont.Weight.Normal)
+        return f
+
+    def _sync_metrics(self) -> None:
+        self.updateGeometry()
+        self.update()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        fm = QFontMetrics(self._swatch_font())
+        text_w = max(fm.horizontalAdvance(self.text()), self.fontMetrics().horizontalAdvance(self.text()))
+        w = max(64, int(text_w) + 28)
+        h = max(26, int(fm.height()) + 10)
+        return QSize(w, h)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return self.sizeHint()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
-        spec = PAPER_THEMES.get(self.theme_key, PAPER_THEMES["obsidian"])
+        spec = _paper_spec(self.theme_key)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         r = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
         p.setBrush(QColor(spec["bg"]))
-        edge = QColor("#f4f4f6" if self.isChecked() else spec["border"])
-        p.setPen(QPen(edge, 1.7 if self.isChecked() else 1.0))
+        edge = QColor(studio_theme.token("text") if self.isChecked() else spec["border"])
+        p.setPen(QPen(edge, 1.8 if self.isChecked() else 1.0))
         p.drawRoundedRect(r, 7.0, 7.0)
 
         dot_r = QRectF(r.left() + 7.0, r.center().y() - 4.0, 8.0, 8.0)
@@ -335,12 +542,9 @@ class _PaperSwatchButton(QPushButton):
         p.setBrush(QColor(spec["fg"]))
         p.drawEllipse(dot_r)
 
-        f = QFont(self.font())
-        f.setPointSizeF(8.5)
-        f.setWeight(QFont.Weight.DemiBold if self.isChecked() else QFont.Weight.Normal)
-        p.setFont(f)
+        p.setFont(self._swatch_font())
         p.setPen(QColor(spec["fg"]))
-        text_rect = QRectF(dot_r.right() + 4.0, r.top(), r.right() - dot_r.right() - 8.0, r.height())
+        text_rect = QRectF(dot_r.right() + 4.0, r.top(), max(16.0, r.right() - dot_r.right() - 8.0), r.height())
         p.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, self.text())
         p.end()
 
@@ -389,7 +593,7 @@ class DualSpreadCanvas(QWidget):
         self._chapter_title: str = ""
         self._paragraphs: list[str] = []
         self._annotations: list = []
-        self._theme_key: str = "obsidian"
+        self._theme_key: str = _default_paper_for_studio_theme(studio_theme.name)
         self._font_family: str = "Microsoft YaHei"
         self._font_px: int = 17
         self._spread_left_page: int = 0
@@ -524,7 +728,7 @@ class DualSpreadCanvas(QWidget):
         self._chapter_title = str(chapter_title or "")
         self._paragraphs = list(paragraphs or [])
         self._annotations = list(annotations or [])
-        self._theme_key = theme_key if theme_key in PAPER_THEMES else "obsidian"
+        self._theme_key = _normalize_paper_key(theme_key) or "obsidian"
         self._font_family = str(font_family or "Microsoft YaHei")
         self._font_px = max(12, min(32, int(font_px)))
         self._sel_anchor = -1
@@ -542,7 +746,9 @@ class DualSpreadCanvas(QWidget):
         plain_len = max(1, len(self._doc.toPlainText()))
         approx_ratio = float(self._spread_left_page) / float(max(1, self._total_pages))
         approx_char = int(approx_ratio * plain_len)
-        self._theme_key = theme_key if theme_key in PAPER_THEMES else self._theme_key
+        norm_key = _normalize_paper_key(theme_key)
+        if norm_key:
+            self._theme_key = norm_key
         self._font_family = str(font_family or self._font_family)
         self._font_px = max(12, min(32, int(font_px)))
         if annotations is not None:
@@ -580,8 +786,8 @@ class DualSpreadCanvas(QWidget):
 
     def _rebuild_and_paginate(self) -> None:
         self._compute_geometry()
-        spec = PAPER_THEMES.get(self._theme_key, PAPER_THEMES["obsidian"])
-        is_dark = self._theme_key in ("obsidian", "midnight")
+        spec = _paper_spec(self._theme_key)
+        is_dark = _is_dark_paper(self._theme_key)
         _populate_chapter_text_document(
             self._doc,
             chapter_title=self._chapter_title,
@@ -726,7 +932,7 @@ class DualSpreadCanvas(QWidget):
             cur.setPosition(max(self._sel_anchor, self._sel_pos), QTextCursor.MoveMode.KeepAnchor)
             sel.cursor = cur
             fmt = QTextCharFormat()
-            is_dark = self._theme_key in ("obsidian", "midnight")
+            is_dark = _is_dark_paper(self._theme_key)
             sel_bg = QColor("#e4e4e7" if is_dark else "#27272a")
             sel_bg.setAlpha(65 if is_dark else 42)
             fmt.setBackground(sel_bg)
@@ -739,22 +945,23 @@ class DualSpreadCanvas(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802
         if self._book_rect.isEmpty():
             self._compute_geometry()
-        spec = PAPER_THEMES.get(self._theme_key, PAPER_THEMES["obsidian"])
-        is_dark = self._theme_key in ("obsidian", "midnight")
+        spec = _paper_spec(self._theme_key)
+        is_dark = _is_dark_paper(self._theme_key)
+        shell_is_dark = bool(studio_theme.is_dark)
 
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
 
-        # Stage ambient backdrop
-        stage_bg = QColor("#0c0c0f" if is_dark else "#e7e3da")
+        # Stage ambient backdrop follows active shell theme independently of locked paper preset
+        stage_bg = QColor(studio_theme.token("bg"))
         p.fillRect(self.rect(), stage_bg)
 
         br = self._book_rect
         # Subtle layered book block edge / outer drop rim
         shadow_r = br.adjusted(-2.0, 2.0, 2.0, 5.0)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 95 if is_dark else 36))
+        p.setBrush(QColor(0, 0, 0, 95 if shell_is_dark else 34))
         p.drawRoundedRect(shadow_r, 12.0, 12.0)
 
         # Stacked page-edge thickness cue
@@ -945,6 +1152,7 @@ class EbookReflowView(QWidget):
     chapter_changed = Signal(int)
     progress_changed = Signal(float)
     annotation_added = Signal(object)
+    export_error = Signal(str)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -973,7 +1181,10 @@ class EbookReflowView(QWidget):
 
         self._preferred_mode: str = "dual"
         self._effective_mode: str = "dual"
-        self._paper_theme: str = "obsidian"
+        self._paper_locked: bool = False
+        self._paper_theme: str = _default_paper_for_studio_theme(studio_theme.name)
+        self._banner_level: str = "info"
+        self._last_export_error: str = ""
         self._font_label: str = "微软雅黑"
         self._font_family: str = "Microsoft YaHei"
         self._font_px: int = 17
@@ -995,7 +1206,8 @@ class EbookReflowView(QWidget):
         self._save_timer.timeout.connect(self.flush_progress)
 
         self._build_ui()
-        self._apply_paper_chrome()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
         self._enter_empty_state_ui()
 
     # ------------------------------------------------------------------ UI Construction
@@ -1004,14 +1216,10 @@ class EbookReflowView(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # 1. Top toolbar (#111115 Studio card)
+        # 1. Top toolbar (theme-synced reader shell bar)
         self.toolbar_card = QFrame(self)
         self.toolbar_card.setObjectName("ebookReflowToolbar")
         self.toolbar_card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.toolbar_card.setStyleSheet(
-            "QFrame#ebookReflowToolbar { background: #111115; border-bottom: 1px solid #24242b; }"
-            " QFrame#ebookReflowToolbar QLabel { color: #e4e4e7; }"
-        )
         tb = QHBoxLayout(self.toolbar_card)
         tb.setContentsMargins(10, 7, 10, 7)
         tb.setSpacing(6)
@@ -1129,17 +1337,15 @@ class EbookReflowView(QWidget):
 
         root.addWidget(self.toolbar_card, 0)
 
-        # Calm loading indicator strip for online chapter fetching / caching
+        # Calm loading & export feedback strip (theme-synced)
         self.loading_banner = QFrame(self)
         self.loading_banner.setObjectName("ebookLoadingBanner")
-        self.loading_banner.setStyleSheet(
-            "QFrame#ebookLoadingBanner { background: #17171c; border-bottom: 1px solid #26262f; }"
-        )
         lb_lay = QHBoxLayout(self.loading_banner)
         lb_lay.setContentsMargins(16, 6, 16, 6)
         lb_lay.setSpacing(10)
         self.loading_lbl = QLabel("正在加载章节正文…", self.loading_banner)
         self.loading_lbl.setTextFormat(Qt.PlainText)
+        self.loading_lbl.setWordWrap(True)
         lb_lay.addWidget(self.loading_lbl, 1)
         self.loading_banner.hide()
         root.addWidget(self.loading_banner, 0)
@@ -1147,15 +1353,14 @@ class EbookReflowView(QWidget):
         # Text Selection Action Bar (persisting highlights & notes to EbookStore)
         self.selection_bar = QFrame(self)
         self.selection_bar.setObjectName("ebookSelectionBar")
-        self.selection_bar.setStyleSheet(
-            "QFrame#ebookSelectionBar { background: #16161b; border-bottom: 1px solid #2a2a34; }"
-        )
         sb_lay = QHBoxLayout(self.selection_bar)
         sb_lay.setContentsMargins(14, 6, 14, 6)
         sb_lay.setSpacing(8)
 
         self.sel_preview_lbl = QLabel("已选文本", self.selection_bar)
         self.sel_preview_lbl.setTextFormat(Qt.PlainText)
+        self.sel_preview_lbl.setMaximumWidth(180)
+        self.sel_preview_lbl.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
         sb_lay.addWidget(self.sel_preview_lbl)
 
         self.color_dots: dict[str, _ColorDotButton] = {}
@@ -1176,7 +1381,8 @@ class EbookReflowView(QWidget):
         self.note_edit = QLineEdit(self.selection_bar)
         self.note_edit.setPlaceholderText("")
         self.note_edit.setAccessibleName("读书批注内容")
-        self.note_edit.setMaximumWidth(220)
+        self.note_edit.setMinimumWidth(110)
+        self.note_edit.setMaximumWidth(180)
         self.note_edit.hide()
         self.note_edit.returnPressed.connect(self._on_commit_note)
         sb_lay.addWidget(self.note_edit)
@@ -1223,9 +1429,6 @@ class EbookReflowView(QWidget):
         self.drawer_panel = QFrame(self)
         self.drawer_panel.setObjectName("ebookReaderDrawer")
         self.drawer_panel.setFixedWidth(286)
-        self.drawer_panel.setStyleSheet(
-            "QFrame#ebookReaderDrawer { background: #111115; border-right: 1px solid #24242b; }"
-        )
         dr_lay = QVBoxLayout(self.drawer_panel)
         dr_lay.setContentsMargins(10, 10, 10, 10)
         dr_lay.setSpacing(8)
@@ -1284,6 +1487,8 @@ class EbookReflowView(QWidget):
         ann_lay.setSpacing(6)
         self.annotation_list = QListWidget(ann_page)
         self.annotation_list.setAccessibleName("高亮与批注列表")
+        self.annotation_list.setWordWrap(True)
+        self.annotation_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.annotation_list.itemClicked.connect(self._on_annotation_item_clicked)
         ann_lay.addWidget(self.annotation_list, 1)
         ann_btns = QHBoxLayout()
@@ -1325,6 +1530,8 @@ class EbookReflowView(QWidget):
         srch_lay.addWidget(self.search_count_lbl)
         self.search_results_list = QListWidget(srch_page)
         self.search_results_list.setAccessibleName("全文搜索结果")
+        self.search_results_list.setWordWrap(True)
+        self.search_results_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.search_results_list.itemClicked.connect(self._on_search_result_clicked)
         srch_lay.addWidget(self.search_results_list, 1)
         self.drawer_stack.addWidget(srch_page)
@@ -1403,14 +1610,10 @@ class EbookReflowView(QWidget):
         center_row.addWidget(self.stage_stack, 1)
         root.addLayout(center_row, 1)
 
-        # 3. Bottom progress scrubber bar
+        # 3. Bottom progress scrubber bar (theme-synced)
         self.bottom_bar = QFrame(self)
         self.bottom_bar.setObjectName("ebookReflowBottomBar")
         self.bottom_bar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.bottom_bar.setStyleSheet(
-            "QFrame#ebookReflowBottomBar { background: #111115; border-top: 1px solid #24242b; }"
-            " QFrame#ebookReflowBottomBar QLabel { color: #d4d4d8; }"
-        )
         bb = QHBoxLayout(self.bottom_bar)
         bb.setContentsMargins(14, 8, 14, 8)
         bb.setSpacing(10)
@@ -1491,8 +1694,184 @@ class EbookReflowView(QWidget):
     def paper_theme(self) -> str:
         return self._paper_theme
 
+    @property
+    def paper_preset_locked(self) -> bool:
+        return self._paper_locked
+
+    @property
+    def last_export_error(self) -> str:
+        return self._last_export_error
+
     def current_document(self):
         return self._doc
+
+    def _apply_loading_banner_style(self) -> None:
+        t = resolved_tokens(studio_theme.name, studio_theme.accent_key)
+        is_dark = studio_theme.is_dark
+        if self._banner_level == "error":
+            err_fg = t["err"] if is_dark else "#991b1b"
+            self.loading_banner.setStyleSheet(
+                f"QFrame#ebookLoadingBanner {{ background: {t['err_bg']}; "
+                f"border-bottom: 1px solid {err_fg}; }}"
+                f" QFrame#ebookLoadingBanner QLabel {{ color: {err_fg}; background: transparent; font-weight: 600; }}"
+            )
+        else:
+            self.loading_banner.setStyleSheet(
+                f"QFrame#ebookLoadingBanner {{ background: {t['card2']}; "
+                f"border-bottom: 1px solid {t['border']}; }}"
+                f" QFrame#ebookLoadingBanner QLabel {{ color: {t['text']}; background: transparent; }}"
+            )
+
+    def _sync_drawer_width(self) -> None:
+        if not hasattr(self, "drawer_panel") or not hasattr(self, "drawer_tabs"):
+            return
+        tab_btns = [b for b in self.drawer_tabs.findChildren(QPushButton)]
+        tabs_need = 12
+        for btn in tab_btns:
+            txt_w = btn.fontMetrics().horizontalAdvance(btn.text())
+            tabs_need += max(btn.minimumSizeHint().width(), txt_w + 18) + 2
+        desired = max(268, tabs_need + 24)
+        avail_w = self.width()
+        if avail_w > 400:
+            max_w = max(desired, min(320, int(avail_w * 0.34)))
+            width = min(desired, max_w)
+        else:
+            width = min(desired, 310)
+        if self.drawer_panel.width() != width:
+            self.drawer_panel.setFixedWidth(width)
+
+    def apply_theme(self) -> None:
+        """Sync reader shell chrome to active theme while preserving any locked user paper preset."""
+        theme_name = studio_theme.name
+        t = resolved_tokens(theme_name, studio_theme.accent_key)
+        sel_hex = _shell_selection_hex(theme_name)
+        is_dark = studio_theme.is_dark
+        pri_bg = "#ffffff" if is_dark else "#09090b"
+        pri_fg = "#09090b" if is_dark else "#ffffff"
+        pri_hover = "#e4e4e7" if is_dark else "#27272a"
+
+        self.setStyleSheet(
+            f"QWidget#ebookReflowView {{ background: {t['bg']}; color: {t['text']}; }}"
+        )
+        self.toolbar_card.setStyleSheet(
+            f"QFrame#ebookReflowToolbar {{ background: {t['surface']}; border-bottom: 1px solid {t['border']}; }}"
+            f" QFrame#ebookReflowToolbar QLabel {{ color: {t['text']}; background: transparent; }}"
+            f" QFrame#ebookReflowToolbar QPushButton[pill=\"true\"] {{ background: transparent; color: {t['text']}; "
+            f"border: 1px solid {t['border_strong']}; border-radius: 13px; }}"
+            f" QFrame#ebookReflowToolbar QPushButton[pill=\"true\"]:hover {{ background: {t['hover']}; color: {t['text']}; }}"
+            f" QFrame#ebookReflowToolbar QPushButton[pill=\"true\"]:checked {{ background: {pri_bg}; color: {pri_fg}; "
+            f"border-color: {pri_bg}; }}"
+            f" QFrame#ebookReflowToolbar QPushButton[tier=\"primary\"] {{ background: {pri_bg}; color: {pri_fg}; "
+            f"border: 1px solid {pri_bg}; border-radius: 8px; font-weight: 600; }}"
+            f" QFrame#ebookReflowToolbar QPushButton[tier=\"primary\"]:hover {{ background: {pri_hover}; }}"
+            f" QFrame#ebookReflowToolbar QComboBox {{ background: {t['input']}; color: {t['text']}; "
+            f"border: 1px solid {t['border_strong']}; border-radius: 8px; }}"
+        )
+        self._apply_loading_banner_style()
+
+        self.selection_bar.setStyleSheet(
+            f"QFrame#ebookSelectionBar {{ background: {t['card2']}; border-bottom: 1px solid {t['border']}; }}"
+            f" QFrame#ebookSelectionBar QLabel {{ color: {t['text']}; background: transparent; }}"
+            f" QFrame#ebookSelectionBar QLineEdit {{ background: {t['input']}; color: {t['text']}; "
+            f"border: 1px solid {t['border_strong']}; border-radius: 8px; padding: 4px 8px; }}"
+            f" QFrame#ebookSelectionBar QPushButton[pill=\"true\"] {{ background: {t['surface']}; color: {t['text']}; "
+            f"border: 1px solid {t['border_strong']}; border-radius: 13px; }}"
+            f" QFrame#ebookSelectionBar QPushButton[pill=\"true\"]:hover {{ background: {t['hover']}; }}"
+            f" QFrame#ebookSelectionBar QPushButton[tier=\"ghost\"] {{ background: transparent; color: {t['muted']}; "
+            f"border: 1px solid transparent; }}"
+            f" QFrame#ebookSelectionBar QPushButton[tier=\"ghost\"]:hover {{ background: {t['hover']}; color: {t['text']}; }}"
+        )
+        for dot in self.color_dots.values():
+            dot.update()
+
+        self.drawer_panel.setStyleSheet(
+            f"QFrame#ebookReaderDrawer {{ background: {t['surface']}; border-right: 1px solid {t['border']}; }}"
+            f" QFrame#ebookReaderDrawer QLabel {{ color: {t['muted']}; background: transparent; }}"
+            f" QFrame#ebookReaderDrawer QLineEdit {{ background: {t['input']}; color: {t['text']}; "
+            f"border: 1px solid {t['border_strong']}; border-radius: 8px; padding: 5px 8px; }}"
+            f" QFrame#ebookReaderDrawer QPushButton[pill=\"true\"] {{ background: {t['card2']}; color: {t['text']}; "
+            f"border: 1px solid {t['border_strong']}; border-radius: 13px; }}"
+            f" QFrame#ebookReaderDrawer QPushButton[pill=\"true\"]:hover {{ background: {t['hover']}; }}"
+            f" QFrame#ebookReaderDrawer QListWidget {{ background: {t['card']}; color: {t['text']}; "
+            f"border: 1px solid {t['border']}; border-radius: 8px; outline: none; }}"
+            f" QFrame#ebookReaderDrawer QListWidget::item {{ color: {t['text']}; padding: 6px 8px; border: none; }}"
+            f" QFrame#ebookReaderDrawer QListWidget::item:hover {{ background: {t['hover']}; color: {t['text']}; }}"
+            f" QFrame#ebookReaderDrawer QListWidget::item:selected {{ background: {sel_hex}; color: {t['text']}; }}"
+        )
+        self.drawer_tabs.setStyleSheet(
+            f"QFrame#studioSegmentBox {{ background: {t['input']}; border: 1px solid {t['border']}; border-radius: 8px; }}"
+            f" QFrame#studioSegmentBox QPushButton {{ background: transparent; color: {t['muted']}; border: none; "
+            f"border-radius: 6px; padding: 4px 8px; font-weight: 500; }}"
+            f" QFrame#studioSegmentBox QPushButton:hover {{ color: {t['text']}; }}"
+            f" QFrame#studioSegmentBox QPushButton:checked {{ background: transparent; color: {t['text']}; font-weight: 600; }}"
+        )
+        self.search_count_lbl.setStyleSheet(f"color: {t['muted']}; background: transparent;")
+
+        self.bottom_bar.setStyleSheet(
+            f"QFrame#ebookReflowBottomBar {{ background: {t['surface']}; border-top: 1px solid {t['border']}; }}"
+            f" QFrame#ebookReflowBottomBar QLabel {{ color: {t['text']}; background: transparent; }}"
+            f" QFrame#ebookReflowBottomBar QPushButton[pill=\"true\"] {{ background: transparent; color: {t['text']}; "
+            f"border: 1px solid {t['border_strong']}; border-radius: 13px; }}"
+            f" QFrame#ebookReflowBottomBar QPushButton[pill=\"true\"]:hover {{ background: {t['hover']}; }}"
+            f" QFrame#ebookReflowBottomBar QPushButton[pill=\"true\"]:disabled {{ color: {t['disabled']}; "
+            f"border-color: {t['border']}; }}"
+        )
+        self.more_menu.setStyleSheet(
+            f"QMenu {{ background: {t['menu']}; color: {t['text']}; "
+            f"border: 1px solid {t['border_strong']}; border-radius: 10px; padding: 4px; }}"
+            f" QMenu::item {{ padding: 6px 14px; border-radius: 6px; color: {t['text']}; }}"
+            f" QMenu::item:selected {{ background: {sel_hex}; color: {t['text']}; }}"
+        )
+
+        # Keep HiDPI / scale-aware label widths unclipped
+        scale = max(90, min(120, int(getattr(studio_theme, "scale_pct", 100) or 100)))
+        self.font_size_lbl.setFont(mono_font(round(9.0 * scale / 100.0, 2), bold=True))
+        self.font_size_lbl.setFixedWidth(max(40, self.font_size_lbl.fontMetrics().horizontalAdvance("30px") + 10))
+        self.progress_lbl.setFont(mono_font(round(9.0 * scale / 100.0, 2)))
+        self.progress_lbl.setMinimumWidth(
+            max(125, self.progress_lbl.fontMetrics().horizontalAdvance("第 99/99 章 · 100%") + 10)
+        )
+        for sw in self.theme_swatches.values():
+            sw._sync_metrics()
+        self._sync_drawer_width()
+        self.drawer_tabs.update()
+        self.mode_segment.update()
+        self.status_badge.update()
+
+        paper_changed = False
+        if not self._paper_locked:
+            followed = _default_paper_for_studio_theme(theme_name)
+            if followed != self._paper_theme:
+                self._paper_theme = followed
+                paper_changed = True
+                for k, sw in self.theme_swatches.items():
+                    sw.setChecked(k == self._paper_theme)
+                    sw.update()
+
+        self._apply_paper_chrome()
+        if paper_changed:
+            anchor = self._current_char_offset() if self._has_open_book() else 0
+            anns = self._chapter_annotations(self._current_chapter_idx)
+            self.spread_canvas.update_style(
+                theme_key=self._paper_theme,
+                font_family=self._font_family,
+                font_px=self._font_px,
+                annotations=anns,
+            )
+            if anchor > 0:
+                self.spread_canvas.set_spread_page(self.spread_canvas.page_for_offset(anchor))
+                self._anchor_char_offset = anchor
+            ch = self._loaded_chapters.get(self._current_chapter_idx)
+            if ch is not None and self._has_open_book():
+                self._render_single_or_scroll_browser(
+                    str(getattr(ch, "title", "") or ""),
+                    _extract_paragraphs(ch),
+                    anns,
+                )
+
+        if hasattr(self, "toolbar_card"):
+            self._sync_toolbar_overflow()
+        self.update()
 
     def _has_open_book(self) -> bool:
         return bool(self._doc is not None or self._session is not None or self._chapter_titles)
@@ -1661,12 +2040,23 @@ class EbookReflowView(QWidget):
         if "theme" in folded:
             if self.more_menu.actions():
                 self.more_menu.addSeparator()
+            act_follow = QAction("纸张：跟随主题", self.more_menu)
+            act_follow.setCheckable(True)
+            act_follow.setChecked(not self._paper_locked)
+            act_follow.triggered.connect(lambda _c=False: self.set_paper_follow_theme(True))
+            self.more_menu.addAction(act_follow)
             for tkey, spec in PAPER_THEMES.items():
                 act_t = QAction(f"纸张：{spec['label']}", self.more_menu)
                 act_t.setCheckable(True)
-                act_t.setChecked(self._paper_theme == tkey)
+                act_t.setChecked(self._paper_locked and self._paper_theme == tkey)
                 act_t.triggered.connect(lambda _c=False, k=tkey: self.set_paper_theme(k))
                 self.more_menu.addAction(act_t)
+            for tkey, spec in EXTRA_PAPER_PRESETS.items():
+                act_ex_t = QAction(f"纸张：{spec['label']}", self.more_menu)
+                act_ex_t.setCheckable(True)
+                act_ex_t.setChecked(self._paper_locked and self._paper_theme == tkey)
+                act_ex_t.triggered.connect(lambda _c=False, k=tkey: self.set_paper_theme(k))
+                self.more_menu.addAction(act_ex_t)
         if self._is_online_book and ("switch_source" in folded or "cache_full" in folded):
             if self.more_menu.actions():
                 self.more_menu.addSeparator()
@@ -1797,9 +2187,12 @@ class EbookReflowView(QWidget):
         if not callable(get_pref):
             return
         try:
-            saved_theme = str(get_pref("paper_theme", "") or "").strip()
-            if saved_theme in PAPER_THEMES:
+            saved_theme = _normalize_paper_key(str(get_pref("paper_theme", "") or "").strip())
+            if saved_theme:
                 self._paper_theme = saved_theme
+                self._paper_locked = True
+            elif not self._paper_locked:
+                self._paper_theme = _default_paper_for_studio_theme(studio_theme.name)
             saved_font_px = str(get_pref("reader_font_px", "") or "").strip()
             if saved_font_px.isdigit():
                 self._font_px = max(12, min(30, int(saved_font_px)))
@@ -1814,6 +2207,9 @@ class EbookReflowView(QWidget):
                     break
         except Exception:
             self._syncing_ui = False
+        for k, sw in self.theme_swatches.items():
+            sw.setChecked(k == self._paper_theme)
+            sw.update()
         self.font_size_lbl.setText(f"{self._font_px}px")
         self._apply_paper_chrome()
 
@@ -1968,6 +2364,8 @@ class EbookReflowView(QWidget):
         )
 
         if not silent_prefetch_only:
+            self._banner_level = "info"
+            self._apply_loading_banner_style()
             self.loading_lbl.setText(f"正在加载：{ch_title} …")
             self.loading_banner.show()
 
@@ -1983,6 +2381,8 @@ class EbookReflowView(QWidget):
                 return
             if error or result is None:
                 err_msg = str(error or "网络请求未返回正文")
+                self._banner_level = "error"
+                self._apply_loading_banner_style()
                 self.loading_lbl.setText(f"章节加载失败（{err_msg[:48]}），可点击上方「换源」重试")
                 self.loading_banner.show()
                 placeholder = _FallbackChapter(
@@ -2451,8 +2851,8 @@ class EbookReflowView(QWidget):
     def _render_single_or_scroll_browser(self, ch_title: str, paragraphs: list[str], anns: list) -> None:
         self._restoring_view += 1
         try:
-            spec = PAPER_THEMES.get(self._paper_theme, PAPER_THEMES["obsidian"])
-            is_dark = self._paper_theme in ("obsidian", "midnight")
+            spec = _paper_spec(self._paper_theme)
+            is_dark = _is_dark_paper(self._paper_theme)
             self.single_header_lbl.setText(f"{self._book_title}  ·  {ch_title}")
 
             is_single = self._effective_mode == "single"
@@ -2677,10 +3077,12 @@ class EbookReflowView(QWidget):
         self._schedule_progress_save()
 
     def _sync_responsive_mode(self) -> None:
-        # Auto-fallback from "dual" to "single" when width < 860px
+        # Auto-fallback from "dual" to "single" when available stage width < 860px
         w = self.width()
+        drawer_w = self.drawer_panel.width() if (hasattr(self, "drawer_panel") and self.drawer_panel.isVisible()) else 0
+        avail_w = max(0, w - drawer_w) if w > 0 else 0
         # Only force narrow fallback when widget actually has a laid-out width > 0 and < 860
-        narrow = 0 < w < DUAL_FALLBACK_WIDTH
+        narrow = 0 < avail_w < DUAL_FALLBACK_WIDTH
         if self._preferred_mode == "dual" and narrow:
             eff = "single"
         else:
@@ -2701,6 +3103,7 @@ class EbookReflowView(QWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._sync_drawer_width()
         self._sync_toolbar_overflow()
         if not self._has_open_book():
             return
@@ -2710,18 +3113,38 @@ class EbookReflowView(QWidget):
         if ch is not None:
             self._render_active_chapter(ch, char_offset=anchor)
 
-    def set_paper_theme(self, theme_key: str) -> None:
-        if theme_key not in PAPER_THEMES:
+    def set_paper_follow_theme(self, follow: bool = True) -> None:
+        """Toggle whether the reading body paper tracks the active theme or stays locked."""
+        if not follow:
+            self._paper_locked = True
             return
-        anchor = self._current_char_offset() if self._has_open_book() else 0
-        self._paper_theme = theme_key
-        for k, sw in self.theme_swatches.items():
-            sw.setChecked(k == theme_key)
-            sw.update()
-        self._apply_paper_chrome()
+        self._paper_locked = False
         if self._store is not None and hasattr(self._store, "set_pref"):
             try:
-                self._store.set_pref("paper_theme", theme_key)
+                self._store.set_pref("paper_theme", "")
+            except Exception:
+                pass
+        followed = _default_paper_for_studio_theme(studio_theme.name)
+        self.set_paper_theme(followed, lock=False)
+
+    def set_paper_theme(self, theme_key: str, *, lock: bool = True) -> None:
+        raw = str(theme_key or "").strip().lower()
+        if raw in ("", "auto", "follow", "system"):
+            self.set_paper_follow_theme(True)
+            return
+        resolved = _normalize_paper_key(raw)
+        if not resolved:
+            return
+        anchor = self._current_char_offset() if self._has_open_book() else 0
+        self._paper_theme = resolved
+        self._paper_locked = bool(lock)
+        for k, sw in self.theme_swatches.items():
+            sw.setChecked(k == resolved)
+            sw.update()
+        self._apply_paper_chrome()
+        if self._paper_locked and self._store is not None and hasattr(self._store, "set_pref"):
+            try:
+                self._store.set_pref("paper_theme", resolved)
             except Exception:
                 pass
         anns = self._chapter_annotations(self._current_chapter_idx)
@@ -2733,6 +3156,7 @@ class EbookReflowView(QWidget):
         )
         if anchor > 0:
             self.spread_canvas.set_spread_page(self.spread_canvas.page_for_offset(anchor))
+            self._anchor_char_offset = anchor
         ch = self._loaded_chapters.get(self._current_chapter_idx)
         if ch is not None and self._has_open_book():
             self._render_single_or_scroll_browser(
@@ -2742,9 +3166,8 @@ class EbookReflowView(QWidget):
             )
 
     def _apply_paper_chrome(self) -> None:
-        spec = PAPER_THEMES.get(self._paper_theme, PAPER_THEMES["obsidian"])
-        is_dark = self._paper_theme in ("obsidian", "midnight")
-        stage_bg = "#0c0c0f" if is_dark else "#e7e3da"
+        spec = _paper_spec(self._paper_theme)
+        stage_bg = studio_theme.token("bg")
         self.single_container.setStyleSheet(f"QFrame#ebookSingleStage {{ background: {stage_bg}; }}")
         self.single_paper_card.setStyleSheet(
             f"QFrame#ebookSinglePaperCard {{ background: {spec['bg']}; "
@@ -2916,8 +3339,81 @@ class EbookReflowView(QWidget):
                 cb.setText(self._pending_quote)
         self._hide_selection_bar()
 
+    def _collect_protected_source_paths(self) -> list[Path]:
+        candidates: list[Path] = []
+        seen: set[str] = set()
+
+        def _add_raw(raw: object) -> None:
+            val = str(raw or "").strip()
+            if not val or val.lower().startswith(("http://", "https://")):
+                return
+            p = Path(val)
+            key = _canonical_norm_path(p)
+            if key not in seen:
+                seen.add(key)
+                candidates.append(p)
+
+        for obj in (
+            self._doc,
+            getattr(self._doc, "metadata", None),
+            self._session,
+            getattr(self._session, "metadata", None),
+        ):
+            if obj is None:
+                continue
+            for attr in ("file_path", "source_path", "local_path"):
+                _add_raw(getattr(obj, attr, ""))
+
+        if self._store is not None:
+            if self._book_id and hasattr(self._store, "get_book"):
+                try:
+                    row = self._store.get_book(self._book_id)
+                    if isinstance(row, dict):
+                        for k in ("file_path", "source_path", "local_path"):
+                            _add_raw(row.get(k))
+                except Exception:
+                    pass
+            if hasattr(self._store, "list_books"):
+                try:
+                    for row in self._store.list_books() or ():
+                        if isinstance(row, dict):
+                            _add_raw(row.get("file_path"))
+                except Exception:
+                    pass
+
+        return candidates
+
+    def _report_export_error(self, message: str) -> None:
+        clean = str(message or "笔记导出失败").strip()
+        self._last_export_error = clean
+        self._banner_level = "error"
+        self._apply_loading_banner_style()
+        self.loading_lbl.setText(clean)
+        self.loading_banner.show()
+        self.export_error.emit(clean)
+
+    def _clear_export_error_banner(self) -> None:
+        self._last_export_error = ""
+        if self._banner_level == "error":
+            self._banner_level = "info"
+            self._apply_loading_banner_style()
+            self.loading_banner.hide()
+
+    @staticmethod
+    def _format_export_os_error(exc: OSError) -> str:
+        if exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
+            return "笔记导出失败：磁盘空间不足，原文件未受影响"
+        if exc.errno in (errno.EACCES, errno.EPERM, getattr(errno, "EROFS", -1)):
+            detail = str(exc.strerror or exc).strip()
+            if "原文件" in detail:
+                return f"笔记导出已阻止：{detail}"
+            return "笔记导出失败：目标位置无写入权限，原文件未受影响"
+        detail = str(exc.strerror or exc).strip()[:56]
+        return f"笔记导出失败（{detail}），原文件未受影响"
+
     def export_notes(self, out_path: Path | str | None = None, *, fmt: str = "md") -> Path | None:
-        """Export current book highlights & reading notes to Markdown / TXT / PDF."""
+        """Export current book highlights & reading notes atomically to Markdown / TXT / PDF."""
+        self._last_export_error = ""
         anns = []
         if self._store is not None and self._book_id and hasattr(self._store, "list_annotations"):
             try:
@@ -2944,6 +3440,14 @@ class EbookReflowView(QWidget):
             if ext in ("md", "txt", "pdf"):
                 fmt = ext
 
+        protected_paths = self._collect_protected_source_paths()
+        conflict = _matches_protected_source(target, protected_paths)
+        if conflict is not None:
+            self._report_export_error(
+                f"笔记导出已阻止：目标与原文件「{conflict.name}」相同，未覆盖原文件"
+            )
+            return None
+
         try:
             from ...core.ebook_ast import BookMetadata
             from ...core.ebook_exporter import export_annotations
@@ -2951,8 +3455,23 @@ class EbookReflowView(QWidget):
             meta = getattr(self._doc, "metadata", None) or getattr(self._session, "metadata", None)
             if meta is None:
                 meta = BookMetadata(title=self._book_title, book_id=self._book_id)
-            return export_annotations(meta, anns, target, fmt=fmt)
-        except Exception:
+            saved = export_annotations(
+                meta,
+                anns,
+                target,
+                fmt=fmt,
+                protected_paths=protected_paths,
+            )
+            self._clear_export_error_banner()
+            return saved
+        except OSError as exc:
+            self._report_export_error(self._format_export_os_error(exc))
+            return None
+        except Exception as primary_exc:
+            norm_fmt = str(fmt or "md").strip().lower().lstrip(".") or "md"
+            if norm_fmt not in ("md", "markdown", "txt"):
+                self._report_export_error(f"笔记导出失败：{str(primary_exc)[:56]}")
+                return None
             lines = [f"# {self._book_title} · 读书笔记", ""]
             for a in anns:
                 ch_t = getattr(a, "chapter_title", "") or f"第 {int(getattr(a, 'chapter_index', 0)) + 1} 章"
@@ -2962,9 +3481,21 @@ class EbookReflowView(QWidget):
                 if nt:
                     lines.append(f"\n批注：{nt}")
                 lines.append("")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("\n".join(lines), encoding="utf-8")
-            return target
+            fallback_text = "\n".join(lines).rstrip() + "\n"
+            try:
+                saved = _atomic_write_text_safe(
+                    target,
+                    fallback_text,
+                    protected_paths=protected_paths,
+                )
+                self._clear_export_error_banner()
+                return saved
+            except OSError as exc:
+                self._report_export_error(self._format_export_os_error(exc))
+                return None
+            except Exception as exc:
+                self._report_export_error(f"笔记导出失败：{str(exc)[:56]}")
+                return None
 
     def _chapter_full_plain_text(self, chapter_idx: int) -> str:
         ch_title = (
@@ -3073,10 +3604,17 @@ class EbookReflowView(QWidget):
 
     # ------------------------------------------------------------------ Drawer Lists & Full-Text Search
     def _on_drawer_toggled(self, visible: bool) -> None:
+        anchor = self._current_char_offset() if self._has_open_book() else 0
         self.drawer_panel.setVisible(bool(visible))
+        self._sync_drawer_width()
         if visible:
             self._refresh_bookmarks_list()
             self._refresh_annotations_list()
+        if self._has_open_book():
+            self._sync_responsive_mode()
+            ch = self._loaded_chapters.get(self._current_chapter_idx)
+            if ch is not None:
+                self._render_active_chapter(ch, char_offset=anchor)
 
     def _on_drawer_tab_changed(self, key: str) -> None:
         mapping = {"toc": 0, "bookmarks": 1, "annotations": 2, "search": 3}
@@ -3262,6 +3800,8 @@ class EbookReflowView(QWidget):
             return
 
         self.btn_cache_full.setEnabled(False)
+        self._banner_level = "info"
+        self._apply_loading_banner_style()
         self.loading_lbl.setText("正在后台离线缓存全本章节…")
         self.loading_banner.show()
 
@@ -3272,6 +3812,8 @@ class EbookReflowView(QWidget):
             self._cache_worker = None
             self.btn_cache_full.setEnabled(True)
             if error:
+                self._banner_level = "error"
+                self._apply_loading_banner_style()
                 self.loading_lbl.setText(f"全本离线缓存未完成：{str(error)[:48]}")
                 return
             self.loading_banner.hide()
