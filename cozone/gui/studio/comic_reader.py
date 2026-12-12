@@ -1,12 +1,13 @@
 """The comic reader (v0.93): one page, two pages, or a continuous strip.  Decodes only what is near the screen."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 import time
-import weakref
 
 from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
@@ -21,19 +22,166 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...core.comic_models import PageRef
+from ...core.comic_models import ComicError, PageRef
+from ..qthreads import disconnect_all
 from .section_kit import ElidedLabel, PictureQueue, StateLine
 from .theme import _SVG_PATHS, mono_font, studio_theme
+from .widgets import _bind_theme_changed
 
 MODES = (("single", "单页"), ("double", "双页"), ("strip", "连续滚动"))
 FITS = (("width", "适合宽度"), ("height", "适合高度"), ("original", "原始大小"))
-BUDGET = 256 << 20
+BUDGET = 128 << 20
+TEXTURE_CACHE_MAX_PAGES = 16
+TEXTURE_CACHE_MAX_BYTES = BUDGET
 SAVE_MS = 800
 END_AGAIN_S = (0.6, 8.0)                  # (one spin of the wheel must not skip a chapter)
 _GAP = 8
 STRIP_W = 860.0
 _HOVER_SHOW_Y = 36
 _HOVER_HIDE_Y = 56
+
+
+def _relative_luminance(color: QColor) -> float:
+    def _lin(c: float) -> float:
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(color.redF()) + 0.7152 * _lin(color.greenF()) + 0.0722 * _lin(color.blueF())
+
+
+def _contrast_ratio(fg: QColor, bg: QColor) -> float:
+    l1 = _relative_luminance(fg)
+    l2 = _relative_luminance(bg)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ensure_wcag_contrast(fg: QColor, bg: QColor, min_ratio: float = 4.5) -> QColor:
+    out = QColor(fg)
+    if _contrast_ratio(out, bg) >= min_ratio:
+        return out
+    bg_lum = _relative_luminance(bg)
+    target = QColor(0, 0, 0) if bg_lum >= 0.179 else QColor(255, 255, 255)
+    lo, hi = 0.0, 1.0
+    for _ in range(14):
+        mid = (lo + hi) * 0.5
+        cand = QColor(
+            int(round(out.red() + (target.red() - out.red()) * mid)),
+            int(round(out.green() + (target.green() - out.green()) * mid)),
+            int(round(out.blue() + (target.blue() - out.blue()) * mid)),
+            out.alpha(),
+        )
+        if _contrast_ratio(cand, bg) >= min_ratio:
+            hi = mid
+        else:
+            lo = mid
+    return QColor(
+        int(round(out.red() + (target.red() - out.red()) * hi)),
+        int(round(out.green() + (target.green() - out.green()) * hi)),
+        int(round(out.blue() + (target.blue() - out.blue()) * hi)),
+        out.alpha(),
+    )
+
+
+def _placeholder_text_color() -> QColor:
+    return _ensure_wcag_contrast(studio_theme.color("muted"), studio_theme.color("card2"), 4.5)
+
+
+@dataclass(slots=True)
+class _CachedPageTexture:
+    pixmap: QPixmap
+    image: QImage
+    size_bytes: int
+    decode_size: tuple[int, int]
+
+
+class _PageTextureCache:
+    """Bounded LRU page texture cache (QPixmap + QImage) with viewport/prefetch window eviction."""
+
+    def __init__(
+        self,
+        *,
+        max_pages: int = TEXTURE_CACHE_MAX_PAGES,
+        max_bytes: int = TEXTURE_CACHE_MAX_BYTES,
+    ) -> None:
+        self._entries: OrderedDict[int, _CachedPageTexture] = OrderedDict()
+        self._max_pages = max(2, int(max_pages))
+        self._max_bytes = max(1 << 20, int(max_bytes))
+        self._bytes = 0
+
+    @property
+    def max_pages(self) -> int:
+        return self._max_pages
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    @property
+    def bytes_used(self) -> int:
+        return self._bytes
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def set_limits(self, *, max_pages: int | None = None, max_bytes: int | None = None) -> list[int]:
+        if max_pages is not None:
+            self._max_pages = max(2, int(max_pages))
+        if max_bytes is not None:
+            self._max_bytes = max(1 << 20, int(max_bytes))
+        return self.evict(keep=set())
+
+    def peek(self, index: int) -> _CachedPageTexture | None:
+        return self._entries.get(index)
+
+    def get(self, index: int) -> _CachedPageTexture | None:
+        entry = self._entries.get(index)
+        if entry is not None:
+            self._entries.move_to_end(index)
+        return entry
+
+    def put(
+        self,
+        index: int,
+        image: QImage,
+        decode_size: tuple[int, int],
+        *,
+        keep: set[int],
+        window: set[int] | None = None,
+    ) -> list[int]:
+        if image.isNull():
+            return []
+        old = self._entries.pop(index, None)
+        if old is not None:
+            self._bytes -= old.size_bytes
+        pm = QPixmap.fromImage(image)
+        nbytes = max(1, int(image.sizeInBytes()))
+        self._entries[index] = _CachedPageTexture(pm, image, nbytes, decode_size)
+        self._entries.move_to_end(index)
+        self._bytes += nbytes
+        return self.evict(keep=keep | {index}, window=window)
+
+    def evict(self, *, keep: set[int], window: set[int] | None = None) -> list[int]:
+        evicted: list[int] = []
+        if window is not None:
+            protected = keep | window
+            for k in list(self._entries.keys()):
+                if k not in protected:
+                    ent = self._entries.pop(k)
+                    self._bytes -= ent.size_bytes
+                    evicted.append(k)
+        for k in list(self._entries.keys()):
+            if len(self._entries) <= self._max_pages and self._bytes <= self._max_bytes:
+                break
+            if k in keep:
+                continue
+            ent = self._entries.pop(k)
+            self._bytes -= ent.size_bytes
+            evicted.append(k)
+        return evicted
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._bytes = 0
 
 
 class ComicCanvas(QAbstractScrollArea):
@@ -54,6 +202,10 @@ class ComicCanvas(QAbstractScrollArea):
         self._sizes: dict[int, tuple[int, int]] = {}
         self._rects: list[tuple[int, QRectF]] = []
         self._queue: PictureQueue | None = None
+        self._textures = _PageTextureCache()
+        self._chapter_gen = 0
+        self._shut = False
+        self._unbind_theme: Callable[[], None] | None = None
         self._decode_size = (0, 0)
         self._busy = False
         self.verticalScrollBar().valueChanged.connect(self._scrolled)
@@ -62,29 +214,103 @@ class ComicCanvas(QAbstractScrollArea):
         self._resized.setSingleShot(True)
         self._resized.setInterval(150)
         self._resized.timeout.connect(self._redecode)
+        _bind_theme_changed(self, "apply_theme")
+
+    # ------------------------------------------------------------ theme & cache api
+    def apply_theme(self) -> None:
+        if self._shut:
+            return
+        self.viewport().update()
+        self.update()
+
+    @property
+    def chapter_generation(self) -> int:
+        return self._chapter_gen
+
+    @property
+    def texture_cache_max_pages(self) -> int:
+        return self._textures.max_pages
+
+    @property
+    def texture_cache_max_bytes(self) -> int:
+        return self._textures.max_bytes
+
+    def texture_cache_count(self) -> int:
+        return len(self._textures)
+
+    def texture_cache_bytes(self) -> int:
+        return self._textures.bytes_used
+
+    def cached_pixmap(self, index: int) -> QPixmap | None:
+        ent = self._textures.peek(index)
+        return ent.pixmap if ent is not None else None
+
+    def cached_image(self, index: int) -> QImage | None:
+        ent = self._textures.peek(index)
+        return ent.image if ent is not None else None
+
+    def set_texture_cache_limits(self, *, max_pages: int | None = None, max_bytes: int | None = None) -> None:
+        self._textures.set_limits(max_pages=max_pages, max_bytes=max_bytes)
+        if self._queue is not None and max_bytes is not None:
+            self._queue._budget = self._textures.max_bytes
+        if self.pages:
+            shown, _near, retain_window = self._compute_window()
+            self._evict_far_pages(shown, retain_window)
 
     # ------------------------------------------------------------ content
     def open(self, pages: list[PageRef], read: Callable, start: int = 0) -> None:
+        self._shut = False
+        if self._unbind_theme is None:
+            _bind_theme_changed(self, "apply_theme")
         self.close_pages()
+        self._chapter_gen += 1
+        gen = self._chapter_gen
         self.pages = list(pages)
         self._sizes.clear()
         self.current = max(0, min(int(start), len(self.pages) - 1)) if self.pages else 0
-        self._queue = PictureQueue(lambda i, stop, p=tuple(pages): read(p[i], stop), limit=3, budget=BUDGET, raw_budget=64 << 20,
-                                   parent=self)
-        self._queue.ready.connect(self._loaded)
-        self._queue.failed.connect(lambda _i, _t: self.viewport().update())
+        page_tuple = tuple(self.pages)
+
+        def _guarded_read(idx: int, stop, p=page_tuple, expected_gen=gen) -> bytes:
+            if stop() or self._shut or expected_gen != self._chapter_gen:
+                raise ComicError("已切换章节", "cancelled")
+            return read(p[idx], stop)
+
+        queue = PictureQueue(
+            _guarded_read,
+            limit=3,
+            budget=self._textures.max_bytes,
+            raw_budget=64 << 20,
+            parent=self,
+        )
+        self._queue = queue
+        queue.ready.connect(lambda idx, g=gen, src_q=queue: self._loaded(idx, chapter_gen=g, source_queue=src_q))
+        queue.failed.connect(lambda idx, txt, g=gen, src_q=queue: self._on_page_failed(idx, txt, chapter_gen=g, source_queue=src_q))
         self._decode_size = self._target_size()
-        self._queue.size = self._decode_size
+        queue.size = self._decode_size
         self._relayout()
         self._go(self.current)
 
     def close_pages(self) -> None:
+        self._chapter_gen += 1
         self._resized.stop()
-        if self._queue is not None:
-            self._queue.close()
-            self._queue.deleteLater()
-            self._queue = None
+        q = self._queue
+        self._queue = None
+        if q is not None:
+            disconnect_all(q.ready)
+            disconnect_all(q.failed)
+            q.close()
+            q.deleteLater()
+        self._textures.clear()
+        self._sizes.clear()
         self.pages, self._rects = [], []
+
+    def shutdown(self) -> None:
+        self._shut = True
+        self.close_pages()
+        unbind = getattr(self, "_unbind_theme", None)
+        self._unbind_theme = None
+        if callable(unbind):
+            unbind()
 
     def configure(
         self,
@@ -172,19 +398,98 @@ class ComicCanvas(QAbstractScrollArea):
         area = QRectF(0, top, 1e9, self.viewport().height())
         return [i for i, r in self._rects if r.bottom() > area.top() and r.top() < area.bottom()]
 
-    def _request(self) -> None:
-        if self._queue is None or not self.pages:
-            return
-        shown = self._visible() or [self.current]
-        ahead = [i for i in range(max(shown) + 1, max(shown) + (7 if self.mode == "strip" else 4)) if i < len(self.pages)]
-        behind = [min(shown) - 1] if min(shown) > 0 else []
+    def _compute_window(self) -> tuple[list[int], list[int], set[int]]:
+        n = len(self.pages)
+        if n <= 0:
+            return [], [], set()
+        shown = self._visible() or self._spread(self.current)
+        lo, hi = min(shown), max(shown)
+        budget_rem = max(0, self._textures.max_pages - len(shown))
+        if self.mode == "strip":
+            ahead_n = min(6, budget_rem)
+            behind_n = min(2, max(0, budget_rem - ahead_n))
+        elif self.mode == "double":
+            ahead_n = min(4, budget_rem)
+            behind_n = min(2, max(0, budget_rem - ahead_n))
+        else:
+            ahead_n = min(3, budget_rem)
+            behind_n = min(1, max(0, budget_rem - ahead_n))
+        ahead = [i for i in range(hi + 1, min(n, hi + 1 + ahead_n))]
+        behind = [i for i in range(max(0, lo - behind_n), lo)]
         near = list(dict.fromkeys([*shown, *ahead, *behind]))
-        self._queue.want(near, keep=set(shown))
+        return shown, near, set(near)
 
-    def _loaded(self, i: int) -> None:
-        image = self._queue.image(i) if self._queue is not None else None
+    def _evict_far_pages(self, shown: list[int], retain_window: set[int]) -> None:
+        keep = set(shown)
+        evicted = self._textures.evict(keep=keep, window=retain_window)
+        q = self._queue
+        if q is None:
+            return
+        protected = keep | retain_window
+        for k in list(q._images.keys()):
+            if k not in protected:
+                q._images.pop(k, None)
+        for k in evicted:
+            if k not in keep:
+                q._images.pop(k, None)
+        while len(q._images) > self._textures.max_pages:
+            drop = next((k for k in q._images if k not in keep), None)
+            if drop is None:
+                break
+            q._images.pop(drop, None)
+
+    def _request(self) -> None:
+        if self._shut or self._queue is None or not self.pages:
+            return
+        shown, near, retain_window = self._compute_window()
+        self._evict_far_pages(shown, retain_window)
+        self._queue.want(near, keep=set(shown))
+        for idx in near:
+            if self._textures.peek(idx) is None:
+                img = self._queue.image(idx)
+                if img is not None:
+                    self._textures.put(idx, img, self._decode_size, keep=set(shown), window=retain_window)
+
+    def _on_page_failed(
+        self,
+        _i: int,
+        _text: str,
+        *,
+        chapter_gen: int | None = None,
+        source_queue: PictureQueue | None = None,
+    ) -> None:
+        if self._shut:
+            return
+        if chapter_gen is not None and chapter_gen != self._chapter_gen:
+            return
+        if source_queue is not None and source_queue is not self._queue:
+            return
+        self.viewport().update()
+
+    def _loaded(
+        self,
+        i: int,
+        *,
+        chapter_gen: int | None = None,
+        source_queue: PictureQueue | None = None,
+    ) -> None:
+        if self._shut:
+            return
+        if chapter_gen is not None and chapter_gen != self._chapter_gen:
+            return
+        if source_queue is not None and source_queue is not self._queue:
+            return
+        if self._queue is None or not (0 <= i < len(self.pages)):
+            return
+        image = self._queue.image(i)
         if image is None:
             return
+        shown, _near, retain_window = self._compute_window()
+        if i not in retain_window and i not in shown:
+            self._queue._images.pop(i, None)
+            return
+        self._textures.put(i, image, self._decode_size, keep=set(shown), window=retain_window)
+        self._evict_far_pages(shown, retain_window)
         if i not in self._sizes:
             anchor = self._anchor()
             # the decoded picture may be scaled; only its shape matters except for "original"
@@ -230,6 +535,7 @@ class ComicCanvas(QAbstractScrollArea):
         anchor = self._anchor()
         if self._queue is not None and target != self._decode_size:
             self._decode_size = self._queue.size = target
+            self._textures.clear()
             self._queue.forget_images()
             if self.fit == "original":
                 self._sizes.clear()
@@ -364,10 +670,12 @@ class ComicCanvas(QAbstractScrollArea):
 
     def resizeEvent(self, e) -> None:  # noqa: N802
         super().resizeEvent(e)
+        if self._shut:
+            return
         anchor = self._anchor()
         self._relayout()
         self._restore(anchor)
-        if self.isVisible():
+        if self.isVisible() and self.pages:
             self._resized.start()
 
     def hideEvent(self, e) -> None:  # noqa: N802
@@ -379,18 +687,31 @@ class ComicCanvas(QAbstractScrollArea):
 
     def paintEvent(self, _e) -> None:  # noqa: N802
         p = QPainter(self.viewport())
-        p.fillRect(self.viewport().rect(), QColor(studio_theme.token("bg")))
+        p.fillRect(self.viewport().rect(), studio_theme.color("bg"))
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         dx, dy = self.horizontalScrollBar().value(), self.verticalScrollBar().value()
-        for i in self._visible():
+        shown = self._visible()
+        shown_set = set(shown)
+        placeholder_bg = studio_theme.color("card2")
+        placeholder_fg = _placeholder_text_color()
+        for i in shown:
             rect = next(r for n, r in self._rects if n == i).translated(-dx, -dy)
+            tex = self._textures.get(i)
+            if tex is not None and not tex.pixmap.isNull():
+                p.drawPixmap(rect, tex.pixmap, QRectF(0.0, 0.0, float(tex.pixmap.width()), float(tex.pixmap.height())))
+                continue
             image = self._queue.image(i) if self._queue is not None else None
             if image is not None:
-                p.drawImage(rect, image)
+                self._textures.put(i, image, self._decode_size, keep=shown_set)
+                tex = self._textures.get(i)
+                if tex is not None and not tex.pixmap.isNull():
+                    p.drawPixmap(rect, tex.pixmap, QRectF(0.0, 0.0, float(tex.pixmap.width()), float(tex.pixmap.height())))
+                else:
+                    p.drawImage(rect, image)
                 continue
-            p.fillRect(rect, QColor(studio_theme.token("card2")))
+            p.fillRect(rect, placeholder_bg)
             error = self._queue.error(i) if self._queue is not None else ""
-            p.setPen(QColor(studio_theme.token("muted")))
+            p.setPen(placeholder_fg)
             p.drawText(rect.intersected(QRectF(self.viewport().rect())), Qt.AlignCenter | Qt.TextWordWrap,
                        f"第 {i + 1} 页\n{error}\n点击重试" if error else f"第 {i + 1} 页")
         p.end()
@@ -410,6 +731,7 @@ class ComicReader(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._full = False
+        self._chapter_gen = 0
         self._last_end = (0, 0.0)
         self._syncing_scrubber = False
         self._jump_popup: QFrame | None = None
@@ -526,80 +848,93 @@ class ComicReader(QWidget):
         self.canvas.viewport().installEventFilter(self)
         self.bar.installEventFilter(self)
         self.scrubber_bar.installEventFilter(self)
-        self._bind_theme()
-        self._apply_theme_styles()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
         self._sync_fit()
 
-    def _bind_theme(self) -> None:
-        ref = weakref.ref(self)
-        bound = [True]
+    @property
+    def chapter_generation(self) -> int:
+        return self._chapter_gen
 
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
-
-        def _on_theme(_name: str = "") -> None:
-            w = ref()
-            if w is None:
-                _unbind()
-                return
-            try:
-                _ = w.objectName()
-                w._apply_theme_styles()
-            except RuntimeError:
-                _unbind()
-
-        self._unbind_theme = _unbind
-        studio_theme.theme_changed.connect(_on_theme)
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-
-    def _apply_theme_styles(self) -> None:
-        surface = studio_theme.token("surface")
+    def apply_theme(self) -> None:
+        bg_c = studio_theme.color("bg")
+        surface_c = studio_theme.color("surface")
+        input_c = studio_theme.color("input")
+        hover_c = studio_theme.color("hover")
+        accent_c = studio_theme.color("accent")
+        accent_hover_c = studio_theme.color("accent_hover")
+        menu_c = studio_theme.color("menu")
         divider = studio_theme.token("divider")
         track = studio_theme.token("track")
-        accent = studio_theme.token("accent")
         border_strong = studio_theme.token("border_strong")
-        menu = studio_theme.token("menu")
-        text = studio_theme.token("text")
-        hover = studio_theme.token("hover")
+        disabled = studio_theme.token("disabled")
+
+        bar_text = _ensure_wcag_contrast(studio_theme.color("text"), surface_c, 4.5).name()
+        bar_muted = _ensure_wcag_contrast(studio_theme.color("muted"), surface_c, 4.5).name()
+        hover_text = _ensure_wcag_contrast(studio_theme.color("text"), hover_c, 4.5).name()
+        checked_fg = _ensure_wcag_contrast(studio_theme.color("accent_fg"), accent_c, 4.5).name()
+        checked_hover_fg = _ensure_wcag_contrast(studio_theme.color("accent_fg"), accent_hover_c, 4.5).name()
+        combo_fg = _ensure_wcag_contrast(studio_theme.color("text"), input_c, 4.5).name()
+        menu_text = _ensure_wcag_contrast(studio_theme.color("text"), menu_c, 4.5).name()
+        bg_text = _ensure_wcag_contrast(studio_theme.color("text"), bg_c, 4.5).name()
+        bg_muted = _ensure_wcag_contrast(studio_theme.color("muted"), bg_c, 4.5).name()
+
         self.bar.setStyleSheet(
-            f"#comicReaderBar {{ background: {surface}; border: none; border-bottom: 1px solid {divider}; }}"
+            f"#comicReaderBar {{ background: {surface_c.name()}; border: none; border-bottom: 1px solid {divider}; color: {bar_text}; }}"
+            f"#comicReaderBar QLabel {{ color: {bar_text}; background: transparent; }}"
+            f"#comicReaderBar QPushButton {{ color: {bar_text}; background: transparent; border: none; border-radius: 6px; padding: 0px 8px; }}"
+            f"#comicReaderBar QPushButton:hover {{ background: {hover_c.name()}; color: {hover_text}; }}"
+            f"#comicReaderBar QPushButton:checked {{ background: {accent_c.name()}; color: {checked_fg}; }}"
+            f"#comicReaderBar QPushButton:checked:hover {{ background: {accent_hover_c.name()}; color: {checked_hover_fg}; }}"
+            f"#comicReaderBar QPushButton:disabled {{ color: {disabled}; }}"
+            f"#comicReaderBar QPushButton#comicReaderCounter {{ color: {bar_muted}; }}"
+            f"#comicReaderBar QPushButton#comicReaderCounter:hover {{ color: {hover_text}; }}"
+            f"#comicReaderBar QComboBox {{ background: {input_c.name()}; color: {combo_fg}; "
+            f"border: 1px solid {border_strong}; border-radius: 6px; padding: 0px 8px; }}"
         )
         self.scrubber_bar.setStyleSheet(
-            f"#comicScrubberBar {{ background: {surface}; border: none; border-top: 1px solid {divider}; }}"
+            f"#comicScrubberBar {{ background: {surface_c.name()}; border: none; border-top: 1px solid {divider}; }}"
+            f"#comicScrubberBar QLabel {{ color: {bar_muted}; background: transparent; }}"
             f"#comicReaderScrubber::groove:horizontal {{ height: 4px; background: {track}; border-radius: 2px; }}"
-            f"#comicReaderScrubber::sub-page:horizontal {{ background: {accent}; border-radius: 2px; }}"
+            f"#comicReaderScrubber::sub-page:horizontal {{ background: {accent_c.name()}; border-radius: 2px; }}"
             f"#comicReaderScrubber::add-page:horizontal {{ background: {track}; border-radius: 2px; }}"
             f"#comicReaderScrubber::handle:horizontal {{ width: 12px; height: 12px; margin: -4px 0; "
-            f"background: {accent}; border: 1px solid {border_strong}; border-radius: 6px; }}"
-            f"#comicReaderScrubber::handle:horizontal:hover {{ background: {text}; }}"
+            f"background: {accent_c.name()}; border: 1px solid {border_strong}; border-radius: 6px; }}"
+            f"#comicReaderScrubber::handle:horizontal:hover {{ background: {bar_text}; }}"
+        )
+        self.notice.setStyleSheet(
+            f"QLabel {{ background: {surface_c.name()}; color: {bar_text}; border-bottom: 1px solid {divider}; }}"
+        )
+        self.credit.setStyleSheet(
+            f"QLabel {{ background: {bg_c.name()}; color: {bg_muted}; }}"
         )
         if self._jump_popup is not None:
             self._jump_popup.setStyleSheet(
-                f"#comicPageJumpPopup {{ background: {menu}; border: 1px solid {border_strong}; border-radius: 10px; }}"
-                f"#comicPageJumpPopup QLabel {{ color: {text}; background: transparent; }}"
-                f"#comicPageJumpPopup QSpinBox {{ background: {hover}; color: {text}; "
+                f"#comicPageJumpPopup {{ background: {menu_c.name()}; border: 1px solid {border_strong}; border-radius: 10px; }}"
+                f"#comicPageJumpPopup QLabel {{ color: {menu_text}; background: transparent; }}"
+                f"#comicPageJumpPopup QSpinBox {{ background: {input_c.name()}; color: {combo_fg}; "
                 f"border: 1px solid {border_strong}; border-radius: 6px; padding: 2px 6px; }}"
+                f"#comicPageJumpPopup QPushButton#comicPageJumpGo {{ background: {accent_c.name()}; color: {checked_fg}; "
+                f"border: none; border-radius: 6px; padding: 0px 10px; }}"
+                f"#comicPageJumpPopup QPushButton#comicPageJumpGo:hover {{ background: {accent_hover_c.name()}; color: {checked_hover_fg}; }}"
             )
-        self.back.setIcon(studio_theme.icon("chevron_left", "muted", 14))
-        self.prev_chapter.setIcon(studio_theme.icon("skip_back", "muted", 13))
-        self.next_chapter.setIcon(studio_theme.icon("skip_forward", "muted", 13))
-        self._sync_full_icon()
+        self.back.setIcon(studio_theme.icon("chevron_left", "muted", 14, color_override=bar_muted))
+        self.prev_chapter.setIcon(studio_theme.icon("skip_back", "muted", 13, color_override=bar_muted))
+        self.next_chapter.setIcon(studio_theme.icon("skip_forward", "muted", 13, color_override=bar_muted))
+        self._sync_full_icon(bar_muted)
+        self.canvas.apply_theme()
 
-    def _sync_full_icon(self) -> None:
+    _apply_theme_styles = apply_theme
+
+    def _sync_full_icon(self, color_override: str | None = None) -> None:
         if self._full:
             icon_name = "minimize" if "minimize" in _SVG_PATHS else "maximize_fit"
         else:
             icon_name = "maximize" if "maximize" in _SVG_PATHS else "maximize_fit"
-        self.full.setIcon(studio_theme.icon(icon_name, "muted", 14))
+        if color_override is None:
+            surface_c = studio_theme.color("surface")
+            color_override = _ensure_wcag_contrast(studio_theme.color("muted"), surface_c, 4.5).name()
+        self.full.setIcon(studio_theme.icon(icon_name, "muted", 14, color_override=color_override))
 
     def _button(self, text: str, name: str, slot) -> QPushButton:
         b = QPushButton(text, self.bar)
@@ -627,9 +962,10 @@ class ComicReader(QWidget):
     def open(self, title: str, pages: list[PageRef], read, *, start: int = 0, mode: str = "", rtl: bool = False,
              credit: str = "", has_prev: bool = False, has_next: bool = False, spread_offset: bool = False) -> None:
         if self._unbind_theme is None:
-            self._bind_theme()
-            self._apply_theme_styles()
+            _bind_theme_changed(self, "apply_theme")
+            self.apply_theme()
         self.flush()
+        self._chapter_gen += 1
         self._hide_jump_popup()
         self.title.set_full(title)
         self.credit.setText(credit)
@@ -764,7 +1100,7 @@ class ComicReader(QWidget):
         self._jump_spin = spin
         self._jump_total = total
         self._jump_go = go
-        self._apply_theme_styles()
+        self.apply_theme()
         return popup
 
     def _jump_popup_visible(self) -> bool:
@@ -957,15 +1293,17 @@ class ComicReader(QWidget):
         super().closeEvent(e)
 
     def shut(self) -> None:
+        self._chapter_gen += 1
         self._hide_jump_popup()
         self.flush()
         self._save.stop()
         self.set_fullscreen(False)
-        self.canvas.close_pages()
+        self.canvas.shutdown()
         self.canvas._resized.stop()
-        if self._unbind_theme is not None:
-            self._unbind_theme()
-            self._unbind_theme = None
+        unbind = getattr(self, "_unbind_theme", None)
+        self._unbind_theme = None
+        if callable(unbind):
+            unbind()
 
     def shutdown(self) -> None:
         self.shut()

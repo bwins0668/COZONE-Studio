@@ -15,6 +15,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 from typing import TYPE_CHECKING, Any, Callable
@@ -23,16 +24,17 @@ import warnings
 import weakref
 
 from PySide6.QtCore import QDateTime, QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtNetwork import QNetworkProxy, QNetworkProxyFactory, QNetworkProxyQuery
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
+from ...core.media_discovery import redact_url as _core_redact_url
 from ...core.settings import app_dir
 from ...core.vhub_missav import COVER_UA
 from ...core.vhub_models import get_vhub_proxy_url
 from .section_kit import ElidedLabel
 from .theme import studio_theme
-from .widgets import EmptyState, apply_studio_chrome
+from .widgets import EmptyState, _bind_theme_changed, apply_studio_chrome
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from PySide6.QtWebEngineCore import QWebEngineProfile
@@ -42,6 +44,74 @@ logger = logging.getLogger(__name__)
 PROFILE_NAME = "vhub"
 _VARIANT_MARKER = "cozone_variant.txt"
 _MAX_URL_LENGTH = 8192
+_URL_IN_LOG_RE = re.compile(r"""https?://[^\s<>"']+""", re.IGNORECASE)
+_SECRET_KV_RE = re.compile(
+    r"""(?i)\b(token|sig|signature|auth|authorization|bearer|key|secret|password|passwd|pwd|cookie|session|sid|cf_clearance|__cf_bm|access_token|auth_key)\b(\s*[=:]\s*(?:Bearer\s+)?)([^\s&;,"'()\[\]{}]+)"""
+)
+
+
+def redact_sensitive_url(url: str) -> str:
+    """Redact credentials, signed paths, query tokens, and fragments from a URL before logging."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low.startswith(("http://", "https://")):
+        return _core_redact_url(raw)
+    if low.startswith("file:") or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
+        return "[local-path]"
+    return "[redacted]"
+
+
+def redact_log_text(text: str) -> str:
+    """Redact embedded URLs and sensitive auth/token/cookie key-values from log text."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    step1 = _URL_IN_LOG_RE.sub(lambda m: redact_sensitive_url(m.group(0)), raw)
+    return _SECRET_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", step1)
+
+
+def _relative_luminance(color: QColor) -> float:
+    def _lin(c: float) -> float:
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(color.redF()) + 0.7152 * _lin(color.greenF()) + 0.0722 * _lin(color.blueF())
+
+
+def _contrast_ratio(fg: QColor, bg: QColor) -> float:
+    l1 = _relative_luminance(fg)
+    l2 = _relative_luminance(bg)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ensure_wcag_contrast(fg: QColor, bg: QColor, min_ratio: float = 4.5) -> QColor:
+    """Return ``fg`` nudged minimally toward dark/light ink if needed to satisfy ``min_ratio``."""
+    out = QColor(fg)
+    if _contrast_ratio(out, bg) >= min_ratio:
+        return out
+    bg_lum = _relative_luminance(bg)
+    target = QColor(0, 0, 0) if bg_lum >= 0.179 else QColor(255, 255, 255)
+    lo, hi = 0.0, 1.0
+    for _ in range(14):
+        mid = (lo + hi) * 0.5
+        cand = QColor(
+            int(round(out.red() + (target.red() - out.red()) * mid)),
+            int(round(out.green() + (target.green() - out.green()) * mid)),
+            int(round(out.blue() + (target.blue() - out.blue()) * mid)),
+            out.alpha(),
+        )
+        if _contrast_ratio(cand, bg) >= min_ratio:
+            hi = mid
+        else:
+            lo = mid
+    return QColor(
+        int(round(out.red() + (target.red() - out.red()) * hi)),
+        int(round(out.green() + (target.green() - out.green()) * hi)),
+        int(round(out.blue() + (target.blue() - out.blue()) * hi)),
+        out.alpha(),
+    )
 
 AD_AND_POPUP_DOMAIN_BLOCKLIST: tuple[str, ...] = (
     "googletagmanager.com",
@@ -373,8 +443,8 @@ def webengine_available() -> bool:
     try:  # dynamic import: Lite builds must not fail at import time
         import PySide6.QtWebEngineCore  # noqa: F401
         import PySide6.QtWebEngineWidgets  # noqa: F401
-    except (ImportError, OSError, RuntimeError):
-        logger.debug("qtwebengine unavailable", exc_info=True)
+    except (ImportError, OSError, RuntimeError) as exc:
+        logger.debug("qtwebengine unavailable: %s", redact_log_text(f"{type(exc).__name__}: {exc}"))
         return False
     return True
 
@@ -493,8 +563,8 @@ def make_vhub_profile(parent: QObject | None = None) -> "QWebEngineProfile | Non
     ):
         try:
             _apply_vhub_network_proxy()
-        except Exception:  # noqa: BLE001
-            logger.debug("vhub profile proxy setup skipped", exc_info=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("vhub profile proxy setup skipped: %s", redact_log_text(f"{type(exc).__name__}: {exc}"))
     from PySide6.QtWebEngineCore import QWebEngineProfile
 
     profile = QWebEngineProfile(PROFILE_NAME, parent)
@@ -507,8 +577,8 @@ def make_vhub_profile(parent: QObject | None = None) -> "QWebEngineProfile | Non
     except BaseException:
         try:
             profile.deleteLater()
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug("vhub profile cleanup failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            logger.debug("vhub profile cleanup failed: %s", redact_log_text(str(exc)))
         raise
     return profile
 
@@ -522,8 +592,8 @@ def _is_valid_qobject(obj: Any) -> bool:
         return bool(isValid(obj))
     except ImportError:
         return True
-    except (RuntimeError, TypeError, AttributeError):
-        logger.debug("shiboken6 validity check failed", exc_info=True)
+    except (RuntimeError, TypeError, AttributeError) as exc:
+        logger.debug("shiboken6 validity check failed: %s", redact_log_text(str(exc)))
         return True
 
 
@@ -555,14 +625,14 @@ def _sync_delete_qobject(obj: Any) -> None:
             return
     except ImportError:
         pass
-    except (RuntimeError, TypeError, AttributeError):
-        logger.debug("shiboken6 sync delete failed", exc_info=True)
+    except (RuntimeError, TypeError, AttributeError) as exc:
+        logger.debug("shiboken6 sync delete failed: %s", redact_log_text(str(exc)))
     delete_later = getattr(obj, "deleteLater", None)
     if callable(delete_later):
         try:
             delete_later()
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug("qobject deleteLater fallback failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            logger.debug("qobject deleteLater fallback failed: %s", redact_log_text(str(exc)))
 
 
 def _register_gate_page(page: Any, view: Any = None, profile: Any = None) -> None:
@@ -603,12 +673,12 @@ def _teardown_gate_page_sync(
         try:
             if hasattr(view, "stop"):
                 view.stop()
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug("vhub gate view stop failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            logger.debug("vhub gate view stop failed: %s", redact_log_text(str(exc)))
         try:
             view.hide()
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug("vhub gate view hide failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            logger.debug("vhub gate view hide failed: %s", redact_log_text(str(exc)))
 
     if page is not None and _is_valid_qobject(page):
         _safe_disconnect(getattr(page, "permissionRequested", None))
@@ -619,20 +689,20 @@ def _teardown_gate_page_sync(
         try:
             if hasattr(page, "setUrlRequestInterceptor"):
                 page.setUrlRequestInterceptor(None)
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug("vhub gate page clear interceptor failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            logger.debug("vhub gate page clear interceptor failed: %s", redact_log_text(str(exc)))
         try:
             web_action = getattr(page, "WebAction", None)
             stop_action = getattr(web_action, "Stop", None) if web_action is not None else None
             if stop_action is not None and hasattr(page, "triggerAction"):
                 page.triggerAction(stop_action)
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug("vhub gate page stop action failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            logger.debug("vhub gate page stop action failed: %s", redact_log_text(str(exc)))
         try:
             if hasattr(page, "setUrl"):
                 page.setUrl(QUrl("about:blank"))
-        except (RuntimeError, TypeError, AttributeError, ValueError):
-            logger.debug("vhub gate page reset about:blank failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+            logger.debug("vhub gate page reset about:blank failed: %s", redact_log_text(str(exc)))
         _sync_delete_qobject(page)
         destroyed_any = True
 
@@ -644,13 +714,13 @@ def _teardown_gate_page_sync(
         if eff_guard is not None and _is_valid_qobject(eff_guard) and hasattr(eff_guard, "deactivate"):
             try:
                 eff_guard.deactivate()
-            except (RuntimeError, TypeError, AttributeError):
-                logger.debug("vhub gate guard deactivate failed", exc_info=True)
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                logger.debug("vhub gate guard deactivate failed: %s", redact_log_text(str(exc)))
         try:
             if hasattr(profile, "setUrlRequestInterceptor"):
                 profile.setUrlRequestInterceptor(None)
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug("vhub gate profile clear interceptor failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            logger.debug("vhub gate profile clear interceptor failed: %s", redact_log_text(str(exc)))
         if eff_guard is not None and _is_valid_qobject(eff_guard):
             _sync_delete_qobject(eff_guard)
 
@@ -676,8 +746,8 @@ def cleanup_vhub_webengine_pages() -> int:
             extra = shutdown_hidden()
             if isinstance(extra, int):
                 cleaned += extra
-        except Exception:  # noqa: BLE001
-            logger.debug("cleanup_vhub_webengine_pages hidden teardown skipped", exc_info=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("cleanup_vhub_webengine_pages hidden teardown skipped: %s", redact_log_text(str(exc)))
     return cleaned
 
 
@@ -708,31 +778,47 @@ def install_vhub_request_guard(
             super().__init__(parent)
             self._lock = threading.Lock()
             self._active = True
+            self._gen = 0
+
+        @property
+        def generation(self) -> int:
+            with self._lock:
+                return self._gen
+
+        def advance_generation(self) -> int:
+            with self._lock:
+                self._gen += 1
+                return self._gen
 
         def deactivate(self) -> None:
             with self._lock:
                 self._active = False
+                self._gen += 1
 
         def interceptRequest(self, info) -> None:  # noqa: N802 - Qt override
             with self._lock:
                 if not self._active:
                     return
+                gen = self._gen
             try:
                 url = info.requestUrl().toString()
-            except (RuntimeError, TypeError, AttributeError, ValueError):
-                logger.debug("vhub guard request url failed", exc_info=True)
+            except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                logger.debug("vhub guard request url failed: %s", redact_log_text(str(exc)))
                 return
             if should_block_vhub_request(url):
                 try:
                     info.block(True)
-                except (RuntimeError, TypeError, AttributeError):
-                    logger.debug("vhub guard block failed", exc_info=True)
+                except (RuntimeError, TypeError, AttributeError) as exc:
+                    logger.debug("vhub guard block failed: %s", redact_log_text(str(exc)))
                 return
             if is_observable_media_url(url):
+                with self._lock:
+                    if not self._active or gen != self._gen:
+                        return
                 try:
                     self.media_observed.emit(url)
-                except (RuntimeError, TypeError):
-                    logger.debug("vhub guard media emit failed", exc_info=True)
+                except (RuntimeError, TypeError) as exc:
+                    logger.debug("vhub guard media emit failed: %s", redact_log_text(str(exc)))
 
     guard_parent = profile if isinstance(profile, QObject) else owner
     guard = _VhubRequestGuard(guard_parent)
@@ -742,13 +828,13 @@ def install_vhub_request_guard(
         try:
             guard.deactivate()
             guard.deleteLater()
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug("vhub guard cleanup failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            logger.debug("vhub guard cleanup failed: %s", redact_log_text(str(exc)))
         raise
     try:
         profile._vhub_request_guard = guard
-    except (AttributeError, RuntimeError, TypeError):
-        logger.debug("vhub guard cache attr skipped", exc_info=True)
+    except (AttributeError, RuntimeError, TypeError) as exc:
+        logger.debug("vhub guard cache attr skipped: %s", redact_log_text(str(exc)))
     return guard
 
 
@@ -763,8 +849,8 @@ def _decode_cookie_bytes(raw: Any) -> str:
         return raw
     try:
         return bytes(raw).decode("utf-8", errors="ignore")
-    except (TypeError, ValueError, RuntimeError):
-        logger.debug("decode cookie bytes fallback", exc_info=True)
+    except (TypeError, ValueError, RuntimeError) as exc:
+        logger.debug("decode cookie bytes fallback: %s", redact_log_text(str(exc)))
         return str(raw)
 
 
@@ -774,8 +860,8 @@ def _cookie_expired(cookie: Any) -> bool:
         try:
             if is_session():
                 return False
-        except (RuntimeError, TypeError, AttributeError, ValueError):
-            logger.debug("cookie session check failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+            logger.debug("cookie session check failed: %s", redact_log_text(str(exc)))
             return False
     exp_getter = getattr(cookie, "expirationDate", None)
     if callable(exp_getter):
@@ -783,8 +869,8 @@ def _cookie_expired(cookie: Any) -> bool:
             exp = exp_getter()
             if exp is not None and exp.isValid():
                 return bool(exp <= QDateTime.currentDateTimeUtc())
-        except (RuntimeError, TypeError, AttributeError, ValueError):
-            logger.debug("cookie expiry check failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+            logger.debug("cookie expiry check failed: %s", redact_log_text(str(exc)))
             return False
     return False
 
@@ -812,8 +898,8 @@ class VhubCookieJar(QObject):
             return
         try:
             store = profile.cookieStore()
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug("vhub cookie store lookup failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            logger.debug("vhub cookie store lookup failed: %s", redact_log_text(str(exc)))
             return
         if store is None:
             return
@@ -824,8 +910,8 @@ class VhubCookieJar(QObject):
             load_all = getattr(store, "loadAllCookies", None)
             if callable(load_all):
                 load_all()
-        except (RuntimeError, TypeError, AttributeError, ValueError, OSError):
-            logger.debug("vhub cookie jar attach skipped", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError, ValueError, OSError) as exc:
+            logger.debug("vhub cookie jar attach skipped: %s", redact_log_text(str(exc)))
 
     def set_cookie(
         self,
@@ -914,8 +1000,8 @@ class VhubCookieJar(QObject):
             value = _decode_cookie_bytes(cookie.value())
             secure = bool(cookie.isSecure()) if callable(getattr(cookie, "isSecure", None)) else False
             self.set_cookie(domain, name, value, path=path, secure=secure)
-        except (RuntimeError, TypeError, AttributeError, ValueError):
-            logger.debug("vhub cookie added skipped", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+            logger.debug("vhub cookie added skipped: %s", redact_log_text(str(exc)))
 
     def _on_cookie_removed(self, cookie: Any) -> None:
         if cookie is None:
@@ -925,8 +1011,8 @@ class VhubCookieJar(QObject):
             name = _decode_cookie_bytes(cookie.name())
             path = str(cookie.path() or "/")
             self.remove_cookie(domain, name, path=path)
-        except (RuntimeError, TypeError, AttributeError, ValueError):
-            logger.debug("vhub cookie removed skipped", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+            logger.debug("vhub cookie removed skipped: %s", redact_log_text(str(exc)))
 
 
 class VhubGateDialog(QDialog):
@@ -975,15 +1061,17 @@ class VhubGateDialog(QDialog):
         self._clean_polls = 0
         self._outcome_emitted = False
         self._shut = False
-        self._theme_unbind: Callable[[], None] | None = None
+        self._unbind_theme: Callable[[], None] | None = None
+        self._cancel_hooks: list[Callable[[], None]] = []
+        self._applied_theme: str = ""
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(self.POLL_MS)
         self._poll_timer.timeout.connect(self._poll_page_state)
 
         self._build_ui()
-        self._bind_theme_listener()
-        self._apply_theme()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
         self._sync_header_copy()
         apply_studio_chrome(self, animate=True)
 
@@ -1070,52 +1158,36 @@ class VhubGateDialog(QDialog):
         self._lite_placeholder = card
         self._body_lay.addWidget(card, 1)
 
-    def _bind_theme_listener(self) -> None:
-        if self._theme_unbind is not None:
-            return
-        dlg_ref = weakref.ref(self)
-        bound = [True]
-
-        def _unbind(*_args) -> None:
-            if not bound[0]:
-                return
-            bound[0] = False
-            try:
-                studio_theme.theme_changed.disconnect(_on_theme)
-            except (RuntimeError, TypeError):
-                pass
-
-        def _on_theme(_name: str = "") -> None:
-            dlg = dlg_ref()
-            if dlg is None or dlg._shut:
-                _unbind()
-                return
-            try:
-                _ = dlg.objectName()
-                dlg._apply_theme()
-            except RuntimeError:
-                _unbind()
-
-        studio_theme.theme_changed.connect(_on_theme)
-        try:
-            self.destroyed.connect(_unbind)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-        self._theme_unbind = _unbind
-
-    def _apply_theme(self) -> None:
+    def apply_theme(self) -> None:
         if self._shut:
             return
-        bg = studio_theme.token("bg")
-        surface = studio_theme.token("surface")
+        bg_c = studio_theme.color("bg")
+        surface_c = studio_theme.color("surface")
+        hover_c = studio_theme.color("hover")
+        accent_c = studio_theme.color("accent")
+        accent_hover_c = studio_theme.color("accent_hover")
         border = studio_theme.token("qss_border")
-        text = studio_theme.token("text")
-        muted = studio_theme.token("muted")
+        text_c = _ensure_wcag_contrast(studio_theme.color("text"), bg_c, 4.5)
+        hint_c = _ensure_wcag_contrast(studio_theme.color("muted"), bg_c, 4.5)
+        done_fg_c = _ensure_wcag_contrast(studio_theme.color("accent_fg"), accent_c, 4.5)
+        done_hover_fg_c = _ensure_wcag_contrast(studio_theme.color("accent_fg"), accent_hover_c, 4.5)
+        ghost_fg_c = _ensure_wcag_contrast(studio_theme.color("text"), bg_c, 4.5)
+        ghost_hover_fg_c = _ensure_wcag_contrast(studio_theme.color("text"), hover_c, 4.5)
+        self._applied_theme = studio_theme.name
         self.setStyleSheet(
-            f"QDialog#vhubGateDialog {{ background: {bg}; color: {text}; }}"
-            f"QWidget#vhubGateBody {{ background: {surface}; border: 1px solid {border}; border-radius: 10px; }}"
-            f"QLabel#vhubGateHint {{ color: {muted}; background: transparent; }}"
+            f"QDialog#vhubGateDialog {{ background: {bg_c.name()}; color: {text_c.name()}; }}"
+            f"QWidget#vhubGateBody {{ background: {surface_c.name()}; border: 1px solid {border}; border-radius: 10px; }}"
+            f"QLabel#vhubGateHint {{ color: {hint_c.name()}; background: transparent; }}"
+            f"QPushButton#vhubGateDone {{ background: {accent_c.name()}; color: {done_fg_c.name()}; "
+            f"border: none; border-radius: 7px; padding: 5px 12px; }}"
+            f"QPushButton#vhubGateDone:hover {{ background: {accent_hover_c.name()}; color: {done_hover_fg_c.name()}; }}"
+            f"QPushButton#vhubGateReload, QPushButton#vhubGateExternal {{ background: transparent; "
+            f"color: {ghost_fg_c.name()}; border: 1px solid {border}; border-radius: 7px; padding: 5px 10px; }}"
+            f"QPushButton#vhubGateReload:hover, QPushButton#vhubGateExternal:hover {{ "
+            f"background: {hover_c.name()}; color: {ghost_hover_fg_c.name()}; }}"
         )
+
+    _apply_theme = apply_theme
 
     def _sync_header_copy(self) -> None:
         title = f"站点验证 · {self._site_title}" if self._site_title else "站点验证"
@@ -1124,12 +1196,37 @@ class VhubGateDialog(QDialog):
             self.hint_label.setText("请在下方完成年龄确认，完成后自动返回")
         else:
             self.hint_label.setText("请在下方完成站点验证，通过后自动返回")
-        self._apply_theme()
+        self.apply_theme()
 
     # ------------------------------------------------------------------ public api
     @property
     def url(self) -> str:
         return self._current_url or self._url
+
+    @property
+    def generation(self) -> int:
+        return self._gen
+
+    def register_cancel_hook(self, cb: Callable[[], None]) -> None:
+        """Register a callback invoked immediately if verification is cancelled or dialog shuts down."""
+        if not callable(cb):
+            return
+        if self._shut:
+            try:
+                cb()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub gate cancel hook skipped: %s", redact_log_text(str(exc)))
+            return
+        self._cancel_hooks.append(cb)
+
+    def _run_cancel_hooks(self) -> None:
+        hooks = list(self._cancel_hooks)
+        self._cancel_hooks.clear()
+        for cb in hooks:
+            try:
+                cb()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("vhub gate cancel hook ignored error: %s", redact_log_text(str(exc)))
 
     def load(self, url: str, *, kind: str | None = None, site_title: str | None = None) -> bool:
         """Load ``url`` in the verification gate; returns False if rejected or shut down."""
@@ -1146,6 +1243,14 @@ class VhubGateDialog(QDialog):
             return False
         if should_block_vhub_request(target):
             return False
+
+        self._poll_timer.stop()
+        if self._view is not None:
+            try:
+                if hasattr(self._view, "stop"):
+                    self._view.stop()
+            except (RuntimeError, TypeError, AttributeError):
+                pass
 
         if kind is not None:
             self._kind = str(kind or "cloudflare").strip().lower()
@@ -1177,6 +1282,7 @@ class VhubGateDialog(QDialog):
     def reload(self) -> None:
         if self._shut or self._view is None or not self._url:
             return
+        self._gen += 1
         self._clean_polls = 0
         self._view.reload()
         if not self._poll_timer.isActive():
@@ -1198,6 +1304,7 @@ class VhubGateDialog(QDialog):
         if self._shut or self._outcome_emitted:
             return
         self._outcome_emitted = True
+        self._cancel_hooks.clear()
         final_url = self.url
         self._stop_active_page()
         self.verified.emit(final_url)
@@ -1205,6 +1312,7 @@ class VhubGateDialog(QDialog):
 
     def reject(self) -> None:  # noqa: D401 - QDialog override
         self._stop_active_page()
+        self._run_cancel_hooks()
         if not self._outcome_emitted and not self._shut:
             self._outcome_emitted = True
             self.cancelled.emit()
@@ -1213,12 +1321,13 @@ class VhubGateDialog(QDialog):
     def hideEvent(self, event) -> None:  # noqa: N802
         try:
             self._poll_timer.stop()
-        except (RuntimeError, TypeError):
-            logger.debug("vhub gate timer stop on hide failed", exc_info=True)
+        except (RuntimeError, TypeError) as exc:
+            logger.debug("vhub gate timer stop on hide failed: %s", redact_log_text(str(exc)))
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._stop_active_page()
+        self._run_cancel_hooks()
         if not self._outcome_emitted and not self._shut:
             self._outcome_emitted = True
             self.cancelled.emit()
@@ -1230,11 +1339,12 @@ class VhubGateDialog(QDialog):
             return
         self._shut = True
         self._gen += 1
-        unbind = self._theme_unbind
-        self._theme_unbind = None
+        unbind = getattr(self, "_unbind_theme", None)
+        self._unbind_theme = None
         if callable(unbind):
             unbind()
         self._stop_active_page()
+        self._run_cancel_hooks()
         _safe_disconnect(getattr(self._poll_timer, "timeout", None), self._poll_page_state)
 
         page = self._page
@@ -1268,14 +1378,24 @@ class VhubGateDialog(QDialog):
     def _stop_active_page(self) -> None:
         try:
             self._poll_timer.stop()
-        except (RuntimeError, TypeError):
-            logger.debug("vhub gate poll timer stop failed", exc_info=True)
+        except (RuntimeError, TypeError) as exc:
+            logger.debug("vhub gate poll timer stop failed: %s", redact_log_text(str(exc)))
         self._gen += 1
+        if self._guard is not None and hasattr(self._guard, "advance_generation"):
+            try:
+                self._guard.advance_generation()
+            except (RuntimeError, TypeError, AttributeError):
+                pass
         if self._view is not None:
             try:
+                if hasattr(self._view, "stop"):
+                    self._view.stop()
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+            try:
                 self._view.load(QUrl("about:blank"))
-            except (RuntimeError, TypeError, AttributeError, ValueError):
-                logger.debug("vhub gate reset view url failed", exc_info=True)
+            except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
+                logger.debug("vhub gate reset view url failed: %s", redact_log_text(str(exc)))
 
     def _ensure_view(self) -> None:
         if self._view is not None or not webengine_available():
@@ -1347,6 +1467,8 @@ class VhubGateDialog(QDialog):
             self._lite_placeholder.hide()
 
     def _on_url_changed(self, qurl: QUrl) -> None:
+        if self._shut or self._outcome_emitted:
+            return
         raw = qurl.toString()
         if raw.startswith(("http://", "https://")) and not should_block_vhub_request(raw):
             self._current_url = raw
@@ -1365,8 +1487,8 @@ class VhubGateDialog(QDialog):
                 _GATE_PROBE_JS,
                 lambda payload, g=gen: self._handle_probe_result(payload, gen=g),
             )
-        except (RuntimeError, TypeError, AttributeError):
-            logger.debug("vhub gate probe js failed", exc_info=True)
+        except (RuntimeError, TypeError, AttributeError) as exc:
+            logger.debug("vhub gate probe js failed: %s", redact_log_text(str(exc)))
 
     def _handle_probe_result(self, payload: Any, *, gen: int | None = None) -> bool:
         """Process one DOM probe snapshot; returns True when verification cleared."""
@@ -1380,8 +1502,8 @@ class VhubGateDialog(QDialog):
                 return False
             try:
                 payload = json.loads(raw)
-            except (ValueError, TypeError):
-                logger.debug("vhub gate probe json invalid", exc_info=True)
+            except (ValueError, TypeError) as exc:
+                logger.debug("vhub gate probe json invalid: %s", redact_log_text(str(exc)))
                 return False
         if not isinstance(payload, dict):
             return False
@@ -1431,6 +1553,8 @@ __all__ = [
     "is_forbidden_vhub_url",
     "is_observable_media_url",
     "make_vhub_profile",
+    "redact_log_text",
+    "redact_sensitive_url",
     "should_block_vhub_request",
     "webengine_available",
 ]
