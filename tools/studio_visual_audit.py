@@ -1,0 +1,2086 @@
+"""COZONE Studio Automated 4-Theme x 4-Size x Multi-DPI Visual Contrast & Clipping Audit Engine.
+
+Pure stdlib + PySide6 audit harness that drives a real offscreen ``StudioWindow``
+across all 4 studio themes (cold-start + runtime hot-switch), 4 responsive window
+sizes, 4 DPI scales, and all core Studio pages/overlays.
+
+CLI:
+    python -B -X utf8 tools/studio_visual_audit.py --out-dir <dir>
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import ctypes
+from functools import lru_cache
+import html
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Mapping, Sequence
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+ALL_THEMES: tuple[str, ...] = ("obsidian", "midnight", "alabaster", "paper")
+ALL_SIZES: tuple[str, ...] = ("940x620", "1100x700", "1260x830", "1440x900")
+ALL_DPI_SCALES: tuple[float, ...] = (1.0, 1.25, 1.5, 2.0)
+
+ALL_PAGES: tuple[str, ...] = (
+    "capture",
+    "transfers",
+    "sniff",
+    "subscriptions",
+    "discover",
+    "library",
+    "cinema",
+    "live",
+    "music",
+    "cnhifi",
+    "ebook_discover",
+    "ebook_shelf",
+    "ebook_reader_reflow",
+    "ebook_reader_pdf",
+    "ebook_sources",
+    "control",
+    "command_palette",
+    "quick_help",
+)
+
+DPI_PROBE_PAGES: tuple[str, ...] = (
+    "capture",
+    "transfers",
+    "ebook_sources",
+    "control",
+)
+
+WCAG_NORMAL_MIN_RATIO = 4.5
+WCAG_LARGE_MIN_RATIO = 3.0
+
+
+# ---------------------------------------------------------------------------
+# Mandatory Sandbox Double-Lock (runs BEFORE importing/creating StudioWindow)
+# ---------------------------------------------------------------------------
+class SandboxViolationError(RuntimeError):
+    """Raised when APPDATA or LOCALAPPDATA resolves outside an isolated sandbox."""
+
+
+def _norm_path(raw: str | Path) -> str:
+    expanded = os.path.expandvars(os.path.expanduser(str(raw)))
+    resolved = Path(expanded).resolve(strict=False)
+    return os.path.normcase(os.path.normpath(str(resolved)))
+
+
+def _windows_shell_folder(csidl: int) -> str | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(260)
+        rc = ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf)
+        if rc == 0 and buf.value:
+            return _norm_path(buf.value)
+    except Exception:
+        return None
+    return None
+
+
+def _real_user_appdata_roots(env: Mapping[str, str]) -> tuple[set[str], set[str]]:
+    roaming: set[str] = set()
+    local: set[str] = set()
+
+    for candidate_home in (
+        Path.home(),
+        Path(env["USERPROFILE"]) if env.get("USERPROFILE") else None,
+        Path(os.environ["USERPROFILE"]) if os.environ.get("USERPROFILE") else None,
+    ):
+        if candidate_home is None:
+            continue
+        roaming.add(_norm_path(candidate_home / "AppData" / "Roaming"))
+        local.add(_norm_path(candidate_home / "AppData" / "Local"))
+
+    sh_roaming = _windows_shell_folder(26)  # CSIDL_APPDATA
+    sh_local = _windows_shell_folder(28)  # CSIDL_LOCAL_APPDATA
+    if sh_roaming:
+        roaming.add(sh_roaming)
+    if sh_local:
+        local.add(sh_local)
+    return roaming, local
+
+
+def _is_under_root(path_norm: str, root_norm: str) -> bool:
+    if path_norm == root_norm:
+        return True
+    sep = os.sep
+    prefix = root_norm if root_norm.endswith(sep) else root_norm + sep
+    return path_norm.startswith(prefix)
+
+
+def _has_sandbox_marker(parts_lower: Sequence[str]) -> bool:
+    for part in parts_lower:
+        if any(tok in part for tok in ("sandbox", "pytest", "tmp", "temp", "audit")):
+            return True
+    return False
+
+
+def _validate_single_sandbox_dir(var_name: str, raw_val: str | None, env: Mapping[str, str]) -> str:
+    val = str(raw_val or "").strip()
+    if not val:
+        raise SandboxViolationError(
+            f"Sandbox double-lock refused startup: {var_name} is missing or empty."
+        )
+
+    resolved_path = Path(os.path.expandvars(os.path.expanduser(val))).resolve(strict=False)
+    norm = _norm_path(resolved_path)
+    parts_lower = [p.lower().rstrip("\\/") for p in resolved_path.parts]
+
+    # Never touch real production repo/profile D:\cz93
+    prod_root = _norm_path(r"D:\cz93")
+    if _is_under_root(norm, prod_root):
+        raise SandboxViolationError(
+            f"Sandbox double-lock refused startup: {var_name} points inside forbidden workspace root ({resolved_path})."
+        )
+
+    # Reject any generic ...\AppData\Roaming or ...\AppData\Local target (or COZONE/OmniGrab/Programs inside it)
+    for idx in range(len(parts_lower) - 1):
+        if parts_lower[idx] == "appdata" and parts_lower[idx + 1] in ("roaming", "local"):
+            tail = parts_lower[idx + 2 :]
+            if not tail:
+                raise SandboxViolationError(
+                    f"Sandbox double-lock refused startup: {var_name} resolves to user AppData ({resolved_path})."
+                )
+            if tail[0] in ("cozone", "omnigrab", "programs"):
+                raise SandboxViolationError(
+                    f"Sandbox double-lock refused startup: {var_name} targets real application data ({resolved_path})."
+                )
+            if parts_lower[idx + 1] == "roaming" and not _has_sandbox_marker(tail):
+                raise SandboxViolationError(
+                    f"Sandbox double-lock refused startup: {var_name} is inside AppData\\Roaming without sandbox isolation ({resolved_path})."
+                )
+            if parts_lower[idx + 1] == "local":
+                # Only allow inside AppData\Local\Temp\<subdir> or an explicit sandbox subdir
+                if tail[0] == "temp":
+                    if len(tail) < 2:
+                        raise SandboxViolationError(
+                            f"Sandbox double-lock refused startup: {var_name} must use a subdirectory inside Temp ({resolved_path})."
+                        )
+                elif not _has_sandbox_marker(tail):
+                    raise SandboxViolationError(
+                        f"Sandbox double-lock refused startup: {var_name} is inside AppData\\Local outside a temp/sandbox path ({resolved_path})."
+                    )
+
+    roaming_roots, local_roots = _real_user_appdata_roots(env)
+    for r_root in roaming_roots:
+        if _is_under_root(norm, r_root):
+            rel = os.path.relpath(norm, r_root)
+            rel_parts = [p.lower() for p in Path(rel).parts if p not in (".", "")]
+            if not rel_parts or not _has_sandbox_marker(rel_parts):
+                raise SandboxViolationError(
+                    f"Sandbox double-lock refused startup: {var_name} resolves to real user AppData\\Roaming ({resolved_path})."
+                )
+
+    for l_root in local_roots:
+        if _is_under_root(norm, l_root):
+            rel = os.path.relpath(norm, l_root)
+            rel_parts = [p.lower() for p in Path(rel).parts if p not in (".", "")]
+            if not rel_parts:
+                raise SandboxViolationError(
+                    f"Sandbox double-lock refused startup: {var_name} resolves to real user AppData\\Local ({resolved_path})."
+                )
+            if rel_parts[0] == "temp":
+                if len(rel_parts) < 2:
+                    raise SandboxViolationError(
+                        f"Sandbox double-lock refused startup: {var_name} must point inside a Temp subdirectory ({resolved_path})."
+                    )
+            elif not _has_sandbox_marker(rel_parts):
+                raise SandboxViolationError(
+                    f"Sandbox double-lock refused startup: {var_name} resolves inside real user AppData\\Local ({resolved_path})."
+                )
+
+    return str(resolved_path)
+
+
+def assert_sandbox_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Enforce mandatory sandbox isolation for APPDATA and LOCALAPPDATA."""
+    target_env = os.environ if env is None else env
+    checked_appdata = _validate_single_sandbox_dir("APPDATA", target_env.get("APPDATA"), target_env)
+    checked_local = _validate_single_sandbox_dir(
+        "LOCALAPPDATA", target_env.get("LOCALAPPDATA"), target_env
+    )
+    return {"APPDATA": checked_appdata, "LOCALAPPDATA": checked_local}
+
+
+# ---------------------------------------------------------------------------
+# Qt / WCAG 2.1 Color Math & QSS Cascade Resolver
+# ---------------------------------------------------------------------------
+from PySide6.QtCore import QCoreApplication, QEvent, QRect, Qt  # noqa: E402
+from PySide6.QtGui import QColor, QFont, QImage, QPalette  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QAbstractScrollArea,
+    QApplication,
+    QComboBox,
+    QGraphicsOpacityEffect,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QPushButton,
+    QScrollArea,
+    QScrollBar,
+    QSizeGrip,
+    QSplitter,
+    QStackedLayout,
+    QStackedWidget,
+    QTableView,
+    QTabWidget,
+    QToolButton,
+    QWidget,
+)
+
+
+def _srgb_channel_to_linear(channel_255: int) -> float:
+    s = max(0.0, min(1.0, float(channel_255) / 255.0))
+    if s <= 0.04045:
+        return s / 12.92
+    return ((s + 0.055) / 1.055) ** 2.4
+
+
+def relative_luminance(color: QColor) -> float:
+    """Compute exact WCAG 2.1 relative luminance for an opaque sRGB QColor."""
+    r = _srgb_channel_to_linear(color.red())
+    g = _srgb_channel_to_linear(color.green())
+    b = _srgb_channel_to_linear(color.blue())
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def composite_over(fg: QColor, bg: QColor) -> QColor:
+    """Alpha-composite ``fg`` over opaque ``bg`` returning an opaque QColor."""
+    if not fg.isValid():
+        return QColor(bg)
+    if fg.alpha() >= 255:
+        return QColor(fg.red(), fg.green(), fg.blue(), 255)
+    if fg.alpha() <= 0:
+        return QColor(bg.red(), bg.green(), bg.blue(), 255)
+    a = fg.alpha() / 255.0
+    inv = 1.0 - a
+    r = int(round(fg.red() * a + bg.red() * inv))
+    g = int(round(fg.green() * a + bg.green() * inv))
+    b = int(round(fg.blue() * a + bg.blue() * inv))
+    return QColor(max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)), 255)
+
+
+def contrast_ratio(fg: QColor, bg: QColor) -> float:
+    """Compute WCAG 2.1 contrast ratio between ``fg`` and opaque ``bg``."""
+    opaque_bg = QColor(bg.red(), bg.green(), bg.blue(), 255)
+    eff_fg = composite_over(fg, opaque_bg)
+    l1 = relative_luminance(eff_fg)
+    l2 = relative_luminance(opaque_bg)
+    hi = max(l1, l2)
+    lo = min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def color_to_hex(color: QColor) -> str:
+    return f"#{color.red():02x}{color.green():02x}{color.blue():02x}"
+
+
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_RGBA_RE = re.compile(r"rgba?\(\s*([^)]+?)\s*\)", re.IGNORECASE)
+_HEX_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+_GRADIENT_STOP_RE = re.compile(
+    r"stop\s*:\s*[0-9.]+\s+(#[0-9a-fA-F]{3,8}|rgba?\([^)]+\)|transparent|[a-zA-Z]+)",
+    re.IGNORECASE,
+)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_COLOR_STYLE_RE = re.compile(
+    r"""(?:style\s*=\s*["'][^"']*\bcolor\s*:\s*([^;"']+)[^"']*["']|color\s*=\s*["']([^"']+)["'])""",
+    re.IGNORECASE,
+)
+
+
+def _parse_channel_value(token: str) -> int:
+    s = token.strip()
+    if s.endswith("%"):
+        return int(round(max(0.0, min(100.0, float(s[:-1]))) * 2.55))
+    return int(round(max(0.0, min(255.0, float(s)))))
+
+
+def _parse_alpha_value(token: str) -> int:
+    s = token.strip()
+    if s.endswith("%"):
+        return int(round(max(0.0, min(100.0, float(s[:-1]))) * 2.55))
+    val = float(s)
+    # Qt QSS accepts 0.0..1.0 float OR 0..255 int
+    if "." in s or (0.0 <= val <= 1.0 and s != "255"):
+        return int(round(max(0.0, min(1.0, val)) * 255.0))
+    return int(round(max(0.0, min(255.0, val))))
+
+
+def parse_qss_color(raw: str) -> QColor | None:
+    """Parse a Qt QSS color expression (#hex, #AARRGGBB, rgb/rgba, gradient, transparent, named)."""
+    val = str(raw or "").strip()
+    if not val:
+        return None
+    val = re.sub(r"\s*!important\s*$", "", val, flags=re.IGNORECASE).strip()
+    low = val.lower()
+
+    if low in ("transparent", "none"):
+        return QColor(0, 0, 0, 0)
+
+    if "gradient(" in low:
+        stops = [parse_qss_color(m.group(1)) for m in _GRADIENT_STOP_RE.finditer(val)]
+        valid = [c for c in stops if c is not None and c.isValid()]
+        if valid:
+            n = len(valid)
+            r = int(round(sum(c.red() for c in valid) / n))
+            g = int(round(sum(c.green() for c in valid) / n))
+            b = int(round(sum(c.blue() for c in valid) / n))
+            a = int(round(sum(c.alpha() for c in valid) / n))
+            return QColor(r, g, b, a)
+        return None
+
+    m_rgba = _RGBA_RE.search(val)
+    if m_rgba:
+        parts = [p.strip() for p in m_rgba.group(1).split(",") if p.strip()]
+        try:
+            if len(parts) == 3:
+                return QColor(
+                    _parse_channel_value(parts[0]),
+                    _parse_channel_value(parts[1]),
+                    _parse_channel_value(parts[2]),
+                    255,
+                )
+            if len(parts) == 4:
+                return QColor(
+                    _parse_channel_value(parts[0]),
+                    _parse_channel_value(parts[1]),
+                    _parse_channel_value(parts[2]),
+                    _parse_alpha_value(parts[3]),
+                )
+        except ValueError:
+            return None
+
+    m_hex = _HEX_RE.search(val)
+    if m_hex:
+        hx = m_hex.group(0)
+        if len(hx) == 9:
+            # Qt QSS uses #AARRGGBB
+            a = int(hx[1:3], 16)
+            r = int(hx[3:5], 16)
+            g = int(hx[5:7], 16)
+            b = int(hx[7:9], 16)
+            return QColor(r, g, b, a)
+        qc = QColor(hx)
+        return qc if qc.isValid() else None
+
+    # Shorthand background: might contain tokens like "no-repeat center white"
+    for tok in re.split(r"\s+", val):
+        tl = tok.lower()
+        if tl == "transparent":
+            return QColor(0, 0, 0, 0)
+        if tl.startswith("url(") or tl in ("none", "no-repeat", "repeat", "center", "top", "bottom", "left", "right"):
+            continue
+        qc = QColor(tok)
+        if qc.isValid():
+            return qc
+    return None
+
+
+# Simple, fast, cached QSS rule parser & matcher
+_SIMPLE_SEL_RE = re.compile(
+    r"""
+    (?P<exact>\.)?(?P<type>[A-Za-z_][A-Za-z0-9_]*|\*)?
+    (?P<rest>(?:
+        \#[A-Za-z0-9_\-]+
+        |\[[^\]]+\]
+        |::[A-Za-z0-9_\-]+
+        |:[A-Za-z0-9_\-]+
+    )*)
+    """,
+    re.VERBOSE,
+)
+_ATTR_RE = re.compile(r"""\[\s*([A-Za-z0-9_\-]+)\s*(?:=\s*["']?([^"'\]]*)["']?)?\s*\]""")
+
+
+class _SimpleSelector:
+    __slots__ = (
+        "type_name",
+        "exact_type",
+        "obj_id",
+        "attrs",
+        "pseudos",
+        "subcontrol",
+        "specificity",
+    )
+
+    def __init__(self, raw: str) -> None:
+        token = raw.strip()
+        self.type_name: str = ""
+        self.exact_type: bool = False
+        self.obj_id: str = ""
+        self.attrs: list[tuple[str, str | None]] = []
+        self.pseudos: list[str] = []
+        self.subcontrol: str = ""
+
+        # Split subcontrol (::section etc.)
+        if "::" in token:
+            head, sub = token.split("::", 1)
+            # sub may still carry pseudo states like ::section:checked
+            if ":" in sub:
+                sub_name, sub_rest = sub.split(":", 1)
+                self.subcontrol = sub_name.strip().lower()
+                for p in sub_rest.split(":"):
+                    if p.strip():
+                        self.pseudos.append(p.strip().lower())
+            else:
+                self.subcontrol = sub.strip().lower()
+            token = head
+
+        # Extract attributes [...]
+        for m in _ATTR_RE.finditer(token):
+            self.attrs.append((m.group(1), m.group(2)))
+        token_no_attr = _ATTR_RE.sub("", token)
+
+        # Extract pseudo states :checked :disabled ...
+        if ":" in token_no_attr:
+            parts = token_no_attr.split(":")
+            token_no_attr = parts[0]
+            for p in parts[1:]:
+                if p.strip():
+                    self.pseudos.append(p.strip().lower())
+
+        # Extract #id
+        if "#" in token_no_attr:
+            t_part, id_part = token_no_attr.split("#", 1)
+            token_no_attr = t_part
+            self.obj_id = id_part.strip()
+
+        t_clean = token_no_attr.strip()
+        if t_clean.startswith("."):
+            self.exact_type = True
+            t_clean = t_clean[1:]
+        if t_clean and t_clean != "*":
+            self.type_name = t_clean
+
+        id_cnt = 1 if self.obj_id else 0
+        attr_cnt = len(self.attrs) + len(self.pseudos)
+        type_cnt = 1 if self.type_name else 0
+        self.specificity = (id_cnt, attr_cnt, type_cnt)
+
+
+class _ParsedRule:
+    __slots__ = ("chain", "decls", "specificity", "order", "is_bare")
+
+    def __init__(
+        self,
+        chain: list[tuple[str, _SimpleSelector]],
+        decls: dict[str, str],
+        order: int,
+        is_bare: bool = False,
+    ) -> None:
+        self.chain = chain  # [(combinator "" | " " | ">", SimpleSelector), ...]
+        self.decls = decls
+        self.order = order
+        self.is_bare = is_bare
+        if is_bare:
+            self.specificity = (10, 0, 0)
+        else:
+            s0 = sum(s.specificity[0] for _, s in chain)
+            s1 = sum(s.specificity[1] for _, s in chain)
+            s2 = sum(s.specificity[2] for _, s in chain)
+            self.specificity = (s0, s1, s2)
+
+
+def _parse_declarations(body: str) -> dict[str, str]:
+    decls: dict[str, str] = {}
+    for stmt in body.split(";"):
+        stmt = stmt.strip()
+        if not stmt or ":" not in stmt:
+            continue
+        k, v = stmt.split(":", 1)
+        kl = k.strip().lower()
+        if kl in ("color", "background", "background-color"):
+            decls[kl] = v.strip()
+    return decls
+
+
+def _parse_selector_chain(sel: str) -> list[tuple[str, _SimpleSelector]] | None:
+    s = sel.strip()
+    if not s:
+        return None
+    # Normalize spaces around '>' combinator
+    s = re.sub(r"\s*>\s*", " > ", s)
+    parts = [p for p in re.split(r"\s+", s) if p]
+    if not parts:
+        return None
+    chain: list[tuple[str, _SimpleSelector]] = []
+    comb = ""
+    for part in parts:
+        if part == ">":
+            comb = ">"
+            continue
+        chain.append((comb, _SimpleSelector(part)))
+        comb = " "
+    return chain if chain else None
+
+
+@lru_cache(maxsize=512)
+def _parse_stylesheet_cached(css: str) -> tuple[_ParsedRule, ...]:
+    if not css or not css.strip():
+        return ()
+    cleaned = _CSS_COMMENT_RE.sub("", css)
+    rules: list[_ParsedRule] = []
+    order = 0
+
+    if "{" not in cleaned:
+        decls = _parse_declarations(cleaned)
+        if decls:
+            rules.append(_ParsedRule([], decls, order, is_bare=True))
+        return tuple(rules)
+
+    pos = 0
+    n = len(cleaned)
+    while pos < n:
+        brace = cleaned.find("{", pos)
+        if brace < 0:
+            tail = cleaned[pos:].strip()
+            if tail and ":" in tail:
+                decls = _parse_declarations(tail)
+                if decls:
+                    rules.append(_ParsedRule([], decls, order, is_bare=True))
+                    order += 1
+            break
+        end_brace = cleaned.find("}", brace + 1)
+        if end_brace < 0:
+            break
+        header = cleaned[pos:brace].strip()
+        body = cleaned[brace + 1 : end_brace]
+        pos = end_brace + 1
+        decls = _parse_declarations(body)
+        if not decls:
+            continue
+        if not header:
+            rules.append(_ParsedRule([], decls, order, is_bare=True))
+            order += 1
+            continue
+        for raw_sel in header.split(","):
+            chain = _parse_selector_chain(raw_sel)
+            if chain:
+                rules.append(_ParsedRule(chain, decls, order, is_bare=False))
+                order += 1
+    return tuple(rules)
+
+
+@lru_cache(maxsize=512)
+def _qt_class_hierarchy(cls: type) -> tuple[str, ...]:
+    names: list[str] = []
+    for base in cls.__mro__:
+        n = base.__name__
+        if n not in names:
+            names.append(n)
+    return tuple(names)
+
+
+def _widget_class_names(widget: QWidget) -> tuple[str, ...]:
+    py_names = _qt_class_hierarchy(type(widget))
+    mo = widget.metaObject()
+    if mo is None:
+        return py_names
+    qt_names = list(py_names)
+    cur = mo
+    while cur is not None:
+        cname = cur.className()
+        if cname and cname not in qt_names:
+            qt_names.append(cname)
+        cur = cur.superClass()
+    return tuple(qt_names)
+
+
+def _prop_matches(widget: QWidget, prop_name: str, expected: str | None) -> bool:
+    val = widget.property(prop_name)
+    if val is None:
+        return False
+    if expected is None:
+        return bool(val)
+    if isinstance(val, bool):
+        return ("true" if val else "false") == expected.lower()
+    return str(val) == expected
+
+
+def _pseudo_matches(widget: QWidget, pseudo: str) -> bool:
+    p = pseudo.lower()
+    if p == "disabled":
+        return not widget.isEnabled()
+    if p == "enabled":
+        return widget.isEnabled()
+    if p == "checked":
+        fn = getattr(widget, "isChecked", None)
+        return bool(fn()) if callable(fn) else False
+    if p == "unchecked":
+        fn = getattr(widget, "isChecked", None)
+        return (not bool(fn())) if callable(fn) else False
+    if p == "flat":
+        fn = getattr(widget, "isFlat", None)
+        return bool(fn()) if callable(fn) else False
+    if p == "read-only":
+        fn = getattr(widget, "isReadOnly", None)
+        return bool(fn()) if callable(fn) else False
+    if p in ("horizontal", "vertical"):
+        fn = getattr(widget, "orientation", None)
+        if callable(fn):
+            return (fn() == Qt.Horizontal) if p == "horizontal" else (fn() == Qt.Vertical)
+        return False
+    # Interactive transient states are NOT active in static visual audit rest state
+    if p in ("hover", "pressed", "focus", "selected", "active", "open", "on", "off", "indeterminate"):
+        return False
+    if p.startswith("!"):
+        return not _pseudo_matches(widget, p[1:])
+    return False
+
+
+def _match_simple_selector(widget: QWidget, sel: _SimpleSelector, *, subcontrol: str = "") -> bool:
+    if sel.subcontrol != subcontrol:
+        return False
+    if sel.obj_id and widget.objectName() != sel.obj_id:
+        return False
+    if sel.type_name:
+        cls_names = _widget_class_names(widget)
+        if sel.exact_type:
+            if type(widget).__name__ != sel.type_name and widget.metaObject().className() != sel.type_name:
+                return False
+        else:
+            if sel.type_name not in cls_names:
+                return False
+    for prop_name, expected in sel.attrs:
+        if not _prop_matches(widget, prop_name, expected):
+            return False
+    for pseudo in sel.pseudos:
+        if not _pseudo_matches(widget, pseudo):
+            return False
+    return True
+
+
+def _match_chain(
+    widget: QWidget,
+    ancestors: Sequence[QWidget],
+    chain: Sequence[tuple[str, _SimpleSelector]],
+    *,
+    subcontrol: str = "",
+) -> bool:
+    if not chain:
+        return True
+    # Match target widget against last element of selector chain
+    if not _match_simple_selector(widget, chain[-1][1], subcontrol=subcontrol):
+        return False
+    if len(chain) == 1:
+        return True
+
+    # Walk backwards through chain & ancestors (ancestors ordered root -> ... -> parent)
+    anc_idx = len(ancestors) - 1
+    for c_idx in range(len(chain) - 2, -1, -1):
+        comb_to_child = chain[c_idx + 1][0]
+        sel = chain[c_idx][1]
+        if comb_to_child == ">":
+            if anc_idx < 0 or not _match_simple_selector(ancestors[anc_idx], sel, subcontrol=""):
+                return False
+            anc_idx -= 1
+        else:
+            found = False
+            while anc_idx >= 0:
+                if _match_simple_selector(ancestors[anc_idx], sel, subcontrol=""):
+                    found = True
+                    anc_idx -= 1
+                    break
+                anc_idx -= 1
+            if not found:
+                return False
+    return True
+
+
+def _ancestor_chain(widget: QWidget) -> list[QWidget]:
+    """Return [top_window, ..., parent, widget]."""
+    chain: list[QWidget] = []
+    cur: QWidget | None = widget
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.parentWidget()
+    chain.reverse()
+    return chain
+
+
+def _resolve_widget_qss_decls(
+    widget: QWidget,
+    chain: Sequence[QWidget],
+    *,
+    subcontrol: str = "",
+) -> dict[str, str]:
+    """Resolve effective QSS color & background declarations matching ``widget``."""
+    app = QApplication.instance()
+    app_qss = app.styleSheet() if isinstance(app, QApplication) else ""
+
+    sources: list[tuple[int, str, bool]] = []
+    if app_qss:
+        sources.append((0, app_qss, False))
+    for depth, w in enumerate(chain, start=1):
+        ws = w.styleSheet()
+        if ws:
+            sources.append((depth, ws, w is widget))
+
+    ancestors = chain[:-1]
+    best: dict[str, tuple[tuple[int, tuple[int, int, int], int], str]] = {}
+
+    for src_rank, css, is_self in sources:
+        for rule in _parse_stylesheet_cached(css):
+            if rule.is_bare:
+                if not is_self or subcontrol:
+                    continue
+                matched = True
+            else:
+                matched = _match_chain(widget, ancestors, rule.chain, subcontrol=subcontrol)
+            if not matched:
+                continue
+            prio = (src_rank, rule.specificity, rule.order)
+            for prop, val in rule.decls.items():
+                prev = best.get(prop)
+                if prev is None or prio >= prev[0]:
+                    best[prop] = (prio, val)
+
+    return {k: v for k, (_, v) in best.items()}
+
+
+def _has_custom_paint_event(widget: QWidget) -> bool:
+    for cls in type(widget).__mro__:
+        if cls.__module__.startswith("PySide6."):
+            break
+        if "paintEvent" in cls.__dict__:
+            return True
+    return False
+
+
+def _sample_widget_pixmap_bg(
+    widget: QWidget,
+    *,
+    sub_rect: QRect | None = None,
+    grab_cache: dict[int, QImage] | None = None,
+    root: QWidget | None = None,
+    target_widget: QWidget | None = None,
+) -> QColor | None:
+    """Sample dominant interior background color from rendered opaque composite pixmap."""
+    sample_host = widget
+    sample_rect = sub_rect
+
+    # Prefer sampling from the opaque top-level window grab when target is on-screen,
+    # because transparent widgets' standalone .grab() has alpha=0 background and only
+    # opaque text glyphs.
+    ref_widget = target_widget or widget
+    if root is not None and root.isVisible() and ref_widget.isVisible():
+        try:
+            tl = ref_widget.mapTo(root, ref_widget.rect().topLeft())
+            mapped = QRect(tl, ref_widget.size())
+            if root.rect().contains(mapped) and mapped.width() >= 6 and mapped.height() >= 6:
+                sample_host = root
+                sample_rect = mapped
+        except Exception:
+            pass
+
+    if sample_host.width() < 6 or sample_host.height() < 6:
+        return None
+    wid = id(sample_host)
+    img: QImage | None = grab_cache.get(wid) if grab_cache is not None else None
+    if img is None:
+        try:
+            pm = sample_host.grab()
+            if pm.isNull():
+                return None
+            img = pm.toImage().convertToFormat(QImage.Format.Format_ARGB32)
+            if grab_cache is not None:
+                grab_cache[wid] = img
+        except Exception:
+            return None
+
+    w = img.width()
+    h = img.height()
+    if w < 6 or h < 6:
+        return None
+
+    dpr = float(img.devicePixelRatio() or 1.0)
+    if sample_rect is not None and sample_rect.isValid():
+        x0 = max(0, int(round(sample_rect.left() * dpr)))
+        y0 = max(0, int(round(sample_rect.top() * dpr)))
+        x1 = min(w, int(round((sample_rect.right() + 1) * dpr)))
+        y1 = min(h, int(round((sample_rect.bottom() + 1) * dpr)))
+        if (x1 - x0) < 4 or (y1 - y0) < 4:
+            x0, y0, x1, y1 = 0, 0, w, h
+    else:
+        x0, y0, x1, y1 = 0, 0, w, h
+
+    rw = x1 - x0
+    rh = y1 - y0
+    inset_x = min(3, max(1, rw // 10))
+    inset_y = min(3, max(1, rh // 10))
+    sx0, sx1 = x0 + inset_x, max(x0 + inset_x + 1, x1 - inset_x)
+    sy0, sy1 = y0 + inset_y, max(y0 + inset_y + 1, y1 - inset_y)
+    step_x = max(1, (sx1 - sx0) // 24)
+    step_y = max(1, (sy1 - sy0) // 16)
+    counts: Counter[tuple[int, int, int]] = Counter()
+    total_samples = 0
+    opaque_samples = 0
+    for y in range(sy0, sy1, step_y):
+        for x in range(sx0, sx1, step_x):
+            total_samples += 1
+            c = img.pixelColor(x, y)
+            if c.alpha() >= 220:
+                opaque_samples += 1
+                counts[(c.red() & ~1, c.green() & ~1, c.blue() & ~1)] += 1
+    if not counts or total_samples == 0:
+        return None
+    # Require >=65% opaque pixel coverage so transparent widgets never return glyph ink as bg
+    if (opaque_samples / float(total_samples)) < 0.65:
+        return None
+    (r, g, b), _ = counts.most_common(1)[0]
+    return QColor(r, g, b, 255)
+
+
+def _custom_studio_widget_colors(widget: QWidget) -> tuple[QColor | None, QColor | None]:
+    """Return exact (fg, bg) for known QPainter-drawn COZONE Studio widgets."""
+    cls_name = type(widget).__name__
+    if cls_name == "StatusBadge":
+        try:
+            from cozone.gui.studio.theme import studio_theme
+
+            role = str(getattr(widget, "_role", "accent") or "accent")
+            fg_map = {"ok": "ok", "warn": "warn", "err": "err", "accent": "accent", "muted": "muted"}
+            bg_map = {"ok": "ok_bg", "warn": "warn_bg", "err": "err_bg", "accent": "accent_bg", "muted": "card2"}
+            return (
+                QColor(studio_theme.token(fg_map.get(role, "accent"))),
+                QColor(studio_theme.token(bg_map.get(role, "accent_bg"))),
+            )
+        except Exception:
+            return None, None
+    return None, None
+
+
+def _extract_label_html_color(text: str) -> QColor | None:
+    if "<" not in text:
+        return None
+    m = _HTML_COLOR_STYLE_RE.search(text)
+    if not m:
+        return None
+    raw = m.group(1) or m.group(2) or ""
+    return parse_qss_color(raw)
+
+
+def _strip_html(text: str) -> str:
+    if "<" not in text:
+        return text.strip()
+    return html.unescape(_HTML_TAG_RE.sub("", text)).strip()
+
+
+def resolve_effective_background(
+    widget: QWidget,
+    *,
+    subcontrol: str = "",
+    grab_cache: dict[int, QImage] | None = None,
+) -> QColor:
+    """Resolve upward-composited opaque background color for ``widget``."""
+    chain = _ancestor_chain(widget)
+    root = chain[0]
+
+    # Seed opaque backdrop from root window palette or active StudioTheme bg token
+    backdrop = root.palette().color(QPalette.ColorRole.Window)
+    if not backdrop.isValid() or backdrop.alpha() < 255:
+        backdrop = QColor("#060608")
+    else:
+        backdrop = QColor(backdrop.red(), backdrop.green(), backdrop.blue(), 255)
+
+    for idx, node in enumerate(chain):
+        is_target = idx == len(chain) - 1
+        sc = subcontrol if is_target else ""
+
+        # Known custom-painted COZONE Studio widgets (e.g. StatusBadge) paint their own pill bg
+        _, custom_bg = _custom_studio_widget_colors(node)
+        if custom_bg is not None and custom_bg.isValid() and custom_bg.alpha() > 0:
+            backdrop = composite_over(custom_bg, backdrop)
+            continue
+
+        decls = _resolve_widget_qss_decls(node, chain[: idx + 1], subcontrol=sc)
+        bg_raw = decls.get("background-color") or decls.get("background")
+        node_bg = parse_qss_color(bg_raw) if bg_raw is not None else None
+        has_opaque_qss = node_bg is not None and node_bg.isValid() and node_bg.alpha() > 0
+
+        # Custom QPainter panel/banner (e.g. _CinemaHeroBanner, GlobalCommandPalette) overrides
+        # paintEvent directly and may draw its own surface regardless of inherited QWidget QSS.
+        if (
+            _has_custom_paint_event(node)
+            and node.isVisible()
+            and node.objectName() not in ("studioCard", "studioHeroCard", "studioSurfaceCard")
+            and not isinstance(node, (QLabel, QPushButton, QToolButton, QLineEdit, QComboBox, QHeaderView))
+        ):
+            sub_rect: QRect | None = None
+            if not is_target:
+                try:
+                    tl = widget.mapTo(node, widget.rect().topLeft())
+                    sub_rect = QRect(tl, widget.size())
+                except Exception:
+                    sub_rect = None
+            sampled = _sample_widget_pixmap_bg(
+                node,
+                sub_rect=sub_rect,
+                grab_cache=grab_cache,
+                root=root,
+                target_widget=widget,
+            )
+            if sampled is not None:
+                backdrop = composite_over(sampled, backdrop)
+                continue
+
+        if not has_opaque_qss:
+            if node.autoFillBackground():
+                pcol = node.palette().color(node.backgroundRole())
+                if pcol.isValid() and pcol.alpha() > 0:
+                    node_bg = pcol
+            elif is_target and isinstance(node, QPushButton) and node.isChecked():
+                parent = node.parentWidget()
+                if (
+                    (parent is not None and type(parent).__name__ == "PillSegment")
+                    or type(node).__name__ == "NavRailButton"
+                ):
+                    sampled = _sample_widget_pixmap_bg(
+                        node,
+                        grab_cache=grab_cache,
+                        root=root,
+                        target_widget=node,
+                    )
+                    if sampled is not None:
+                        node_bg = sampled
+
+        if node_bg is not None and node_bg.isValid() and node_bg.alpha() > 0:
+            backdrop = composite_over(node_bg, backdrop)
+
+    return backdrop
+
+
+def resolve_effective_foreground(
+    widget: QWidget,
+    opaque_bg: QColor,
+    *,
+    subcontrol: str = "",
+) -> QColor:
+    """Resolve effective opaque foreground text color for ``widget``."""
+    custom_fg, _ = _custom_studio_widget_colors(widget)
+    if custom_fg is not None and custom_fg.isValid():
+        return composite_over(custom_fg, opaque_bg)
+
+    if isinstance(widget, QLabel):
+        html_col = _extract_label_html_color(widget.text())
+        if html_col is not None and html_col.isValid() and html_col.alpha() > 0:
+            return composite_over(html_col, opaque_bg)
+
+    chain = _ancestor_chain(widget)
+    # Check widget's own matched QSS `color`, walking up ancestors for inherited QSS `color`
+    for idx in range(len(chain) - 1, -1, -1):
+        node = chain[idx]
+        sc = subcontrol if idx == len(chain) - 1 else ""
+        decls = _resolve_widget_qss_decls(node, chain[: idx + 1], subcontrol=sc)
+        fg_raw = decls.get("color")
+        if fg_raw is not None:
+            col = parse_qss_color(fg_raw)
+            if col is not None and col.isValid() and col.alpha() > 0:
+                return composite_over(col, opaque_bg)
+
+    # Fallback to widget palette role
+    if isinstance(widget, (QPushButton, QToolButton)):
+        role = QPalette.ColorRole.ButtonText
+    elif isinstance(widget, (QLineEdit, QComboBox)):
+        role = QPalette.ColorRole.Text
+    else:
+        role = QPalette.ColorRole.WindowText
+
+    group = QPalette.ColorGroup.Active if widget.isEnabled() else QPalette.ColorGroup.Disabled
+    pcol = widget.palette().color(group, role)
+    if not pcol.isValid():
+        pcol = widget.palette().color(role)
+    return composite_over(pcol, opaque_bg)
+
+
+# ---------------------------------------------------------------------------
+# Widget Tree Audit Detectors (Contrast, Geometric Overlap, Vertical Clipping)
+# ---------------------------------------------------------------------------
+TEXT_WIDGET_TYPES = (QLabel, QPushButton, QToolButton, QLineEdit, QComboBox, QHeaderView)
+
+_INTENTIONAL_OVERLAP_CONTAINER_TYPES = (
+    QStackedWidget,
+    QTabWidget,
+    QSplitter,
+    QAbstractScrollArea,
+    QMainWindow,
+    QComboBox,
+)
+
+_OVERLAY_CLASS_TOKENS = (
+    "overlay",
+    "toast",
+    "scrim",
+    "veil",
+    "drawer",
+    "popover",
+    "backdrop",
+    "watermark",
+    "splash",
+    "floating",
+    "minipill",
+    "minifloating",
+    "commandpalette",
+    "quickhelp",
+    "clipboardbar",
+    "mininowplaying",
+)
+
+_OVERLAY_NAME_TOKENS = (
+    "overlay",
+    "toast",
+    "scrim",
+    "veil",
+    "drawer",
+    "popover",
+    "backdrop",
+    "minipill",
+    "miniplayer",
+    "dropoverlay",
+    "commandpalette",
+    "quickhelp",
+    "floatingdock",
+    "bulkbar",
+    "dirtybar",
+)
+
+
+def _is_effectively_visible(widget: QWidget) -> bool:
+    if not widget.isVisible():
+        return False
+    if widget.width() <= 0 or widget.height() <= 0:
+        return False
+    cur: QWidget | None = widget
+    while cur is not None:
+        eff = cur.graphicsEffect()
+        if isinstance(eff, QGraphicsOpacityEffect) and eff.opacity() <= 0.01:
+            return False
+        cur = cur.parentWidget()
+    return True
+
+
+def _is_intentional_overlay_widget(widget: QWidget) -> bool:
+    if isinstance(widget, (QScrollBar, QSizeGrip, QHeaderView, QMenu)):
+        return True
+    obj_name = widget.objectName()
+    if obj_name.startswith("qt_"):
+        return True
+    if bool(widget.property("overlay")) or bool(widget.property("ignore_overlap")):
+        return True
+    cls_low = type(widget).__name__.lower()
+    if any(tok in cls_low for tok in _OVERLAY_CLASS_TOKENS):
+        return True
+    name_low = obj_name.lower()
+    if any(tok in name_low for tok in _OVERLAY_NAME_TOKENS):
+        return True
+    if widget.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents):
+        # Decorative translucent hover/shimmer/rim helpers laid over cards
+        if not isinstance(widget, TEXT_WIDGET_TYPES):
+            return True
+    return False
+
+
+def _widget_readable_text(widget: QWidget) -> str:
+    if isinstance(widget, QLabel):
+        return _strip_html(widget.text())
+    if isinstance(widget, (QPushButton, QToolButton)):
+        return widget.text().strip()
+    if isinstance(widget, QLineEdit):
+        return (widget.text() or widget.placeholderText()).strip()
+    if isinstance(widget, QComboBox):
+        cur = widget.currentText().strip()
+        if cur:
+            return cur
+        if widget.count() > 0:
+            return widget.itemText(0).strip()
+        return ""
+    if isinstance(widget, QHeaderView):
+        model = widget.model()
+        if model is None:
+            return ""
+        labels: list[str] = []
+        for idx in range(widget.count()):
+            if widget.isSectionHidden(idx) or widget.sectionSize(idx) <= 0:
+                continue
+            data = model.headerData(idx, widget.orientation(), Qt.ItemDataRole.DisplayRole)
+            s = str(data or "").strip()
+            if s:
+                labels.append(s)
+        return " | ".join(labels[:6])
+    return ""
+
+
+def _widget_font_pt(widget: QWidget) -> tuple[float, bool]:
+    f = widget.font()
+    pt = float(f.pointSizeF())
+    if pt <= 0.0:
+        px = f.pixelSize()
+        pt = (float(px) * 72.0 / 96.0) if px > 0 else 9.5
+    is_bold = int(f.weight()) >= int(QFont.Weight.Bold)
+    return pt, is_bold
+
+
+def _widget_object_label(widget: QWidget) -> str:
+    name = widget.objectName().strip()
+    if name:
+        return name
+    parent = widget.parentWidget()
+    p_name = parent.objectName().strip() if parent is not None else ""
+    return f"<{type(widget).__name__}@{p_name or 'unnamed'}>"
+
+
+def _walk_visible_widgets(root: QWidget) -> list[QWidget]:
+    out: list[QWidget] = []
+    stack: list[QWidget] = [root]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if not _is_effectively_visible(cur):
+            continue
+        out.append(cur)
+        children = [c for c in cur.children() if isinstance(c, QWidget)]
+        for child in reversed(children):
+            stack.append(child)
+    return out
+
+
+def audit_widget_tree(
+    root: QWidget,
+    *,
+    page: str,
+    theme: str,
+    theme_mode: str,
+    size_label: str,
+    dpi_scale: float,
+) -> dict[str, Any]:
+    """Run contrast, disabled classification, sibling overlap, and vertical glyph clipping checks."""
+    contrast_violations: list[dict[str, Any]] = []
+    disabled_contrast_items: list[dict[str, Any]] = []
+    overlap_violations: list[dict[str, Any]] = []
+    clip_violations: list[dict[str, Any]] = []
+
+    visible_widgets = _walk_visible_widgets(root)
+    inspected_text_widgets = 0
+    grab_cache: dict[int, QImage] = {}
+
+    # 1. Contrast & vertical glyph clipping on visible text controls
+    for w in visible_widgets:
+        if not isinstance(w, TEXT_WIDGET_TYPES):
+            continue
+        # Skip QLineEdit internal to QComboBox/QSpinBox to avoid duplicate reporting
+        if isinstance(w, QLineEdit) and w.objectName().startswith("qt_"):
+            continue
+        text = _widget_readable_text(w)
+        if not text:
+            continue
+        inspected_text_widgets += 1
+
+        subcontrol = "section" if isinstance(w, QHeaderView) else ""
+        bg = resolve_effective_background(w, subcontrol=subcontrol, grab_cache=grab_cache)
+        fg = resolve_effective_foreground(w, bg, subcontrol=subcontrol)
+        ratio = round(contrast_ratio(fg, bg), 2)
+        font_pt, is_bold = _widget_font_pt(w)
+        is_large = font_pt >= 18.0 or (is_bold and font_pt >= 14.0)
+        threshold = WCAG_LARGE_MIN_RATIO if is_large else WCAG_NORMAL_MIN_RATIO
+        enabled = bool(w.isEnabled())
+        obj_name = _widget_object_label(w)
+        w_class = type(w).__name__
+        text_preview = text[:80]
+
+        if ratio < threshold:
+            entry = {
+                "kind": "contrast",
+                "page": page,
+                "theme": theme,
+                "theme_mode": theme_mode,
+                "size": size_label,
+                "dpi_scale": dpi_scale,
+                "widget_class": w_class,
+                "objectName": obj_name,
+                "text": text_preview,
+                "fg": color_to_hex(fg),
+                "bg": color_to_hex(bg),
+                "ratio": ratio,
+                "threshold": threshold,
+                "font_pt": round(font_pt, 1),
+                "is_large_text": is_large,
+                "enabled": enabled,
+            }
+            if enabled:
+                contrast_violations.append(entry)
+            else:
+                entry["kind"] = "contrast_disabled"
+                disabled_contrast_items.append(entry)
+
+        # Vertical glyph clipping: contentsRect().height() < fontMetrics().height()
+        contents_h = int(w.contentsRect().height())
+        fm_h = int(w.fontMetrics().height())
+        if contents_h < fm_h:
+            clip_violations.append(
+                {
+                    "kind": "clip",
+                    "page": page,
+                    "theme": theme,
+                    "theme_mode": theme_mode,
+                    "size": size_label,
+                    "dpi_scale": dpi_scale,
+                    "widget_class": w_class,
+                    "objectName": obj_name,
+                    "text": text_preview,
+                    "contents_height": contents_h,
+                    "font_height": fm_h,
+                    "deficit_px": fm_h - contents_h,
+                    "enabled": enabled,
+                }
+            )
+
+    # 2. Illegal sibling widget geometric overlap
+    for container in visible_widgets:
+        if isinstance(container, _INTENTIONAL_OVERLAP_CONTAINER_TYPES):
+            continue
+        lay = container.layout()
+        if isinstance(lay, QStackedLayout):
+            continue
+        direct_kids = [
+            c
+            for c in container.children()
+            if isinstance(c, QWidget)
+            and _is_effectively_visible(c)
+            and not _is_intentional_overlay_widget(c)
+        ]
+        if len(direct_kids) < 2:
+            continue
+
+        # Check pairs of sibling widgets inside this container
+        n_kids = len(direct_kids)
+        for i in range(n_kids):
+            a = direct_kids[i]
+            ra: QRect = a.geometry()
+            for j in range(i + 1, n_kids):
+                b = direct_kids[j]
+                rb: QRect = b.geometry()
+                inter = ra.intersected(rb)
+                if inter.width() >= 2 and inter.height() >= 2:
+                    overlap_violations.append(
+                        {
+                            "kind": "overlap",
+                            "page": page,
+                            "theme": theme,
+                            "theme_mode": theme_mode,
+                            "size": size_label,
+                            "dpi_scale": dpi_scale,
+                            "container_class": type(container).__name__,
+                            "container_objectName": _widget_object_label(container),
+                            "widget_class": type(a).__name__,
+                            "objectName": _widget_object_label(a),
+                            "other_widget_class": type(b).__name__,
+                            "other_objectName": _widget_object_label(b),
+                            "rect_a": [ra.x(), ra.y(), ra.width(), ra.height()],
+                            "rect_b": [rb.x(), rb.y(), rb.width(), rb.height()],
+                            "overlap_rect": [inter.x(), inter.y(), inter.width(), inter.height()],
+                            "overlap_area": int(inter.width() * inter.height()),
+                        }
+                    )
+
+    return {
+        "inspected_widgets": len(visible_widgets),
+        "inspected_text_widgets": inspected_text_widgets,
+        "contrast_violations": contrast_violations,
+        "disabled_contrast_items": disabled_contrast_items,
+        "overlap_violations": overlap_violations,
+        "clip_violations": clip_violations,
+    }
+
+
+# ---------------------------------------------------------------------------
+# StudioWindow Offscreen Driver
+# ---------------------------------------------------------------------------
+_KEEP_ANCHOR: QWidget | None = None
+_OFFSCREEN_FONTS_LOADED: bool = False
+
+
+def _ensure_offscreen_system_fonts() -> None:
+    """Register core Windows CJK + Latin UI fonts so offscreen renders real glyphs and metrics."""
+    global _OFFSCREEN_FONTS_LOADED
+    if _OFFSCREEN_FONTS_LOADED or sys.platform != "win32":
+        return
+    _OFFSCREEN_FONTS_LOADED = True
+    try:
+        from PySide6.QtGui import QFontDatabase
+
+        fonts_dir = Path(os.environ.get("WINDIR") or r"C:\Windows") / "Fonts"
+        for fname in ("msyh.ttc", "msyhbd.ttc", "segoeui.ttf", "segoeuib.ttf", "consola.ttf"):
+            fpath = fonts_dir / fname
+            if fpath.is_file():
+                QFontDatabase.addApplicationFont(str(fpath))
+    except Exception:
+        pass
+
+
+def _ensure_qss_cache_anchor() -> None:
+    """Keep Qt stylesheet caches alive across theme switches and window teardown."""
+    global _KEEP_ANCHOR
+    if _KEEP_ANCHOR is None:
+        w = QWidget()
+        w.setObjectName("studio_audit_qss_anchor")
+        w.setStyleSheet("#studio_audit_qss_anchor { }")
+        _KEEP_ANCHOR = w
+
+
+def _flush_events(app: QApplication, ticks: int = 5) -> None:
+    for _ in range(ticks):
+        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+
+
+def _silence_studio_modals() -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    QMessageBox.information = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)
+    QMessageBox.warning = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)
+    QMessageBox.critical = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)
+    QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
+
+    try:
+        from cozone.gui.studio import widgets as studio_widgets
+
+        studio_widgets.studio_alert = lambda *a, **k: None
+        studio_widgets.studio_confirm = lambda *a, **k: True
+    except Exception:
+        pass
+
+
+def _quiesce_page_timers(win: Any) -> None:
+    """Stop deferred background network/probe timers so offscreen audit stays deterministic."""
+    timer_attrs = (
+        "_init_load_timer",
+        "_watchlist_check_timer",
+        "_probe_timer",
+        "_hover_prewarm_timer",
+        "_bg_health_timer",
+        "_viewport_probe_timer",
+        "_epg_refresh_timer",
+        "_net_recovery_timer",
+    )
+    targets = [
+        win,
+        getattr(win, "page_cinema", None),
+        getattr(win, "page_live", None),
+        getattr(win, "page_music", None),
+        getattr(win, "_page_ebook", None),
+        getattr(win, "_page_discover", None),
+        getattr(win, "_page_control", None),
+    ]
+    for obj in targets:
+        if obj is None:
+            continue
+        for attr in timer_attrs:
+            tmr = getattr(obj, attr, None)
+            if tmr is not None and hasattr(tmr, "stop"):
+                try:
+                    tmr.stop()
+                except Exception:
+                    pass
+
+
+def _create_studio_window(app: QApplication, *, theme: str, sandbox_downloads: Path) -> Any:
+    """Double-locked instantiation of a real offscreen StudioWindow."""
+    # Second lock immediately before instantiating Settings / StudioWindow
+    assert_sandbox_env()
+    _ensure_offscreen_system_fonts()
+    _ensure_qss_cache_anchor()
+    _silence_studio_modals()
+
+    from cozone.core.settings import Settings, tasks_file
+    from cozone.gui.studio.window import StudioWindow
+
+    sandbox_downloads.mkdir(parents=True, exist_ok=True)
+    tf = tasks_file()
+    if tf.exists():
+        tf.unlink(missing_ok=True)
+
+    settings = Settings.load()
+    settings.out_dir = str(sandbox_downloads)
+    settings.theme = theme
+    settings.motion_mode = "reduced"
+    settings.check_updates = False
+    settings.auto_update_kernel = False
+    settings.watch_clipboard = False
+    settings.minimize_to_tray = False
+    settings.restore_tasks = False
+
+    win = StudioWindow(settings)
+    win.host.set_paused(True)
+    _quiesce_page_timers(win)
+    win.show()
+    _flush_events(app, 6)
+    return win
+
+
+def _shutdown_studio_window(app: QApplication, win: Any) -> None:
+    try:
+        win.shutdown()
+    finally:
+        try:
+            win.close()
+            win.deleteLater()
+        except Exception:
+            pass
+        _flush_events(app, 6)
+        try:
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        except Exception:
+            pass
+
+
+def _dismiss_overlays(win: Any, app: QApplication) -> None:
+    cmd = getattr(win, "_cmd_palette", None)
+    if cmd is not None and cmd.isVisible():
+        cmd.dismiss()
+    qh = getattr(win, "_quick_help", None)
+    if qh is not None and qh.isVisible():
+        qh.dismiss()
+    _flush_events(app, 3)
+
+
+def _navigate_to_page(win: Any, app: QApplication, page_key: str) -> QWidget:
+    """Switch StudioWindow to ``page_key`` and return the widget root to audit."""
+    _dismiss_overlays(win, app)
+
+    if page_key == "command_palette":
+        win.cmd_palette.popup()
+        _flush_events(app, 5)
+        return win.cmd_palette
+
+    if page_key == "quick_help":
+        if not win.quick_help.isVisible():
+            win.quick_help.toggle()
+        _flush_events(app, 5)
+        return win.quick_help
+
+    page_map = {
+        "capture": "capture",
+        "transfers": "transfers",
+        "sniff": "sniff",
+        "subscriptions": "subscriptions",
+        "discover": "discover",
+        "library": "library",
+        "cinema": "cinema_discover",
+        "live": "live_home",
+        "music": "music_discover",
+        "cnhifi": "music_cnhifi",
+        "ebook_discover": "ebook_discover",
+        "ebook_shelf": "ebook_shelf",
+        "ebook_reader_reflow": "ebook_reader",
+        "ebook_reader_pdf": "ebook_reader",
+        "ebook_sources": "ebook_sources",
+        "control": "control",
+    }
+    target = page_map.get(page_key, page_key)
+    win.switch_page(target)
+    _quiesce_page_timers(win)
+    _flush_events(app, 6)
+
+    if page_key == "ebook_reader_reflow":
+        pe = win.page_ebook
+        pe.reader_stack.setCurrentWidget(pe.reflow_view)
+        _flush_events(app, 5)
+    elif page_key == "ebook_reader_pdf":
+        pe = win.page_ebook
+        pe.reader_stack.setCurrentWidget(pe.pdf_view)
+        _flush_events(app, 5)
+
+    return win
+
+
+def _capture_screenshot(win: QWidget, dest: Path) -> bool:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    pm = win.grab()
+    if pm.isNull():
+        return False
+    return bool(pm.save(str(dest), "PNG"))
+
+
+def _parse_size_label(size_label: str) -> tuple[int, int]:
+    w_s, h_s = size_label.lower().split("x", 1)
+    return int(w_s), int(h_s)
+
+
+def _collect_dpi_metrics(win: Any, app: QApplication, dpi_scale: float) -> dict[str, Any]:
+    """Sample topbar, nav rail, table header/row heights, and font metrics at current DPI."""
+    dpr = float(win.devicePixelRatioF())
+    topbar = getattr(win, "omnibar", None)
+    topbar_h = int(topbar.height()) if topbar is not None else 0
+    topbar_fm_h = int(topbar.fontMetrics().height()) if topbar is not None else 0
+
+    nav_samples: list[dict[str, Any]] = []
+    for key, btn in getattr(win, "_nav_buttons", {}).items():
+        if _is_effectively_visible(btn):
+            nav_samples.append(
+                {
+                    "key": key,
+                    "height": int(btn.height()),
+                    "contents_height": int(btn.contentsRect().height()),
+                    "font_height": int(btn.fontMetrics().height()),
+                    "clipped": int(btn.contentsRect().height()) < int(btn.fontMetrics().height()),
+                }
+            )
+
+    table_samples: list[dict[str, Any]] = []
+    for pg_key in ("transfers", "ebook_sources"):
+        _navigate_to_page(win, app, pg_key)
+        for tbl in win.findChildren(QTableView):
+            if not _is_effectively_visible(tbl):
+                continue
+            hh = tbl.horizontalHeader()
+            vh = tbl.verticalHeader()
+            hh_h = int(hh.height()) if hh is not None and hh.isVisible() else 0
+            hh_fm = int(hh.fontMetrics().height()) if hh is not None else 0
+            row_h = int(vh.defaultSectionSize()) if vh is not None else 0
+            tbl_fm = int(tbl.fontMetrics().height())
+            table_samples.append(
+                {
+                    "page": pg_key,
+                    "table_objectName": _widget_object_label(tbl),
+                    "header_height": hh_h,
+                    "header_font_height": hh_fm,
+                    "default_row_height": row_h,
+                    "table_font_height": tbl_fm,
+                    "header_clipped": hh_h > 0 and hh_h < hh_fm,
+                    "row_clipped": row_h > 0 and row_h < tbl_fm,
+                }
+            )
+
+    return {
+        "requested_scale": float(dpi_scale),
+        "actual_dpr": round(dpr, 3),
+        "topbar_height": topbar_h,
+        "topbar_font_height": topbar_fm_h,
+        "topbar_clipped": topbar_h > 0 and topbar_h < topbar_fm_h,
+        "nav_buttons": nav_samples,
+        "tables": table_samples,
+    }
+
+
+def _run_dpi_worker_in_process(
+    dpi_scale: float,
+    *,
+    theme: str,
+    size_label: str,
+    pages: Sequence[str],
+    result_path: Path,
+) -> dict[str, Any]:
+    """Run inside a dedicated DPI worker subprocess with QT_SCALE_FACTOR=<dpi_scale>."""
+    assert_sandbox_env()
+    app = QApplication.instance() or QApplication(["studio_visual_audit_dpi"])
+    assert isinstance(app, QApplication)
+
+    dl_dir = Path(os.environ["TEMP"]) / f"s23_dpi_{str(dpi_scale).replace('.', '_')}" / "downloads"
+    w_px, h_px = _parse_size_label(size_label)
+
+    win = _create_studio_window(app, theme=theme, sandbox_downloads=dl_dir)
+    all_contrast: list[dict[str, Any]] = []
+    all_disabled: list[dict[str, Any]] = []
+    all_overlap: list[dict[str, Any]] = []
+    all_clip: list[dict[str, Any]] = []
+    try:
+        win.resize(w_px, h_px)
+        _flush_events(app, 6)
+        dpi_metrics = _collect_dpi_metrics(win, app, dpi_scale)
+
+        for pg in pages:
+            target = _navigate_to_page(win, app, pg)
+            res = audit_widget_tree(
+                target,
+                page=pg,
+                theme=theme,
+                theme_mode="dpi_cold_start",
+                size_label=size_label,
+                dpi_scale=dpi_scale,
+            )
+            all_contrast.extend(res["contrast_violations"])
+            all_disabled.extend(res["disabled_contrast_items"])
+            all_overlap.extend(res["overlap_violations"])
+            all_clip.extend(res["clip_violations"])
+    finally:
+        _dismiss_overlays(win, app)
+        _shutdown_studio_window(app, win)
+
+    payload = {
+        "dpi_scale": float(dpi_scale),
+        "metrics": dpi_metrics,
+        "contrast_violations": all_contrast,
+        "disabled_contrast_items": all_disabled,
+        "overlap_violations": all_overlap,
+        "clip_violations": all_clip,
+    }
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return payload
+
+
+def _spawn_dpi_subprocess(
+    dpi_scale: float,
+    *,
+    theme: str,
+    size_label: str,
+    pages: Sequence[str],
+    work_dir: Path,
+) -> dict[str, Any]:
+    tag = str(dpi_scale).replace(".", "_")
+    res_file = work_dir / f"dpi_{tag}.json"
+    sb_base = work_dir / f"dpi_sb_{tag}"
+    sb_app = sb_base / "appdata"
+    sb_loc = sb_base / "localappdata"
+    sb_tmp = sb_base / "tmp"
+    for d in (sb_app, sb_loc, sb_tmp):
+        d.mkdir(parents=True, exist_ok=True)
+
+    env = dict(os.environ)
+    env["APPDATA"] = str(sb_app)
+    env["LOCALAPPDATA"] = str(sb_loc)
+    env["TEMP"] = str(sb_tmp)
+    env["TMP"] = str(sb_tmp)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["QT_SCALE_FACTOR"] = str(dpi_scale)
+    env["QT_SCALE_FACTOR_ROUNDING_POLICY"] = "PassThrough"
+
+    cmd = [
+        sys.executable,
+        "-B",
+        "-X",
+        "utf8",
+        str(Path(__file__).resolve()),
+        "--dpi-worker",
+        str(dpi_scale),
+        "--dpi-result",
+        str(res_file),
+        "--themes",
+        theme,
+        "--sizes",
+        size_label,
+        "--pages",
+        ",".join(pages),
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if proc.returncode != 0 or not res_file.is_file():
+        raise RuntimeError(
+            f"DPI worker {dpi_scale} failed (rc={proc.returncode}): {proc.stderr[-600:] or proc.stdout[-600:]}"
+        )
+    return json.loads(res_file.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Main Orchestrator
+# ---------------------------------------------------------------------------
+def _dedupe_violations(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[Any, ...]] = set()
+    out: list[dict[str, Any]] = []
+    for it in items:
+        kind = it.get("kind", "")
+        if kind in ("contrast", "contrast_disabled"):
+            key = (
+                kind,
+                it.get("page"),
+                it.get("theme"),
+                it.get("theme_mode"),
+                it.get("size"),
+                it.get("dpi_scale"),
+                it.get("widget_class"),
+                it.get("objectName"),
+                it.get("fg"),
+                it.get("bg"),
+            )
+        elif kind == "overlap":
+            pair = tuple(sorted((str(it.get("objectName")), str(it.get("other_objectName")))))
+            key = (
+                kind,
+                it.get("page"),
+                it.get("theme"),
+                it.get("size"),
+                it.get("dpi_scale"),
+                it.get("container_objectName"),
+                pair,
+            )
+        else:
+            key = (
+                kind,
+                it.get("page"),
+                it.get("theme"),
+                it.get("theme_mode"),
+                it.get("size"),
+                it.get("dpi_scale"),
+                it.get("widget_class"),
+                it.get("objectName"),
+                it.get("contents_height"),
+                it.get("font_height"),
+            )
+        if key not in seen:
+            seen.add(key)
+            out.append(it)
+    return out
+
+
+def run_visual_audit(
+    *,
+    out_dir: Path,
+    screens_dir: Path | None = None,
+    themes: Sequence[str] = ALL_THEMES,
+    sizes: Sequence[str] = ALL_SIZES,
+    dpi_scales: Sequence[float] = ALL_DPI_SCALES,
+    pages: Sequence[str] = ALL_PAGES,
+    run_dpi_subprocesses: bool = True,
+    app: QApplication | None = None,
+) -> dict[str, Any]:
+    """Execute the full visual contrast, overlap, and clipping audit matrix."""
+    started = time.monotonic()
+    assert_sandbox_env()
+
+    out_path = Path(out_dir).resolve(strict=False)
+    out_path.mkdir(parents=True, exist_ok=True)
+    if screens_dir is not None:
+        Path(screens_dir).mkdir(parents=True, exist_ok=True)
+
+    qapp = app or QApplication.instance() or QApplication(["studio_visual_audit"])
+    assert isinstance(qapp, QApplication)
+
+    from cozone.gui.studio.theme import studio_theme
+
+    themes_list = [t.strip().lower() for t in themes if t.strip()]
+    sizes_list = [s.strip().lower() for s in sizes if s.strip()]
+    dpi_list = [float(d) for d in dpi_scales]
+    pages_list = [p.strip() for p in pages if p.strip()]
+    base_size = "1260x830" if "1260x830" in sizes_list else sizes_list[0]
+    base_w, base_h = _parse_size_label(base_size)
+
+    contrast_items: list[dict[str, Any]] = []
+    disabled_items: list[dict[str, Any]] = []
+    overlap_items: list[dict[str, Any]] = []
+    clip_items: list[dict[str, Any]] = []
+    screenshots: list[str] = []
+    page_coverage: dict[str, int] = {}
+
+    dl_base = Path(os.environ.get("TEMP") or tempfile.gettempdir()) / "s23_audit_downloads"
+
+    # ------------------------------------------------------------------
+    # Phase 1: Cold-Start Direct Instantiation across ALL themes
+    # ------------------------------------------------------------------
+    cold_pages = [p for p in ("cinema", "capture", "transfers", "control") if p in pages_list] or pages_list[:3]
+    for theme_name in themes_list:
+        win = _create_studio_window(qapp, theme=theme_name, sandbox_downloads=dl_base / f"cold_{theme_name}")
+        try:
+            assert studio_theme.name == theme_name, f"Cold-start theme mismatch: {studio_theme.name} != {theme_name}"
+            win.resize(base_w, base_h)
+            _flush_events(qapp, 6)
+            for pg in cold_pages:
+                target = _navigate_to_page(win, qapp, pg)
+                res = audit_widget_tree(
+                    target,
+                    page=pg,
+                    theme=theme_name,
+                    theme_mode="cold_start",
+                    size_label=base_size,
+                    dpi_scale=1.0,
+                )
+                contrast_items.extend(res["contrast_violations"])
+                disabled_items.extend(res["disabled_contrast_items"])
+                overlap_items.extend(res["overlap_violations"])
+                clip_items.extend(res["clip_violations"])
+                page_coverage[pg] = page_coverage.get(pg, 0) + 1
+
+            # Capture cold-start representative screenshot per theme
+            shot_name = f"S23_theme_{theme_name}_{base_size}.png"
+            shot_path = out_path / shot_name
+            if _capture_screenshot(win, shot_path):
+                screenshots.append(str(shot_path))
+                if screens_dir is not None:
+                    shutil.copy2(shot_path, Path(screens_dir) / shot_name)
+        finally:
+            _dismiss_overlays(win, qapp)
+            _shutdown_studio_window(qapp, win)
+
+    # ------------------------------------------------------------------
+    # Phase 2: Runtime Hot-Switch across ALL themes x ALL pages + ALL 4 sizes
+    # ------------------------------------------------------------------
+    primary_theme = themes_list[0]
+    win = _create_studio_window(qapp, theme=primary_theme, sandbox_downloads=dl_base / "hot_matrix")
+    try:
+        win.resize(base_w, base_h)
+        _flush_events(qapp, 6)
+
+        # Hydrate & audit every core page across every theme via runtime studio_theme.apply(...)
+        for theme_name in themes_list:
+            studio_theme.apply(theme_name, app=qapp)
+            _flush_events(qapp, 6)
+            assert studio_theme.name == theme_name, f"Hot-switch theme mismatch: {studio_theme.name} != {theme_name}"
+
+            for pg in pages_list:
+                target = _navigate_to_page(win, qapp, pg)
+                res = audit_widget_tree(
+                    target,
+                    page=pg,
+                    theme=theme_name,
+                    theme_mode="hot_switch",
+                    size_label=base_size,
+                    dpi_scale=1.0,
+                )
+                contrast_items.extend(res["contrast_violations"])
+                disabled_items.extend(res["disabled_contrast_items"])
+                overlap_items.extend(res["overlap_violations"])
+                clip_items.extend(res["clip_violations"])
+                page_coverage[pg] = page_coverage.get(pg, 0) + 1
+
+                # Save representative screenshots of key views on primary theme + light theme
+                if theme_name in ("obsidian", "alabaster") and pg in (
+                    "capture",
+                    "transfers",
+                    "cinema",
+                    "music",
+                    "ebook_shelf",
+                    "ebook_reader_reflow",
+                    "ebook_reader_pdf",
+                    "control",
+                    "command_palette",
+                    "quick_help",
+                ):
+                    sname = f"S23_{theme_name}_{pg}_{base_size}.png"
+                    spath = out_path / sname
+                    if _capture_screenshot(win, spath):
+                        screenshots.append(str(spath))
+                        if screens_dir is not None:
+                            shutil.copy2(spath, Path(screens_dir) / sname)
+
+        # Audit ALL 4 responsive window sizes across representative multi-density pages
+        size_pages = [
+            p
+            for p in ("capture", "transfers", "discover", "cinema", "live", "music", "cnhifi", "ebook_shelf", "ebook_sources", "control")
+            if p in pages_list
+        ] or pages_list[:4]
+        studio_theme.apply(primary_theme, app=qapp)
+        _flush_events(qapp, 5)
+        for sz in sizes_list:
+            if sz == base_size:
+                continue
+            sw, sh = _parse_size_label(sz)
+            win.resize(sw, sh)
+            _flush_events(qapp, 6)
+            for pg in size_pages:
+                target = _navigate_to_page(win, qapp, pg)
+                res = audit_widget_tree(
+                    target,
+                    page=pg,
+                    theme=primary_theme,
+                    theme_mode="hot_switch",
+                    size_label=sz,
+                    dpi_scale=1.0,
+                )
+                contrast_items.extend(res["contrast_violations"])
+                disabled_items.extend(res["disabled_contrast_items"])
+                overlap_items.extend(res["overlap_violations"])
+                clip_items.extend(res["clip_violations"])
+                page_coverage[pg] = page_coverage.get(pg, 0) + 1
+
+            sname = f"S23_size_{sz}_{primary_theme}.png"
+            spath = out_path / sname
+            if _capture_screenshot(win, spath):
+                screenshots.append(str(spath))
+                if screens_dir is not None:
+                    shutil.copy2(spath, Path(screens_dir) / sname)
+    finally:
+        _dismiss_overlays(win, qapp)
+        _shutdown_studio_window(qapp, win)
+
+    # ------------------------------------------------------------------
+    # Phase 3: Multi-DPI Scale Sampling (1.0, 1.25, 1.5, 2.0) in parallel workers
+    # ------------------------------------------------------------------
+    dpi_checks: list[dict[str, Any]] = []
+    if run_dpi_subprocesses and dpi_list:
+        dpi_work = Path(os.environ.get("TEMP") or tempfile.gettempdir()) / "s23_dpi_workers"
+        dpi_work.mkdir(parents=True, exist_ok=True)
+        dpi_pages = [p for p in DPI_PROBE_PAGES if p in pages_list] or pages_list[:3]
+        with ThreadPoolExecutor(max_workers=min(4, len(dpi_list))) as pool:
+            futs = {
+                pool.submit(
+                    _spawn_dpi_subprocess,
+                    sc,
+                    theme=primary_theme,
+                    size_label=base_size,
+                    pages=dpi_pages,
+                    work_dir=dpi_work,
+                ): sc
+                for sc in dpi_list
+            }
+            for fut in as_completed(futs):
+                worker_res = fut.result()
+                dpi_checks.append(worker_res["metrics"])
+                contrast_items.extend(worker_res["contrast_violations"])
+                disabled_items.extend(worker_res["disabled_contrast_items"])
+                overlap_items.extend(worker_res["overlap_violations"])
+                clip_items.extend(worker_res["clip_violations"])
+        dpi_checks.sort(key=lambda item: float(item["requested_scale"]))
+    else:
+        for sc in dpi_list:
+            dpi_checks.append({"requested_scale": float(sc), "actual_dpr": float(sc), "skipped_subprocess": True})
+
+    contrast_dedup = _dedupe_violations(contrast_items)
+    disabled_dedup = _dedupe_violations(disabled_items)
+    overlap_dedup = _dedupe_violations(overlap_items)
+    clip_dedup = _dedupe_violations(clip_items)
+    all_violations = contrast_dedup + overlap_dedup + clip_dedup
+
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "elapsed_seconds": round(time.monotonic() - started, 2),
+        "themes": themes_list,
+        "theme_modes_tested": ["cold_start", "hot_switch"],
+        "sizes": sizes_list,
+        "dpi_scales": dpi_list,
+        "pages_audited": pages_list,
+        "page_visit_counts": page_coverage,
+        "contrast_violations": len(contrast_dedup),
+        "overlap_violations": len(overlap_dedup),
+        "clip_violations": len(clip_dedup),
+        "disabled_contrast_count": len(disabled_dedup),
+        "violations": all_violations,
+        "disabled_contrast_items": disabled_dedup,
+        "dpi_checks": dpi_checks,
+        "screenshots": screenshots,
+    }
+
+    report_file = out_path / "visual-audit-report.json"
+    report_file.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Safe Process Exit (avoids Windows QtWebEngine DLL detach crash after clean shutdown)
+# ---------------------------------------------------------------------------
+def _safe_exit(code: int) -> None:
+    sys.stdout.flush()
+    sys.stderr.flush()
+    has_webengine = any(
+        mod_name in sys.modules
+        for mod_name in ("PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets")
+    )
+    if sys.platform == "win32" and has_webengine:
+        try:
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        except Exception:
+            pass
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.TerminateProcess.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+            k32.TerminateProcess(k32.GetCurrentProcess(), int(code) & 0xFFFFFFFF)
+        except Exception:
+            pass
+        os._exit(code)
+    raise SystemExit(code)
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="COZONE Studio 4-Theme x 4-Size x Multi-DPI Automated Visual Contrast & Clipping Audit Engine"
+    )
+    ap.add_argument("--out-dir", type=Path, help="Output directory for visual-audit-report.json and PNG screenshots.")
+    ap.add_argument("--screens-dir", type=Path, default=None, help="Optional extra directory to mirror S23_*.png screenshots.")
+    ap.add_argument("--themes", type=str, default=",".join(ALL_THEMES), help="Comma-separated themes to audit.")
+    ap.add_argument("--sizes", type=str, default=",".join(ALL_SIZES), help="Comma-separated WxH sizes to audit.")
+    ap.add_argument("--dpi-scales", type=str, default=",".join(str(x) for x in ALL_DPI_SCALES), help="Comma-separated DPI scales.")
+    ap.add_argument("--pages", type=str, default=",".join(ALL_PAGES), help="Comma-separated studio pages to audit.")
+    ap.add_argument("--no-dpi-subprocesses", action="store_true", help="Skip spawning per-DPI child processes.")
+    ap.add_argument("--dpi-worker", type=float, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--dpi-result", type=Path, default=None, help=argparse.SUPPRESS)
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    # FIRST LOCK: refuse real user APPDATA / LOCALAPPDATA before touching Qt or StudioWindow
+    try:
+        assert_sandbox_env()
+    except SandboxViolationError as exc:
+        print(f"[S23 SANDBOX BLOCKED] {exc}", file=sys.stderr)
+        return 2
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    args = _build_arg_parser().parse_args(argv)
+
+    themes = [s.strip() for s in args.themes.split(",") if s.strip()]
+    sizes = [s.strip() for s in args.sizes.split(",") if s.strip()]
+    dpi_scales = [float(s.strip()) for s in args.dpi_scales.split(",") if s.strip()]
+    pages = [s.strip() for s in args.pages.split(",") if s.strip()]
+
+    if args.dpi_worker is not None:
+        if args.dpi_result is None:
+            print("--dpi-result is required with --dpi-worker", file=sys.stderr)
+            return 2
+        _run_dpi_worker_in_process(
+            args.dpi_worker,
+            theme=themes[0] if themes else "obsidian",
+            size_label=sizes[0] if sizes else "1260x830",
+            pages=pages,
+            result_path=args.dpi_result,
+        )
+        return 0
+
+    if args.out_dir is None:
+        print("--out-dir is required", file=sys.stderr)
+        return 2
+
+    report = run_visual_audit(
+        out_dir=args.out_dir,
+        screens_dir=args.screens_dir,
+        themes=themes,
+        sizes=sizes,
+        dpi_scales=dpi_scales,
+        pages=pages,
+        run_dpi_subprocesses=not args.no_dpi_subprocesses,
+    )
+    print(
+        f"[S23 AUDIT] themes={len(report['themes'])} sizes={len(report['sizes'])} "
+        f"dpi={len(report['dpi_scales'])} pages={len(report['pages_audited'])} "
+        f"contrast={report['contrast_violations']} overlap={report['overlap_violations']} "
+        f"clip={report['clip_violations']} disabled_low_contrast={report['disabled_contrast_count']} "
+        f"screenshots={len(report['screenshots'])} elapsed={report['elapsed_seconds']}s"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    _safe_exit(main())
