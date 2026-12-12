@@ -22,9 +22,12 @@ from pathlib import Path
 import posixpath
 import re
 import stat
+import struct
+from typing import NoReturn
 import unicodedata
 from urllib.parse import unquote, urlsplit
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 import zipfile
 import zlib
 
@@ -224,8 +227,9 @@ _HTML_META_CHARSET_RE = re.compile(
 )
 
 # Strict XXE / DTD patterns
-_XXE_STRICT_RE = re.compile(br"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_XXE_STRICT_RE = re.compile(br"<!\s*(?:DOCTYPE|ENTITY|ELEMENT|ATTLIST|NOTATION)\b", re.IGNORECASE)
 _XXE_ENTITY_RE = re.compile(br"<!\s*ENTITY\b", re.IGNORECASE)
+_DOCTYPE_START_RE = re.compile(br"<!\s*DOCTYPE\b", re.IGNORECASE)
 _DOCTYPE_ANY_RE = re.compile(br"<!\s*DOCTYPE\b[^>]*>", re.IGNORECASE | re.DOTALL)
 _SAFE_XHTML_DOCTYPE_RE = re.compile(
     br"^<!\s*DOCTYPE\s+html(?:\s+PUBLIC\s+"
@@ -252,13 +256,66 @@ _ISBN_CLEAN_RE = re.compile(r"(?:97[89][-\s]?(?:\d[-\s]?){9}\d|(?:\d[-\s]?){9}[\
 _YEAR_RE = re.compile(r"\b(1[5-9]\d{2}|20\d{2})\b")
 
 
-def _check_cancel(cancel: Callable[[], bool] | None) -> None:
+class EbookParseError(ValueError):
+    """Structured parse error raised on malformed, hostile, or unsupported ebook inputs.
+
+    Subclasses ``ValueError`` for 100% backward compatibility with callers catching ``ValueError``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "parse_error",
+        format_name: str = "",
+        detail: str = "",
+        path: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.format_name = format_name
+        self.detail = detail or message
+        self.path = path
+
+
+class EbookCancelledError(EbookParseError):
+    """Raised when a caller-supplied cancellation callback aborts ebook parsing."""
+
+    def __init__(
+        self,
+        message: str = "电子书解析已取消",
+        *,
+        format_name: str = "",
+        path: str = "",
+    ) -> None:
+        super().__init__(message, code="cancelled", format_name=format_name, detail=message, path=path)
+
+
+def _check_cancel(
+    cancel: Callable[[], bool] | None,
+    *,
+    format_name: str = "",
+    path: str = "",
+) -> None:
     if cancel is not None and cancel():
-        raise ValueError("电子书解析已取消")
+        raise EbookCancelledError("电子书解析已取消", format_name=format_name, path=path)
 
 
-def _fail(msg: str) -> None:
-    raise ValueError(f"电子书解析校验失败：{msg}")
+def _fail(
+    msg: str,
+    *,
+    code: str = "parse_error",
+    format_name: str = "",
+    path: str = "",
+) -> NoReturn:
+    raise EbookParseError(
+        f"电子书解析校验失败：{msg}",
+        code=code,
+        format_name=format_name,
+        detail=msg,
+        path=path,
+    )
 
 
 def _local_tag(tag: str) -> str:
@@ -303,27 +360,107 @@ def _is_valid_image_bytes(data: bytes) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _expat_security_preflight(
+    body: bytes,
+    *,
+    max_nodes: int,
+    max_depth: int,
+    cancel: Callable[[], bool] | None = None,
+    format_name: str = "",
+    path: str = "",
+) -> None:
+    """Fast streaming Expat gate blocking DTD/ENTITY/XXE and excessive nesting before tree allocation."""
+    ep = expat.ParserCreate()
+    if hasattr(ep, "SetParamEntityParsing"):
+        ep.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+
+    depth = 0
+    nodes = 0
+
+    def _block_dtd(*_args: object) -> NoReturn:
+        _fail("不接受 DTD 或实体声明 (XXE)", code="xml_xxe_blocked", format_name=format_name, path=path)
+
+    def _block_external(*_args: object) -> NoReturn:
+        _fail("不接受外部实体引用 (XXE)", code="xml_xxe_blocked", format_name=format_name, path=path)
+
+    def _on_start(_name: str, _attrs: dict[str, str]) -> None:
+        nonlocal depth, nodes
+        depth += 1
+        nodes += 1
+        if depth > max_depth:
+            _fail("XML 嵌套深度超过安全预算", code="xml_nesting_too_deep", format_name=format_name, path=path)
+        if nodes > max_nodes:
+            _fail("XML 节点数超过安全预算", code="xml_node_limit_exceeded", format_name=format_name, path=path)
+
+    def _on_end(_name: str) -> None:
+        nonlocal depth
+        depth -= 1
+
+    ep.StartDoctypeDeclHandler = _block_dtd
+    ep.EntityDeclHandler = _block_dtd
+    ep.UnparsedEntityDeclHandler = _block_dtd
+    ep.NotationDeclHandler = _block_dtd
+    ep.ExternalEntityRefHandler = _block_external
+    ep.StartElementHandler = _on_start
+    ep.EndElementHandler = _on_end
+
+    try:
+        total = len(body)
+        for start in range(0, total, 16384):
+            _check_cancel(cancel, format_name=format_name, path=path)
+            end = min(total, start + 16384)
+            ep.Parse(body[start:end], end >= total)
+        if total == 0:
+            ep.Parse(b"", True)
+    except EbookParseError:
+        raise
+    except (expat.ExpatError, UnicodeError, LookupError) as exc:
+        raise EbookParseError(
+            "电子书解析校验失败：XML 结构无效",
+            code="xml_malformed",
+            format_name=format_name,
+            detail="XML 结构无效",
+            path=path,
+        ) from exc
+
+
 def _safe_parse_xml(
     body: bytes,
     *,
-    max_bytes: int = MAX_OPF_XML_BYTES,
-    max_nodes: int = MAX_XML_NODES,
-    max_depth: int = MAX_XML_DEPTH,
+    max_bytes: int | None = None,
+    max_nodes: int | None = None,
+    max_depth: int | None = None,
     cancel: Callable[[], bool] | None = None,
+    format_name: str = "",
+    path: str = "",
 ) -> ET.Element:
-    """Parse XML strictly via XMLPullParser while blocking all DTD and ENTITY XXE."""
-    if len(body) > max_bytes:
-        _fail("XML 大小超过安全预算")
+    """Parse XML strictly via Expat pre-gate + XMLPullParser while blocking DTD/ENTITY XXE & deep nesting."""
+    eff_max_bytes = MAX_OPF_XML_BYTES if max_bytes is None else max_bytes
+    eff_max_nodes = MAX_XML_NODES if max_nodes is None else max_nodes
+    eff_max_depth = MAX_XML_DEPTH if max_depth is None else max_depth
+
+    if len(body) > eff_max_bytes:
+        _fail("XML 大小超过安全预算", code="xml_too_large", format_name=format_name, path=path)
     no_nul = body.replace(b"\x00", b"")
     if _XXE_STRICT_RE.search(no_nul):
-        _fail("不接受 DTD 或实体声明 (XXE)")
+        _fail("不接受 DTD 或实体声明 (XXE)", code="xml_xxe_blocked", format_name=format_name, path=path)
+
+    _expat_security_preflight(
+        body,
+        max_nodes=eff_max_nodes,
+        max_depth=eff_max_depth,
+        cancel=cancel,
+        format_name=format_name,
+        path=path,
+    )
+
     parser = ET.XMLPullParser(events=("start", "end"))
     count = 0
     depth = 0
     root: ET.Element | None = None
     try:
         for start in range(0, len(body), 16384):
-            _check_cancel(cancel)
+            _check_cancel(cancel, format_name=format_name, path=path)
             parser.feed(body[start:start + 16384])
             for event, elem in parser.read_events():
                 if event == "start":
@@ -331,56 +468,118 @@ def _safe_parse_xml(
                         root = elem
                     count += 1
                     depth += 1
-                    if count > max_nodes or depth > max_depth:
-                        _fail("XML 节点数或嵌套深度超过预算")
+                    if depth > eff_max_depth:
+                        _fail(
+                            "XML 嵌套深度超过安全预算",
+                            code="xml_nesting_too_deep",
+                            format_name=format_name,
+                            path=path,
+                        )
+                    if count > eff_max_nodes:
+                        _fail(
+                            "XML 节点数超过安全预算",
+                            code="xml_node_limit_exceeded",
+                            format_name=format_name,
+                            path=path,
+                        )
                 else:
                     depth -= 1
         parser.close()
+    except EbookParseError:
+        raise
     except (ET.ParseError, UnicodeError, LookupError) as exc:
-        raise ValueError("电子书解析校验失败：XML 结构无效") from exc
+        raise EbookParseError(
+            "电子书解析校验失败：XML 结构无效",
+            code="xml_malformed",
+            format_name=format_name,
+            detail="XML 结构无效",
+            path=path,
+        ) from exc
     if root is None or depth != 0:
-        _fail("XML 结构不完整")
+        _fail("XML 结构不完整", code="xml_malformed", format_name=format_name, path=path)
     return root
 
 
-def _verify_xhtml_no_xxe(raw_bytes: bytes) -> None:
+def _verify_xhtml_no_xxe(
+    raw_bytes: bytes,
+    *,
+    format_name: str = "",
+    path: str = "",
+) -> None:
     """Reject XXE <!ENTITY or external/subset <!DOCTYPE in XHTML chapters and nav docs."""
     no_nul = raw_bytes.replace(b"\x00", b"")
     if _XXE_ENTITY_RE.search(no_nul):
-        _fail("XHTML 含禁止的 ENTITY 实体声明 (XXE)")
-    if b"<!doctype" in no_nul.lower():
+        _fail("XHTML 含禁止的 ENTITY 实体声明 (XXE)", code="xml_xxe_blocked", format_name=format_name, path=path)
+    if _DOCTYPE_START_RE.search(no_nul):
         if re.search(br"<!\s*DOCTYPE\b[^>\[]*\[", no_nul, re.IGNORECASE | re.DOTALL):
-            _fail("XHTML 含禁止的内部 DTD 子集 (XXE)")
+            _fail("XHTML 含禁止的内部 DTD 子集 (XXE)", code="xml_xxe_blocked", format_name=format_name, path=path)
+        matched_any = False
         for match in _DOCTYPE_ANY_RE.finditer(no_nul):
+            matched_any = True
             decl = match.group(0).strip()
             if not _SAFE_XHTML_DOCTYPE_RE.match(decl):
-                _fail("XHTML 含不允许的外部 DOCTYPE 声明")
+                _fail("XHTML 含不允许的外部 DOCTYPE 声明 (XXE)", code="xml_xxe_blocked", format_name=format_name, path=path)
+        if not matched_any:
+            _fail("XHTML 含不完整的 DOCTYPE 声明 (XXE)", code="xml_xxe_blocked", format_name=format_name, path=path)
 
 
-def _validate_zip_member_path(name: str) -> str:
-    """Validate ZIP member path against ZipSlip, drive prefixes, and control chars."""
-    return _ev._member_path(name)
+def _validate_zip_member_path(
+    name: str,
+    *,
+    format_name: str = "epub",
+    path: str = "",
+) -> str:
+    """Validate ZIP member path against ZipSlip, drive prefixes, backslashes, and control chars."""
+    if (
+        not isinstance(name, str)
+        or not name
+        or len(name) > 1024
+        or "\\" in name
+        or name.startswith("/")
+        or "//" in name
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        or re.match(r"^[A-Za-z]:", name)
+    ):
+        _fail("ZIP 成员路径无效或越界 (ZipSlip)", code="zip_path_traversal", format_name=format_name, path=path)
+    trimmed = name[:-1] if name.endswith("/") else name
+    parts = trimmed.split("/")
+    if not trimmed or any(part in ("", ".", "..") for part in parts):
+        _fail("ZIP 成员路径越界或含歧义 (ZipSlip)", code="zip_path_traversal", format_name=format_name, path=path)
+    return "/".join(parts)
 
 
-def _resolve_package_href(href: str, parent_dir: str = "", *, allow_fragment: bool = True) -> tuple[str, str]:
+def _resolve_package_href(
+    href: str,
+    parent_dir: str = "",
+    *,
+    allow_fragment: bool = True,
+    format_name: str = "epub",
+    path: str = "",
+) -> tuple[str, str]:
     """Resolve an EPUB-internal relative href into (normalized_package_path, fragment)."""
     if not isinstance(href, str) or not href.strip() or len(href) > 2048:
-        _fail("EPUB 资源引用为空或超长")
+        _fail("EPUB 资源引用为空或超长", code="zip_path_traversal", format_name=format_name, path=path)
     cleaned = href.strip()
     parsed = urlsplit(cleaned)
     if parsed.scheme or parsed.netloc:
-        _fail("EPUB 包内引用不允许外部协议或主机")
+        _fail("EPUB 包内引用不允许外部协议或主机", code="zip_path_traversal", format_name=format_name, path=path)
     if not allow_fragment and parsed.fragment:
-        _fail("EPUB 包引用不允许片段标识")
+        _fail("EPUB 包引用不允许片段标识", code="zip_path_traversal", format_name=format_name, path=path)
     raw_path = parsed.path
     if not raw_path:
         return parent_dir, parsed.fragment
     if re.search(r"%(?![0-9a-fA-F]{2})", raw_path):
-        _fail("EPUB 包路径百分号编码无效")
+        _fail("EPUB 包路径百分号编码无效", code="zip_path_traversal", format_name=format_name, path=path)
     try:
         decoded = unquote(raw_path, errors="strict")
     except UnicodeError as exc:
-        raise ValueError("电子书解析校验失败：EPUB 包路径编码无效") from exc
+        raise EbookParseError(
+            "电子书解析校验失败：EPUB 包路径编码无效",
+            code="zip_path_traversal",
+            format_name=format_name,
+            detail="EPUB 包路径编码无效",
+            path=path,
+        ) from exc
     if (
         not decoded
         or decoded.startswith("/")
@@ -388,10 +587,10 @@ def _resolve_package_href(href: str, parent_dir: str = "", *, allow_fragment: bo
         or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded)
         or re.match(r"^[A-Za-z]:", decoded)
     ):
-        _fail("EPUB 包路径越界")
+        _fail("EPUB 包路径越界 (ZipSlip)", code="zip_path_traversal", format_name=format_name, path=path)
     joined = posixpath.normpath(posixpath.join(parent_dir, decoded)) if parent_dir else posixpath.normpath(decoded)
     if joined in ("", ".", "..") or joined.startswith("../") or joined.startswith("/"):
-        _fail("EPUB 包路径越界 (ZipSlip)")
+        _fail("EPUB 包路径越界 (ZipSlip)", code="zip_path_traversal", format_name=format_name, path=path)
     return joined, parsed.fragment
 
 
@@ -399,30 +598,39 @@ def _read_zip_member_bounded(
     archive: zipfile.ZipFile,
     info: zipfile.ZipInfo,
     *,
-    budget: int = MAX_MEMBER_BYTES,
+    budget: int | None = None,
     cancel: Callable[[], bool] | None = None,
+    format_name: str = "epub",
+    path: str = "",
 ) -> bytes:
-    """Read a ZIP member strictly in memory enforcing size and 500x compression ratio."""
-    effective_cap = min(budget, MAX_MEMBER_BYTES)
+    """Read a ZIP member strictly in memory enforcing per-entry cap, budget, and 500x ratio."""
+    member_cap = MAX_MEMBER_BYTES
+    effective_cap = member_cap if budget is None else min(budget, member_cap)
     ratio_cap = max(1, info.compress_size) * MAX_COMPRESSION_RATIO
-    if info.file_size < 0 or info.file_size > effective_cap:
-        _fail("ZIP 成员大小超过安全上限")
+    if info.file_size < 0:
+        _fail("ZIP 成员大小元数据无效", code="epub_corrupt", format_name=format_name, path=path)
     if info.file_size > ratio_cap:
-        _fail("ZIP 成员压缩比超过 500x 安全上限")
+        _fail("ZIP 成员压缩比超过 500x 安全上限 (ZIP 炸弹)", code="zip_bomb", format_name=format_name, path=path)
+    if info.file_size > member_cap:
+        _fail("ZIP 成员大小超过安全上限", code="zip_member_too_large", format_name=format_name, path=path)
+    if info.file_size > effective_cap:
+        _fail("ZIP 成员大小超过展开总预算", code="zip_total_too_large", format_name=format_name, path=path)
+    hard_cap = min(effective_cap, ratio_cap, info.file_size)
     chunks: list[bytes] = []
     total = 0
     with archive.open(info) as handle:
         while True:
-            _check_cancel(cancel)
-            chunk = handle.read(_READ_CHUNK)
+            _check_cancel(cancel, format_name=format_name, path=path)
+            step = min(_READ_CHUNK, max(1, hard_cap - total + 1))
+            chunk = handle.read(step)
             if not chunk:
                 break
             total += len(chunk)
-            if total > effective_cap or total > info.file_size or total > ratio_cap:
-                _fail("ZIP 成员实际解压字节数超过安全预算")
+            if total > hard_cap:
+                _fail("ZIP 成员实际解压字节数超过安全预算 (ZIP 炸弹)", code="zip_bomb", format_name=format_name, path=path)
             chunks.append(chunk)
     if total != info.file_size:
-        _fail("ZIP 成员数据被截断")
+        _fail("ZIP 成员数据被截断", code="epub_truncated", format_name=format_name, path=path)
     return b"".join(chunks)
 
 
@@ -729,41 +937,92 @@ def _blocks_from_plain_text(plain_text: str) -> list[BlockNode]:
 # ---------------------------------------------------------------------------
 
 
+def _normalize_decoded_text(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\x1a")
+
+
+def _count_pua_chars(text: str) -> int:
+    return sum(1 for ch in text if 0xE000 <= ord(ch) <= 0xF8FF)
+
+
 def decode_text_bytes(raw: bytes, *, declared_encoding: str = "") -> str:
-    """Decode bytes using utf-8-sig -> utf-16 BOM -> gb18030 -> big5 -> charset_normalizer."""
+    """Decode bytes via utf-8-sig -> utf-16 BOM -> gb18030 -> big5 -> safe fallback.
+
+    Never raises an unhandled ``UnicodeDecodeError``.
+    """
     if not raw:
         return ""
-    candidates: list[str] = []
+
     if declared_encoding:
-        candidates.append(declared_encoding)
-
-    bom_utf16 = (b"\xff\xfe", b"\xfe\xff")
-    bom_utf32 = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
-    if raw.startswith(bom_utf32):
-        candidates.append("utf-32")
-    elif raw.startswith(bom_utf16):
-        # utf-8-sig fails immediately on 0xFF/0xFE, then utf-16 BOM succeeds cleanly.
-        candidates.extend(["utf-8-sig", "utf-16"])
-    else:
-        candidates.extend(["utf-8-sig", "gb18030", "big5"])
-
-    for enc in candidates:
         try:
-            text = raw.decode(enc)
-            return text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\x1a")
+            return _normalize_decoded_text(raw.decode(declared_encoding))
         except (UnicodeDecodeError, LookupError):
-            continue
+            pass
+
+    bom_utf32 = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
+    bom_utf16 = (b"\xff\xfe", b"\xfe\xff")
+    if raw.startswith(bom_utf32):
+        try:
+            return _normalize_decoded_text(raw.decode("utf-32"))
+        except UnicodeDecodeError:
+            codec = "utf-32-le" if raw.startswith(b"\xff\xfe\x00\x00") else "utf-32-be"
+            body = raw[4:]
+            rem = len(body) % 4
+            if rem:
+                body = body[:-rem]
+            return _normalize_decoded_text(body.decode(codec, errors="replace"))
+
+    if raw.startswith(bom_utf16):
+        try:
+            return _normalize_decoded_text(raw.decode("utf-16"))
+        except UnicodeDecodeError:
+            codec = "utf-16-le" if raw.startswith(b"\xff\xfe") else "utf-16-be"
+            body = raw[2:]
+            if len(body) % 2:
+                body = body[:-1]
+            return _normalize_decoded_text(body.decode(codec, errors="replace"))
+
+    # Non-BOM fallback chain: utf-8-sig -> gb18030 -> big5 -> charset_normalizer -> utf-8 replace
+    try:
+        return _normalize_decoded_text(raw.decode("utf-8-sig"))
+    except UnicodeDecodeError:
+        pass
+
+    gb_text: str | None = None
+    try:
+        gb_text = raw.decode("gb18030")
+    except UnicodeDecodeError:
+        gb_text = None
+
+    if gb_text is not None:
+        gb_pua = _count_pua_chars(gb_text[:8192])
+        if gb_pua == 0:
+            return _normalize_decoded_text(gb_text)
+        # Big5 punctuation/common chars decode into Private Use Area codepoints under gb18030;
+        # prefer big5 when big5 decodes cleanly with strictly fewer PUA characters.
+        try:
+            b5_text = raw.decode("big5")
+        except UnicodeDecodeError:
+            return _normalize_decoded_text(gb_text)
+        if _count_pua_chars(b5_text[:8192]) < gb_pua:
+            return _normalize_decoded_text(b5_text)
+        return _normalize_decoded_text(gb_text)
+
+    try:
+        return _normalize_decoded_text(raw.decode("big5"))
+    except UnicodeDecodeError:
+        pass
 
     try:
         from charset_normalizer import from_bytes
 
         best = from_bytes(raw).best()
         if best is not None:
-            return str(best).replace("\r\n", "\n").replace("\r", "\n").rstrip("\x1a")
-    except Exception:
+            return _normalize_decoded_text(str(best))
+    except (ImportError, ValueError, RuntimeError):
         pass
 
-    return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").rstrip("\x1a")
+    return _normalize_decoded_text(raw.decode("utf-8", errors="replace"))
 
 
 def _match_txt_heading(line: str) -> tuple[str, int] | None:
@@ -954,55 +1213,84 @@ def split_txt_chapters(text: str, *, fallback_title: str = "正文") -> list[Cha
 
 
 def _validate_and_read_txt(file_path: Path, *, cancel: Callable[[], bool] | None = None) -> str:
-    _check_cancel(cancel)
+    path_str = str(file_path)
+    _check_cancel(cancel, format_name="txt", path=path_str)
     with file_path.open("rb") as stream:
         size = os.fstat(stream.fileno()).st_size
         if size <= 0 or size > MAX_TXT_FILE_BYTES:
-            _fail("文本文件为空或超过 128 MB 预算")
+            _fail(
+                "文本文件为空或超过 128 MB 预算",
+                code="txt_empty_or_oversize",
+                format_name="txt",
+                path=path_str,
+            )
         sample = stream.read(_READ_CHUNK)
-        _check_cancel(cancel)
-        # Validate decodable plain text without binary control bytes or HTML error wrappers
-        sample_text: str | None = None
-        bom16 = (b"\xff\xfe", b"\xfe\xff")
-        bom32 = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
-        if sample.startswith(bom32):
-            probe_encodings: tuple[str, ...] = ("utf-32",)
-        elif sample.startswith(bom16):
-            probe_encodings = ("utf-16",)
-        else:
-            probe_encodings = ("utf-8-sig", "gb18030", "big5")
-
-        for enc in probe_encodings:
-            for trim in range(4):
-                if len(sample) - trim < 0:
-                    continue
-                try:
-                    sample_text = sample[: len(sample) - trim].decode(enc)
-                    break
-                except UnicodeError:
-                    continue
-            if sample_text is not None:
-                break
+        _check_cancel(cancel, format_name="txt", path=path_str)
 
         allowed_ctrl = {9, 10, 12, 13, 26}
-        if sample_text is None or any(
-            ord(ch) < 32 and ord(ch) not in allowed_ctrl for ch in sample_text
-        ):
-            _fail("文件含二进制控制字节，不是可识别的纯文本")
-        if not sample_text.strip():
-            stream.seek(0)
-            full_raw = stream.read()
-        else:
+        bom16 = (b"\xff\xfe", b"\xfe\xff")
+        bom32 = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
+        has_wide_bom = sample.startswith(bom32) or sample.startswith(bom16)
+
+        if not has_wide_bom:
+            # Non-wide plain text encodings (UTF-8, GB18030, Big5, ASCII, Shift-JIS, Latin-1)
+            # never contain raw NUL or binary control bytes outside TAB/LF/FF/CR/SUB.
+            if any(byte_val < 32 and byte_val not in allowed_ctrl for byte_val in sample):
+                _fail(
+                    "文件含二进制控制字节，不是可识别的纯文本",
+                    code="txt_binary_content",
+                    format_name="txt",
+                    path=path_str,
+                )
+
+        # Decode bounded sample cleanly (handling multi-byte boundary splits without raising UnicodeError).
+        sample_for_decode = sample
+        if size > len(sample):
+            # Trim up to 3 trailing bytes if the 64 KB window cut a multi-byte character.
+            probe_encodings = (
+                ("utf-32",) if sample.startswith(bom32)
+                else ("utf-16",) if sample.startswith(bom16)
+                else ("utf-8-sig", "gb18030", "big5")
+            )
+            trimmed_ok = False
+            for enc in probe_encodings:
+                for trim in range(4):
+                    if len(sample) - trim <= 0:
+                        continue
+                    try:
+                        sample[: len(sample) - trim].decode(enc)
+                        sample_for_decode = sample[: len(sample) - trim]
+                        trimmed_ok = True
+                        break
+                    except UnicodeError:
+                        continue
+                if trimmed_ok:
+                    break
+
+        sample_text = decode_text_bytes(sample_for_decode)
+        if any(ord(ch) < 32 and ord(ch) not in allowed_ctrl for ch in sample_text):
+            _fail(
+                "文件含二进制控制字节，不是可识别的纯文本",
+                code="txt_binary_content",
+                format_name="txt",
+                path=path_str,
+            )
+        if sample_text.strip():
             head_low = sample_text.lstrip()[:15].lower()
             if head_low.startswith(("<!doctype", "<html", "<?xml")):
-                _fail("来源内容为 HTML/XML 网页而非纯文本文件")
-            stream.seek(0)
-            full_raw = stream.read()
+                _fail(
+                    "来源内容为 HTML/XML 网页而非纯文本文件",
+                    code="txt_html_wrapper",
+                    format_name="txt",
+                    path=path_str,
+                )
+        stream.seek(0)
+        full_raw = stream.read()
 
-    _check_cancel(cancel)
+    _check_cancel(cancel, format_name="txt", path=path_str)
     decoded = decode_text_bytes(full_raw)
     if not decoded.strip():
-        _fail("文本文件内容为空")
+        _fail("文本文件内容为空", code="txt_empty_or_oversize", format_name="txt", path=path_str)
     return decoded
 
 
@@ -1191,20 +1479,23 @@ def _validate_epub_encryption_xml(
     enc_info: zipfile.ZipInfo,
     *,
     cancel: Callable[[], bool] | None = None,
+    path: str = "",
 ) -> None:
     """Allow standard IDPF/Adobe font obfuscation only; reject encrypted EPUB content."""
     root = _safe_parse_xml(
-        _read_zip_member_bounded(archive, enc_info, budget=_ev.MAX_XML_BYTES, cancel=cancel),
+        _read_zip_member_bounded(archive, enc_info, budget=_ev.MAX_XML_BYTES, cancel=cancel, format_name="epub", path=path),
         max_bytes=_ev.MAX_XML_BYTES,
         cancel=cancel,
+        format_name="epub",
+        path=path,
     )
     if _local_tag(root.tag) != "encryption":
-        _fail("EPUB encryption.xml 根元素无效")
+        _fail("EPUB encryption.xml 根元素无效", code="epub_corrupt", format_name="epub", path=path)
     for encrypted_data in root.iter():
         if _local_tag(encrypted_data.tag) == "EncryptionMethod":
             algo = (encrypted_data.get("Algorithm") or "").strip()
             if algo not in _FONT_OBFUSCATION_ALGOS:
-                _fail("不支持受 DRM 或内容加密保护的 EPUB")
+                _fail("不支持受 DRM 或内容加密保护的 EPUB", code="epub_drm_protected", format_name="epub", path=path)
 
 
 def _extract_isbn(candidates: list[str]) -> str:
@@ -1228,8 +1519,9 @@ def _parse_ncx_toc(
     toc_map: dict[str, tuple[str, int]],
     *,
     cancel: Callable[[], bool] | None = None,
+    path: str = "",
 ) -> None:
-    root = _safe_parse_xml(ncx_bytes, max_bytes=MAX_OPF_XML_BYTES, cancel=cancel)
+    root = _safe_parse_xml(ncx_bytes, max_bytes=MAX_OPF_XML_BYTES, cancel=cancel, format_name="epub", path=path)
     nav_map: ET.Element | None = None
     for child in root:
         if _local_tag(child.tag) == "navMap":
@@ -1239,6 +1531,8 @@ def _parse_ncx_toc(
         return
 
     def _walk_points(parent: ET.Element, level: int) -> None:
+        if level > MAX_XML_DEPTH:
+            return
         for elem in parent:
             if _local_tag(elem.tag) != "navPoint":
                 continue
@@ -1270,8 +1564,10 @@ def _parse_nav_xhtml_toc(
     nav_bytes: bytes,
     nav_dir: str,
     toc_map: dict[str, tuple[str, int]],
+    *,
+    path: str = "",
 ) -> None:
-    _verify_xhtml_no_xxe(nav_bytes)
+    _verify_xhtml_no_xxe(nav_bytes, format_name="epub", path=path)
     nav_html = _decode_xml_or_html_bytes(nav_bytes)
     nav_parser = _EpubNavTocParser()
     nav_parser.feed(nav_html)
@@ -1288,34 +1584,41 @@ def _parse_nav_xhtml_toc(
 
 def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) -> BookDocument:
     """Parse an EPUB 2/3 archive strictly in memory without extracting any file to disk."""
-    _check_cancel(cancel)
+    path_str = str(file_path)
+    _check_cancel(cancel, format_name="epub", path=path_str)
     with file_path.open("rb") as stream:
         file_size = os.fstat(stream.fileno()).st_size
         if not 16 <= file_size <= MAX_FILE_BYTES:
-            _fail("EPUB 文件为空或超过 512 MB 大小上限")
+            _fail("EPUB 文件为空或超过 512 MB 大小上限", code="epub_oversize_or_empty", format_name="epub", path=path_str)
         if stream.read(4) != b"PK\x03\x04":
-            _fail("不是有效的 EPUB ZIP 容器")
+            _fail("不是有效的 EPUB ZIP 容器", code="epub_invalid_zip", format_name="epub", path=path_str)
         stream.seek(0)
 
         try:
             with zipfile.ZipFile(stream) as archive:
                 infos = archive.infolist()
                 if not 1 <= len(infos) <= MAX_ENTRIES:
-                    _fail("EPUB ZIP 成员数量超出允许范围")
+                    _fail("EPUB ZIP 成员数量超出允许范围", code="zip_too_many_entries", format_name="epub", path=path_str)
 
                 members: dict[str, zipfile.ZipInfo] = {}
                 folded_members: dict[str, tuple[str, zipfile.ZipInfo]] = {}
                 prefixes: dict[str, tuple[str, bool]] = {}
+                header_offsets: set[int] = set()
                 total_expanded = 0
 
                 for info in infos:
-                    _check_cancel(cancel)
+                    _check_cancel(cancel, format_name="epub", path=path_str)
                     if info.orig_filename != info.filename:
-                        _fail("EPUB ZIP 原始成员名含非法控制字符")
-                    norm_name = _validate_zip_member_path(info.filename)
+                        _fail(
+                            "EPUB ZIP 原始成员名含非法控制字符",
+                            code="zip_path_traversal",
+                            format_name="epub",
+                            path=path_str,
+                        )
+                    norm_name = _validate_zip_member_path(info.filename, format_name="epub", path=path_str)
                     folded = unicodedata.normalize("NFC", norm_name).casefold()
                     if folded in folded_members:
-                        _fail("EPUB ZIP 存在重名成员冲突")
+                        _fail("EPUB ZIP 存在重名成员冲突", code="epub_corrupt", format_name="epub", path=path_str)
 
                     parts = norm_name.split("/")
                     for idx in range(1, len(parts) + 1):
@@ -1324,30 +1627,91 @@ def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
                         is_dir_prefix = idx < len(parts) or info.is_dir()
                         ident = (prefix, is_dir_prefix)
                         if canon in prefixes and prefixes[canon] != ident:
-                            _fail("EPUB ZIP 目录与文件路径冲突")
+                            _fail("EPUB ZIP 目录与文件路径冲突", code="epub_corrupt", format_name="epub", path=path_str)
                         prefixes[canon] = ident
 
-                    if (
-                        info.flag_bits & 1
-                        or stat.S_ISLNK(info.external_attr >> 16)
-                        or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-                    ):
-                        _fail("EPUB ZIP 含加密成员、符号链接或不支持的压缩算法")
+                    if info.flag_bits & 1:
+                        _fail("不支持受加密保护的 EPUB", code="epub_encrypted", format_name="epub", path=path_str)
+                    if stat.S_ISLNK(info.external_attr >> 16):
+                        _fail("EPUB ZIP 含非法符号链接成员", code="zip_path_traversal", format_name="epub", path=path_str)
+                    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                        _fail(
+                            "EPUB ZIP 含不支持的压缩算法",
+                            code="epub_unsupported_compression",
+                            format_name="epub",
+                            path=path_str,
+                        )
+                    if info.is_dir() and (info.file_size or info.CRC):
+                        _fail("EPUB ZIP 目录成员不为空", code="epub_corrupt", format_name="epub", path=path_str)
+                    if info.header_offset in header_offsets or info.header_offset < 0:
+                        _fail(
+                            "EPUB ZIP 存在重叠成员偏移 (ZIP 炸弹)",
+                            code="zip_bomb",
+                            format_name="epub",
+                            path=path_str,
+                        )
+                    header_offsets.add(info.header_offset)
                     if info.file_size < 0 or info.compress_size < 0:
-                        _fail("EPUB ZIP 成员大小元数据无效")
-                    if info.file_size > MAX_MEMBER_BYTES:
-                        _fail("EPUB ZIP 单个成员超过 128 MB 安全上限")
+                        _fail("EPUB ZIP 成员大小元数据无效", code="epub_corrupt", format_name="epub", path=path_str)
                     if info.file_size > max(1, info.compress_size) * MAX_COMPRESSION_RATIO:
-                        _fail("EPUB ZIP 成员压缩膨胀比超过 500x 安全上限")
+                        _fail(
+                            "EPUB ZIP 成员压缩膨胀比超过 500x 安全上限 (ZIP 炸弹)",
+                            code="zip_bomb",
+                            format_name="epub",
+                            path=path_str,
+                        )
+                    if info.file_size > MAX_MEMBER_BYTES:
+                        _fail(
+                            "EPUB ZIP 单个成员超过安全上限",
+                            code="zip_member_too_large",
+                            format_name="epub",
+                            path=path_str,
+                        )
                     total_expanded += info.file_size
                     if total_expanded > MAX_EXPANDED_BYTES:
-                        _fail("EPUB ZIP 展开总大小超过 512 MB 预算")
+                        _fail(
+                            "EPUB ZIP 展开总大小超过安全预算",
+                            code="zip_total_too_large",
+                            format_name="epub",
+                            path=path_str,
+                        )
 
                     if not info.is_dir():
                         members[norm_name] = info
                         folded_members[folded] = (norm_name, info)
                     else:
                         folded_members[folded] = (norm_name, info)
+
+                actual_bytes_read = 0
+
+                def _read_bounded(info_obj: zipfile.ZipInfo, *, max_cap: int | None = None) -> bytes:
+                    nonlocal actual_bytes_read
+                    remaining = MAX_EXPANDED_BYTES - actual_bytes_read
+                    if remaining < 0:
+                        _fail(
+                            "EPUB ZIP 展开总大小超过安全预算",
+                            code="zip_total_too_large",
+                            format_name="epub",
+                            path=path_str,
+                        )
+                    effective = remaining if max_cap is None else min(max_cap, remaining)
+                    data = _read_zip_member_bounded(
+                        archive,
+                        info_obj,
+                        budget=effective,
+                        cancel=cancel,
+                        format_name="epub",
+                        path=path_str,
+                    )
+                    actual_bytes_read += len(data)
+                    if actual_bytes_read > MAX_EXPANDED_BYTES:
+                        _fail(
+                            "EPUB ZIP 实际展开总字节数超过安全预算",
+                            code="zip_total_too_large",
+                            format_name="epub",
+                            path=path_str,
+                        )
+                    return data
 
                 def _lookup_member(pkg_path: str) -> tuple[str, zipfile.ZipInfo] | None:
                     exact = members.get(pkg_path)
@@ -1360,69 +1724,149 @@ def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
 
                 mime_hit = _lookup_member("mimetype")
                 if mime_hit is not None:
-                    mime_raw = _read_zip_member_bounded(archive, mime_hit[1], budget=64, cancel=cancel)
+                    mime_raw = _read_bounded(mime_hit[1], max_cap=64)
                     if mime_raw.strip() != b"application/epub+zip":
-                        _fail("EPUB mimetype 声明不匹配 application/epub+zip")
+                        _fail(
+                            "EPUB mimetype 声明不匹配 application/epub+zip",
+                            code="epub_invalid_mimetype",
+                            format_name="epub",
+                            path=path_str,
+                        )
 
                 if _lookup_member("META-INF/rights.xml") is not None:
-                    _fail("当前不支持带 DRM 授权限制的 EPUB")
+                    _fail(
+                        "当前不支持带 DRM 授权限制的 EPUB",
+                        code="epub_drm_protected",
+                        format_name="epub",
+                        path=path_str,
+                    )
                 enc_hit = _lookup_member("META-INF/encryption.xml")
                 if enc_hit is not None:
-                    _validate_epub_encryption_xml(archive, enc_hit[1], cancel=cancel)
+                    _validate_epub_encryption_xml(archive, enc_hit[1], cancel=cancel, path=path_str)
+
+                _SECURITY_CODES = frozenset({
+                    "xml_xxe_blocked",
+                    "xml_nesting_too_deep",
+                    "xml_node_limit_exceeded",
+                    "xml_too_large",
+                    "zip_path_traversal",
+                    "zip_bomb",
+                    "zip_member_too_large",
+                    "zip_total_too_large",
+                    "cancelled",
+                })
+
+                def _extract_opf_sections(root_el: ET.Element) -> tuple[ET.Element | None, ET.Element | None, ET.Element | None]:
+                    m_el: ET.Element | None = None
+                    man_el: ET.Element | None = None
+                    sp_el: ET.Element | None = None
+                    for ch_el in root_el:
+                        cname = _local_tag(ch_el.tag)
+                        if cname == "metadata" and m_el is None:
+                            m_el = ch_el
+                        elif cname == "manifest" and man_el is None:
+                            man_el = ch_el
+                        elif cname == "spine" and sp_el is None:
+                            sp_el = ch_el
+                    return m_el, man_el, sp_el
 
                 container_hit = _lookup_member("META-INF/container.xml")
-                if container_hit is None:
-                    _fail("EPUB 缺少 META-INF/container.xml")
-                container_root = _safe_parse_xml(
-                    _read_zip_member_bounded(
-                        archive,
-                        container_hit[1],
-                        budget=_ev.MAX_XML_BYTES,
+                missing_container = container_hit is None
+                declared_opf_hit: tuple[str, zipfile.ZipInfo] | None = None
+
+                if container_hit is not None:
+                    container_root = _safe_parse_xml(
+                        _read_bounded(container_hit[1], max_cap=_ev.MAX_XML_BYTES),
+                        max_bytes=_ev.MAX_XML_BYTES,
                         cancel=cancel,
-                    ),
-                    max_bytes=_ev.MAX_XML_BYTES,
-                    cancel=cancel,
-                )
-                if _local_tag(container_root.tag) != "container":
-                    _fail("EPUB container.xml 根元素无效")
+                        format_name="epub",
+                        path=path_str,
+                    )
+                    if _local_tag(container_root.tag) != "container":
+                        _fail("EPUB container.xml 根元素无效", code="epub_invalid_container", format_name="epub", path=path_str)
 
-                opf_rel = ""
-                for elem in container_root.iter():
-                    if _local_tag(elem.tag) == "rootfile":
-                        full_path = (elem.get("full-path") or "").strip()
-                        if full_path:
-                            opf_rel, _ = _resolve_package_href(full_path, "", allow_fragment=False)
-                            break
-                if not opf_rel:
-                    _fail("EPUB container.xml 未声明 OPF 路径")
+                    opf_rel = ""
+                    for elem in container_root.iter():
+                        if _local_tag(elem.tag) == "rootfile":
+                            full_path = (elem.get("full-path") or "").strip()
+                            if full_path:
+                                # Path-traversal or external URL in rootfile is ALWAYS rejected immediately (never falls back).
+                                opf_rel, _ = _resolve_package_href(
+                                    full_path,
+                                    "",
+                                    allow_fragment=False,
+                                    format_name="epub",
+                                    path=path_str,
+                                )
+                                break
+                    if opf_rel:
+                        declared_opf_hit = _lookup_member(opf_rel)
 
-                opf_hit = _lookup_member(opf_rel)
-                if opf_hit is None:
-                    _fail("EPUB OPF 包文件不存在")
-                opf_path, opf_info = opf_hit
-                opf_dir = posixpath.dirname(opf_path)
-
-                opf_root = _safe_parse_xml(
-                    _read_zip_member_bounded(archive, opf_info, budget=MAX_OPF_XML_BYTES, cancel=cancel),
-                    max_bytes=MAX_OPF_XML_BYTES,
-                    cancel=cancel,
-                )
-                if _local_tag(opf_root.tag) != "package":
-                    _fail("EPUB OPF 根元素不是 package")
-
+                opf_path = ""
+                opf_root: ET.Element | None = None
                 meta_el: ET.Element | None = None
                 manifest_el: ET.Element | None = None
                 spine_el: ET.Element | None = None
-                for child in opf_root:
-                    cname = _local_tag(child.tag)
-                    if cname == "metadata" and meta_el is None:
-                        meta_el = child
-                    elif cname == "manifest" and manifest_el is None:
-                        manifest_el = child
-                    elif cname == "spine" and spine_el is None:
-                        spine_el = child
-                if manifest_el is None or spine_el is None:
-                    _fail("EPUB OPF 缺少 manifest 或 spine")
+
+                if declared_opf_hit is not None:
+                    opf_path, opf_info = declared_opf_hit
+                    opf_root = _safe_parse_xml(
+                        _read_bounded(opf_info, max_cap=MAX_OPF_XML_BYTES),
+                        max_bytes=MAX_OPF_XML_BYTES,
+                        cancel=cancel,
+                        format_name="epub",
+                        path=path_str,
+                    )
+                    if _local_tag(opf_root.tag) != "package":
+                        _fail("EPUB OPF 根元素不是 package", code="epub_invalid_opf", format_name="epub", path=path_str)
+                    meta_el, manifest_el, spine_el = _extract_opf_sections(opf_root)
+                    if manifest_el is None or spine_el is None:
+                        _fail("EPUB OPF 缺少 manifest 或 spine", code="epub_invalid_opf", format_name="epub", path=path_str)
+                else:
+                    # Safe fallback when META-INF/container.xml is missing or points to a misaligned OPF path:
+                    # scan already-validated archive members for a valid .opf package (still enforcing XXE/XML gates).
+                    opf_candidates = sorted(
+                        ((m_path, m_info) for m_path, m_info in members.items() if m_path.lower().endswith(".opf")),
+                        key=lambda item: (item[0].count("/"), item[0].lower()),
+                    )[:8]
+                    for cand_path, cand_info in opf_candidates:
+                        try:
+                            cand_root = _safe_parse_xml(
+                                _read_bounded(cand_info, max_cap=MAX_OPF_XML_BYTES),
+                                max_bytes=MAX_OPF_XML_BYTES,
+                                cancel=cancel,
+                                format_name="epub",
+                                path=path_str,
+                            )
+                        except EbookParseError as exc:
+                            if exc.code in _SECURITY_CODES:
+                                raise
+                            continue
+                        if _local_tag(cand_root.tag) != "package":
+                            continue
+                        c_meta, c_manifest, c_spine = _extract_opf_sections(cand_root)
+                        if c_manifest is not None and c_spine is not None:
+                            opf_path = cand_path
+                            opf_root = cand_root
+                            meta_el, manifest_el, spine_el = c_meta, c_manifest, c_spine
+                            break
+
+                    if opf_root is None or manifest_el is None or spine_el is None:
+                        if missing_container:
+                            _fail(
+                                "EPUB 缺少 META-INF/container.xml 且未找到可用的 OPF 包文件",
+                                code="epub_missing_container",
+                                format_name="epub",
+                                path=path_str,
+                            )
+                        _fail(
+                            "EPUB OPF 包文件不存在且未找到可用的回退 OPF",
+                            code="epub_missing_opf",
+                            format_name="epub",
+                            path=path_str,
+                        )
+
+                opf_dir = posixpath.dirname(opf_path)
 
                 # Parse OPF metadata
                 titles: list[str] = []
@@ -1537,12 +1981,7 @@ def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
                 if cover_entry is not None:
                     cov_hit = _lookup_member(cover_entry.resolved_path)
                     if cov_hit is not None and cov_hit[1].file_size <= MAX_COVER_BYTES:
-                        raw_cov = _read_zip_member_bounded(
-                            archive,
-                            cov_hit[1],
-                            budget=MAX_COVER_BYTES,
-                            cancel=cancel,
-                        )
+                        raw_cov = _read_bounded(cov_hit[1], max_cap=MAX_COVER_BYTES)
                         if raw_cov:
                             cover_bytes = raw_cov
                             cover_mime = (
@@ -1557,16 +1996,12 @@ def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
                     if "nav" in entry.properties:
                         nav_hit = _lookup_member(entry.resolved_path)
                         if nav_hit is not None:
-                            nav_raw = _read_zip_member_bounded(
-                                archive,
-                                nav_hit[1],
-                                budget=MAX_OPF_XML_BYTES,
-                                cancel=cancel,
-                            )
+                            nav_raw = _read_bounded(nav_hit[1], max_cap=MAX_OPF_XML_BYTES)
                             _parse_nav_xhtml_toc(
                                 nav_raw,
                                 posixpath.dirname(entry.resolved_path),
                                 toc_map,
+                                path=path_str,
                             )
                         break
 
@@ -1585,17 +2020,13 @@ def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
                 if ncx_entry is not None:
                     ncx_hit = _lookup_member(ncx_entry.resolved_path)
                     if ncx_hit is not None:
-                        ncx_raw = _read_zip_member_bounded(
-                            archive,
-                            ncx_hit[1],
-                            budget=MAX_OPF_XML_BYTES,
-                            cancel=cancel,
-                        )
+                        ncx_raw = _read_bounded(ncx_hit[1], max_cap=MAX_OPF_XML_BYTES)
                         _parse_ncx_toc(
                             ncx_raw,
                             posixpath.dirname(ncx_entry.resolved_path),
                             toc_map,
                             cancel=cancel,
+                            path=path_str,
                         )
 
                 # Walk spine in reading order and collect referenced images (<= 64 MB budget)
@@ -1615,7 +2046,7 @@ def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
                     if idref in manifest_by_id
                 ]
                 if not valid_spine_entries:
-                    _fail("EPUB spine 阅读顺序无有效本地章节")
+                    _fail("EPUB spine 阅读顺序无有效本地章节", code="epub_empty_spine", format_name="epub", path=path_str)
 
                 def _make_resource_href(zip_member_path: str) -> str:
                     if opf_dir and zip_member_path.startswith(opf_dir + "/"):
@@ -1630,7 +2061,7 @@ def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
                     return cand
 
                 for entry in valid_spine_entries:
-                    _check_cancel(cancel)
+                    _check_cancel(cancel, format_name="epub", path=path_str)
                     if entry.media_type and not (
                         "html" in entry.media_type
                         or "xml" in entry.media_type
@@ -1641,13 +2072,8 @@ def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
                         continue
                     ch_zip_path, ch_info = ch_hit
                     ch_dir = posixpath.dirname(ch_zip_path)
-                    raw_ch = _read_zip_member_bounded(
-                        archive,
-                        ch_info,
-                        budget=MAX_MEMBER_BYTES,
-                        cancel=cancel,
-                    )
-                    _verify_xhtml_no_xxe(raw_ch)
+                    raw_ch = _read_bounded(ch_info, max_cap=MAX_MEMBER_BYTES)
+                    _verify_xhtml_no_xxe(raw_ch, format_name="epub", path=path_str)
                     decoded_ch = _decode_xml_or_html_bytes(raw_ch)
 
                     head_probe = _HtmlHeadAndHeadingExtractor()
@@ -1671,12 +2097,7 @@ def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
                             return None
                         if image_bytes_used + img_info.file_size > MAX_IMAGE_RESOURCE_BUDGET:
                             return None
-                        img_data = _read_zip_member_bounded(
-                            archive,
-                            img_info,
-                            budget=MAX_IMAGE_RESOURCE_BUDGET - image_bytes_used,
-                            cancel=cancel,
-                        )
+                        img_data = _read_bounded(img_info, max_cap=MAX_IMAGE_RESOURCE_BUDGET - image_bytes_used)
                         m_entry = manifest_by_path.get(actual_img_path)
                         mime = (
                             m_entry.media_type
@@ -1789,6 +2210,8 @@ def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
                 )
                 return BookDocument(metadata=meta, chapters=chapters, resources=resources)
 
+        except EbookParseError:
+            raise
         except (
             zipfile.BadZipFile,
             zipfile.LargeZipFile,
@@ -1797,7 +2220,13 @@ def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
             EOFError,
             zlib.error,
         ) as exc:
-            raise ValueError("电子书解析校验失败：EPUB ZIP 结构或压缩流损坏") from exc
+            raise EbookParseError(
+                "电子书解析校验失败：EPUB ZIP 结构或压缩流损坏",
+                code="epub_corrupt_zip",
+                format_name="epub",
+                detail="EPUB ZIP 结构或压缩流损坏",
+                path=path_str,
+            ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1816,26 +2245,33 @@ def _fb2_href_attr(elem: ET.Element) -> str:
     return ""
 
 
-def _fb2_inline_to_html(elem: ET.Element, binary_href_map: dict[str, str]) -> str:
+def _fb2_inline_to_html(
+    elem: ET.Element,
+    binary_href_map: dict[str, str],
+    *,
+    _depth: int = 0,
+) -> str:
+    if _depth > MAX_XML_DEPTH:
+        _fail("FB2 内联标签嵌套深度超过安全预算", code="xml_nesting_too_deep", format_name="fb2")
     parts: list[str] = []
     if elem.text:
         parts.append(html.escape(elem.text, quote=False))
     for child in elem:
         cname = _local_tag(child.tag)
         if cname == "strong":
-            parts.append(f"<strong>{_fb2_inline_to_html(child, binary_href_map)}</strong>")
+            parts.append(f"<strong>{_fb2_inline_to_html(child, binary_href_map, _depth=_depth + 1)}</strong>")
         elif cname == "emphasis":
-            parts.append(f"<em>{_fb2_inline_to_html(child, binary_href_map)}</em>")
+            parts.append(f"<em>{_fb2_inline_to_html(child, binary_href_map, _depth=_depth + 1)}</em>")
         elif cname == "code":
-            parts.append(f"<code>{_fb2_inline_to_html(child, binary_href_map)}</code>")
+            parts.append(f"<code>{_fb2_inline_to_html(child, binary_href_map, _depth=_depth + 1)}</code>")
         elif cname == "strikethrough":
-            parts.append(f"<del>{_fb2_inline_to_html(child, binary_href_map)}</del>")
+            parts.append(f"<del>{_fb2_inline_to_html(child, binary_href_map, _depth=_depth + 1)}</del>")
         elif cname in ("sub", "sup"):
-            parts.append(f"<{cname}>{_fb2_inline_to_html(child, binary_href_map)}</{cname}>")
+            parts.append(f"<{cname}>{_fb2_inline_to_html(child, binary_href_map, _depth=_depth + 1)}</{cname}>")
         elif cname == "a":
             href = _fb2_href_attr(child)
             safe_href = _is_safe_anchor_href(href)
-            inner = _fb2_inline_to_html(child, binary_href_map)
+            inner = _fb2_inline_to_html(child, binary_href_map, _depth=_depth + 1)
             if safe_href:
                 parts.append(f'<a href="{html.escape(safe_href, quote=True)}">{inner}</a>')
             else:
@@ -1846,24 +2282,31 @@ def _fb2_inline_to_html(elem: ET.Element, binary_href_map: dict[str, str]) -> st
             if mapped:
                 parts.append(f'<img src="{html.escape(mapped, quote=True)}" />')
         else:
-            parts.append(_fb2_inline_to_html(child, binary_href_map))
+            parts.append(_fb2_inline_to_html(child, binary_href_map, _depth=_depth + 1))
         if child.tail:
             parts.append(html.escape(child.tail, quote=False))
     return "".join(parts)
 
 
-def _fb2_blocks_to_html(nodes: list[ET.Element], binary_href_map: dict[str, str]) -> str:
+def _fb2_blocks_to_html(
+    nodes: list[ET.Element],
+    binary_href_map: dict[str, str],
+    *,
+    _depth: int = 0,
+) -> str:
+    if _depth > MAX_XML_DEPTH:
+        _fail("FB2 块级元素嵌套深度超过安全预算", code="xml_nesting_too_deep", format_name="fb2")
     out: list[str] = []
     for node in nodes:
         name = _local_tag(node.tag)
         if name == "p":
-            out.append(f"<p>{_fb2_inline_to_html(node, binary_href_map)}</p>")
+            out.append(f"<p>{_fb2_inline_to_html(node, binary_href_map, _depth=_depth + 1)}</p>")
         elif name == "subtitle":
-            out.append(f"<h3>{_fb2_inline_to_html(node, binary_href_map)}</h3>")
+            out.append(f"<h3>{_fb2_inline_to_html(node, binary_href_map, _depth=_depth + 1)}</h3>")
         elif name == "empty-line":
             out.append("<br />")
         elif name in ("epigraph", "cite"):
-            inner = _fb2_blocks_to_html(list(node), binary_href_map)
+            inner = _fb2_blocks_to_html(list(node), binary_href_map, _depth=_depth + 1)
             if not inner and (node.text or "").strip():
                 inner = f"<p>{html.escape((node.text or '').strip())}</p>"
             if inner:
@@ -1874,14 +2317,14 @@ def _fb2_blocks_to_html(nodes: list[ET.Element], binary_href_map: dict[str, str]
                 sname = _local_tag(sub.tag)
                 if sname == "stanza":
                     verses = [
-                        _fb2_inline_to_html(v, binary_href_map)
+                        _fb2_inline_to_html(v, binary_href_map, _depth=_depth + 1)
                         for v in sub
                         if _local_tag(v.tag) == "v"
                     ]
                     if verses:
                         stanza_lines.append("<p>" + "<br />".join(verses) + "</p>")
                 elif sname == "v":
-                    stanza_lines.append(f"<p>{_fb2_inline_to_html(sub, binary_href_map)}</p>")
+                    stanza_lines.append(f"<p>{_fb2_inline_to_html(sub, binary_href_map, _depth=_depth + 1)}</p>")
             if stanza_lines:
                 out.append("<blockquote>" + "".join(stanza_lines) + "</blockquote>")
         elif name == "image":
@@ -1898,7 +2341,7 @@ def _fb2_blocks_to_html(nodes: list[ET.Element], binary_href_map: dict[str, str]
                 for cell in tr:
                     ctag = _local_tag(cell.tag)
                     if ctag in ("td", "th"):
-                        cells.append(f"<{ctag}>{_fb2_inline_to_html(cell, binary_href_map)}</{ctag}>")
+                        cells.append(f"<{ctag}>{_fb2_inline_to_html(cell, binary_href_map, _depth=_depth + 1)}</{ctag}>")
                 if cells:
                     rows_html.append("<tr>" + "".join(cells) + "</tr>")
             if rows_html:
@@ -1911,11 +2354,12 @@ def _fb2_blocks_to_html(nodes: list[ET.Element], binary_href_map: dict[str, str]
 
 
 def _parse_fb2(file_path: Path, *, cancel: Callable[[], bool] | None = None) -> BookDocument:
-    _check_cancel(cancel)
+    path_str = str(file_path)
+    _check_cancel(cancel, format_name="fb2", path=path_str)
     with file_path.open("rb") as stream:
         size = os.fstat(stream.fileno()).st_size
         if not 16 <= size <= MAX_FB2_XML_BYTES:
-            _fail("FB2 文件为空或超过 128 MB 安全预算")
+            _fail("FB2 文件为空或超过 128 MB 安全预算", code="fb2_oversize_or_empty", format_name="fb2", path=path_str)
         raw = stream.read()
 
     root = _safe_parse_xml(
@@ -1924,9 +2368,11 @@ def _parse_fb2(file_path: Path, *, cancel: Callable[[], bool] | None = None) -> 
         max_nodes=MAX_FB2_XML_NODES,
         max_depth=MAX_XML_DEPTH,
         cancel=cancel,
+        format_name="fb2",
+        path=path_str,
     )
     if _local_tag(root.tag) != "FictionBook":
-        _fail("FB2 根元素不是 FictionBook")
+        _fail("FB2 根元素不是 FictionBook", code="fb2_invalid_root", format_name="fb2", path=path_str)
 
     # Collect <binary> base64 images within 64 MB budget
     binaries: dict[str, tuple[str, bytes]] = {}
@@ -1946,7 +2392,7 @@ def _parse_fb2(file_path: Path, *, cancel: Callable[[], bool] | None = None) -> 
             continue
         try:
             decoded_bin = base64.b64decode(b64_text, validate=False)
-        except Exception:
+        except ValueError:
             continue
         if not decoded_bin or image_bytes_used + len(decoded_bin) > MAX_IMAGE_RESOURCE_BUDGET:
             continue
@@ -2062,7 +2508,9 @@ def _parse_fb2(file_path: Path, *, cancel: Callable[[], bool] | None = None) -> 
         return src if src in valid_res_hrefs else None
 
     def _walk_section(sec: ET.Element, level: int, inherited_prefix: str = "") -> None:
-        _check_cancel(cancel)
+        _check_cancel(cancel, format_name="fb2", path=path_str)
+        if level > MAX_XML_DEPTH:
+            _fail("FB2 章节嵌套深度超过安全预算", code="xml_nesting_too_deep", format_name="fb2", path=path_str)
         sec_title = ""
         direct_blocks: list[ET.Element] = []
         child_sections: list[ET.Element] = []
@@ -2408,17 +2856,18 @@ def _gfm_lines_to_html(lines: list[str]) -> str:
 
 
 def _parse_markdown(file_path: Path, *, cancel: Callable[[], bool] | None = None) -> BookDocument:
-    _check_cancel(cancel)
+    path_str = str(file_path)
+    _check_cancel(cancel, format_name="md", path=path_str)
     with file_path.open("rb") as stream:
         size = os.fstat(stream.fileno()).st_size
         if size <= 0 or size > MAX_TXT_FILE_BYTES:
-            _fail("Markdown 文件为空或超过 128 MB 预算")
+            _fail("Markdown 文件为空或超过 128 MB 预算", code="md_oversize_or_empty", format_name="md", path=path_str)
         raw = stream.read()
 
     text = decode_text_bytes(raw)
     allowed_ctrl = {9, 10, 12, 13, 26}
     if any(ord(ch) < 32 and ord(ch) not in allowed_ctrl for ch in text[:_READ_CHUNK]):
-        _fail("Markdown 文件包含非法二进制控制字符")
+        _fail("Markdown 文件包含非法二进制控制字符", code="md_binary_content", format_name="md", path=path_str)
 
     fm, body_md = _extract_yaml_frontmatter(text)
     fm_title = str(fm.get("title") or "").strip()
@@ -2570,14 +3019,15 @@ _HTML_H12_SPLIT_RE = re.compile(r"(<h([12])\b[^>]*>.*?</h\2\s*>)", re.IGNORECASE
 
 
 def _parse_html(file_path: Path, *, cancel: Callable[[], bool] | None = None) -> BookDocument:
-    _check_cancel(cancel)
+    path_str = str(file_path)
+    _check_cancel(cancel, format_name="html", path=path_str)
     with file_path.open("rb") as stream:
         size = os.fstat(stream.fileno()).st_size
         if size <= 0 or size > MAX_TXT_FILE_BYTES:
-            _fail("HTML 文件为空或超过 128 MB 安全预算")
+            _fail("HTML 文件为空或超过 128 MB 安全预算", code="html_oversize_or_empty", format_name="html", path=path_str)
         raw = stream.read()
 
-    _verify_xhtml_no_xxe(raw)
+    _verify_xhtml_no_xxe(raw, format_name="html", path=path_str)
     decoded = _decode_xml_or_html_bytes(raw)
 
     probe = _HtmlHeadAndHeadingExtractor()
@@ -2684,16 +3134,241 @@ def _parse_html(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
 # ---------------------------------------------------------------------------
 
 
+def _validate_palmdb_mobi_structure(
+    file_path: Path,
+    ext: str,
+    *,
+    cancel: Callable[[], bool] | None = None,
+) -> None:
+    """Validate PalmDB/MOBI/AZW3 container & Record 0 headers before delegating to ``ebook_mobi``."""
+    fmt = ext.lstrip(".").lower() or "mobi"
+    path_str = str(file_path)
+    _check_cancel(cancel, format_name=fmt, path=path_str)
+
+    with file_path.open("rb") as stream:
+        file_size = os.fstat(stream.fileno()).st_size
+        if file_size > MAX_FILE_BYTES:
+            _fail(
+                "MOBI/AZW3 文件超过 512 MB 安全上限",
+                code="palmdb_oversize",
+                format_name=fmt,
+                path=path_str,
+            )
+        if file_size < 78:
+            _fail(
+                "PalmDB 文件头被截断（不足 78 字节）",
+                code="palmdb_truncated_header",
+                format_name=fmt,
+                path=path_str,
+            )
+
+        pdb_head = stream.read(78)
+        if len(pdb_head) < 78:
+            _fail(
+                "PalmDB 文件头被截断（不足 78 字节）",
+                code="palmdb_truncated_header",
+                format_name=fmt,
+                path=path_str,
+            )
+        if pdb_head[60:68] not in (b"BOOKMOBI", b"TEXtREAd"):
+            _fail(
+                "不是可识别的 PalmDB/MOBI/AZW3 文件头",
+                code="palmdb_invalid_magic",
+                format_name=fmt,
+                path=path_str,
+            )
+
+        num_records = struct.unpack_from(">H", pdb_head, 76)[0]
+        if num_records < 2:
+            _fail(
+                "PalmDB 记录数无效（少于 2 条记录）",
+                code="palmdb_invalid_record_count",
+                format_name=fmt,
+                path=path_str,
+            )
+
+        table_bytes = num_records * 8
+        table_end = 78 + table_bytes
+        if table_end > file_size:
+            _fail(
+                "PalmDB 记录表被截断",
+                code="palmdb_truncated_record_table",
+                format_name=fmt,
+                path=path_str,
+            )
+
+        _check_cancel(cancel, format_name=fmt, path=path_str)
+        raw_table = stream.read(table_bytes)
+        if len(raw_table) < table_bytes:
+            _fail(
+                "PalmDB 记录表读取不完整",
+                code="palmdb_truncated_record_table",
+                format_name=fmt,
+                path=path_str,
+            )
+
+        offsets: list[int] = []
+        prev_off = table_end
+        for idx in range(num_records):
+            rec_offset = struct.unpack_from(">I", raw_table, idx * 8)[0]
+            if rec_offset < table_end or rec_offset > file_size:
+                _fail(
+                    "PalmDB 记录偏移越界",
+                    code="palmdb_corrupt_record_offsets",
+                    format_name=fmt,
+                    path=path_str,
+                )
+            if idx > 0 and rec_offset < prev_off:
+                _fail(
+                    "PalmDB 记录偏移顺序损坏",
+                    code="palmdb_corrupt_record_offsets",
+                    format_name=fmt,
+                    path=path_str,
+                )
+            offsets.append(rec_offset)
+            prev_off = rec_offset
+
+        rec0_start = offsets[0]
+        rec0_end = offsets[1]
+        rec0_len = rec0_end - rec0_start
+        if rec0_len < 16:
+            _fail(
+                "MOBI Record 0 头部被截断（不足 16 字节）",
+                code="mobi_truncated_record0",
+                format_name=fmt,
+                path=path_str,
+            )
+        if rec0_len > MAX_OPF_XML_BYTES:
+            _fail(
+                "MOBI Record 0 头部超过安全预算",
+                code="mobi_oversize_record0",
+                format_name=fmt,
+                path=path_str,
+            )
+
+        stream.seek(rec0_start)
+        rec0 = stream.read(rec0_len)
+        if len(rec0) < rec0_len:
+            _fail(
+                "MOBI Record 0 数据被截断",
+                code="mobi_truncated_record0",
+                format_name=fmt,
+                path=path_str,
+            )
+
+    (
+        compression,
+        _unused,
+        _text_length,
+        text_rec_count,
+        _record_size,
+        encryption_type,
+        _unknown,
+    ) = struct.unpack_from(">HHIHHHH", rec0, 0)
+    if encryption_type != 0:
+        _fail(
+            "不支持受 DRM 加密保护的 MOBI/AZW3 文件",
+            code="mobi_drm_protected",
+            format_name=fmt,
+            path=path_str,
+        )
+    if compression == 17480:
+        _fail(
+            "暂不支持 HUFF/CDIC 旧版字典压缩的 MOBI 文件",
+            code="mobi_unsupported_compression",
+            format_name=fmt,
+            path=path_str,
+        )
+    if compression not in (1, 2):
+        _fail(
+            f"不支持的 PalmDOC 压缩类型：{compression}",
+            code="mobi_unsupported_compression",
+            format_name=fmt,
+            path=path_str,
+        )
+    if text_rec_count < 1 or text_rec_count >= num_records:
+        _fail(
+            "MOBI 文本记录范围无效或被截断",
+            code="mobi_truncated_text_records",
+            format_name=fmt,
+            path=path_str,
+        )
+
+    if len(rec0) >= 20 and rec0[16:20] == b"MOBI":
+        if len(rec0) < 24:
+            _fail(
+                "MOBI 头部长度字段被截断",
+                code="mobi_truncated_header",
+                format_name=fmt,
+                path=path_str,
+            )
+        mobi_header_len = struct.unpack_from(">I", rec0, 20)[0]
+        if mobi_header_len < 20 or 16 + mobi_header_len > len(rec0):
+            _fail(
+                "MOBI 扩展头部被截断或长度字段无效",
+                code="mobi_truncated_header",
+                format_name=fmt,
+                path=path_str,
+            )
+        mobi_end = 16 + mobi_header_len
+        if mobi_end >= 176:
+            drm_offset, drm_count = struct.unpack_from(">II", rec0, 168)
+            if drm_offset not in (0xFFFFFFFF, 0) and drm_offset < len(rec0) and drm_count > 0:
+                _fail(
+                    "不支持受 DRM 加密保护的 MOBI/AZW3 文件",
+                    code="mobi_drm_protected",
+                    format_name=fmt,
+                    path=path_str,
+                )
+        if mobi_end >= 132:
+            exth_flags = struct.unpack_from(">I", rec0, 128)[0]
+            if exth_flags & 0x40:
+                exth_off = mobi_end
+                if exth_off + 12 > len(rec0):
+                    _fail(
+                        "MOBI EXTH 元数据头被截断",
+                        code="mobi_truncated_exth",
+                        format_name=fmt,
+                        path=path_str,
+                    )
+                if rec0[exth_off:exth_off + 4] == b"EXTH":
+                    exth_len, _exth_count = struct.unpack_from(">II", rec0, exth_off + 4)
+                    if exth_len < 12 or exth_off + exth_len > len(rec0):
+                        _fail(
+                            "MOBI EXTH 元数据长度越界或被截断",
+                            code="mobi_truncated_exth",
+                            format_name=fmt,
+                            path=path_str,
+                        )
+
+
 def _parse_mobi_or_azw3(
     file_path: Path,
     ext: str,
     *,
     cancel: Callable[[], bool] | None = None,
 ) -> BookDocument:
-    _ev.validate_ebook_file(file_path, ext, cancel=cancel)
-    from .ebook_mobi import parse_mobi_file
+    fmt = ext.lstrip(".").lower() or "mobi"
+    path_str = str(file_path)
+    _validate_palmdb_mobi_structure(file_path, ext, cancel=cancel)
+    try:
+        _ev.validate_ebook_file(file_path, ext, cancel=cancel)
+        from .ebook_mobi import parse_mobi_file
 
-    return parse_mobi_file(file_path, cancel=cancel)
+        return parse_mobi_file(file_path, cancel=cancel)
+    except EbookParseError:
+        raise
+    except (ValueError, struct.error, IndexError) as exc:
+        if cancel is not None and cancel():
+            raise EbookCancelledError("电子书解析已取消", format_name=fmt, path=path_str) from exc
+        msg = str(exc) or "MOBI/AZW3 结构损坏"
+        raise EbookParseError(
+            msg if msg.startswith("电子书") else f"电子书解析校验失败：{msg}",
+            code="mobi_parse_error",
+            format_name=fmt,
+            detail=msg,
+            path=path_str,
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -3085,8 +3760,15 @@ def _build_pdf_chapters(
 
 def _parse_pdf(file_path: Path, *, cancel: Callable[[], bool] | None = None) -> BookDocument:
     """Extract PDF metadata, outline bookmarks, and per-page text via QtPdf or pure-Python fallback."""
-    _ev.validate_ebook_file(file_path, "pdf", cancel=cancel)
-    _check_cancel(cancel)
+    path_str = str(file_path)
+    try:
+        _ev.validate_ebook_file(file_path, "pdf", cancel=cancel)
+    except ValueError as exc:
+        if cancel is not None and cancel():
+            raise EbookCancelledError("电子书解析已取消", format_name="pdf", path=path_str) from exc
+        msg = str(exc) or "PDF 结构无效"
+        raise EbookParseError(msg, code="pdf_corrupt", format_name="pdf", detail=msg, path=path_str) from exc
+    _check_cancel(cancel, format_name="pdf", path=path_str)
 
     qt_succeeded = False
     title = ""
@@ -3199,11 +3881,17 @@ def parse_ebook_file(path: Path | str, *, cancel: Callable[[], bool] | None = No
     """Validate structural safety and parse a local ebook file into a BookDocument AST."""
     _check_cancel(cancel)
     file_path = Path(os.fspath(path))
+    path_str = str(file_path)
     if file_path.is_symlink():
-        _fail("拒绝解析符号链接电子书路径")
+        _fail("拒绝解析符号链接电子书路径", code="symlink_rejected", path=path_str)
     ext = file_path.suffix.lower()
     if ext not in SUPPORTED_PARSE_EXTENSIONS:
-        _fail(f"不支持的电子书格式：{ext or '<无扩展名>'}")
+        _fail(
+            f"不支持的电子书格式：{ext or '<无扩展名>'}",
+            code="unsupported_format",
+            format_name=ext.lstrip("."),
+            path=path_str,
+        )
 
     if ext == ".epub":
         return _parse_epub(file_path, cancel=cancel)
@@ -3221,9 +3909,15 @@ def parse_ebook_file(path: Path | str, *, cancel: Callable[[], bool] | None = No
 
 
 __all__ = [
+    "EbookCancelledError",
+    "EbookParseError",
     "MAX_COMPRESSION_RATIO",
+    "MAX_ENTRIES",
+    "MAX_EXPANDED_BYTES",
     "MAX_IMAGE_RESOURCE_BUDGET",
     "MAX_MEMBER_BYTES",
+    "MAX_XML_DEPTH",
+    "MAX_XML_NODES",
     "SUPPORTED_PARSE_EXTENSIONS",
     "TXT_LONG_CHAPTER_THRESHOLD",
     "TXT_VIRTUAL_CHUNK_TARGET",
