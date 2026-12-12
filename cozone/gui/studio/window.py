@@ -714,6 +714,10 @@ class StudioWindow(QMainWindow):
             pg.open_bt_settings.connect(
                 lambda: (self.switch_page("control"), self.page_control.select_tab("engines"))
             )
+            if hasattr(pg, "open_network_settings"):
+                pg.open_network_settings.connect(
+                    lambda: (self.switch_page("control"), self.page_control.select_tab("network"))
+                )
             self.stack.addWidget(pg)
             self._pages["capture"] = pg
             self._page_capture = pg
@@ -839,6 +843,10 @@ class StudioWindow(QMainWindow):
             pg.open_bt_settings.connect(
                 lambda: (self.switch_page("control"), self.page_control.select_tab("engines"))
             )
+            if hasattr(pg, "open_network_settings"):
+                pg.open_network_settings.connect(
+                    lambda: (self.switch_page("control"), self.page_control.select_tab("network"))
+                )
             pg.open_accounts_requested.connect(self.open_accounts)
             pg.open_in_sniff_with_code.connect(self._open_url_in_sniff)
             pg.inspect_requested.connect(self._open_drawer_content)
@@ -4331,7 +4339,10 @@ class StudioWindow(QMainWindow):
                 pass
         if self._pip_window is not None:
             try:
-                self._pip_window.detach()
+                if hasattr(self._pip_window, "shutdown"):
+                    self._pip_window.shutdown()
+                else:
+                    self._pip_window.detach()
                 self._pip_window.close()
             except Exception:
                 pass

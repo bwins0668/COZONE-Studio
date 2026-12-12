@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import uuid
 
 import pytest
@@ -22,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def sandbox(parent):
     root = parent / ("og-v027-selfcheck-" + uuid.uuid4().hex)
-    root.mkdir()
+    root.mkdir(parents=True, exist_ok=True)
     (root / ".cozone-resource-selfcheck").write_text(worker.MARKER, encoding="utf-8")
     env = dict(os.environ)
     for key in list(env):
@@ -161,7 +162,7 @@ def test_internal_selfcheck_source_case_uses_finite_owned_process(og_tmp, case):
     from cozone.core.resource_parse import _resume
     # Chromium's cache has deep paths. Keep the owned profile under the named
     # short fixture root instead of nesting it in pytest's session profile.
-    root, env = sandbox(Path("C:/Users/lvgua/AppData/Local/Temp/og"))
+    root, env = sandbox(Path(tempfile.gettempdir()) / "og")
     raw = json.dumps({"case": case, "sandbox": str(root)}).encode("utf-8")
     command = [sys.executable, "-s", "-B", "-X", "utf8", "-m", "cozone.core.resource_selfcheck_worker"]
     job = _OwnedJob()

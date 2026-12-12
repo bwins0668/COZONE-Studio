@@ -236,7 +236,7 @@ class _SchedulerRunnerMixin:
             total = 0
         if total > 0:
             st._file_totals[name] = total
-        now = self._monotonic()
+        now = self._monotonic() if self is not None else float(_sched_mod().time.monotonic())
         st.last_bytes_at = now
         st._hist.append((now, st.bytes_done))
         while len(st._hist) > 2 and now - st._hist[0][0] > SPEED_WINDOW + CLOCK_TOLERANCE:

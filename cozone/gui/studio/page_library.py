@@ -2066,6 +2066,11 @@ class LibraryPage(QWidget):
         if callable(unbind_fn):
             unbind_fn()
         lb = getattr(self, "lightbox", None)
+        if lb is not None and hasattr(lb, "shutdown"):
+            try:
+                lb.shutdown()
+            except Exception:
+                pass
         lb_unbind = getattr(lb, "_unbind_theme", None) if lb is not None else None
         if callable(lb_unbind):
             lb_unbind()

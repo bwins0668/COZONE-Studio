@@ -953,6 +953,7 @@ def test_subsystem_health_matrix_diagnostics_bundle_and_control_center_wal_check
         "comic_state.db",
         "resource_results.sqlite3",
         "bulk_queue.sqlite3",
+        "ebook_library.db",
     }
     assert health["existing_count"] == 6
     assert health["healthy_count"] == 5

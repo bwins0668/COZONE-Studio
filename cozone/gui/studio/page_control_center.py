@@ -1535,6 +1535,9 @@ class ControlCenterPage(QWidget):
         "aggregation_sources.json": "聚合源",
         "automation_rules.json": "后处理规则",
         "library_playback.json": "播放进度",
+        "ebook_library_state.json": "电子书阅读记录",
+        "comic_state.json": "漫画书架与进度",
+        "tasks.json": "任务队列快照",
     }
 
     @classmethod
@@ -2369,6 +2372,7 @@ class ControlCenterPage(QWidget):
         "comic_state.db": "漫画",
         "resource_results.sqlite3": "磁力源",
         "bulk_queue.sqlite3": "批量队列",
+        "ebook_library.db": "电子书",
     }
 
     def refresh_subsystem_health(self) -> dict:

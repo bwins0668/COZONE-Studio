@@ -1,6 +1,6 @@
-# COZONE v1.0.4（Windows / macOS）
+# COZONE v1.0.5（Windows / macOS）
 
-当前版本：**v1.0.4**。
+当前版本：**v1.0.5**。
 
 COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、公开网络内容采集与电子书阅读管理应用，同步支持 Windows x64 与 macOS（Apple Silicon `arm64` / Intel `x86_64`）。界面内置 `obsidian`、`midnight`、`alabaster`、`paper` 四套深浅主题，原生适配 `100%` / `125%` / `150%` / `200%` 分数级高分屏缩放与共享帧时钟调度。
 
@@ -14,7 +14,7 @@ COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、�
 - **电子书**（`Ctrl+Shift+5` / `⌘⇧5`）：整合「聚合书城 / 离线书架 / 正在阅读 / 书源与导出」四大子模块，支持多源并发检索、本地书架导入管理、长段落无损分页与多书签锚点阅读、`TXT / PDF / EPUB / AZW3 / MOBI / MD / HTML / FB2` 八格式离线导出（含同名同目录原子防自毁保护与批量部分失败重试）、书源本机实测状态记录及四套深浅主题高对比度表格适配。
 
 ### 问号门户（顶栏 `?` 入口）
-- **JavDB**：提供可调宽详情侧栏、应用内加密凭据登录与原生流媒体播放。
+- **影库浏览**：提供可调宽详情侧栏、应用内加密凭据登录与原生流媒体播放。
 - **聚合视频**：完整版默认启用 34 个活跃合规公开视频源（32 个完整版/精简版通用静态与 VOD 源 + 2 个完整版 WebEngine 动态源），支持原位静音悬停预览、本站/全源并发检索、严格绑定来源与查询参数的目录 SWR 缓存、切走返回自动恢复请求与保留播放进度的多候选流容灾。
 - **漫画**：支持本机目录与 `CBZ` / `ZIP` 归档阅读（单页、双页、连续纵向滚动、分离目录页码与章节 ID 的精准续读），并接入 MangaDex 中文与 WEBTOON 繁体中文热门/分类目录、搜索、在线阅读及按章保存。
 
@@ -22,16 +22,16 @@ COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、�
 
 | 平台与架构 | 发行文件名 | 内置组件范围 |
 |---|---|---|
-| Windows x64 完整版 | `COZONE-win64-v1.0.4.zip` | 含五大主工作台、QtWebEngine 内置浏览器、动态嗅探与内置 BT 引擎（Windows 默认主力发行包） |
-| Windows x64 精简版（可选构建） | `COZONE-win64-lite-v1.0.4.zip` | 不含 QtWebEngine 与内置 BT，保留五大工作台核心离线/直连能力与 32 个静态及 VOD 聚合视频源 |
-| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.0.4.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
-| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.0.4.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
+| Windows x64 完整版 | `COZONE-win64-v1.0.5.zip` | 含五大主工作台、QtWebEngine 内置浏览器、动态嗅探与内置 BT 引擎（Windows 默认主力发行包） |
+| Windows x64 精简版（可选构建） | `COZONE-win64-lite-v1.0.5.zip` | 不含 QtWebEngine 与内置 BT，保留五大工作台核心离线/直连能力与 32 个静态及 VOD 聚合视频源 |
+| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.0.5.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
+| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.0.5.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
 
 macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [docs/macos-dmg-build.md](docs/macos-dmg-build.md)。
 
 ## 快速上手与快捷键
 
-- **Windows 启动与隔离外测**：完整解压便携 ZIP 到可写目录后直接运行 `COZONE.exe`；外测隔离模式可双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v104-external-test.md](docs/v104-external-test.md)，便携包根目录同步提供 `外测说明.md`）。
+- **Windows 启动与隔离外测**：完整解压便携 ZIP 到可写目录后直接运行 `COZONE.exe`；外测隔离模式可双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v105-external-test.md](docs/v105-external-test.md)，便携包根目录同步提供 `外测说明.md`）。
 - **macOS 安装与首次运行**：打开 `.dmg` 并将 `COZONE.app` 拖入 `/Applications`；若使用未公证的临时签名包在首次启动时遇到系统拦截，可在终端执行 `xattr -cr /Applications/COZONE.app` 清除隔离属性后打开。
 - **核心快捷键**：
   - `Ctrl+Shift+1 / 2 / 3 / 4 / 5`（macOS `⌘⇧1..5`）：切换「影院 / 直播 / 音乐 / 采集 / 电子书」五大主工作台
@@ -52,6 +52,12 @@ macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [
 ---
 
 ## 历史版本记录
+
+### v1.0.5
+
+- 全链路数据保护、备份胶囊与诊断升级：扩展原子导出原语支持源路径保护与事务化临时文件清理；配置迁移胶囊双向拦截高熵令牌与本地桥接凭据，新增电子书阅读记录、漫画书架状态及只读增量队列安全合并与失败全量回滚；系统健康体检扩展至全部 7 项本地数据库（新增电子书库），强化诊断包零凭据脱敏与日志 URL 敏感参数统一遮罩。
+- 五大工作台、阅读器与播放稳定性加固：电子书 PDF / 流式阅读器、在线书城及多格式解析导入全面补齐损坏校验、磁盘章节缓存校验与四主题实时换肤；音乐馆与高解析专辑页补齐幂等生命周期回收、歌词原子防覆盖导出与本地归档/CUE 严格解码；影院播放器、画中画小窗、直播 EPG/健康探活、全网搜源、网盘检索、订阅追更、嗅探合成及账号/自动化规则统一加固防重入与状态隔离。
+- 应用自更新、全站视觉对比度与发布验收门禁：应用更新器强制校验官方 `SHA256SUMS-win64.txt` 摘要、拦截降级与路径穿越并支持事务化替换回滚；全局命令栏、悬浮胶囊与全站 4 主题 × 4 尺寸 × 4 DPI 自动化视觉巡检达到零对比度违规、零重叠、零裁切；发布校验与用户数据保护门禁升级覆盖压缩包完整性、禁包状态文件与外测文档合规检查。
 
 ### v1.0.4
 

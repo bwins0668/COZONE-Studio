@@ -5077,4 +5077,6 @@ class CinemaPlayerWidget(QFrame):
         self._release_player_media_focus()
         self._cancel_proxy_stream()
         if self._proxy is not None:
-            self._proxy.stop()
+            stop_fn = getattr(self._proxy, "stop", None)
+            if callable(stop_fn):
+                stop_fn()

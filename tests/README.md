@@ -7,7 +7,7 @@
 两阶段之外默认仍为 `all`。发布时保存前后源码哈希，禁止崩溃 worker 自动重派；失败必须保留并调查。
 
 ```powershell
-$py = 'C:\Users\lvgua\AppData\Local\Temp\og\venv-test\Scripts\python.exe'
+$py = Join-Path $env:TEMP 'og\venv-test\Scripts\python.exe'
 $env:PYTHONPATH = (Get-Location).Path
 $runDir = Join-Path $env:TEMP ("og-release-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $runDir | Out-Null

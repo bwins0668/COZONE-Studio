@@ -33,7 +33,7 @@ def render() -> None:
              "- 不登录账号、不读真实浏览器 Cookie、不访问真实下载平台；验证仅使用临时配置和本机假站点。",
              "- 不推送、不永久删除用户文件、不安装新依赖；旧程序和快捷方式保留。",
              "- 每版交付同步创建版本目录及最新版桌面快捷方式，读回目标与工作目录；桌面固定测试包目录保存便携 ZIP、SHA256 和测试说明。",
-             "- 测试使用现有 `C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\venv-test\\Scripts\\python.exe`。",
+             "- 测试使用现有 `%LOCALAPPDATA%\\Temp\\og\\venv-test\\Scripts\\python.exe`。",
              "- 协调代理维护本文件；各组每一步记录到 `docs/progress/v0??-*.md`，实质里程碑写入事件。", "",
              "## 当前代码状态", "", f"- 分支：`{git('branch', '--show-current')}`。",
              f"- 最近提交：`{git('log', '-1', '--format=%h %s')}`。",

@@ -673,12 +673,18 @@ def _forget(folder, names: Iterable[str], keys: Iterable[str]) -> int:
         if not keep:
             f.unlink()                                   # our own bookkeeping file, nothing of the user's
         else:
-            _durable.atomic_write_text(
-                f,
-                DELETED_HEADER + "\n" + "".join(f"{n}\t{t}\n" for n, t in keep),
-                encoding="utf-8",
-                keep_bak=None,
-            )
+            payload = DELETED_HEADER + "\n" + "".join(f"{n}\t{t}\n" for n, t in keep)
+            tmp = f.parent / f".{f.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(payload)
+                _durable.fsync_replace(tmp, f)
+            except BaseException:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
     except OSError:
         return 0
     return removed

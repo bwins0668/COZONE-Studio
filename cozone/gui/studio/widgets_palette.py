@@ -699,14 +699,14 @@ class _CommandListHost(QWidget):
         animate_spring(self, "cmd_hi", start, QRectF(target), _tick, stiffness=460.0, damping=36.0)
 
     def paintEvent(self, event) -> None:  # noqa: N802
-        if self._hi_rect.isEmpty():
-            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        sel = QColor(studio_theme.token("sel"))
-        p.setBrush(sel)
-        p.setPen(Qt.NoPen)
-        p.drawRoundedRect(self._hi_rect, 8.0, 8.0)
+        p.fillRect(self.rect(), QColor(studio_theme.token("card")))
+        if not self._hi_rect.isEmpty():
+            sel = QColor(studio_theme.token("sel"))
+            p.setBrush(sel)
+            p.setPen(Qt.NoPen)
+            p.drawRoundedRect(self._hi_rect, 8.0, 8.0)
         p.end()
 
 

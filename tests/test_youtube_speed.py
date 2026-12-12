@@ -7,7 +7,7 @@
 * throughput (report-only until G4's sparse preallocation is in; ``OG_YT_SPEED_GATE=1`` turns on the >= 90 MB/s gate):
   ``OG_YT_BENCH=1`` runs 3 times a 2 GiB video + 128 MiB audio from a fake googlevideo in its own process that
   emulates a 1 Gbps line (40 MB/s per connection, 20 ms per request, 117 MB/s shared) and prints the median.  The
-  benchmark needs a quiet machine (run it under C:\\Users\\lvgua\\AppData\\Local\\Temp\\og\\v014_benchlock.py).
+  benchmark needs a quiet machine (run it under %TEMP%\\og\\v014_benchlock.py).
 """
 from __future__ import annotations
 

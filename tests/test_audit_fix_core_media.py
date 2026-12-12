@@ -351,7 +351,18 @@ def test_mse_remux_hardened_args_case_insensitive_mime_and_cancel(tmp_path, monk
         returncode = 0
 
         def __init__(self, cmd, **kw):
-            seen_cmds.append(list(cmd))
+            cmd_list = list(cmd)
+            if "-f" in cmd_list and "null" in cmd_list:
+                stderr_fh = kw.get("stderr")
+                if stderr_fh is not None:
+                    stderr_fh.write(b"  Stream #0:0: Video: h264\n  Stream #0:1: Audio: aac\n")
+                    stderr_fh.flush()
+            else:
+                seen_cmds.append(cmd_list)
+                MR_MUX.Path(cmd_list[-1]).write_bytes(
+                    b"\x00\x00\x00\x10ftypisom\x00\x00\x02\x00"
+                    b"\x00\x00\x00\x10moov\x00\x00\x00\x00\x00\x00\x00\x00"
+                )
 
         def poll(self):
             return 0

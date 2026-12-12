@@ -342,6 +342,7 @@ def test_browser_bridge_token_atomic_persistence_and_optional_atomic_write_json(
         calls.append(Path(path))
         return real_write(path, text, **kwargs)
 
+    monkeypatch.setattr(durable, "atomic_write_json", None, raising=False)
     monkeypatch.setattr(durable, "atomic_write_text", _spy_write)
 
     tok1 = browser_bridge.load_or_create_bridge_token(tmp_path)

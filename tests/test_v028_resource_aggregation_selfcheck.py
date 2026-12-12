@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import uuid
 
 import pytest
@@ -15,7 +16,7 @@ from cozone.core import resource_aggregation_selfcheck as helper
 from tests.test_v026_resource_selfcheck import sandbox
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = Path("C:/Users/lvgua/AppData/Local/Temp/og")
+BASE = Path(tempfile.gettempdir()) / "og"
 SOURCE = """
 import json,sys
 from cozone.core.resource_selfcheck_worker import _request

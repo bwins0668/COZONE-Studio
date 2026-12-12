@@ -9,6 +9,7 @@ Covers:
 """
 from __future__ import annotations
 
+import hashlib
 import io
 from pathlib import Path
 import re
@@ -73,7 +74,7 @@ def _make_release_info(
         lite_asset_url=_gh_url(f"/{_PUBLIC_REPO}/releases/download/{tag}/{lite_name}") if include_lite else "",
         lite_asset_name=lite_name,
         lite_asset_size=64_000_000 if include_lite else 0,
-        sha256_url="",
+        sha256_url=_gh_url(f"/{_PUBLIC_REPO}/releases/download/{tag}/SHA256SUMS-win64.txt"),
         update_available=update_available,
         current_version=current_version,
         current_variant=current_variant,
@@ -120,12 +121,18 @@ def test_download_and_stage_release_defaults_to_full_and_falls_back_from_lite(tm
     from cozone.core import app_updater
 
     archive_bytes = _make_zip_bytes({"COZONE/COZONE.exe": b"MZ-FULL", "COZONE/_internal/ok.txt": b"ok"})
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+    sha256_manifest = (
+        f"{archive_sha}  COZONE-win64-v1.0.3.zip\n"
+        f"{archive_sha}  COZONE-win64-lite-v1.0.3.zip\n"
+    ).encode("utf-8")
 
     def _resp(url: str):
+        payload = sha256_manifest if url.endswith("SHA256SUMS-win64.txt") else archive_bytes
         return SimpleNamespace(
             status_code=200,
-            content=archive_bytes,
-            headers={"Content-Length": str(len(archive_bytes))},
+            content=payload,
+            headers={"Content-Length": str(len(payload))},
             url=url,
         )
 
@@ -151,7 +158,7 @@ def test_download_and_stage_release_defaults_to_full_and_falls_back_from_lite(tm
         run_selfcheck=False,
         sys_platform="win32",
     )
-    assert requested_default == [info_both.full_asset_url]
+    assert set(requested_default) == {info_both.sha256_url, info_both.full_asset_url}
     assert (staged_default / "COZONE.exe").is_file()
 
     # Case B: current_variant="lite" with lite_asset_url="" seamlessly falls back to Full
@@ -178,7 +185,7 @@ def test_download_and_stage_release_defaults_to_full_and_falls_back_from_lite(tm
         run_selfcheck=False,
         sys_platform="win32",
     )
-    assert requested_fallback == [info_full_only.full_asset_url]
+    assert set(requested_fallback) == {info_full_only.sha256_url, info_full_only.full_asset_url}
     assert (staged_fallback / "COZONE.exe").is_file()
 
     requested_none: list[str] = []
@@ -195,7 +202,7 @@ def test_download_and_stage_release_defaults_to_full_and_falls_back_from_lite(tm
         run_selfcheck=False,
         sys_platform="win32",
     )
-    assert requested_none == [info_full_only.full_asset_url]
+    assert set(requested_none) == {info_full_only.sha256_url, info_full_only.full_asset_url}
     assert (staged_none / "COZONE.exe").is_file()
 
 

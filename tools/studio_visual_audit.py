@@ -787,7 +787,7 @@ def _sample_widget_pixmap_bg(
     # because transparent widgets' standalone .grab() has alpha=0 background and only
     # opaque text glyphs.
     ref_widget = target_widget or widget
-    if root is not None and root.isVisible() and ref_widget.isVisible():
+    if root is not None and root.isVisible() and ref_widget.isVisible() and not ref_widget.visibleRegion().isEmpty():
         try:
             tl = ref_widget.mapTo(root, ref_widget.rect().topLeft())
             mapped = QRect(tl, ref_widget.size())
