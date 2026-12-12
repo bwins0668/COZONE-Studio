@@ -71,7 +71,7 @@ import time
 import zipfile
 from pathlib import Path
 from typing import Any, Iterable, Optional
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from . import settings as _settings
 
@@ -95,19 +95,43 @@ FILE_TOKEN = "<文件名>"
 BT_DIR_TOKEN = "<BT 目录>"
 BT_FILES_TOKEN = "<种子文件>"
 BT_NAMES_MAX = 300                    # names replaced literally (longest first); plain file names: any number
-# v0.17: files that never go into the bundle, whatever folder they are in (never_bundled)
-NEVER_NAMES = ("notices.json", "password_vault.json", "cnhifi_account.bin", "zlib_account.bin", "javdb_credentials.bin",
-               "db_bookmarks.json", "cinema_state.db", "browser_bridge.json")
+# v0.17 / v1.0.5: files that never go into the bundle, whatever folder they are in (never_bundled)
+NEVER_NAMES = (
+    "notices.json",
+    "password_vault.json",
+    "cnhifi_account.bin",
+    "zlib_account.bin",
+    "javdb_credentials.bin",
+    "db_bookmarks.json",
+    "cinema_state.db",
+    "ebook_library.db",
+    "comic_state.db",
+    "music_library.db",
+    "library.db",
+    "resource_results.sqlite3",
+    "bulk_queue.sqlite3",
+    "search_history.json",
+    "music_last_session.json",
+    "library_playback.json",
+    "tasks_readonly_delta.json",
+    "browser_bridge.json",
+)
+_DEFAULT_NEVER_NAMES = NEVER_NAMES
+_NEVER_NAMES_SET = frozenset(n.lower() for n in NEVER_NAMES)
+NEVER_DERIVATIVE_SUFFIXES = ("-wal", "-shm", "-journal", ".bak")
 NEVER_SUFFIXES = (".bak", ".bad", ".dpapi", ".meta.json")
 SUBSYSTEM_DBS: tuple[tuple[str, str], ...] = (
     ("library", "library.db"),
     ("cinema", "cinema_state.db"),
     ("music", "music_library.db"),
     ("comic", "comic_state.db"),
+    ("ebook", "ebook_library.db"),
     ("resource", "resource_results.sqlite3"),
     ("bulk_queue", "bulk_queue.sqlite3"),
 )
 _NEVER_BAD_RE = re.compile(r"\.bad-\d{8}-\d{6}(-\d+)?$")      # durable.set_aside's second name
+_NEVER_CORRUPT_RE = re.compile(r"\.corrupt(?:[.-]|$)")         # quarantine_corrupt_sqlite & ebook_store quarantine
+_AUTH_BEARER_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)[^\s\"'<>\\,;]+", re.I)
 # 「登录账号：小号」 (xiaohongshu / douyin engines, login checks): the name goes whatever it is.  The engines put it
 # at the end of a line, so the rest of the line goes (a name may hold spaces or commas); a quote or backslash stops
 # it so a JSON string in the bundle stays valid
@@ -770,6 +794,12 @@ def make_scrubber(raw_settings: Optional[dict] = None, nicknames: Optional[Itera
                 pairs.append((pw, "<已隐去>"))
                 pairs.append((unquote(pw), "<已隐去>"))
     patterns: list = list(bt_pats)
+    patterns.append((_AUTH_BEARER_RE, r"\1<已隐去>"))
+    bridge_state = _load_json(base / "browser_bridge.json", None)
+    if isinstance(bridge_state, dict):
+        bridge_tok = bridge_state.get("token")
+        if isinstance(bridge_tok, str) and len(bridge_tok.strip()) >= 16:
+            patterns.append((re.compile(re.escape(bridge_tok.strip())), "<已隐去>"))
     v = os.environ.get("USERPROFILE", "")
     if len(v) >= 3:
         pairs.append((v, HOME_TOKEN))
@@ -809,11 +839,11 @@ def _is_quarantine_name(name: str, db_filename: str) -> bool:
     )
 
 
-def _quick_check_sqlite_readonly(db_path: Path) -> str:
+def _inspect_sqlite_readonly(db_path: Path) -> tuple[str, str]:
     conn: sqlite3.Connection | None = None
     try:
         try:
-            uri = f"file:{db_path.as_posix()}?mode=ro"
+            uri = f"file:{quote(db_path.as_posix(), safe='/:')}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=2.0)
         except sqlite3.Error:
             conn = sqlite3.connect(str(db_path), timeout=2.0)
@@ -827,22 +857,34 @@ def _quick_check_sqlite_readonly(db_path: Path) -> str:
             pass
         row = conn.execute("PRAGMA quick_check(1)").fetchone()
         res = str(row[0]).strip() if row is not None and row[0] is not None else "ok"
-        return "ok" if res.lower() == "ok" else res[:160]
+        qc = "ok" if res.lower() == "ok" else res[:160]
+        journal_mode = ""
+        try:
+            jrow = conn.execute("PRAGMA journal_mode").fetchone()
+            if jrow is not None and jrow[0] is not None:
+                journal_mode = str(jrow[0]).strip().lower()
+        except sqlite3.Error:
+            journal_mode = ""
+        return qc, journal_mode
     except sqlite3.OperationalError as exc:
         msg = str(exc).lower()
         if "locked" in msg or "busy" in msg:
-            return "busy"
-        return f"error: {type(exc).__name__}"
+            return "busy", ""
+        return f"error: {type(exc).__name__}", ""
     except sqlite3.DatabaseError as exc:
-        return f"error: {type(exc).__name__}"
+        return f"error: {type(exc).__name__}", ""
     except OSError as exc:
-        return f"error: {type(exc).__name__}"
+        return f"error: {type(exc).__name__}", ""
     finally:
         if conn is not None:
             try:
                 conn.close()
             except sqlite3.Error:
                 pass
+
+
+def _quick_check_sqlite_readonly(db_path: Path) -> str:
+    return _inspect_sqlite_readonly(db_path)[0]
 
 
 def _file_intact_binary(path: Path) -> bool:
@@ -863,7 +905,7 @@ def _file_intact_json(path: Path) -> bool:
 
 
 def collect_subsystem_health(root: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
-    """Offline health matrix for all 6 SQLite subsystems, settings recovery, BT breakers & credential presence.
+    """Offline health matrix for all 7 SQLite subsystems, settings recovery, BT breakers & credential presence.
 
     Never touches the network, never leaks secrets, and always closes SQLite handles cleanly.
     """
@@ -879,25 +921,29 @@ def collect_subsystem_health(root: Path | None = None, *, now: float | None = No
         db_path = base / filename
         wal_path = Path(f"{db_path}-wal")
         exists = db_path.is_file()
+        wal_exists = wal_path.is_file()
         try:
             db_bytes = int(db_path.stat().st_size) if exists else 0
         except OSError:
             db_bytes = 0
         try:
-            wal_bytes = int(wal_path.stat().st_size) if wal_path.is_file() else 0
+            wal_bytes = int(wal_path.stat().st_size) if wal_exists else 0
         except OSError:
             wal_bytes = 0
         quarantined = [name for name in dir_names if _is_quarantine_name(name, filename)]
-        qc = _quick_check_sqlite_readonly(db_path) if exists else "missing"
+        qc, journal_mode = _inspect_sqlite_readonly(db_path) if exists else ("missing", "")
         databases[filename] = {
             "name": filename,
             "subsystem": subsystem,
             "exists": exists,
             "ok": (not exists) or (qc == "ok"),
             "quick_check": qc,
+            "journal_mode": journal_mode,
             "db_bytes": db_bytes,
+            "wal_exists": wal_exists,
             "wal_bytes": wal_bytes,
             "quarantined_files": quarantined,
+            "quarantined_count": len(quarantined),
         }
 
     settings_recovered = any(
@@ -1044,11 +1090,37 @@ def _notify_summary(root: Path) -> Optional[dict]:
     return out
 
 
+def _strip_never_derivatives(base: str) -> str:
+    cur = base
+    while True:
+        for suf in NEVER_DERIVATIVE_SUFFIXES:
+            if cur.endswith(suf):
+                cur = cur[: -len(suf)]
+                break
+        else:
+            return cur
+
+
 def never_bundled(name) -> bool:
-    """v0.17: a file of this name never goes into the bundle (the last path component decides, any case): the notice
-    history ``notices.json`` and durable's copies of whole files - ``*.bak``, ``*.bad``, ``*.bad-YYYYmmdd-HHMMSS``."""
+    """v0.17 / v1.0.5: a file of this name (or its SQLite/backup derivatives) never goes into the bundle."""
     base = str(name or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
-    return base in NEVER_NAMES or base.endswith(NEVER_SUFFIXES) or bool(_NEVER_BAD_RE.search(base))
+    if not base:
+        return False
+    never_set = _NEVER_NAMES_SET if NEVER_NAMES is _DEFAULT_NEVER_NAMES else frozenset(n.lower() for n in NEVER_NAMES)
+    if base in never_set or base.endswith(NEVER_SUFFIXES) or bool(_NEVER_BAD_RE.search(base)):
+        return True
+    stripped = _strip_never_derivatives(base)
+    if stripped != base and stripped in never_set:
+        return True
+    if base.endswith(".tmp") and any(base.startswith(f"{n}.") for n in never_set):
+        return True
+    if _NEVER_CORRUPT_RE.search(base) and any(
+        base.startswith(f"{n}.") or base.startswith(f"{n}-") for n in never_set
+    ):
+        return True
+    if any(_is_quarantine_name(base, fn) for _sub, fn in SUBSYSTEM_DBS):
+        return True
+    return False
 
 
 def _capture_files(root: Path) -> list[Path]:
@@ -1195,6 +1267,7 @@ def build_bundle(dest_dir: Optional[os.PathLike | str] = None, lib=None, sched_s
 
 __all__ = ["build_bundle", "redact_settings", "redact_proxy", "redact_path", "truncate_url", "collect_info",
            "collect_subsystem_health", "checkpoint_subsystem_databases", "SUBSYSTEM_DBS",
+           "NEVER_NAMES", "NEVER_SUFFIXES", "NEVER_DERIVATIVE_SUFFIXES",
            "proxy_credentials", "username_pattern", "nickname_patterns", "make_scrubber", "scrub_text",
            "tasks_summary", "subscriptions_summary", "library_stats", "env_dump", "diagnostics_dir",
            "LOG_CAP", "LOG_DAYS", "PROGRAM_LOG_CAP", "RECENT_TASKS", "CAPTURE_CAP", "NICK_TOKEN", "never_bundled",

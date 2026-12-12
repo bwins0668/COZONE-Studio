@@ -2,42 +2,94 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
-import os
+import logging
 from pathlib import Path
 import secrets
+import sys
 import threading
-from typing import Callable
+from typing import Any, Callable
 
 from .. import __version__
+from . import durable
 from .settings import app_dir
+
+_log = logging.getLogger("cozone.browser_bridge")
 
 DEFAULT_BRIDGE_PORT = 19765
 BRIDGE_STATE_FILE = "browser_bridge.json"
 MAX_BRIDGE_BODY = 256 * 1024
 
 
+def _is_valid_bridge_token(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    tok = value.strip()
+    if len(tok) < 16:
+        return False
+    return not any(ch.isspace() or ord(ch) < 32 for ch in tok)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    writer = getattr(durable, "atomic_write_json", None)
+    if callable(writer):
+        writer(path, payload)
+        return
+    durable.atomic_write_text(
+        path,
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def verify_bearer_token(auth_header: str | None, expected_token: str) -> bool:
+    """Validate an HTTP ``Authorization: Bearer <token>`` header in constant time via :func:`hmac.compare_digest`."""
+    if not isinstance(expected_token, str) or not expected_token:
+        return False
+    if not isinstance(auth_header, str):
+        return False
+    auth = auth_header.strip()
+    scheme, sep, rest = auth.partition(" ")
+    if not sep or scheme.lower() != "bearer":
+        return False
+    supplied = rest.strip()
+    if not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), expected_token.encode("utf-8"))
+
+
 def load_or_create_bridge_token(base_dir: Path | None = None) -> str:
     """Return a stable per-user secret bearer token stored in %APPDATA%\\COZONE\\browser_bridge.json."""
     root = Path(base_dir) if base_dir is not None else app_dir()
     p = root / BRIDGE_STATE_FILE
+    existed = False
     try:
         if p.is_file():
-            data = json.loads(p.read_text(encoding="utf-8"))
-            tok = str((data or {}).get("token") or "").strip()
-            if len(tok) >= 16:
-                return tok
+            existed = True
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+            raw_tok = data.get("token") if isinstance(data, dict) else None
+            if _is_valid_bridge_token(raw_tok):
+                return raw_tok.strip()
     except Exception:
         pass
     tok = secrets.token_urlsafe(24)
+    if existed:
+        _log.warning("browser_bridge state file invalid or corrupt; regenerating token")
     try:
         root.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({"token": tok, "schema": 1}, indent=2), encoding="utf-8")
-        os.replace(tmp, p)
-    except OSError:
-        pass
+        _atomic_write_json(p, {"token": tok, "schema": 1})
+    except OSError as exc:
+        _log.warning("browser_bridge state persist failed: %s", type(exc).__name__)
     return tok
+
+
+class _BridgeHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that suppresses traceback dumps to stderr (preventing secret exposure)."""
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        _log.warning("browser_bridge request error: %s", type(exc).__name__ if exc is not None else "unknown")
 
 
 class BrowserBridgeServer:
@@ -60,6 +112,9 @@ class BrowserBridgeServer:
         self._thread: threading.Thread | None = None
         self.port: int = 0
 
+    def __repr__(self) -> str:
+        return f"<BrowserBridgeServer port={self.port} running={self.running}>"
+
     @property
     def running(self) -> bool:
         return self._server is not None and self.port > 0
@@ -71,6 +126,9 @@ class BrowserBridgeServer:
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
+                pass
+
+            def log_error(self, fmt, *args):
                 pass
 
             def _cors_headers(self) -> None:
@@ -89,12 +147,22 @@ class BrowserBridgeServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def send_error(self, code, message=None, explain=None):  # noqa: D401
+                status = int(code)
+                raw = json.dumps({"ok": False, "error": "request_error", "status": status}).encode("utf-8")
+                try:
+                    self.send_response(status)
+                    self._cors_headers()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    if self.command != "HEAD" and status >= 200 and status not in (204, 304):
+                        self.wfile.write(raw)
+                except OSError:
+                    pass
+
             def _authorized(self) -> bool:
-                auth = str(self.headers.get("Authorization") or "").strip()
-                if not auth.startswith("Bearer "):
-                    return False
-                supplied = auth[7:].strip()
-                return secrets.compare_digest(supplied, bridge.token)
+                return verify_bearer_token(self.headers.get("Authorization"), bridge.token)
 
             def do_OPTIONS(self):  # noqa: N802
                 self.send_response(204)
@@ -109,6 +177,7 @@ class BrowserBridgeServer:
 
             def do_POST(self):  # noqa: N802
                 if not self._authorized():
+                    _log.debug("browser_bridge rejected unauthorized request")
                     self._reply(401, {"ok": False, "error": "unauthorized"})
                     return
                 try:
@@ -132,6 +201,10 @@ class BrowserBridgeServer:
                     if not url.startswith(("http://", "https://")):
                         self._reply(400, {"ok": False, "error": "invalid_url"})
                         return
+                    try:
+                        total_bytes = max(0, int(data.get("total_bytes") or 0))
+                    except (TypeError, ValueError):
+                        total_bytes = 0
                     payload = {
                         "url": url[:8192],
                         "filename": str(data.get("filename") or "")[:256],
@@ -139,10 +212,15 @@ class BrowserBridgeServer:
                         "referer": str(data.get("referer") or "")[:2048],
                         "cookie": str(data.get("cookie") or "")[:16384],
                         "user_agent": str(data.get("user_agent") or "")[:512],
-                        "total_bytes": max(0, int(data.get("total_bytes") or 0)),
+                        "total_bytes": total_bytes,
                     }
                     if callable(bridge._on_takeover):
-                        bridge._on_takeover(payload)
+                        try:
+                            bridge._on_takeover(payload)
+                        except Exception as exc:
+                            _log.warning("browser_bridge takeover handler failed: %s", type(exc).__name__)
+                            self._reply(500, {"ok": False, "error": "internal_error"})
+                            return
                     self._reply(200, {"ok": True, "accepted": True})
                     return
                 if path == "/api/v1/admit":
@@ -152,15 +230,20 @@ class BrowserBridgeServer:
                         self._reply(400, {"ok": False, "error": "empty_text"})
                         return
                     if callable(bridge._on_admit):
-                        bridge._on_admit(text[:16384], pwd)
+                        try:
+                            bridge._on_admit(text[:16384], pwd)
+                        except Exception as exc:
+                            _log.warning("browser_bridge admit handler failed: %s", type(exc).__name__)
+                            self._reply(500, {"ok": False, "error": "internal_error"})
+                            return
                     self._reply(200, {"ok": True, "accepted": True})
                     return
                 self._reply(404, {"ok": False, "error": "not_found"})
 
         try:
-            srv = ThreadingHTTPServer(("127.0.0.1", self._requested_port), _Handler)
+            srv = _BridgeHTTPServer(("127.0.0.1", self._requested_port), _Handler)
         except OSError:
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            srv = _BridgeHTTPServer(("127.0.0.1", 0), _Handler)
         self._server = srv
         self.port = int(srv.server_address[1])
         self._thread = threading.Thread(target=srv.serve_forever, name="COZONEBridge", daemon=True)
@@ -193,7 +276,7 @@ def export_companion_extension(dest_dir: str | Path, *, port: int, token: str) -
         "background": {"service_worker": "background.js"},
         "action": {"default_popup": "popup.html", "default_title": "下载助手"},
     }
-    (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_json(out / "manifest.json", manifest)
 
     bg_js = f"""// Download Companion Extension (Manifest V3)
 const DEFAULT_PORT = {int(port)};
@@ -285,7 +368,7 @@ chrome.downloads.onCreated.addListener(async (item) => {{
   }}
 }});
 """
-    (out / "background.js").write_text(bg_js, encoding="utf-8")
+    durable.atomic_write_text(out / "background.js", bg_js, encoding="utf-8")
 
     popup_html = """<!doctype html>
 <html lang="zh-CN">
@@ -315,7 +398,7 @@ chrome.downloads.onCreated.addListener(async (item) => {{
 </body>
 </html>
 """
-    (out / "popup.html").write_text(popup_html, encoding="utf-8")
+    durable.atomic_write_text(out / "popup.html", popup_html, encoding="utf-8")
 
     popup_js = f"""const DEFAULT_PORT = {int(port)};
 const DEFAULT_TOKEN = {json.dumps(str(token))};
@@ -434,7 +517,7 @@ document.addEventListener('DOMContentLoaded', async () => {{
   checkPing();
 }});
 """
-    (out / "popup.js").write_text(popup_js, encoding="utf-8")
+    durable.atomic_write_text(out / "popup.js", popup_js, encoding="utf-8")
 
     readme = (
         "Chrome / Edge 下载助手安装说明：\n"
@@ -443,5 +526,5 @@ document.addEventListener('DOMContentLoaded', async () => {{
         "3. 点击「加载已解压的扩展程序」，选择当前文件夹即可。\n"
         "4. 在网页右键链接选择「用下载助手接管下载」，或在扩展弹窗中开启自动接管大文件。\n"
     )
-    (out / "README.txt").write_text(readme, encoding="utf-8")
+    durable.atomic_write_text(out / "README.txt", readme, encoding="utf-8")
     return out
