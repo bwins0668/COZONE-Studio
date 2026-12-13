@@ -1,11 +1,12 @@
-"""COZONE Studio Automated 4-Theme x 4-Size x Multi-DPI Visual Contrast & Clipping Audit Engine.
+"""COZONE Studio Automated 4-Theme x 4-Size x Multi-DPI Visual Contrast, Clipping & Rogue Popup Audit Engine 2.0.
 
 Pure stdlib + PySide6 audit harness that drives a real offscreen ``StudioWindow``
-across all 4 studio themes (cold-start + runtime hot-switch), 4 responsive window
-sizes, 4 DPI scales, and all core Studio pages/overlays.
+(plus standalone ``CinemaPlayerWindow``) across all 4 studio themes (cold-start +
+runtime hot-switch), 4 responsive window sizes, 4 DPI scales, and all core Studio
+pages/overlays while enforcing zero unauthorized top-level popups via ``UnauthorizedPopupSpy``.
 
 CLI:
-    python -B -X utf8 tools/studio_visual_audit.py --out-dir <dir>
+    python -B -X utf8 tools/studio_visual_audit.py --out-dir <dir> [--fail-on-rogue-popups]
 """
 from __future__ import annotations
 
@@ -24,7 +25,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
+import weakref
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -224,7 +226,7 @@ def assert_sandbox_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 # Qt / WCAG 2.1 Color Math & QSS Cascade Resolver
 # ---------------------------------------------------------------------------
-from PySide6.QtCore import QCoreApplication, QEvent, QRect, Qt  # noqa: E402
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QRect, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QFont, QImage, QPalette  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractScrollArea,
@@ -871,6 +873,13 @@ def _custom_studio_widget_colors(widget: QWidget) -> tuple[QColor | None, QColor
             )
         except Exception:
             return None, None
+    if cls_name == "_HealthCell":
+        try:
+            from cozone.gui.studio.theme import studio_theme
+
+            return None, QColor(studio_theme.token("card2"))
+        except Exception:
+            return None, None
     return None, None
 
 
@@ -1321,6 +1330,235 @@ def audit_widget_tree(
 
 
 # ---------------------------------------------------------------------------
+# Unauthorized Top-Level Popup Zero-Tolerance Probe (Engine 2.0)
+# ---------------------------------------------------------------------------
+AUTHORIZED_TOP_LEVEL_WINDOW_CLASSES: frozenset[str] = frozenset(
+    {
+        "StudioWindow",
+        "CinemaPlayerWindow",
+        "MiniPiPWindow",
+        "MiniFloatingPill",
+        "WorkspaceSwitcherPopover",
+        "GlobalCommandPalette",
+        "QuickHelpOverlay",
+        "QMenu",
+        "QToolTip",
+        "QTipLabel",
+        "QComboBoxPrivateContainer",
+        "_FloatingScrubPopup",
+        "QDesktopWidget",
+        "QShapedPixmapWidget",
+    }
+)
+
+AUTHORIZED_TOP_LEVEL_OBJECT_NAMES: frozenset[str] = frozenset(
+    {
+        "ogStudio",
+        "cinemaPlayerWindow",
+        "studio_audit_qss_anchor",
+    }
+)
+
+
+class UnauthorizedPopupSpy(QObject):
+    """Real-time QApplication eventFilter catching unauthorized top-level window popups.
+
+    Intercepts ``QEvent.Type.Show`` and ``QEvent.Type.ShowWindowRequest`` on any
+    ``QWidget`` with ``isWindow() == True`` that is not in the authorized window
+    whitelist (for example an orphan ``EbookCatalogCard`` or ``QPushButton``
+    accidentally promoted to a top-level OS window by a ``setParent(None)`` race).
+    """
+
+    def __init__(
+        self,
+        app: QCoreApplication | None = None,
+        *,
+        allowed_classes: Iterable[str] | None = None,
+        allowed_object_names: Iterable[str] | None = None,
+        auto_install: bool = True,
+    ) -> None:
+        super().__init__()
+        self._app: QCoreApplication | None = None
+        self._allowed_classes: set[str] = set(
+            AUTHORIZED_TOP_LEVEL_WINDOW_CLASSES if allowed_classes is None else allowed_classes
+        )
+        self._allowed_object_names: set[str] = set(
+            AUTHORIZED_TOP_LEVEL_OBJECT_NAMES if allowed_object_names is None else allowed_object_names
+        )
+        self._allowed_windows: dict[int, weakref.ReferenceType[QWidget]] = {}
+        self._captured_refs: list[weakref.ReferenceType[QWidget]] = []
+        self._violations: list[dict[str, Any]] = []
+        self._index_by_key: dict[tuple[Any, ...], int] = {}
+
+        self._current_view: str = "init"
+        self._current_theme: str = "obsidian"
+        self._current_theme_mode: str = "cold_start"
+        self._current_size: str = "1260x830"
+        self._current_dpi_scale: float = 1.0
+
+        target_app = app if app is not None else QApplication.instance()
+        if auto_install and target_app is not None:
+            self.install(target_app)
+
+    def install(self, app: QCoreApplication | None = None) -> "UnauthorizedPopupSpy":
+        target = app if app is not None else QApplication.instance()
+        if target is not None and self._app is not target:
+            self.uninstall()
+            target.installEventFilter(self)
+            self._app = target
+        return self
+
+    def uninstall(self) -> None:
+        if self._app is not None:
+            try:
+                self._app.removeEventFilter(self)
+            except RuntimeError:
+                pass
+            self._app = None
+
+    def __enter__(self) -> "UnauthorizedPopupSpy":
+        if self._app is None:
+            self.install()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.uninstall()
+
+    def set_context(
+        self,
+        *,
+        view: str | None = None,
+        theme: str | None = None,
+        theme_mode: str | None = None,
+        size: str | None = None,
+        dpi_scale: float | None = None,
+    ) -> None:
+        if view is not None:
+            self._current_view = str(view)
+        if theme is not None:
+            self._current_theme = str(theme)
+        if theme_mode is not None:
+            self._current_theme_mode = str(theme_mode)
+        if size is not None:
+            self._current_size = str(size)
+        if dpi_scale is not None:
+            self._current_dpi_scale = float(dpi_scale)
+
+    def allow_window(self, widget: QWidget | None) -> None:
+        if widget is None:
+            return
+        self._allowed_windows[id(widget)] = weakref.ref(widget)
+
+    def revoke_window(self, widget: QWidget | None) -> None:
+        if widget is None:
+            return
+        self._allowed_windows.pop(id(widget), None)
+
+    def is_authorized_window(self, widget: QWidget) -> bool:
+        ref = self._allowed_windows.get(id(widget))
+        if ref is not None and ref() is widget:
+            return True
+        cls_name = type(widget).__name__
+        if cls_name in self._allowed_classes:
+            return True
+        obj_name = widget.objectName().strip()
+        if obj_name and obj_name in self._allowed_object_names:
+            return True
+        return False
+
+    @property
+    def violations(self) -> list[dict[str, Any]]:
+        return list(self._violations)
+
+    @property
+    def count(self) -> int:
+        return len(self._violations)
+
+    def clear(self) -> None:
+        self._violations.clear()
+        self._index_by_key.clear()
+        self._captured_refs.clear()
+
+    def close_captured_popups(self) -> int:
+        closed = 0
+        for ref in list(self._captured_refs):
+            w = ref()
+            if w is None:
+                continue
+            try:
+                if w.isWindow():
+                    w.hide()
+                    w.close()
+                    closed += 1
+            except RuntimeError:
+                pass
+        self._captured_refs.clear()
+        return closed
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        etype = event.type()
+        if etype not in (QEvent.Type.Show, QEvent.Type.ShowWindowRequest):
+            return False
+        if not isinstance(obj, QWidget):
+            return False
+        try:
+            is_top_window = bool(obj.isWindow() and obj.parentWidget() is None)
+        except RuntimeError:
+            return False
+        if not is_top_window:
+            return False
+        if self.is_authorized_window(obj):
+            return False
+
+        cls_name = type(obj).__name__
+        raw_obj_name = obj.objectName().strip()
+        obj_label = raw_obj_name or _widget_object_label(obj)
+        win_title = str(obj.windowTitle() or "").strip()
+        ev_name = "Show" if etype == QEvent.Type.Show else "ShowWindowRequest"
+
+        dedup_key = (
+            id(obj),
+            cls_name,
+            obj_label,
+            self._current_view,
+            self._current_theme,
+            self._current_theme_mode,
+            self._current_size,
+            self._current_dpi_scale,
+        )
+        existing_idx = self._index_by_key.get(dedup_key)
+        if existing_idx is not None:
+            if ev_name == "Show":
+                self._violations[existing_idx]["event"] = "Show"
+            if win_title and not self._violations[existing_idx].get("window_title"):
+                self._violations[existing_idx]["window_title"] = win_title
+            return False
+
+        entry: dict[str, Any] = {
+            "kind": "rogue_popup",
+            "event": ev_name,
+            "widget_class": cls_name,
+            "class_name": cls_name,
+            "objectName": obj_label,
+            "raw_objectName": raw_obj_name,
+            "window_title": win_title,
+            "view": self._current_view,
+            "page": self._current_view,
+            "theme": self._current_theme,
+            "theme_mode": self._current_theme_mode,
+            "size": self._current_size,
+            "dpi_scale": float(self._current_dpi_scale),
+        }
+        self._index_by_key[dedup_key] = len(self._violations)
+        self._violations.append(entry)
+        try:
+            self._captured_refs.append(weakref.ref(obj))
+        except TypeError:
+            pass
+        return False
+
+
+# ---------------------------------------------------------------------------
 # StudioWindow Offscreen Driver
 # ---------------------------------------------------------------------------
 _KEEP_ANCHOR: QWidget | None = None
@@ -1421,7 +1659,15 @@ def _create_studio_window(app: QApplication, *, theme: str, sandbox_downloads: P
     _silence_studio_modals()
 
     from cozone.core.settings import Settings, tasks_file
+    from cozone.gui.studio.theme import studio_theme
     from cozone.gui.studio.window import StudioWindow
+
+    # Ensure cold-start always reapplies both QPalette and QSS even if an outer
+    # test harness reset QApplication.palette() or bootstrapped legacy gui.theme.
+    studio_theme._last_qss_signature = None
+    _legacy_gui_theme = sys.modules.get("cozone.gui.theme")
+    if _legacy_gui_theme is not None and getattr(_legacy_gui_theme, "_applied", None) is not None:
+        _legacy_gui_theme._applied = None
 
     sandbox_downloads.mkdir(parents=True, exist_ok=True)
     tf = tasks_file()
@@ -1490,6 +1736,9 @@ def _navigate_to_page(win: Any, app: QApplication, page_key: str) -> QWidget:
     page_map = {
         "capture": "capture",
         "transfers": "transfers",
+        "transfers_queue": "transfers",
+        "transfers_bulk": "transfers",
+        "transfers_archive": "transfers",
         "sniff": "sniff",
         "subscriptions": "subscriptions",
         "discover": "discover",
@@ -1504,6 +1753,7 @@ def _navigate_to_page(win: Any, app: QApplication, page_key: str) -> QWidget:
         "ebook_reader_pdf": "ebook_reader",
         "ebook_sources": "ebook_sources",
         "control": "control",
+        "control_health": "control",
     }
     target = page_map.get(page_key, page_key)
     win.switch_page(target)
@@ -1518,8 +1768,248 @@ def _navigate_to_page(win: Any, app: QApplication, page_key: str) -> QWidget:
         pe = win.page_ebook
         pe.reader_stack.setCurrentWidget(pe.pdf_view)
         _flush_events(app, 5)
+    elif page_key in ("transfers_queue", "transfers_bulk", "transfers_archive"):
+        pt = getattr(win, "page_transfers", None)
+        sub_seg = getattr(pt, "sub_seg", None)
+        if sub_seg is not None:
+            sub_key = page_key.split("_", 1)[1]
+            sub_seg.set_current(sub_key, emit=True)
+            _flush_events(app, 5)
+    elif page_key == "control_health":
+        pc = getattr(win, "page_control", None)
+        if pc is not None and hasattr(pc, "select_tab"):
+            pc.select_tab("health")
+            _flush_events(app, 5)
 
     return win
+
+
+def _audit_transfers_substates(
+    win: Any,
+    app: QApplication,
+    *,
+    theme: str,
+    theme_mode: str,
+    size_label: str,
+    dpi_scale: float,
+    spy: UnauthorizedPopupSpy | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Audit Bulk Batches and Archive sub-views of TransfersPage, then restore Queue."""
+    out: dict[str, list[dict[str, Any]]] = {
+        "contrast_violations": [],
+        "disabled_contrast_items": [],
+        "overlap_violations": [],
+        "clip_violations": [],
+    }
+    pt = getattr(win, "page_transfers", None)
+    sub_seg = getattr(pt, "sub_seg", None)
+    if pt is None or sub_seg is None:
+        return out
+    prev_sub = getattr(sub_seg, "current", "queue") or "queue"
+    try:
+        for sub_key in ("bulk", "archive"):
+            view_name = f"transfers:{sub_key}"
+            if spy is not None:
+                spy.set_context(
+                    view=view_name,
+                    theme=theme,
+                    theme_mode=theme_mode,
+                    size=size_label,
+                    dpi_scale=dpi_scale,
+                )
+            sub_seg.set_current(sub_key, emit=True)
+            _flush_events(app, 4)
+            res = audit_widget_tree(
+                win,
+                page=view_name,
+                theme=theme,
+                theme_mode=theme_mode,
+                size_label=size_label,
+                dpi_scale=dpi_scale,
+            )
+            out["contrast_violations"].extend(res["contrast_violations"])
+            out["disabled_contrast_items"].extend(res["disabled_contrast_items"])
+            out["overlap_violations"].extend(res["overlap_violations"])
+            out["clip_violations"].extend(res["clip_violations"])
+    finally:
+        sub_seg.set_current(prev_sub, emit=True)
+        _flush_events(app, 3)
+    return out
+
+
+def _audit_control_substates(
+    win: Any,
+    app: QApplication,
+    *,
+    theme: str,
+    theme_mode: str,
+    size_label: str,
+    dpi_scale: float,
+    spy: UnauthorizedPopupSpy | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Audit Network, Engines, and Health/Circuit-Breaker sub-tabs of ControlCenterPage, then restore General."""
+    out: dict[str, list[dict[str, Any]]] = {
+        "contrast_violations": [],
+        "disabled_contrast_items": [],
+        "overlap_violations": [],
+        "clip_violations": [],
+    }
+    pc = getattr(win, "page_control", None)
+    sub_seg = getattr(pc, "sub_seg", None)
+    if pc is None or sub_seg is None or not hasattr(pc, "select_tab"):
+        return out
+    prev_sub = getattr(sub_seg, "current", "general") or "general"
+    try:
+        for sub_key in ("network", "engines", "health"):
+            view_name = f"control:{sub_key}"
+            if spy is not None:
+                spy.set_context(
+                    view=view_name,
+                    theme=theme,
+                    theme_mode=theme_mode,
+                    size=size_label,
+                    dpi_scale=dpi_scale,
+                )
+            pc.select_tab(sub_key)
+            _flush_events(app, 4)
+            res = audit_widget_tree(
+                win,
+                page=view_name,
+                theme=theme,
+                theme_mode=theme_mode,
+                size_label=size_label,
+                dpi_scale=dpi_scale,
+            )
+            out["contrast_violations"].extend(res["contrast_violations"])
+            out["disabled_contrast_items"].extend(res["disabled_contrast_items"])
+            out["overlap_violations"].extend(res["overlap_violations"])
+            out["clip_violations"].extend(res["clip_violations"])
+    finally:
+        pc.select_tab(prev_sub)
+        _flush_events(app, 3)
+    return out
+
+
+def audit_cinema_player_window(
+    app: QApplication,
+    host_obj: Any,
+    *,
+    themes: Sequence[str] = ALL_THEMES,
+    base_dir: Path | None = None,
+    parent_window: QWidget | None = None,
+    size_label: str = "1180x720",
+    spy: UnauthorizedPopupSpy | None = None,
+) -> dict[str, Any]:
+    """Offline 4-theme visual contrast, clipping & overlap audit for standalone CinemaPlayerWindow."""
+    from cozone.gui.studio.theme import studio_theme
+
+    contrast_items: list[dict[str, Any]] = []
+    disabled_items: list[dict[str, Any]] = []
+    overlap_items: list[dict[str, Any]] = []
+    clip_items: list[dict[str, Any]] = []
+
+    try:
+        from cozone.gui.studio.cinema_player_window import CinemaPlayerWindow
+
+        cpw = CinemaPlayerWindow(host_obj, parent_window, base_dir=base_dir)
+    except Exception as exc:
+        return {
+            "window_class": "CinemaPlayerWindow",
+            "instantiated": False,
+            "reason": str(exc)[:200],
+            "themes_audited": [],
+            "inspected_widgets": 0,
+            "contrast_violations": [],
+            "disabled_contrast_items": [],
+            "overlap_violations": [],
+            "clip_violations": [],
+        }
+
+    if spy is not None:
+        spy.allow_window(cpw)
+
+    w_px, h_px = _parse_size_label(size_label)
+    total_widgets = 0
+    themes_audited: list[str] = []
+    try:
+        cpw.resize(w_px, h_px)
+        cpw.show()
+        _flush_events(app, 6)
+
+        for theme_name in themes:
+            if spy is not None:
+                spy.set_context(
+                    view="cinema_player_window",
+                    theme=theme_name,
+                    theme_mode="secondary_window",
+                    size=size_label,
+                    dpi_scale=1.0,
+                )
+            studio_theme.apply(theme_name, reduced_motion=True, motion_feel="reduced", app=app)
+            _flush_events(app, 5)
+            themes_audited.append(theme_name)
+
+            res_main = audit_widget_tree(
+                cpw,
+                page="cinema_player_window",
+                theme=theme_name,
+                theme_mode="secondary_window",
+                size_label=size_label,
+                dpi_scale=1.0,
+            )
+            total_widgets += int(res_main["inspected_widgets"])
+            contrast_items.extend(res_main["contrast_violations"])
+            disabled_items.extend(res_main["disabled_contrast_items"])
+            overlap_items.extend(res_main["overlap_violations"])
+            clip_items.extend(res_main["clip_violations"])
+
+            drawer = getattr(cpw, "_watch_side", None)
+            if isinstance(drawer, QWidget):
+                if spy is not None:
+                    spy.set_context(view="cinema_player_window:drawer", theme=theme_name)
+                drawer.show()
+                _flush_events(app, 4)
+                res_drawer = audit_widget_tree(
+                    cpw,
+                    page="cinema_player_window:drawer",
+                    theme=theme_name,
+                    theme_mode="secondary_window",
+                    size_label=size_label,
+                    dpi_scale=1.0,
+                )
+                total_widgets += int(res_drawer["inspected_widgets"])
+                contrast_items.extend(res_drawer["contrast_violations"])
+                disabled_items.extend(res_drawer["disabled_contrast_items"])
+                overlap_items.extend(res_drawer["overlap_violations"])
+                clip_items.extend(res_drawer["clip_violations"])
+                drawer.hide()
+                _flush_events(app, 2)
+    finally:
+        try:
+            if hasattr(cpw, "shutdown"):
+                cpw.shutdown()
+        except Exception:
+            pass
+        try:
+            cpw.close()
+            cpw.deleteLater()
+        except Exception:
+            pass
+        if spy is not None:
+            spy.revoke_window(cpw)
+        _flush_events(app, 4)
+
+    return {
+        "window_class": "CinemaPlayerWindow",
+        "instantiated": True,
+        "themes_audited": themes_audited,
+        "size": size_label,
+        "inspected_widgets": total_widgets,
+        "contrast_violations": contrast_items,
+        "disabled_contrast_items": disabled_items,
+        "overlap_violations": overlap_items,
+        "clip_violations": clip_items,
+    }
 
 
 def _capture_screenshot(win: QWidget, dest: Path) -> bool:
@@ -1607,7 +2097,16 @@ def _run_dpi_worker_in_process(
     dl_dir = Path(os.environ["TEMP"]) / f"s23_dpi_{str(dpi_scale).replace('.', '_')}" / "downloads"
     w_px, h_px = _parse_size_label(size_label)
 
+    spy = UnauthorizedPopupSpy(app)
+    spy.set_context(
+        view="dpi_init",
+        theme=theme,
+        theme_mode="dpi_cold_start",
+        size=size_label,
+        dpi_scale=dpi_scale,
+    )
     win = _create_studio_window(app, theme=theme, sandbox_downloads=dl_dir)
+    spy.allow_window(win)
     all_contrast: list[dict[str, Any]] = []
     all_disabled: list[dict[str, Any]] = []
     all_overlap: list[dict[str, Any]] = []
@@ -1618,6 +2117,9 @@ def _run_dpi_worker_in_process(
         dpi_metrics = _collect_dpi_metrics(win, app, dpi_scale)
 
         for pg in pages:
+            if pg == "cinema_player_window":
+                continue
+            spy.set_context(view=pg)
             target = _navigate_to_page(win, app, pg)
             res = audit_widget_tree(
                 target,
@@ -1634,6 +2136,8 @@ def _run_dpi_worker_in_process(
     finally:
         _dismiss_overlays(win, app)
         _shutdown_studio_window(app, win)
+        spy.close_captured_popups()
+        spy.uninstall()
 
     payload = {
         "dpi_scale": float(dpi_scale),
@@ -1642,6 +2146,7 @@ def _run_dpi_worker_in_process(
         "disabled_contrast_items": all_disabled,
         "overlap_violations": all_overlap,
         "clip_violations": all_clip,
+        "rogue_popup_violations": spy.violations,
     }
     result_path.parent.mkdir(parents=True, exist_ok=True)
     result_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1738,6 +2243,18 @@ def _dedupe_violations(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
                 it.get("container_objectName"),
                 pair,
             )
+        elif kind == "rogue_popup":
+            key = (
+                kind,
+                it.get("view") or it.get("page"),
+                it.get("theme"),
+                it.get("theme_mode"),
+                it.get("size"),
+                it.get("dpi_scale"),
+                it.get("widget_class"),
+                it.get("objectName"),
+                it.get("window_title"),
+            )
         else:
             key = (
                 kind,
@@ -1766,9 +2283,11 @@ def run_visual_audit(
     dpi_scales: Sequence[float] = ALL_DPI_SCALES,
     pages: Sequence[str] = ALL_PAGES,
     run_dpi_subprocesses: bool = True,
+    audit_secondary_windows: bool = True,
+    fail_on_rogue_popups: bool = False,
     app: QApplication | None = None,
 ) -> dict[str, Any]:
-    """Execute the full visual contrast, overlap, and clipping audit matrix."""
+    """Execute the full 2.0 visual contrast, overlap, clipping, and rogue popup audit matrix."""
     started = time.monotonic()
     assert_sandbox_env()
 
@@ -1793,138 +2312,229 @@ def run_visual_audit(
     disabled_items: list[dict[str, Any]] = []
     overlap_items: list[dict[str, Any]] = []
     clip_items: list[dict[str, Any]] = []
+    rogue_items: list[dict[str, Any]] = []
     screenshots: list[str] = []
     page_coverage: dict[str, int] = {}
+    secondary_windows_report: dict[str, Any] = {}
 
     dl_base = Path(os.environ.get("TEMP") or tempfile.gettempdir()) / "s23_audit_downloads"
 
-    # ------------------------------------------------------------------
-    # Phase 1: Cold-Start Direct Instantiation across ALL themes
-    # ------------------------------------------------------------------
-    cold_pages = [p for p in ("cinema", "capture", "transfers", "control") if p in pages_list] or pages_list[:3]
-    for theme_name in themes_list:
-        win = _create_studio_window(qapp, theme=theme_name, sandbox_downloads=dl_base / f"cold_{theme_name}")
+    spy = UnauthorizedPopupSpy(qapp)
+    try:
+        # ------------------------------------------------------------------
+        # Phase 1: Cold-Start Direct Instantiation across ALL themes
+        # ------------------------------------------------------------------
+        main_pages_list = [p for p in pages_list if p != "cinema_player_window"]
+        cold_pages = [p for p in ("cinema", "capture", "transfers", "control") if p in main_pages_list] or main_pages_list[:3]
+        for theme_name in themes_list:
+            spy.set_context(
+                view="cold_start:init",
+                theme=theme_name,
+                theme_mode="cold_start",
+                size=base_size,
+                dpi_scale=1.0,
+            )
+            win = _create_studio_window(qapp, theme=theme_name, sandbox_downloads=dl_base / f"cold_{theme_name}")
+            spy.allow_window(win)
+            try:
+                assert studio_theme.name == theme_name, f"Cold-start theme mismatch: {studio_theme.name} != {theme_name}"
+                win.resize(base_w, base_h)
+                _flush_events(qapp, 6)
+                for pg in cold_pages:
+                    spy.set_context(view=pg, theme=theme_name, theme_mode="cold_start", size=base_size, dpi_scale=1.0)
+                    target = _navigate_to_page(win, qapp, pg)
+                    res = audit_widget_tree(
+                        target,
+                        page=pg,
+                        theme=theme_name,
+                        theme_mode="cold_start",
+                        size_label=base_size,
+                        dpi_scale=1.0,
+                    )
+                    contrast_items.extend(res["contrast_violations"])
+                    disabled_items.extend(res["disabled_contrast_items"])
+                    overlap_items.extend(res["overlap_violations"])
+                    clip_items.extend(res["clip_violations"])
+                    page_coverage[pg] = page_coverage.get(pg, 0) + 1
+
+                # Capture cold-start representative screenshot per theme
+                shot_name = f"S23_theme_{theme_name}_{base_size}.png"
+                shot_path = out_path / shot_name
+                if _capture_screenshot(win, shot_path):
+                    screenshots.append(str(shot_path))
+                    if screens_dir is not None:
+                        shutil.copy2(shot_path, Path(screens_dir) / shot_name)
+            finally:
+                _dismiss_overlays(win, qapp)
+                _shutdown_studio_window(qapp, win)
+                spy.revoke_window(win)
+
+        # ------------------------------------------------------------------
+        # Phase 2: Runtime Hot-Switch across ALL themes x ALL pages + ALL 4 sizes
+        #          + Standalone Secondary Window (CinemaPlayerWindow) 4-theme audit
+        # ------------------------------------------------------------------
+        primary_theme = themes_list[0]
+        spy.set_context(
+            view="hot_switch:init",
+            theme=primary_theme,
+            theme_mode="hot_switch",
+            size=base_size,
+            dpi_scale=1.0,
+        )
+        win = _create_studio_window(qapp, theme=primary_theme, sandbox_downloads=dl_base / "hot_matrix")
+        spy.allow_window(win)
         try:
-            assert studio_theme.name == theme_name, f"Cold-start theme mismatch: {studio_theme.name} != {theme_name}"
             win.resize(base_w, base_h)
             _flush_events(qapp, 6)
-            for pg in cold_pages:
-                target = _navigate_to_page(win, qapp, pg)
-                res = audit_widget_tree(
-                    target,
-                    page=pg,
-                    theme=theme_name,
-                    theme_mode="cold_start",
-                    size_label=base_size,
-                    dpi_scale=1.0,
-                )
-                contrast_items.extend(res["contrast_violations"])
-                disabled_items.extend(res["disabled_contrast_items"])
-                overlap_items.extend(res["overlap_violations"])
-                clip_items.extend(res["clip_violations"])
-                page_coverage[pg] = page_coverage.get(pg, 0) + 1
 
-            # Capture cold-start representative screenshot per theme
-            shot_name = f"S23_theme_{theme_name}_{base_size}.png"
-            shot_path = out_path / shot_name
-            if _capture_screenshot(win, shot_path):
-                screenshots.append(str(shot_path))
-                if screens_dir is not None:
-                    shutil.copy2(shot_path, Path(screens_dir) / shot_name)
+            # Hydrate & audit every core page across every theme via runtime studio_theme.apply(...)
+            for theme_name in themes_list:
+                spy.set_context(view="theme_switch", theme=theme_name, theme_mode="hot_switch", size=base_size, dpi_scale=1.0)
+                studio_theme.apply(theme_name, reduced_motion=True, motion_feel="reduced", app=qapp)
+                _flush_events(qapp, 6)
+                assert studio_theme.name == theme_name, f"Hot-switch theme mismatch: {studio_theme.name} != {theme_name}"
+
+                for pg in main_pages_list:
+                    spy.set_context(view=pg, theme=theme_name, theme_mode="hot_switch", size=base_size, dpi_scale=1.0)
+                    target = _navigate_to_page(win, qapp, pg)
+                    res = audit_widget_tree(
+                        target,
+                        page=pg,
+                        theme=theme_name,
+                        theme_mode="hot_switch",
+                        size_label=base_size,
+                        dpi_scale=1.0,
+                    )
+                    contrast_items.extend(res["contrast_violations"])
+                    disabled_items.extend(res["disabled_contrast_items"])
+                    overlap_items.extend(res["overlap_violations"])
+                    clip_items.extend(res["clip_violations"])
+                    page_coverage[pg] = page_coverage.get(pg, 0) + 1
+
+                    if pg == "transfers":
+                        sub_res = _audit_transfers_substates(
+                            win,
+                            qapp,
+                            theme=theme_name,
+                            theme_mode="hot_switch",
+                            size_label=base_size,
+                            dpi_scale=1.0,
+                            spy=spy,
+                        )
+                        contrast_items.extend(sub_res["contrast_violations"])
+                        disabled_items.extend(sub_res["disabled_contrast_items"])
+                        overlap_items.extend(sub_res["overlap_violations"])
+                        clip_items.extend(sub_res["clip_violations"])
+                        spy.set_context(view=pg, theme=theme_name)
+                    elif pg == "control":
+                        ctrl_res = _audit_control_substates(
+                            win,
+                            qapp,
+                            theme=theme_name,
+                            theme_mode="hot_switch",
+                            size_label=base_size,
+                            dpi_scale=1.0,
+                            spy=spy,
+                        )
+                        contrast_items.extend(ctrl_res["contrast_violations"])
+                        disabled_items.extend(ctrl_res["disabled_contrast_items"])
+                        overlap_items.extend(ctrl_res["overlap_violations"])
+                        clip_items.extend(ctrl_res["clip_violations"])
+                        spy.set_context(view=pg, theme=theme_name)
+
+                    # Save representative screenshots of key views on primary theme + light theme
+                    if theme_name in ("obsidian", "alabaster") and pg in (
+                        "capture",
+                        "transfers",
+                        "cinema",
+                        "music",
+                        "ebook_shelf",
+                        "ebook_reader_reflow",
+                        "ebook_reader_pdf",
+                        "control",
+                        "command_palette",
+                        "quick_help",
+                    ):
+                        sname = f"S23_{theme_name}_{pg}_{base_size}.png"
+                        spath = out_path / sname
+                        if _capture_screenshot(win, spath):
+                            screenshots.append(str(spath))
+                            if screens_dir is not None:
+                                shutil.copy2(spath, Path(screens_dir) / sname)
+
+            # Secondary standalone window 4-theme audit (CinemaPlayerWindow)
+            if audit_secondary_windows or "cinema_player_window" in pages_list:
+                cpw_res = audit_cinema_player_window(
+                    qapp,
+                    win.host,
+                    themes=themes_list,
+                    base_dir=dl_base / "cpw_state",
+                    parent_window=win,
+                    spy=spy,
+                )
+                secondary_windows_report["CinemaPlayerWindow"] = {
+                    "instantiated": bool(cpw_res["instantiated"]),
+                    "themes_audited": cpw_res["themes_audited"],
+                    "inspected_widgets": cpw_res["inspected_widgets"],
+                    "contrast_violations": len(cpw_res["contrast_violations"]),
+                    "overlap_violations": len(cpw_res["overlap_violations"]),
+                    "clip_violations": len(cpw_res["clip_violations"]),
+                }
+                if not cpw_res["instantiated"]:
+                    secondary_windows_report["CinemaPlayerWindow"]["reason"] = cpw_res.get("reason", "")
+                else:
+                    page_coverage["cinema_player_window"] = len(cpw_res["themes_audited"])
+                contrast_items.extend(cpw_res["contrast_violations"])
+                disabled_items.extend(cpw_res["disabled_contrast_items"])
+                overlap_items.extend(cpw_res["overlap_violations"])
+                clip_items.extend(cpw_res["clip_violations"])
+
+            # Audit ALL 4 responsive window sizes across representative multi-density pages
+            size_pages = [
+                p
+                for p in ("capture", "transfers", "discover", "cinema", "live", "music", "cnhifi", "ebook_shelf", "ebook_sources", "control")
+                if p in main_pages_list
+            ] or main_pages_list[:4]
+            studio_theme.apply(primary_theme, reduced_motion=True, motion_feel="reduced", app=qapp)
+            _flush_events(qapp, 5)
+            for sz in sizes_list:
+                if sz == base_size:
+                    continue
+                sw, sh = _parse_size_label(sz)
+                spy.set_context(view="resize", theme=primary_theme, theme_mode="hot_switch", size=sz, dpi_scale=1.0)
+                win.resize(sw, sh)
+                _flush_events(qapp, 6)
+                for pg in size_pages:
+                    spy.set_context(view=pg, theme=primary_theme, theme_mode="hot_switch", size=sz, dpi_scale=1.0)
+                    target = _navigate_to_page(win, qapp, pg)
+                    res = audit_widget_tree(
+                        target,
+                        page=pg,
+                        theme=primary_theme,
+                        theme_mode="hot_switch",
+                        size_label=sz,
+                        dpi_scale=1.0,
+                    )
+                    contrast_items.extend(res["contrast_violations"])
+                    disabled_items.extend(res["disabled_contrast_items"])
+                    overlap_items.extend(res["overlap_violations"])
+                    clip_items.extend(res["clip_violations"])
+                    page_coverage[pg] = page_coverage.get(pg, 0) + 1
+
+                sname = f"S23_size_{sz}_{primary_theme}.png"
+                spath = out_path / sname
+                if _capture_screenshot(win, spath):
+                    screenshots.append(str(spath))
+                    if screens_dir is not None:
+                        shutil.copy2(spath, Path(screens_dir) / sname)
         finally:
             _dismiss_overlays(win, qapp)
             _shutdown_studio_window(qapp, win)
-
-    # ------------------------------------------------------------------
-    # Phase 2: Runtime Hot-Switch across ALL themes x ALL pages + ALL 4 sizes
-    # ------------------------------------------------------------------
-    primary_theme = themes_list[0]
-    win = _create_studio_window(qapp, theme=primary_theme, sandbox_downloads=dl_base / "hot_matrix")
-    try:
-        win.resize(base_w, base_h)
-        _flush_events(qapp, 6)
-
-        # Hydrate & audit every core page across every theme via runtime studio_theme.apply(...)
-        for theme_name in themes_list:
-            studio_theme.apply(theme_name, app=qapp)
-            _flush_events(qapp, 6)
-            assert studio_theme.name == theme_name, f"Hot-switch theme mismatch: {studio_theme.name} != {theme_name}"
-
-            for pg in pages_list:
-                target = _navigate_to_page(win, qapp, pg)
-                res = audit_widget_tree(
-                    target,
-                    page=pg,
-                    theme=theme_name,
-                    theme_mode="hot_switch",
-                    size_label=base_size,
-                    dpi_scale=1.0,
-                )
-                contrast_items.extend(res["contrast_violations"])
-                disabled_items.extend(res["disabled_contrast_items"])
-                overlap_items.extend(res["overlap_violations"])
-                clip_items.extend(res["clip_violations"])
-                page_coverage[pg] = page_coverage.get(pg, 0) + 1
-
-                # Save representative screenshots of key views on primary theme + light theme
-                if theme_name in ("obsidian", "alabaster") and pg in (
-                    "capture",
-                    "transfers",
-                    "cinema",
-                    "music",
-                    "ebook_shelf",
-                    "ebook_reader_reflow",
-                    "ebook_reader_pdf",
-                    "control",
-                    "command_palette",
-                    "quick_help",
-                ):
-                    sname = f"S23_{theme_name}_{pg}_{base_size}.png"
-                    spath = out_path / sname
-                    if _capture_screenshot(win, spath):
-                        screenshots.append(str(spath))
-                        if screens_dir is not None:
-                            shutil.copy2(spath, Path(screens_dir) / sname)
-
-        # Audit ALL 4 responsive window sizes across representative multi-density pages
-        size_pages = [
-            p
-            for p in ("capture", "transfers", "discover", "cinema", "live", "music", "cnhifi", "ebook_shelf", "ebook_sources", "control")
-            if p in pages_list
-        ] or pages_list[:4]
-        studio_theme.apply(primary_theme, app=qapp)
-        _flush_events(qapp, 5)
-        for sz in sizes_list:
-            if sz == base_size:
-                continue
-            sw, sh = _parse_size_label(sz)
-            win.resize(sw, sh)
-            _flush_events(qapp, 6)
-            for pg in size_pages:
-                target = _navigate_to_page(win, qapp, pg)
-                res = audit_widget_tree(
-                    target,
-                    page=pg,
-                    theme=primary_theme,
-                    theme_mode="hot_switch",
-                    size_label=sz,
-                    dpi_scale=1.0,
-                )
-                contrast_items.extend(res["contrast_violations"])
-                disabled_items.extend(res["disabled_contrast_items"])
-                overlap_items.extend(res["overlap_violations"])
-                clip_items.extend(res["clip_violations"])
-                page_coverage[pg] = page_coverage.get(pg, 0) + 1
-
-            sname = f"S23_size_{sz}_{primary_theme}.png"
-            spath = out_path / sname
-            if _capture_screenshot(win, spath):
-                screenshots.append(str(spath))
-                if screens_dir is not None:
-                    shutil.copy2(spath, Path(screens_dir) / sname)
+            spy.revoke_window(win)
     finally:
-        _dismiss_overlays(win, qapp)
-        _shutdown_studio_window(qapp, win)
+        rogue_items.extend(spy.violations)
+        spy.close_captured_popups()
+        spy.uninstall()
 
     # ------------------------------------------------------------------
     # Phase 3: Multi-DPI Scale Sampling (1.0, 1.25, 1.5, 2.0) in parallel workers
@@ -1933,7 +2543,8 @@ def run_visual_audit(
     if run_dpi_subprocesses and dpi_list:
         dpi_work = Path(os.environ.get("TEMP") or tempfile.gettempdir()) / "s23_dpi_workers"
         dpi_work.mkdir(parents=True, exist_ok=True)
-        dpi_pages = [p for p in DPI_PROBE_PAGES if p in pages_list] or pages_list[:3]
+        main_for_dpi = [p for p in pages_list if p != "cinema_player_window"]
+        dpi_pages = [p for p in DPI_PROBE_PAGES if p in main_for_dpi] or main_for_dpi[:3]
         with ThreadPoolExecutor(max_workers=min(4, len(dpi_list))) as pool:
             futs = {
                 pool.submit(
@@ -1953,6 +2564,7 @@ def run_visual_audit(
                 disabled_items.extend(worker_res["disabled_contrast_items"])
                 overlap_items.extend(worker_res["overlap_violations"])
                 clip_items.extend(worker_res["clip_violations"])
+                rogue_items.extend(worker_res.get("rogue_popup_violations", ()))
         dpi_checks.sort(key=lambda item: float(item["requested_scale"]))
     else:
         for sc in dpi_list:
@@ -1962,10 +2574,22 @@ def run_visual_audit(
     disabled_dedup = _dedupe_violations(disabled_items)
     overlap_dedup = _dedupe_violations(overlap_items)
     clip_dedup = _dedupe_violations(clip_items)
-    all_violations = contrast_dedup + overlap_dedup + clip_dedup
+    rogue_dedup = _dedupe_violations(rogue_items)
+    all_violations = contrast_dedup + overlap_dedup + clip_dedup + rogue_dedup
+
+    summary: dict[str, int] = {
+        "contrast_violations": len(contrast_dedup),
+        "overlap_violations": len(overlap_dedup),
+        "clip_violations": len(clip_dedup),
+        "disabled_contrast_count": len(disabled_dedup),
+        "rogue_popups": len(rogue_dedup),
+        "rogue_top_level_popups": len(rogue_dedup),
+        "total_violations": len(all_violations),
+    }
 
     report: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "engine_version": "2.0",
         "elapsed_seconds": round(time.monotonic() - started, 2),
         "themes": themes_list,
         "theme_modes_tested": ["cold_start", "hot_switch"],
@@ -1973,14 +2597,20 @@ def run_visual_audit(
         "dpi_scales": dpi_list,
         "pages_audited": pages_list,
         "page_visit_counts": page_coverage,
+        "secondary_windows": secondary_windows_report,
+        "summary": summary,
         "contrast_violations": len(contrast_dedup),
         "overlap_violations": len(overlap_dedup),
         "clip_violations": len(clip_dedup),
+        "rogue_top_level_popups": len(rogue_dedup),
+        "rogue_popups": len(rogue_dedup),
         "disabled_contrast_count": len(disabled_dedup),
+        "rogue_popup_violations": rogue_dedup,
         "violations": all_violations,
         "disabled_contrast_items": disabled_dedup,
         "dpi_checks": dpi_checks,
         "screenshots": screenshots,
+        "fail_on_rogue_popups": bool(fail_on_rogue_popups),
     }
 
     report_file = out_path / "visual-audit-report.json"
@@ -2025,6 +2655,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dpi-scales", type=str, default=",".join(str(x) for x in ALL_DPI_SCALES), help="Comma-separated DPI scales.")
     ap.add_argument("--pages", type=str, default=",".join(ALL_PAGES), help="Comma-separated studio pages to audit.")
     ap.add_argument("--no-dpi-subprocesses", action="store_true", help="Skip spawning per-DPI child processes.")
+    ap.add_argument(
+        "--fail-on-rogue-popups",
+        action="store_true",
+        help="Return non-zero exit code if any unauthorized top-level popup is detected.",
+    )
     ap.add_argument("--dpi-worker", type=float, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--dpi-result", type=Path, default=None, help=argparse.SUPPRESS)
     return ap
@@ -2071,14 +2706,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         dpi_scales=dpi_scales,
         pages=pages,
         run_dpi_subprocesses=not args.no_dpi_subprocesses,
+        fail_on_rogue_popups=bool(args.fail_on_rogue_popups),
     )
+    rogue_cnt = int(report["summary"]["rogue_popups"])
     print(
-        f"[S23 AUDIT] themes={len(report['themes'])} sizes={len(report['sizes'])} "
+        f"[S23 AUDIT 2.0] themes={len(report['themes'])} sizes={len(report['sizes'])} "
         f"dpi={len(report['dpi_scales'])} pages={len(report['pages_audited'])} "
         f"contrast={report['contrast_violations']} overlap={report['overlap_violations']} "
-        f"clip={report['clip_violations']} disabled_low_contrast={report['disabled_contrast_count']} "
+        f"clip={report['clip_violations']} rogue_popups={rogue_cnt} "
+        f"disabled_low_contrast={report['disabled_contrast_count']} "
         f"screenshots={len(report['screenshots'])} elapsed={report['elapsed_seconds']}s"
     )
+    if args.fail_on_rogue_popups and rogue_cnt > 0:
+        print(
+            f"[S08 ROGUE POPUP GATE FAILED] {rogue_cnt} unauthorized top-level popup(s) captured.",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
