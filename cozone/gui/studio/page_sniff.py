@@ -11,10 +11,12 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from .motion import LoadingPulseBar, ShimmerSkeleton
 from .theme import studio_theme
 from .widgets import EmptyState, FlowLayout, StatusBadge, StudioCard, StudioPageHeader, _bind_theme_changed
 
@@ -47,11 +49,13 @@ def _contrast_ratio(fg_hex: str, bg_hex: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
-def _ensure_wcag_fg(fg_hex: str, bg_hex: str, min_ratio: float = 4.5) -> str:
-    if _contrast_ratio(fg_hex, bg_hex) >= min_ratio:
+def _ensure_wcag_fg_multi(fg_hex: str, bg_hexes: tuple[str, ...], min_ratio: float = 4.5) -> str:
+    bgs = tuple(b for b in bg_hexes if b)
+    if not bgs or all(_contrast_ratio(fg_hex, bg) >= min_ratio for bg in bgs):
         return QColor(fg_hex).name()
-    bg_dark = _rel_luminance(bg_hex) < 0.5
-    target = QColor("#ffffff" if bg_dark else "#09090b")
+    avg_lum = sum(_rel_luminance(bg) for bg in bgs) / len(bgs)
+    bg_dark = avg_lum < 0.5
+    target = QColor(Qt.GlobalColor.white if bg_dark else Qt.GlobalColor.black)
     base = QColor(fg_hex)
     lo, hi = 0.0, 1.0
     best = target
@@ -62,12 +66,22 @@ def _ensure_wcag_fg(fg_hex: str, bg_hex: str, min_ratio: float = 4.5) -> str:
             int(round(base.green() + (target.green() - base.green()) * mid)),
             int(round(base.blue() + (target.blue() - base.blue()) * mid)),
         )
-        if _contrast_ratio(cand.name(), bg_hex) >= min_ratio:
+        if all(_contrast_ratio(cand.name(), bg) >= min_ratio for bg in bgs):
             best = cand
             hi = mid
         else:
             lo = mid
-    return best.name()
+    if all(_contrast_ratio(best.name(), bg) >= min_ratio for bg in bgs):
+        return best.name()
+    dark_ext = QColor(Qt.GlobalColor.black).name()
+    light_ext = QColor(Qt.GlobalColor.white).name()
+    dark_min = min(_contrast_ratio(dark_ext, bg) for bg in bgs)
+    light_min = min(_contrast_ratio(light_ext, bg) for bg in bgs)
+    return dark_ext if dark_min >= light_min else light_ext
+
+
+def _ensure_wcag_fg(fg_hex: str, bg_hex: str, min_ratio: float = 4.5) -> str:
+    return _ensure_wcag_fg_multi(fg_hex, (bg_hex,), min_ratio=min_ratio)
 
 
 def _set_label_fg(label: QLabel | None, hex_color: str) -> None:
@@ -119,6 +133,7 @@ class SniffStudioPage(QWidget):
         self._type_chip_buttons: dict[str, QPushButton] = {}
         self._res_chip_buttons: dict[int, QPushButton] = {}
         self._syncing_filters = False
+        self._sniff_loading = False
         self._applied_theme: str = ""
         self._contrast_pairs: list[tuple[str, str, str]] = []
 
@@ -240,8 +255,40 @@ class SniffStudioPage(QWidget):
         self.filter_bar.body_layout().addLayout(sel_row)
         lay.addWidget(self.filter_bar)
 
+        # Top streaming loading bar & status strip shown during deep sniff probing
+        self.loading_pulse = LoadingPulseBar(self, height=3)
+        self.loading_pulse.hide()
+        lay.addWidget(self.loading_pulse)
+
+        self.loading_banner = StudioCard(self, padding=(12, 7, 12, 7), spacing=0)
+        self.loading_banner.setObjectName("sniffLoadingBanner")
+        lb_row = QHBoxLayout()
+        lb_row.setContentsMargins(0, 0, 0, 0)
+        lb_row.setSpacing(8)
+        self.loading_badge = StatusBadge("探测中", "accent", self.loading_banner)
+        self.loading_status_lbl = QLabel("正在深度嗅探网页媒体流…", self.loading_banner)
+        self.loading_status_lbl.setWordWrap(True)
+        self.loading_cancel_btn = QPushButton("停止", self.loading_banner)
+        self.loading_cancel_btn.setProperty("pill", True)
+        self.loading_cancel_btn.setFixedHeight(24)
+        self.loading_cancel_btn.setCursor(Qt.PointingHandCursor)
+        self.loading_cancel_btn.setToolTip("停止当前嗅探探测")
+        self.loading_cancel_btn.clicked.connect(self.cancel_sniff_probe)
+        lb_row.addWidget(self.loading_badge)
+        lb_row.addWidget(self.loading_status_lbl, 1)
+        lb_row.addWidget(self.loading_cancel_btn)
+        self.loading_banner.body_layout().addLayout(lb_row)
+        self.loading_banner.hide()
+        lay.addWidget(self.loading_banner)
+
         self._container = StudioCard(self, padding=(4, 4, 4, 4), spacing=0)
         self._container_lay = self._container.body_layout()
+        self.loading_skeleton = ShimmerSkeleton(self._container, rows=4, card_height=46)
+        self.loading_skeleton.setObjectName("sniffShimmerSkeleton")
+        self.loading_skeleton.setMinimumHeight(120)
+        self.loading_skeleton.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.loading_skeleton.hide()
+        self._container_lay.addWidget(self.loading_skeleton, 1)
         self.empty_guidance = EmptyState(
             "准备嗅探网页媒体",
             "粘贴网页链接后点击「分析页面」，或开启浏览器嗅探播放视频；也可点击右上角「提取网页分享…」批量抓取网盘链接。",
@@ -284,14 +331,15 @@ class SniffStudioPage(QWidget):
         muted_on_bg = _ensure_wcag_fg(studio_theme.token("muted"), bg_hex)
         icon_on_btn = _ensure_wcag_fg(studio_theme.token("text"), card2_hex)
         icon_on_input = _ensure_wcag_fg(studio_theme.token("muted"), input_hex)
-        pri_bg = "#ffffff" if studio_theme.is_dark else "#09090b"
-        pri_fg = "#09090b" if studio_theme.is_dark else "#ffffff"
+        pri_bg = studio_theme.token("text")
+        pri_fg = _ensure_wcag_fg(studio_theme.token("surface"), pri_bg)
 
         self._contrast_pairs = [
             ("header_text_on_bg", text_on_bg, bg_hex),
             ("muted_on_bg", muted_on_bg, bg_hex),
             ("card_text_on_card", text_on_card, card_hex),
             ("counter_on_card", muted_on_card, card_hex),
+            ("loading_status_on_card", text_on_card, card_hex),
             ("empty_title_on_card", text_on_card, card_hex),
             ("empty_sub_on_card", muted_on_card, card_hex),
             ("button_icon_on_card2", icon_on_btn, card2_hex),
@@ -300,6 +348,7 @@ class SniffStudioPage(QWidget):
 
         _set_label_fg(self.pwd_bar_lbl, text_on_card)
         _set_label_fg(self.selection_counter_lbl, muted_on_card)
+        _set_label_fg(self.loading_status_lbl, text_on_card)
         _set_label_fg(self.empty_guidance.title_lbl, text_on_card)
         _set_label_fg(self.empty_guidance.sub_lbl, muted_on_card)
 
@@ -315,6 +364,10 @@ class SniffStudioPage(QWidget):
             self.queue_fallback_btn,
             self.pwd_bar,
             self.filter_bar,
+            self.loading_banner,
+            self.loading_badge,
+            self.loading_cancel_btn,
+            self.loading_skeleton,
             self._container,
             self.empty_guidance,
             self.btn_select_all,
@@ -470,10 +523,76 @@ class SniffStudioPage(QWidget):
         self.btn_invert.setEnabled(has_vis)
         self.btn_select_none.setEnabled(selected > 0)
 
+    @property
+    def is_sniff_loading(self) -> bool:
+        return bool(self._sniff_loading)
+
+    def set_sniff_loading(self, active: bool, status_text: str = "") -> None:
+        """Toggle top streaming loading state and shimmer placeholder rows during deep sniff probing."""
+        self._sniff_loading = bool(active)
+        if self._sniff_loading:
+            msg = str(status_text or "").strip() or "正在深度嗅探网页媒体流…"
+            self.loading_status_lbl.setText(msg)
+            self.loading_pulse.set_loading(True)
+            self.loading_banner.show()
+            self.status_badge.set_badge("嗅探中", "accent")
+            self.status_badge.show()
+        else:
+            self.loading_pulse.set_loading(False)
+            self.loading_banner.hide()
+            if self._embedded is not None:
+                self.status_badge.set_badge("浏览器已打开", "ok")
+                self.status_badge.show()
+        self._sync_loading_skeleton_view()
+
+    def cancel_sniff_probe(self) -> None:
+        dlg = self._embedded
+        if dlg is not None and hasattr(dlg, "cancel_capture"):
+            dlg.cancel_capture()
+        self.set_sniff_loading(False)
+
+    def _on_panel_busy_changed(self, busy: bool) -> None:
+        dlg = self._embedded
+        prog = getattr(dlg, "progress", None) if dlg is not None else None
+        if prog is not None:
+            prog.hide()
+        status_lbl = getattr(dlg, "status_label", None) if dlg is not None else None
+        msg = status_lbl.text().strip() if isinstance(status_lbl, QLabel) and busy else ""
+        self.set_sniff_loading(bool(busy), status_text=msg)
+
+    def _on_panel_status_changed(self, text: str) -> None:
+        if self._sniff_loading and str(text or "").strip():
+            self.loading_status_lbl.setText(str(text).strip()[:240])
+
+    def _sync_loading_skeleton_view(self) -> None:
+        dlg = self._embedded
+        if dlg is None:
+            if self._sniff_loading:
+                self.empty_guidance.hide()
+                self.loading_skeleton.show()
+            else:
+                self.loading_skeleton.hide()
+                self.empty_guidance.show()
+            return
+        rstack = getattr(dlg, "result_stack", None)
+        model = getattr(dlg, "model", None)
+        has_vis = bool(model is not None and len(getattr(model, "visible", ())) > 0)
+        if isinstance(rstack, QStackedWidget):
+            if rstack.indexOf(self.loading_skeleton) < 0:
+                self._container_lay.removeWidget(self.loading_skeleton)
+                rstack.addWidget(self.loading_skeleton)
+            if self._sniff_loading and not has_vis:
+                rstack.setCurrentWidget(self.loading_skeleton)
+            else:
+                target_w = getattr(dlg, "table", None) if has_vis else getattr(dlg, "empty_label", None)
+                if target_w is not None:
+                    rstack.setCurrentWidget(target_w)
+
     def _install_panel_hooks(self, panel: QWidget) -> None:
         model = getattr(panel, "model", None)
         if model is not None and not getattr(model, "_s16_filter_wrapped", False):
             orig_filtered = model._filtered
+            orig_data = model.data
 
             def _filtered_with_sniff_filters():
                 rows = orig_filtered()
@@ -485,10 +604,48 @@ class SniffStudioPage(QWidget):
                     rows = tuple(c for c in rows if _candidate_height(c) >= self._min_height)
                 return rows
 
+            def _contrast_safe_data(index, role=Qt.DisplayRole):
+                val = orig_data(index, role)
+                if role == Qt.ForegroundRole and val is not None:
+                    col = QColor(val)
+                    if col.isValid():
+                        safe_hex = _ensure_wcag_fg_multi(
+                            col.name(),
+                            (studio_theme.token("card"), studio_theme.token("card2")),
+                        )
+                        return QColor(safe_hex)
+                return val
+
             model._filtered = _filtered_with_sniff_filters
+            model.data = _contrast_safe_data
             model._s16_filter_wrapped = True
             model.checked_changed.connect(self._sync_selection_counter)
             model.modelReset.connect(self._sync_selection_counter)
+            model.modelReset.connect(self._sync_loading_skeleton_view)
+
+        if not getattr(panel, "_s07_refresh_wrapped", False):
+            orig_refresh = getattr(panel, "_refresh_results", None)
+            if callable(orig_refresh):
+                def _wrapped_refresh_results():
+                    orig_refresh()
+                    self._sync_loading_skeleton_view()
+
+                panel._refresh_results = _wrapped_refresh_results
+                panel._s07_refresh_wrapped = True
+
+        ctrl = getattr(panel, "controller", None)
+        if ctrl is not None and not getattr(panel, "_s07_ctrl_hooked", False):
+            if hasattr(ctrl, "busy_changed"):
+                ctrl.busy_changed.connect(self._on_panel_busy_changed)
+            if hasattr(ctrl, "status_changed"):
+                ctrl.status_changed.connect(self._on_panel_status_changed)
+            if hasattr(ctrl, "candidates_changed"):
+                ctrl.candidates_changed.connect(lambda _c: self._sync_loading_skeleton_view())
+            panel._s07_ctrl_hooked = True
+
+        prog = getattr(panel, "progress", None)
+        if prog is not None:
+            prog.hide()
 
         combo = getattr(panel, "kind_filter", None)
         if combo is not None:
@@ -560,11 +717,14 @@ class SniffStudioPage(QWidget):
                 panel.browser_download_requested.connect(self._on_browser_download_takeover)
             self._install_panel_hooks(panel)
             self.empty_guidance.hide()
+            self.loading_skeleton.hide()
             self._container_lay.addWidget(panel, 1)
             panel.show()
             self._embedded = panel
-            self.status_badge.set_badge("浏览器已打开", "ok")
-            self.status_badge.show()
+            self._sync_loading_skeleton_view()
+            if not self._sniff_loading:
+                self.status_badge.set_badge("浏览器已打开", "ok")
+                self.status_badge.show()
             self.apply_theme()
             self._sync_selection_counter()
         except Exception as exc:
@@ -751,9 +911,18 @@ class SniffStudioPage(QWidget):
             self._host.toast_requested.emit(f"嗅探提交失败：{errs[0]}")
 
     def shutdown(self) -> None:
+        self._sniff_loading = False
+        self.loading_pulse.set_loading(False)
+        self.loading_banner.hide()
         dlg = self._embedded
         self._embedded = None
         if dlg is not None:
+            rstack = getattr(dlg, "result_stack", None)
+            if isinstance(rstack, QStackedWidget) and rstack.indexOf(self.loading_skeleton) >= 0:
+                self.loading_skeleton.hide()
+                rstack.removeWidget(self.loading_skeleton)
+                self.loading_skeleton.setParent(self._container)
+                self._container_lay.insertWidget(0, self.loading_skeleton, 1)
             for name in ("close_capture", "_shutdown", "shutdown"):
                 fn = getattr(dlg, name, None)
                 if callable(fn):

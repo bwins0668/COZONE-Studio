@@ -17,12 +17,17 @@ from PySide6.QtCore import (
     QItemSelectionModel,
     QModelIndex,
     QPoint,
+    QRectF,
     QTimer,
     Qt,
     Signal,
 )
 from PySide6.QtGui import (
+    QColor,
     QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QPen,
     QRegion,
     QShortcut,
 )
@@ -40,6 +45,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QVBoxLayout,
@@ -60,11 +66,11 @@ from ..library_export import OpWorker, export_posts
 from ..library_organize import LibraryOrganizeDialog
 from ..library_presentation import _label_platform, src_label, tag_list
 from ..library_restore import damaged_library, open_library_restore
-from ..qthreads import release
+from ..qthreads import FnWorker, disconnect_all, release
 from ..task_model import fmt_bytes
 from ..thumbs import ThumbLoader, rename_cached
 from ..viewer import ViewerDialog
-from .motion import CollapsibleSection, FadeSlideStack, bind_frame_clock, motion_enabled
+from .motion import CollapsibleSection, FadeSlideStack, ShimmerSkeleton, bind_frame_clock, motion_enabled
 from .search_history_bar import SearchHistoryBar
 from .theme import studio_theme
 try:
@@ -364,6 +370,77 @@ class LibraryPlaybackStore:
             self._schedule_flush()
 
 
+class LibraryGridSkeleton(ShimmerSkeleton):
+    """Responsive gallery-grid shimmer skeleton reusing ShimmerSkeleton frame-clock lifecycle (0% idle CPU)."""
+
+    def __init__(self, parent: QWidget | None = None, *, rows: int = 3) -> None:
+        super().__init__(parent, rows=rows, card_height=_TILE_H)
+        self.setObjectName("libraryGridSkeleton")
+        self.setMinimumHeight(200)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w = float(self.width())
+        h = float(self.height())
+        if w < 120.0 or h < 80.0:
+            return
+        tile_w = float(_TILE_W)
+        tile_h = float(_TILE_H)
+        img_h = float(_TILE_IMG_H)
+        gap = 12.0
+        avail = max(tile_w, w - 16.0)
+        cols = max(1, int((avail + gap) // (tile_w + gap)))
+        cell_w = avail / float(cols)
+        vis_rows = max(1, min(self._rows, int((h + gap) // (tile_h + gap)) + 1))
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        card_col = QColor(studio_theme.token("card"))
+        bar_col = QColor(studio_theme.token("card2"))
+        edge_col = QColor(studio_theme.token("border"))
+        hi_col = QColor(studio_theme.token("text" if studio_theme.is_dark else "surface"))
+        hi_col.setAlpha(24 if studio_theme.is_dark else 112)
+        anim_on = motion_enabled(self)
+
+        for r_idx in range(vis_rows):
+            top_y = 8.0 + r_idx * (tile_h + gap)
+            if top_y >= h:
+                break
+            for c_idx in range(cols):
+                left_x = 8.0 + c_idx * cell_w + max(0.0, (cell_w - tile_w) * 0.5)
+                card_r = QRectF(left_x, top_y, tile_w, tile_h)
+                stage_r = QRectF(left_x + 1.0, top_y + 1.0, tile_w - 2.0, img_h)
+                t1_w = (tile_w - 24.0) * (0.78 - ((r_idx + c_idx) % 3) * 0.10)
+                t2_w = (tile_w - 24.0) * (0.50 + ((r_idx + c_idx) % 2) * 0.14)
+                t1_r = QRectF(left_x + 12.0, stage_r.bottom() + 12.0, t1_w, 11.0)
+                t2_r = QRectF(left_x + 12.0, t1_r.bottom() + 9.0, t2_w, 9.0)
+
+                p.setBrush(card_col)
+                p.setPen(QPen(edge_col, 1.0))
+                p.drawRoundedRect(card_r, 12.0, 12.0)
+
+                p.setPen(Qt.NoPen)
+                p.setBrush(bar_col)
+                p.drawRoundedRect(stage_r, 11.0, 11.0)
+                p.drawRoundedRect(t1_r, 4.5, 4.5)
+                p.drawRoundedRect(t2_r, 4.0, 4.0)
+
+                if anim_on:
+                    cx = card_r.left() + self._phase * card_r.width()
+                    span = max(56.0, card_r.width() * 0.42)
+                    grad = QLinearGradient(cx - span, 0.0, cx + span, 0.0)
+                    trans = QColor(hi_col)
+                    trans.setAlpha(0)
+                    grad.setColorAt(0.0, trans)
+                    grad.setColorAt(0.5, hi_col)
+                    grad.setColorAt(1.0, trans)
+                    p.setBrush(grad)
+                    p.drawRoundedRect(stage_r, 11.0, 11.0)
+                    p.drawRoundedRect(t1_r, 4.5, 4.5)
+                    p.drawRoundedRect(t2_r, 4.0, 4.0)
+        p.end()
+
+
 class LibraryPage(QWidget):
     """Single-window Studio Library Gallery with filters, Toolbox, Recovery & Embedded Lightbox."""
 
@@ -377,6 +454,10 @@ class LibraryPage(QWidget):
         self._host = host_obj
         self._shut = False
         self._op: OpWorker | None = None
+        self._op_kind: str = ""
+        self._query_gen: int = 0
+        self._query_wk: FnWorker | None = None
+        self._skeleton_loading: bool = False
         self._viewer: ViewerDialog | None = None
         self._organize_dlg: LibraryOrganizeDialog | None = None
         self._src_filter: str | None = None
@@ -394,7 +475,9 @@ class LibraryPage(QWidget):
 
         self._thumbs = ThumbLoader(parent=self, long_side=220)
         self.model = StudioLibraryModel(self._thumbs, self)
+        self.model.set_defer_thumb_requests(True)
         self.model.more_requested.connect(self._load_more)
+        self._viewport_sync_timer = QTimer(self, singleShot=True, interval=16, timeout=self._sync_visible_viewport_range)
         self._fading_keys: set[str] = set()
         self._thumb_fade_clock = bind_frame_clock(self, self._on_thumb_fade_frame)
         self._thumbs.ready.connect(self._on_thumb_fade_kick)
@@ -499,7 +582,7 @@ class LibraryPage(QWidget):
         self.search_edit = QLineEdit(gallery)
         self.search_edit.setAccessibleName("搜索作品库")
         self._search_action = self.search_edit.addAction(studio_theme.icon("search", "subtle", 14), QLineEdit.LeadingPosition)
-        self._search_timer = QTimer(self, singleShot=True, interval=160, timeout=self.refresh)
+        self._search_timer = QTimer(self, singleShot=True, interval=160, timeout=self._on_debounced_filter)
         self.search_edit.textChanged.connect(lambda _t: self._search_timer.start())
         self.search_edit.returnPressed.connect(self._on_search_return)
         self.search_edit.editingFinished.connect(self._commit_search_history)
@@ -605,6 +688,7 @@ class LibraryPage(QWidget):
         self.view.activated.connect(lambda idx: self.open_lightbox(idx.row()))
         self.view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self._on_context_menu)
+        self.view.verticalScrollBar().valueChanged.connect(lambda _v: self._schedule_viewport_sync())
         self.gallery_stack.addWidget(self.view)
 
         self.empty_state = EmptyState(
@@ -618,6 +702,8 @@ class LibraryPage(QWidget):
             parent=self.gallery_stack,
         )
         self.gallery_stack.addWidget(self.empty_state)
+        self.loading_skeleton = LibraryGridSkeleton(self.gallery_stack, rows=3)
+        self.gallery_stack.addWidget(self.loading_skeleton)
         root.addWidget(self.gallery_stack, 1)
 
         # Multi-select floating action bar
@@ -972,7 +1058,7 @@ class LibraryPage(QWidget):
         def _work(stop, report):
             return lib.scan(folder, progress_cb=lambda n, msg: report(n, 0, msg), stop=stop, skip=skip)
 
-        self._start_op(_work, "正在导入本地目录作品…")
+        self._start_op(_work, "正在导入本地目录作品…", kind="scan")
 
     def _on_empty_primary_action(self) -> None:
         if self._empty_mode == "damaged":
@@ -1007,9 +1093,169 @@ class LibraryPage(QWidget):
         self._host.library = None
         self._host._lib_problem = reason or damaged_library(library_file()) or "数据库索引损坏"
 
+    @property
+    def is_loading(self) -> bool:
+        return bool(
+            self._skeleton_loading
+            or self._query_wk is not None
+            or (self._op is not None and self._op_kind == "scan" and self.model.rowCount() == 0)
+        )
+
+    def set_loading(self, active: bool) -> None:
+        """Explicitly toggle gallery grid shimmer skeleton loading state."""
+        if self._shut:
+            return
+        self._skeleton_loading = bool(active)
+        if self._skeleton_loading:
+            self.gallery_stack.setCurrentWidget(self.loading_skeleton)
+        else:
+            self.gallery_stack.setCurrentWidget(self.view if self.model.rowCount() > 0 else self.empty_state)
+
+    def _cancel_async_query(self) -> None:
+        self._query_gen += 1
+        q_wk = self._query_wk
+        self._query_wk = None
+        if q_wk is not None:
+            try:
+                q_wk.cancel()
+            except Exception:
+                pass
+            try:
+                disconnect_all(q_wk.done)
+            except Exception:
+                pass
+            release(q_wk)
+
+    def _on_debounced_filter(self) -> None:
+        if self._shut:
+            return
+        if self._total >= 200 and self.lib is not None:
+            self.refresh_async()
+        else:
+            self.refresh()
+
+    def refresh_async(self) -> int:
+        """Non-blocking async SQLite search/filter displaying grid shimmer skeleton when loading."""
+        if self._shut or self.lib is None:
+            self.refresh()
+            return self._query_gen
+        self._cancel_async_query()
+        self._query_gen += 1
+        gen = self._query_gen
+        q = self._current_query()
+        lib = self.lib
+        self.restore_banner.hide()
+        self.stats_badge.set_badge("筛选中", "accent")
+        self.gallery_stack.setCurrentWidget(self.loading_skeleton)
+
+        def _work(stop):
+            try:
+                if stop():
+                    return None
+                rows = lib.search(**q, limit=_PAGE_SIZE)
+                if stop():
+                    return None
+                total = lib.count(
+                    text=q["text"],
+                    platform=q["platform"],
+                    kind=q["kind"],
+                    tag=q["tag"],
+                    favorite=q["favorite"],
+                    new=q["new"],
+                    src=q["src"],
+                )
+                stats = lib.stats()
+                n_new = lib.count_new()
+                return (rows, total, stats, n_new)
+            finally:
+                try:
+                    lib.close()
+                except Exception:
+                    pass
+
+        q_wk = FnWorker(_work, abandon=True)
+        self._query_wk = q_wk
+        q_wk.done.connect(
+            lambda res, err, g=gen, wk=q_wk: self._on_async_query_done(g, wk, res, err),
+            Qt.QueuedConnection,
+        )
+        q_wk.start()
+        return gen
+
+    def _on_async_query_done(self, gen: int, q_wk: FnWorker, payload: object, err: object) -> None:
+        if self._query_wk is q_wk:
+            self._query_wk = None
+        release(q_wk)
+        if self._shut or gen != self._query_gen:
+            return
+        if err is not None:
+            msg = str(err)
+            if userdata.damage_error(msg) or "malformed" in msg.lower() or "not a database" in msg.lower():
+                self._mark_runtime_library_damaged(msg)
+                self.restore_banner.setVisible(True)
+                self.stats_badge.set_badge("索引待恢复", "warn")
+                self.model.reset_rows([], has_more=False)
+                self._apply_empty_state_mode("damaged")
+                self.gallery_stack.setCurrentWidget(self.empty_state)
+                self._update_bulk_bar()
+                return
+            rows, total, stats, n_new = [], 0, {}, 0
+        elif isinstance(payload, tuple) and len(payload) == 4:
+            rows, total, stats, n_new = payload
+        else:
+            return
+        self._skeleton_loading = False
+        sel_ids = {int(r.get("id") or 0) for r in self._selected_rows()}
+        self._apply_query_results(rows, total, stats, n_new, sel_ids=sel_ids)
+
+    def _apply_query_results(
+        self,
+        rows: list[dict],
+        total: int,
+        stats: dict,
+        n_new: int,
+        *,
+        sel_ids: set[int] | None = None,
+    ) -> None:
+        self._total = int(total)
+        all_items_count = int(stats.get("items") or 0)
+        has_more = len(rows) < total and len(rows) == _PAGE_SIZE
+        did_reset = self.model.sync_rows(rows, has_more=has_more)
+        if did_reset and sel_ids and rows:
+            sm = self.view.selectionModel()
+            sm.blockSignals(True)
+            sel = QItemSelection()
+            for r_idx in range(len(rows)):
+                rid = int(rows[r_idx].get("id") or 0)
+                if rid in sel_ids:
+                    mi = self.model.index(r_idx, 0)
+                    sel.select(mi, mi)
+            if not sel.isEmpty():
+                sm.select(sel, QItemSelectionModel.ClearAndSelect)
+            sm.blockSignals(False)
+        if not rows:
+            if all_items_count > 0 or self._has_active_filters():
+                self._apply_empty_state_mode("filtered_empty", all_items_count=all_items_count)
+            else:
+                self._apply_empty_state_mode("healthy_empty", all_items_count=0)
+        if self._skeleton_loading or (self._op is not None and self._op_kind == "scan" and not rows):
+            self.gallery_stack.setCurrentWidget(self.loading_skeleton)
+        else:
+            self.gallery_stack.setCurrentWidget(self.view if rows else self.empty_state)
+        self.new_btn.setText(f"新内容 ({n_new})")
+        self.seen_all_btn.setEnabled(n_new > 0)
+        tot_bytes = int(stats.get("bytes") or 0)
+        tot_files = int(stats.get("files") or 0)
+        self.stats_badge.set_badge(f"{total} 条作品 · {tot_files} 文件 · {fmt_bytes(tot_bytes)}", "accent")
+        self._update_bulk_bar()
+        if self.isVisible():
+            self._schedule_viewport_sync()
+
     def refresh(self) -> None:
         if self._shut:
             return
+        self._cancel_async_query()
+        self._skeleton_loading = False
         if self.lib is None:
             has_prob = bool(self._host._lib_problem)
             self.restore_banner.setVisible(has_prob)
@@ -1049,34 +1295,7 @@ class LibraryPage(QWidget):
             rows, total, stats, n_new = [], 0, {}, 0
         except Exception:
             rows, total, stats, n_new = [], 0, {}, 0
-        self._total = int(total)
-        all_items_count = int(stats.get("items") or 0)
-        has_more = len(rows) < total and len(rows) == _PAGE_SIZE
-        did_reset = self.model.sync_rows(rows, has_more=has_more)
-        if did_reset and sel_ids and rows:
-            sm = self.view.selectionModel()
-            sm.blockSignals(True)
-            sel = QItemSelection()
-            for r_idx in range(len(rows)):
-                rid = int(rows[r_idx].get("id") or 0)
-                if rid in sel_ids:
-                    mi = self.model.index(r_idx, 0)
-                    sel.select(mi, mi)
-            if not sel.isEmpty():
-                sm.select(sel, QItemSelectionModel.ClearAndSelect)
-            sm.blockSignals(False)
-        if not rows:
-            if all_items_count > 0 or self._has_active_filters():
-                self._apply_empty_state_mode("filtered_empty", all_items_count=all_items_count)
-            else:
-                self._apply_empty_state_mode("healthy_empty", all_items_count=0)
-        self.gallery_stack.setCurrentWidget(self.view if rows else self.empty_state)
-        self.new_btn.setText(f"新内容 ({n_new})")
-        self.seen_all_btn.setEnabled(n_new > 0)
-        tot_bytes = int(stats.get("bytes") or 0)
-        tot_files = int(stats.get("files") or 0)
-        self.stats_badge.set_badge(f"{total} 条作品 · {tot_files} 文件 · {fmt_bytes(tot_bytes)}", "accent")
-        self._update_bulk_bar()
+        self._apply_query_results(rows, total, stats, n_new, sel_ids=sel_ids)
 
     def _toggle_multi_select(self, checked: bool) -> None:
         self.delegate.set_multi_select(checked)
@@ -1219,7 +1438,53 @@ class LibraryPage(QWidget):
         if not still_fading and hasattr(self, "_thumb_fade_clock") and self._thumb_fade_clock is not None:
             self._thumb_fade_clock.set_active(False)
 
+    def _schedule_viewport_sync(self) -> None:
+        if self._shut or not self.isVisible():
+            return
+        if not self._viewport_sync_timer.isActive():
+            self._viewport_sync_timer.start()
+
+    def _sync_visible_viewport_range(self) -> None:
+        if self._shut or not self.isVisible():
+            return
+        total_rows = self.model.rowCount()
+        if total_rows <= 0:
+            self.model.set_visible_row_range(0, 23, overscan=6)
+            self.model.set_defer_thumb_requests(False)
+            return
+        vp = self.view.viewport()
+        vp_rect = vp.rect()
+        if vp_rect.isEmpty():
+            self.model.set_visible_row_range(0, min(total_rows - 1, 23), overscan=6)
+            self.model.set_defer_thumb_requests(False)
+            return
+        top_idx = self.view.indexAt(QPoint(16, 16))
+        first_row = top_idx.row() if top_idx.isValid() else 0
+        tile_w = max(140, int(getattr(self.delegate, "_tile_w", _TILE_W)))
+        cols = 1 if self.view.viewMode() == QListView.ListMode else max(1, vp_rect.width() // max(1, tile_w + 10))
+        row_h = 68 if self.view.viewMode() == QListView.ListMode else max(160, int(tile_w * 0.75) + 76)
+        vis_rows = max(1, (vp_rect.height() + row_h - 1) // row_h + 1)
+        last_row = min(total_rows - 1, first_row + cols * vis_rows)
+        self.model.set_visible_row_range(first_row, last_row, overscan=max(6, cols * 2))
+        self.model.set_defer_thumb_requests(False)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        # Defer ThumbLoader thread wakeup during synchronous showEvent (< 16ms frame budget)
+        self.model.set_defer_thumb_requests(True)
+        super().showEvent(event)
+        if not self._shut:
+            self._viewport_sync_timer.start(0)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self.isVisible() and not self._shut:
+            self._schedule_viewport_sync()
+
     def hideEvent(self, event) -> None:  # noqa: N802
+        if self._viewport_sync_timer.isActive():
+            self._viewport_sync_timer.stop()
+        self.model.set_defer_thumb_requests(True)
+        self._cancel_async_query()
         self._fading_keys.clear()
         clk = getattr(self, "_thumb_fade_clock", None)
         if clk is not None:
@@ -1261,9 +1526,15 @@ class LibraryPage(QWidget):
 
     def set_favorite(self, rows: list[dict], on: bool) -> int:
         if self.lib is None or not rows:
+            if rows and self.lib is None:
+                self._host.toast_requested.emit("收藏失败：作品库未连接")
             return 0
         ids = [int(r["id"]) for r in rows if r]
-        n = self.lib.set_favorite(ids, on=bool(on))
+        try:
+            n = self.lib.set_favorite(ids, on=bool(on))
+        except Exception as exc:
+            self._host.toast_requested.emit(f"收藏更新失败：{exc}")
+            return 0
         for r in rows:
             if r:
                 r["favorite"] = 1 if on else 0
@@ -1275,9 +1546,11 @@ class LibraryPage(QWidget):
 
     def edit_tags(self, rows: list[dict] | None = None, text: str | None = None) -> bool:
         if self.lib is None:
+            self._host.toast_requested.emit("标签更新失败：作品库未连接")
             return False
         targets = [r for r in (self._selected_rows() if rows is None else rows) if r]
         if not targets:
+            self._host.toast_requested.emit("请先选择要编辑标签的作品")
             return False
         common = tag_list(targets[0]) if len(targets) == 1 else []
         if text is None:
@@ -1297,10 +1570,14 @@ class LibraryPage(QWidget):
         new_cf = set(t.casefold() for t in wanted)
         add = [t for t in wanted if t.casefold() not in old_common]
         rem = [t for t in common if t.casefold() not in new_cf]
-        scope = self.lib.capture_scope(rows=targets)
-        self.lib.organize_scope(scope, add_tags=add, remove_tags=rem)
-        for r in targets:
-            r["tags"] = ",".join(self.lib.tags_of(int(r["id"]))) or None
+        try:
+            scope = self.lib.capture_scope(rows=targets)
+            self.lib.organize_scope(scope, add_tags=add, remove_tags=rem)
+            for r in targets:
+                r["tags"] = ",".join(self.lib.tags_of(int(r["id"]))) or None
+        except Exception as exc:
+            self._host.toast_requested.emit(f"编辑标签失败：{exc}")
+            return False
         self.model.notify_ids(set(ids))
         self._populate_filter_combos()
         if self.stage_stack.currentIndex() == 1:
@@ -1308,18 +1585,28 @@ class LibraryPage(QWidget):
         return True
 
     def open_folders(self, rows: list[dict], select: str | None = None) -> int:
+        targets = [x for x in rows if x][:5]
         cnt = 0
-        for r in [x for x in rows if x][:5]:
+        for r in targets:
             pick = select or r.get("first_file") or r.get("folder") or ""
             if _reveal_file_or_folder(pick):
                 cnt += 1
+        if targets and cnt == 0:
+            self._host.toast_requested.emit("未能定位文件位置，目标目录或文件已不存在")
         return cnt
 
     def delete_selected(self, rows: list[dict] | None = None, confirm: bool = True) -> bool:
-        if self.lib is None or self._op is not None or self._shut:
+        if self._shut:
+            return False
+        if self.lib is None:
+            self._host.toast_requested.emit("无法删除：作品库未连接")
+            return False
+        if self._op is not None:
+            self._host.toast_requested.emit("当前有后台操作正在进行，请稍候再试")
             return False
         targets = [r for r in (self._selected_rows() if rows is None else rows) if r]
         if not targets:
+            self._host.toast_requested.emit("请先选择要移入回收站的作品")
             return False
         if not trash.available():
             self._host.toast_requested.emit(trash.NO_BIN)
@@ -1348,6 +1635,7 @@ class LibraryPage(QWidget):
         return self._start_op(
             lambda stop, report: trash.trash_posts(lib, ids, stop, report),
             f"正在移入回收站（{len(ids)} 条）…",
+            kind="trash",
         )
 
     # ------------------------------------------------------------------ Lightbox & Viewer
@@ -1713,23 +2001,33 @@ class LibraryPage(QWidget):
 
     def _lightbox_add_tag(self, row: dict, text: str) -> None:
         if self.lib is None:
+            self._host.toast_requested.emit("添加标签失败：作品库未连接")
             return
         added = normalize_tags(text)
         if not added:
             return
         rid = int(row["id"])
-        self.lib.add_tags([rid], added)
-        row["tags"] = ",".join(self.lib.tags_of(rid)) or None
+        try:
+            self.lib.add_tags([rid], added)
+            row["tags"] = ",".join(self.lib.tags_of(rid)) or None
+        except Exception as exc:
+            self._host.toast_requested.emit(f"添加标签失败：{exc}")
+            return
         self.model.notify_ids({rid})
         self.lightbox.refresh_meta()
         self._populate_filter_combos()
 
     def _lightbox_remove_tag(self, row: dict, tag: str) -> None:
         if self.lib is None:
+            self._host.toast_requested.emit("移除标签失败：作品库未连接")
             return
         rid = int(row["id"])
-        self.lib.remove_tags([rid], [tag])
-        row["tags"] = ",".join(self.lib.tags_of(rid)) or None
+        try:
+            self.lib.remove_tags([rid], [tag])
+            row["tags"] = ",".join(self.lib.tags_of(rid)) or None
+        except Exception as exc:
+            self._host.toast_requested.emit(f"移除标签失败：{exc}")
+            return
         self.model.notify_ids({rid})
         self.lightbox.refresh_meta()
         self._populate_filter_combos()
@@ -1791,8 +2089,13 @@ class LibraryPage(QWidget):
 
     def _mark_all_seen(self) -> None:
         if self.lib is None:
+            self._host.toast_requested.emit("操作失败：作品库未连接")
             return
-        self.lib.mark_all_seen()
+        try:
+            self.lib.mark_all_seen()
+        except Exception as exc:
+            self._host.toast_requested.emit(f"标为已看失败：{exc}")
+            return
         self.refresh()
         self._host.toast_requested.emit("已把全部新作品标为已看")
 
@@ -1833,6 +2136,7 @@ class LibraryPage(QWidget):
         self._start_op(
             lambda stop, report: export_posts(lib, ids, dest, keep_tree=True, stop=stop, progress=report),
             f"正在导出 {len(ids)} 条作品…",
+            kind="export",
         )
 
     def _rename_folder_current(self) -> None:
@@ -1842,11 +2146,66 @@ class LibraryPage(QWidget):
             return
         self._rename_folder_row(sel[0])
 
+    def rename_folder_to(self, row: dict, new_name: str, *, show_modal_alert: bool = False) -> tuple[bool, str]:
+        """Rename a post's author folder and surface explicit toast/alert feedback on every failure branch."""
+        if self.lib is None:
+            why = "作品库未连接"
+            self._host.toast_requested.emit(f"重命名失败：{why}")
+            return False, why
+        old = str((row or {}).get("folder") or "").rstrip("\\/")
+        if not old:
+            why = "所选作品缺少目录路径"
+            self._host.toast_requested.emit(f"重命名失败：{why}")
+            return False, why
+        stripped = str(new_name or "").strip()
+        if not stripped:
+            why = "目录名称不能为空"
+            self._host.toast_requested.emit(f"重命名失败：{why}")
+            return False, why
+        cur = os.path.basename(old)
+        if stripped == cur:
+            why = "新名称与原目录名相同"
+            self._host.toast_requested.emit(f"重命名未变更：{why}")
+            return False, why
+        new_dir = os.path.join(os.path.dirname(old), stripped)
+        sched = getattr(self._host, "sched", None)
+        running_cb = (lambda: relocate.running_tasks(sched)) if sched is not None else None
+        ok_rn, msg = relocate.rename_folder(
+            self.lib,
+            old,
+            new_dir,
+            running=running_cb,
+            root=getattr(self._host.s, "out_dir", None),
+        )
+        if ok_rn:
+            try:
+                moved_pairs: list[tuple[str, str]] = []
+                if os.path.isdir(new_dir):
+                    for dirpath, _dirs, fnames in os.walk(new_dir):
+                        rel_sub = os.path.relpath(dirpath, new_dir)
+                        old_sub = old if rel_sub == "." else os.path.join(old, rel_sub)
+                        for fn in fnames:
+                            moved_pairs.append((os.path.join(old_sub, fn), os.path.join(dirpath, fn)))
+                if moved_pairs:
+                    rename_cached(moved_pairs)
+            except Exception:
+                pass
+            self.refresh()
+            self._host.toast_requested.emit(msg or "目录已重命名")
+            return True, msg or "目录已重命名"
+        err_msg = msg or "无法重命名该目录"
+        self._host.toast_requested.emit(f"重命名失败：{err_msg}")
+        if show_modal_alert:
+            studio_alert(self, "重命名失败", err_msg, level="warn")
+        return False, err_msg
+
     def _rename_folder_row(self, row: dict) -> None:
         if self.lib is None:
+            self._host.toast_requested.emit("重命名失败：作品库未连接")
             return
-        old = str(row.get("folder") or "").rstrip("\\/")
+        old = str((row or {}).get("folder") or "").rstrip("\\/")
         if not old:
+            self._host.toast_requested.emit("重命名失败：所选作品缺少目录路径")
             return
         cur = os.path.basename(old)
         new_name, ok = studio_prompt(
@@ -1856,19 +2215,9 @@ class LibraryPage(QWidget):
             text=cur,
             placeholder="输入新的文件夹名称…",
         )
-        if not ok or not new_name.strip() or new_name.strip() == cur:
+        if not ok:
             return
-        new_dir = os.path.join(os.path.dirname(old), new_name.strip())
-        ok_rn, msg = relocate.rename_folder(self.lib, old, new_dir, root=self._host.s.out_dir)
-        if ok_rn:
-            try:
-                rename_cached(old, new_dir)
-            except Exception:
-                pass
-            self.refresh()
-            self._host.toast_requested.emit(msg or "目录已重命名")
-        else:
-            studio_alert(self, "重命名失败", msg or "无法重命名该目录", level="warn")
+        self.rename_folder_to(row, new_name, show_modal_alert=True)
 
     def _show_duplicates(self) -> None:
         if self.lib is None or self._op is not None:
@@ -1902,7 +2251,7 @@ class LibraryPage(QWidget):
                 if pairs:
                     lib.hand_over(pairs)
                 return trash.trash_posts(lib, ids, stop, report)
-            self._start_op(_work, f"正在清理 {len(ids)} 份重复副本…")
+            self._start_op(_work, f"正在清理 {len(ids)} 份重复副本…", kind="trash")
 
         dlg.trash_requested.connect(_trash_dups)
         dlg.exec()
@@ -1987,7 +2336,7 @@ class LibraryPage(QWidget):
         def _work(stop, report):
             return lib.scan(out_dir, progress_cb=lambda n, msg: report(n, 0, msg), stop=stop, skip=skip)
 
-        self._start_op(_work, "正在扫描下载目录重建索引…")
+        self._start_op(_work, "正在扫描下载目录重建索引…", kind="scan")
 
     def _open_restore(self):
         win = self.window()
@@ -1995,10 +2344,13 @@ class LibraryPage(QWidget):
         return open_library_restore(target)
 
     # ------------------------------------------------------------------ Async Operation runner
-    def _start_op(self, fn: Callable, title: str) -> bool:
+    def _start_op(self, fn: Callable, title: str, *, kind: str = "") -> bool:
         if self._op is not None or self._shut:
             return False
         lib = self.lib
+        self._op_kind = str(kind or "")
+        if self._op_kind == "scan" and self.model.rowCount() == 0:
+            self.gallery_stack.setCurrentWidget(self.loading_skeleton)
 
         def _wrapped(stop, report):
             try:
@@ -2010,14 +2362,14 @@ class LibraryPage(QWidget):
                     except Exception:
                         pass
 
-        w = OpWorker(_wrapped)
-        self._op = w
+        op_wk = OpWorker(_wrapped)
+        self._op = op_wk
         self.op_lbl.setText(title)
         self.op_prog.setRange(0, 0)
         self.op_bar.show()
-        w.progress.connect(self._on_op_progress, Qt.QueuedConnection)
-        w.done.connect(self._on_op_done, Qt.QueuedConnection)
-        w.start()
+        op_wk.progress.connect(self._on_op_progress, Qt.QueuedConnection)
+        op_wk.done.connect(self._on_op_done, Qt.QueuedConnection)
+        op_wk.start()
         return True
 
     def _on_op_progress(self, cur: int, total: int, msg: str) -> None:
@@ -2035,10 +2387,12 @@ class LibraryPage(QWidget):
             return
 
     def _on_op_done(self, result: object, err: str) -> None:
-        w = self._op
+        op_wk = self._op
+        op_kind = self._op_kind
         self._op = None
-        if w is not None:
-            release(w)
+        self._op_kind = ""
+        if op_wk is not None:
+            release(op_wk)
         if self._shut:
             return
         try:
@@ -2050,6 +2404,45 @@ class LibraryPage(QWidget):
                     self._host.toast_requested.emit(
                         f"索引完成：扫描 {result.get('files', 0)} 文件，新增 {result.get('items', 0)} 条，清理 {result.get('removed', 0)} 条"
                     )
+                elif op_kind == "trash" or ("posts" in result and "failed" in result and "copied" not in result):
+                    failed_items = list(result.get("failed") or [])
+                    cancelled = bool(result.get("cancelled"))
+                    posts_n = int(result.get("posts", 0) or 0)
+                    files_n = int(result.get("files", 0) or 0)
+                    if failed_items:
+                        first_path, first_why = failed_items[0][0], failed_items[0][1]
+                        fname = os.path.basename(str(first_path or "")) or str(first_path or "")
+                        why_txt = str(first_why or "无法移入回收站")
+                        if posts_n == 0 and files_n == 0:
+                            self._host.toast_requested.emit(
+                                f"移入回收站失败（{len(failed_items)} 个文件未删除）：{fname} — {why_txt}"
+                            )
+                        else:
+                            self._host.toast_requested.emit(
+                                f"部分移入回收站：已移走 {posts_n} 条，{len(failed_items)} 个文件失败（{fname}：{why_txt}）"
+                            )
+                    elif cancelled:
+                        self._host.toast_requested.emit(f"已取消移入回收站（已移走 {posts_n} 条作品）")
+                    else:
+                        self._host.toast_requested.emit(f"已移入回收站：{posts_n} 条作品（{files_n} 个文件）")
+                elif op_kind == "export" or ("copied" in result and "failed" in result):
+                    failed_items = list(result.get("failed") or [])
+                    cancelled = bool(result.get("cancelled"))
+                    copied_n = int(result.get("copied", 0) or 0)
+                    skipped_n = int(result.get("skipped", 0) or 0)
+                    if failed_items:
+                        why_txt = str(failed_items[0][1] or "写入失败")
+                        if copied_n == 0:
+                            self._host.toast_requested.emit(f"导出失败（{len(failed_items)} 个文件）：{why_txt}")
+                        else:
+                            self._host.toast_requested.emit(
+                                f"部分导出完成：已导出 {copied_n} 个文件，{len(failed_items)} 个失败（{why_txt}）"
+                            )
+                    elif cancelled:
+                        self._host.toast_requested.emit(f"导出已取消（已复制 {copied_n} 个文件）")
+                    else:
+                        tail = f"（跳过相同 {skipped_n} 个）" if skipped_n else ""
+                        self._host.toast_requested.emit(f"已导出 {copied_n} 个文件{tail}")
                 else:
                     self._host.toast_requested.emit("操作已完成")
             self.refresh()
@@ -2091,6 +2484,11 @@ class LibraryPage(QWidget):
                 pass
             self._thumb_fade_clock = None
         self._search_timer.stop()
+        self._viewport_sync_timer.stop()
+        self._cancel_async_query()
+        if hasattr(self, "loading_skeleton") and self.loading_skeleton is not None:
+            self.loading_skeleton.hide()
+        self.model.shutdown()
         if self._viewer is not None:
             try:
                 self._viewer.close()
