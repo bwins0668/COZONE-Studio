@@ -6,10 +6,85 @@ No fallback to drive paths, UNC, descendants or a write-permission test exists.
 """
 from __future__ import annotations
 
+import inspect as _py_inspect
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
+
+_WIN32_CREATE_NO_WINDOW = 0x08000000
+
+
+def _win32_creationflags(existing_flags: int = 0) -> int:
+    """Bitwise-merge CREATE_NO_WINDOW into *existing_flags* on win32 without overwriting existing flags."""
+    flags = int(existing_flags or 0)
+    if sys.platform == "win32":
+        flags |= int(getattr(subprocess, "CREATE_NO_WINDOW", _WIN32_CREATE_NO_WINDOW))
+    return flags
+
+
+def _accepts_creationflags(fn) -> bool:
+    try:
+        sig = _py_inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == _py_inspect.Parameter.VAR_KEYWORD or param.name == "creationflags":
+            return True
+    return False
+
+
+def _subprocess_nowindow_kwargs(kwargs: dict | None = None, *, existing_flags: int = 0, target_fn=None) -> dict:
+    """Return subprocess kwargs with CREATE_NO_WINDOW merged on win32 while remaining compatible with narrow mocks."""
+    out = dict(kwargs or {})
+    merged = int(out.pop("creationflags", 0) or 0) | int(existing_flags or 0)
+    if sys.platform == "win32":
+        merged = _win32_creationflags(merged)
+        if target_fn is None or _accepts_creationflags(target_fn):
+            out["creationflags"] = merged
+    elif merged and (target_fn is None or _accepts_creationflags(target_fn)):
+        out["creationflags"] = merged
+    return out
+
+
+def _run_no_window(cmd, *args, **kwargs):
+    fn = subprocess.run
+    return fn(cmd, *args, **_subprocess_nowindow_kwargs(kwargs, target_fn=fn))
+
+
+def _popen_no_window(cmd, *args, **kwargs):
+    fn = subprocess.Popen
+    return fn(cmd, *args, **_subprocess_nowindow_kwargs(kwargs, target_fn=fn))
+
+
+def _check_output_no_window(cmd, *args, **kwargs):
+    fn = subprocess.check_output
+    return fn(cmd, *args, **_subprocess_nowindow_kwargs(kwargs, target_fn=fn))
+
+
+def helper_command() -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--path-preview-helper"]
+    return [sys.executable, "-I", "-B", "-X", "utf8", str(Path(__file__).resolve())]
+
+
+def spawn_helper_process(**kwargs) -> subprocess.Popen:
+    """Spawn this isolated path preview worker process without console window flicker on Windows."""
+    kw = dict(kwargs)
+    kw.setdefault("stdin", subprocess.PIPE)
+    kw.setdefault("stdout", subprocess.PIPE)
+    kw.setdefault("stderr", subprocess.DEVNULL)
+    return _popen_no_window(helper_command(), **kw)
+
+
+def run_helper_process(payload: bytes, **kwargs) -> subprocess.CompletedProcess:
+    """Run this isolated path preview worker synchronously without console window flicker on Windows."""
+    kw = dict(kwargs)
+    kw.setdefault("capture_output", True)
+    kw.setdefault("timeout", 5)
+    kw.setdefault("check", False)
+    return _run_no_window(helper_command(), input=payload, **kw)
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).parents[2]))

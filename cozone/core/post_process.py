@@ -2,12 +2,63 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from typing import Callable, Iterable
+
+_WIN32_CREATE_NO_WINDOW = 0x08000000
+
+
+def _win32_creationflags(existing_flags: int = 0) -> int:
+    """Bitwise-merge CREATE_NO_WINDOW into *existing_flags* on win32 without overwriting existing flags."""
+    flags = int(existing_flags or 0)
+    if sys.platform == "win32":
+        flags |= int(getattr(subprocess, "CREATE_NO_WINDOW", _WIN32_CREATE_NO_WINDOW))
+    return flags
+
+
+def _accepts_creationflags(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "creationflags":
+            return True
+    return False
+
+
+def _subprocess_nowindow_kwargs(kwargs: dict | None = None, *, existing_flags: int = 0, target_fn=None) -> dict:
+    """Return subprocess kwargs with CREATE_NO_WINDOW merged on win32 while remaining compatible with narrow mocks."""
+    out = dict(kwargs or {})
+    merged = int(out.pop("creationflags", 0) or 0) | int(existing_flags or 0)
+    if sys.platform == "win32":
+        merged = _win32_creationflags(merged)
+        if target_fn is None or _accepts_creationflags(target_fn):
+            out["creationflags"] = merged
+    elif merged and (target_fn is None or _accepts_creationflags(target_fn)):
+        out["creationflags"] = merged
+    return out
+
+
+def _run_no_window(cmd, *args, **kwargs):
+    fn = subprocess.run
+    return fn(cmd, *args, **_subprocess_nowindow_kwargs(kwargs, target_fn=fn))
+
+
+def _popen_no_window(cmd, *args, **kwargs):
+    fn = subprocess.Popen
+    return fn(cmd, *args, **_subprocess_nowindow_kwargs(kwargs, target_fn=fn))
+
+
+def _check_output_no_window(cmd, *args, **kwargs):
+    fn = subprocess.check_output
+    return fn(cmd, *args, **_subprocess_nowindow_kwargs(kwargs, target_fn=fn))
 
 _CATEGORY_EXTS: tuple[tuple[str, frozenset[str]], ...] = (
     ("videos", frozenset({".mp4", ".mkv", ".avi", ".mov", ".flv", ".ts", ".webm", ".wmv", ".m4v"})),
@@ -63,20 +114,29 @@ def run_ffmpeg_with_progress(
     duration_s: float = 0.0,
     progress_cb: Callable[[float], None] | None = None,
     timeout: int = 600,
+    creationflags: int = 0,
 ) -> subprocess.CompletedProcess[str]:
     """Run an FFmpeg command while reporting normalized [0.0, 1.0] progress when progress_cb is supplied."""
     if progress_cb is None:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return _run_no_window(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            creationflags=creationflags,
+        )
 
     # Inject -progress pipe:1 right after binary path so stdout emits key=value progress lines cleanly.
     prog_cmd = [cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]]
-    proc = subprocess.Popen(
+    proc = _popen_no_window(
         prog_cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="ignore",
+        creationflags=creationflags,
     )
     stderr_lines: list[str] = []
     stdout_lines: list[str] = []

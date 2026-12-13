@@ -46,10 +46,14 @@ from .task_state import (
     _platform_label,
     error_class,
     gb_text,
+    is_expired_direct_link_task,
     no_login,
     parse_rate_limit_wait,
+    rebind_task_source_url,
+    rebind_task_state_source_url,
     redact_sensitive_text,
     size_text,
+    validate_rebind_source_url,
 )
 
 from .scheduler_helpers import (
@@ -446,7 +450,85 @@ class _SchedulerRunnerMixin:
                 run["finished"] = True
                 self._release_control_process_locked(run)
 
+    def rebind_task_source_url(self, task_id: str, new_url: str, *, requeue: bool = True) -> TaskState:
+        """Validate *new_url* (public HTTP/HTTPS only; reject BT/magnet & SSRF), rebind *task_id* in-place,
+        preserve existing output path & ``.part`` partial data, and re-queue for Range resume."""
+        clean_url = validate_rebind_source_url(new_url)
+        st = self.tasks.get(task_id)
+        if st is None:
+            raise KeyError(f"未找到任务: {task_id}")
+        if self._retire_bt(st):
+            self.on_change(st)
+            raise ValueError(st.message or "BT 任务不支持直链重绑")
+        if st.spec.platform == "bt" or str(st.spec.url or "").lstrip().lower().startswith("magnet:"):
+            raise ValueError("BT / 磁力任务不支持直链源地址重绑")
+        if st.status == DONE:
+            raise ValueError("已完成任务无需刷新直链源地址")
+        if st.status == RUNNING:
+            self.pause(task_id)
+
+        with self._lock:
+            if self.tasks.get(task_id) is not st:
+                raise KeyError(f"未找到任务: {task_id}")
+            if st.status == DONE:
+                raise ValueError("已完成任务无需刷新直链源地址")
+            active_owner = self.find_active(clean_url)
+            if active_owner is not None and active_owner is not st:
+                raise ValueError("该直链地址已在当前活跃队列中")
+
+            prev_bytes_done = int(getattr(st, "bytes_done", 0) or 0)
+            prev_cur_done = int(getattr(st, "cur_done", 0) or 0)
+            prev_cur_total = getattr(st, "cur_total", None)
+
+            rebind_task_state_source_url(st, clean_url)
+
+            kept_out_dir = str(st.spec.out_dir or "")
+            kept_folder = str(st.folder or "")
+            kept_cur_name = str(st.cur_name or "")
+            kept_part_bytes = int(getattr(st, "_rebind_part_bytes", 0) or 0)
+            kept_cookies_none = (
+                st.spec.platform == "sites"
+                and isinstance(getattr(st.spec.options, "media", None), dict)
+                and "candidate" in st.spec.options.media
+            )
+
+            if requeue and st.status != QUEUED:
+                self._global_pause_ids.discard(task_id)
+                if st.spec.platform in self._platform_pauses:
+                    self._platform_single_allow.add(task_id)
+                st.disk_waited = st.disk_hit = ""
+                st.band_need = 0
+                self._requeue(st, keep_logs=True, note="已刷新直链源地址，保留分片断点续传")
+                st.spec.out_dir = kept_out_dir
+                st.folder = kept_folder
+                st.cur_name = kept_cur_name
+                st.cur_done = max(prev_cur_done, kept_part_bytes)
+                st.cur_total = prev_cur_total
+                st.bytes_done = max(prev_bytes_done, kept_part_bytes)
+                st.message = "已刷新直链源地址，继续断点续传"
+            else:
+                self._log(st, "info", "已刷新直链源地址，保留已下载分片")
+            self._index_task_locked(st.id, st)
+
+        if requeue:
+            self._refresh(st)
+            with self._lock:
+                if self.tasks.get(task_id) is st:
+                    if kept_out_dir:
+                        st.spec.out_dir = kept_out_dir
+                    if kept_cookies_none:
+                        st.spec.cookies = None
+                    self._index_task_locked(st.id, st)
+        self.on_change(st)
+        if requeue:
+            self._wake.set()
+        return st
+
     def _run_attempt(self, st: TaskState) -> None:
+        pinned_out_dir = str(getattr(st, "_rebind_pinned_out_dir", "") or "")
+        if pinned_out_dir:
+            with self._lock:
+                st.spec.out_dir = pinned_out_dir
         if self._retire_bt(st):
             with self._lock:
                 record = getattr(st, "_control_run_record", None)

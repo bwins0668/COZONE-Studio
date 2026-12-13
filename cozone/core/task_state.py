@@ -25,26 +25,80 @@ versions ignore it); ``listing_settled`` (runtime only): this attempt's listing 
 """
 from __future__ import annotations
 
+import copy
+import inspect
+import ipaddress
+import json
 import logging
 import os
 import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from . import platforms as _registry
 from .errors import ErrorKind, classify_message
 from .events import RATE_WAIT_MAX, TRANSFER_STATES
 from .models import PLATFORM_LABELS, Platform, TaskSpec
-from .router import classify
+from .router import _is_non_global_ip, _parse_noncanonical_ipv4, classify
 from .settings import LOGIN_PLATFORMS, logs_dir
 from .task_results import ResultHistory
+
+_WIN32_CREATE_NO_WINDOW = 0x08000000
+
+
+def _win32_creationflags(existing_flags: int = 0) -> int:
+    """Bitwise-merge CREATE_NO_WINDOW into *existing_flags* on win32 without overwriting existing flags."""
+    flags = int(existing_flags or 0)
+    if sys.platform == "win32":
+        flags |= int(getattr(subprocess, "CREATE_NO_WINDOW", _WIN32_CREATE_NO_WINDOW))
+    return flags
+
+
+def _accepts_creationflags(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "creationflags":
+            return True
+    return False
+
+
+def _subprocess_nowindow_kwargs(kwargs: dict | None = None, *, existing_flags: int = 0, target_fn=None) -> dict:
+    """Return subprocess kwargs with CREATE_NO_WINDOW merged on win32 while remaining compatible with narrow mocks."""
+    out = dict(kwargs or {})
+    merged = int(out.pop("creationflags", 0) or 0) | int(existing_flags or 0)
+    if sys.platform == "win32":
+        merged = _win32_creationflags(merged)
+        if target_fn is None or _accepts_creationflags(target_fn):
+            out["creationflags"] = merged
+    elif merged and (target_fn is None or _accepts_creationflags(target_fn)):
+        out["creationflags"] = merged
+    return out
+
+
+def _run_no_window(cmd, *args, **kwargs):
+    fn = subprocess.run
+    return fn(cmd, *args, **_subprocess_nowindow_kwargs(kwargs, target_fn=fn))
+
+
+def _popen_no_window(cmd, *args, **kwargs):
+    fn = subprocess.Popen
+    return fn(cmd, *args, **_subprocess_nowindow_kwargs(kwargs, target_fn=fn))
+
+
+def _check_output_no_window(cmd, *args, **kwargs):
+    fn = subprocess.check_output
+    return fn(cmd, *args, **_subprocess_nowindow_kwargs(kwargs, target_fn=fn))
 
 _log = logging.getLogger("cozone.task_state")
 
@@ -657,6 +711,368 @@ class TaskState:
         if self.status == DONE and self.error_kind in (NEED_LOGIN, NEED_VERIFY):
             return self.error_kind
         return ""
+
+    def rebind_source_url(self, new_url: str) -> str:
+        """Validate *new_url* as a public HTTP(S) URL and rebind this task in-place while preserving output/.part."""
+        return rebind_task_state_source_url(self, new_url)
+
+
+_REBIND_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_REBIND_FORBIDDEN_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".home.arpa",
+    ".lan",
+    ".corp",
+    ".intranet",
+    ".arpa",
+)
+_EXPIRED_DIRECT_LINK_HINTS = (
+    "403",
+    "410",
+    "expired",
+    "forbidden",
+    "gone",
+    "signature",
+    "过期",
+    "失效",
+    "签名",
+    "拒绝访问",
+    "拒绝匿名访问",
+    "接管下载未完成",
+)
+
+
+def validate_rebind_source_url(new_url: str) -> str:
+    """Validate *new_url* for in-place direct-link refresh: public http/https only, no BT/magnet, no SSRF."""
+    if not isinstance(new_url, str):
+        raise ValueError("直链地址无效：必须为字符串")
+    raw = new_url.strip()
+    if not raw:
+        raise ValueError("直链地址不能为空")
+    if len(raw.encode("utf-8", errors="replace")) > 8192:
+        raise ValueError("直链地址过长")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw) or "\\" in raw:
+        raise ValueError("直链地址包含非法控制字符或空白字符")
+
+    from .bt_policy import bt_disabled_reason
+
+    low = raw.lower()
+    if low.startswith("magnet:") or low.endswith(".torrent"):
+        reason = bt_disabled_reason(raw)
+        raise ValueError(reason or "直链重绑仅支持 HTTP(S)，拒绝 BT / magnet 协议")
+
+    try:
+        parsed = urlsplit(raw)
+    except ValueError as exc:
+        raise ValueError("直链地址格式无效") from exc
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"直链重绑仅支持 http/https 公网地址（不支持协议：{scheme or '未知'}）")
+    if not parsed.netloc:
+        raise ValueError("直链地址缺少主机名")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("直链地址不允许内嵌账号密码凭据")
+    if "%" in parsed.netloc:
+        raise ValueError("直链地址不允许包含 IPv6 作用域标识")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("直链地址端口无效") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("直链地址端口超出有效范围")
+
+    route = classify(raw)
+    bt_reason = bt_disabled_reason(route)
+    if bt_reason or route.platform == Platform.BT:
+        raise ValueError(bt_reason or "直链重绑不支持 BT / 磁力链接")
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(_REBIND_FORBIDDEN_SUFFIXES):
+        raise ValueError(f"拒绝本地或内网主机地址（SSRF 防护）：{host or '空主机'}")
+
+    ip_obj = None
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = _parse_noncanonical_ipv4(host)
+
+    if ip_obj is not None:
+        if _is_non_global_ip(ip_obj):
+            raise ValueError(f"拒绝私网、回环或保留 IP 地址（SSRF 防护）：{host}")
+    else:
+        try:
+            ascii_host = host.encode("idna").decode("ascii").lower()
+        except UnicodeError as exc:
+            raise ValueError("直链主机名 IDNA 编码无效") from exc
+        labels = ascii_host.split(".")
+        if (
+            len(ascii_host) > 253
+            or len(labels) < 2
+            or any(not _REBIND_HOST_LABEL_RE.fullmatch(lbl) for lbl in labels)
+            or labels[-1].isdigit()
+        ):
+            raise ValueError(f"直链主机名不是合法的公网域名：{host}")
+
+    return raw
+
+
+def is_expired_direct_link_task(st: Optional[TaskState]) -> bool:
+    """Whether *st* looks like a failed/interrupted HTTP(S) direct-link task eligible for CDN URL refresh."""
+    if st is None or getattr(st, "spec", None) is None:
+        return False
+    plat = str(getattr(st.spec, "platform", "") or "")
+    url = str(getattr(st.spec, "url", "") or "").strip()
+    if plat == "bt" or not url.lower().startswith(("http://", "https://")):
+        return False
+    if st.status not in (FAILED, PAUSED):
+        return False
+    media = getattr(getattr(st.spec, "options", None), "media", None)
+    is_direct_surface = plat in ("sites", "unknown") or (
+        isinstance(media, dict) and ("browser_takeover" in media or "candidate" in media)
+    )
+    msg_blob = f"{st.message or ''} {' '.join(str(m) for _t, _l, m in (st.logs or [])[-8:])}".lower()
+    if any(tok in msg_blob for tok in _EXPIRED_DIRECT_LINK_HINTS):
+        return True
+    return bool(is_direct_surface and st.status == FAILED)
+
+
+def _derive_pinned_direct_filename(st: TaskState, old_url: str, clean_url: str) -> str:
+    media = getattr(getattr(st.spec, "options", None), "media", None)
+    if isinstance(media, dict) and isinstance(media.get("browser_takeover"), dict):
+        bt_fn = str(media["browser_takeover"].get("filename") or "").strip()
+        if bt_fn:
+            return os.path.basename(bt_fn)
+    cur = str(getattr(st, "cur_name", "") or "").strip()
+    if cur and not cur.lower().startswith(("http://", "https://")):
+        base_cur = os.path.basename(cur)
+        if base_cur.lower().endswith(".part") and len(base_cur) > 5:
+            base_cur = base_cur[:-5]
+        if base_cur:
+            return base_cur
+    folder = str(getattr(st, "folder", "") or "").strip()
+    if folder:
+        fp = Path(folder)
+        if fp.is_dir():
+            try:
+                parts = [p for p in fp.iterdir() if p.is_file() and p.name.lower().endswith(".part") and len(p.name) > 5]
+                if len(parts) == 1:
+                    return parts[0].name[:-5]
+            except OSError:
+                pass
+    for candidate_url in (old_url, clean_url):
+        if candidate_url:
+            leaf = os.path.basename(unquote(urlsplit(candidate_url).path or "")).strip()
+            if leaf and leaf not in (".", ".."):
+                return leaf
+    return ""
+
+
+def _locate_existing_part_file(st: TaskState, pinned_fname: str) -> Optional[Path]:
+    from .post_process import categorize_takeover_subdir
+
+    candidates: list[Path] = []
+    folder = str(getattr(st, "folder", "") or "").strip()
+    out_dir = str(getattr(st.spec, "out_dir", "") or "").strip()
+    if folder:
+        fp = Path(folder)
+        if pinned_fname:
+            candidates.append(fp / f"{pinned_fname}.part")
+        elif fp.is_dir():
+            try:
+                parts = [p for p in fp.iterdir() if p.is_file() and p.name.lower().endswith(".part")]
+                if len(parts) == 1:
+                    candidates.append(parts[0])
+            except OSError:
+                pass
+    if out_dir and pinned_fname:
+        root = Path(os.path.normpath(out_dir))
+        cat = categorize_takeover_subdir(pinned_fname)
+        candidates.append(root / "sites" / "media" / f"{pinned_fname}.part")
+        candidates.append(root / "sites" / cat / f"{pinned_fname}.part")
+        candidates.append(root / f"{pinned_fname}.part")
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _refresh_part_sidecar_for_rebind(part_path: Path, clean_url: str) -> None:
+    """Keep total size & chunk CRCs in <name>.part.json while clearing stale ETag/Last-Modified from expired token."""
+    side = part_path.with_name(part_path.name + ".json")
+    try:
+        if not side.is_file():
+            return
+        info = json.loads(side.read_text("utf-8"))
+        if not isinstance(info, dict):
+            return
+        info["host"] = (urlsplit(clean_url).netloc or "").lower()
+        info["etag"] = None
+        info["last_modified"] = None
+        tmp = side.with_name(side.name + ".tmp")
+        tmp.write_text(json.dumps(info, ensure_ascii=False), "utf-8")
+        os.replace(tmp, side)
+    except (OSError, ValueError):
+        pass
+
+
+def rebind_task_state_source_url(st: TaskState, new_url: str) -> str:
+    """Update *st* in-place with a refreshed public HTTP(S) URL, preserving output path and .part resume state."""
+    if not isinstance(st, TaskState) or getattr(st, "spec", None) is None:
+        raise TypeError("st 必须是有效的 TaskState")
+    if st.spec.platform == "bt" or str(st.spec.url or "").lstrip().lower().startswith("magnet:"):
+        raise ValueError("BT / 磁力任务不支持直链源地址重绑")
+    if st.status == DONE:
+        raise ValueError("已完成任务无需重绑直链源地址")
+
+    clean_url = validate_rebind_source_url(new_url)
+    old_url = str(st.spec.url or "")
+    orig_out_dir = str(st.spec.out_dir or "")
+    orig_folder = str(st.folder or "")
+    pinned_fname = _derive_pinned_direct_filename(st, old_url, clean_url)
+    part_path = _locate_existing_part_file(st, pinned_fname)
+    part_bytes = 0
+    if part_path is not None:
+        if not pinned_fname and part_path.name.lower().endswith(".part") and len(part_path.name) > 5:
+            pinned_fname = part_path.name[:-5]
+        _refresh_part_sidecar_for_rebind(part_path, clean_url)
+        try:
+            part_bytes = max(0, int(part_path.stat().st_size))
+        except OSError:
+            part_bytes = 0
+        if not orig_folder:
+            orig_folder = str(part_path.parent)
+
+    st.spec.url = clean_url
+    st.spec.out_dir = orig_out_dir
+    st._rebind_pinned_out_dir = orig_out_dir
+    st._rebind_part_bytes = part_bytes
+    if orig_folder:
+        st.folder = orig_folder
+    if pinned_fname and not st.cur_name:
+        st.cur_name = pinned_fname
+    if part_bytes > 0:
+        st.cur_done = max(int(st.cur_done or 0), part_bytes)
+        st.bytes_done = max(int(st.bytes_done or 0), part_bytes)
+
+    opts = getattr(st.spec, "options", None)
+    if opts is not None:
+        from .media_discovery import MediaCandidate
+        from .media_options import kind_for_extension
+        from .post_process import categorize_takeover_subdir
+
+        media = copy.deepcopy(opts.media) if isinstance(getattr(opts, "media", None), dict) else {}
+        auto_cat = False
+        if orig_out_dir and pinned_fname:
+            root = Path(os.path.normpath(orig_out_dir))
+            cat_dir = root / "sites" / categorize_takeover_subdir(pinned_fname)
+            if part_path is not None and part_path.parent == cat_dir and categorize_takeover_subdir(pinned_fname) != "media":
+                auto_cat = True
+            elif orig_folder and os.path.normcase(os.path.normpath(orig_folder)) == os.path.normcase(str(cat_dir)) and categorize_takeover_subdir(pinned_fname) != "media":
+                auto_cat = True
+
+        if isinstance(media.get("browser_takeover"), dict):
+            bt_cfg = dict(media["browser_takeover"])
+            bt_cfg["url"] = clean_url
+            if pinned_fname and not str(bt_cfg.get("filename") or "").strip():
+                bt_cfg["filename"] = pinned_fname
+            media["browser_takeover"] = bt_cfg
+
+        if isinstance(media.get("candidate"), dict):
+            cand_dict = dict(media["candidate"])
+            cand_dict["url"] = clean_url
+            media["candidate"] = cand_dict
+            cand_kind = str(cand_dict.get("kind") or "")
+            if (
+                "browser_takeover" not in media
+                and "collection" not in media
+                and cand_kind in ("image", "video", "audio", "subtitle", "document")
+                and pinned_fname
+            ):
+                media["browser_takeover"] = {
+                    "url": clean_url,
+                    "filename": pinned_fname,
+                    "auto_categorize": auto_cat,
+                }
+        elif not media and st.spec.platform in ("sites", "unknown") and pinned_fname:
+            ext_kind = kind_for_extension(pinned_fname)
+            cand_kind = ext_kind if ext_kind in ("image", "video", "audio", "document") else "document"
+            in_sites_tree = False
+            if orig_out_dir:
+                sites_root = os.path.normcase(str(Path(os.path.normpath(orig_out_dir)) / "sites"))
+                if part_path is not None and os.path.normcase(str(part_path)).startswith(sites_root):
+                    in_sites_tree = True
+                elif orig_folder and os.path.normcase(os.path.normpath(orig_folder)).startswith(sites_root):
+                    in_sites_tree = True
+                elif not orig_folder and part_path is None:
+                    in_sites_tree = True
+            if in_sites_tree:
+                try:
+                    cand_obj = MediaCandidate(
+                        url=clean_url,
+                        kind=cand_kind,
+                        title=pinned_fname,
+                        evidence=("rebind-direct-url",),
+                    )
+                    media = {
+                        "version": 1,
+                        "selected": True,
+                        "candidate": cand_obj.to_dict(),
+                        "browser_takeover": {
+                            "url": clean_url,
+                            "filename": pinned_fname,
+                            "auto_categorize": auto_cat,
+                        },
+                    }
+                    st.spec.platform = "sites"
+                    st.spec.kind = "single"
+                    st.spec.cookies = None
+                except ValueError:
+                    pass
+
+        if media:
+            opts.media = media
+
+    return clean_url
+
+
+def rebind_task_source_url(
+    task_or_owner,
+    new_url_or_task_id: str,
+    maybe_new_url: Optional[str] = None,
+):
+    """Rebind a task's expired direct-link URL while preserving its output path and .part partial download.
+
+    Supports both ``rebind_task_source_url(task_state, new_url)`` and
+    ``rebind_task_source_url(scheduler_or_mapping, task_id, new_url)``.
+    """
+    if maybe_new_url is None:
+        if isinstance(task_or_owner, TaskState):
+            rebind_task_state_source_url(task_or_owner, new_url_or_task_id)
+            return task_or_owner
+        raise TypeError("两参数调用需传入 (TaskState, new_url)；按 task_id 重绑请调用 sched.rebind_task_source_url(task_id, new_url)")
+    rebind_fn = getattr(task_or_owner, "rebind_task_source_url", None)
+    if callable(rebind_fn):
+        return rebind_fn(new_url_or_task_id, maybe_new_url)
+    if isinstance(task_or_owner, dict):
+        st = task_or_owner.get(new_url_or_task_id)
+        if st is None:
+            raise KeyError(f"未找到任务: {new_url_or_task_id}")
+        rebind_task_state_source_url(st, maybe_new_url)
+        return st
+    tasks_map = getattr(task_or_owner, "tasks", None)
+    if isinstance(tasks_map, dict):
+        st = tasks_map.get(new_url_or_task_id)
+        if st is None:
+            raise KeyError(f"未找到任务: {new_url_or_task_id}")
+        rebind_task_state_source_url(st, maybe_new_url)
+        return st
+    raise TypeError("不支持的任务容器类型")
 
 
 # gallery-dl waits out a rate limit inside the worker ("[twitter] Waiting for 5 minutes until 21:10:08
