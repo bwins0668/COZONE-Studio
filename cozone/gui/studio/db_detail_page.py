@@ -30,8 +30,8 @@ import logging
 import weakref
 from collections.abc import Callable
 
-from PySide6.QtCore import QObject, SIGNAL, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QAbstractAnimation, QObject, QRectF, SIGNAL, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QBoxLayout,
@@ -56,8 +56,10 @@ from .db_detail_sections import (
     MemImages,
     as_float as _as_float,
     as_int as _as_int,
+    ensure_wcag_fg,
     err_kind as _err_kind,
     err_text as _err_text,
+    extract_clean_movie_code,
     field as _field,
     fmt_score,
     fmt_size as _fmt_size,
@@ -69,6 +71,7 @@ from .db_detail_sections import (
     normalize_detail as _normalize_detail,
     plain as _plain,
 )
+from .motion import ShimmerSkeleton, motion_enabled
 from .theme import studio_theme
 from .widgets import FlowLayout, PillSegment
 
@@ -92,6 +95,109 @@ _COVER_W, _COVER_H = 760, 480
 _CONTENT_MAX_W = 1120
 _MAGNET_INITIAL_CAP = 30
 _SORTS = (("", "默认排序"), ("desc", "大小 ↓"), ("asc", "大小 ↑"))
+_CROSS_SEARCH_TIP = "在聚合视频中按番号检索直连正片"
+
+
+class _DbDetailShimmerSkeleton(ShimmerSkeleton):
+    """Animated detail-layout shimmer placeholder (0% idle CPU when hidden)."""
+
+    def __init__(self, parent: QWidget | None = None, *, rows: int = 4) -> None:
+        super().__init__(parent, rows=rows, card_height=46)
+        self.setObjectName("dbDetailSkeletonShimmer")
+        self.setMinimumHeight(220)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def is_animating(self) -> bool:
+        clock_active = bool(self._clock_binding is not None and self._clock_binding.active)
+        anim_running = bool(self._anim.state() == QAbstractAnimation.Running)
+        return clock_active or anim_running
+
+    def shutdown(self) -> None:
+        binding = getattr(self, "_clock_binding", None)
+        if binding is not None:
+            try:
+                binding.close()
+            except Exception:
+                pass
+            self._clock_binding = None
+        try:
+            if self._anim.state() == QAbstractAnimation.Running:
+                self._anim.stop()
+        except RuntimeError:
+            pass
+        self.hide()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w = float(self.width())
+        h = float(self.height())
+        if w < 80.0 or h < 80.0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        card_col = studio_theme.color("card")
+        block_col = studio_theme.color("card2")
+        border_col = studio_theme.color("border")
+        hi_col = QColor(studio_theme.color("text" if studio_theme.is_dark else "surface"))
+        hi_col.setAlpha(24 if studio_theme.is_dark else 116)
+        animate_shimmer = motion_enabled(self)
+
+        avail_w = max(100.0, w - 4.0)
+        cover_h = min(196.0, max(116.0, round(min(avail_w, 460.0) * 0.44)))
+        cover_r = QRectF(2.0, 4.0, avail_w, cover_h).adjusted(0.5, 0.5, -0.5, -0.5)
+        title_r = QRectF(2.0, cover_r.bottom() + 12.0, avail_w * 0.78, 16.0)
+        meta_r = QRectF(2.0, title_r.bottom() + 8.0, avail_w * 0.54, 11.0)
+
+        p.setBrush(block_col)
+        p.setPen(QPen(border_col, 1.0))
+        p.drawRoundedRect(cover_r, 10.0, 10.0)
+
+        p.setPen(Qt.NoPen)
+        p.setBrush(block_col)
+        p.drawRoundedRect(title_r, 5.0, 5.0)
+        p.drawRoundedRect(meta_r, 4.5, 4.5)
+
+        shapes: list[tuple[QRectF, float]] = [
+            (cover_r, 10.0),
+            (title_r, 5.0),
+            (meta_r, 4.5),
+        ]
+
+        y = meta_r.bottom() + 16.0
+        for idx in range(self._rows):
+            if y + 36.0 > h:
+                break
+            row_r = QRectF(2.0, y, avail_w, float(self._card_h)).adjusted(0.5, 0.5, -0.5, -0.5)
+            p.setBrush(card_col)
+            p.setPen(QPen(border_col, 1.0))
+            p.drawRoundedRect(row_r, 8.0, 8.0)
+
+            bar1_w = max(56.0, (avail_w - 32.0) * (0.48 - (idx % 3) * 0.08))
+            bar2_w = max(44.0, (avail_w - 32.0) * (0.28 + (idx % 2) * 0.12))
+            bar1 = QRectF(row_r.left() + 14.0, row_r.top() + 11.0, bar1_w, 11.0)
+            bar2 = QRectF(row_r.left() + 14.0, row_r.top() + 27.0, bar2_w, 8.5)
+            p.setPen(Qt.NoPen)
+            p.setBrush(block_col)
+            p.drawRoundedRect(bar1, 4.5, 4.5)
+            p.drawRoundedRect(bar2, 4.0, 4.0)
+            shapes.append((bar1, 4.5))
+            shapes.append((bar2, 4.0))
+            y += float(self._card_h) + 8.0
+
+        if animate_shimmer:
+            cx = 2.0 + self._phase * avail_w
+            span = max(64.0, avail_w * 0.32)
+            grad = QLinearGradient(cx - span, 0.0, cx + span, 0.0)
+            trans = QColor(hi_col)
+            trans.setAlpha(0)
+            grad.setColorAt(0.0, trans)
+            grad.setColorAt(0.5, hi_col)
+            grad.setColorAt(1.0, trans)
+            p.setPen(Qt.NoPen)
+            p.setBrush(grad)
+            for rect_item, rad in shapes:
+                p.drawRoundedRect(rect_item, rad, rad)
+
+        p.end()
 
 
 class DbDetailPage(QWidget):
@@ -108,6 +214,7 @@ class DbDetailPage(QWidget):
     request_expand = Signal(bool)          # wanted: full page or side panel
     request_close = Signal()
     request_send_magnet = Signal(str)      # magnet uri; the controller asks for confirmation
+    request_cross_portal_search = Signal(str)  # clean catalog code (e.g. "DEMO-101")
     detail_loaded = Signal(object, object) # (movie_id, raw_detail_payload)
     context_changed = Signal()             # context_snapshot() has new content
 
@@ -117,7 +224,8 @@ class DbDetailPage(QWidget):
     )
 
     def __init__(self, client, movie_id, parent: QWidget | None = None, *, item=None,
-                 image_fetcher: Callable[[str], bytes] | None = None) -> None:
+                 image_fetcher: Callable[[str], bytes] | None = None,
+                 load_ui: bool = True) -> None:
         super().__init__(parent)
         self.setObjectName("dbDetailPage")
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -126,6 +234,7 @@ class DbDetailPage(QWidget):
         self.client = client
         self.movie_id = movie_id
         self.item = item
+        self._load_ui = bool(load_ui)
 
         self._closed = False
         self.state = "loading"             # "loading" | "error" | "content"
@@ -165,9 +274,19 @@ class DbDetailPage(QWidget):
         self._build_ui()
         self._bind_theme()
         self._apply_qss()
-        self._reload()
+        if self._load_ui:
+            self._reload()
+        else:
+            self._set_state("loading")
 
     # ── public API ──
+    def current_movie_code(self) -> str:
+        """Return the clean uppercase catalog code (e.g. ``DEMO-101``) of the open movie."""
+        return extract_clean_movie_code(
+            self._detail,
+            self.item,
+            fallback_number=self._number or self._number_label.text(),
+        )
     def reload(self) -> None:
         self._reload()
 
@@ -253,6 +372,9 @@ class DbDetailPage(QWidget):
         self._raw_detail = None
         self._drop_workers()
         self._images.shutdown()
+        skel = getattr(self, "loading_skeleton", None)
+        if skel is not None:
+            skel.shutdown()
         if self._unbind_theme is not None:
             self._unbind_theme()
             self._unbind_theme = None
@@ -359,18 +481,15 @@ class DbDetailPage(QWidget):
         w = QWidget()
         w.setObjectName("dbDetailSkeleton")
         v = QVBoxLayout(w)
-        v.setContentsMargins(18, 18, 18, 18)
-        v.setSpacing(12)
+        v.setContentsMargins(18, 14, 18, 18)
+        v.setSpacing(10)
         lbl = QLabel("正在加载详情…")
         lbl.setObjectName("dbDetailSkeletonText")
+        lbl.setTextFormat(Qt.PlainText)
         lbl.setAlignment(Qt.AlignCenter)
         v.addWidget(lbl)
-        for stretch, cap in ((5, 260), (3, 120), (6, 220)):
-            bar = QFrame()
-            bar.setObjectName("dbDetailSkeletonBar")
-            bar.setMaximumHeight(cap)
-            v.addWidget(bar, stretch)
-        v.addStretch(1)
+        self.loading_skeleton = _DbDetailShimmerSkeleton(w, rows=4)
+        v.addWidget(self.loading_skeleton, 1)
         return w
 
     def _build_error(self) -> QWidget:
@@ -645,13 +764,21 @@ class DbDetailPage(QWidget):
         self._actions_h = h
         v.addLayout(h)
 
-        # Row 2: Secondary queue action + tertiary ghost watch-status toggles
+        # Row 2: Secondary queue + cross-portal search actions + tertiary ghost watch-status toggles
         h2 = QHBoxLayout()
         h2.setSpacing(6)
         self._queue_btn = button(
             "加入队列", "dbDetailQueueBtn", lambda: self.request_enqueue.emit(self.movie_id), height=32
         )
         h2.addWidget(self._queue_btn)
+        self._cross_search_btn = button(
+            "聚合源搜正片", "dbDetailCrossSearchBtn", self._on_cross_search_clicked, height=32
+        )
+        self._cross_search_btn.setIconSize(QSize(13, 13))
+        self._cross_search_btn.setToolTip(_CROSS_SEARCH_TIP)
+        self._cross_search_btn.setAccessibleName("聚合源搜正片")
+        self.cross_search_btn = self._cross_search_btn
+        h2.addWidget(self._cross_search_btn)
         h2.addStretch(1)
         self._want_btn = button(
             "想看", "dbDetailWantBtn",
@@ -671,10 +798,16 @@ class DbDetailPage(QWidget):
         self._actions = frame
         return frame
 
+    def _on_cross_search_clicked(self) -> None:
+        code = self.current_movie_code()
+        if code:
+            self.request_cross_portal_search.emit(code)
+
     def _sync_play_btn(self) -> None:
         self._play_btn.setText("正在解析播放源…" if self._play_busy else "在线播放")
         self._play_btn.setEnabled(self._can_play and not self._play_busy)
         self._queue_btn.setEnabled(self._play_btn.isEnabled())
+        self._cross_search_btn.setEnabled(bool(self.current_movie_code()))
         hint = "" if self._can_play else "该影片暂不支持在线播放"
         self._play_btn.setToolTip(hint)
         self._play_hint.setText(hint)
@@ -1395,7 +1528,8 @@ class DbDetailPage(QWidget):
                 border: none; border-radius: 8px;
             }}
             QLabel#dbDetailSkeletonText {{
-                color: {t('text')}; font-size: {f14}px; background: transparent; border: none;
+                color: {ensure_wcag_fg(t('muted'), t('bg'))}; font-size: {f13}px;
+                background: transparent; border: none;
             }}
             QLabel#dbDetailErrorIcon {{
                 background: transparent; border: none;
@@ -1519,12 +1653,13 @@ class DbDetailPage(QWidget):
             QPushButton#dbDetailPlayBtn:disabled {{
                 color: {t('muted')}; background-color: {t('card2')};
             }}
-            QPushButton#dbDetailPreviewBtn, QPushButton#dbDetailQueueBtn {{
-                color: {t('text')}; background-color: {t('card2')};
+            QPushButton#dbDetailPreviewBtn, QPushButton#dbDetailQueueBtn, QPushButton#dbDetailCrossSearchBtn {{
+                color: {ensure_wcag_fg(t('text'), t('card2'))}; background-color: {t('card2')};
                 border: 1px solid {t('qss_border')}; border-radius: 8px;
-                padding: 0px 12px; font-size: {f12}px; font-weight: 500;
+                padding: 0px 10px; font-size: {f12}px; font-weight: 500;
             }}
-            QPushButton#dbDetailPreviewBtn:hover, QPushButton#dbDetailQueueBtn:hover {{
+            QPushButton#dbDetailPreviewBtn:hover, QPushButton#dbDetailQueueBtn:hover,
+            QPushButton#dbDetailCrossSearchBtn:hover {{
                 background-color: {t('hover')}; border: 1px solid {t('qss_border_strong')};
             }}
             QPushButton#dbDetailWantBtn, QPushButton#dbDetailWatchedBtn {{
@@ -1549,6 +1684,7 @@ class DbDetailPage(QWidget):
                 background-color: {t('hover')}; border: 1px solid {t('qss_border_strong')};
             }}
             QPushButton#dbDetailSendBtn:disabled, QPushButton#dbDetailQueueBtn:disabled,
+            QPushButton#dbDetailCrossSearchBtn:disabled,
             QPushButton#dbDetailWantBtn:disabled, QPushButton#dbDetailWatchedBtn:disabled,
             QPushButton#dbDetailPreviewBtn:disabled, QPushButton#dbDetailMoreBtn:disabled,
             QPushButton#dbDetailMagnetsMoreBtn:disabled, QPushButton#dbDetailRetryBtn:disabled,
@@ -1560,12 +1696,17 @@ class DbDetailPage(QWidget):
     def _apply_qss(self, *_args) -> None:
         self.setStyleSheet(self._build_stylesheet())
         self._error_icon.setPixmap(studio_theme.pixmap("alert", "warn", 28))
-        self._play_btn.setIcon(studio_theme.icon("play", "accent_fg", 13))
+        play_fg = ensure_wcag_fg(studio_theme.token("accent_fg"), studio_theme.token("accent"))
+        self._play_btn.setIcon(studio_theme.icon("play", size=13, color_override=play_fg))
+        cross_fg = ensure_wcag_fg(studio_theme.token("text"), studio_theme.token("card2"))
+        self._cross_search_btn.setIcon(studio_theme.icon("search", size=13, color_override=cross_fg))
         for btn, icon in ((self._prev_btn, "chevron_left"), (self._next_btn, "chevron_right"),
                           (self._expand_btn, "maximize_fit"), (self._close_btn, "x")):
             btn.setIcon(studio_theme.icon(icon, "muted", 15))
         for sec in self._folds.values():
             sec.refresh_icon()
+        if hasattr(self, "loading_skeleton"):
+            self.loading_skeleton.update()
         self._cover_label.update()
 
 

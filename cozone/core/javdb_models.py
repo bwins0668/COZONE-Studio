@@ -4,8 +4,10 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+import ipaddress
 import re
 import threading
+import time
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -13,12 +15,21 @@ from .cinema_models import CinemaCategory, CinemaItem, PlayEpisode, PlayRoute
 
 SITE_HOST: Final[str] = "javdb.com"
 SITE_BASE_URL: Final[str] = "https://javdb.com"
-DEFAULT_API_HOSTS: Final[tuple[str, ...]] = ("jdforrepam.com",)
+PRIMARY_API_HOST: Final[str] = "jdforrepam.com"
+DEFAULT_API_HOSTS: Final[tuple[str, ...]] = (PRIMARY_API_HOST,)
 LOGIN_URL: Final[str] = "https://javdb.com/login?locale=en"
 HOME_URL: Final[str] = "https://javdb.com/"
 SITE_HOSTS: Final[frozenset[str]] = frozenset({"javdb.com", "www.javdb.com"})
 OFFICIAL_SITE_HOST_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:www\.)?javdb\d{0,4}\.com$",
+    re.IGNORECASE,
+)
+OFFICIAL_API_HOST_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?\.)?jdforrepam\d{0,4}\.(?:com|net|org)"
+    r"|(?:api|app-api|m-api)\d{0,4}\.javdb\d{0,4}\.com"
+    r"|(?:javdbapi|jdbapi)\d{0,4}\.com"
+    r")$",
     re.IGNORECASE,
 )
 
@@ -47,9 +58,56 @@ _STARTUP_PRIORITY_KEYS: Final[tuple[str, ...]] = (
     "urls",
 )
 _MAX_REGISTERED_MIRRORS: Final[int] = 32
+_MAX_REGISTERED_API_MIRRORS: Final[int] = 16
 _MAX_STARTUP_SCAN_DEPTH: Final[int] = 12
+_API_COOLDOWN_BASE_S: Final[float] = 8.0
+_API_COOLDOWN_MAX_S: Final[float] = 60.0
+_FORBIDDEN_API_HOST_SUFFIXES: Final[tuple[str, ...]] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".lan",
+    ".home",
+    ".corp",
+    ".invalid",
+    ".onion",
+)
+_STARTUP_API_PRIORITY_KEYS: Final[tuple[str, ...]] = (
+    "API_HOST",
+    "api_host",
+    "API_HOSTS",
+    "api_hosts",
+    "API_DOMAIN",
+    "api_domain",
+    "API_DOMAINS",
+    "api_domains",
+    "API_MIRROR",
+    "api_mirror",
+    "API_MIRRORS",
+    "api_mirrors",
+    "API_URL",
+    "api_url",
+    "API_URLS",
+    "api_urls",
+    "BACKUP_API_HOST",
+    "backup_api_host",
+    "BACKUP_API_HOSTS",
+    "backup_api_hosts",
+    "API_ENDPOINTS",
+    "api_endpoints",
+    "APP_API_HOSTS",
+    "app_api_hosts",
+)
+_STARTUP_API_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9._~:/?#\[\]@!$&'*+=%-]+"
+    r"|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.(?:com|net|org)(?::\d+)?)",
+    re.IGNORECASE,
+)
 _MIRROR_REGISTRY_LOCK = threading.RLock()
 _REGISTERED_MIRROR_HOSTS: list[str] = []
+_API_MIRROR_LOCK = threading.RLock()
+_REGISTERED_API_MIRROR_HOSTS: list[str] = []
+_API_HOST_HEALTH: dict[str, "JavdbApiHostHealth"] = {}
 
 _VIDEO_PATH_RE: Final[re.Pattern[str]] = re.compile(r"/v/[A-Za-z0-9]+")
 _UNSAFE_URL_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f\\\s]")
@@ -315,6 +373,19 @@ class JavdbUserInfo:
     watched_count: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class JavdbApiHostHealth:
+    """RAM-only latency and failure health record for one official API host."""
+
+    host: str
+    ewma_latency_ms: float = 0.0
+    success_count: int = 0
+    failure_count: int = 0
+    consecutive_failures: int = 0
+    cooldown_until: float = 0.0
+    last_status_code: int = 0
+
+
 def candidates_to_routes(
     candidates: Sequence[JavdbStreamCandidate],
     *,
@@ -471,9 +542,292 @@ def register_official_mirror_hosts(hosts: Iterable[str]) -> list[str]:
 
 
 def clear_official_mirror_hosts() -> None:
-    """Clear the in-memory official mirror registry."""
+    """Clear the in-memory official mirror and API mirror registries."""
     with _MIRROR_REGISTRY_LOCK:
         _REGISTERED_MIRROR_HOSTS.clear()
+    clear_official_api_hosts()
+
+
+def _extract_official_api_host(raw_value: str) -> str | None:
+    """Validate and extract canonical official API hostname (strict HTTPS + domain whitelist + anti-SSRF)."""
+    if not isinstance(raw_value, str):
+        return None
+    if any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in raw_value):
+        return None
+    raw = raw_value.strip().rstrip(".,;)")
+    if not raw or _UNSAFE_URL_CHARS_RE.search(raw) is not None:
+        return None
+    if raw.startswith("//"):
+        return None
+    if "://" in raw:
+        try:
+            parsed = urlsplit(raw)
+            port = parsed.port
+        except ValueError:
+            return None
+        if parsed.scheme.lower() != "https":
+            return None
+        if parsed.query or parsed.fragment:
+            return None
+        clean_path = (parsed.path or "").rstrip("/")
+        if clean_path and not (clean_path == "/api" or clean_path.startswith("/api/")):
+            return None
+    else:
+        if "/" in raw or "?" in raw or "#" in raw or "@" in raw or raw.count(":") > 1:
+            return None
+        try:
+            parsed = urlsplit(f"https://{raw}")
+            port = parsed.port
+        except ValueError:
+            return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if port is not None and port != 443:
+        return None
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    if (
+        not hostname
+        or len(hostname) > 253
+        or "%" in hostname
+        or hostname == "localhost"
+        or hostname.endswith(_FORBIDDEN_API_HOST_SUFFIXES)
+    ):
+        return None
+    try:
+        ipaddress.ip_address(hostname)
+        return None
+    except ValueError:
+        pass
+    if all(part.isdigit() for part in hostname.split(".")):
+        return None
+    if OFFICIAL_API_HOST_RE.fullmatch(hostname) is None:
+        return None
+    return hostname
+
+
+def is_official_api_host(host: str) -> bool:
+    """Return True iff *host* (bare hostname, host:443, or https URL) is a whitelisted official API host."""
+    return _extract_official_api_host(host) is not None
+
+
+def register_official_api_hosts(hosts: Iterable[str]) -> list[str]:
+    """Register verified backup official API hosts in memory (``PRIMARY_API_HOST`` stays primary)."""
+    raw_items: Iterable[object] = (hosts,) if isinstance(hosts, str) else hosts
+    normalized: list[str] = []
+    seen_new: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, str):
+            continue
+        canonical = _extract_official_api_host(item)
+        if canonical is None or canonical == PRIMARY_API_HOST or canonical in seen_new:
+            continue
+        seen_new.add(canonical)
+        normalized.append(canonical)
+
+    with _API_MIRROR_LOCK:
+        if not normalized:
+            return list(_REGISTERED_API_MIRROR_HOSTS)
+        merged: list[str] = list(normalized)
+        for existing in _REGISTERED_API_MIRROR_HOSTS:
+            if existing not in seen_new and existing != PRIMARY_API_HOST:
+                merged.append(existing)
+        del merged[_MAX_REGISTERED_API_MIRRORS:]
+        _REGISTERED_API_MIRROR_HOSTS[:] = merged
+        return list(_REGISTERED_API_MIRROR_HOSTS)
+
+
+def clear_official_api_hosts() -> None:
+    """Clear registered backup official API hosts and in-memory latency health records."""
+    with _API_MIRROR_LOCK:
+        _REGISTERED_API_MIRROR_HOSTS.clear()
+        _API_HOST_HEALTH.clear()
+
+
+def _scan_startup_node_for_api_hosts(
+    node: Any,
+    found: list[str],
+    seen: set[str],
+    *,
+    under_api_key: bool = False,
+    depth: int = 0,
+) -> None:
+    if node is None or depth > _MAX_STARTUP_SCAN_DEPTH:
+        return
+    if isinstance(node, str):
+        text = node.strip()
+        if not text:
+            return
+        if under_api_key:
+            parts = [tok for tok in re.split(r"[\s,;|]+", text) if tok]
+            for part in parts:
+                canonical = _extract_official_api_host(part)
+                if canonical and canonical not in seen:
+                    seen.add(canonical)
+                    found.append(canonical)
+            return
+        for match in _STARTUP_API_TOKEN_RE.finditer(text):
+            canonical = _extract_official_api_host(match.group(0))
+            if canonical and canonical not in seen:
+                seen.add(canonical)
+                found.append(canonical)
+        return
+    if isinstance(node, Mapping):
+        visited: set[Any] = set()
+        api_key_lowers = {k.lower() for k in _STARTUP_API_PRIORITY_KEYS}
+        for key in _STARTUP_API_PRIORITY_KEYS:
+            if key in node:
+                visited.add(key)
+                _scan_startup_node_for_api_hosts(
+                    node[key], found, seen, under_api_key=True, depth=depth + 1
+                )
+        for key in _STARTUP_PRIORITY_KEYS:
+            if key in node and key not in visited:
+                visited.add(key)
+                is_api_k = str(key).strip().lower() in api_key_lowers
+                _scan_startup_node_for_api_hosts(
+                    node[key],
+                    found,
+                    seen,
+                    under_api_key=under_api_key or is_api_k,
+                    depth=depth + 1,
+                )
+        for key, val in node.items():
+            if key in visited:
+                continue
+            key_low = str(key).strip().lower()
+            is_api_k = key_low in api_key_lowers or ("api" in key_low and ("host" in key_low or "domain" in key_low or "mirror" in key_low or "url" in key_low))
+            _scan_startup_node_for_api_hosts(
+                val,
+                found,
+                seen,
+                under_api_key=under_api_key or is_api_k,
+                depth=depth + 1,
+            )
+        return
+    if isinstance(node, (list, tuple, set)):
+        for item in node:
+            _scan_startup_node_for_api_hosts(
+                item, found, seen, under_api_key=under_api_key, depth=depth + 1
+            )
+
+
+def extract_official_api_hosts_from_startup(payload: Mapping[str, Any] | None) -> list[str]:
+    """Discover and register verified official API backup hosts from a ``/api/v1/startup`` payload."""
+    if not isinstance(payload, Mapping):
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    _scan_startup_node_for_api_hosts(payload, found, seen, depth=0)
+    if not found:
+        return []
+    backups = [h for h in found if h != PRIMARY_API_HOST]
+    if backups:
+        register_official_api_hosts(backups)
+    ordered = ([PRIMARY_API_HOST] if PRIMARY_API_HOST in seen else []) + backups
+    return ordered
+
+
+def record_api_host_outcome(
+    host: str,
+    *,
+    ok: bool,
+    latency_ms: float = 0.0,
+    status_code: int = 0,
+    now: float | None = None,
+) -> JavdbApiHostHealth | None:
+    """Update RAM-only EWMA latency and cooldown health for a verified official API host."""
+    canonical = _extract_official_api_host(host)
+    if canonical is None:
+        return None
+    ts = time.monotonic() if now is None else float(now)
+    sample_ms = max(0.0, float(latency_ms or 0.0))
+    code = int(status_code or 0)
+    with _API_MIRROR_LOCK:
+        prev = _API_HOST_HEALTH.get(canonical)
+        if ok:
+            if prev is None or prev.ewma_latency_ms <= 0.0 or prev.success_count == 0:
+                ewma = sample_ms if sample_ms > 0.0 else 0.0
+            elif sample_ms > 0.0:
+                ewma = prev.ewma_latency_ms * 0.7 + sample_ms * 0.3
+            else:
+                ewma = prev.ewma_latency_ms
+            updated = JavdbApiHostHealth(
+                host=canonical,
+                ewma_latency_ms=ewma,
+                success_count=(prev.success_count if prev else 0) + 1,
+                failure_count=(prev.failure_count if prev else 0),
+                consecutive_failures=0,
+                cooldown_until=0.0,
+                last_status_code=code or (prev.last_status_code if prev else 200),
+            )
+        else:
+            consec = (prev.consecutive_failures if prev else 0) + 1
+            cooldown_s = min(_API_COOLDOWN_MAX_S, _API_COOLDOWN_BASE_S * (2 ** min(consec - 1, 3)))
+            updated = JavdbApiHostHealth(
+                host=canonical,
+                ewma_latency_ms=(prev.ewma_latency_ms if prev else 0.0),
+                success_count=(prev.success_count if prev else 0),
+                failure_count=(prev.failure_count if prev else 0) + 1,
+                consecutive_failures=consec,
+                cooldown_until=ts + cooldown_s,
+                last_status_code=code,
+            )
+        _API_HOST_HEALTH[canonical] = updated
+        return updated
+
+
+def get_api_host_health(host: str) -> JavdbApiHostHealth | None:
+    """Return current RAM-only health record for *host*, or ``None`` if unrecorded/invalid."""
+    canonical = _extract_official_api_host(host)
+    if canonical is None:
+        return None
+    with _API_MIRROR_LOCK:
+        return _API_HOST_HEALTH.get(canonical)
+
+
+def snapshot_api_host_health() -> dict[str, JavdbApiHostHealth]:
+    """Return a shallow snapshot of all in-memory API host health records."""
+    with _API_MIRROR_LOCK:
+        return dict(_API_HOST_HEALTH)
+
+
+def ordered_api_hosts(
+    *,
+    extra_backups: Iterable[str] = (),
+    now: float | None = None,
+) -> tuple[str, ...]:
+    """Return candidate API hosts with ``PRIMARY_API_HOST`` first and backups ranked by health."""
+    ts = time.monotonic() if now is None else float(now)
+    extra_norm: list[str] = []
+    for item in extra_backups:
+        if isinstance(item, str):
+            canonical = _extract_official_api_host(item)
+            if canonical and canonical != PRIMARY_API_HOST and canonical not in extra_norm:
+                extra_norm.append(canonical)
+
+    with _API_MIRROR_LOCK:
+        pool: list[str] = list(extra_norm)
+        for reg in _REGISTERED_API_MIRROR_HOSTS:
+            if reg != PRIMARY_API_HOST and reg not in pool:
+                pool.append(reg)
+        health_map = dict(_API_HOST_HEALTH)
+
+    def _backup_rank(idx_host: tuple[int, str]) -> tuple[int, int, float, int]:
+        idx, h = idx_host
+        rec = health_map.get(h)
+        if rec is None:
+            return (0, 0, float("inf"), idx)
+        in_cooldown = 1 if rec.cooldown_until > ts else 0
+        lat = rec.ewma_latency_ms if rec.success_count > 0 and rec.ewma_latency_ms > 0.0 else float("inf")
+        return (in_cooldown, rec.consecutive_failures, lat, idx)
+
+    ranked_backups = [h for _idx, h in sorted(enumerate(pool), key=_backup_rank)]
+    return (PRIMARY_API_HOST, *ranked_backups)
+
+
+def allowed_api_hosts() -> tuple[str, ...]:
+    """Return ``PRIMARY_API_HOST`` followed by all registered verified backup API hosts."""
+    return ordered_api_hosts()
 
 
 def _scan_startup_node_for_mirrors(
@@ -565,6 +919,7 @@ __all__ = [
     "DEFAULT_API_HOSTS",
     "HOME_URL",
     "JAVDB_CATEGORIES",
+    "JavdbApiHostHealth",
     "JavdbCatalogResult",
     "JavdbDetailResult",
     "JavdbMagnet",
@@ -574,18 +929,29 @@ __all__ = [
     "JavdbStreamCandidate",
     "JavdbUserInfo",
     "LOGIN_URL",
+    "OFFICIAL_API_HOST_RE",
     "OFFICIAL_SITE_HOST_RE",
+    "PRIMARY_API_HOST",
     "SITE_BASE_URL",
     "SITE_HOST",
     "SITE_HOSTS",
     "STATE_MESSAGES",
     "access_state_ui_spec",
+    "allowed_api_hosts",
     "allowed_site_hosts",
     "candidates_to_routes",
+    "clear_official_api_hosts",
     "clear_official_mirror_hosts",
+    "extract_official_api_hosts_from_startup",
     "extract_official_mirrors_from_startup",
+    "get_api_host_health",
+    "is_official_api_host",
     "is_official_site_host",
+    "ordered_api_hosts",
+    "record_api_host_outcome",
+    "register_official_api_hosts",
     "register_official_mirror_hosts",
     "sanitize_external_javdb_url",
+    "snapshot_api_host_health",
     "state_label",
 ]

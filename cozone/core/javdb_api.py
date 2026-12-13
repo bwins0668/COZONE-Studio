@@ -18,6 +18,7 @@ Security posture (matches ``javdb_transport`` red lines):
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import logging
@@ -34,6 +35,8 @@ import requests
 
 from .cinema_models import CinemaItem
 from .javdb_models import (
+    PRIMARY_API_HOST,
+    JavdbApiHostHealth,
     JavdbCatalogResult,
     JavdbDetailResult,
     JavdbMagnet,
@@ -42,6 +45,13 @@ from .javdb_models import (
     JavdbReview,
     JavdbStreamCandidate,
     JavdbUserInfo,
+    extract_official_api_hosts_from_startup,
+    extract_official_mirrors_from_startup,
+    is_official_api_host,
+    ordered_api_hosts,
+    record_api_host_outcome,
+    register_official_api_hosts,
+    snapshot_api_host_health,
 )
 from .javdb_session import redact_sensitive_text
 from .javdb_transport import is_safe_public_https_url
@@ -67,8 +77,8 @@ __all__ = [
     "extract_play_source_ids",
 ]
 
-API_BASE_URL: str = "https://jdforrepam.com"
-API_HOSTS: frozenset[str] = frozenset({"jdforrepam.com"})
+API_BASE_URL: str = f"https://{PRIMARY_API_HOST}"
+API_HOSTS: frozenset[str] = frozenset({PRIMARY_API_HOST})
 
 # Public static build constants of the official app's request signing scheme
 # (published across the javapi/AVdb/userscript ecosystem; not per-account or
@@ -85,6 +95,10 @@ _MAX_URL_LENGTH = 2048
 _CONNECT_TIMEOUT = 8.0
 _READ_TIMEOUT = 25.0
 _MAX_RETRIES = 1
+_POOL_CONNECTIONS = 8
+_POOL_MAXSIZE = 16
+_PREWARM_CACHE_MAX = 16
+_PREWARM_CACHE_TTL_S = 180.0
 
 # Device metadata attached to the login request (static client build facts,
 # identical shape to the official app's POST /api/v1/sessions body).
@@ -380,6 +394,7 @@ class JavdbApiClient:
         *,
         proxy_getter: Callable[[], str | None] | None = None,
         timeout: float = _READ_TIMEOUT,
+        backup_hosts: Sequence[str] = (),
     ) -> None:
         self._lock = threading.Lock()
         self._proxy_getter = proxy_getter
@@ -387,20 +402,120 @@ class JavdbApiClient:
         self._token = ""
         self._device_uuid = ""
         self._closed = False
+        self._last_used_host = PRIMARY_API_HOST
+        self._backup_hosts: list[str] = []
+        self._prewarm_cache: OrderedDict[tuple[str, str, int], tuple[float, dict[str, Any]]] = OrderedDict()
         self._session = requests.Session()
         self._session.trust_env = False
-        adapter = requests.adapters.HTTPAdapter(max_retries=_MAX_RETRIES)
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=_POOL_CONNECTIONS,
+            pool_maxsize=_POOL_MAXSIZE,
+            max_retries=_MAX_RETRIES,
+        )
         self._session.mount("https://", adapter)
         self._session.mount("http://", adapter)
+        if backup_hosts:
+            self.register_backup_hosts(backup_hosts)
 
     # ------------------------------------------------------------------ config
+    def register_backup_hosts(self, hosts: Iterable[str]) -> list[str]:
+        """Register verified official backup API mirror hosts for failover (SSRF & HTTPS validated)."""
+        registered = register_official_api_hosts(hosts)
+        raw_items: Iterable[object] = (hosts,) if isinstance(hosts, str) else hosts
+        accepted: list[str] = []
+        for item in raw_items:
+            if isinstance(item, str) and is_official_api_host(item):
+                for h in registered:
+                    if h not in accepted:
+                        accepted.append(h)
+        with self._lock:
+            for host in registered:
+                if host != PRIMARY_API_HOST and host not in self._backup_hosts:
+                    self._backup_hosts.append(host)
+            return list(self._backup_hosts)
+
+    def candidate_api_hosts(self) -> tuple[str, ...]:
+        """Return candidate API hosts with ``jdforrepam.com`` first and verified backups ordered by health."""
+        with self._lock:
+            local_backups = tuple(self._backup_hosts)
+        return ordered_api_hosts(extra_backups=local_backups)
+
+    def host_health_snapshot(self) -> dict[str, JavdbApiHostHealth]:
+        """Return in-memory latency and failure health records across official API hosts."""
+        return snapshot_api_host_health()
+
+    @property
+    def last_used_host(self) -> str:
+        with self._lock:
+            return self._last_used_host
+
+    def clear_prewarm_cache(self) -> None:
+        with self._lock:
+            self._prewarm_cache.clear()
+
+    def get_prewarmed_catalog(
+        self,
+        *,
+        type: str = "all",
+        filter_by: str = "all",
+        page: int = 1,
+    ) -> dict[str, Any] | None:
+        """Read a warm RAM-only catalog payload if still within TTL, else ``None``."""
+        key = (_strip_text(type) or "all", _strip_text(filter_by) or "all", max(1, int(page or 1)))
+        now = time.monotonic()
+        with self._lock:
+            entry = self._prewarm_cache.get(key)
+            if entry is None:
+                return None
+            ts, payload = entry
+            if (now - ts) > _PREWARM_CACHE_TTL_S:
+                self._prewarm_cache.pop(key, None)
+                return None
+            self._prewarm_cache.move_to_end(key)
+            return dict(payload)
+
+    def prewarm_catalog_cache(
+        self,
+        *,
+        filters: Sequence[tuple[str, str]] = (("all", "all"), ("all", "can_play")),
+        limit: int = 48,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Prewarm high-frequency catalog slices into bounded RAM-only cache (zero disk writes)."""
+        warmed: dict[str, dict[str, Any]] = {}
+        for movie_type, filter_by in filters:
+            if self.is_closed() or (cancel_check is not None and cancel_check()):
+                break
+            t_norm = _strip_text(movie_type) or "all"
+            f_norm = _strip_text(filter_by) or "all"
+            data = self.latest_movies(
+                page=1,
+                type=t_norm,
+                filter_by=f_norm,
+                limit=limit,
+                cancel_check=cancel_check,
+            )
+            if isinstance(data, Mapping) and data:
+                snap = dict(data)
+                key = (t_norm, f_norm, 1)
+                with self._lock:
+                    self._prewarm_cache[key] = (time.monotonic(), snap)
+                    self._prewarm_cache.move_to_end(key)
+                    while len(self._prewarm_cache) > _PREWARM_CACHE_MAX:
+                        self._prewarm_cache.popitem(last=False)
+                warmed[f"{t_norm}:{f_norm}"] = snap
+        return warmed
+
     def set_proxy_getter(self, proxy_getter: Callable[[], str | None] | None) -> None:
         with self._lock:
             self._proxy_getter = proxy_getter
 
     def set_token(self, token: str) -> None:
+        clean = _strip_text(token)
         with self._lock:
-            self._token = _strip_text(token)
+            if self._token != clean:
+                self._prewarm_cache.clear()
+            self._token = clean
 
     def set_device_uuid(self, device_uuid: str) -> None:
         with self._lock:
@@ -423,6 +538,8 @@ class JavdbApiClient:
             self._closed = True
             self._token = ""
             self._device_uuid = ""
+            self._backup_hosts.clear()
+            self._prewarm_cache.clear()
         try:
             self._session.close()
         except Exception:
@@ -479,134 +596,192 @@ class JavdbApiClient:
             session = self._session
             timeout = self._timeout
 
-        url = API_BASE_URL + clean_path + (f"?{query}" if query else "")
-        headers: dict[str, str] = {
-            "jdsignature": jd_signature(),
-            "user-agent": _API_USER_AGENT,
-            "accept": "application/json",
-            "accept-language": "zh-CN,zh;q=0.9",
-        }
-        if token:
-            headers["authorization"] = token
-        if json_body is not None:
-            headers["content-type"] = "application/json"
-
-        if cancel_check is not None and cancel_check():
-            raise JavdbApiError("已取消", state=JavdbPageState.NETWORK_ERROR)
+        candidates = [
+            host
+            for host in self.candidate_api_hosts()
+            if is_official_api_host(host)
+        ]
+        if not candidates:
+            candidates = [PRIMARY_API_HOST]
 
         proxies = {"http": proxy, "https": proxy} if proxy else None
-        extra_req_kwargs: dict[str, Any] = {}
-        if form_body is not None:
-            extra_req_kwargs["data"] = {
-                str(k): str(v) for k, v in form_body.items() if v is not None
-            }
-        elif multipart_body is not None:
-            extra_req_kwargs["files"] = {
-                str(k): (None, str(v))
-                for k, v in multipart_body.items()
-                if v is not None
-            }
-        try:
-            resp = session.request(
-                method.upper(),
-                url,
-                params=None,
-                json=json_body,
-                headers=headers,
-                timeout=(_CONNECT_TIMEOUT, timeout),
-                allow_redirects=False,
-                verify=True,
-                proxies=proxies,
-                **extra_req_kwargs,
-            )
-        except (requests.RequestException, OSError) as exc:
-            if cancel_check is not None and cancel_check():
-                raise JavdbApiError("已取消", state=JavdbPageState.NETWORK_ERROR) from None
-            logging.getLogger("cozone.db").info("API 连接失败：%s", redact_sensitive_text(str(exc)))
-            raise JavdbApiError(
-                "网络连接失败，可检查网络或代理后重试",
-                state=JavdbPageState.NETWORK_ERROR,
-            ) from None
+        last_failover_error: JavdbApiError | None = None
 
-        try:
-            status_code = int(resp.status_code)
-            if 300 <= status_code < 400:
+        for idx, host in enumerate(candidates):
+            if cancel_check is not None and cancel_check():
+                raise JavdbApiError("已取消", state=JavdbPageState.NETWORK_ERROR)
+
+            url = f"https://{host}{clean_path}" + (f"?{query}" if query else "")
+            if not is_safe_public_https_url(url, resolve_dns=False):
+                raise JavdbApiError("不安全的 API 目标主机（已拦截）", state=JavdbPageState.NETWORK_ERROR)
+
+            headers: dict[str, str] = {
+                "jdsignature": jd_signature(),
+                "user-agent": _API_USER_AGENT,
+                "accept": "application/json",
+                "accept-language": "zh-CN,zh;q=0.9",
+            }
+            if token:
+                headers["authorization"] = token
+            if json_body is not None:
+                headers["content-type"] = "application/json"
+
+            extra_req_kwargs: dict[str, Any] = {}
+            if form_body is not None:
+                extra_req_kwargs["data"] = {
+                    str(k): str(v) for k, v in form_body.items() if v is not None
+                }
+            elif multipart_body is not None:
+                extra_req_kwargs["files"] = {
+                    str(k): (None, str(v))
+                    for k, v in multipart_body.items()
+                    if v is not None
+                }
+
+            t0 = time.perf_counter()
+            try:
+                resp = session.request(
+                    method.upper(),
+                    url,
+                    params=None,
+                    json=json_body,
+                    headers=headers,
+                    timeout=(_CONNECT_TIMEOUT, timeout),
+                    allow_redirects=False,
+                    verify=True,
+                    proxies=proxies,
+                    **extra_req_kwargs,
+                )
+            except (requests.RequestException, OSError) as exc:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                if cancel_check is not None and cancel_check():
+                    raise JavdbApiError("已取消", state=JavdbPageState.NETWORK_ERROR) from None
+                record_api_host_outcome(host, ok=False, latency_ms=elapsed_ms, status_code=0)
+                logging.getLogger("cozone.db").info(
+                    "API 连接失败（host=%s）：%s",
+                    host,
+                    _redact_api_text(str(exc)),
+                )
+                last_failover_error = JavdbApiError(
+                    "网络连接失败，可检查网络或代理后重试",
+                    state=JavdbPageState.NETWORK_ERROR,
+                )
+                if idx + 1 < len(candidates):
+                    continue
+                raise last_failover_error from None
+
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            try:
+                status_code = int(resp.status_code)
+                if 300 <= status_code < 400:
+                    raise JavdbApiError(
+                        "JavDB API 意外重定向（已拒绝）",
+                        state=JavdbPageState.NETWORK_ERROR,
+                        status_code=status_code,
+                    )
+                raw = resp.content
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+            if len(raw) > _MAX_BODY_BYTES:
                 raise JavdbApiError(
-                    "JavDB API 意外重定向（已拒绝）",
+                    "JavDB API 响应过大（已拒绝）",
                     state=JavdbPageState.NETWORK_ERROR,
                     status_code=status_code,
                 )
-            raw = resp.content
-        finally:
-            try:
-                resp.close()
-            except Exception:
-                pass
 
-        if len(raw) > _MAX_BODY_BYTES:
-            raise JavdbApiError(
-                "JavDB API 响应过大（已拒绝）",
-                state=JavdbPageState.NETWORK_ERROR,
-                status_code=status_code,
-            )
-        if status_code != 200:
-            envelope = _error_envelope(raw)
-            if _strip_text(envelope.get("action")) in (
-                "JWTVerificationError",
-                "PermissionDeniedToPayment",
-                "UpgradeRequired",
-                "InvalidCaptcha",
-                "CaptchaExpired",
-                "CaptchaRequired",
-                "InvalidCredentials",
-                "AuthenticationFailed",
-            ):
-                raise _map_envelope_error(
-                    envelope.get("action", ""),
-                    envelope.get("message", ""),
-                    had_token=bool(token),
+            if 500 <= status_code < 600:
+                record_api_host_outcome(
+                    host, ok=False, latency_ms=elapsed_ms, status_code=status_code
+                )
+                last_failover_error = JavdbApiError(
+                    f"JavDB API HTTP {status_code}",
+                    state=JavdbPageState.NETWORK_ERROR,
                     status_code=status_code,
                 )
-            if status_code == 401:
-                raise _map_envelope_error(
-                    "JWTVerificationError", "", had_token=bool(token), status_code=status_code
-                )
-            if status_code == 403:
+                if idx + 1 < len(candidates):
+                    logging.getLogger("cozone.db").info(
+                        "API 主机 HTTP %d（host=%s），切换备用镜像",
+                        status_code,
+                        host,
+                    )
+                    continue
+                raise last_failover_error
+
+            record_api_host_outcome(
+                host, ok=True, latency_ms=elapsed_ms, status_code=status_code
+            )
+            with self._lock:
+                self._last_used_host = host
+
+            if status_code != 200:
+                envelope = _error_envelope(raw)
+                if _strip_text(envelope.get("action")) in (
+                    "JWTVerificationError",
+                    "PermissionDeniedToPayment",
+                    "UpgradeRequired",
+                    "InvalidCaptcha",
+                    "CaptchaExpired",
+                    "CaptchaRequired",
+                    "InvalidCredentials",
+                    "AuthenticationFailed",
+                ):
+                    raise _map_envelope_error(
+                        envelope.get("action", ""),
+                        envelope.get("message", ""),
+                        had_token=bool(token),
+                        status_code=status_code,
+                    )
+                if status_code == 401:
+                    raise _map_envelope_error(
+                        "JWTVerificationError", "", had_token=bool(token), status_code=status_code
+                    )
+                if status_code == 403:
+                    raise JavdbApiError(
+                        "当前账号暂无权访问此内容",
+                        state=JavdbPageState.PERMISSION_DENIED,
+                        status_code=status_code,
+                    )
                 raise JavdbApiError(
-                    "当前账号暂无权访问此内容",
-                    state=JavdbPageState.PERMISSION_DENIED,
+                    f"JavDB API HTTP {status_code}",
+                    state=JavdbPageState.NETWORK_ERROR,
                     status_code=status_code,
                 )
-            raise JavdbApiError(
-                f"JavDB API HTTP {status_code}",
-                state=JavdbPageState.NETWORK_ERROR,
+
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace")) if raw else {}
+            except (ValueError, UnicodeDecodeError):
+                raise JavdbApiError(
+                    "JavDB API 响应解析失败",
+                    state=JavdbPageState.NETWORK_ERROR,
+                    status_code=status_code,
+                ) from None
+            if not isinstance(payload, dict):
+                raise JavdbApiError(
+                    "JavDB API 响应格式异常",
+                    state=JavdbPageState.NETWORK_ERROR,
+                    status_code=status_code,
+                )
+
+            if _is_success(payload.get("success")):
+                data = payload.get("data")
+                return data if isinstance(data, dict) else {}
+
+            raise _map_envelope_error(
+                payload.get("action", ""),
+                payload.get("message", ""),
+                had_token=bool(token),
                 status_code=status_code,
             )
 
-        try:
-            payload = json.loads(raw.decode("utf-8", "replace")) if raw else {}
-        except (ValueError, UnicodeDecodeError):
-            raise JavdbApiError(
-                "JavDB API 响应解析失败",
-                state=JavdbPageState.NETWORK_ERROR,
-                status_code=status_code,
-            ) from None
-        if not isinstance(payload, dict):
-            raise JavdbApiError(
-                "JavDB API 响应格式异常",
-                state=JavdbPageState.NETWORK_ERROR,
-                status_code=status_code,
-            )
-
-        if _is_success(payload.get("success")):
-            data = payload.get("data")
-            return data if isinstance(data, dict) else {}
-
-        raise _map_envelope_error(
-            payload.get("action", ""),
-            payload.get("message", ""),
-            had_token=bool(token),
-            status_code=status_code,
+        if last_failover_error is not None:
+            raise last_failover_error
+        raise JavdbApiError(
+            "网络连接失败，可检查网络或代理后重试",
+            state=JavdbPageState.NETWORK_ERROR,
         )
 
     # ------------------------------------------------------------------ endpoints
@@ -911,12 +1086,18 @@ class JavdbApiClient:
         cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         params = {field: _LOGIN_DEVICE_FIELDS[field] for field in _STARTUP_QUERY_FIELDS}
-        return self._request(
+        data = self._request(
             "GET",
             "/api/v1/startup",
             params=params,
             cancel_check=cancel_check,
         )
+        if isinstance(data, Mapping):
+            api_hosts = extract_official_api_hosts_from_startup(data)
+            if api_hosts:
+                self.register_backup_hosts(api_hosts)
+            extract_official_mirrors_from_startup(data)
+        return data
 
     # ---------------------------------------------- gateway endpoint methods (B3)
     def movie_reviews(
