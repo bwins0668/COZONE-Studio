@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStackedWidget,
     QTextEdit,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -71,6 +72,7 @@ from .live_list_view import (
     VirtualChannelRow,
 )
 from .media_focus import claim_media_focus, release_media_focus
+from .motion import LoadingPulseBar, ShimmerSkeleton, stop_animations_for
 from .search_history_bar import SearchHistoryBar
 from .theme import mono_font, studio_theme
 from .widgets import EmptyState, StudioPageHeader
@@ -141,6 +143,8 @@ PROBE_CONCURRENCY = 24
 PROBE_TIMEOUT_SEC = 2.5
 VIEWPORT_PROBE_MAX = 20
 MAX_AUTO_SWITCH_HOPS = 4
+MAX_STATION_BACKUP_HOPS = 12
+DEFAULT_FAILOVER_TIMEOUT_SEC = 3.5
 PROBE_FLUSH_MS = 400
 BG_HEALTH_REFRESH_MS = 180_000
 BG_HEALTH_BATCH = 8
@@ -350,6 +354,8 @@ class _LazyChannelRow(VirtualChannelRow):
         requires_proxy: bool = False,
         line_count: int = 1,
         category_label: str = "",
+        latency_ms: int = 0,
+        tested_at: float = 0.0,
     ) -> None:
         object.__setattr__(self, "channel", channel)
         object.__setattr__(self, "status_key", status_key)
@@ -366,6 +372,8 @@ class _LazyChannelRow(VirtualChannelRow):
         object.__setattr__(self, "requires_proxy", requires_proxy)
         object.__setattr__(self, "line_count", line_count)
         object.__setattr__(self, "category_label", category_label)
+        object.__setattr__(self, "latency_ms", int(latency_ms or 0))
+        object.__setattr__(self, "tested_at", float(tested_at or 0.0))
 
     @property
     def tooltip(self) -> str:
@@ -498,9 +506,12 @@ class LiveHubPage(QWidget):
         custom_source_store=None,
         epg_service=None,
         auto_probe: bool = True,
+        failover_timeout_sec: float = DEFAULT_FAILOVER_TIMEOUT_SEC,
+        prefs_path: str | Path | None = None,
     ):
         super().__init__(parent)
         self._host = host_obj
+        self._prefs_path: Path | None = Path(prefs_path) if prefs_path is not None else None
         self._channels: list[LiveChannel] = []
         self._visible_channels: list[LiveChannel] = []
         self._load_workers: list[FnWorker] = []
@@ -527,8 +538,19 @@ class LiveHubPage(QWidget):
         self._viewport_probe_timer.setSingleShot(True)
         self._viewport_probe_timer.setInterval(250)
         self._viewport_probe_timer.timeout.connect(self._probe_viewport_unknowns)
+        self._seed_load_timer = QTimer(self)
+        self._seed_load_timer.setSingleShot(True)
+        self._seed_load_timer.setInterval(16)
+        self._seed_load_timer.timeout.connect(self._run_deferred_seed_load)
+        self._is_loading_catalog = False
+        self._directory_cards_built = False
+        self._official_cards_map: dict[str, QFrame] = {}
+        self._macau_official_cards_map: dict[str, QFrame] = {}
+        self._source_cards_map: dict[str, QFrame] = {}
         self._current_channel: LiveChannel | None = None
         self._previous_played_channel: LiveChannel | None = None
+        self._last_watched_channel: LiveChannel | None = None
+        self._last_watched_snapshot: dict | None = None
         self._focused_channel: LiveChannel | None = None
         self._keypad_buffer: str = ""
         self._keypad_timer = QTimer(self)
@@ -557,6 +579,28 @@ class LiveHubPage(QWidget):
         self._active_source_key = DEFAULT_LIVE_SOURCE_KEY
         self._auto_switch_hops = 0
         self._tried_keys_in_chain: set[str] = set()
+        self._tried_urls_in_chain: set[str] = set()
+        self._failover_timeout_sec = max(0.05, float(failover_timeout_sec or DEFAULT_FAILOVER_TIMEOUT_SEC))
+        self._failover_anchor_channel: LiveChannel | None = None
+        self._station_backup_pool: list[LiveChannel] = []
+        self._station_total_backups: int = 0
+        self._station_backup_step: int = 0
+        self._station_all_failed: bool = False
+        self._in_auto_failover_switch: bool = False
+        self._synthetic_backup_channels: dict[tuple[str, str], LiveChannel] = {}
+        self._backup_latency_hints: dict[str, int] = {}
+        self._playback_confirmed: bool = False
+        self._is_paused: bool = False
+        self._attempt_started_at: float = 0.0
+        self._watchdog_last_pos_ms: int | None = None
+        self._watchdog_last_progress_at: float = 0.0
+        self._failover_watchdog = QTimer(self)
+        self._failover_watchdog.setInterval(self._compute_watchdog_interval_ms())
+        self._failover_watchdog.timeout.connect(self._on_failover_watchdog_tick)
+        self._failover_banner_timer = QTimer(self)
+        self._failover_banner_timer.setSingleShot(True)
+        self._failover_banner_timer.setInterval(5200)
+        self._failover_banner_timer.timeout.connect(self._hide_failover_banner)
         self._play_started_at = 0.0
         self._startup_latency = 0.0
         self._media_info = ""
@@ -720,6 +764,10 @@ class LiveHubPage(QWidget):
         self.channel_count_lbl.setProperty("role", "muted")
         epg_lay.addWidget(self.channel_count_lbl)
 
+        self.loading_pulse_bar = LoadingPulseBar(epg_page, height=3)
+        self.loading_pulse_bar.hide()
+        epg_lay.addWidget(self.loading_pulse_bar)
+
         self.channel_list_stack = QStackedWidget(epg_page)
         self.channel_list_stack.setMinimumHeight(240)
         self._channel_model = _LazyChannelListModel(self)
@@ -737,6 +785,10 @@ class LiveHubPage(QWidget):
         )
         self.channel_list.installEventFilter(self)
         self.channel_list_stack.addWidget(self.channel_list)
+
+        self.channel_skeleton = ShimmerSkeleton(self.channel_list_stack, rows=6, card_height=48)
+        self.channel_skeleton.setObjectName("studioLiveChannelSkeleton")
+        self.channel_list_stack.addWidget(self.channel_skeleton)
 
         self.channel_empty_state = EmptyState(
             "尚未加载频道",
@@ -838,6 +890,8 @@ class LiveHubPage(QWidget):
         scroll_layout.setSpacing(8)
         scroll.setWidget(scroll_content)
         dir_lay.addWidget(scroll, 1)
+        self._dir_scroll_content = scroll_content
+        self._dir_scroll_layout = scroll_layout
 
         self._custom_sources_header = self._section_title("已保存的订阅源", scroll_content)
         scroll_layout.addWidget(self._custom_sources_header)
@@ -846,29 +900,8 @@ class LiveHubPage(QWidget):
         self._custom_sources_lay.setContentsMargins(0, 0, 0, 0)
         self._custom_sources_lay.setSpacing(6)
         scroll_layout.addWidget(self._custom_sources_wrap)
-        self._refresh_custom_sources_ui()
-
-        scroll_layout.addWidget(self._section_title("日本官方直播", scroll_content))
-        self._official_cards: dict[str, QFrame] = {}
-        for channel in JAPAN_OFFICIAL_CHANNELS:
-            card = self._official_card(channel, scroll_content)
-            self._official_cards[channel.key] = card
-            scroll_layout.addWidget(card)
-
-        scroll_layout.addWidget(self._section_title("澳门官方直播", scroll_content))
-        self._macau_official_cards: dict[str, QFrame] = {}
-        for channel in MACAU_OFFICIAL_CHANNELS:
-            card = self._official_card(channel, scroll_content)
-            self._macau_official_cards[channel.key] = card
-            scroll_layout.addWidget(card)
-
-        scroll_layout.addWidget(self._section_title("全球公开源目录", scroll_content))
-        self._source_cards: dict[str, QFrame] = {}
-        for source in GLOBAL_PUBLIC_SOURCES:
-            card = self._source_card(source, scroll_content)
-            self._source_cards[source.key] = card
-            scroll_layout.addWidget(card)
-        scroll_layout.addStretch(1)
+        self._custom_sources_header.hide()
+        self._custom_sources_wrap.hide()
         self._side_stack.addWidget(dir_page)
 
         # ---- Right Theater Stage (Video Player dominates viewport) ----
@@ -876,7 +909,31 @@ class LiveHubPage(QWidget):
         player_panel.setMinimumWidth(460)
         player_layout = QVBoxLayout(player_panel)
         player_layout.setContentsMargins(0, 0, 0, 0)
-        player_layout.setSpacing(8)
+        player_layout.setSpacing(6)
+
+        # Lightweight non-blocking top failover notice & all-failed recovery bar
+        self.failover_banner = QFrame(player_panel)
+        self.failover_banner.setObjectName("studioLiveFailoverBanner")
+        fb_lay = QHBoxLayout(self.failover_banner)
+        fb_lay.setContentsMargins(12, 6, 10, 6)
+        fb_lay.setSpacing(8)
+        self.failover_banner_lbl = QLabel("", self.failover_banner)
+        self.failover_banner_lbl.setWordWrap(True)
+        self.failover_banner_lbl.setProperty("role", "strong")
+        fb_lay.addWidget(self.failover_banner_lbl, 1)
+        self.failover_reprobe_btn = self._button("重新测速", primary=True, parent=self.failover_banner)
+        self.failover_reprobe_btn.setFixedHeight(24)
+        self.failover_reprobe_btn.setToolTip("重新测速当前频道源")
+        self.failover_reprobe_btn.clicked.connect(self.reprobe_and_recover_station)
+        self.failover_reprobe_btn.hide()
+        fb_lay.addWidget(self.failover_reprobe_btn, 0)
+        self.failover_dismiss_btn = self._button("关闭", parent=self.failover_banner)
+        self.failover_dismiss_btn.setFixedHeight(24)
+        self.failover_dismiss_btn.setToolTip("关闭提示")
+        self.failover_dismiss_btn.clicked.connect(self._hide_failover_banner)
+        fb_lay.addWidget(self.failover_dismiss_btn, 0)
+        self.failover_banner.hide()
+        player_layout.addWidget(self.failover_banner, 0)
 
         self.stage = QStackedWidget(player_panel)
         self.stage.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -914,27 +971,18 @@ class LiveHubPage(QWidget):
         self._keypad_osd.setObjectName("studioLiveKeypadOsd")
         self._keypad_osd.setFont(mono_font(22.0))
         self._keypad_osd.setAlignment(Qt.AlignCenter)
-        self._keypad_osd.setStyleSheet(
-            "#studioLiveKeypadOsd { background: rgba(9, 9, 11, 224); color: #F4F4F6; "
-            "border: 1px solid rgba(244, 244, 246, 0.45); border-radius: 10px; "
-            "padding: 6px 16px; font-weight: 700; }"
-        )
         self._keypad_osd.hide()
 
         # Fullscreen translucent OSD channel drawer (slides over stage without leaving fullscreen!)
         self._fs_drawer = QFrame(self.stage)
         self._fs_drawer.setObjectName("studioLiveFsDrawer")
-        self._fs_drawer.setStyleSheet(
-            "#studioLiveFsDrawer { background: rgba(10, 10, 12, 232); "
-            "border-right: 1px solid rgba(255, 255, 255, 0.14); }"
-        )
         fsd_lay = QVBoxLayout(self._fs_drawer)
         fsd_lay.setContentsMargins(10, 10, 10, 10)
         fsd_lay.setSpacing(6)
         fsd_hdr = QHBoxLayout()
         fsd_title = QLabel("频道列表", self._fs_drawer)
         fsd_title.setProperty("role", "strong")
-        fsd_title.setStyleSheet("color: #ffffff;")
+        self._fs_title = fsd_title
         fsd_hdr.addWidget(fsd_title, 1)
         self._fs_close_btn = self._button("", parent=self._fs_drawer)
         self._fs_close_btn.setFixedSize(26, 24)
@@ -1089,11 +1137,17 @@ class LiveHubPage(QWidget):
         self.favorite_btn.setProperty("pill", True)
         self.favorite_btn.setFixedHeight(28)
         self.favorite_btn.clicked.connect(self.toggle_current_favorite)
+        self.resume_last_btn = self._button("恢复上次频道", parent=self.stage_panel)
+        self.resume_last_btn.setProperty("pill", True)
+        self.resume_last_btn.setFixedHeight(28)
+        self.resume_last_btn.setToolTip("恢复上次收看的频道")
+        self.resume_last_btn.clicked.connect(lambda _c=False: self.restore_last_watched_channel(auto_play=True))
+        self.resume_last_btn.hide()
         self.diagnostic_btn = self._button("复制诊断", parent=self.stage_panel)
         self.diagnostic_btn.setFixedHeight(28)
         self.diagnostic_btn.clicked.connect(self.copy_diagnostics)
         for button in (
-            self.first_available_btn, self.reprobe_btn, self.show_all_btn,
+            self.first_available_btn, self.resume_last_btn, self.reprobe_btn, self.show_all_btn,
             self.next_available_btn, self.retry_btn, self.favorite_btn,
         ):
             self.stage_actions.addWidget(button)
@@ -1105,7 +1159,8 @@ class LiveHubPage(QWidget):
         self._splitter = splitter
         splitter.setSizes((370, 820))
         self._sync_region_chips(DEFAULT_LIVE_SOURCE_KEY)
-        prefs = load_live_prefs()
+        prefs = self._load_prefs()
+        self._hydrate_last_watched_from_prefs(prefs)
         self.live_proxy_check.blockSignals(True)
         self.live_proxy_check.setChecked(bool(prefs.get("use_live_proxy", False)))
         self.live_proxy_check.blockSignals(False)
@@ -1120,6 +1175,98 @@ class LiveHubPage(QWidget):
         self._refresh_theme_icons()
         self._update_stage_panel()
 
+    def _load_prefs(self) -> dict:
+        return load_live_prefs(self._prefs_path)
+
+    def _save_prefs(self, patch: dict) -> bool:
+        return save_live_prefs(patch, self._prefs_path)
+
+    def _ensure_directory_cards_built(self) -> None:
+        if self._directory_cards_built:
+            return
+        self._directory_cards_built = True
+        scroll_content = getattr(self, "_dir_scroll_content", None)
+        scroll_layout = getattr(self, "_dir_scroll_layout", None)
+        if scroll_content is None or scroll_layout is None:
+            return
+        self._refresh_custom_sources_ui()
+        scroll_layout.addWidget(self._section_title("日本官方直播", scroll_content))
+        for channel in JAPAN_OFFICIAL_CHANNELS:
+            card = self._official_card(channel, scroll_content)
+            self._official_cards_map[channel.key] = card
+            scroll_layout.addWidget(card)
+        scroll_layout.addWidget(self._section_title("澳门官方直播", scroll_content))
+        for channel in MACAU_OFFICIAL_CHANNELS:
+            card = self._official_card(channel, scroll_content)
+            self._macau_official_cards_map[channel.key] = card
+            scroll_layout.addWidget(card)
+        scroll_layout.addWidget(self._section_title("全球公开源目录", scroll_content))
+        for source in GLOBAL_PUBLIC_SOURCES:
+            card = self._source_card(source, scroll_content)
+            self._source_cards_map[source.key] = card
+            scroll_layout.addWidget(card)
+        scroll_layout.addStretch(1)
+
+    @property
+    def _official_cards(self) -> dict[str, QFrame]:
+        self._ensure_directory_cards_built()
+        return self._official_cards_map
+
+    @property
+    def _macau_official_cards(self) -> dict[str, QFrame]:
+        self._ensure_directory_cards_built()
+        return self._macau_official_cards_map
+
+    @property
+    def _source_cards(self) -> dict[str, QFrame]:
+        self._ensure_directory_cards_built()
+        return self._source_cards_map
+
+    @property
+    def is_catalog_loading(self) -> bool:
+        return bool(self._is_loading_catalog)
+
+    @property
+    def failover_timeout_sec(self) -> float:
+        return float(self._failover_timeout_sec)
+
+    def set_failover_timeout(self, timeout_sec: float) -> None:
+        self._failover_timeout_sec = max(0.05, float(timeout_sec or DEFAULT_FAILOVER_TIMEOUT_SEC))
+        self._failover_watchdog.setInterval(self._compute_watchdog_interval_ms())
+
+    def _compute_watchdog_interval_ms(self) -> int:
+        return max(20, min(200, int(round(self._failover_timeout_sec * 200))))
+
+    def _set_catalog_loading(self, active: bool, status_text: str = "") -> None:
+        want = bool(active)
+        self._is_loading_catalog = want
+        if hasattr(self, "loading_pulse_bar"):
+            self.loading_pulse_bar.set_loading(want and not self._fullscreen)
+        if want and not self._in_source_merge_callback and hasattr(self, "channel_skeleton"):
+            self.channel_list_stack.setCurrentWidget(self.channel_skeleton)
+        if status_text:
+            self._set_status(status_text)
+
+    def _show_failover_banner(self, message: str, *, all_failed: bool = False) -> None:
+        if not hasattr(self, "failover_banner"):
+            return
+        self._failover_banner_timer.stop()
+        self.failover_banner_lbl.setText(self._safe_text(message))
+        self.failover_reprobe_btn.setVisible(bool(all_failed))
+        self.failover_reprobe_btn.setEnabled(bool(all_failed))
+        self.failover_banner.setProperty("state", "err" if all_failed else "warn")
+        self._apply_stage_theme_styles()
+        if not self._closed:
+            self.failover_banner.show()
+            if not all_failed:
+                self._failover_banner_timer.start()
+
+    def _hide_failover_banner(self) -> None:
+        self._failover_banner_timer.stop()
+        if hasattr(self, "failover_banner"):
+            self.failover_banner.hide()
+            self.failover_reprobe_btn.hide()
+
     @property
     def _auto_switched(self) -> bool:
         return self._auto_switch_hops > 0
@@ -1131,6 +1278,8 @@ class LiveHubPage(QWidget):
     def _toggle_policy_panel(self, checked: bool) -> None:
         if hasattr(self, "_policy_panel"):
             self._policy_panel.setVisible(bool(checked) and not self._fullscreen)
+        if hasattr(self, "loading_pulse_bar"):
+            self.loading_pulse_bar.setVisible((not active) and self._is_loading_catalog)
         if hasattr(self, "_policy_toggle_btn"):
             role = "accent_fg" if checked else "muted"
             self._policy_toggle_btn.setIcon(_theme_icon("sliders", role, 13, fallback="settings"))
@@ -1138,6 +1287,10 @@ class LiveHubPage(QWidget):
     def _apply_stage_theme_styles(self) -> None:
         div = studio_theme.token("divider")
         card2 = studio_theme.token("card2")
+        surface = studio_theme.token("surface")
+        surface3 = studio_theme.token("surface3")
+        text_col = studio_theme.token("text")
+        border_strong = studio_theme.token("border_strong")
         if hasattr(self, "epg_panel"):
             self.epg_panel.setStyleSheet(
                 f"#studioLiveEpgPanel {{ background: transparent; border: none; "
@@ -1152,6 +1305,29 @@ class LiveHubPage(QWidget):
             self._policy_panel.setStyleSheet(
                 f"#studioLivePolicyPanel {{ background: {card2}; border: 1px solid {div}; border-radius: 8px; }}"
             )
+        if hasattr(self, "_keypad_osd"):
+            self._keypad_osd.setStyleSheet(
+                f"#studioLiveKeypadOsd {{ background: {surface3}; color: {text_col}; "
+                f"border: 1px solid {border_strong}; border-radius: 10px; "
+                f"padding: 6px 16px; font-weight: 700; }}"
+            )
+        if hasattr(self, "_fs_drawer"):
+            self._fs_drawer.setStyleSheet(
+                f"#studioLiveFsDrawer {{ background: {surface}; "
+                f"border-right: 1px solid {border_strong}; }}"
+            )
+        if hasattr(self, "_fs_title"):
+            self._fs_title.setStyleSheet(f"color: {text_col};")
+        if hasattr(self, "failover_banner"):
+            is_err = self.failover_banner.property("state") == "err"
+            banner_bg = studio_theme.token("err_bg" if is_err else "card2")
+            banner_edge = studio_theme.token("err" if is_err else "border_strong")
+            self.failover_banner.setStyleSheet(
+                f"#studioLiveFailoverBanner {{ background: {banner_bg}; color: {text_col}; "
+                f"border: 1px solid {banner_edge}; border-radius: 8px; }}"
+            )
+            if hasattr(self, "failover_banner_lbl"):
+                self.failover_banner_lbl.setStyleSheet(f"color: {text_col}; background: transparent; border: none;")
 
     def _refresh_theme_icons(self, *_args) -> None:
         if self._closed:
@@ -1183,7 +1359,7 @@ class LiveHubPage(QWidget):
 
     def _on_hide_dead_toggled(self, checked: bool) -> None:
         try:
-            save_live_prefs({"hide_dead_channels": bool(checked)})
+            self._save_prefs({"hide_dead_channels": bool(checked)})
         except Exception:
             pass
         self._apply_filters()
@@ -1206,6 +1382,8 @@ class LiveHubPage(QWidget):
 
     def _switch_side_tab(self, index: int) -> None:
         idx = 1 if index else 0
+        if idx == 1:
+            self._ensure_directory_cards_built()
         self._side_stack.setCurrentIndex(idx)
         self._epg_tab_btn.setProperty("tier", "primary" if idx == 0 else "ghost")
         self._dir_tab_btn.setProperty("tier", "primary" if idx == 1 else "ghost")
@@ -1302,29 +1480,46 @@ class LiveHubPage(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        if self._auto_probe and not self._closed:
+        if self._closed:
+            return
+        if self._auto_probe:
             if not self._bg_health_timer.isActive():
                 self._bg_health_timer.start()
             if not self._seed_loaded and not self._channels:
                 self._seed_loaded = True
-                prefs = load_live_prefs()
-                saved_key = str(prefs.get("last_source_key") or "").strip()
-                valid_keys = {s.key for s in GLOBAL_PUBLIC_SOURCES}
-                target_key = saved_key if saved_key in valid_keys else DEFAULT_LIVE_SOURCE_KEY
-                target_source = self._source_by_key(target_key)
-                self._sync_region_chips(target_key)
-                seed_channels = self._builtin_channels_for_source(target_key) or FEATURED_LIVE_CHANNELS
-                label = _SOURCE_REGION_LABELS.get(target_key, target_source.name if target_source else target_key)
-                self.set_channels(
-                    seed_channels,
-                    f"已载入「{label}」{len(seed_channels)} 个频道",
-                )
-                if (
-                    target_source is not None
-                    and target_key not in {"featured", "radio"}
-                    and not (os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("OG_LIVE_REMOTE_AUTO") != "1")
-                ):
-                    self._start_source_merge(target_source)
+                self._set_catalog_loading(True, "正在加载直播频道目录…")
+                self._update_stage_panel()
+                self._seed_load_timer.start()
+                return
+        if self._current_channel is None and self._last_watched_channel is not None and self._visible_channels:
+            self.restore_last_watched_channel(auto_play=False)
+
+    def _run_deferred_seed_load(self) -> None:
+        if self._closed or self._channels:
+            self._set_catalog_loading(False)
+            return
+        prefs = self._load_prefs()
+        self._hydrate_last_watched_from_prefs(prefs)
+        saved_key = str(prefs.get("last_source_key") or "").strip()
+        valid_keys = {s.key for s in GLOBAL_PUBLIC_SOURCES}
+        target_key = saved_key if saved_key in valid_keys else DEFAULT_LIVE_SOURCE_KEY
+        target_source = self._source_by_key(target_key)
+        self._sync_region_chips(target_key)
+        seed_channels = self._builtin_channels_for_source(target_key) or FEATURED_LIVE_CHANNELS
+        label = _SOURCE_REGION_LABELS.get(target_key, target_source.name if target_source else target_key)
+        self._set_catalog_loading(False)
+        self.set_channels(
+            seed_channels,
+            f"已载入「{label}」{len(seed_channels)} 个频道",
+        )
+        if self._current_channel is None and self._last_watched_channel is not None:
+            self.restore_last_watched_channel(auto_play=False)
+        if (
+            target_source is not None
+            and target_key not in {"featured", "radio"}
+            and not (os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("OG_LIVE_REMOTE_AUTO") != "1")
+        ):
+            self._start_source_merge(target_source)
 
     @staticmethod
     def _button(text: str, *, primary: bool = False, parent=None) -> QPushButton:
@@ -1471,7 +1666,7 @@ class LiveHubPage(QWidget):
         self._switch_side_tab(0)
         if self._auto_probe and source.key:
             try:
-                save_live_prefs({"last_source_key": str(source.key)})
+                self._save_prefs({"last_source_key": str(source.key)})
             except Exception:
                 pass
         if source.key == "featured" and load_m3u is _DEFAULT_LOAD_M3U:
@@ -1674,19 +1869,65 @@ class LiveHubPage(QWidget):
     def import_local_file(self, file_path: str | Path) -> int:
         path = Path(file_path)
         self._seed_loaded = True
+        self._seed_load_timer.stop()
         self._sync_region_chips("")
         self._switch_side_tab(0)
         name = self.import_name_edit.text().strip() if hasattr(self, "import_name_edit") else ""
         provider = name or path.stem or "本地直播源"
+        self._set_catalog_loading(True, f"正在解析本地源「{path.name}」…")
         try:
             channels = load_local_playlist(path, provider=provider)
         except (LiveCatalogError, OSError) as exc:
+            self._set_catalog_loading(False)
             self._set_status(f"本地源导入失败：{exc}")
+            self._update_stage_panel()
             return 0
         self._cancel_load()
         self._cancel_probe()
         self.set_channels(channels, f"已从本地文件「{path.name}」导入 {len(channels)} 个公开频道")
         return len(channels)
+
+    def import_local_file_async(self, file_path: str | Path) -> None:
+        """Asynchronously parse and load a large local M3U/TXT playlist while displaying ShimmerSkeleton."""
+        path = Path(file_path)
+        self._seed_loaded = True
+        self._seed_load_timer.stop()
+        self._sync_region_chips("")
+        self._switch_side_tab(0)
+        name = self.import_name_edit.text().strip() if hasattr(self, "import_name_edit") else ""
+        provider = name or path.stem or "本地直播源"
+        self._cancel_load()
+        generation = self._load_generation
+        self._cancel_probe()
+        self._set_catalog_loading(True, f"正在加载本地源「{path.name}」…")
+        self.play_btn.setEnabled(False)
+        self._update_stage_panel()
+        worker = FnWorker(
+            lambda _stop, p=path, prov=provider: load_local_playlist(p, provider=prov),
+            abandon=True,
+        )
+        self._load_workers.append(worker)
+
+        def done(channels, error, current=worker):
+            if current in self._load_workers:
+                self._load_workers.remove(current)
+            release(current)
+            if generation != self._load_generation or self._closed:
+                return
+            self._set_catalog_loading(False)
+            self.play_btn.setEnabled(True)
+            if error or channels is None:
+                self._set_status(f"本地源导入失败：{error or '未知错误'}")
+                self._update_stage_panel()
+                return
+            self._in_source_load_callback = True
+            try:
+                self.set_channels(channels, f"已从本地文件「{path.name}」导入 {len(channels)} 个公开频道")
+            finally:
+                self._in_source_load_callback = False
+
+        QObject.connect(worker, SIGNAL("done(PyObject,PyObject)"), self, done, Qt.QueuedConnection)
+        worker.start()
 
     @staticmethod
     def _extract_local_playlist_path(mime_data) -> str:
@@ -1715,12 +1956,14 @@ class LiveHubPage(QWidget):
         super().dropEvent(event)
 
     def _cancel_load(self) -> None:
+        self._seed_load_timer.stop()
         self._load_generation += 1
         for worker in list(self._load_workers):
             disconnect_all(worker.done)
             worker.cancel()
             release(worker)
         self._load_workers.clear()
+        self._set_catalog_loading(False)
         self.play_btn.setEnabled(True)
 
     def _cancel_probe(self) -> None:
@@ -1741,8 +1984,9 @@ class LiveHubPage(QWidget):
         self._cancel_load()
         generation = self._load_generation
         self._cancel_probe()
-        self._set_status(f"正在加载「{source.name}」频道目录…")
+        self._set_catalog_loading(True, f"正在加载「{source.name}」频道目录…")
         self.play_btn.setEnabled(False)
+        self._update_stage_panel()
         if load_m3u is not _DEFAULT_LOAD_M3U:
             def fn(stop):
                 return load_m3u(
@@ -1760,9 +2004,11 @@ class LiveHubPage(QWidget):
             release(current)
             if generation != self._load_generation or self._closed:
                 return
+            self._set_catalog_loading(False)
             self.play_btn.setEnabled(True)
             if error or channels is None:
                 self._set_status(f"目录加载失败：{error or '未知错误'}")
+                self._update_stage_panel()
                 return
             self._in_source_load_callback = True
             try:
@@ -1820,8 +2066,9 @@ class LiveHubPage(QWidget):
         self._cancel_load()
         generation = self._load_generation
         self._cancel_probe()
-        self._set_status(f"正在加载「{name}」公开目录…")
+        self._set_catalog_loading(True, f"正在加载「{name}」公开目录…")
         self.play_btn.setEnabled(False)
+        self._update_stage_panel()
         worker = FnWorker(
             lambda stop: load_m3u(url, provider=name, default_country=default_country, cancel=stop),
             abandon=True,
@@ -1834,14 +2081,17 @@ class LiveHubPage(QWidget):
             release(current)
             if generation != self._load_generation or self._closed:
                 return
+            self._set_catalog_loading(False)
             self.play_btn.setEnabled(True)
             if error or channels is None:
                 self._set_status(f"目录加载失败：{error or '未知错误'}")
+                self._update_stage_panel()
                 return
             if save_custom and url:
                 try:
                     self.custom_source_store.add_source(name, url)
-                    self._refresh_custom_sources_ui()
+                    if self._directory_cards_built:
+                        self._refresh_custom_sources_ui()
                 except Exception:
                     pass
             self._in_source_load_callback = True
@@ -1874,13 +2124,19 @@ class LiveHubPage(QWidget):
             combo.blockSignals(False)
 
     def set_channels(self, channels, message: str = "") -> None:
+        self._seed_loaded = True
+        self._seed_load_timer.stop()
         if not self._in_source_load_callback:
             self._cancel_load()
+        else:
+            self._set_catalog_loading(False)
         values = tuple(channels)
         self._channels = list(values)
         self._repopulate_filter_combos(values, reset_selection=False)
-        if not self._current_channel or self._current_channel not in self._channels:
-            self._current_channel = None
+        if self._current_channel is not None:
+            anchor = self._failover_anchor_channel
+            if self._current_channel not in self._channels and (anchor is None or anchor not in self._channels):
+                self._current_channel = None
         if self._in_source_merge_callback:
             self._apply_filters(preserve_scroll=True)
         else:
@@ -2097,7 +2353,15 @@ class LiveHubPage(QWidget):
         else:
             filtered.sort(key=self._channel_sort_key)
         self._visible_channels = filtered
-        selected_key = self._current_channel.key if self._current_channel is not None else ""
+        raw_selected_key = self._current_channel.key if self._current_channel is not None else ""
+        visible_key_set = {ch.key for ch in self._visible_channels}
+        if raw_selected_key and raw_selected_key not in visible_key_set and self._failover_anchor_channel is not None:
+            if self._failover_anchor_channel.key in visible_key_set:
+                selected_key = self._failover_anchor_channel.key
+            else:
+                selected_key = raw_selected_key
+        else:
+            selected_key = raw_selected_key
         proxy_url = self._live_proxy_url() if self._auto_probe else None
         group_counts = Counter(
             self._channel_group(ch) for ch in self._channels if ch.source_type in {"hls", "stream"}
@@ -2116,6 +2380,9 @@ class LiveHubPage(QWidget):
             tag = "网页" if is_web else self._status_label(status_obj)
             rec = self._active_health(channel)
             res = rec.resolution if rec is not None else ""
+            has_local_lat = bool(rec is not None and getattr(rec, "has_local_latency", False))
+            lat_ms = int(rec.latency_ms or 0) if has_local_lat else 0
+            tested_ts = float(rec.tested_at or 0.0) if has_local_lat else 0.0
             snap = self.epg_service.get_snapshot(channel)
             epg_now = snap.now_playing.title if snap.now_playing is not None else ""
             epg_progress = snap.now_playing.progress_at() if snap.now_playing is not None else -1.0
@@ -2138,7 +2405,18 @@ class LiveHubPage(QWidget):
                 or channel.availability == "proxy_recommended"
                 or "需代理" in (channel.notes or "")
             )
-            line_cnt = 1 if is_web else max(1, int(group_counts.get(self._channel_group(channel), 1)))
+            extra_backups = self._explicit_backup_channels(channel)
+            grp_cnt = int(group_counts.get(self._channel_group(channel), 1))
+            if extra_backups:
+                known_urls = {
+                    ch.url for ch in self._channels
+                    if ch.source_type in {"hls", "stream"} and self._channel_group(ch) == self._channel_group(channel)
+                }
+                known_urls.add(channel.url)
+                extra_unique = sum(1 for b in extra_backups if b.url and b.url not in known_urls)
+                line_cnt = 1 if is_web else max(1, grp_cnt + extra_unique)
+            else:
+                line_cnt = 1 if is_web else max(1, grp_cnt)
             rows.append(
                 _LazyChannelRow(
                     channel=channel,
@@ -2155,6 +2433,8 @@ class LiveHubPage(QWidget):
                     requires_proxy=needs_proxy,
                     line_count=line_cnt,
                     category_label=_normalize_category(channel.category, channel.name),
+                    latency_ms=lat_ms,
+                    tested_at=tested_ts,
                 )
             )
         fs_list = getattr(self, "_fs_channel_list", None)
@@ -2331,7 +2611,7 @@ class LiveHubPage(QWidget):
 
     def _on_live_proxy_toggled(self, checked: bool) -> None:
         try:
-            save_live_prefs({"use_live_proxy": bool(checked)})
+            self._save_prefs({"use_live_proxy": bool(checked)})
         except Exception:
             pass
         self._sync_live_proxy_ui()
@@ -2343,7 +2623,7 @@ class LiveHubPage(QWidget):
     def _on_audio_only_toggled(self, checked: bool) -> None:
         if self._auto_probe:
             try:
-                save_live_prefs({"audio_only_mode": bool(checked)})
+                self._save_prefs({"audio_only_mode": bool(checked)})
             except Exception:
                 pass
         self._sync_audio_only_surface()
@@ -2390,6 +2670,190 @@ class LiveHubPage(QWidget):
             return
         self._play_channel(channel, reset_auto=True)
 
+    @staticmethod
+    def _is_playable_direct_spec(channel: LiveChannel) -> bool:
+        if channel.auth_required or channel.premium or channel.availability in {"protected", "needs_auth"}:
+            return False
+        return channel.source_type in {"hls", "stream"} and bool(str(channel.url or "").strip())
+
+    def _synthesize_backup_channel(
+        self,
+        anchor: LiveChannel,
+        raw_entry: object,
+        idx: int,
+    ) -> LiveChannel | None:
+        if isinstance(raw_entry, LiveChannel):
+            return raw_entry if self._is_playable_direct_spec(raw_entry) else None
+        bak_url = ""
+        bak_key = ""
+        bak_name = anchor.name
+        lat_hint = 0
+        if isinstance(raw_entry, str):
+            bak_url = raw_entry.strip()
+        elif isinstance(raw_entry, dict):
+            bak_url = str(raw_entry.get("url") or "").strip()
+            bak_key = str(raw_entry.get("key") or "").strip()
+            bak_name = str(raw_entry.get("name") or anchor.name).strip() or anchor.name
+            try:
+                lat_hint = max(0, int(raw_entry.get("latency_ms") or 0))
+            except (TypeError, ValueError):
+                lat_hint = 0
+        elif isinstance(raw_entry, (tuple, list)) and len(raw_entry) >= 2:
+            s0 = str(raw_entry[0] or "").strip()
+            s1 = str(raw_entry[1] or "").strip()
+            if s0.lower().startswith(("http://", "https://")) and isinstance(raw_entry[1], (int, float)):
+                bak_url = s0
+                lat_hint = max(0, int(raw_entry[1]))
+            elif len(raw_entry) >= 3 and str(raw_entry[2] or "").strip().lower().startswith(("http://", "https://")):
+                bak_key = s0
+                bak_name = s1 or anchor.name
+                bak_url = str(raw_entry[2] or "").strip()
+            elif s1.lower().startswith(("http://", "https://")):
+                bak_key = s0 if not s0.startswith("线路") else ""
+                bak_url = s1
+        if not bak_url or bak_url == anchor.url:
+            return None
+        cache_key = (str(anchor.key), bak_url)
+        cached = self._synthetic_backup_channels.get(cache_key)
+        if cached is None:
+            eff_key = bak_key or f"{anchor.key}#bak{idx}"
+            if isinstance(anchor, LiveChannel):
+                cached = replace(anchor, key=eff_key, name=bak_name, url=bak_url)
+            else:
+                cached = LiveChannel(
+                    key=eff_key,
+                    name=bak_name,
+                    provider=str(getattr(anchor, "provider", "Public") or "Public"),
+                    country=str(getattr(anchor, "country", "国际") or "国际"),
+                    language=str(getattr(anchor, "language", "") or ""),
+                    category=str(getattr(anchor, "category", "综合频道") or "综合频道"),
+                    url=bak_url,
+                    source_type=str(getattr(anchor, "source_type", "hls") or "hls"),
+                    referrer=str(getattr(anchor, "referrer", "") or ""),
+                    user_agent=str(getattr(anchor, "user_agent", "") or ""),
+                )
+            self._synthetic_backup_channels[cache_key] = cached
+        if lat_hint > 0:
+            self._backup_latency_hints[cached.key] = lat_hint
+        return cached
+
+    def _explicit_backup_channels(self, anchor: LiveChannel) -> list[LiveChannel]:
+        out: list[LiveChannel] = []
+        seen_urls: set[str] = {str(anchor.url or "").strip()}
+        raw_items: list[object] = []
+        for attr in ("backup_urls", "lines"):
+            val = getattr(anchor, attr, None)
+            if isinstance(val, (list, tuple)):
+                raw_items.extend(val)
+        for idx, entry in enumerate(raw_items, start=1):
+            cand = self._synthesize_backup_channel(anchor, entry, idx)
+            if cand is not None and cand.url not in seen_urls:
+                seen_urls.add(cand.url)
+                out.append(cand)
+        return out
+
+    def _station_candidates_for(self, anchor: LiveChannel) -> list[LiveChannel]:
+        """Return ``[anchor, *backups]`` deduplicated by URL across explicit ``backup_urls``/``lines`` and group siblings."""
+        candidates: list[LiveChannel] = [anchor]
+        seen_urls: set[str] = {str(anchor.url or "").strip()}
+        for cand in self._explicit_backup_channels(anchor):
+            if cand.url not in seen_urls:
+                seen_urls.add(cand.url)
+                candidates.append(cand)
+        group = self._channel_group(anchor)
+        for ch in self._channels:
+            if (
+                ch.key != anchor.key
+                and self._is_playable_direct_spec(ch)
+                and self._channel_group(ch) == group
+                and ch.url not in seen_urls
+            ):
+                seen_urls.add(ch.url)
+                candidates.append(ch)
+        return candidates
+
+    def _backup_priority_sort_key(self, cand: LiveChannel, pool_index: int) -> tuple[int, int, int]:
+        rec = self._active_health(cand)
+        hint_lat = int(self._backup_latency_hints.get(cand.key, 0) or getattr(cand, "latency_ms", 0) or 0)
+        rec_lat = int(rec.latency_ms or 0) if (rec is not None and rec.latency_ms > 0) else 0
+        eff_lat = rec_lat if rec_lat > 0 else (hint_lat if hint_lat > 0 else 99_999)
+        status = self._channel_status(cand)
+        if status in {LiveHealthStatus.VERIFIED, LiveHealthStatus.REACHABLE} or eff_lat < 99_999:
+            tier = 0
+        elif status in {LiveHealthStatus.UNKNOWN, LiveHealthStatus.CHECKING}:
+            tier = 1
+        else:
+            tier = 2
+        return (tier, eff_lat, pool_index)
+
+    def _is_playback_paused(self) -> bool:
+        if self._is_paused or self._player is None:
+            return True
+        if bool(getattr(self._player, "_user_paused_or_stopped", False)):
+            return True
+        mp = getattr(self._player, "_mp", None)
+        if mp is not None and hasattr(mp, "playbackState"):
+            try:
+                if getattr(mp.playbackState(), "name", "") == "PausedState":
+                    return True
+            except RuntimeError:
+                return True
+        if self._playback_confirmed:
+            stalled_attr = bool(getattr(self._player, "stalled", False))
+            if not stalled_attr:
+                is_playing_fn = getattr(self._player, "is_playing", None)
+                if callable(is_playing_fn):
+                    try:
+                        if not is_playing_fn():
+                            return True
+                    except RuntimeError:
+                        return True
+        return False
+
+    def _arm_failover_watchdog(self) -> None:
+        now = monotonic()
+        self._attempt_started_at = now
+        self._watchdog_last_progress_at = now
+        self._watchdog_last_pos_ms = None
+        self._playback_confirmed = False
+        self._is_paused = False
+        self._failover_watchdog.setInterval(self._compute_watchdog_interval_ms())
+        if not self._closed:
+            self._failover_watchdog.start()
+
+    def _on_failover_watchdog_tick(self) -> None:
+        if self._closed or self._station_all_failed or not self._is_current_playback():
+            self._failover_watchdog.stop()
+            return
+        now = monotonic()
+        if self._is_playback_paused():
+            self._attempt_started_at = now
+            self._watchdog_last_progress_at = now
+            return
+        if not self._playback_confirmed:
+            if (now - self._attempt_started_at) >= self._failover_timeout_sec:
+                self._handle_stream_failure("主源连接超时", is_timeout=True)
+            return
+        player = self._player
+        stalled_flag = bool(
+            getattr(player, "stalled", False)
+            or (callable(getattr(player, "is_stream_stalled", None)) and player.is_stream_stalled())
+        )
+        pos_fn = getattr(player, "current_position_ms", None)
+        has_pos_probe = callable(pos_fn)
+        if has_pos_probe and not stalled_flag:
+            try:
+                cur_pos = int(pos_fn())
+            except Exception:
+                cur_pos = -1
+            if self._watchdog_last_pos_ms is None or cur_pos != self._watchdog_last_pos_ms:
+                self._watchdog_last_pos_ms = cur_pos
+                self._watchdog_last_progress_at = now
+                return
+        if stalled_flag or has_pos_probe:
+            if (now - self._watchdog_last_progress_at) >= self._failover_timeout_sec:
+                self._handle_stream_failure("主源连接超时", is_timeout=True)
+
     def _play_channel(self, channel: LiveChannel, *, reset_auto: bool) -> None:
         if channel.auth_required or channel.premium or channel.availability in {"protected", "needs_auth"}:
             self._set_status(f"「{channel.name}」需要官方登录、合约或付费，可打开官方页面。")
@@ -2400,15 +2864,26 @@ class LiveHubPage(QWidget):
         if reset_auto:
             self._auto_switch_hops = 0
             self._tried_keys_in_chain.clear()
+            self._tried_urls_in_chain.clear()
+            self._failover_anchor_channel = channel
+            all_cands = self._station_candidates_for(channel)
+            self._station_backup_pool = [c for c in all_cands[1:] if self._is_playable_direct_spec(c)]
+            self._station_total_backups = len(self._station_backup_pool)
+            self._station_backup_step = 0
+            self._station_all_failed = False
+            self._in_auto_failover_switch = False
+            self._hide_failover_banner()
         self._tried_keys_in_chain.add(channel.key)
+        self._tried_urls_in_chain.add(channel.url)
         if self._auto_probe and channel.key:
             try:
-                save_live_prefs({"last_channel_key": str(channel.key)})
+                self._save_prefs({"last_channel_key": str(channel.key)})
             except Exception:
                 pass
         previous_active = self._current_channel
-        if previous_active is not None and previous_active.key != channel.key:
+        if previous_active is not None and previous_active.key != channel.key and reset_auto:
             self._previous_played_channel = previous_active
+        preserve_notice = self._in_auto_failover_switch
         self.stop_playback(keep_fullscreen=True, _switching=True)
         self._current_channel = channel
         self._failure_message = ""
@@ -2421,11 +2896,8 @@ class LiveHubPage(QWidget):
         if hasattr(player, "set_live_channel"):
             player.set_live_channel(channel.name)
         if hasattr(player, "set_live_lines"):
-            group = self._channel_group(channel)
-            same_station = [
-                ch for ch in self._channels
-                if ch.source_type in {"hls", "stream"} and self._channel_group(ch) == group
-            ]
+            anchor = self._failover_anchor_channel or channel
+            same_station = self._station_candidates_for(anchor)
             player.set_live_lines(
                 [(ch.key, f"线路{i + 1}") for i, ch in enumerate(same_station)],
                 active_key=channel.key,
@@ -2449,10 +2921,13 @@ class LiveHubPage(QWidget):
         else:
             self.stage.setCurrentWidget(player)
         started = player.play_episode(item, route, episode, headers=headers)
-        self._set_status(
-            f"正在连接「{channel.name}」…" if started else f"无法启动「{channel.name}」播放。"
-        )
+        self._in_auto_failover_switch = False
+        if not preserve_notice or not started:
+            self._set_status(
+                f"正在连接「{channel.name}」…" if started else f"无法启动「{channel.name}」播放。"
+            )
         if started:
+            self._arm_failover_watchdog()
             self._hook_player_media_state()
             claim_media_focus("live", self.pause_if_playing)
             try:
@@ -2623,18 +3098,115 @@ class LiveHubPage(QWidget):
         if refresh_list and res_changed:
             self._apply_filters(preserve_scroll=True, preserve_order=True)
 
+    def _hydrate_last_watched_from_prefs(self, prefs: dict | None = None) -> None:
+        data = prefs if isinstance(prefs, dict) else self._load_prefs()
+        raw = data.get("last_watched_channel")
+        if isinstance(raw, dict) and raw.get("key") and raw.get("name"):
+            self._last_watched_snapshot = dict(raw)
+            if self._last_watched_channel is None:
+                try:
+                    self._last_watched_channel = LiveChannel.from_dict(raw)
+                except Exception:
+                    self._last_watched_channel = None
+
+    def _record_last_watched_snapshot(self, channel: LiveChannel, watched_at: float) -> dict:
+        anchor = self._failover_anchor_channel
+        rec_key = anchor.key if (anchor is not None and anchor in self._channels and channel not in self._channels) else channel.key
+        safe_url = ""
+        try:
+            safe_url = _live_catalog_mod.validate_public_http_url(channel.url, resolve_dns=False)
+        except Exception:
+            safe_url = ""
+        snapshot = {
+            "key": str(rec_key),
+            "active_line_key": str(channel.key),
+            "name": str(channel.name),
+            "provider": str(channel.provider),
+            "country": str(channel.country),
+            "language": str(channel.language),
+            "category": str(channel.category),
+            "url": safe_url,
+            "source_type": str(channel.source_type),
+            "logo": str(channel.logo or ""),
+            "group": str(channel.group or ""),
+            "tvg_id": str(channel.tvg_id or ""),
+            "source_key": str(self._active_source_key or ""),
+            "watched_at": float(watched_at),
+        }
+        self._last_watched_channel = channel
+        self._last_watched_snapshot = dict(snapshot)
+        try:
+            self._save_prefs({
+                "last_channel_key": str(rec_key),
+                "last_watched_channel": snapshot,
+            })
+        except Exception:
+            pass
+        return dict(snapshot)
+
+    def last_watched_channel_snapshot(self) -> dict | None:
+        """Return a copy of the most recently confirmed watched channel snapshot (for cross-workspace resume)."""
+        if self._last_watched_snapshot is None:
+            self._hydrate_last_watched_from_prefs()
+        return dict(self._last_watched_snapshot) if self._last_watched_snapshot is not None else None
+
+    def last_watched_channel(self) -> LiveChannel | None:
+        """Resolve the most recently watched LiveChannel from loaded catalog or persisted snapshot."""
+        snap = self.last_watched_channel_snapshot()
+        if snap is not None:
+            want_keys = (str(snap.get("active_line_key") or ""), str(snap.get("key") or ""))
+            for wk in want_keys:
+                if wk:
+                    found = next((ch for ch in self._channels if ch.key == wk), None)
+                    if found is not None:
+                        return found
+        if self._last_watched_channel is not None:
+            return self._last_watched_channel
+        if snap is not None and snap.get("url"):
+            try:
+                return LiveChannel.from_dict(snap)
+            except Exception:
+                return None
+        return None
+
+    def restore_last_watched_channel(self, *, auto_play: bool = False) -> LiveChannel | None:
+        """Highlight or immediately resume the last successfully watched channel across workspace switches."""
+        target = self.last_watched_channel()
+        if target is None:
+            return None
+        snap = self._last_watched_snapshot or {}
+        vis_key = str(snap.get("key") or target.key)
+        for idx, ch in enumerate(self._visible_channels):
+            if ch.key in (target.key, vis_key):
+                self._focused_channel = ch
+                if not self._is_browsing_channel_list():
+                    self.channel_list.setCurrentRow(idx)
+                break
+        else:
+            self._focused_channel = target
+        self._update_stage_panel()
+        if auto_play:
+            self.play_channel(target)
+        return target
+
     def _on_playback_started(self) -> None:
         if not self._is_current_playback():
             return
         channel = self._current_channel
         if channel is None:
             return
+        self._playback_confirmed = True
+        self._is_paused = False
+        now_mono = monotonic()
+        self._attempt_started_at = now_mono
+        self._watchdog_last_progress_at = now_mono
         claim_media_focus("live", self.pause_if_playing)
         now = self._now()
         previous = self._health(channel)
         live_res, live_codec, live_bitrate = self._collect_live_player_metrics()
         values = {
             "latency_ms": previous.latency_ms if previous is not None else 0,
+            "tested_at": previous.tested_at if previous is not None else 0.0,
             "fail_count": 0,
             "last_error": "",
             "resolution": live_res or (previous.resolution if previous is not None else ""),
@@ -2645,19 +3217,20 @@ class LiveHubPage(QWidget):
             key=channel.key, status=LiveHealthStatus.VERIFIED, checked_at=now,
             expires_at=now + 600, verified_at=now, **values,
         ))
+        self._record_last_watched_snapshot(channel, now)
         self._failure_message = ""
-        self._startup_latency = monotonic() - self._play_started_at if self._play_started_at else 0.0
+        self._startup_latency = now_mono - self._play_started_at if self._play_started_at else 0.0
         self._apply_filters(preserve_scroll=True, preserve_order=True)
-        self._set_status(f"已开始播放「{channel.name}」 · 起播 {self._startup_latency:.1f} 秒")
+        if self._station_backup_step == 0:
+            self._set_status(f"已开始播放「{channel.name}」 · 起播 {self._startup_latency:.1f} 秒")
         # Auto-prewarm 1) first same-station backup and 2) next visible direct channel
-        group = self._channel_group(channel)
+        anchor = self._failover_anchor_channel or channel
         backup = next(
             (
-                ch for ch in self._channels
+                ch for ch in self._station_candidates_for(anchor)
                 if ch.key != channel.key
                 and ch.url != channel.url
-                and ch.source_type in {"hls", "stream"}
-                and self._channel_group(ch) == group
+                and self._is_playable_direct_spec(ch)
                 and self._channel_status(ch) not in {
                     LiveHealthStatus.FAILED,
                     LiveHealthStatus.RESTRICTED,
@@ -2690,18 +3263,25 @@ class LiveHubPage(QWidget):
         self._update_stage_panel()
 
     def _on_playback_failed(self, message: str) -> None:
+        raw_msg = str(message or "").strip()
+        low_msg = raw_msg.lower()
+        is_timeout = ("超时" in raw_msg) or ("timeout" in low_msg) or ("timed out" in low_msg)
+        self._handle_stream_failure(raw_msg, is_timeout=is_timeout)
+
+    def _handle_stream_failure(self, message: str, *, is_timeout: bool = False) -> None:
         if not self._is_current_playback():
             return
         channel = self._current_channel
         if channel is None:
+            self._failover_watchdog.stop()
             self._set_status(f"播放失败：{self._safe_text(message)}。")
             return
         raw_message = str(message or "").strip()
         status, reason = classify_live_failure(error=raw_message)
-        if reason == "频道连接失败" and raw_message in {"播放器无法启动", "直播流已结束", "当前频道地址不受支持"}:
-            message = raw_message
+        if reason == "频道连接失败" and raw_message in {"播放器无法启动", "直播流已结束", "当前频道地址不受支持", "主源连接超时"}:
+            clean_msg = raw_message
         else:
-            message = reason or raw_message
+            clean_msg = reason or raw_message
         if status not in {LiveHealthStatus.RESTRICTED, LiveHealthStatus.AUTH_REQUIRED}:
             status = LiveHealthStatus.FAILED
         now = self._now()
@@ -2713,28 +3293,110 @@ class LiveHubPage(QWidget):
             status=status,
             checked_at=now,
             expires_at=now + cooldown,
-            last_error=self._safe_text(message),
+            last_error=self._safe_text(clean_msg),
             fail_count=prev_fails + 1,
         ) if previous is not None else LiveHealth(
             key=channel.key, status=status, checked_at=now, expires_at=now + cooldown,
-            last_error=self._safe_text(message), fail_count=1,
+            last_error=self._safe_text(clean_msg), fail_count=1,
         )
         self.health_store.update(record)
-        self._failure_message = self._safe_text(message)
+        self._failure_message = self._safe_text(clean_msg)
         self._tried_keys_in_chain.add(channel.key)
+        self._tried_urls_in_chain.add(channel.url)
         self._apply_filters(preserve_scroll=True, preserve_order=True)
+
+        # Multi-source station rotation: latency-first across backup_urls / lines / same-station lines
+        if self._station_total_backups > 0:
+            if self.auto_failover_check.isChecked() and self._station_backup_step < min(
+                MAX_STATION_BACKUP_HOPS, self._station_total_backups
+            ):
+                untried_indexed = [
+                    (idx, cand)
+                    for idx, cand in enumerate(self._station_backup_pool)
+                    if cand.key not in self._tried_keys_in_chain
+                    and cand.url not in self._tried_urls_in_chain
+                    and self._channel_status(cand) not in {
+                        LiveHealthStatus.FAILED,
+                        LiveHealthStatus.RESTRICTED,
+                        LiveHealthStatus.AUTH_REQUIRED,
+                    }
+                ]
+                if untried_indexed:
+                    untried_indexed.sort(key=lambda pair: self._backup_priority_sort_key(pair[1], pair[0]))
+                    next_backup = untried_indexed[0][1]
+                    self._station_backup_step += 1
+                    self._auto_switch_hops += 1
+                    self._tried_keys_in_chain.add(next_backup.key)
+                    self._tried_urls_in_chain.add(next_backup.url)
+                    notice = (
+                        f"主源连接超时，已自动切换至备用源 {self._station_backup_step}/{self._station_total_backups}"
+                        if is_timeout
+                        else f"主源连接超时，已自动切换至备用源 {self._station_backup_step}/{self._station_total_backups}"
+                        if "超时" in clean_msg
+                        else f"主源连接异常，已自动切换至备用源 {self._station_backup_step}/{self._station_total_backups}"
+                    )
+                    self._show_failover_banner(notice, all_failed=False)
+                    self._set_status(notice)
+                    self._in_auto_failover_switch = True
+                    self._play_channel(next_backup, reset_auto=False)
+                    return
+
+            # All backup streams for this channel failed: stop deterministically (zero infinite retry loop)
+            self._station_all_failed = True
+            self._failover_watchdog.stop()
+            if self._player is not None:
+                try:
+                    self._player.stop_playback(keep_fullscreen=self._fullscreen)
+                except TypeError:
+                    self._player.stop_playback()
+            self._player_generation = -1
+            if not self._fullscreen and self.stage.currentWidget() is not self.placeholder:
+                self.stage.setCurrentWidget(self.placeholder)
+            exhausted_msg = (
+                f"全部备用源（{self._station_total_backups}/{self._station_total_backups}）"
+                f"均连接失败，已停止自动重试，请点击重新测速。"
+            )
+            self._show_failover_banner(exhausted_msg, all_failed=True)
+            self._set_status(exhausted_msg)
+            self._update_stage_panel()
+            return
+
+        # Single-source channel fallback (preserves cross-channel alternative behavior)
         if self.auto_failover_check.isChecked() and self._auto_switch_hops < MAX_AUTO_SWITCH_HOPS:
             alternative = self._find_alternative(channel)
             if alternative is not None:
                 self._auto_switch_hops += 1
                 self._tried_keys_in_chain.add(alternative.key)
+                self._tried_urls_in_chain.add(alternative.url)
                 self._set_status(
                     f"「{channel.name}」播放失败，正在自动换源"
                     f"（{self._auto_switch_hops}/{MAX_AUTO_SWITCH_HOPS}）「{alternative.name}」…"
                 )
                 self._play_channel(alternative, reset_auto=False)
                 return
-        self._set_status(f"播放失败：{self._safe_text(message)}，可重试或换源。")
+        self._failover_watchdog.stop()
+        self._show_failover_banner(f"播放失败：{self._safe_text(clean_msg)}，可重新测速或换源。", all_failed=True)
+        self._set_status(f"播放失败：{self._safe_text(clean_msg)}，可重试或换源。")
+
+    def reprobe_and_recover_station(self) -> None:
+        """Reset failure cooldown on the exhausted station's lines and trigger a fresh probe."""
+        anchor = self._failover_anchor_channel or self._current_channel or self._last_watched_channel
+        self._hide_failover_banner()
+        self._station_all_failed = False
+        if anchor is not None:
+            cands = self._station_candidates_for(anchor)
+            now = self._now()
+            reset_records = [
+                LiveHealth(key=c.key, status=LiveHealthStatus.UNKNOWN, checked_at=0.0, expires_at=0.0, tested_at=0.0)
+                for c in cands
+            ]
+            if hasattr(self.health_store, "update_many"):
+                self.health_store.update_many(reset_records)
+            else:
+                for rec in reset_records:
+                    self.health_store.update(rec)
+            _ = now
+        self.reprobe_channels()
 
     @staticmethod
     def _channel_group(channel: LiveChannel) -> tuple[str, str]:
@@ -2863,6 +3525,10 @@ class LiveHubPage(QWidget):
 
     def _play_channel_by_key(self, key: str) -> None:
         target = next((ch for ch in self._channels if ch.key == key), None)
+        if target is None:
+            anchor = self._failover_anchor_channel or self._current_channel
+            if anchor is not None:
+                target = next((ch for ch in self._station_candidates_for(anchor) if ch.key == key), None)
         if target is not None:
             self.play_channel(target)
 
@@ -3714,6 +4380,17 @@ class LiveHubPage(QWidget):
         self.show_all_channels()
 
     def _sync_live_empty_guidance(self) -> tuple[str, str, str]:
+        if self._is_loading_catalog and not self._in_source_merge_callback:
+            self._live_empty_mode = "loading"
+            if hasattr(self, "channel_count_lbl"):
+                self.channel_count_lbl.setText("正在加载频道目录…")
+                self.channel_count_lbl.setProperty("role", "muted")
+            if hasattr(self, "channel_list_stack") and hasattr(self, "channel_skeleton"):
+                self.channel_list_stack.setCurrentWidget(self.channel_skeleton)
+            if hasattr(self, "placeholder") and hasattr(self.placeholder, "set_guidance"):
+                self.placeholder.set_guidance("正在加载频道目录…", "请稍候，频道列表即将就绪", action_text="")
+            return "正在加载频道目录…", "请稍候，频道列表即将就绪", ""
+
         total = len(self._channels)
         visible = len(self._visible_channels)
         if hasattr(self, "channel_count_lbl"):
@@ -3898,6 +4575,11 @@ class LiveHubPage(QWidget):
         self.first_available_btn.setVisible(
             not probing and current is None and bool(self._visible_channels)
         )
+        if hasattr(self, "resume_last_btn"):
+            has_resume = (not probing) and (current is None) and (self._last_watched_channel is not None)
+            self.resume_last_btn.setVisible(has_resume)
+            if has_resume and self._last_watched_channel is not None:
+                self.resume_last_btn.setText(f"恢复：{self._last_watched_channel.name[:10]}")
         for button in (self.reprobe_btn, self.show_all_btn):
             button.setVisible(not probing and current is None)
         for button in (self.retry_btn, self.next_available_btn, self.diagnostic_btn):
@@ -3983,15 +4665,16 @@ class LiveHubPage(QWidget):
         if target.source_type == "official_web":
             self.detail_route_lbl.setText("线路：官方网页")
         else:
-            group = self._channel_group(target)
-            same_station = [
-                ch for ch in self._channels
-                if ch.source_type in {"hls", "stream"} and self._channel_group(ch) == group
-            ]
+            anchor = (
+                self._failover_anchor_channel
+                if (target is self._current_channel and self._failover_anchor_channel is not None)
+                else target
+            )
+            same_station = self._station_candidates_for(anchor)
             total_lines = max(1, len(same_station))
             line_idx = 1
             for i, ch in enumerate(same_station, start=1):
-                if ch.key == target.key:
+                if ch.key == target.key or ch.url == target.url:
                     line_idx = i
                     break
             transport = (
@@ -4012,6 +4695,8 @@ class LiveHubPage(QWidget):
             self.play_btn, self.stop_btn,
         ):
             widget.setVisible(not active)
+        if hasattr(self, "loading_pulse_bar"):
+            self.loading_pulse_bar.setVisible((not active) and self._is_loading_catalog)
         if hasattr(self, "_policy_toggle_btn"):
             self._policy_toggle_btn.setVisible(not active)
         if hasattr(self, "_policy_panel"):
@@ -4049,8 +4734,14 @@ class LiveHubPage(QWidget):
 
     def stop_playback(self, *, keep_fullscreen: bool = False, _switching: bool = False) -> None:
         release_media_focus("live")
+        self._failover_watchdog.stop()
+        self._playback_confirmed = False
+        self._is_paused = False
         self._hover_prewarm_timer.stop()
         self._hover_prewarm_target = None
+        if not _switching:
+            self._hide_failover_banner()
+            self._station_all_failed = False
         if self._player is not None:
             proxy_obj = getattr(self._player, "_proxy", None)
             cancel_fn = getattr(proxy_obj, "cancel_stream", None) if proxy_obj is not None else None
@@ -4100,6 +4791,8 @@ class LiveHubPage(QWidget):
     def pause_if_playing(self) -> None:
         if getattr(self, "_closed", False):
             return
+        self._is_paused = True
+        self._failover_watchdog.stop()
         self._hover_prewarm_timer.stop()
         self._hover_prewarm_target = None
         self._auto_switch_hops = MAX_AUTO_SWITCH_HOPS
@@ -4150,7 +4843,38 @@ class LiveHubPage(QWidget):
         self.search_edit.setText(keyword)
         self.search_edit.setFocus()
 
+    def _dismiss_transient_popups(self) -> None:
+        """Hide all transient tooltips, menus, OSDs, and drawers before page hide/teardown (0 orphan popups)."""
+        try:
+            QToolTip.hideText()
+        except Exception:
+            pass
+        for attr in ("_keypad_osd", "_fs_drawer", "failover_banner"):
+            ov = getattr(self, attr, None)
+            if ov is not None:
+                try:
+                    ov.hide()
+                except RuntimeError:
+                    pass
+        try:
+            for menu in self.findChildren(QMenu):
+                menu.hide()
+                menu.close()
+        except RuntimeError:
+            pass
+        if self._player is not None and not self._has_active_pip():
+            for p_attr in ("_osd", "_subtitle_overlay", "_scrub_bubble_popup", "_scrub_bubble"):
+                pop = getattr(self._player, p_attr, None)
+                if pop is not None:
+                    try:
+                        pop.hide()
+                    except RuntimeError:
+                        pass
+
     def hideEvent(self, event) -> None:  # noqa: N802
+        self._seed_load_timer.stop()
+        self._failover_watchdog.stop()
+        self._failover_banner_timer.stop()
         self._hover_prewarm_timer.stop()
         self._hover_prewarm_target = None
         self._epg_refresh_timer.stop()
@@ -4160,6 +4884,8 @@ class LiveHubPage(QWidget):
         if not self._has_active_pip():
             self.stop_playback()
         self._cancel_probe()
+        self._dismiss_transient_popups()
+        stop_animations_for(self)
         self._update_stage_panel()
         super().hideEvent(event)
 
@@ -4169,6 +4895,9 @@ class LiveHubPage(QWidget):
         self._closed = True
         self._unhook_player_media_state()
         release_media_focus("live")
+        self._seed_load_timer.stop()
+        self._failover_watchdog.stop()
+        self._failover_banner_timer.stop()
         self._keypad_timer.stop()
         self._epg_refresh_timer.stop()
         self._stop_scheduled_recorders()
@@ -4176,6 +4905,10 @@ class LiveHubPage(QWidget):
         self._hover_prewarm_target = None
         self._bg_health_timer.stop()
         self._viewport_probe_timer.stop()
+        if hasattr(self, "loading_pulse_bar"):
+            self.loading_pulse_bar.shutdown()
+        self._dismiss_transient_popups()
+        stop_animations_for(self)
         try:
             studio_theme.theme_changed.disconnect(self._refresh_theme_icons)
         except Exception:

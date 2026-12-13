@@ -48,7 +48,18 @@ class VirtualChannelRow:
 
     @property
     def display_text(self) -> str:
-        return f"[{self.status_label}] {self.channel.name} · {self.channel.country}"
+        base = f"[{self.status_label}] {self.channel.name} · {self.channel.country}"
+        extras: list[str] = []
+        line_cnt = int(getattr(self, "line_count", 1) or 1)
+        if line_cnt > 1:
+            extras.append(f"{line_cnt}源")
+        lat = int(getattr(self, "latency_ms", 0) or 0)
+        tested = float(getattr(self, "tested_at", 0.0) or 0.0)
+        if tested > 0.0 and lat > 0:
+            extras.append(f"{lat}ms")
+        if extras:
+            return f"{base} ({' · '.join(extras)})"
+        return base
 
 
 def _srgb_linear(channel: int) -> float:
@@ -334,6 +345,8 @@ class LiveChannelDelegate(QStyledItemDelegate):
         unprobed_fg = _ensure_min_contrast(studio_theme.color("muted"), unprobed_bg, 4.6)
         badge_4k_bg = QColor(active_bg)
         badge_4k_fg = _ensure_min_contrast(studio_theme.color("accent"), badge_4k_bg, 4.6)
+        sources_bg = QColor(active_bg if not is_dark else card2_bg)
+        sources_fg = _ensure_min_contrast(studio_theme.color("accent"), sources_bg, 4.7)
 
         pal = {
             "row_bg": row_bg,
@@ -366,10 +379,24 @@ class LiveChannelDelegate(QStyledItemDelegate):
             "latency_unprobed_bg": unprobed_bg,
             "badge_4k_fg": badge_4k_fg,
             "badge_4k_bg": badge_4k_bg,
+            "badge_sources_fg": sources_fg,
+            "badge_sources_bg": sources_bg,
         }
         self._palette_sig = sig
         self._palette_cache = pal
         return pal
+
+    def source_badge_spec(
+        self,
+        row: VirtualChannelRow,
+        palette: dict[str, QColor] | None = None,
+    ) -> tuple[str, QColor, QColor] | None:
+        """Return ``(label, fg_color, bg_color)`` for multi-source channels (e.g. ``'3源'``), or None."""
+        line_cnt = int(getattr(row, "line_count", 1) or 1)
+        if line_cnt <= 1:
+            return None
+        pal = palette if palette is not None else self.resolved_palette()
+        return f"{line_cnt}源", pal["badge_sources_fg"], pal["badge_sources_bg"]
 
     def latency_badge_spec(
         self,
@@ -424,10 +451,10 @@ class LiveChannelDelegate(QStyledItemDelegate):
         star_fm = QFontMetrics(star_font)
 
         title_h = max(title_fm.height(), title_fm.boundingRect("中央电视台综合频道·中国Ag").height()) + 2
-        epg_h = max(epg_fm.height(), epg_fm.boundingRect("新闻资讯 · 本机实测 · 跨夜报道Ag").height()) + 2
+        epg_h = max(epg_fm.height(), epg_fm.boundingRect("新闻资讯 · 3源 · 本机实测 · 跨夜报道Ag").height()) + 2
         badge_pad_y = max(2, round(badge_fm.height() * 0.16))
         badge_pad_x = max(6, round(badge_fm.height() * 0.42))
-        badge_glyph_h = max(badge_fm.height(), badge_fm.boundingRect("未测速1450ms4K").height())
+        badge_glyph_h = max(badge_fm.height(), badge_fm.boundingRect("未测速1450ms3源4K").height())
         badge_h = badge_glyph_h + 2 * badge_pad_y
         top_slot_h = max(title_h, badge_h)
 
@@ -644,7 +671,22 @@ class LiveChannelDelegate(QStyledItemDelegate):
                 painter.drawText(lat_rect, Qt.AlignCenter, lat_text)
                 right_edge = lat_rect.left() - 5
 
-        # Optional 4K badge before latency badge
+        # Multi-source corner pill badge (e.g. "3源") before latency badge
+        src_spec = self.source_badge_spec(row, pal)
+        if src_spec is not None and rect.width() >= 210:
+            src_text, src_fg, src_bg = src_spec
+            sw = badge_fm.horizontalAdvance(src_text) + 2 * metrics.badge_pad_x
+            if right_edge - sw > tile_rect.right() + 56:
+                srect = QRect(right_edge - sw, badge_y, sw, metrics.badge_height)
+                painter.setBrush(src_bg)
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(srect, 4, 4)
+                painter.setFont(metrics.badge_font)
+                painter.setPen(src_fg)
+                painter.drawText(srect, Qt.AlignCenter, src_text)
+                right_edge = srect.left() - 5
+
+        # Optional 4K badge before source/latency badges
         res_low = str(row.resolution or "").lower()
         if "2160" in res_low or "4k" in res_low:
             bw = badge_fm.horizontalAdvance("4K") + 2 * metrics.badge_pad_x
@@ -671,13 +713,13 @@ class LiveChannelDelegate(QStyledItemDelegate):
         elided_title = QFontMetrics(tf).elidedText(title_str, Qt.ElideRight, top_rect.width())
         painter.drawText(top_rect, Qt.AlignVCenter | Qt.AlignLeft, elided_title)
 
-        # Second text line: dot-separated WCAG-safe metadata (分类 · 3线 · 本机实测 · EPG)
+        # Second text line: dot-separated WCAG-safe metadata (分类 · 3源 · 本机实测 · EPG)
         meta_bits: list[str] = []
         cat_txt = str(row.category_label or "").strip()
         if cat_txt:
             meta_bits.append(cat_txt)
-        if row.line_count > 1:
-            meta_bits.append(f"{int(row.line_count)}线")
+        if int(getattr(row, "line_count", 1) or 1) > 1:
+            meta_bits.append(f"{int(row.line_count)}源")
         if int(getattr(row, "latency_ms", 0) or 0) > 0 and float(getattr(row, "tested_at", 0.0) or 0.0) > 0.0:
             meta_bits.append(LOCAL_MEASURED_LABEL)
         if row.requires_proxy:
@@ -800,34 +842,66 @@ class VirtualChannelListView(QListView):
         self._last_user_scroll_ts = time.monotonic()
         super().wheelEvent(event)
 
-    def snapshot_scroll_state(self) -> tuple[int, str, int]:
-        """Capture (vbar_px, top_visible_channel_key, top_row_y_offset) prior to a list update."""
+    def _clear_compat_widgets(self) -> None:
+        if not self._compat_widgets:
+            return
+        widgets = list(self._compat_widgets.values())
+        self._compat_widgets.clear()
+        for w in widgets:
+            try:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _effective_row_pitch(self) -> int:
+        if self._model.rowCount() >= 2:
+            r0 = self.visualRect(self._model.index(0, 0))
+            r1 = self.visualRect(self._model.index(1, 0))
+            if r0.isValid() and r1.isValid() and r1.top() > r0.top():
+                return int(r1.top() - r0.top())
+        return self.current_row_height()
+
+    def snapshot_scroll_state(self) -> tuple[int, str, int, int]:
+        """Capture (vbar_px, top_visible_channel_key, top_row_y_offset, top_row_index) prior to a list update."""
         vbar = self.verticalScrollBar()
         val = int(vbar.value()) if vbar is not None else 0
         first_idx = self.indexAt(QPoint(4, 4))
         if first_idx.isValid():
-            row = self._model.row_at(first_idx.row())
+            row_idx = int(first_idx.row())
+            row = self._model.row_at(row_idx)
             anchor_key = str(getattr(row.channel, "key", "") or "") if row is not None else ""
             top_offset = int(self.visualRect(first_idx).top())
-            return (val, anchor_key, top_offset)
-        return (val, "", 0)
+            return (val, anchor_key, top_offset, row_idx)
+        return (val, "", 0, -1)
 
-    def restore_scroll_state(self, state: tuple[int, str, int]) -> None:
+    def restore_scroll_state(self, state: tuple[int, str, int] | tuple[int, str, int, int]) -> None:
         """Restore vertical scroll position anchored to the previously top-visible channel."""
         vbar = self.verticalScrollBar()
         if vbar is None:
             return
         if vbar.maximum() == 0 and self._model.rowCount() > 0:
             self.doItemsLayout()
-        saved_val, anchor_key, top_offset = state
-        row_h = self.current_row_height()
+        if len(state) >= 4:
+            saved_val, anchor_key, top_offset, saved_idx = state[0], state[1], state[2], state[3]
+        else:
+            saved_val, anchor_key, top_offset = state[0], state[1], state[2]
+            saved_idx = -1
+        pitch = self._effective_row_pitch()
         target_val = 0
         if saved_val > 0:
             if anchor_key:
                 for idx, row in enumerate(self._model._rows):
                     if str(getattr(row.channel, "key", "") or "") == anchor_key:
                         if self.verticalScrollMode() == QListView.ScrollPerPixel:
-                            target_val = max(0, idx * row_h - top_offset)
+                            if saved_idx >= 0:
+                                if idx == saved_idx:
+                                    target_val = saved_val
+                                else:
+                                    target_val = max(0, saved_val + (idx - saved_idx) * pitch)
+                            else:
+                                target_val = max(0, idx * pitch - top_offset)
                         else:
                             target_val = idx
                         break
@@ -854,12 +928,15 @@ class VirtualChannelListView(QListView):
         scroll_to_selected: bool = False,
         update_model: bool = True,
     ) -> None:
-        self._compat_widgets.clear()
-        scroll_state = self.snapshot_scroll_state() if preserve_scroll else (0, "", 0)
+        self._clear_compat_widgets()
+        scroll_state = self.snapshot_scroll_state() if preserve_scroll else (0, "", 0, -1)
+        saved_vbar_val = scroll_state[0]
         prev_item = self.currentItem()
         prev_current_key = str(prev_item.data(Qt.UserRole) or "") if prev_item is not None else ""
 
         reset_occurred = False
+        vbar = self.verticalScrollBar()
+        lock_in_place = bool(preserve_scroll and not scroll_to_selected and vbar is not None)
         self._suppress_auto_scroll = not scroll_to_selected
         try:
             if update_model:
@@ -879,8 +956,7 @@ class VirtualChannelListView(QListView):
                 if reset_occurred or self.currentRow() != matched_idx:
                     self.setCurrentRow(matched_idx)
             elif self._model._rows:
-                vbar = self.verticalScrollBar()
-                at_top = vbar is None or (vbar.value() == 0 and not vbar.isSliderDown())
+                at_top = vbar is None or (saved_vbar_val == 0 and not vbar.isSliderDown())
                 if not preserve_scroll or (at_top and self.currentRow() < 0):
                     self.setCurrentRow(0)
         finally:
@@ -892,13 +968,22 @@ class VirtualChannelListView(QListView):
                     self.scrollTo(self._model.index(idx, 0), QListView.PositionAtCenter)
                     break
         elif preserve_scroll:
-            if reset_occurred or (scroll_state[0] > 0 and self.verticalScrollBar().value() != scroll_state[0]):
+            if not reset_occurred and lock_in_place and vbar is not None:
+                if vbar.value() != saved_vbar_val:
+                    self._programmatic_scroll = True
+                    prev_block = vbar.blockSignals(True)
+                    try:
+                        vbar.setValue(max(0, min(saved_vbar_val, int(vbar.maximum()))))
+                    finally:
+                        vbar.blockSignals(prev_block)
+                        self._programmatic_scroll = False
+            elif reset_occurred or (vbar is not None and vbar.value() != saved_vbar_val):
                 self.restore_scroll_state(scroll_state)
         else:
             self.reset_browsing_anchor()
 
     def clear(self) -> None:
-        self._compat_widgets.clear()
+        self._clear_compat_widgets()
         self._last_hover_row = -1
         self._model.set_rows([])
 
@@ -933,6 +1018,7 @@ class VirtualChannelListView(QListView):
         w = self._compat_widgets.get(proxy._row_index)
         if w is None:
             w = QWidget(self)
+            w.hide()
             lbl = QLabel(proxy._row.display_text, w)
             lbl.setToolTip(proxy._row.tooltip)
             self._compat_widgets[proxy._row_index] = w
