@@ -5,10 +5,11 @@ from collections.abc import Callable
 import inspect
 import os
 import threading
+import time
 import unicodedata
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -36,7 +37,13 @@ from ...core.search_history_store import (
     should_record_query,
 )
 from ..qthreads import FnWorker, disconnect_all, release
-from .ebook_widgets import AsyncCoverPool, EbookCatalogCard, normalize_book_card_dict
+from .ebook_widgets import (
+    AsyncCoverPool,
+    EbookCatalogCard,
+    is_qt_valid,
+    normalize_book_card_dict,
+    retire_child_widget,
+)
 from .motion import ShimmerSkeleton
 from .search_history_bar import SearchHistoryBar
 from .theme import studio_theme
@@ -56,6 +63,7 @@ _FORMAT_FILTER_OPTIONS: tuple[tuple[str, str], ...] = (
 )
 
 _DEFAULT_COLLAPSED_SOURCE_PILLS = 12
+_PARTIAL_RENDER_THROTTLE_MS = 90
 
 
 def _norm_identity_part(text: str) -> str:
@@ -123,10 +131,22 @@ class EbookDiscoverSection(QWidget):
         self._has_warm_cache_cards: bool = False
 
         self._cards: list[EbookCatalogCard] = []
+        self._grid_slots: dict[tuple[int, int], EbookCatalogCard] = {}
+        self._src_pill_pool: dict[str, QPushButton] = {}
         self._grid_cols: int = 2
+        self._reset_scroll_on_next_render: bool = True
+        self._last_partial_render_ts: float = 0.0
+        self._rendered_partial_req_key: tuple[int, str, str, str, int] | None = None
+        self._pending_partial_req_key: tuple[int, str, str, str, int] | None = None
+        self._pending_partial_mode: str = ""
+        self._pending_partial_status: str = ""
+        self._partial_flush_timer = QTimer(self)
+        self._partial_flush_timer.setSingleShot(True)
+        self._partial_flush_timer.timeout.connect(self._flush_pending_partial_render)
         self.category_buttons: dict[str, QPushButton] = {}
         self.source_buttons: dict[str, QPushButton] = {}
 
+        self.setAttribute(Qt.WA_StyledBackground, True)
         self._partial_received.connect(self._on_partial_results, Qt.QueuedConnection)
         self._build_ui()
         self.apply_theme()
@@ -205,6 +225,15 @@ class EbookDiscoverSection(QWidget):
         # 2. Recent Search History Strip (scope="ebook")
         self.history_bar = SearchHistoryBar(self, max_visible=8, compact=True)
         self.search_history_bar = self.history_bar
+        hb_ref = self.history_bar
+
+        def _safe_history_clear_layout() -> None:
+            while hb_ref._lay.count():
+                it = hb_ref._lay.takeAt(0)
+                if it is not None:
+                    retire_child_widget(it.widget())
+
+        self.history_bar._clear_layout = _safe_history_clear_layout  # type: ignore[method-assign]
         self.history_bar.bind_callbacks(
             load_fn=lambda: shared_search_history_store().list_recent("ebook", limit=8),
             on_select=self._on_history_selected,
@@ -381,11 +410,15 @@ class EbookDiscoverSection(QWidget):
 
     def apply_theme(self) -> None:
         """Apply dynamic theme tokens for icons and contextual retry banner."""
+        if not is_qt_valid(self):
+            return
         self._sync_icons()
         try:
+            bg_c = studio_theme.token("bg")
             card_bg = studio_theme.token("card2")
             border_c = studio_theme.token("border_strong")
             text_c = studio_theme.token("text")
+            self.setStyleSheet(f"QWidget#ebookDiscoverSection {{ background: {bg_c}; }}")
             self.retry_banner.setStyleSheet(
                 f"QFrame#ebookDiscoverRetryBanner {{"
                 f" background: {card_bg};"
@@ -403,11 +436,14 @@ class EbookDiscoverSection(QWidget):
 
     def _sync_icons(self) -> None:
         try:
+            pri_fg = studio_theme.token("bg") if studio_theme.is_dark else studio_theme.token("surface")
             self._search_lead_action.setIcon(studio_theme.icon("search", "muted", 14))
-            self.search_btn.setIcon(studio_theme.icon("search", "accent_fg", 14))
+            self.search_btn.setIcon(studio_theme.icon("search", "accent_fg", 14, color_override=pri_fg))
             self.manage_sources_btn.setIcon(studio_theme.icon("sliders", "muted", 14))
             if hasattr(self, "retry_banner_btn"):
-                self.retry_banner_btn.setIcon(studio_theme.icon("rotate_cw", "accent_fg", 13))
+                self.retry_banner_btn.setIcon(
+                    studio_theme.icon("rotate_cw", "accent_fg", 13, color_override=pri_fg)
+                )
         except RuntimeError:
             pass
 
@@ -447,6 +483,15 @@ class EbookDiscoverSection(QWidget):
         self.search_edit.setFocus(Qt.ShortcutFocusReason)
         self.search_edit.selectAll()
 
+    def _reset_partial_throttle(self) -> None:
+        if hasattr(self, "_partial_flush_timer") and self._partial_flush_timer.isActive():
+            self._partial_flush_timer.stop()
+        self._pending_partial_req_key = None
+        self._pending_partial_mode = ""
+        self._pending_partial_status = ""
+        self._rendered_partial_req_key = None
+        self._last_partial_render_ts = 0.0
+
     def shutdown(self) -> None:
         """Cancel any running discovery worker cleanly without blocking GUI teardown."""
         if self._shut:
@@ -465,10 +510,19 @@ class EbookDiscoverSection(QWidget):
         self._shut = True
         self._req_gen += 1
         self._active_request_key = None
+        self._reset_partial_throttle()
         disconnect_all(self._partial_received)
         self._cancel_active_worker()
         self._hide_retry_banner()
         self._clear_cards()
+        while self._src_flow.count():
+            li = self._src_flow.takeAt(0)
+            if li is not None:
+                retire_child_widget(li.widget())
+        for btn in self._src_pill_pool.values():
+            retire_child_widget(btn)
+        self._src_pill_pool.clear()
+        self.source_buttons.clear()
 
     # ------------------------------------------------------------------ Public actions
 
@@ -537,6 +591,8 @@ class EbookDiscoverSection(QWidget):
         gen = self._req_gen
         req_key: tuple[int, str, str, str, int] = (gen, target_sid, cat_key, "", safe_page)
         self._active_request_key = req_key
+        self._reset_partial_throttle()
+        self._reset_scroll_on_next_render = True
         self._cancel_active_worker()
 
         warm_cached: list[dict[str, Any]] = []
@@ -663,6 +719,8 @@ class EbookDiscoverSection(QWidget):
         req_key: tuple[int, str, str, str, int] = (gen, target_sid, "", clean_q, safe_page)
         self._active_request_key = req_key
         self._has_warm_cache_cards = False
+        self._reset_partial_throttle()
+        self._reset_scroll_on_next_render = True
         self._cancel_active_worker()
         self._enter_loading_feedback(f"正在检索「{clean_q}」…")
 
@@ -760,6 +818,7 @@ class EbookDiscoverSection(QWidget):
         self._interrupted_request = interrupted
         self._req_gen += 1
         self._active_request_key = None
+        self._reset_partial_throttle()
         self._cancel_active_worker()
         self.status_label.setText("已取消进行中的检索")
         if not self._cards:
@@ -982,12 +1041,60 @@ class EbookDiscoverSection(QWidget):
             self._queried_source_count = max(resp_n, len(counts), 1 if target_sid else 0)
             filtered = self._filter_items()
             live_status = f"正在检索书源… 已响应 {resp_n}/{tot_n} · 已找到 {len(filtered)} 本"
-            self._render_filtered_results(status_override=live_status, keep_skeleton_if_empty=True)
-            if not filtered:
-                self.status_label.setText(live_status)
+            self.status_label.setText(live_status)
+
+            now = time.monotonic()
+            throttle_s = _PARTIAL_RENDER_THROTTLE_MS / 1000.0
+            is_first_wave = self._rendered_partial_req_key != validated
+            elapsed = now - self._last_partial_render_ts
+            if is_first_wave or elapsed >= throttle_s:
+                if self._partial_flush_timer.isActive():
+                    self._partial_flush_timer.stop()
+                self._pending_partial_req_key = None
+                self._pending_partial_mode = ""
+                self._pending_partial_status = ""
+                self._rendered_partial_req_key = validated
+                self._last_partial_render_ts = now
+                self._render_filtered_results(
+                    status_override=live_status,
+                    keep_skeleton_if_empty=True,
+                )
+                if not filtered:
+                    self.status_label.setText(live_status)
+            else:
+                self._pending_partial_req_key = validated
+                self._pending_partial_mode = mode
+                self._pending_partial_status = live_status
+                if not self._partial_flush_timer.isActive():
+                    rem_ms = max(
+                        16,
+                        min(_PARTIAL_RENDER_THROTTLE_MS, int(round((throttle_s - elapsed) * 1000.0))),
+                    )
+                    self._partial_flush_timer.start(rem_ms)
         else:
             found_n = len(self._filter_items()) if self._raw_items else 0
             self.status_label.setText(f"正在检索书源… 已响应 {resp_n}/{tot_n} · 已找到 {found_n} 本")
+
+    def _flush_pending_partial_render(self) -> None:
+        req_key = self._pending_partial_req_key
+        mode = self._pending_partial_mode
+        status_txt = self._pending_partial_status
+        self._pending_partial_req_key = None
+        self._pending_partial_mode = ""
+        self._pending_partial_status = ""
+        if req_key is None:
+            return
+        validated = self._validate_callback_key(req_key, expected_mode=mode, worker=None)
+        if validated is None:
+            return
+        self._rendered_partial_req_key = validated
+        self._last_partial_render_ts = time.monotonic()
+        self._render_filtered_results(
+            status_override=status_txt,
+            keep_skeleton_if_empty=True,
+        )
+        if status_txt and not self._cards:
+            self.status_label.setText(status_txt)
 
     def _on_category_done(
         self,
@@ -1006,6 +1113,7 @@ class EbookDiscoverSection(QWidget):
             return
 
         _gen, target_sid, cat_id, _kw, page = validated
+        self._reset_partial_throttle()
         self._active_request_key = None
         had_warm_cache = self._has_warm_cache_cards
         self._has_warm_cache_cards = False
@@ -1076,6 +1184,7 @@ class EbookDiscoverSection(QWidget):
             return
 
         _gen, target_sid, _cat_id, kw, page = validated
+        self._reset_partial_throttle()
         self._active_request_key = None
 
         if error is not None:
@@ -1152,12 +1261,7 @@ class EbookDiscoverSection(QWidget):
             sources = list(sources_snapshot)
 
         while self._src_flow.count():
-            li = self._src_flow.takeAt(0)
-            w = li.widget() if li is not None else None
-            if w is not None:
-                w.setParent(None)
-                w.deleteLater()
-        self.source_buttons.clear()
+            self._src_flow.takeAt(0)
 
         enabled_sources = [s for s in sources if s.get("enabled", True)]
         name_by_id: dict[str, str] = {}
@@ -1196,17 +1300,6 @@ class EbookDiscoverSection(QWidget):
 
         total_count = len(self._raw_items)
         all_label = f"全部书源 · {total_count}" if total_count > 0 and not self._active_source_id else "全部书源"
-        all_btn = QPushButton(all_label, self._src_pills_host)
-        all_btn.setObjectName("ebookSrcPill_all")
-        all_btn.setProperty("pill", True)
-        all_btn.setCheckable(True)
-        all_btn.setChecked(not self._active_source_id)
-        all_btn.setCursor(Qt.PointingHandCursor)
-        all_btn.setMinimumHeight(26)
-        all_btn.setToolTip("显示全部书源结果")
-        all_btn.clicked.connect(lambda _c=False: self._on_source_pill_clicked(""))
-        self._src_flow.addWidget(all_btn)
-        self.source_buttons[""] = all_btn
 
         hit_count_positive = sum(1 for sid in candidate_ids if self._source_counts.get(sid, 0) > 0)
         visible_cap = max(_DEFAULT_COLLAPSED_SOURCE_PILLS, hit_count_positive)
@@ -1215,34 +1308,56 @@ class EbookDiscoverSection(QWidget):
         if self._active_source_id and self._active_source_id not in shown_ids:
             shown_ids = [*shown_ids, self._active_source_id]
 
+        desired_specs: list[tuple[str, str, str, bool, str, bool]] = [
+            ("", "ebookSrcPill_all", all_label, not self._active_source_id, "显示全部书源结果", False),
+        ]
         for sid in shown_ids:
             disp = name_by_id.get(sid, sid)
             cnt = int(self._source_counts.get(sid, 0) or 0)
             pill_text = f"{disp} · {cnt}" if cnt > 0 else disp
-            btn = QPushButton(pill_text, self._src_pills_host)
-            btn.setObjectName(f"ebookSrcPill_{sid}")
-            btn.setProperty("pill", True)
-            btn.setCheckable(True)
-            btn.setChecked(self._active_source_id == sid)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setMinimumHeight(26)
-            btn.setToolTip("按此书源筛选结果")
-            btn.clicked.connect(lambda _c=False, s=sid: self._on_source_pill_clicked(s))
-            self._src_flow.addWidget(btn)
-            self.source_buttons[sid] = btn
-
+            desired_specs.append(
+                (sid, f"ebookSrcPill_{sid}", pill_text, self._active_source_id == sid, "按此书源筛选结果", False)
+            )
         if need_toggle:
             hidden_n = max(0, len(candidate_ids) - len(shown_ids))
             toggle_txt = "收起书源" if self._sources_expanded else f"更多书源 (+{hidden_n})"
-            toggle_btn = QPushButton(toggle_txt, self._src_pills_host)
-            toggle_btn.setObjectName("ebookSrcPillToggle")
-            toggle_btn.setProperty("tier", "ghost")
-            toggle_btn.setProperty("pill", True)
-            toggle_btn.setCursor(Qt.PointingHandCursor)
-            toggle_btn.setMinimumHeight(26)
-            toggle_btn.setToolTip("展开或收起书源")
-            toggle_btn.clicked.connect(self._toggle_sources_expanded)
-            self._src_flow.addWidget(toggle_btn)
+            desired_specs.append(
+                ("__toggle__", "ebookSrcPillToggle", toggle_txt, False, "展开或收起书源", True)
+            )
+
+        desired_keys = {spec[0] for spec in desired_specs}
+        for stale_key in [k for k in self._src_pill_pool if k not in desired_keys]:
+            stale_btn = self._src_pill_pool.pop(stale_key)
+            retire_child_widget(stale_btn)
+
+        self.source_buttons.clear()
+        host_vis = self._src_pills_host.isVisible()
+        for pool_key, obj_name, label, checked, tip, is_toggle in desired_specs:
+            btn = self._src_pill_pool.get(pool_key)
+            if not is_qt_valid(btn):
+                btn = QPushButton(label, self._src_pills_host)
+                btn.setObjectName(obj_name)
+                btn.setProperty("pill", True)
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setMinimumHeight(26)
+                if is_toggle:
+                    btn.setProperty("tier", "ghost")
+                    btn.clicked.connect(self._toggle_sources_expanded)
+                else:
+                    btn.setCheckable(True)
+                    btn.clicked.connect(lambda _c=False, s=pool_key: self._on_source_pill_clicked(s))
+                self._src_pill_pool[pool_key] = btn
+            else:
+                if btn.text() != label:
+                    btn.setText(label)
+            btn.setToolTip(tip)
+            if not is_toggle and btn.isChecked() != checked:
+                btn.setChecked(checked)
+            self._src_flow.addWidget(btn)
+            if btn.isHidden() or (host_vis and not btn.isVisible()):
+                btn.show()
+            if not is_toggle:
+                self.source_buttons[pool_key] = btn
 
         if not self._initial_loaded and not self._raw_items and self._active_worker is None:
             self.status_label.setText(f"已检索 {len(enabled_sources)} 个书源 · 共 0 本")
@@ -1272,6 +1387,7 @@ class EbookDiscoverSection(QWidget):
                 self._interrupted_request = None
                 self._hide_retry_banner()
             self._sync_source_pill_checked()
+            self._reset_scroll_on_next_render = True
             self._render_filtered_results()
             return
         self.load_category(self._active_category or "all", source_id=sid, page=1)
@@ -1281,6 +1397,7 @@ class EbookDiscoverSection(QWidget):
             return
         if not self._initial_loaded and not self._raw_items:
             return
+        self._reset_scroll_on_next_render = True
         self._render_filtered_results()
 
     def _on_search_submitted(self) -> None:
@@ -1465,24 +1582,96 @@ class EbookDiscoverSection(QWidget):
         self._grid_cols = new_cols
         self._place_cards_in_grid()
 
+    @staticmethod
+    def _item_identity_keys(item: dict[str, Any]) -> tuple[str, str, tuple[str, str]]:
+        norm = normalize_book_card_dict(item)
+        bid = str(norm.get("book_id") or "").strip()
+        burl = str(norm.get("book_url") or norm.get("source_url") or "").strip()
+        t_key = _norm_identity_part(norm.get("title") or "")
+        a_key = _norm_identity_part(norm.get("author") or "")
+        return bid, burl, (t_key, a_key)
+
+    @staticmethod
+    def _visual_item_signature(item: dict[str, Any]) -> tuple[Any, ...]:
+        norm = normalize_book_card_dict(item)
+        cov_bytes = norm.get("cover_bytes") or b""
+        return (
+            norm.get("title"),
+            norm.get("author"),
+            norm.get("category"),
+            norm.get("source_name"),
+            norm.get("intro"),
+            tuple(norm.get("formats") or ()),
+            norm.get("format_badge"),
+            bool(norm.get("offline")),
+            norm.get("status"),
+            round(float(norm.get("progress_pct") or 0.0), 2),
+            int(norm.get("total_chapters") or 0),
+            norm.get("cover_url"),
+            norm.get("cover_path"),
+            len(cov_bytes),
+            norm.get("pub_year"),
+            norm.get("language"),
+        )
+
+    def _create_catalog_card(self, enriched: dict[str, Any]) -> EbookCatalogCard:
+        card = EbookCatalogCard(
+            enriched,
+            self.grid_container,
+            mode="horizontal",
+            cover_pool=self.cover_pool,
+            store=self.store,
+        )
+        card.read_requested.connect(self.open_book_requested.emit)
+        card.cache_requested.connect(self.cache_book_requested.emit)
+        card.export_requested.connect(self.export_book_requested.emit)
+        card.cover_widget.clicked.connect(card._emit_read)
+        return card
+
     def _clear_cards(self) -> None:
+        self._grid_slots.clear()
+        seen: set[int] = set()
         while self.grid_layout.count():
             li = self.grid_layout.takeAt(0)
             w = li.widget() if li is not None else None
             if w is not None:
-                w.setParent(None)
-                w.deleteLater()
+                seen.add(id(w))
+                retire_child_widget(w)
+        for card in self._cards:
+            if id(card) not in seen:
+                retire_child_widget(card)
         self._cards.clear()
 
     def _place_cards_in_grid(self) -> None:
-        while self.grid_layout.count():
-            self.grid_layout.takeAt(0)
         cols = max(1, self._grid_cols)
         self.grid_layout.setColumnStretch(0, 1)
         self.grid_layout.setColumnStretch(1, 1 if cols > 1 else 0)
+
+        desired_slots: dict[tuple[int, int], EbookCatalogCard] = {}
+        desired_set = set(self._cards)
         for idx, card in enumerate(self._cards):
+            if not is_qt_valid(card):
+                continue
             row, col = divmod(idx, cols)
-            self.grid_layout.addWidget(card, row, col)
+            desired_slots[(row, col)] = card
+
+        for slot, old_card in list(self._grid_slots.items()):
+            if not is_qt_valid(old_card):
+                self._grid_slots.pop(slot, None)
+                continue
+            if desired_slots.get(slot) is not old_card:
+                self.grid_layout.removeWidget(old_card)
+                self._grid_slots.pop(slot, None)
+                if old_card not in desired_set:
+                    retire_child_widget(old_card)
+
+        container_vis = self.grid_container.isVisible()
+        for (row, col), card in desired_slots.items():
+            if self._grid_slots.get((row, col)) is not card:
+                self.grid_layout.addWidget(card, row, col)
+                self._grid_slots[(row, col)] = card
+            if card.isHidden() or (container_vis and not card.isVisible()):
+                card.show()
 
     def _render_filtered_results(
         self,
@@ -1501,9 +1690,8 @@ class EbookDiscoverSection(QWidget):
             )
             self.status_label.setText(f"已检索 {n_sources} 个书源 · 共 {len(filtered)} 本")
 
-        self._clear_cards()
-
         if not filtered:
+            self._clear_cards()
             if keep_skeleton_if_empty:
                 self.content_stack.setCurrentWidget(self.loading_skeleton)
             else:
@@ -1511,26 +1699,89 @@ class EbookDiscoverSection(QWidget):
             return
 
         by_id, by_url, by_identity = self._build_store_lookup()
+        enriched_items = [
+            self._enrich_with_store_state(raw_item, by_id, by_url, by_identity)
+            for raw_item in filtered
+        ]
+
+        live_existing = [card for card in self._cards if is_qt_valid(card)]
+        by_bid_url: dict[tuple[str, str], list[EbookCatalogCard]] = {}
+        by_bid_map: dict[str, list[EbookCatalogCard]] = {}
+        by_url_map: dict[str, list[EbookCatalogCard]] = {}
+        by_ta_map: dict[tuple[str, str], list[EbookCatalogCard]] = {}
+        for card in live_existing:
+            c_bid, c_url, c_ta = self._item_identity_keys(card._item)
+            if c_bid and c_url:
+                by_bid_url.setdefault((c_bid, c_url), []).append(card)
+            if c_bid:
+                by_bid_map.setdefault(c_bid, []).append(card)
+            if c_url:
+                by_url_map.setdefault(c_url, []).append(card)
+            if c_ta[0]:
+                by_ta_map.setdefault(c_ta, []).append(card)
+
+        used_ids: set[int] = set()
+
+        def _claim(bucket: list[EbookCatalogCard] | None) -> EbookCatalogCard | None:
+            if not bucket:
+                return None
+            for cand in bucket:
+                if id(cand) not in used_ids:
+                    used_ids.add(id(cand))
+                    return cand
+            return None
+
+        resolved_cards: list[EbookCatalogCard | None] = [None] * len(enriched_items)
+
+        # Pass 1: preserve existing card instances in place by book identity
+        for idx, enriched in enumerate(enriched_items):
+            e_bid, e_url, e_ta = self._item_identity_keys(enriched)
+            matched = (
+                (_claim(by_bid_url.get((e_bid, e_url))) if (e_bid and e_url) else None)
+                or (_claim(by_bid_map.get(e_bid)) if e_bid else None)
+                or (_claim(by_url_map.get(e_url)) if e_url else None)
+                or (_claim(by_ta_map.get(e_ta)) if e_ta[0] else None)
+            )
+            if matched is not None:
+                if self._visual_item_signature(matched._item) != self._visual_item_signature(enriched):
+                    matched.set_item(enriched)
+                else:
+                    matched._item = normalize_book_card_dict(enriched)
+                resolved_cards[idx] = matched
+
+        # Pass 2: reuse any leftover live cards before allocating new widgets
+        unused_cards = [c for c in live_existing if id(c) not in used_ids]
+        unused_iter = iter(unused_cards)
+        still_unused: list[EbookCatalogCard] = []
+
+        final_cards: list[EbookCatalogCard] = []
+        for idx, enriched in enumerate(enriched_items):
+            existing_card = resolved_cards[idx]
+            if existing_card is not None:
+                final_cards.append(existing_card)
+                continue
+            recycled = next(unused_iter, None)
+            if recycled is not None:
+                recycled.set_selected(False)
+                recycled.set_item(enriched)
+                final_cards.append(recycled)
+            else:
+                final_cards.append(self._create_catalog_card(enriched))
+
+        still_unused.extend(unused_iter)
+        for surplus_card in still_unused:
+            for slot, mapped in list(self._grid_slots.items()):
+                if mapped is surplus_card:
+                    self._grid_slots.pop(slot, None)
+            retire_child_widget(surplus_card, self.grid_layout)
+
+        self._cards = final_cards
         self.content_stack.setCurrentWidget(self.scroll_area)
         self._grid_cols = self._compute_column_count()
-
-        for raw_item in filtered:
-            enriched = self._enrich_with_store_state(raw_item, by_id, by_url, by_identity)
-            card = EbookCatalogCard(
-                enriched,
-                self.grid_container,
-                mode="horizontal",
-                cover_pool=self.cover_pool,
-                store=self.store,
-            )
-            card.read_requested.connect(self.open_book_requested.emit)
-            card.cache_requested.connect(self.cache_book_requested.emit)
-            card.export_requested.connect(self.export_book_requested.emit)
-            card.cover_widget.clicked.connect(card._emit_read)
-            self._cards.append(card)
-
         self._place_cards_in_grid()
-        self.scroll_area.verticalScrollBar().setValue(0)
+        if self._reset_scroll_on_next_render:
+            self._reset_scroll_on_next_render = False
+            self.scroll_area.verticalScrollBar().setValue(0)
 
     def _show_idle_empty_state(self) -> None:
         self._empty_action_mode = "browse_all"

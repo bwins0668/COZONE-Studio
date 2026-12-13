@@ -27,11 +27,13 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
+import shiboken6
 
 from ...core.ebook_ast import (
     CATEGORY_LABELS,
@@ -44,16 +46,61 @@ from .motion import attach_console_hover
 from .theme import resolved_tokens, studio_theme
 from .widgets import StatusBadge, _bind_theme_changed
 
-# Editorial hardcover jacket palettes: (top_hex, bottom_hex, rule_hex, title_hex, author_hex)
-# Strictly monochrome / warm editorial tones — zero electric cyan or blue.
-_JACKET_PALETTES: tuple[tuple[str, str, str, str, str], ...] = (
-    ("#17171c", "#0d0d11", "#d4d4d8", "#f4f4f6", "#a1a1aa"),  # Obsidian Pearl
-    ("#211e1b", "#131110", "#d6cec2", "#f5f2ec", "#aca397"),  # Warm Slate
-    ("#251c12", "#15100a", "#c9a66b", "#f7efe2", "#bfa985"),  # Muted Gold
-    ("#271418", "#160b0e", "#c68f96", "#f7ecee", "#ba989d"),  # Editorial Burgundy
-    ("#181e19", "#0f1310", "#a3b5a4", "#eef3ee", "#9ba99c"),  # Sage Charcoal
-    ("#241813", "#150e0b", "#c5957a", "#f6ede8", "#b89c8d"),  # Warm Umber
+# Editorial hardcover jacket palettes: (top_rgb, bottom_rgb, rule_rgb, title_rgb, author_rgb)
+# Strictly monochrome / warm editorial tones — zero electric cyan or blue, WCAG >= 5.2:1 text contrast.
+_RgbTriplet = tuple[int, int, int]
+_JACKET_PALETTES: tuple[tuple[_RgbTriplet, _RgbTriplet, _RgbTriplet, _RgbTriplet, _RgbTriplet], ...] = (
+    ((23, 23, 28), (13, 13, 17), (212, 212, 216), (244, 244, 246), (161, 161, 170)),  # Obsidian Pearl
+    ((33, 30, 27), (19, 17, 16), (214, 206, 194), (245, 242, 236), (172, 163, 151)),  # Warm Slate
+    ((37, 28, 18), (21, 16, 10), (201, 166, 107), (247, 239, 226), (191, 169, 133)),  # Muted Gold
+    ((39, 20, 24), (22, 11, 14), (198, 143, 150), (247, 236, 238), (186, 152, 157)),  # Editorial Burgundy
+    ((24, 30, 25), (15, 19, 16), (163, 181, 164), (238, 243, 238), (155, 169, 156)),  # Sage Charcoal
+    ((36, 24, 19), (21, 14, 11), (197, 149, 122), (246, 237, 232), (184, 156, 141)),  # Warm Umber
 )
+
+
+def is_qt_valid(obj: Any) -> bool:
+    """Return True when ``obj`` is a live Python & Shiboken C++ QObject/QWidget."""
+    return obj is not None and bool(shiboken6.isValid(obj))
+
+
+def retire_child_widget(w: QWidget | None, layout: QLayout | None = None) -> None:
+    """Safely detach ``w`` from ``layout`` and schedule C++ deletion without promoting it to a top-level window."""
+    if w is None or not shiboken6.isValid(w):
+        return
+    if layout is not None and shiboken6.isValid(layout):
+        layout.removeWidget(w)
+    w.blockSignals(True)
+    w.hide()
+    w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    w.setObjectName("")
+    w.deleteLater()
+
+
+def _srgb_luminance(c: QColor) -> float:
+    def _lin(v: int) -> float:
+        s = v / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(c.red()) + 0.7152 * _lin(c.green()) + 0.0722 * _lin(c.blue())
+
+
+def _wcag_contrast(a: QColor, b: QColor) -> float:
+    l1, l2 = _srgb_luminance(a), _srgb_luminance(b)
+    return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+
+
+def _best_contrast_fg(bg_color_str: str, tokens: dict[str, str]) -> str:
+    """Select the theme foreground token achieving maximum WCAG contrast against ``bg_color_str``."""
+    bg_c = QColor(bg_color_str)
+    candidates = (
+        tokens["accent_fg"],
+        tokens["bg"],
+        tokens["surface"],
+        tokens["card"],
+        tokens["text"],
+    )
+    return max(candidates, key=lambda cand: _wcag_contrast(QColor(cand), bg_c))
 
 _KNOWN_FORMAT_BADGES: dict[str, str] = {
     "epub": "EPUB",
@@ -365,6 +412,8 @@ class EbookCoverWidget(QWidget):
         _bind_theme_changed(self, "apply_theme")
 
     def apply_theme(self) -> None:
+        if not shiboken6.isValid(self):
+            return
         self.update()
 
     _on_theme_updated = apply_theme
@@ -394,6 +443,8 @@ class EbookCoverWidget(QWidget):
         format_badge: str | None = None,
         offline: bool | None = None,
     ) -> None:
+        if not shiboken6.isValid(self):
+            return
         self._title = _clean_display_token(title)
         self._author = _clean_display_token(author)
         if format_badge is not None:
@@ -403,27 +454,39 @@ class EbookCoverWidget(QWidget):
         self.update()
 
     def set_title(self, title: str) -> None:
+        if not shiboken6.isValid(self):
+            return
         self._title = _clean_display_token(title)
         self.update()
 
     def set_author(self, author: str) -> None:
+        if not shiboken6.isValid(self):
+            return
         self._author = _clean_display_token(author)
         self.update()
 
     def set_format_badge(self, badge: str) -> None:
+        if not shiboken6.isValid(self):
+            return
         self._format_badge = _clean_display_token(badge).upper()
         self.update()
 
     def set_offline(self, offline: bool) -> None:
+        if not shiboken6.isValid(self):
+            return
         self._offline = bool(offline)
         self.update()
 
     def clear_cover(self) -> None:
+        if not shiboken6.isValid(self):
+            return
         self._source_pixmap = None
         self._cropped_cache = None
         self.update()
 
     def set_cover_pixmap(self, pm: QPixmap | QImage | None) -> bool:
+        if not shiboken6.isValid(self):
+            return False
         if pm is None:
             self.clear_cover()
             return False
@@ -437,6 +500,8 @@ class EbookCoverWidget(QWidget):
         return True
 
     def set_cover_path(self, path: Path | str | None) -> bool:
+        if not shiboken6.isValid(self):
+            return False
         raw = str(path or "").strip()
         if not raw:
             self.clear_cover()
@@ -456,6 +521,8 @@ class EbookCoverWidget(QWidget):
         return self.set_cover_pixmap(img)
 
     def set_cover_bytes(self, raw: bytes | bytearray | memoryview | None) -> bool:
+        if not shiboken6.isValid(self):
+            return False
         if not raw:
             self.clear_cover()
             return False
@@ -509,16 +576,16 @@ class EbookCoverWidget(QWidget):
 
     def _paint_hardcover_jacket(self, p: QPainter, rect: QRectF) -> None:
         seed = self._seed_bytes()
-        top_hex, bot_hex, rule_hex, title_hex, author_hex = _JACKET_PALETTES[seed[0] % len(_JACKET_PALETTES)]
+        top_rgb, bot_rgb, rule_rgb, title_rgb, author_rgb = _JACKET_PALETTES[seed[0] % len(_JACKET_PALETTES)]
         motif = seed[1] % 5
 
         grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        grad.setColorAt(0.0, QColor(top_hex))
-        grad.setColorAt(1.0, QColor(bot_hex))
+        grad.setColorAt(0.0, QColor(*top_rgb))
+        grad.setColorAt(1.0, QColor(*bot_rgb))
         p.fillRect(rect, grad)
 
         w, h = rect.width(), rect.height()
-        accent_c = QColor(rule_hex)
+        accent_c = QColor(*rule_rgb)
 
         # Subtle geometric book-cover motifs (zero cyan/blue)
         p.save()
@@ -621,7 +688,7 @@ class EbookCoverWidget(QWidget):
         wrapped_lines = self._wrap_cover_title(display_title, t_fm, int(avail_w), max_lines)
 
         p.setFont(title_font)
-        p.setPen(QColor(title_hex))
+        p.setPen(QColor(*title_rgb))
         opt = QTextOption(Qt.AlignLeft | Qt.AlignBottom if h >= 104.0 else Qt.AlignLeft | Qt.AlignVCenter)
         opt.setWrapMode(QTextOption.NoWrap)
         p.drawText(title_rect, "\n".join(wrapped_lines), opt)
@@ -634,7 +701,7 @@ class EbookCoverWidget(QWidget):
                 QPointF(rect.left() + left_pad + min(avail_w * 0.55, 36.0), rule_y),
             )
             p.setFont(author_font)
-            p.setPen(QColor(author_hex))
+            p.setPen(QColor(*author_rgb))
             elided_author = author_fm.elidedText(self._author, Qt.ElideRight, int(avail_w))
             author_rect = QRectF(
                 rect.left() + left_pad,
@@ -698,15 +765,20 @@ class EbookCoverWidget(QWidget):
         pill_h = float(max(15, fm.height() + 3))
         pad_y = 5.0
 
+        toks = resolved_tokens(studio_theme.name, studio_theme.accent_key)
         left_edge = rect.left() + 6.0
         if self._format_badge:
             txt = self._format_badge[:6]
             pw = min(w - 12.0, float(fm.horizontalAdvance(txt) + 10))
             pr = QRectF(left_edge, rect.top() + pad_y, pw, pill_h)
-            p.setPen(QPen(QColor(244, 244, 246, 56), 0.8))
-            p.setBrush(QColor(9, 9, 11, 204))
+            fmt_bg = QColor(toks["card2"])
+            fmt_bg.setAlpha(248)
+            fmt_border = QColor(toks["border_strong"])
+            fmt_border.setAlpha(185)
+            p.setPen(QPen(fmt_border, 0.85))
+            p.setBrush(fmt_bg)
             p.drawRoundedRect(pr, 4.0, 4.0)
-            p.setPen(QColor("#f4f4f6"))
+            p.setPen(QColor(toks["text"]))
             p.drawText(pr, Qt.AlignCenter, txt)
             left_edge = pr.right() + 4.0
 
@@ -716,10 +788,17 @@ class EbookCoverWidget(QWidget):
             ox = rect.right() - 5.0 - ow
             if ox >= left_edge - 1.0:
                 or_rect = QRectF(ox, rect.top() + pad_y, ow, pill_h)
-                p.setPen(QPen(QColor(228, 228, 231, 76), 0.8))
-                p.setBrush(QColor(24, 24, 29, 218))
+                off_bg_solid = QColor(toks["ok_bg"])
+                off_fg = QColor(toks["ok"])
+                if _wcag_contrast(off_fg, off_bg_solid) < 4.5:
+                    off_fg = QColor(toks["text"])
+                off_bg = QColor(off_bg_solid)
+                off_bg.setAlpha(250)
+                off_border = QColor(off_fg.red(), off_fg.green(), off_fg.blue(), 110)
+                p.setPen(QPen(off_border, 0.85))
+                p.setBrush(off_bg)
                 p.drawRoundedRect(or_rect, 4.0, 4.0)
-                p.setPen(QColor("#e4e4e7"))
+                p.setPen(off_fg)
                 p.drawText(or_rect, Qt.AlignCenter, off_txt)
 
     def paintEvent(self, _event) -> None:  # noqa: N802
@@ -866,6 +945,8 @@ class AsyncCoverPool(QObject):
         store: Any | None = None,
     ) -> str:
         """Bind widget metadata and schedule non-blocking cover resolution if needed."""
+        if widget is None or not shiboken6.isValid(widget):
+            return ""
         norm = normalize_book_card_dict(item)
         widget.set_book_meta(
             norm["title"],
@@ -904,8 +985,12 @@ class AsyncCoverPool(QObject):
         if self._shut or not has_remote_or_bytes or key in self._failed_keys:
             return key
 
-        # Subscribe widget via weakref
-        refs = [r for r in self._subscribers.get(key, ()) if r() is not None and r() is not widget]
+        # Subscribe widget via weakref, pruning any deleted C++ wrappers
+        refs: list[weakref.ReferenceType[EbookCoverWidget]] = []
+        for r in self._subscribers.get(key, ()):
+            w = r()
+            if w is not None and shiboken6.isValid(w) and w is not widget:
+                refs.append(r)
         refs.append(weakref.ref(widget))
         self._subscribers[key] = refs
 
@@ -930,24 +1015,42 @@ class AsyncCoverPool(QObject):
     request_cover = bind_widget
 
     def prioritize_widget(self, widget: EbookCoverWidget) -> None:
+        if self._shut or widget is None or not shiboken6.isValid(widget):
+            return
         key = widget.cover_key
         if not key or key in self._inflight or key not in self._pending_payloads:
             return
+        live_refs = [
+            r
+            for r in self._subscribers.get(key, ())
+            if (w := r()) is not None and shiboken6.isValid(w)
+        ]
+        if not live_refs:
+            self._subscribers.pop(key, None)
+            self._pending_payloads.pop(key, None)
+            if key in self._queue:
+                self._queue.remove(key)
+            return
+        self._subscribers[key] = live_refs
         if key in self._queue:
             self._queue.remove(key)
         self._queue.appendleft(key)
         self._pump()
 
     def _pump(self) -> None:
-        if self._shut:
+        if self._shut or not shiboken6.isValid(self):
             return
         while len(self._inflight) < self._max_workers and self._queue:
             key = self._queue.popleft()
             payload = self._pending_payloads.get(key)
             if payload is None:
                 continue
-            # Skip keys whose widgets were all garbage-collected
-            live_refs = [r for r in self._subscribers.get(key, ()) if r() is not None]
+            # Skip keys whose widgets were garbage-collected or C++-deleted via deleteLater()
+            live_refs = [
+                r
+                for r in self._subscribers.get(key, ())
+                if (w := r()) is not None and shiboken6.isValid(w)
+            ]
             if not live_refs:
                 self._subscribers.pop(key, None)
                 self._pending_payloads.pop(key, None)
@@ -985,6 +1088,8 @@ class AsyncCoverPool(QObject):
             self._inflight.pop(key, None)
         disconnect_all(worker.done)
         release(worker)
+        if not shiboken6.isValid(self):
+            return
         payload = self._pending_payloads.pop(key, None)
         refs = self._subscribers.pop(key, [])
 
@@ -1002,7 +1107,7 @@ class AsyncCoverPool(QObject):
                             pass
                 for ref in refs:
                     w = ref()
-                    if w is not None and w.cover_key == key:
+                    if w is not None and shiboken6.isValid(w) and w.cover_key == key:
                         w.set_cover_pixmap(pix)
                 self.cover_loaded.emit(key, path_str)
             else:
@@ -1123,20 +1228,27 @@ class EbookCatalogCard(QFrame):
         self.intro_label.setWordWrap(True)
 
     def _sync_icons(self) -> None:
+        if not shiboken6.isValid(self):
+            return
         is_grid = self._mode == "grid"
         sz = 12 if is_grid else 13
-        pri_icon_hex = "#09090b" if studio_theme.is_dark else "#ffffff"
-        self.read_btn.setIcon(studio_theme.icon("play", "accent_fg", sz, color_override=pri_icon_hex))
+        t = resolved_tokens(studio_theme.name, studio_theme.accent_key)
+        pri_fg = _best_contrast_fg(t["accent"], t)
+        self.read_btn.setIcon(studio_theme.icon("play", "accent_fg", sz, color_override=pri_fg))
         self.cache_btn.setIcon(studio_theme.icon("download", "text", sz))
         self.export_btn.setIcon(studio_theme.icon("layers", "muted", sz))
         self.update()
 
     def apply_theme(self) -> None:
+        if not shiboken6.isValid(self):
+            return
         t = resolved_tokens(studio_theme.name, studio_theme.accent_key)
-        is_dark = studio_theme.is_dark
-        pri_bg = "#ffffff" if is_dark else "#09090b"
-        pri_fg = "#09090b" if is_dark else "#ffffff"
-        pri_hover = "#e4e4e7" if is_dark else "#27272a"
+        pri_bg = t["accent"]
+        pri_fg = _best_contrast_fg(pri_bg, t)
+        pri_hover = t["accent_hover"]
+        pri_hover_fg = _best_contrast_fg(pri_hover, t)
+        pri_pressed = t["accent_pressed"]
+        pri_pressed_fg = _best_contrast_fg(pri_pressed, t)
         border_col = t["accent"] if self._selected else t["border"]
         border_w = "1.5px" if self._selected else "1px"
         card_r = int(studio_theme.metric("card_r"))
@@ -1148,7 +1260,9 @@ class EbookCatalogCard(QFrame):
             f" QFrame#studioCard QPushButton[tier=\"primary\"] {{ background: {pri_bg}; color: {pri_fg}; "
             f"border: 1px solid {pri_bg}; border-radius: 8px; font-weight: 600; }}"
             f" QFrame#studioCard QPushButton[tier=\"primary\"]:hover {{ background: {pri_hover}; "
-            f"border-color: {pri_hover}; }}"
+            f"color: {pri_hover_fg}; border-color: {pri_hover}; }}"
+            f" QFrame#studioCard QPushButton[tier=\"primary\"]:pressed {{ background: {pri_pressed}; "
+            f"color: {pri_pressed_fg}; border-color: {pri_pressed}; }}"
             f" QFrame#studioCard QPushButton[pill=\"true\"] {{ background: {t['card2']}; color: {t['text']}; "
             f"border: 1px solid {t['border_strong']}; border-radius: 13px; }}"
             f" QFrame#studioCard QPushButton[pill=\"true\"]:hover {{ background: {t['hover']}; }}"
@@ -1161,7 +1275,8 @@ class EbookCatalogCard(QFrame):
         self.category_badge.update()
         self.source_badge.update()
         for chip in self._chip_widgets:
-            chip.update()
+            if shiboken6.isValid(chip):
+                chip.update()
         self._refresh_elided_labels()
         self.update()
 
@@ -1182,13 +1297,21 @@ class EbookCatalogCard(QFrame):
         old = self.layout()
         if old is None:
             return
-        while old.count():
-            li = old.takeAt(0)
-            sub = li.layout()
-            if sub is not None:
-                while sub.count():
-                    sub.takeAt(0)
-        QWidget().setLayout(old)
+
+        def _drain_layout(lay: QLayout) -> None:
+            while lay.count():
+                li = lay.takeAt(0)
+                if li is None:
+                    continue
+                sub = li.layout()
+                if sub is not None:
+                    _drain_layout(sub)
+                    if shiboken6.isValid(sub):
+                        shiboken6.delete(sub)
+
+        _drain_layout(old)
+        if shiboken6.isValid(old):
+            shiboken6.delete(old)
 
     def _rebuild_mode_layout(self) -> None:
         self._clear_current_layout()
@@ -1311,12 +1434,15 @@ class EbookCatalogCard(QFrame):
         self._rebuild_chips()
 
     def _rebuild_chips(self) -> None:
-        for w in self._chip_widgets:
-            self._chips_layout.removeWidget(w)
-            w.deleteLater()
-        self._chip_widgets.clear()
-
+        if not shiboken6.isValid(self):
+            return
         if self._mode == "grid":
+            for w in self._chip_widgets:
+                retire_child_widget(w, self._chips_layout)
+            self._chip_widgets.clear()
+            while self._chips_layout.count():
+                self._chips_layout.takeAt(0)
+            self._chips_host.setVisible(False)
             return
 
         chips_spec: list[tuple[str, str]] = []
@@ -1346,13 +1472,27 @@ class EbookCatalogCard(QFrame):
             prog_txt = f"已读 {int(round(prog))}%"
             chips_spec.append((prog_txt, "accent"))
 
+        target_specs = chips_spec[:5]
+        live_existing = [w for w in self._chip_widgets if isinstance(w, StatusBadge) and shiboken6.isValid(w)]
         while self._chips_layout.count():
             self._chips_layout.takeAt(0)
 
-        for text, role in chips_spec[:5]:
-            badge = StatusBadge(text, role=role, parent=self._chips_host)
+        new_widgets: list[QWidget] = []
+        for idx, (text, role) in enumerate(target_specs):
+            if idx < len(live_existing):
+                badge = live_existing[idx]
+                badge.set_badge(text, role)
+                if badge.isHidden():
+                    badge.show()
+            else:
+                badge = StatusBadge(text, role=role, parent=self._chips_host)
             self._chips_layout.addWidget(badge)
-            self._chip_widgets.append(badge)
+            new_widgets.append(badge)
+
+        for surplus in live_existing[len(target_specs) :]:
+            retire_child_widget(surplus)
+
+        self._chip_widgets = new_widgets
         self._chips_layout.addStretch(1)
         self._chips_host.setVisible(bool(self._chip_widgets))
 
@@ -1472,6 +1612,8 @@ __all__ = [
     "AsyncCoverPool",
     "EbookCatalogCard",
     "EbookCoverWidget",
+    "is_qt_valid",
     "normalize_book_card_dict",
+    "retire_child_widget",
     "shared_cover_pool",
 ]

@@ -48,7 +48,9 @@ from ..qthreads import FnWorker, disconnect_all, release
 from .ebook_widgets import (
     AsyncCoverPool,
     EbookCoverWidget,
+    is_qt_valid,
     normalize_book_card_dict,
+    retire_child_widget,
     shared_cover_pool,
 )
 from .motion import attach_console_hover
@@ -99,8 +101,6 @@ QUICK_EXPORT_SPECS: tuple[tuple[str, str, str], ...] = (
 )
 
 _GRID_COLUMNS = 4
-_PEARL_ACTIVE_HEX = "#f4f4f6"
-_INSPECTOR_DARK_HEX = "#111115"
 _FILE_DIALOG_FILTER = (
     "电子书文件 (*.epub *.pdf *.txt *.mobi *.azw3 *.fb2 *.md *.markdown *.html *.htm);;所有文件 (*)"
 )
@@ -243,7 +243,7 @@ def _progress_display(book: dict[str, Any]) -> str:
 
 
 class EbookShelfGridCard(QFrame):
-    """4-column shelf cover card with progress bar, offline badge, and 2px #f4f4f6 Pearl active border."""
+    """4-column shelf cover card with progress bar, offline badge, and 2px themed active border."""
 
     clicked = Signal(str, bool)
     double_clicked = Signal(str)
@@ -305,7 +305,7 @@ class EbookShelfGridCard(QFrame):
         self.offline_badge = StatusBadge("", role="muted", parent=self)
         self.progress_label = QLabel(self)
         self.progress_label.setFont(mono_font(8.0))
-        self.progress_label.setProperty("role", "subtle")
+        self.progress_label.setProperty("role", "muted")
         meta_row.addWidget(self.offline_badge)
         meta_row.addStretch(1)
         meta_row.addWidget(self.progress_label)
@@ -318,6 +318,7 @@ class EbookShelfGridCard(QFrame):
         lay.addWidget(self.progress_bar)
 
         _bind_theme_changed(self, "_on_theme_changed")
+        self._apply_card_theme()
         self.set_book(book)
 
     @property
@@ -371,7 +372,26 @@ class EbookShelfGridCard(QFrame):
         self.title_label.setText(t_fm.elidedText(self._raw_title, Qt.ElideRight, avail))
         self.author_label.setText(a_fm.elidedText(self._raw_author, Qt.ElideRight, avail))
 
+    def _apply_card_theme(self) -> None:
+        if not is_qt_valid(self):
+            return
+        text_c = studio_theme.token("text")
+        muted_c = studio_theme.token("muted")
+        track_c = studio_theme.token("track")
+        acc_c = studio_theme.token("accent")
+        self.setStyleSheet(
+            f"QFrame#ebookShelfGridCard QLabel[role=\"strong\"] {{ color: {text_c}; background: transparent; }}"
+            f" QFrame#ebookShelfGridCard QLabel[role=\"muted\"] {{ color: {muted_c}; background: transparent; }}"
+            f" QFrame#ebookShelfGridCard QProgressBar {{ background: {track_c}; border: none; border-radius: 2px; }}"
+            f" QFrame#ebookShelfGridCard QProgressBar::chunk {{ background: {acc_c}; border-radius: 2px; }}"
+        )
+
     def _on_theme_changed(self) -> None:
+        if not is_qt_valid(self):
+            return
+        self._apply_card_theme()
+        self.cover_widget.update()
+        self.offline_badge.update()
         self.update()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -425,22 +445,21 @@ class EbookShelfGridCard(QFrame):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         radius = float(studio_theme.metric("card_r"))
-        is_dark = studio_theme.is_dark
 
         if self._selected:
-            fill = QColor("#17171d") if is_dark else QColor(studio_theme.token("sel"))
-            border_col = QColor(_PEARL_ACTIVE_HEX) if is_dark else QColor(studio_theme.token("accent"))
+            fill = QColor(studio_theme.token("sel"))
+            border_col = QColor(studio_theme.token("accent"))
             rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
             p.setBrush(fill)
             p.setPen(QPen(border_col, 2.0))
             p.drawRoundedRect(rect, radius, radius)
         else:
-            fill = QColor(_INSPECTOR_DARK_HEX) if is_dark else QColor(studio_theme.token("card"))
+            fill = QColor(studio_theme.token("card"))
             if self._batch_checked:
-                border_col = QColor("#d4d4d8") if is_dark else QColor(studio_theme.token("border_strong"))
+                border_col = QColor(studio_theme.token("border_strong"))
                 pen_w = 1.5
             else:
-                border_col = QColor(255, 255, 255, 22) if is_dark else QColor(9, 9, 11, 22)
+                border_col = QColor(studio_theme.token("border"))
                 pen_w = 1.0
             rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
             p.setBrush(fill)
@@ -481,7 +500,7 @@ class _ShelfDropBar(QFrame):
 
         self.status_label = QLabel("", self)
         self.status_label.setTextFormat(Qt.PlainText)
-        self.status_label.setProperty("role", "subtle")
+        self.status_label.setProperty("role", "muted")
         self.status_label.setVisible(False)
         lay.addWidget(self.status_label)
 
@@ -563,6 +582,8 @@ class EbookShelfSection(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setObjectName("ebookShelfSection")
+        self.setAttribute(Qt.WA_StyledBackground, True)
         self.hub = hub
         self.store = store
         self.cover_pool = cover_pool if cover_pool is not None else shared_cover_pool()
@@ -850,7 +871,7 @@ class EbookShelfSection(QWidget):
 
         self.inspector_stats_lbl = QLabel("共 0 章 · 已缓存 0 章", detail_page)
         self.inspector_stats_lbl.setTextFormat(Qt.PlainText)
-        self.inspector_stats_lbl.setProperty("role", "subtle")
+        self.inspector_stats_lbl.setProperty("role", "muted")
         meta_col.addWidget(self.inspector_stats_lbl)
         meta_col.addStretch(1)
 
@@ -923,7 +944,7 @@ class EbookShelfSection(QWidget):
         toc_title = QLabel("章节目录速览", detail_page)
         toc_title.setProperty("role", "strong")
         self.toc_hint_lbl = QLabel("点击章节直达阅读", detail_page)
-        self.toc_hint_lbl.setProperty("role", "subtle")
+        self.toc_hint_lbl.setProperty("role", "muted")
         toc_hdr_row.addWidget(toc_title)
         toc_hdr_row.addStretch(1)
         toc_hdr_row.addWidget(self.toc_hint_lbl)
@@ -991,28 +1012,34 @@ class EbookShelfSection(QWidget):
         self._rebuild_inspector_more_menu()
 
     def _apply_theme_styles(self) -> None:
+        if not is_qt_valid(self):
+            return
+        pri_fg = studio_theme.token("bg") if studio_theme.is_dark else studio_theme.token("surface")
         self.import_btn.setIcon(studio_theme.icon("folder", "text", 13))
-        self.batch_export_btn.setIcon(studio_theme.icon("layers", "accent_fg", 13))
+        self.batch_export_btn.setIcon(studio_theme.icon("layers", "accent_fg", 13, color_override=pri_fg))
         self.more_btn.setIcon(studio_theme.icon("sliders", "text", 13))
         self.export_format_menu_btn.setIcon(studio_theme.icon("download", "text", 13))
         self.search_icon_lbl.setPixmap(studio_theme.pixmap("search", "muted", 13))
         self.idle_icon_lbl.setPixmap(studio_theme.pixmap("book", "muted", 28))
 
-        self.read_btn.setIcon(studio_theme.icon("play", "accent_fg", 13))
+        self.read_btn.setIcon(studio_theme.icon("play", "accent_fg", 13, color_override=pri_fg))
         self.cache_btn.setIcon(studio_theme.icon("download", "text", 13))
         self._sync_fav_button_icon()
         self.remove_btn.setIcon(studio_theme.icon("trash", "muted", 13))
 
+        bg_c = studio_theme.token("bg")
         inspector_bg = studio_theme.token("card")
         inspector_border = studio_theme.token("qss_border_strong")
         toc_bg = studio_theme.token("surface")
         toc_border = studio_theme.token("border")
+        toc_sel = studio_theme.token("sel")
         cell_bg = studio_theme.token("card2")
         cell_hover = studio_theme.token("hover")
         cell_border = studio_theme.token("qss_border")
         cell_hover_border = studio_theme.token("accent")
         cell_fg = studio_theme.token("text")
 
+        self.setStyleSheet(f"QWidget#ebookShelfSection {{ background: {bg_c}; }}")
         self.inspector_card.setStyleSheet(
             f"""
             QFrame#ebookShelfInspector {{
@@ -1022,9 +1049,23 @@ class EbookShelfSection(QWidget):
             }}
             QFrame#ebookShelfInspector QListWidget {{
                 background: {toc_bg};
+                color: {cell_fg};
                 border: 1px solid {toc_border};
                 border-radius: 8px;
                 padding: 3px;
+            }}
+            QFrame#ebookShelfInspector QListWidget::item {{
+                color: {cell_fg};
+                padding: 4px 6px;
+                border-radius: 5px;
+            }}
+            QFrame#ebookShelfInspector QListWidget::item:hover {{
+                background: {cell_hover};
+                color: {cell_fg};
+            }}
+            QFrame#ebookShelfInspector QListWidget::item:selected {{
+                background: {toc_sel};
+                color: {cell_fg};
             }}
             QFrame#ebookShelfInspector QPushButton[ebookExportCell="true"] {{
                 background: {cell_bg};
@@ -1136,7 +1177,7 @@ class EbookShelfSection(QWidget):
                 cancel=stop,
             )
 
-        worker = FnWorker(_job)
+        worker = FnWorker(_job, parent=None, abandon=True)
         self._workers.append(worker)
         worker.done.connect(
             lambda res, err, w=worker, cb=on_done: self._on_import_worker_done(w, res, err, cb),
@@ -1161,6 +1202,11 @@ class EbookShelfSection(QWidget):
             w.cancel()
             disconnect_all(w.done)
             release(w)
+        while self.grid_layout.count():
+            self.grid_layout.takeAt(0)
+        for card in self._grid_cards.values():
+            retire_child_widget(card)
+        self._grid_cards.clear()
 
     # ------------------------------------------------------------------ Filtering & Rendering
 
@@ -1223,23 +1269,24 @@ class EbookShelfSection(QWidget):
     def _rebuild_grid_cards(self, books: list[dict[str, Any]], selected_id: str) -> None:
         while self.grid_layout.count():
             li = self.grid_layout.takeAt(0)
-            w = li.widget()
-            if w is not None:
+            w = li.widget() if li is not None else None
+            if is_qt_valid(w):
                 w.hide()
 
         keep_ids = {str(b["book_id"]) for b in books}
         for stale_id in [bid for bid in self._grid_cards if bid not in keep_ids]:
             old_card = self._grid_cards.pop(stale_id)
-            old_card.deleteLater()
+            retire_child_widget(old_card, self.grid_layout)
 
         cols = self._effective_grid_columns()
         self._active_grid_cols = cols
         for col in range(_GRID_COLUMNS):
             self.grid_layout.setColumnStretch(col, 1 if col < cols else 0)
+        host_vis = self.grid_host.isVisible()
         for idx, book in enumerate(books):
             bid = str(book["book_id"])
             card = self._grid_cards.get(bid)
-            if card is None:
+            if not is_qt_valid(card):
                 card = EbookShelfGridCard(
                     book,
                     cover_pool=self._cover_pool,
@@ -1255,7 +1302,8 @@ class EbookShelfSection(QWidget):
             card.set_selected(bid == selected_id, batch_checked=(bid in self._batch_checked_ids))
             row_idx, col_idx = divmod(idx, cols)
             self.grid_layout.addWidget(card, row_idx, col_idx)
-            card.show()
+            if card.isHidden() or (host_vis and not card.isVisible()):
+                card.show()
 
     def _rebuild_list_table(self, books: list[dict[str, Any]], selected_id: str) -> None:
         with QSignalBlocker(self.list_table):
@@ -1586,7 +1634,7 @@ class EbookShelfSection(QWidget):
                 for ch in (doc.chapters or ())
             ]
 
-        worker = FnWorker(_job)
+        worker = FnWorker(_job, parent=None, abandon=True)
         self._toc_worker = worker
         worker.done.connect(
             lambda res, err, w=worker, bid=book_id, g=gen, cidx=current_idx: self._on_local_toc_done(

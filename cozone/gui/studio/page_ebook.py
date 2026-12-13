@@ -53,7 +53,12 @@ from .ebook_export_dialog import EbookExportDialog
 from .ebook_pdf_view import EbookPdfView
 from .ebook_reflow_view import EbookReflowView
 from .ebook_shelf_section import EbookShelfSection
-from .ebook_widgets import AsyncCoverPool, normalize_book_card_dict
+from .ebook_widgets import (
+    AsyncCoverPool,
+    is_qt_valid,
+    normalize_book_card_dict,
+    retire_child_widget,
+)
 from .motion import FadeSlideStack
 from .theme import TOKENS, mono_font, studio_theme
 from .widgets import (
@@ -1485,10 +1490,14 @@ class EbookHubPage(QWidget):
             dlg = getattr(self, dlg_attr, None)
             if dlg is not None:
                 try:
+                    dlg.hide()
+                    dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
                     dlg.close()
                 except Exception:
                     pass
                 setattr(self, dlg_attr, None)
+
+        self._clear_sources_table_widgets()
 
         for sub in (self.reflow_view, self.pdf_view, self.discover_sec, self.shelf_sec, self.cover_pool):
             fn = getattr(sub, "shutdown", None)
@@ -2194,6 +2203,19 @@ class EbookHubPage(QWidget):
         self._source_kind_filter = str(kind_key or "all").strip().lower()
         self._populate_sources_table()
 
+    def _clear_sources_table_widgets(self) -> None:
+        if not hasattr(self, "sources_table") or not is_qt_valid(self.sources_table):
+            return
+        rows = self.sources_table.rowCount()
+        cols = self.sources_table.columnCount()
+        for r in range(rows):
+            for c in range(cols):
+                cw = self.sources_table.cellWidget(r, c)
+                if cw is not None:
+                    self.sources_table.removeCellWidget(r, c)
+                    retire_child_widget(cw)
+        self.sources_table.setRowCount(0)
+
     def _populate_sources_table(self) -> None:
         all_rows = self._sources_cache
         total_cnt = len(all_rows)
@@ -2237,13 +2259,14 @@ class EbookHubPage(QWidget):
                     continue
             filtered.append(row)
 
-        self.sources_table.setRowCount(0)
+        self._clear_sources_table_widgets()
         if not filtered:
             self.sources_table_stack.setCurrentWidget(self.sources_empty_state)
             return
 
         self.sources_table_stack.setCurrentWidget(self.sources_table)
         self.sources_table.setRowCount(len(filtered))
+        cell_parent = self.sources_table.viewport() or self.sources_table
 
         hdr_fm = self.sources_table.horizontalHeader().fontMetrics()
         max_col5_w = max(106, hdr_fm.horizontalAdvance("延迟与状态") + 28)
@@ -2269,7 +2292,7 @@ class EbookHubPage(QWidget):
             chk_bg_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.sources_table.setItem(r_idx, 0, chk_bg_item)
 
-            chk_wrap = QWidget(self.sources_table)
+            chk_wrap = QWidget(cell_parent)
             chk_wrap.setProperty("ebookSourceCellWrap", True)
             chk_wrap.setAttribute(Qt.WA_TranslucentBackground, True)
             chk_lay = QHBoxLayout(chk_wrap)
@@ -2309,7 +2332,7 @@ class EbookHubPage(QWidget):
             self.sources_table.setItem(r_idx, 4, fmt_item)
 
             # Col 5: Latency & status badge
-            badge_wrap = QWidget(self.sources_table)
+            badge_wrap = QWidget(cell_parent)
             badge_wrap.setProperty("ebookSourceCellWrap", True)
             badge_wrap.setAttribute(Qt.WA_TranslucentBackground, True)
             bw_lay = QHBoxLayout(badge_wrap)
@@ -2332,7 +2355,7 @@ class EbookHubPage(QWidget):
             self.sources_table.setCellWidget(r_idx, 5, badge_wrap)
 
             # Col 6: Single-source probe + optional custom remove button
-            act_wrap = QWidget(self.sources_table)
+            act_wrap = QWidget(cell_parent)
             act_wrap.setProperty("ebookSourceCellWrap", True)
             act_wrap.setAttribute(Qt.WA_TranslucentBackground, True)
             act_lay = QHBoxLayout(act_wrap)
