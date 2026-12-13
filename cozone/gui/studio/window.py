@@ -346,6 +346,22 @@ class GlobalMediaKeyFilter(QObject):
         return False
 
 
+def desktop_entry_message(previous, result, version: str, folder) -> str:
+    """Toast text after a start: an update and / or a repaired desktop shortcut, with the program folder."""
+    parts: list[str] = []
+    prev_ver = str((previous or {}).get("version") or "") if isinstance(previous, dict) else ""
+    if prev_ver and prev_ver != version:
+        parts.append(f"已更新到 v{version}")
+    action = str(getattr(result, "action", "") or "")
+    if action in ("create", "repair"):
+        parts.append("桌面已添加快捷方式" if action == "create" else "桌面快捷方式已修复")
+    elif action == "failed" and prev_ver and prev_ver != version:
+        parts.append("桌面快捷方式未能创建")
+    if not parts:
+        return ""
+    return "，".join(parts) + f"。程序位置：{folder}"
+
+
 class StudioWindow(QMainWindow):
     """Main unified COZONE Studio shell uniting all 22 platforms and workflows cleanly."""
 
@@ -3898,12 +3914,72 @@ class StudioWindow(QMainWindow):
         else:
             self.show()
         QTimer.singleShot(300, self, lambda: offer_library_restore(self))
+        QTimer.singleShot(2500, self, self._ensure_desktop_entry)
         if self.s.onboarding_state == "pending" and not self.s.read_only:
             self.s.onboarding_state = "done"
             try:
                 self.s.save()
             except OSError:
                 self.s.onboarding_state = "pending"
+
+    def _ensure_desktop_entry(self) -> None:
+        """Packaged Windows build: keep a working desktop shortcut and say where the program lives.
+
+        Testers updated in place and then could not find the program again. The new version
+        repairs a missing or broken desktop shortcut on start (never one that opens another
+        working copy) and reports an update with the program location.
+        """
+        if self._shut or getattr(self, "_desktop_entry_worker", None) is not None:
+            return
+        from ...core import desktop_shortcut
+        from ...core.external_test_profile import external_test_active
+
+        if not desktop_shortcut.auto_shortcut_allowed():
+            return
+        from ..qthreads import FnWorker
+
+        exe = Path(sys.executable).resolve()
+        args = "--test-profile" if external_test_active() else ""
+        state_dir = app_dir()
+
+        def _work(_stop):
+            previous = desktop_shortcut.record_launch(state_dir, __version__, exe)
+            result = desktop_shortcut.ensure_desktop_shortcut(exe, args=args, allow_secondary=False)
+            return previous, result
+
+        w = FnWorker(_work)
+        self._desktop_entry_worker = w
+        w.done.connect(lambda res, err, wk=w: self._on_desktop_entry_checked(wk, res, err), Qt.QueuedConnection)
+        w.start()
+
+    def _on_desktop_entry_checked(self, worker, res, err) -> None:
+        from ..qthreads import release
+
+        if worker is getattr(self, "_desktop_entry_worker", None):
+            self._desktop_entry_worker = None
+        release(worker)
+        if self._shut or err or not res:
+            return
+        previous, result = res
+        message = desktop_entry_message(previous, result, __version__, Path(sys.executable).resolve().parent)
+        if not message:
+            return
+        folder = str(Path(sys.executable).resolve().parent)
+
+        def _open_folder(path: str = folder) -> None:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+        updated = bool(previous and str(previous.get("version") or "") not in ("", __version__))
+        self.notify(
+            message,
+            title="更新完成" if updated else "桌面快捷方式",
+            level="ok",
+            timeout_ms=9000,
+            actions=[("打开程序位置", _open_folder)],
+        )
 
     def _show_from_tray(self) -> None:
         self.setWindowState((self.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
@@ -4370,7 +4446,7 @@ class StudioWindow(QMainWindow):
         self._clip_probe_gen = getattr(self, "_clip_probe_gen", 0) + 1
         from ..qthreads import disconnect_all, release
 
-        for attr in ("_clip_probe_worker", "_app_update_worker", "_net_recovery_worker"):
+        for attr in ("_clip_probe_worker", "_app_update_worker", "_net_recovery_worker", "_desktop_entry_worker"):
             wk = getattr(self, attr, None)
             if wk is not None:
                 setattr(self, attr, None)

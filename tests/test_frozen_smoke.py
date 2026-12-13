@@ -40,6 +40,8 @@ from cozone.core.legacy_names import LEGACY_APP_NAME, PRODUCT_NAME
 from cozone.core.probe_urls import PROBE_SINGLE
 
 pytestmark = pytest.mark.frozen
+# Frozen GUI probes must never add or repair the desktop shortcut of the machine running the tests.
+os.environ.setdefault("COZONE_NO_DESKTOP_SHORTCUT", "1")
 
 OG = Path(os.environ.get("LOCALAPPDATA", "")) / "Temp" / "og"
 _EXPLICIT_DIST = os.environ.get("OG_FROZEN_DIST")

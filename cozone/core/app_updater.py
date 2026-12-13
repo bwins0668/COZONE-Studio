@@ -38,6 +38,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterable
 
 from .. import __version__ as _APP_VERSION
+from . import desktop_shortcut as _desktop
 
 log = logging.getLogger("cozone.app_updater")
 
@@ -1509,7 +1510,7 @@ def _is_standard_install(current_exe: Path | None) -> bool:
         resolved = current_exe
     if resolved.name.lower() != "cozone.exe":
         return True
-    local_appdata = os.environ.get("LOCALAPPDATA")
+    local_appdata = _desktop.real_local_appdata()
     if local_appdata:
         programs_dir = os.path.normcase(os.path.realpath(str(Path(local_appdata) / "Programs")))
         parent = resolved.parent
@@ -1721,7 +1722,38 @@ def transactional_swap_install_dir(
     }
 
 
-def _build_standard_ps1(*, wait_pid: int, target_dir: Path, target_exe: Path, version: str) -> str:
+def _shortcut_ps_header(*, desktop: Path | None, default_dir: Path | None, previous_exe: Path | None, args: str) -> str:
+    """Literal shortcut inputs + the PowerShell twin of ``desktop_shortcut.plan_shortcut``."""
+    return (
+        f"$ShortcutDesktop = {_ps_quote(str(desktop) if desktop else '')}\r\n"
+        f"$ShortcutDefaultDir = {_ps_quote(str(default_dir) if default_dir else '')}\r\n"
+        f"$ShortcutPreviousExe = {_ps_quote(str(previous_exe) if previous_exe else '')}\r\n"
+        f"$ShortcutArgs = {_ps_quote(args or '')}\r\n"
+        + _desktop.PS_ENSURE_FUNCTION
+    )
+
+
+_PS_SHORTCUT_CALL = (
+    "if (-not $SkipShortcuts) {\r\n"
+    "    try {\r\n"
+    "        $deskDir = if ($DesktopDir) { $DesktopDir } else { $ShortcutDesktop }\r\n"
+    "        $null = Set-CozoneShortcut $deskDir $TargetExe $TargetDir $ShortcutPreviousExe $ShortcutDefaultDir $ShortcutArgs\r\n"
+    "    } catch {}\r\n"
+    "}\r\n"
+)
+
+
+def _build_standard_ps1(
+    *,
+    wait_pid: int,
+    target_dir: Path,
+    target_exe: Path,
+    version: str,
+    previous_exe: Path | None = None,
+    desktop: Path | None = None,
+    default_dir: Path | None = None,
+    shortcut_args: str = "",
+) -> str:
     q_dir = _ps_quote(str(target_dir))
     q_exe = _ps_quote(str(target_exe))
     q_ver = _ps_quote(version)
@@ -1729,6 +1761,7 @@ def _build_standard_ps1(*, wait_pid: int, target_dir: Path, target_exe: Path, ve
         "param(\r\n"
         "    [switch]$SkipLaunch,\r\n"
         "    [switch]$SkipShortcuts,\r\n"
+        "    [string]$DesktopDir = '',\r\n"
         "    [int]$WaitSeconds = 25\r\n"
         ")\r\n"
         "$ErrorActionPreference = 'Stop'\r\n"
@@ -1736,30 +1769,15 @@ def _build_standard_ps1(*, wait_pid: int, target_dir: Path, target_exe: Path, ve
         f"$TargetDir = {q_dir}\r\n"
         f"$TargetExe = {q_exe}\r\n"
         f"$Version = {q_ver}\r\n"
+        + _shortcut_ps_header(desktop=desktop, default_dir=default_dir, previous_exe=previous_exe, args=shortcut_args)
+        +
         "$deadline = (Get-Date).AddSeconds($WaitSeconds)\r\n"
         "while ((Get-Date) -lt $deadline) {\r\n"
         "    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }\r\n"
         "    Start-Sleep -Milliseconds 300\r\n"
         "}\r\n"
-        "if (-not $SkipShortcuts) {\r\n"
-        "    try {\r\n"
-        "        $desktop = [Environment]::GetFolderPath('Desktop')\r\n"
-        "        if ($desktop -and (Test-Path -LiteralPath $desktop)) {\r\n"
-        "            $wsh = New-Object -ComObject WScript.Shell\r\n"
-        "            $names = @('COZONE.lnk', \"COZONE v$Version.lnk\", 'COZONE 最新版.lnk')\r\n"
-        "            foreach ($lnkName in $names) {\r\n"
-        "                $lnkPath = Join-Path $desktop $lnkName\r\n"
-        "                $sc = $wsh.CreateShortcut($lnkPath)\r\n"
-        "                $sc.TargetPath = $TargetExe\r\n"
-        "                $sc.WorkingDirectory = $TargetDir\r\n"
-        "                $sc.IconLocation = \"$TargetExe,0\"\r\n"
-        "                $sc.Description = \"COZONE v$Version\"\r\n"
-        "                $sc.Save()\r\n"
-        "            }\r\n"
-        "        }\r\n"
-        "    } catch {}\r\n"
-        "}\r\n"
-        "try {\r\n"
+        + _PS_SHORTCUT_CALL
+        + "try {\r\n"
         "    Push-Location -LiteralPath $TargetDir\r\n"
         "    try {\r\n"
         "        & compact.exe /c /s /exe:LZX | Out-Null\r\n"
@@ -1781,6 +1799,9 @@ def _build_portable_ps1(
     target_exe: Path,
     timestamp: str | None = None,
     preserved_files: Iterable[str] = PRESERVED_INSTALL_CUSTOM_FILES,
+    desktop: Path | None = None,
+    default_dir: Path | None = None,
+    shortcut_args: str = "",
 ) -> str:
     ts = re.sub(r"[^0-9A-Za-z_-]", "", str(timestamp or time.strftime("%Y%m%d%H%M%S"))) or "0"
     rollback_dir = target_dir.parent / f"{target_dir.name}.rollback-{ts}"
@@ -1802,7 +1823,8 @@ def _build_portable_ps1(
         "    [switch]$SkipShortcuts,\r\n"
         "    [int]$WaitSeconds = 25,\r\n"
         "    [int]$RetryAttempts = 8,\r\n"
-        "    [int]$RetryDelayMs = 400\r\n"
+        "    [int]$RetryDelayMs = 400,\r\n"
+        "    [string]$DesktopDir = ''\r\n"
         ")\r\n"
         "$ErrorActionPreference = 'Stop'\r\n"
         f"$TargetPid = {int(wait_pid)}\r\n"
@@ -1812,6 +1834,8 @@ def _build_portable_ps1(
         f"$LegacyBakDir = {q_legacy_bak}\r\n"
         f"$TargetExe = {q_exe}\r\n"
         f"$PreservedFiles = {preserved_literal}\r\n"
+        + _shortcut_ps_header(desktop=desktop, default_dir=default_dir, previous_exe=target_exe, args=shortcut_args)
+        +
         "$deadline = (Get-Date).AddSeconds($WaitSeconds)\r\n"
         "while ((Get-Date) -lt $deadline) {\r\n"
         "    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }\r\n"
@@ -1895,43 +1919,46 @@ def _build_portable_ps1(
         "if (Test-Path -LiteralPath $RollbackDir) {\r\n"
         "    Remove-Item -LiteralPath $RollbackDir -Recurse -Force -ErrorAction SilentlyContinue\r\n"
         "}\r\n"
-        "if (-not $SkipShortcuts) {\r\n"
-        "    try {\r\n"
-        "        $desktop = [Environment]::GetFolderPath('Desktop')\r\n"
-        "        if ($desktop -and (Test-Path -LiteralPath $desktop)) {\r\n"
-        "            $lnkPath = Join-Path $desktop 'COZONE 最新版.lnk'\r\n"
-        "            $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { "
-        "[Environment]::GetFolderPath('LocalApplicationData') }\r\n"
-        "            $defaultDir = Join-Path $localAppData 'Programs\\COZONE'\r\n"
-        "            $isDefaultDir = [IO.Path]::GetFullPath($TargetDir).TrimEnd('\\') -ieq "
-        "[IO.Path]::GetFullPath($defaultDir).TrimEnd('\\')\r\n"
-        "            $shouldRefresh = $isDefaultDir\r\n"
-        "            $wsh = $null\r\n"
-        "            if (-not $shouldRefresh -and (Test-Path -LiteralPath $lnkPath)) {\r\n"
-        "                $wsh = New-Object -ComObject WScript.Shell\r\n"
-        "                $existing = $wsh.CreateShortcut($lnkPath)\r\n"
-        "                if ($existing.TargetPath -and "
-        "([IO.Path]::GetFullPath($existing.TargetPath) -ieq [IO.Path]::GetFullPath($TargetExe))) {\r\n"
-        "                    $shouldRefresh = $true\r\n"
-        "                }\r\n"
-        "            }\r\n"
-        "            if ($shouldRefresh) {\r\n"
-        "                if ($null -eq $wsh) {\r\n"
-        "                    $wsh = New-Object -ComObject WScript.Shell\r\n"
-        "                }\r\n"
-        "                $sc = $wsh.CreateShortcut($lnkPath)\r\n"
-        "                $sc.TargetPath = $TargetExe\r\n"
-        "                $sc.WorkingDirectory = $TargetDir\r\n"
-        "                $sc.IconLocation = \"$TargetExe,0\"\r\n"
-        "                $sc.Save()\r\n"
-        "            }\r\n"
-        "        }\r\n"
-        "    } catch {}\r\n"
-        "}\r\n"
-        "if (-not $SkipLaunch) {\r\n"
+        + _PS_SHORTCUT_CALL
+        + "if (-not $SkipLaunch) {\r\n"
         "    Start-Process -FilePath $TargetExe -WorkingDirectory $TargetDir\r\n"
         "}\r\n"
     )
+
+
+def _shortcut_args() -> str:
+    """Started from the external test launcher: the desktop shortcut keeps that profile."""
+    return "--test-profile" if os.environ.get("OG_EXTERNAL_TEST_PROFILE") == "1" else ""
+
+
+def planned_update_target(
+    version: str,
+    *,
+    current_exe: Path | None = None,
+    sys_platform: str | None = None,
+) -> dict[str, str]:
+    """Where ``apply_staged_update`` will put ``version`` (no side effects), for the update dialog."""
+    ver = str(version or "").strip().lstrip("vV")
+    plat = str(sys_platform if sys_platform is not None else sys.platform).strip().lower()
+    cur: Path | None
+    if current_exe is not None:
+        cur = Path(current_exe)
+    elif getattr(sys, "frozen", False):
+        cur = Path(sys.executable)
+    else:
+        cur = None
+    if plat == "darwin":
+        target_app = _resolve_macos_target_app(cur)
+        return {"mode": "macos", "target_dir": target_app, "target_exe": target_app}
+    if _is_standard_install(cur):
+        local_appdata = _desktop.real_local_appdata() or Path(tempfile.gettempdir())
+        target_dir = local_appdata / "Programs" / f"COZONE-v{ver}" / "COZONE"
+        mode = "standard"
+    else:
+        assert cur is not None
+        target_dir = cur.resolve().parent
+        mode = "portable"
+    return {"mode": mode, "target_dir": str(target_dir), "target_exe": str(target_dir / "COZONE.exe")}
 
 
 def apply_staged_update(
@@ -2031,7 +2058,7 @@ def apply_staged_update(
 
     if _is_standard_install(cur_exe):
         mode = "standard"
-        local_appdata = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
+        local_appdata = _desktop.real_local_appdata() or Path(tempfile.gettempdir())
         target_dir = local_appdata / "Programs" / f"COZONE-v{ver}" / "COZONE"
         target_exe = target_dir / "COZONE.exe"
 
@@ -2053,6 +2080,10 @@ def apply_staged_update(
             target_dir=target_dir,
             target_exe=target_exe,
             version=ver,
+            previous_exe=cur_exe,
+            desktop=_desktop.desktop_dir(),
+            default_dir=_desktop.default_install_dir(),
+            shortcut_args=_shortcut_args(),
         )
     else:
         assert cur_exe is not None
@@ -2064,6 +2095,9 @@ def apply_staged_update(
             staged_dir=staged,
             target_dir=target_dir,
             target_exe=target_exe,
+            desktop=_desktop.desktop_dir(),
+            default_dir=_desktop.default_install_dir(),
+            shortcut_args=_shortcut_args(),
         )
 
     _atomic_write_bytes(script_path, script_text.encode("utf-8-sig"))

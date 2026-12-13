@@ -34,6 +34,11 @@ def activate_external_test_profile() -> None:
         if directory.resolve() != directory:
             raise OSError(f"External test directory redirects elsewhere: {directory}")
         directory.mkdir(parents=True, exist_ok=True)
+    # The updater and the desktop shortcut still need the user's real folders.
+    for name in ("USERPROFILE", "LOCALAPPDATA"):
+        original = os.environ.get(name)
+        if original and not os.environ.get(f"OG_REAL_{name}"):
+            os.environ[f"OG_REAL_{name}"] = original
     os.environ.update({name: str(path) for name, path in paths.items()})
     os.environ.update({_FLAG: "1", "OG_DISABLE_BRIDGE": "1"})
     tempfile.tempdir = None

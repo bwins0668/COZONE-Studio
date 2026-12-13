@@ -22,6 +22,8 @@
 param([switch]$Full, [switch]$Lite, [switch]$NoZip, [string]$Tag = "", [string]$NativeWheels = "",
       [string]$WheelHouse = "", [string]$Venv = "", [string]$OutRoot = "", [switch]$SkipDependencies)
 $ErrorActionPreference = "Stop"
+# Probe runs of the built exe (gui-exit-gate) must never add or repair the user's desktop shortcut.
+$env:COZONE_NO_DESKTOP_SHORTCUT = "1"
 if ($Tag -and $Tag -notmatch '^[A-Za-z0-9_-]+$') { throw "Tag may only contain letters, digits, underscore and hyphen" }
 $root = $PSScriptRoot
 $ogHome = Join-Path $env:LOCALAPPDATA "Temp\og"

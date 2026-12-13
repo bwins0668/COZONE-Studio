@@ -28,6 +28,7 @@ from ...core.app_updater import (
     apply_staged_update,
     check_latest_release,
     cleanup_partial_downloads,
+    planned_update_target,
     download_and_stage_release,
 )
 from ..guards import settle_default
@@ -296,6 +297,16 @@ class AppUpdateDialog(QDialog):
         self.status_label.setProperty("role", "muted")
         root.addWidget(self.status_label)
 
+        # Where the updated program will live (testers could not find it after updating)
+        self.location_label = QLabel("", self)
+        self.location_label.setObjectName("appUpdateLocation")
+        self.location_label.setTextFormat(Qt.PlainText)
+        self.location_label.setWordWrap(True)
+        self.location_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.location_label.setProperty("role", "muted")
+        self.location_label.hide()
+        root.addWidget(self.location_label)
+
         # Error diagnostics panel (hidden until a check/download/verify/apply error occurs)
         self.error_panel = QFrame(self)
         self.error_panel.setObjectName("appUpdateErrorPanel")
@@ -419,6 +430,7 @@ class AppUpdateDialog(QDialog):
         self.current_label.setStyleSheet(f"color: {c['muted']}; background: transparent;")
         self.target_label.setStyleSheet(f"color: {c['muted']}; background: transparent;")
         self.status_label.setStyleSheet(f"color: {c['muted']}; background: transparent;")
+        self.location_label.setStyleSheet(f"color: {c['muted']}; background: transparent;")
 
         self.sha256_frame.setStyleSheet(
             f"QFrame#appUpdateShaStrip {{"
@@ -586,6 +598,7 @@ class AppUpdateDialog(QDialog):
         self.target_label.setText(f"目标版本：v{info.version}")
         self._update_sha256_display()
 
+        self._update_location_hint(info)
         if info.update_available:
             self.headline_label.setText(f"发布了 v{info.version}")
             self.latest_badge.set_badge("发现新版本", "accent")
@@ -604,6 +617,27 @@ class AppUpdateDialog(QDialog):
 
         self._sync_install_button()
         self.release_checked.emit(info)
+
+    def install_location_text(self, info: AppReleaseInfo | None = None) -> str:
+        """Plain-language install location shown before the update starts."""
+        info = info if info is not None else self._info
+        if info is None or not info.update_available:
+            return ""
+        try:
+            plan = planned_update_target(info.version)
+        except Exception:  # noqa: BLE001 - a hint must never block the update dialog
+            return ""
+        target = str(plan.get("target_dir") or "").strip()
+        if not target:
+            return ""
+        if plan.get("mode") == "macos":
+            return f"更新后位置：{target}"
+        return f"更新后位置：{target}\n完成后自动重启，桌面快捷方式会指向新版本。"
+
+    def _update_location_hint(self, info: AppReleaseInfo | None) -> None:
+        text = self.install_location_text(info)
+        self.location_label.setText(text)
+        self.location_label.setVisible(bool(text))
 
     # ------------------------------------------------------------------ actions
     def check(self) -> None:
