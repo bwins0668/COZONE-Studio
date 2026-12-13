@@ -1485,6 +1485,224 @@ class ShimmerSkeleton(QWidget):
         p.end()
 
 
+class LoadingPulseBar(QWidget):
+    """Sleek 3px indeterminate loading bar driven by window_frame_clock (0% idle CPU when hidden)."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        height: int = 3,
+        period_sec: float = 1.25,
+    ):
+        super().__init__(parent)
+        self.setObjectName("loadingPulseBar")
+        self.setFixedHeight(max(2, int(height)))
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._period_sec = max(0.4, float(period_sec))
+        self._phase: float = 0.0
+        self._clock_binding: _ClockBinding | None = None
+        self._policy_unbind: Callable[[], None] | None = None
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(int(round(self._period_sec * 1000)))
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setLoopCount(-1)
+        self._anim.valueChanged.connect(self._on_anim_tick)
+        self._unbind_theme = self._bind_theme()
+
+    def _bind_policy(self, clk: FrameClock | None) -> None:
+        if self._policy_unbind is not None or clk is None:
+            return
+        policy = getattr(clk, "policy", None)
+        sig = getattr(policy, "changed", None)
+        if sig is None:
+            return
+        ref = weakref.ref(self)
+        bound = [True]
+
+        def _unbind(*_args) -> None:
+            if not bound[0]:
+                return
+            bound[0] = False
+            try:
+                sig.disconnect(_on_policy)
+            except (RuntimeError, TypeError):
+                pass
+
+        def _on_policy(*_args) -> None:
+            bar = ref()
+            if bar is None or not _qt_valid(bar):
+                _unbind()
+                return
+            try:
+                bar._sync_motion_state()
+                bar.update()
+            except RuntimeError:
+                _unbind()
+
+        try:
+            sig.connect(_on_policy)
+            self._policy_unbind = _unbind
+            self.destroyed.connect(_unbind)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+    def _bind_theme(self) -> Callable[[], None]:
+        ref = weakref.ref(self)
+        bound = [True]
+
+        def _unbind(*_args) -> None:
+            if not bound[0]:
+                return
+            bound[0] = False
+            try:
+                studio_theme.theme_changed.disconnect(_on_theme)
+            except (RuntimeError, TypeError):
+                pass
+
+        def _on_theme(_name: str = "") -> None:
+            bar = ref()
+            if bar is None or not _qt_valid(bar):
+                _unbind()
+                return
+            try:
+                bar._sync_motion_state()
+                bar.update()
+            except RuntimeError:
+                _unbind()
+
+        studio_theme.theme_changed.connect(_on_theme)
+        try:
+            self.destroyed.connect(_unbind)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+        return _unbind
+
+    @property
+    def is_animating(self) -> bool:
+        clk_on = bool(self._clock_binding is not None and self._clock_binding.active)
+        anim_on = bool(_qt_valid(self._anim) and self._anim.state() == QVariantAnimation.Running)
+        return clk_on or anim_on
+
+    def set_loading(self, active: bool) -> None:
+        if active:
+            self.show()
+        else:
+            self.hide()
+
+    def _stop_motion(self) -> None:
+        if self._clock_binding is not None:
+            self._clock_binding.set_active(False)
+        if _qt_valid(self._anim) and self._anim.state() == QVariantAnimation.Running:
+            self._anim.stop()
+
+    def _sync_motion_state(self) -> None:
+        clk = window_frame_clock(self)
+        if clk is not None:
+            self._bind_policy(clk)
+        if not _qt_valid(self) or not self.isVisible() or not motion_enabled(self):
+            self._stop_motion()
+            return
+        if clk is not None:
+            if _qt_valid(self._anim) and self._anim.state() == QVariantAnimation.Running:
+                self._anim.stop()
+            if self._clock_binding is None:
+                self._clock_binding = bind_frame_clock(self, self._on_frame_tick)
+            self._clock_binding.set_active(True)
+        else:
+            if self._clock_binding is not None:
+                self._clock_binding.set_active(False)
+            if _qt_valid(self._anim) and self._anim.state() != QVariantAnimation.Running:
+                self._anim.start()
+
+    def _on_anim_tick(self, val: Any) -> None:
+        if not _qt_valid(self) or not self.isVisible() or not motion_enabled(self):
+            self._stop_motion()
+            return
+        self._phase = float(val)
+        self.update()
+
+    def _on_frame_tick(self, now: float) -> None:
+        if not _qt_valid(self) or not self.isVisible() or not motion_enabled(self):
+            self._stop_motion()
+            return
+        self._phase = (now / self._period_sec) % 1.0
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_motion_state()
+        self.update()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._stop_motion()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._stop_motion()
+        super().closeEvent(event)
+
+    def shutdown(self) -> None:
+        self._stop_motion()
+        if self._clock_binding is not None:
+            self._clock_binding.close()
+            self._clock_binding = None
+        pub = getattr(self, "_policy_unbind", None)
+        if callable(pub):
+            self._policy_unbind = None
+            pub()
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 1.0 or h <= 0.5:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+
+        accent = QColor(studio_theme.token("accent") or "#3b82f6")
+        radius = min(h * 0.5, 2.0)
+        bar_rect = QRectF(0.0, 0.0, w, h)
+
+        clip = QPainterPath()
+        clip.addRoundedRect(bar_rect, radius, radius)
+        p.setClipPath(clip)
+
+        track_col = QColor(accent)
+        track_col.setAlpha(28 if studio_theme.is_dark else 24)
+        p.fillRect(bar_rect, track_col)
+
+        if not motion_enabled(self):
+            static_col = QColor(accent)
+            static_col.setAlpha(118 if studio_theme.is_dark else 108)
+            p.fillRect(bar_rect, static_col)
+            p.end()
+            return
+
+        span = max(48.0, w * 0.34)
+        cx = -span * 0.5 + self._phase * (w + span)
+        grad = QLinearGradient(cx - span * 0.5, 0.0, cx + span * 0.5, 0.0)
+        c_edge = QColor(accent)
+        c_edge.setAlpha(0)
+        c_mid = QColor(accent)
+        c_mid.setAlpha(215 if studio_theme.is_dark else 200)
+        c_core = QColor(accent).lighter(118) if studio_theme.is_dark else QColor(accent)
+        c_core.setAlpha(255)
+        grad.setColorAt(0.0, c_edge)
+        grad.setColorAt(0.28, c_mid)
+        grad.setColorAt(0.50, c_core)
+        grad.setColorAt(0.72, c_mid)
+        grad.setColorAt(1.0, c_edge)
+        p.fillRect(bar_rect, grad)
+        p.end()
+
+
 class CollapsibleSection(QWidget):
     """Smooth height-animated progressive disclosure wrapper (for platform chips, advanced filters, recog bar)."""
 

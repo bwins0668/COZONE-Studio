@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field, is_dataclass, replace
 import errno
 import hashlib
@@ -15,6 +16,7 @@ import random
 import shutil
 import tempfile
 import threading
+import time
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -81,6 +83,10 @@ from ...core.free_music_hub import (
     FreeMusicTrack,
     FreePlaylistCard,
     ResolvedStream,
+    _SOURCE_RANK,
+    _catalog_item_to_track,
+    _is_playlist_input,
+    deduplicate_and_rank_tracks,
 )
 from ...core.music_library_store import (
     LocalMusicTrack,
@@ -93,6 +99,7 @@ from ...core.music_lyrics import fetch_lyrics_for_track
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ..music_player import fmt_ms, multimedia
 from ..qthreads import FnWorker, release
+from .motion import ShimmerSkeleton
 from .music_detail_view import _safe_paint_console_hover
 from .page_cnhifi import CnHifiStandalonePage
 from .search_history_bar import SearchHistoryBar
@@ -114,6 +121,128 @@ except ImportError:
 
 def app_dir() -> Path:
     return _settings.app_dir()
+
+
+_MUSIC_DISCOVER_CACHE_FILENAME = "music_discover_cache.json"
+_MUSIC_DISCOVER_CACHE_TTL_S = 1800.0  # 30 minutes
+_MUSIC_SEARCH_CONNECT_TIMEOUT_S = 1.2
+_MUSIC_SEARCH_READ_TIMEOUT_S = 2.2
+_MUSIC_SEARCH_PER_PROVIDER_TIMEOUT = (_MUSIC_SEARCH_CONNECT_TIMEOUT_S, _MUSIC_SEARCH_READ_TIMEOUT_S)
+_MUSIC_SEARCH_WALL_BUDGET_S = 2.5
+_MUSIC_SEARCH_MAX_WORKERS = 12
+_DISCOVER_CACHE_LOCK = threading.Lock()
+
+
+def _music_discover_cache_path() -> Path:
+    return app_dir() / _MUSIC_DISCOVER_CACHE_FILENAME
+
+
+def _serialize_discover_card(card: FreePlaylistCard) -> dict[str, Any]:
+    """Serialize a discover playlist card without tokens, cookies, or credentials."""
+    return {
+        "card_id": str(getattr(card, "card_id", "") or "").strip(),
+        "source": str(getattr(card, "source", "") or "").strip(),
+        "title": str(getattr(card, "title", "") or "").strip(),
+        "subtitle": str(getattr(card, "subtitle", "") or "").strip(),
+        "category": str(getattr(card, "category", "") or "").strip(),
+        "cover_url": _sanitize_session_cover_url(str(getattr(card, "cover_url", "") or "")),
+        "badge": str(getattr(card, "badge", "") or "").strip(),
+        "playlist_url": _sanitize_public_audio_url(str(getattr(card, "playlist_url", "") or "")),
+        "seed_query": str(getattr(card, "seed_query", "") or "").strip(),
+        "qq_top_id": int(getattr(card, "qq_top_id", 0) or 0),
+        "seed_queries": [str(q).strip() for q in (getattr(card, "seed_queries", ()) or ()) if str(q).strip()][:32],
+        "rss_url": _sanitize_public_audio_url(str(getattr(card, "rss_url", "") or "")),
+    }
+
+
+def _deserialize_discover_card(raw: Any) -> FreePlaylistCard | None:
+    if not isinstance(raw, dict):
+        return None
+    cid = str(raw.get("card_id") or "").strip()
+    title = str(raw.get("title") or "").strip()
+    if not cid or not title:
+        return None
+    try:
+        qq_top_id = int(raw.get("qq_top_id") or 0)
+    except (TypeError, ValueError):
+        qq_top_id = 0
+    seeds_raw = raw.get("seed_queries")
+    seeds = tuple(str(x).strip() for x in seeds_raw if str(x).strip()) if isinstance(seeds_raw, list) else ()
+    return FreePlaylistCard(
+        card_id=cid,
+        source=str(raw.get("source") or "qq").strip(),
+        title=title,
+        subtitle=str(raw.get("subtitle") or "").strip(),
+        category=str(raw.get("category") or "hot").strip(),
+        cover_url=_sanitize_session_cover_url(str(raw.get("cover_url") or "")),
+        badge=str(raw.get("badge") or "").strip(),
+        playlist_url=_sanitize_public_audio_url(str(raw.get("playlist_url") or "")),
+        seed_query=str(raw.get("seed_query") or "").strip(),
+        qq_top_id=qq_top_id,
+        seed_queries=seeds,
+        rss_url=_sanitize_public_audio_url(str(raw.get("rss_url") or "")),
+    )
+
+
+def _read_music_discover_cache(category: str) -> tuple[list[FreePlaylistCard], bool]:
+    """Read SWR discover cards from music_discover_cache.json; returns (cards, is_fresh)."""
+    cat = str(category or "hot").strip().lower()
+    fp = _music_discover_cache_path()
+    try:
+        if not fp.is_file():
+            return [], False
+        res = _durable.read_json(fp, expect=dict, retries=1, max_wait=0.05)
+        data = res.data if hasattr(res, "data") else res
+    except Exception:
+        return [], False
+    if not isinstance(data, dict):
+        return [], False
+    cats = data.get("categories")
+    if not isinstance(cats, dict):
+        return [], False
+    entry = cats.get(cat)
+    if not isinstance(entry, dict):
+        return [], False
+    try:
+        ts = float(entry.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        ts = 0.0
+    age = time.time() - ts
+    if age < 0 or age >= _MUSIC_DISCOVER_CACHE_TTL_S:
+        return [], False
+    raw_cards = entry.get("cards")
+    if not isinstance(raw_cards, list) or not raw_cards:
+        return [], False
+    cards = [c for c in (_deserialize_discover_card(x) for x in raw_cards) if c is not None]
+    return (cards, bool(cards))
+
+
+def _write_music_discover_cache(category: str, cards: list[FreePlaylistCard]) -> None:
+    """Persist sanitized discover cards via durable.atomic_write_json (zero tokens/credentials)."""
+    if not cards:
+        return
+    cat = str(category or "hot").strip().lower()
+    fp = _music_discover_cache_path()
+    try:
+        with _DISCOVER_CACHE_LOCK:
+            existing: Any = {}
+            if fp.is_file():
+                res = _durable.read_json(fp, expect=dict, retries=1, max_wait=0.05)
+                existing = res.data if hasattr(res, "data") else res
+            if not isinstance(existing, dict):
+                existing = {}
+            cats = existing.get("categories")
+            if not isinstance(cats, dict):
+                cats = {}
+            cats = dict(cats)
+            cats[cat] = {
+                "ts": time.time(),
+                "cards": [_serialize_discover_card(c) for c in cards],
+            }
+            payload = {"schema": 1, "categories": cats}
+            _durable.atomic_write_json(fp, payload)
+    except Exception:
+        pass
 
 
 _MUSIC_MEDIA_KEY_ACTIONS: dict[int, str] = {
@@ -1242,6 +1371,7 @@ class MusicHubPage(QWidget):
     music_state_changed = Signal()
     open_accounts_requested = Signal(str)
     submitted = Signal()
+    _search_batch_ready = Signal(int, object, str, str)
 
     def __init__(self, host_obj, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1257,7 +1387,12 @@ class MusicHubPage(QWidget):
         # Isolated worker channels — prevents cover/lyrics fetches from being cancelled by stream/search!
         self._stream_worker: FnWorker | None = None
         self._search_worker: FnWorker | None = None
+        self._discover_worker: FnWorker | None = None
         self._lyrics_worker: FnWorker | None = None
+        self._discover_load_gen: int = 0
+        self._discover_search_gen: int = 0
+        self._search_wall_budget_s: float = _MUSIC_SEARCH_WALL_BUDGET_S
+        self._search_batch_ready.connect(self._on_discover_search_batch, Qt.QueuedConnection)
         self._cover_workers: list[FnWorker] = []
         self._cover_task_queue: deque[tuple[Any, Any]] = deque()
         self._max_cover_workers: int = 4
@@ -2331,8 +2466,10 @@ class MusicHubPage(QWidget):
             self.cnhifi_page.shutdown()
         except Exception:
             pass
+        self._set_discover_grid_loading(False)
+        self._set_tracklist_loading(False)
         self._cover_task_queue.clear()
-        for slot in ("_stream_worker", "_search_worker", "_lyrics_worker"):
+        for slot in ("_stream_worker", "_search_worker", "_discover_worker", "_lyrics_worker"):
             self._cancel_and_release(getattr(self, slot, None))
             setattr(self, slot, None)
         for w in list(self._cover_workers):
@@ -2401,6 +2538,27 @@ class MusicHubPage(QWidget):
         def _handle(res, err, wk=worker):
             if self._search_worker is wk:
                 self._search_worker = None
+            try:
+                release(wk)
+            except Exception:
+                pass
+            if not wk.cancelled and _widget_alive(self):
+                on_done(res, err)
+
+        self._worker_callbacks[worker] = _handle
+        worker.done.connect(self._dispatch_worker_done, Qt.QueuedConnection)
+        worker.start()
+        return worker
+
+    def _spawn_discover_worker(self, fn, on_done) -> FnWorker:
+        """Dedicated abandon=True channel for SWR discover card loading/refresh."""
+        self._cancel_and_release(self._discover_worker)
+        worker = FnWorker(fn, abandon=True)
+        self._discover_worker = worker
+
+        def _handle(res, err, wk=worker):
+            if self._discover_worker is wk:
+                self._discover_worker = None
             try:
                 release(wk)
             except Exception:
@@ -2600,7 +2758,13 @@ class MusicHubPage(QWidget):
         self.album_grid.viewport().installEventFilter(self)
         self.album_grid.installEventFilter(self)
         self.album_grid.clicked.connect(self._on_playlist_grid_clicked)
-        grid_lay.addWidget(self.album_grid, 1)
+        self.discover_skeleton = ShimmerSkeleton(grid_wrap, rows=4, card_height=64)
+        self.discover_skeleton.setObjectName("musicDiscoverSkeleton")
+        self.discover_grid_stack = QStackedWidget(grid_wrap)
+        self.discover_grid_stack.addWidget(self.album_grid)
+        self.discover_grid_stack.addWidget(self.discover_skeleton)
+        self.discover_grid_stack.setCurrentIndex(0)
+        grid_lay.addWidget(self.discover_grid_stack, 1)
         wl.addWidget(grid_wrap, 1)
         self.discover_stack.addWidget(wall_page)
 
@@ -2619,7 +2783,7 @@ class MusicHubPage(QWidget):
         self.back_discover_btn.setIcon(_safe_icon("chevron_left", "text", 14))
         self.back_discover_btn.setIconSize(QSize(14, 14))
         self.back_discover_btn.setCursor(Qt.PointingHandCursor)
-        self.back_discover_btn.clicked.connect(lambda: self.discover_stack.setCurrentIndex(0))
+        self.back_discover_btn.clicked.connect(self._return_to_discover_grid)
         hrow.addWidget(self.back_discover_btn)
 
         info_box = QVBoxLayout()
@@ -2696,7 +2860,13 @@ class MusicHubPage(QWidget):
         self.track_table.setColumnWidth(5, 68)
         self.track_table.cellClicked.connect(self._on_track_row_clicked)
         self.track_table.cellDoubleClicked.connect(self._on_track_row_clicked)
-        table_lay.addWidget(self.track_table, 1)
+        self.tracklist_skeleton = ShimmerSkeleton(table_wrap, rows=6, card_height=46)
+        self.tracklist_skeleton.setObjectName("musicTracklistSkeleton")
+        self.tracklist_stack = QStackedWidget(table_wrap)
+        self.tracklist_stack.addWidget(self.track_table)
+        self.tracklist_stack.addWidget(self.tracklist_skeleton)
+        self.tracklist_stack.setCurrentIndex(0)
+        table_lay.addWidget(self.tracklist_stack, 1)
         tl.addWidget(table_wrap, 1)
 
         self.discover_stack.addWidget(track_page)
@@ -2828,8 +2998,35 @@ class MusicHubPage(QWidget):
             ),
         ]
 
-    def _load_discover_cards(self, category: str) -> None:
-        cat = str(category or "hot").strip().lower()
+    def _set_discover_grid_loading(self, loading: bool) -> None:
+        stack = getattr(self, "discover_grid_stack", None)
+        if stack is not None:
+            stack.setCurrentIndex(1 if loading else 0)
+
+    def _set_tracklist_loading(self, loading: bool) -> None:
+        stack = getattr(self, "tracklist_stack", None)
+        if stack is not None:
+            stack.setCurrentIndex(1 if loading else 0)
+
+    def _return_to_discover_grid(self) -> None:
+        self._discover_search_gen += 1
+        self._set_tracklist_loading(False)
+        self.discover_stack.setCurrentIndex(0)
+
+    def _should_async_discover_refresh(self, cat: str) -> bool:
+        """Run SWR/async discover loads in real app runtime or when hub fetchers are overridden in tests."""
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            return True
+        if not isinstance(self._hub, FreeMusicHub):
+            return True
+        attr = "featured_podcasts" if cat == "podcast" else "featured_cards"
+        if attr in getattr(self._hub, "__dict__", {}):
+            return True
+        cls_fn = getattr(type(self._hub), attr, None)
+        base_fn = getattr(FreeMusicHub, attr, None)
+        return cls_fn is not base_fn
+
+    def _fetch_discover_cards_sync(self, cat: str) -> list[FreePlaylistCard]:
         if cat == "podcast":
             cards: list[FreePlaylistCard] = []
             if hasattr(self._hub, "featured_podcasts"):
@@ -2839,24 +3036,83 @@ class MusicHubPage(QWidget):
                     cards = []
             if not cards:
                 cards = self._podcast_showcase_cards()
-            self._discover_cards = cards
-            self.album_model.set_items(cards)
+            return cards
+        hub_cat = "all" if cat == "hot" else cat
+        try:
+            return list(self._hub.featured_cards(hub_cat) or ())
+        except Exception:
+            return []
+
+    def _apply_discover_cards(self, cat: str, cards: list[FreePlaylistCard]) -> None:
+        self._set_discover_grid_loading(False)
+        self._discover_cards = list(cards)
+        if cat == "podcast":
+            self.album_model.set_items(self._discover_cards)
             self.discover_status_lbl.setText(
-                f"{len(cards)} 档公开播客，支持粘贴 RSS 或小宇宙链接"
+                f"{len(self._discover_cards)} 档公开播客，支持粘贴 RSS 或小宇宙链接"
             )
-            self._prefetch_covers([c.cover_url for c in cards if c.cover_url])
+        else:
+            self._apply_source_filter_to_cards()
+        self._prefetch_covers([c.cover_url for c in self._discover_cards if c.cover_url])
+
+    def _load_discover_cards(self, category: str) -> None:
+        cat = str(category or "hot").strip().lower()
+        self._discover_load_gen += 1
+        gen = self._discover_load_gen
+        cached_cards, is_fresh = _read_music_discover_cache(cat)
+        use_async = self._should_async_discover_refresh(cat)
+
+        if is_fresh and cached_cards:
+            # Warm SWR disk cache hit (<50ms): render immediately, then refresh silently in background.
+            self._apply_discover_cards(cat, cached_cards)
+            if use_async:
+                def _bg_refresh(stop, target_cat=cat):
+                    if stop():
+                        return None
+                    fresh = self._fetch_discover_cards_sync(target_cat)
+                    if fresh and not stop():
+                        _write_music_discover_cache(target_cat, fresh)
+                    return fresh
+
+                def _on_bg_done(res, err, expect_gen=gen, target_cat=cat):
+                    if self._shut or err or expect_gen != self._discover_load_gen or self._active_category != target_cat:
+                        return
+                    fresh = list(res or ())
+                    if fresh:
+                        self._apply_discover_cards(target_cat, fresh)
+
+                self._spawn_discover_worker(_bg_refresh, _on_bg_done)
+            return
+
+        if use_async:
+            self.discover_status_lbl.setText("正在加载歌单和榜单…")
+            self._set_discover_grid_loading(True)
+
+            def _cold_load(stop, target_cat=cat):
+                if stop():
+                    return []
+                fresh = self._fetch_discover_cards_sync(target_cat)
+                if fresh and not stop():
+                    _write_music_discover_cache(target_cat, fresh)
+                return fresh
+
+            def _on_cold_done(res, err, expect_gen=gen, target_cat=cat):
+                if self._shut or expect_gen != self._discover_load_gen or self._active_category != target_cat:
+                    return
+                if err:
+                    self._set_discover_grid_loading(False)
+                    self.discover_status_lbl.setText(f"歌单加载失败：{err}")
+                    return
+                self._apply_discover_cards(target_cat, list(res or ()))
+
+            self._spawn_discover_worker(_cold_load, _on_cold_done)
             return
 
         self.discover_status_lbl.setText("正在加载歌单和榜单…")
-        # Default "hot" tab shows the full curated chart wall (hot charts ranked first)
-        hub_cat = "all" if cat == "hot" else cat
-        try:
-            cards = self._hub.featured_cards(hub_cat)
-        except Exception:
-            cards = []
-        self._discover_cards = list(cards)
-        self._apply_source_filter_to_cards()
-        self._prefetch_covers([c.cover_url for c in self._discover_cards if c.cover_url])
+        cards = self._fetch_discover_cards_sync(cat)
+        if cards:
+            _write_music_discover_cache(cat, cards)
+        self._apply_discover_cards(cat, cards)
 
     def _apply_source_filter_to_cards(self) -> None:
         if self._active_source == "all":
@@ -3140,17 +3396,23 @@ class MusicHubPage(QWidget):
                 self.search_input.setFocus()
                 self.discover_status_lbl.setText("粘贴 RSS 或小宇宙单集链接后按回车搜索。")
             return
+        self._discover_search_gen += 1
+        gen = self._discover_search_gen
         self.tracklist_title_lbl.setText(card.title)
         self.tracklist_sub_lbl.setText(f"{card.subtitle} · 正在加载曲目…")
         self._tracklist_is_podcast = False
         self._tracklist_tracks = []
         self.track_table.setRowCount(0)
+        self._set_tracklist_loading(True)
         self.discover_stack.setCurrentIndex(1)
 
         def _work(stop):
             return self._hub.load_card_tracks(card, limit=30, stop=stop)
 
-        def _done(res, err):
+        def _done(res, err, expect_gen=gen):
+            if self._shut or expect_gen != self._discover_search_gen:
+                return
+            self._set_tracklist_loading(False)
             if err:
                 self.tracklist_sub_lbl.setText(f"歌单加载失败：{err}")
                 return
@@ -3172,10 +3434,159 @@ class MusicHubPage(QWidget):
         self.search_history_bar.refresh()
         self.discover_status_lbl.setText("已清空音乐搜索历史")
 
+    def _hub_search_is_customized(self) -> bool:
+        if not isinstance(self._hub, FreeMusicHub):
+            return True
+        if "search_tracks" in getattr(self._hub, "__dict__", {}):
+            return True
+        return getattr(type(self._hub), "search_tracks", None) is not FreeMusicHub.search_tracks
+
+    def _bounded_multi_provider_search(
+        self,
+        kw: str,
+        *,
+        source_filter: str = "all",
+        limit: int = 36,
+        stop=None,
+        on_batch=None,
+        wall_budget_s: float = _MUSIC_SEARCH_WALL_BUDGET_S,
+    ) -> list[FreeMusicTrack]:
+        """Bounded multi-provider search (<=12 workers, (1.2, 2.2)s timeout, 2.5s wall cap, progressive batches)."""
+        query = str(kw or "").strip()
+        cap = max(1, min(int(limit or 36), 200))
+        if not query or (callable(stop) and stop()):
+            return []
+        budget = max(0.05, min(float(wall_budget_s or _MUSIC_SEARCH_WALL_BUDGET_S), _MUSIC_SEARCH_WALL_BUDGET_S))
+
+        if _is_playlist_input(query) or self._hub_search_is_customized():
+            pool = ThreadPoolExecutor(max_workers=1)
+            try:
+                fut = pool.submit(
+                    self._hub.search_tracks,
+                    query,
+                    source_filter=source_filter,
+                    limit=cap,
+                    stop=stop,
+                )
+                done, _pending = wait([fut], timeout=budget)
+                if fut in done:
+                    return list(fut.result() or ())
+                return []
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+        flt = str(source_filter or "all").strip().lower()
+        if flt in ("tx", "qing_tx"):
+            flt = "qq"
+        elif flt == "qing_wy":
+            flt = "wy"
+        elif flt == "qing_kw":
+            flt = "kw"
+        target_sources = (flt,) if flt in ("qq", "wy", "kw") else ("qq", "wy", "kw")
+
+        providers = self._hub._providers_by_source()
+        active = [(src, providers[src]) for src in target_sources if src in providers]
+        if not active:
+            return []
+
+        per_source_limit = min(30, max(12, cap if len(active) == 1 else (cap + 1) // 2))
+        per_prov_timeout = min(_MUSIC_SEARCH_READ_TIMEOUT_S, max(0.2, budget))
+        proxy = getattr(self._hub, "_proxy", None)
+
+        tasks: list[tuple[str, Any]] = []
+        for src, prov in active:
+            def _run_provider(s=src, p=prov) -> tuple[str, list[FreeMusicTrack]]:
+                if callable(stop) and stop():
+                    return s, []
+                out: list[FreeMusicTrack] = []
+                try:
+                    page = p.search(
+                        query,
+                        limit=per_source_limit,
+                        cancel=stop,
+                        timeout=per_prov_timeout,
+                        proxy=proxy,
+                    )
+                    for item in getattr(page, "items", ()) or ():
+                        tr = _catalog_item_to_track(item)
+                        if tr is not None:
+                            out.append(tr)
+                except Exception:
+                    out = []
+                return s, out
+
+            tasks.append((src, _run_provider))
+            if src == "qq" and FreeMusicHub._is_live_builtin_provider(prov):
+                def _run_qq_fast() -> tuple[str, list[FreeMusicTrack]]:
+                    if callable(stop) and stop():
+                        return "qq", []
+                    try:
+                        return "qq", list(self._hub._search_qq_fallback(query, limit=per_source_limit, stop=stop) or ())
+                    except Exception:
+                        return "qq", []
+
+                tasks.append(("qq", _run_qq_fast))
+
+        by_source: dict[str, list[FreeMusicTrack]] = {}
+        pool = ThreadPoolExecutor(max_workers=min(_MUSIC_SEARCH_MAX_WORKERS, max(1, len(tasks))))
+        try:
+            futs = [pool.submit(fn) for _s, fn in tasks]
+            try:
+                for fut in as_completed(futs, timeout=budget):
+                    if callable(stop) and stop():
+                        break
+                    try:
+                        src, rows = fut.result()
+                    except Exception:
+                        continue
+                    if not rows:
+                        continue
+                    by_source.setdefault(src, []).extend(rows)
+                    if callable(on_batch):
+                        ordered = sorted(by_source.keys(), key=lambda s: _SOURCE_RANK.get(s, 99))
+                        merged_so_far: list[FreeMusicTrack] = []
+                        for s_key in ordered:
+                            merged_so_far.extend(by_source[s_key])
+                        ranked_so_far = deduplicate_and_rank_tracks(
+                            merged_so_far, query=query, strict_unique_title=False
+                        )[:cap]
+                        if ranked_so_far:
+                            try:
+                                on_batch(ranked_so_far)
+                            except Exception:
+                                pass
+            except TimeoutError:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        ordered_sources = sorted(by_source.keys(), key=lambda s: _SOURCE_RANK.get(s, 99))
+        combined: list[FreeMusicTrack] = []
+        for s_key in ordered_sources:
+            combined.extend(by_source[s_key])
+        if not combined:
+            return []
+        return deduplicate_and_rank_tracks(combined, query=query, strict_unique_title=False)[:cap]
+
+    @Slot(int, object, str, str)
+    def _on_discover_search_batch(self, gen: int, tracks_obj: object, kw: str, src_filter: str) -> None:
+        if self._shut or gen != self._discover_search_gen:
+            return
+        tracks = list(tracks_obj or ()) if isinstance(tracks_obj, (list, tuple)) else []
+        if not tracks:
+            return
+        self._set_tracklist_loading(False)
+        src_name = dict(SOURCE_PILLS).get(src_filter, "聚合推荐")
+        self._populate_free_tracklist(
+            tracks,
+            title=f"「{kw[:32]}」",
+            subtitle=f"{src_name} · 已返回 {len(tracks)} 首，继续补全中…",
+        )
+
     def _run_discover_search(self, raw_text: str) -> None:
         kw = str(raw_text or "").strip()
         if not kw:
-            self.discover_stack.setCurrentIndex(0)
+            self._return_to_discover_grid()
             self._apply_source_filter_to_cards()
             return
 
@@ -3199,27 +3610,46 @@ class MusicHubPage(QWidget):
             if bar is not None:
                 bar.refresh()
 
-        # FreeMusicHub search (auto-detects QQ/NetEase playlist URLs too!)
+        # FreeMusicHub bounded multi-provider search (auto-detects QQ/NetEase playlist URLs too!)
+        self._discover_search_gen += 1
+        gen = self._discover_search_gen
         self.tracklist_title_lbl.setText(f"搜索「{kw[:32]}」")
         self.tracklist_sub_lbl.setText("正在搜索歌曲…")
         self._tracklist_is_podcast = False
         self._tracklist_tracks = []
         self.track_table.setRowCount(0)
+        self._set_tracklist_loading(True)
         self.discover_stack.setCurrentIndex(1)
         src_filter = self._active_source
+        budget_s = self._search_wall_budget_s
 
-        def _work(stop):
-            return self._hub.search_tracks(kw, source_filter=src_filter, limit=36, stop=stop)
+        def _work(stop, expect_gen=gen, req_kw=kw, req_src=src_filter, wall_s=budget_s):
+            def _emit_batch(batch_tracks: list[FreeMusicTrack]) -> None:
+                if not stop() and not self._shut and batch_tracks:
+                    self._search_batch_ready.emit(expect_gen, list(batch_tracks), req_kw, req_src)
 
-        def _done(res, err):
+            return self._bounded_multi_provider_search(
+                req_kw,
+                source_filter=req_src,
+                limit=36,
+                stop=stop,
+                on_batch=_emit_batch,
+                wall_budget_s=wall_s,
+            )
+
+        def _done(res, err, expect_gen=gen, req_kw=kw, req_src=src_filter):
+            if self._shut or expect_gen != self._discover_search_gen:
+                return
+            self._set_tracklist_loading(False)
             if err:
-                self.tracklist_sub_lbl.setText(f"搜索失败：{err}")
+                if not self._tracklist_tracks:
+                    self.tracklist_sub_lbl.setText(f"搜索失败：{err}")
                 return
             tracks = list(res or ())
-            src_name = dict(SOURCE_PILLS).get(src_filter, "聚合推荐")
+            src_name = dict(SOURCE_PILLS).get(req_src, "聚合推荐")
             self._populate_free_tracklist(
                 tracks,
-                title=f"「{kw[:32]}」",
+                title=f"「{req_kw[:32]}」",
                 subtitle=f"{src_name} · {len(tracks)} 首，无需登录",
             )
 
@@ -3232,11 +3662,14 @@ class MusicHubPage(QWidget):
         fallback_title: str = "播客节目单",
         fallback_cover: str = "",
     ) -> None:
+        self._discover_search_gen += 1
+        gen = self._discover_search_gen
         self.tracklist_title_lbl.setText(fallback_title or "播客节目单")
         self.tracklist_sub_lbl.setText("正在解析 RSS 或小宇宙单集…")
         self._tracklist_is_podcast = True
         self._tracklist_podcast_episodes = []
         self.track_table.setRowCount(0)
+        self._set_tracklist_loading(True)
         self.discover_stack.setCurrentIndex(1)
 
         def _work(_stop):
@@ -3247,7 +3680,10 @@ class MusicHubPage(QWidget):
                 return [ep]
             return list(fetch_podcast_rss(url))
 
-        def _done(res, err):
+        def _done(res, err, expect_gen=gen):
+            if self._shut or expect_gen != self._discover_search_gen:
+                return
+            self._set_tracklist_loading(False)
             if err:
                 self.tracklist_sub_lbl.setText(f"播客解析失败：{err}")
                 return

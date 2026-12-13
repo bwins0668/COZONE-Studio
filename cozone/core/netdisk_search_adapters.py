@@ -359,6 +359,9 @@ def _stopped(stop) -> bool:
 
 _MAX_REDIRECTS = 5
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+_LIVE_CONNECT_TIMEOUT_S = 1.2
+_LIVE_ADAPTER_TIMEOUT_S = 2.2
+_LIVE_WALL_BUDGET_S = 2.55
 
 
 def _redirect_method(status: int, method: str) -> str:
@@ -421,13 +424,15 @@ def _http_fetch(
             if hop_private and not private_hops_ok:
                 raise ValueError("非自建源禁止访问本机或内网地址（含重定向跳转）")
             proxies = {"http": None, "https": None} if hop_private else ({"http": proxy, "https": proxy} if proxy else None)
+            read_to = max(0.2, float(timeout))
+            conn_to = min(_LIVE_CONNECT_TIMEOUT_S, read_to) if read_to <= 3.5 else min(4.0, read_to)
             resp = sess.request(
                 method=cur_method,
                 url=cur_url,
                 json=cur_json,
                 headers=req_headers,
                 proxies=proxies,
-                timeout=(min(8.0, timeout), timeout),
+                timeout=(conn_to, read_to),
                 stream=True,
                 allow_redirects=False,
             )
@@ -609,13 +614,65 @@ def _search_public_wp_backups(
 ) -> list[NetdiskHit]:
     """Query verified domestic WordPress REST software/resource mirrors when primary index is unreachable."""
     fn = fetcher or _http_fetch
-    deadline = time.monotonic() + max(0.5, min(float(timeout), 8.0))
+    ep_list = tuple(endpoints or ())
+    if not ep_list:
+        return []
     q = quote(keyword, safe="")
-    collected: list[NetdiskHit] = []
-    last_exc: Exception | None = None
-    for base in endpoints:
+
+    # Live network: race multiple domestic mirrors in parallel under a tight non-blocking deadline.
+    if fetcher is None and len(ep_list) > 1:
+        budget = max(0.25, min(float(timeout), _LIVE_ADAPTER_TIMEOUT_S))
+        deadline = time.monotonic() + budget
+
+        def _probe_wp(base: str) -> list[NetdiskHit]:
+            rem = deadline - time.monotonic()
+            if rem <= 0.15:
+                return []
+            sep = "&" if "?" in base else "?"
+            url = f"{base}{sep}search={q}&per_page=10&_fields=id,date,title,content,link"
+            status, text, _ = fn(
+                url,
+                method="GET",
+                headers={"Accept": "application/json"},
+                proxy=proxy if source.needs_proxy else None,
+                timeout=min(_LIVE_ADAPTER_TIMEOUT_S, rem),
+                allow_private=False,
+            )
+            if status >= 400:
+                raise RuntimeError(f"HTTP {status}")
+            return parse_wp_json_response(json.loads(text), source, target_platforms=target_platforms)
+
+        collected: list[NetdiskHit] = []
+        last_exc: Exception | None = None
+        pool = ThreadPoolExecutor(max_workers=min(3, len(ep_list)))
+        try:
+            futs = [pool.submit(_probe_wp, base) for base in ep_list]
+            try:
+                for fut in as_completed(futs, timeout=budget):
+                    try:
+                        hits = fut.result()
+                    except Exception as exc:
+                        last_exc = exc
+                        continue
+                    if hits:
+                        collected.extend(hits)
+                        break
+            except TimeoutError:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        if collected:
+            return list(merge_netdisk_hits(collected))
+        if last_exc is not None:
+            raise last_exc
+        return []
+
+    deadline = time.monotonic() + max(0.3, min(float(timeout), 8.0))
+    collected = []
+    last_exc = None
+    for base in ep_list:
         remaining = deadline - time.monotonic()
-        if remaining <= 0.2:
+        if remaining <= 0.15:
             break
         sep = "&" if "?" in base else "?"
         url = f"{base}{sep}search={q}&per_page=10&_fields=id,date,title,content,link"
@@ -680,58 +737,111 @@ def _search_pansou(
     if source.token:
         base_headers["Authorization"] = f"Bearer {source.token}"
     fn = fetcher or _http_fetch
-    adapter_budget = min(float(timeout), 10.5) if fetcher is None else float(timeout)
-    deadline = time.monotonic() + max(0.5, adapter_budget)
+    adapter_budget = max(0.25, min(float(timeout), _LIVE_ADAPTER_TIMEOUT_S)) if fetcher is None else float(timeout)
+    deadline = time.monotonic() + max(0.25, adapter_budget)
     last_exc: Exception | None = None
-    for endpoint in endpoints:
-        remaining = deadline - time.monotonic()
-        if fetcher is None and remaining <= 0.25:
-            break
-        req_headers = dict(base_headers)
-        if not _is_private_or_loopback_host(endpoint):
-            ep_parts = urlsplit(endpoint)
+
+    def _build_ep_headers(ep: str) -> dict[str, str]:
+        req_h = dict(base_headers)
+        if not _is_private_or_loopback_host(ep):
+            ep_parts = urlsplit(ep)
             if ep_parts.scheme in ("http", "https") and ep_parts.netloc:
                 origin = f"{ep_parts.scheme}://{ep_parts.netloc}"
-                req_headers.setdefault("Origin", origin)
-                req_headers.setdefault("Referer", origin + "/")
-        allow_retry = fetcher is None and not _is_private_or_loopback_host(endpoint) and len(endpoints) == 1
-        for attempt in range(2 if allow_retry else 1):
-            hop_timeout = min(adapter_budget, 6.5, max(0.5, deadline - time.monotonic())) if fetcher is None else adapter_budget
-            try:
-                status, text, _ = fn(
-                    endpoint,
-                    method="POST",
-                    json_body=body,
-                    headers=req_headers,
-                    proxy=proxy if source.needs_proxy else None,
-                    timeout=hop_timeout,
-                    allow_private=True,
-                )
-                if status in (400, 502, 503, 504) and allow_retry and attempt == 0:
-                    time.sleep(0.25)
-                    continue
-                if status >= 400:
-                    raise RuntimeError(f"HTTP {status}")
-                payload = json.loads(text)
-                if isinstance(payload, dict) and payload.get("code") not in (None, 0, 200):
-                    raise RuntimeError(str(payload.get("message") or f"API code={payload.get('code')}"))
-                parsed = parse_pansou_response(payload, source, target_platforms=target_platforms)
-                if parsed or len(endpoints) == 1 or endpoint == endpoints[-1]:
-                    return parsed
-            except Exception as exc:
-                last_exc = exc
-                if allow_retry and attempt == 0:
-                    time.sleep(0.25)
-                    continue
-                break
-    if source.id == "pansou_public" and _allow_live_backup(fetcher):
-        rem = max(2.0, deadline - time.monotonic())
-        try:
-            return _search_public_wp_backups(
-                source, keyword, target_platforms, proxy=proxy, timeout=min(5.5, rem)
+                req_h.setdefault("Origin", origin)
+                req_h.setdefault("Referer", origin + "/")
+        return req_h
+
+    if fetcher is None and len(endpoints) > 1:
+        race_budget = min(adapter_budget, 1.5)
+
+        def _query_ep(ep: str) -> list[NetdiskHit]:
+            rem = deadline - time.monotonic()
+            if rem <= 0.15:
+                return []
+            status, text, _ = fn(
+                ep,
+                method="POST",
+                json_body=body,
+                headers=_build_ep_headers(ep),
+                proxy=proxy if source.needs_proxy else None,
+                timeout=min(race_budget, rem),
+                allow_private=True,
             )
-        except Exception:
-            pass
+            if status >= 400:
+                raise RuntimeError(f"HTTP {status}")
+            payload = json.loads(text)
+            if isinstance(payload, dict) and payload.get("code") not in (None, 0, 200):
+                raise RuntimeError(str(payload.get("message") or f"API code={payload.get('code')}"))
+            return parse_pansou_response(payload, source, target_platforms=target_platforms)
+
+        pool = ThreadPoolExecutor(max_workers=min(4, len(endpoints)))
+        try:
+            futs = [pool.submit(_query_ep, ep) for ep in endpoints]
+            try:
+                for fut in as_completed(futs, timeout=race_budget):
+                    try:
+                        parsed = fut.result()
+                    except Exception as exc:
+                        last_exc = exc
+                        continue
+                    if parsed:
+                        return parsed
+            except TimeoutError:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    else:
+        for endpoint in endpoints:
+            remaining = deadline - time.monotonic()
+            if fetcher is None and remaining <= 0.2:
+                break
+            req_headers = _build_ep_headers(endpoint)
+            allow_retry = fetcher is None and not _is_private_or_loopback_host(endpoint) and len(endpoints) == 1
+            for attempt in range(2 if allow_retry else 1):
+                rem_now = deadline - time.monotonic()
+                if fetcher is None and rem_now <= 0.15:
+                    break
+                hop_timeout = (
+                    min(adapter_budget, _LIVE_ADAPTER_TIMEOUT_S, max(0.2, rem_now))
+                    if fetcher is None
+                    else adapter_budget
+                )
+                try:
+                    status, text, _ = fn(
+                        endpoint,
+                        method="POST",
+                        json_body=body,
+                        headers=req_headers,
+                        proxy=proxy if source.needs_proxy else None,
+                        timeout=hop_timeout,
+                        allow_private=True,
+                    )
+                    if status in (400, 502, 503, 504) and allow_retry and attempt == 0 and (deadline - time.monotonic()) > 0.6:
+                        time.sleep(0.15)
+                        continue
+                    if status >= 400:
+                        raise RuntimeError(f"HTTP {status}")
+                    payload = json.loads(text)
+                    if isinstance(payload, dict) and payload.get("code") not in (None, 0, 200):
+                        raise RuntimeError(str(payload.get("message") or f"API code={payload.get('code')}"))
+                    parsed = parse_pansou_response(payload, source, target_platforms=target_platforms)
+                    if parsed or len(endpoints) == 1 or endpoint == endpoints[-1]:
+                        return parsed
+                except Exception as exc:
+                    last_exc = exc
+                    if allow_retry and attempt == 0 and (deadline - time.monotonic()) > 0.6:
+                        time.sleep(0.15)
+                        continue
+                    break
+    if source.id == "pansou_public" and _allow_live_backup(fetcher):
+        rem = deadline - time.monotonic()
+        if rem > 0.35:
+            try:
+                return _search_public_wp_backups(
+                    source, keyword, target_platforms, proxy=proxy, timeout=min(_LIVE_ADAPTER_TIMEOUT_S, rem)
+                )
+            except Exception:
+                pass
     if last_exc is not None:
         raise last_exc
     return []
@@ -864,7 +974,7 @@ def _search_pansearch_web(
     # Skip dead legacy pansearch.me DNS lookup on live network and go straight to verified domestic backups
     if host in _DEAD_PANSEARCH_HOSTS and _allow_live_backup(fetcher):
         return _search_public_wp_backups(
-            source, keyword, target_platforms, proxy=proxy, timeout=min(float(timeout), 6.5)
+            source, keyword, target_platforms, proxy=proxy, timeout=min(float(timeout), _LIVE_ADAPTER_TIMEOUT_S)
         )
     sep = "&" if "?" in base else "?"
     url = f"{base}{sep}keyword={quote(keyword, safe='')}"
@@ -875,7 +985,7 @@ def _search_pansearch_web(
             return []
         url += f"&pan={quote(pan_arg, safe='')}"
     fn = fetcher or _http_fetch
-    req_timeout = min(float(timeout), 5.5) if fetcher is None else min(float(timeout), 12.0)
+    req_timeout = min(float(timeout), _LIVE_ADAPTER_TIMEOUT_S) if fetcher is None else min(float(timeout), 12.0)
     try:
         status, text, _ = fn(
             url,
@@ -891,7 +1001,7 @@ def _search_pansearch_web(
     except Exception:
         if source.id == "pansearch_me" and _allow_live_backup(fetcher):
             return _search_public_wp_backups(
-                source, keyword, target_platforms, proxy=proxy, timeout=min(float(timeout), 6.5)
+                source, keyword, target_platforms, proxy=proxy, timeout=min(float(timeout), _LIVE_ADAPTER_TIMEOUT_S)
             )
         raise
 
@@ -1101,9 +1211,9 @@ def _search_html_detail_web(
     q = quote(keyword, safe="")
     search_url = tmpl.replace("{keyword}", q) if "{keyword}" in tmpl else f"{tmpl}{'&' if '?' in tmpl else '?'}s={q}"
     fn = fetcher or _http_fetch
-    total_budget = min(float(timeout), 9.5)
-    deadline = time.monotonic() + max(0.5, total_budget)
-    req_timeout = min(total_budget, 6.0)
+    total_budget = min(float(timeout), _LIVE_ADAPTER_TIMEOUT_S if fetcher is None else 9.5)
+    deadline = time.monotonic() + max(0.2, total_budget)
+    req_timeout = min(total_budget, _LIVE_ADAPTER_TIMEOUT_S if fetcher is None else 6.0)
     status, text, final_url = fn(
         search_url,
         method="GET",
@@ -1885,16 +1995,18 @@ def search_netdisk_sources(
             lease = None
 
     collected: list[NetdiskHit] = []
-    adapter_timeout = (
-        max(0.05, float(per_adapter_timeout))
-        if per_adapter_timeout is not None
-        else (min(float(timeout), 10.5) if len(runnable) > 1 else float(timeout))
-    )
-    wall_budget = (
-        max(0.1, adapter_timeout + 0.35)
-        if per_adapter_timeout is not None
-        else (min(float(timeout), 12.0) if len(runnable) > 1 else float(timeout) + 2.0)
-    )
+    if per_adapter_timeout is not None:
+        adapter_timeout = max(0.05, float(per_adapter_timeout))
+        wall_budget = max(0.1, adapter_timeout + 0.35)
+    elif fetcher is None:
+        adapter_timeout = max(0.2, min(float(timeout), _LIVE_ADAPTER_TIMEOUT_S))
+        wall_budget = max(0.25, min(float(timeout), _LIVE_WALL_BUDGET_S))
+    elif float(timeout) <= 3.0:
+        adapter_timeout = max(0.05, float(timeout))
+        wall_budget = max(0.1, float(timeout))
+    else:
+        adapter_timeout = min(float(timeout), 10.5) if len(runnable) > 1 else float(timeout)
+        wall_budget = min(float(timeout), 12.0) if len(runnable) > 1 else float(timeout) + 2.0
 
     def _run_one(src: NetdiskSource) -> tuple[str, list[NetdiskHit], str, str]:
         t0 = time.monotonic()
@@ -1955,6 +2067,8 @@ def search_netdisk_sources(
         fut_to_src = {pool.submit(_run_one, src): src for src in runnable}
         try:
             for fut in as_completed(fut_to_src, timeout=wall_budget):
+                if _stopped(stop):
+                    break
                 sid, res, err, c_st = fut.result()
                 if err == "needs_proxy":
                     st = {"state": "needs_proxy", "count": 0, "error": "未开启代理，已自动跳过"}

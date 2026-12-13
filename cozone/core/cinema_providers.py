@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import replace
 import html
 import json
@@ -61,6 +61,10 @@ _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
+_CINEMA_SEARCH_CONNECT_TIMEOUT_S = 1.2
+_CINEMA_SEARCH_READ_TIMEOUT_S = 2.2
+_CINEMA_SEARCH_WALL_BUDGET_S = 2.5
+_CINEMA_SEARCH_MAX_WORKERS = 24
 _MAX_RESP_BYTES = 2 * 1024 * 1024
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _PAN_LINK_RE = re.compile(
@@ -398,6 +402,33 @@ def _read_bounded(resp: requests.Response, limit: int = _MAX_RESP_BYTES) -> byte
 def _check_stop(stop) -> None:
     if stop is not None and (stop() if callable(stop) else stop.is_set()):
         raise RuntimeError("已取消请求")
+
+
+def _timeout_scalar(timeout: float | tuple[float, float] | None, default: float = 6.0) -> float:
+    if isinstance(timeout, (tuple, list)) and len(timeout) == 2:
+        try:
+            return max(0.05, float(timeout[1] or default))
+        except (TypeError, ValueError):
+            return max(0.05, float(default))
+    try:
+        val = float(timeout) if timeout is not None else float(default)
+        return max(0.05, val)
+    except (TypeError, ValueError):
+        return max(0.05, float(default))
+
+
+def _http_timeout_pair(
+    timeout: float | tuple[float, float] | None,
+    *,
+    connect_cap: float = _CINEMA_SEARCH_CONNECT_TIMEOUT_S,
+    read_cap: float = _CINEMA_SEARCH_READ_TIMEOUT_S,
+) -> tuple[float, float]:
+    if isinstance(timeout, (tuple, list)) and len(timeout) == 2:
+        c = max(0.05, min(connect_cap, float(timeout[0] or connect_cap)))
+        r = max(0.05, min(read_cap, float(timeout[1] or read_cap)))
+        return (c, r)
+    scalar = _timeout_scalar(timeout, read_cap)
+    return (max(0.05, min(connect_cap, scalar)), max(0.05, min(read_cap, scalar)))
 
 
 # --------------------------------------------------------------------------- Reusable Site Adapter Base & Registry
@@ -1211,7 +1242,7 @@ def verify_stream_url(url: str, *, headers: dict[str, str] | None = None, proxy:
             )
             if first_seg:
                 seg_url = urljoin(media_base, first_seg)
-                rs = sess.get(seg_url, headers={**base_hdrs, "Range": "bytes=0-511"}, timeout=min(timeout, 3.0), stream=True, allow_redirects=True)
+                rs = sess.get(seg_url, headers={**base_hdrs, "Range": "bytes=0-511"}, timeout=min(_timeout_scalar(timeout, 3.0), 3.0), stream=True, allow_redirects=True)
                 try:
                     if rs.status_code not in (200, 206):
                         return False
@@ -1337,13 +1368,20 @@ def match_playable_routes(
     scored_routes: list[tuple[int, PlayRoute, str]] = []
     seen_candidates: list[CinemaItem] = []
 
+    req_timeout = _http_timeout_pair(
+        timeout,
+        connect_cap=_CINEMA_SEARCH_CONNECT_TIMEOUT_S,
+        read_cap=_CINEMA_SEARCH_READ_TIMEOUT_S if fast_mode else max(_CINEMA_SEARCH_READ_TIMEOUT_S, _timeout_scalar(timeout, 4.0)),
+    )
+    wave_budget = max(0.05, min(_timeout_scalar(timeout, 4.0), _CINEMA_SEARCH_WALL_BUDGET_S if fast_mode else 4.0))
+
     def _query_one(src: CinemaSource) -> tuple[list[tuple[int, PlayRoute, str]], list[CinemaItem]]:
         out_r: list[tuple[int, PlayRoute, str]] = []
         cands: list[CinemaItem] = []
         for q in queries[:max_q]:
             _check_stop(stop)
             try:
-                items, _c = fetch_cinema_catalog(src, keyword=q, page=1, proxy=proxy, timeout=timeout, stop=stop)
+                items, _c = fetch_cinema_catalog(src, keyword=q, page=1, proxy=proxy, timeout=req_timeout, stop=stop)
             except Exception:
                 continue
             for it in items:
@@ -1359,28 +1397,36 @@ def match_playable_routes(
         return out_r, cands
 
     pool_cap = min(len(active_resolvers), 6 if fast_mode else 16)
-    with ThreadPoolExecutor(max_workers=max(1, pool_cap)) as pool:
+    pool = ThreadPoolExecutor(max_workers=max(1, pool_cap))
+    try:
         futs = [pool.submit(_query_one, s) for s in active_resolvers]
-        for fut in as_completed(futs):
+        done, _pending = wait(futs, timeout=wave_budget)
+        for fut in done:
             try:
                 r_part, c_part = fut.result()
                 scored_routes.extend(r_part)
                 seen_candidates.extend(c_part)
             except Exception:
                 continue
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     # Automatic fast-mode failover: if top-4 resolvers yielded 0 routes, cascade immediately to backup slice
     if fast_mode and not scored_routes and len(resolvers) > 4:
         backup_slice = resolvers[4:8]
-        with ThreadPoolExecutor(max_workers=min(len(backup_slice), 4)) as pool:
-            futs = [pool.submit(_query_one, s) for s in backup_slice]
-            for fut in as_completed(futs):
+        pool_bk = ThreadPoolExecutor(max_workers=min(len(backup_slice), 4))
+        try:
+            futs = [pool_bk.submit(_query_one, s) for s in backup_slice]
+            done, _pending = wait(futs, timeout=wave_budget)
+            for fut in done:
                 try:
                     r_part, c_part = fut.result()
                     scored_routes.extend(r_part)
                     seen_candidates.extend(c_part)
                 except Exception:
                     continue
+        finally:
+            pool_bk.shutdown(wait=False, cancel_futures=True)
 
     # Fuzzy season/arc fallback: if strict matching yields 0 routes on a seasoned anime/variety
     # title (e.g. "鬼灭之刃 柱训练篇" or "xxx 第四季"), strip the arc/season suffix and retry
@@ -1399,7 +1445,7 @@ def match_playable_routes(
                     out_b: list[tuple[int, PlayRoute, str]] = []
                     try:
                         items, _c = fetch_cinema_catalog(
-                            src, keyword=base_title, page=1, proxy=proxy, timeout=timeout, stop=stop
+                            src, keyword=base_title, page=1, proxy=proxy, timeout=req_timeout, stop=stop
                         )
                     except Exception:
                         return out_b
@@ -1412,13 +1458,17 @@ def match_playable_routes(
                                 out_b.append((sc, rt, it.summary))
                     return out_b
 
-                with ThreadPoolExecutor(max_workers=max(1, pool_cap)) as pool:
-                    futs = [pool.submit(_query_base, s) for s in active_resolvers]
-                    for fut in as_completed(futs):
+                pool_fb = ThreadPoolExecutor(max_workers=max(1, pool_cap))
+                try:
+                    futs = [pool_fb.submit(_query_base, s) for s in active_resolvers]
+                    done, _pending = wait(futs, timeout=wave_budget)
+                    for fut in done:
                         try:
                             scored_routes.extend(fut.result())
                         except Exception:
                             continue
+                finally:
+                    pool_fb.shutdown(wait=False, cancel_futures=True)
 
     scored_routes.sort(key=lambda pair: (pair[0], _route_quality_sort_key(pair[1])), reverse=True)
     seen_ep0: set[str] = set()
@@ -1469,26 +1519,35 @@ def fetch_playable_catalog_page(
         done_n = 0
         total_src = len(vod_pool)
 
+        hot_budget = max(0.05, min(_timeout_scalar(timeout, 8.0), _CINEMA_SEARCH_WALL_BUDGET_S))
+        hot_req_timeout = _http_timeout_pair(hot_budget)
+
         def _fetch_one(src: CinemaSource) -> list[CinemaItem]:
             _check_stop(stop)
-            its, _cs = fetch_cinema_catalog(src, category="", page=page, proxy=proxy, timeout=min(timeout, 6.0), stop=stop)
+            its, _cs = fetch_cinema_catalog(src, category="", page=page, proxy=proxy, timeout=hot_req_timeout, stop=stop)
             return _filter_hot_category([x for x in its if x.playable], category)
 
-        with ThreadPoolExecutor(max_workers=len(vod_pool)) as pool:
+        pool = ThreadPoolExecutor(max_workers=len(vod_pool))
+        try:
             futs = [pool.submit(_fetch_one, s) for s in vod_pool]
-            for fut in as_completed(futs):
-                done_n += 1
-                try:
-                    batch_its = fut.result()
-                except Exception:
-                    batch_its = []
-                collected.extend(batch_its)
-                if callable(on_item_resolved):
-                    for it in batch_its:
-                        k = it.key or make_item_key(it.title, it.year, it.vod_id)
-                        if k not in emitted_keys:
-                            emitted_keys.add(k)
-                            on_item_resolved(it, done_n, total_src)
+            try:
+                for fut in as_completed(futs, timeout=hot_budget):
+                    done_n += 1
+                    try:
+                        batch_its = fut.result()
+                    except Exception:
+                        batch_its = []
+                    collected.extend(batch_its)
+                    if callable(on_item_resolved):
+                        for it in batch_its:
+                            k = it.key or make_item_key(it.title, it.year, it.vod_id)
+                            if k not in emitted_keys:
+                                emitted_keys.add(k)
+                                on_item_resolved(it, done_n, total_src)
+            except TimeoutError:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         merged = [it for it in merge_cinema_items(collected) if it.playable]
         merged.sort(
             key=lambda it: (
@@ -1526,21 +1585,37 @@ def fetch_playable_catalog_page(
         target_slice = raw_items[:16]
         resolved_a: list[CinemaItem] = []
         done_n = 0
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            futs = [pool.submit(fetch_cinema_detail, site_source, it, proxy=proxy, timeout=6.0, stop=stop) for it in target_slice]
-            for fut in as_completed(futs):
-                done_n += 1
-                try:
-                    det = fut.result()
-                    if det.playable:
-                        resolved_a.append(det)
+        pool = ThreadPoolExecutor(max_workers=6)
+        try:
+            futs = [
+                pool.submit(
+                    fetch_cinema_detail,
+                    site_source,
+                    it,
+                    proxy=proxy,
+                    timeout=_http_timeout_pair(timeout),
+                    stop=stop,
+                )
+                for it in target_slice
+            ]
+            try:
+                for fut in as_completed(futs, timeout=max(0.2, min(_timeout_scalar(timeout, 6.0), 4.0))):
+                    done_n += 1
+                    try:
+                        det = fut.result()
+                        if det.playable:
+                            resolved_a.append(det)
+                            if callable(on_item_resolved):
+                                on_item_resolved(det, done_n, len(target_slice))
+                        elif callable(on_item_resolved):
+                            on_item_resolved(None, done_n, len(target_slice))
+                    except Exception:
                         if callable(on_item_resolved):
-                            on_item_resolved(det, done_n, len(target_slice))
-                    elif callable(on_item_resolved):
-                        on_item_resolved(None, done_n, len(target_slice))
-                except Exception:
-                    if callable(on_item_resolved):
-                        on_item_resolved(None, done_n, len(target_slice))
+                            on_item_resolved(None, done_n, len(target_slice))
+            except TimeoutError:
+                pass
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         return resolved_a, cats, max(0, len(target_slice) - len(resolved_a))
 
     # Catalog-only site (e.g., rrdynb.com): stream playable matches fast using dynamically ranked top resolvers
@@ -1566,19 +1641,25 @@ def fetch_playable_catalog_page(
         return idx, replace(it, routes=routes, remarks=ep_tag)
 
     done_n = 0
-    with ThreadPoolExecutor(max_workers=min(6, max(1, total_n))) as pool:
+    pool = ThreadPoolExecutor(max_workers=min(6, max(1, total_n)))
+    try:
         futs = [pool.submit(_resolve_idx, i, it) for i, it in enumerate(batch)]
-        for fut in as_completed(futs):
-            done_n += 1
-            try:
-                idx, res_it = fut.result()
-                if res_it is not None:
-                    resolved_map[idx] = res_it
-                if callable(on_item_resolved):
-                    on_item_resolved(res_it, done_n, total_n)
-            except Exception:
-                if callable(on_item_resolved):
-                    on_item_resolved(None, done_n, total_n)
+        try:
+            for fut in as_completed(futs, timeout=max(0.2, min(_timeout_scalar(timeout, 8.0), 6.0))):
+                done_n += 1
+                try:
+                    idx, res_it = fut.result()
+                    if res_it is not None:
+                        resolved_map[idx] = res_it
+                    if callable(on_item_resolved):
+                        on_item_resolved(res_it, done_n, total_n)
+                except Exception:
+                    if callable(on_item_resolved):
+                        on_item_resolved(None, done_n, total_n)
+        except TimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     _save_disk_resolve_cache()
     ordered_playable = [resolved_map[i] for i in sorted(resolved_map)]
@@ -1616,10 +1697,18 @@ def search_cinema_sources(
     catalog_only_items: list[CinemaItem] = []
     statuses: dict[str, str] = {}
 
+    wall_budget = max(0.05, min(_timeout_scalar(timeout, 6.0), _CINEMA_SEARCH_WALL_BUDGET_S))
+    search_deadline = time.monotonic() + wall_budget
+    per_src_timeout = _http_timeout_pair(
+        wall_budget,
+        connect_cap=_CINEMA_SEARCH_CONNECT_TIMEOUT_S,
+        read_cap=_CINEMA_SEARCH_READ_TIMEOUT_S,
+    )
+
     def _run(src: CinemaSource) -> tuple[CinemaSource, list[CinemaItem], str]:
         t0 = time.monotonic()
         try:
-            items, _cats = fetch_cinema_catalog(src, keyword=kw, page=1, proxy=proxy, timeout=timeout, stop=stop)
+            items, _cats = fetch_cinema_catalog(src, keyword=kw, page=1, proxy=proxy, timeout=per_src_timeout, stop=stop)
             ms = int((time.monotonic() - t0) * 1000)
             return src, items, f"命中 {len(items)} 条 ({ms}ms)"
         except Exception as exc:
@@ -1639,24 +1728,54 @@ def search_cinema_sources(
 
     done_n = 0
     total_t = len(targets)
-    with ThreadPoolExecutor(max_workers=min(24, total_t)) as pool:
-        futs = [pool.submit(_run, s) for s in targets]
-        for fut in as_completed(futs):
-            done_n += 1
-            src, items, st = fut.result()
-            statuses[src.id] = st
-            added_playable = False
-            for it in items:
-                if it.playable:
-                    vod_items.append(it)
-                    added_playable = True
-                else:
-                    catalog_only_items.append(it)
-            if callable(on_batch) and (added_playable or done_n == total_t):
+    pool = ThreadPoolExecutor(max_workers=min(_CINEMA_SEARCH_MAX_WORKERS, total_t))
+    try:
+        fut_map = {pool.submit(_run, s): s for s in targets}
+        try:
+            for fut in as_completed(fut_map, timeout=max(0.05, search_deadline - time.monotonic())):
+                done_n += 1
+                src_fallback = fut_map[fut]
                 try:
-                    on_batch(_sort_playable(vod_items), done_n, total_t)
+                    src, items, st = fut.result()
+                except Exception as exc:
+                    src, items, st = src_fallback, [], f"失败：{str(exc)[:50]}"
+                statuses[src.id] = st
+                added_playable = False
+                for it in items:
+                    if it.playable:
+                        vod_items.append(it)
+                        added_playable = True
+                    else:
+                        catalog_only_items.append(it)
+                if callable(on_batch) and (added_playable or done_n == total_t):
+                    try:
+                        on_batch(_sort_playable(vod_items), done_n, total_t)
+                    except Exception:
+                        pass
+        except TimeoutError:
+            for fut, src in fut_map.items():
+                if src.id in statuses:
+                    continue
+                if fut.done():
+                    try:
+                        s_done, items_done, st_done = fut.result(timeout=0)
+                        statuses[s_done.id] = st_done
+                        for it in items_done:
+                            if it.playable:
+                                vod_items.append(it)
+                            else:
+                                catalog_only_items.append(it)
+                        continue
+                    except Exception:
+                        pass
+                statuses[src.id] = "超时已跳过"
+            if callable(on_batch):
+                try:
+                    on_batch(_sort_playable(vod_items), total_t, total_t)
                 except Exception:
                     pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     merged = merge_cinema_items(vod_items)
     filtered_out = 0
@@ -1682,16 +1801,35 @@ def search_cinema_sources(
         else:
             unmatched_cat.append(cat_it)
 
-    # Second: concurrently resolve up to 4 unmatched catalog items in fast_mode
-    if unmatched_cat and resolvers:
+    # Second: resolve up to 4 unmatched catalog items ONLY within remaining wall budget
+    rem_budget = search_deadline - time.monotonic()
+    can_probe_secondary = bool(unmatched_cat and resolvers) and (
+        (not merged and rem_budget > 0.15) or (merged and rem_budget > 0.45)
+    )
+    if can_probe_secondary:
         to_probe = unmatched_cat[:4]
         filtered_out += max(0, len(unmatched_cat) - len(to_probe))
-        with ThreadPoolExecutor(max_workers=min(4, len(to_probe))) as pool:
-            futs = [
-                (ci, pool.submit(match_playable_routes, resolvers, ci.title, year=ci.year, proxy=proxy, timeout=3.5, fast_mode=True, stop=stop))
+        probe_budget = max(0.15, rem_budget)
+        pool2 = ThreadPoolExecutor(max_workers=min(4, len(to_probe)))
+        try:
+            fut_map2 = {
+                pool2.submit(
+                    match_playable_routes,
+                    resolvers,
+                    ci.title,
+                    year=ci.year,
+                    proxy=proxy,
+                    timeout=probe_budget,
+                    fast_mode=True,
+                    stop=stop,
+                ): ci
                 for ci in to_probe
-            ]
-            for ci, fut in futs:
+            }
+            done2, _pending2 = wait(list(fut_map2), timeout=probe_budget)
+            for fut, ci in fut_map2.items():
+                if fut not in done2:
+                    filtered_out += 1
+                    continue
                 try:
                     mr = fut.result()
                 except Exception:
@@ -1700,6 +1838,8 @@ def search_cinema_sources(
                     merged.append(replace(ci, routes=mr, remarks=f"可播 · {len(mr)} 线"))
                 else:
                     filtered_out += 1
+        finally:
+            pool2.shutdown(wait=False, cancel_futures=True)
     else:
         filtered_out += len(unmatched_cat)
 
@@ -1723,7 +1863,7 @@ def probe_cinema_source(
             sample_ep = next((it.routes[0].episodes[0] for it in items if it.playable and it.routes[0].episodes), None)
             if sample_ep is not None:
                 hdrs = dict(source.headers) if source.headers else None
-                ok_stream = verify_stream_url(sample_ep.url, headers=hdrs, proxy=proxy, timeout=min(timeout, 4.5))
+                ok_stream = verify_stream_url(sample_ep.url, headers=hdrs, proxy=proxy, timeout=min(_timeout_scalar(timeout, 4.5), 4.5))
                 if not ok_stream:
                     record_source_health(source.id, ok=False, latency_ms=api_ms + 2000)
                     return False, api_ms, f"接口通但实播不可用 ({api_ms}ms)"

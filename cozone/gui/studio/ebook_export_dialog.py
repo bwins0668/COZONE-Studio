@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 import inspect
 from pathlib import Path
 import re
+import threading
 from typing import Any, Callable
 
 from PySide6.QtCore import QSize, Qt, QUrl, Signal
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
 from ...core import ebook_exporter
 from ...core.ebook_ast import AnnotationItem, BookDocument, BookMetadata, ExportOptions
 from ...core.settings import default_download_dir
-from ..qthreads import FnWorker, release
+from ..qthreads import FnWorker, disconnect_all, release
 from .ebook_widgets import (
     EbookCoverWidget,
     normalize_book_card_dict,
@@ -197,6 +198,8 @@ class EbookExportDialog(QDialog):
             stream_factory if callable(stream_factory) else None
         )
         self._worker: FnWorker | None = None
+        self._cancel_event: threading.Event | None = None
+        self._shut: bool = False
         self._exported_paths: list[Path] = []
         self._mode: str = "notes" if str(initial_mode or "").strip().lower() == "notes" else "full"
         self._preferred_full_fmt: str = str(initial_format or "epub").strip().lower().lstrip(".") or "epub"
@@ -871,11 +874,21 @@ class EbookExportDialog(QDialog):
             self._sync_retry_button()
 
     def _on_progress_updated(self, pct: int, message: str) -> None:
+        if self._shut:
+            return
         clamped = max(0, min(100, int(pct)))
         self.progress_bar.setValue(clamped)
         self.percent_badge.set_badge(f"{clamped}%", "accent" if clamped < 100 else "ok")
         if message:
             self.status_label.setText(message)
+
+    def _emit_progress_safe(self, pct: int, message: str, cancel_ev: threading.Event | None = None) -> None:
+        if self._shut or (cancel_ev is not None and cancel_ev.is_set()):
+            return
+        try:
+            self._progress_signal.emit(pct, message)
+        except RuntimeError:
+            pass
 
     def _resolve_store(self) -> Any | None:
         if self._store is not None:
@@ -975,7 +988,7 @@ class EbookExportDialog(QDialog):
 
         # 1. Local / already-downloaded file on disk
         if file_path and Path(file_path).is_file():
-            self._progress_signal.emit(base_pct + int(span_pct * 0.15), f"{prefix}正在解析《{title}》...")
+            self._emit_progress_safe(base_pct + int(span_pct * 0.15), f"{prefix}正在解析《{title}》...")
             if store is not None and book_id and hasattr(store, "load_book_document"):
                 doc = store.load_book_document(book_id)
                 if doc is not None and doc.chapters:
@@ -1010,13 +1023,15 @@ class EbookExportDialog(QDialog):
         if not all_chapters_cached:
             session = direct_sess or self._open_stream_session(entry, norm, store)
             if session is not None and hasattr(session, "download_full_book"):
-                self._progress_signal.emit(base_pct + 2, f"{prefix}正在下载《{title}》剩余章节...")
+                self._emit_progress_safe(base_pct + 2, f"{prefix}正在下载《{title}》剩余章节...")
 
                 def _on_dl_progress(done_n: int, total_n: int, ch_title: str = "") -> None:
+                    if stop():
+                        return
                     frac = min(1.0, max(0.0, done_n / max(1, total_n)))
                     pct = base_pct + int(span_pct * 0.58 * frac)
                     tail = f" · {ch_title}" if ch_title else ""
-                    self._progress_signal.emit(
+                    self._emit_progress_safe(
                         pct,
                         f"{prefix}正在缓存章节 ({done_n}/{total_n}){tail}",
                     )
@@ -1151,13 +1166,17 @@ class EbookExportDialog(QDialog):
         start_msg = "正在重试失败书籍..." if only_failed else "正在准备导出任务..."
         self._on_progress_updated(1, start_msg)
 
+        cancel_ev = threading.Event()
+        self._cancel_event = cancel_ev
+
         def _run_batch(stop: Callable[[], bool]) -> list[tuple[int, str, str, str]]:
+            effective_stop = lambda: cancel_ev.is_set() or stop()
             out_dir.mkdir(parents=True, exist_ok=True)
             run_total = len(target_indices)
             updates: list[tuple[int, str, str, str]] = []
 
             for step_pos, idx in enumerate(target_indices):
-                if stop():
+                if effective_stop():
                     for rem_idx in target_indices[step_pos:]:
                         updates.append((rem_idx, "cancelled", "", "未处理（导出已取消）"))
                     break
@@ -1170,13 +1189,14 @@ class EbookExportDialog(QDialog):
                 try:
                     if mode == "notes":
                         meta, book_id = self._resolve_metadata_only(entry, store)
-                        if stop():
+                        if effective_stop():
                             raise ValueError("已取消导出")
                         notes = self._collect_annotations(entry, book_id, store)
                         target_path = self._desired_output_path(out_dir, meta.title, "notes", options.fmt)
-                        self._progress_signal.emit(
+                        self._emit_progress_safe(
                             base_pct + int(span_pct * 0.35),
                             f"{prefix}正在导出《{meta.title}》高亮与读书笔记...",
+                            cancel_ev,
                         )
                         saved = ebook_exporter.export_annotations(
                             meta,
@@ -1184,7 +1204,7 @@ class EbookExportDialog(QDialog):
                             target_path,
                             fmt=options.fmt,
                             options=options,
-                            cancel=stop,
+                            cancel=effective_stop,
                             protected_paths=protected_inputs,
                         )
                         updates.append((idx, "succeeded", str(saved), ""))
@@ -1194,9 +1214,9 @@ class EbookExportDialog(QDialog):
                             store,
                             book_idx=step_pos,
                             total_books=run_total,
-                            stop=stop,
+                            stop=effective_stop,
                         )
-                        if stop():
+                        if effective_stop():
                             raise ValueError("已取消导出")
                         notes = (
                             self._collect_annotations(entry, book_id, store)
@@ -1216,14 +1236,17 @@ class EbookExportDialog(QDialog):
                             _pf=prefix,
                             _t=doc.metadata.title,
                         ) -> None:
+                            if effective_stop():
+                                return
                             frac = min(1.0, max(0.0, done_n / max(1, total_n)))
                             pct = min(99, _s + int(_sp * frac))
                             detail = label or f"正在排版导出《{_t}》 ({options.fmt.upper()})"
-                            self._progress_signal.emit(pct, f"{_pf}{detail}")
+                            self._emit_progress_safe(pct, f"{_pf}{detail}", cancel_ev)
 
-                        self._progress_signal.emit(
+                        self._emit_progress_safe(
                             export_start_pct,
                             f"{prefix}正在导出《{doc.metadata.title}》为 {options.fmt.upper()}...",
+                            cancel_ev,
                         )
                         saved = ebook_exporter.export_book(
                             doc,
@@ -1231,16 +1254,20 @@ class EbookExportDialog(QDialog):
                             options=options,
                             annotations=notes,
                             progress_cb=_on_export_prog,
-                            cancel=stop,
+                            cancel=effective_stop,
                             protected_paths=protected_inputs,
                         )
                         updates.append((idx, "succeeded", str(saved), ""))
 
                     done_pct = int(((step_pos + 1) * 100) / max(1, run_total))
-                    self._progress_signal.emit(min(99, done_pct), f"{prefix}已完成 {step_pos + 1}/{run_total}")
+                    self._emit_progress_safe(
+                        min(99, done_pct),
+                        f"{prefix}已完成 {step_pos + 1}/{run_total}",
+                        cancel_ev,
+                    )
                 except Exception as exc:
                     err_text = str(exc) or type(exc).__name__
-                    if stop() or "取消" in err_text:
+                    if effective_stop() or "取消" in err_text:
                         updates.append((idx, "cancelled", "", "导出已取消"))
                         for rem_idx in target_indices[step_pos + 1 :]:
                             updates.append((rem_idx, "cancelled", "", "未处理（导出已取消）"))
@@ -1249,7 +1276,7 @@ class EbookExportDialog(QDialog):
 
             return updates
 
-        worker = FnWorker(_run_batch, self)
+        worker = FnWorker(_run_batch, parent=None)
         self._worker = worker
         worker.done.connect(
             lambda res, err, w=worker: self._on_export_done(w, res, err),
@@ -1260,7 +1287,11 @@ class EbookExportDialog(QDialog):
     def _on_export_done(self, worker: FnWorker, result: Any, error: Any) -> None:
         if self._worker is worker:
             self._worker = None
+            self._cancel_event = None
+        disconnect_all(worker.done)
         release(worker)
+        if self._shut:
+            return
 
         for idx, st, saved_str, err_str in (result or ()):
             if 0 <= idx < len(self._receipts):
@@ -1323,34 +1354,45 @@ class EbookExportDialog(QDialog):
         self.percent_badge.set_badge("失败", "err")
         self.status_label.setText(f"导出失败：{first_err}")
 
+    def _teardown_worker(self) -> None:
+        cancel_ev = self._cancel_event
+        self._cancel_event = None
+        if cancel_ev is not None:
+            cancel_ev.set()
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            worker.cancel()
+            disconnect_all(worker.done)
+            release(worker)
+
     def cancel_export(self) -> None:
+        if self._cancel_event is not None:
+            self._cancel_event.set()
         if self._worker is not None:
             self._worker.cancel()
 
     def _on_cancel_clicked(self) -> None:
         if self._worker is not None:
             self.status_label.setText("正在停止导出任务...")
-            self._worker.cancel()
+            self.cancel_export()
             return
         if self._exported_paths:
             self.accept()
         else:
             self.reject()
 
+    def shutdown(self) -> None:
+        self._shut = True
+        disconnect_all(self._progress_signal)
+        self._teardown_worker()
+
     def reject(self) -> None:
-        if self._worker is not None:
-            self._worker.cancel()
-            self._worker.wait(1500)
-            release(self._worker)
-            self._worker = None
+        self.shutdown()
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._worker is not None:
-            self._worker.cancel()
-            self._worker.wait(1500)
-            release(self._worker)
-            self._worker = None
+        self.shutdown()
         super().closeEvent(event)
 
 

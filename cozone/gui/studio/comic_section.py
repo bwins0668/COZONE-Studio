@@ -5,17 +5,19 @@ enters the section.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import replace
 import json
 import os
+import time
 import weakref
 
-from PySide6.QtCore import QObject, SIGNAL, QRectF, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtCore import QAbstractAnimation, QObject, SIGNAL, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QStackedWidget,
-                               QVBoxLayout, QWidget)
+                               QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QSizePolicy,
+                               QStackedWidget, QVBoxLayout, QWidget)
 
 from ...core import comic_downloads
 from ...core.comic_local import LocalSource
@@ -33,6 +35,7 @@ from ...core.search_history_store import sanitize_search_query, should_record_qu
 from ..qthreads import FnWorker, disconnect_all, release
 from .comic_reader import ComicReader
 from .db_section import DbSectionPage
+from .motion import ShimmerSkeleton, motion_enabled
 from .search_history_bar import SearchHistoryBar
 from .section_kit import ElidedLabel, Pager, PictureQueue, StateLine, error_text
 from .theme import studio_theme
@@ -56,6 +59,129 @@ _LANGUAGE_NAMES = {"zh": "简体中文", "zh-hk": "繁体中文", "en": "英文"
 _DATA = Qt.UserRole
 _SEARCH_HISTORY_PREF_KEY = "search_history"
 _SEARCH_HISTORY_MAX_ITEMS = 10
+_PAGE_CACHE_MAX = 24
+_PAGE_CACHE_TTL_S = 300.0
+_INTERACTIVE_TIMEOUT_S = 2.6
+
+
+class _ComicGridShimmerSkeleton(ShimmerSkeleton):
+    """Animated portrait comic-cover grid skeleton bound strictly to visibility (0% idle CPU on hide)."""
+
+    def __init__(self, parent: QWidget | None = None, *, rows: int = 3) -> None:
+        super().__init__(parent, rows=rows, card_height=58)
+        self.setObjectName("comicBrowseSkeleton")
+        self.setMinimumHeight(180)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def is_animating(self) -> bool:
+        clock_active = bool(self._clock_binding is not None and self._clock_binding.active)
+        anim_running = bool(self._anim.state() == QAbstractAnimation.Running)
+        return clock_active or anim_running
+
+    def shutdown(self) -> None:
+        binding = getattr(self, "_clock_binding", None)
+        if binding is not None:
+            try:
+                binding.close()
+            except Exception:
+                pass
+            self._clock_binding = None
+        try:
+            if self._anim.state() == QAbstractAnimation.Running:
+                self._anim.stop()
+        except RuntimeError:
+            pass
+        self.hide()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w = self.width()
+        h = self.height()
+        if w < 120 or h < 80:
+            return
+        base_cell_w = _COVER.width() + 28
+        cell_h = _COVER.height() + 62
+        avail = max(base_cell_w, w - 12)
+        cols = max(1, avail // base_cell_w)
+        cell_w = max(base_cell_w, avail // cols)
+        card_w = float(_COVER.width())
+        cover_h = float(_COVER.height())
+        vis_rows = max(1, min(self._rows, int((h + cell_h - 1) // max(1, cell_h))))
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        cover_col = studio_theme.color("card2")
+        bar_col = studio_theme.color("card2")
+        border_col = studio_theme.color("border")
+        hi_col = QColor(studio_theme.color("text" if studio_theme.is_dark else "surface"))
+        hi_col.setAlpha(24 if studio_theme.is_dark else 118)
+        animate_shimmer = motion_enabled(self)
+
+        for r in range(vis_rows):
+            top_y = 8.0 + r * cell_h
+            if top_y > h:
+                break
+            for c in range(cols):
+                left_x = 6.0 + c * cell_w + max(0.0, (cell_w - card_w) * 0.5)
+                cov_r = QRectF(left_x, top_y, card_w, cover_h).adjusted(0.5, 0.5, -0.5, -0.5)
+                t1_w = card_w * (0.86 - ((r + c) % 3) * 0.08)
+                t2_w = card_w * (0.52 + ((r + c) % 2) * 0.14)
+                t1_r = QRectF(left_x + (card_w - t1_w) * 0.5, cov_r.bottom() + 9.0, t1_w, 11.5)
+                t2_r = QRectF(left_x + (card_w - t2_w) * 0.5, t1_r.bottom() + 7.0, t2_w, 9.0)
+
+                p.setBrush(cover_col)
+                p.setPen(QPen(border_col, 1.0))
+                p.drawRoundedRect(cov_r, 8.0, 8.0)
+
+                p.setPen(Qt.NoPen)
+                p.setBrush(bar_col)
+                p.drawRoundedRect(t1_r, 4.5, 4.5)
+                p.drawRoundedRect(t2_r, 4.0, 4.0)
+
+                if animate_shimmer:
+                    cx = cov_r.left() + self._phase * cov_r.width()
+                    span = max(48.0, cov_r.width() * 0.42)
+                    grad = QLinearGradient(cx - span, 0.0, cx + span, 0.0)
+                    trans = QColor(hi_col)
+                    trans.setAlpha(0)
+                    grad.setColorAt(0.0, trans)
+                    grad.setColorAt(0.5, hi_col)
+                    grad.setColorAt(1.0, trans)
+                    p.setBrush(grad)
+                    p.drawRoundedRect(cov_r, 8.0, 8.0)
+                    p.drawRoundedRect(t1_r, 4.5, 4.5)
+                    p.drawRoundedRect(t2_r, 4.0, 4.0)
+
+        p.end()
+
+
+class _ComicChapterShimmerSkeleton(ShimmerSkeleton):
+    """Animated row-list shimmer skeleton for chapter loading (0% idle CPU when hidden)."""
+
+    def __init__(self, parent: QWidget | None = None, *, rows: int = 6, card_height: int = 46) -> None:
+        super().__init__(parent, rows=rows, card_height=card_height)
+        self.setObjectName("comicChapterSkeleton")
+        self.setMinimumHeight(140)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def is_animating(self) -> bool:
+        clock_active = bool(self._clock_binding is not None and self._clock_binding.active)
+        anim_running = bool(self._anim.state() == QAbstractAnimation.Running)
+        return clock_active or anim_running
+
+    def shutdown(self) -> None:
+        binding = getattr(self, "_clock_binding", None)
+        if binding is not None:
+            try:
+                binding.close()
+            except Exception:
+                pass
+            self._clock_binding = None
+        try:
+            if self._anim.state() == QAbstractAnimation.Running:
+                self._anim.stop()
+        except RuntimeError:
+            pass
+        self.hide()
 
 
 def _round_pixmap(pm: QPixmap, radius: float = 8.0) -> QPixmap:
@@ -94,6 +220,12 @@ class ComicSection(DbSectionPage):
         self.online = online or MangaDexSource(self._proxy)
         self.webtoon = webtoon or WebtoonSource(self._proxy)
         self._pages: dict[str, tuple[str, object]] = {}      # what each tab shows: (words, result)
+        self._page_cache: OrderedDict[tuple[str, str, str, str, int, str], tuple[float, object]] = OrderedDict()
+        self._interactive_timeout_s: float = _INTERACTIVE_TIMEOUT_S
+        self._pending_req_ctx: tuple[FnWorker, StateLine] | None = None
+        self._request_deadline_timer = QTimer(self)
+        self._request_deadline_timer.setSingleShot(True)
+        self._request_deadline_timer.timeout.connect(self._on_request_timeout)
         self._after_load: Callable[[], None] | None = None
         self._worker: FnWorker | None = None
         self._again: Callable[[], None] = lambda: None
@@ -188,6 +320,8 @@ class ComicSection(DbSectionPage):
             "QListWidget#comicChapterList { background: transparent; border: none; }"
             f"QListWidget#comicChapterList::item {{ border-bottom: 1px solid {div}; padding: 8px 10px; }}"
         )
+        self.browse_skeleton.update()
+        self.chapter_skeleton.update()
 
     # ------------------------------------------------------------ building
     def _button(self, text: str, slot, *, primary: bool = False, name: str = "", parent: QWidget | None = None) -> QPushButton:
@@ -327,6 +461,8 @@ class ComicSection(DbSectionPage):
         self.grid.customContextMenuRequested.connect(self._grid_menu)
         self.grid.verticalScrollBar().valueChanged.connect(self._want_covers)
         self.body.addWidget(self.grid)
+        self.browse_skeleton = _ComicGridShimmerSkeleton(self.body, rows=3)
+        self.body.addWidget(self.browse_skeleton)
         lay.addWidget(self.body, 1)
         self.pager = Pager(page)
         self.pager.changed.connect(self._search)
@@ -376,14 +512,20 @@ class ComicSection(DbSectionPage):
         row.addWidget(self._button("刷新下载状态", self._refresh_states))
         self.refresh_button = row.itemAt(row.count() - 1).widget()
         lay.addLayout(row)
-        self.list = QListWidget(page)
+        self.chapter_body = QStackedWidget(page)
+        self.chapter_body.setObjectName("comicChapterBody")
+        self.list = QListWidget(self.chapter_body)
         self.list.setObjectName("comicChapterList")
         self.list.setFrameShape(QFrame.NoFrame)
         self.list.setProperty("chromeless", True)
         self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.list.setAccessibleName("章节列表")
         self.list.itemActivated.connect(lambda i: self._open_chapter_from_list(i.data(_DATA)))
-        lay.addWidget(self.list, 1)
+        self.chapter_body.addWidget(self.list)
+        self.chapter_skeleton = _ComicChapterShimmerSkeleton(self.chapter_body, rows=6, card_height=46)
+        self.chapter_body.addWidget(self.chapter_skeleton)
+        self.chapter_body.setCurrentWidget(self.list)
+        lay.addWidget(self.chapter_body, 1)
         self.chapter_pager = Pager(page)
         self.chapter_pager.changed.connect(self._load_chapters)
         lay.addWidget(self.chapter_pager)
@@ -424,8 +566,12 @@ class ComicSection(DbSectionPage):
         self._cancel()
         self._cancel_update_check()
         self._clear_preload()
+        self._clear_page_cache()
+        self._pages.clear()
         self._cover_items.clear()
         self._cover_icons.clear()
+        self.browse_skeleton.shutdown()
+        self.chapter_skeleton.shutdown()
         self.reader.shutdown()
         self.covers.close()
         for source in (self.online, self.webtoon):
@@ -486,12 +632,72 @@ class ComicSection(DbSectionPage):
     def _tab_source(self):
         return self.webtoon if self.where.current == "webtoon" else self.online
 
+    def set_interactive_timeout_s(self, timeout_s: float) -> None:
+        """Configure interactive catalog/search/chapter timeout budget in seconds."""
+        self._interactive_timeout_s = max(0.05, float(timeout_s))
+
+    def _page_cache_key(self, tab: str, page: int, query: str) -> tuple[str, str, str, str, int, str]:
+        t = str(tab or "")
+        q = str(query or "").strip()
+        p = max(1, int(page or 1))
+        if t == "webtoon":
+            return ("webtoon", str(getattr(self.webtoon, "category", "today") or "today"), "", "", p, q)
+        return (
+            "online",
+            str(getattr(self.online, "category", "latest") or "latest"),
+            str(self.language.currentData() or ""),
+            str(self.rating.currentData() or ""),
+            p,
+            q,
+        )
+
+    def _get_cached_page(self, key: tuple[str, str, str, str, int, str]):
+        if self._db_section_shut:
+            return None
+        entry = self._page_cache.get(key)
+        if entry is None:
+            return None
+        ts, page_obj = entry
+        if (time.monotonic() - ts) > _PAGE_CACHE_TTL_S:
+            self._page_cache.pop(key, None)
+            return None
+        self._page_cache.move_to_end(key)
+        return page_obj
+
+    def _put_cached_page(self, key: tuple[str, str, str, str, int, str], page_obj) -> None:
+        if self._db_section_shut or not getattr(page_obj, "items", None):
+            return
+        self._page_cache[key] = (time.monotonic(), page_obj)
+        self._page_cache.move_to_end(key)
+        while len(self._page_cache) > _PAGE_CACHE_MAX:
+            self._page_cache.popitem(last=False)
+
+    def _clear_page_cache(self) -> None:
+        self._page_cache.clear()
+
     def _cancel(self) -> None:
+        self._request_deadline_timer.stop()
+        self._pending_req_ctx = None
         w, self._worker = self._worker, None
         if w is not None:
             w.cancel()
             disconnect_all(w.done)
             release(w)
+
+    def _on_request_timeout(self) -> None:
+        ctx = self._pending_req_ctx
+        self._pending_req_ctx = None
+        if self._db_section_shut or ctx is None:
+            return
+        wk, line = ctx
+        if self._worker is not wk:
+            return
+        self._cancel()
+        if line is self.detail_state:
+            self.chapter_body.setCurrentWidget(self.list)
+        if line is self.state and self.body.currentWidget() in (self.empty, self.browse_skeleton):
+            self._set_empty("请求超时", "连接超时，请检查网络或代理后点击上方重试")
+        line.set("加载超时，可重试", retry=True)
 
     def _cancel_update_check(self) -> None:
         w, self._update_worker = self._update_worker, None
@@ -502,7 +708,7 @@ class ComicSection(DbSectionPage):
         if hasattr(self, "check_updates_button"):
             self.check_updates_button.setEnabled(True)
 
-    def _run(self, fn, done, line: StateLine, text: str, again) -> None:
+    def _run(self, fn, done, line: StateLine, text: str, again, *, timeout_s: float | None = None) -> None:
         """One foreground request at a time; a newer one replaces it."""
         self._cancel()
         self._again = again
@@ -510,23 +716,57 @@ class ComicSection(DbSectionPage):
             line.set("")
         else:
             line.set(text)
-        worker = FnWorker(fn, abandon=True)
+        eff_timeout = None if timeout_s is None else max(0.05, float(timeout_s))
+        if eff_timeout is not None:
+            deadline = time.monotonic() + eff_timeout
+
+            def _bounded_fn(stop, _fn=fn, _dl=deadline):
+                timed_out = [False]
+
+                def _eff_stop() -> bool:
+                    if stop():
+                        return True
+                    if time.monotonic() >= _dl:
+                        timed_out[0] = True
+                        return True
+                    return False
+
+                try:
+                    res = _fn(_eff_stop)
+                except ComicError as exc:
+                    if timed_out[0] and exc.kind == "cancelled":
+                        raise ComicError("加载超时，可重试", "network") from None
+                    raise
+                if timed_out[0]:
+                    raise ComicError("加载超时，可重试", "network")
+                return res
+
+            worker = FnWorker(_bounded_fn, abandon=True)
+        else:
+            worker = FnWorker(fn, abandon=True)
         self._worker = worker
+        self._pending_req_ctx = (worker, line)
 
         def finished(result, error, wk=worker):
             if self._worker is not wk or self._db_section_shut:
                 return
+            self._request_deadline_timer.stop()
+            self._pending_req_ctx = None
             self._worker = None
             release(wk)
+            if line is self.detail_state:
+                self.chapter_body.setCurrentWidget(self.list)
             if error is not None:
                 line.set(error_text(error, "打开失败，可重试"), retry=True)
-                if line is self.state and self.body.currentWidget() is self.empty:
+                if line is self.state and self.body.currentWidget() in (self.empty, self.browse_skeleton):
                     self._set_empty("暂时无法加载", "请检查网络或代理后点击上方重试")
             else:
                 line.set("")
                 done(result)
 
         QObject.connect(worker, SIGNAL("done(PyObject,PyObject)"), self, finished, Qt.QueuedConnection)
+        if eff_timeout is not None:
+            self._request_deadline_timer.start(max(50, int(round(eff_timeout * 1000.0))))
         worker.start()
 
     # ------------------------------------------------------------ browse
@@ -972,17 +1212,41 @@ class ComicSection(DbSectionPage):
 
     def _load_page(self, page: int) -> None:
         text, tab, source = self._query, self.where.current, self._tab_source()
-        if not self._pages.get(tab):
+        cache_key = self._page_cache_key(tab, page, text)
+        cached = self._get_cached_page(cache_key)
+        was_swr = cached is not None
+        if was_swr:
+            self._pages[tab] = (text, cached)
+            self._show_page(cached)
+        else:
             self.grid.clear()
             self._cover_items.clear()
-            self._set_empty("正在搜索…" if text else "正在加载…", "")
+            self.body.setCurrentWidget(self.browse_skeleton)
 
         def done(result) -> None:
+            if getattr(result, "items", None):
+                self._put_cached_page(cache_key, result)
             self._pages[tab] = (text, result)
+            if was_swr and getattr(result, "items", None):
+                existing_ids = [
+                    (self.grid.item(i).data(_DATA).source, self.grid.item(i).data(_DATA).id)
+                    for i in range(self.grid.count())
+                    if self.grid.item(i) is not None and self.grid.item(i).data(_DATA) is not None
+                ]
+                incoming_ids = [(it.source, it.id) for it in result.items]
+                if existing_ids == incoming_ids and self.pager.page == result.page:
+                    self.pager.set(result.page, result.has_next)
+                    return
             self._show_page(result)
 
-        self._run(lambda stop: source.search(text, page, stop), done, self.state, "正在搜索…" if text else "正在加载…",
-                  lambda: self._load_page(page))
+        self._run(
+            lambda stop: source.search(text, page, stop),
+            done,
+            self.state,
+            "正在搜索…" if text else "正在加载…",
+            lambda: self._load_page(page),
+            timeout_s=self._interactive_timeout_s,
+        )
 
     def _show_page(self, result) -> None:
         self._fill(result.items)
@@ -1057,7 +1321,18 @@ class ComicSection(DbSectionPage):
             return det, ch
 
         self._offline_chapters()
-        self._run(work, self._loaded, self.detail_state, "正在打开…", lambda: self._load(item))
+        if self.list.count() == 0:
+            self.chapter_body.setCurrentWidget(self.chapter_skeleton)
+        else:
+            self.chapter_body.setCurrentWidget(self.list)
+        self._run(
+            work,
+            self._loaded,
+            self.detail_state,
+            "正在打开…",
+            lambda: self._load(item),
+            timeout_s=self._interactive_timeout_s,
+        )
 
     def _start_page(self, item: ComicItem) -> int:
         value = self.store.pref(f"chapter_page:{item.source}:{item.id}", "1") if item.source != "local" else "1"
@@ -1095,10 +1370,18 @@ class ComicSection(DbSectionPage):
 
     def _load_chapters(self, page: int) -> None:
         item, source = self._item, self._source(self._item.source)
-        self._run(lambda stop: source.chapters(item.id, page, stop), self._chapters_done, self.detail_state, "正在读取章节…",
-                  lambda: self._load_chapters(page))
+        self.chapter_body.setCurrentWidget(self.chapter_skeleton)
+        self._run(
+            lambda stop: source.chapters(item.id, page, stop),
+            self._chapters_done,
+            self.detail_state,
+            "正在读取章节…",
+            lambda: self._load_chapters(page),
+            timeout_s=self._interactive_timeout_s,
+        )
 
     def _chapters_done(self, result) -> None:
+        self.chapter_body.setCurrentWidget(self.list)
         self._browse_chapter_page = max(1, int(result.page))
         self._browse_chapter_has_next = bool(result.has_next)
         self.chapter_pager.set(result.page, result.has_next)
@@ -1114,6 +1397,7 @@ class ComicSection(DbSectionPage):
             self.detail_state.set("这个语言没有章节，可在列表页换语言" if self._item.source == "mangadex" else "没有可看的章节")
 
     def _set_chapters(self, chapters: list[Chapter]) -> None:
+        self.chapter_body.setCurrentWidget(self.list)
         self._chapters = list(chapters)
         self.list.clear()
         for c in chapters:
@@ -1178,6 +1462,7 @@ class ComicSection(DbSectionPage):
         self._cancel()
         self._clear_preload()
         self._after_load = None
+        self.chapter_body.setCurrentWidget(self.list)
         self.detail_state.set("")
         self.stack.setCurrentIndex(0)
         if self.where.current == "shelf":

@@ -1,6 +1,6 @@
-# COZONE v1.0.8（Windows / macOS）
+# COZONE v1.0.9（Windows / macOS）
 
-当前版本：**v1.0.8**。
+当前版本：**v1.0.9**。
 
 COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、公开网络内容采集与电子书阅读管理应用，同步支持 Windows x64 与 macOS（Apple Silicon `arm64` / Intel `x86_64`）。界面内置 `obsidian`、`midnight`、`alabaster`、`paper` 四套深浅主题，原生适配 `100%` / `125%` / `150%` / `200%` 分数级高分屏缩放与共享帧时钟调度。
 
@@ -22,16 +22,16 @@ COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、�
 
 | 平台与架构 | 发行文件名 | 内置组件范围 |
 |---|---|---|
-| Windows x64 完整版 | `COZONE-win64-v1.0.8.zip` | 含五大主工作台、QtWebEngine 内置浏览器、动态嗅探与内置 BT 引擎（Windows 默认主力发行包） |
-| Windows x64 精简版（可选构建） | `COZONE-win64-lite-v1.0.8.zip` | 不含 QtWebEngine 与内置 BT，保留五大工作台核心离线/直连能力与 32 个静态及 VOD 聚合视频源 |
-| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.0.8.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
-| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.0.8.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
+| Windows x64 完整版 | `COZONE-win64-v1.0.9.zip` | 含五大主工作台、QtWebEngine 内置浏览器、动态嗅探与内置 BT 引擎（Windows 默认主力发行包） |
+| Windows x64 精简版（可选构建） | `COZONE-win64-lite-v1.0.9.zip` | 不含 QtWebEngine 与内置 BT，保留五大工作台核心离线/直连能力与 32 个静态及 VOD 聚合视频源 |
+| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.0.9.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
+| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.0.9.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
 
 macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [docs/macos-dmg-build.md](docs/macos-dmg-build.md)。
 
 ## 快速上手与快捷键
 
-- **Windows 启动与隔离外测**：完整解压便携 ZIP 到可写目录后直接运行 `COZONE.exe`；外测隔离模式可双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v108-external-test.md](docs/v108-external-test.md)，便携包根目录同步提供 `外测说明.md`）。
+- **Windows 启动与隔离外测**：完整解压便携 ZIP 到可写目录后直接运行 `COZONE.exe`；外测隔离模式可双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v109-external-test.md](docs/v109-external-test.md)，便携包根目录同步提供 `外测说明.md`）。
 - **macOS 安装与首次运行**：打开 `.dmg` 并将 `COZONE.app` 拖入 `/Applications`；若使用未公证的临时签名包在首次启动时遇到系统拦截，可在终端执行 `xattr -cr /Applications/COZONE.app` 清除隔离属性后打开。
 - **核心快捷键**：
   - `Ctrl+Shift+1 / 2 / 3 / 4 / 5`（macOS `⌘⇧1..5`）：切换「影院 / 直播 / 音乐 / 采集 / 电子书」五大主工作台
@@ -52,6 +52,13 @@ macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [
 ---
 
 ## 历史版本记录
+
+### v1.0.9
+
+- 影院独立宽屏播放窗口与清晰时间码气泡：点击任意影片直接弹出独立宽屏播放窗口（默认铺满画面，集数与线路信息收纳在右上角「选集」滑出抽屉中），可随时自由拖拽缩放或置顶小窗，不再与海报墙争抢主窗口空间；升级进度条悬停时间码气泡为无遮挡顶层浮窗，解决桌面端悬浮预览被视频画面裁切或模糊的问题。
+- 工作台与门户零卡顿瞬切稳定性重构：本地媒体代理支持 `<200ms` 主动中断在途连接与转封装任务，主窗口工作台切换与问号门户打开/关闭统一引入防抖与后台任务回收，消除高频切换或播放途中切页导致的假死、残留音画与后台线程泄漏，并新增细线条加载进度动效（静默隐藏时零 CPU 占用）。
+- 全应用 `<3 秒` 快速加载、检索与骨架屏动效：全面重构电子书城、影院片库、音乐馆、发现页搜源以及问号门户影库/聚合视频/漫画的并发检索、有界超时与内存 SWR 缓存机制，冷启动目录与关键词搜索均控制在 3 秒内返回首批可用结果，二次访问即时命中缓存，并统一配备四套主题自适应的流光骨架屏加载动效。
+- 门户影库双模登录（访问令牌 + 内置网页）：新增纯内存「访问令牌」登录模式与内置网页登录入口，在服务端提示密码直登受限时自动引导切换至访问令牌或内置网页完成认证；令牌仅驻留内存、退出或注销即清零，绝不落盘，并全程执行敏感字段脱敏与四主题高对比度校验。
 
 ### v1.0.8
 

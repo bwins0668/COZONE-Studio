@@ -9,7 +9,7 @@ Design invariants:
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import asdict, dataclass, replace
 import json
 import os
@@ -37,7 +37,10 @@ from .settings import app_dir
 CURATED_CACHE_FILENAME = "cinema_curated_cache.json"
 CURATED_CACHE_TTL_SEC = 6 * 3600  # 6 hours
 CURATED_PAGE_SIZE = 24
-CURATED_ATTEMPT_TIMEOUT_CAP = 3.8
+CURATED_CONNECT_TIMEOUT_SEC = 1.2
+CURATED_READ_TIMEOUT_SEC = 2.2
+CURATED_POOL_DEADLINE_SEC = 2.4
+CURATED_ATTEMPT_TIMEOUT_CAP = CURATED_READ_TIMEOUT_SEC
 _ENDPOINT_COOLDOWN_SEC = 120.0
 _DOUBAN_CONCURRENCY_SEM = threading.BoundedSemaphore(4)
 
@@ -515,7 +518,8 @@ def _cache_path(base_dir: Path | None = None) -> Path:
     return d / CURATED_CACHE_FILENAME
 
 
-def _read_disk_cache(base_dir: Path | None = None) -> dict[str, Any]:
+def _read_disk_cache_readonly(base_dir: Path | None = None) -> dict[str, Any]:
+    """Fast zero-copy warm cache read for hot paths (<5ms); callers MUST NOT mutate the returned dict."""
     fp = _cache_path(base_dir)
     key = str(fp)
     try:
@@ -527,16 +531,23 @@ def _read_disk_cache(base_dir: Path | None = None) -> dict[str, Any]:
     with _DISK_CACHE_LOCK:
         mem = _MEM_DISK_CACHE.get(key)
         if mem is not None and mem[0] == st.st_mtime_ns and mem[1] == st.st_size:
-            return json.loads(json.dumps(mem[2], ensure_ascii=False))
+            return mem[2]
     try:
         data = json.loads(fp.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return {}
         with _DISK_CACHE_LOCK:
             _MEM_DISK_CACHE[key] = (st.st_mtime_ns, st.st_size, data)
-        return json.loads(json.dumps(data, ensure_ascii=False))
+        return data
     except Exception:
         return {}
+
+
+def _read_disk_cache(base_dir: Path | None = None) -> dict[str, Any]:
+    data = _read_disk_cache_readonly(base_dir)
+    if not data:
+        return {}
+    return json.loads(json.dumps(data, ensure_ascii=False))
 
 
 def _write_disk_cache(payload: dict[str, Any], base_dir: Path | None = None) -> None:
@@ -726,7 +737,7 @@ def _clear_endpoint_failure(url: str) -> None:
         _ENDPOINT_COOLDOWN.pop(ek, None)
 
 
-def _default_json_fetcher(url: str, timeout: float = 5.0, proxy: str | None = None) -> Any:
+def _default_json_fetcher(url: str, timeout: float | tuple[float, float] = CURATED_READ_TIMEOUT_SEC, proxy: str | None = None) -> Any:
     from .cinema_sources import validate_cinema_endpoint
 
     ok, _why = validate_cinema_endpoint(url)
@@ -734,9 +745,13 @@ def _default_json_fetcher(url: str, timeout: float = 5.0, proxy: str | None = No
         return None
     sess = _get_curated_session(proxy)
     hdrs = curated_request_headers(url)
-    total_to = max(0.35, float(timeout or 5.0))
-    conn_to = min(2.4, max(0.3, total_to * 0.6))
-    read_to = max(0.35, min(total_to, 4.5))
+    if isinstance(timeout, (tuple, list)) and len(timeout) == 2:
+        conn_to = max(0.2, min(CURATED_CONNECT_TIMEOUT_SEC, float(timeout[0] or CURATED_CONNECT_TIMEOUT_SEC)))
+        read_to = max(0.2, min(CURATED_READ_TIMEOUT_SEC, float(timeout[1] or CURATED_READ_TIMEOUT_SEC)))
+    else:
+        total_to = max(0.2, float(timeout or CURATED_READ_TIMEOUT_SEC))
+        conn_to = min(CURATED_CONNECT_TIMEOUT_SEC, max(0.2, total_to * 0.6))
+        read_to = max(0.2, min(total_to, CURATED_READ_TIMEOUT_SEC))
     sem = _DOUBAN_CONCURRENCY_SEM if is_douban_domain(url) else None
     if sem is not None:
         sem.acquire()
@@ -789,7 +804,8 @@ def _run_failover_chain(
         return []
     fn = fetcher or _default_json_fetcher
     use_cooldown = fetcher is None and not bypass_cooldown
-    total_budget = max(0.8, min(float(timeout or 5.0) * 2.2, 10.5))
+    req_to = max(0.2, min(float(timeout or CURATED_POOL_DEADLINE_SEC), CURATED_POOL_DEADLINE_SEC))
+    total_budget = req_to
     deadline = time.monotonic() + total_budget
 
     for idx, tmpl in enumerate(tmpls):
@@ -799,9 +815,9 @@ def _run_failover_chain(
         rem = deadline - time.monotonic()
         if idx > 0 and rem <= 0.15:
             break
-        per_call_to = min(float(timeout or 5.0), CURATED_ATTEMPT_TIMEOUT_CAP if len(tmpls) > 1 else float(timeout or 5.0))
+        per_call_to = min(req_to, CURATED_READ_TIMEOUT_SEC)
         if idx > 0:
-            per_call_to = max(0.35, min(per_call_to, rem))
+            per_call_to = max(0.2, min(per_call_to, rem))
         try:
             data = fn(url, per_call_to, proxy)
         except Exception:
@@ -1078,9 +1094,9 @@ def fetch_douban_feed(
     cache_key = fk if pg == 1 else f"{fk}:p{pg}"
 
     now = time.time()
-    cache = _read_disk_cache(base_dir)
-    feeds_cache = cache.get("feeds") if isinstance(cache.get("feeds"), dict) else {}
-    cached_entry = feeds_cache.get(cache_key)
+    cache_ro = _read_disk_cache_readonly(base_dir)
+    feeds_ro = cache_ro.get("feeds") if isinstance(cache_ro.get("feeds"), dict) else {}
+    cached_entry = feeds_ro.get(cache_key)
     if (
         not force_refresh
         and isinstance(cached_entry, dict)
@@ -1100,9 +1116,9 @@ def fetch_douban_feed(
         lk.acquire()
     try:
         if lk is not None:
-            cache = _read_disk_cache(base_dir)
-            feeds_cache = cache.get("feeds") if isinstance(cache.get("feeds"), dict) else {}
-            cached_entry = feeds_cache.get(cache_key)
+            cache_ro = _read_disk_cache_readonly(base_dir)
+            feeds_ro = cache_ro.get("feeds") if isinstance(cache_ro.get("feeds"), dict) else {}
+            cached_entry = feeds_ro.get(cache_key)
             if (
                 isinstance(cached_entry, dict)
                 and (time.time() - float(cached_entry.get("ts") or 0.0)) < CURATED_CACHE_TTL_SEC
@@ -1132,10 +1148,10 @@ def fetch_douban_feed(
             bypass_cooldown=force_refresh,
         )
         if parsed:
-            feeds_cache[cache_key] = {"ts": time.time(), "items": [asdict(e) for e in parsed]}
-            cache["schema"] = 1
-            cache["feeds"] = feeds_cache
-            _write_disk_cache(cache, base_dir)
+            _write_disk_cache(
+                {"schema": 1, "feeds": {cache_key: {"ts": time.time(), "items": [asdict(e) for e in parsed]}}},
+                base_dir,
+            )
             return parsed
     finally:
         if lk is not None:
@@ -1169,9 +1185,9 @@ def _fetch_douban_vertical_with_origin(
     cache_key = f"vertical:{vid}:p{pg}"
 
     now = time.time()
-    cache = _read_disk_cache(base_dir)
-    feeds_cache = cache.get("feeds") if isinstance(cache.get("feeds"), dict) else {}
-    cached_entry = feeds_cache.get(cache_key)
+    cache_ro = _read_disk_cache_readonly(base_dir)
+    feeds_ro = cache_ro.get("feeds") if isinstance(cache_ro.get("feeds"), dict) else {}
+    cached_entry = feeds_ro.get(cache_key)
     if (
         not force_refresh
         and isinstance(cached_entry, dict)
@@ -1200,10 +1216,10 @@ def _fetch_douban_vertical_with_origin(
         bypass_cooldown=force_refresh,
     )
     if parsed:
-        feeds_cache[cache_key] = {"ts": now, "items": [asdict(e) for e in parsed]}
-        cache["schema"] = 1
-        cache["feeds"] = feeds_cache
-        _write_disk_cache(cache, base_dir)
+        _write_disk_cache(
+            {"schema": 1, "feeds": {cache_key: {"ts": now, "items": [asdict(e) for e in parsed]}}},
+            base_dir,
+        )
         return parsed, True
 
     if isinstance(cached_entry, dict) and isinstance(cached_entry.get("items"), list):
@@ -1290,8 +1306,8 @@ def fetch_maccms_vertical_items(
     mc_cache_key = f"{vid}:p{pg}"
     now_wall = time.time()
     if sources is None and not force_refresh:
-        cache = _read_disk_cache(base_dir)
-        mc_sec = cache.get("maccms_verticals") if isinstance(cache.get("maccms_verticals"), dict) else {}
+        cache_ro = _read_disk_cache_readonly(base_dir)
+        mc_sec = cache_ro.get("maccms_verticals") if isinstance(cache_ro.get("maccms_verticals"), dict) else {}
         cached_mc = mc_sec.get(mc_cache_key)
         if isinstance(cached_mc, dict) and (now_wall - float(cached_mc.get("ts") or 0.0)) < CURATED_CACHE_TTL_SEC:
             raw_list = cached_mc.get("items")
@@ -1310,7 +1326,12 @@ def fetch_maccms_vertical_items(
         return []
 
     now_mono = time.monotonic()
-    per_src_timeout = min(max(0.5, float(timeout or 4.5)), 3.8)
+    wave_budget = max(0.05, min(float(timeout or CURATED_POOL_DEADLINE_SEC), CURATED_POOL_DEADLINE_SEC))
+    deadline = now_mono + wave_budget
+
+    def _timeout_for_remaining() -> tuple[float, float]:
+        rem = max(0.05, deadline - time.monotonic())
+        return (min(CURATED_CONNECT_TIMEOUT_SEC, rem), min(CURATED_READ_TIMEOUT_SEC, rem))
 
     def _fetch_src(src) -> list[CinemaItem]:
         ep_key = str(getattr(src, "endpoint", "") or "").rstrip("/").lower()
@@ -1320,9 +1341,11 @@ def fetch_maccms_vertical_items(
             if cached is not None and (now_mono - cached[0]) < _MACCMS_CAT_CACHE_TTL:
                 cats = list(cached[1])
         if not cats:
+            if deadline - time.monotonic() <= 0.05:
+                return []
             try:
                 _init_items, fetched_cats = fetch_cinema_catalog(
-                    src, category="", page=1, proxy=proxy, timeout=per_src_timeout
+                    src, category="", page=1, proxy=proxy, timeout=_timeout_for_remaining()
                 )
                 if fetched_cats:
                     cats = list(fetched_cats)
@@ -1334,9 +1357,11 @@ def fetch_maccms_vertical_items(
         if not cat_candidates:
             return []
         for cat_id in cat_candidates[:2]:
+            if deadline - time.monotonic() <= 0.05:
+                break
             try:
                 items, _c = fetch_cinema_catalog(
-                    src, category=cat_id, page=pg, proxy=proxy, timeout=per_src_timeout
+                    src, category=cat_id, page=pg, proxy=proxy, timeout=_timeout_for_remaining()
                 )
             except Exception:
                 continue
@@ -1347,25 +1372,32 @@ def fetch_maccms_vertical_items(
         return []
 
     collected: list[CinemaItem] = []
-    with ThreadPoolExecutor(max_workers=min(6, len(vod_pool))) as pool:
+    pool = ThreadPoolExecutor(max_workers=min(6, len(vod_pool)))
+    try:
         futs = [pool.submit(_fetch_src, s) for s in vod_pool]
-        for fut in as_completed(futs):
+        done, _pending = wait(futs, timeout=wave_budget)
+        for fut in done:
             try:
                 collected.extend(fut.result())
             except Exception:
                 continue
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     if not collected:
         return []
     merged = [it for it in merge_cinema_items(collected) if it.playable]
     merged.sort(key=lambda it: (len(it.routes), 1 if it.poster_url else 0), reverse=True)
     result = merged[:CURATED_PAGE_SIZE]
     if sources is None and result:
-        cache = _read_disk_cache(base_dir)
-        mc_sec = cache.get("maccms_verticals") if isinstance(cache.get("maccms_verticals"), dict) else {}
-        mc_sec[mc_cache_key] = {"ts": now_wall, "items": [_serialize_cinema_item_compact(it) for it in result]}
-        cache["schema"] = 1
-        cache["maccms_verticals"] = mc_sec
-        _write_disk_cache(cache, base_dir)
+        _write_disk_cache(
+            {
+                "schema": 1,
+                "maccms_verticals": {
+                    mc_cache_key: {"ts": now_wall, "items": [_serialize_cinema_item_compact(it) for it in result]}
+                },
+            },
+            base_dir,
+        )
     return result
 
 
@@ -1410,8 +1442,8 @@ def fetch_bangumi_calendar(
     """Fetch Bangumi Mon-Sun anime calendar with 6h disk cache, live anime failover, and offline seed fallback."""
     _ensure_seed_index()
     now = time.time()
-    cache = _read_disk_cache(base_dir)
-    cal_cache = cache.get("calendar") if isinstance(cache.get("calendar"), dict) else {}
+    cache_ro = _read_disk_cache_readonly(base_dir)
+    cal_cache = cache_ro.get("calendar") if isinstance(cache_ro.get("calendar"), dict) else {}
     if (
         not force_refresh
         and cal_cache
@@ -1433,8 +1465,8 @@ def fetch_bangumi_calendar(
         lk.acquire()
     try:
         if lk is not None:
-            cache = _read_disk_cache(base_dir)
-            cal_cache = cache.get("calendar") if isinstance(cache.get("calendar"), dict) else {}
+            cache_ro = _read_disk_cache_readonly(base_dir)
+            cal_cache = cache_ro.get("calendar") if isinstance(cache_ro.get("calendar"), dict) else {}
             if (
                 cal_cache
                 and (time.time() - float(cal_cache.get("ts") or 0.0)) < CURATED_CACHE_TTL_SEC
@@ -1450,9 +1482,10 @@ def fetch_bangumi_calendar(
         fn = fetcher or _default_json_fetcher
         use_cooldown = fetcher is None and not force_refresh
         data = None
+        cal_to = min(float(timeout or CURATED_READ_TIMEOUT_SEC), CURATED_READ_TIMEOUT_SEC)
         if not (use_cooldown and _is_endpoint_cooled_down(BANGUMI_CALENDAR_URL)):
             try:
-                data = fn(BANGUMI_CALENDAR_URL, min(float(timeout or 5.0), 4.0), proxy)
+                data = fn(BANGUMI_CALENDAR_URL, cal_to, proxy)
             except Exception:
                 if fetcher is None:
                     _mark_endpoint_failure(BANGUMI_CALENDAR_URL, cooldown_sec=60.0)
@@ -1465,7 +1498,7 @@ def fetch_bangumi_calendar(
                 BANGUMI_CALENDAR_FALLBACK_URLS,
                 start=0,
                 limit=35,
-                timeout=min(float(timeout or 5.0), 3.5),
+                timeout=cal_to,
                 proxy=proxy,
                 fetcher=fetcher,
                 parser=lambda payload: parse_douban_rexxar_json(payload, "anime_calendar", default_category="动漫"),
@@ -1476,12 +1509,16 @@ def fetch_bangumi_calendar(
 
         if any(parsed.values()):
             complete = _ensure_complete_calendar_days(parsed)
-            cache["schema"] = 1
-            cache["calendar"] = {
-                "ts": time.time(),
-                "days": {str(d): [asdict(e) for e in complete.get(d, [])] for d in range(1, 8)},
-            }
-            _write_disk_cache(cache, base_dir)
+            _write_disk_cache(
+                {
+                    "schema": 1,
+                    "calendar": {
+                        "ts": time.time(),
+                        "days": {str(d): [asdict(e) for e in complete.get(d, [])] for d in range(1, 8)},
+                    },
+                },
+                base_dir,
+            )
             return complete
     finally:
         if lk is not None:
@@ -1539,6 +1576,56 @@ def curated_entry_to_cinema_item(entry: CuratedEntry) -> CinemaItem:
     )
 
 
+def _run_bounded_call(fn: Callable[[], Any], budget_sec: float, fallback: Any) -> Any:
+    """Execute a cold single-source fetch under a hard wall deadline with non-blocking pool shutdown."""
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        fut = pool.submit(fn)
+        done, _pending = wait([fut], timeout=max(0.05, float(budget_sec)))
+        if fut in done:
+            try:
+                return fut.result()
+            except Exception:
+                return fallback
+        return fallback
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _warm_feed_entries_from_disk(feed_key: str, *, page: int, base_dir: Path | None) -> list[CuratedEntry] | None:
+    cache_key = feed_key if page == 1 else f"{feed_key}:p{page}"
+    cache_ro = _read_disk_cache_readonly(base_dir)
+    feeds_ro = cache_ro.get("feeds") if isinstance(cache_ro.get("feeds"), dict) else {}
+    cached_entry = feeds_ro.get(cache_key)
+    if (
+        isinstance(cached_entry, dict)
+        and (time.time() - float(cached_entry.get("ts") or 0.0)) < CURATED_CACHE_TTL_SEC
+        and isinstance(cached_entry.get("items"), list)
+        and cached_entry["items"]
+    ):
+        parsed = [e for e in (_entry_from_dict(x) for x in cached_entry["items"]) if e is not None]
+        if parsed:
+            return parsed
+    return None
+
+
+def _warm_calendar_from_disk(base_dir: Path | None) -> dict[int, list[CuratedEntry]] | None:
+    cache_ro = _read_disk_cache_readonly(base_dir)
+    cal_cache = cache_ro.get("calendar") if isinstance(cache_ro.get("calendar"), dict) else {}
+    if (
+        cal_cache
+        and (time.time() - float(cal_cache.get("ts") or 0.0)) < CURATED_CACHE_TTL_SEC
+        and isinstance(cal_cache.get("days"), dict)
+    ):
+        days_map = {
+            d: [e for e in (_entry_from_dict(x) for x in (cal_cache["days"].get(str(d)) or [])) if e is not None]
+            for d in range(1, 8)
+        }
+        if any(days_map.values()):
+            return _ensure_complete_calendar_days(days_map)
+    return None
+
+
 def get_curated_vertical_items(
     vertical_id: str,
     *,
@@ -1558,16 +1645,26 @@ def get_curated_vertical_items(
     _ensure_seed_index()
     vid = str(vertical_id or "curated").strip().lower()
     pg = max(1, int(page or 1))
+    wave_budget = max(0.05, min(float(timeout or CURATED_POOL_DEADLINE_SEC), CURATED_POOL_DEADLINE_SEC))
     if vid == "anime":
         if pg > 1:
             return []
-        cal = fetch_bangumi_calendar(
-            proxy=proxy,
-            timeout=timeout,
-            fetcher=fetcher,
-            base_dir=base_dir,
-            force_refresh=force_refresh,
-        )
+        cal = None if force_refresh else _warm_calendar_from_disk(base_dir)
+        if cal is None:
+            if _is_pytest_offline(fetcher):
+                cal = {d: list(_OFFLINE_BANGUMI_CALENDAR.get(d, ())) for d in range(1, 8)}
+            else:
+                cal = _run_bounded_call(
+                    lambda: fetch_bangumi_calendar(
+                        proxy=proxy,
+                        timeout=wave_budget,
+                        fetcher=fetcher,
+                        base_dir=base_dir,
+                        force_refresh=force_refresh,
+                    ),
+                    wave_budget,
+                    {d: list(_OFFLINE_BANGUMI_CALENDAR.get(d, ())) for d in range(1, 8)},
+                )
         wd_int = int(weekday or 0)
         if 1 <= wd_int <= 7:
             entries = cal.get(wd_int, []) or list(_OFFLINE_BANGUMI_CALENDAR.get(wd_int, ()))
@@ -1585,41 +1682,74 @@ def get_curated_vertical_items(
         douban_is_live = False
         maccms_items: list[CinemaItem] = []
         run_maccms = (fetcher is None and not _is_pytest_offline(fetcher)) or sources is not None
-        with ThreadPoolExecutor(max_workers=2 if run_maccms else 1) as pool:
-            f_db = pool.submit(
-                _fetch_douban_vertical_with_origin,
-                vid,
-                page=pg,
-                proxy=proxy,
-                timeout=timeout,
-                fetcher=fetcher,
-                base_dir=base_dir,
-                force_refresh=force_refresh,
-            )
-            f_mc = (
-                pool.submit(
-                    fetch_maccms_vertical_items,
-                    vid,
-                    page=pg,
-                    proxy=proxy,
-                    timeout=min(float(timeout or 5.0), 4.5),
-                    sources=sources,
-                    fetcher=fetcher,
-                    base_dir=base_dir,
-                    force_refresh=force_refresh,
-                )
-                if run_maccms
-                else None
-            )
+
+        # Fast-path warm disk cache hit (<50ms, zero worker threads)
+        warm_db = None if force_refresh else _warm_feed_entries_from_disk(f"vertical:{vid}", page=pg, base_dir=base_dir)
+        warm_mc: list[CinemaItem] | None = None
+        if not force_refresh and sources is None and run_maccms:
+            cache_ro = _read_disk_cache_readonly(base_dir)
+            mc_sec = cache_ro.get("maccms_verticals") if isinstance(cache_ro.get("maccms_verticals"), dict) else {}
+            cached_mc = mc_sec.get(f"{vid}:p{pg}")
+            if isinstance(cached_mc, dict) and (time.time() - float(cached_mc.get("ts") or 0.0)) < CURATED_CACHE_TTL_SEC:
+                raw_list = cached_mc.get("items")
+                if isinstance(raw_list, list) and raw_list:
+                    restored = [it for it in (_deserialize_cinema_item_compact(x) for x in raw_list) if it and it.playable]
+                    if restored:
+                        warm_mc = restored
+
+        if warm_db is not None and (not run_maccms or warm_mc is not None):
+            douban_entries, douban_is_live = warm_db, True
+            maccms_items = list(warm_mc or ())
+        else:
+            pool = ThreadPoolExecutor(max_workers=2 if run_maccms else 1)
             try:
-                douban_entries, douban_is_live = f_db.result()
-            except Exception:
-                douban_entries, douban_is_live = [], False
-            if f_mc is not None:
-                try:
-                    maccms_items = f_mc.result()
-                except Exception:
-                    maccms_items = []
+                f_db = (
+                    None
+                    if warm_db is not None
+                    else pool.submit(
+                        _fetch_douban_vertical_with_origin,
+                        vid,
+                        page=pg,
+                        proxy=proxy,
+                        timeout=wave_budget,
+                        fetcher=fetcher,
+                        base_dir=base_dir,
+                        force_refresh=force_refresh,
+                    )
+                )
+                f_mc = (
+                    None
+                    if (not run_maccms or warm_mc is not None)
+                    else pool.submit(
+                        fetch_maccms_vertical_items,
+                        vid,
+                        page=pg,
+                        proxy=proxy,
+                        timeout=wave_budget,
+                        sources=sources,
+                        fetcher=fetcher,
+                        base_dir=base_dir,
+                        force_refresh=force_refresh,
+                    )
+                )
+                active_futs = [f for f in (f_db, f_mc) if f is not None]
+                done, _pending = wait(active_futs, timeout=wave_budget)
+                if warm_db is not None:
+                    douban_entries, douban_is_live = warm_db, True
+                elif f_db is not None and f_db in done:
+                    try:
+                        douban_entries, douban_is_live = f_db.result()
+                    except Exception:
+                        douban_entries, douban_is_live = [], False
+                if warm_mc is not None:
+                    maccms_items = list(warm_mc)
+                elif f_mc is not None and f_mc in done:
+                    try:
+                        maccms_items = f_mc.result()
+                    except Exception:
+                        maccms_items = []
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
         douban_items = [curated_entry_to_cinema_item(e) for e in douban_entries]
         mc_by_norm: dict[str, CinemaItem] = {}
@@ -1662,30 +1792,48 @@ def get_curated_vertical_items(
         return [curated_entry_to_cinema_item(e) for e in _OFFLINE_VERTICAL_SEEDS.get(vid, ())] if pg == 1 else []
 
     if vid == "movie":
-        entries = fetch_douban_feed(
-            "movie_hot",
-            page=pg,
-            proxy=proxy,
-            timeout=timeout,
-            fetcher=fetcher,
-            base_dir=base_dir,
-            force_refresh=force_refresh,
-        )
+        entries = None if force_refresh else _warm_feed_entries_from_disk("movie_hot", page=pg, base_dir=base_dir)
+        if entries is None:
+            if _is_pytest_offline(fetcher):
+                entries = list(_OFFLINE_DOUBAN_SEEDS["movie_hot"]) if pg == 1 else []
+            else:
+                entries = _run_bounded_call(
+                    lambda: fetch_douban_feed(
+                        "movie_hot",
+                        page=pg,
+                        proxy=proxy,
+                        timeout=wave_budget,
+                        fetcher=fetcher,
+                        base_dir=base_dir,
+                        force_refresh=force_refresh,
+                    ),
+                    wave_budget,
+                    [],
+                )
         items = filter_items_for_vertical([curated_entry_to_cinema_item(e) for e in entries], "movie")
         if items or pg > 1:
             return items
         return [curated_entry_to_cinema_item(e) for e in _OFFLINE_DOUBAN_SEEDS["movie_hot"]]
 
     if vid == "tv":
-        entries = fetch_douban_feed(
-            "tv_hot",
-            page=pg,
-            proxy=proxy,
-            timeout=timeout,
-            fetcher=fetcher,
-            base_dir=base_dir,
-            force_refresh=force_refresh,
-        )
+        entries = None if force_refresh else _warm_feed_entries_from_disk("tv_hot", page=pg, base_dir=base_dir)
+        if entries is None:
+            if _is_pytest_offline(fetcher):
+                entries = list(_OFFLINE_DOUBAN_SEEDS["tv_hot"]) if pg == 1 else []
+            else:
+                entries = _run_bounded_call(
+                    lambda: fetch_douban_feed(
+                        "tv_hot",
+                        page=pg,
+                        proxy=proxy,
+                        timeout=wave_budget,
+                        fetcher=fetcher,
+                        base_dir=base_dir,
+                        force_refresh=force_refresh,
+                    ),
+                    wave_budget,
+                    [],
+                )
         items = filter_items_for_vertical([curated_entry_to_cinema_item(e) for e in entries], "tv")
         if items or pg > 1:
             return items
@@ -1693,56 +1841,71 @@ def get_curated_vertical_items(
 
     # Default: "curated" (精选热榜)
     if sub_feed in DOUBAN_FEED_URLS:
-        entries = fetch_douban_feed(
-            sub_feed,
-            page=pg,
-            proxy=proxy,
-            timeout=timeout,
-            fetcher=fetcher,
-            base_dir=base_dir,
-            force_refresh=force_refresh,
-        )
+        entries = None if force_refresh else _warm_feed_entries_from_disk(sub_feed, page=pg, base_dir=base_dir)
+        if entries is None:
+            if _is_pytest_offline(fetcher):
+                entries = list(_OFFLINE_DOUBAN_SEEDS[sub_feed]) if pg == 1 else []
+            else:
+                entries = _run_bounded_call(
+                    lambda: fetch_douban_feed(
+                        sub_feed,
+                        page=pg,
+                        proxy=proxy,
+                        timeout=wave_budget,
+                        fetcher=fetcher,
+                        base_dir=base_dir,
+                        force_refresh=force_refresh,
+                    ),
+                    wave_budget,
+                    [],
+                )
         items = filter_items_for_vertical([curated_entry_to_cinema_item(e) for e in entries], "curated")
         if items or pg > 1:
             return items
         return [curated_entry_to_cinema_item(e) for e in _OFFLINE_DOUBAN_SEEDS[sub_feed]]
 
     feed_order = ("movie_hot", "tv_hot", "movie_top")
-    if _is_pytest_offline(fetcher):
-        per_feed = {
-            fk: fetch_douban_feed(
-                fk,
-                page=pg,
-                proxy=proxy,
-                timeout=timeout,
-                fetcher=fetcher,
-                base_dir=base_dir,
-                force_refresh=force_refresh,
-            )
-            for fk in feed_order
-        }
+    per_feed: dict[str, list[CuratedEntry]] = {}
+    missing_feeds: list[str] = []
+    if not force_refresh:
+        for fk in feed_order:
+            warm = _warm_feed_entries_from_disk(fk, page=pg, base_dir=base_dir)
+            if warm is not None:
+                per_feed[fk] = warm
+            else:
+                missing_feeds.append(fk)
     else:
-        per_feed = {}
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            fut_map = {
-                pool.submit(
-                    fetch_douban_feed,
-                    fk,
-                    page=pg,
-                    proxy=proxy,
-                    timeout=timeout,
-                    fetcher=fetcher,
-                    base_dir=base_dir,
-                    force_refresh=force_refresh,
-                ): fk
-                for fk in feed_order
-            }
-            for fut in as_completed(fut_map):
-                fk = fut_map[fut]
-                try:
-                    per_feed[fk] = fut.result()
-                except Exception:
-                    per_feed[fk] = []
+        missing_feeds = list(feed_order)
+
+    if missing_feeds:
+        if _is_pytest_offline(fetcher):
+            for fk in missing_feeds:
+                per_feed[fk] = list(_OFFLINE_DOUBAN_SEEDS.get(fk, ())) if pg == 1 else []
+        else:
+            pool = ThreadPoolExecutor(max_workers=len(missing_feeds))
+            try:
+                fut_map = {
+                    pool.submit(
+                        fetch_douban_feed,
+                        fk,
+                        page=pg,
+                        proxy=proxy,
+                        timeout=wave_budget,
+                        fetcher=fetcher,
+                        base_dir=base_dir,
+                        force_refresh=force_refresh,
+                    ): fk
+                    for fk in missing_feeds
+                }
+                done, _pending = wait(list(fut_map), timeout=wave_budget)
+                for fut in done:
+                    fk = fut_map[fut]
+                    try:
+                        per_feed[fk] = fut.result()
+                    except Exception:
+                        per_feed[fk] = []
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
     combined: list[CuratedEntry] = []
     seen: set[str] = set()

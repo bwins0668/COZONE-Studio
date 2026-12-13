@@ -4052,6 +4052,18 @@ class LiveHubPage(QWidget):
         self._hover_prewarm_timer.stop()
         self._hover_prewarm_target = None
         if self._player is not None:
+            proxy_obj = getattr(self._player, "_proxy", None)
+            cancel_fn = getattr(proxy_obj, "cancel_stream", None) if proxy_obj is not None else None
+            if callable(cancel_fn):
+                seen_urls: set[str] = set()
+                for attr in ("_cur_proxy_url", "_base_live_proxy_url"):
+                    u = str(getattr(self._player, attr, "") or "").strip()
+                    if u and u not in seen_urls:
+                        seen_urls.add(u)
+                        try:
+                            cancel_fn(u)
+                        except Exception:
+                            pass
             try:
                 self._player.stop_playback(keep_fullscreen=keep_fullscreen)
             except TypeError:

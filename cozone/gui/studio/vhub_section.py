@@ -11,7 +11,7 @@ Key architectural invariants:
 from __future__ import annotations
 
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from dataclasses import replace
 import logging
 import os
@@ -81,8 +81,9 @@ _SCROLL_COVER_THROTTLE_MS = 60
 _SCROLL_OVERSCAN_COUNT = 8
 _INFINITE_SCROLL_THRESHOLD = 0.78
 _HOVER_PRERESOLVE_DELAY_MS = 400
-_FEDERATED_MAX_WORKERS = 8
-_CATALOG_WATCHDOG_DEFAULT_MS = 25_000
+_FEDERATED_MAX_WORKERS = 16
+_FEDERATED_WAVE_BUDGET_S = 2.6
+_CATALOG_WATCHDOG_DEFAULT_MS = 2_800
 _VERIFY_COOKIE_NAMES = frozenset({"cf_clearance", "__cf_bm", "cf_chl_2", "age_verified", "over18"})
 
 
@@ -185,6 +186,7 @@ class VhubSection(DbSectionPage):
         self._hover_preresolve_timer.timeout.connect(self._on_hover_preresolve_timeout)
 
         self._catalog_timeout_ms: int = _CATALOG_WATCHDOG_DEFAULT_MS
+        self._federated_budget_s: float = _FEDERATED_WAVE_BUDGET_S
         self._catalog_watchdog = QTimer(self)
         self._catalog_watchdog.setSingleShot(True)
         self._catalog_watchdog.timeout.connect(self._on_catalog_watchdog_timeout)
@@ -608,6 +610,10 @@ class VhubSection(DbSectionPage):
         else:
             self._catalog_watchdog.stop()
 
+    def set_federated_budget_s(self, budget_s: float) -> None:
+        """Set bounded wall-clock budget (seconds) for interactive federated search waves."""
+        self._federated_budget_s = max(0.05, float(budget_s))
+
     def _start_catalog_watchdog(self) -> None:
         self._catalog_watchdog.stop()
         if self._catalog_timeout_ms > 0 and self._catalog_req_id:
@@ -615,6 +621,13 @@ class VhubSection(DbSectionPage):
 
     def _on_catalog_watchdog_timeout(self) -> None:
         if self._db_section_shut or not self._catalog_req_id:
+            return
+        if self._federated_active and self._fed_items:
+            self._cancel_catalog_load()
+            self.pager.set(1, False)
+            self.body_stack.setCurrentWidget(self.card_view)
+            self.state.show()
+            self.state.set(f"全源共 {len(self._fed_items)} 条（已跳过超时源）", retry=False)
             return
         self._cancel_catalog_load()
         self._present_catalog_failure("请求超时，请点击重试")
@@ -1451,9 +1464,9 @@ class VhubSection(DbSectionPage):
     def _collect_federated_targets(self, query: str) -> list[tuple[str, str, VhubSiteAdapter, dict[str, str] | None]]:
         lite_mode = not webengine_available()
         entries = list(vhub_registry.active_sources(lite_mode=lite_mode) or [])
-        targets: list[tuple[str, str, VhubSiteAdapter, dict[str, str] | None]] = []
+        indexed_targets: list[tuple[int, str, str, VhubSiteAdapter, dict[str, str] | None]] = []
         seen_keys: set[str] = set()
-        for entry in entries:
+        for idx, entry in enumerate(entries):
             key = str(getattr(entry, "key", "") or "").strip()
             if not key or key in seen_keys or not getattr(entry, "enabled", True):
                 continue
@@ -1474,8 +1487,26 @@ class VhubSection(DbSectionPage):
             except Exception:  # noqa: BLE001
                 search_url = getattr(adapter, "active_base", "")
             cookies = self._cookies_for(search_url)
-            targets.append((key, title, adapter, cookies or None))
-        return targets
+            indexed_targets.append((idx, key, title, adapter, cookies or None))
+
+        tracker = vhub_registry.health_tracker()
+
+        def _wave_priority(row: tuple[int, str, str, VhubSiteAdapter, dict[str, str] | None]) -> tuple[int, int, int]:
+            orig_idx, site_key, _title, ad, _cookies = row
+            mirrors = tuple(getattr(ad, "mirrors", ()) or ())
+            best_m = mirrors[0] if mirrors else ""
+            in_cooldown = (
+                1
+                if (best_m and hasattr(tracker, "is_in_cooldown") and tracker.is_in_cooldown(site_key, best_m))
+                else 0
+            )
+            lat = tracker.latency_ms(site_key) if hasattr(tracker, "latency_ms") else None
+            is_webengine = 1 if getattr(ad, "requires_webengine_catalog", False) else 0
+            eff_lat = int(lat) if (lat is not None and lat > 0) else (2500 if is_webengine else 800)
+            return (in_cooldown, eff_lat, orig_idx)
+
+        indexed_targets.sort(key=_wave_priority)
+        return [(key, title, ad, cookies) for _idx, key, title, ad, cookies in indexed_targets]
 
     def _load_federated_search(self) -> None:
         query = self._query
@@ -1508,15 +1539,21 @@ class VhubSection(DbSectionPage):
         self.state.set(f"正在全源搜索「{query}」…", retry=False)
         self._start_catalog_watchdog()
 
+        wave_budget_s = max(0.05, float(self._federated_budget_s))
+        if self._catalog_timeout_ms > 0:
+            wave_budget_s = min(wave_budget_s, max(0.05, (self._catalog_timeout_ms - 80) / 1000.0))
+
         def _work(stop: Callable[[], bool]) -> dict[str, int]:
             total = len(targets)
             done_count = 0
             ok_sites = 0
             failed_sites = 0
+            timed_out_sites = 0
             lock = threading.Lock()
+            deadline = time.monotonic() + wave_budget_s
 
             def _stopped() -> bool:
-                return bool(cancel_ev.is_set() or stop())
+                return bool(cancel_ev.is_set() or stop() or time.monotonic() >= deadline)
 
             def _query_one(
                 site_key: str,
@@ -1570,31 +1607,46 @@ class VhubSection(DbSectionPage):
 
             max_workers = max(1, min(_FEDERATED_MAX_WORKERS, total))
             pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="vhub-fed")
+            futs = []
             try:
                 futs = [pool.submit(_query_one, k, t, a, c) for k, t, a, c in targets]
-                for fut in as_completed(futs):
-                    if _stopped():
-                        for pending in futs:
+                try:
+                    for fut in as_completed(futs, timeout=wave_budget_s):
+                        if cancel_ev.is_set() or stop():
+                            break
+                        try:
+                            s_key, s_title, raw_items = fut.result(timeout=0)
+                        except Exception:  # noqa: BLE001
+                            s_key, s_title, raw_items = "", "", None
+                        if cancel_ev.is_set() or stop():
+                            break
+                        with lock:
+                            done_count += 1
+                            cur_done = done_count
+                            if raw_items is not None:
+                                ok_sites += 1
+                            else:
+                                failed_sites += 1
+                        if s_key:
+                            self._fed_site_result.emit(req_id, s_key, s_title, raw_items, cur_done, total)
+                        if time.monotonic() >= deadline:
+                            break
+                except FuturesTimeoutError:
+                    pass
+                finally:
+                    cancel_ev.set()
+                    for pending in futs:
+                        if not pending.done():
                             pending.cancel()
-                        break
-                    try:
-                        s_key, s_title, raw_items = fut.result()
-                    except Exception:  # noqa: BLE001
-                        s_key, s_title, raw_items = "", "", None
-                    if _stopped():
-                        break
-                    with lock:
-                        done_count += 1
-                        cur_done = done_count
-                        if raw_items is not None:
-                            ok_sites += 1
-                        else:
-                            failed_sites += 1
-                    if s_key:
-                        self._fed_site_result.emit(req_id, s_key, s_title, raw_items, cur_done, total)
+                            timed_out_sites += 1
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
-            return {"ok_sites": ok_sites, "failed_sites": failed_sites, "total": total}
+            return {
+                "ok_sites": ok_sites,
+                "failed_sites": failed_sites,
+                "timed_out_sites": timed_out_sites,
+                "total": total,
+            }
 
         worker = FnWorker(_work, abandon=True)
         self._fed_worker = worker
@@ -1683,6 +1735,7 @@ class VhubSection(DbSectionPage):
         self.pager.set(1, False)
 
         ok_sites = int(result.get("ok_sites", 0)) if isinstance(result, dict) else 0
+        timed_out_sites = int(result.get("timed_out_sites", 0)) if isinstance(result, dict) else 0
         total = int(result.get("total", 0)) if isinstance(result, dict) else 0
 
         if not self._fed_items:
@@ -1701,7 +1754,13 @@ class VhubSection(DbSectionPage):
             return
 
         self.body_stack.setCurrentWidget(self.card_view)
-        self.state.set(f"全源共 {len(self._fed_items)} 条（{ok_sites}/{total} 源）", retry=False)
+        if timed_out_sites > 0:
+            self.state.set(
+                f"全源共 {len(self._fed_items)} 条（{ok_sites}/{total} 源，已跳过慢源）",
+                retry=False,
+            )
+        else:
+            self.state.set(f"全源共 {len(self._fed_items)} 条（{ok_sites}/{total} 源）", retry=False)
         QTimer.singleShot(0, self, self._want_covers)
 
     def _on_catalog_loaded(self, req_id: str, page_obj: Any) -> None:

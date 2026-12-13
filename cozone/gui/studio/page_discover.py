@@ -323,7 +323,11 @@ class DiscoverHubPage(QWidget):
         self.card = QWidget(self)
         card_lay = QVBoxLayout(self.card)
         card_lay.setContentsMargins(0, 0, 0, 0)
-        card_lay.setSpacing(0)
+        card_lay.setSpacing(6)
+        self.loading_shimmer = ShimmerSkeleton(self.card, rows=2, card_height=42)
+        self.loading_shimmer.setObjectName("discoverLoadingShimmer")
+        self.loading_shimmer.hide()
+        card_lay.addWidget(self.loading_shimmer, 0)
         self.stack = FadeSlideStack(self.card)
         for _k in _TAB_ORDER:
             holder = QWidget(self.stack)
@@ -661,6 +665,20 @@ class DiscoverHubPage(QWidget):
         low = str(message or "").lower()
         return any(marker in low for marker in _PROXY_HINT_MARKERS)
 
+    def _sync_loading_shimmer(self) -> None:
+        shimmer = getattr(self, "loading_shimmer", None)
+        if shimmer is None:
+            return
+        if self._closed:
+            shimmer.hide()
+            return
+        cur = self.current_tab()
+        cur_state = self._tab_states.get(cur, "idle")
+        cur_count = self._tab_counts.get(cur)
+        want_visible = cur_state == "searching" and (cur_count is None or int(cur_count) <= 0)
+        if (not shimmer.isHidden()) != want_visible:
+            shimmer.setVisible(want_visible)
+
     def _refresh_tab_state_strip(self) -> None:
         if not hasattr(self, "state_strip"):
             return
@@ -680,6 +698,7 @@ class DiscoverHubPage(QWidget):
 
         if state == "ok":
             self.state_strip.hide()
+            self._sync_loading_shimmer()
             return
 
         if state == "idle":
@@ -732,9 +751,11 @@ class DiscoverHubPage(QWidget):
             self.state_primary_btn.show()
         else:
             self.state_strip.hide()
+            self._sync_loading_shimmer()
             return
 
         self.state_strip.show()
+        self._sync_loading_shimmer()
         self.apply_theme()
 
     def _on_state_primary_clicked(self) -> None:
@@ -896,6 +917,8 @@ class DiscoverHubPage(QWidget):
             )
 
     def hideEvent(self, event) -> None:  # noqa: N802
+        if hasattr(self, "loading_shimmer"):
+            self.loading_shimmer.hide()
         if not self._closed:
             self.cancel_all_searches(remember_interrupted=True)
         super().hideEvent(event)
@@ -1486,17 +1509,21 @@ class DiscoverHubPage(QWidget):
     def _on_netdisk_search_status(self, status: str, wk: QWidget) -> None:
         if self._closed:
             return
+        kw = wk.keyword.text().strip() if hasattr(wk, "keyword") else ""
         if status == "searching":
             if "netdisk" not in self._launching_tabs:
-                kw = wk.keyword.text().strip() if hasattr(wk, "keyword") else ""
                 self._begin_tab_search("netdisk", kw)
             return
-        if not self.is_search_current("netdisk"):
+        if not self.is_search_current("netdisk", keyword=kw or None):
             return
         if status == "failed":
             msg = wk.status_lbl.text().strip() if hasattr(wk, "status_lbl") else ""
             self._mark_tab_error("netdisk", msg or "网盘搜索失败，可重试或检查网络/代理设置")
-        elif status in ("ready", "partial"):
+        elif status == "partial":
+            count = wk.table.rowCount() if hasattr(wk, "table") else 0
+            if count > 0:
+                self._update_tab_count("netdisk", count)
+        elif status == "ready":
             count = wk.table.rowCount() if hasattr(wk, "table") else 0
             self._update_tab_count("netdisk", count)
 
@@ -2104,6 +2131,11 @@ class DiscoverHubPage(QWidget):
         if not self._closed:
             self.cancel_all_searches(remember_interrupted=True)
         self._closed = True
+        if hasattr(self, "loading_shimmer"):
+            try:
+                self.loading_shimmer.hide()
+            except Exception:
+                pass
         unbind = getattr(self, "_unbind_theme", None)
         if callable(unbind):
             try:

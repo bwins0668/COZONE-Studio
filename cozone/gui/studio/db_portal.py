@@ -280,6 +280,7 @@ class DbPortalOverlay(QWidget):
         self._active_key = ""
         self._chrome_visible = True
         self._closing = False
+        self._parked = False
         self._docked_player: QWidget | None = None
         self._docked_fullscreen = False
         self._theater_h_ratio: float = 0.62
@@ -393,7 +394,12 @@ class DbPortalOverlay(QWidget):
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         # B1 stand-in for Wave C G4: the portal watches the central widget so
         # resizes re-cover the surface even before window.py learns about it.
-        if watched is self._central and event.type() == QEvent.Resize:
+        if (
+            watched is self._central
+            and event.type() == QEvent.Resize
+            and not self._parked
+            and not self._closing
+        ):
             self._sync_geometry()
         return super().eventFilter(watched, event)
 
@@ -647,6 +653,40 @@ class DbPortalOverlay(QWidget):
 
         self._veil.capture_and_run(_show_portal, duration=_PORTAL_VEIL_MS)
 
+    def park(self) -> None:
+        """Hide overlay and leave active section without destroying mounted sections (0ms reopen)."""
+        if self._closing or self._parked:
+            return
+        self._teardown_docked_player()
+        if not self._chrome_visible or getattr(self._studio, "_db_fullscreen", False):
+            self._on_section_window_fullscreen(False)
+        active = self._sections.get(self._active_key)
+        call_section_leave(active)
+        self._parked = True
+        try:
+            if self._veil is not None and self._veil.isVisible():
+                self._veil.hide()
+        except RuntimeError:
+            pass
+        self.setObjectName("dbPortalParked")
+        self.setAttribute(Qt.WA_WState_ExplicitShowHide, True)
+        self.hide()
+
+    def unpark(self) -> None:
+        """Instantly re-reveal a parked portal and re-enter its active section."""
+        if self._closing:
+            return
+        was_parked = self._parked
+        self._parked = False
+        if self.objectName() != "dbPortal":
+            self.setObjectName("dbPortal")
+        self._apply_theme()
+        self._reveal_open()
+        if was_parked:
+            active = self._sections.get(self._active_key)
+            if active is not None:
+                call_section_enter(active, {})
+
     def request_exit(self) -> None:
         """User-driven exit (button / Esc / section request): veil-covered."""
         if self._closing:
@@ -684,8 +724,10 @@ class DbPortalOverlay(QWidget):
             self.deleteLater()
 
     def _teardown_sections(self) -> None:
-        active = self._sections.get(self._active_key)
-        call_section_leave(active)
+        if not self._parked:
+            active = self._sections.get(self._active_key)
+            call_section_leave(active)
+        self._parked = False
         for key in list(self._sections.keys()):
             page = self._sections.pop(key)
             call_section_shutdown(page)
@@ -863,23 +905,59 @@ def _portal_is_visible(obj: Any) -> bool:
         return False
 
 
+def _portal_is_live(obj: Any) -> bool:
+    if not isinstance(obj, DbPortalOverlay):
+        return False
+    try:
+        _ = obj.objectName()
+        return not bool(getattr(obj, "_closing", False))
+    except RuntimeError:  # C++ object already deleted (pending DeferredDelete)
+        return False
+
+
 def _find_live_portal(studio: QWidget) -> DbPortalOverlay | None:
     attr = getattr(studio, "_db_portal", None)
-    if _portal_is_visible(attr):
+    if _portal_is_live(attr):
         return attr
+    for widget in studio.findChildren(DbPortalOverlay):
+        if _portal_is_live(widget):
+            return widget
     for widget in studio.findChildren(QWidget, "dbPortal"):
-        if _portal_is_visible(widget):
+        if _portal_is_live(widget):
             return widget
     return None
 
 
 def open_portal(studio: QWidget) -> DbPortalOverlay:
-    """Open (or re-raise) the portal inside ``studio`` (dedup, A07 D2)."""
+    """Open, unpark, or re-raise the portal inside ``studio`` (dedup, A07 D2)."""
     existing = _find_live_portal(studio)
     if existing is not None:
-        existing.raise_()
-        existing.activateWindow()
-        return existing
+        if getattr(existing, "_parked", False) or existing.isHidden():
+            cur_enabled_keys = [p.key for p in iter_db_sections() if p.enabled]
+            bar_keys = list(getattr(existing.portal_bar.segment, "_buttons", {}).keys())
+            if bar_keys == cur_enabled_keys:
+                try:
+                    setattr(studio, "_db_portal", existing)
+                except Exception:  # noqa: BLE001 - a host that forbids the attribute still works
+                    pass
+                existing.unpark()
+                if not existing.active_section_key():
+                    enabled = [p for p in iter_db_sections() if p.enabled]
+                    last = _last_section()
+                    enabled.sort(key=lambda p: p.key != last)
+                    failed = ""
+                    for provider in enabled:
+                        if existing.switch_section(provider.key, {}):
+                            break
+                        failed = failed or provider.key
+                    if failed:
+                        existing.show_failure(failed)
+                return existing
+            existing.close_now()
+        else:
+            existing.raise_()
+            existing.activateWindow()
+            return existing
     portal = DbPortalOverlay(studio)
     try:
         setattr(studio, "_db_portal", portal)
@@ -899,11 +977,31 @@ def open_portal(studio: QWidget) -> DbPortalOverlay:
     return portal
 
 
+def park_portal(studio: QWidget) -> None:
+    """Park any active portal overlay (hide + leave active section) without destroying mounted sections."""
+    portal = _find_live_portal(studio)
+    if portal is not None:
+        try:
+            portal.park()
+        except RuntimeError:
+            pass
+    if getattr(studio, "_db_fullscreen", False):
+        handler = getattr(studio, "_set_db_window_fullscreen", None)
+        if callable(handler):
+            try:
+                handler(False)
+            except Exception:  # noqa: BLE001
+                logger.exception("db_portal: clearing host fullscreen on park failed")
+
+
 def close_portal(studio: QWidget) -> None:
-    """Host hook (tray minimize / shutdown): hard teardown of any live portal."""
+    """Host hook (tray minimize / shutdown): hard teardown of any live or parked portal."""
     portals: list[DbPortalOverlay] = [
-        w for w in studio.findChildren(QWidget, "dbPortal") if isinstance(w, DbPortalOverlay)
+        w for w in studio.findChildren(DbPortalOverlay) if isinstance(w, DbPortalOverlay)
     ]
+    for w in studio.findChildren(QWidget, "dbPortal"):
+        if isinstance(w, DbPortalOverlay) and w not in portals:
+            portals.append(w)
     attr = getattr(studio, "_db_portal", None)
     if isinstance(attr, DbPortalOverlay) and attr not in portals:
         portals.append(attr)

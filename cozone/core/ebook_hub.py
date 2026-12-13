@@ -10,7 +10,8 @@ Combines:
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 from dataclasses import replace
 import hashlib
 import inspect
@@ -24,7 +25,7 @@ import sys
 import threading
 import time
 import unicodedata
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlsplit
 
 from . import durable, settings
@@ -53,7 +54,42 @@ _log = logging.getLogger("cozone.ebook_hub")
 MAX_CUSTOM_IMPORT_BYTES = 4 * 1024 * 1024
 MAX_CUSTOM_SOURCES = 500
 HEALTH_TTL_SECONDS = 86400
+DEFAULT_SEARCH_MAX_WORKERS = 24
+FAST_SEARCH_BUDGET_S = 2.35
+FAST_BROWSE_BUDGET_S = 2.35
+FAST_CONNECT_TIMEOUT_S = 1.3
+FAST_READ_TIMEOUT_S = 2.2
+PARTIAL_EMIT_INTERVAL_S = 0.18
+PARTIAL_MIN_FIRST_HITS = 4
+DISCOVER_CACHE_FILENAME = "ebook_discover_cache.json"
+DISCOVER_CACHE_TTL_SECONDS = 1800
+DISCOVER_CACHE_REVALIDATE_AFTER_S = 60.0
+DISCOVER_CACHE_MAX_ENTRIES = 32
+DISCOVER_CACHE_MAX_ITEMS = 48
 LEGADO_DEFAULT_FORMATS: list[str] = ["在线全本", "TXT", "PDF", "EPUB"]
+
+_SAFE_CACHE_CARD_KEYS: tuple[str, ...] = (
+    "title",
+    "author",
+    "authors",
+    "category",
+    "category_key",
+    "intro",
+    "cover_url",
+    "book_url",
+    "source_id",
+    "source_name",
+    "formats",
+    "kind",
+    "latest_chapter",
+    "weight",
+    "source_count",
+    "item_id",
+    "year",
+    "language",
+    "isbn",
+    "license",
+)
 
 _DROP_WORDS: tuple[str, ...] = (
     "判决书",
@@ -498,6 +534,165 @@ def _extract_raw_source_list(payload: object) -> list:
     return []
 
 
+def _sanitize_cache_card(card: dict, *, include_alts: bool = True) -> dict | None:
+    """Return a clean, token-free, JSON-safe subset of a book card for SWR disk cache."""
+    if not isinstance(card, dict):
+        return None
+    title = str(card.get("title") or "").strip()[:200]
+    if not title or _is_noise_title(title):
+        return None
+    clean: dict[str, object] = {}
+    for key in _SAFE_CACHE_CARD_KEYS:
+        if key not in card:
+            continue
+        val = card[key]
+        if key in ("book_url", "cover_url"):
+            if isinstance(val, str) and val.strip():
+                safe_u = _validate_public_url_syntax(val.strip())
+                clean[key] = safe_u
+            else:
+                clean[key] = ""
+        elif key == "intro":
+            clean[key] = str(val or "").strip()[:400]
+        elif key in ("formats", "authors"):
+            if isinstance(val, (list, tuple)):
+                clean[key] = [str(v).strip()[:48] for v in val[:12] if str(v).strip()]
+        elif key in ("weight", "source_count"):
+            try:
+                clean[key] = int(val)
+            except (TypeError, ValueError):
+                pass
+        elif isinstance(val, (str, int, float, bool)) or val is None:
+            clean[key] = val[:200] if isinstance(val, str) else val
+    clean["title"] = title
+    if not clean.get("author"):
+        clean["author"] = "佚名"
+    if include_alts:
+        raw_alts = card.get("alternative_hits")
+        alts: list[dict] = []
+        if isinstance(raw_alts, list):
+            for alt in raw_alts[:5]:
+                san = _sanitize_cache_card(alt, include_alts=False)
+                if san is not None:
+                    alts.append(san)
+        clean["alternative_hits"] = alts
+        clean["source_count"] = max(int(clean.get("source_count") or 1), 1 + len(alts))
+    return clean
+
+
+def _make_interactive_legado_fetch_fn(
+    *,
+    connect_timeout: float = FAST_CONNECT_TIMEOUT_S,
+    read_timeout: float = FAST_READ_TIMEOUT_S,
+    cancel_fn=None,
+    deadline_mono: float | None = None,
+):
+    """Build an SSRF-checked HTTP fetch_fn with tight (connect, read) timeout and deadline abort."""
+    from .ebook_legado_engine import (
+        MAX_REDIRECT_HOPS,
+        MAX_RESPONSE_BYTES,
+        validate_public_http_url,
+    )
+    import requests
+
+    def _fetch(
+        url: str,
+        method: str,
+        headers: dict[str, str],
+        body_bytes: bytes | None,
+        timeout: float,
+        proxy: str | None,
+    ) -> tuple[int, str, bytes, dict[str, str]]:
+        current_url = url
+        cur_method = (method or "GET").upper()
+        cur_body = body_bytes if cur_method in ("POST", "PUT", "PATCH") else None
+        cur_headers = dict(headers or {})
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        base_read = min(float(read_timeout), max(0.5, float(timeout)))
+        base_conn = min(float(connect_timeout), base_read)
+
+        session = requests.Session()
+        session.trust_env = False
+        try:
+            for hop in range(MAX_REDIRECT_HOPS + 1):
+                if _is_cancelled(cancel_fn):
+                    raise InterruptedError("电子书请求已取消")
+                if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                    raise TimeoutError("电子书检索超出时间预算")
+                current_url = validate_public_http_url(current_url)
+                if _is_cancelled(cancel_fn):
+                    raise InterruptedError("电子书请求已取消")
+                if deadline_mono is not None:
+                    rem = deadline_mono - time.monotonic()
+                    if rem <= 0.05:
+                        raise TimeoutError("电子书检索超出时间预算")
+                    eff_conn = min(base_conn, max(0.2, rem))
+                    eff_read = min(base_read, max(0.25, rem))
+                else:
+                    eff_conn = base_conn
+                    eff_read = base_read
+                resp = session.request(
+                    cur_method,
+                    current_url,
+                    headers=cur_headers,
+                    data=cur_body,
+                    timeout=(eff_conn, eff_read),
+                    allow_redirects=False,
+                    stream=True,
+                    proxies=proxies,
+                )
+                try:
+                    status = int(resp.status_code)
+                    if status in (301, 302, 303, 307, 308):
+                        location = (resp.headers.get("Location") or "").strip()
+                        if not location:
+                            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                            return status, current_url, b"", resp_headers
+                        if hop >= MAX_REDIRECT_HOPS:
+                            raise ValueError(f"重定向次数超过上限 ({MAX_REDIRECT_HOPS})")
+                        next_url = urljoin(current_url, location)
+                        next_url = validate_public_http_url(next_url)
+                        if status in (301, 302, 303) and cur_method != "HEAD":
+                            cur_method = "GET"
+                            cur_body = None
+                            cur_headers = {
+                                k: v
+                                for k, v in cur_headers.items()
+                                if k.lower() not in ("content-type", "content-length")
+                            }
+                        if urlsplit(next_url).netloc.lower() != urlsplit(current_url).netloc.lower():
+                            cur_headers = {
+                                k: v
+                                for k, v in cur_headers.items()
+                                if k.lower() not in ("host", "origin", "cookie", "authorization")
+                            }
+                        current_url = next_url
+                        continue
+
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_content(chunk_size=32768):
+                        if _is_cancelled(cancel_fn):
+                            raise InterruptedError("电子书请求已取消")
+                        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                            raise TimeoutError("电子书检索超出时间预算")
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > MAX_RESPONSE_BYTES:
+                            raise ValueError(f"响应体超过大小上限 ({MAX_RESPONSE_BYTES} bytes)")
+                        chunks.append(chunk)
+                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    return status, current_url, b"".join(chunks), resp_headers
+                finally:
+                    resp.close()
+        finally:
+            session.close()
+        raise ValueError("HTTP 重定向异常终止")
+
+    return _fetch
+
+
 class EbookHubService:
     """Federated discovery, zero-login category browsing, search, health probe, and stream bridge."""
 
@@ -529,6 +724,11 @@ class EbookHubService:
         self._custom_legado: list[dict] = []
         self._enabled_overrides: dict[str, bool] = {}
         self._health_state: dict[str, dict] = {}
+        self._source_latency_ema: dict[str, float] = {}
+        self._source_fail_streak: dict[str, int] = {}
+        self._discover_cache_sig: tuple[int, int] | None = (-1, -1)
+        self._discover_cache_entries: dict[str, dict] = {}
+        self._bg_refresh_inflight: set[str] = set()
         self._public_providers: dict[str, object] = {}
         self._opds_providers: dict[str, tuple[dict, OpdsProvider]] = {}
 
@@ -545,6 +745,9 @@ class EbookHubService:
 
     def _source_state_path(self, app_dir: Path) -> Path:
         return app_dir / "ebook_source_state.json"
+
+    def _discover_cache_path(self, app_dir: Path) -> Path:
+        return app_dir / DISCOVER_CACHE_FILENAME
 
     def _load_json_list_safe(self, path: Path) -> list:
         try:
@@ -571,6 +774,8 @@ class EbookHubService:
                 self._custom_sig = (-1, -1)
                 self._state_sig = (-1, -1)
                 self._opds_sig = (-1, -1)
+                self._discover_cache_sig = (-1, -1)
+                self._discover_cache_entries = {}
 
             # 1. Built-in zero-login Legado sources (missing/empty during Stage 1 -> [])
             builtin_path = self._resolve_builtin_path()
@@ -731,6 +936,263 @@ class EbookHubService:
         from .ebook_legado_engine import LegadoSourceEngine
 
         return LegadoSourceEngine(source_cfg, fetch_fn=self._fetch_fn, proxy=self._proxy)
+
+    def _make_interactive_legado_engine(
+        self,
+        source_cfg: dict,
+        *,
+        cancel_fn=None,
+        deadline_mono: float | None = None,
+    ):
+        engine = self._make_legado_engine(source_cfg)
+        if (
+            self._fetch_fn is None
+            and deadline_mono is not None
+            and getattr(engine, "_fetch_fn", None) is None
+            and type(engine).__name__ == "LegadoSourceEngine"
+        ):
+            engine._fetch_fn = _make_interactive_legado_fetch_fn(
+                connect_timeout=FAST_CONNECT_TIMEOUT_S,
+                read_timeout=FAST_READ_TIMEOUT_S,
+                cancel_fn=cancel_fn,
+                deadline_mono=deadline_mono,
+            )
+        return engine
+
+    def _resolve_fast_budget_s(self, fast_budget_s: float | None, *, default_live_s: float) -> float | None:
+        if fast_budget_s is not None:
+            val = float(fast_budget_s)
+            return max(0.05, val) if val > 0.0 else None
+        if self._fetch_fn is None and self._provider_fetch is None and not os.environ.get("PYTEST_CURRENT_TEST"):
+            return float(default_live_s)
+        return None
+
+    def _record_source_timing(
+        self,
+        sid: str,
+        elapsed_ms: float,
+        *,
+        ok: bool,
+        timed_out: bool = False,
+    ) -> None:
+        if not sid:
+            return
+        clamped = max(1.0, min(20000.0, float(elapsed_ms)))
+        sample = clamped if ok else max(clamped, 9000.0 if timed_out else 6500.0)
+        with self._lock:
+            prev = self._source_latency_ema.get(sid)
+            if prev is None:
+                ema = sample
+            else:
+                alpha = 0.45 if not ok else 0.35
+                ema = (1.0 - alpha) * prev + alpha * sample
+            self._source_latency_ema[sid] = round(ema, 2)
+            if ok:
+                self._source_fail_streak.pop(sid, None)
+            else:
+                self._source_fail_streak[sid] = min(10, self._source_fail_streak.get(sid, 0) + 1)
+
+    def _source_exec_sort_key_locked(
+        self,
+        sid: str,
+        *,
+        weight: int = 50,
+        preset_latency_ms: int | None = None,
+        default_ms: float = 1800.0,
+    ) -> tuple[int, float, int]:
+        fails = self._source_fail_streak.get(sid, 0)
+        hl = self._health_state.get(sid)
+        hl_status = str(hl.get("status") or "").lower() if isinstance(hl, dict) else ""
+        hl_lat = hl.get("latency_ms") if isinstance(hl, dict) else None
+        ema = self._source_latency_ema.get(sid)
+        if ema is not None:
+            score_ms = ema + fails * 1500.0
+        elif isinstance(hl_lat, (int, float)) and not isinstance(hl_lat, bool) and hl_lat >= 0:
+            score_ms = float(hl_lat)
+        elif isinstance(preset_latency_ms, (int, float)) and not isinstance(preset_latency_ms, bool) and preset_latency_ms >= 0:
+            score_ms = float(preset_latency_ms)
+        else:
+            score_ms = float(default_ms)
+        tier = 0
+        if fails >= 2 or hl_status == "offline":
+            tier = 2
+        elif fails == 1 or hl_status == "degraded":
+            tier = 1
+        return (tier, score_ms, -int(weight))
+
+    @staticmethod
+    def _discover_cache_key(cat_key: str, target_sid: str, page: int) -> str:
+        return f"{cat_key}|{target_sid}|{int(page)}"
+
+    def _load_discover_cache_locked(self) -> None:
+        app_dir = self._resolve_app_dir()
+        cache_path = self._discover_cache_path(app_dir)
+        sig = _file_sig(cache_path)
+        if sig == self._discover_cache_sig:
+            return
+        self._discover_cache_sig = sig
+        entries: dict[str, dict] = {}
+        if sig is not None and sig[1] > 0:
+            res = durable.read_json(cache_path, expect=dict)
+            if isinstance(res.data, dict):
+                raw_entries = res.data.get("entries")
+                if isinstance(raw_entries, dict):
+                    for k, v in raw_entries.items():
+                        if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("items"), list):
+                            entries[k] = v
+        self._discover_cache_entries = entries
+
+    def _filter_cached_items_for_enabled_locked(self, items: list[dict], target_sid: str) -> list[dict]:
+        out: list[dict] = []
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            sid = str(raw.get("source_id") or "").strip()
+            if target_sid and sid != target_sid:
+                continue
+            if sid and not self._is_enabled_locked(sid, True):
+                continue
+            card = dict(raw)
+            raw_alts = card.get("alternative_hits")
+            if isinstance(raw_alts, list):
+                card["alternative_hits"] = [
+                    dict(a)
+                    for a in raw_alts
+                    if isinstance(a, dict) and self._is_enabled_locked(str(a.get("source_id") or ""), True)
+                ]
+                card["source_count"] = 1 + len(card["alternative_hits"])
+            out.append(card)
+        return out
+
+    def _read_discover_cache_entry(
+        self,
+        cat_key: str,
+        target_sid: str,
+        page: int,
+        *,
+        allow_stale: bool = False,
+    ) -> tuple[list[dict], float] | None:
+        self._ensure_loaded()
+        key = self._discover_cache_key(cat_key, target_sid, page)
+        now = time.time()
+        with self._lock:
+            self._load_discover_cache_locked()
+            entry = self._discover_cache_entries.get(key)
+            if not isinstance(entry, dict):
+                return None
+            raw_ts = entry.get("updated_at")
+            if not isinstance(raw_ts, (int, float)) or isinstance(raw_ts, bool):
+                return None
+            age = max(0.0, now - float(raw_ts))
+            if not allow_stale and age > DISCOVER_CACHE_TTL_SECONDS:
+                return None
+            if allow_stale and age > DISCOVER_CACHE_TTL_SECONDS * 24:
+                return None
+            raw_items = entry.get("items")
+            if not isinstance(raw_items, list) or not raw_items:
+                return None
+            filtered = self._filter_cached_items_for_enabled_locked(raw_items, target_sid)
+            if not filtered:
+                return None
+            return filtered, age
+
+    def get_cached_category(
+        self,
+        category_key: str = "all",
+        *,
+        source_id: str = "",
+        page: int = 1,
+        allow_stale: bool = False,
+    ) -> list[dict] | None:
+        """Read warm SWR disk category cache (< 50ms) without making any network requests."""
+        raw_cat = (category_key or "all").strip().lower()
+        cat_key = raw_cat if raw_cat in CATEGORY_LABELS else normalize_category_key(raw_cat)
+        target_sid = self._canonical_source_id(source_id)
+        safe_page = max(1, int(page or 1))
+        hit = self._read_discover_cache_entry(cat_key, target_sid, safe_page, allow_stale=allow_stale)
+        return hit[0] if hit is not None else None
+
+    def _write_discover_cache_entry(
+        self,
+        cat_key: str,
+        target_sid: str,
+        page: int,
+        items: list[dict],
+    ) -> None:
+        if not items:
+            return
+        sanitized: list[dict] = []
+        for card in items[:DISCOVER_CACHE_MAX_ITEMS]:
+            clean = _sanitize_cache_card(card, include_alts=True)
+            if clean is not None:
+                sanitized.append(clean)
+        if not sanitized:
+            return
+        key = self._discover_cache_key(cat_key, target_sid, page)
+        now = time.time()
+        with self._lock:
+            self._load_discover_cache_locked()
+            self._discover_cache_entries[key] = {
+                "updated_at": now,
+                "items": sanitized,
+            }
+            # Trim oldest entries above cap and prune stale entries
+            if len(self._discover_cache_entries) > DISCOVER_CACHE_MAX_ENTRIES:
+                ordered = sorted(
+                    self._discover_cache_entries.items(),
+                    key=lambda kv: float(kv[1].get("updated_at") or 0.0),
+                    reverse=True,
+                )
+                self._discover_cache_entries = dict(ordered[:DISCOVER_CACHE_MAX_ENTRIES])
+            app_dir = self._resolve_app_dir()
+            cache_path = self._discover_cache_path(app_dir)
+            payload = {
+                "schema": "cozone.ebook-discover-cache.v1",
+                "entries": self._discover_cache_entries,
+            }
+            try:
+                durable.atomic_write_json(
+                    cache_path,
+                    payload,
+                    retries=durable.BACKGROUND_RETRIES,
+                    max_wait=durable.BACKGROUND_MAX_WAIT,
+                )
+                self._discover_cache_sig = _file_sig(cache_path)
+            except OSError as exc:
+                _log.debug("写入分类发现缓存跳过: %s", exc)
+
+    def _schedule_category_swr_refresh(
+        self,
+        cat_key: str,
+        target_sid: str,
+        safe_page: int,
+        cap_sources: int,
+        fast_budget_s: float | None,
+    ) -> None:
+        key = self._discover_cache_key(cat_key, target_sid, safe_page)
+        with self._lock:
+            if key in self._bg_refresh_inflight:
+                return
+            self._bg_refresh_inflight.add(key)
+
+        def _refresh() -> None:
+            try:
+                self.browse_category(
+                    cat_key,
+                    source_id=target_sid,
+                    page=safe_page,
+                    max_sources=cap_sources,
+                    fast_budget_s=fast_budget_s,
+                    use_cache=False,
+                    swr_refresh=False,
+                )
+            except Exception as exc:
+                _log.debug("分类后台 SWR 刷新跳过: %s", exc)
+            finally:
+                with self._lock:
+                    self._bg_refresh_inflight.discard(key)
+
+        threading.Thread(target=_refresh, name="ebook-swr-refresh", daemon=True).start()
 
     def list_categories(self) -> list[tuple[str, str]]:
         """Return canonical category ``(key, display_label)`` pairs."""
@@ -1028,6 +1490,10 @@ class EbookHubService:
         page: int = 1,
         max_sources: int = 6,
         cancel=None,
+        on_partial: Callable[[list[dict], dict[str, int], int, int], None] | None = None,
+        fast_budget_s: float | None = None,
+        use_cache: bool = True,
+        swr_refresh: bool = True,
     ) -> list[dict]:
         """Click-to-browse category discovery without login or search keywords."""
         cancel_fn = _make_cancel_fn(cancel)
@@ -1041,6 +1507,29 @@ class EbookHubService:
         safe_page = max(1, int(page or 1))
         cap_sources = max(1, min(int(max_sources or 6), 24))
 
+        # Warm SWR disk cache fast-path (< 50ms) with optional background revalidation
+        if use_cache:
+            cached_hit = self._read_discover_cache_entry(cat_key, target_sid, safe_page, allow_stale=False)
+            if cached_hit is not None:
+                cached_items, age_s = cached_hit
+                if on_partial is not None and not _is_cancelled(cancel_fn):
+                    counts: dict[str, int] = {}
+                    for it in cached_items:
+                        sid = str(it.get("source_id") or "").strip()
+                        if sid:
+                            counts[sid] = counts.get(sid, 0) + 1
+                    try:
+                        on_partial(cached_items, counts, len(counts), len(counts))
+                    except Exception as exc:
+                        _log.debug("分类缓存 on_partial 回调跳过: %s", exc)
+                if swr_refresh and age_s >= DISCOVER_CACHE_REVALIDATE_AFTER_S:
+                    self._schedule_category_swr_refresh(cat_key, target_sid, safe_page, cap_sources, fast_budget_s)
+                return cached_items
+
+        effective_budget = self._resolve_fast_budget_s(fast_budget_s, default_live_s=FAST_BROWSE_BUDGET_S)
+        deadline_mono = (time.monotonic() + effective_budget) if effective_budget is not None else None
+        per_source_timeout = FAST_READ_TIMEOUT_S if deadline_mono is not None else 8.0
+
         legado_tasks: list[tuple[int, dict, str, str]] = []
         with self._lock:
             enabled_legado = [
@@ -1050,9 +1539,10 @@ class EbookHubService:
                 and (not target_sid or cfg["source_id"] == target_sid)
             ]
             enabled_legado.sort(
-                key=lambda c: (
-                    -int(c.get("weight", 50)),
-                    int(self._health_state.get(c["source_id"], {}).get("latency_ms") or c.get("latency_ms") or 9999),
+                key=lambda c: self._source_exec_sort_key_locked(
+                    c["source_id"],
+                    weight=int(c.get("weight", 50)),
+                    preset_latency_ms=c.get("preset_latency_ms", c.get("latency_ms")),
                 )
             )
 
@@ -1062,7 +1552,7 @@ class EbookHubService:
                     continue
                 chosen_cat: dict | None = None
                 if cat_key == "all":
-                    # Spread across genres across top-weighted sources so "全部精选" is diverse
+                    # Spread across genres across top-ranked sources so "全部精选" is diverse
                     chosen_cat = cats[idx % len(cats)] if isinstance(cats[idx % len(cats)], dict) else None
                 else:
                     for c in cats:
@@ -1084,40 +1574,148 @@ class EbookHubService:
 
         collected_cards: list[dict] = []
         if legado_tasks:
-            workers = min(6, max(1, len(legado_tasks)))
+            workers = min(24, max(1, len(legado_tasks)))
             ordered_results: dict[int, list[dict]] = {}
+            source_counts: dict[str, int] = {cfg["source_id"]: 0 for _, cfg, _, _ in legado_tasks}
+            wave_cancel_ev = threading.Event()
+            effective_cancel = lambda: wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+            started_at: dict[str, float] = {}
+            started_lock = threading.Lock()
+            finished_sids: set[str] = set()
+            responded_count = 0
+            total_tasks = len(legado_tasks)
+            last_partial_ts = time.monotonic()
+            last_partial_hits = -1
+            last_partial_responded = -1
+            first_partial_sent = False
 
-            def _explore_one(order_idx: int, src_cfg: dict, url: str, std_cat: str) -> tuple[int, list[dict]]:
-                if _is_cancelled(cancel_fn):
-                    return order_idx, []
-                engine = self._make_legado_engine(src_cfg)
-                hits = engine.explore(url, page=safe_page, cancel=cancel_fn, timeout=8.0)
-                cards: list[dict] = []
-                for h in hits or ():
-                    card = self._legado_hit_to_card(h, src_cfg, fallback_cat_key=std_cat)
-                    if card is not None:
-                        cards.append(card)
-                return order_idx, cards
+            def _interleave_results() -> list[dict]:
+                buckets = [ordered_results[i] for i in sorted(ordered_results) if ordered_results[i]]
+                interleaved: list[dict] = []
+                max_len = max((len(b) for b in buckets), default=0)
+                for row_i in range(max_len):
+                    for b in buckets:
+                        if row_i < len(b):
+                            interleaved.append(b[row_i])
+                return interleaved
 
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futs = [
-                    pool.submit(_explore_one, order_idx, cfg, url, std_cat)
+            def _maybe_emit_browse_partial(*, force: bool = False) -> None:
+                nonlocal last_partial_ts, last_partial_hits, last_partial_responded, first_partial_sent
+                if on_partial is None or _is_cancelled(cancel_fn):
+                    return
+                now = time.monotonic()
+                total_raw_hits = sum(source_counts.values())
+                has_new_data = (
+                    total_raw_hits != last_partial_hits
+                    or responded_count != last_partial_responded
+                )
+                if not has_new_data and not force:
+                    return
+                should_emit = force
+                if not should_emit and not first_partial_sent and total_raw_hits >= PARTIAL_MIN_FIRST_HITS:
+                    should_emit = True
+                elif not should_emit and (now - last_partial_ts) >= PARTIAL_EMIT_INTERVAL_S and responded_count > 0:
+                    should_emit = True
+                if not should_emit:
+                    return
+                merged_snap = self._merge_cards_by_identity(_interleave_results())
+                last_partial_ts = now
+                last_partial_hits = total_raw_hits
+                last_partial_responded = responded_count
+                if merged_snap:
+                    first_partial_sent = True
+                try:
+                    on_partial(merged_snap, dict(source_counts), responded_count, total_tasks)
+                except Exception as exc:
+                    _log.debug("分类浏览 on_partial 回调跳过: %s", exc)
+
+            def _explore_one(order_idx: int, src_cfg: dict, url: str, std_cat: str) -> tuple[int, str, list[dict]]:
+                sid = src_cfg["source_id"]
+                if effective_cancel():
+                    return order_idx, sid, []
+                t_start = time.perf_counter()
+                with started_lock:
+                    started_at[sid] = t_start
+                try:
+                    engine = self._make_interactive_legado_engine(
+                        src_cfg,
+                        cancel_fn=effective_cancel,
+                        deadline_mono=deadline_mono,
+                    )
+                    hits = engine.explore(url, page=safe_page, cancel=effective_cancel, timeout=per_source_timeout)
+                    cards: list[dict] = []
+                    for h in hits or ():
+                        card = self._legado_hit_to_card(h, src_cfg, fallback_cat_key=std_cat)
+                        if card is not None:
+                            cards.append(card)
+                    dt_ms = (time.perf_counter() - t_start) * 1000.0
+                    self._record_source_timing(sid, dt_ms, ok=True)
+                    return order_idx, sid, cards
+                except InterruptedError:
+                    return order_idx, sid, []
+                except Exception:
+                    dt_ms = (time.perf_counter() - t_start) * 1000.0
+                    if not _is_cancelled(cancel_fn):
+                        self._record_source_timing(sid, dt_ms, ok=False, timed_out=wave_cancel_ev.is_set())
+                    raise
+
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ebook-browse")
+            try:
+                fut_to_meta = {
+                    pool.submit(_explore_one, order_idx, cfg, url, std_cat): (order_idx, cfg["source_id"])
                     for order_idx, cfg, url, std_cat in legado_tasks
-                ]
-                for fut in as_completed(futs):
-                    try:
-                        order_idx, cards = fut.result()
-                        ordered_results[order_idx] = cards
-                    except Exception as exc:
-                        _log.debug("分类浏览单源失败: %s", exc)
+                }
+                pending = set(fut_to_meta.keys())
+                while pending:
+                    if _is_cancelled(cancel_fn):
+                        wave_cancel_ev.set()
+                        break
+                    if deadline_mono is not None:
+                        rem = deadline_mono - time.monotonic()
+                        if rem <= 0.0:
+                            wave_cancel_ev.set()
+                            break
+                        wait_slice = min(rem, 0.08)
+                    else:
+                        wait_slice = 0.12 if cancel_fn is not None else None
+
+                    done_futs, pending = futures_wait(
+                        pending,
+                        timeout=wait_slice,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    for fut in done_futs:
+                        order_idx, sid = fut_to_meta[fut]
+                        finished_sids.add(sid)
+                        responded_count += 1
+                        try:
+                            _, _, cards = fut.result()
+                            ordered_results[order_idx] = cards
+                            source_counts[sid] = len(cards)
+                        except Exception as exc:
+                            _log.debug("分类浏览单源失败 (%s): %s", sid, exc)
+                            ordered_results[order_idx] = []
+                            source_counts[sid] = 0
+                    if done_futs or responded_count > 0:
+                        _maybe_emit_browse_partial(force=False)
+                if responded_count > 0 and not first_partial_sent and sum(source_counts.values()) > 0:
+                    _maybe_emit_browse_partial(force=True)
+            finally:
+                wave_cancel_ev.set()
+                if deadline_mono is not None and not _is_cancelled(cancel_fn):
+                    now_pc = time.perf_counter()
+                    with started_lock:
+                        unfinished = [
+                            (sid, (now_pc - st) * 1000.0)
+                            for sid, st in started_at.items()
+                            if sid not in finished_sids
+                        ]
+                    for sid, dt_ms in unfinished:
+                        self._record_source_timing(sid, dt_ms, ok=False, timed_out=True)
+                pool.shutdown(wait=False, cancel_futures=True)
 
             # Interleave hits round-robin across top sources so one site never monopolizes page 1
-            buckets = [ordered_results[i] for i in sorted(ordered_results) if ordered_results[i]]
-            max_len = max((len(b) for b in buckets), default=0)
-            for row_i in range(max_len):
-                for b in buckets:
-                    if row_i < len(b):
-                        collected_cards.append(b[row_i])
+            collected_cards.extend(_interleave_results())
 
         # Curated public-domain query fallback for classic / academic / literature (or explicit public source_id)
         need_public_fallback = (
@@ -1130,17 +1728,23 @@ class EbookHubService:
             )
         )
         if need_public_fallback and not _is_cancelled(cancel_fn):
-            collected_cards.extend(
-                self._browse_public_fallback(
-                    cat_key,
-                    target_sid=target_sid,
-                    page=safe_page,
-                    max_sources=cap_sources,
-                    cancel_fn=cancel_fn,
+            rem_pub = (deadline_mono - time.monotonic()) if deadline_mono is not None else None
+            if rem_pub is None or rem_pub >= 0.25:
+                collected_cards.extend(
+                    self._browse_public_fallback(
+                        cat_key,
+                        target_sid=target_sid,
+                        page=safe_page,
+                        max_sources=cap_sources,
+                        cancel_fn=cancel_fn,
+                        deadline_mono=deadline_mono,
+                    )
                 )
-            )
 
-        return self._merge_cards_by_identity(collected_cards)
+        merged = self._merge_cards_by_identity(collected_cards)
+        if merged and not _is_cancelled(cancel_fn):
+            self._write_discover_cache_entry(cat_key, target_sid, safe_page, merged)
+        return merged
 
     def _browse_public_fallback(
         self,
@@ -1150,6 +1754,7 @@ class EbookHubService:
         page: int,
         max_sources: int,
         cancel_fn,
+        deadline_mono: float | None = None,
     ) -> list[dict]:
         spec_by_id = {row[0]: row for row in _PUBLIC_PROVIDER_SPECS}
         queries: list[tuple[str, str]] = []
@@ -1172,32 +1777,72 @@ class EbookHubService:
         if not queries:
             return []
 
-        timeout_s = 4.5 if self._provider_fetch is None else 8.0
-        workers = min(6, len(queries))
+        if deadline_mono is not None:
+            rem_now = max(0.3, deadline_mono - time.monotonic())
+            timeout_s = min(FAST_READ_TIMEOUT_S, rem_now)
+        else:
+            timeout_s = 4.5 if self._provider_fetch is None else 8.0
+        workers = min(8, len(queries))
         results_by_idx: dict[int, list[dict]] = {}
+        wave_cancel_ev = threading.Event()
+        effective_cancel = lambda: wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
 
         def _run_pub(idx: int, sid: str, kw: str) -> tuple[int, list[dict]]:
-            if _is_cancelled(cancel_fn):
+            if effective_cancel():
                 return idx, []
-            cards = self._query_single_public_provider(
-                sid,
-                kw,
-                page=page,
-                limit=12,
-                fallback_cat_key=cat_key,
-                timeout=timeout_s,
-                cancel_fn=cancel_fn,
-            )
-            return idx, cards
+            t_start = time.perf_counter()
+            try:
+                cards = self._query_single_public_provider(
+                    sid,
+                    kw,
+                    page=page,
+                    limit=12,
+                    fallback_cat_key=cat_key,
+                    timeout=timeout_s,
+                    cancel_fn=effective_cancel,
+                )
+                self._record_source_timing(sid, (time.perf_counter() - t_start) * 1000.0, ok=True)
+                return idx, cards
+            except Exception:
+                if not _is_cancelled(cancel_fn):
+                    self._record_source_timing(
+                        sid,
+                        (time.perf_counter() - t_start) * 1000.0,
+                        ok=False,
+                        timed_out=wave_cancel_ev.is_set(),
+                    )
+                raise
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(_run_pub, i, sid, kw) for i, (sid, kw) in enumerate(queries)]
-            for fut in as_completed(futs):
-                try:
-                    idx, cards = fut.result()
-                    results_by_idx[idx] = cards
-                except Exception as exc:
-                    _log.debug("公版分类回退查询跳过: %s", exc)
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ebook-pub-browse")
+        try:
+            fut_to_idx = {pool.submit(_run_pub, i, sid, kw): i for i, (sid, kw) in enumerate(queries)}
+            pending = set(fut_to_idx.keys())
+            while pending:
+                if _is_cancelled(cancel_fn):
+                    wave_cancel_ev.set()
+                    break
+                if deadline_mono is not None:
+                    rem = deadline_mono - time.monotonic()
+                    if rem <= 0.0:
+                        wave_cancel_ev.set()
+                        break
+                    wait_slice = min(rem, 0.08)
+                else:
+                    wait_slice = 0.12 if cancel_fn is not None else None
+                done_futs, pending = futures_wait(
+                    pending,
+                    timeout=wait_slice,
+                    return_when=FIRST_COMPLETED,
+                )
+                for fut in done_futs:
+                    try:
+                        idx, cards = fut.result()
+                        results_by_idx[idx] = cards
+                    except Exception as exc:
+                        _log.debug("公版分类回退查询跳过: %s", exc)
+        finally:
+            wave_cancel_ev.set()
+            pool.shutdown(wait=False, cancel_futures=True)
 
         out: list[dict] = []
         for i in sorted(results_by_idx):
@@ -1287,8 +1932,10 @@ class EbookHubService:
         source_id: str = "",
         format_pref: str = "",
         page: int = 1,
-        max_workers: int = 10,
+        max_workers: int = DEFAULT_SEARCH_MAX_WORKERS,
         cancel=None,
+        on_partial: Callable[[list[dict], dict[str, int], int, int], None] | None = None,
+        fast_budget_s: float | None = None,
     ) -> dict:
         """Fan out search concurrently across enabled Legado sources and public-domain providers."""
         t0 = time.perf_counter()
@@ -1301,8 +1948,13 @@ class EbookHubService:
         target_sid = self._canonical_source_id(source_id)
         fmt_pref_norm = (format_pref or "").strip().lower().lstrip(".")
         safe_page = max(1, int(page or 1))
-        pool_workers = max(1, min(int(max_workers or 10), 24))
+        pool_workers = max(1, min(int(max_workers or DEFAULT_SEARCH_MAX_WORKERS), 24))
 
+        effective_budget = self._resolve_fast_budget_s(fast_budget_s, default_live_s=FAST_SEARCH_BUDGET_S)
+        deadline_mono = (time.monotonic() + effective_budget) if effective_budget is not None else None
+        per_source_timeout = FAST_READ_TIMEOUT_S if deadline_mono is not None else 8.5
+
+        spec_weight_by_id = {row[0]: int(row[6]) for row in _PUBLIC_PROVIDER_SPECS}
         legado_targets: list[dict] = []
         public_targets: list[str] = []
 
@@ -1329,6 +1981,23 @@ class EbookHubService:
                     if self._is_enabled_locked(sid, bool(row.get("enabled", True))):
                         public_targets.append(sid)
 
+            # Rank fast healthy sources first via EMA latency & health state (never delete sources)
+            legado_targets.sort(
+                key=lambda c: self._source_exec_sort_key_locked(
+                    c["source_id"],
+                    weight=int(c.get("weight", 50)),
+                    preset_latency_ms=c.get("preset_latency_ms", c.get("latency_ms")),
+                )
+            )
+            public_targets.sort(
+                key=lambda sid: self._source_exec_sort_key_locked(
+                    sid,
+                    weight=spec_weight_by_id.get(sid, 65),
+                    preset_latency_ms=None,
+                    default_ms=1100.0,
+                )
+            )
+
         total_tasks = len(legado_targets) + len(public_targets)
         if total_tasks == 0:
             return {
@@ -1343,63 +2012,11 @@ class EbookHubService:
         }
         cards_by_source: dict[str, list[dict]] = {}
 
-        def _search_legado(cfg: dict) -> tuple[str, list[dict]]:
-            sid = cfg["source_id"]
-            if _is_cancelled(cancel_fn):
-                return sid, []
-            engine = self._make_legado_engine(cfg)
-            hits = engine.search(cleaned_query, page=safe_page, cancel=cancel_fn, timeout=8.5)
-            out: list[dict] = []
-            for h in hits or ():
-                card = self._legado_hit_to_card(h, cfg)
-                if card is not None:
-                    out.append(card)
-            return sid, out
-
-        def _search_public(sid: str) -> tuple[str, list[dict]]:
-            if _is_cancelled(cancel_fn):
-                return sid, []
-            out = self._query_single_public_provider(
-                sid,
-                cleaned_query,
-                page=safe_page,
-                limit=15,
-                timeout=8.5,
-                cancel_fn=cancel_fn,
-            )
-            return sid, out
-
-        with ThreadPoolExecutor(max_workers=min(pool_workers, total_tasks)) as pool:
-            fut_to_sid = {}
-            for cfg in legado_targets:
-                fut_to_sid[pool.submit(_search_legado, cfg)] = cfg["source_id"]
-            for sid in public_targets:
-                fut_to_sid[pool.submit(_search_public, sid)] = sid
-
-            for fut in as_completed(fut_to_sid):
-                sid = fut_to_sid[fut]
-                try:
-                    _, cards = fut.result()
-                    source_counts[sid] = len(cards)
-                    cards_by_source[sid] = cards
-                except Exception as exc:
-                    _log.debug("并发检索源 %s 失败: %s", sid, exc)
-                    source_counts[sid] = 0
-                    cards_by_source[sid] = []
-
         # Order raw cards preferring higher-weight sources first so merged primary card comes from best source
         ordered_sids = [
             *(cfg["source_id"] for cfg in sorted(legado_targets, key=lambda c: -int(c.get("weight", 50)))),
             *public_targets,
         ]
-        raw_cards: list[dict] = []
-        for sid in ordered_sids:
-            raw_cards.extend(cards_by_source.get(sid, ()))
-
-        merged = self._merge_cards_by_identity(raw_cards)
-        if fmt_pref_norm:
-            merged = self._filter_and_prioritize_format(merged, fmt_pref_norm)
-
         q_norm = _norm_title_key(cleaned_query)
 
         def _relevance_key(card: dict) -> tuple[int, int, int]:
@@ -1421,7 +2038,200 @@ class EbookHubService:
                 -int(card.get("weight", 50)),
             )
 
-        merged.sort(key=_relevance_key)
+        def _build_merged_snapshot() -> list[dict]:
+            raw_cards: list[dict] = []
+            for sid in ordered_sids:
+                raw_cards.extend(cards_by_source.get(sid, ()))
+            merged_now = self._merge_cards_by_identity(raw_cards)
+            if fmt_pref_norm:
+                merged_now = self._filter_and_prioritize_format(merged_now, fmt_pref_norm)
+            merged_now.sort(key=_relevance_key)
+            return merged_now
+
+        # Interleave top public providers into the first wave alongside fastest Legado sources
+        scheduled_tasks: list[tuple[str, Any]] = []
+        if legado_targets and public_targets:
+            lead_legado = legado_targets[: max(1, pool_workers - min(3, len(public_targets)))]
+            lead_pub = public_targets[: min(3, len(public_targets))]
+            scheduled_tasks.extend(("legado", cfg) for cfg in lead_legado)
+            scheduled_tasks.extend(("public", sid) for sid in lead_pub)
+            scheduled_tasks.extend(("legado", cfg) for cfg in legado_targets[len(lead_legado) :])
+            scheduled_tasks.extend(("public", sid) for sid in public_targets[len(lead_pub) :])
+        else:
+            scheduled_tasks.extend(("legado", cfg) for cfg in legado_targets)
+            scheduled_tasks.extend(("public", sid) for sid in public_targets)
+
+        wave_cancel_ev = threading.Event()
+        effective_cancel = lambda: wave_cancel_ev.is_set() or _is_cancelled(cancel_fn)
+        started_at: dict[str, float] = {}
+        started_lock = threading.Lock()
+        finished_sids: set[str] = set()
+        responded_count = 0
+        last_partial_ts = time.monotonic()
+        last_partial_hits = -1
+        last_partial_responded = -1
+        first_partial_sent = False
+
+        def _maybe_emit_partial(*, force: bool = False) -> None:
+            nonlocal last_partial_ts, last_partial_hits, last_partial_responded, first_partial_sent
+            if on_partial is None or _is_cancelled(cancel_fn):
+                return
+            now = time.monotonic()
+            total_raw_hits = sum(source_counts.values())
+            has_new_data = (
+                total_raw_hits != last_partial_hits
+                or responded_count != last_partial_responded
+            )
+            if not has_new_data and not force:
+                return
+            should_emit = force
+            if not should_emit and not first_partial_sent and total_raw_hits >= PARTIAL_MIN_FIRST_HITS:
+                should_emit = True
+            elif not should_emit and (now - last_partial_ts) >= PARTIAL_EMIT_INTERVAL_S and responded_count > 0:
+                should_emit = True
+            if not should_emit:
+                return
+            snap = _build_merged_snapshot()
+            last_partial_ts = now
+            last_partial_hits = total_raw_hits
+            last_partial_responded = responded_count
+            if snap:
+                first_partial_sent = True
+            try:
+                on_partial(snap, dict(source_counts), responded_count, total_tasks)
+            except Exception as exc:
+                _log.debug("并发检索 on_partial 回调跳过: %s", exc)
+
+        def _search_legado(cfg: dict) -> tuple[str, list[dict]]:
+            sid = cfg["source_id"]
+            if effective_cancel():
+                return sid, []
+            t_start = time.perf_counter()
+            with started_lock:
+                started_at[sid] = t_start
+            try:
+                engine = self._make_interactive_legado_engine(
+                    cfg,
+                    cancel_fn=effective_cancel,
+                    deadline_mono=deadline_mono,
+                )
+                hits = engine.search(
+                    cleaned_query,
+                    page=safe_page,
+                    cancel=effective_cancel,
+                    timeout=per_source_timeout,
+                )
+                out: list[dict] = []
+                for h in hits or ():
+                    card = self._legado_hit_to_card(h, cfg)
+                    if card is not None:
+                        out.append(card)
+                self._record_source_timing(sid, (time.perf_counter() - t_start) * 1000.0, ok=True)
+                return sid, out
+            except InterruptedError:
+                return sid, []
+            except Exception:
+                if not _is_cancelled(cancel_fn):
+                    self._record_source_timing(
+                        sid,
+                        (time.perf_counter() - t_start) * 1000.0,
+                        ok=False,
+                        timed_out=wave_cancel_ev.is_set(),
+                    )
+                raise
+
+        def _search_public(sid: str) -> tuple[str, list[dict]]:
+            if effective_cancel():
+                return sid, []
+            t_start = time.perf_counter()
+            with started_lock:
+                started_at[sid] = t_start
+            try:
+                rem_to = per_source_timeout
+                if deadline_mono is not None:
+                    rem_to = min(FAST_READ_TIMEOUT_S, max(0.3, deadline_mono - time.monotonic()))
+                out = self._query_single_public_provider(
+                    sid,
+                    cleaned_query,
+                    page=safe_page,
+                    limit=15,
+                    timeout=rem_to,
+                    cancel_fn=effective_cancel,
+                )
+                self._record_source_timing(sid, (time.perf_counter() - t_start) * 1000.0, ok=True)
+                return sid, out
+            except Exception:
+                if not _is_cancelled(cancel_fn):
+                    self._record_source_timing(
+                        sid,
+                        (time.perf_counter() - t_start) * 1000.0,
+                        ok=False,
+                        timed_out=wave_cancel_ev.is_set(),
+                    )
+                raise
+
+        pool = ThreadPoolExecutor(
+            max_workers=min(pool_workers, total_tasks),
+            thread_name_prefix="ebook-search",
+        )
+        try:
+            fut_to_sid = {}
+            for kind, task_payload in scheduled_tasks:
+                if kind == "legado":
+                    fut_to_sid[pool.submit(_search_legado, task_payload)] = task_payload["source_id"]
+                else:
+                    fut_to_sid[pool.submit(_search_public, task_payload)] = task_payload
+
+            pending = set(fut_to_sid.keys())
+            while pending:
+                if _is_cancelled(cancel_fn):
+                    wave_cancel_ev.set()
+                    break
+                if deadline_mono is not None:
+                    rem = deadline_mono - time.monotonic()
+                    if rem <= 0.0:
+                        wave_cancel_ev.set()
+                        break
+                    wait_slice = min(rem, 0.08)
+                else:
+                    wait_slice = 0.12 if cancel_fn is not None else None
+
+                done_futs, pending = futures_wait(
+                    pending,
+                    timeout=wait_slice,
+                    return_when=FIRST_COMPLETED,
+                )
+                for fut in done_futs:
+                    sid = fut_to_sid[fut]
+                    finished_sids.add(sid)
+                    responded_count += 1
+                    try:
+                        _, cards = fut.result()
+                        source_counts[sid] = len(cards)
+                        cards_by_source[sid] = cards
+                    except Exception as exc:
+                        _log.debug("并发检索源 %s 失败: %s", sid, exc)
+                        source_counts[sid] = 0
+                        cards_by_source[sid] = []
+                if done_futs or responded_count > 0:
+                    _maybe_emit_partial(force=False)
+            if responded_count > 0 and not first_partial_sent and sum(source_counts.values()) > 0:
+                _maybe_emit_partial(force=True)
+        finally:
+            wave_cancel_ev.set()
+            if deadline_mono is not None and not _is_cancelled(cancel_fn):
+                now_pc = time.perf_counter()
+                with started_lock:
+                    unfinished = [
+                        (sid, (now_pc - st) * 1000.0)
+                        for sid, st in started_at.items()
+                        if sid not in finished_sids
+                    ]
+                for sid, dt_ms in unfinished:
+                    self._record_source_timing(sid, dt_ms, ok=False, timed_out=True)
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        merged = _build_merged_snapshot()
         return {
             "items": merged,
             "source_counts": source_counts,
@@ -1985,15 +2795,28 @@ class EbookHubService:
                     "checked_at": time.time(),
                 }
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ebook-probe")
+        try:
             futs = [pool.submit(_probe_legado, cfg) for cfg in legado_list]
             futs.extend(pool.submit(_probe_public, sid, pq) for sid, pq in pub_list)
-            for fut in as_completed(futs):
-                try:
-                    sid, report = fut.result()
-                    reports[sid] = report
-                except Exception as exc:
-                    _log.debug("探活任务异常: %s", exc)
+            pending = set(futs)
+            while pending:
+                if _is_cancelled(cancel_fn):
+                    break
+                wait_slice = 0.12 if cancel_fn is not None else None
+                done_futs, pending = futures_wait(
+                    pending,
+                    timeout=wait_slice,
+                    return_when=FIRST_COMPLETED,
+                )
+                for fut in done_futs:
+                    try:
+                        sid, report = fut.result()
+                        reports[sid] = report
+                    except Exception as exc:
+                        _log.debug("探活任务异常: %s", exc)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
         if reports:
             with self._lock:

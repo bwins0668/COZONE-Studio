@@ -16,8 +16,19 @@ from collections.abc import Callable
 import re
 import weakref
 
-from PySide6.QtCore import QEvent, QModelIndex, QPoint, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QImage, QPainter, QPen, QPixmap
+from PySide6.QtCore import (
+    QAbstractAnimation,
+    QEvent,
+    QModelIndex,
+    QPoint,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QBoxLayout,
     QButtonGroup,
@@ -57,6 +68,7 @@ from .cinema_poster_wall import (
     _PosterCache,
     _scale_crop_qimage,
 )
+from .motion import ShimmerSkeleton, bind_frame_clock, motion_enabled, window_frame_clock
 from .search_history_bar import SearchHistoryBar
 from .theme import mono_font, studio_theme
 from .widgets import EmptyState, FlowLayout
@@ -176,6 +188,233 @@ class _FillPosterListView(_AutoHeightPosterListView):
         if self.gridSize().width() != cell:
             self.setGridSize(QSize(cell, _CARD_H + 6))
         super().resizeEvent(event)
+
+
+class _JavdbPosterShimmerSkeleton(ShimmerSkeleton):
+    """Responsive animated poster-grid loading skeleton (0% idle CPU when hidden)."""
+
+    def __init__(self, parent: QWidget | None = None, *, rows: int = 3) -> None:
+        super().__init__(parent, rows=rows, card_height=58)
+        self.setObjectName("javdbLoadingSkeleton")
+        self.setMinimumHeight(180)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def is_animating(self) -> bool:
+        clock_active = bool(self._clock_binding is not None and self._clock_binding.active)
+        anim_running = bool(self._anim.state() == QAbstractAnimation.Running)
+        return clock_active or anim_running
+
+    def shutdown(self) -> None:
+        binding = getattr(self, "_clock_binding", None)
+        if binding is not None:
+            try:
+                binding.close()
+            except Exception:
+                pass
+            self._clock_binding = None
+        try:
+            if self._anim.state() == QAbstractAnimation.Running:
+                self._anim.stop()
+        except RuntimeError:
+            pass
+        self.hide()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w = self.width()
+        h = self.height()
+        if w < 120 or h < 80:
+            return
+        base = _CARD_W + 6
+        avail = max(base, w - 8)
+        cols = max(2 if w >= 360 else 1, avail // base)
+        cell_w = max(140, avail // cols)
+        card_w = min(float(_POSTER_DRAW_W), max(120.0, float(cell_w - 16)))
+        poster_h = max(140.0, round(card_w * (float(_POSTER_DRAW_H) / float(_POSTER_DRAW_W))))
+        row_h = poster_h + 54.0
+        vis_rows = max(1, min(self._rows, int((h + row_h - 1) // max(1.0, row_h))))
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        poster_col = studio_theme.color("card2")
+        bar_col = studio_theme.color("card2")
+        border_col = studio_theme.color("border")
+        hi_col = QColor(studio_theme.color("text" if studio_theme.is_dark else "surface"))
+        hi_col.setAlpha(24 if studio_theme.is_dark else 118)
+        animate_shimmer = motion_enabled(self)
+
+        for r in range(vis_rows):
+            top_y = 6.0 + r * row_h
+            if top_y > h:
+                break
+            for c in range(cols):
+                left_x = 4.0 + c * cell_w + max(0.0, (cell_w - card_w) * 0.5)
+                poster_r = QRectF(left_x, top_y, card_w, poster_h).adjusted(0.5, 0.5, -0.5, -0.5)
+                t1_w = card_w * (0.84 - ((r + c) % 3) * 0.08)
+                t2_w = card_w * (0.50 + ((r + c) % 2) * 0.14)
+                t1_r = QRectF(left_x + 2.0, poster_r.bottom() + 9.0, t1_w, 12.0)
+                t2_r = QRectF(left_x + 2.0, t1_r.bottom() + 7.0, t2_w, 9.5)
+
+                p.setBrush(poster_col)
+                p.setPen(QPen(border_col, 1.0))
+                p.drawRoundedRect(poster_r, 10.0, 10.0)
+
+                p.setPen(Qt.NoPen)
+                p.setBrush(bar_col)
+                p.drawRoundedRect(t1_r, 4.5, 4.5)
+                p.drawRoundedRect(t2_r, 4.5, 4.5)
+
+                if animate_shimmer:
+                    cx = poster_r.left() + self._phase * poster_r.width()
+                    span = max(56.0, poster_r.width() * 0.36)
+                    grad = QLinearGradient(cx - span, 0.0, cx + span, 0.0)
+                    trans = QColor(hi_col)
+                    trans.setAlpha(0)
+                    grad.setColorAt(0.0, trans)
+                    grad.setColorAt(0.5, hi_col)
+                    grad.setColorAt(1.0, trans)
+                    p.setBrush(grad)
+                    p.drawRoundedRect(poster_r, 10.0, 10.0)
+                    p.drawRoundedRect(t1_r, 4.5, 4.5)
+                    p.drawRoundedRect(t2_r, 4.5, 4.5)
+
+        p.end()
+
+
+class _LoadingPulseStrip(QWidget):
+    """Slim 3px animated loading bar that ticks strictly while visible (0% idle CPU when hidden)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("javdbRefreshPulse")
+        self.setFixedHeight(3)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._phase = -0.35
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(1200)
+        self._anim.setStartValue(-0.35)
+        self._anim.setEndValue(1.35)
+        self._anim.setLoopCount(-1)
+        self._anim.valueChanged.connect(self._on_anim_tick)
+        self._clock_binding = None
+
+    def is_animating(self) -> bool:
+        clock_active = bool(self._clock_binding is not None and self._clock_binding.active)
+        return clock_active or (self._anim.state() == QAbstractAnimation.Running)
+
+    def _on_anim_tick(self, val) -> None:
+        if not motion_enabled(self):
+            if self._anim.state() == QAbstractAnimation.Running:
+                self._anim.stop()
+            return
+        self._phase = float(val)
+        self.update()
+
+    def _on_frame_tick(self, now: float) -> None:
+        if not self.isVisible() or not motion_enabled(self):
+            if self._clock_binding is not None:
+                self._clock_binding.set_active(False)
+            return
+        self._phase = -0.35 + ((now / 1.20) % 1.0) * 1.70
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not motion_enabled(self):
+            self._stop_motion()
+            return
+        if window_frame_clock(self) is not None:
+            if self._anim.state() == QAbstractAnimation.Running:
+                self._anim.stop()
+            if self._clock_binding is None:
+                self._clock_binding = bind_frame_clock(self, self._on_frame_tick)
+            self._clock_binding.set_active(True)
+        else:
+            if self._clock_binding is not None:
+                self._clock_binding.set_active(False)
+            if self._anim.state() != QAbstractAnimation.Running:
+                self._anim.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._stop_motion()
+        super().hideEvent(event)
+
+    def _stop_motion(self) -> None:
+        if self._clock_binding is not None:
+            self._clock_binding.set_active(False)
+        if self._anim.state() == QAbstractAnimation.Running:
+            self._anim.stop()
+
+    def shutdown(self) -> None:
+        self._stop_motion()
+        if self._clock_binding is not None:
+            try:
+                self._clock_binding.close()
+            except Exception:
+                pass
+            self._clock_binding = None
+        self.hide()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 4.0 or h <= 0.5:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        track = studio_theme.color("card2")
+        p.setPen(Qt.NoPen)
+        p.setBrush(track)
+        p.drawRoundedRect(QRectF(0.0, 0.0, w, h), 1.5, 1.5)
+        accent = studio_theme.color("accent")
+        cx = (self._phase if motion_enabled(self) else 0.5) * w
+        span = max(48.0, w * 0.24)
+        grad = QLinearGradient(cx - span, 0.0, cx + span, 0.0)
+        trans = QColor(accent)
+        trans.setAlpha(0)
+        grad.setColorAt(0.0, trans)
+        grad.setColorAt(0.5, accent)
+        grad.setColorAt(1.0, trans)
+        p.setBrush(grad)
+        p.drawRoundedRect(QRectF(0.0, 0.0, w, h), 1.5, 1.5)
+        p.end()
+
+
+class _InlineRefreshBar(QFrame):
+    """Subtle animated refresh indicator shown above existing posters during background/manual refresh."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("javdbRefreshBar")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 2)
+        lay.setSpacing(3)
+        self.pulse = _LoadingPulseStrip(self)
+        self.label = QLabel("", self)
+        self.label.setObjectName("javdbRefreshLabel")
+        self.label.setTextFormat(Qt.PlainText)
+        self.label.setMinimumWidth(0)
+        self.label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        lay.addWidget(self.pulse)
+        lay.addWidget(self.label)
+        self.hide()
+
+    def set_active(self, active: bool, message: str = "") -> None:
+        if active:
+            self.label.setText(redact_sensitive_text(str(message or "").strip()) or "正在刷新目录…")
+            self.show()
+        else:
+            self.hide()
+
+    def apply_theme(self) -> None:
+        muted = studio_theme.token("muted")
+        self.setStyleSheet("QFrame#javdbRefreshBar { background: transparent; border: none; }")
+        self.label.setStyleSheet(f"QLabel#javdbRefreshLabel {{ color: {muted}; background: transparent; }}")
+        self.pulse.update()
+
+    def shutdown(self) -> None:
+        self.pulse.shutdown()
+        self.hide()
 
 
 class JavdbCinemaStage(QWidget):
@@ -359,6 +598,9 @@ class JavdbCinemaStage(QWidget):
         grid_page_lay.setContentsMargins(0, 0, 0, 0)
         grid_page_lay.setSpacing(8)
 
+        self._refresh_bar = _InlineRefreshBar(self._grid_page)
+        grid_page_lay.addWidget(self._refresh_bar)
+
         self._scroll = QScrollArea(self._grid_page)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.NoFrame)
@@ -457,6 +699,11 @@ class JavdbCinemaStage(QWidget):
         grid_page_lay.addLayout(pager_row)
 
         self.stage_body_stack.addWidget(self._grid_page)
+
+        # Page 2: Animated poster-grid shimmer loading skeleton (0% idle CPU when hidden)
+        self.loading_skeleton = _JavdbPosterShimmerSkeleton(self.stage_body_stack, rows=3)
+        self.stage_body_stack.addWidget(self.loading_skeleton)
+
         self.stage_body_stack.setCurrentIndex(0)
         root.addWidget(self.stage_body_stack, 1)
 
@@ -576,6 +823,8 @@ class JavdbCinemaStage(QWidget):
                 "border: none; padding: 0 10px; }"
             )
             self._status_lbl.setStyleSheet(f"color: {muted}; background: transparent;")
+            self._refresh_bar.apply_theme()
+            self.loading_skeleton.update()
             self._refresh_icons()
             self.grid_view.viewport().update()
         except RuntimeError:
@@ -600,20 +849,38 @@ class JavdbCinemaStage(QWidget):
         if fetcher is not None and not self._shut and self.grid_model.rowCount() > 0:
             self.grid_view.viewport().update()
 
+    def set_background_refreshing(self, active: bool, message: str = "") -> None:
+        """Show or hide subtle animated refresh indicator while keeping existing items interactive."""
+        if self._shut:
+            return
+        clean_msg = redact_sensitive_text(str(message or "").strip())
+        if active and self._real_items():
+            self._refresh_bar.set_active(True, clean_msg or "正在刷新目录…")
+        else:
+            self._refresh_bar.set_active(False)
+
     def set_loading(self, loading: bool, message: str = "") -> None:
-        """Toggle loading skeleton state without leaking raw secrets."""
+        """Toggle loading shimmer skeleton (when empty) or inline refresh status (when populated)."""
         self._loading = bool(loading)
         self._sync_highlight()
         clean_msg = redact_sensitive_text(str(message or "").strip())
         if self._loading:
-            self._status_lbl.setText(clean_msg or "正在加载官方目录…")
+            status_msg = clean_msg or "正在加载目录…"
+            self._status_lbl.setText(status_msg)
             self.prev_page_btn.setEnabled(False)
             self.next_page_btn.setEnabled(False)
-            if self.grid_model.rowCount() == 0:
-                self.grid_model.set_skeletons(10)
-            self.stage_body_stack.setCurrentIndex(1)
+            has_real = bool(self._real_items())
+            if not has_real:
+                if self.grid_model.rowCount() > 0:
+                    self.grid_model.set_items([])
+                self._refresh_bar.set_active(False)
+                self.stage_body_stack.setCurrentWidget(self.loading_skeleton)
+            else:
+                self._refresh_bar.set_active(True, status_msg)
+                self.stage_body_stack.setCurrentIndex(1)
         else:
-            has_real = bool(self.grid_model.all_items())
+            self._refresh_bar.set_active(False)
+            has_real = bool(self._real_items())
             if not has_real and self.grid_model.rowCount() > 0:
                 self.grid_model.set_items([])
             if clean_msg:
@@ -627,6 +894,7 @@ class JavdbCinemaStage(QWidget):
         *,
         page: int = 1,
         generation: int | None = None,
+        preserve_scroll: bool = False,
     ) -> bool:
         """Render catalog items or calm EmptyState guidance; ignores stale responses."""
         if self._shut:
@@ -635,6 +903,7 @@ class JavdbCinemaStage(QWidget):
             return False
 
         self._loading = False
+        self._refresh_bar.set_active(False)
         self._current_page = max(1, int(page or 1))
         state = _coerce_state(result.state)
         raw_msg = str(result.message or "").strip()
@@ -703,7 +972,8 @@ class JavdbCinemaStage(QWidget):
 
         self._sync_pager_ui()
         self.grid_view.sync_height()
-        self._scroll.verticalScrollBar().setValue(0)
+        if not preserve_scroll:
+            self._scroll.verticalScrollBar().setValue(0)
         return True
 
     def apply_detail_result(self, detail: JavdbDetailResult) -> None:
@@ -887,6 +1157,7 @@ class JavdbCinemaStage(QWidget):
         self._req_gen += 1
         self._cancel_poster_workers()
         self._loading = False
+        self._refresh_bar.set_active(False)
         self._current_page = 1
         self._has_next_page = False
         self._current_keyword = ""
@@ -928,6 +1199,8 @@ class JavdbCinemaStage(QWidget):
         self._shut = True
         self._req_gen += 1
         self._cancel_poster_workers()
+        self._refresh_bar.shutdown()
+        self.loading_skeleton.shutdown()
         if self._theme_connected:
             self._theme_connected = False
             unbind = self._theme_unbind

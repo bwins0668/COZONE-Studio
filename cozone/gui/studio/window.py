@@ -431,6 +431,12 @@ class StudioWindow(QMainWindow):
         self._disk_sample_at: float = 0.0
         self._disk_sample_gen: int = 0
         self._disk_worker = None
+        self._pending_refresh_page: str = ""
+        self._page_refresh_timer = QTimer(self)
+        self._page_refresh_timer.setSingleShot(True)
+        self._page_refresh_timer.setInterval(0)
+        self._page_refresh_timer.timeout.connect(self._run_scheduled_page_refresh)
+        self._nav_icon_cache: dict[int, tuple[tuple[str, str], str, str]] = {}
 
         self.setObjectName("ogStudio")
         self.setWindowTitle("COZONE")
@@ -1099,14 +1105,26 @@ class StudioWindow(QMainWindow):
 
         open_portal(self)
 
+    def _park_db_portal(self) -> None:
+        # 工作区/切页保留门户实例免销毁重建（托盘最小化/退出仍走 _close_db_portal 硬拆）
+        try:
+            from .db_portal import park_portal
+        except ImportError:
+            self._close_db_portal()
+            return
+        park_portal(self)
+        if self._db_fullscreen:
+            self._set_db_window_fullscreen(False)
+
     def _close_db_portal(self) -> None:
         # E3 惰性关闭：优先走 db_portal 正规关闭路径；
         # ImportError 回退按 objectName 硬拆覆盖层，保证 hide/tray/shutdown 一定清场
         try:
             from .db_portal import close_portal
         except ImportError:
-            for portal in self.findChildren(QWidget, "dbPortal"):
-                portal.deleteLater()
+            for obj_name in ("dbPortal", "dbPortalParked"):
+                for portal in self.findChildren(QWidget, obj_name):
+                    portal.deleteLater()
             if self._db_fullscreen:
                 self._set_db_window_fullscreen(False)
             return
@@ -1476,14 +1494,46 @@ class StudioWindow(QMainWindow):
         except RuntimeError:
             pass
 
-    def _pause_cinema_for_exit(self) -> None:
+    def _has_standalone_cinema_window(self) -> bool:
+        pc = self.page_cinema
+        if pc is None:
+            return False
+        pwin = getattr(pc, "_player_win", None)
+        if pwin is None:
+            return False
+        try:
+            if getattr(pwin, "_shut", False):
+                return False
+            if getattr(pwin, "is_standalone", True) is False:
+                return False
+            is_vis_fn = getattr(pwin, "isVisible", None)
+            is_vis = bool(is_vis_fn()) if callable(is_vis_fn) else bool(getattr(pwin, "visible", False))
+            if not is_vis:
+                return False
+            is_win_fn = getattr(pwin, "isWindow", None)
+            if callable(is_win_fn):
+                return bool(is_win_fn())
+            return True
+        except RuntimeError:
+            return False
+
+    def _pause_cinema_for_exit(self, *, force: bool = False) -> None:
         if self._cinema_fullscreen:
             self._set_cinema_fullscreen(False)
-        if self.page_cinema is not None and not self._is_pip_keeping("cinema"):
-            try:
-                self.page_cinema.pause_if_playing()
-            except RuntimeError:
-                pass
+        if self.page_cinema is None or self._is_pip_keeping("cinema"):
+            return
+        if (
+            not force
+            and not self._shut
+            and not self._force_quit
+            and not getattr(self, "_in_hide_event", False)
+            and self._has_standalone_cinema_window()
+        ):
+            return
+        try:
+            self.page_cinema.pause_if_playing()
+        except RuntimeError:
+            pass
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         if watched is self.page_live and event.type() == QEvent.Hide:
@@ -1931,9 +1981,9 @@ class StudioWindow(QMainWindow):
         norm = str(ws_id or "").strip().lower()
         if norm not in {"cinema", "grab", "live", "music", "ebook"}:
             norm = "grab"
-        # E5 清场守卫：门户活着时切页先收门户（仿 cinema 全屏清场模式）
+        # E5 清场守卫：门户活着时切页先停泊门户，避免销毁重建卡顿
         if self._db_portal_active:
-            self._close_db_portal()
+            self._park_db_portal()
         if self._current_workspace == "live" and norm != "live":
             self._stop_live_playback()
         if self._current_workspace == "cinema" and norm != "cinema":
@@ -1963,11 +2013,14 @@ class StudioWindow(QMainWindow):
         self.switch_page(dest)
 
     def switch_page(self, key: str) -> None:
-        # E5 清场守卫：门户活着时切页先收门户（仿 cinema 全屏清场模式）
+        # E5 清场守卫：门户活着时切页先停泊门户，避免销毁重建卡顿
         if self._db_portal_active:
-            self._close_db_portal()
+            self._park_db_portal()
         if key == "music_sources":
             key = "music_cnhifi"
+        if self._pending_refresh_page and self._pending_refresh_page != key:
+            self._pending_refresh_page = ""
+            self._page_refresh_timer.stop()
         if key != "library":
             self._stop_library_lightbox()
         if self._ebook_fullscreen and key not in _EBOOK_NAV_KEYS:
@@ -2072,17 +2125,46 @@ class StudioWindow(QMainWindow):
         elif key == "sniff":
             self.page_sniff.ensure_initialized()
         elif key == "transfers":
-            self.page_transfers.refresh()
+            if not just_created:
+                self._schedule_page_refresh("transfers")
         elif key == "subscriptions":
             if not just_created:
-                self.page_subscriptions.refresh()
+                self._schedule_page_refresh("subscriptions")
         elif key == "library":
             if not just_created:
-                self.page_library.refresh()
+                self._schedule_page_refresh("library")
         elif key == "control":
-            self.page_control.refresh_health_and_updates()
+            if just_created:
+                self.page_control.refresh_health_and_updates()
+            else:
+                self._schedule_page_refresh("control")
         self._refresh_nav_icons()
         self._refresh_mini_player()
+
+    def _schedule_page_refresh(self, key: str) -> None:
+        if self._shut:
+            return
+        self._pending_refresh_page = str(key or "")
+        self._page_refresh_timer.start(0)
+
+    def _run_scheduled_page_refresh(self) -> None:
+        if self._shut:
+            return
+        key = self._pending_refresh_page
+        self._pending_refresh_page = ""
+        if not key or key != self._current_page:
+            return
+        try:
+            if key == "transfers" and self._page_transfers is not None:
+                self._page_transfers.refresh()
+            elif key == "subscriptions" and self._page_subscriptions is not None:
+                self._page_subscriptions.refresh()
+            elif key == "library" and self._page_library is not None:
+                self._page_library.refresh()
+            elif key == "control" and self._page_control is not None:
+                self._page_control.refresh_health_and_updates()
+        except RuntimeError:
+            pass
 
     def _unsubscribe_media_focus(self) -> None:
         unsub = getattr(self, "_unsub_media_focus", None)
@@ -2549,13 +2631,13 @@ class StudioWindow(QMainWindow):
         if event.type() == QEvent.WindowStateChange and hasattr(self, "omnibar"):
             self.omnibar.set_maximized(self.isMaximized())
             if self.isMinimized():
-                if self._db_portal_active:
+                if self._db_portal_active or getattr(self, "_db_portal", None) is not None:
                     self._close_db_portal()
                 if self._ebook_fullscreen:
                     self._set_ebook_fullscreen(False)
                 if self._live_fullscreen or self._current_workspace == "live":
                     self._stop_live_playback()
-                self._pause_cinema_for_exit()
+                self._pause_cinema_for_exit(force=True)
                 self._stop_library_lightbox()
             elif (
                 not self.isMinimized()
@@ -2569,12 +2651,12 @@ class StudioWindow(QMainWindow):
         if not self._shut:
             self._in_hide_event = True
             try:
-                if self._db_portal_active:
+                if self._db_portal_active or getattr(self, "_db_portal", None) is not None:
                     self._close_db_portal()
                 if self._ebook_fullscreen:
                     self._set_ebook_fullscreen(False)
                 self._stop_live_playback()
-                self._pause_cinema_for_exit()
+                self._pause_cinema_for_exit(force=True)
                 self._stop_library_lightbox()
             finally:
                 self._in_hide_event = False
@@ -3612,6 +3694,7 @@ class StudioWindow(QMainWindow):
             return
         try:
             apply_windows_titlebar(self)
+            self._nav_icon_cache.clear()
             self._apply_adaptive_rail_metrics()
             self._refresh_nav_icons()
             self.nav_rail.update()
@@ -3620,24 +3703,33 @@ class StudioWindow(QMainWindow):
         except RuntimeError:
             return
 
+    def _set_cached_nav_icon(self, btn: QPushButton, icon_name: str, role: str, theme_sig: tuple[str, str]) -> None:
+        cache_key = (theme_sig, icon_name, role)
+        bid = id(btn)
+        if self._nav_icon_cache.get(bid) == cache_key:
+            return
+        self._nav_icon_cache[bid] = cache_key
+        btn.setIcon(studio_theme.icon(icon_name, role=role, size=18))
+
     def _refresh_nav_icons(self) -> None:
+        theme_sig = (str(studio_theme.name or ""), str(getattr(studio_theme, "accent_key", "") or ""))
         for wk, wbtn in self._ws_rail_buttons.items():
             icon_name = wbtn.property("_icon_name")
             if icon_name:
                 role = "accent" if wk == self._current_workspace else "muted"
-                wbtn.setIcon(studio_theme.icon(icon_name, role=role, size=18))
+                self._set_cached_nav_icon(wbtn, str(icon_name), role, theme_sig)
         for k, btn in self._nav_buttons.items():
             icon_name = btn.property("_icon_name")
             if icon_name:
                 role = "text" if k == self._current_page else "muted"
-                btn.setIcon(studio_theme.icon(icon_name, role=role, size=18))
+                self._set_cached_nav_icon(btn, str(icon_name), role, theme_sig)
         if hasattr(self, "ws_quick_btn"):
-            w_ic = self.ws_quick_btn.property("_icon_name") or "download"
-            self.ws_quick_btn.setIcon(studio_theme.icon(w_ic, role="muted", size=18))
+            w_ic = str(self.ws_quick_btn.property("_icon_name") or "download")
+            self._set_cached_nav_icon(self.ws_quick_btn, w_ic, "muted", theme_sig)
         if hasattr(self, "app_update_btn"):
             upd_role = "accent" if (self._latest_app_release is not None and getattr(self._latest_app_release, "update_available", False)) else "muted"
-            self.app_update_btn.setIcon(studio_theme.icon("upgrade", role=upd_role, size=18))
-        self.accounts_btn.setIcon(studio_theme.icon("user", role="muted", size=18))
+            self._set_cached_nav_icon(self.app_update_btn, "upgrade", upd_role, theme_sig)
+        self._set_cached_nav_icon(self.accounts_btn, "user", "muted", theme_sig)
         if hasattr(self, "mini_player"):
             self.mini_player.refresh_icons()
 
@@ -4043,10 +4135,10 @@ class StudioWindow(QMainWindow):
             and bool(getattr(self.s, "minimize_to_tray", False))
             and tray_or_dock_available
         ):
-            if self._db_portal_active:
+            if self._db_portal_active or getattr(self, "_db_portal", None) is not None:
                 self._close_db_portal()
             self._stop_live_playback()
-            self._pause_cinema_for_exit()
+            self._pause_cinema_for_exit(force=True)
             self._stop_library_lightbox()
             event.ignore()
             self.hide()
@@ -4059,7 +4151,7 @@ class StudioWindow(QMainWindow):
             return
         self._close_pip()
         self._stop_live_playback(force=True)
-        self._pause_cinema_for_exit()
+        self._pause_cinema_for_exit(force=True)
         self._stop_library_lightbox()
         self._unsubscribe_media_focus()
         self.shutdown()
@@ -4338,6 +4430,12 @@ class StudioWindow(QMainWindow):
         if self._shut:
             return
         self._shut = True
+        self._pending_refresh_page = ""
+        if hasattr(self, "_page_refresh_timer") and self._page_refresh_timer is not None:
+            try:
+                self._page_refresh_timer.stop()
+            except Exception:
+                pass
         upd_dlg = getattr(self, "_active_app_update_dialog", None)
         if upd_dlg is not None:
             self._active_app_update_dialog = None

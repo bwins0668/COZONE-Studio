@@ -53,9 +53,17 @@ from .theme import ACCENT_PRESETS, DARK_THEMES, TOKENS, mono_font, resolved_toke
 from .widgets import _bind_theme_changed
 
 try:
-    from .motion import paint_console_hover as _motion_paint_console_hover
+    from .motion import (
+        bind_frame_clock as _bind_frame_clock,
+        motion_enabled as _motion_enabled,
+        paint_console_hover as _motion_paint_console_hover,
+        window_frame_clock as _window_frame_clock,
+    )
 except Exception:
     _motion_paint_console_hover = None
+    _bind_frame_clock = None
+    _motion_enabled = None
+    _window_frame_clock = None
 
 
 def _srgb_channel_to_linear(channel: int) -> float:
@@ -733,10 +741,20 @@ class _CinemaGridModel(QAbstractListModel):
         self._items = list(items)
         self.endResetModel()
 
+    def skeleton_count(self) -> int:
+        return sum(1 for it in self._items if it.key == "__skeleton__")
+
+    def has_skeletons(self) -> bool:
+        return any(it.key == "__skeleton__" for it in self._items)
+
     def set_skeletons(self, count: int = 12) -> None:
+        n = int(count)
+        if n <= 0:
+            self.set_items([])
+            return
         skels = [
             CinemaItem(key="__skeleton__", title="", source_id="__skeleton__", source_name="")
-            for _ in range(max(1, count))
+            for _ in range(n)
         ]
         self.set_items(skels)
 
@@ -843,6 +861,8 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         self._rating_lookup = rating_lookup_fn
         self._hover_pos: QPointF | None = None
         self._forced_hover_row: int = -1
+        self._shimmer_phase: float = -0.35
+        self._shimmer_enabled: bool = False
         self._palette_cache: tuple[str, str, dict[str, QColor]] | None = None
         _bind_theme_changed(self, "apply_theme")
 
@@ -872,6 +892,18 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
 
     def set_forced_hover_row(self, row: int) -> None:
         self._forced_hover_row = int(row)
+
+    @property
+    def shimmer_phase(self) -> float:
+        return self._shimmer_phase
+
+    @property
+    def shimmer_enabled(self) -> bool:
+        return self._shimmer_enabled
+
+    def set_shimmer_phase(self, phase: float, *, animate: bool = True) -> None:
+        self._shimmer_phase = float(phase)
+        self._shimmer_enabled = bool(animate)
 
     def _resolve_rating(self, it: CinemaItem) -> str:
         direct = str(getattr(it, "rating", "") or "").strip()
@@ -921,18 +953,41 @@ class _CinemaPosterDelegate(QStyledItemDelegate):
         poster_rect = QRectF(r.left(), r.top(), r.width(), _POSTER_H)
         p_path = QPainterPath()
         p_path.addRoundedRect(poster_rect.adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0)
-        painter.fillPath(p_path, studio_theme.color("card2"))
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(studio_theme.color("border"), 1.0))
-        painter.drawPath(p_path)
+        base_col = studio_theme.color("card2")
+        bar_col = studio_theme.color("surface" if studio_theme.is_dark else "card2")
+        chip_col = studio_theme.color("surface" if studio_theme.is_dark else "border")
+        edge_col = studio_theme.color("border")
+        painter.fillPath(p_path, base_col)
 
-        bar_col = studio_theme.color("surface")
+        badge_path = QPainterPath()
+        badge_path.addRoundedRect(QRectF(poster_rect.left() + 8.0, poster_rect.top() + 8.0, 52.0, 18.0), 5.0, 5.0)
+        painter.fillPath(badge_path, chip_col)
+
         bar1 = QPainterPath()
         bar1.addRoundedRect(QRectF(r.left() + 2, poster_rect.bottom() + 9, r.width() * 0.74, 12), 4.0, 4.0)
         painter.fillPath(bar1, bar_col)
         bar2 = QPainterPath()
         bar2.addRoundedRect(QRectF(r.left() + 2, poster_rect.bottom() + 27, r.width() * 0.48, 10), 4.0, 4.0)
         painter.fillPath(bar2, bar_col)
+
+        if self._shimmer_enabled:
+            card_w = max(120.0, float(r.width()))
+            cx = float(r.left()) + self._shimmer_phase * card_w
+            span = max(56.0, card_w * 0.42)
+            hi = QColor(255, 255, 255, 36 if studio_theme.is_dark else 165)
+            trans = QColor(hi)
+            trans.setAlpha(0)
+            sweep = QLinearGradient(cx - span, poster_rect.top(), cx + span, poster_rect.top() + 44.0)
+            sweep.setColorAt(0.0, trans)
+            sweep.setColorAt(0.5, hi)
+            sweep.setColorAt(1.0, trans)
+            painter.fillPath(p_path, sweep)
+            painter.fillPath(bar1, sweep)
+            painter.fillPath(bar2, sweep)
+
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(edge_col, 1.0))
+        painter.drawPath(p_path)
 
     def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802
         it: CinemaItem | None = index.data(_CinemaGridModel.ITEM_ROLE)
@@ -1551,8 +1606,173 @@ class _AutoHeightPosterListView(QListView):
         self._last_height = 0
         self._last_hover_index = QPersistentModelIndex()
         self._shut = False
+        self._shimmer_clock = None
+        self._shimmer_active = False
+        self._shimmer_phase = -0.35
+        self._shimmer_model_conns: list[tuple[object, object]] = []
         _bind_theme_changed(self, "apply_theme")
         self.apply_theme()
+
+    @property
+    def shimmer_active(self) -> bool:
+        clk = self._shimmer_clock
+        return bool(self._shimmer_active and clk is not None and getattr(clk, "active", False))
+
+    @property
+    def shimmer_phase(self) -> float:
+        return self._shimmer_phase
+
+    def skeleton_count(self) -> int:
+        m = self.model()
+        if m is None:
+            return 0
+        fn = getattr(m, "skeleton_count", None)
+        if callable(fn):
+            try:
+                return int(fn())
+            except Exception:
+                return 0
+        cnt = 0
+        for row in range(m.rowCount()):
+            it = m.data(m.index(row, 0), _CinemaGridModel.ITEM_ROLE)
+            if it is not None and getattr(it, "key", "") == "__skeleton__":
+                cnt += 1
+        return cnt
+
+    def set_skeletons(self, count: int = 12) -> None:
+        m = self.model()
+        if m is not None and hasattr(m, "set_skeletons"):
+            m.set_skeletons(count)
+            self.sync_height()
+        self._sync_shimmer_state()
+
+    def _motion_allowed(self) -> bool:
+        if callable(_motion_enabled):
+            try:
+                return bool(_motion_enabled(self))
+            except Exception:
+                return False
+        return False
+
+    def _disconnect_shimmer_model(self) -> None:
+        for sig, slot in self._shimmer_model_conns:
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        self._shimmer_model_conns.clear()
+
+    def setModel(self, model) -> None:  # noqa: N802
+        self._disconnect_shimmer_model()
+        super().setModel(model)
+        if model is not None:
+            cb = self._sync_shimmer_state
+            for sig_name in ("modelReset", "dataChanged", "rowsInserted", "rowsRemoved", "layoutChanged"):
+                sig = getattr(model, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.connect(cb)
+                        self._shimmer_model_conns.append((sig, cb))
+                    except Exception:
+                        pass
+        self._sync_shimmer_state()
+
+    def setItemDelegate(self, delegate) -> None:  # noqa: N802
+        super().setItemDelegate(delegate)
+        self._push_delegate_shimmer()
+
+    def _push_delegate_shimmer(self) -> None:
+        dlg = self.itemDelegate()
+        fn = getattr(dlg, "set_shimmer_phase", None)
+        if callable(fn):
+            fn(self._shimmer_phase, animate=self._shimmer_active)
+
+    def _stop_shimmer(self) -> None:
+        was_active = self._shimmer_active
+        self._shimmer_active = False
+        clk = self._shimmer_clock
+        if clk is not None:
+            try:
+                clk.set_active(False)
+            except Exception:
+                pass
+        self._push_delegate_shimmer()
+        if was_active:
+            try:
+                vp = self.viewport()
+                if vp is not None:
+                    vp.update()
+            except RuntimeError:
+                pass
+
+    def _sync_shimmer_state(self, *_args) -> None:
+        if self._shut:
+            self._stop_shimmer()
+            return
+        should_run = (
+            self.isVisible()
+            and self.skeleton_count() > 0
+            and self._motion_allowed()
+            and callable(_bind_frame_clock)
+        )
+        if not should_run:
+            self._stop_shimmer()
+            return
+        # Re-resolve window_frame_clock if widget was recently mounted into a window.
+        if self._shimmer_clock is None:
+            self._shimmer_clock = _bind_frame_clock(self, self._on_shimmer_frame)
+        elif callable(_window_frame_clock):
+            win_clk = _window_frame_clock(self)
+            cur_clk = getattr(self._shimmer_clock, "_clock", None)
+            if win_clk is not None and win_clk is not cur_clk:
+                self._shimmer_clock.close()
+                self._shimmer_clock = _bind_frame_clock(self, self._on_shimmer_frame)
+        self._shimmer_active = True
+        self._push_delegate_shimmer()
+        self._shimmer_clock.set_active(True)
+
+    def _on_shimmer_frame(self, now: float) -> None:
+        if self._shut or not self.isVisible() or self.skeleton_count() <= 0 or not self._motion_allowed():
+            self._stop_shimmer()
+            return
+        self._shimmer_phase = -0.35 + ((float(now) / 1.35) % 1.0) * 1.70
+        self._push_delegate_shimmer()
+        try:
+            vp = self.viewport()
+            if vp is not None:
+                vp.update()
+        except RuntimeError:
+            self._stop_shimmer()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_shimmer_state()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._stop_shimmer()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._stop_shimmer()
+        super().closeEvent(event)
+
+    def shutdown(self) -> None:
+        self._shut = True
+        self._stop_shimmer()
+        clk = self._shimmer_clock
+        self._shimmer_clock = None
+        if clk is not None:
+            try:
+                clk.close()
+            except Exception:
+                pass
+        self._disconnect_shimmer_model()
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            try:
+                unbind()
+            except Exception:
+                pass
 
     def apply_theme(self) -> None:
         if getattr(self, "_shut", False):
@@ -1561,6 +1781,7 @@ class _AutoHeightPosterListView(QListView):
             dlg = self.itemDelegate()
             if dlg is not None and hasattr(dlg, "apply_theme"):
                 dlg.apply_theme()
+            self._sync_shimmer_state()
             vp = self.viewport()
             if vp is not None:
                 vp.update()
@@ -1627,3 +1848,6 @@ class _AutoHeightPosterListView(QListView):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self.sync_height()
+
+
+CinemaPosterWall = _AutoHeightPosterListView

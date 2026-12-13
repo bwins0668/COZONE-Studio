@@ -63,8 +63,15 @@ __all__ = ["JavdbLoginDialog"]
 _UNAUTH_COPY = "账号或密码不正确"
 _NETWORK_COPY = "连接官方接口失败，请重试"
 _EMPTY_INPUT_COPY = "请输入账号和密码"
+_EMPTY_TOKEN_COPY = "请输入访问令牌"
 _NO_CLIENT_COPY = "登录暂不可用，请重试"
 _BUSY_COPY = "登录中…"
+_TOKEN_ACCOUNT_FALLBACK = "已认证令牌"
+_UPGRADE_REQUIRED_COPY = (
+    "官方接口已限制旧版密码直登，请切换至「访问令牌」登录或使用内置网页登录"
+)
+_PASSWORD_FOOTNOTE = "令牌仅存内存，记住密码时通过系统加密保存于本机。"
+_TOKEN_FOOTNOTE = "访问令牌仅存内存，退出或注销后自动清除，不写入磁盘。"
 _2FA_HINTS: tuple[str, ...] = (
     "two-factor",
     "two factor",
@@ -190,8 +197,10 @@ def _looks_like_2fa(message: str) -> bool:
     return any(hint in lowered for hint in _2FA_HINTS)
 
 
-def _failure_copy(message: str, state: str) -> str:
-    """Pick the calm error copy: 2FA placeholder > UNAUTHENTICATED > network."""
+def _failure_copy(message: str, state: str, action: str = "") -> str:
+    """Pick the calm error copy: UpgradeRequired > 2FA > UNAUTHENTICATED > network."""
+    if str(action or "").strip() == "UpgradeRequired":
+        return _UPGRADE_REQUIRED_COPY
     clean = _clean_single_line(redact_portal_text(str(message or "")))
     if _looks_like_2fa(clean):
         return _2FA_PLACEHOLDER
@@ -204,17 +213,37 @@ def _failure_copy(message: str, state: str) -> str:
     return _NETWORK_COPY
 
 
+def _extract_account_hint(data: Any) -> str:
+    """Extract a clean display username from a /api/v1/users payload."""
+    if not isinstance(data, dict):
+        return ""
+    user = data.get("user")
+    if isinstance(user, dict):
+        for key in ("username", "name", "email"):
+            val = _clean_single_line(redact_portal_text(str(user.get(key) or "")))
+            if val:
+                return val
+    for key in ("username", "name", "email"):
+        val = _clean_single_line(redact_portal_text(str(data.get(key) or "")))
+        if val:
+            return val
+    return ""
+
+
 class JavdbLoginDialog(QDialog):
-    """Studio login dialog: credential entry + remember-password + async FnWorker login.
+    """Account login dialog: password or RAM-only token login + async FnWorker.
 
     Signals:
         ``login_succeeded(token: str, device_uuid: str, username: str)``
             Emitted right before ``accept()``. The token is already active on ``client``
-            (``JavdbApiClient.login`` sets it internally); the workspace (Wave C) uses
-            the arguments for ``session_store.set_api_auth`` bookkeeping.
+            (``JavdbApiClient.login`` or ``login_with_token`` sets it internally);
+            the workspace uses the arguments for ``session_store.set_api_auth``.
+        ``web_login_requested()``
+            Emitted when the user requests built-in web login.
     """
 
     login_succeeded = Signal(str, str, str)
+    web_login_requested = Signal()
 
     def __init__(
         self,
@@ -228,15 +257,17 @@ class JavdbLoginDialog(QDialog):
         self.setObjectName("javdbAccountLoginDialog")
         self.setWindowTitle("登录官方账号")
         self.setModal(True)
-        self.resize(460, 330)
+        self.resize(460, 380)
 
         self._client = client
         self._creds = creds if creds is not None else _default_creds()
         self._device_uuid = str(device_uuid or "")
+        self._mode = "password"
         self._worker: FnWorker | None = None
         self._spinner: QVariantAnimation | None = None
         self._busy = False
         self._closing = False
+        self._pending_mode = "password"
         self._pending_username = ""
         self._pending_device_uuid = ""
         self._unbind_theme: Any = None
@@ -247,21 +278,53 @@ class JavdbLoginDialog(QDialog):
             root,
             "登录官方账号",
             "登录官方接口后可搜索、收藏和播放。",
-            margins=(18, 16, 18, 16),
-            spacing=10,
+            margins=(18, 12, 18, 12),
+            spacing=8,
         )
+
+        mode_row = QHBoxLayout()
+        mode_row.setContentsMargins(0, 0, 0, 0)
+        mode_row.setSpacing(6)
+        self.mode_password_btn = _make_button(
+            self, "账号密码", object_name="javdbModePasswordBtn", pill=True
+        )
+        self.mode_password_btn.setCheckable(True)
+        self.mode_password_btn.setChecked(True)
+        self.mode_password_btn.setFixedHeight(28)
+        self.mode_password_btn.setToolTip("使用账号和密码登录")
+        self.mode_password_btn.clicked.connect(lambda: self.set_login_mode("password"))
+
+        self.mode_token_btn = _make_button(
+            self, "访问令牌", object_name="javdbModeTokenBtn", pill=True
+        )
+        self.mode_token_btn.setCheckable(True)
+        self.mode_token_btn.setChecked(False)
+        self.mode_token_btn.setFixedHeight(28)
+        self.mode_token_btn.setToolTip("使用官方访问令牌登录")
+        self.mode_token_btn.clicked.connect(lambda: self.set_login_mode("token"))
+
+        mode_row.addWidget(self.mode_password_btn)
+        mode_row.addWidget(self.mode_token_btn)
+        mode_row.addStretch(1)
+        root.addLayout(mode_row)
 
         card = QFrame(self)
         card.setObjectName("studioSurfaceCard")
-        card_form = QFormLayout(card)
-        card_form.setContentsMargins(14, 12, 14, 12)
-        card_form.setSpacing(8)
+        card_outer = QVBoxLayout(card)
+        card_outer.setContentsMargins(14, 10, 14, 10)
+        card_outer.setSpacing(0)
         root.addWidget(card)
 
-        self.username_edit = QLineEdit(card)
+        self._password_panel = QWidget(card)
+        self._password_panel.setObjectName("javdbPasswordPanel")
+        card_form = QFormLayout(self._password_panel)
+        card_form.setContentsMargins(0, 0, 0, 0)
+        card_form.setSpacing(6)
+
+        self.username_edit = QLineEdit(self._password_panel)
         self.username_edit.setObjectName("javdbAccountField")
         self.username_edit.setAccessibleName("账号")
-        self.username_edit.setMinimumHeight(34)
+        self.username_edit.setMinimumHeight(32)
         self.username_edit.textChanged.connect(self._on_text_changed)
         self._user_action = self.username_edit.addAction(
             studio_theme.icon("user", "subtle", 14),
@@ -269,11 +332,11 @@ class JavdbLoginDialog(QDialog):
         )
         card_form.addRow("账号", self.username_edit)
 
-        self.password_edit = QLineEdit(card)
+        self.password_edit = QLineEdit(self._password_panel)
         self.password_edit.setObjectName("javdbPasswordField")
         self.password_edit.setAccessibleName("密码")
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.password_edit.setMinimumHeight(34)
+        self.password_edit.setMinimumHeight(32)
         self.password_edit.returnPressed.connect(self._on_confirm)
         self.password_edit.textChanged.connect(self._on_text_changed)
         self._pwd_action = self.password_edit.addAction(
@@ -282,20 +345,52 @@ class JavdbLoginDialog(QDialog):
         )
         card_form.addRow("密码", self.password_edit)
 
-        self.remember_box = QCheckBox("记住密码", card)
+        self.remember_box = QCheckBox("记住密码", self._password_panel)
         self.remember_box.setObjectName("javdbRememberPwd")
         self.remember_box.setToolTip(
             "取消勾选后登录，清除已存凭据"
         )
         card_form.addRow(self.remember_box)
 
-        self.saved_hint = QLabel("", card)
+        self.saved_hint = QLabel("", self._password_panel)
         self.saved_hint.setObjectName("javdbSavedHint")
         self.saved_hint.setTextFormat(Qt.TextFormat.PlainText)
         self.saved_hint.setProperty("role", "ok")
         self.saved_hint.setWordWrap(True)
         self.saved_hint.hide()
         card_form.addRow(self.saved_hint)
+        card_outer.addWidget(self._password_panel)
+
+        self._token_panel = QWidget(card)
+        self._token_panel.setObjectName("javdbTokenPanel")
+        token_form = QFormLayout(self._token_panel)
+        token_form.setContentsMargins(0, 0, 0, 0)
+        token_form.setSpacing(6)
+
+        self.token_edit = QLineEdit(self._token_panel)
+        self.token_edit.setObjectName("javdbTokenField")
+        self.token_edit.setAccessibleName("访问令牌")
+        self.token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token_edit.setMinimumHeight(32)
+        self.token_edit.returnPressed.connect(self._on_confirm)
+        self.token_edit.textChanged.connect(self._on_text_changed)
+        self._token_action = self.token_edit.addAction(
+            studio_theme.icon("shield", "subtle", 14),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
+        token_form.addRow("访问令牌", self.token_edit)
+
+        self.token_hint = QLabel(
+            "请粘贴官方账号的访问令牌（可带 Bearer 前缀），仅保存在内存。",
+            self._token_panel,
+        )
+        self.token_hint.setObjectName("javdbTokenHint")
+        self.token_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.token_hint.setProperty("role", "muted")
+        self.token_hint.setWordWrap(True)
+        token_form.addRow(self.token_hint)
+        self._token_panel.hide()
+        card_outer.addWidget(self._token_panel)
 
         self._busy_row = QWidget(self)
         self._busy_row.setObjectName("javdbLoginBusyRow")
@@ -323,6 +418,25 @@ class JavdbLoginDialog(QDialog):
         self._feedback.hide()
         root.addWidget(self._feedback)
 
+        self._upgrade_bar = QWidget(self)
+        self._upgrade_bar.setObjectName("javdbUpgradeActions")
+        upgrade_layout = QHBoxLayout(self._upgrade_bar)
+        upgrade_layout.setContentsMargins(0, 0, 0, 0)
+        upgrade_layout.setSpacing(6)
+        self.switch_token_btn = _make_button(
+            self._upgrade_bar,
+            "切换至访问令牌登录",
+            object_name="javdbSwitchToTokenBtn",
+            pill=True,
+        )
+        self.switch_token_btn.setFixedHeight(28)
+        self.switch_token_btn.setToolTip("切换到访问令牌登录")
+        self.switch_token_btn.clicked.connect(lambda: self.set_login_mode("token"))
+        upgrade_layout.addWidget(self.switch_token_btn)
+        upgrade_layout.addStretch(1)
+        self._upgrade_bar.hide()
+        root.addWidget(self._upgrade_bar)
+
         divider = QFrame(self)
         divider.setObjectName("studioDialogDivider")
         divider.setFixedHeight(1)
@@ -330,20 +444,26 @@ class JavdbLoginDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
+        self.web_login_btn = _make_button(
+            self, "内置网页登录", object_name="javdbWebLoginBtn", pill=True
+        )
+        self.web_login_btn.setToolTip("在内置网页中登录官方账号")
+        self.web_login_btn.clicked.connect(self._on_web_login_requested)
         self._cancel_btn = _make_button(self, "取消", object_name="javdbCancelAccountLogin", pill=True)
         self._cancel_btn.clicked.connect(self.reject)
         self._confirm_btn = _make_button(self, "登录", object_name="javdbConfirmAccountLogin", tier="primary")
         self._confirm_btn.clicked.connect(self._on_confirm)
-        style_dialog_buttons(primary=(self._confirm_btn,), pill=(self._cancel_btn,))
+        style_dialog_buttons(
+            primary=(self._confirm_btn,),
+            pill=(self._cancel_btn, self.web_login_btn),
+        )
+        btn_row.addWidget(self.web_login_btn)
         btn_row.addStretch(1)
         btn_row.addWidget(self._cancel_btn)
         btn_row.addWidget(self._confirm_btn)
         root.addLayout(btn_row)
 
-        self._footer = QLabel(
-            "令牌仅存内存，记住密码时通过系统加密保存于本机。",
-            self,
-        )
+        self._footer = QLabel(_PASSWORD_FOOTNOTE, self)
         self._footer.setObjectName("javdbLoginFootnote")
         self._footer.setTextFormat(Qt.TextFormat.PlainText)
         self._footer.setProperty("role", "muted")
@@ -355,7 +475,53 @@ class JavdbLoginDialog(QDialog):
         self._prefill_from_creds()
         self.username_edit.setFocus()
 
+    # ------------------------------------------------------------------ compatibility aliases
+
+    @property
+    def remember_check(self) -> QCheckBox:
+        return self.remember_box
+
+    @property
+    def login_btn(self):
+        return self._confirm_btn
+
+    @property
+    def cancel_btn(self):
+        return self._cancel_btn
+
+    @property
+    def error_label(self) -> QLabel:
+        return self._feedback
+
+    @property
+    def login_mode(self) -> str:
+        return self._mode
+
     # ------------------------------------------------------------------ ui helpers
+
+    def set_login_mode(self, mode: str) -> None:
+        """Switch between ``password`` (账号密码) and ``token`` (访问令牌) modes."""
+        if self._busy:
+            return
+        normalized = "token" if str(mode or "").strip().lower() == "token" else "password"
+        self._mode = normalized
+        is_token = normalized == "token"
+        self.mode_password_btn.setChecked(not is_token)
+        self.mode_token_btn.setChecked(is_token)
+        self._password_panel.setVisible(not is_token)
+        self._token_panel.setVisible(is_token)
+        self._footer.setText(_TOKEN_FOOTNOTE if is_token else _PASSWORD_FOOTNOTE)
+        self._upgrade_bar.hide()
+        self._show_feedback("")
+        if is_token:
+            self.token_edit.setFocus()
+        else:
+            self.username_edit.setFocus()
+
+    def _on_web_login_requested(self) -> None:
+        if self._busy or self._closing:
+            return
+        self.web_login_requested.emit()
 
     def apply_theme(self) -> None:
         """Apply 4-theme WCAG AA (>= 4.5:1) styling across all dialog surfaces and controls."""
@@ -375,6 +541,7 @@ class JavdbLoginDialog(QDialog):
         text_inp = ensure_wcag_fg(t("text"), inp)
         text_card2 = ensure_wcag_fg(t("text"), card2)
         muted_bg = ensure_wcag_fg(t("muted"), bg)
+        muted_card = ensure_wcag_fg(t("muted"), card)
         ok_card = ensure_wcag_fg(t("ok"), card, min_ratio=5.2)
         err_bg_fg = ensure_wcag_fg(t("err"), bg, min_ratio=5.2)
         pri_bg = "#ffffff" if studio_theme.is_dark else "#09090b"
@@ -385,31 +552,41 @@ class JavdbLoginDialog(QDialog):
             f"QDialog#javdbAccountLoginDialog {{ background: {bg}; color: {text_bg}; }}"
             f"QFrame#studioSurfaceCard {{ background: {card}; border: 1px solid {border}; border-radius: 12px; }}"
             f"QFrame#studioSurfaceCard QLabel {{ color: {text_card}; background: transparent; }}"
-            f"QLineEdit#javdbAccountField, QLineEdit#javdbPasswordField {{"
+            f"QWidget#javdbPasswordPanel, QWidget#javdbTokenPanel {{ background: transparent; }}"
+            f"QLineEdit#javdbAccountField, QLineEdit#javdbPasswordField, QLineEdit#javdbTokenField {{"
             f" background: {inp}; color: {text_inp}; border: 1px solid {border_strong};"
             f" border-radius: 8px; padding: 4px 10px; }}"
-            f"QLineEdit#javdbAccountField:focus, QLineEdit#javdbPasswordField:focus {{"
+            f"QLineEdit#javdbAccountField:focus, QLineEdit#javdbPasswordField:focus, QLineEdit#javdbTokenField:focus {{"
             f" border: 1px solid {t('accent')}; }}"
             f"QCheckBox#javdbRememberPwd {{ color: {text_card}; spacing: 8px; background: transparent; }}"
             f"QLabel#javdbSavedHint {{ color: {ok_card}; background: transparent; }}"
+            f"QLabel#javdbTokenHint {{ color: {muted_card}; background: transparent; }}"
             f"QLabel#javdbLoginBusy {{ color: {muted_bg}; background: transparent; }}"
             f"QLabel#javdbAccountFeedback {{ color: {err_bg_fg}; font-weight: 600; background: transparent; }}"
             f"QLabel#javdbLoginFootnote {{ color: {muted_bg}; background: transparent; }}"
             f"QFrame#studioDialogDivider {{ background: {divider}; border: none; }}"
+            f"QPushButton#javdbModePasswordBtn, QPushButton#javdbModeTokenBtn {{"
+            f" background: {card2}; color: {text_card2}; border: 1px solid {border_strong};"
+            f" border-radius: 8px; padding: 0px 12px; font-weight: 500; }}"
+            f"QPushButton#javdbModePasswordBtn:hover, QPushButton#javdbModeTokenBtn:hover {{ background: {hover}; }}"
+            f"QPushButton#javdbModePasswordBtn:checked, QPushButton#javdbModeTokenBtn:checked {{"
+            f" background: {pri_bg}; color: {pri_fg}; border: 1px solid {pri_bg}; font-weight: 600; }}"
             f"QPushButton#javdbConfirmAccountLogin {{"
             f" background: {pri_bg}; color: {pri_fg}; border: none; border-radius: 8px;"
             f" font-weight: 600; padding: 0px 14px; }}"
             f"QPushButton#javdbConfirmAccountLogin:hover {{ background: {pri_hover}; }}"
-            f"QPushButton#javdbCancelAccountLogin {{"
+            f"QPushButton#javdbCancelAccountLogin, QPushButton#javdbWebLoginBtn, QPushButton#javdbSwitchToTokenBtn {{"
             f" background: {card2}; color: {text_card2}; border: 1px solid {border_strong};"
             f" border-radius: 8px; padding: 0px 12px; }}"
-            f"QPushButton#javdbCancelAccountLogin:hover {{ background: {hover}; }}"
+            f"QPushButton#javdbCancelAccountLogin:hover, QPushButton#javdbWebLoginBtn:hover,"
+            f" QPushButton#javdbSwitchToTokenBtn:hover {{ background: {hover}; }}"
         )
         self._refresh_icons()
 
     def _refresh_icons(self) -> None:
         self._user_action.setIcon(studio_theme.icon("user", "muted", 14))
         self._pwd_action.setIcon(studio_theme.icon("shield", "muted", 14))
+        self._token_action.setIcon(studio_theme.icon("shield", "muted", 14))
         self.saved_hint.setStyleSheet(
             f"QLabel#javdbSavedHint {{ color: {ensure_wcag_fg(studio_theme.token('ok'), studio_theme.token('card'), min_ratio=5.2)}; }}"
         )
@@ -442,26 +619,46 @@ class JavdbLoginDialog(QDialog):
         self._feedback.setText(clean)
         self._feedback.show()
 
-    def _show_error(self, message: str, state: str = "") -> None:
+    def _show_error(self, message: str, state: str = "", *, action: str = "") -> None:
         text = str(message or "")
         password = self.password_edit.text()  # defense in depth: never echo the live password
         if password:
             text = text.replace(password, "[REDACTED]")
-        self._show_feedback(_failure_copy(text, state))
+        token_text = self.token_edit.text().strip()
+        if token_text:
+            text = text.replace(token_text, "[REDACTED]")
+            if token_text.lower().startswith("bearer "):
+                bare_tok = token_text[7:].strip()
+                if bare_tok:
+                    text = text.replace(bare_tok, "[REDACTED]")
+        if str(action or "").strip() == "UpgradeRequired":
+            self._show_feedback(_UPGRADE_REQUIRED_COPY)
+            self._upgrade_bar.show()
+            return
+        self._upgrade_bar.hide()
+        self._show_feedback(_failure_copy(text, state, action=action))
 
     def _on_text_changed(self) -> None:
         if self._feedback.isVisibleTo(self):
             self._feedback.clear()
             self._feedback.hide()
+        if self._upgrade_bar.isVisibleTo(self):
+            self._upgrade_bar.hide()
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
         self.username_edit.setEnabled(not busy)
         self.password_edit.setEnabled(not busy)
         self.remember_box.setEnabled(not busy)
+        self.token_edit.setEnabled(not busy)
+        self.mode_password_btn.setEnabled(not busy)
+        self.mode_token_btn.setEnabled(not busy)
+        self.web_login_btn.setEnabled(not busy)
+        self.switch_token_btn.setEnabled(not busy)
         self._confirm_btn.setEnabled(not busy)
         self._confirm_btn.setText(_BUSY_COPY if busy else "登录")
         if busy:
+            self._upgrade_bar.hide()
             self._show_feedback("")
             self._busy_row.show()
             self._start_spinner()
@@ -514,6 +711,9 @@ class JavdbLoginDialog(QDialog):
     def _on_confirm(self) -> None:
         if self._busy or self._worker is not None:
             return
+        if self._mode == "token":
+            self._on_confirm_token()
+            return
         username = _clean_single_line(self.username_edit.text())
         password = self.password_edit.text()
         if not username or not password:
@@ -531,6 +731,7 @@ class JavdbLoginDialog(QDialog):
                 set_uuid(device_uuid)
             except Exception:
                 pass
+        self._pending_mode = "password"
         self._pending_username = username
         self._pending_device_uuid = device_uuid
         self._set_busy(True)
@@ -544,20 +745,83 @@ class JavdbLoginDialog(QDialog):
                     "ok": False,
                     "message": redact_portal_text(str(getattr(exc, "message", "") or exc)),
                     "state": str(getattr(state, "value", state) or ""),
+                    "action": str(getattr(exc, "action", "") or ""),
                 }
             except Exception as exc:  # transport/network layer
                 return {
                     "ok": False,
                     "message": redact_portal_text(f"{type(exc).__name__}: {exc}"),
                     "state": JavdbPageState.NETWORK_ERROR.value,
+                    "action": "",
                 }
             if not isinstance(token, str) or not token:
                 return {
                     "ok": False,
                     "message": "未收到登录令牌，请重试",
                     "state": JavdbPageState.NETWORK_ERROR.value,
+                    "action": "",
                 }
-            return {"ok": True, "token": token}
+            return {"ok": True, "token": token, "mode": "password"}
+
+        worker = FnWorker(_work, parent=None, abandon=True)
+        worker.done.connect(self._on_worker_done, Qt.ConnectionType.QueuedConnection)
+        self._worker = worker
+        worker.start()
+
+    def _on_confirm_token(self) -> None:
+        raw_token = self.token_edit.text().strip()
+        if not raw_token:
+            self._show_feedback(_EMPTY_TOKEN_COPY)
+            return
+        client = self._client
+        login_with_token = getattr(client, "login_with_token", None)
+        if not callable(login_with_token):
+            self._show_feedback(_NO_CLIENT_COPY)
+            return
+        device_uuid = self._device_uuid or uuid.uuid4().hex
+        set_uuid = getattr(client, "set_device_uuid", None)
+        if callable(set_uuid):
+            try:
+                set_uuid(device_uuid)
+            except Exception:
+                pass
+        self._pending_mode = "token"
+        self._pending_username = ""
+        self._pending_device_uuid = device_uuid
+        self._set_busy(True)
+
+        def _work(_stop) -> dict[str, Any]:
+            try:
+                verified_token, user_data = login_with_token(raw_token)
+            except JavdbApiError as exc:
+                state = getattr(exc, "state", None)
+                return {
+                    "ok": False,
+                    "message": redact_portal_text(str(getattr(exc, "message", "") or exc)),
+                    "state": str(getattr(state, "value", state) or JavdbPageState.UNAUTHENTICATED.value),
+                    "action": str(getattr(exc, "action", "") or ""),
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "message": redact_portal_text(f"{type(exc).__name__}: {exc}"),
+                    "state": JavdbPageState.NETWORK_ERROR.value,
+                    "action": "",
+                }
+            if not isinstance(verified_token, str) or not verified_token.strip():
+                return {
+                    "ok": False,
+                    "message": "访问令牌验证失败，请核对后重试",
+                    "state": JavdbPageState.UNAUTHENTICATED.value,
+                    "action": "",
+                }
+            hint = _extract_account_hint(user_data) or _TOKEN_ACCOUNT_FALLBACK
+            return {
+                "ok": True,
+                "token": verified_token.strip(),
+                "username": hint,
+                "mode": "token",
+            }
 
         worker = FnWorker(_work, parent=None, abandon=True)
         worker.done.connect(self._on_worker_done, Qt.ConnectionType.QueuedConnection)
@@ -579,16 +843,26 @@ class JavdbLoginDialog(QDialog):
         payload = result if isinstance(result, dict) else None
         if not payload or not payload.get("ok"):
             data = payload or {}
-            self._show_error(str(data.get("message", "")), str(data.get("state", "")))
+            self._show_error(
+                str(data.get("message", "")),
+                str(data.get("state", "")),
+                action=str(data.get("action", "")),
+            )
             return
         token = str(payload.get("token") or "")
-        username = self._pending_username
+        mode = str(payload.get("mode") or self._pending_mode or "password")
         device_uuid = self._pending_device_uuid
-        password = self.password_edit.text()  # fields are disabled while busy → unchanged
-        if self.remember_box.isChecked():
-            _save_remembered(self._creds, username, password, device_uuid)
+        if mode == "token":
+            # Token login is strictly RAM-only: never written to disk or credential store.
+            username = str(payload.get("username") or _TOKEN_ACCOUNT_FALLBACK)
         else:
-            _forget_saved(self._creds)
+            username = self._pending_username
+            password = self.password_edit.text()  # fields are disabled while busy → unchanged
+            if self.remember_box.isChecked():
+                _save_remembered(self._creds, username, password, device_uuid)
+            else:
+                _forget_saved(self._creds)
+        self._pending_mode = "password"
         self._pending_username = ""
         self._pending_device_uuid = ""
         self._clear_secrets()
@@ -598,6 +872,7 @@ class JavdbLoginDialog(QDialog):
     def _clear_secrets(self) -> None:
         self.password_edit.clear()
         self.username_edit.clear()
+        self.token_edit.clear()
 
     # ------------------------------------------------------------------ teardown
 

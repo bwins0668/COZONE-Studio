@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 import logging
 import hashlib
 import json
+import re
 import threading
 import time
 import urllib.parse
@@ -90,9 +91,33 @@ _LOGIN_DEVICE_FIELDS: dict[str, str] = {
     "platform": "android",
     "system_version": "14",
     "app_version": "official",
-    "app_version_number": "1.9.42",
+    "app_version_number": "1.9.44",
     "app_channel": "official",
 }
+
+_STARTUP_QUERY_FIELDS: tuple[str, ...] = (
+    "platform",
+    "app_channel",
+    "app_version",
+    "app_version_number",
+    "system_version",
+)
+
+_UPGRADE_REQUIRED_COPY: str = (
+    "官方接口已限制旧版密码直登（需官方客户端校验），"
+    "请切换至访问令牌（Authorization Token）登录或使用内置网页登录"
+)
+
+_RE_AUTH_PREFIX: re.Pattern[str] = re.compile(
+    r"(?i)^(?:authorization\s*:\s*)?(?:bearer(?:\s+|$))?"
+)
+_RE_BARE_JWT: re.Pattern[str] = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"
+)
+_RE_INLINE_KV_SECRET: re.Pattern[str] = re.compile(
+    r"(?i)\b(token|auth|authorization|jwt|password|pass|secret|api_key|apikey)"
+    r"([ \t]*[:=][ \t]*)(?!\[REDACTED\])([^\s\"';,<>)\]]+)"
+)
 
 # source_id values the play endpoint understands (documented community matrix).
 _DEFAULT_PLAY_SOURCE_IDS: tuple[str, ...] = ("1", "2", "4", "3", "5", "0")
@@ -150,6 +175,26 @@ def _clean_movie_id(movie_id: str) -> str:
     return clean_id
 
 
+def _redact_api_text(text: Any) -> str:
+    """Scrub sensitive tokens, headers, credentials, and bare JWTs from API diagnostics."""
+    cleaned = redact_sensitive_text(_strip_text(text))
+    if not cleaned:
+        return ""
+    cleaned = _RE_BARE_JWT.sub("[REDACTED]", cleaned)
+    cleaned = _RE_INLINE_KV_SECRET.sub(r"\1\2[REDACTED]", cleaned)
+    return cleaned
+
+
+def _normalize_auth_token(token: Any) -> str:
+    """Normalize a user-supplied Authorization/Bearer token for RAM-only header use."""
+    if not isinstance(token, str):
+        return ""
+    cleaned = _RE_AUTH_PREFIX.sub("", token.strip()).strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return ""
+    return cleaned
+
+
 def _map_envelope_error(
     action: str,
     message: str,
@@ -158,7 +203,17 @@ def _map_envelope_error(
     status_code: int = 0,
 ) -> JavdbApiError:
     act = _strip_text(action)
-    msg = _strip_text(message)
+    msg = _redact_api_text(message)
+    if act == "UpgradeRequired":
+        text = _UPGRADE_REQUIRED_COPY
+        if msg and msg != text:
+            text = f"{_UPGRADE_REQUIRED_COPY}（服务端提示：{msg}）"
+        return JavdbApiError(
+            text,
+            state=JavdbPageState.UNAUTHENTICATED,
+            action=act,
+            status_code=status_code,
+        )
     if act == "JWTVerificationError":
         state = JavdbPageState.SESSION_EXPIRED if had_token else JavdbPageState.UNAUTHENTICATED
         text = "账号未登录或登录已过期，请登录账号" if not msg else msg
@@ -174,7 +229,7 @@ def _map_envelope_error(
             status_code=status_code,
         )
     return JavdbApiError(
-        msg or "JavDB API 请求失败",
+        msg or "官方接口请求失败",
         state=JavdbPageState.NETWORK_ERROR,
         action=act,
         status_code=status_code,
@@ -429,7 +484,11 @@ class JavdbApiClient:
             )
         if status_code != 200:
             envelope = _error_envelope(raw)
-            if _strip_text(envelope.get("action")) in ("JWTVerificationError", "PermissionDeniedToPayment"):
+            if _strip_text(envelope.get("action")) in (
+                "JWTVerificationError",
+                "PermissionDeniedToPayment",
+                "UpgradeRequired",
+            ):
                 raise _map_envelope_error(
                     envelope.get("action", ""),
                     envelope.get("message", ""),
@@ -625,8 +684,65 @@ class JavdbApiClient:
         self.set_token(token)
         return token, data
 
-    def startup(self) -> dict[str, Any]:
-        return self._request("GET", "/api/v1/startup")
+    def login_with_token(
+        self,
+        token: str,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Authenticate using a user-supplied Authorization/Bearer token (RAM-only).
+
+        Strips an optional leading ``Bearer `` prefix, stores the token in RAM,
+        verifies it against ``GET /api/v1/users``, and returns ``(clean_token, data)``.
+        Clears the in-memory token and raises ``JavdbApiError`` (UNAUTHENTICATED) on
+        any validation failure.
+        """
+        clean_token = _normalize_auth_token(token)
+        if not clean_token:
+            raise JavdbApiError(
+                "请输入有效的访问令牌", state=JavdbPageState.UNAUTHENTICATED
+            )
+        self.set_token(clean_token)
+        try:
+            data = self._request("GET", "/api/v1/users", cancel_check=cancel_check)
+        except JavdbApiError as exc:
+            self.clear_token()
+            safe_msg = _redact_api_text(exc.message or str(exc))
+            if clean_token in safe_msg:
+                safe_msg = safe_msg.replace(clean_token, "[REDACTED]")
+            if exc.state in (JavdbPageState.UNAUTHENTICATED, JavdbPageState.SESSION_EXPIRED):
+                msg = "访问令牌无效或已过期，请核对后重试"
+            else:
+                msg = safe_msg or "访问令牌验证失败，请核对后重试"
+            raise JavdbApiError(
+                msg,
+                state=JavdbPageState.UNAUTHENTICATED,
+                action=exc.action,
+                status_code=exc.status_code,
+            ) from None
+        except Exception as exc:
+            self.clear_token()
+            safe_err = _redact_api_text(str(exc))
+            if clean_token in safe_err:
+                safe_err = safe_err.replace(clean_token, "[REDACTED]")
+            raise JavdbApiError(
+                safe_err or "访问令牌验证失败，请重试",
+                state=JavdbPageState.UNAUTHENTICATED,
+            ) from None
+        return clean_token, data
+
+    def startup(
+        self,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        params = {field: _LOGIN_DEVICE_FIELDS[field] for field in _STARTUP_QUERY_FIELDS}
+        return self._request(
+            "GET",
+            "/api/v1/startup",
+            params=params,
+            cancel_check=cancel_check,
+        )
 
     # ---------------------------------------------- gateway endpoint methods (B3)
     def movie_reviews(

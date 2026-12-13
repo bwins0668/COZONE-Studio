@@ -666,6 +666,7 @@ class _RegisteredStream:
     trusted_proxy: str | None = None
     is_live: bool = False
     is_audio: bool = False
+    is_remux: bool = False
     force_ffmpeg_wav: bool = False
     audio_ext: str = ""
     target_duration: float = 0.0
@@ -1362,6 +1363,8 @@ class LocalCinemaProxy:
         self._access_seq: int = 0
         self._remux_sessions: set[object] = set()
         self._active_client_sockets: dict[str, set[socket.socket]] = {}
+        self._keepalive_client_sockets: dict[str, set[socket.socket]] = {}
+        self._sock_last_token: dict[socket.socket, str] = {}
         self._all_client_sockets: set[socket.socket] = set()
         self._active_upstream_resps: dict[str, set[object]] = {}
         self._inflight_upstream_sockets: set[object] = set()
@@ -1655,6 +1658,23 @@ class LocalCinemaProxy:
             return
         with self._lock:
             self._all_client_sockets.discard(sock)
+            prev_tok = self._sock_last_token.pop(sock, None)
+            if prev_tok:
+                kb = self._keepalive_client_sockets.get(prev_tok)
+                if kb is not None:
+                    kb.discard(sock)
+                    if not kb:
+                        self._keepalive_client_sockets.pop(prev_tok, None)
+
+    def _pop_keepalive_sockets_locked(self, token: str) -> list[object]:
+        ksocks = self._keepalive_client_sockets.pop(token, None)
+        if not ksocks:
+            return []
+        out = list(ksocks)
+        for s in out:
+            if self._sock_last_token.get(s) == token:
+                self._sock_last_token.pop(s, None)
+        return out
 
     def _register_client_socket(
         self,
@@ -1676,6 +1696,15 @@ class LocalCinemaProxy:
                 root_reg = self._streams.get(reg.root_token)
                 if root_reg is not None and root_reg.cancelled:
                     return False
+            prev_tok = self._sock_last_token.get(sock)
+            if prev_tok and prev_tok != token:
+                old_kb = self._keepalive_client_sockets.get(prev_tok)
+                if old_kb is not None:
+                    old_kb.discard(sock)
+                    if not old_kb:
+                        self._keepalive_client_sockets.pop(prev_tok, None)
+            self._sock_last_token[sock] = token
+            self._keepalive_client_sockets.setdefault(token, set()).add(sock)
             self._active_client_sockets.setdefault(token, set()).add(sock)
             return True
 
@@ -1860,6 +1889,7 @@ class LocalCinemaProxy:
                     reg.cancelled = True
                     reg.prefetch_gen += 1
                 client_socks.extend(self._active_client_sockets.pop(tok, ()))
+                client_socks.extend(self._pop_keepalive_sockets_locked(tok))
                 up_resps.extend(self._active_upstream_resps.pop(tok, ()))
                 tok_inflight = self._inflight_upstream_by_token.pop(tok, ())
                 for s in tok_inflight:
@@ -1903,6 +1933,7 @@ class LocalCinemaProxy:
                         reg.cancelled = True
                     reg.prefetch_gen += 1
                 client_socks.extend(self._active_client_sockets.pop(tok, ()))
+                client_socks.extend(self._pop_keepalive_sockets_locked(tok))
                 up_resps.extend(self._active_upstream_resps.pop(tok, ()))
                 tok_inflight = self._inflight_upstream_by_token.pop(tok, ())
                 for s in tok_inflight:
@@ -1932,6 +1963,10 @@ class LocalCinemaProxy:
                 reg.prefetch_gen += 1
             client_socks: list[object] = [s for bucket in self._active_client_sockets.values() for s in bucket]
             self._active_client_sockets.clear()
+            for bucket in self._keepalive_client_sockets.values():
+                client_socks.extend(bucket)
+            self._keepalive_client_sockets.clear()
+            self._sock_last_token.clear()
             client_socks.extend(self._all_client_sockets)
             self._all_client_sockets.clear()
             inflight_socks = list(self._inflight_upstream_sockets)
@@ -2175,6 +2210,10 @@ class LocalCinemaProxy:
             s for bucket in self._active_client_sockets.values() for s in bucket
         ]
         self._active_client_sockets.clear()
+        for bucket in self._keepalive_client_sockets.values():
+            client_socks.extend(bucket)
+        self._keepalive_client_sockets.clear()
+        self._sock_last_token.clear()
         client_socks.extend(self._all_client_sockets)
         self._all_client_sockets.clear()
         inflight_socks = list(self._inflight_upstream_sockets)
@@ -2422,6 +2461,7 @@ class LocalCinemaProxy:
                 protected.discard(ev_root)
 
             evict_socks.extend(self._active_client_sockets.pop(evict_key, ()))
+            evict_socks.extend(self._pop_keepalive_sockets_locked(evict_key))
             evict_resps.extend(self._active_upstream_resps.pop(evict_key, ()))
             tok_inflight = self._inflight_upstream_by_token.pop(evict_key, ())
             for s in tok_inflight:
@@ -2768,7 +2808,33 @@ class LocalCinemaProxy:
         with self._lock:
             remux_list = list(self._remux_sessions)
             self._remux_sessions.clear()
+            remux_tokens: set[str] = set(self._active_remux_by_token.keys())
             self._active_remux_by_token.clear()
+            for tok, reg in self._streams.items():
+                if reg.is_remux:
+                    remux_tokens.add(tok)
+            tree_tokens: set[str] = set()
+            for tok in remux_tokens:
+                tree_tokens.update(self._resolve_tree_tokens_locked(tok))
+            client_socks: list[object] = []
+            inflight_socks: list[object] = []
+            up_resps: list[object] = []
+            for tok in tree_tokens:
+                self._clear_pin_locked(tok)
+                reg = self._streams.get(tok)
+                if reg is not None:
+                    reg.cancelled = True
+                    reg.prefetch_gen += 1
+                client_socks.extend(self._active_client_sockets.pop(tok, ()))
+                client_socks.extend(self._pop_keepalive_sockets_locked(tok))
+                up_resps.extend(self._active_upstream_resps.pop(tok, ()))
+                tok_inflight = self._inflight_upstream_by_token.pop(tok, ())
+                for s in tok_inflight:
+                    self._inflight_upstream_sockets.discard(s)
+                    inflight_socks.append(s)
+        self._abort_unique_sockets(client_socks + inflight_socks)
+        for resp in up_resps:
+            self._abort_upstream_response(resp)
         for rmx in remux_list:
             try:
                 rmx.close()
@@ -2805,6 +2871,7 @@ class LocalCinemaProxy:
             filter_ads=False,
             public_only=bool(public_only),
             trusted_proxy=trusted,
+            is_remux=True,
             start_sec=ss,
         )
         with self._lock:
@@ -2835,6 +2902,7 @@ class LocalCinemaProxy:
                     sub_reg.cancelled = True
                     sub_reg.prefetch_gen += 1
                 sub_client = list(self._active_client_sockets.pop(sub_tok, ()))
+                sub_client.extend(self._pop_keepalive_sockets_locked(sub_tok))
                 sub_resps = list(self._active_upstream_resps.pop(sub_tok, ()))
                 sub_inflight = list(self._inflight_upstream_by_token.pop(sub_tok, ()))
                 for s in sub_inflight:

@@ -9,7 +9,7 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
-from PySide6.QtCore import QObject, SIGNAL, QUrl, Qt, Signal
+from PySide6.QtCore import QObject, SIGNAL, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QSizePolicy,
@@ -74,6 +74,9 @@ _PANEL_MIN_WIDTH = 420
 _PANEL_DEFAULT_WIDTH = 540
 _DETAIL_CACHE_MAX = 32
 _DETAIL_CACHE_TTL_S = 300.0
+_CATALOG_CACHE_MAX = 24
+_CATALOG_CACHE_TTL_S = 300.0
+_INTERACTIVE_CATALOG_TIMEOUT_S = 2.6
 
 
 def _is_site_url(url: QUrl) -> bool:
@@ -450,8 +453,12 @@ class JavdbSectionPage(DbSectionPage):
         self._apply_panel()
 
     def handle_escape(self) -> bool:
-        # Esc 逐级消费：大图 → 整页还原为侧幕 → 关闭面板 → False（交由门户退出）
+        # Esc 逐级消费：大图 → 整页还原为侧幕 → 关闭面板 → 收起网页登录 → False（交由门户退出）
         if self._detail_page is None:
+            ctrl = self._controller
+            if ctrl is not None and not ctrl._closed and ctrl.web_bridge.isVisible():
+                ctrl._hide_web_view()
+                return True
             return False
         if not self._detail_page.consume_escape():
             if self._panel_state == "full" and self._want_full and self._fits_side():
@@ -626,6 +633,7 @@ class _JavdbWorkspaceController(QObject):
         # J2：宿主从 Dialog 换成显式注入的 surface（板块页）；host 提供 StudioWindow
         # 的 settings 通道（portal studio.s），全局代理 getter 不再猜 parent。
         self.surface = surface
+        self._layout = layout
         self._closed = False
         self._category_id = "home"
         self._keyword = ""
@@ -641,6 +649,15 @@ class _JavdbWorkspaceController(QObject):
         self._current_detail: JavdbDetailResult | None = None
         self._detail_cache_lock = threading.Lock()
         self._detail_cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+        self._catalog_cache_lock = threading.Lock()
+        self._catalog_cache: OrderedDict[tuple[str, str, int, str], tuple[float, JavdbCatalogResult]] = OrderedDict()
+        self._catalog_swr_key: tuple[str, str, int, str] | None = None
+        self._displayed_catalog_key: tuple[str, str, int, str] | None = None
+        self._catalog_timeout_s: float = _INTERACTIVE_CATALOG_TIMEOUT_S
+        self._catalog_pending_meta: tuple[int, tuple[str, str, int, str], int, bool] | None = None
+        self._catalog_deadline_timer = QTimer(self)
+        self._catalog_deadline_timer.setSingleShot(True)
+        self._catalog_deadline_timer.timeout.connect(self._on_catalog_timeout)
         self._host_window = host
         self._login_note = ""  # 自动登录失败原因；不让随后的目录状态文案盖掉
 
@@ -648,12 +665,19 @@ class _JavdbWorkspaceController(QObject):
         self.transport = JavdbTransport(
             self.session_store,
             global_proxy_getter=_make_global_proxy_getter(host),
+            timeout=_INTERACTIVE_CATALOG_TIMEOUT_S,
         )
         # Official mobile API client (jdforrepam.com): the javdb.com HTML routes are
         # geo-blocked from this host while the official API host is reachable, so the
         # cinema pipeline prefers the API and only falls back to HTML scraping when
         # the API client is unavailable (e.g. after shutdown).
         self.api_client = JavdbApiClient(proxy_getter=self.transport.effective_proxy)
+        raw_api_timeout = getattr(self.api_client, "_timeout", None)
+        if isinstance(raw_api_timeout, (int, float)) and float(raw_api_timeout) > _INTERACTIVE_CATALOG_TIMEOUT_S:
+            try:
+                self.api_client._timeout = float(_INTERACTIVE_CATALOG_TIMEOUT_S)
+            except Exception:
+                pass
         if self.session_store.api_token():
             self.api_client.set_token(self.session_store.api_token())
 
@@ -731,6 +755,8 @@ class _JavdbWorkspaceController(QObject):
         self.web_bridge.auth_changed.connect(self._on_web_auth_changed)
         self.web_bridge.html_snapshot_ready.connect(self._on_html_snapshot_ready)
         self.web_bridge.open_external_requested.connect(self._on_open_external)
+        if hasattr(self.web_bridge, "sync_requested"):
+            self.web_bridge.sync_requested.connect(self._on_home_requested)
 
         # Cinema stage（J6：item_selected 由板块页接管 → DbDetailPage 挂载）
         self.cinema_stage.category_selected.connect(self._on_category_selected)
@@ -759,6 +785,7 @@ class _JavdbWorkspaceController(QObject):
         # J6/A12：browser tab 退役后「首页」不再开官方网页，回到目录首页
         if self._closed:
             return
+        self._hide_web_view()
         self._cancel_detail_play()
         self._category_id = "home"
         self._keyword = ""
@@ -782,6 +809,10 @@ class _JavdbWorkspaceController(QObject):
             device_uuid=self.session_store.api_device_uuid() or "",
         )
         dialog.login_succeeded.connect(self._on_login_dialog_succeeded)
+        if hasattr(dialog, "web_login_requested"):
+            dialog.web_login_requested.connect(
+                lambda d=dialog: self._on_web_login_requested(d)
+            )
         self._login_dialog = dialog
         try:
             dialog.exec()
@@ -792,8 +823,54 @@ class _JavdbWorkspaceController(QObject):
             except RuntimeError:
                 pass
 
+    def _on_web_login_requested(self, dialog: object | None = None) -> None:
+        if dialog is not None:
+            try:
+                reject = getattr(dialog, "reject", None)
+                if callable(reject):
+                    reject()
+                else:
+                    close = getattr(dialog, "close", None)
+                    if callable(close):
+                        close()
+            except RuntimeError:
+                pass
+        if self._closed:
+            return
+        if self.web_bridge is not None and self.web_bridge.is_available:
+            self._reveal_web_view()
+            self.web_bridge.open_login()
+            self.auth_panel.set_status_text("已在内置网页打开登录页，完成后点击首页返回目录")
+        else:
+            self.auth_panel.set_status_text("当前精简环境不支持内置网页，请使用访问令牌登录")
+
+    def _reveal_web_view(self) -> None:
+        if self._closed or self.web_bridge is None:
+            return
+        if self._layout.indexOf(self.web_bridge) < 0:
+            self._layout.addWidget(self.web_bridge, 1)
+        self.cinema_splitter.hide()
+        set_tb = getattr(self.web_bridge, "set_toolbar_visible", None)
+        if callable(set_tb):
+            set_tb(True)
+        self.web_bridge.show()
+        self.web_bridge.raise_()
+
+    def _hide_web_view(self) -> None:
+        if self.web_bridge is not None:
+            try:
+                self.web_bridge.hide()
+            except RuntimeError:
+                pass
+        if not self._closed:
+            try:
+                self.cinema_splitter.show()
+            except RuntimeError:
+                pass
+
     def _on_login_dialog_succeeded(self, token: str, device_uuid: str, username: str) -> None:
         # B4 对话框已完成 client.login；controller 侧走既有登录流水线（token RAM-only）
+        self._hide_web_view()
         self._apply_login_success(token, device_uuid, username)
 
     def _set_auth_state_safe(self, authenticated: bool, account_hint: str = "") -> None:
@@ -818,6 +895,7 @@ class _JavdbWorkspaceController(QObject):
         self.auth_panel.set_status_text("已登录，可搜索、收藏和播放")
         self._sync_remember_hint()
         self._clear_detail_cache()
+        self._clear_catalog_cache()
         _log_step("auth", "login", True, "token applied (RAM only)")
         page = self._detail_page()
         if page is not None:  # 在详情页里登录：原地重载，不用退回目录再点一次
@@ -934,6 +1012,7 @@ class _JavdbWorkspaceController(QObject):
         self.player_window.stop_and_close()
         self._current_detail = None
         self._clear_detail_cache()
+        self._clear_catalog_cache()
         try:
             self.cinema_stage.clear_stage()
         except Exception:
@@ -962,6 +1041,7 @@ class _JavdbWorkspaceController(QObject):
     def _on_proxy_changed(self, mode: str, custom_proxy: str) -> None:
         if self._closed:
             return
+        self._clear_catalog_cache()
         effective = self.transport.set_proxy_config(mode, custom_proxy)
         if mode == "custom" and custom_proxy.strip() and effective is None:
             self.auth_panel.set_status_text("代理地址无效：仅支持 http(s):// 或 socks5(h)://")
@@ -981,12 +1061,12 @@ class _JavdbWorkspaceController(QObject):
     def _on_refresh_requested(self) -> None:
         if self._closed:
             return
-        self._load_catalog(self._category_id, keyword=self._keyword, page=self._page)
+        self._load_catalog(self._category_id, keyword=self._keyword, page=self._page, force_refresh=True)
 
     def _on_retry_requested(self) -> None:
         if self._closed:
             return
-        self._load_catalog(self._category_id, keyword=self._keyword, page=self._page)
+        self._load_catalog(self._category_id, keyword=self._keyword, page=self._page, force_refresh=True)
 
     # ------------------------------------------------------------------ Detail page helpers
     def _detail_page(self) -> DbDetailPage | None:
@@ -1026,6 +1106,65 @@ class _JavdbWorkspaceController(QObject):
     def _clear_detail_cache(self) -> None:
         with self._detail_cache_lock:
             self._detail_cache.clear()
+
+    def set_catalog_timeout_s(self, timeout_s: float) -> None:
+        """Configure interactive catalog/search timeout budget in seconds (RAM-only)."""
+        budget = max(0.05, float(timeout_s))
+        self._catalog_timeout_s = budget
+        if self.api_client is not None and isinstance(getattr(self.api_client, "_timeout", None), (int, float)):
+            try:
+                self.api_client._timeout = budget
+            except Exception:
+                pass
+        if isinstance(getattr(self.transport, "_timeout", None), (int, float)):
+            try:
+                self.transport._timeout = budget
+            except Exception:
+                pass
+
+    def _catalog_cache_key(
+        self,
+        category_id: str,
+        *,
+        keyword: str = "",
+        page: int = 1,
+    ) -> tuple[str, str, int, str]:
+        clean_kw = str(keyword or "").strip()
+        clean_cat = str(category_id or "home").strip() or "home"
+        mode = "search" if clean_kw else ("api" if self._api_available() else "html")
+        flt = "" if clean_kw else clean_cat
+        return (mode, flt, max(1, int(page or 1)), clean_kw)
+
+    def _get_cached_catalog(self, key: tuple[str, str, int, str]) -> JavdbCatalogResult | None:
+        if self._closed:
+            return None
+        now = time.monotonic()
+        with self._catalog_cache_lock:
+            entry = self._catalog_cache.get(key)
+            if entry is None:
+                return None
+            ts, result = entry
+            if (now - ts) > _CATALOG_CACHE_TTL_S:
+                self._catalog_cache.pop(key, None)
+                return None
+            self._catalog_cache.move_to_end(key)
+            return result
+
+    def _put_cached_catalog(self, key: tuple[str, str, int, str], result: JavdbCatalogResult) -> None:
+        if self._closed or result.state != JavdbPageState.OK or not result.items:
+            return
+        now = time.monotonic()
+        with self._catalog_cache_lock:
+            self._catalog_cache[key] = (now, result)
+            self._catalog_cache.move_to_end(key)
+            while len(self._catalog_cache) > _CATALOG_CACHE_MAX:
+                self._catalog_cache.popitem(last=False)
+
+    def _clear_catalog_cache(self) -> None:
+        with self._catalog_cache_lock:
+            self._catalog_cache.clear()
+        self._catalog_swr_key = None
+        self._displayed_catalog_key = None
 
     def _notify(self, text: str, level: str = "info") -> None:
         """Status line plus, when a detail page is open, a notice on that page."""
@@ -1354,6 +1493,9 @@ class _JavdbWorkspaceController(QObject):
         release(worker)
 
     def _cancel_workers(self) -> None:
+        self._catalog_deadline_timer.stop()
+        self._catalog_pending_meta = None
+        self._catalog_swr_key = None
         try:
             self._catalog_gen = self.cinema_stage.next_request_generation()
         except Exception:
@@ -1369,6 +1511,7 @@ class _JavdbWorkspaceController(QObject):
         if not self._closed:
             try:
                 self.auth_panel.set_busy(False)
+                self.cinema_stage.set_background_refreshing(False)
             except Exception:
                 pass
 
@@ -1376,35 +1519,104 @@ class _JavdbWorkspaceController(QObject):
         client = self.api_client
         return client is not None and not client.is_closed()
 
-    def _load_catalog(self, category_id: str, *, keyword: str = "", page: int = 1) -> None:
+    def _load_catalog(
+        self,
+        category_id: str,
+        *,
+        keyword: str = "",
+        page: int = 1,
+        force_refresh: bool = False,
+    ) -> None:
         if self._closed:
             return
         stage = self.cinema_stage
         gen = stage.next_request_generation()
         self._catalog_gen = gen
+        self._catalog_deadline_timer.stop()
+        self._catalog_pending_meta = None
         prev, self._catalog_worker = self._catalog_worker, None
         self._release_worker(prev)
 
-        stage.set_loading(True, "正在加载目录…")
+        clean_cat = str(category_id or "home").strip() or "home"
+        clean_kw = str(keyword or "").strip()
+        page_num = max(1, int(page or 1))
+        cache_key = self._catalog_cache_key(clean_cat, keyword=clean_kw, page=page_num)
+
+        if force_refresh:
+            with self._catalog_cache_lock:
+                self._catalog_cache.pop(cache_key, None)
+            cached = None
+        else:
+            cached = self._get_cached_catalog(cache_key)
+
+        was_swr = cached is not None
+        if was_swr:
+            self._catalog_swr_key = cache_key
+            self._displayed_catalog_key = cache_key
+            stage.apply_catalog_result(cached, page=page_num, generation=gen)
+            self.catalog_applied.emit(True)
+            stage.set_background_refreshing(True, "正在后台刷新目录…")
+        else:
+            self._catalog_swr_key = None
+            if self._displayed_catalog_key != cache_key and stage.grid_model.rowCount() > 0:
+                stage.grid_model.set_items([])
+                self._displayed_catalog_key = None
+            stage.set_loading(True, "正在搜索…" if clean_kw else "正在加载目录…")
+
+        timeout_s = max(0.05, float(self._catalog_timeout_s))
         if self._api_available():
             self.auth_panel.set_busy(True, "正在加载目录 · 官方接口")
-            work = self._make_api_catalog_work(category_id, keyword=keyword, page=page, gen=gen)
+            work = self._make_api_catalog_work(
+                clean_cat, keyword=clean_kw, page=page_num, gen=gen, timeout_s=timeout_s
+            )
         else:
-            url = build_catalog_url(category_id, keyword=keyword, page=page)
-            requested_auth = (not keyword.strip()) and (category_id in AUTH_REQUIRED_CATEGORIES)
+            url = build_catalog_url(clean_cat, keyword=clean_kw, page=page_num)
+            requested_auth = (not clean_kw) and (clean_cat in AUTH_REQUIRED_CATEGORIES)
             self.auth_panel.set_busy(True, "正在加载目录 · 官方网页")
-            work = self._make_html_catalog_work(url, gen=gen, requested_auth=requested_auth)
+            work = self._make_html_catalog_work(
+                url, gen=gen, requested_auth=requested_auth, timeout_s=timeout_s
+            )
 
+        self._catalog_pending_meta = (gen, cache_key, page_num, was_swr)
         worker = FnWorker(work, parent=None, abandon=True)
         self._catalog_worker = worker
         QObject.connect(
             worker,
             SIGNAL("done(PyObject,PyObject)"),
             self,
-            lambda res, err, g=gen, wk=worker, p=page: self._on_catalog_done(g, wk, res, err, p),
+            lambda res, err, g=gen, wk=worker, p=page_num, ck=cache_key, swr=was_swr: self._on_catalog_done(
+                g, wk, res, err, p, cache_key=ck, was_swr=swr
+            ),
             Qt.QueuedConnection,
         )
+        self._catalog_deadline_timer.start(max(50, int(round(timeout_s * 1000.0))))
         worker.start()
+
+    def _on_catalog_timeout(self) -> None:
+        meta = self._catalog_pending_meta
+        self._catalog_pending_meta = None
+        if self._closed or meta is None:
+            return
+        gen, cache_key, page_num, was_swr = meta
+        if gen != self._catalog_gen or not self.cinema_stage.is_current_generation(gen):
+            return
+        wk, self._catalog_worker = self._catalog_worker, None
+        self._release_worker(wk)
+        self._catalog_swr_key = None
+        self.auth_panel.set_busy(False)
+        self.cinema_stage.set_background_refreshing(False)
+        _log_step("catalog", "timeout", False, f"budget={self._catalog_timeout_s:.2f}s swr={was_swr}")
+        if was_swr and self._displayed_catalog_key == cache_key and self.cinema_stage.item_count() > 0:
+            self.cinema_stage.set_loading(False)
+            self.auth_panel.set_status_text("已显示缓存目录（刷新超时，可重试）")
+            return
+        self.cinema_stage.set_loading(False)
+        self._displayed_catalog_key = None
+        timeout_result = JavdbCatalogResult(
+            state=JavdbPageState.NETWORK_ERROR,
+            message="目录加载超时，请检查网络或代理后重试",
+        )
+        self._apply_catalog_outcome(timeout_result, page=page_num, generation=gen)
 
     def _make_html_catalog_work(
         self,
@@ -1412,13 +1624,24 @@ class _JavdbWorkspaceController(QObject):
         *,
         gen: int,
         requested_auth: bool,
+        timeout_s: float = _INTERACTIVE_CATALOG_TIMEOUT_S,
     ) -> Callable[[Callable[[], bool]], JavdbCatalogResult]:
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+
         def _work(stop: Callable[[], bool]) -> JavdbCatalogResult:
+            timed_out = [False]
+
             def _cancelled() -> bool:
-                return self._closed or stop() or not self.cinema_stage.is_current_generation(gen)
+                if self._closed or stop() or not self.cinema_stage.is_current_generation(gen):
+                    return True
+                if time.monotonic() >= deadline:
+                    timed_out[0] = True
+                    return True
+                return False
 
             if _cancelled():
-                return JavdbCatalogResult(state=JavdbPageState.NETWORK_ERROR, message="已取消")
+                msg = "目录加载超时，请检查网络或代理后重试" if timed_out[0] else "已取消"
+                return JavdbCatalogResult(state=JavdbPageState.NETWORK_ERROR, message=msg)
             try:
                 resp = self.transport.get_html(
                     url,
@@ -1426,12 +1649,18 @@ class _JavdbWorkspaceController(QObject):
                     cancel_check=_cancelled,
                 )
             except JavdbTransportError as exc:
+                if timed_out[0]:
+                    return JavdbCatalogResult(
+                        state=JavdbPageState.NETWORK_ERROR,
+                        message="目录加载超时，请检查网络或代理后重试",
+                    )
                 return JavdbCatalogResult(
                     state=exc.state,
                     message=redact_portal_text(str(exc)) or state_label(exc.state),
                 )
             if _cancelled():
-                return JavdbCatalogResult(state=JavdbPageState.NETWORK_ERROR, message="已取消")
+                msg = "目录加载超时，请检查网络或代理后重试" if timed_out[0] else "已取消"
+                return JavdbCatalogResult(state=JavdbPageState.NETWORK_ERROR, message=msg)
             return parse_catalog_html(
                 resp.text,
                 status_code=resp.status_code,
@@ -1448,6 +1677,7 @@ class _JavdbWorkspaceController(QObject):
         keyword: str,
         page: int,
         gen: int,
+        timeout_s: float = _INTERACTIVE_CATALOG_TIMEOUT_S,
     ) -> Callable[[Callable[[], bool]], JavdbCatalogResult]:
         client = self.api_client
         stage = self.cinema_stage
@@ -1455,10 +1685,18 @@ class _JavdbWorkspaceController(QObject):
         client.set_token(token)
         hint = self.session_store.account_hint
         clean_keyword = str(keyword or "").strip()
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
 
         def _work(stop: Callable[[], bool]) -> JavdbCatalogResult:
+            timed_out = [False]
+
             def _cancelled() -> bool:
-                return self._closed or stop() or not stage.is_current_generation(gen)
+                if self._closed or stop() or not stage.is_current_generation(gen):
+                    return True
+                if time.monotonic() >= deadline:
+                    timed_out[0] = True
+                    return True
+                return False
 
             try:
                 if clean_keyword:
@@ -1486,9 +1724,19 @@ class _JavdbWorkspaceController(QObject):
                         type="all", filter_by="all", sort_by="update", page=page, cancel_check=_cancelled
                     )
             except JavdbApiError as exc:
+                if timed_out[0]:
+                    return JavdbCatalogResult(
+                        state=JavdbPageState.NETWORK_ERROR,
+                        message="目录加载超时，请检查网络或代理后重试",
+                    )
                 return JavdbCatalogResult(
                     state=exc.state,
                     message=redact_portal_text(exc.message) or state_label(exc.state),
+                )
+            if timed_out[0]:
+                return JavdbCatalogResult(
+                    state=JavdbPageState.NETWORK_ERROR,
+                    message="目录加载超时，请检查网络或代理后重试",
                 )
             return records_to_catalog_result(
                 data,
@@ -1505,14 +1753,22 @@ class _JavdbWorkspaceController(QObject):
         res: object,
         err: object,
         page: int,
+        *,
+        cache_key: tuple[str, str, int, str] | None = None,
+        was_swr: bool = False,
     ) -> None:
         if worker is self._catalog_worker:
             self._catalog_worker = None
+            self._catalog_deadline_timer.stop()
+            self._catalog_pending_meta = None
         self._release_worker(worker)
         if self._closed or gen != self._catalog_gen or not self.cinema_stage.is_current_generation(gen):
             return
+        self._catalog_deadline_timer.stop()
+        self._catalog_pending_meta = None
+        self._catalog_swr_key = None
         self.auth_panel.set_busy(False)
-        self.cinema_stage.set_loading(False)
+        self.cinema_stage.set_background_refreshing(False)
         ok_result = not err and isinstance(res, JavdbCatalogResult)
         _log_step(
             "catalog", "done",
@@ -1525,7 +1781,43 @@ class _JavdbWorkspaceController(QObject):
             result = JavdbCatalogResult(state=JavdbPageState.NETWORK_ERROR, message=msg)
         else:
             result = res
-        self._apply_catalog_outcome(result, page=page, generation=gen)
+
+        if result.state == JavdbPageState.OK and result.items and cache_key is not None:
+            self._put_cached_catalog(cache_key, result)
+        elif result.state in (JavdbPageState.UNAUTHENTICATED, JavdbPageState.SESSION_EXPIRED):
+            self._clear_catalog_cache()
+
+        swr_keep_cached = (
+            was_swr
+            and cache_key is not None
+            and self._displayed_catalog_key == cache_key
+            and self.cinema_stage.item_count() > 0
+        )
+        if swr_keep_cached and result.state == JavdbPageState.NETWORK_ERROR:
+            self.cinema_stage.set_loading(False)
+            self.auth_panel.set_status_text("已显示缓存目录（后台刷新失败）")
+            return
+
+        if swr_keep_cached and result.state == JavdbPageState.OK and result.items:
+            existing_keys = [it.key for it in self.cinema_stage._real_items()]
+            incoming_keys = [it.key for it in result.items]
+            if existing_keys == incoming_keys and bool(result.has_next_page) == bool(self.cinema_stage.has_next_page):
+                self.cinema_stage.set_loading(False)
+                if result.authenticated:
+                    safe_hint = redact_portal_text(result.account_hint).strip()
+                    if safe_hint:
+                        self.session_store.set_account_hint(safe_hint)
+                    self._set_auth_state_safe(True, safe_hint or self.session_store.account_hint)
+                elif not result.authenticated:
+                    status_text = redact_portal_text(result.message or state_label(result.state))
+                    self.auth_panel.set_status_text(self._login_note or status_text)
+                return
+
+        self.cinema_stage.set_loading(False)
+        self._displayed_catalog_key = (
+            cache_key if (result.state == JavdbPageState.OK and result.items) else None
+        )
+        self._apply_catalog_outcome(result, page=page, generation=gen, preserve_scroll=swr_keep_cached)
 
     def _apply_catalog_outcome(
         self,
@@ -1533,8 +1825,11 @@ class _JavdbWorkspaceController(QObject):
         *,
         page: int,
         generation: int | None = None,
+        preserve_scroll: bool = False,
     ) -> None:
-        if not self.cinema_stage.apply_catalog_result(result, page=page, generation=generation):
+        if not self.cinema_stage.apply_catalog_result(
+            result, page=page, generation=generation, preserve_scroll=preserve_scroll
+        ):
             return
         if result.authenticated:
             safe_hint = redact_portal_text(result.account_hint).strip()
@@ -1671,6 +1966,7 @@ class _JavdbWorkspaceController(QObject):
         self._auto_login_secret = None
         self._current_detail = None
         self._clear_detail_cache()
+        self._clear_catalog_cache()
         forget_secrets()
 
         for step in (

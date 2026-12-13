@@ -37,6 +37,7 @@ from ...core.search_history_store import (
 )
 from ..qthreads import FnWorker, disconnect_all, release
 from .ebook_widgets import AsyncCoverPool, EbookCatalogCard, normalize_book_card_dict
+from .motion import ShimmerSkeleton
 from .search_history_bar import SearchHistoryBar
 from .theme import studio_theme
 from .widgets import EmptyState, FlowLayout, StudioCard, _bind_theme_changed
@@ -82,6 +83,7 @@ class EbookDiscoverSection(QWidget):
     cache_book_requested = Signal(object)
     export_book_requested = Signal(object)
     manage_sources_requested = Signal()
+    _partial_received = Signal(object, str, object, object, int, int)
 
     def __init__(
         self,
@@ -118,12 +120,14 @@ class EbookDiscoverSection(QWidget):
         self._source_names: dict[str, str] = {}
         self._queried_source_count: int = 0
         self._last_error: str = ""
+        self._has_warm_cache_cards: bool = False
 
         self._cards: list[EbookCatalogCard] = []
         self._grid_cols: int = 2
         self.category_buttons: dict[str, QPushButton] = {}
         self.source_buttons: dict[str, QPushButton] = {}
 
+        self._partial_received.connect(self._on_partial_results, Qt.QueuedConnection)
         self._build_ui()
         self.apply_theme()
         _bind_theme_changed(self, "apply_theme")
@@ -360,6 +364,10 @@ class EbookDiscoverSection(QWidget):
         self.scroll_area.setWidget(self.grid_container)
         self.content_stack.addWidget(self.scroll_area)
 
+        self.loading_skeleton = ShimmerSkeleton(self.content_stack, rows=5, card_height=88)
+        self.loading_skeleton.setObjectName("ebookDiscoverLoadingSkeleton")
+        self.content_stack.addWidget(self.loading_skeleton)
+
         root.addWidget(self.content_stack, 1)
 
     def _resolve_categories(self) -> list[tuple[str, str]]:
@@ -387,6 +395,8 @@ class EbookDiscoverSection(QWidget):
                 f"QLabel#ebookDiscoverRetryLabel {{ color: {text_c}; background: transparent; }}"
             )
             self.retry_icon_label.setPixmap(studio_theme.pixmap("alert", "text", 15))
+            if hasattr(self, "loading_skeleton"):
+                self.loading_skeleton.update()
             self.update()
         except RuntimeError:
             pass
@@ -455,6 +465,7 @@ class EbookDiscoverSection(QWidget):
         self._shut = True
         self._req_gen += 1
         self._active_request_key = None
+        disconnect_all(self._partial_received)
         self._cancel_active_worker()
         self._hide_retry_banner()
         self._clear_cards()
@@ -527,13 +538,56 @@ class EbookDiscoverSection(QWidget):
         req_key: tuple[int, str, str, str, int] = (gen, target_sid, cat_key, "", safe_page)
         self._active_request_key = req_key
         self._cancel_active_worker()
-        self._enter_loading_feedback(
-            f"正在加载「{CATEGORY_LABELS.get(cat_key, '全部精选')}」书目…"
-        )
+
+        warm_cached: list[dict[str, Any]] = []
+        get_cached = getattr(self.hub, "get_cached_category", None)
+        if callable(get_cached):
+            try:
+                raw_cached = get_cached(cat_key, source_id=target_sid, page=safe_page)
+                if isinstance(raw_cached, list) and raw_cached:
+                    warm_cached = self._bind_items_to_source(
+                        [dict(it) for it in raw_cached if isinstance(it, dict)],
+                        target_sid,
+                    )
+            except Exception:
+                warm_cached = []
+
+        self._has_warm_cache_cards = bool(warm_cached)
+        if warm_cached:
+            self._raw_items = warm_cached
+            self._source_counts = self._tally_item_sources(warm_cached)
+            self._queried_source_count = max(1 if target_sid else 0, len(self._source_counts))
+            self._render_filtered_results(
+                status_override=f"已加载缓存书目（共 {len(warm_cached)} 本）· 后台刷新中…",
+            )
+        else:
+            self._enter_loading_feedback(
+                f"正在加载「{CATEGORY_LABELS.get(cat_key, '全部精选')}」书目…"
+            )
 
         hub_ref = self.hub
         cancel_ev = threading.Event()
         self._active_cancel_event = cancel_ev
+
+        def _emit_partial(
+            partial_items: list[dict[str, Any]],
+            partial_counts: dict[str, int],
+            responded: int,
+            total: int,
+        ) -> None:
+            if cancel_ev.is_set() or self._shut:
+                return
+            try:
+                self._partial_received.emit(
+                    req_key,
+                    "category",
+                    list(partial_items or ()),
+                    dict(partial_counts or {}),
+                    int(responded),
+                    int(total),
+                )
+            except RuntimeError:
+                pass
 
         def _job(stop: Callable[[], bool]) -> dict[str, Any]:
             effective_stop = lambda: cancel_ev.is_set() or stop()
@@ -547,13 +601,15 @@ class EbookDiscoverSection(QWidget):
                 page=safe_page,
                 max_sources=8,
                 cancel=effective_stop,
+                on_partial=_emit_partial,
+                use_cache=False,
             )
             return {
                 "items": list(items or ()),
                 "sources": list(sources or ()),
             }
 
-        worker = FnWorker(_job, abandon=True)
+        worker = FnWorker(_job, parent=None, abandon=True)
         self._active_worker = worker
         worker.done.connect(
             lambda res, err, rk=req_key, w=worker: self._on_category_done(rk, w, res, err),
@@ -606,12 +662,33 @@ class EbookDiscoverSection(QWidget):
         gen = self._req_gen
         req_key: tuple[int, str, str, str, int] = (gen, target_sid, "", clean_q, safe_page)
         self._active_request_key = req_key
+        self._has_warm_cache_cards = False
         self._cancel_active_worker()
         self._enter_loading_feedback(f"正在检索「{clean_q}」…")
 
         hub_ref = self.hub
         cancel_ev = threading.Event()
         self._active_cancel_event = cancel_ev
+
+        def _emit_partial(
+            partial_items: list[dict[str, Any]],
+            partial_counts: dict[str, int],
+            responded: int,
+            total: int,
+        ) -> None:
+            if cancel_ev.is_set() or self._shut:
+                return
+            try:
+                self._partial_received.emit(
+                    req_key,
+                    "search",
+                    list(partial_items or ()),
+                    dict(partial_counts or {}),
+                    int(responded),
+                    int(total),
+                )
+            except RuntimeError:
+                pass
 
         def _job(stop: Callable[[], bool]) -> dict[str, Any]:
             effective_stop = lambda: cancel_ev.is_set() or stop()
@@ -623,8 +700,9 @@ class EbookDiscoverSection(QWidget):
                 clean_q,
                 source_id=target_sid,
                 page=safe_page,
-                max_workers=10,
+                max_workers=24,
                 cancel=effective_stop,
+                on_partial=_emit_partial,
             )
             if isinstance(payload, dict):
                 items = list(payload.get("items") or ())
@@ -642,7 +720,7 @@ class EbookDiscoverSection(QWidget):
                 "sources": list(sources or ()),
             }
 
-        worker = FnWorker(_job, abandon=True)
+        worker = FnWorker(_job, parent=None, abandon=True)
         self._active_worker = worker
         worker.done.connect(
             lambda res, err, rk=req_key, w=worker: self._on_search_done(rk, w, res, err),
@@ -865,16 +943,51 @@ class EbookDiscoverSection(QWidget):
 
     def _enter_loading_feedback(self, status_text: str) -> None:
         self.status_label.setText(status_text)
-        if not self._cards:
-            self._empty_action_mode = ""
-            self.empty_state.set_content(
-                "正在检索书源…",
-                "正在并发获取书目信息与封面，请稍候",
-                icon_name="globe",
-                action_text="",
-                secondary_text="",
-            )
-            self.content_stack.setCurrentWidget(self.empty_state)
+        self._empty_action_mode = ""
+        self._clear_cards()
+        self._raw_items = []
+        self._source_counts = {}
+        self.content_stack.setCurrentWidget(self.loading_skeleton)
+
+    def _on_partial_results(
+        self,
+        req_key: tuple[int, str, str, str, int],
+        mode: str,
+        items: Any,
+        source_counts: Any,
+        responded: int,
+        total: int,
+    ) -> None:
+        validated = self._validate_callback_key(req_key, expected_mode=mode, worker=None)
+        if validated is None:
+            return
+        _gen, target_sid, _cat_id, _kw, _page = validated
+        raw_items = [dict(it) for it in (items or ()) if isinstance(it, dict)]
+        bound_items = self._bind_items_to_source(raw_items, target_sid)
+
+        if target_sid:
+            counts = {target_sid: len(bound_items)} if bound_items else {}
+        elif isinstance(source_counts, dict) and source_counts:
+            counts = {str(k): max(0, int(v or 0)) for k, v in source_counts.items()}
+        else:
+            counts = self._tally_item_sources(bound_items)
+
+        resp_n = max(0, int(responded or 0))
+        tot_n = max(resp_n, int(total or 0))
+        if bound_items:
+            self._last_error = ""
+            self._has_warm_cache_cards = False
+            self._raw_items = bound_items
+            self._source_counts = counts
+            self._queried_source_count = max(resp_n, len(counts), 1 if target_sid else 0)
+            filtered = self._filter_items()
+            live_status = f"正在检索书源… 已响应 {resp_n}/{tot_n} · 已找到 {len(filtered)} 本"
+            self._render_filtered_results(status_override=live_status, keep_skeleton_if_empty=True)
+            if not filtered:
+                self.status_label.setText(live_status)
+        else:
+            found_n = len(self._filter_items()) if self._raw_items else 0
+            self.status_label.setText(f"正在检索书源… 已响应 {resp_n}/{tot_n} · 已找到 {found_n} 本")
 
     def _on_category_done(
         self,
@@ -894,8 +1007,13 @@ class EbookDiscoverSection(QWidget):
 
         _gen, target_sid, cat_id, _kw, page = validated
         self._active_request_key = None
+        had_warm_cache = self._has_warm_cache_cards
+        self._has_warm_cache_cards = False
 
         if error is not None:
+            if had_warm_cache and self._raw_items:
+                self.status_label.setText(f"已加载缓存书目 · 共 {len(self._filter_items())} 本")
+                return
             self._last_error = str(error)
             self._raw_items = []
             self._source_counts = {}
@@ -918,6 +1036,11 @@ class EbookDiscoverSection(QWidget):
         raw_items = [dict(it) for it in (payload.get("items") or ()) if isinstance(it, dict)]
         items = self._bind_items_to_source(raw_items, target_sid)
         sources = [dict(s) for s in (payload.get("sources") or ()) if isinstance(s, dict)]
+
+        if not items and had_warm_cache and self._raw_items:
+            self.refresh_sources(sources_snapshot=sources)
+            self.status_label.setText(f"已加载缓存书目 · 共 {len(self._filter_items())} 本")
+            return
 
         counts = self._tally_item_sources(items)
         enabled_sources = [s for s in sources if s.get("enabled", True)]
@@ -1361,19 +1484,30 @@ class EbookDiscoverSection(QWidget):
             row, col = divmod(idx, cols)
             self.grid_layout.addWidget(card, row, col)
 
-    def _render_filtered_results(self) -> None:
+    def _render_filtered_results(
+        self,
+        *,
+        status_override: str = "",
+        keep_skeleton_if_empty: bool = False,
+    ) -> None:
         filtered = self._filter_items()
-        n_sources = (
-            1
-            if self._active_source_id
-            else max(self._queried_source_count, len(self._source_counts))
-        )
-        self.status_label.setText(f"已检索 {n_sources} 个书源 · 共 {len(filtered)} 本")
+        if status_override:
+            self.status_label.setText(status_override)
+        else:
+            n_sources = (
+                1
+                if self._active_source_id
+                else max(self._queried_source_count, len(self._source_counts))
+            )
+            self.status_label.setText(f"已检索 {n_sources} 个书源 · 共 {len(filtered)} 本")
 
         self._clear_cards()
 
         if not filtered:
-            self._show_contextual_empty_state()
+            if keep_skeleton_if_empty:
+                self.content_stack.setCurrentWidget(self.loading_skeleton)
+            else:
+                self._show_contextual_empty_state()
             return
 
         by_id, by_url, by_identity = self._build_store_lookup()

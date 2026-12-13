@@ -103,6 +103,10 @@ def link_ends_declared_v018(old, new, *, text=None):
         merged_sources = [raw_u]
         if (re.fullmatch(r"https?://web\.archive\.org/web/[^/]+/", u, re.I) and links
                 and (text is None or u + links[0] in text)):
+            if text is not None and re.search(re.escape(u) + r"(?!https?://)", text, re.I):
+                if u not in transformed:
+                    transformed.append(u)
+                projected.setdefault(raw_u, []).append(u)
             nxt_u = links.pop(0)
             u += nxt_u
             merged_sources.append(nxt_u)
@@ -314,6 +318,9 @@ def test_paired_share_corpus_drops_no_link():
      ["https://web.archive.org/web/2024/", IG], ["https://web.archive.org/web/2024/" + IG]),
     (("https://web.archive.org/web/2024/" + IG + "\n") * 2,
      ["https://web.archive.org/web/2024/", IG], ["https://web.archive.org/web/2024/" + IG]),
+    ("(see https://web.archive.org/web/2024/) and [https://web.archive.org/web/2024/" + IG + "]",
+     ["https://web.archive.org/web/2024/", IG],
+     ["https://web.archive.org/web/2024/", "https://web.archive.org/web/2024/" + IG]),
 ])
 def test_archive_declaration_requires_literal_adjacency_and_first_source_order(text, old, want):
     assert link_ends_declared_v018(old, want, text=text)

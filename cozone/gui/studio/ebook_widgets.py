@@ -39,7 +39,7 @@ from ...core.ebook_ast import (
     BookMetadata,
     normalize_category_key,
 )
-from ..qthreads import FnWorker, release
+from ..qthreads import FnWorker, disconnect_all, release
 from .motion import attach_console_hover
 from .theme import resolved_tokens, studio_theme
 from .widgets import StatusBadge, _bind_theme_changed
@@ -814,6 +814,16 @@ class AsyncCoverPool(QObject):
         self._queue: deque[str] = deque()
         self._inflight: dict[str, FnWorker] = {}
         self._shut = False
+        inflight_ref = self._inflight
+
+        def _cleanup_on_destroy(*_args, _inflight=inflight_ref) -> None:
+            for worker in list(_inflight.values()):
+                worker.cancel()
+                disconnect_all(worker.done)
+                release(worker)
+            _inflight.clear()
+
+        self.destroyed.connect(_cleanup_on_destroy)
 
     @staticmethod
     def compute_key(item: dict[str, Any] | Any) -> str:
@@ -962,7 +972,7 @@ class AsyncCoverPool(QObject):
                     return None
                 return (str(path), img)
 
-            worker = FnWorker(_job, self, abandon=True)
+            worker = FnWorker(_job, parent=None, abandon=True)
             self._inflight[key] = worker
             worker.done.connect(
                 lambda res, err, k=key, w=worker: self._on_worker_done(k, w, res, err),
@@ -971,7 +981,9 @@ class AsyncCoverPool(QObject):
             worker.start()
 
     def _on_worker_done(self, key: str, worker: FnWorker, result: Any, error: Any) -> None:
-        self._inflight.pop(key, None)
+        if self._inflight.get(key) is worker:
+            self._inflight.pop(key, None)
+        disconnect_all(worker.done)
         release(worker)
         payload = self._pending_payloads.pop(key, None)
         refs = self._subscribers.pop(key, [])
@@ -1009,6 +1021,7 @@ class AsyncCoverPool(QObject):
         self._subscribers.clear()
         for worker in list(self._inflight.values()):
             worker.cancel()
+            disconnect_all(worker.done)
             release(worker)
         self._inflight.clear()
 

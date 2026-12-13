@@ -453,6 +453,72 @@ class _SubtitleOverlay(QLabel):
                 pass
 
 
+class _FloatingScrubPopup(QLabel):
+    """Click-through floating scrub timestamp pill that stays above native D3D11 QVideoWidget."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._shut = False
+        self.setObjectName("cinemaScrubBubblePopup")
+        self.setWindowFlags(
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowDoesNotAcceptFocus
+            | Qt.WindowTransparentForInput
+            | Qt.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAlignment(Qt.AlignCenter)
+        self.setTextFormat(Qt.PlainText)
+        self.setFont(mono_font(8.8, bold=True))
+        self.hide()
+        _bind_theme_changed(self, "apply_theme")
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        t = studio_theme.token
+        bg = QColor(t("surface3"))
+        self.setFont(mono_font(8.8, bold=True))
+        self.setStyleSheet(
+            "QLabel#cinemaScrubBubblePopup {"
+            f"  background: rgba({bg.red()}, {bg.green()}, {bg.blue()}, 242);"
+            f"  color: {t('text')};"
+            f"  border: 1px solid {t('border_strong')};"
+            "  border-radius: 9px;"
+            "  padding: 3px 8px;"
+            "}"
+        )
+
+    def show_at(self, text: str, global_pos: QPoint) -> None:
+        if self._shut or not _qt_valid(self):
+            return
+        if self.text() != text:
+            self.setText(text)
+        self.adjustSize()
+        self.move(global_pos)
+        if self.isHidden():
+            self.show()
+        self.raise_()
+
+    def shutdown(self) -> None:
+        if self._shut:
+            return
+        self._shut = True
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            unbind()
+        if _qt_valid(self):
+            try:
+                self.hide()
+            except RuntimeError:
+                pass
+
+
 def find_external_video_player() -> tuple[str, str]:
     """Detect an installed desktop player (PotPlayer / MPV / VLC) on Windows/macOS/Linux."""
     candidates: list[tuple[str, list[str]]] = [
@@ -814,7 +880,7 @@ class CinemaPlayerWidget(QFrame):
         self._ctrl_bar.setAttribute(Qt.WA_StyledBackground, True)
         self._ctrl_bar.setMouseTracking(True)
         ctrl = QHBoxLayout(self._ctrl_bar)
-        ctrl.setContentsMargins(2, 2, 2, 2)
+        ctrl.setContentsMargins(2, 6, 2, 2)
         ctrl.setSpacing(4)
 
         self.play_btn = QPushButton("", self._ctrl_bar)
@@ -999,6 +1065,7 @@ class CinemaPlayerWidget(QFrame):
         self._scrub_bubble.setTextFormat(Qt.PlainText)
         self._scrub_bubble.setFont(mono_font(8.8, bold=True))
         self._scrub_bubble.hide()
+        self._scrub_bubble_popup = _FloatingScrubPopup(self)
 
         # Timers
         self._save_timer = QTimer(self)
@@ -2949,6 +3016,8 @@ class CinemaPlayerWidget(QFrame):
                     f"  padding: 3px 8px;"
                     f"}}"
                 )
+            if hasattr(self, "_scrub_bubble_popup") and _qt_valid(self._scrub_bubble_popup):
+                self._scrub_bubble_popup.apply_theme()
         except RuntimeError:
             pass
 
@@ -3022,7 +3091,7 @@ class CinemaPlayerWidget(QFrame):
         hint = self._scrub_hint_for_ms(ms, dur)
         return f"{tc} · {hint}" if hint else tc
 
-    def _position_scrub_bubble_for_x(self, x: float | int) -> None:
+    def _position_scrub_bubble_for_x(self, x: float | int) -> QPoint:
         bw = max(1, self._scrub_bubble.width())
         bh = max(1, self._scrub_bubble.height())
         slider_w = max(1, self.seek_slider.width())
@@ -3035,6 +3104,7 @@ class CinemaPlayerWidget(QFrame):
         bx = max(pad_x, min(max_bx, anchor.x() - bw // 2))
         by = max(pad_y, min(max_by, anchor.y() - bh - 6))
         self._scrub_bubble.move(bx, by)
+        return QPoint(bx, by)
 
     def _on_seek_hover_moved(self, x: float) -> None:
         if self._shut or self._live_mode:
@@ -3047,16 +3117,34 @@ class CinemaPlayerWidget(QFrame):
         if self._scrub_bubble.text() != text:
             self._scrub_bubble.setText(text)
         self._scrub_bubble.adjustSize()
-        self._position_scrub_bubble_for_x(x)
-        if self._scrub_bubble.isHidden():
-            self._scrub_bubble.show()
-        self._scrub_bubble.raise_()
+        pos = self._position_scrub_bubble_for_x(x)
+        is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+        if is_offscreen:
+            if hasattr(self, "_scrub_bubble_popup") and _qt_valid(self._scrub_bubble_popup) and not self._scrub_bubble_popup.isHidden():
+                self._scrub_bubble_popup.hide()
+            if self._scrub_bubble.isHidden():
+                self._scrub_bubble.show()
+            self._scrub_bubble.raise_()
+        else:
+            if not self._scrub_bubble.isHidden():
+                self._scrub_bubble.hide()
+            if hasattr(self, "_scrub_bubble_popup") and _qt_valid(self._scrub_bubble_popup):
+                if self.isVisible() and self.seek_slider.isVisible():
+                    self._scrub_bubble_popup.show_at(text, self.mapToGlobal(pos))
+                elif not self._scrub_bubble_popup.isHidden():
+                    self._scrub_bubble_popup.hide()
         if self._is_fullscreen:
             self._reveal_fullscreen_chrome()
 
     def _hide_scrub_bubble(self) -> None:
-        if hasattr(self, "_scrub_bubble") and not self._scrub_bubble.isHidden():
+        if hasattr(self, "_scrub_bubble") and _qt_valid(self._scrub_bubble) and not self._scrub_bubble.isHidden():
             self._scrub_bubble.hide()
+        if (
+            hasattr(self, "_scrub_bubble_popup")
+            and _qt_valid(self._scrub_bubble_popup)
+            and not self._scrub_bubble_popup.isHidden()
+        ):
+            self._scrub_bubble_popup.hide()
 
     def set_media_focus_owner(self, owner_key: str) -> None:
         self._focus_owner_override = str(owner_key or "").strip()
@@ -3079,7 +3167,7 @@ class CinemaPlayerWidget(QFrame):
                 or hasattr(p, "_claim_portal_media_focus")
                 or hasattr(p, "_register_portal_media_actions")
                 or hasattr(p, "_play_channel")
-                or p.objectName() == "dbPlayerWindow"
+                or p.objectName() in ("dbPlayerWindow", "cinemaPlayerWindow")
             ):
                 return True
             p = p.parentWidget()
@@ -3283,6 +3371,10 @@ class CinemaPlayerWidget(QFrame):
                 self.step_frame(1)
                 ev.accept()
                 return True
+        if key == Qt.Key_M and mods == Qt.NoModifier and not ev.isAutoRepeat():
+            self._on_m_hotkey()
+            ev.accept()
+            return True
         if key == Qt.Key_Escape and self._is_fullscreen:
             self.exit_fullscreen()
             ev.accept()
@@ -3472,7 +3564,12 @@ class CinemaPlayerWidget(QFrame):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if not self._scrub_bubble.isHidden():
+        popup_vis = (
+            hasattr(self, "_scrub_bubble_popup")
+            and _qt_valid(self._scrub_bubble_popup)
+            and not self._scrub_bubble_popup.isHidden()
+        )
+        if not self._scrub_bubble.isHidden() or popup_vis:
             bw = max(1, self._scrub_bubble.width())
             bh = max(1, self._scrub_bubble.height())
             pad_x = 4 if self.width() >= bw + 8 else 0
@@ -3480,11 +3577,19 @@ class CinemaPlayerWidget(QFrame):
             bx = max(pad_x, min(max(pad_x, self.width() - bw - pad_x), self._scrub_bubble.x()))
             by = max(pad_y, min(max(pad_y, self.height() - bh - pad_y), self._scrub_bubble.y()))
             self._scrub_bubble.move(bx, by)
+            if popup_vis:
+                self._scrub_bubble_popup.move(self.mapToGlobal(QPoint(bx, by)))
         if self._sub_track is not None:
             self._update_subtitle_overlay(self.current_position_ms())
 
     def moveEvent(self, event) -> None:  # noqa: N802
         super().moveEvent(event)
+        if (
+            hasattr(self, "_scrub_bubble_popup")
+            and _qt_valid(self._scrub_bubble_popup)
+            and not self._scrub_bubble_popup.isHidden()
+        ):
+            self._scrub_bubble_popup.move(self.mapToGlobal(self._scrub_bubble.pos()))
         if self._sub_track is not None:
             self._update_subtitle_overlay(self.current_position_ms())
 
@@ -3978,6 +4083,7 @@ class CinemaPlayerWidget(QFrame):
         self._failover_pending = False
         prev_proxy_url = self._cur_proxy_url
         prev_base_url = self._base_live_proxy_url
+        prev_pinned_url = self._pinned_proxy_url
         self._user_paused_or_stopped = False
         self._accept_live_callbacks = False
         self._playback_generation += 1
@@ -4102,6 +4208,8 @@ class CinemaPlayerWidget(QFrame):
             self._cancel_proxy_stream(prev_proxy_url)
         if prev_base_url and prev_base_url not in (prev_proxy_url, self._cur_proxy_url):
             self._cancel_proxy_stream(prev_base_url)
+        if prev_pinned_url and prev_pinned_url not in (prev_proxy_url, prev_base_url, self._cur_proxy_url):
+            self._cancel_proxy_stream(prev_pinned_url)
 
         mp = self._ensure_player()
         if mp is None:
@@ -4175,6 +4283,7 @@ class CinemaPlayerWidget(QFrame):
         if self._is_fullscreen and not keep_fullscreen:
             self.exit_fullscreen()
         prev_proxy_url = self._cur_proxy_url
+        prev_pinned_url = self._pinned_proxy_url
         self._cur_proxy_url = ""
         self._cur_raw_url = ""
         self._ab_loop.clear()
@@ -4184,6 +4293,8 @@ class CinemaPlayerWidget(QFrame):
             self._cancel_proxy_stream(prev_proxy_url)
         if prev_base_url and prev_base_url != prev_proxy_url:
             self._cancel_proxy_stream(prev_base_url)
+        if prev_pinned_url and prev_pinned_url not in (prev_proxy_url, prev_base_url):
+            self._cancel_proxy_stream(prev_pinned_url)
         if self._mp is not None and _qt_valid(self._mp):
             try:
                 self._mp.stop()
@@ -4841,6 +4952,7 @@ class CinemaPlayerWidget(QFrame):
                         if saved_pos > 0:
                             self._pending_seek_ms = saved_pos
                     prev_proxy_url = self._cur_proxy_url
+                    prev_base_url = self._base_live_proxy_url
                     remux_start_sec = 0.0 if self._live_mode else max(0.0, saved_pos / 1000.0)
                     try:
                         remux_url = self._proxy.register_remux_stream(
@@ -4859,10 +4971,16 @@ class CinemaPlayerWidget(QFrame):
                         )
                     self._remux_retried = True
                     self._cur_proxy_url = remux_url
+                    if self._live_mode:
+                        self._base_live_proxy_url = remux_url
                     self._pin_proxy_stream(remux_url)
                     if prev_proxy_url and prev_proxy_url != remux_url:
                         self._cancel_proxy_stream(prev_proxy_url)
+                    if prev_base_url and prev_base_url not in (prev_proxy_url, remux_url):
+                        self._cancel_proxy_stream(prev_base_url)
                     self._mp.stop()
+                    if prev_proxy_url:
+                        self._mp.setSource(QUrl())
                     self._mp.setSource(QUrl(remux_url))
                     self._mp.play()
                     self._load_watchdog.start(4000 if self._live_mode else 8000)
@@ -4880,9 +4998,13 @@ class CinemaPlayerWidget(QFrame):
             self._stall_timer.stop()
             self._save_timer.stop()
             prev_proxy_url = self._cur_proxy_url
+            prev_base_url = self._base_live_proxy_url
             self._cur_proxy_url = ""
+            self._base_live_proxy_url = ""
             if prev_proxy_url:
                 self._cancel_proxy_stream(prev_proxy_url)
+            if prev_base_url and prev_base_url != prev_proxy_url:
+                self._cancel_proxy_stream(prev_base_url)
             if self._mp is not None and _qt_valid(self._mp):
                 try:
                     self._mp.stop()
@@ -5138,7 +5260,11 @@ class CinemaPlayerWidget(QFrame):
                     timer.stop()
                 except RuntimeError:
                     pass
-        for overlay in (getattr(self, "_osd", None), getattr(self, "_subtitle_overlay", None)):
+        for overlay in (
+            getattr(self, "_osd", None),
+            getattr(self, "_subtitle_overlay", None),
+            getattr(self, "_scrub_bubble_popup", None),
+        ):
             if _qt_valid(overlay):
                 try:
                     overlay.shutdown()

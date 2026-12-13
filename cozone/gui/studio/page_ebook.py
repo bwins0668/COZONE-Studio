@@ -6,6 +6,7 @@ from dataclasses import replace
 import inspect
 import logging
 from pathlib import Path
+import threading
 import time
 import unicodedata
 from typing import Any
@@ -475,8 +476,27 @@ class EbookHubPage(QWidget):
         self._probe_worker: FnWorker | None = None
         self._import_worker: FnWorker | None = None
         self._switch_src_worker: FnWorker | None = None
+        self._active_workers: set[FnWorker] = set()
         self._bg_workers: set[FnWorker] = set()
+        self._shutdown_event = threading.Event()
         self._caching_keys: set[str] = set()
+
+        active_workers_ref = self._active_workers
+        shutdown_ev_ref = self._shutdown_event
+
+        def _cleanup_workers_on_destroy(
+            *_args,
+            _workers=active_workers_ref,
+            _ev=shutdown_ev_ref,
+        ) -> None:
+            _ev.set()
+            for w in list(_workers):
+                w.cancel()
+                disconnect_all(w.done)
+                release(w)
+            _workers.clear()
+
+        self.destroyed.connect(_cleanup_workers_on_destroy)
 
         self._active_session: Any | None = None
         self._active_online_item: dict[str, Any] | None = None
@@ -841,12 +861,26 @@ class EbookHubPage(QWidget):
             except TypeError:
                 fn()
 
+    def _register_worker(self, worker: FnWorker) -> FnWorker:
+        self._active_workers.add(worker)
+        return worker
+
+    def _retire_worker(self, worker: FnWorker | None, *, cancel: bool = False) -> None:
+        if worker is None:
+            return
+        self._active_workers.discard(worker)
+        self._bg_workers.discard(worker)
+        if cancel:
+            worker.cancel()
+        disconnect_all(worker.done)
+        release(worker)
+
     def _track_bg_worker(self, worker: FnWorker) -> None:
+        self._active_workers.add(worker)
         self._bg_workers.add(worker)
 
     def _release_bg_worker(self, worker: FnWorker) -> None:
-        self._bg_workers.discard(worker)
-        release(worker)
+        self._retire_worker(worker, cancel=False)
 
     def _is_direct_or_public_item(self, item: dict[str, Any]) -> bool:
         kind = str(item.get("kind") or "").strip().lower()
@@ -1049,10 +1083,14 @@ class EbookHubPage(QWidget):
         self.reflow_view.loading_lbl.setText(f"正在解析《{title}》章节结构…")
         self.reflow_view.loading_banner.show()
 
-        def _parse_job(_stop: Callable[[], bool]) -> BookDocument | None:
-            return self.store.load_book_document(bid)
+        store_ref = self.store
 
-        worker = FnWorker(_parse_job, self)
+        def _parse_job(stop: Callable[[], bool]) -> BookDocument | None:
+            if stop():
+                return None
+            return store_ref.load_book_document(bid)
+
+        worker = self._register_worker(FnWorker(_parse_job, parent=None, abandon=True))
         self._open_worker = worker
         worker.done.connect(
             lambda doc, err, g=gen, w=worker: self._on_local_doc_loaded(g, w, bid, title, init_ch, doc, err),
@@ -1072,7 +1110,7 @@ class EbookHubPage(QWidget):
     ) -> None:
         if self._open_worker is worker:
             self._open_worker = None
-        release(worker)
+        self._retire_worker(worker, cancel=False)
         if self._shutting_down or gen != self._open_gen:
             return
         self.reflow_view.loading_banner.hide()
@@ -1130,27 +1168,34 @@ class EbookHubPage(QWidget):
 
         if is_direct:
             last_emit = [0.0]
-
-            def _on_dl_prog(done_b: int, total_b: int, _label: str = "") -> None:
-                now = time.monotonic()
-                if now - last_emit[0] < 0.18 and done_b < total_b:
-                    return
-                last_emit[0] = now
-                if total_b > 0:
-                    pct = min(100, int((done_b * 100) / max(1, total_b)))
-                    self._status_message.emit(f"正在下载并校验《{title}》 ({pct}%)…")
-                else:
-                    kb = max(1, int(done_b // 1024))
-                    self._status_message.emit(f"正在下载并校验《{title}》 ({kb} KB)…")
+            shutdown_ev = self._shutdown_event
+            store_ref = self.store
 
             def _direct_job(stop: Callable[[], bool]) -> tuple[str, Path, BookDocument | None]:
+                def _on_dl_prog(done_b: int, total_b: int, _label: str = "") -> None:
+                    if shutdown_ev.is_set() or stop():
+                        return
+                    now = time.monotonic()
+                    if now - last_emit[0] < 0.18 and done_b < total_b:
+                        return
+                    last_emit[0] = now
+                    try:
+                        if total_b > 0:
+                            pct = min(100, int((done_b * 100) / max(1, total_b)))
+                            self._status_message.emit(f"正在下载并校验《{title}》 ({pct}%)…")
+                        else:
+                            kb = max(1, int(done_b // 1024))
+                            self._status_message.emit(f"正在下载并校验《{title}》 ({kb} KB)…")
+                    except RuntimeError:
+                        pass
+
                 bid, fpath = self._download_direct_or_public_item(norm_item, stop, progress_cb=_on_dl_prog)
                 preloaded_doc: BookDocument | None = None
                 if fpath.suffix.lower() != ".pdf" and not stop():
-                    preloaded_doc = self.store.load_book_document(bid)
+                    preloaded_doc = store_ref.load_book_document(bid)
                 return bid, fpath, preloaded_doc
 
-            worker = FnWorker(_direct_job, self)
+            worker = self._register_worker(FnWorker(_direct_job, parent=None, abandon=True))
             self._open_worker = worker
             worker.done.connect(
                 lambda res, err, g=gen, w=worker: self._on_direct_book_opened(
@@ -1162,20 +1207,23 @@ class EbookHubPage(QWidget):
             return
 
         # Legado chaptered full-book streaming session
+        hub_ref = self.hub
+        store_ref = self.store
+
         def _legado_job(stop: Callable[[], bool]) -> tuple[Any, BookDocument | None]:
             if stop():
                 return None, None
             try:
-                sess = self.hub.open_online_session(norm_item, self.store)
+                sess = hub_ref.open_online_session(norm_item, store_ref)
                 return sess, None
             except Exception:
                 if fallback_book_id:
-                    cached_doc = self.store.load_book_document(fallback_book_id)
+                    cached_doc = store_ref.load_book_document(fallback_book_id)
                     if cached_doc is not None and cached_doc.chapters:
                         return None, cached_doc
                 raise
 
-        worker = FnWorker(_legado_job, self)
+        worker = self._register_worker(FnWorker(_legado_job, parent=None, abandon=True))
         self._open_worker = worker
         worker.done.connect(
             lambda res, err, g=gen, w=worker: self._on_online_session_opened(
@@ -1204,7 +1252,7 @@ class EbookHubPage(QWidget):
     ) -> None:
         if self._open_worker is worker:
             self._open_worker = None
-        release(worker)
+        self._retire_worker(worker, cancel=False)
         if self._shutting_down or gen != self._open_gen:
             return
         self.reflow_view.loading_banner.hide()
@@ -1255,7 +1303,7 @@ class EbookHubPage(QWidget):
     ) -> None:
         if self._open_worker is worker:
             self._open_worker = None
-        release(worker)
+        self._retire_worker(worker, cancel=False)
 
         sess = result[0] if isinstance(result, tuple) and len(result) == 2 else None
         fallback_doc = result[1] if isinstance(result, tuple) and len(result) == 2 else None
@@ -1325,15 +1373,15 @@ class EbookHubPage(QWidget):
         self._cancel_open_worker()
         self._open_gen += 1
         if self._import_worker is not None:
-            self._import_worker.cancel()
-            disconnect_all(self._import_worker.done)
-            release(self._import_worker)
+            self._retire_worker(self._import_worker, cancel=True)
             self._import_worker = None
 
-        def _import_job(stop: Callable[[], bool]) -> list[str]:
-            return import_local_ebooks(clean_paths, self.store, cancel=stop)
+        store_ref = self.store
 
-        worker = FnWorker(_import_job, self)
+        def _import_job(stop: Callable[[], bool]) -> list[str]:
+            return import_local_ebooks(clean_paths, store_ref, cancel=stop)
+
+        worker = self._register_worker(FnWorker(_import_job, parent=None, abandon=True))
         self._import_worker = worker
         worker.done.connect(
             lambda ids, err, w=worker: self._on_paths_imported_and_open(w, ids, err, open_after=True),
@@ -1352,7 +1400,7 @@ class EbookHubPage(QWidget):
     ) -> None:
         if self._import_worker is worker:
             self._import_worker = None
-        release(worker)
+        self._retire_worker(worker, cancel=False)
         if self._shutting_down:
             return
         if error is not None:
@@ -1408,13 +1456,12 @@ class EbookHubPage(QWidget):
 
     def _cancel_open_worker(self) -> None:
         if self._open_worker is not None:
-            self._open_worker.cancel()
-            disconnect_all(self._open_worker.done)
-            release(self._open_worker)
+            self._retire_worker(self._open_worker, cancel=True)
             self._open_worker = None
 
     def shutdown(self) -> None:
         self._shutting_down = True
+        self._shutdown_event.set()
         self._open_gen += 1
         self._switch_src_gen += 1
         self._probe_gen += 1
@@ -1422,16 +1469,16 @@ class EbookHubPage(QWidget):
         for attr in ("_open_worker", "_probe_worker", "_import_worker", "_switch_src_worker"):
             w = getattr(self, attr, None)
             if w is not None:
-                w.cancel()
-                disconnect_all(w.done)
-                release(w)
+                self._retire_worker(w, cancel=True)
                 setattr(self, attr, None)
 
         for bg_w in list(self._bg_workers):
-            bg_w.cancel()
-            disconnect_all(bg_w.done)
-            release(bg_w)
+            self._retire_worker(bg_w, cancel=True)
         self._bg_workers.clear()
+
+        for active_w in list(self._active_workers):
+            self._retire_worker(active_w, cancel=True)
+        self._active_workers.clear()
         self._caching_keys.clear()
 
         for dlg_attr in ("_last_export_dialog", "_last_source_dialog"):
@@ -1538,22 +1585,25 @@ class EbookHubPage(QWidget):
 
         is_direct = self._is_direct_or_public_item(norm_item)
 
+        hub_ref = self.hub
+        store_ref = self.store
+
         def _cache_job(stop: Callable[[], bool]) -> str:
             if is_direct:
                 bid, _fpath = self._download_direct_or_public_item(norm_item, stop)
-                self.store.set_book_status(bid, "offline")
+                store_ref.set_book_status(bid, "offline")
                 return bid
-            sess = self.hub.open_online_session(norm_item, self.store)
+            sess = hub_ref.open_online_session(norm_item, store_ref)
             try:
                 doc = sess.download_full_book(max_workers=6, cancel=stop)
                 bid = str(getattr(sess, "book_id", "") or doc.metadata.book_id or "")
                 if bid:
-                    self.store.set_book_status(bid, "offline", total_chapters=len(doc.chapters))
+                    store_ref.set_book_status(bid, "offline", total_chapters=len(doc.chapters))
                 return bid
             finally:
                 sess.close()
 
-        worker = FnWorker(_cache_job, self, abandon=True)
+        worker = FnWorker(_cache_job, parent=None, abandon=True)
         self._track_bg_worker(worker)
         worker.done.connect(
             lambda bid, err, k=cache_key, t=title, w=worker: self._on_background_cache_done(k, t, w, bid, err),
@@ -1781,17 +1831,16 @@ class EbookHubPage(QWidget):
         if not files:
             return
         if self._import_worker is not None:
-            self._import_worker.cancel()
-            disconnect_all(self._import_worker.done)
-            release(self._import_worker)
+            self._retire_worker(self._import_worker, cancel=True)
             self._import_worker = None
 
         clean_paths = [Path(f) for f in files if f]
+        store_ref = self.store
 
         def _job(stop: Callable[[], bool]) -> list[str]:
-            return import_local_ebooks(clean_paths, self.store, cancel=stop)
+            return import_local_ebooks(clean_paths, store_ref, cancel=stop)
 
-        worker = FnWorker(_job, self)
+        worker = self._register_worker(FnWorker(_job, parent=None, abandon=True))
         self._import_worker = worker
         worker.done.connect(
             lambda ids, err, w=worker: self._on_paths_imported_and_open(
@@ -1914,9 +1963,7 @@ class EbookHubPage(QWidget):
         pre_alts = list(active_item.get("alternative_hits") or ())
 
         if self._switch_src_worker is not None:
-            self._switch_src_worker.cancel()
-            disconnect_all(self._switch_src_worker.done)
-            release(self._switch_src_worker)
+            self._retire_worker(self._switch_src_worker, cancel=True)
             self._switch_src_worker = None
 
         self._switch_src_gen += 1
@@ -1924,9 +1971,11 @@ class EbookHubPage(QWidget):
         self.reflow_view.loading_lbl.setText(f"正在检索《{title}》备用书源…")
         self.reflow_view.loading_banner.show()
 
+        hub_ref = self.hub
+
         def _find_job(stop: Callable[[], bool]) -> list[dict[str, Any]]:
             return self._query_alternative_sources(
-                self.hub,
+                hub_ref,
                 title,
                 author,
                 exclude_sid,
@@ -1934,7 +1983,7 @@ class EbookHubPage(QWidget):
                 cancel=stop,
             )
 
-        worker = FnWorker(_find_job, self)
+        worker = self._register_worker(FnWorker(_find_job, parent=None, abandon=True))
         self._switch_src_worker = worker
         worker.done.connect(
             lambda alts, err, g=gen, w=worker: self._on_alternative_sources_found(
@@ -1964,7 +2013,7 @@ class EbookHubPage(QWidget):
     ) -> None:
         if self._switch_src_worker is worker:
             self._switch_src_worker = None
-        release(worker)
+        self._retire_worker(worker, cancel=False)
         if self._shutting_down or gen != self._switch_src_gen:
             return
         self.reflow_view.loading_banner.hide()
@@ -2030,15 +2079,18 @@ class EbookHubPage(QWidget):
         self.reflow_view.loading_lbl.setText(f"正在切换至书源「{src_name}」…")
         self.reflow_view.loading_banner.show()
 
+        hub_ref = self.hub
+        store_ref = self.store
+
         def _switch_job(stop: Callable[[], bool]) -> tuple[Any, int]:
             if stop():
                 return None, ch_idx
-            sess = self.hub.open_online_session(merged_item, self.store)
+            sess = hub_ref.open_online_session(merged_item, store_ref)
             toc = list(getattr(sess, "toc", ()) or ())
             resolved_idx = self._match_chapter_index_across_toc(toc, ch_idx, target_chapter_title)
             return sess, resolved_idx
 
-        worker = FnWorker(_switch_job, self)
+        worker = self._register_worker(FnWorker(_switch_job, parent=None, abandon=True))
         self._open_worker = worker
         worker.done.connect(
             lambda res, err, g=gen, w=worker: self._on_alternative_source_applied(
@@ -2093,7 +2145,7 @@ class EbookHubPage(QWidget):
     ) -> None:
         if self._open_worker is worker:
             self._open_worker = None
-        release(worker)
+        self._retire_worker(worker, cancel=False)
 
         sess = result[0] if isinstance(result, tuple) and len(result) == 2 else None
         resolved_idx = int(result[1]) if isinstance(result, tuple) and len(result) == 2 else 0
@@ -2531,9 +2583,7 @@ class EbookHubPage(QWidget):
         if self._shutting_down:
             return
         if self._probe_worker is not None:
-            self._probe_worker.cancel()
-            disconnect_all(self._probe_worker.done)
-            release(self._probe_worker)
+            self._retire_worker(self._probe_worker, cancel=True)
             self._probe_worker = None
 
         self._probe_gen += 1
@@ -2545,10 +2595,12 @@ class EbookHubPage(QWidget):
         scope_txt = f"{len(target_ids)} 个书源" if target_ids else "全部书源"
         self.sources_status_lbl.setText(f"正在并发探测 {scope_txt} 延迟与可用性…")
 
-        def _probe_job(stop: Callable[[], bool]) -> dict[str, dict[str, Any]]:
-            return self.hub.probe_sources_health(target_ids, max_workers=12, cancel=stop)
+        hub_ref = self.hub
 
-        worker = FnWorker(_probe_job, self)
+        def _probe_job(stop: Callable[[], bool]) -> dict[str, dict[str, Any]]:
+            return hub_ref.probe_sources_health(target_ids, max_workers=12, cancel=stop)
+
+        worker = self._register_worker(FnWorker(_probe_job, parent=None, abandon=True))
         self._probe_worker = worker
         worker.done.connect(
             lambda reports, err, g=gen, w=worker: self._on_sources_probed(g, w, reports, err),
@@ -2565,7 +2617,7 @@ class EbookHubPage(QWidget):
     ) -> None:
         if self._probe_worker is worker:
             self._probe_worker = None
-        release(worker)
+        self._retire_worker(worker, cancel=False)
         if self._shutting_down or gen != self._probe_gen:
             return
 
