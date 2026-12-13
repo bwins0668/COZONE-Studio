@@ -56,6 +56,13 @@ from PySide6.QtWidgets import (
 
 from ...core import settings as _settings
 from ...core.audio_quality import AudioQuality
+from ...core.cnhifi_music_provider import (
+    AudiophileRadioStation,
+    BUILTIN_AUDIOPHILE_RADIOS,
+    get_audiophile_radio,
+    list_audiophile_radios,
+    pick_backup_audiophile_radio,
+)
 from ...core.search_history_store import shared_search_history_store, should_record_query
 from ..qthreads import FnWorker, release
 from .music_detail_view import (
@@ -72,6 +79,7 @@ _log = logging.getLogger("cozone.page_cnhifi")
 
 CNHIFI_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("latest", "最新上架"),
+    ("radio", "24/7 无损电台"),
     ("mandopop", "华语流行"),
     ("audiophile", "经典发烧"),
     ("ost", "影视原声"),
@@ -458,13 +466,22 @@ def _themed_spec_badge_colors(spec_text: str) -> tuple[QColor, QColor, QColor]:
         border = QColor(fg)
         border.setAlpha(165)
         return fg, bg, border
-    if any(tok in upper for tok in ("24BIT", "24 BIT", "96KHZ", "192KHZ", "HI-RES")):
+    if any(tok in upper for tok in ("24BIT", "24 BIT", "96KHZ", "192KHZ", "HI-RES", "FLAC", "LOSSLESS")):
         bg = QColor(studio_theme.token("accent_bg"))
         bg.setAlpha(244)
         fg = _ensure_wcag_fg(QColor(studio_theme.token("text")), bg, min_ratio=4.5)
         border = QColor(studio_theme.token("border_strong"))
         return fg, bg, border
     bg = QColor(studio_theme.token("card2"))
+    bg.setAlpha(244)
+    fg = _ensure_wcag_fg(QColor(studio_theme.token("text")), bg, min_ratio=4.5)
+    border = QColor(studio_theme.token("border_strong"))
+    return fg, bg, border
+
+
+def _themed_live_badge_colors(*, active: bool = False) -> tuple[QColor, QColor, QColor]:
+    """Return WCAG-compliant ``(fg, bg, border)`` 24/7 radio LIVE badge colors."""
+    bg = QColor(studio_theme.token("accent_bg" if active else "card"))
     bg.setAlpha(244)
     fg = _ensure_wcag_fg(QColor(studio_theme.token("text")), bg, min_ratio=4.5)
     border = QColor(studio_theme.token("border_strong"))
@@ -706,6 +723,10 @@ class _CnHifiAlbumDelegate(QStyledItemDelegate):
         self._resolved_covers: dict[str, str] = resolved_covers if resolved_covers is not None else {}
         self._hovered_row: int = -1
         self._cursor_pos: QPointF | None = None
+        self._active_radio_id: str = ""
+
+    def set_active_radio_id(self, station_id: str) -> None:
+        self._active_radio_id = str(station_id or "").strip()
 
     def set_hover_state(self, row: int, pos: QPointF | None) -> None:
         self._hovered_row = row
@@ -789,8 +810,23 @@ class _CnHifiAlbumDelegate(QStyledItemDelegate):
             painter.setPen(fg_col)
             painter.drawText(brect, Qt.AlignCenter, btxt)
 
-        # Bottom-right VIP badge (4-theme WCAG >= 4.5:1)
-        if bool(getattr(item, "vip", True)):
+        # Bottom-right LIVE (for 24/7 audiophile radio) or VIP badge (4-theme WCAG >= 4.5:1)
+        if bool(getattr(item, "is_radio", False)):
+            vf = mono_font(6.8, bold=True)
+            painter.setFont(vf)
+            sid = str(getattr(item, "station_id", "") or getattr(item, "id", "") or "")
+            is_on = bool(sid and sid == self._active_radio_id)
+            lbl_txt = "ON AIR" if is_on else "24/7"
+            fm_v = painter.fontMetrics()
+            vw = max(34.0, float(fm_v.horizontalAdvance(lbl_txt) + 12.0))
+            vrect = QRectF(cover_rect.right() - vw - 6.0, cover_rect.bottom() - 23.0, vw, 17.0)
+            live_fg, live_bg, live_border = _themed_live_badge_colors(active=is_on)
+            painter.setPen(QPen(live_border, 0.8))
+            painter.setBrush(live_bg)
+            painter.drawRoundedRect(vrect, 4.0, 4.0)
+            painter.setPen(live_fg)
+            painter.drawText(vrect, Qt.AlignCenter, lbl_txt)
+        elif bool(getattr(item, "vip", True)):
             vf = mono_font(6.8, bold=True)
             painter.setFont(vf)
             vrect = QRectF(cover_rect.right() - 34.0, cover_rect.bottom() - 23.0, 28.0, 17.0)
@@ -877,6 +913,12 @@ class CnHifiStandalonePage(QWidget):
         self._search_icon_action: Any = None
         self._last_parse_error_code: str = ""
         self._last_retry_action: Callable[[], None] | None = None
+        self._radio_flac_only: bool = False
+        self._active_radio_station: AudiophileRadioStation | None = None
+        self._active_radio_url: str = ""
+        self._radio_failed_urls: set[str] = set()
+        self._radio_failed_stations: set[str] = set()
+        self._cue_sessions: dict[str, dict[str, Any]] = {}
         self._play_progress_sig.connect(self._on_play_progress, Qt.QueuedConnection)
 
         root = QVBoxLayout(self)
@@ -910,6 +952,21 @@ class CnHifiStandalonePage(QWidget):
             )
             self.parse_error_msg_lbl.setStyleSheet(
                 f"color: {body_fg.name()}; background: transparent; border: none;"
+            )
+        if hasattr(self, "radio_quick_bar"):
+            r_bg = QColor(studio_theme.token("card"))
+            r_bd = QColor(studio_theme.token("border"))
+            r_fg = _ensure_wcag_fg(QColor(studio_theme.token("text")), r_bg, min_ratio=4.5)
+            r_muted = _ensure_wcag_fg(QColor(studio_theme.token("muted")), r_bg, min_ratio=4.5)
+            self.radio_quick_bar.setStyleSheet(
+                f"QFrame#cnhifiRadioQuickBar {{ background: {r_bg.name()}; "
+                f"border: 1px solid {r_bd.name()}; border-radius: 10px; }}"
+            )
+            self.radio_title_lbl.setStyleSheet(
+                f"color: {r_fg.name()}; background: transparent; border: none; font-weight: 700;"
+            )
+            self.radio_now_lbl.setStyleSheet(
+                f"color: {r_muted.name()}; background: transparent; border: none;"
             )
         if hasattr(self, "album_grid"):
             self.album_grid.viewport().update()
@@ -948,7 +1005,12 @@ class CnHifiStandalonePage(QWidget):
             parts = [p for p in (masked or "VIP 会员", vip) if p]
             self.account_badge.set_badge("已登录 · " + " · ".join(parts), "ok")
             self.account_hint_lbl.hide()
-            if not self._live_loaded and not self._live_loading and not self._closed:
+            if (
+                self._active_category != "radio"
+                and not self._live_loaded
+                and not self._live_loading
+                and not self._closed
+            ):
                 self._browse_live_async(self._active_category, page=1)
         else:
             self._live_loaded = False
@@ -1005,7 +1067,8 @@ class CnHifiStandalonePage(QWidget):
 
             acc = active_account()
             if (
-                acc is not None
+                self._active_category != "radio"
+                and acc is not None
                 and bool(acc.logged_in)
                 and float(acc.cooldown_remaining or 0.0) <= 0
                 and not self._live_loaded
@@ -1044,6 +1107,14 @@ class CnHifiStandalonePage(QWidget):
         self._cancel_slot_worker("_parse_worker")
         self._cancel_active_play_worker()
         self._cancel_cover_workers()
+        for wk in list(self._workers):
+            self._worker_callbacks.pop(wk, None)
+            try:
+                wk.cancel()
+            except (RuntimeError, AttributeError) as exc:
+                _log.debug("Extra page worker cancel skipped: %s", exc)
+            self._release_worker(wk)
+        self._workers.clear()
         self._sync_pager_ui()
 
     def search_keyword(self, keyword: str) -> None:
@@ -1170,7 +1241,7 @@ class CnHifiStandalonePage(QWidget):
         search_row.setSpacing(8)
         self.search_input = QLineEdit(header_card)
         self.search_input.setAccessibleName("搜索 CNHiFi 专辑")
-        self.search_input.setToolTip("支持粘贴专辑链接")
+        self.search_input.setToolTip("支持专辑链接或本地 CUE 路径")
         self.search_input.setClearButtonEnabled(True)
         self._search_icon_action = self.search_input.addAction(
             studio_theme.icon("search", "muted", 14),
@@ -1195,14 +1266,11 @@ class CnHifiStandalonePage(QWidget):
         )
         header_card.body_layout().addWidget(self.search_history_bar)
 
-        # Audiophile Category Pills (FlowLayout prevents horizontal clipping at 940px)
-        cat_bar = QHBoxLayout()
-        cat_bar.setSpacing(8)
-        cat_wrap = QWidget(header_card)
-        cat_flow = FlowLayout(cat_wrap, margin=0, spacing=6)
+        # Audiophile Category Pills (direct FlowLayout auto-expands heightForWidth with zero vertical/horizontal clipping)
+        cat_flow = FlowLayout(margin=0, spacing=6)
         self._cat_buttons: dict[str, QPushButton] = {}
         for key, label in CNHIFI_CATEGORIES:
-            btn = QPushButton(label, cat_wrap)
+            btn = QPushButton(label, header_card)
             btn.setCheckable(True)
             btn.setChecked(key == self._active_category)
             btn.setProperty("pill", True)
@@ -1210,11 +1278,10 @@ class CnHifiStandalonePage(QWidget):
             btn.clicked.connect(lambda _c=False, k=key: self._select_category(k))
             cat_flow.addWidget(btn)
             self._cat_buttons[key] = btn
-        cat_bar.addWidget(cat_wrap, 1)
         self.status_lbl = QLabel("本地专辑", header_card)
         self.status_lbl.setProperty("role", "muted")
-        cat_bar.addWidget(self.status_lbl, 0, Qt.AlignTop)
-        header_card.body_layout().addLayout(cat_bar)
+        cat_flow.addWidget(self.status_lbl)
+        header_card.body_layout().addLayout(cat_flow)
 
         lay.addWidget(header_card)
 
@@ -1223,6 +1290,37 @@ class CnHifiStandalonePage(QWidget):
         grid_lay = QVBoxLayout(grid_wrap)
         grid_lay.setContentsMargins(0, 0, 0, 0)
         grid_lay.setSpacing(8)
+
+        # 24/7 Audiophile Radio quick strip (shown in 'radio' category; WCAG >= 4.5:1 across all 4 themes)
+        self.radio_quick_bar = QFrame(grid_wrap)
+        self.radio_quick_bar.setObjectName("cnhifiRadioQuickBar")
+        rq_lay = QHBoxLayout(self.radio_quick_bar)
+        rq_lay.setContentsMargins(12, 8, 12, 8)
+        rq_lay.setSpacing(8)
+        self.radio_title_lbl = QLabel("24/7 无损电台", self.radio_quick_bar)
+        rq_lay.addWidget(self.radio_title_lbl)
+        self.radio_now_lbl = QLabel("点击下方电台卡片直连播放 · 断流可重连或换同风格备台", self.radio_quick_bar)
+        self.radio_now_lbl.setWordWrap(True)
+        rq_lay.addWidget(self.radio_now_lbl, 1)
+
+        self.radio_flac_only_btn = QPushButton("仅看 FLAC 无损", self.radio_quick_bar)
+        self.radio_flac_only_btn.setCheckable(True)
+        self.radio_flac_only_btn.setProperty("pill", True)
+        self.radio_flac_only_btn.setCursor(Qt.PointingHandCursor)
+        self.radio_flac_only_btn.setToolTip("筛选真无损 FLAC 电台")
+        self.radio_flac_only_btn.toggled.connect(self._on_radio_flac_only_toggled)
+        rq_lay.addWidget(self.radio_flac_only_btn)
+
+        self.radio_failover_btn = QPushButton("断流换线", self.radio_quick_bar)
+        self.radio_failover_btn.setProperty("pill", True)
+        self.radio_failover_btn.setCursor(Qt.PointingHandCursor)
+        self.radio_failover_btn.setToolTip("重连备用流或切换同风格备台")
+        self.radio_failover_btn.setEnabled(False)
+        self.radio_failover_btn.clicked.connect(lambda: self.handle_radio_stream_error())
+        rq_lay.addWidget(self.radio_failover_btn)
+        self.radio_quick_bar.hide()
+        grid_lay.addWidget(self.radio_quick_bar)
+
         self.album_model = _CnHifiAlbumModel(grid_wrap)
         self.album_delegate = _CnHifiAlbumDelegate(
             self._cover_cache,
@@ -1478,10 +1576,18 @@ class CnHifiStandalonePage(QWidget):
         self._live_loading = False
         self._active_category = key
         self._current_page = 1
+        if key == "radio":
+            self._live_mode = False
         for k, btn in self._cat_buttons.items():
             btn.setChecked(k == key)
+        if hasattr(self, "radio_quick_bar"):
+            self.radio_quick_bar.setVisible(key == "radio")
         self._sync_pager_ui()
         self._refresh_grid()
+        if key == "radio":
+            radios = self.audiophile_radios(lossless_only=self._radio_flac_only)
+            self.status_lbl.setText(f"24/7 发烧电台 · {len(radios)} 台直连")
+            return
 
         # If logged in to CNHiFi, also fetch live category shelf safely
         try:
@@ -1493,6 +1599,19 @@ class CnHifiStandalonePage(QWidget):
         except Exception as exc:
             _log.debug("Category live sync skipped: %s", exc)
 
+    select_category = _select_category
+
+    def _on_radio_flac_only_toggled(self, checked: bool) -> None:
+        self._radio_flac_only = bool(checked)
+        if self._active_category == "radio":
+            self._refresh_grid()
+            radios = self.audiophile_radios(lossless_only=self._radio_flac_only)
+            self.status_lbl.setText(f"24/7 发烧电台 · {len(radios)} 台直连")
+
+    def audiophile_radios(self, *, lossless_only: bool = False) -> list[AudiophileRadioStation]:
+        """Return built-in 24/7 audiophile radio stations (optionally filtered to FLAC Lossless)."""
+        return list(list_audiophile_radios(lossless_only=lossless_only))
+
     def _refresh_grid(self, *, custom_items: list[Any] | None = None) -> None:
         if custom_items is not None:
             items = list(custom_items)
@@ -1500,6 +1619,10 @@ class CnHifiStandalonePage(QWidget):
             self._hydrate_covers_async(items)
             return
         cat = self._active_category
+        if cat == "radio":
+            radios = self.audiophile_radios(lossless_only=self._radio_flac_only)
+            self.album_model.set_items(radios)
+            return
         if cat == "latest":
             items = list(self._showcase)
         elif cat == "hires24":
@@ -1533,6 +1656,10 @@ class CnHifiStandalonePage(QWidget):
         dpr = max(1.0, min(2.0, float(self.devicePixelRatioF() or 1.0)))
         pending: list[tuple[str, str, str, str]] = []
         for it in items:
+            if bool(getattr(it, "is_radio", False)) and not _item_cover_url(it):
+                continue
+            if str(getattr(it, "site_id", "") or "") == "local_cue" and not _item_cover_url(it):
+                continue
             key = _item_cache_key(it)
             existing_url = _item_cover_url(it) or self._resolved_covers.get(key, "")
             if existing_url and self._cover_cache.peek(existing_url) is not None:
@@ -1734,10 +1861,19 @@ class CnHifiStandalonePage(QWidget):
             self._live_loading = False
             self._sync_pager_ui()
             self._refresh_grid()
-            self.status_lbl.setText("本地专辑")
+            if self._active_category == "radio":
+                radios = self.audiophile_radios(lossless_only=self._radio_flac_only)
+                self.status_lbl.setText(f"24/7 发烧电台 · {len(radios)} 台直连")
+            else:
+                self.status_lbl.setText("本地专辑")
             return
 
         low = kw.lower()
+        unquoted = kw.strip().strip('"').strip("'")
+        if unquoted.lower().endswith(".cue") and Path(unquoted).exists():
+            self.open_local_cue(Path(unquoted))
+            return
+
         if any(host in low for host in ("cnhires.com", "cnhifi.net")):
             self._handle_cnhires_url(kw)
             return
@@ -1748,12 +1884,30 @@ class CnHifiStandalonePage(QWidget):
             if bar is not None:
                 bar.refresh()
 
-        # Instant local showcase filter
-        matched = [
+        radio_matches = [
+            r
+            for r in BUILTIN_AUDIOPHILE_RADIOS
+            if low in r.title.lower()
+            or low in r.broadcaster.lower()
+            or low in r.encoding.lower()
+            or low in r.genre.lower()
+            or any(low in t.lower() for t in r.tags)
+        ]
+        if self._active_category == "radio":
+            if self._radio_flac_only:
+                radio_matches = [r for r in radio_matches if r.lossless]
+            self._refresh_grid(custom_items=radio_matches)
+            self.status_lbl.setText(f"找到 {len(radio_matches)} 台匹配电台")
+            return
+
+        # Instant local showcase + audiophile radio filter
+        matched: list[Any] = [
             a
             for a in self._showcase
             if low in a.title.lower() or low in a.artist.lower() or low in a.spec_badge.lower()
         ]
+        if radio_matches:
+            matched.extend(radio_matches)
         if matched:
             self._refresh_grid(custom_items=matched)
 
@@ -1831,12 +1985,152 @@ class CnHifiStandalonePage(QWidget):
         )
         self.open_album(stub)
 
-    # ── Album Detail Navigation ──────────────────────────────────────────────
+    # ── 24/7 Lossless Audiophile Radio & Album Detail Navigation ─────────────
 
     def _on_grid_clicked(self, index: QModelIndex) -> None:
         item = self.album_model.item_at(index.row())
-        if item is not None:
-            self.open_album(item)
+        if item is None:
+            return
+        if isinstance(item, AudiophileRadioStation) or bool(getattr(item, "is_radio", False)):
+            self.play_audiophile_radio(item)
+            return
+        self.open_album(item)
+
+    def play_audiophile_radio(
+        self,
+        station: Any,
+        *,
+        stream_url: str = "",
+        failover_kind: str = "",
+    ) -> dict[str, Any] | None:
+        """Zero-wait direct streaming for a 24/7 lossless/audiophile radio station."""
+        self._cancel_active_play_worker()
+        target = station
+        if isinstance(target, int):
+            target = self.album_model.item_at(target)
+        elif isinstance(target, str):
+            target = get_audiophile_radio(target)
+        if target is None:
+            return None
+
+        st = get_audiophile_radio(target) if isinstance(target, AudiophileRadioStation) else get_audiophile_radio(
+            str(getattr(target, "station_id", "") or getattr(target, "id", "") or "")
+        )
+        if st is None and not bool(getattr(target, "is_radio", False)):
+            return None
+
+        eff_station = st if st is not None else target
+        chosen_url = str(stream_url or getattr(eff_station, "url", "") or "").strip()
+        if not chosen_url:
+            return None
+
+        if not failover_kind:
+            self._radio_failed_urls.clear()
+            self._radio_failed_stations.clear()
+
+        if isinstance(eff_station, AudiophileRadioStation):
+            self._active_radio_station = eff_station
+        self._active_radio_url = chosen_url
+        sid = str(getattr(eff_station, "station_id", "") or getattr(eff_station, "id", "") or "")
+        self.album_delegate.set_active_radio_id(sid)
+        if hasattr(self, "radio_failover_btn"):
+            self.radio_failover_btn.setEnabled(True)
+        if hasattr(self, "album_grid"):
+            self.album_grid.viewport().update()
+
+        title = str(getattr(eff_station, "title", "") or "24/7 无损电台")
+        broadcaster = str(getattr(eff_station, "broadcaster", "") or _item_artist(eff_station))
+        encoding = str(getattr(eff_station, "encoding", "") or _item_spec_badge(eff_station))
+        codec = str(getattr(eff_station, "codec", "") or ("FLAC" if "FLAC" in encoding.upper() else "MP3")).upper()
+        lossless = bool(getattr(eff_station, "lossless", "FLAC" in codec))
+        genre = str(getattr(eff_station, "genre", "") or "")
+        tags = tuple(getattr(eff_station, "tags", ()) or ())
+        fallbacks = tuple(getattr(eff_station, "fallback_urls", ()) or ())
+        cov_url = str(getattr(eff_station, "cover_url", "") or "")
+
+        if failover_kind == "backup_url":
+            detail_status = f"主线断流，已重连备用流：{title}"
+            short_status = f"备用流 · {encoding}"
+        elif failover_kind == "peer_station":
+            detail_status = f"当前台不可用，已切同风格备台：{title}"
+            short_status = f"同风格备台 · {encoding}"
+        else:
+            detail_status = f"正在直播：{title} · {encoding}"
+            short_status = f"直播中 · {encoding}"
+        self.status_lbl.setText(short_status)
+        if hasattr(self, "radio_now_lbl"):
+            self.radio_now_lbl.setText(detail_status)
+
+        payload: dict[str, Any] = {
+            "title": title,
+            "artist": broadcaster,
+            "album": "24/7 无损发烧电台",
+            "url": chosen_url,
+            "local_path": "",
+            "raw_local_path": "",
+            "cover_url": cov_url,
+            "spec_badge": encoding,
+            "encoding": encoding,
+            "codec": codec,
+            "lossless": lossless,
+            "quality_tier": "lossless" if lossless else "exhigh",
+            "duration_s": 0,
+            "track_index": 0,
+            "is_live_radio": True,
+            "station_id": sid,
+            "genre": genre,
+            "tags": list(tags),
+            "fallback_urls": list(fallbacks),
+            "failover_kind": failover_kind or "direct",
+            "cnhifi_ref": {
+                "album_url": chosen_url,
+                "item_id": sid,
+                "track_index": 0,
+                "title": title,
+                "artist": broadcaster,
+                "album": "24/7 无损发烧电台",
+                "cover_url": cov_url,
+                "spec_badge": encoding,
+                "duration_s": 0,
+            },
+            "album_tracks": [],
+            "cue_tracks": [],
+            "cue_start_ms": 0,
+            "cue_end_ms": 0,
+            "start_ms": 0,
+            "end_ms": 0,
+            "cue_path": "",
+        }
+        self.play_stream_requested.emit(payload)
+        return payload
+
+    def handle_radio_stream_error(self, failed_url: str = "") -> dict[str, Any] | None:
+        """Reconnect via backup stream URL on drop, or automatically switch to a same-genre peer station."""
+        cur = self._active_radio_station
+        if cur is None:
+            return None
+        bad_url = str(failed_url or self._active_radio_url or cur.url or "").strip()
+        if bad_url:
+            self._radio_failed_urls.add(bad_url)
+        nxt = pick_backup_audiophile_radio(
+            cur,
+            failed_urls=self._radio_failed_urls,
+            exclude_station_ids=self._radio_failed_stations,
+        )
+        if nxt is None:
+            self.status_lbl.setText("全部电台备用线路暂不可用，请检查网络连接")
+            if hasattr(self, "radio_now_lbl"):
+                self.radio_now_lbl.setText("全部电台备用线路暂不可用，请稍后重试")
+            return None
+        nxt_station, nxt_url = nxt
+        if nxt_station.station_id == cur.station_id:
+            kind = "backup_url"
+        else:
+            self._radio_failed_stations.add(cur.station_id)
+            kind = "peer_station"
+        return self.play_audiophile_radio(nxt_station, stream_url=nxt_url, failover_kind=kind)
+
+    reconnect_or_switch_backup_radio = handle_radio_stream_error
 
     def _cached_cover_for(self, item: Any) -> QPixmap | None:
         key = _item_cache_key(item)
@@ -1884,6 +2178,9 @@ class CnHifiStandalonePage(QWidget):
         if isinstance(item, int):
             item = self.album_model.item_at(item)
         if item is None:
+            return
+        if isinstance(item, AudiophileRadioStation) or bool(getattr(item, "is_radio", False)):
+            self.play_audiophile_radio(item)
             return
         self.detail_view.set_quality(self._preferred_quality, emit=False)
 
@@ -2035,6 +2332,85 @@ class CnHifiStandalonePage(QWidget):
         self._parse_worker = self._spawn_worker(_work, _done, abandon=True)
         return parse_gen
 
+    def open_local_cue(
+        self,
+        source_path: Path | str,
+        *,
+        passwords: Iterable[str] = (),
+    ) -> Any:
+        """Parse a local CUE + single-image FLAC/WAV (or ZIP) into virtual tracks and open in detail view."""
+        from ...core.hires_site_template import HiResAlbumDetail, HiResTrack
+        from ...core.music_stream_bridge import inspect_local_archive_or_cue
+
+        self._detail_gen += 1
+        self._parse_gen += 1
+        self._cancel_slot_worker("_detail_worker")
+        self._cancel_slot_worker("_parse_worker")
+        self._cancel_active_play_worker()
+        self._clear_parse_error_state()
+
+        src_p = Path(source_path)
+        pwd_tuple = tuple(str(p).strip() for p in passwords if str(p or "").strip())
+        parsed = inspect_local_archive_or_cue(src_p, passwords=pwd_tuple)
+        audio_p_str = str(parsed.get("audio_path") or "").strip()
+        ext_up = (Path(audio_p_str).suffix.lstrip(".") if audio_p_str else "FLAC").upper() or "FLAC"
+        spec = f"{ext_up} · CUE 整轨"
+        item_id = f"cue-{hashlib.sha1(str(src_p.resolve()).encode('utf-8', 'ignore')).hexdigest()[:10]}"
+        raw_tracks = list(parsed.get("tracks") or ())
+        tracks = tuple(
+            HiResTrack(
+                index=int(row.get("index") or (idx + 1)),
+                title=str(row.get("title") or f"Track {idx + 1:02d}"),
+                duration_sec=max(0, int(row.get("duration_sec") or row.get("duration_s") or 0)),
+                spec=spec,
+            )
+            for idx, row in enumerate(raw_tracks)
+            if isinstance(row, dict)
+        )
+        quality = AudioQuality(
+            codec=ext_up.lower(),
+            container=ext_up.lower(),
+            lossless=ext_up.lower() in ("flac", "wav", "ape", "alac", "dsf", "dff", "aiff"),
+            label=spec,
+            verified=True,
+        )
+        detail = HiResAlbumDetail(
+            site_id="local_cue",
+            item_id=item_id,
+            title=str(parsed.get("album") or src_p.stem or "CUE 整轨专辑"),
+            artist=str(parsed.get("artist") or "整轨无损专辑"),
+            cover_url="",
+            source_url=str(src_p),
+            spec_badge=spec,
+            quality=quality,
+            release_info="CUE 虚拟分轨 · 免切分直播",
+            description="",
+            tracks=tracks,
+            audition_url="",
+            mirrors=(),
+        )
+        sess = dict(parsed)
+        sess["source_path"] = str(src_p)
+        sess["passwords"] = pwd_tuple
+        self._cue_sessions[_item_cache_key(detail)] = sess
+        self.detail_view.set_quality(self._preferred_quality, emit=False)
+        self.detail_view.set_detail(detail, cover_pixmap=None)
+        self.detail_view.play_highest_btn.setEnabled(True)
+        self._stack.setCurrentIndex(1)
+        enc = str(parsed.get("encoding") or "").strip()
+        enc_map = {
+            "shift_jis": "Shift-JIS",
+            "big5": "Big5",
+            "gb18030": "GB18030",
+            "utf-8": "UTF-8",
+            "utf-8-sig": "UTF-8-SIG",
+            "utf-16": "UTF-16",
+        }
+        enc_lbl = enc_map.get(enc.lower(), enc.upper()) if enc else ""
+        suffix = f"（{enc_lbl}）" if enc_lbl else ""
+        self.detail_view.set_status(f"已加载整轨 CUE 分轨：{len(tracks)} 首{suffix}", tone="accent")
+        return detail
+
     def _apply_parsed_tracks_to_detail(self, parsed: dict[str, Any], *, base_detail: Any = None) -> None:
         from ...core.hires_site_template import HiResAlbumDetail, HiResTrack
 
@@ -2051,16 +2427,30 @@ class CnHifiStandalonePage(QWidget):
             for idx, row in enumerate(raw_tracks)
             if isinstance(row, dict)
         )
+        is_cue_payload = str(parsed.get("kind") or "") in ("cue", "zip_cue") or any(
+            isinstance(r, dict) and "start_ms" in r for r in raw_tracks
+        )
         if cur is not None and parsed_tracks:
             if isinstance(cur, HiResAlbumDetail):
                 updated = dc_replace(cur, tracks=parsed_tracks)
             else:
                 updated = SimpleNamespace(**vars(cur))
                 updated.tracks = parsed_tracks
+            if is_cue_payload:
+                self._cue_sessions[_item_cache_key(updated)] = dict(parsed)
             cov = self._cached_cover_for(updated)
             self.detail_view.set_detail(updated, cover_pixmap=cov)
+            if is_cue_payload and (parsed.get("audio_path") or parsed.get("cue_path") or parsed.get("archive_path")):
+                self.detail_view.play_highest_btn.setEnabled(True)
         enc = str(parsed.get("encoding") or "").strip()
-        enc_map = {"shift_jis": "Shift-JIS", "gb18030": "GB18030", "utf-8": "UTF-8", "utf-8-sig": "UTF-8", "utf-16": "UTF-16"}
+        enc_map = {
+            "shift_jis": "Shift-JIS",
+            "big5": "Big5",
+            "gb18030": "GB18030",
+            "utf-8": "UTF-8",
+            "utf-8-sig": "UTF-8-SIG",
+            "utf-16": "UTF-16",
+        }
         enc_lbl = enc_map.get(enc.lower(), enc.upper()) if enc else ""
         suffix = f"（{enc_lbl}）" if enc_lbl else ""
         self.detail_view.set_status(f"已解析 {len(parsed_tracks)} 首曲目{suffix}", tone="accent")
@@ -2150,6 +2540,60 @@ class CnHifiStandalonePage(QWidget):
         detail_msg = why or (f"需登录 {plat}" if plat else "未登录对应网盘")
         return f"网盘未登录（{detail_msg}），当前仅为站内试听片段 · 请点右侧「登录此网盘」开启全曲滚动防爆播放"
 
+    def play_cue_virtual_track(self, track_index: int = 0, *, detail: Any = None) -> dict[str, Any] | None:
+        """Directly audition virtual CUE chapter ``track_index`` by seeking to ``start_ms`` without splitting."""
+        from ...core.music_stream_bridge import resolve_cue_virtual_track_audition
+
+        cur = detail if detail is not None else self.detail_view.current_detail()
+        if cur is None:
+            return None
+        sess = self._cue_sessions.get(_item_cache_key(cur))
+        if not isinstance(sess, dict):
+            return None
+        cue_src = str(sess.get("source_path") or sess.get("cue_path") or sess.get("archive_path") or "").strip()
+        if not cue_src or not Path(cue_src).exists():
+            return None
+        pwds = tuple(sess.get("passwords") or ())
+        cproxy = self._ensure_audio_proxy() if str(sess.get("audio_path") or "").lower().endswith((".ape", ".dsf", ".dff")) else None
+        res = resolve_cue_virtual_track_audition(cue_src, track_index=int(track_index), passwords=pwds, cinema_proxy=cproxy)
+        stream_url = str(res.get("stream_url") or "").strip()
+        local_path = str(res.get("local_path") or "").strip()
+        use_http = stream_url.lower().startswith(("http://", "https://"))
+        eff_local = "" if use_http else local_path
+        chosen = res.get("track") if isinstance(res.get("track"), dict) else {}
+        tr_title = str(chosen.get("title") or "").strip()
+        tr_perf = str(chosen.get("performer") or res.get("artist") or getattr(cur, "artist", "") or "").strip()
+        q = res.get("quality") or getattr(cur, "quality", None)
+        codec = str(getattr(q, "codec", "") or "FLAC").upper()
+        spec = str(getattr(cur, "spec_badge", "") or getattr(q, "label", "") or "FLAC · CUE 整轨")
+        start_ms = max(0, int(res.get("start_ms") or 0))
+        end_ms = max(0, int(res.get("end_ms") or 0))
+        dur_s = max(0, int(res.get("duration_s") or 0))
+
+        payload = self._emit_play_payload(
+            cur,
+            track_index=int(track_index),
+            url=stream_url or local_path,
+            local_path=eff_local,
+            raw_local_path=local_path,
+            title_override=tr_title,
+            artist_override=tr_perf,
+            spec_badge=spec,
+            codec=codec,
+            quality_tier="lossless",
+            duration_s=dur_s,
+            cue_tracks=res.get("cue_tracks") if isinstance(res.get("cue_tracks"), list) else None,
+            cue_start_ms=start_ms,
+            cue_end_ms=end_ms,
+            cue_path=str(res.get("cue_path") or ""),
+        )
+        mm, ss = divmod(start_ms // 1000, 60)
+        self.detail_view.set_status(
+            f"正在定位分轨：{tr_title or getattr(cur, 'title', '')}（{mm:02d}:{ss:02d} 起播）",
+            tone="accent",
+        )
+        return payload
+
     def _on_detail_play_highest(
         self,
         detail: Any,
@@ -2160,6 +2604,53 @@ class CnHifiStandalonePage(QWidget):
         seq = self._cancel_active_play_worker()
         detail_gen = self._detail_gen
         self._clear_parse_error_state()
+
+        # Direct virtual CUE track seek without splitting/transcoding when paired audio is available locally
+        cue_sess = self._cue_sessions.get(_item_cache_key(detail))
+        if isinstance(cue_sess, dict):
+            cue_src = str(cue_sess.get("source_path") or cue_sess.get("cue_path") or cue_sess.get("archive_path") or "").strip()
+            if cue_src and Path(cue_src).exists():
+                try:
+                    if not cue_src.lower().endswith(".zip"):
+                        if self.play_cue_virtual_track(track_index, detail=detail) is not None:
+                            return
+                    else:
+                        self.detail_view.set_status("正在读取压缩包内整轨 CUE 分轨…", tone="accent")
+                        pwds = tuple(cue_sess.get("passwords") or ())
+
+                        def _cue_zip_work(stop):
+                            from ...core.music_stream_bridge import resolve_cue_virtual_track_audition
+
+                            return resolve_cue_virtual_track_audition(
+                                cue_src,
+                                track_index=int(track_index),
+                                passwords=pwds,
+                                stop=stop,
+                            )
+
+                        def _cue_zip_done(res, err):
+                            if seq != self._play_seq or detail_gen != self._detail_gen or self._closed:
+                                return
+                            self._play_worker = None
+                            if err or not isinstance(res, dict):
+                                self._show_parse_error_state(
+                                    err or "CUE 整轨解析失败",
+                                    retry_fn=lambda: self._on_detail_play_highest(detail, track_index, preferred_platforms=preferred_platforms),
+                                )
+                                return
+                            self._handle_stream_resolved(detail, track_index, res, preferred_platforms=preferred_platforms)
+
+                        self._play_worker = self._spawn_worker(_cue_zip_work, _cue_zip_done, abandon=True)
+                        return
+                except Exception as cue_exc:
+                    if not getattr(detail, "mirrors", ()) and not getattr(detail, "audition_url", ""):
+                        self._show_parse_error_state(
+                            cue_exc,
+                            retry_fn=lambda: self._on_detail_play_highest(detail, track_index, preferred_platforms=preferred_platforms),
+                        )
+                        return
+                    _log.debug("Local CUE direct audition fell back to mirror stream: %s", cue_exc)
+
         tier = self._preferred_quality
         audition_url = str(getattr(detail, "audition_url", "") or "").strip()
         want_title, want_dur = self._clicked_track_info(detail, track_index)
@@ -2619,6 +3110,7 @@ class CnHifiStandalonePage(QWidget):
         local_path: str = "",
         raw_local_path: str = "",
         title_override: str = "",
+        artist_override: str = "",
         spec_badge: str = "",
         codec: str = "FLAC",
         quality_tier: str = "lossless",
@@ -2629,7 +3121,7 @@ class CnHifiStandalonePage(QWidget):
         cue_start_ms: int = 0,
         cue_end_ms: int = 0,
         cue_path: str = "",
-    ) -> None:
+    ) -> dict[str, Any]:
         tracks = list(getattr(detail, "tracks", ()) or ())
         title = title_override
         if not title:
@@ -2639,11 +3131,13 @@ class CnHifiStandalonePage(QWidget):
                 title = str(getattr(detail, "title", "") or "CNHiFi Hi-Res")
         cov_url = _item_cover_url(detail) or self._resolved_covers.get(_item_cache_key(detail), "") or cover_url_override
         album_title = str(getattr(detail, "title", "") or "")
-        artist_name = str(getattr(detail, "artist", "") or "")
+        artist_name = str(artist_override or getattr(detail, "artist", "") or "")
         album_url = str(getattr(detail, "source_url", "") or "")
         item_id = str(getattr(detail, "item_id", "") or "")
         eff_spec = spec_badge or str(getattr(detail, "spec_badge", "") or "HI-RES")
         eff_dur = max(0, int(duration_s or 0))
+        norm_start_ms = max(0, int(cue_start_ms or 0))
+        norm_end_ms = max(0, int(cue_end_ms or 0))
 
         def _make_ref(t_idx: int, t_title: str, t_dur: int, t_spec: str) -> dict[str, Any]:
             return {
@@ -2691,11 +3185,14 @@ class CnHifiStandalonePage(QWidget):
             "cnhifi_ref": _make_ref(track_index, title, eff_dur, eff_spec),
             "album_tracks": album_tracks_payload,
             "cue_tracks": list(cue_tracks) if cue_tracks else [],
-            "cue_start_ms": max(0, int(cue_start_ms or 0)),
-            "cue_end_ms": max(0, int(cue_end_ms or 0)),
+            "cue_start_ms": norm_start_ms,
+            "cue_end_ms": norm_end_ms,
+            "start_ms": norm_start_ms,
+            "end_ms": norm_end_ms,
             "cue_path": str(cue_path or ""),
         }
         self.play_stream_requested.emit(payload)
+        return payload
 
     def _on_detail_audition(self, detail: Any) -> None:
         self._cancel_active_play_worker()
@@ -2757,4 +3254,10 @@ class CnHifiStandalonePage(QWidget):
         self._on_detail_download_auto(detail, preferred_platforms=(plat,) if plat else ())
 
 
-__all__ = ["CNHIFI_CATEGORIES", "CNHIFI_QUALITY_TIERS", "CnHifiStandalonePage"]
+__all__ = [
+    "AudiophileRadioStation",
+    "BUILTIN_AUDIOPHILE_RADIOS",
+    "CNHIFI_CATEGORIES",
+    "CNHIFI_QUALITY_TIERS",
+    "CnHifiStandalonePage",
+]

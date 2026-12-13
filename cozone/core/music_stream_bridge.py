@@ -272,57 +272,146 @@ def _is_corrupt_cached_audio_file(path: Path) -> str:
     return ""
 
 
-def _score_sjis_vs_gb18030(raw: bytes, sjis_text: str, gb_text: str) -> int:
-    """Return positive score when Shift-JIS (cp932) fits better than GB18030, else <= 0."""
-    # Byte-level distribution: Shift-JIS full-width kana & JIS L1 kanji use lead 0x81-0x9F
-    # (which GB2312 simplified Chinese never uses), while GB2312 uses 0xB0-0xF7 + 0xA1-0xFE.
-    sjis_byte_hits = 0
-    gb2312_byte_hits = 0
-    i = 0
-    n = len(raw)
-    while i < n:
-        b0 = raw[i]
-        if b0 < 0x80:
-            i += 1
-            continue
-        if i + 1 < n:
-            b1 = raw[i + 1]
-            if 0x81 <= b0 <= 0x9F and ((0x40 <= b1 <= 0x7E) or (0x80 <= b1 <= 0xFC)):
-                sjis_byte_hits += 3 if b0 in (0x82, 0x83) else 1
-                i += 2
-                continue
-            if 0xB0 <= b0 <= 0xF7 and 0xA1 <= b1 <= 0xFE:
-                gb2312_byte_hits += 1
-                i += 2
-                continue
-        i += 1
+_SIMPLIFIED_CUE_CHARS = frozenset("发烧专辑国语华选乐风爱时梦东声听见这们会个来过说还让给从对开问间现后经典录试")
+_TRADITIONAL_CUE_CHARS = frozenset("發燒專輯國語華選樂風愛時夢東聲聽見這們會個來過說還讓給從對開問間現後臺灣粵遺錄試")
 
-    def _text_score(txt: str, *, is_sjis: bool) -> int:
-        score = 0
+
+def _score_cjk_cue_candidates(
+    raw: bytes,
+    *,
+    sjis_text: str | None,
+    big5_text: str | None,
+    big5_strict: bool,
+    gb_text: str | None,
+) -> tuple[str, str]:
+    """Select the highest-confidence legacy CJK CUE encoding among Shift-JIS, Big5, and GB18030."""
+    n = len(raw)
+
+    def _char_plausibility(txt: str, kind: str) -> int:
+        sc = 0
         for ch in txt:
             cp = ord(ch)
             if cp < 0x20 and ch not in ("\r", "\n", "\t"):
-                score -= 20
+                sc -= 25
             elif cp == 0xFFFD or (0xE000 <= cp <= 0xF8FF):
-                score -= 20
+                sc -= 25
             elif 0xFF61 <= cp <= 0xFF9F:
-                # Halfwidth katakana in CUE metadata is almost always GB18030 mis-decoded as cp932
-                score -= 12
+                sc -= 14
+            elif (0x0370 <= cp <= 0x04FF) or (0x2500 <= cp <= 0x259F):
+                sc -= 8
             elif (0x3041 <= cp <= 0x3096) or (0x30A1 <= cp <= 0x30FA) or cp == 0x30FC:
-                score += 8 if is_sjis else 2
+                sc += 8 if kind == "shift_jis" else -3
             elif 0x3400 <= cp <= 0x4DBF:
-                score -= 4
+                sc -= 5
             elif 0x4E00 <= cp <= 0x9FFF:
-                score += 1
-        return score
+                sc += 1
+                if kind == "gb18030" and ch in _SIMPLIFIED_CUE_CHARS and ch not in _TRADITIONAL_CUE_CHARS:
+                    sc += 6
+                elif kind == "big5" and ch in _TRADITIONAL_CUE_CHARS and ch not in _SIMPLIFIED_CUE_CHARS:
+                    sc += 6
+        return sc
 
-    sjis_total = _text_score(sjis_text, is_sjis=True) + sjis_byte_hits * 4 - gb2312_byte_hits * 2
-    gb_total = _text_score(gb_text, is_sjis=False) + gb2312_byte_hits * 4 - sjis_byte_hits * 2
-    return sjis_total - gb_total
+    candidates: list[tuple[int, int, str, str]] = []
+
+    if sjis_text is not None:
+        s_bytes = 0
+        i = 0
+        while i < n:
+            b0 = raw[i]
+            if b0 < 0x80:
+                i += 1
+            elif 0xA1 <= b0 <= 0xDF:
+                s_bytes -= 10
+                i += 1
+            elif i + 1 < n and ((0x81 <= b0 <= 0x9F) or (0xE0 <= b0 <= 0xFC)):
+                b1 = raw[i + 1]
+                if b0 in (0x82, 0x83):
+                    s_bytes += 14
+                elif b0 == 0x81 and 0x40 <= b1 <= 0xAC:
+                    s_bytes += 8
+                elif 0x88 <= b0 <= 0x9F:
+                    s_bytes += 6
+                else:
+                    s_bytes += 1
+                i += 2
+            else:
+                i += 1
+        candidates.append((s_bytes + _char_plausibility(sjis_text, "shift_jis"), 1, sjis_text, "shift_jis"))
+
+    if big5_text is not None:
+        b_bytes = 8 if big5_strict else 0
+        i = 0
+        while i < n:
+            b0 = raw[i]
+            if b0 < 0x80:
+                i += 1
+            elif i + 1 < n and 0x81 <= b0 <= 0xFE:
+                b1 = raw[i + 1]
+                if 0xA1 <= b0 <= 0xA3 and ((0x40 <= b1 <= 0x7E) or (0xA1 <= b1 <= 0xFE)):
+                    b_bytes += 5
+                elif 0xA4 <= b0 <= 0xC6:
+                    if 0x40 <= b1 <= 0x7E:
+                        b_bytes += 12
+                    elif b0 <= 0xAF:
+                        b_bytes += 7
+                    else:
+                        b_bytes += 4
+                elif 0xC9 <= b0 <= 0xF9:
+                    b_bytes -= 5
+                else:
+                    b_bytes -= 6
+                i += 2
+            else:
+                i += 1
+        candidates.append((b_bytes + _char_plausibility(big5_text, "big5"), 2, big5_text, "big5"))
+
+    if gb_text is not None:
+        g_bytes = 0
+        i = 0
+        while i < n:
+            b0 = raw[i]
+            if b0 < 0x80:
+                i += 1
+            elif i + 1 < n and 0x81 <= b0 <= 0xFE:
+                b1 = raw[i + 1]
+                if 0x30 <= b1 <= 0x39 and i + 3 < n:
+                    g_bytes -= 16
+                    i += 4
+                    continue
+                if 0xA1 <= b0 <= 0xA3 and 0xA1 <= b1 <= 0xFE:
+                    g_bytes += 5
+                elif 0xB0 <= b0 <= 0xD7 and 0xA1 <= b1 <= 0xFE:
+                    g_bytes += 9 if b0 >= 0xC7 else 6
+                elif 0xD8 <= b0 <= 0xF7 and 0xA1 <= b1 <= 0xFE:
+                    g_bytes += 3
+                elif 0xA4 <= b0 <= 0xAF and 0xA1 <= b1 <= 0xFE:
+                    g_bytes -= 8
+                else:
+                    g_bytes -= 3
+                i += 2
+            else:
+                i += 1
+        candidates.append((g_bytes + _char_plausibility(gb_text, "gb18030"), 3, gb_text, "gb18030"))
+
+    candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    best = candidates[0]
+    return best[2], best[3]
+
+
+def _score_sjis_vs_gb18030(raw: bytes, sjis_text: str, gb_text: str) -> int:
+    """Return positive score when Shift-JIS (cp932) fits better than GB18030, else <= 0."""
+    _txt, winner = _score_cjk_cue_candidates(
+        raw,
+        sjis_text=sjis_text,
+        big5_text=None,
+        big5_strict=False,
+        gb_text=gb_text,
+    )
+    return 1 if winner == "shift_jis" else -1
 
 
 def decode_cue_bytes_detected(raw: bytes) -> tuple[str, str]:
-    """Decode raw ``.cue`` bytes with accurate UTF-16 / UTF-8-SIG / UTF-8 / GB18030 / Shift-JIS detection."""
+    """Decode raw ``.cue`` bytes with UTF-16 / UTF-8-SIG / UTF-8 / GB18030 / Big5 / Shift-JIS detection."""
     if not raw:
         raise ArchiveParseError("malformed_cue", "CUE 文件为空", action_hint="请检查 .cue 文件是否完整后重试")
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -354,30 +443,123 @@ def decode_cue_bytes_detected(raw: bytes) -> tuple[str, str]:
         pass
 
     sjis_text: str | None = None
+    big5_text: str | None = None
+    big5_strict = False
     gb_text: str | None = None
     try:
         sjis_text = raw.decode("cp932")
     except UnicodeDecodeError:
         sjis_text = None
     try:
+        big5_text = raw.decode("big5")
+        big5_strict = True
+    except UnicodeDecodeError:
+        try:
+            big5_text = raw.decode("big5hkscs")
+        except UnicodeDecodeError:
+            big5_text = None
+    try:
         gb_text = raw.decode("gb18030")
     except UnicodeDecodeError:
         gb_text = None
 
-    if sjis_text is not None and gb_text is None:
-        return sjis_text, "shift_jis"
-    if gb_text is not None and sjis_text is None:
-        return gb_text, "gb18030"
-    if sjis_text is not None and gb_text is not None:
-        if _score_sjis_vs_gb18030(raw, sjis_text, gb_text) > 0:
-            return sjis_text, "shift_jis"
-        return gb_text, "gb18030"
+    if sjis_text is not None or big5_text is not None or gb_text is not None:
+        return _score_cjk_cue_candidates(
+            raw,
+            sjis_text=sjis_text,
+            big5_text=big5_text,
+            big5_strict=big5_strict,
+            gb_text=gb_text,
+        )
 
     raise ArchiveParseError(
         "malformed_cue",
-        "无法识别 CUE 文件编码（支持 UTF-8 / GB18030 / Shift-JIS / UTF-16）",
+        "无法识别 CUE 文件编码（支持 UTF-8-SIG / GB18030 / Big5 / Shift-JIS / UTF-16）",
         action_hint="请检查 .cue 文件编码或重新下载后重试",
     )
+
+
+def _probe_audio_bytes_duration_ms(head: bytes) -> int:
+    """Extract exact PCM duration in milliseconds from a FLAC STREAMINFO or WAV RIFF header."""
+    if not head or len(head) < 26:
+        return 0
+    pos = 0
+    if head[:3] == b"ID3" and len(head) >= 10:
+        sz = (
+            ((head[6] & 0x7F) << 21)
+            | ((head[7] & 0x7F) << 14)
+            | ((head[8] & 0x7F) << 7)
+            | (head[9] & 0x7F)
+        )
+        pos = 10 + sz
+    if pos + 42 <= len(head) and head[pos : pos + 4] == b"fLaC":
+        bpos = pos + 4
+        for _ in range(8):
+            if bpos + 4 > len(head):
+                break
+            is_last = bool(head[bpos] & 0x80)
+            btype = head[bpos] & 0x7F
+            blen = (head[bpos + 1] << 16) | (head[bpos + 2] << 8) | head[bpos + 3]
+            if btype == 0 and blen >= 18 and bpos + 22 <= len(head):
+                packed = int.from_bytes(head[bpos + 14 : bpos + 22], "big")
+                sample_rate = (packed >> 44) & 0xFFFFF
+                total_samples = packed & 0xFFFFFFFFF
+                if sample_rate > 0 and total_samples > 0:
+                    return int(round((total_samples * 1000.0) / float(sample_rate)))
+                return 0
+            bpos += 4 + blen
+            if is_last:
+                break
+        return 0
+
+    if len(head) >= 44 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        cpos = 12
+        byte_rate = 0
+        data_size = 0
+        while cpos + 8 <= len(head):
+            cid = head[cpos : cpos + 4]
+            csz = struct.unpack_from("<I", head, cpos + 4)[0]
+            if cid == b"fmt " and csz >= 16 and cpos + 24 <= len(head):
+                _fmt, _ch, sr, br, block_align, _bps = struct.unpack_from("<HHIIHH", head, cpos + 8)
+                byte_rate = int(br) if br > 0 else int(sr * block_align)
+            elif cid == b"data" and csz > 0:
+                data_size = int(csz)
+            if byte_rate > 0 and data_size > 0:
+                return int(round((data_size * 1000.0) / float(byte_rate)))
+            if csz <= 0:
+                break
+            cpos += 8 + csz + (csz & 1)
+    return 0
+
+
+def probe_audio_duration_ms(audio_path: Path | str | None) -> int:
+    """Fast stdlib header probe returning exact duration in ms for FLAC/WAV images (0 if unknown)."""
+    if not audio_path:
+        return 0
+    p = Path(audio_path)
+    if not p.is_file():
+        return 0
+    try:
+        with open(p, "rb") as fh:
+            head = fh.read(16384)
+    except OSError:
+        return 0
+    return _probe_audio_bytes_duration_ms(head)
+
+
+def cue_timecode_to_ms(mm: int | str, ss: int | str | None = None, ff: int | str | None = None) -> int:
+    """Convert CUE ``INDEX 01 MM:SS:FF`` (75 CD frames/second) into exact integer milliseconds."""
+    if ss is None and ff is None:
+        raw = str(mm or "").strip()
+        parts = raw.split(":")
+        if len(parts) != 3 or not all(p.strip().isdigit() for p in parts):
+            raise ArchiveParseError("malformed_cue", f"无效的 CUE 时间码：{raw!r}")
+        m_i, s_i, f_i = int(parts[0]), int(parts[1]), int(parts[2])
+    else:
+        m_i, s_i, f_i = int(mm), int(ss or 0), int(ff or 0)
+    if m_i < 0 or not (0 <= s_i < 60) or not (0 <= f_i < 75):
+        raise ArchiveParseError("malformed_cue", f"CUE 时间码超出 75fps 有效范围：{m_i:02d}:{s_i:02d}:{f_i:02d}")
+    return cue_sheet.cue_timestamp_to_ms(m_i, s_i, f_i)
 
 
 def parse_cue_bytes_strict(
@@ -412,7 +594,7 @@ def parse_cue_bytes_strict(
                 )
             ss = int(m_idx.group(3))
             ff = int(m_idx.group(4))
-            if ss >= 60 or ff > 75:
+            if ss >= 60 or ff >= 75:
                 raise ArchiveParseError(
                     "malformed_cue",
                     f"第 {lineno} 行 CUE 时间码超出范围（{m_idx.group(2)}:{ss:02d}:{ff:02d}）",
@@ -435,7 +617,78 @@ def parse_cue_bytes_strict(
             action_hint="请检查 .cue 分轨定义是否完整后重试",
             encoding=enc,
         )
+    if total_duration_ms is None and sheet.audio_path is not None and sheet.tracks[-1].end_ms is None:
+        probed_ms = probe_audio_duration_ms(sheet.audio_path)
+        if probed_ms > sheet.tracks[-1].start_ms:
+            sheet = cue_sheet.parse_cue_text(text, cue_path=cue_path, total_duration_ms=probed_ms)
     return sheet, enc
+
+
+def parse_virtual_cue_tracks(
+    raw_cue: bytes | str,
+    *,
+    cue_path: Path | str | None = None,
+    audio_path: Path | str | None = None,
+    total_duration_ms: int | None = None,
+) -> dict[str, object]:
+    """Parse a multi-encoding CUE sheet into sample-accurate 75fps virtual track ranges without splitting."""
+    raw_bytes = raw_cue.encode("utf-8") if isinstance(raw_cue, str) else bytes(raw_cue)
+    eff_audio: Path | None = None
+    if audio_path is not None:
+        cand_a = Path(audio_path)
+        if cand_a.is_file():
+            eff_audio = cand_a.resolve()
+    eff_total_ms = int(total_duration_ms) if (total_duration_ms is not None and int(total_duration_ms) > 0) else None
+    if eff_total_ms is None and eff_audio is not None:
+        probed = probe_audio_duration_ms(eff_audio)
+        if probed > 0:
+            eff_total_ms = probed
+
+    sheet, enc = parse_cue_bytes_strict(raw_bytes, cue_path=cue_path, total_duration_ms=eff_total_ms)
+    if eff_audio is None and sheet.audio_path is not None and sheet.audio_path.is_file():
+        eff_audio = sheet.audio_path.resolve()
+    if eff_total_ms is None and eff_audio is not None and sheet.tracks and sheet.tracks[-1].end_ms is None:
+        probed = probe_audio_duration_ms(eff_audio)
+        if probed > sheet.tracks[-1].start_ms:
+            eff_total_ms = probed
+            text_decoded, _ = decode_cue_bytes_detected(raw_bytes)
+            sheet = cue_sheet.parse_cue_text(text_decoded, cue_path=cue_path, total_duration_ms=eff_total_ms)
+
+    cue_str = str(sheet.cue_path) if sheet.cue_path is not None else (str(cue_path) if cue_path is not None else "")
+    tracks_out: list[dict[str, object]] = []
+    for tr in sheet.tracks:
+        tr_audio = tr.audio_path if (tr.audio_path is not None and tr.audio_path.is_file()) else eff_audio
+        s_ms = int(tr.start_ms)
+        e_ms = int(tr.end_ms) if tr.end_ms is not None else 0
+        d_ms = int(e_ms - s_ms) if e_ms > s_ms else 0
+        d_sec = int(round(d_ms / 1000.0)) if d_ms > 0 else 0
+        tracks_out.append(
+            {
+                "index": int(tr.index),
+                "title": tr.title,
+                "performer": tr.performer or sheet.performer,
+                "album": tr.album or sheet.title,
+                "start_ms": s_ms,
+                "end_ms": e_ms,
+                "duration_ms": d_ms,
+                "duration_sec": d_sec,
+                "duration_s": d_sec,
+                "local_path": str(tr_audio) if tr_audio is not None else "",
+                "cue_path": cue_str,
+                "encoding": enc,
+            }
+        )
+    return {
+        "kind": "cue",
+        "encoding": enc,
+        "album": sheet.title,
+        "artist": sheet.performer,
+        "performer": sheet.performer,
+        "cue_path": cue_str,
+        "audio_path": str(eff_audio) if eff_audio is not None else "",
+        "total_duration_ms": int(eff_total_ms or (tracks_out[-1]["end_ms"] if tracks_out else 0) or 0),
+        "tracks": tracks_out,
+    }
 
 
 def classify_parse_failure(exc_or_msg: BaseException | str) -> dict[str, object]:
@@ -549,25 +802,7 @@ def inspect_local_archive_or_cue(
     # 1) Direct .cue file
     if path.is_file() and path.suffix.lower() == ".cue":
         raw = path.read_bytes()[: 2 * 1024 * 1024]
-        sheet, enc = parse_cue_bytes_strict(raw, cue_path=path)
-        return {
-            "kind": "cue",
-            "encoding": enc,
-            "album": sheet.title,
-            "artist": sheet.performer,
-            "cue_path": str(path),
-            "tracks": [
-                {
-                    "index": int(tr.index),
-                    "title": tr.title,
-                    "performer": tr.performer or sheet.performer,
-                    "start_ms": int(tr.start_ms),
-                    "end_ms": int(tr.end_ms) if tr.end_ms is not None else 0,
-                    "duration_sec": int(round(tr.duration_sec)) if tr.duration_sec > 0 else 0,
-                }
-                for tr in sheet.tracks
-            ],
-        }
+        return parse_virtual_cue_tracks(raw, cue_path=path)
 
     # 2) Directory containing split archives or CUE sheets
     if path.is_dir():
@@ -634,24 +869,19 @@ def inspect_local_archive_or_cue(
 
             if cue_infos:
                 cue_raw = _read_zip_member_bytes(zf, cue_infos[0], cand_pwds)
-                sheet, enc = parse_cue_bytes_strict(cue_raw)
-                return {
-                    "kind": "zip_cue",
-                    "encoding": enc,
-                    "album": sheet.title,
-                    "artist": sheet.performer,
-                    "tracks": [
-                        {
-                            "index": int(tr.index),
-                            "title": tr.title,
-                            "performer": tr.performer or sheet.performer,
-                            "start_ms": int(tr.start_ms),
-                            "end_ms": int(tr.end_ms) if tr.end_ms is not None else 0,
-                            "duration_sec": int(round(tr.duration_sec)) if tr.duration_sec > 0 else 0,
-                        }
-                        for tr in sheet.tracks
-                    ],
-                }
+                probed_zip_ms: int | None = None
+                if len(audio_infos) == 1 and not (audio_infos[0].flag_bits & 0x1):
+                    try:
+                        with zf.open(audio_infos[0], "r") as afh:
+                            dur_cand = _probe_audio_bytes_duration_ms(afh.read(16384))
+                            if dur_cand > 0:
+                                probed_zip_ms = dur_cand
+                    except (OSError, RuntimeError, zipfile.BadZipFile):
+                        probed_zip_ms = None
+                parsed_cue = parse_virtual_cue_tracks(cue_raw, total_duration_ms=probed_zip_ms)
+                parsed_cue["kind"] = "zip_cue"
+                parsed_cue["archive_path"] = str(path)
+                return parsed_cue
 
             if audio_infos:
                 audio_infos.sort(key=lambda i: _natural_key(i.filename))
@@ -2254,6 +2484,81 @@ def unpack_single_zip_track_via_range(
     if cached_match is None or not cached_match.is_file():
         raise ValueError("单曲切片解压后未找到可播放音频文件")
 
+    # If the remote ZIP is a single-image lossless disc paired with a tiny .cue sheet, also slice the .cue entry
+    cue_entries = [e for e in zip_tracks if str(e.get("ext") or "").lower() == "cue"]
+    if cue_entries and not list(extract_dir.rglob("*.cue")):
+        req_headers = dict(headers or {})
+        passwords = _candidate_passwords(unzip_password, filename)
+        for cue_entry in cue_entries[:2]:
+            c_start = int(cue_entry.get("local_header_offset", -1))
+            c_end = int(cue_entry.get("end_offset", 0))
+            c_cdfh = cue_entry.get("raw_cdfh")
+            if (
+                c_start < 0
+                or c_end <= c_start
+                or (c_end - c_start) > 2 * 1024 * 1024
+                or not isinstance(c_cdfh, (bytes, bytearray))
+                or len(c_cdfh) < 46
+                or c_cdfh[:4] != _CDFH_SIG
+            ):
+                continue
+            cue_slice_path = job_dir / f".{secrets.token_hex(6)}.cue.slice.zip"
+            with _track_active_temp(cue_slice_path):
+                try:
+                    c_range = f"bytes={c_start}-{c_end - 1}"
+                    if http_range_get is not None:
+                        c_data, c_hdrs = _call_range_get(
+                            http_range_get,
+                            url,
+                            c_range,
+                            req_headers,
+                            timeout=timeout,
+                            proxy=proxy,
+                            stop=stop,
+                            max_bytes=2 * 1024 * 1024 + 1024,
+                        )
+                        c_cr = c_hdrs.get("content-range", "")
+                        m_ccr = _CONTENT_RANGE_RE.search(c_cr)
+                        if m_ccr and int(m_ccr.group(1)) == 0 and c_start > 0 and len(c_data) >= c_end:
+                            c_data = c_data[c_start:c_end]
+                        if not c_data.startswith(_LFH_SIG):
+                            continue
+                        _atomic_write_bytes(cue_slice_path, c_data, expect_sig=_LFH_SIG, min_bytes=30)
+                        c_written = len(c_data)
+                    else:
+                        c_written = _download_range_parallel(
+                            [url, *mirror_urls],
+                            c_start,
+                            c_end,
+                            cue_slice_path,
+                            headers=req_headers,
+                            proxy=proxy,
+                            stop=stop,
+                            expect_sig=_LFH_SIG,
+                            timeout=timeout,
+                            max_workers=1,
+                            max_wait_s=15.0,
+                            max_total_bytes=2 * 1024 * 1024,
+                        )
+                    if c_written >= 30:
+                        p_cdfh = bytearray(c_cdfh)
+                        struct.pack_into("<H", p_cdfh, 34, 0)
+                        struct.pack_into("<I", p_cdfh, 42, 0)
+                        c_eocd = struct.pack("<4sHHHHIIH", _EOCD_SIG, 0, 0, 1, 1, len(p_cdfh), c_written, 0)
+                        with cue_slice_path.open("ab") as cfh:
+                            cfh.write(p_cdfh)
+                            cfh.write(c_eocd)
+                        archive_extract.extract_archive_with_passwords(
+                            cue_slice_path, extract_dir, passwords=passwords,
+                        )
+                except Exception as cue_exc:  # noqa: BLE001
+                    _log.debug("Optional remote ZIP CUE slice skipped: %s", cue_exc)
+                finally:
+                    try:
+                        cue_slice_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
     try:
         os.utime(cached_match, None)
     except OSError:
@@ -2271,7 +2576,7 @@ def unpack_single_zip_track_via_range(
         if (force_wav and cinema_proxy is not None)
         else cached_match.resolve().as_uri()
     )
-    return {
+    result: dict[str, object] = {
         "mode": "cached_lossless",
         "rolling": True,
         "cache_hit": cache_hit,
@@ -2290,6 +2595,21 @@ def unpack_single_zip_track_via_range(
         "used_password": used_pwd,
         "force_ffmpeg_wav": force_wav,
     }
+    cue_chapters = expand_extracted_cue_chapters(extract_dir)
+    if cue_chapters:
+        result["cue_tracks"] = cue_chapters
+        c_idx = min(max(0, int(track_index)), len(cue_chapters) - 1)
+        ch = cue_chapters[c_idx]
+        result["cue_start_ms"] = int(ch["start_ms"])
+        result["cue_end_ms"] = int(ch["end_ms"])
+        result["cue_path"] = str(ch["cue_path"])
+        result["track"]["index"] = int(ch["index"])
+        if not _detail_track_title(detail, track_index):
+            result["track"]["title"] = str(ch["title"])
+        result["track"]["start_ms"] = int(ch["start_ms"])
+        result["track"]["end_ms"] = int(ch["end_ms"])
+        result["track"]["duration_s"] = int(ch["duration_s"])
+    return result
 
 
 def progressive_unpack_first_track(
@@ -2976,6 +3296,94 @@ def prefetch_next_hires_track(
         return False
 
 
+def resolve_cue_virtual_track_audition(
+    source_path: Path | str,
+    track_index: int = 0,
+    *,
+    passwords: Iterable[str] = (),
+    cinema_proxy=None,
+    staging_dir: Path | None = None,
+    stop=None,
+) -> dict[str, object]:
+    """Resolve exact ``[start_ms, end_ms)`` playback parameters for one CUE virtual track without splitting."""
+    _check_stop(stop)
+    path = Path(source_path)
+    if not path.exists():
+        raise ArchiveParseError("parse_failed", f"找不到 CUE 或专辑路径：{path.name}")
+
+    parsed: dict[str, object]
+    if path.is_file() and path.suffix.lower() == ".zip":
+        base_dir = Path(staging_dir) if staging_dir is not None else default_hires_cache_dir()
+        st = path.stat()
+        key = _stable_cache_key("", path.name, cache_identity=f"local_zip|{path.resolve()}|{st.st_size}|{int(st.st_mtime)}")
+        extract_dir = base_dir / key / "extracted"
+        cue_files = sorted((p for p in extract_dir.rglob("*.cue") if p.is_file()), key=lambda p: str(p).casefold()) if extract_dir.is_dir() else []
+        if not cue_files or not _scan_extracted_audio(extract_dir):
+            cand_pwds = list(_candidate_passwords("", path.name))
+            for raw_p in passwords:
+                clean_p = str(raw_p or "").strip()
+                if clean_p and clean_p not in cand_pwds:
+                    cand_pwds.insert(0, clean_p)
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            archive_extract.extract_archive_with_passwords(path, extract_dir, passwords=cand_pwds)
+            cue_files = sorted((p for p in extract_dir.rglob("*.cue") if p.is_file()), key=lambda p: str(p).casefold())
+        if not cue_files:
+            raise ArchiveParseError("malformed_cue", "压缩包中未找到可解析的 CUE 分轨表")
+        parsed = parse_virtual_cue_tracks(cue_files[0].read_bytes()[: 2 * 1024 * 1024], cue_path=cue_files[0])
+    elif path.is_dir():
+        cue_files = sorted((p for p in path.rglob("*.cue") if p.is_file()), key=lambda p: str(p).casefold())
+        if not cue_files:
+            raise ArchiveParseError("malformed_cue", "目录中未找到 .cue 分轨文件")
+        parsed = parse_virtual_cue_tracks(cue_files[0].read_bytes()[: 2 * 1024 * 1024], cue_path=cue_files[0])
+    else:
+        parsed = inspect_local_archive_or_cue(path, passwords=passwords, stop=stop)
+
+    cue_tracks = list(parsed.get("tracks") or ())
+    if not cue_tracks:
+        raise ArchiveParseError("malformed_cue", "CUE 分轨表中未找到有效虚拟音轨")
+
+    c_idx = min(max(0, int(track_index)), len(cue_tracks) - 1)
+    chosen = dict(cue_tracks[c_idx])
+    local_audio = str(chosen.get("local_path") or parsed.get("audio_path") or "").strip()
+    if not local_audio or not Path(local_audio).is_file():
+        raise ArchiveParseError(
+            "parse_failed",
+            "未找到 CUE 关联的整轨无损音频文件（.flac / .wav / .ape）",
+            action_hint="请确保整轨音频文件与 .cue 位于同一目录后重试",
+        )
+    audio_p = Path(local_audio).resolve()
+    ext = _ext_of(audio_p.name)
+    force_wav = ext in FFMPEG_WAV_TRANSCODE_EXTS
+    stream_url = (
+        _register_with_cinema_proxy(cinema_proxy, str(audio_p), headers={}, force_ffmpeg_wav=True, ext=ext)
+        if (force_wav and cinema_proxy is not None)
+        else audio_p.as_uri()
+    )
+    start_ms = max(0, int(chosen.get("start_ms") or 0))
+    end_ms = max(0, int(chosen.get("end_ms") or 0))
+    dur_ms = max(0, end_ms - start_ms) if end_ms > start_ms else 0
+    dur_s = int(chosen.get("duration_sec") or chosen.get("duration_s") or (round(dur_ms / 1000.0) if dur_ms > 0 else 0))
+    return {
+        "mode": "cue_virtual_lossless",
+        "encoding": str(parsed.get("encoding") or ""),
+        "album": str(parsed.get("album") or ""),
+        "artist": str(chosen.get("performer") or parsed.get("artist") or ""),
+        "local_path": str(audio_p),
+        "stream_url": stream_url,
+        "cue_path": str(chosen.get("cue_path") or parsed.get("cue_path") or ""),
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "cue_start_ms": start_ms,
+        "cue_end_ms": end_ms,
+        "duration_ms": dur_ms,
+        "duration_s": dur_s,
+        "track": chosen,
+        "cue_tracks": cue_tracks,
+        "quality": _quality_for_ext(ext),
+        "force_ffmpeg_wav": force_wav,
+    }
+
+
 __all__ = [
     "ALL_AUDIO_EXTS",
     "ARCHIVE_EXTS",
@@ -2987,6 +3395,7 @@ __all__ = [
     "MAX_ROLLING_CACHE_BYTES",
     "MAX_ROLLING_CACHE_TRACKS",
     "classify_parse_failure",
+    "cue_timecode_to_ms",
     "decode_cue_bytes_detected",
     "default_hires_cache_dir",
     "expand_extracted_cue_chapters",
@@ -2994,10 +3403,13 @@ __all__ = [
     "inspect_local_archive_or_cue",
     "inspect_remote_zip_tracks",
     "parse_cue_bytes_strict",
+    "parse_virtual_cue_tracks",
     "prefetch_next_hires_track",
     "prepare_auto_download",
+    "probe_audio_duration_ms",
     "progressive_unpack_first_track",
     "prune_hires_rolling_cache",
+    "resolve_cue_virtual_track_audition",
     "resolve_direct_hires_stream",
     "unpack_single_zip_track_via_range",
 ]

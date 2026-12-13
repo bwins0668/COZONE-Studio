@@ -9,9 +9,11 @@ Respects the site's anti-risk-control model:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import html
 from html.parser import HTMLParser
 import re
+from typing import Iterable
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 from .aggregation_models import CatalogItem, DownloadOption, ProviderInfo, SearchPage
@@ -109,6 +111,437 @@ _EXT_MIMES = {
     "aiff": "audio/aiff",
     "ape": "audio/x-ape",
 }
+
+
+@dataclass(frozen=True)
+class AudiophileRadioStation:
+    """24/7 direct-streaming lossless FLAC / high-bitrate audiophile internet radio station."""
+
+    station_id: str
+    title: str
+    broadcaster: str
+    url: str
+    encoding: str
+    codec: str
+    lossless: bool
+    genre: str
+    tags: tuple[str, ...] = ()
+    fallback_urls: tuple[str, ...] = ()
+    bitrate_kbps: int = 0
+    sample_rate: int = 44100
+    bit_depth: int = 16
+    cover_url: str = ""
+    vip: bool = False
+    is_radio: bool = True
+
+    @property
+    def id(self) -> str:
+        return self.station_id
+
+    @property
+    def item_id(self) -> str:
+        return self.station_id
+
+    @property
+    def spec_badge(self) -> str:
+        return self.encoding
+
+    @property
+    def source_url(self) -> str:
+        return self.url
+
+    @property
+    def category(self) -> str:
+        return "radio"
+
+    @property
+    def artist(self) -> str:
+        if self.tags:
+            return f"{self.broadcaster} · {' / '.join(self.tags[:2])}"
+        return self.broadcaster
+
+    @property
+    def quality(self) -> AudioQuality:
+        low_codec = self.codec.lower()
+        return AudioQuality(
+            codec=low_codec,
+            container="ogg" if low_codec == "flac" and "flacm" in self.url else low_codec,
+            sample_rate=self.sample_rate,
+            bit_depth=self.bit_depth if self.lossless else None,
+            bitrate=(self.bitrate_kbps * 1000) if self.bitrate_kbps > 0 else None,
+            lossless=self.lossless,
+            label=self.encoding,
+            verified=True,
+        )
+
+    @property
+    def all_stream_urls(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for cand in (self.url, *self.fallback_urls):
+            clean = str(cand or "").strip()
+            if clean and clean not in seen:
+                seen.append(clean)
+        return tuple(seen)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.station_id,
+            "station_id": self.station_id,
+            "item_id": self.station_id,
+            "title": self.title,
+            "broadcaster": self.broadcaster,
+            "artist": self.artist,
+            "url": self.url,
+            "encoding": self.encoding,
+            "spec_badge": self.encoding,
+            "codec": self.codec,
+            "lossless": self.lossless,
+            "genre": self.genre,
+            "tags": list(self.tags),
+            "fallback_urls": list(self.fallback_urls),
+            "bitrate_kbps": self.bitrate_kbps,
+            "sample_rate": self.sample_rate,
+            "bit_depth": self.bit_depth,
+            "cover_url": self.cover_url,
+            "vip": self.vip,
+            "is_radio": self.is_radio,
+        }
+
+    def __getitem__(self, key: str) -> object:
+        return self.to_dict()[key]
+
+    def get(self, key: str, default: object = None) -> object:
+        return self.to_dict().get(key, default)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and key in self.to_dict()
+
+    def to_catalog_item(self) -> CatalogItem:
+        tag_str = " / ".join(self.tags)
+        desc_parts = [p for p in (self.encoding, self.broadcaster, tag_str, "24/7 直连电台") if p]
+        return CatalogItem(
+            provider_id="cnhifi_music",
+            item_id=self.station_id,
+            kind="music",
+            title=self.title,
+            creators=(self.broadcaster,),
+            source_url=self.url,
+            description=" · ".join(desc_parts),
+            artwork_url=self.cover_url,
+            formats=(self.encoding,),
+            evidence=(
+                "cnhifi:audiophile_radio",
+                f"cnhifi:codec:{self.codec.lower()}",
+                f"cnhifi:genre:{self.genre}",
+            ),
+        )
+
+
+BUILTIN_AUDIOPHILE_RADIOS: tuple[AudiophileRadioStation, ...] = (
+    AudiophileRadioStation(
+        station_id="rp_main_flac",
+        title="Radio Paradise Main Mix (FLAC Lossless)",
+        broadcaster="Radio Paradise",
+        url="https://stream.radioparadise.com/flacm",
+        encoding="FLAC Lossless",
+        codec="FLAC",
+        lossless=True,
+        genre="eclectic",
+        tags=("FLAC无损", "综合发烧", "摇滚民谣"),
+        fallback_urls=(
+            "https://stream.radioparadise.com/flac",
+            "https://stream.radioparadise.com/aac-320",
+        ),
+        bitrate_kbps=1050,
+        sample_rate=44100,
+        bit_depth=16,
+    ),
+    AudiophileRadioStation(
+        station_id="rp_mellow_flac",
+        title="Radio Paradise Mellow Mix (FLAC Lossless)",
+        broadcaster="Radio Paradise",
+        url="https://stream.radioparadise.com/mellow-flacm",
+        encoding="FLAC Lossless",
+        codec="FLAC",
+        lossless=True,
+        genre="chill",
+        tags=("FLAC无损", "舒缓人声", "原声吉他"),
+        fallback_urls=(
+            "https://stream.radioparadise.com/mellow-flac",
+            "https://stream.radioparadise.com/mellow-320",
+        ),
+        bitrate_kbps=980,
+        sample_rate=44100,
+        bit_depth=16,
+    ),
+    AudiophileRadioStation(
+        station_id="rp_rock_flac",
+        title="Radio Paradise Rock Mix (FLAC Lossless)",
+        broadcaster="Radio Paradise",
+        url="https://stream.radioparadise.com/rock-flacm",
+        encoding="FLAC Lossless",
+        codec="FLAC",
+        lossless=True,
+        genre="rock",
+        tags=("FLAC无损", "经典摇滚", "动态试音"),
+        fallback_urls=(
+            "https://stream.radioparadise.com/rock-flac",
+            "https://stream.radioparadise.com/rock-320",
+        ),
+        bitrate_kbps=1120,
+        sample_rate=44100,
+        bit_depth=16,
+    ),
+    AudiophileRadioStation(
+        station_id="rp_global_flac",
+        title="Radio Paradise Global Mix (FLAC Lossless)",
+        broadcaster="Radio Paradise",
+        url="https://stream.radioparadise.com/global-flacm",
+        encoding="FLAC Lossless",
+        codec="FLAC",
+        lossless=True,
+        genre="world",
+        tags=("FLAC无损", "世界音乐", "环球发烧"),
+        fallback_urls=(
+            "https://stream.radioparadise.com/global-flac",
+            "https://stream.radioparadise.com/global-320",
+        ),
+        bitrate_kbps=1020,
+        sample_rate=44100,
+        bit_depth=16,
+    ),
+    AudiophileRadioStation(
+        station_id="somafm_groovesalad",
+        title="SomaFM Groove Salad Ambient",
+        broadcaster="SomaFM",
+        url="https://ice2.somafm.com/groovesalad-256-mp3",
+        encoding="256k Audiophile",
+        codec="MP3",
+        lossless=False,
+        genre="ambient",
+        tags=("环境弛放", "电子声场", "256k发烧"),
+        fallback_urls=(
+            "https://ice4.somafm.com/groovesalad-256-mp3",
+            "https://ice1.somafm.com/groovesalad-128-aac",
+        ),
+        bitrate_kbps=256,
+        sample_rate=44100,
+        bit_depth=16,
+    ),
+    AudiophileRadioStation(
+        station_id="somafm_dronezone",
+        title="SomaFM Drone Zone Atmospheric",
+        broadcaster="SomaFM",
+        url="https://ice2.somafm.com/dronezone-256-mp3",
+        encoding="256k Audiophile",
+        codec="MP3",
+        lossless=False,
+        genre="ambient",
+        tags=("深空氛围", "低频声场", "256k发烧"),
+        fallback_urls=(
+            "https://ice4.somafm.com/dronezone-256-mp3",
+            "https://ice1.somafm.com/dronezone-128-aac",
+        ),
+        bitrate_kbps=256,
+        sample_rate=44100,
+        bit_depth=16,
+    ),
+    AudiophileRadioStation(
+        station_id="somafm_lush",
+        title="SomaFM Lush Vocals",
+        broadcaster="SomaFM",
+        url="https://ice2.somafm.com/lush-128-aac",
+        encoding="128k AAC Audiophile",
+        codec="AAC",
+        lossless=False,
+        genre="chill",
+        tags=("柔美女声", "舒缓人声", "AAC发烧"),
+        fallback_urls=(
+            "https://ice4.somafm.com/lush-128-aac",
+            "https://ice1.somafm.com/lush-128-mp3",
+        ),
+        bitrate_kbps=128,
+        sample_rate=44100,
+        bit_depth=16,
+    ),
+    AudiophileRadioStation(
+        station_id="somafm_jazz",
+        title="SomaFM Sonic Universe Jazz",
+        broadcaster="SomaFM",
+        url="https://ice2.somafm.com/sonicuniverse-256-mp3",
+        encoding="256k Audiophile",
+        codec="MP3",
+        lossless=False,
+        genre="jazz",
+        tags=("现代爵士", "铜管器乐", "256k发烧"),
+        fallback_urls=(
+            "https://ice4.somafm.com/sonicuniverse-256-mp3",
+            "https://ice1.somafm.com/sonicuniverse-128-aac",
+        ),
+        bitrate_kbps=256,
+        sample_rate=44100,
+        bit_depth=16,
+    ),
+    AudiophileRadioStation(
+        station_id="somafm_folkfwd",
+        title="SomaFM Folk Forward",
+        broadcaster="SomaFM",
+        url="https://ice2.somafm.com/folkfwd-128-mp3",
+        encoding="128k Audiophile",
+        codec="MP3",
+        lossless=False,
+        genre="folk",
+        tags=("独立民谣", "原声吉他", "民谣发烧"),
+        fallback_urls=(
+            "https://ice4.somafm.com/folkfwd-128-mp3",
+            "https://ice1.somafm.com/folkfwd-128-aac",
+        ),
+        bitrate_kbps=128,
+        sample_rate=44100,
+        bit_depth=16,
+    ),
+    AudiophileRadioStation(
+        station_id="somafm_defcon",
+        title="SomaFM DEF CON Radio",
+        broadcaster="SomaFM",
+        url="https://ice2.somafm.com/defcon-256-mp3",
+        encoding="256k Audiophile",
+        codec="MP3",
+        lossless=False,
+        genre="electronic",
+        tags=("电子合成", "电子声场", "256k发烧"),
+        fallback_urls=(
+            "https://ice4.somafm.com/defcon-256-mp3",
+            "https://ice1.somafm.com/defcon-128-aac",
+        ),
+        bitrate_kbps=256,
+        sample_rate=44100,
+        bit_depth=16,
+    ),
+    AudiophileRadioStation(
+        station_id="radio_swiss_classic",
+        title="Radio Swiss Classic",
+        broadcaster="SRG SSR",
+        url="https://stream.srg-ssr.ch/m/rsc_de/mp3_128",
+        encoding="128k Audiophile",
+        codec="MP3",
+        lossless=False,
+        genre="classical",
+        tags=("瑞士古典", "交响室内乐", "24/7纯乐"),
+        fallback_urls=(
+            "https://stream.srg-ssr.ch/m/rsc_de/aacp_96",
+            "https://stream.srg-ssr.ch/m/rsc_fr/mp3_128",
+        ),
+        bitrate_kbps=128,
+        sample_rate=44100,
+        bit_depth=16,
+    ),
+    AudiophileRadioStation(
+        station_id="radio_swiss_jazz",
+        title="Radio Swiss Jazz",
+        broadcaster="SRG SSR",
+        url="https://stream.srg-ssr.ch/m/rsj/mp3_128",
+        encoding="128k Audiophile",
+        codec="MP3",
+        lossless=False,
+        genre="jazz",
+        tags=("瑞士爵士", "经典蓝调", "24/7纯乐"),
+        fallback_urls=(
+            "https://stream.srg-ssr.ch/m/rsj/aacp_96",
+            "https://ice2.somafm.com/sonicuniverse-256-mp3",
+        ),
+        bitrate_kbps=128,
+        sample_rate=44100,
+        bit_depth=16,
+    ),
+)
+
+_RADIO_BY_ID: dict[str, AudiophileRadioStation] = {r.station_id: r for r in BUILTIN_AUDIOPHILE_RADIOS}
+_RADIO_GENRE_AFFINITY: dict[str, tuple[str, ...]] = {
+    "eclectic": ("rock", "chill", "world", "folk"),
+    "chill": ("ambient", "folk", "eclectic"),
+    "rock": ("eclectic", "world", "electronic"),
+    "world": ("eclectic", "folk", "chill"),
+    "ambient": ("chill", "electronic"),
+    "jazz": ("classical", "chill"),
+    "folk": ("chill", "eclectic", "world"),
+    "electronic": ("ambient", "rock", "eclectic"),
+    "classical": ("jazz", "chill", "ambient"),
+}
+
+
+def list_audiophile_radios(
+    *,
+    genre: str = "",
+    lossless_only: bool = False,
+) -> tuple[AudiophileRadioStation, ...]:
+    """Return built-in 24/7 audiophile radio stations filtered optionally by genre or FLAC lossless tier."""
+    want_genre = str(genre or "").strip().lower()
+    out: list[AudiophileRadioStation] = []
+    for st in BUILTIN_AUDIOPHILE_RADIOS:
+        if lossless_only and not st.lossless:
+            continue
+        if want_genre and st.genre.lower() != want_genre and not any(want_genre in t.lower() for t in st.tags):
+            continue
+        out.append(st)
+    return tuple(out)
+
+
+def get_audiophile_radio(station_or_id: AudiophileRadioStation | str) -> AudiophileRadioStation | None:
+    """Look up a built-in audiophile radio station by ID or primary/fallback stream URL."""
+    if isinstance(station_or_id, AudiophileRadioStation):
+        return station_or_id
+    key = str(station_or_id or "").strip()
+    if not key:
+        return None
+    direct = _RADIO_BY_ID.get(key)
+    if direct is not None:
+        return direct
+    for st in BUILTIN_AUDIOPHILE_RADIOS:
+        if key in st.all_stream_urls:
+            return st
+    return None
+
+
+def pick_backup_audiophile_radio(
+    station_or_id: AudiophileRadioStation | str,
+    *,
+    failed_urls: Iterable[str] = (),
+    exclude_station_ids: Iterable[str] = (),
+) -> tuple[AudiophileRadioStation, str] | None:
+    """Resolve an automatic reconnect mirror URL or a same-genre backup radio station on stream drop."""
+    st = get_audiophile_radio(station_or_id)
+    if st is None:
+        return None
+    failed = {str(u).strip() for u in failed_urls if str(u or "").strip()}
+    excluded = {str(sid).strip() for sid in exclude_station_ids if str(sid or "").strip()}
+
+    # 1. Reconnect via un-failed primary or backup mirror URL of the current station first
+    if st.station_id not in excluded:
+        for cand_url in st.all_stream_urls:
+            if cand_url not in failed:
+                return (st, cand_url)
+
+    # 2. Switch to highest-affinity peer station sharing genre/style tags with an un-failed stream URL
+    excluded.add(st.station_id)
+    affinities = _RADIO_GENRE_AFFINITY.get(st.genre.lower(), ())
+    src_tags = set(st.tags)
+    best: tuple[tuple[int, int, int, int], AudiophileRadioStation, str] | None = None
+    for idx, peer in enumerate(BUILTIN_AUDIOPHILE_RADIOS):
+        if peer.station_id in excluded:
+            continue
+        peer_url = next((u for u in peer.all_stream_urls if u not in failed), "")
+        if not peer_url:
+            continue
+        same_genre = 2 if peer.genre.lower() == st.genre.lower() else (1 if peer.genre.lower() in affinities else 0)
+        shared_tags = len(src_tags & set(peer.tags))
+        same_lossless = 1 if peer.lossless == st.lossless else 0
+        rank = (same_genre * 100 + shared_tags * 25, same_lossless * 20 + int(peer.lossless) * 10, peer.bitrate_kbps, -idx)
+        if best is None or rank > best[0]:
+            best = (rank, peer, peer_url)
+    if best is None:
+        return None
+    return (best[1], best[2])
 
 
 class _Node:
@@ -1466,6 +1899,9 @@ class CnhifiMusicProvider:
         _check_cancel(cancel)
         params: dict[str, object] = {}
         cat = str(category or "").strip()
+        if cat.lower() in ("radio", "radio_hires", "audiophile_radio"):
+            radio_items = tuple(r.to_catalog_item() for r in BUILTIN_AUDIOPHILE_RADIOS[: max(1, int(limit))])
+            return SearchPage(self.info.id, radio_items, "", (), len(BUILTIN_AUDIOPHILE_RADIOS) > len(radio_items))
         if cat and cat.lower() not in ("latest", "home", "index", "all"):
             params["cat"] = cat
         if page and int(page) > 1:
@@ -1523,12 +1959,17 @@ class CnhifiMusicProvider:
 
 
 __all__ = [
+    "AudiophileRadioStation",
+    "BUILTIN_AUDIOPHILE_RADIOS",
     "CnhifiMusicProvider",
     "canonicalize_cnhires_url",
     "extract_cnhires_item_id",
     "extract_detail_metadata",
     "extract_tracklist_from_html",
+    "get_audiophile_radio",
+    "list_audiophile_radios",
     "parse_audio_spec",
     "parse_detail_html",
     "parse_search_html",
+    "pick_backup_audiophile_radio",
 ]
