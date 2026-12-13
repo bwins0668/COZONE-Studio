@@ -329,7 +329,8 @@ def test_update_dialog_says_where_the_program_will_be(tmp_path: Path, monkeypatc
     try:
         assert not dlg.location_label.isHidden()
         text = dlg.location_label.text()
-        assert str(target) in text and "更新后位置" in text and "桌面快捷方式" in text
+        assert str(target) in text and "更新后位置" in text and "安装窗口" in text
+        assert dlg.shortcut_check.isChecked()
     finally:
         dlg.done(0)
         dlg.deleteLater()

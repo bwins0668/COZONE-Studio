@@ -1016,6 +1016,12 @@ def main() -> int:
         # Internal: build.ps1 / tests/test_frozen_smoke.py.  Before bootstrap() on purpose: it reports
         # the bundled packages and must not touch %APPDATA%.
         return selfcheck_main()
+    if argv and argv[0] == "--apply-update":
+        # Internal (v1.0.7): the staged copy of a verified update shows the installer window and swaps the
+        # install folder. Before bootstrap(): no settings, no profile migration, no single-instance lock.
+        from .gui.update_installer import main as update_installer_main
+
+        return update_installer_main(argv[1:])
     if argv and argv[0] == "--native-probe":
         # Internal (v0.14): build.ps1 / tests.  Before bootstrap() like --selfcheck: the bundled packages, no %APPDATA%.
         return native_probe_main(argv[1:])

@@ -1961,6 +1961,116 @@ def planned_update_target(
     return {"mode": mode, "target_dir": str(target_dir), "target_exe": str(target_dir / "COZONE.exe")}
 
 
+def use_gui_installer(sys_platform: str | None = None) -> bool:
+    """Windows packaged builds install through the visible installer window (``--apply-update``)."""
+    plat = str(sys_platform if sys_platform is not None else sys.platform).strip().lower()
+    if plat != "win32" or os.environ.get("COZONE_GUI_INSTALLER") == "0":
+        return False
+    return bool(getattr(sys, "frozen", False)) or os.environ.get("COZONE_GUI_INSTALLER") == "1"
+
+
+def prepare_gui_install(
+    staged_cozone_dir: Path,
+    *,
+    version: str,
+    current_exe: Path | None = None,
+    pid: int | None = None,
+    create_shortcut: bool = True,
+    theme: str = "",
+) -> Path:
+    """Write the install plan beside the staged copy; return its path (no files are replaced here)."""
+    from .update_install import InstallPlan, validate_plan, write_plan
+
+    ver = str(version or "").strip().lstrip("vV")
+    if not ver or not _SAFE_VERSION_RE.fullmatch(ver):
+        raise AppUpdateError(f"无效版本号: {version!r}")
+    staged = Path(staged_cozone_dir).resolve()
+    if not staged.is_dir() or not (staged / "COZONE.exe").is_file():
+        raise AppUpdateError(f"更新暂存目录无效或缺少主程序：{staged}，请重新下载更新")
+    cur: Path | None
+    if current_exe is not None:
+        cur = Path(current_exe).resolve()
+    elif getattr(sys, "frozen", False):
+        cur = Path(sys.executable).resolve()
+    else:
+        cur = None
+    target = planned_update_target(ver, current_exe=cur, sys_platform="win32")
+    desk = _desktop.desktop_dir()
+    plan = InstallPlan(
+        version=ver,
+        staged_dir=str(staged),
+        target_dir=str(target["target_dir"]),
+        mode=str(target["mode"]),
+        previous_exe=str(cur) if cur is not None else "",
+        wait_pid=int(pid) if pid is not None else os.getpid(),
+        preserved_files=list(PRESERVED_INSTALL_CUSTOM_FILES),
+        create_shortcut=bool(create_shortcut),
+        shortcut_args=_shortcut_args(),
+        desktop_dir=str(desk) if desk is not None else "",
+        theme=str(theme or ""),
+    )
+    try:
+        validate_plan(plan)
+    except Exception as exc:  # noqa: BLE001 - reported to the dialog as an update error
+        raise AppUpdateError(str(exc)) from exc
+    # The staged folder sits two levels below the version folder: <root>/v<ver>/extracted/COZONE
+    return write_plan(plan, staged.parent.parent if staged.parent.name == "extracted" else staged.parent)
+
+
+def start_gui_installer(plan_path: Path) -> subprocess.Popen:
+    """Start the staged program's installer window for ``plan_path``."""
+    from .update_install import load_plan
+
+    plan = load_plan(Path(plan_path))
+    exe = Path(plan.staged_dir) / "COZONE.exe"
+    flags = (_DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+    try:
+        return subprocess.Popen(
+            [str(exe), "--apply-update", str(Path(plan_path).resolve())],
+            cwd=str(exe.parent),
+            creationflags=flags,
+            close_fds=True,
+        )
+    except OSError as exc:
+        raise AppUpdateError(f"无法启动安装程序: {exc}") from exc
+
+
+def installer_ready(plan_path: Path) -> bool:
+    from .update_install import READY_NAME
+
+    return (Path(plan_path).parent / READY_NAME).is_file()
+
+
+def cleanup_staging_leftovers(staging_root: Path | None = None, *, keep_exe: Path | None = None) -> int:
+    """Remove finished update downloads/staging folders (never the folder of a running program)."""
+    root = Path(staging_root) if staging_root is not None else _default_staging_root()
+    if not root.is_dir():
+        return 0
+    keep = Path(keep_exe).resolve() if keep_exe is not None else (
+        Path(sys.executable).resolve() if getattr(sys, "frozen", False) else None
+    )
+    removed = 0
+    for child in root.iterdir():
+        try:
+            if child.is_symlink():
+                continue
+            if child.is_dir() and child.name.startswith("v"):
+                if keep is not None:
+                    try:
+                        keep.relative_to(child.resolve())
+                        continue
+                    except ValueError:
+                        pass
+                shutil.rmtree(child, ignore_errors=True)
+                removed += 0 if child.exists() else 1
+            elif child.is_file() and child.name.startswith("apply_update_v") and child.suffix in (".ps1", ".sh"):
+                child.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def apply_staged_update(
     staged_cozone_dir: Path,
     *,

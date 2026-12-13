@@ -325,6 +325,25 @@ def ensure_desktop_shortcut(
     return ShortcutResult(plan.path, plan.action, plan.reason, desk)
 
 
+OPT_OUT_NAME = ".desktop-shortcut-off"
+
+
+def shortcut_opted_out(install_dir: Path) -> bool:
+    """The user unticked "create desktop shortcut" in the update installer for this install folder."""
+    return (Path(install_dir) / OPT_OUT_NAME).is_file()
+
+
+def set_shortcut_opt_out(install_dir: Path, opted_out: bool) -> None:
+    marker = Path(install_dir) / OPT_OUT_NAME
+    try:
+        if opted_out:
+            marker.write_text("1", encoding="utf-8")
+        elif marker.exists():
+            marker.unlink()
+    except OSError:
+        pass
+
+
 def auto_shortcut_allowed() -> bool:
     """Only a packaged Windows build started by a person repairs the desktop on its own."""
     if os.name != "nt" or not getattr(sys, "frozen", False):

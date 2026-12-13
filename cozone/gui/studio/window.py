@@ -3944,7 +3944,16 @@ class StudioWindow(QMainWindow):
 
         def _work(_stop):
             previous = desktop_shortcut.record_launch(state_dir, __version__, exe)
-            result = desktop_shortcut.ensure_desktop_shortcut(exe, args=args, allow_secondary=False)
+            if desktop_shortcut.shortcut_opted_out(exe.parent):
+                result = desktop_shortcut.ShortcutResult(None, "skip", "opt-out")
+            else:
+                result = desktop_shortcut.ensure_desktop_shortcut(exe, args=args, allow_secondary=False)
+            try:
+                from ...core.app_updater import cleanup_staging_leftovers
+
+                cleanup_staging_leftovers(keep_exe=exe)
+            except OSError:
+                pass
             return previous, result
 
         w = FnWorker(_work)

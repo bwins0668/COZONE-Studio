@@ -1,6 +1,6 @@
-# COZONE v1.0.6（Windows / macOS）
+# COZONE v1.0.7（Windows / macOS）
 
-当前版本：**v1.0.6**。
+当前版本：**v1.0.7**。
 
 COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、公开网络内容采集与电子书阅读管理应用，同步支持 Windows x64 与 macOS（Apple Silicon `arm64` / Intel `x86_64`）。界面内置 `obsidian`、`midnight`、`alabaster`、`paper` 四套深浅主题，原生适配 `100%` / `125%` / `150%` / `200%` 分数级高分屏缩放与共享帧时钟调度。
 
@@ -22,16 +22,16 @@ COZONE 是面向桌面端的综合媒体播放、电视直播、无损音乐、�
 
 | 平台与架构 | 发行文件名 | 内置组件范围 |
 |---|---|---|
-| Windows x64 完整版 | `COZONE-win64-v1.0.6.zip` | 含五大主工作台、QtWebEngine 内置浏览器、动态嗅探与内置 BT 引擎（Windows 默认主力发行包） |
-| Windows x64 精简版（可选构建） | `COZONE-win64-lite-v1.0.6.zip` | 不含 QtWebEngine 与内置 BT，保留五大工作台核心离线/直连能力与 32 个静态及 VOD 聚合视频源 |
-| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.0.6.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
-| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.0.6.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
+| Windows x64 完整版 | `COZONE-win64-v1.0.7.zip` | 含五大主工作台、QtWebEngine 内置浏览器、动态嗅探与内置 BT 引擎（Windows 默认主力发行包） |
+| Windows x64 精简版（可选构建） | `COZONE-win64-lite-v1.0.7.zip` | 不含 QtWebEngine 与内置 BT，保留五大工作台核心离线/直连能力与 32 个静态及 VOD 聚合视频源 |
+| macOS Apple Silicon (`arm64`) | `COZONE-macos-arm64-v1.0.7.dmg`（及 `-lite-`） | 原生适配 M 系列芯片（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
+| macOS Intel (`x86_64`) | `COZONE-macos-x86_64-v1.0.7.dmg`（及 `-lite-`） | 原生适配 Intel Mac（macOS 12.0+），支持完整版与精简版 `.app` 封装 |
 
 macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [docs/macos-dmg-build.md](docs/macos-dmg-build.md)。
 
 ## 快速上手与快捷键
 
-- **Windows 启动与隔离外测**：完整解压便携 ZIP 到可写目录后直接运行 `COZONE.exe`；外测隔离模式可双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v106-external-test.md](docs/v106-external-test.md)，便携包根目录同步提供 `外测说明.md`）。
+- **Windows 启动与隔离外测**：完整解压便携 ZIP 到可写目录后直接运行 `COZONE.exe`；外测隔离模式可双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`，不读写日常用户配置），环境自检执行 `COZONE.exe --selfcheck`（完整外测核对清单见 [docs/v107-external-test.md](docs/v107-external-test.md)，便携包根目录同步提供 `外测说明.md`）。
 - **macOS 安装与首次运行**：打开 `.dmg` 并将 `COZONE.app` 拖入 `/Applications`；若使用未公证的临时签名包在首次启动时遇到系统拦截，可在终端执行 `xattr -cr /Applications/COZONE.app` 清除隔离属性后打开。
 - **核心快捷键**：
   - `Ctrl+Shift+1 / 2 / 3 / 4 / 5`（macOS `⌘⇧1..5`）：切换「影院 / 直播 / 音乐 / 采集 / 电子书」五大主工作台
@@ -52,6 +52,12 @@ macOS 原生架构说明、GitHub Actions 云端构建与本地打包流程见 [
 ---
 
 ## 历史版本记录
+
+### v1.0.7
+
+- 可视化图形安装进度窗：Windows 应用内更新下载并校验通过后，自动弹出独立安装窗口，实时展示等待退出、备份旧版、按字节复制进度条（0%–100%）、创建快捷方式与启动新版本全过程，不再在后台静默切换。
+- 默认保留桌面快捷方式并自动重启：更新窗口与安装窗口均默认勾选「在桌面创建快捷方式」，安装完成后自动创建或更新桌面「COZONE 最新版」快捷方式并自动重启到新版本（隔离测试模式自动保留 `--test-profile` 参数）；取消勾选则记住偏好不重复补建。
+- 事务替换失败保护与暂存自清理：目录被文件占用时自动等待重试，中途失败或磁盘不足时完整保留并自动恢复原版本（保留自定义来源文件），同时提供「结束旧进程 / 重试 / 打开原版本」操作；新版本启动后自动清理旧版更新暂存目录。
 
 ### v1.0.6
 

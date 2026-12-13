@@ -1,14 +1,16 @@
 """Studio dialog for checking, downloading, and installing COZONE app updates."""
 from __future__ import annotations
 
+import sys
 import threading
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
@@ -28,7 +30,11 @@ from ...core.app_updater import (
     apply_staged_update,
     check_latest_release,
     cleanup_partial_downloads,
+    installer_ready,
     planned_update_target,
+    prepare_gui_install,
+    start_gui_installer,
+    use_gui_installer,
     download_and_stage_release,
 )
 from ..guards import settle_default
@@ -42,6 +48,7 @@ from .widgets import (
     style_dialog_buttons,
 )
 
+_INSTALLER_READY_TICKS = 150  # x 200 ms: the installer window must appear within 30 s
 CLOSE_WHILE_APPLYING = "正在下载或校验新版本，关闭窗口将立即取消并清理临时文件。"
 
 
@@ -306,6 +313,12 @@ class AppUpdateDialog(QDialog):
         self.location_label.setProperty("role", "muted")
         self.location_label.hide()
         root.addWidget(self.location_label)
+
+        self.shortcut_check = QCheckBox("完成后在桌面创建快捷方式", self)
+        self.shortcut_check.setChecked(True)
+        self.shortcut_check.setToolTip("默认开启")
+        self.shortcut_check.hide()
+        root.addWidget(self.shortcut_check)
 
         # Error diagnostics panel (hidden until a check/download/verify/apply error occurs)
         self.error_panel = QFrame(self)
@@ -632,12 +645,13 @@ class AppUpdateDialog(QDialog):
             return ""
         if plan.get("mode") == "macos":
             return f"更新后位置：{target}"
-        return f"更新后位置：{target}\n完成后自动重启，桌面快捷方式会指向新版本。"
+        return f"更新后位置：{target}\n下载校验完成后会打开安装窗口显示进度，装好后自动重启。"
 
     def _update_location_hint(self, info: AppReleaseInfo | None) -> None:
         text = self.install_location_text(info)
         self.location_label.setText(text)
         self.location_label.setVisible(bool(text))
+        self.shortcut_check.setVisible(bool(text) and sys.platform == "win32")
 
     # ------------------------------------------------------------------ actions
     def check(self) -> None:
@@ -758,18 +772,68 @@ class AppUpdateDialog(QDialog):
     def _on_staged(self, staged_dir: Path) -> None:
         if self._closed or self._cancel_event.is_set() or self._info is None:
             return
-        try:
-            self.latest_badge.set_badge("已校验", "ok")
-            self.status_label.setText("校验与自检通过，正在启动更新助手并重启应用…")
-            apply_staged_update(Path(staged_dir), version=self._info.version)
-        except Exception as exc:  # noqa: BLE001
-            self._last_apply_failed = True
-            self.latest_badge.set_badge("应用失败", "err")
-            self.status_label.setText("启动更新助手失败，请重试下载或稍后再试。")
-            self._set_error_diagnostics("应用更新失败诊断", str(exc))
-            self._sync_install_button()
+        self.latest_badge.set_badge("已校验", "ok")
+        if use_gui_installer() and self._start_gui_installer(Path(staged_dir)):
             return
+        self._apply_with_helper_script(Path(staged_dir))
 
+    def _start_gui_installer(self, staged_dir: Path) -> bool:
+        """Open the visible installer from the staged copy; quit once its window is up."""
+        if self._info is None:
+            return False
+        try:
+            plan_path = prepare_gui_install(
+                staged_dir,
+                version=self._info.version,
+                create_shortcut=self.shortcut_check.isChecked(),
+                theme=studio_theme.name,
+            )
+            proc = start_gui_installer(plan_path)
+        except Exception as exc:  # noqa: BLE001 - fall back to the silent helper script
+            self._installer_fallback_reason = str(exc)
+            return False
+        self._installer_proc = proc
+        self._installer_plan = plan_path
+        self._installer_wait_ticks = 0
+        self.status_label.setText("校验通过，正在打开安装窗口…")
+        self.btn_cancel.setEnabled(False)
+        timer = QTimer(self)
+        timer.setInterval(200)
+        timer.timeout.connect(self._poll_installer)
+        self._installer_timer = timer
+        timer.start()
+        return True
+
+    def _poll_installer(self) -> None:
+        proc = getattr(self, "_installer_proc", None)
+        plan = getattr(self, "_installer_plan", None)
+        if proc is None or plan is None:
+            return
+        self._installer_wait_ticks += 1
+        if installer_ready(plan):
+            self._installer_timer.stop()
+            self._finish_and_quit()
+            return
+        exited = proc.poll() is not None
+        if exited or self._installer_wait_ticks >= _INSTALLER_READY_TICKS:
+            self._installer_timer.stop()
+            if not exited:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            self._installer_proc = None
+            self._installer_fallback_reason = "安装窗口未能打开"
+            self._apply_with_helper_script(self._installer_staged_dir_from_plan(plan))
+
+    @staticmethod
+    def _installer_staged_dir_from_plan(plan_path: Path) -> Path:
+        from ...core.update_install import load_plan
+
+        return Path(load_plan(Path(plan_path)).staged_dir)
+
+    def _finish_and_quit(self) -> None:
+        self._installer_proc = None
         self._worker = None
         self._worker_mode = ""
         self.progress_bar.setValue(100)
@@ -780,6 +844,21 @@ class AppUpdateDialog(QDialog):
             app = QApplication.instance()
             if app is not None:
                 app.quit()
+
+    def _apply_with_helper_script(self, staged_dir: Path) -> None:
+        if self._info is None:
+            return
+        try:
+            self.status_label.setText("校验与自检通过，正在启动更新助手并重启应用…")
+            apply_staged_update(Path(staged_dir), version=self._info.version)
+        except Exception as exc:  # noqa: BLE001
+            self._last_apply_failed = True
+            self.latest_badge.set_badge("应用失败", "err")
+            self.status_label.setText("启动更新助手失败，请重试下载或稍后再试。")
+            self._set_error_diagnostics("应用更新失败诊断", str(exc))
+            self._sync_install_button()
+            return
+        self._finish_and_quit()
 
     def _on_apply_failed(self, msg: str) -> None:
         if self._closed or self._cancel_event.is_set():
@@ -806,6 +885,17 @@ class AppUpdateDialog(QDialog):
     # ------------------------------------------------------------------ close guards
     def _cancel_and_cleanup_for_close(self) -> None:
         self._closed = True
+        timer = getattr(self, "_installer_timer", None)
+        if timer is not None:
+            timer.stop()
+        proc = getattr(self, "_installer_proc", None)
+        if proc is not None:
+            # Closed before the installer window came up: the old version keeps running, so stop it.
+            self._installer_proc = None
+            try:
+                proc.kill()
+            except OSError:
+                pass
         self._cancel_event.set()
         if self._running():
             self._detach_worker()
