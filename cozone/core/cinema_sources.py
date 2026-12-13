@@ -12,13 +12,23 @@ import time
 from typing import Iterable
 from urllib.parse import urlsplit
 
-from .cinema_models import CINEMA_SOURCE_KINDS, CinemaCategory, CinemaItem, CinemaSource
+from . import cinema_models as _cinema_models
+from .cinema_models import CinemaCategory, CinemaItem, CinemaSource
 from .settings import app_dir
+
+CINEMA_SOURCE_KINDS: tuple[str, ...] = (
+    *(k for k in _cinema_models.CINEMA_SOURCE_KINDS if k != "maccms_xml"),
+    "maccms_xml",
+)
+CINEMA_SOURCE_KIND_LABELS: dict[str, str] = _cinema_models.CINEMA_SOURCE_KIND_LABELS
+CINEMA_SOURCE_KIND_LABELS.setdefault("maccms_xml", "标准XML播源（免登直播）")
+_cinema_models.CINEMA_SOURCE_KINDS = CINEMA_SOURCE_KINDS
 
 CINEMA_STORE_FILENAME = "cinema_sources.json"
 CINEMA_STORE_SCHEMA = 8
+CINEMA_BUILTIN_CATALOG_REV = 2
 CINEMA_PACK_SCHEMA = "cozone.cinema-source-pack.v1"
-MAX_CINEMA_SOURCES = 64
+MAX_CINEMA_SOURCES = 128
 MAX_CINEMA_PACK_BYTES = 512 * 1024
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
@@ -663,6 +673,249 @@ def default_cinema_sources() -> tuple[CinemaSource, ...]:
             is_builtin=True,
             role="catalog",
         ),
+        # --- v1.1.0 Verified Live HTTP 200 Expansion Pool (Unique HTTPS Hosts + MacCMS v10 JSON & XML) ---
+        CinemaSource(
+            id="vod_jyzy_cdn",
+            name="金鹰高速线",
+            kind="maccms_json",
+            endpoint="https://www.jyzyapi.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 实测低延迟直连 HLS 电影与热播剧集片源",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_jisu_cdn",
+            name="吉速高清线",
+            kind="maccms_json",
+            endpoint="https://www.jszyapi.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 实测低延迟综合电影、剧集与动漫片源",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_suoni_cdn",
+            name="索尼海外线",
+            kind="maccms_json",
+            endpoint="https://www.suoniapi.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 实测低延迟电影、欧美剧与综艺片源",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_huohu_zy",
+            name="火狐二线",
+            kind="maccms_json",
+            endpoint="https://huohuzy.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 独立域名新片、连续剧与动漫片源",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_sdzy_cdn",
+            name="闪电海外线",
+            kind="maccms_json",
+            endpoint="https://www.sdzyapi.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 欧美剧、热播综艺与电影片源",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_okzy_cdn",
+            name="OK海外线",
+            kind="maccms_json",
+            endpoint="https://www.okzyw.cc/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 综合电影、连续剧与动漫海外容灾线",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_ikun_cdn",
+            name="iKun海外线",
+            kind="maccms_json",
+            endpoint="https://www.ikunzyapi.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 热播剧集、综艺与新番动漫容灾线",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_jinying_cdn",
+            name="金鹰三线",
+            kind="maccms_json",
+            endpoint="https://www.jinyingzy.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 独立主机电影与连续剧高速片库",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_lzi_xml",
+            name="量子XML快线",
+            kind="maccms_xml",
+            endpoint="https://cj.lziapi.com/api.php/provide/vod/at/xml/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS MacCMS v10 标准 XML 直连 HLS 高清全量片库",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_ikun_xml",
+            name="iKun XML快线",
+            kind="maccms_xml",
+            endpoint="https://www.ikunzy.org/api.php/provide/vod/at/xml/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS MacCMS v10 标准 XML 综艺、剧集与新番动漫专线",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_hongniu_cdn",
+            name="红牛海外线",
+            kind="maccms_json",
+            endpoint="https://hongniuzy2.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 红牛独立主机电影与剧集 HLS 片源",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_wujin_com",
+            name="无尽主干线",
+            kind="maccms_json",
+            endpoint="https://api.wujinapi.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 经典老片、海外剧集与纪录片主干库",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_wujin_cc",
+            name="无尽海外线",
+            kind="maccms_json",
+            endpoint="https://api.wujinapi.cc/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 无尽海外 CDN 容灾线路",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_baofeng",
+            name="暴风线路",
+            kind="maccms_json",
+            endpoint="https://bfzyapi.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 综合电影、热播剧集、动漫与短剧海量片库",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_baofeng_xml",
+            name="暴风XML快线",
+            kind="maccms_xml",
+            endpoint="https://by.bfzyapi.com/api.php/provide/vod/at/xml/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS MacCMS v10 标准 XML 独立节点容灾快线",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_subo_cdn",
+            name="速播采集线",
+            kind="maccms_json",
+            endpoint="https://subocaiji.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 电影、国产剧与纪录片独立主机线路",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_tyyszy",
+            name="天涯影视线",
+            kind="maccms_json",
+            endpoint="https://tyyszy.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 院线新片、连续剧与爽剧短剧综合片库",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_ffzy_xml",
+            name="非凡XML快线",
+            kind="maccms_xml",
+            endpoint="https://api.ffzyapi.com/api.php/provide/vod/at/xml/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS MacCMS v10 标准 XML 剧集与新番动漫专线",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_yhzy",
+            name="樱花动漫专线",
+            kind="maccms_json",
+            endpoint="https://m3u8.apiyhzy.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 新番动漫、国漫与剧场版直连 m3u8 专线",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_bdzy",
+            name="百度云影视线",
+            kind="maccms_json",
+            endpoint="https://api.apibdzy.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 经典电影、国产剧与港台剧集直连片源",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_1080zyku",
+            name="1080高清库",
+            kind="maccms_json",
+            endpoint="https://api.1080zyku.com/inc/apijson.php",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 1080P 高码率电影、剧集与综艺片库",
+            is_builtin=True,
+            role="both",
+        ),
+        CinemaSource(
+            id="vod_360zy",
+            name="360影视二线",
+            kind="maccms_json",
+            endpoint="https://360zy.com/api.php/provide/vod/",
+            enabled=True,
+            needs_proxy=False,
+            note="HTTPS 综合电影、电视剧与微短剧独立容灾线",
+            is_builtin=True,
+            role="both",
+        ),
     )
 
 
@@ -776,10 +1029,11 @@ def parse_imported_vod_json(raw_text: str) -> tuple[list[CinemaSource], list[str
                 if isinstance(st, dict) and (st.get("api") or st.get("endpoint")):
                     api = str(st.get("api") or st.get("endpoint") or "").strip()
                     if api.startswith(("http://", "https://")):
+                        inferred_kind = "maccms_xml" if ("/at/xml" in api.lower() or api.lower().endswith(".xml")) else "maccms_json"
                         candidates.append({
                             "id": str(st.get("key") or st.get("id") or ""),
                             "name": str(st.get("name") or st.get("key") or "导入片源"),
-                            "kind": str(st.get("kind") or "maccms_json"),
+                            "kind": str(st.get("kind") or inferred_kind),
                             "endpoint": api,
                             "enabled": True,
                             "note": str(st.get("note") or "从 JSON 源清单导入"),
@@ -788,11 +1042,13 @@ def parse_imported_vod_json(raw_text: str) -> tuple[list[CinemaSource], list[str
         elif isinstance(data.get("api_site"), dict):
             for key, cfg in data["api_site"].items():
                 if isinstance(cfg, dict) and cfg.get("api"):
+                    api_u = str(cfg["api"]).strip()
+                    inferred_kind = "maccms_xml" if ("/at/xml" in api_u.lower() or api_u.lower().endswith(".xml")) else "maccms_json"
                     candidates.append({
                         "id": str(key),
                         "name": str(cfg.get("name") or key),
-                        "kind": "maccms_json",
-                        "endpoint": str(cfg["api"]),
+                        "kind": str(cfg.get("kind") or inferred_kind),
+                        "endpoint": api_u,
                         "enabled": True,
                         "note": "从 api_site 清单导入",
                         "role": "both",
@@ -949,12 +1205,35 @@ class CinemaSourceStore:
 
         out: list[CinemaSource] = []
         seen: set[str] = set()
+        seen_eps: set[str] = set()
         for entry in items:
             src = _deserialize_source(entry)
             if src is not None and src.id not in seen and validate_cinema_endpoint(src.endpoint)[0]:
                 seen.add(src.id)
+                seen_eps.add(src.endpoint.rstrip("/").lower())
                 out.append(src)
-        return out or defaults
+        if not out:
+            return defaults
+
+        # Seamlessly merge newly added v1.1.0+ built-in sources into legacy v8 user configs
+        # without overwriting user-disabled built-ins or custom sources.
+        builtin_rev = int(raw.get("builtin_rev") or 0) if isinstance(raw, dict) else 0
+        if builtin_rev < CINEMA_BUILTIN_CATALOG_REV:
+            merged_new = False
+            for d_src in defaults:
+                ep_norm = d_src.endpoint.rstrip("/").lower()
+                if d_src.id not in seen and ep_norm not in seen_eps:
+                    seen.add(d_src.id)
+                    seen_eps.add(ep_norm)
+                    out.append(d_src)
+                    merged_new = True
+            if merged_new or "builtin_rev" not in raw:
+                try:
+                    subs = raw.get("subscriptions") if isinstance(raw.get("subscriptions"), list) else []
+                    self.save(out, subscriptions=subs)
+                except Exception:
+                    pass
+        return out
 
     def save(self, sources: Iterable[CinemaSource], *, subscriptions: Iterable[str] | None = None) -> None:
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -970,6 +1249,7 @@ class CinemaSourceStore:
         subs_list = list(subscriptions) if subscriptions is not None else self.load_subscriptions()
         payload = {
             "schema": CINEMA_STORE_SCHEMA,
+            "builtin_rev": CINEMA_BUILTIN_CATALOG_REV,
             "sources": [_serialize_source(s) for s in dedup],
             "subscriptions": subs_list[:20],
         }
