@@ -65,6 +65,19 @@ _IDLE_GUIDANCE: dict[str, str] = {
 }
 
 
+class _SafeSearchHistoryBar(SearchHistoryBar):
+    """SearchHistoryBar subclass retiring old chips via hide + WA_DontShowOnScreen without top-level detachment."""
+
+    def _clear_layout(self) -> None:
+        while self._lay.count():
+            it = self._lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+                w.hide()
+                w.deleteLater()
+
+
 @dataclass
 class SearchCancelToken:
     """Generation-scoped cancellation token for a single Discover tab search."""
@@ -127,6 +140,7 @@ class DiscoverHubPage(QWidget):
         self._tab_keywords: dict[str, str] = {k: "" for k in _TAB_ORDER}
         self._tab_has_searched: dict[str, bool] = {k: False for k in _TAB_ORDER}
         self._tab_ctrl_req_ids: dict[str, int | None] = {k: None for k in _TAB_ORDER}
+        self._tab_stream_progress: dict[str, tuple[int, int, int]] = {}
         self._launching_tabs: set[str] = set()
         self._last_fed_keyword: str = ""
         self._search_generation: int = 0
@@ -223,7 +237,7 @@ class DiscoverHubPage(QWidget):
         tb_lay.addWidget(self.proxy_hint_btn)
         lay.addWidget(self.search_toolbar)
 
-        self.search_history_bar = SearchHistoryBar(self, max_visible=8)
+        self.search_history_bar = _SafeSearchHistoryBar(self, max_visible=8)
         self.search_history_bar.bind_callbacks(
             load_fn=lambda: shared_search_history_store().list_recent("discover", limit=8),
             on_select=self._select_search_history,
@@ -433,6 +447,14 @@ class DiscoverHubPage(QWidget):
         target = key if key in _TAB_ORDER else self.current_tab()
         return self._tab_errors.get(target, "")
 
+    def tab_stream_status(self, key: str | None = None) -> str:
+        target = key if key in _TAB_ORDER else self.current_tab()
+        prog = self._tab_stream_progress.get(target)
+        if not prog:
+            return ""
+        done_n, total_n, found_n = prog
+        return f"已响应 {done_n}/{total_n} 源 · 找到 {found_n} 条"
+
     def interrupted_keyword(self) -> str:
         return self._interrupted_keyword
 
@@ -491,6 +513,7 @@ class DiscoverHubPage(QWidget):
         self._tab_states[key] = "searching"
         self._tab_errors[key] = ""
         self._tab_failures[key] = ""
+        self._tab_stream_progress.pop(key, None)
         self._tab_counts[key] = 0 if keep_count_zero else None
         if hasattr(self, "_display_counts"):
             self._display_counts.pop(key, None)
@@ -565,6 +588,7 @@ class DiscoverHubPage(QWidget):
         else:
             self._interrupted_tabs.pop(key, None)
             self._tab_states[key] = "idle"
+        self._tab_stream_progress.pop(key, None)
         self._tab_counts[key] = None
         if hasattr(self, "_display_counts"):
             self._display_counts.pop(key, None)
@@ -709,8 +733,16 @@ class DiscoverHubPage(QWidget):
             self.state_secondary_btn.setText("管理搜索源")
             self.state_secondary_btn.show()
         elif state == "searching":
-            self.state_badge.setText("检索中")
-            self.state_message_lbl.setText(f"正在检索「{kw or '当前关键词'}」，切离页面将自动取消在途请求。")
+            prog = self._tab_stream_progress.get(cur)
+            if prog and prog[1] > 0:
+                done_n, total_n, found_n = prog
+                self.state_badge.setText(f"已响应 {done_n}/{total_n}")
+                self.state_message_lbl.setText(
+                    f"正在检索「{kw or '当前关键词'}」· 已响应 {done_n}/{total_n} 源 · 找到 {found_n} 条"
+                )
+            else:
+                self.state_badge.setText("检索中")
+                self.state_message_lbl.setText(f"正在检索「{kw or '当前关键词'}」，切离页面将自动取消在途请求。")
             self.state_primary_btn.setText("停止")
             self.state_primary_btn.show()
         elif state == "empty":
@@ -817,6 +849,7 @@ class DiscoverHubPage(QWidget):
             return
         self._tab_states[key] = "error"
         self._tab_errors[key] = str(message or "").strip()
+        self._tab_stream_progress.pop(key, None)
         self._tab_counts[key] = None
         if hasattr(self, "_display_counts"):
             self._display_counts.pop(key, None)
@@ -1377,8 +1410,8 @@ class DiscoverHubPage(QWidget):
                             pass
                 if self._widgets.get(key) is w_old:
                     self._widgets.pop(key, None)
+                w_old.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
                 w_old.hide()
-                w_old.setParent(None)
                 w_old.deleteLater()
         try:
             if key == "magnet":
@@ -1432,7 +1465,22 @@ class DiscoverHubPage(QWidget):
             return
         state = str(snapshot.get("state") or "")
         sources = snapshot.get("sources") or {}
-        if state == "fault":
+        if state == "searching" and isinstance(sources, dict) and sources:
+            total_m = len(sources)
+            done_m = sum(
+                1
+                for v in sources.values()
+                if isinstance(v, dict) and str(v.get("state") or "") in ("finished", "fault", "cancelled", "skipped")
+            )
+            model = getattr(w, "model", None)
+            shown_m = model.rowCount() if model is not None else len(snapshot.get("hits") or ())
+            if done_m > 0:
+                self._tab_stream_progress["magnet"] = (done_m, total_m, shown_m)
+                if shown_m > 0:
+                    self._update_tab_count("magnet", shown_m)
+                elif self.current_tab() == "magnet":
+                    self._refresh_tab_state_strip()
+        elif state == "fault":
             err = str(snapshot.get("filter_error") or "资源搜索进程异常，请重试")
             self._mark_tab_error("magnet", err)
         elif state == "finished" and not snapshot.get("hits"):
@@ -1492,6 +1540,18 @@ class DiscoverHubPage(QWidget):
             w.model.rowsRemoved.connect(lambda _p, _a, _b, wk=w: self._on_magnet_model_changed(wk))
         return w
 
+    def _on_netdisk_stream_progress(self, done_n: int, total_n: int, found_n: int, wk: QWidget) -> None:
+        if self._closed or "netdisk" in self._launching_tabs:
+            return
+        kw = wk.keyword.text().strip() if hasattr(wk, "keyword") else None
+        if not self.is_search_current("netdisk", keyword=kw or None):
+            return
+        self._tab_stream_progress["netdisk"] = (int(done_n), int(total_n), int(found_n))
+        if found_n > 0:
+            self._update_tab_count("netdisk", int(found_n))
+        elif self.current_tab() == "netdisk" and self._tab_states.get("netdisk") == "searching":
+            self._refresh_tab_state_strip()
+
     def _on_netdisk_results_updated(self, count: int, wk: QWidget) -> None:
         if self._closed or "netdisk" in self._launching_tabs:
             return
@@ -1548,6 +1608,10 @@ class DiscoverHubPage(QWidget):
         w.login_requested.connect(self.open_accounts_requested)
         w.cross_search_requested.connect(self._on_netdisk_cross_search)
         w.results_updated.connect(lambda n, wk=w: self._on_netdisk_results_updated(n, wk))
+        if hasattr(w, "stream_progress"):
+            w.stream_progress.connect(
+                lambda done_n, total_n, found_n, wk=w: self._on_netdisk_stream_progress(done_n, total_n, found_n, wk)
+            )
         if hasattr(w, "search_status"):
             w.search_status.connect(lambda st, wk=w: self._on_netdisk_search_status(st, wk))
         w.status_message.connect(lambda msg: self._host.toast_requested.emit(msg))

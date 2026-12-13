@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from ...core import bt_policy
-from .theme import studio_theme
+from .theme import TOKENS, studio_theme
 from .widgets import StudioCard, _bind_theme_changed
 
 
@@ -47,7 +47,16 @@ def ensure_wcag_foreground(fg_hex: str, bg_hex: str, *, min_ratio: float = 4.5) 
     """Return fg_hex if it meets min_ratio against bg_hex; otherwise choose highest-contrast fallback."""
     if wcag_contrast_ratio(fg_hex, bg_hex) >= min_ratio:
         return fg_hex
-    candidates = (studio_theme.token("text"), "#09090b", "#ffffff")
+    candidates = (
+        studio_theme.token("text"),
+        studio_theme.token("accent_fg"),
+        studio_theme.token("bg"),
+        studio_theme.token("surface"),
+        TOKENS["alabaster"]["text"],
+        TOKENS["alabaster"]["surface"],
+        TOKENS["obsidian"]["text"],
+        TOKENS["obsidian"]["bg"],
+    )
     return max(candidates, key=lambda cand: wcag_contrast_ratio(cand, bg_hex))
 
 

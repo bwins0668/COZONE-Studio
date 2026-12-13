@@ -44,6 +44,7 @@ from ...core.netdisk_search_models import (
     FORMAT_CATEGORY_LABELS,
     LOGIN_FREE_PLATFORMS,
     NETDISK_LABELS,
+    VALIDITY_CHALLENGE,
     VALIDITY_EXPIRED,
     VALIDITY_UNKNOWN,
     VALIDITY_VALID,
@@ -96,6 +97,15 @@ from .netdisk_sources_dialog import (
 )
 
 _RESULTS_EXPORT_SCHEMA = "cozone.netdisk-results.v1"
+
+
+def _retire_widget(w: QWidget | None) -> None:
+    """Safely hide and schedule child widget deletion without reparenting to top-level window."""
+    if w is None:
+        return
+    w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    w.hide()
+    w.deleteLater()
 
 
 def _resolve_hit_password(hit: NetdiskHit) -> str:
@@ -197,6 +207,7 @@ class NetdiskSearchWidget(QWidget):
     cross_search_requested = Signal(str, str)  # keyword, discover_tab ("magnet"/"ebooks"/"music")
     results_updated = Signal(int)             # count of visible hits after filter/render
     search_status = Signal(str)
+    stream_progress = Signal(int, int, int)   # done_sources, total_sources, found_hits
     _partial_hits_ready = Signal(int, object, object)
     _probe_item_ready = Signal(int, object)
 
@@ -678,8 +689,7 @@ class NetdiskSearchWidget(QWidget):
             it = self._history_lay.takeAt(0)
             w = it.widget()
             if w is not None:
-                w.setParent(None)
-                w.deleteLater()
+                _retire_widget(w)
         hist = self._store.load_history()
         if not hist:
             self._history_bar.hide()
@@ -864,9 +874,27 @@ class NetdiskSearchWidget(QWidget):
         return detect_local_capability(query_baidu_quota=False)
 
     def _prepare_ranked_hits(self, hits) -> list[NetdiskHit]:
+        normalized: list[NetdiskHit] = []
+        for h in hits or ():
+            code = _resolve_hit_password(h)
+            if code and code != (h.password or ""):
+                normalized.append(_dc_replace(h, password=code))
+            else:
+                normalized.append(h)
         cap = self._local_capability()
-        tiered = apply_availability_tiers(hits or (), cap)
-        return list(rank_netdisk_hits(tiered, source_scores=self._health.source_scores(), capability=cap))
+        tiered = apply_availability_tiers(normalized, cap)
+        ranked = list(rank_netdisk_hits(tiered, source_scores=self._health.source_scores(), capability=cap))
+        val_order = {VALIDITY_VALID: 0, VALIDITY_UNKNOWN: 1, VALIDITY_CHALLENGE: 2, VALIDITY_EXPIRED: 3}
+        tier_order = {"L1": 0, "L2": 1, "L3": 2, "": 2, "L4": 4}
+        ranked.sort(
+            key=lambda h: (
+                0 if (h.validity == VALIDITY_VALID and bool(h.password)) else 1,
+                val_order.get(h.validity, 1),
+                0 if (h.availability_tier != "L4" and (bool(h.password) or h.platform in LOGIN_FREE_PLATFORMS)) else 1,
+                tier_order.get(h.availability_tier, 2),
+            )
+        )
+        return ranked
 
     def _toggle_grouped_view(self, checked: bool) -> None:
         self._grouped_view = bool(checked)
@@ -947,7 +975,14 @@ class NetdiskSearchWidget(QWidget):
             if hasattr(self, "loading_skeleton"):
                 self.results_stack.setCurrentWidget(self.loading_skeleton)
 
-        sources_snap = filtered_sources
+        scores_map = self._health.source_scores()
+        sources_snap = tuple(
+            s
+            for _idx, s in sorted(
+                enumerate(filtered_sources),
+                key=lambda pair: (-round(float(scores_map.get(pair[1].id, 0.0)), 2), pair[0]),
+            )
+        )
         provider = self._proxy_provider
         fetcher = self._fetcher
 
@@ -999,10 +1034,17 @@ class NetdiskSearchWidget(QWidget):
         enriched = self._apply_cached_probes(hits)
         ranked = self._prepare_ranked_hits(enriched)
         self._all_hits = ranked
-        self._render_table()
         done_n = len(states or {})
         total_n = max(done_n, self._active_total_sources)
-        self.status_lbl.setText(f"已找到 {len(ranked)} 条结果（{done_n}/{total_n} 个来源完成）")
+        if ranked:
+            self._render_table()
+            shown_n = len(self._visible_hits)
+            self.status_lbl.setText(f"已响应 {done_n}/{total_n} 源 · 找到 {len(ranked)} 条")
+            self.stream_progress.emit(done_n, total_n, shown_n)
+            self.search_status.emit("partial")
+        else:
+            self.status_lbl.setText(f"已响应 {done_n}/{total_n} 源 · 找到 0 条")
+            self.stream_progress.emit(done_n, total_n, 0)
 
     def _cancel_auto_probe(self) -> None:
         self._probe_seq += 1
@@ -1060,7 +1102,13 @@ class NetdiskSearchWidget(QWidget):
         open_cb_cnt = sum(1 for st in states.values() if st.get("state") == "open_circuit")
         err_cnt = sum(1 for st in states.values() if st.get("state") == "error")
         free_cnt = sum(1 for h in self._all_hits if h.platform in LOGIN_FREE_PLATFORMS)
-        parts = [f"共找到 {len(self._all_hits)} 条去重结果", f"{ok_cnt} 个源完成"]
+        total_cnt = max(len(states), self._active_total_sources)
+        responded_cnt = ok_cnt + err_cnt
+        parts = [
+            f"已响应 {responded_cnt}/{total_cnt} 源 · 找到 {len(self._all_hits)} 条",
+            f"共找到 {len(self._all_hits)} 条去重结果",
+            f"{ok_cnt} 个源成功",
+        ]
         if free_cnt:
             parts.append(f"含 {free_cnt} 条免登直下")
         if self._cooled_skipped or open_cb_cnt:
