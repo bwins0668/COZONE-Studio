@@ -13,6 +13,7 @@ import time
 from urllib.parse import urlsplit
 
 from .aggregation_http import fetch_document
+from .live_health import LiveHealth, LiveHealthStatus
 
 MAX_CHANNELS = 5000
 MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
@@ -827,6 +828,132 @@ MAINLAND_VERIFIED_CHANNELS: tuple[LiveChannel, ...] = (
         language="中文", category="卫视", url="http://192.151.150.154/live/xmws.m3u8",
         source_type="hls", notes="厦门卫视高清流（v0.83 滑窗实测 610ms）",
     ),
+    # ---- v1.1.0 S12 实网探活扩容（央视多备线 / 数字高清专台 / 全球财经与省市公开流） ----
+    LiveChannel(
+        key="cn-s12-cctv4-3", name="CCTV-4 中文国际 线路3", provider="大陆精选", country="中国大陆",
+        language="中文", category="综合频道", url="http://74.91.26.218:82/live/cctv4hd.m3u8",
+        source_type="hls", notes="央视四套中文国际高清备用线 3（v1.1.0 实测 828ms）", tvg_id="CCTV4Asia.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv4-eu", name="CCTV-4 中文国际 线路4", provider="大陆精选", country="中国大陆",
+        language="中文", category="综合频道", url="https://r.eu.cdn-redge.media/livehls/oeu/mt/live/cctv_4/live.livx/playlist.m3u8",
+        source_type="hls", notes="央视四套欧洲公开备用线 4（v1.1.0 实测）", tvg_id="CCTV4Europe.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv6-2", name="CCTV-6 电影 线路2", provider="大陆精选", country="中国大陆",
+        language="中文", category="影视剧场", url="http://69.30.245.50/live/cctv6.m3u8",
+        source_type="hls", notes="央视电影频道高清备用线 2（v1.1.0 实测 812ms）", tvg_id="CCTV6.cn@HD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv8-3", name="CCTV-8 电视剧 线路3", provider="大陆精选", country="中国大陆",
+        language="中文", category="影视剧场", url="http://74.91.26.218:82/live/cctv8hd.m3u8",
+        source_type="hls", notes="央视电视剧频道高清备用线 3（v1.1.0 实测 875ms）", tvg_id="CCTV8.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv10-2", name="CCTV-10 科教 线路2", provider="大陆精选", country="中国大陆",
+        language="中文", category="纪录科教", url="http://74.91.26.218:82/live/cctv10hd.m3u8",
+        source_type="hls", notes="央视科教频道高清备用线 2（v1.1.0 实测 1062ms）", tvg_id="CCTV10.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv12-2", name="CCTV-12 社会与法 线路2", provider="大陆精选", country="中国大陆",
+        language="中文", category="纪录科教", url="http://74.91.26.218:82/live/cctv12hd.m3u8",
+        source_type="hls", notes="央视社会与法高清备用线 2（v1.1.0 实测 1094ms）", tvg_id="CCTV12.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv14-2", name="CCTV-14 少儿 线路2", provider="大陆精选", country="中国大陆",
+        language="中文", category="动漫少儿", url="http://74.91.26.218:82/live/cctv14hd.m3u8",
+        source_type="hls", notes="央视少儿频道 1080P 备用线 2（v1.1.0 实测 1171ms）", tvg_id="CCTV14.cn@HD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv15-2", name="CCTV-15 音乐 线路2", provider="大陆精选", country="中国大陆",
+        language="中文", category="音乐生活", url="http://74.91.26.218:82/live/cctv15hd.m3u8",
+        source_type="hls", notes="央视音乐频道高清备用线 2（v1.1.0 实测 1092ms）", tvg_id="CCTV15.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv17-2", name="CCTV-17 农业农村 线路2", provider="大陆精选", country="中国大陆",
+        language="中文", category="纪录科教", url="http://74.91.26.218:82/live/cctv17hd.m3u8",
+        source_type="hls", notes="央视农业农村 1080P 备用线 2（v1.1.0 实测 766ms）", tvg_id="CCTV17.cn@HD",
+    ),
+    LiveChannel(
+        key="cn-s12-cgtn-biz", name="CGTN Global Biz (1080p)", provider="大陆精选", country="中国大陆",
+        language="英语", category="财经商业", url="https://fastlive.cctvplus.com/out/v1/2b3d8a0c805d437f9dc85b764c2ac599/index.m3u8",
+        source_type="hls", notes="CGTN 全球财经 1080P 官方流（v1.1.0 实测 1421ms）", tvg_id="CGTNGlobalBiz.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv-sjdl", name="CCTV 世界地理 (1080p)", provider="大陆精选", country="中国大陆",
+        language="中文", category="纪录科教", url="http://38.75.136.137:98/gslb/dsdqpub/sjdl.m3u8?auth=testpub",
+        source_type="hls", notes="央视世界地理 1080P 纪录频道（v1.1.0 实测 562ms）", tvg_id="CCTVWorldGeography.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv-fyjc", name="CCTV 风云剧场 (1080p)", provider="大陆精选", country="中国大陆",
+        language="中文", category="影视剧场", url="http://38.75.136.137:98/gslb/dsdqpub/fyjc.m3u8?auth=testpub",
+        source_type="hls", notes="央视风云剧场 1080P 频道（v1.1.0 实测 718ms）", tvg_id="CCTVStormTheater.cn@HD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv-dyjc", name="CCTV 第一剧场 (1080p)", provider="大陆精选", country="中国大陆",
+        language="中文", category="影视剧场", url="http://38.75.136.137:98/gslb/dsdqpub/dyjc.m3u8?auth=testpub",
+        source_type="hls", notes="央视第一剧场 1080P 频道（v1.1.0 实测 781ms）", tvg_id="CCTVTheFirstTheater.cn@HD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv-hjjc", name="CCTV 怀旧剧场 (1080p)", provider="大陆精选", country="中国大陆",
+        language="中文", category="影视剧场", url="http://38.75.136.137:98/gslb/dsdqpub/hjjc.m3u8?auth=testpub",
+        source_type="hls", notes="央视怀旧剧场 1080P 频道（v1.1.0 实测 781ms）", tvg_id="CCTVNostalgiaTheater.cn@HD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv-fyyy", name="CCTV 风云音乐 (1080p)", provider="大陆精选", country="中国大陆",
+        language="中文", category="音乐生活", url="http://38.75.136.137:98/gslb/dsdqpub/fyyy.m3u8?auth=testpub",
+        source_type="hls", notes="央视风云音乐 1080P 频道（v1.1.0 实测 765ms）", tvg_id="CCTVStormMusic.cn@HD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv-fyzq", name="CCTV 风云足球 (1080p)", provider="大陆精选", country="中国大陆",
+        language="中文", category="体育赛事", url="http://38.75.136.137:98/gslb/dsdqpub/fyzq.m3u8?auth=testpub",
+        source_type="hls", notes="央视风云足球 1080P 频道（v1.1.0 实测 812ms）", tvg_id="CCTVStormFootball.cn@HD",
+    ),
+    LiveChannel(
+        key="cn-s12-cctv-ystq", name="CCTV 央视台球 (1080p)", provider="大陆精选", country="中国大陆",
+        language="中文", category="体育赛事", url="http://38.75.136.137:98/gslb/dsdqpub/ystq.m3u8?auth=testpub",
+        source_type="hls", notes="央视台球 1080P 频道（v1.1.0 实测 733ms）", tvg_id="CCTVBilliards.cn@HD",
+    ),
+    LiveChannel(
+        key="cn-s12-cetv3", name="CETV-3 中国教育三台", provider="大陆精选", country="中国大陆",
+        language="中文", category="纪录科教", url="http://38.75.136.137:98/gslb/dsdqpub/cetv3.m3u8?auth=testpub",
+        source_type="hls", notes="中国教育电视台三套（v1.1.0 实测 577ms）", tvg_id="CETV3.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-xiamen-2", name="厦门卫视 线路2", provider="大陆精选", country="中国大陆",
+        language="中文", category="综合频道", url="http://ip1.xiaomidadi.cn:8004/pull/7PXtTuHrH6KsOblC/hls.m3u8",
+        source_type="hls", notes="厦门卫视公开备用线 2（v1.1.0 实测 218ms）", tvg_id="XiamenStarTVChina.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-straits", name="海峡卫视", provider="大陆精选", country="中国大陆",
+        language="中文", category="综合频道", url="http://ip1.xiaomidadi.cn:8004/pull/Jz1noGIw0vdIts18/hls.m3u8",
+        source_type="hls", notes="福建海峡卫视公开流（v1.1.0 实测 296ms）", tvg_id="FujianStraitsTV.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-guangzhou", name="广州综合", provider="大陆精选", country="中国大陆",
+        language="粤语 / 中文", category="综合频道", url="https://tencentplaybusiness.gztv.com/live/zonghes.m3u8",
+        source_type="hls", notes="广州广播电视台综合频道官方流（v1.1.0 实测 702ms）", tvg_id="GuangzhouTV.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-neimenggu", name="内蒙古卫视", provider="大陆精选", country="中国大陆",
+        language="中文 / 蒙语", category="综合频道", url="https://cdn4.skygo.mn/live/disk1/NeigMGL/HLSv3-FTA/NeigMGL.m3u8",
+        source_type="hls", notes="内蒙古卫视公开流（v1.1.0 实测 656ms）", tvg_id="NeiMonggolTV.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-kangba", name="康巴卫视", provider="大陆精选", country="中国大陆",
+        language="中文 / 藏语", category="综合频道", url="http://110.185.237.164:8888/hls/30/index.m3u8",
+        source_type="hls", notes="康巴卫视公开流（v1.1.0 实测 312ms）", tvg_id="KangbaTV.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-harbin-news", name="哈尔滨新闻综合", provider="大陆精选", country="中国大陆",
+        language="中文", category="新闻资讯", url="https://stream.hrbtv.net/xwzh/playlist.m3u8",
+        source_type="hls", notes="哈尔滨电视台新闻综合官方流（v1.1.0 实测 764ms）", tvg_id="HarbinComprehensiveNewsChannel.cn@SD",
+    ),
+    LiveChannel(
+        key="cn-s12-harbin-movie", name="哈尔滨影视", provider="大陆精选", country="中国大陆",
+        language="中文", category="影视剧场", url="https://stream.hrbtv.net/yspd/playlist.m3u8",
+        source_type="hls", notes="哈尔滨电视台影视频道官方流（v1.1.0 实测 672ms）", tvg_id="HarbinMovieChannel.cn@SD",
+    ),
 )
 
 REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
@@ -930,6 +1057,22 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
         LiveChannel(
             key='reg-tw-yt-mnews', name='镜新闻 24H 官方直播', provider='台湾精选', country='台湾',
             language='中文', category='新闻资讯', url='https://www.youtube.com/@mnews-tw/live', source_type='official_web', notes='镜新闻 YouTube 官方 24 小时直播',
+        ),
+        LiveChannel(
+            key='reg-tw-s12-ntd-cn', name='NTD TV Asia-Pacific 线路2', provider='台湾精选', country='台湾',
+            language='中文', category='综合频道', url='https://live.ntdtv.com/cnlive900/playlist.m3u8', source_type='hls', notes='华语综合公开流备用线（v1.1.0 实测 156ms）', tvg_id='NTDTVChina.us@SD',
+        ),
+        LiveChannel(
+            key='reg-tw-s12-ntd-hd', name='NTD TV 华语高清 (1080p)', provider='台湾精选', country='台湾',
+            language='中文', category='综合频道', url='https://ntd02.akamaized.net/HD-NY/index.m3u8', source_type='hls', notes='Akamai 1080P 华语综合公开流（v1.1.0 实测 921ms）', tvg_id='NTDTV.us@East',
+        ),
+        LiveChannel(
+            key='reg-tw-s12-wcetv', name='银视网华语综合 WCETV', provider='台湾精选', country='台湾',
+            language='中文', category='综合频道', url='https://h5cul1yar48um3t.wcetv.com/hls/wcetv318.m3u8', source_type='hls', notes='海外华语综合公开流（v1.1.0 实测 608ms）', tvg_id='WCETVDigitalChannel318.us@SD',
+        ),
+        LiveChannel(
+            key='reg-tw-s12-angel-cn', name='Angel TV 华语台 (720p)', provider='台湾精选', country='台湾',
+            language='中文', category='综合频道', url='https://janya-digimix.akamaized.net/vglive-sk-999451/chinese/ngrp:angelchinese_all/playlist.m3u8', source_type='hls', notes='Akamai 华语文化公开流（v1.1.0 实测 1343ms）', tvg_id='AngelTV.in@Chinese',
         ),
     ),
     "hk": (
@@ -1052,6 +1195,26 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
         LiveChannel(
             key='reg-hk-yt-phoenix', name='凤凰卫视官方 24H 直播', provider='香港精选', country='香港',
             language='中文', category='新闻资讯', url='https://www.youtube.com/@phoenixtv/live', source_type='official_web', notes='凤凰卫视 YouTube 官方直播',
+        ),
+        LiveChannel(
+            key='reg-hk-s12-kix', name='KIX 动作电影台 (1080p)', provider='香港精选', country='香港',
+            language='粤语 / 英语', category='影视剧场', url='https://freem3u.xyz/api/live/play.m3u8?vid=9901', source_type='hls', notes='香港 KIX 1080P 动作影剧公开流（v1.1.0 实测 1718ms）', tvg_id='KIX.hk@SD',
+        ),
+        LiveChannel(
+            key='reg-hk-s12-bloomberg-asia-2', name='Bloomberg TV Asia 线路2', provider='香港精选', country='香港',
+            language='英语', category='财经商业', url='https://bloomberg.com/media-manifest/streams/asia-event.m3u8', source_type='hls', notes='彭博亚洲财经官方备用流（v1.1.0 实测 952ms）', tvg_id='BloombergTV.us@AsiaLiveEvent',
+        ),
+        LiveChannel(
+            key='reg-hk-s12-closeup-cn', name='Close-Up China 人文纪实 (1080p)', provider='香港精选', country='香港',
+            language='英语 / 中文', category='纪录科教', url='https://fastlive.cctvplus.com/out/v1/8b4721e0e55f41c0b6dc1f62a79f4a2d/index.m3u8', source_type='hls', notes='人文纪实 1080P 公开流（v1.1.0 实测 812ms）', tvg_id='CloseUpChina.cn@SD',
+        ),
+        LiveChannel(
+            key='reg-hk-s12-discover-cn', name='Discovering China 探索纪实 (1080p)', provider='香港精选', country='香港',
+            language='英语 / 中文', category='纪录科教', url='https://fastlive.cctvplus.com/out/v1/8442c3bfd4c64a3984389328f6087879/index.m3u8', source_type='hls', notes='自然与文化探索 1080P 公开流（v1.1.0 实测 1014ms）', tvg_id='DiscoveringChina.cn@SD',
+        ),
+        LiveChannel(
+            key='reg-hk-s12-china-travel', name='China Travel 环球文旅 (1080p)', provider='香港精选', country='香港',
+            language='英语 / 中文', category='音乐生活', url='https://fastlive.cctvplus.com/out/v1/ca6f9297b7314a63959435028af287fc/index.m3u8', source_type='hls', notes='文旅风光 1080P 公开流（v1.1.0 实测 1172ms）', tvg_id='ChinaTravel.cn@SD',
         ),
     ),
     "mo": (
@@ -1196,6 +1359,18 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
         LiveChannel(
             key='reg-jp-mcas-mx', name='TOKYO MX 官方入口', provider='日本精选', country='日本',
             language='日语', category='综合频道', url='https://s.mxtv.jp/', source_type='official_web', notes='东京都会电视台 TOKYO MX 官方网站入口',
+        ),
+        LiveChannel(
+            key='reg-jp-s12-nhkworld-5', name='NHK WORLD-JAPAN 线路5', provider='日本精选', country='日本',
+            language='英语 / 多语言', category='新闻资讯', url='https://fta.ektv.in/live/417/master.m3u8', source_type='hls', notes='NHK WORLD-JAPAN 1080P 备用线 5（v1.1.0 实测 812ms）', tvg_id='NHKWorldJapan.jp@SD',
+        ),
+        LiveChannel(
+            key='reg-jp-s12-nhkworld-6', name='NHK WORLD-JAPAN 线路6', provider='日本精选', country='日本',
+            language='英语 / 多语言', category='新闻资讯', url='http://170.83.16.50/NHK_WORLD/index.m3u8', source_type='hls', notes='NHK WORLD-JAPAN 720P 备用线 6（v1.1.0 实测 1110ms）', tvg_id='NHKWorldJapan.jp@HD',
+        ),
+        LiveChannel(
+            key='reg-jp-s12-nhkworld-7', name='NHK WORLD-JAPAN 线路7', provider='日本精选', country='日本',
+            language='英语 / 多语言', category='新闻资讯', url='https://freem3u.xyz/api/live/play.m3u8?vid=106', source_type='hls', notes='NHK WORLD-JAPAN 1080P 备用线 7（v1.1.0 实测 1656ms）', tvg_id='NHKWorldJapan.jp@HD',
         ),
     ),
     "kr": (
@@ -1343,6 +1518,38 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
             key='reg-kr-15fe56bb98', name='HLCG-DTV (360p)', provider='韩国精选', country='韩国',
             language='韩语', category='综合频道', url='http://61.82.49.4:1935/live/_definst_/tv.stream/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/ABdmZMc.png', notes='韩国精选（v0.86 实测 312ms）', tvg_id='HLCGDTV.kr@SD',
         ),
+        LiveChannel(
+            key='reg-kr-s12-arirang-un', name='Arirang UN (1080p)', provider='韩国精选', country='韩国',
+            language='英语 / 韩语', category='新闻资讯', url='https://amdlive-ch02-ctnd-com.akamaized.net/arirang_2ch/smil:arirang_2ch.smil/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/Jdy3WNm.png', notes='阿里郎联合国国际新闻官方 Akamai 流（v1.1.0 实测 235ms）', tvg_id='ArirangUN.kr@SD',
+        ),
+        LiveChannel(
+            key='reg-kr-s12-arirang-6', name='Arirang TV 线路6', provider='韩国精选', country='韩国',
+            language='英语 / 韩语', category='新闻资讯', url='https://freem3u.xyz/api/live/play.m3u8?vid=111', source_type='hls', logo='https://i.imgur.com/Asu5pE9.png', notes='Arirang TV 1080P 备用线 6（v1.1.0 实测 1594ms）', tvg_id='ArirangTV.kr@HD',
+        ),
+        LiveChannel(
+            key='reg-kr-s12-gugbang', name='Gugbang TV 国防放送 (1080p)', provider='韩国精选', country='韩国',
+            language='韩语', category='纪录科教', url='http://mediaworks.dema.mil.kr:1935/live_edge/cudo.sdp/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/f1tz5fg.png', notes='韩国国防放送 1080P 官方流（v1.1.0 实测 500ms）', tvg_id='GugbangTV.kr@SD',
+        ),
+        LiveChannel(
+            key='reg-kr-s12-gugak-2', name='Gugak TV 线路2', provider='韩国精选', country='韩国',
+            language='韩语', category='音乐生活', url='https://mgugaklive.nowcdn.co.kr/gugakvideo/gugakvideo.stream/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/Ey7Htm8.png', notes='韩国国乐放送 1080P HTTPS 官方备用流（v1.1.0 实测 578ms）', tvg_id='GugakTV.kr@SD',
+        ),
+        LiveChannel(
+            key='reg-kr-s12-btn', name='BTN TV (1080p)', provider='韩国精选', country='韩国',
+            language='韩语', category='综合频道', url='https://btn.nowcdn.co.kr/btn/btnlive2m/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/sOoS7RQ.png', notes='韩国 BTN 1080P 官方流（v1.1.0 实测 577ms）', tvg_id='BTNTV.kr@SD',
+        ),
+        LiveChannel(
+            key='reg-kr-s12-wbc', name='WBC TV 福祉放送 (1080p)', provider='韩国精选', country='韩国',
+            language='韩语', category='综合频道', url='https://hls.midibus.kinxcdn.com/live/ch_19b36d47/19b81079d4dfc4f7/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/IkFev3L.png', notes='韩国 WBC 1080P 官方流（v1.1.0 实测 608ms）', tvg_id='WBCTV.kr@SD',
+        ),
+        LiveChannel(
+            key='reg-kr-s12-oun', name='OUN 韩国放送大学 (1080p)', provider='韩国精选', country='韩国',
+            language='韩语', category='纪录科教', url='https://live.knou.ac.kr/knou1/live1/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/7s6JtcU.png', notes='韩国国立放送通信大学官方教育流（v1.1.0 实测 921ms）', tvg_id='OUN.kr@SD',
+        ),
+        LiveChannel(
+            key='reg-kr-s12-nbs', name='NBS 韩国农业放送 (720p)', provider='韩国精选', country='韩国',
+            language='韩语', category='纪录科教', url='https://media.joycorp.co.kr:4443/live/ngrp:live_all/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/pOSroOE.png', notes='NBS 公开高清流（v1.1.0 实测 453ms）', tvg_id='NBS.kr@SD',
+        ),
     ),
     "sg": (
         LiveChannel(
@@ -1388,6 +1595,10 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
         LiveChannel(
             key='reg-sg-yt-cna', name='CNA 24H 官方直播', provider='新加坡精选', country='新加坡',
             language='英语', category='新闻资讯', url='https://www.youtube.com/@channelnewsasia/live', source_type='official_web', notes='CNA 亚洲新闻台 YouTube 官方 24 小时直播',
+        ),
+        LiveChannel(
+            key='reg-sg-s12-kcm', name='KCM Asia (1080p)', provider='新加坡精选', country='新加坡',
+            language='英语 / 中文', category='影视剧场', url='https://cdn-apse1-prod.tsv2.amagi.tv/linear/amg02159-kcglobalmediasi-kcm-asia-hls-sooka-sooka/playlist.m3u8', source_type='hls', notes='新加坡 KC Global 亚洲影剧 1080P 公开流（v1.1.0 实测）', tvg_id='KCM.sg@SD',
         ),
     ),
     "my": (
@@ -1552,6 +1763,54 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
         LiveChannel(
             key='reg-us-2591aad870', name='ABN Urdu (540p)', provider='美国精选', country='美国',
             language='英语', category='纪录科教', url='https://mediaserver.abnvideos.com/streams/abnurdu.m3u8', source_type='hls', logo='https://i.imgur.com/Y9ScPIl.png', notes='美国精选（v0.86 实测 1093ms）', tvg_id='ABNUrdu.us@SD',
+        ),
+        LiveChannel(
+            key='reg-us-s12-bloomberg-2', name='Bloomberg TV US 线路2', provider='美国精选', country='美国',
+            language='英语', category='财经商业', url='http://23.237.104.106:8080/USA_BLOOMBERG/index.m3u8', source_type='hls', logo='https://i.imgur.com/OuogLHx.png', notes='彭博美国财经 1080P 备用线 2（v1.1.0 实测 639ms）', tvg_id='BloombergTV.us@US',
+        ),
+        LiveChannel(
+            key='reg-us-s12-bloomberg-4k', name='Bloomberg TV + 4K (2160p)', provider='美国精选', country='美国',
+            language='英语', category='财经商业', url='https://d8975dc3.wurl.com/master/f36d25e7e52f1ba8d7e56eb859c636563214f541/U2Ftc3VuZy1nYl9CbG9vbWJlcmdUVlBsdXNfSExT/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/OuogLHx.png', notes='彭博财经 4K UHD 3840x2160 超高清公开流（v1.1.0 实测 1610ms）', tvg_id='BloombergTV.us@Plus',
+        ),
+        LiveChannel(
+            key='reg-us-s12-bloomberg-orig', name='Bloomberg Originals (1080p)', provider='美国精选', country='美国',
+            language='英语', category='财经商业', url='https://bloomberg.com/media-manifest/streams/qt.m3u8', source_type='hls', notes='彭博商业纪实官方 1080P 流（v1.1.0 实测 1031ms）', tvg_id='BloombergOriginals.us@US',
+        ),
+        LiveChannel(
+            key='reg-us-s12-bloomberg-orig-2', name='Bloomberg Originals 线路2', provider='美国精选', country='美国',
+            language='英语', category='财经商业', url='https://86fdc85a.wurl.com/master/f36d25e7e52f1ba8d7e56eb859c636563214f541/TEctZ2JfQmxvb21iZXJnT3JpZ2luYWxzX0hMUw/playlist.m3u8', source_type='hls', notes='彭博商业纪实 1080P 备用线 2（v1.1.0 实测 1311ms）', tvg_id='BloombergOriginals.us@SD',
+        ),
+        LiveChannel(
+            key='reg-us-s12-bloomberg-pol', name='Bloomberg TV Politics (720p)', provider='美国精选', country='美国',
+            language='英语', category='财经商业', url='https://bloomberg.com/media-manifest/streams/politics.m3u8', source_type='hls', logo='https://i.imgur.com/OuogLHx.png', notes='彭博政经直播官方流（v1.1.0 实测 1218ms）', tvg_id='BloombergTV.us@PoliticsLiveEvent',
+        ),
+        LiveChannel(
+            key='reg-us-s12-yahoo-fin', name='Yahoo! Finance (1080p)', provider='美国精选', country='美国',
+            language='英语', category='财经商业', url='https://d1ewctnvcwvvvu.cloudfront.net/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/43oHsHL.png', notes='雅虎财经 24h 市场直播 CloudFront 1080P（v1.1.0 实测 1077ms）', tvg_id='YahooFinance.us@SD',
+        ),
+        LiveChannel(
+            key='reg-us-s12-cbs-sac', name='CBS News Sacramento (720p)', provider='美国精选', country='美国',
+            language='英语', category='新闻资讯', url='https://lineup.cbsivideo.com/playout/c1ed69db-6b71-4581-a937-a70ab4089f8a/index.m3u8', source_type='hls', logo='https://i.imgur.com/0e1kSGX.png', notes='CBS 新闻直播官方流（v1.1.0 实测 1593ms）', tvg_id='CBSNewsSacramento.us@SD',
+        ),
+        LiveChannel(
+            key='reg-us-s12-cbs-bal', name='CBS News Baltimore (720p)', provider='美国精选', country='美国',
+            language='英语', category='新闻资讯', url='https://lineup.cbsivideo.com/playout/8877a7d5-b094-4ac8-bc72-75a5fed68e5b/index.m3u8', source_type='hls', logo='https://i.imgur.com/jy3UfCe.png', notes='CBS 新闻直播东岸官方流（v1.1.0 实测 1750ms）', tvg_id='CBSNewsBaltimore.us@SD',
+        ),
+        LiveChannel(
+            key='reg-us-s12-pbs-kqed', name='PBS KQED (1080p)', provider='美国精选', country='美国',
+            language='英语', category='综合频道', url='https://kqeddt2.lls.pbs.org/kqeddt2-hls.m3u8', source_type='hls', logo='https://i.imgur.com/8c8isLj.png', notes='美国公共电视网 PBS 旧金山 1080P 官方流（v1.1.0 实测 702ms）', tvg_id='PBS.us@KQED',
+        ),
+        LiveChannel(
+            key='reg-us-s12-pbs-wedq', name='PBS WEDQ (1080p)', provider='美国精选', country='美国',
+            language='英语', category='综合频道', url='https://wedqdt4.lls.pbs.org/wedqdt4-hls.m3u8', source_type='hls', logo='https://i.imgur.com/8c8isLj.png', notes='美国公共电视网 PBS WEDQ 1080P 官方流（v1.1.0 实测 718ms）', tvg_id='PBS.us@WEDQ',
+        ),
+        LiveChannel(
+            key='reg-us-s12-pbs-kvie', name='PBS KVIE (1080p)', provider='美国精选', country='美国',
+            language='英语', category='综合频道', url='https://kviedt2.lls.pbs.org/kviedt2-hls.m3u8', source_type='hls', logo='https://i.imgur.com/8c8isLj.png', notes='美国公共电视网 PBS KVIE 1080P 官方流（v1.1.0 实测 733ms）', tvg_id='PBS.us@KVIE',
+        ),
+        LiveChannel(
+            key='reg-us-s12-pbskids-3', name='PBS Kids 线路3', provider='美国精选', country='美国',
+            language='英语', category='动漫少儿', url='https://livestream.pbskids.org/out/v1/aa31792fee094b24b09045483f04d150/hast.m3u8', source_type='hls', logo='https://i.imgur.com/ambc9le.png', notes='PBS Kids 官方备用线 3（v1.1.0 实测 907ms）', tvg_id='PBSKidsHawaii.us@SD',
         ),
     ),
     "gb": (
@@ -1801,6 +2060,34 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
             key='reg-eu-e7b86a11a3', name='Nick/Comedy Central +1', provider='欧洲精选', country='德国',
             language='法语 / 德语', category='综艺娱乐', url='http://90.183.52.46:4000/play/a046/index.m3u8', source_type='hls', logo='https://i.imgur.com/08ZUI9k.png', notes='欧洲精选（v0.86 实测 1014ms）', tvg_id='NickComedyCentralPlus1.de@SD',
         ),
+        LiveChannel(
+            key='reg-eu-s12-bfmtv', name='BFM TV (1080p)', provider='欧洲精选', country='法国',
+            language='法语', category='新闻资讯', url='https://n-5-2.eu.cdn-redge.media/livehls/oeu/mt/live/bfm_tv/live.livx/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/YJCcczD.png', notes='法国 BFM TV 24h 新闻 1080P 流（v1.1.0 实测 1843ms）', tvg_id='BFMTV.fr@SD',
+        ),
+        LiveChannel(
+            key='reg-eu-s12-bfm-tech', name='BFM Tech & Co (1080p)', provider='欧洲精选', country='法国',
+            language='法语', category='财经商业', url='https://ncdn-live-bfm.pfd.sfr.net/shls/LIVE$BFM_TECHANDCO/index.m3u8?end=END&start=LIVE', source_type='hls', logo='https://i.imgur.com/FQ0FpXV.png', notes='法国 BFM 科技与商业 1080P 流（v1.1.0 实测）', tvg_id='BFMTechCo.fr@SD',
+        ),
+        LiveChannel(
+            key='reg-eu-s12-motorvision', name='Motorvision HD (1080p)', provider='欧洲精选', country='德国',
+            language='德语 / 英语', category='体育赛事', url='https://mvg-mv.otteravision.com/mvg/mv/mv_1080p.m3u8', source_type='hls', logo='https://i.imgur.com/v4kj8pI.png', notes='德国汽车运动频道 1080P 流（v1.1.0 实测 281ms）', tvg_id='Motorvision.de@SD',
+        ),
+        LiveChannel(
+            key='reg-eu-s12-euronews-fr', name='Euronews 法语 (720p)', provider='欧洲精选', country='法国',
+            language='法语', category='新闻资讯', url='https://2f6c5bf4.wurl.com/master/f36d25e7e52f1ba8d7e56eb859c636563214f541/UmxheHhUVi1ldV9FdXJvbmV3c0ZyYW5jYWlzX0hMUw/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/8t9mdg9.png', notes='Euronews 法语新闻公开流（v1.1.0 实测 2031ms）', tvg_id='EuronewsFrench.fr@SD',
+        ),
+        LiveChannel(
+            key='reg-eu-s12-euronews-it', name='Euronews 意语 (720p)', provider='欧洲精选', country='法国',
+            language='意大利语', category='新闻资讯', url='https://acb6ca89.wurl.com/master/f36d25e7e52f1ba8d7e56eb859c636563214f541/UmxheHhUVi1ldV9FdXJvbmV3c0l0YWxpYW5vX0hMUw/playlist.m3u8', source_type='hls', logo='https://i.imgur.com/8t9mdg9.png', notes='Euronews 意大利语新闻公开流（v1.1.0 实测 2078ms）', tvg_id='EuronewsItalian.fr@SD',
+        ),
+        LiveChannel(
+            key='reg-eu-s12-euronews-ru', name='Euronews 俄语 (720p)', provider='欧洲精选', country='法国',
+            language='俄语', category='新闻资讯', url='https://cdn-euronews.akamaized.net/live/eds/euronews-ru/25071/index.m3u8', source_type='hls', logo='https://i.imgur.com/8t9mdg9.png', notes='Euronews 俄语 Akamai 官方流（v1.1.0 实测 2233ms）', tvg_id='EuronewsRussian.fr@SD',
+        ),
+        LiveChannel(
+            key='reg-eu-s12-euronews-es', name='Euronews 西语 (1080p)', provider='欧洲精选', country='法国',
+            language='西班牙语', category='新闻资讯', url='https://iptv.bitred.cl/euronews/index.m3u8', source_type='hls', logo='https://i.imgur.com/8t9mdg9.png', notes='Euronews 西班牙语新闻流（v1.1.0 实测 2437ms）', tvg_id='EuronewsSpanish.fr@SD',
+        ),
     ),
     "ca_au": (
         LiveChannel(
@@ -1941,6 +2228,86 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
             language='英语', category='新闻资讯', url='https://skynewsau-live.akamaized.net/hls/live/2002690/skynewsau-extra2/master.m3u8',
             source_type='hls', notes='Sky News 国际直播备用流（v1.0 实测 1500ms）',
         ),
+        LiveChannel(
+            key='reg-news-s12-reuters', name='Reuters TV (1080p)', provider='国际新闻', country='国际',
+            language='英语', category='新闻资讯', url='https://amg00453-reuters-amg00453c1-rakuten-uk-2110.playouts.now.amagi.tv/playlist/amg00453-reuters-reuters-rakutenuk/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/6eQ2nCJ.png', notes='路透社全球新闻 1080P 官方 Amagi 流（v1.1.0 实测 1406ms）', tvg_id='ReutersTV.us@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-cnbc-prime', name='CNBC TV18 Prime HD (1080p)', provider='国际新闻', country='国际',
+            language='英语', category='财经商业', url='https://n18syndication.akamaized.net/bpk-tv/CNBC_Tv18_Prime_HD_NW18_MOB/output01/index.m3u8',
+            source_type='hls', notes='CNBC 国际财经 1080P Akamai 流（v1.1.0 实测 407ms）', tvg_id='CNBCTV18PrimeHD.in@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-cnbc-18', name='CNBC TV18 (1080p)', provider='国际新闻', country='国际',
+            language='英语', category='财经商业', url='https://n18syndication.akamaized.net/bpk-tv/CNBC_TV18_NW18_MOB/output01/index.m3u8',
+            source_type='hls', notes='CNBC 商业新闻 1080P Akamai 流（v1.1.0 实测 608ms）', tvg_id='CNBCTV18.in@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-cnbc-awaaz', name='CNBC Awaaz (1080p)', provider='国际新闻', country='国际',
+            language='英语 / 印地语', category='财经商业', url='https://n18syndication.akamaized.net/bpk-tv/CNBC_Awaaz_NW18_MOB/output01/master.m3u8',
+            source_type='hls', notes='CNBC 市场频道 1080P Akamai 流（v1.1.0 实测 1139ms）', tvg_id='CNBCAwaaz.in@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-ndtv-profit', name='NDTV Profit (1080p)', provider='国际新闻', country='国际',
+            language='英语', category='财经商业', url='https://ndtvprofit.akamaized.net/hls/live/2107404/ndtvprofit/chunklist_5.m3u8',
+            source_type='hls', notes='NDTV Profit 财经商业 Akamai 流（v1.1.0 实测 687ms）', tvg_id='NDTVProfit.in@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-ajm-2', name='Al Jazeera Mubasher 线路2', provider='国际新闻', country='国际',
+            language='阿拉伯语', category='新闻资讯', url='https://live-hls-apps-ajm2-fa.getaj.net/AJM2/index.m3u8',
+            source_type='hls', logo='https://i.imgur.com/nJmi6G6.png', notes='半岛电视台直击频道官方备用线 2（v1.1.0 实测 2250ms）', tvg_id='AlJazeeraMubasherBroadcast2.qa@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-alarabiya-en', name='Al Arabiya English (1080p)', provider='国际新闻', country='国际',
+            language='英语', category='新闻资讯', url='https://live.alarabiya.net/alarabiapublish/english/playlist_dvr.m3u8',
+            source_type='hls', notes='阿拉比亚英语国际新闻 1080P 官方流（v1.1.0 实测 1077ms）', tvg_id='AlArabiyaEnglish.sa@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-alarabiya-biz', name='Al Arabiya Business (1080p)', provider='国际新闻', country='国际',
+            language='阿拉伯语', category='财经商业', url='https://live.alarabiya.net/alarabiapublish/aswaaq.smil/playlist.m3u8',
+            source_type='hls', notes='阿拉比亚财经商业 1080P 官方流（v1.1.0 实测 1172ms）', tvg_id='AlArabiyaBusiness.ae@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-alarabiya', name='Al Arabiya (1080p)', provider='国际新闻', country='国际',
+            language='阿拉伯语', category='新闻资讯', url='https://live.alarabiya.net/alarabiapublish/alarabiya.smil/playlist.m3u8',
+            source_type='hls', notes='阿拉比亚国际新闻 1080P 官方流（v1.1.0 实测 875ms）', tvg_id='Alarabiya.ae@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-alhadath', name='Al Hadath (1080p)', provider='国际新闻', country='国际',
+            language='阿拉伯语', category='新闻资讯', url='https://shd-gcp-live.edgenextcdn.net/live/bitmovin-hadath/2ff87ec4c2f3ede35295a20637d9f8fd/index.m3u8',
+            source_type='hls', logo='https://i.imgur.com/De4SEWE.png', notes='Al Hadath 实时国际新闻 1080P 流（v1.1.0 实测 843ms）', tvg_id='AlHadath.sa@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-alaraby-1', name='Al Araby TV (1080p)', provider='国际新闻', country='国际',
+            language='阿拉伯语', category='新闻资讯', url='https://live.kwikmotion.com/alaraby1live/alaraby_abr/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/YMqWEe4.png', notes='Al Araby 国际新闻 1080P 官方流（v1.1.0 实测 1171ms）', tvg_id='AlArabyTV.qa@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-africanews', name='Africanews English (720p)', provider='国际新闻', country='国际',
+            language='英语', category='新闻资讯', url='https://cdn-euronews.akamaized.net/live/eds/africanews-en/25049/index.m3u8',
+            source_type='hls', logo='https://i.imgur.com/5UxU4zc.png', notes='Euronews 旗下非洲英语国际新闻 Akamai 流（v1.1.0 实测 687ms）', tvg_id='AfricanewsEnglish.fr@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-skynews-ex3', name='Sky News Extra 线路2', provider='国际新闻', country='国际',
+            language='英语', category='新闻资讯', url='https://skynewsau-live.akamaized.net/hls/live/2002691/skynewsau-extra3/master.m3u8',
+            source_type='hls', logo='https://i.imgur.com/ZsPb8nL.png', notes='Sky News Extra 3 Akamai 备用流（v1.1.0 实测 1389ms）', tvg_id='SkyNewsExtra3.au@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-skynews-ar', name='Sky News Arabia (1080p)', provider='国际新闻', country='国际',
+            language='阿拉伯语', category='新闻资讯', url='https://live-stream.skynewsarabia.com/c-horizontal-channel/horizontal-stream/index.m3u8',
+            source_type='hls', logo='https://i.imgur.com/SvjU4h6.png', notes='天空新闻阿拉伯台 1080P 官方流（v1.1.0 实测 937ms）', tvg_id='SkyNewsArabia.ae@HD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-skynews-ar-2', name='Sky News Arabia 线路2', provider='国际新闻', country='国际',
+            language='阿拉伯语', category='新闻资讯', url='https://stream.skynewsarabia.com/ott/ott.m3u8',
+            source_type='hls', logo='https://i.imgur.com/SvjU4h6.png', notes='天空新闻阿拉伯台 1080P 备用线 2（v1.1.0 实测 921ms）', tvg_id='SkyNewsArabia.ae@SD',
+        ),
+        LiveChannel(
+            key='reg-news-s12-cctvplus2', name='CCTV+ 2 国际新闻信号', provider='国际新闻', country='国际',
+            language='英语 / 多语言', category='新闻资讯', url='https://cd-live-stream.news.cctvplus.com/live/smil:CHANNEL2.smil/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/qSg862A.png', notes='CCTV+ 国际新闻直播信号流（v1.1.0 实测 531ms）', tvg_id='CCTVPlus2.cn@SD',
+        ),
     ),
     "documentary": (
         LiveChannel(
@@ -1983,6 +2350,213 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
             language='中文', category='纪录科教', url='http://38.75.136.137:98/gslb/dsdqpub/gfjs.m3u8?auth=testpub',
             source_type='hls', notes='国防科技科教频道（v1.0 实测 671ms）',
         ),
+        LiveChannel(
+            key='reg-doc-s12-nasa', name='NASA TV (1080p)', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='https://stream.nasatv.com.mk/hls/nasatv_live.m3u8',
+            source_type='hls', logo='https://i.imgur.com/9rB4VZy.png', notes='NASA 太空与科学探索 1080P 公开流（v1.1.0 实测）', tvg_id='NasaTV.mk@SD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-outersphere', name='OuterSphere 太空探索 (1080p)', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='https://d3o593mz1glx8d.cloudfront.net/OuterSphere_US.m3u8',
+            source_type='hls', notes='宇宙天文与太空科普 1080P CloudFront 流（v1.1.0 实测 500ms）', tvg_id='OuterSphere.us@SD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-lovenature-4k', name='Love Nature 4K', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='http://88.212.15.50/live/test_love_nature_uhd_atktv/playlist.m3u8',
+            source_type='hls', notes='Love Nature 4K UHD 自然野生动物超高清流（v1.1.0 实测 812ms）', tvg_id='LoveNature.ca@4KCzechia',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-lovenature-1', name='Love Nature HD (1080p)', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='https://mumbai-edge.smartplaytv.in/LoveNature/index.m3u8',
+            source_type='hls', notes='Love Nature 1080P 自然生态纪录台（v1.1.0 实测 1093ms）', tvg_id='LoveNature.ca@HD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-lovenature-2', name='Love Nature 线路2', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='http://88.212.15.50/live/test_lovenature/playlist.m3u8',
+            source_type='hls', notes='Love Nature 自然纪录片备用线路 2（v1.1.0 实测 750ms）', tvg_id='LoveNature.ca@Czechia',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-travelxp-4k', name='Travelxp 4K', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='http://88.212.7.14/live/travel_xp_4k/index.m3u8',
+            source_type='hls', notes='Travelxp 4K UHD 环球人文地理超高清台（v1.1.0 实测 813ms）', tvg_id='Travelxp.in@4KCzechia',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-home-4k', name='Home 4K 自然慢直播', provider='全球纪录片', country='国际',
+            language='纯自然声 / 英语', category='纪录科教', url='http://88.212.7.14/live/test_home_uhd_tizen/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/3UXk7JR.png', notes='Home 4K UHD 全球森林海洋慢直播超高清台（v1.1.0 实测 718ms）', tvg_id='Home4K.ru@SD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-public-4k', name='Public 4K TV HD', provider='全球纪录片', country='国际',
+            language='英语', category='综合频道', url='http://103.180.240.141:8080/hls/main1/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/JxEzgDP.png', notes='Public 4K 超高清综合公开台（v1.1.0 实测 500ms）', tvg_id='Public4KTV.np@HD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-eurosport-4k', name='Eurosport 4K', provider='全球纪录片', country='国际',
+            language='英语', category='体育赛事', url='http://88.212.15.50/live/esp_4k_atk/playlist.m3u8',
+            source_type='hls', notes='Eurosport 4K UHD 超高清体育频道（v1.1.0 实测 781ms）', tvg_id='Eurosport4KCzechia.cz@UHD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-bbcearth-1', name='BBC Earth (1080p)', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='https://amg00793-amg00793c6-vizio-us-2670.playouts.now.amagi.tv/playlist/amg00793-bbcstudios-bbcearthaall-vizious/playlist.m3u8',
+            source_type='hls', logo='https://upload.wikimedia.org/wikipedia/commons/7/7e/BBC_Earth_2023.svg', notes='BBC Earth 1080P 自然科学旗舰纪录台（v1.1.0 实测 1890ms）', tvg_id='BBCEarth.uk@US',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-bbcearth-2', name='BBC Earth 线路2', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='http://88.212.7.14/live/test_bbc_eartch_hevc/playlist.m3u8',
+            source_type='hls', logo='https://upload.wikimedia.org/wikipedia/commons/7/7e/BBC_Earth_2023.svg', notes='BBC Earth HEVC 备用线 2（v1.1.0 实测 750ms）', tvg_id='BBCEarth.uk@Czechia',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-bbcearth-3', name='BBC Earth 线路3', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='http://88.212.7.14/live/bbce_hun/index.m3u8',
+            source_type='hls', logo='https://upload.wikimedia.org/wikipedia/commons/7/7e/BBC_Earth_2023.svg', notes='BBC Earth 欧洲备用线 3（v1.1.0 实测 812ms）', tvg_id='BBCEarth.uk@Hungary',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-natgeo-1', name='National Geographic HD (1080p)', provider='全球纪录片', country='国际',
+            language='英语 / 西语', category='纪录科教', url='http://138.121.15.230:9002/NAT-GEO/index.m3u8',
+            source_type='hls', logo='https://upload.wikimedia.org/wikipedia/commons/thumb/f/fc/Natgeologo.svg/960px-Natgeologo.svg.png', notes='国家地理频道 1080P 高清流（v1.1.0 实测 843ms）', tvg_id='NationalGeographic.mx@SD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-natgeo-2', name='National Geographic 线路2', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='http://88.212.15.50/live/test_ngc/playlist.m3u8',
+            source_type='hls', logo='https://upload.wikimedia.org/wikipedia/commons/thumb/f/fc/Natgeologo.svg/960px-Natgeologo.svg.png', notes='国家地理频道欧洲备用线 2（v1.1.0 实测 750ms）', tvg_id='NationalGeographic.cz@SD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-natgeo-3', name='National Geographic 线路3', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='http://88.212.7.14/live/ngc_hun/index.m3u8',
+            source_type='hls', logo='https://upload.wikimedia.org/wikipedia/commons/thumb/f/fc/Natgeologo.svg/960px-Natgeologo.svg.png', notes='国家地理频道欧洲备用线 3（v1.1.0 实测 718ms）', tvg_id='NationalGeographic.hu@SD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-curiosity', name='Curiosity NOW (1080p)', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='https://eafbca58.wurl.com/master/319dc4325e352117ff2ba16d22f2fb8968990c39/U2VsZWN0VFZfQ3VyaW9zaXR5Tk9XVVNfSExT/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/gJ9eMaG.png', notes='CuriosityStream 科学探索 1080P 公开流（v1.1.0 实测 1171ms）', tvg_id='CuriosityNOW.de@EN',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-docplus', name='Documentary+ (1080p)', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='https://ef79b15c8c7c46c7a9de9d33001dbd07.mediatailor.us-west-2.amazonaws.com/v1/master/ba62fe743df0fe93366eba3a257d792884136c7f/LINEAR-859-DOCUMENTARYPLUS-DOCUMENTARYPLUS/mt/documentaryplus/859/hls/master/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/x57klfS.png', notes='Documentary+ 获奖纪录电影 24h 频道（v1.1.0 实测 750ms）', tvg_id='DocumentaryPlus.us@US',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-disc-sci', name='Discovery Science (1080p)', provider='全球纪录片', country='国际',
+            language='英语 / 西语', category='纪录科教', url='https://cdnbarinas.tvzamora.com/dscience/index.m3u8',
+            source_type='hls', notes='探索科学频道 1080P 流（v1.1.0 实测 1858ms）', tvg_id='DiscoveryScienceLatinAmerica.us@SD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-scivie', name='Science & Vie TV (720p)', provider='全球纪录片', country='国际',
+            language='法语', category='纪录科教', url='https://r.eu.cdn-redge.media/livehls/oeu/mt/live/science_et_vie/live.livx/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/9ELsSMI.png', notes='法国科学与生活科普频道（v1.1.0 实测）', tvg_id='ScienceVieTV.fr@SD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-inwonder', name='InWonder 科普探索 (1080p)', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='https://amg00861-terninternation-inwonder-samsungau-1k63k.amagi.tv/playlist/amg00861-terninternation-inwonder-samsungau/playlist.m3u8',
+            source_type='hls', notes='工程科技与自然科学 1080P 官方流（v1.1.0 实测）', tvg_id='InWonder.nl@SD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-wonder', name='Wonder 科学探索 (1080p)', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='https://lds-wonder-rakuten.amagi.tv/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/LquGNbh.png', notes='Wonder 科技与工程纪实 1080P 流（v1.1.0 实测）', tvg_id='Wonder.uk@SD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-historyhit', name='History Hit (1080p)', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='https://lds-timeline-rakuten.amagi.tv/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/ulHoqlP.png', notes='History Hit 世界历史纪录片 1080P 流（v1.1.0 实测 1157ms）', tvg_id='HistoryHit.uk@SD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-historyasia', name='History Asia (720p)', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='https://freem3u.xyz/api/live/play.m3u8?vid=9856',
+            source_type='hls', notes='历史频道亚洲版公开流（v1.1.0 实测 983ms）', tvg_id='HistoryAsia.us@SD',
+        ),
+        LiveChannel(
+            key='reg-doc-s12-adv-earth', name='Adventure Earth (1080p)', provider='全球纪录片', country='国际',
+            language='英语', category='纪录科教', url='https://a57e9c69976649b582a8d7604c00e69a.mediatailor.us-east-1.amazonaws.com/v1/master/44f73ba4d03e9607dcd9bebdcb8494d86964f1d8/RlaxxTV-eu_AdventureEarth/playlist.m3u8',
+            source_type='hls', notes='地球自然探险 1080P 纪录台（v1.1.0 实测 1391ms）', tvg_id='AdventureEarth.de@SD',
+        ),
+    ),
+    "movies": (
+        LiveChannel(
+            key='reg-mov-s12-24hfree', name='24 Hour Free Movies (720p)', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='https://d1j2u714xk898n.cloudfront.net/scheduler/scheduleMaster/145.m3u8',
+            source_type='hls', logo='https://i.imgur.com/iSVnzR1.png', notes='24 小时公版经典电影轮播 CloudFront 流（v1.1.0 实测 686ms）', tvg_id='24HourFreeMovies.us@SD',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-artflix', name='ARTFLIX Movie Classics (720p)', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='https://amogonetworx-artflix-1-nl.samsung.wurl.tv/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/5pOZQB4.png', notes='ARTFLIX 影史经典电影 24h 轮播台（v1.1.0 实测 1093ms）', tvg_id='ARTFLIXMovieClassics.us@SD',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-30aclassic', name='30A TV Classic Movies (720p)', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='https://30a-tv.com/feeds/pzaz/30atvmovies.m3u8',
+            source_type='hls', notes='经典黑白与黄金时代电影 24h 轮播台（v1.1.0 实测）', tvg_id='30ATVClassicMovies.us@SD',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-hallmark', name='Hallmark Movies & More (1080p)', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='https://dbrb49pjoymg4.cloudfront.net/v1/master/3fec3e5cac39a52b2132f9c66c83dae043dc17d4/prod_default_xumo-ams-aws/master.m3u8?ads.xumo_channelId=99991709',
+            source_type='hls', notes='Hallmark 家庭与剧情电影 24h 轮播（v1.1.0 实测 656ms）', tvg_id='HallmarkMoviesMore.us@SD',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-amc-thriller', name='AMC Thrillers (1080p)', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='https://amc-rushbyamc-1-us.vizio.wurl.tv/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/EVD0aIt.png', notes='AMC 悬疑惊悚电影 1080P 24h 轮播（v1.1.0 实测 1016ms）', tvg_id='AMCThrillers.us@SD',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-amc-eu-1', name='AMC Europe', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='http://88.212.7.14/live/amc_hun/index.m3u8',
+            source_type='hls', notes='AMC 欧洲电影剧场主线（v1.1.0 实测 718ms）', tvg_id='AMCEurope.uk@Hungary',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-amc-eu-2', name='AMC Europe 线路2', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='http://88.212.7.14/live/test_amc_25p/playlist.m3u8',
+            source_type='hls', notes='AMC 欧洲电影剧场备用线 2（v1.1.0 实测 733ms）', tvg_id='AMCEurope.uk@CzechRepublic',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-bbc-drama-1', name='BBC Drama (1080p)', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='https://linear-938.frequency.stream/mt/vizio/938/hls/master/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/HctHhLL.png', notes='BBC 经典英剧 1080P 24h 剧场（v1.1.0 实测 718ms）', tvg_id='BBCDrama.uk@US',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-bbc-drama-2', name='BBC Drama 线路2', provider='24h电影轮播', country='国际',
+            language='英语 / 西语', category='影视剧场', url='https://amg00793-amg00793c40-rakuten-es-5444.playouts.now.amagi.tv/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/HctHhLL.png', notes='BBC Drama Amagi 1080P 备用线 2（v1.1.0 实测 1639ms）', tvg_id='BBCDrama.uk@Spain',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-western-1', name='Cine Western 经典西部片 (1080p)', provider='24h电影轮播', country='国际',
+            language='英语 / 法语', category='影视剧场', url='https://amg00711-zylo-amg00711c8-rakuten-uk-2686.playouts.now.amagi.tv/playlist/amg00711-zylofast-cinewestern-rakutenuk/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/tteOFkL.png', notes='经典西部电影 1080P 24h 轮播（v1.1.0 实测 1625ms）', tvg_id='CineWestern.fr@SD',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-western-2', name='Cine Western 经典西部片 线路2', provider='24h电影轮播', country='国际',
+            language='英语 / 西语', category='影视剧场', url='https://d2nq34q0i1r3la.cloudfront.net/v1/master/3722c60a815c199d9c0ef36c5b73da68a62b09d1/cc-awohw8g217ho8/CineWestern_ES.m3u8',
+            source_type='hls', logo='https://i.imgur.com/2UROzSc.png', notes='经典西部电影 CloudFront 备用线 2（v1.1.0 实测 1733ms）', tvg_id='CineWestern.es@SD',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-midnightpulp', name='Midnight Pulp 午夜剧场 (1080p)', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='https://linear-897.frequency.stream/dist/cineverse/897/hls/master/playlist.m3u8',
+            source_type='hls', notes='Cineverse 经典类型片与科幻动作 1080P 轮播（v1.1.0 实测 546ms）', tvg_id='MidnightPulp.us@SD',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-axn-movies', name='AXN Movies (720p)', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='http://50.7.120.34:8080/AXN_BLACK/index.m3u8',
+            source_type='hls', logo='https://i.imgur.com/tJQckal.png', notes='AXN 动作电影剧场（v1.1.0 实测 938ms）', tvg_id='AXNMovies.pt@SD',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-axn-crime', name='AXN Crime', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='http://88.212.7.14/live/viasat_film/index.m3u8',
+            source_type='hls', notes='AXN 悬疑罪案影剧轮播（v1.1.0 实测 718ms）', tvg_id='AXNCrime.us@SD',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-axn-cee-1', name='AXN CEE', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='http://88.212.15.50/live/axn_hun/index.m3u8',
+            source_type='hls', notes='AXN 欧洲剧场主线（v1.1.0 实测 811ms）', tvg_id='AXNCEE.es@Hungary',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-axn-cee-2', name='AXN CEE 线路2', provider='24h电影轮播', country='国际',
+            language='英语', category='影视剧场', url='http://88.212.15.50/live/test_axn/playlist.m3u8',
+            source_type='hls', notes='AXN 欧洲剧场备用线 2（v1.1.0 实测 812ms）', tvg_id='AXNCEE.es@CzechRepublic',
+        ),
+        LiveChannel(
+            key='reg-mov-s12-viki', name='Rakuten Viki 亚洲剧场 (720p)', provider='24h电影轮播', country='国际',
+            language='多语言', category='影视剧场', url='https://fd18f1cadd404894a31a3362c5f319bd.mediatailor.us-east-1.amazonaws.com/v1/master/04fd913bb278d8775298c26fdca9d9841f37601f/RakutenTV-eu_RakutenViki-1/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/pbyd1g2.png', notes='Rakuten Viki 24h 剧集轮播台（v1.1.0 实测 1297ms）', tvg_id='RakutenViki.us@Poland',
+        ),
     ),
     "music": (
         LiveChannel(
@@ -2024,6 +2598,96 @@ REGIONAL_VERIFIED_CHANNELS: dict[str, tuple[LiveChannel, ...]] = {
             key='reg-mus-9xm', name='9XM Music (1080p)', provider='全球音乐', country='国际',
             language='英语', category='音乐生活', url='https://wiselp.wiseplayout.com/9XM/master.m3u8',
             source_type='hls', notes='9XM 1080P 音乐频道（v1.0 实测 890ms）',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-qello', name='Qello Concerts by Stingray (1080p)', provider='全球音乐', country='国际',
+            language='英语', category='音乐生活', url='https://lotus.stingray.com/manifest/qello-qello001-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', logo='https://i.imgur.com/IRyFTWq.png', notes='Qello 24h 世界巡回演唱会与音乐节现场 1080P（v1.1.0 实测 1078ms）', tvg_id='QelloConcertsbyStingray.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-classica', name='Stingray Classica 古典现场 (1080p)', provider='全球音乐', country='国际',
+            language='无词 / 英语', category='音乐生活', url='https://lotus.stingray.com/manifest/classica-cla008-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', logo='https://i.imgur.com/nh1k5RC.png', notes='Stingray Classica 交响乐、歌剧与芭蕾现场 1080P（v1.1.0 实测 983ms）', tvg_id='StingrayClassica.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-djazz', name='Stingray DJAZZ 爵士现场 (1080p)', provider='全球音乐', country='国际',
+            language='无词 / 英语', category='音乐生活', url='https://lotus.stingray.com/manifest/djazz-djaads-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', notes='Stingray DJAZZ 国际爵士音乐节现场 1080P（v1.1.0 实测 843ms）', tvg_id='StingrayDJAZZ.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-smoothjazz', name='Stingray Smooth Jazz (1080p)', provider='全球音乐', country='国际',
+            language='纯音乐', category='音乐生活', url='https://lotus.stingray.com/manifest/ose-140ads-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', logo='https://i.imgur.com/h1DsOzH.png', notes='Stingray 舒缓爵士高码率频道 1080P（v1.1.0 实测 983ms）', tvg_id='StingraySmoothJazz.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-classicrock', name='Stingray Classic Rock (1080p)', provider='全球音乐', country='国际',
+            language='英语', category='音乐生活', url='https://lotus.stingray.com/manifest/ose-101ads-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', logo='https://i.imgur.com/FBgu8yB.png', notes='Stingray 经典摇滚现场频道 1080P（v1.1.0 实测 844ms）', tvg_id='StingrayClassicRock.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-rockalt', name='Stingray Rock Alternative (1080p)', provider='全球音乐', country='国际',
+            language='英语', category='音乐生活', url='https://lotus.stingray.com/manifest/ose-102ads-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', logo='https://i.imgur.com/mt8ulVX.png', notes='Stingray 独立另类摇滚频道 1080P（v1.1.0 实测 937ms）', tvg_id='StingrayRockAlternative.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-hitlist', name='Stingray Hit List (1080p)', provider='全球音乐', country='国际',
+            language='英语', category='音乐生活', url='https://lotus.stingray.com/manifest/ose-107ads-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', logo='https://i.imgur.com/lgpIwId.png', notes='Stingray 全球流行热榜频道 1080P（v1.1.0 实测 889ms）', tvg_id='StingrayHitList.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-kpop', name="Stingray Today's K-Pop (1080p)", provider='全球音乐', country='国际',
+            language='韩语 / 英语', category='音乐生活', url='https://lotus.stingray.com/manifest/ose-317ads-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', logo='https://i.imgur.com/mMbntB5.png', notes='Stingray K-Pop 现场舞台与 MV 1080P（v1.1.0 实测 968ms）', tvg_id='StingrayTodaysKPop.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-70s', name="Stingray Flashback 70's (1080p)", provider='全球音乐', country='国际',
+            language='英语', category='音乐生活', url='https://lotus.stingray.com/manifest/ose-115ads-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', logo='https://i.imgur.com/jf5C9QF.png', notes='Stingray 70 年代黄金金曲 1080P（v1.1.0 实测 875ms）', tvg_id='StingrayFlashback70s.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-80s', name='Stingray Remember the 80s', provider='全球音乐', country='国际',
+            language='英语', category='音乐生活', url='https://d39g1vxj2ef6in.cloudfront.net/v1/manifest/3fec3e5cac39a52b2132f9c66c83dae043dc17d4/prod-rakuten-stitched/68cc5f97-cf6c-4ff7-9125-f56f272dbcb6/1.m3u8',
+            source_type='hls', logo='https://i.imgur.com/duwc8E8.png', notes='Stingray 80 年代怀旧金曲 CloudFront 流（v1.1.0 实测 906ms）', tvg_id='StingrayRememberthe80s.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-90s', name="Stingray Nothin' But 90s (1080p)", provider='全球音乐', country='国际',
+            language='英语', category='音乐生活', url='https://lotus.stingray.com/manifest/ose-142ads-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', logo='https://i.imgur.com/Tq3I0po.png', notes='Stingray 90 年代经典金曲 1080P（v1.1.0 实测 1000ms）', tvg_id='StingrayNothinBut90s.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-easylisten', name='Stingray Easy Listening (1080p)', provider='全球音乐', country='国际',
+            language='纯音乐 / 英语', category='音乐生活', url='https://lotus.stingray.com/manifest/ose-137ads-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', notes='Stingray 轻音乐纯享 1080P（v1.1.0 实测 750ms）', tvg_id='StingrayEasyListening.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-thespa', name='Stingray The Spa (1080p)', provider='全球音乐', country='国际',
+            language='纯音乐', category='音乐生活', url='https://lotus.stingray.com/manifest/ose-122ads-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', logo='https://i.imgur.com/ywAN923.png', notes='Stingray 环境冥想纯音乐 1080P（v1.1.0 实测 921ms）', tvg_id='StingrayTheSpa.ca@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-zenlife', name='ZenLIFE by Stingray (1080p)', provider='全球音乐', country='国际',
+            language='纯音乐', category='音乐生活', url='https://lotus.stingray.com/manifest/zenlife-zen001-montreal/samsungtvplus/master.m3u8',
+            source_type='hls', notes='ZenLIFE 自然风光与治愈白噪音 1080P（v1.1.0 实测 843ms）', tvg_id='ZenLIFEbyStingray.ca@HD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-holidayscapes', name='Stingray Naturescapes (1080p)', provider='全球音乐', country='国际',
+            language='纯音乐', category='音乐生活', url='https://d10cyxntpn0bwm.cloudfront.net/master.m3u8',
+            source_type='hls', notes='Stingray 1080P 风景氛围音乐台 CloudFront 流（v1.1.0 实测 514ms）', tvg_id='StingrayHolidayscapes.ca@HD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-cmc', name='California Music Channel (1080p)', provider='全球音乐', country='国际',
+            language='英语', category='音乐生活', url='https://cmc-cmctv-cineverse.amagi.tv/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/FyNot5W.png', notes='加州音乐电视台 CMC 1080P Amagi 流（v1.1.0 实测 1516ms）', tvg_id='CaliforniaMusicChannel.us@SD',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-clubbing', name='Clubbing TV UK (720p)', provider='全球音乐', country='国际',
+            language='英语', category='音乐生活', url='https://a-cdn.klowdtv.com/live3/clubbingtv_720p/playlist.m3u8',
+            source_type='hls', logo='https://i.imgur.com/MyiA92q.png', notes='Clubbing TV 电子音乐节现场（v1.1.0 实测 1187ms）', tvg_id='ClubbingTV.us@UK',
+        ),
+        LiveChannel(
+            key='reg-mus-s12-classicarts', name='Classic Arts Showcase (720p)', provider='全球音乐', country='国际',
+            language='无词 / 英语', category='音乐生活', url='https://classicarts.akamaized.net/hls/live/1024257/CAS/master.m3u8',
+            source_type='hls', logo='https://i.imgur.com/M6FFkc3.png', notes='古典音乐、歌剧与舞台艺术 24h 公益台 Akamai 流（v1.1.0 实测）', tvg_id='ClassicArtsShowcase.us@SD',
         ),
     ),
 }
@@ -2407,6 +3071,18 @@ FEATURED_LIVE_CHANNELS: tuple[LiveChannel, ...] = (
         language="阿拉伯语", category="新闻", url="https://dwamdstream103.akamaized.net/hls/live/2015526/dwstream103/master.m3u8",
         source_type="hls", notes="德国之声阿语 1080P 官方 Akamai 流（v0.83 滑窗实测 577ms）",
     ),
+    LiveChannel(
+        key="feat-s12-nhkworld-4", name="NHK WORLD-JAPAN 线路4", provider="精选直连", country="日本",
+        language="英语 / 多语言", category="新闻", url="https://cdn.pishow.tv/ott/live/455/master.m3u8",
+        source_type="hls", notes="NHK WORLD-JAPAN 1080P 备用线 4（v1.1.0 实测 671ms）",
+        tvg_id="NHKWorldJapan.jp@SD",
+    ),
+    LiveChannel(
+        key="feat-s12-dw-en-2", name="DW 德国之声 线路2", provider="精选直连", country="国际",
+        language="英语", category="新闻", url="https://amg01644-amg01644c1-amgplt0343.playout.now3.amagi.tv/ts-eu-w1-n2/playlist/amg01644-amg01644c1-amgplt0343/playlist.m3u8",
+        source_type="hls", notes="德国之声英语 1080P 官方 Amagi 备用流（v1.1.0 实测 1468ms）",
+        tvg_id="DW.de@English",
+    ),
 )
 
 RADIO_COMPANION_CHANNELS: tuple[LiveChannel, ...] = (
@@ -2504,6 +3180,26 @@ RADIO_COMPANION_CHANNELS: tuple[LiveChannel, ...] = (
         key="radio-somafm-defcon", name="SomaFM DEF CON Radio (24h 电子极客)", provider="全球电台 · 24h陪伴", country="美国",
         language="纯音乐", category="电台 · Lo-Fi", url="https://ice2.somafm.com/defcon-128-mp3",
         source_type="stream", notes="24h 编程专注电子音乐电台。",
+    ),
+    LiveChannel(
+        key="radio-s12-rp-main-flac", name="Radio Paradise Main Mix (FLAC 无损)", provider="全球电台 · 24h陪伴", country="美国",
+        language="英语 / 纯音乐", category="广播电台", url="https://stream.radioparadise.com/flacm",
+        source_type="stream", notes="Radio Paradise 主频道 16-bit/44.1kHz Ogg/FLAC 无损音频流（v1.1.0 实测 656ms）。",
+    ),
+    LiveChannel(
+        key="radio-s12-rp-mellow-flac", name="Radio Paradise Mellow Mix (FLAC 无损)", provider="全球电台 · 24h陪伴", country="美国",
+        language="英语 / 纯音乐", category="广播电台", url="https://stream.radioparadise.com/mellow-flacm",
+        source_type="stream", notes="Radio Paradise 舒缓混音 Ogg/FLAC 无损音频流（v1.1.0 实测 639ms）。",
+    ),
+    LiveChannel(
+        key="radio-s12-rp-rock-flac", name="Radio Paradise Rock Mix (FLAC 无损)", provider="全球电台 · 24h陪伴", country="美国",
+        language="英语", category="广播电台", url="https://stream.radioparadise.com/rock-flacm",
+        source_type="stream", notes="Radio Paradise 摇滚混音 Ogg/FLAC 无损音频流（v1.1.0 实测 625ms）。",
+    ),
+    LiveChannel(
+        key="radio-s12-rp-global-flac", name="Radio Paradise Global Mix (FLAC 无损)", provider="全球电台 · 24h陪伴", country="美国",
+        language="多语言 / 纯音乐", category="广播电台", url="https://stream.radioparadise.com/global-flacm",
+        source_type="stream", notes="Radio Paradise 世界音乐 Ogg/FLAC 无损音频流（v1.1.0 实测 625ms）。",
     ),
 )
 
@@ -2694,6 +3390,30 @@ GLOBAL_PUBLIC_SOURCES = (
         "https://github.com/iptv-org/iptv", "国际",
     ),
     LiveSource("world-all", "全球公开总表", "全球", "iptv-org 维护的公开频道总目录，加载后可按国家、分类和语言筛选。", "https://iptv-org.github.io/iptv/index.m3u", "https://github.com/iptv-org/iptv"),
+    LiveSource(
+        "movies", "24h电影轮播", "分类",
+        "iptv-org 按电影剧场分类的 24h 经典电影轮播公开频道目录。",
+        "https://iptv-org.github.io/iptv/categories/movies.m3u",
+        "https://github.com/iptv-org/iptv", "国际",
+        playlist_urls=("https://iptv-org.github.io/iptv/categories/movies.m3u",),
+    ),
+    LiveSource(
+        "science", "科普 · 自然探索", "分类",
+        "iptv-org 按自然科学、NASA 太空探索与纪录科教分类的公开频道目录。",
+        "https://iptv-org.github.io/iptv/categories/science.m3u",
+        "https://github.com/iptv-org/iptv", "国际",
+        playlist_urls=(
+            "https://iptv-org.github.io/iptv/categories/science.m3u",
+            "https://iptv-org.github.io/iptv/categories/documentary.m3u",
+        ),
+    ),
+    LiveSource(
+        "business", "国际财经商业", "分类",
+        "iptv-org 按全球财经、金融市场与商业新闻分类的公开频道目录。",
+        "https://iptv-org.github.io/iptv/categories/business.m3u",
+        "https://github.com/iptv-org/iptv", "国际",
+        playlist_urls=("https://iptv-org.github.io/iptv/categories/business.m3u",),
+    ),
 )
 
 
@@ -3088,6 +3808,16 @@ def load_source(source: LiveSource, *, cancel=None, timeout=8.0) -> tuple[LiveCh
         if ch.url not in seen_urls:
             seen_urls.add(ch.url)
             merged.append(ch)
+    if source.key == "science":
+        for ch in REGIONAL_VERIFIED_CHANNELS.get("documentary", ()):
+            if ch.url not in seen_urls:
+                seen_urls.add(ch.url)
+                merged.append(ch)
+    if source.key == "business":
+        for ch in all_builtin_live_channels(include_official_web=False):
+            if normalize_live_category(ch.category, ch.name) == "财经商业" and ch.url not in seen_urls:
+                seen_urls.add(ch.url)
+                merged.append(ch)
     if source.key == "sg":
         for ch in REGIONAL_VERIFIED_CHANNELS.get("my", ()):
             if ch.url not in seen_urls:
@@ -3158,3 +3888,244 @@ def load_source(source: LiveSource, *, cancel=None, timeout=8.0) -> tuple[LiveCh
             raise LiveCatalogError(str(last_error)) from None
         raise LiveCatalogError("没有解析到可播放的公开频道")
     return tuple(merged)
+
+
+# ---------------------------------------------------------------------------
+# Built-in Verified Inventory Enumeration & Multi-Line Failover Grouping
+# ---------------------------------------------------------------------------
+
+_LOGICAL_TRAD_TO_SIMP = str.maketrans({
+    "視": "视", "電": "电", "臺": "台", "衛": "卫", "衞": "卫", "鳳": "凤", "資": "资", "訊": "讯",
+    "聞": "闻", "綜": "综", "頻": "频", "國": "国", "際": "际", "華": "华", "語": "语", "粵": "粤",
+    "東": "东", "亞": "亚", "財": "财", "經": "经", "體": "体", "娛": "娱", "樂": "乐", "戲": "戏",
+    "劇": "剧", "動": "动", "廣": "广", "門": "门", "蓮": "莲", "韓": "韩", "島": "岛", "歐": "欧",
+    "灣": "湾", "陸": "陆", "線": "线", "綫": "线", "無": "无", "愛": "爱", "實": "实", "兒": "儿",
+    "藝": "艺", "紀": "纪", "錄": "录", "農": "农", "奧": "奥", "軍": "军", "醫": "医", "購": "购",
+    "鏡": "镜", "緯": "纬", "來": "来",
+})
+_LOGICAL_PAREN_NOISE_RE = re.compile(
+    r"\s*(?:\([^()]*\)|（[^（）]*）|\[[^\[\]]*\]|【[^【】]*】)\s*",
+    re.IGNORECASE,
+)
+_LOGICAL_TRAIL_LINE_RE = re.compile(
+    r"(?:[\s\-—–_·•:：/]+|^)"
+    r"(?:线路\s*\d+|备用(?:\s*线(?:路)?)?\s*\d*|主线|二线|三线|line\s*\d+|route\s*\d+|backup\s*\d*"
+    r"|\d{3,4}[pi]|8k|4k|uhd|fhd|hd|sd|hevc|h\.?26[45])\s*$",
+    re.IGNORECASE,
+)
+_LOGICAL_PUNCT_RE = re.compile(r"[\s\-—–_·•:：/\\()（）\[\]【】'\"`]+")
+_LOGICAL_STATION_SYNONYMS: dict[str, str] = {
+    "tvb翡翠台": "翡翠台",
+    "无线新闻台": "无线新闻",
+    "凤凰中文台": "凤凰中文",
+    "凤凰卫视中文台": "凤凰中文",
+    "凤凰资讯台": "凤凰资讯",
+    "凤凰卫视资讯台": "凤凰资讯",
+    "凤凰香港台": "凤凰香港",
+    "凤凰卫视香港台": "凤凰香港",
+    "人间卫视beautifullife": "人间卫视",
+    "arirangtv阿里郎": "arirangtv",
+    "cna": "cna亚洲新闻台",
+    "dwenglish": "dw德国之声",
+    "france24english": "france24英语",
+    "france24arabic": "france24阿语",
+    "france24spanish": "france24西语",
+}
+
+
+def all_builtin_live_channels(
+    *,
+    include_official_web: bool = True,
+    deduplicate_urls: bool = False,
+) -> tuple[LiveChannel, ...]:
+    """Return all built-in curated/verified LiveChannel entries across mainland, regional, featured, and radio."""
+    ordered: list[LiveChannel] = []
+    seen_urls: set[str] = set()
+
+    def _extend(items) -> None:
+        for ch in items:
+            if not include_official_web and ch.source_type == "official_web":
+                continue
+            if deduplicate_urls:
+                if ch.url in seen_urls:
+                    continue
+                seen_urls.add(ch.url)
+            ordered.append(ch)
+
+    _extend(MAINLAND_VERIFIED_CHANNELS)
+    for pool in REGIONAL_VERIFIED_CHANNELS.values():
+        _extend(pool)
+    _extend(FEATURED_LIVE_CHANNELS)
+    _extend(RADIO_COMPANION_CHANNELS)
+    if include_official_web:
+        _extend(MACAU_OFFICIAL_CHANNELS)
+        _extend(JAPAN_OFFICIAL_CHANNELS)
+    return tuple(ordered)
+
+
+builtin_live_channels = all_builtin_live_channels
+
+
+def normalize_logical_channel_name(name: str, country: str = "") -> str:
+    """Normalize a channel display name to a canonical logical station identifier across backup lines."""
+    raw = _clean(_NOISE_TAG_RE.sub(" ", str(name or "")), 256)
+    if not raw:
+        return ""
+    localized = localize_channel_name(raw, country) or raw
+    text = localized.translate(_LOGICAL_TRAD_TO_SIMP)
+    stripped_paren = _LOGICAL_PAREN_NOISE_RE.sub(" ", text).strip()
+    if stripped_paren:
+        text = stripped_paren
+    while True:
+        updated = _LOGICAL_TRAIL_LINE_RE.sub("", text).strip()
+        if not updated or updated == text:
+            break
+        text = updated
+    # Re-apply bilingual localization in case stripping "线路2" / "(1080p)" exposed an English station title
+    relocalized = localize_channel_name(text, country)
+    if relocalized and relocalized != text:
+        text = relocalized.translate(_LOGICAL_TRAD_TO_SIMP)
+        while True:
+            updated = _LOGICAL_TRAIL_LINE_RE.sub("", text).strip()
+            if not updated or updated == text:
+                break
+            text = updated
+    compact = _LOGICAL_PUNCT_RE.sub("", text.casefold())
+    return _LOGICAL_STATION_SYNONYMS.get(compact, compact)
+
+
+def logical_channel_group_key(channel: LiveChannel) -> tuple[str, str]:
+    """Return ``(normalized_station, normalized_region)`` for multi-line logical station grouping."""
+    station = normalize_logical_channel_name(getattr(channel, "name", ""), getattr(channel, "country", ""))
+    region = normalize_region_name(str(getattr(channel, "country", "") or "")).casefold()
+    return station, region
+
+
+def _is_direct_playable_candidate(channel: LiveChannel) -> bool:
+    if getattr(channel, "source_type", "") not in {"hls", "stream"}:
+        return False
+    if getattr(channel, "auth_required", False) or getattr(channel, "premium", False):
+        return False
+    if str(getattr(channel, "availability", "") or "").casefold() in {"protected", "needs_auth", "auth_required"}:
+        return False
+    return bool(_http_url(getattr(channel, "url", "")))
+
+
+def _regions_compatible(region_a: str, region_b: str) -> bool:
+    if not region_a or not region_b or region_a == region_b:
+        return True
+    return region_a in {"国际", "华语"} or region_b in {"国际", "华语"}
+
+
+def _best_health_for_keys(health_store, keys: list[str], url: str) -> LiveHealth:
+    best: LiveHealth | None = None
+    best_stamp = -1.0
+    lookup_keys = list(keys)
+    if url:
+        lookup_keys.append(url)
+    for key in lookup_keys:
+        if not key:
+            continue
+        rec = health_store.get(key)
+        if not isinstance(rec, LiveHealth):
+            continue
+        if rec.status == LiveHealthStatus.UNKNOWN and rec.checked_at <= 0 and (rec.tested_at or 0) <= 0:
+            continue
+        stamp = max(float(rec.checked_at or 0.0), float(rec.tested_at or 0.0))
+        if best is None or stamp > best_stamp:
+            best = rec
+            best_stamp = stamp
+    if best is not None:
+        return best
+    fallback_key = keys[0] if keys else url
+    return LiveHealth(key=str(fallback_key or ""))
+
+
+def ordered_backup_channels_for_channel(
+    channel: LiveChannel | str | tuple[LiveChannel, ...] | list[LiveChannel],
+    health_store=None,
+    *,
+    channels=None,
+    catalog=None,
+    include_primary: bool = True,
+    now: float | None = None,
+) -> tuple[LiveChannel, ...]:
+    """Return deduplicated direct-stream sibling ``LiveChannel`` lines ordered by lowest measured latency, dead last."""
+    explicit_pool = channels if channels is not None else catalog
+    primary: LiveChannel | None = None
+    if isinstance(channel, (list, tuple)):
+        if not channel:
+            return ()
+        primary = channel[0]
+        raw_pool = tuple(channel) if explicit_pool is None else (*channel, *explicit_pool)
+        target_station, target_region = logical_channel_group_key(primary)
+    elif isinstance(channel, LiveChannel):
+        primary = channel
+        base_pool = tuple(explicit_pool) if explicit_pool is not None else all_builtin_live_channels(include_official_web=False)
+        raw_pool = (channel, *base_pool)
+        target_station, target_region = logical_channel_group_key(channel)
+    else:
+        target_station = normalize_logical_channel_name(str(channel or ""))
+        target_region = ""
+        raw_pool = tuple(explicit_pool) if explicit_pool is not None else all_builtin_live_channels(include_official_web=False)
+
+    if not target_station:
+        return ()
+
+    primary_url = _http_url(primary.url) if (primary is not None and _is_direct_playable_candidate(primary)) else ""
+    by_url_channel: dict[str, LiveChannel] = {}
+    by_url_order: dict[str, int] = {}
+    by_url_keys: dict[str, list[str]] = {}
+    next_order = 0
+
+    for cand in raw_pool:
+        if not isinstance(cand, LiveChannel) or not _is_direct_playable_candidate(cand):
+            continue
+        clean_url = _http_url(cand.url)
+        if not clean_url:
+            continue
+        if not include_primary and primary_url and clean_url == primary_url:
+            continue
+        cand_station, cand_region = logical_channel_group_key(cand)
+        if cand_station != target_station or not _regions_compatible(target_region, cand_region):
+            continue
+        if clean_url not in by_url_channel:
+            by_url_channel[clean_url] = cand
+            by_url_order[clean_url] = next_order
+            next_order += 1
+            by_url_keys[clean_url] = []
+        if cand.key and cand.key not in by_url_keys[clean_url]:
+            by_url_keys[clean_url].append(cand.key)
+
+    if not by_url_channel:
+        return ()
+    if health_store is None:
+        return tuple(by_url_channel[u] for u in sorted(by_url_channel, key=lambda u: by_url_order[u]))
+
+    def _url_rank(u: str) -> tuple[int, int, int, int, int]:
+        rec = _best_health_for_keys(health_store, by_url_keys[u], u)
+        return rec.failover_sort_key(now=now, default_order=by_url_order[u])
+
+    ranked_urls = sorted(by_url_channel, key=_url_rank)
+    return tuple(by_url_channel[u] for u in ranked_urls)
+
+
+def ordered_backup_urls_for_channel(
+    channel: LiveChannel | str | tuple[LiveChannel, ...] | list[LiveChannel],
+    health_store=None,
+    *,
+    channels=None,
+    catalog=None,
+    include_primary: bool = True,
+    now: float | None = None,
+) -> tuple[str, ...]:
+    """Return deduplicated public HTTP(S) URLs for ``channel`` ordered by lowest healthy latency, dead links last."""
+    ordered_channels = ordered_backup_channels_for_channel(
+        channel,
+        health_store=health_store,
+        channels=channels,
+        catalog=catalog,
+        include_primary=include_primary,
+        now=now,
+    )
+    return tuple(ch.url for ch in ordered_channels)

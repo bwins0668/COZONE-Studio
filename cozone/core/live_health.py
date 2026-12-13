@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import atexit
 from dataclasses import dataclass, fields
+import errno
 from enum import Enum
 import hashlib
 import json
@@ -33,6 +34,25 @@ _BARE_HTTP_STATUS = re.compile(r"(?<![A-Z0-9])(401|403|404|410|451)(?!\d)")
 _PREFS_LOCK = threading.RLock()
 _STORES_LOCK = threading.Lock()
 _LIVE_HEALTH_STORES: weakref.WeakSet[LiveHealthStore] = weakref.WeakSet()
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_WRITE_LOCKS: dict[str, threading.Lock] = {}
+_MAX_PATH_WRITE_LOCKS = 128
+
+
+def _path_write_lock(target: Path) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(os.fspath(target)))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_WRITE_LOCKS.get(key)
+        if lock is None:
+            if len(_PATH_WRITE_LOCKS) >= _MAX_PATH_WRITE_LOCKS:
+                for k, existing in list(_PATH_WRITE_LOCKS.items()):
+                    if not existing.locked():
+                        _PATH_WRITE_LOCKS.pop(k, None)
+                        if len(_PATH_WRITE_LOCKS) < _MAX_PATH_WRITE_LOCKS:
+                            break
+            lock = threading.Lock()
+            _PATH_WRITE_LOCKS[key] = lock
+        return lock
 
 
 def _flush_all_health_stores() -> None:
@@ -155,6 +175,36 @@ class LiveHealth:
     def is_candidate(self, now=None) -> bool:
         return self.status in {LiveHealthStatus.VERIFIED, LiveHealthStatus.REACHABLE} and not self.is_expired(now)
 
+    def is_dead(self, now=None) -> bool:
+        return (
+            not self.is_expired(now)
+            and self.status in {
+                LiveHealthStatus.FAILED,
+                LiveHealthStatus.RESTRICTED,
+                LiveHealthStatus.AUTH_REQUIRED,
+            }
+        )
+
+    def failover_sort_key(self, now=None, *, default_order: int = 0) -> tuple[int, int, int, int, int]:
+        """Rank key for multi-line failover: healthy lowest-latency first, unprobed next, dead links last."""
+        order = int(default_order)
+        if self.is_expired(now) or self.status in {LiveHealthStatus.UNKNOWN, LiveHealthStatus.CHECKING}:
+            return (1, 0, 999_999, 0, order)
+        lat = _integer(self.latency_ms)
+        eff_lat = lat if lat > 0 else 999_999
+        fails = max(0, _integer(self.fail_count))
+        if self.status in {LiveHealthStatus.VERIFIED, LiveHealthStatus.REACHABLE}:
+            status_tie = 0 if self.status == LiveHealthStatus.VERIFIED else 1
+            return (0, fails, eff_lat, status_tie, order)
+        if self.status == LiveHealthStatus.UNSTABLE:
+            return (2, fails, eff_lat, 0, order)
+        dead_rank = {
+            LiveHealthStatus.FAILED: 0,
+            LiveHealthStatus.RESTRICTED: 1,
+            LiveHealthStatus.AUTH_REQUIRED: 2,
+        }.get(self.status, 3)
+        return (3, dead_rank, fails, eff_lat, order)
+
     def to_dict(self) -> dict:
         value = self.__dict__.copy()
         value["status"] = self.status.value
@@ -239,33 +289,43 @@ def _atomic_write_json(target: Path, payload: dict) -> tuple[bool, str]:
         err = _safe_error(exc)
         _LOG.warning("Live JSON serialization failed for %s: %s", target.name, err)
         return False, err
+    path_lock = _path_write_lock(target)
     temporary = None
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=target.name + ".",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            temporary = Path(handle.name)
-            handle.write(serialized)
-            handle.flush()
-        os.replace(temporary, target)
-        temporary = None
-        return True, ""
-    except OSError as exc:
-        err = _safe_error(exc)
-        _LOG.warning("Live atomic JSON write failed for %s: %s", target.name, err)
-        return False, err
-    finally:
-        if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
+    with path_lock:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                dir=target.parent,
+                prefix=target.name + ".",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(serialized)
+                handle.flush()
+            for attempt in range(3):
+                try:
+                    os.replace(temporary, target)
+                    break
+                except PermissionError as exc:
+                    if attempt >= 2 or getattr(exc, "errno", None) not in {errno.EACCES, errno.EPERM}:
+                        raise
+                    time.sleep(0.01)
+            temporary = None
+            return True, ""
+        except OSError as exc:
+            err = _safe_error(exc)
+            _LOG.warning("Live atomic JSON write failed for %s: %s", target.name, err)
+            return False, err
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def load_live_prefs(path: str | Path | None = None) -> dict:
