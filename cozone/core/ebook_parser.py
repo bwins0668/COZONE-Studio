@@ -238,19 +238,76 @@ _SAFE_XHTML_DOCTYPE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Chinese & English TXT chapter heading regexes
+# Chinese & English wild TXT / classical / web-novel chapter heading regexes
+_CN_NUM_CHARS = "零一二三四五六七八九十百千万〇两壹贰叁肆伍陆柒捌玖拾佰仟0-9"
+
+_TXT_CN_VOLUME_PURE_RE = re.compile(
+    rf"^(?:【\s*)?(?:"
+    rf"(?:(?:正文|VIP|vip)\s*卷)(?:$|[\s：:·—\-、】].{{0,48}}$)"
+    rf"|(?:正文\s*)?第\s*[{_CN_NUM_CHARS}]{{1,9}}\s*[卷部册](?:\s*】)?(?:$|[\s：:·—\-、].{{0,48}}$)"
+    rf"|卷(?:之)?\s*[{_CN_NUM_CHARS}上中下前后外终]{{1,9}}(?:\s*】)?(?:$|[\s：:·—\-、].{{0,48}}$)"
+    rf"|(?:上|中|下|前|后|外|终)卷(?:\s*】)?(?:$|[\s：:·—\-、].{{0,48}}$)"
+    rf")$"
+)
+
+_TXT_EN_VOLUME_PURE_RE = re.compile(
+    r"^(?:【\s*)?(?:Volume|VOLUME|Vol\.?|VOL\.?|Book|BOOK)\s+[0-9IVXLCDMivxlcdm]+"
+    r"(?:\s*】)?(?:$|[\s:：·—\-.)].{0,48}$)"
+)
+
+_TXT_CN_COMPOUND_VOL_CH_RE = re.compile(
+    rf"^(?:(?:正文(?:卷)?|VIP卷|vip卷)\s*)?"
+    rf"(?:第\s*[{_CN_NUM_CHARS}]{{1,9}}\s*[卷部册]|卷(?:之)?\s*[{_CN_NUM_CHARS}上中下前后外终]{{1,9}})"
+    rf"(?:[\s：:·—\-、]+[^\s第]{{1,24}})?[\s：:·—\-、]+"
+    rf"第\s*[{_CN_NUM_CHARS}]{{1,9}}\s*[章节回集幕篇折话].{{0,48}}$"
+)
+
+_TXT_CN_SECTION_RE = re.compile(
+    rf"^(?:【\s*)?(?:正文\s*)?第\s*[{_CN_NUM_CHARS}]{{1,9}}\s*节"
+    rf"(?:\s*】)?(?:$|[\s：:·—\-、【（(].{{0,48}}$|[^\s。！？；，,]{{1,24}}$)"
+)
+
 _TXT_CN_CHAPTER_RE = re.compile(
-    r"^\s*(?:正文\s*)?第[零一二三四五六七八九十百千万〇两0-9]{1,9}[章节回卷集部篇].{0,60}$"
+    rf"^(?:【\s*)?(?:(?:正文(?:卷)?|VIP卷|vip卷)\s*)?"
+    rf"第\s*[{_CN_NUM_CHARS}]{{1,9}}\s*[章回集部幕篇折话卷]"
+    rf"(?:\s*】)?(?:$|[\s：:·—\-、【（(].{{0,48}}$|[^\s。！？；，,]{{1,24}}$)"
 )
+
 _TXT_CN_SPECIAL_RE = re.compile(
-    r"^\s*(?:(?:楔子|序章|序言|前言|引子|尾声|后记)(?:[\s：:·—\-].{0,30})?|番外.{0,30})\s*$"
+    rf"^(?:【\s*)?(?:"
+    rf"(?:楔子|序章|序言|序幕|序曲|序|前言|引子|尾声|终章|终幕|大结局|后记|跋|完本感言)"
+    rf"(?:\s*】)?(?:$|[\s：:·—\-、].{{0,36}}$)"
+    rf"|(?:番外|外传|前传)(?:篇|卷|章)?(?:\s*[{_CN_NUM_CHARS}]{{0,6}})"
+    rf"(?:\s*】)?(?:$|[\s：:·—\-、].{{0,36}}$)"
+    rf")$"
 )
+
+_TXT_EN_SECTION_RE = re.compile(
+    r"^(?:Section|SECTION)\s+[0-9IVXLCDMivxlcdm]+(?:$|[\s:：·—\-.)].{0,48}$)"
+)
+
 _TXT_EN_CHAPTER_RE = re.compile(
-    r"^\s*(?:Chapter|CHAPTER|Part|PART|Section|SECTION)\s+[0-9IVXLCDM]+.{0,60}$"
+    r"^(?:"
+    r"(?:Chapter|CHAPTER|Part|PART|Act|ACT|Episode|EPISODE)\s+[0-9IVXLCDMivxlcdm]+"
+    r"(?:$|[\s:：·—\-.)].{0,48}$)"
+    r"|(?:Prologue|PROLOGUE|Epilogue|EPILOGUE|Interlude|INTERLUDE|Preface|PREFACE|Afterword|AFTERWORD)"
+    r"(?:$|[\s:：·—\-].{0,44}$)"
+    r")$"
 )
-_TXT_VOLUME_ONLY_RE = re.compile(
-    r"^\s*(?:正文\s*)?第[零一二三四五六七八九十百千万〇两0-9]{1,9}[卷集部].{0,60}$"
+
+_TXT_BRACKET_NUM_RE = re.compile(
+    r"^(?:【\s*0*\d{1,5}\s*】|\[\s*0*\d{1,5}\s*\])(?:\s*.{0,44})?$"
 )
+
+_TXT_ZERO_PAD_NUM_RE = re.compile(
+    r"^0\d{1,4}(?:\s*[.．、:：—\-]\s*.{0,44}|\s+\S.{0,38}|\s*[.．、:：]?)$"
+)
+
+_TXT_DOT_NUM_RE = re.compile(
+    r"^[1-9]\d{0,4}(?:\s*[.．、]\s*[^0-9\s，,。！？；].{0,36}|\s*[.．])$"
+)
+
+_TXT_VOLUME_ONLY_RE = _TXT_CN_VOLUME_PURE_RE
 
 _ISBN_CLEAN_RE = re.compile(r"(?:97[89][-\s]?(?:\d[-\s]?){9}\d|(?:\d[-\s]?){9}[\dXx])")
 _YEAR_RE = re.compile(r"\b(1[5-9]\d{2}|20\d{2})\b")
@@ -1025,19 +1082,60 @@ def decode_text_bytes(raw: bytes, *, declared_encoding: str = "") -> str:
     return _normalize_decoded_text(raw.decode("utf-8", errors="replace"))
 
 
-def _match_txt_heading(line: str) -> tuple[str, int] | None:
-    """Return (clean_heading, level) if line matches a Chinese or English chapter heading."""
-    stripped = line.strip()
-    if not stripped or len(stripped) > 96:
+def _clean_txt_line(raw_line: str) -> str:
+    return (
+        raw_line.replace("\u3000", " ")
+        .replace("\ufeff", "")
+        .replace("\u200b", "")
+        .strip()
+    )
+
+
+def _classify_txt_heading(line: str) -> tuple[str, str] | None:
+    """Classify a single line as ('volume' | 'chapter' | 'section') heading, or None if prose."""
+    stripped = _clean_txt_line(line)
+    if not stripped or len(stripped) > 68:
         return None
-    if _TXT_CN_CHAPTER_RE.match(stripped):
-        level = 1 if _TXT_VOLUME_ONLY_RE.match(stripped) else 1
-        return stripped, level
-    if _TXT_CN_SPECIAL_RE.match(stripped):
-        return stripped, 1
-    if _TXT_EN_CHAPTER_RE.match(stripped):
-        return stripped, 1
+    # Reject prose sentences containing Chinese full stops or trailing semicolons.
+    if "。" in stripped or stripped.endswith(("；", ";")):
+        return None
+    probe = unicodedata.normalize("NFKC", stripped).strip()
+    if not probe:
+        return None
+
+    if _TXT_CN_COMPOUND_VOL_CH_RE.match(stripped) or _TXT_CN_COMPOUND_VOL_CH_RE.match(probe):
+        return stripped, "chapter"
+    if _TXT_CN_VOLUME_PURE_RE.match(stripped) or _TXT_CN_VOLUME_PURE_RE.match(probe):
+        return stripped, "volume"
+    if _TXT_EN_VOLUME_PURE_RE.match(probe):
+        return stripped, "volume"
+    if _TXT_CN_SECTION_RE.match(stripped) or _TXT_CN_SECTION_RE.match(probe):
+        return stripped, "section"
+    if _TXT_EN_SECTION_RE.match(probe):
+        return stripped, "section"
+    if _TXT_CN_CHAPTER_RE.match(stripped) or _TXT_CN_CHAPTER_RE.match(probe):
+        return stripped, "chapter"
+    if _TXT_CN_SPECIAL_RE.match(stripped) or _TXT_CN_SPECIAL_RE.match(probe):
+        return stripped, "chapter"
+    if _TXT_EN_CHAPTER_RE.match(probe):
+        return stripped, "chapter"
+    if _TXT_BRACKET_NUM_RE.match(stripped) or _TXT_BRACKET_NUM_RE.match(probe):
+        return stripped, "chapter"
+    if _TXT_ZERO_PAD_NUM_RE.match(probe):
+        return stripped, "chapter"
+    if len(stripped) <= 40 and "，" not in stripped and "," not in stripped and _TXT_DOT_NUM_RE.match(probe):
+        return stripped, "chapter"
     return None
+
+
+def _match_txt_heading(line: str) -> tuple[str, int] | None:
+    """Return (clean_heading, base_level) if line matches a Chinese, English, or numeric chapter heading."""
+    hit = _classify_txt_heading(line)
+    if hit is None:
+        return None
+    title, kind = hit
+    base_lvl = 2 if kind == "section" else 1
+    return title, base_lvl
 
 
 def _split_long_paragraph(para: str, target: int = TXT_VIRTUAL_CHUNK_TARGET) -> list[str]:
@@ -1111,69 +1209,24 @@ def _chunk_paragraphs_by_budget(
     return chunks
 
 
-def split_txt_chapters(text: str, *, fallback_title: str = "正文") -> list[ChapterNode]:
-    """Split plain text into ChapterNodes by CN/EN chapter headings and ~6,000-char chunking."""
-    base_title = (fallback_title or "正文").strip() or "正文"
-    if not text or not text.strip():
-        return [ChapterNode(index=0, title=base_title, content_text="", content_html="", level=1)]
+def _has_real_txt_prose(lines_list: list[str]) -> bool:
+    return any(not re.fullmatch(r"[-=_*~—─·\s]{3,}", ln) for ln in lines_list if ln.strip())
 
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    raw_sections: list[tuple[str | None, int, list[str]]] = []
-    current_heading: str | None = None
-    current_level = 1
-    current_lines: list[str] = []
 
-    for raw_line in normalized.split("\n"):
-        stripped = raw_line.replace("\u3000", " ").strip()
-        if not stripped:
-            continue
-        matched = _match_txt_heading(stripped)
-        if matched is not None:
-            heading_text, heading_lvl = matched
-            if current_heading is not None or current_lines:
-                raw_sections.append((current_heading, current_level, current_lines))
-            current_heading = heading_text
-            current_level = heading_lvl
-            current_lines = []
-        else:
-            current_lines.append(stripped)
-
-    if current_heading is not None or current_lines:
-        raw_sections.append((current_heading, current_level, current_lines))
-
-    # Filter duplicate TOC-only heading rows (empty or divider-only) if the exact heading reappears later with prose
-    def _has_real_prose(lines_list: list[str]) -> bool:
-        return any(not re.fullmatch(r"[-=_*~—─·\s]{3,}", ln) for ln in lines_list if ln.strip())
-
-    later_nonempty_titles = {
-        title for title, _lvl, lines in raw_sections if title is not None and _has_real_prose(lines)
-    }
-    merged_sections: list[tuple[str, int, list[str]]] = []
-    pending_volume_prefix = ""
-    for heading, lvl, lines in raw_sections:
-        if heading is None:
-            if not _has_real_prose(lines):
-                continue
-            preamble_title = "序言" if len(raw_sections) > 1 else base_title
-            merged_sections.append((preamble_title, 1, lines))
-            continue
-        if not _has_real_prose(lines):
-            if heading in later_nonempty_titles:
-                continue
-            if not lines and _TXT_VOLUME_ONLY_RE.match(heading):
-                pending_volume_prefix = heading
-                continue
-        effective_title = f"{pending_volume_prefix} · {heading}" if pending_volume_prefix else heading
-        pending_volume_prefix = ""
-        merged_sections.append((effective_title, lvl, lines))
-
-    if pending_volume_prefix and not merged_sections:
-        merged_sections.append((pending_volume_prefix, 1, []))
-
+def _emit_chunked_txt_sections(
+    merged_sections: list[tuple[str, int, list[str]]],
+    *,
+    base_title: str,
+) -> list[ChapterNode]:
     chapters: list[ChapterNode] = []
     for sec_title, sec_level, sec_paras in merged_sections:
         if not sec_paras:
-            html_body, blocks = _paragraphs_to_html_and_blocks(sec_title, [], include_heading=True)
+            html_body, blocks = _paragraphs_to_html_and_blocks(
+                sec_title,
+                [],
+                include_heading=True,
+                heading_level=min(3, max(1, sec_level)),
+            )
             chapters.append(
                 ChapterNode(
                     index=len(chapters),
@@ -1210,6 +1263,197 @@ def split_txt_chapters(text: str, *, fallback_title: str = "正文") -> list[Cha
     if not chapters:
         chapters.append(ChapterNode(index=0, title=base_title, content_text="", content_html="", level=1))
     return chapters
+
+
+def split_txt_chapters(text: str, *, fallback_title: str = "正文") -> list[ChapterNode]:
+    """Split plain text into multi-level ChapterNodes by CN/EN/numeric headings and ~6,000-char soft chunking."""
+    base_title = (fallback_title or "正文").strip() or "正文"
+    if not text or not text.strip():
+        return [ChapterNode(index=0, title=base_title, content_text="", content_html="", level=1)]
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    raw_sections: list[tuple[str | None, str, list[str]]] = []
+    current_heading: str | None = None
+    current_kind = "chapter"
+    current_lines: list[str] = []
+
+    for raw_line in normalized.split("\n"):
+        stripped = _clean_txt_line(raw_line)
+        if not stripped:
+            continue
+        matched = _classify_txt_heading(stripped)
+        if matched is not None:
+            heading_text, heading_kind = matched
+            if current_heading is not None or current_lines:
+                raw_sections.append((current_heading, current_kind, current_lines))
+            current_heading = heading_text
+            current_kind = heading_kind
+            current_lines = []
+        else:
+            current_lines.append(stripped)
+
+    if current_heading is not None or current_lines:
+        raw_sections.append((current_heading, current_kind, current_lines))
+
+    # Filter duplicate TOC-only heading rows (empty or divider-only) if the exact heading reappears later with prose
+    later_nonempty_titles = {
+        title for title, _kind, lines in raw_sections if title is not None and _has_real_txt_prose(lines)
+    }
+    merged_sections: list[tuple[str, int, list[str]]] = []
+    pending_volume_prefix = ""
+    has_emitted_volume = False
+    has_emitted_chapter = False
+
+    for heading, kind, lines in raw_sections:
+        if heading is None:
+            if not _has_real_txt_prose(lines):
+                continue
+            preamble_title = "序言" if len(raw_sections) > 1 else base_title
+            merged_sections.append((preamble_title, 1, lines))
+            continue
+
+        has_prose = _has_real_txt_prose(lines)
+        if not has_prose:
+            if heading in later_nonempty_titles:
+                continue
+            if not lines and kind == "volume":
+                pending_volume_prefix = heading
+                continue
+
+        effective_title = f"{pending_volume_prefix} · {heading}" if pending_volume_prefix else heading
+        had_pending_vol = bool(pending_volume_prefix)
+        pending_volume_prefix = ""
+
+        if kind == "volume":
+            lvl = 1
+            has_emitted_volume = True
+            has_emitted_chapter = False
+        elif kind == "section":
+            if has_emitted_volume and has_emitted_chapter:
+                lvl = 3
+            elif has_emitted_volume or has_emitted_chapter:
+                lvl = 2
+            else:
+                lvl = 1
+        else:
+            lvl = 2 if (has_emitted_volume and not had_pending_vol) else 1
+            has_emitted_chapter = True
+
+        merged_sections.append((effective_title, lvl, lines))
+
+    if pending_volume_prefix and not merged_sections:
+        merged_sections.append((pending_volume_prefix, 1, []))
+
+    return _emit_chunked_txt_sections(merged_sections, base_title=base_title)
+
+
+def reparse_txt_chapters(
+    text: str,
+    custom_pattern: str | re.Pattern[str] | None = None,
+    *,
+    fallback_title: str = "正文",
+) -> list[ChapterNode]:
+    """Re-split wild or abnormal TOC plain text using built-in multi-level rules or a custom regex.
+
+    Always preserves safe ~6,000-char soft paragraph chunking when chapters or chapterless text exceed
+    ``TXT_LONG_CHAPTER_THRESHOLD`` so large files never freeze the reader UI.
+    """
+    base_title = (fallback_title or "正文").strip() or "正文"
+    if custom_pattern is None or (isinstance(custom_pattern, str) and not custom_pattern.strip()):
+        return split_txt_chapters(text, fallback_title=base_title)
+
+    if isinstance(custom_pattern, str):
+        pat_str = custom_pattern.strip()
+        if len(pat_str) > 512:
+            _fail("自定义分章正则表达式超过长度上限", code="invalid_chapter_regex", format_name="txt")
+        try:
+            compiled = re.compile(pat_str)
+        except re.error as exc:
+            raise EbookParseError(
+                f"电子书解析校验失败：自定义分章正则表达式无效 ({exc})",
+                code="invalid_chapter_regex",
+                format_name="txt",
+                detail=str(exc),
+            ) from exc
+    elif isinstance(custom_pattern, re.Pattern):
+        compiled = custom_pattern
+    else:
+        _fail("自定义分章规则类型无效", code="invalid_chapter_regex", format_name="txt")
+
+    if not text or not text.strip():
+        return [ChapterNode(index=0, title=base_title, content_text="", content_html="", level=1)]
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    raw_sections: list[tuple[str | None, int, list[str]]] = []
+    current_heading: str | None = None
+    current_level = 1
+    current_lines: list[str] = []
+
+    for raw_line in normalized.split("\n"):
+        stripped = _clean_txt_line(raw_line)
+        if not stripped:
+            continue
+        m = compiled.match(stripped) if len(stripped) <= 120 else None
+        if m is not None and m.group(0).strip():
+            groups = m.groupdict()
+            raw_title = (groups.get("title") or "").strip() if "title" in groups else ""
+            heading_text = raw_title or stripped
+            raw_lvl = (groups.get("level") or "").strip() if "level" in groups else ""
+            heading_lvl = max(1, min(6, int(raw_lvl))) if raw_lvl.isdigit() else 1
+            if current_heading is not None or current_lines:
+                raw_sections.append((current_heading, current_level, current_lines))
+            current_heading = heading_text
+            current_level = heading_lvl
+            current_lines = []
+        else:
+            current_lines.append(stripped)
+
+    if current_heading is not None or current_lines:
+        raw_sections.append((current_heading, current_level, current_lines))
+
+    later_nonempty_titles = {
+        title for title, _lvl, lines in raw_sections if title is not None and _has_real_txt_prose(lines)
+    }
+    merged_sections: list[tuple[str, int, list[str]]] = []
+    for heading, lvl, lines in raw_sections:
+        if heading is None:
+            if not _has_real_txt_prose(lines):
+                continue
+            preamble_title = "序言" if len(raw_sections) > 1 else base_title
+            merged_sections.append((preamble_title, 1, lines))
+            continue
+        if not _has_real_txt_prose(lines) and heading in later_nonempty_titles:
+            continue
+        merged_sections.append((heading, lvl, lines))
+
+    if not merged_sections:
+        all_lines = [_clean_txt_line(ln) for ln in normalized.split("\n") if _clean_txt_line(ln)]
+        if all_lines:
+            merged_sections.append((base_title, 1, all_lines))
+
+    return _emit_chunked_txt_sections(merged_sections, base_title=base_title)
+
+
+def reparse_book_chapters(
+    doc: BookDocument,
+    custom_pattern: str | re.Pattern[str] | None = None,
+) -> BookDocument:
+    """Reflow a TXT or monolithic image-free EPUB BookDocument's chapters via smart or custom regex rules."""
+    if not doc.chapters or any("<img " in (ch.content_html or "") for ch in doc.chapters):
+        return doc
+    combined_parts: list[str] = []
+    for ch in doc.chapters:
+        body = (ch.content_text or "").strip()
+        title = (ch.title or "").strip()
+        if title and body and not body.startswith(title):
+            if _classify_txt_heading(title) is not None:
+                combined_parts.append(title)
+        if body:
+            combined_parts.append(body)
+    joined = "\n\n".join(combined_parts)
+    fallback = (doc.metadata.title or "正文").strip() or "正文"
+    new_chapters = reparse_txt_chapters(joined, custom_pattern=custom_pattern, fallback_title=fallback)
+    return BookDocument(metadata=doc.metadata, chapters=new_chapters, resources=dict(doc.resources))
 
 
 def _validate_and_read_txt(file_path: Path, *, cancel: Callable[[], bool] | None = None) -> str:
@@ -2157,17 +2401,52 @@ def _parse_epub(file_path: Path, *, cancel: Callable[[], bool] | None = None) ->
                         if (opf_dir and ch_zip_path.startswith(opf_dir + "/"))
                         else ch_zip_path
                     )
-                    chapters.append(
-                        ChapterNode(
-                            index=len(chapters),
-                            title=ch_title,
-                            content_text=plain_text,
-                            content_html=clean_html,
-                            level=ch_level,
-                            href=rel_href,
-                            blocks=_blocks_from_plain_text(plain_text),
+                    reflowed_epub_nodes: list[ChapterNode] = []
+                    if (
+                        "<img " not in clean_html
+                        and len(toc_map) <= 1
+                        and len(valid_spine_entries) <= 2
+                        and plain_text.strip()
+                    ):
+                        heading_hits = sum(
+                            1
+                            for raw_ln in plain_text.splitlines()
+                            if _classify_txt_heading(raw_ln) is not None
                         )
-                    )
+                        if heading_hits >= 2:
+                            reflowed_epub_nodes = split_txt_chapters(plain_text, fallback_title=ch_title)
+                    if len(reflowed_epub_nodes) >= 2:
+                        for sub_idx, sub_node in enumerate(reflowed_epub_nodes, start=1):
+                            chapters.append(
+                                ChapterNode(
+                                    index=len(chapters),
+                                    title=sub_node.title,
+                                    content_text=sub_node.content_text,
+                                    content_html=sub_node.content_html,
+                                    level=sub_node.level,
+                                    href=rel_href if sub_idx == 1 else f"{rel_href}#sec-{sub_idx}",
+                                    blocks=sub_node.blocks,
+                                )
+                            )
+                    else:
+                        if toc_hit is None and not head_probe.first_heading and not head_probe.head_title:
+                            for raw_ln in plain_text.splitlines()[:4]:
+                                hit_h = _classify_txt_heading(raw_ln)
+                                if hit_h is not None:
+                                    ch_title = hit_h[0]
+                                    ch_level = 2 if hit_h[1] == "section" else 1
+                                    break
+                        chapters.append(
+                            ChapterNode(
+                                index=len(chapters),
+                                title=ch_title,
+                                content_text=plain_text,
+                                content_html=clean_html,
+                                level=ch_level,
+                                href=rel_href,
+                                blocks=_blocks_from_plain_text(plain_text),
+                            )
+                        )
 
                 if not chapters:
                     chapters.append(
@@ -3923,6 +4202,8 @@ __all__ = [
     "TXT_VIRTUAL_CHUNK_TARGET",
     "decode_text_bytes",
     "parse_ebook_file",
+    "reparse_book_chapters",
+    "reparse_txt_chapters",
     "sanitize_chapter_html",
     "split_txt_chapters",
 ]
