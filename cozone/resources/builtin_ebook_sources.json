@@ -3837,8 +3837,8 @@
     "bookSourceGroup": "出版与网文",
     "bookSourceUrl": "https://cxb-pro.cread.com",
     "enabled": true,
-    "weight": 66,
-    "latency_ms": 1833,
+    "weight": 18,
+    "latency_ms": 8800,
     "header": {
       "User-Agent": "okhttp/4.12.0",
       "Referer": "https://cxb-pro.cread.com/",
@@ -3981,8 +3981,8 @@
     "bookSourceGroup": "全本小说",
     "bookSourceUrl": "https://api.midureader.com",
     "enabled": true,
-    "weight": 65,
-    "latency_ms": 4727,
+    "weight": 22,
+    "latency_ms": 6800,
     "header": {
       "User-Agent": "okhttp/3.12.1",
       "Referer": "https://api.midureader.com/"
@@ -5201,8 +5201,8 @@
     "bookSourceGroup": "全本小说",
     "bookSourceUrl": "http://www.xbotaodz.info",
     "enabled": true,
-    "weight": 54,
-    "latency_ms": 381,
+    "weight": 15,
+    "latency_ms": 9200,
     "header": {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
       "Referer": "http://www.xbotaodz.info/"
