@@ -2,6 +2,7 @@
 shortcut by default and restarts the program by itself."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -10,6 +11,7 @@ import threading
 import pytest
 
 from cozone.core import app_updater, desktop_shortcut as ds, update_install as ui
+from cozone.core.app_updater import make_minimal_pe_bytes
 from cozone.core.update_install import InstallError, InstallPlan
 
 
@@ -28,11 +30,49 @@ def _staged(tmp_path: Path, tag: bytes = b"NEW", files: int = 12) -> Path:
 
 
 def _install(tmp_path: Path, tag: bytes = b"OLD") -> Path:
-    root = tmp_path / "Downloads" / "COZONE-win64-v1.0.6" / "COZONE"
+    root = tmp_path / "Downloads" / "COZONE-v1.0.6" / "COZONE"
     _touch(root / "COZONE.exe", tag + b"-EXE")
     _touch(root / "_internal" / "old_only.dat", tag)
     _touch(root / "aggregation_sources.json", b'{"mine": true}')
     return root
+
+
+def _setup_release_info(version: str = "1.0.7", current_version: str = "1.0.6", *, size: int = 1024):
+    base = f"https://github.com/bwins0668/COZONE-Studio/releases/download/v{version}"
+    exe_name = f"COZONE-Setup-win64-v{version}.exe"
+    return app_updater._build_release_info(
+        tag_name=f"v{version}",
+        html_url=f"https://github.com/bwins0668/COZONE-Studio/releases/tag/v{version}",
+        body="",
+        published_at="2026-12-13T00:00:00Z",
+        assets=[
+            {"name": exe_name, "size": size, "browser_download_url": f"{base}/{exe_name}"},
+            {"name": "SHA256SUMS-win64.txt", "size": 96, "browser_download_url": f"{base}/SHA256SUMS-win64.txt"},
+        ],
+        current_version=current_version,
+        current_variant="full",
+        sys_platform="win32",
+        machine="AMD64",
+    )
+
+
+def _stage_setup_exe(tmp_path: Path, *, version: str = "1.0.7", current_version: str = "1.0.6", payload: bytes = b"SETUP"):
+    pe_bytes = make_minimal_pe_bytes(payload * 32)
+    pe_sha = hashlib.sha256(pe_bytes).hexdigest()
+    exe_name = f"COZONE-Setup-win64-v{version}.exe"
+    info = _setup_release_info(version, current_version, size=len(pe_bytes))
+    routes = {
+        info.sha256_url: f"{pe_sha}  {exe_name}\n".encode("utf-8"),
+        info.full_asset_url: pe_bytes,
+    }
+    stage_root = tmp_path / "setup_staging"
+    staged_exe = app_updater.download_and_stage_release(
+        info,
+        staging_root=stage_root,
+        fetcher=lambda url, **_kw: routes[url],
+        sys_platform="win32",
+    )
+    return info, staged_exe, stage_root, pe_sha
 
 
 def _plan(staged: Path, target: Path, **kw) -> InstallPlan:
@@ -256,12 +296,16 @@ def test_gui_installer_only_for_packaged_windows(monkeypatch: pytest.MonkeyPatch
 
 def test_cleanup_staging_leftovers_keeps_running_copy(tmp_path: Path) -> None:
     root = tmp_path / "app_update"
+    _touch(root / "v1.0.5" / "COZONE-Setup-win64-v1.0.5.exe", make_minimal_pe_bytes(b"OLD"))
     _touch(root / "v1.0.6" / "extracted" / "COZONE" / "COZONE.exe")
     running = _touch(root / "v1.0.7" / "extracted" / "COZONE" / "COZONE.exe")
+    _touch(root / "COZONE-Setup-win64-v1.0.7.exe.part", b"partial")
     _touch(root / "unrelated.txt", b"x")
     removed = app_updater.cleanup_staging_leftovers(root, keep_exe=running)
-    assert removed == 1
-    assert not (root / "v1.0.6").exists() and (root / "v1.0.7").exists() and (root / "unrelated.txt").exists()
+    assert removed == 3
+    assert not (root / "v1.0.5").exists() and not (root / "v1.0.6").exists()
+    assert not (root / "COZONE-Setup-win64-v1.0.7.exe.part").exists()
+    assert (root / "v1.0.7").exists() and (root / "unrelated.txt").exists()
 
 
 # ---------------------------------------------------------------------------- installer window & dialog
@@ -336,6 +380,86 @@ def test_installer_window_failure_offers_retry_and_old_version(qapp, tmp_path: P
     win.close()
 
 
+def test_update_dialog_hands_off_to_setup_exe_and_quits(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cozone.gui.studio import app_update_dialog as dlg_mod
+
+    target = _install(tmp_path)
+    info, staged_exe, stage_root, pe_sha = _stage_setup_exe(tmp_path, version="1.0.7", current_version="1.0.6")
+    assert app_updater.is_windows_setup(info)
+    launched_cmds: list[list[str]] = []
+    real_apply = app_updater.apply_staged_update
+
+    def wrapped_apply(staged_path, **kw):
+        return real_apply(
+            staged_path,
+            current_exe=target / "COZONE.exe",
+            pid=7777,
+            sys_platform="win32",
+            launcher=lambda cmd, **_lkw: launched_cmds.append(list(cmd)),
+            **kw,
+        )
+
+    monkeypatch.setattr(dlg_mod, "apply_staged_update", wrapped_apply)
+
+    try:
+        # 1. Default checked shortcut -> /TASKS=desktopicon + /UPDATE auto-restart
+        quits_on: list[int] = []
+        dlg_on = dlg_mod.AppUpdateDialog(None, None, preloaded_info=info, request_app_quit=lambda: quits_on.append(1))
+        try:
+            assert dlg_on.shortcut_check.isChecked()
+            dlg_on._on_staged(staged_exe)
+            _spin(qapp, lambda: quits_on)
+            assert quits_on == [1]
+            assert dlg_on.progress_bar.value() == 100
+        finally:
+            dlg_on.done(0)
+            dlg_on.deleteLater()
+            qapp.processEvents()
+
+        assert launched_cmds
+        cmd_on = launched_cmds[-1]
+        assert cmd_on[0] == str(staged_exe.resolve())
+        for flag in (
+            "/CURRENTUSER",
+            "/SILENT",
+            "/SP-",
+            "/NOCANCEL",
+            "/CLOSEAPPLICATIONS",
+            "/UPDATE",
+            "/WAITPID=7777",
+            f"/DIR={target.resolve()}",
+            "/TASKS=desktopicon",
+        ):
+            assert flag in cmd_on, cmd_on
+        assert "/MERGETASKS=!desktopicon" not in cmd_on
+
+        # 2. Unticked shortcut -> /MERGETASKS=!desktopicon
+        quits_off: list[int] = []
+        dlg_off = dlg_mod.AppUpdateDialog(None, None, preloaded_info=info, request_app_quit=lambda: quits_off.append(1))
+        try:
+            dlg_off.shortcut_check.setChecked(False)
+            dlg_off._on_staged(staged_exe)
+            _spin(qapp, lambda: quits_off)
+            assert quits_off == [1]
+            assert dlg_off.progress_bar.value() == 100
+        finally:
+            dlg_off.done(0)
+            dlg_off.deleteLater()
+            qapp.processEvents()
+
+        cmd_off = launched_cmds[-1]
+        assert "/MERGETASKS=!desktopicon" in cmd_off
+        assert "/TASKS=desktopicon" not in cmd_off
+        assert app_updater._verified_setups.get(str(staged_exe.resolve())) == pe_sha
+        # Non-destructive: current install files & custom sources remain intact before Inno Setup replaces them
+        assert (target / "COZONE.exe").read_bytes() == b"OLD-EXE"
+        assert (target / "aggregation_sources.json").read_bytes() == b'{"mine": true}'
+    finally:
+        app_updater.cleanup_staging_leftovers(stage_root)
+
+
 def test_update_dialog_hands_off_to_installer_and_quits_once_window_is_up(
     qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -363,32 +487,68 @@ def test_update_dialog_hands_off_to_installer_and_quits_once_window_is_up(
         ui.mark_ready(path)
         return _Proc()
 
+    info = _setup_release_info("1.0.7", "1.0.6")
+    monkeypatch.setattr(dlg_mod, "is_windows_setup", lambda _info: False)
     monkeypatch.setattr(dlg_mod, "use_gui_installer", lambda: True)
     monkeypatch.setattr(dlg_mod, "prepare_gui_install", fake_prepare)
     monkeypatch.setattr(dlg_mod, "start_gui_installer", fake_start)
     monkeypatch.setattr(dlg_mod, "apply_staged_update", lambda *a, **k: calls.setdefault("script", True))
     quits: list[int] = []
-    info = app_updater._build_release_info(
-        tag_name="v1.0.7",
-        html_url="https://github.com/bwins0668/COZONE-Studio/releases/tag/v1.0.7",
-        body="",
-        published_at="2026-12-13T00:00:00Z",
-        assets=[
-            {"name": "COZONE-win64-v1.0.7.zip", "size": 1, "browser_download_url": "https://github.com/bwins0668/COZONE-Studio/releases/download/v1.0.7/COZONE-win64-v1.0.7.zip"},
-            {"name": "SHA256SUMS-win64.txt", "size": 1, "browser_download_url": "https://github.com/bwins0668/COZONE-Studio/releases/download/v1.0.7/SHA256SUMS-win64.txt"},
-        ],
-        current_version="1.0.6",
-        current_variant="full",
-        sys_platform="win32",
-        machine="AMD64",
-    )
     dlg = dlg_mod.AppUpdateDialog(None, None, preloaded_info=info, request_app_quit=lambda: quits.append(1))
-    dlg.shortcut_check.setChecked(False)
-    dlg._on_staged(staged)
-    _spin(qapp, lambda: quits)
-    assert quits == [1]
-    assert calls["prepare"][1]["create_shortcut"] is False
-    assert "script" not in calls and "killed" not in calls
+    try:
+        dlg.shortcut_check.setChecked(False)
+        dlg._on_staged(staged)
+        _spin(qapp, lambda: quits)
+        assert quits == [1]
+        assert calls["prepare"][1]["create_shortcut"] is False
+        assert "script" not in calls and "killed" not in calls
+    finally:
+        dlg.done(0)
+        dlg.deleteLater()
+        qapp.processEvents()
+
+
+def test_update_dialog_setup_launch_failure_keeps_current_version_and_offers_retry(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cozone.gui.studio import app_update_dialog as dlg_mod
+
+    target = _install(tmp_path)
+    info, staged_exe, stage_root, _sha = _stage_setup_exe(tmp_path, version="1.0.7", current_version="1.0.6")
+    # Tamper with staged PE after verification -> TOCTOU guard must refuse to launch
+    staged_exe.write_bytes(make_minimal_pe_bytes(b"TAMPERED-AFTER-VERIFY" * 32))
+    launched: list[list[str]] = []
+    real_apply = app_updater.apply_staged_update
+
+    monkeypatch.setattr(
+        dlg_mod,
+        "apply_staged_update",
+        lambda path, **kw: real_apply(
+            path,
+            current_exe=target / "COZONE.exe",
+            pid=7777,
+            sys_platform="win32",
+            launcher=lambda cmd, **_lkw: launched.append(list(cmd)),
+            **kw,
+        ),
+    )
+    quits: list[int] = []
+    dlg = dlg_mod.AppUpdateDialog(None, None, preloaded_info=info, request_app_quit=lambda: quits.append(1))
+    try:
+        dlg._on_staged(staged_exe)
+        _spin(qapp, lambda: dlg._last_apply_failed)
+        assert dlg._last_apply_failed is True
+        assert quits == [] and launched == []
+        assert not dlg.error_panel.isHidden()
+        assert "SHA-256" in dlg.error_label.text() or "篡改" in dlg.error_label.text()
+        assert not dlg.btn_retry.isHidden() and dlg.btn_retry.isEnabled()
+        assert (target / "COZONE.exe").read_bytes() == b"OLD-EXE"
+        assert (target / "aggregation_sources.json").read_bytes() == b'{"mine": true}'
+    finally:
+        dlg.done(0)
+        dlg.deleteLater()
+        qapp.processEvents()
+        app_updater.cleanup_staging_leftovers(stage_root)
 
 
 def test_update_dialog_falls_back_to_helper_script_when_installer_cannot_start(
@@ -402,27 +562,21 @@ def test_update_dialog_falls_back_to_helper_script_when_installer_cannot_start(
     def broken_prepare(*_a, **_k):
         raise app_updater.AppUpdateError("installer unavailable")
 
+    info = _setup_release_info("1.0.7", "1.0.6")
+    # Exercise the non-setup fallback branch (prepare_gui_install failure -> helper script)
+    monkeypatch.setattr(dlg_mod, "is_windows_setup", lambda _info: False)
     monkeypatch.setattr(dlg_mod, "use_gui_installer", lambda: True)
     monkeypatch.setattr(dlg_mod, "prepare_gui_install", broken_prepare)
     monkeypatch.setattr(dlg_mod, "apply_staged_update", lambda path, **k: calls.setdefault("script", (path, k)))
     quits: list[int] = []
-    info = app_updater._build_release_info(
-        tag_name="v1.0.7",
-        html_url="https://github.com/bwins0668/COZONE-Studio/releases/tag/v1.0.7",
-        body="",
-        published_at="2026-12-13T00:00:00Z",
-        assets=[
-            {"name": "COZONE-win64-v1.0.7.zip", "size": 1, "browser_download_url": "https://github.com/bwins0668/COZONE-Studio/releases/download/v1.0.7/COZONE-win64-v1.0.7.zip"},
-            {"name": "SHA256SUMS-win64.txt", "size": 1, "browser_download_url": "https://github.com/bwins0668/COZONE-Studio/releases/download/v1.0.7/SHA256SUMS-win64.txt"},
-        ],
-        current_version="1.0.6",
-        current_variant="full",
-        sys_platform="win32",
-        machine="AMD64",
-    )
     dlg = dlg_mod.AppUpdateDialog(None, None, preloaded_info=info, request_app_quit=lambda: quits.append(1))
-    dlg._on_staged(staged)
-    assert calls["script"][0] == staged and quits == [1]
+    try:
+        dlg._on_staged(staged)
+        assert calls["script"][0] == staged and quits == [1]
+    finally:
+        dlg.done(0)
+        dlg.deleteLater()
+        qapp.processEvents()
 
 
 def test_relaunch_forwards_test_profile_args(qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

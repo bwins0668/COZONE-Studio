@@ -1,12 +1,18 @@
-"""JavDB software-local account login dialog (v0.89 db-module B4 / research-v089 A12 blueprint).
+"""JavDB software-local account login dialog (v0.89 db-module B4 / v1.0.9 3-mode auth).
 
-The dialog runs the login itself: ``FnWorker(fn, abandon=True)`` — the workspace
-``_run_account_login`` / CnhifiLoginDialog precedent (a blocking network call is abandoned
-on cancel, and the QThread never blocks dialog teardown).
+The dialog runs login/verification asynchronously via ``FnWorker(fn, abandon=True)`` — the
+workspace ``_run_account_login`` / CnhifiLoginDialog precedent (a blocking network call is
+abandoned on cancel, and the QThread never blocks dialog teardown).
 
-Success → ``login_succeeded(token, device_uuid, username)`` followed by ``accept()``.
+Supported modes:
+* Password login → ``login_succeeded(token, device_uuid, username)`` followed by ``accept()``.
+* Token login (RAM-only) → ``login_succeeded(token, device_uuid, username)`` + ``accept()``.
+* Cookie login (RAM-only, never logged) → ``cookie_login_succeeded(label)`` + ``accept()``.
+* Built-in web login CTA → ``web_login_requested()``.
+
 Failure → the server message is shown in the error area (UNAUTHENTICATED vs network-error
-copy, always scrubbed through ``redact_sensitive_text``; the password is never echoed back).
+copy, always scrubbed through ``redact_portal_text``; passwords, tokens, and cookies are
+never echoed back).
 
 Remember-password wiring is a *soft dependency* on ``cozone.core.db_credentials``
 (B2, built in parallel; absent → RAM-only login, persistence silently skipped):
@@ -22,13 +28,14 @@ the workspace's job (Wave C) once it receives ``login_succeeded``.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import inspect
 import logging
 import uuid
 from typing import Any
 
 from PySide6.QtCore import Qt, QVariantAnimation, Signal
-from PySide6.QtGui import QCloseEvent, QPixmap, QTransform
+from PySide6.QtGui import QCloseEvent, QColor, QPalette, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -37,6 +44,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -58,20 +66,29 @@ try:  # B2 is built in parallel: when db_credentials is absent, degrade to RAM-o
 except Exception:  # pragma: no cover - soft dependency; always taken until B2 lands
     _db_credentials = None
 
-__all__ = ["JavdbLoginDialog"]
+__all__ = ["JavdbLoginDialog", "verify_and_import_cookie_text"]
 
 _UNAUTH_COPY = "账号或密码不正确"
 _NETWORK_COPY = "连接官方接口失败，请重试"
 _EMPTY_INPUT_COPY = "请输入账号和密码"
 _EMPTY_TOKEN_COPY = "请输入访问令牌"
+_EMPTY_COOKIE_COPY = "请粘贴 Cookie 内容后再登录"
+_COOKIE_FAILED_COPY = "Cookie 验证失败，请确认内容有效后重试"
+_COOKIE_ACCOUNT_FALLBACK = "已认证 Cookie 会话"
 _NO_CLIENT_COPY = "登录暂不可用，请重试"
 _BUSY_COPY = "登录中…"
 _TOKEN_ACCOUNT_FALLBACK = "已认证令牌"
 _UPGRADE_REQUIRED_COPY = (
-    "官方接口已限制旧版密码直登，请切换至「访问令牌」登录或使用内置网页登录"
+    "账号密码直登已被接口限制，建议优先使用「内置网页登录」，也可切换至「Cookie 登录」或「访问令牌」登录。"
 )
 _PASSWORD_FOOTNOTE = "令牌仅存内存，记住密码时通过系统加密保存于本机。"
 _TOKEN_FOOTNOTE = "访问令牌仅存内存，退出或注销后自动清除，不写入磁盘。"
+_COOKIE_FOOTNOTE = "Cookie 会话仅存内存，不写入磁盘且不记录日志，退出或注销后自动清除。"
+_COOKIE_PLACEHOLDER = (
+    "粘贴浏览器 Cookie: 请求头或 Netscape cookies.txt 文本"
+    "（仅存内存，不写入磁盘、不记录日志）"
+)
+_COOKIE_HINT = "支持粘贴 Cookie: 请求头或 cookies.txt，验证后仅存内存，不落盘、不写日志。"
 _2FA_HINTS: tuple[str, ...] = (
     "two-factor",
     "two factor",
@@ -230,38 +247,138 @@ def _extract_account_hint(data: Any) -> str:
     return ""
 
 
+def verify_and_import_cookie_text(
+    cookie_text: str,
+    session: Any,
+    transport: Any = None,
+    *,
+    verify_remote: bool = True,
+) -> tuple[bool, str]:
+    """Lazy wrapper delegating to ``cozone.core.javdb_html_client.verify_and_import_cookie_text``."""
+    try:
+        from ...core import javdb_html_client as html_client
+    except Exception:
+        return False, _COOKIE_FAILED_COPY
+    fn = getattr(html_client, "verify_and_import_cookie_text", None)
+    if not callable(fn):
+        return False, _COOKIE_FAILED_COPY
+    return fn(cookie_text, session, transport, verify_remote=verify_remote)
+
+
+def _invoke_cookie_verifier(
+    verifier: Callable[..., Any],
+    cookie_text: str,
+    session: Any,
+    transport: Any,
+) -> Any:
+    """Invoke a cookie verifier accepting (text, session, transport), (text, session), or (text,)."""
+    try:
+        sig = inspect.signature(verifier)
+    except (TypeError, ValueError):
+        return verifier(cookie_text, session, transport)
+    for args in (
+        (cookie_text, session, transport),
+        (cookie_text, session),
+        (cookie_text,),
+    ):
+        try:
+            sig.bind(*args)
+        except TypeError:
+            continue
+        return verifier(*args)
+    return verifier(cookie_text, session, transport)
+
+
+def _session_web_label(session: Any) -> str:
+    """Read an authenticated web user label from ``session`` if available."""
+    if session is None:
+        return ""
+    val = getattr(session, "web_user_label", None)
+    if callable(val):
+        try:
+            val = val()
+        except Exception:
+            val = ""
+    return _clean_single_line(redact_portal_text(str(val or "")))
+
+
+def _normalize_cookie_result(raw_result: Any, session: Any) -> dict[str, Any]:
+    """Normalize verifier return payloads into the worker result dict shape."""
+    ok = False
+    message = ""
+    if isinstance(raw_result, tuple) and len(raw_result) >= 2:
+        ok = bool(raw_result[0])
+        message = str(raw_result[1] or "")
+    elif isinstance(raw_result, dict):
+        ok = bool(raw_result.get("ok"))
+        message = str(
+            raw_result.get("user_label")
+            or raw_result.get("username")
+            or raw_result.get("status")
+            or raw_result.get("message")
+            or ""
+        )
+    elif isinstance(raw_result, bool):
+        ok = raw_result
+    elif isinstance(raw_result, str):
+        ok = bool(raw_result.strip())
+        message = raw_result
+
+    safe_msg = _clean_single_line(redact_portal_text(message))
+    if ok:
+        label = _session_web_label(session) or safe_msg or _COOKIE_ACCOUNT_FALLBACK
+        return {"ok": True, "mode": "cookie", "label": label}
+    return {
+        "ok": False,
+        "mode": "cookie",
+        "message": safe_msg or _COOKIE_FAILED_COPY,
+        "state": JavdbPageState.UNAUTHENTICATED.value,
+        "action": "",
+    }
+
+
 class JavdbLoginDialog(QDialog):
-    """Account login dialog: password or RAM-only token login + async FnWorker.
+    """Account login dialog: password, RAM-only token, or RAM-only Cookie login + async FnWorker.
 
     Signals:
         ``login_succeeded(token: str, device_uuid: str, username: str)``
             Emitted right before ``accept()``. The token is already active on ``client``
             (``JavdbApiClient.login`` or ``login_with_token`` sets it internally);
             the workspace uses the arguments for ``session_store.set_api_auth``.
+        ``cookie_login_succeeded(label: str)``
+            Emitted right before ``accept()`` when Cookie mode verifies and imports a
+            memory-only web session.
         ``web_login_requested()``
             Emitted when the user requests built-in web login.
     """
 
     login_succeeded = Signal(str, str, str)
     web_login_requested = Signal()
+    cookie_login_succeeded = Signal(str)
 
     def __init__(
         self,
         parent: QWidget | None = None,
         *,
-        client: Any,
+        client: Any = None,
         creds: Any = None,
         device_uuid: str = "",
+        session: Any = None,
+        transport: Any = None,
+        cookie_verifier: Callable[..., Any] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("javdbAccountLoginDialog")
         self.setWindowTitle("登录官方账号")
         self.setModal(True)
-        self.resize(460, 380)
+        self.resize(480, 410)
 
         self._client = client
         self._creds = creds if creds is not None else _default_creds()
         self._device_uuid = str(device_uuid or "")
+        self._session = session
+        self._transport = transport
+        self._cookie_verifier = cookie_verifier
         self._mode = "password"
         self._worker: FnWorker | None = None
         self._spinner: QVariantAnimation | None = None
@@ -303,8 +420,18 @@ class JavdbLoginDialog(QDialog):
         self.mode_token_btn.setToolTip("使用官方访问令牌登录")
         self.mode_token_btn.clicked.connect(lambda: self.set_login_mode("token"))
 
+        self.mode_cookie_btn = _make_button(
+            self, "Cookie 登录", object_name="javdbModeCookieBtn", pill=True
+        )
+        self.mode_cookie_btn.setCheckable(True)
+        self.mode_cookie_btn.setChecked(False)
+        self.mode_cookie_btn.setFixedHeight(28)
+        self.mode_cookie_btn.setToolTip("粘贴浏览器 Cookie 登录")
+        self.mode_cookie_btn.clicked.connect(lambda: self.set_login_mode("cookie"))
+
         mode_row.addWidget(self.mode_password_btn)
         mode_row.addWidget(self.mode_token_btn)
+        mode_row.addWidget(self.mode_cookie_btn)
         mode_row.addStretch(1)
         root.addLayout(mode_row)
 
@@ -392,6 +519,36 @@ class JavdbLoginDialog(QDialog):
         self._token_panel.hide()
         card_outer.addWidget(self._token_panel)
 
+        self._cookie_panel = QWidget(card)
+        self._cookie_panel.setObjectName("javdbCookiePanel")
+        cookie_layout = QVBoxLayout(self._cookie_panel)
+        cookie_layout.setContentsMargins(0, 0, 0, 0)
+        cookie_layout.setSpacing(6)
+
+        self._cookie_label = QLabel("Cookie 文本", self._cookie_panel)
+        self._cookie_label.setObjectName("javdbCookieLabel")
+        self._cookie_label.setTextFormat(Qt.TextFormat.PlainText)
+        cookie_layout.addWidget(self._cookie_label)
+
+        self.cookie_input = QPlainTextEdit(self._cookie_panel)
+        self.cookie_input.setObjectName("javdbCookieField")
+        self.cookie_input.setAccessibleName("Cookie 登录内容")
+        self.cookie_input.setPlaceholderText(_COOKIE_PLACEHOLDER)
+        self.cookie_input.setMinimumHeight(76)
+        self.cookie_input.setMaximumHeight(110)
+        self.cookie_input.setTabChangesFocus(True)
+        self.cookie_input.textChanged.connect(self._on_text_changed)
+        cookie_layout.addWidget(self.cookie_input)
+
+        self.cookie_hint = QLabel(_COOKIE_HINT, self._cookie_panel)
+        self.cookie_hint.setObjectName("javdbCookieHint")
+        self.cookie_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.cookie_hint.setProperty("role", "muted")
+        self.cookie_hint.setWordWrap(True)
+        cookie_layout.addWidget(self.cookie_hint)
+        self._cookie_panel.hide()
+        card_outer.addWidget(self._cookie_panel)
+
         self._busy_row = QWidget(self)
         self._busy_row.setObjectName("javdbLoginBusyRow")
         busy_layout = QHBoxLayout(self._busy_row)
@@ -423,15 +580,39 @@ class JavdbLoginDialog(QDialog):
         upgrade_layout = QHBoxLayout(self._upgrade_bar)
         upgrade_layout.setContentsMargins(0, 0, 0, 0)
         upgrade_layout.setSpacing(6)
+
+        self.upgrade_web_login_btn = _make_button(
+            self._upgrade_bar,
+            "内置网页登录",
+            object_name="javdbUpgradeWebLoginBtn",
+            tier="primary",
+            height=28,
+        )
+        self.upgrade_web_login_btn.setToolTip("打开内置网页完成登录")
+        self.upgrade_web_login_btn.clicked.connect(self._on_web_login_requested)
+
+        self.switch_cookie_btn = _make_button(
+            self._upgrade_bar,
+            "切换至 Cookie 登录",
+            object_name="javdbSwitchToCookieBtn",
+            pill=True,
+            height=28,
+        )
+        self.switch_cookie_btn.setToolTip("切换到 Cookie 登录")
+        self.switch_cookie_btn.clicked.connect(lambda: self.set_login_mode("cookie"))
+
         self.switch_token_btn = _make_button(
             self._upgrade_bar,
             "切换至访问令牌登录",
             object_name="javdbSwitchToTokenBtn",
             pill=True,
+            height=28,
         )
-        self.switch_token_btn.setFixedHeight(28)
         self.switch_token_btn.setToolTip("切换到访问令牌登录")
         self.switch_token_btn.clicked.connect(lambda: self.set_login_mode("token"))
+
+        upgrade_layout.addWidget(self.upgrade_web_login_btn)
+        upgrade_layout.addWidget(self.switch_cookie_btn)
         upgrade_layout.addWidget(self.switch_token_btn)
         upgrade_layout.addStretch(1)
         self._upgrade_bar.hide()
@@ -497,23 +678,47 @@ class JavdbLoginDialog(QDialog):
     def login_mode(self) -> str:
         return self._mode
 
+    @property
+    def account_input(self) -> QLineEdit:
+        return self.username_edit
+
+    @property
+    def password_input(self) -> QLineEdit:
+        return self.password_edit
+
+    @property
+    def token_input(self) -> QLineEdit:
+        return self.token_edit
+
     # ------------------------------------------------------------------ ui helpers
 
     def set_login_mode(self, mode: str) -> None:
-        """Switch between ``password`` (账号密码) and ``token`` (访问令牌) modes."""
+        """Switch between ``password`` (账号密码), ``token`` (访问令牌), and ``cookie`` (Cookie 登录)."""
         if self._busy:
             return
-        normalized = "token" if str(mode or "").strip().lower() == "token" else "password"
+        raw = str(mode or "").strip().lower()
+        normalized = raw if raw in ("password", "token", "cookie") else "password"
         self._mode = normalized
+        is_password = normalized == "password"
         is_token = normalized == "token"
-        self.mode_password_btn.setChecked(not is_token)
+        is_cookie = normalized == "cookie"
+        self.mode_password_btn.setChecked(is_password)
         self.mode_token_btn.setChecked(is_token)
-        self._password_panel.setVisible(not is_token)
+        self.mode_cookie_btn.setChecked(is_cookie)
+        self._password_panel.setVisible(is_password)
         self._token_panel.setVisible(is_token)
-        self._footer.setText(_TOKEN_FOOTNOTE if is_token else _PASSWORD_FOOTNOTE)
+        self._cookie_panel.setVisible(is_cookie)
+        if is_cookie:
+            self._footer.setText(_COOKIE_FOOTNOTE)
+        elif is_token:
+            self._footer.setText(_TOKEN_FOOTNOTE)
+        else:
+            self._footer.setText(_PASSWORD_FOOTNOTE)
         self._upgrade_bar.hide()
         self._show_feedback("")
-        if is_token:
+        if is_cookie:
+            self.cookie_input.setFocus()
+        elif is_token:
             self.token_edit.setFocus()
         else:
             self.username_edit.setFocus()
@@ -536,12 +741,13 @@ class JavdbLoginDialog(QDialog):
         border = t("border")
         border_strong = t("border_strong")
         divider = t("divider")
-        text_bg = ensure_wcag_fg(t("text"), bg)
-        text_card = ensure_wcag_fg(t("text"), card)
-        text_inp = ensure_wcag_fg(t("text"), inp)
-        text_card2 = ensure_wcag_fg(t("text"), card2)
-        muted_bg = ensure_wcag_fg(t("muted"), bg)
-        muted_card = ensure_wcag_fg(t("muted"), card)
+        text_bg = ensure_wcag_fg(t("text"), bg, min_ratio=5.0)
+        text_card = ensure_wcag_fg(t("text"), card, min_ratio=5.0)
+        text_inp = ensure_wcag_fg(t("text"), inp, min_ratio=5.0)
+        muted_inp = ensure_wcag_fg(t("muted"), inp, min_ratio=5.0)
+        text_card2 = ensure_wcag_fg(t("text"), card2, min_ratio=5.0)
+        muted_bg = ensure_wcag_fg(t("muted"), bg, min_ratio=5.0)
+        muted_card = ensure_wcag_fg(t("muted"), card, min_ratio=5.0)
         ok_card = ensure_wcag_fg(t("ok"), card, min_ratio=5.2)
         err_bg_fg = ensure_wcag_fg(t("err"), bg, min_ratio=5.2)
         pri_bg = "#ffffff" if studio_theme.is_dark else "#09090b"
@@ -552,35 +758,50 @@ class JavdbLoginDialog(QDialog):
             f"QDialog#javdbAccountLoginDialog {{ background: {bg}; color: {text_bg}; }}"
             f"QFrame#studioSurfaceCard {{ background: {card}; border: 1px solid {border}; border-radius: 12px; }}"
             f"QFrame#studioSurfaceCard QLabel {{ color: {text_card}; background: transparent; }}"
-            f"QWidget#javdbPasswordPanel, QWidget#javdbTokenPanel {{ background: transparent; }}"
+            f"QWidget#javdbPasswordPanel, QWidget#javdbTokenPanel, QWidget#javdbCookiePanel {{ background: transparent; }}"
             f"QLineEdit#javdbAccountField, QLineEdit#javdbPasswordField, QLineEdit#javdbTokenField {{"
             f" background: {inp}; color: {text_inp}; border: 1px solid {border_strong};"
             f" border-radius: 8px; padding: 4px 10px; }}"
             f"QLineEdit#javdbAccountField:focus, QLineEdit#javdbPasswordField:focus, QLineEdit#javdbTokenField:focus {{"
             f" border: 1px solid {t('accent')}; }}"
+            f"QPlainTextEdit#javdbCookieField {{"
+            f" background: {inp}; color: {text_inp}; border: 1px solid {border_strong};"
+            f" border-radius: 8px; padding: 6px 8px; }}"
+            f"QPlainTextEdit#javdbCookieField:focus {{ border: 1px solid {t('accent')}; }}"
             f"QCheckBox#javdbRememberPwd {{ color: {text_card}; spacing: 8px; background: transparent; }}"
             f"QLabel#javdbSavedHint {{ color: {ok_card}; background: transparent; }}"
-            f"QLabel#javdbTokenHint {{ color: {muted_card}; background: transparent; }}"
+            f"QLabel#javdbTokenHint, QLabel#javdbCookieHint {{ color: {muted_card}; background: transparent; }}"
+            f"QLabel#javdbCookieLabel {{ color: {text_card}; background: transparent; }}"
             f"QLabel#javdbLoginBusy {{ color: {muted_bg}; background: transparent; }}"
             f"QLabel#javdbAccountFeedback {{ color: {err_bg_fg}; font-weight: 600; background: transparent; }}"
             f"QLabel#javdbLoginFootnote {{ color: {muted_bg}; background: transparent; }}"
             f"QFrame#studioDialogDivider {{ background: {divider}; border: none; }}"
-            f"QPushButton#javdbModePasswordBtn, QPushButton#javdbModeTokenBtn {{"
+            f"QPushButton#javdbModePasswordBtn, QPushButton#javdbModeTokenBtn, QPushButton#javdbModeCookieBtn {{"
             f" background: {card2}; color: {text_card2}; border: 1px solid {border_strong};"
             f" border-radius: 8px; padding: 0px 12px; font-weight: 500; }}"
-            f"QPushButton#javdbModePasswordBtn:hover, QPushButton#javdbModeTokenBtn:hover {{ background: {hover}; }}"
-            f"QPushButton#javdbModePasswordBtn:checked, QPushButton#javdbModeTokenBtn:checked {{"
+            f"QPushButton#javdbModePasswordBtn:hover, QPushButton#javdbModeTokenBtn:hover,"
+            f" QPushButton#javdbModeCookieBtn:hover {{ background: {hover}; }}"
+            f"QPushButton#javdbModePasswordBtn:checked, QPushButton#javdbModeTokenBtn:checked,"
+            f" QPushButton#javdbModeCookieBtn:checked {{"
             f" background: {pri_bg}; color: {pri_fg}; border: 1px solid {pri_bg}; font-weight: 600; }}"
-            f"QPushButton#javdbConfirmAccountLogin {{"
+            f"QPushButton#javdbConfirmAccountLogin, QPushButton#javdbUpgradeWebLoginBtn {{"
             f" background: {pri_bg}; color: {pri_fg}; border: none; border-radius: 8px;"
-            f" font-weight: 600; padding: 0px 14px; }}"
-            f"QPushButton#javdbConfirmAccountLogin:hover {{ background: {pri_hover}; }}"
-            f"QPushButton#javdbCancelAccountLogin, QPushButton#javdbWebLoginBtn, QPushButton#javdbSwitchToTokenBtn {{"
+            f" font-weight: 600; padding: 0px 12px; }}"
+            f"QPushButton#javdbConfirmAccountLogin:hover, QPushButton#javdbUpgradeWebLoginBtn:hover {{"
+            f" background: {pri_hover}; }}"
+            f"QPushButton#javdbCancelAccountLogin, QPushButton#javdbWebLoginBtn,"
+            f" QPushButton#javdbSwitchToCookieBtn, QPushButton#javdbSwitchToTokenBtn {{"
             f" background: {card2}; color: {text_card2}; border: 1px solid {border_strong};"
-            f" border-radius: 8px; padding: 0px 12px; }}"
+            f" border-radius: 8px; padding: 0px 10px; }}"
             f"QPushButton#javdbCancelAccountLogin:hover, QPushButton#javdbWebLoginBtn:hover,"
-            f" QPushButton#javdbSwitchToTokenBtn:hover {{ background: {hover}; }}"
+            f" QPushButton#javdbSwitchToCookieBtn:hover, QPushButton#javdbSwitchToTokenBtn:hover {{"
+            f" background: {hover}; }}"
         )
+        pal = self.cookie_input.palette()
+        pal.setColor(QPalette.ColorRole.Base, QColor(inp))
+        pal.setColor(QPalette.ColorRole.Text, QColor(text_inp))
+        pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(muted_inp))
+        self.cookie_input.setPalette(pal)
         self._refresh_icons()
 
     def _refresh_icons(self) -> None:
@@ -619,9 +840,10 @@ class JavdbLoginDialog(QDialog):
         self._feedback.setText(clean)
         self._feedback.show()
 
-    def _show_error(self, message: str, state: str = "", *, action: str = "") -> None:
+    def _scrub_live_secrets(self, message: str) -> str:
+        """Defense in depth: never echo live password, token, or raw cookie values."""
         text = str(message or "")
-        password = self.password_edit.text()  # defense in depth: never echo the live password
+        password = self.password_edit.text()
         if password:
             text = text.replace(password, "[REDACTED]")
         token_text = self.token_edit.text().strip()
@@ -631,11 +853,39 @@ class JavdbLoginDialog(QDialog):
                 bare_tok = token_text[7:].strip()
                 if bare_tok:
                     text = text.replace(bare_tok, "[REDACTED]")
+        cookie_raw = self.cookie_input.toPlainText().strip()
+        if cookie_raw:
+            text = text.replace(cookie_raw, "[REDACTED]")
+            for line in cookie_raw.splitlines():
+                line_clean = line.strip()
+                if not line_clean or line_clean.startswith("#"):
+                    continue
+                if len(line_clean) >= 4:
+                    text = text.replace(line_clean, "[REDACTED]")
+                if "\t" in line_clean:
+                    parts = line_clean.split("\t")
+                    if len(parts) >= 7 and len(parts[6].strip()) >= 4:
+                        text = text.replace(parts[6].strip(), "[REDACTED]")
+                else:
+                    body = line_clean[7:].strip() if line_clean.lower().startswith("cookie:") else line_clean
+                    for seg in body.split(";"):
+                        if "=" in seg:
+                            val = seg.split("=", 1)[1].strip()
+                            if len(val) >= 4:
+                                text = text.replace(val, "[REDACTED]")
+        return text
+
+    def _show_error(self, message: str, state: str = "", *, action: str = "", mode: str = "") -> None:
+        text = self._scrub_live_secrets(message)
         if str(action or "").strip() == "UpgradeRequired":
             self._show_feedback(_UPGRADE_REQUIRED_COPY)
             self._upgrade_bar.show()
             return
         self._upgrade_bar.hide()
+        if mode == "cookie":
+            clean = _clean_single_line(redact_portal_text(text))
+            self._show_feedback(clean or _COOKIE_FAILED_COPY)
+            return
         self._show_feedback(_failure_copy(text, state, action=action))
 
     def _on_text_changed(self) -> None:
@@ -651,9 +901,13 @@ class JavdbLoginDialog(QDialog):
         self.password_edit.setEnabled(not busy)
         self.remember_box.setEnabled(not busy)
         self.token_edit.setEnabled(not busy)
+        self.cookie_input.setEnabled(not busy)
         self.mode_password_btn.setEnabled(not busy)
         self.mode_token_btn.setEnabled(not busy)
+        self.mode_cookie_btn.setEnabled(not busy)
         self.web_login_btn.setEnabled(not busy)
+        self.upgrade_web_login_btn.setEnabled(not busy)
+        self.switch_cookie_btn.setEnabled(not busy)
         self.switch_token_btn.setEnabled(not busy)
         self._confirm_btn.setEnabled(not busy)
         self._confirm_btn.setText(_BUSY_COPY if busy else "登录")
@@ -708,11 +962,36 @@ class JavdbLoginDialog(QDialog):
 
     # ------------------------------------------------------------------ login flow
 
+    def _resolve_session(self) -> Any:
+        if self._session is not None:
+            return self._session
+        for owner in (self._client, self._transport):
+            if owner is None:
+                continue
+            for attr in ("session", "session_store", "_session"):
+                cand = getattr(owner, attr, None)
+                if cand is not None:
+                    return cand
+        return None
+
+    def _resolve_transport(self) -> Any:
+        if self._transport is not None:
+            return self._transport
+        if self._client is not None:
+            for attr in ("transport", "_transport"):
+                cand = getattr(self._client, attr, None)
+                if cand is not None:
+                    return cand
+        return None
+
     def _on_confirm(self) -> None:
         if self._busy or self._worker is not None:
             return
         if self._mode == "token":
             self._on_confirm_token()
+            return
+        if self._mode == "cookie":
+            self._on_confirm_cookie()
             return
         username = _clean_single_line(self.username_edit.text())
         password = self.password_edit.text()
@@ -828,6 +1107,40 @@ class JavdbLoginDialog(QDialog):
         self._worker = worker
         worker.start()
 
+    def _on_confirm_cookie(self) -> None:
+        raw_cookie = self.cookie_input.toPlainText().strip()
+        if not raw_cookie:
+            self._show_feedback(_EMPTY_COOKIE_COPY)
+            return
+        verifier = self._cookie_verifier if callable(self._cookie_verifier) else verify_and_import_cookie_text
+        if not callable(verifier):
+            self._show_feedback(_NO_CLIENT_COPY)
+            return
+        session = self._resolve_session()
+        transport = self._resolve_transport()
+        self._pending_mode = "cookie"
+        self._pending_username = ""
+        self._pending_device_uuid = ""
+        self._set_busy(True)
+
+        def _work(_stop) -> dict[str, Any]:
+            try:
+                raw_result = _invoke_cookie_verifier(verifier, raw_cookie, session, transport)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "mode": "cookie",
+                    "message": redact_portal_text(f"{type(exc).__name__}: {exc}"),
+                    "state": JavdbPageState.NETWORK_ERROR.value,
+                    "action": "",
+                }
+            return _normalize_cookie_result(raw_result, session)
+
+        worker = FnWorker(_work, parent=None, abandon=True)
+        worker.done.connect(self._on_worker_done, Qt.ConnectionType.QueuedConnection)
+        self._worker = worker
+        worker.start()
+
     def _on_worker_done(self, result: Any, error: Any) -> None:
         worker, self._worker = self._worker, None
         if worker is not None:
@@ -837,20 +1150,35 @@ class JavdbLoginDialog(QDialog):
             return
         if self._busy:
             self._set_busy(False)
+        pending_mode = self._pending_mode or "password"
         if error is not None:  # FnWorker stringifies internal errors
-            self._show_error(str(error), JavdbPageState.NETWORK_ERROR.value)
+            self._show_error(str(error), JavdbPageState.NETWORK_ERROR.value, mode=pending_mode)
             return
         payload = result if isinstance(result, dict) else None
         if not payload or not payload.get("ok"):
             data = payload or {}
+            err_mode = str(data.get("mode") or pending_mode)
             self._show_error(
                 str(data.get("message", "")),
                 str(data.get("state", "")),
                 action=str(data.get("action", "")),
+                mode=err_mode,
             )
             return
+        mode = str(payload.get("mode") or pending_mode)
+        if mode == "cookie":
+            # Cookie session is strictly RAM-only: never written to disk or credential store.
+            label = _clean_single_line(
+                redact_portal_text(self._scrub_live_secrets(str(payload.get("label") or "")))
+            ) or _COOKIE_ACCOUNT_FALLBACK
+            self._pending_mode = "password"
+            self._pending_username = ""
+            self._pending_device_uuid = ""
+            self._clear_secrets()
+            self.cookie_login_succeeded.emit(label)
+            self.accept()
+            return
         token = str(payload.get("token") or "")
-        mode = str(payload.get("mode") or self._pending_mode or "password")
         device_uuid = self._pending_device_uuid
         if mode == "token":
             # Token login is strictly RAM-only: never written to disk or credential store.
@@ -873,6 +1201,7 @@ class JavdbLoginDialog(QDialog):
         self.password_edit.clear()
         self.username_edit.clear()
         self.token_edit.clear()
+        self.cookie_input.clear()
 
     # ------------------------------------------------------------------ teardown
 

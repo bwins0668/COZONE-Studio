@@ -86,11 +86,11 @@ def link_ends_declared_v018(old, new, *, text=None):
             return archive
         # An invalid magnet may swallow an independently delimited HTTP URL in v0.17. Erase only that invalid
         # prefix, preserving all other source text, and require the frozen parser to derive every recovered URL.
-        invalid = re.compile(r'magnet:\?[^\s<>"\']+?[,;|，；。\u200b](?=https?://)', re.I)
+        invalid = re.compile(r'magnet:\?[^\s<>"\']+?(?:[,;|，；。\u200b]|[）】」』》][^\s<>"\']*?)(?=https?://)', re.I)
         def remove_invalid(match):
             prefix = match.group(0)
             header = re.search(r'[?&]xt(?:\.\d+)?=urn:bt(?:ih|mh):', prefix, re.I)
-            return '' if not header and not ref_links(prefix[:-1]) else prefix
+            return '' if not header and not ref_links(prefix) else prefix
 
         restored = invalid.sub(remove_invalid, text)
         if restored != text:
@@ -274,6 +274,9 @@ def test_boundary_declaration_never_excuses_lost_or_invented_links():
     invalid = 'magnet:?dn=no-hash，https://files.example/photo.jpg'
     assert link_ends_declared_v018([], ['https://files.example/photo.jpg'], text=invalid)
     assert not link_ends_declared_v018([], ['https://invented.example/photo.jpg'], text=invalid)
+    wrapped_invalid = '看看（magnet:?dn=only-a-name&tr=udp://t.example:1）！还有https://pbs.twimg.com/media/E2E{t[。'
+    assert link_ends_declared_v018([], ['https://pbs.twimg.com/media/E2E{t'], text=wrapped_invalid)
+    assert not link_ends_declared_v018([], ['https://invented.example/photo.jpg'], text=wrapped_invalid)
 
 
 def test_paired_share_corpus_drops_no_link():

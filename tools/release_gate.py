@@ -1,7 +1,7 @@
 """Unified release manifest, documentation link/version hygiene, and local delivery gate (D01 + D02).
 
 Used by:
-- ``build.ps1`` (``prepare-docs`` before zipping, ``manifest`` right after zipping)
+- ``build.ps1`` (``prepare-docs`` before packaging, ``manifest`` after building the installer)
 - ``deliver.ps1`` & ``build_latest.ps1`` (``verify-manifest`` preflight and ``verify-delivery`` postflight)
 - ``tests/test_v104_release.py`` (positive and negative release/delivery validation)
 """
@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,9 +33,13 @@ from cozone.core import app_updater  # noqa: E402
 COMPANION_NAME = "OmniGrab-native-sources-v0.26.0.zip"
 COMPANION_SHA256 = "f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b"
 WIN_MANIFEST_NAME = "SHA256SUMS-win64.txt"
+MACOS_MANIFEST_NAME = "SHA256SUMS-macos.txt"
 PACK_MANIFEST_NAME = "SHA256SUMS.txt"
+DELIVERY_RECEIPT_NAME = "交付回执.json"
 
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+_WIN_ZIP_NAME_RE = re.compile(r"^cozone-win64(?:-lite)?-v(\d+\.\d+\.\d+)\.zip$", re.IGNORECASE)
+_WIN_ANY_ZIP_RE = re.compile(r"^cozone-win64.*\.zip$", re.IGNORECASE)
 _MD_LINK_RE = re.compile(r"(!?\[([^\]]*)\])\(([^)]+)\)")
 _SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
@@ -259,6 +264,120 @@ def expected_zip_name(version: str, variant: str) -> str:
     raise ReleaseGateError(f"未知包型 variant: {variant!r}")
 
 
+def expected_windows_name(version: str, variant: str = "full") -> str:
+    """Read old release records for audits, but require installers from v1.0.9 onward."""
+    ver = validate_version_str(version)
+    v = str(variant or "").strip().lower()
+    if _version_tuple(ver) < (1, 0, 9):
+        return expected_zip_name(ver, v)
+    if v != "full":
+        raise ReleaseGateError("Windows 向导安装程序仅发布完整版")
+    return f"COZONE-Setup-win64-v{ver}.exe"
+
+
+def expected_macos_name(version: str, arch: str = "arm64", variant: str = "full") -> str:
+    """Return the canonical macOS ``.dmg`` asset filename for ``version``, ``arch``, and ``variant``."""
+    ver = validate_version_str(version)
+    norm_arch = app_updater.normalize_macos_arch(arch)
+    if norm_arch not in ("arm64", "x86_64"):
+        raise ReleaseGateError(f"未知 macOS 架构: {arch!r}")
+    v = str(variant or "").strip().lower()
+    if v == "full":
+        return f"COZONE-macos-{norm_arch}-v{ver}.dmg"
+    if v == "lite":
+        return f"COZONE-macos-{norm_arch}-lite-v{ver}.dmg"
+    raise ReleaseGateError(f"未知包型 variant: {variant!r}")
+
+
+def _make_minimal_pe_bytes(extra: bytes = b"") -> bytes:
+    """Construct a minimal syntactically valid AMD64 PE32+ binary (accepted by both PE checks and Windows Shell)."""
+    dos = bytearray(0x40)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x40)
+    coff = struct.pack("<HHIIIHH", 0x8664, 0, 0, 0, 0, 240, 0x0022)
+    opt = bytearray(240)
+    struct.pack_into("<H", opt, 0, 0x020B)
+    return bytes(dos) + b"PE\x00\x00" + coff + bytes(opt) + extra
+
+
+def verify_pe_installer(path: Path) -> None:
+    """Validate that ``path`` exists and carries a structurally valid Windows PE header (``MZ`` + ``PE\\0\\0``)."""
+    if not path.is_file():
+        raise ReleaseGateError(f"缺少安装程序: {path}")
+    size = path.stat().st_size
+    if size < 68:
+        raise ReleaseGateError(f"安装程序体积异常或没有有效的 Windows PE 头: {path.name}")
+    with path.open("rb") as stream:
+        header = stream.read(64)
+        if len(header) < 64 or header[:2] != b"MZ":
+            raise ReleaseGateError(f"安装程序没有有效的 Windows PE 头: {path.name}")
+        offset = int.from_bytes(header[60:64], "little")
+        if offset < 64 or offset + 4 > size:
+            raise ReleaseGateError(f"安装程序没有有效的 Windows PE 头: {path.name}")
+        stream.seek(offset)
+        if stream.read(4) != b"PE\x00\x00":
+            raise ReleaseGateError(f"安装程序没有有效的 Windows PE 头: {path.name}")
+
+
+_check_installer = verify_pe_installer
+
+
+def verify_no_windows_zip_packages(
+    directory: Path,
+    *,
+    allow_historical_before: tuple[int, int, int] | None = None,
+    context: str = "",
+) -> None:
+    """Reject Windows ``.zip`` packages in release or desktop delivery directories.
+
+    - When ``allow_historical_before`` is ``None`` (desktop delivery dir for v1.0.9+),
+      ANY ``*.zip`` file anywhere under ``directory`` is rejected.
+    - When ``allow_historical_before`` is a version tuple (e.g. ``(1, 0, 9)`` for ``release/``),
+      pre-threshold historical ``COZONE-win64-v<old>.zip`` archives are preserved untouched while
+      any ``>= threshold`` or unversioned ``COZONE-win64*.zip`` is rejected.
+    """
+    base = directory.resolve()
+    if not base.is_dir():
+        return
+    ctx = context or str(base)
+    bad: list[str] = []
+    if allow_historical_before is None:
+        for item in sorted(base.rglob("*")):
+            if item.is_file() and item.name.lower().endswith(".zip"):
+                bad.append(item.relative_to(base).as_posix())
+        if bad:
+            raise ReleaseGateError(f"{ctx} 不得混入任何 ZIP 压缩包: {', '.join(bad[:10])}")
+        return
+
+    for item in sorted(base.iterdir()):
+        if not item.is_file() or not item.name.lower().endswith(".zip"):
+            continue
+        m = _WIN_ZIP_NAME_RE.fullmatch(item.name)
+        if m:
+            if _version_tuple(m.group(1)) >= allow_historical_before:
+                bad.append(item.name)
+        elif _WIN_ANY_ZIP_RE.fullmatch(item.name):
+            bad.append(item.name)
+    if bad:
+        raise ReleaseGateError(f"{ctx} 严禁存在 Windows ZIP 发行包: {', '.join(bad[:10])}")
+
+
+def _installer_payload(folder: Path, version: str) -> dict[str, str]:
+    """Check the Inno source tree and record hashes for an installed-file comparison."""
+    if not folder.is_dir():
+        raise ReleaseGateError(f"安装器输入目录不存在: {folder}")
+    files = sorted(f for f in folder.rglob("*") if f.is_file())
+    paths = [f.relative_to(folder).as_posix() for f in files]
+    stray_win_zips = [p for p in paths if _WIN_ANY_ZIP_RE.fullmatch(os.path.basename(p))]
+    if stray_win_zips:
+        raise ReleaseGateError(f"安装器输入目录不得包含 Windows ZIP 发行包: {', '.join(stray_win_zips[:5])}")
+    members = ["COZONE/" + rel for rel in paths]
+    verify_no_forbidden_state_files(members, str(folder), allow_qt_v8_bin=True)
+    verify_runtime_executables(members)
+    verify_bundle_docs(folder, version)
+    return {rel: sha256_file(f) for rel, f in zip(paths, files)}
+
+
 def external_test_doc_candidates(version: str) -> list[str]:
     """Return candidate filenames in ``docs/`` for ``version`` (most specific first)."""
     ver = validate_version_str(version)
@@ -402,8 +521,12 @@ def verify_readme_content(readme_text: str, version: str, *, check_history_prese
         raise ReleaseGateError(f"README.md 标题未更新为当前版本 v{ver}: {first_line!r}")
     if f"当前版本：**v{ver}**" not in current_part:
         raise ReleaseGateError(f"README.md 缺少当前版本声明 **v{ver}**")
-    if f"COZONE-win64-v{ver}.zip" not in current_part:
-        raise ReleaseGateError(f"README.md 发行包表缺少 COZONE-win64-v{ver}.zip")
+    if expected_windows_name(ver) not in current_part:
+        raise ReleaseGateError(f"README.md 发行包表缺少 {expected_windows_name(ver)}")
+    if _version_tuple(ver) >= (1, 0, 9):
+        for retired_zip in (f"COZONE-win64-v{ver}.zip", f"COZONE-win64-lite-v{ver}.zip"):
+            if retired_zip in current_part:
+                raise ReleaseGateError(f"README.md 当前版本说明仍残留已退役的 Windows ZIP 包名: {retired_zip}")
     if "五大主工作台" not in current_part:
         raise ReleaseGateError("README.md 当前架构未声明「五大主工作台」")
     if "四大主工作台" in current_part:
@@ -414,7 +537,7 @@ def verify_readme_content(readme_text: str, version: str, *, check_history_prese
     if "Ctrl+Shift+5" not in current_part or "Ctrl+Shift+1 / 2 / 3 / 4 / 5" not in current_part:
         raise ReleaseGateError("README.md 缺少电子书第五工作台快捷键 Ctrl+Shift+5 / Ctrl+Shift+1..5 说明")
     if "Start-COZONE-Test.cmd" not in current_part or "--test-profile" not in current_part:
-        raise ReleaseGateError("README.md 缺少便携隔离启动步骤（Start-COZONE-Test.cmd / --test-profile）")
+        raise ReleaseGateError("README.md 缺少隔离启动步骤（Start-COZONE-Test.cmd / --test-profile）")
     for theme in REQUIRED_THEMES:
         if theme not in current_part:
             raise ReleaseGateError(f"README.md 缺少四主题说明：{theme}")
@@ -430,8 +553,12 @@ def verify_external_test_doc_content(text: str, version: str) -> None:
     first_line = text.lstrip("\ufeff").splitlines()[0] if text.strip() else ""
     if f"v{ver}" not in first_line:
         raise ReleaseGateError(f"外测说明标题版本不匹配（期望 v{ver}）: {first_line!r}")
-    if f"COZONE-win64-v{ver}.zip" not in text:
-        raise ReleaseGateError(f"外测说明未包含完整包名 COZONE-win64-v{ver}.zip")
+    if expected_windows_name(ver) not in text:
+        raise ReleaseGateError(f"外测说明未包含完整包名 {expected_windows_name(ver)}")
+    if _version_tuple(ver) >= (1, 0, 9):
+        for retired_zip in (f"COZONE-win64-v{ver}.zip", f"COZONE-win64-lite-v{ver}.zip"):
+            if retired_zip in text:
+                raise ReleaseGateError(f"外测说明仍残留已退役的 Windows ZIP 包名: {retired_zip}")
     if f'"{ver}"' not in text and f"`{ver}`" not in text:
         raise ReleaseGateError(f"外测说明未包含精确版本核对项 {ver}")
     for old_leak in ("确认当前版本显示为 `1.0.0`", 'version` 为 `"1.0.0"`', "版本号（`1.0.0`）"):
@@ -728,10 +855,17 @@ def verify_manifest_with_app_updater(
 ) -> dict[str, str]:
     """Parse ``manifest_path`` using ``cozone.core.app_updater`` and verify exact version/variant hashes."""
     ver = validate_version_str(version)
+    if _version_tuple(ver) >= (1, 0, 9):
+        verify_no_windows_zip_packages(
+            release_dir,
+            allow_historical_before=(1, 0, 9),
+            context=f"Windows 发行目录 ({release_dir})",
+        )
     if not manifest_path.is_file():
         raise ReleaseGateError(f"缺少校验清单文件: {manifest_path}")
 
     raw_text = manifest_path.read_text(encoding="utf-8")
+    check_forbidden_disclosure(raw_text, manifest_path.name)
     non_empty_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
     seen_lower: set[str] = set()
     for ln in non_empty_lines:
@@ -757,7 +891,7 @@ def verify_manifest_with_app_updater(
     if not norm_variants:
         raise ReleaseGateError("至少需要指定一个构建包型（full / lite）")
 
-    expected_names = [expected_zip_name(ver, v) for v in norm_variants]
+    expected_names = [expected_windows_name(ver, v) for v in norm_variants]
     expected_lower_map = {n.lower(): n for n in expected_names}
     for name in expected_names:
         if not (parsed.get(name) or parsed.get(name.lower())):
@@ -780,8 +914,10 @@ def verify_manifest_with_app_updater(
         zpath = release_dir / name
         if not zpath.is_file():
             raise ReleaseGateError(f"清单引用的发行包不存在: {zpath}")
+        if name.endswith(".exe"):
+            _check_installer(zpath)
         actual = sha256_file(zpath)
-        recorded = parsed[name].lower()
+        recorded = (parsed.get(name) or parsed[name.lower()]).lower()
         if actual != recorded:
             raise ReleaseGateError(
                 f"SHA-256 哈希不匹配 ({name}): 清单={recorded}，实际={actual}"
@@ -794,6 +930,10 @@ def verify_manifest_with_app_updater(
                 "browser_download_url": f"https://github.com/{app_updater.GITHUB_REPO}/releases/download/v{ver}/{name}",
             }
         )
+
+    # Older ZIP fixtures are archival hash checks only. They are not offered to the current updater.
+    if _version_tuple(ver) < (1, 0, 9):
+        return verified_hashes
 
     # Round-trip through app_updater._build_release_info on win32/AMD64
     rel_info = app_updater._build_release_info(
@@ -809,7 +949,7 @@ def verify_manifest_with_app_updater(
     )
     if not rel_info.sha256_url.endswith(f"/{manifest_path.name}"):
         raise ReleaseGateError(f"更新器未选中校验清单 {manifest_path.name}: {rel_info.sha256_url!r}")
-    if "full" in norm_variants and rel_info.full_asset_name != expected_zip_name(ver, "full"):
+    if "full" in norm_variants and rel_info.full_asset_name != expected_windows_name(ver, "full"):
         raise ReleaseGateError(f"更新器未解析出完整版资产: {rel_info.full_asset_name!r}")
     if "lite" in norm_variants:
         if rel_info.lite_asset_name != expected_zip_name(ver, "lite"):
@@ -817,6 +957,109 @@ def verify_manifest_with_app_updater(
     else:
         if rel_info.lite_asset_name:
             raise ReleaseGateError(f"未构建 lite 包型但更新器解析出 lite 资产: {rel_info.lite_asset_name!r}")
+
+    return verified_hashes
+
+
+def verify_macos_manifest(
+    manifest_path: Path,
+    *,
+    release_dir: Path,
+    version: str,
+    arches: Sequence[str] = ("arm64", "x86_64"),
+    variants: Sequence[str] = ("full",),
+) -> dict[str, str]:
+    """Verify ``SHA256SUMS-macos*.txt`` and ``.dmg`` artifacts through ``cozone.core.app_updater``."""
+    ver = validate_version_str(version)
+    if not manifest_path.is_file():
+        raise ReleaseGateError(f"缺少 macOS 校验清单文件: {manifest_path}")
+
+    raw_text = manifest_path.read_text(encoding="utf-8")
+    check_forbidden_disclosure(raw_text, manifest_path.name)
+    non_empty_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    seen_lower: set[str] = set()
+    for ln in non_empty_lines:
+        m = app_updater._SHA256_LINE_RE.match(ln)
+        if not m:
+            raise ReleaseGateError(f"macOS 校验清单含非法行 ({manifest_path.name}): {ln!r}")
+        bname = os.path.basename(m.group(2).strip().replace("\\", "/")).lower()
+        if not bname or bname in seen_lower:
+            raise ReleaseGateError(f"macOS 校验清单含重复或非法文件名 ({manifest_path.name}): {ln!r}")
+        seen_lower.add(bname)
+
+    parsed = app_updater._parse_sha256sums(raw_text)
+    if not parsed:
+        raise ReleaseGateError(f"macOS 校验清单为空或无法解析: {manifest_path}")
+
+    norm_arches: list[str] = []
+    for a in arches:
+        na = app_updater.normalize_macos_arch(a)
+        if na not in ("arm64", "x86_64"):
+            raise ReleaseGateError(f"未知 macOS 架构: {a!r}")
+        if na not in norm_arches:
+            norm_arches.append(na)
+    norm_variants: list[str] = []
+    for v in variants:
+        vl = str(v).strip().lower()
+        if vl not in ("full", "lite"):
+            raise ReleaseGateError(f"未知包型: {v!r}")
+        if vl not in norm_variants:
+            norm_variants.append(vl)
+    if not norm_arches or not norm_variants:
+        raise ReleaseGateError("至少需要指定一个 macOS 架构与包型")
+
+    expected_names = [expected_macos_name(ver, a, v) for a in norm_arches for v in norm_variants]
+    expected_lower = {n.lower() for n in expected_names}
+    for name in expected_names:
+        if not (parsed.get(name) or parsed.get(name.lower())):
+            raise ReleaseGateError(f"macOS 校验清单 {manifest_path.name} 漏项或版本过期，未找到 {name}")
+    extra = sorted(seen_lower - expected_lower)
+    if extra:
+        raise ReleaseGateError(f"macOS 校验清单 {manifest_path.name} 含多余或过期条目: {extra}")
+
+    verified_hashes: dict[str, str] = {}
+    mock_assets: list[dict[str, object]] = [
+        {
+            "name": manifest_path.name,
+            "size": manifest_path.stat().st_size,
+            "browser_download_url": f"https://github.com/{app_updater.GITHUB_REPO}/releases/download/v{ver}/{manifest_path.name}",
+        }
+    ]
+    for name in expected_names:
+        dpath = release_dir / name
+        if not dpath.is_file() or dpath.stat().st_size <= 0:
+            raise ReleaseGateError(f"macOS 清单引用的 DMG 不存在或为空: {dpath}")
+        actual = sha256_file(dpath)
+        recorded = (parsed.get(name) or parsed[name.lower()]).lower()
+        if actual != recorded:
+            raise ReleaseGateError(f"macOS SHA-256 哈希不匹配 ({name}): 清单={recorded}，实际={actual}")
+        verified_hashes[name] = actual
+        mock_assets.append(
+            {
+                "name": name,
+                "size": dpath.stat().st_size,
+                "browser_download_url": f"https://github.com/{app_updater.GITHUB_REPO}/releases/download/v{ver}/{name}",
+            }
+        )
+
+    for arch in norm_arches:
+        rel_info = app_updater._build_release_info(
+            tag_name=f"v{ver}",
+            html_url=f"https://github.com/{app_updater.GITHUB_REPO}/releases/tag/v{ver}",
+            body=f"COZONE v{ver}",
+            published_at="2026-12-13T00:00:00Z",
+            assets=mock_assets,
+            current_version="0.0.1",
+            current_variant="full",
+            sys_platform="darwin",
+            machine=arch,
+        )
+        if not rel_info.sha256_url.endswith(f"/{manifest_path.name}"):
+            raise ReleaseGateError(f"macOS 更新器未选中校验清单 {manifest_path.name}: {rel_info.sha256_url!r}")
+        if "full" in norm_variants and rel_info.full_asset_name != expected_macos_name(ver, arch, "full"):
+            raise ReleaseGateError(f"macOS ({arch}) 更新器未解析出完整版 DMG: {rel_info.full_asset_name!r}")
+        if "lite" in norm_variants and rel_info.lite_asset_name != expected_macos_name(ver, arch, "lite"):
+            raise ReleaseGateError(f"macOS ({arch}) 更新器未解析出精简版 DMG: {rel_info.lite_asset_name!r}")
 
     return verified_hashes
 
@@ -840,9 +1083,6 @@ def write_release_manifest(
     if not release_dir.is_dir():
         raise ReleaseGateError(f"release 目录不存在: {release_dir}")
 
-    # Snapshot existing historical packages to guarantee none are deleted.
-    existing_zips_before = {p.name for p in release_dir.glob("*.zip") if p.is_file()}
-
     norm_variants: list[str] = []
     for v in variants:
         vl = str(v).strip().lower()
@@ -852,6 +1092,56 @@ def write_release_manifest(
             norm_variants.append(vl)
     if not norm_variants:
         raise ReleaseGateError("至少需要指定一个 --variant")
+
+    # Snapshot existing historical packages to guarantee none are deleted.
+    existing_zips_before = {p.name for p in release_dir.glob("*.zip") if p.is_file()}
+
+    if _version_tuple(ver) >= (1, 0, 9):
+        if norm_variants != ["full"] or (tag and not re.fullmatch("[A-Za-z0-9_-]+", tag)):
+            raise ReleaseGateError("Windows 向导安装程序仅支持 full 包型及有效构建标签")
+        verify_no_windows_zip_packages(
+            release_dir,
+            allow_historical_before=(1, 0, 9),
+            context=f"Windows 发行目录 ({release_dir})",
+        )
+        setup_name = expected_windows_name(ver)
+        setup = release_dir / setup_name
+        _check_installer(setup)
+        folder = root / ("dist-full" + ("-" + tag if tag else "")) / "COZONE"
+        files = _installer_payload(folder, ver)
+        digest = sha256_file(setup)
+        manifest = release_dir / WIN_MANIFEST_NAME
+        manifest.write_text(f"{digest}  {setup_name}\n", encoding="utf-8", newline="\n")
+        verified = verify_manifest_with_app_updater(
+            manifest,
+            release_dir=release_dir,
+            version=ver,
+            variants=norm_variants,
+        )
+        _write_json_report(
+            root / "installer-build.json",
+            {
+                "version": ver,
+                "installer": setup_name,
+                "sha256": digest,
+                "tag": tag,
+                "files": files,
+            },
+        )
+        existing_zips_after = {p.name for p in release_dir.glob("*.zip") if p.is_file()}
+        if not existing_zips_before.issubset(existing_zips_after):
+            deleted = sorted(existing_zips_before - existing_zips_after)
+            raise ReleaseGateError(f"严禁删除历史发行包，检测到文件丢失: {deleted}")
+        return {
+            "version": ver,
+            "manifest": str(manifest),
+            "installer": setup_name,
+            "hashes": verified,
+            "installer_files": len(files),
+            "preserved_release_zips": len(existing_zips_after),
+            "forbidden_state_hits": 0,
+            "forbidden_disclosure_hits": 0,
+        }
 
     suffix = f"-{tag}" if tag else ""
     lines: list[str] = []
@@ -894,15 +1184,22 @@ def write_release_manifest(
 
 
 def read_windows_shortcut(lnk_path: Path) -> dict[str, str]:
-    """Read back a Windows ``.lnk`` shortcut via PowerShell WScript.Shell COM."""
+    """Read back a Windows ``.lnk`` shortcut via PowerShell WScript.Shell COM (Unicode-path safe)."""
     if not lnk_path.is_file():
         raise ReleaseGateError(f"桌面快捷方式不存在: {lnk_path}")
     ps_code = (
         "$ErrorActionPreference = 'Stop'; "
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+        "$base = [IO.Path]::GetTempPath(); "
+        "if ($base -notmatch '^[\\x20-\\x7e]+$') { $base = Join-Path $env:SystemRoot 'Temp' }; "
+        "$tmp = Join-Path $base ('cozone-rg-' + [Guid]::NewGuid().ToString('N') + '.lnk'); "
+        "Copy-Item -LiteralPath $env:CZ_LNK_PATH -Destination $tmp -Force; "
+        "try { "
         "$sh = New-Object -ComObject WScript.Shell; "
-        "$sc = $sh.CreateShortcut($env:CZ_LNK_PATH); "
+        "$sc = $sh.CreateShortcut($tmp); "
         "@{ target = [string]$sc.TargetPath; workdir = [string]$sc.WorkingDirectory; args = [string]$sc.Arguments } "
-        "| ConvertTo-Json -Compress"
+        "| ConvertTo-Json -Compress "
+        "} finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }"
     )
     env = os.environ.copy()
     env["CZ_LNK_PATH"] = str(lnk_path.resolve())
@@ -1034,6 +1331,33 @@ def _verify_pack_sidecars(
         check_forbidden_disclosure(vtxt, f"pack_dir:{ver_guide_name}")
         verified.append(ver_guide_name)
 
+    # 4. Optional delivery receipt JSON (交付回执.json)
+    receipt_path = pdir / DELIVERY_RECEIPT_NAME
+    if receipt_path.is_file():
+        receipt_raw = receipt_path.read_text(encoding="utf-8")
+        check_forbidden_disclosure(receipt_raw, f"pack_dir:{DELIVERY_RECEIPT_NAME}")
+        try:
+            receipt_data = json.loads(receipt_raw)
+        except json.JSONDecodeError as exc:
+            raise ReleaseGateError(f"交付回执 JSON 解析失败 ({DELIVERY_RECEIPT_NAME}): {exc}") from exc
+        if not isinstance(receipt_data, dict):
+            raise ReleaseGateError(f"交付回执 JSON 顶层必须为对象 ({DELIVERY_RECEIPT_NAME})")
+        rec_ver = str(receipt_data.get("version") or "").strip().lstrip("vV")
+        if rec_ver and rec_ver != ver:
+            raise ReleaseGateError(f"交付回执版本号不匹配: 期望={ver}，实际={rec_ver}")
+        rec_sha = str(receipt_data.get("sha256") or "").strip().lower()
+        if rec_sha and rec_sha != full_zip_sha.lower():
+            raise ReleaseGateError(f"交付回执 SHA-256 不匹配: 期望={full_zip_sha}，实际={rec_sha}")
+        if full_name.endswith(".exe"):
+            for key in ("files", "archives"):
+                val = receipt_data.get(key)
+                if isinstance(val, list):
+                    for item in val:
+                        fname = item.get("file") if isinstance(item, dict) else str(item)
+                        if isinstance(fname, str) and fname.lower().endswith(".zip"):
+                            raise ReleaseGateError(f"交付回执包含已退役的 ZIP 条目: {fname}")
+        verified.append(DELIVERY_RECEIPT_NAME)
+
     return verified
 
 
@@ -1069,31 +1393,50 @@ def verify_delivery_package(
     pack_rel_files = [p.relative_to(pdir).as_posix() for p in pdir.rglob("*") if p.is_file()]
     verify_no_forbidden_state_files(pack_rel_files, f"便携测试包目录 ({pdir})", allow_qt_v8_bin=False)
 
-    full_name = expected_zip_name(ver, "full")
-    pack_full_zip = pdir / full_name
-    pack_companion = pdir / COMPANION_NAME
+    full_name = expected_windows_name(ver)
+    installer = full_name.endswith(".exe")
     pack_sums = pdir / PACK_MANIFEST_NAME
     pack_guide_txt = pdir / "测试说明.txt"
     pack_ext_md = pdir / "外测说明.md"
-
-    for req in (pack_full_zip, pack_companion, pack_sums, pack_guide_txt, pack_ext_md):
-        if not req.is_file():
-            raise ReleaseGateError(f"桌面便携测试包目录缺少必选文件: {req}")
-
-    # 1. Verify companion hash
     expected_comp_sha = str(companion_sha256 if companion_sha256 is not None else COMPANION_SHA256).strip().lower()
-    comp_sha = sha256_file(pack_companion)
-    if comp_sha != expected_comp_sha:
-        raise ReleaseGateError(
-            f"GPL 源码附件 SHA-256 不匹配: 期望 {expected_comp_sha}，实际 {comp_sha}"
-        )
-
-    # 2. Verify full ZIP CRC, forbidden files, runtime exes, inner docs/links, and byte parity
-    zip_info = verify_zip_archive_and_folder_parity(pack_full_zip, ver, strict_payload=strict_payload)
-    if zip_info["sha256"] != release_hashes[full_name]:
-        raise ReleaseGateError(
-            f"桌面测试包 ZIP 与构建发布清单 SHA-256 不一致: {zip_info['sha256']} != {release_hashes[full_name]}"
-        )
+    runtime_executables: dict[str, str] = {}
+    if installer:
+        verify_no_windows_zip_packages(pdir, allow_historical_before=None, context=f"桌面安装包目录 ({pdir})")
+        for req in (pdir / full_name, pack_sums, pack_guide_txt, pack_ext_md):
+            if not req.is_file():
+                raise ReleaseGateError(f"向导安装目录缺少必选文件: {req}")
+        _check_installer(pdir / full_name)
+        digest = sha256_file(pdir / full_name)
+        if digest != release_hashes[full_name]:
+            raise ReleaseGateError("桌面安装包与构建清单 SHA-256 不一致")
+        try:
+            recorded = json.loads((src_root / "installer-build.json").read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            raise ReleaseGateError(f"安装器构建记录无效: {exc}") from exc
+        if (recorded.get("sha256"), recorded.get("version"), recorded.get("installer")) != (digest, ver, full_name):
+            raise ReleaseGateError("安装程序与构建记录不一致")
+        tag = recorded.get("tag", "")
+        if tag and not re.fullmatch("[A-Za-z0-9_-]+", tag):
+            raise ReleaseGateError("构建标签无效")
+        source = src_root / ("dist-full" + ("-" + tag if tag else "")) / "COZONE"
+        payload = _installer_payload(source, ver)
+        if payload != recorded.get("files"):
+            raise ReleaseGateError("安装器输入目录与构建时文件摘要不一致")
+        runtime_executables = verify_runtime_executables(["COZONE/" + rel for rel in payload])
+        expected_pack_entries = {full_name: digest}
+    else:
+        pack_full_zip = pdir / full_name
+        pack_companion = pdir / COMPANION_NAME
+        for req in (pack_full_zip, pack_companion, pack_sums, pack_guide_txt, pack_ext_md):
+            if not req.is_file():
+                raise ReleaseGateError(f"桌面便携测试包目录缺少必选文件: {req}")
+        if sha256_file(pack_companion) != expected_comp_sha:
+            raise ReleaseGateError("GPL 源码附件 SHA-256 不匹配")
+        zip_info = verify_zip_archive_and_folder_parity(pack_full_zip, ver, strict_payload=strict_payload)
+        digest = str(zip_info["sha256"])
+        if digest != release_hashes[full_name]:
+            raise ReleaseGateError("桌面测试包 ZIP 与构建发布清单 SHA-256 不一致")
+        expected_pack_entries = {full_name: digest, COMPANION_NAME: expected_comp_sha}
 
     # 3. Parse pack SHA256SUMS.txt using app_updater._parse_sha256sums
     pack_sums_raw = pack_sums.read_text(encoding="utf-8")
@@ -1109,10 +1452,6 @@ def verify_delivery_package(
         seen_pack_lower.add(bname)
     parsed_pack = app_updater._parse_sha256sums(pack_sums_raw)
 
-    expected_pack_entries = {
-        full_name: str(zip_info["sha256"]),
-        COMPANION_NAME: expected_comp_sha,
-    }
     expected_pack_lower = {k.lower(): k for k in expected_pack_entries}
     if seen_pack_lower != set(expected_pack_lower.keys()):
         raise ReleaseGateError(
@@ -1133,15 +1472,23 @@ def verify_delivery_package(
         raise ReleaseGateError(f"桌面便携测试包 外测说明.md 含有悬空本地链接: {broken_pack_links}")
 
     guide_txt = pack_guide_txt.read_text(encoding="utf-8")
-    for kw in (f"COZONE v{ver}", full_name, "Start-COZONE-Test.cmd", "SHA256SUMS.txt", COMPANION_NAME):
-        if kw not in guide_txt:
-            raise ReleaseGateError(f"测试说明.txt 缺少必要说明项: {kw}")
+    if installer:
+        for kw in ("COZONE", ver, full_name, "SHA256SUMS.txt"):
+            if kw not in guide_txt:
+                raise ReleaseGateError(f"测试说明.txt 缺少必要说明项: {kw}")
+        for retired_zip in (f"COZONE-win64-v{ver}.zip", f"COZONE-win64-lite-v{ver}.zip"):
+            if retired_zip in guide_txt:
+                raise ReleaseGateError(f"测试说明.txt 仍残留已退役的 Windows ZIP 包名: {retired_zip}")
+    else:
+        for kw in (f"COZONE v{ver}", full_name, "Start-COZONE-Test.cmd", "SHA256SUMS.txt", COMPANION_NAME):
+            if kw not in guide_txt:
+                raise ReleaseGateError(f"测试说明.txt 缺少必要说明项: {kw}")
     check_forbidden_disclosure(guide_txt, "pack_dir:测试说明.txt")
 
-    # Scan any remaining .md / .txt guides inside pack_dir for forbidden disclosure terms.
+    # Scan any remaining .md / .txt / .json guides and receipts inside pack_dir for forbidden disclosure terms.
     for rel in sorted(pack_rel_files):
         rl = rel.lower()
-        if rl.endswith((".md", ".txt")) and rl not in ("外测说明.md", "测试说明.txt"):
+        if rl.endswith((".md", ".txt", ".json")) and rl not in ("外测说明.md", "测试说明.txt"):
             doc_p = pdir / rel
             check_forbidden_disclosure(doc_p.read_text(encoding="utf-8", errors="replace"), f"pack_dir:{rel}")
 
@@ -1150,7 +1497,7 @@ def verify_delivery_package(
         pdir,
         ver,
         full_name,
-        str(zip_info["sha256"]),
+        digest,
         release_hashes,
     )
 
@@ -1162,6 +1509,14 @@ def verify_delivery_package(
         expected_exe = expected_dir / "COZONE.exe"
         if not expected_exe.is_file():
             raise ReleaseGateError(f"目标安装目录缺少主程序: {expected_exe}")
+        if installer:
+            for rel, required_hash in payload.items():
+                dest = expected_dir / rel
+                if not dest.is_file() or sha256_file(dest) != required_hash:
+                    raise ReleaseGateError(f"安装文件缺失或与构建摘要不匹配: {rel}")
+            companion = expected_dir / "licenses" / COMPANION_NAME
+            if not companion.is_file() or sha256_file(companion) != expected_comp_sha:
+                raise ReleaseGateError("已安装 GPL 源码附件缺失或 SHA-256 不匹配")
         lnk = desktop_dir.resolve() / "COZONE 最新版.lnk"
         shortcut_info = read_windows_shortcut(lnk)
         if os.path.normcase(os.path.normpath(shortcut_info["target"])) != os.path.normcase(
@@ -1179,6 +1534,22 @@ def verify_delivery_package(
         if shortcut_info["args"].strip():
             raise ReleaseGateError(f"桌面快捷方式不应带额外启动参数: {shortcut_info['args']!r}")
 
+    if installer:
+        return {
+            "ok": True,
+            "verified_at": datetime.now(timezone.utc).isoformat(),
+            "version": ver,
+            "pack_dir": str(pdir),
+            "installer": full_name,
+            "installer_sha256": digest,
+            "installer_files": len(payload),
+            "strict_payload_checked": True,
+            "runtime_executables": runtime_executables,
+            "forbidden_state_hits": 0,
+            "forbidden_disclosure_hits": 0,
+            "sidecars_verified": sidecars_verified,
+            "shortcut": shortcut_info,
+        }
     return {
         "ok": True,
         "verified_at": datetime.now(timezone.utc).isoformat(),
@@ -1198,12 +1569,18 @@ def verify_delivery_package(
 def _create_windows_shortcut(lnk_path: Path, target: Path, workdir: Path, args: str = "") -> None:
     ps_code = (
         "$ErrorActionPreference = 'Stop'; "
+        "$base = [IO.Path]::GetTempPath(); "
+        "if ($base -notmatch '^[\\x20-\\x7e]+$') { $base = Join-Path $env:SystemRoot 'Temp' }; "
+        "$tmp = Join-Path $base ('cozone-rg-' + [Guid]::NewGuid().ToString('N') + '.lnk'); "
+        "try { "
         "$sh = New-Object -ComObject WScript.Shell; "
-        "$sc = $sh.CreateShortcut($env:CZ_LNK_OUT); "
+        "$sc = $sh.CreateShortcut($tmp); "
         "$sc.TargetPath = $env:CZ_LNK_TGT; "
         "$sc.WorkingDirectory = $env:CZ_LNK_WD; "
-        "$sc.Arguments = $env:CZ_LNK_ARGS; "
-        "$sc.Save()"
+        "$sc.Arguments = [string]$env:CZ_LNK_ARGS; "
+        "$sc.Save(); "
+        "Move-Item -LiteralPath $tmp -Destination $env:CZ_LNK_OUT -Force "
+        "} finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }"
     )
     env = os.environ.copy()
     env["CZ_LNK_OUT"] = str(lnk_path)
@@ -1225,9 +1602,9 @@ def _create_windows_shortcut(lnk_path: Path, target: Path, workdir: Path, args: 
 
 
 def run_self_test() -> dict[str, object]:
-    """Run isolated temp-dir positive & negative assertions covering every release_gate invariant."""
-    ver = "1.0.5"
-    full_name = expected_zip_name(ver, "full")
+    """Run isolated temp-dir positive & negative assertions covering every Windows Setup EXE release_gate invariant."""
+    ver = validate_version_str(cozone.__version__)
+    setup_name = expected_windows_name(ver, "full")
     cases: list[dict[str, object]] = []
 
     def _expect_fail(name: str, fn) -> None:
@@ -1243,11 +1620,12 @@ def run_self_test() -> dict[str, object]:
         src_root = root / "source"
         rel_dir = src_root / "release"
         rel_dir.mkdir(parents=True)
+        dist_dir = src_root / "dist-full" / "COZONE"
+        dist_dir.mkdir(parents=True)
         pack_dir = root / "pack" / f"v{ver}"
         pack_dir.mkdir(parents=True)
         install_root = root / "programs"
         installed_dir = install_root / "COZONE"
-        installed_dir.mkdir(parents=True)
         desktop_dir = root / "desktop"
         desktop_dir.mkdir(parents=True)
 
@@ -1262,66 +1640,89 @@ def run_self_test() -> dict[str, object]:
             "- **采集**（`Ctrl+Shift+4`）\n"
             "- **电子书**（`Ctrl+Shift+5`）\n\n"
             "快捷键：`Ctrl+Shift+1 / 2 / 3 / 4 / 5`，隔离启动：`Start-COZONE-Test.cmd` / `--test-profile`。\n"
-            f"发行包：`{full_name}`。\n\n"
+            f"安装程序：`{setup_name}`。\n\n"
             "## 历史版本记录\n\n### v1.0.0\n\n- 跨平台。\n\n### v0.99.0\n\n- 代理。\n\n### v0.98.0\n\n- 存储。\n"
         )
         clean_ext = (
             f"# COZONE v{ver} 外测说明\n\n"
-            f"包名：`{full_name}`，版本 `{ver}` / \"{ver}\"。\n"
+            f"安装程序：`{setup_name}`，版本 `{ver}` / \"{ver}\"。\n"
             "五大工作台：电子书、`Ctrl+Shift+1 / 2 / 3 / 4 / 5`、`Start-COZONE-Test.cmd`、`--test-profile`。\n"
             "数据安全：`tasks.json` 只读保护、同一目录原子导出。\n"
             "四主题：`obsidian`、`midnight`、`alabaster`、`paper`。\n"
         )
 
-        def _write_zip(dst: Path, extra: dict[str, bytes] | None = None) -> None:
-            members: dict[str, bytes] = {
-                "COZONE/COZONE.exe": b"MZ-SELFTEST",
-                "COZONE/README.md": clean_readme.encode("utf-8"),
-                "COZONE/外测说明.md": clean_ext.encode("utf-8"),
-                "COZONE/Start-COZONE-Test.cmd": b"@echo off\r\n",
-                "COZONE/LICENSE": b"GPL-2.0\n",
-                "COZONE/THIRD_PARTY_NOTICES.md": b"# Notices\n",
-                "COZONE/_internal/cozone_variant.txt": b"full\n",
-                "COZONE/_internal/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe": b"MZ-FFMPEG",
-                "COZONE/_internal/deno/deno.exe": b"MZ-DENO",
-                "COZONE/_internal/PySide6/QtWebEngineProcess.exe": b"MZ-QWEP",
-                "COZONE/_internal/PySide6/resources/v8_context_snapshot.bin": b"V8SNAP",
-            }
-            for i in range(4):
-                members[f"COZONE/_internal/payload_{i}.dat"] = f"p-{i}".encode("utf-8")
-            if extra:
-                members.update(extra)
-            with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for arc, data in sorted(members.items()):
-                    zf.writestr(arc, data)
+        # Populate synthetic dist-full/COZONE tree
+        bundle_files: dict[str, bytes] = {
+            "COZONE.exe": _make_minimal_pe_bytes(b"COZONE-SELFTEST-APP"),
+            "README.md": clean_readme.encode("utf-8"),
+            "外测说明.md": clean_ext.encode("utf-8"),
+            "Start-COZONE-Test.cmd": b"@echo off\r\nCOZONE.exe --test-profile\r\n",
+            "LICENSE": b"GPL-2.0\n",
+            "THIRD_PARTY_NOTICES.md": b"# Notices\n",
+            "_internal/cozone_variant.txt": b"full\n",
+            "_internal/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe": _make_minimal_pe_bytes(b"FFMPEG"),
+            "_internal/deno/deno.exe": _make_minimal_pe_bytes(b"DENO"),
+            "_internal/PySide6/QtWebEngineProcess.exe": _make_minimal_pe_bytes(b"QWEP"),
+            "_internal/PySide6/resources/v8_context_snapshot.bin": b"V8SNAP",
+        }
+        for i in range(4):
+            bundle_files[f"_internal/payload_{i}.dat"] = f"p-{i}".encode("utf-8")
+        for rel_p, data in bundle_files.items():
+            target_f = dist_dir / rel_p
+            target_f.parent.mkdir(parents=True, exist_ok=True)
+            target_f.write_bytes(data)
 
-        full_zip = rel_dir / full_name
-        _write_zip(full_zip)
-        full_sha = sha256_file(full_zip)
-        (rel_dir / WIN_MANIFEST_NAME).write_text(f"{full_sha}  {full_name}\n", encoding="utf-8", newline="\n")
+        # Seed a pre-1.0.9 historical archive in release/ to prove it stays preserved untouched
+        hist_zip = rel_dir / "COZONE-win64-v1.0.3.zip"
+        hist_zip.write_bytes(b"historical-pre-109-archive")
 
-        shutil.copy2(full_zip, pack_dir / full_name)
-        comp_path = pack_dir / COMPANION_NAME
+        # Write a valid PE Windows Setup EXE and generate official manifest + installer-build.json
+        setup_exe = rel_dir / setup_name
+        good_pe_bytes = _make_minimal_pe_bytes(b"INNO-SETUP-SELFTEST-PAYLOAD-v" + ver.encode("ascii"))
+        setup_exe.write_bytes(good_pe_bytes)
+        man_info = write_release_manifest(src_root, ver, ["full"])
+        setup_sha = str(man_info["hashes"][setup_name])  # type: ignore[index]
+        if hist_zip.read_bytes() != b"historical-pre-109-archive":
+            raise ReleaseGateError("self-test 历史 pre-1.0.9 归档未保持完整")
+
+        # Stage desktop delivery pack_dir (strictly ZIP-free)
+        shutil.copy2(setup_exe, pack_dir / setup_name)
+        good_pack_sums = f"{setup_sha}  {setup_name}\n"
+        (pack_dir / PACK_MANIFEST_NAME).write_text(good_pack_sums, encoding="utf-8", newline="\n")
+        (pack_dir / "外测说明.md").write_text(clean_ext, encoding="utf-8", newline="\n")
+        (pack_dir / "测试说明.txt").write_text(
+            f"COZONE v{ver} 向导安装说明\n双击运行 {setup_name} 安装。\n校验清单：SHA256SUMS.txt\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (pack_dir / f"{setup_name}.sha256").write_text(f"{setup_sha}  {setup_name}\n", encoding="utf-8", newline="\n")
+        (pack_dir / WIN_MANIFEST_NAME).write_text(f"{setup_sha}  {setup_name}\n", encoding="utf-8", newline="\n")
+        (pack_dir / f"测试说明-v{ver}.txt").write_text(f"COZONE v{ver} 外测要点\n", encoding="utf-8", newline="\n")
+
+        # Simulate installed target directory + embedded GPL source companion under licenses/
+        shutil.copytree(dist_dir, installed_dir)
+        licenses_dir = installed_dir / "licenses"
+        licenses_dir.mkdir(parents=True, exist_ok=True)
+        comp_path = licenses_dir / COMPANION_NAME
         with zipfile.ZipFile(comp_path, "w", compression=zipfile.ZIP_DEFLATED) as czf:
             czf.writestr("NOTICE.txt", "selftest companion\n")
         comp_sha = sha256_file(comp_path)
 
-        good_pack_sums = f"{full_sha}  {full_name}\n{comp_sha}  {COMPANION_NAME}\n"
-        (pack_dir / PACK_MANIFEST_NAME).write_text(good_pack_sums, encoding="utf-8", newline="\n")
-        (pack_dir / "外测说明.md").write_text(clean_ext, encoding="utf-8", newline="\n")
-        (pack_dir / "测试说明.txt").write_text(
-            f"COZONE v{ver}\n{full_name}\nStart-COZONE-Test.cmd\nSHA256SUMS.txt\n{COMPANION_NAME}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        (pack_dir / f"{full_name}.sha256").write_text(f"{full_sha}  {full_name}\n", encoding="utf-8", newline="\n")
-        (pack_dir / WIN_MANIFEST_NAME).write_text(f"{full_sha}  {full_name}\n", encoding="utf-8", newline="\n")
-        (pack_dir / f"测试说明-v{ver}.txt").write_text(f"COZONE v{ver} 外测要点\n", encoding="utf-8", newline="\n")
-
         installed_exe = installed_dir / "COZONE.exe"
-        installed_exe.write_bytes(b"MZ-SELFTEST")
         lnk_path = desktop_dir / "COZONE 最新版.lnk"
         _create_windows_shortcut(lnk_path, installed_exe, installed_dir)
+
+        good_receipt = {
+            "version": ver,
+            "installer": setup_name,
+            "sha256": setup_sha,
+            "size": len(good_pe_bytes),
+            "installed_exe": str(installed_exe),
+            "shortcut": str(lnk_path),
+            "files": [setup_name, PACK_MANIFEST_NAME, "外测说明.md", "测试说明.txt"],
+        }
+        receipt_path = pack_dir / DELIVERY_RECEIPT_NAME
+        _write_json_report(receipt_path, good_receipt)
 
         def _verify_all() -> dict[str, object]:
             return verify_delivery_package(
@@ -1334,72 +1735,90 @@ def run_self_test() -> dict[str, object]:
                 companion_sha256=comp_sha,
             )
 
-        # 1. Positive full delivery verification
+        # 1. Positive full Setup EXE delivery verification
         pos = _verify_all()
-        if not pos.get("ok"):
-            raise ReleaseGateError("self-test 正向验证未返回 ok=True")
+        if not pos.get("ok") or pos.get("forbidden_state_hits") != 0 or pos.get("forbidden_disclosure_hits") != 0:
+            raise ReleaseGateError("self-test 正向验证未返回预期结果")
+        if DELIVERY_RECEIPT_NAME not in (pos.get("sidecars_verified") or []):  # type: ignore[operator]
+            raise ReleaseGateError("self-test 未核验交付回执.json")
         cases.append({"name": "positive_full_delivery", "passed": True})
 
         # 2. Negative: bad hash in SHA256SUMS.txt
-        (pack_dir / PACK_MANIFEST_NAME).write_text(
-            f"{'0' * 64}  {full_name}\n{comp_sha}  {COMPANION_NAME}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+        (pack_dir / PACK_MANIFEST_NAME).write_text(f"{'0' * 64}  {setup_name}\n", encoding="utf-8", newline="\n")
         _expect_fail("negative_bad_hash", _verify_all)
         (pack_dir / PACK_MANIFEST_NAME).write_text(good_pack_sums, encoding="utf-8", newline="\n")
 
-        # 3. Negative: missing required file in pack_dir
+        # 3. Negative: non-PE fake .exe (even when hash matches SHA256SUMS-win64.txt)
+        fake_rel_dir = root / "fake_pe_release"
+        fake_rel_dir.mkdir(parents=True)
+        fake_exe = fake_rel_dir / setup_name
+        fake_exe.write_bytes(b"PK\x03\x04NOT-A-PE-BINARY-JUST-A-FAKE-ZIP" + b"\x00" * 64)
+        fake_sha = sha256_file(fake_exe)
+        fake_man = fake_rel_dir / WIN_MANIFEST_NAME
+        fake_man.write_text(f"{fake_sha}  {setup_name}\n", encoding="utf-8", newline="\n")
+        _expect_fail(
+            "negative_non_pe_installer",
+            lambda: verify_manifest_with_app_updater(fake_man, release_dir=fake_rel_dir, version=ver, variants=["full"]),
+        )
+
+        # 4. Negative: stray Windows .zip file in desktop delivery directory
+        stray_pack_zip = pack_dir / f"COZONE-win64-v{ver}.zip"
+        stray_pack_zip.write_bytes(b"PK\x03\x04stray")
+        _expect_fail("negative_stray_zip_in_pack_dir", _verify_all)
+        stray_pack_zip.unlink()
+
+        # 5. Negative: stray Windows .zip release package in release_dir
+        stray_rel_zip = rel_dir / f"COZONE-win64-v{ver}.zip"
+        stray_rel_zip.write_bytes(b"PK\x03\x04stray-release")
+        _expect_fail("negative_stray_zip_in_release_dir", _verify_all)
+        stray_rel_zip.unlink()
+
+        # 6. Negative: missing required file in pack_dir
         ext_backup = (pack_dir / "外测说明.md").read_text(encoding="utf-8")
         (pack_dir / "外测说明.md").unlink()
         _expect_fail("negative_missing_file", _verify_all)
         (pack_dir / "外测说明.md").write_text(ext_backup, encoding="utf-8", newline="\n")
 
-        # 4. Negative: injected browser_bridge.json in pack_dir and inside ZIP
+        # 7. Negative: injected forbidden user-state file in pack_dir and in dist-full payload
         bridge_pack = pack_dir / "browser_bridge.json"
         bridge_pack.write_text('{"token":"selftest"}\n', encoding="utf-8")
         _expect_fail("negative_injected_browser_bridge_json", _verify_all)
         bridge_pack.unlink()
 
-        bad_state_zip = root / "bad_state.zip"
-        _write_zip(bad_state_zip, extra={"COZONE/browser_bridge.json": b'{"token":"selftest"}'})
-        _expect_fail(
-            "negative_injected_browser_bridge_in_zip",
-            lambda: verify_zip_archive_and_folder_parity(bad_state_zip, ver, strict_payload=True),
-        )
+        db_payload = dist_dir / "cinema_state.db"
+        db_payload.write_bytes(b"SQLite format 3\x00selftest")
+        _expect_fail("negative_injected_state_in_payload", lambda: _installer_payload(dist_dir, ver))
+        db_payload.unlink()
 
-        # 5. Negative: wrong .lnk shortcut target
+        # 8. Negative: wrong .lnk shortcut target
         wrong_exe = root / "wrong" / "COZONE.exe"
         wrong_exe.parent.mkdir(parents=True)
-        wrong_exe.write_bytes(b"MZ-WRONG")
+        wrong_exe.write_bytes(_make_minimal_pe_bytes(b"WRONG"))
         _create_windows_shortcut(lnk_path, wrong_exe, installed_dir)
         _expect_fail("negative_wrong_lnk", _verify_all)
         _create_windows_shortcut(lnk_path, installed_exe, installed_dir)
 
-        # 6. Negative: forbidden disclosure word in versioned guide sidecar
+        # 9. Negative: forbidden disclosure word in guide sidecar and in delivery receipt
         ver_guide = pack_dir / f"测试说明-v{ver}.txt"
         ver_guide.write_text(f"COZONE v{ver} 隐藏入口 说明\n", encoding="utf-8")
         _expect_fail("negative_forbidden_word", _verify_all)
         ver_guide.write_text(f"COZONE v{ver} 外测要点\n", encoding="utf-8")
 
-        # 7. Negative: corrupted ZIP CRC payload
-        corrupt_zip = root / "corrupt.zip"
-        with zipfile.ZipFile(full_zip, "r") as zf_read:
-            target_info = zf_read.getinfo("COZONE/README.md")
-            hdr_off = target_info.header_offset
-        raw_bytes = bytearray(full_zip.read_bytes())
-        fname_len = int.from_bytes(raw_bytes[hdr_off + 26 : hdr_off + 28], "little")
-        extra_len = int.from_bytes(raw_bytes[hdr_off + 28 : hdr_off + 30], "little")
-        payload_off = hdr_off + 30 + fname_len + extra_len
-        raw_bytes[payload_off] ^= 0xFF
-        corrupt_zip.write_bytes(bytes(raw_bytes))
-        _expect_fail(
-            "negative_corrupt_zip_crc",
-            lambda: verify_zip_archive_and_folder_parity(corrupt_zip, ver, strict_payload=True),
-        )
+        bad_receipt = dict(good_receipt, note="隐藏工作区")
+        _write_json_report(receipt_path, bad_receipt)
+        _expect_fail("negative_forbidden_word_in_receipt", _verify_all)
+        _write_json_report(receipt_path, good_receipt)
+
+        # 10. Negative: installed file drift vs installer-build.json
+        orig_exe_bytes = installed_exe.read_bytes()
+        installed_exe.write_bytes(orig_exe_bytes + b"DRIFT")
+        _expect_fail("negative_installed_file_drift", _verify_all)
+        installed_exe.write_bytes(orig_exe_bytes)
 
     return {
         "ok": True,
+        "version": ver,
+        "installer": setup_name,
         "passed": len(cases),
         "total": len(cases),
         "cases": cases,
@@ -1408,7 +1827,19 @@ def run_self_test() -> dict[str, object]:
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="COZONE release manifest, doc link, and delivery verifier")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p.add_argument(
+        "--self-test",
+        action="store_true",
+        default=False,
+        help="Run isolated positive and negative release gate self-tests",
+    )
+    p.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        help="Write JSON audit report to disk (usable with --self-test or subcommands)",
+    )
+    sub = p.add_subparsers(dest="cmd", required=False)
 
     p_docs = sub.add_parser(
         "prepare-docs",
@@ -1421,14 +1852,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_man = sub.add_parser("manifest", help="Generate and verify release/SHA256SUMS-win64.txt")
     p_man.add_argument("--root", required=True, type=Path)
     p_man.add_argument("--version", required=True)
-    p_man.add_argument("--variant", action="append", dest="variants", required=True)
+    p_man.add_argument("--variant", action="append", dest="variants", default=None)
     p_man.add_argument("--tag", default="")
     p_man.add_argument("--strict-payload", action="store_true", default=False)
 
-    p_vman = sub.add_parser("verify-manifest", help="Verify existing release/SHA256SUMS-win64.txt via app_updater")
+    p_vman = sub.add_parser("verify-manifest", help="Verify existing release/SHA256SUMS-*.txt via app_updater")
     p_vman.add_argument("--root", required=True, type=Path)
     p_vman.add_argument("--version", required=True)
     p_vman.add_argument("--variant", action="append", dest="variants", default=None)
+    p_vman.add_argument("--platform", choices=("win64", "macos"), default="win64")
+    p_vman.add_argument("--arch", action="append", dest="arches", default=None)
 
     p_del = sub.add_parser("verify-delivery", help="Verify delivered desktop package, manifest, and shortcut")
     p_del.add_argument("--version", required=True)
@@ -1439,15 +1872,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("--no-install", action="store_true")
     p_del.add_argument("--variant", action="append", dest="variants", default=None)
     p_del.add_argument("--strict-payload", action="store_true", default=False)
-    p_del.add_argument("--report", type=Path, default=None, help="Write full JSON audit report to disk")
+    p_del.add_argument("--report", type=Path, default=argparse.SUPPRESS, help="Write full JSON audit report to disk")
 
     p_st = sub.add_parser("self-test", help="Run isolated positive and negative release gate self-tests")
-    p_st.add_argument("--report", type=Path, default=None, help="Write self-test JSON report to disk")
+    p_st.add_argument("--report", type=Path, default=argparse.SUPPRESS, help="Write self-test JSON report to disk")
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if args.self_test and not args.cmd:
+        args.cmd = "self-test"
+    if not args.cmd:
+        parser.error("the following arguments are required: cmd (or --self-test)")
     report_path: Path | None = getattr(args, "report", None)
     try:
         if args.cmd == "prepare-docs":
@@ -1456,23 +1894,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 res = prepare_bundle_docs(args.repo, args.bundle, args.version)
         elif args.cmd == "manifest":
+            variants = args.variants or ["full"]
             res = write_release_manifest(
                 args.root,
                 args.version,
-                args.variants,
+                variants,
                 tag=args.tag,
                 strict_payload=True if args.strict_payload else None,
             )
         elif args.cmd == "verify-manifest":
             variants = args.variants or ["full"]
             rel_dir = args.root.resolve() / "release"
-            hashes = verify_manifest_with_app_updater(
-                rel_dir / WIN_MANIFEST_NAME,
-                release_dir=rel_dir,
-                version=args.version,
-                variants=variants,
-            )
-            res = {"version": validate_version_str(args.version), "hashes": hashes}
+            if args.platform == "macos":
+                arches = args.arches or ["arm64", "x86_64"]
+                man_file = (
+                    rel_dir / f"SHA256SUMS-macos-{arches[0]}.txt"
+                    if len(arches) == 1 and (rel_dir / f"SHA256SUMS-macos-{arches[0]}.txt").is_file()
+                    else rel_dir / MACOS_MANIFEST_NAME
+                )
+                hashes = verify_macos_manifest(
+                    man_file,
+                    release_dir=rel_dir,
+                    version=args.version,
+                    arches=arches,
+                    variants=variants,
+                )
+            else:
+                hashes = verify_manifest_with_app_updater(
+                    rel_dir / WIN_MANIFEST_NAME,
+                    release_dir=rel_dir,
+                    version=args.version,
+                    variants=variants,
+                )
+            res = {"version": validate_version_str(args.version), "platform": args.platform, "hashes": hashes}
         elif args.cmd == "verify-delivery":
             variants = args.variants or ["full"]
             res = verify_delivery_package(

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from dataclasses import replace
+import inspect
 import re
 import threading
 import time
@@ -31,6 +33,8 @@ from ...core.javdb_models import (
     JavdbStreamCandidate,
     LOGIN_URL,
     SITE_HOSTS,
+    extract_official_mirrors_from_startup,
+    is_official_site_host,
     sanitize_external_javdb_url,
     state_label,
 )
@@ -45,6 +49,7 @@ from ...core.javdb_api import (
     preview_candidates_from_detail,
     records_to_catalog_result,
 )
+from ...core.javdb_html_client import JavdbHybridClient
 from ...core.javdb_transport import JavdbTransport, JavdbTransportError
 from ..qthreads import FnWorker, disconnect_all, release
 from .db_detail_page import DbDetailPage
@@ -58,10 +63,13 @@ from .javdb_web_bridge import JavdbWebBridge, redact_portal_text
 from .theme import studio_theme
 from .widgets import _bind_theme_changed, studio_confirm
 
+_REAL_JAVDB_API_CLIENT_CLS = JavdbApiClient
 _LOGIN_URL = LOGIN_URL
 _HOME_URL = HOME_URL
 _SITE_HOSTS = set(SITE_HOSTS)
 _READY = "官方站点"
+_CALM_LOGIN_PROMPT = "点击登录（支持内置网页 / Cookie）"
+_WEB_SESSION_LABEL = "网页会话"
 _VIDEO_PATH_RE = re.compile(r"^/v/([A-Za-z0-9]+)$")
 _VIDEO_ID_IN_URL_RE = re.compile(r"/v/([A-Za-z0-9]{1,64})(?=[/?#]|$)")
 _ERR_CLASS_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):\s*")
@@ -80,12 +88,38 @@ _INTERACTIVE_CATALOG_TIMEOUT_S = 2.6
 
 
 def _is_site_url(url: QUrl) -> bool:
-    return (
+    if not (
         url.isValid()
         and url.scheme() == "https"
-        and url.host().lower() in _SITE_HOSTS
         and not url.userInfo()
         and url.port(443) == 443
+    ):
+        return False
+    host = url.host().lower()
+    return host in _SITE_HOSTS or is_official_site_host(host)
+
+
+def _is_upgrade_required_error(err: object) -> bool:
+    """Return True when an error indicates the deprecated/gated password API endpoint."""
+    if err is None:
+        return False
+    action = str(getattr(err, "action", "") or "").strip()
+    if action.lower() == "upgraderequired":
+        return True
+    try:
+        status_code = int(getattr(err, "status_code", 0) or 0)
+    except (TypeError, ValueError):
+        status_code = 0
+    if status_code == 426:
+        return True
+    text = str(getattr(err, "message", "") or err)
+    lowered = text.lower()
+    return (
+        "upgraderequired" in lowered
+        or "upgrade required" in lowered
+        or "旧版密码直登" in text
+        or "需官方客户端校验" in text
+        or "更新 app" in lowered
     )
 
 
@@ -365,6 +399,22 @@ class JavdbSectionPage(DbSectionPage):
     # --------------------------------------------------------- DbSectionPage protocol
 
     @property
+    def api_client(self):
+        ctrl = self._controller
+        return ctrl.api_client if ctrl is not None else None
+
+    @api_client.setter
+    def api_client(self, value) -> None:
+        ctrl = self._controller
+        if ctrl is not None:
+            ctrl.api_client = value
+
+    @property
+    def hybrid_client(self):
+        ctrl = self._controller
+        return ctrl.hybrid_client if ctrl is not None else None
+
+    @property
     def panel_state(self) -> str:
         return self._panel_state
 
@@ -372,6 +422,7 @@ class JavdbSectionPage(DbSectionPage):
         ctrl = self._controller
         if ctrl is None or ctrl._closed:
             return
+        ctrl._start_mirror_discovery()
         ctrl._try_auto_relogin()
         if not self._catalog_started:
             self._catalog_started = True
@@ -497,7 +548,7 @@ class JavdbSectionPage(DbSectionPage):
         ctrl = self._controller
         if ctrl is None or ctrl._closed:
             return
-        client = ctrl.api_client
+        client = ctrl._active_detail_client()
         if client is None:
             _log_step("detail", "open", False, "api client missing")
             ctrl.auth_panel.set_status_text("官方接口未就绪，请重新进入")
@@ -617,6 +668,33 @@ def _mount_javdb_section(portal) -> JavdbSectionPage | None:
     return JavdbSectionPage(host=host)
 
 
+class _WorkspaceClientProxy:
+    """Dynamic data client facade shared by ``DbDetailPage`` and workspace workers.
+
+    Routes through ``JavdbHybridClient`` whenever an authenticated web/cookie
+    session is active or the workspace holds a real ``JavdbApiClient`` (or
+    ``None``). When legacy tests monkeypatch ``controller.api_client`` /
+    ``page.api_client`` with a custom stub while unauthenticated, delegates
+    directly to that stub so monkeypatched stub contracts stay intact.
+    """
+
+    def __init__(self, controller: _JavdbWorkspaceController) -> None:
+        self._controller = controller
+
+    def _target(self):
+        ctrl = self._controller
+        session = ctrl.session_store
+        if session is not None and session.has_web_authenticated_session():
+            return ctrl.hybrid_client
+        api = ctrl.api_client
+        if api is None or isinstance(api, _REAL_JAVDB_API_CLIENT_CLS):
+            return ctrl.hybrid_client
+        return api
+
+    def __getattr__(self, name: str):
+        return getattr(self._target(), name)
+
+
 class _JavdbWorkspaceController(QObject):
     """Coordinates isolated session, transport, auth bar, cinema stage, player window, and web bridge."""
 
@@ -644,6 +722,8 @@ class _JavdbWorkspaceController(QObject):
         self._catalog_worker: FnWorker | None = None
         self._detail_worker: FnWorker | None = None
         self._login_worker: FnWorker | None = None
+        self._startup_worker: FnWorker | None = None
+        self._startup_discovery_started = False
         self._login_dialog: JavdbLoginDialog | None = None
         self._auto_login_secret: list[str] | None = None
         self._current_detail: JavdbDetailResult | None = None
@@ -659,7 +739,7 @@ class _JavdbWorkspaceController(QObject):
         self._catalog_deadline_timer.setSingleShot(True)
         self._catalog_deadline_timer.timeout.connect(self._on_catalog_timeout)
         self._host_window = host
-        self._login_note = ""  # 自动登录失败原因；不让随后的目录状态文案盖掉
+        self._login_note = ""  # 自动登录提示文案；不让随后的目录状态文案盖掉
 
         self.session_store = JavdbSessionStore()
         self.transport = JavdbTransport(
@@ -667,19 +747,24 @@ class _JavdbWorkspaceController(QObject):
             global_proxy_getter=_make_global_proxy_getter(host),
             timeout=_INTERACTIVE_CATALOG_TIMEOUT_S,
         )
-        # Official mobile API client (jdforrepam.com): the javdb.com HTML routes are
-        # geo-blocked from this host while the official API host is reachable, so the
-        # cinema pipeline prefers the API and only falls back to HTML scraping when
-        # the API client is unavailable (e.g. after shutdown).
-        self.api_client = JavdbApiClient(proxy_getter=self.transport.effective_proxy)
-        raw_api_timeout = getattr(self.api_client, "_timeout", None)
+        # Official mobile API client (jdforrepam.com) paired with JavdbHybridClient
+        # so Built-in Web Login / Cookie Login sessions seamlessly use official mirrors.
+        self._api_client = JavdbApiClient(proxy_getter=self.transport.effective_proxy)
+        self.hybrid_client = JavdbHybridClient(
+            self._api_client,
+            self.transport,
+            self.session_store,
+            api_client_getter=lambda: self._api_client,
+        )
+        self._data_client = _WorkspaceClientProxy(self)
+        raw_api_timeout = getattr(self._api_client, "_timeout", None)
         if isinstance(raw_api_timeout, (int, float)) and float(raw_api_timeout) > _INTERACTIVE_CATALOG_TIMEOUT_S:
             try:
-                self.api_client._timeout = float(_INTERACTIVE_CATALOG_TIMEOUT_S)
+                self._api_client._timeout = float(_INTERACTIVE_CATALOG_TIMEOUT_S)
             except Exception:
                 pass
         if self.session_store.api_token():
-            self.api_client.set_token(self.session_store.api_token())
+            self._api_client.set_token(self.session_store.api_token())
 
         # J6: B2↔B4 软依赖在 Wave C 转硬 —— controller 侧直接持有凭据存取（DPAPI
         # 解密仅用于自动重登录；token 仍然恒 RAM-only）。
@@ -719,6 +804,78 @@ class _JavdbWorkspaceController(QObject):
         self._wire_signals()
         self._expose_on_page()
 
+    @property
+    def api_client(self):
+        return self._api_client
+
+    @api_client.setter
+    def api_client(self, value) -> None:
+        self._api_client = value
+        hybrid = getattr(self, "hybrid_client", None)
+        if hybrid is not None:
+            hybrid.api_client = value
+
+    def _active_detail_client(self):
+        if self._closed:
+            return None
+        if self.session_store.has_web_authenticated_session():
+            if self.hybrid_client is not None and not self.hybrid_client.is_closed():
+                return self._data_client
+        if self._api_client is None:
+            return None
+        return self._data_client
+
+    def _start_mirror_discovery(self) -> None:
+        """Silently discover official mirrors from /api/v1/startup in the background."""
+        if self._closed or self._startup_discovery_started:
+            return
+        self._startup_discovery_started = True
+        api = self._api_client
+        hybrid = self.hybrid_client
+        if api is None or hybrid is None or hybrid.is_closed():
+            return
+        if not callable(getattr(api, "startup", None)):
+            return
+
+        def _work(stop: Callable[[], bool]) -> list[str]:
+            def _cancelled() -> bool:
+                return self._closed or stop()
+
+            if _cancelled():
+                return []
+            try:
+                payload = hybrid.startup(cancel_check=_cancelled)
+            except Exception:
+                return []
+            if _cancelled():
+                return []
+            if isinstance(payload, Mapping):
+                try:
+                    return extract_official_mirrors_from_startup(payload)
+                except Exception:
+                    return []
+            return []
+
+        startup_worker = FnWorker(_work, parent=None, abandon=True)
+        self._startup_worker = startup_worker
+        QObject.connect(
+            startup_worker,
+            SIGNAL("done(PyObject,PyObject)"),
+            self,
+            lambda res, err, wk=startup_worker: self._on_mirror_discovery_done(wk, res, err),
+            Qt.QueuedConnection,
+        )
+        startup_worker.start()
+
+    def _on_mirror_discovery_done(self, worker: FnWorker, res: object, err: object) -> None:
+        if worker is self._startup_worker:
+            self._startup_worker = None
+        self._release_worker(worker)
+        if self._closed or err:
+            return
+        if isinstance(res, (list, tuple)) and res:
+            _log_step("mirrors", "startup", True, f"discovered={len(res)}")
+
     def _expose_on_page(self) -> None:
         # J7：_expose_on_dialog → _expose_on_page；属性挂到板块页上
         # （page.mode_tabs / page.mode_bar / page.mode_segment 随 J6 退役消失，测试对账）
@@ -749,14 +906,17 @@ class _JavdbWorkspaceController(QObject):
         self.auth_panel.refresh_requested.connect(self._on_refresh_requested)
         self.auth_panel.external_requested.connect(self._on_open_external)
 
-        # Web bridge（J6 方案 A headless）：仅保留与 headless 兼容的接线 ——
-        # HTML 兜底、页面状态与账号探测；媒体观察 / 同步 / 接管 / 全屏随 browser tab 退役
+        # Web bridge（J6 方案 A headless + 内置网页登录会话接管）
         self.web_bridge.page_state_changed.connect(self._on_web_page_state_changed)
         self.web_bridge.auth_changed.connect(self._on_web_auth_changed)
         self.web_bridge.html_snapshot_ready.connect(self._on_html_snapshot_ready)
         self.web_bridge.open_external_requested.connect(self._on_open_external)
         if hasattr(self.web_bridge, "sync_requested"):
             self.web_bridge.sync_requested.connect(self._on_home_requested)
+        if hasattr(self.web_bridge, "login_succeeded"):
+            self.web_bridge.login_succeeded.connect(self._on_web_login_succeeded)
+        if hasattr(self.web_bridge, "login_cancelled"):
+            self.web_bridge.login_cancelled.connect(self._on_web_login_cancelled)
 
         # Cinema stage（J6：item_selected 由板块页接管 → DbDetailPage 挂载）
         self.cinema_stage.category_selected.connect(self._on_category_selected)
@@ -799,16 +959,34 @@ class _JavdbWorkspaceController(QObject):
             return
         self._open_login_dialog()
 
+    def _build_login_dialog(self):
+        kwargs: dict[str, object] = {
+            "client": self.api_client,
+            "creds": self.cred_store,
+            "device_uuid": self.session_store.api_device_uuid() or "",
+        }
+        try:
+            sig = inspect.signature(JavdbLoginDialog)
+            params = sig.parameters
+            accepts_varkw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+            )
+            if accepts_varkw or "session" in params:
+                kwargs["session"] = self.session_store
+            if accepts_varkw or "transport" in params:
+                kwargs["transport"] = self.transport
+        except (TypeError, ValueError):
+            kwargs["session"] = self.session_store
+            kwargs["transport"] = self.transport
+        return JavdbLoginDialog(self.surface, **kwargs)
+
     def _open_login_dialog(self) -> None:
         if self._closed or self._login_dialog is not None:
             return
-        dialog = JavdbLoginDialog(
-            self.surface,
-            client=self.api_client,
-            creds=self.cred_store,
-            device_uuid=self.session_store.api_device_uuid() or "",
-        )
+        dialog = self._build_login_dialog()
         dialog.login_succeeded.connect(self._on_login_dialog_succeeded)
+        if hasattr(dialog, "cookie_login_succeeded"):
+            dialog.cookie_login_succeeded.connect(self._on_cookie_login_succeeded)
         if hasattr(dialog, "web_login_requested"):
             dialog.web_login_requested.connect(
                 lambda d=dialog: self._on_web_login_requested(d)
@@ -840,7 +1018,7 @@ class _JavdbWorkspaceController(QObject):
         if self.web_bridge is not None and self.web_bridge.is_available:
             self._reveal_web_view()
             self.web_bridge.open_login()
-            self.auth_panel.set_status_text("已在内置网页打开登录页，完成后点击首页返回目录")
+            self.auth_panel.set_status_text("已在内置网页打开登录页，完成后点击检查并返回")
         else:
             self.auth_panel.set_status_text("当前精简环境不支持内置网页，请使用访问令牌登录")
 
@@ -858,6 +1036,12 @@ class _JavdbWorkspaceController(QObject):
 
     def _hide_web_view(self) -> None:
         if self.web_bridge is not None:
+            end_login = getattr(self.web_bridge, "end_login", None)
+            if callable(end_login):
+                try:
+                    end_login()
+                except RuntimeError:
+                    pass
             try:
                 self.web_bridge.hide()
             except RuntimeError:
@@ -868,6 +1052,73 @@ class _JavdbWorkspaceController(QObject):
             except RuntimeError:
                 pass
 
+    def _on_web_login_cancelled(self) -> None:
+        if self._closed:
+            return
+        self._hide_web_view()
+        self.auth_panel.set_busy(False)
+        if self.session_store.api_token() or self.session_store.has_web_authenticated_session():
+            hint = (
+                self.session_store.account_hint
+                or self.session_store.web_user_label()
+                or _WEB_SESSION_LABEL
+            )
+            self._set_auth_state_safe(True, hint)
+        else:
+            self._set_auth_state_safe(False, "")
+            if self._login_note:
+                self.auth_panel.set_status_text(self._login_note)
+
+    def _on_web_login_succeeded(self, user_label: str = "") -> None:
+        if self._closed:
+            return
+        self._hide_web_view()
+        self._apply_web_auth_success(user_label, source="web")
+
+    def _on_cookie_login_succeeded(self, user_label: str = "") -> None:
+        if self._closed:
+            return
+        self._hide_web_view()
+        self._apply_web_auth_success(user_label, source="cookie")
+
+    def _apply_web_auth_success(self, user_label: str = "", *, source: str = "web") -> None:
+        if self._closed:
+            return
+        self._login_note = ""
+        raw_label = (
+            str(user_label or "").strip()
+            or self.session_store.web_user_label()
+            or self.session_store.account_hint
+        )
+        safe_label = redact_portal_text(raw_label).strip()
+        if not self.session_store.has_web_authenticated_session():
+            self.session_store.set_web_authenticated(True, user_label=safe_label)
+        elif safe_label and not self.session_store.web_user_label():
+            self.session_store.set_web_authenticated(
+                True,
+                user_label=safe_label,
+                site_base_url=self.session_store.preferred_site_base_url(),
+            )
+        if safe_label:
+            self.session_store.set_account_hint(safe_label)
+        self.auth_panel.set_busy(False)
+        self._set_auth_state_safe(True, safe_label or _WEB_SESSION_LABEL)
+        self._sync_remember_hint()
+        self._clear_detail_cache()
+        self._clear_catalog_cache()
+        if self.hybrid_client is not None:
+            self.hybrid_client.clear_html_cache()
+        _log_step("auth", f"{source}_login", True, "web session applied (RAM only)")
+        page = self._detail_page()
+        if page is not None:
+            page.reload()
+        self._load_catalog(
+            self._category_id,
+            keyword=self._keyword,
+            page=self._page,
+            force_refresh=True,
+        )
+
     def _on_login_dialog_succeeded(self, token: str, device_uuid: str, username: str) -> None:
         # B4 对话框已完成 client.login；controller 侧走既有登录流水线（token RAM-only）
         self._hide_web_view()
@@ -875,9 +1126,21 @@ class _JavdbWorkspaceController(QObject):
 
     def _set_auth_state_safe(self, authenticated: bool, account_hint: str = "") -> None:
         safe_hint = redact_portal_text(account_hint).strip()
-        self.auth_panel.set_auth_state(bool(authenticated), safe_hint)
+        web_only = (
+            bool(authenticated)
+            and not self.session_store.api_token()
+            and self.session_store.has_web_authenticated_session()
+        )
+        display_hint = safe_hint or (_WEB_SESSION_LABEL if web_only else "")
+        self.auth_panel.set_auth_state(bool(authenticated), display_hint)
         if authenticated:
-            self.auth_panel.set_status_text(f"已登录 · {safe_hint}" if safe_hint else f"已登录 · {_READY}")
+            if web_only:
+                if safe_hint and safe_hint != _WEB_SESSION_LABEL:
+                    self.auth_panel.set_status_text(f"已登录（{_WEB_SESSION_LABEL}） · {safe_hint}")
+                else:
+                    self.auth_panel.set_status_text(f"已登录（{_WEB_SESSION_LABEL}）")
+            else:
+                self.auth_panel.set_status_text(f"已登录 · {safe_hint}" if safe_hint else f"已登录 · {_READY}")
         else:
             self.auth_panel.set_status_text(f"未登录 · {_READY}")
 
@@ -896,6 +1159,8 @@ class _JavdbWorkspaceController(QObject):
         self._sync_remember_hint()
         self._clear_detail_cache()
         self._clear_catalog_cache()
+        if self.hybrid_client is not None:
+            self.hybrid_client.clear_html_cache()
         _log_step("auth", "login", True, "token applied (RAM only)")
         page = self._detail_page()
         if page is not None:  # 在详情页里登录：原地重载，不用退回目录再点一次
@@ -923,10 +1188,10 @@ class _JavdbWorkspaceController(QObject):
 
     def _try_auto_relogin(self) -> None:
         # J6 自动重登录闭环：未登录且 DPAPI 凭据 remember=True → client.login；
-        # device_uuid 恢复走 set_device_uuid（:647 既有路径）；明文密码用后立即清缓冲
+        # 已有网页/Cookie 会话时跳过旧版密码自动重登录；明文密码用后立即清缓冲
         if self._closed or self._login_worker is not None:
             return
-        if self.session_store.api_token():
+        if self.session_store.api_token() or self.session_store.has_web_authenticated_session():
             return
         store = self.cred_store
         if store is None:
@@ -966,7 +1231,12 @@ class _JavdbWorkspaceController(QObject):
 
             if _cancelled():
                 raise JavdbApiError("已取消", state=JavdbPageState.NETWORK_ERROR)
-            token, _info = client.login(username, pwd)
+            try:
+                token, _info = client.login(username, pwd)
+            except JavdbApiError as exc:
+                if _is_upgrade_required_error(exc):
+                    return ("upgrade_required", _clean_err(exc))
+                raise
             return (token, device_uuid or uuid.uuid4().hex)
 
         worker = FnWorker(_work, parent=None, abandon=True)
@@ -994,6 +1264,15 @@ class _JavdbWorkspaceController(QObject):
         if self._closed:
             return
         self.auth_panel.set_busy(False)
+        if (
+            isinstance(res, tuple)
+            and len(res) == 2
+            and res[0] == "upgrade_required"
+        ) or (err and _is_upgrade_required_error(err)):
+            _log_step("auth", "auto_relogin", False, "UpgradeRequired -> web/cookie prompt")
+            self._login_note = _CALM_LOGIN_PROMPT
+            self.auth_panel.set_status_text(self._login_note)
+            return
         if err or not isinstance(res, tuple) or len(res) != 2:
             reason = _clean_err(err) or "接口未返回令牌"
             _log_step("auth", "auto_relogin", False, reason)
@@ -1007,12 +1286,19 @@ class _JavdbWorkspaceController(QObject):
     def _on_logout_requested(self) -> None:
         if self._closed:
             return
+        self._hide_web_view()
         self._cancel_workers()
         self._set_play_busy(False)
+        self._login_note = ""
         self.player_window.stop_and_close()
         self._current_detail = None
         self._clear_detail_cache()
         self._clear_catalog_cache()
+        if self.hybrid_client is not None:
+            try:
+                self.hybrid_client.clear_html_cache()
+            except Exception:
+                pass
         try:
             self.cinema_stage.clear_stage()
         except Exception:
@@ -1225,7 +1511,15 @@ class _JavdbWorkspaceController(QObject):
         safe_hint = redact_portal_text(account_hint).strip()
         if safe_hint:
             self.session_store.set_account_hint(safe_hint)
-        self._set_auth_state_safe(bool(authenticated), safe_hint or self.session_store.account_hint)
+        is_authed = (
+            bool(authenticated)
+            or bool(self.session_store.api_token())
+            or bool(self.session_store.has_web_authenticated_session())
+        )
+        self._set_auth_state_safe(
+            is_authed,
+            safe_hint or self.session_store.account_hint or self.session_store.web_user_label(),
+        )
 
     def _handoff_stream_to_player(
         self,
@@ -1505,9 +1799,11 @@ class _JavdbWorkspaceController(QObject):
         cw, self._catalog_worker = self._catalog_worker, None
         dw, self._detail_worker = self._detail_worker, None
         lw, self._login_worker = self._login_worker, None
+        sw, self._startup_worker = self._startup_worker, None
         self._release_worker(cw)
         self._release_worker(dw)
         self._release_worker(lw)
+        self._release_worker(sw)
         if not self._closed:
             try:
                 self.auth_panel.set_busy(False)
@@ -1516,6 +1812,12 @@ class _JavdbWorkspaceController(QObject):
                 pass
 
     def _api_available(self) -> bool:
+        if self._closed:
+            return False
+        if self.session_store.has_web_authenticated_session():
+            hybrid = self.hybrid_client
+            if hybrid is not None and not hybrid.is_closed():
+                return True
         client = self.api_client
         return client is not None and not client.is_closed()
 
@@ -1565,7 +1867,14 @@ class _JavdbWorkspaceController(QObject):
 
         timeout_s = max(0.05, float(self._catalog_timeout_s))
         if self._api_available():
-            self.auth_panel.set_busy(True, "正在加载目录 · 官方接口")
+            web_only = (
+                not self.session_store.api_token()
+                and self.session_store.has_web_authenticated_session()
+            )
+            self.auth_panel.set_busy(
+                True,
+                f"正在加载目录 · {_WEB_SESSION_LABEL}" if web_only else "正在加载目录 · 官方接口",
+            )
             work = self._make_api_catalog_work(
                 clean_cat, keyword=clean_kw, page=page_num, gen=gen, timeout_s=timeout_s
             )
@@ -1679,11 +1988,20 @@ class _JavdbWorkspaceController(QObject):
         gen: int,
         timeout_s: float = _INTERACTIVE_CATALOG_TIMEOUT_S,
     ) -> Callable[[Callable[[], bool]], JavdbCatalogResult]:
-        client = self.api_client
+        client = self._data_client
         stage = self.cinema_stage
         token = self.session_store.api_token()
-        client.set_token(token)
+        web_auth = bool(self.session_store.has_web_authenticated_session())
+        is_authed = bool(token) or web_auth
+        if self.api_client is not None and hasattr(self.api_client, "set_token"):
+            self.api_client.set_token(token)
         hint = self.session_store.account_hint
+        web_label = self.session_store.web_user_label() if web_auth else ""
+        effective_hint = (
+            (hint or web_label or (_WEB_SESSION_LABEL if web_auth else ""))
+            if is_authed
+            else ""
+        )
         clean_keyword = str(keyword or "").strip()
         deadline = time.monotonic() + max(0.05, float(timeout_s))
 
@@ -1738,11 +2056,14 @@ class _JavdbWorkspaceController(QObject):
                     state=JavdbPageState.NETWORK_ERROR,
                     message="目录加载超时，请检查网络或代理后重试",
                 )
-            return records_to_catalog_result(
+            result = records_to_catalog_result(
                 data,
-                authenticated=bool(token),
-                account_hint=hint if token else "",
+                authenticated=is_authed,
+                account_hint=effective_hint,
             )
+            if isinstance(data, Mapping) and data.get("source") == "web_html" and "has_next_page" in data:
+                result = replace(result, has_next_page=bool(data["has_next_page"]))
+            return result
 
         return _work
 
@@ -1850,7 +2171,7 @@ class _JavdbWorkspaceController(QObject):
         item: CinemaItem,
         gen: int,
     ) -> Callable[[Callable[[], bool]], JavdbDetailResult]:
-        client = self.api_client
+        client = self._data_client
         store = self.session_store
         movie_id = _movie_id_of(item)
 
@@ -1865,6 +2186,7 @@ class _JavdbWorkspaceController(QObject):
                     message=state_label(JavdbPageState.NO_ONLINE_SOURCE),
                 )
             token = store.api_token()
+            has_auth = bool(token) or bool(store.has_web_authenticated_session())
             data = self._get_cached_detail(movie_id)
             if data is None:
                 try:
@@ -1882,7 +2204,7 @@ class _JavdbWorkspaceController(QObject):
             previews = preview_candidates_from_detail(data)
             full_candidates: list[JavdbStreamCandidate] = []
             extra_message = ""
-            if token:
+            if has_auth:
                 vip_denied = False
                 last_error = ""
                 for source_id in extract_play_source_ids(data)[:4]:
@@ -1975,6 +2297,7 @@ class _JavdbWorkspaceController(QObject):
             self.cinema_stage.shutdown,
             self.web_bridge.shutdown,
             self.transport.close,
+            lambda: self.hybrid_client.close() if self.hybrid_client is not None else None,
             lambda: self.api_client.close() if self.api_client is not None else None,
             lambda: self.session_store.clear(remove_dpapi_file=False),
         ):

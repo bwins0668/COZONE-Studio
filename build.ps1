@@ -1,26 +1,28 @@
-﻿# Builds COZONE into portable folders + zips.
-#   powershell -File build.ps1          -> COZONE-win64-v<ver>.zip (完整版, default full-only, with built-in login browser)
-#   powershell -File build.ps1 -Full    -> full only
-#   powershell -File build.ps1 -Lite    -> lite only (legacy opt-in)
-#   powershell -File build.ps1 -NoZip   -> build the folder(s) only
+﻿# Builds COZONE into tested application folders and the Windows Setup EXE installer.
+#   powershell -File build.ps1          -> COZONE-Setup-win64-v<ver>.exe + SHA256SUMS-win64.txt (完整版, default full-only, with built-in login browser)
+#   powershell -File build.ps1 -Full    -> full Setup EXE installer
+#   powershell -File build.ps1 -Lite -NoZip -> lite folder only (legacy opt-in, no installer)
+#   powershell -File build.ps1 -NoZip   -> build the folder(s) only (alias: -NoInstaller)
 # Build dirs live in a short temp path because deep Qt paths exceed Windows' 260-char limit.
 # Nothing is written into the repository (it may live in a synced folder): dist/work dirs are
-# %LOCALAPPDATA%\Temp\og\dist-<variant> / build-<variant>, zips go to %LOCALAPPDATA%\Temp\og\release\.
+# %LOCALAPPDATA%\Temp\og\dist-<variant> / build-<variant>, installers go to %LOCALAPPDATA%\Temp\og\release\.
 # Dependencies are installed from requirements.lock.txt (exact versions) so builds are reproducible;
 # requirements.txt stays the loose spec for development.
 #   powershell -File build.ps1 -Tag b    -> build into dist-full-b / dist-lite-b (e.g. while a soak test still runs the
-#                                          exe from the default folders); zips keep their normal names
+#                                          exe from the default folders); installers keep their normal names
 # The native dependencies (deno, yt-dlp-ejs, and v0.44 libtorrent for the full variant) come from
 # requirements.native.lock.txt, installed with --require-hashes --no-deps, from local wheel folders when there are any:
 #   -NativeWheels "<dir>;<dir>"          (default: the subfolders of %LOCALAPPDATA%\Temp\og\dl014 when it exists, else PyPI)
 #   -WheelHouse <dir>                    -> requirements.lock.txt from that folder only (an offline build)
 #   -Venv <dir> / -OutRoot <dir>         -> another build venv / another folder for dist-*, build-*, release and the
 #                                          selfcheck files (defaults: %LOCALAPPDATA%\Temp\og\venv and ...\og)
+#   -NativeSourceCompanion <path>        -> path to NOTICE GPL source companion (alias: -NativeSourceZip)
 #   -SkipDependencies                  -> verify the existing locked versions; never install packages or create a venv
 # Every bundle must pass --native-probe js with an isolated profile.  v0.44: the full bundle carries the built-in
 # BT transport (libtorrent + bt_engine / bt_session), the lite bundle excludes it (the runtime gate reports the hint).
-param([switch]$Full, [switch]$Lite, [switch]$NoZip, [string]$Tag = "", [string]$NativeWheels = "",
-      [string]$WheelHouse = "", [string]$Venv = "", [string]$OutRoot = "", [switch]$SkipDependencies)
+param([switch]$Full, [switch]$Lite, [Alias('NoInstaller')][switch]$NoZip, [string]$Tag = "", [string]$NativeWheels = "",
+      [string]$WheelHouse = "", [string]$Venv = "", [string]$OutRoot = "", [switch]$SkipDependencies,
+      [Alias('NativeSourceZip')][string]$NativeSourceCompanion = "")
 $ErrorActionPreference = "Stop"
 # Probe runs of the built exe (gui-exit-gate) must never add or repair the user's desktop shortcut.
 $env:COZONE_NO_DESKTOP_SHORTCUT = "1"
@@ -389,41 +391,53 @@ function Build-Variant([string]$name, [bool]$lite) {
         throw "gui-exit-gate ${name}: clean exit failed (quit_exit=$quitCode, exited=$cleanExited, gui_exit=$(if ($cleanExited) { $tp.ExitCode } else { 'TIMEOUT' }))"
     }
     Write-Host ("gui-exit-gate {0}: passed (exit 0)" -f $name)
+    & $py -B -X utf8 (Join-Path $root "tools\privacy_gate.py") --tree $folder
+    if ($LASTEXITCODE -ne 0) { throw "privacy_gate refused built dist tree for ${name} (exit $LASTEXITCODE)" }
     if ($NoZip) { return }
-    $zipName = $(if ($lite) { "COZONE-win64-lite-v$version.zip" } else { "COZONE-win64-v$version.zip" })
-    $zip = Join-Path $release $zipName
-    if (Test-Path $zip) { Remove-Item $zip }
-    $packZip = @'
-import os, sys, zipfile
-from pathlib import Path
-src = Path(sys.argv[1]).resolve()
-dst = Path(sys.argv[2]).resolve()
-root_name = src.name
-with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, allowZip64=True) as zf:
-    for dirpath, dirnames, filenames in os.walk(src):
-        dirnames.sort()
-        rel_dir = Path(dirpath).relative_to(src)
-        for fn in sorted(filenames):
-            full = Path(dirpath) / fn
-            arc = (Path(root_name) / rel_dir / fn).as_posix()
-            zf.write(full, arc)
-'@
-    $packZip | & $py - $folder $zip
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zip -PathType Leaf)) {
-        throw "Python level-9 zip archive build failed for $zip"
+    if ($lite) { throw "Windows Setup installer supports Full variant only (pass -NoZip to build lite dist folder only)" }
+
+    # Permanently retire same-version Windows ZIP artifacts from release\ before compiling the Setup EXE.
+    $staleArchivePattern = '^COZONE-win64(?:-[A-Za-z0-9]+)?-v' + [regex]::Escape($version) + '\.zip$'
+    Get-ChildItem -LiteralPath $release -File -Filter '*.zip' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match $staleArchivePattern } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+
+    $installerArgs = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', (Join-Path $root 'tools\build_installer.ps1'),
+        '-Version', $version,
+        '-DistDir', $folder,
+        '-OutDir', $release,
+        '-OutRoot', $og,
+        '-Python', $py
+    )
+    $resolvedNativeZip = $NativeSourceCompanion
+    if (-not $resolvedNativeZip) {
+        $candidateNativeZip = Join-Path $og 'OmniGrab-native-sources-v0.26.0.zip'
+        if (Test-Path -LiteralPath $candidateNativeZip -PathType Leaf) {
+            $resolvedNativeZip = $candidateNativeZip
+        }
     }
-    Write-Host ("Zip: {0}  ({1:N0} MB)" -f $zip, ((Get-Item $zip).Length / 1MB))
+    if ($resolvedNativeZip) {
+        $installerArgs += @('-NativeSourceZip', $resolvedNativeZip)
+    }
+    & powershell @installerArgs
+    if ($LASTEXITCODE -ne 0) { throw "build_installer.ps1 failed for $folder (exit $LASTEXITCODE)" }
+
+    $setupExe = Join-Path $release "COZONE-Setup-win64-v$version.exe"
+    if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
+        throw "Expected Windows Setup EXE was not produced: $setupExe"
+    }
+    Write-Host ("Setup EXE: {0}  ({1:N1} MB)" -f $setupExe, ((Get-Item -LiteralPath $setupExe).Length / 1MB))
 }
 
 if ($Full) { Build-Variant "full" $false }
 if ($Lite) { Build-Variant "lite" $true }
 Remove-Item Env:OG_LITE -ErrorAction SilentlyContinue
 if (-not $NoZip) {
-    $manifestArgs = @((Join-Path $root "tools\release_gate.py"), "manifest", "--root", $og, "--version", $version)
-    if ($Full) { $manifestArgs += @("--variant", "full") }
-    if ($Lite) { $manifestArgs += @("--variant", "lite") }
+    $manifestArgs = @((Join-Path $root "tools\release_gate.py"), "manifest", "--root", $og, "--version", $version, "--variant", "full")
     if ($Tag) { $manifestArgs += @("--tag", $Tag) }
-    & $py -X utf8 @manifestArgs
+    & $py -B -X utf8 @manifestArgs
     if ($LASTEXITCODE -ne 0) { throw "release_gate manifest generation/verification failed" }
 }
 Write-Host "Release folder: $release"

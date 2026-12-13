@@ -209,6 +209,17 @@ except Exception:  # pragma: no cover
     _shiboken6 = None
 
 
+def _qt_valid(obj: object | None) -> bool:
+    if obj is None:
+        return False
+    if _shiboken6 is not None:
+        try:
+            return bool(_shiboken6.isValid(obj))
+        except Exception:
+            return False
+    return True
+
+
 def _qevent_cpp_ptr(event: QEvent) -> int:
     if _shiboken6 is not None:
         try:
@@ -371,11 +382,22 @@ class StudioWindow(QMainWindow):
 
     def __init__(self, settings: Settings, *, start_in_tray: bool = False, resume_restored: bool = False,
                  parent: QWidget | None = None):
+        try:
+            QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings, True)
+        except Exception:
+            pass
         super().__init__(parent)
         self.s = settings
         self._start_in_tray = bool(start_in_tray)
         self._force_quit = False
         self._shut = False
+        self._closing = False
+        self._db_portal: QWidget | None = None
+        self._portal_shell_takeover: bool = False
+        self._portal_takeover_state: dict[str, bool] = {}
+        self._raising_db_portal: bool = False
+        self._pending_hide_portal_close: bool = False
+        self._portal_guarded_overlays: tuple[QWidget, ...] = ()
         self._rail_collapsed = False
         self._user_rail_override: bool | None = None
         self._current_workspace = "cinema"
@@ -497,6 +519,7 @@ class StudioWindow(QMainWindow):
 
         # 2. Body split: Collapsible AnimatedNavRail + FadeSlideStack Main Stage
         body = QWidget(self._central)
+        self._body = body
         body_lay = QHBoxLayout(body)
         body_lay.setContentsMargins(0, 0, 0, 0)
         body_lay.setSpacing(0)
@@ -689,6 +712,15 @@ class StudioWindow(QMainWindow):
         self.clip_bar = ClipboardBar(self._central)
         self.drop_overlay = DropZoneOverlay(self._central)
         self._theme_veil = WindowThemeVeil(self._central)
+        self._portal_guarded_overlays = (
+            self.popover,
+            self.drawer,
+            self.toast,
+            self.clip_bar,
+            self.drop_overlay,
+        )
+        for ov in self._portal_guarded_overlays:
+            ov.installEventFilter(self)
 
         self._wire_signals()
         self._setup_shortcuts()
@@ -1026,11 +1058,58 @@ class StudioWindow(QMainWindow):
     def _adopt_library(self, lib) -> None:
         self.host.adopt_library(lib)
 
+    def _flash_toast(
+        self,
+        message: str,
+        duration_ms: int = 2800,
+        *,
+        level: str | None = None,
+        action_text: str = "",
+        on_action=None,
+    ) -> None:
+        if self._shut or getattr(self, "_closing", False):
+            return
+        toast = getattr(self, "toast", None)
+        if not _qt_valid(toast):
+            return
+        try:
+            toast.flash(
+                message,
+                duration_ms=duration_ms,
+                level=level,
+                action_text=action_text,
+                on_action=on_action,
+            )
+        except RuntimeError:
+            return
+        if self._portal_shell_takeover:
+            self._raise_active_db_portal()
+
+    def _offer_clip_bar(
+        self,
+        raw_text: str,
+        summary: str,
+        *,
+        can_pick: bool = False,
+        duration_ms: int = 10000,
+    ) -> None:
+        if self._shut or getattr(self, "_closing", False):
+            return
+        bar = getattr(self, "clip_bar", None)
+        if not _qt_valid(bar):
+            return
+        try:
+            bar.offer(raw_text, summary, can_pick=can_pick, duration_ms=duration_ms)
+        except RuntimeError:
+            return
+        if self._portal_shell_takeover:
+            self._raise_active_db_portal()
+
     def notify(self, text: str, title: str = "", level: str = "info", tray: bool = False,
                timeout_ms: int = 3200, actions=None, key: str = "") -> None:
         self.host.notify(text, title=title or "COZONE", level=level, actions=actions or (), key=key)
         if timeout_ms >= 0:
-            self.toast.flash(text, duration_ms=max(1800, timeout_ms) if timeout_ms else 3200, level=level)
+            self._flash_toast(text, duration_ms=max(1800, timeout_ms) if timeout_ms else 3200, level=level)
         if tray and self._tray is not None and self._tray.isVisible() and not self.isVisible():
             try:
                 self._tray.showMessage(title or "COZONE", text, QSystemTrayIcon.Information, 3500)
@@ -1087,7 +1166,7 @@ class StudioWindow(QMainWindow):
         self._bridge_takeover_signal.connect(self._on_bridge_takeover, Qt.QueuedConnection)
         self._bridge_admit_signal.connect(self._on_bridge_admit, Qt.QueuedConnection)
         self._lan_invoke_signal.connect(lambda fn: fn() if callable(fn) else None, Qt.QueuedConnection)
-        self.host.toast_requested.connect(self.toast.flash)
+        self.host.toast_requested.connect(self._flash_toast)
         self.host.tasks_updated.connect(self._refresh_shell_badges)
         self.host.notices_changed.connect(self._refresh_shell_badges)
         if hasattr(self.host, "persistence_state_changed"):
@@ -1098,6 +1177,112 @@ class StudioWindow(QMainWindow):
         self.host.update_action_requested.connect(
             lambda: (self.switch_page("control"), self.page_control.select_tab("health"), self.page_control._open_updater())
         )
+
+    def _active_db_portal_widget(self) -> QWidget | None:
+        portal = getattr(self, "_db_portal", None)
+        if isinstance(portal, QWidget) and _qt_valid(portal):
+            try:
+                if not getattr(portal, "_closing", False) and not getattr(portal, "_parked", False):
+                    return portal
+            except RuntimeError:
+                pass
+        central = getattr(self, "_central", None)
+        if isinstance(central, QWidget) and _qt_valid(central):
+            try:
+                for w in central.findChildren(QWidget, "dbPortal"):
+                    if _qt_valid(w) and not getattr(w, "_closing", False) and not getattr(w, "_parked", False):
+                        return w
+            except RuntimeError:
+                pass
+        return None
+
+    def _raise_active_db_portal(self) -> None:
+        if (
+            not self._portal_shell_takeover
+            or self._raising_db_portal
+            or self._shut
+            or getattr(self, "_closing", False)
+            or not _qt_valid(self)
+        ):
+            return
+        portal = self._active_db_portal_widget()
+        if portal is None or not _qt_valid(portal):
+            return
+        self._raising_db_portal = True
+        try:
+            portal.raise_()
+        except RuntimeError:
+            pass
+        finally:
+            self._raising_db_portal = False
+
+    def set_portal_shell_takeover(self, active: bool) -> None:
+        """Hide & disable underlying shell chrome/body while DbPortalOverlay owns the window."""
+        want = bool(active)
+        if not _qt_valid(self) or self._shut or getattr(self, "_closing", False):
+            self._portal_shell_takeover = False
+            self._portal_takeover_state.clear()
+            return
+        was_active = bool(self._portal_shell_takeover)
+        omnibar = getattr(self, "omnibar", None)
+        body = getattr(self, "_body", None)
+        if want:
+            self._portal_shell_takeover = True
+            if not was_active:
+                self._portal_takeover_state = {
+                    "omnibar_visible": bool(not omnibar.isHidden()) if _qt_valid(omnibar) else True,
+                    "omnibar_enabled": bool(omnibar.isEnabled()) if _qt_valid(omnibar) else True,
+                    "body_visible": bool(not body.isHidden()) if _qt_valid(body) else True,
+                    "body_enabled": bool(body.isEnabled()) if _qt_valid(body) else True,
+                    "was_shell_fs": bool(
+                        self._cinema_fullscreen or self._live_fullscreen or self._ebook_fullscreen
+                    ),
+                }
+            for ov in (
+                getattr(self, "popover", None),
+                getattr(self, "_workspace_popover", None),
+            ):
+                if _qt_valid(ov):
+                    try:
+                        if ov.isVisible() and hasattr(ov, "dismiss"):
+                            ov.dismiss()
+                    except RuntimeError:
+                        pass
+            for widget in (omnibar, body):
+                if _qt_valid(widget):
+                    try:
+                        if widget.isEnabled():
+                            widget.setEnabled(False)
+                        if not widget.isHidden():
+                            widget.hide()
+                    except RuntimeError:
+                        pass
+            self._raise_active_db_portal()
+            return
+
+        self._portal_shell_takeover = False
+        saved = dict(self._portal_takeover_state)
+        self._portal_takeover_state.clear()
+        if not was_active:
+            return
+        any_shell_fs = bool(self._cinema_fullscreen or self._live_fullscreen or self._ebook_fullscreen)
+        if _qt_valid(omnibar):
+            try:
+                omnibar.setEnabled(bool(saved.get("omnibar_enabled", True)))
+                want_omni_show = (not any_shell_fs) and (
+                    bool(saved.get("omnibar_visible", True)) or bool(saved.get("was_shell_fs", False))
+                )
+                if want_omni_show and omnibar.isHidden():
+                    omnibar.show()
+            except RuntimeError:
+                pass
+        if _qt_valid(body):
+            try:
+                body.setEnabled(bool(saved.get("body_enabled", True)))
+                if bool(saved.get("body_visible", True)) and body.isHidden():
+                    body.show()
+            except RuntimeError:
+                pass
 
     def _open_db_portal(self) -> None:
         # E2 惰性接线：帮助手势四击后打开 DB 门户覆盖层（B1 open_portal 自带去重）
@@ -1112,7 +1297,12 @@ class StudioWindow(QMainWindow):
         except ImportError:
             self._close_db_portal()
             return
-        park_portal(self)
+        try:
+            park_portal(self)
+        except RuntimeError:
+            self._db_portal = None
+        if self._portal_shell_takeover:
+            self.set_portal_shell_takeover(False)
         if self._db_fullscreen:
             self._set_db_window_fullscreen(False)
 
@@ -1122,13 +1312,26 @@ class StudioWindow(QMainWindow):
         try:
             from .db_portal import close_portal
         except ImportError:
-            for obj_name in ("dbPortal", "dbPortalParked"):
-                for portal in self.findChildren(QWidget, obj_name):
-                    portal.deleteLater()
+            if _qt_valid(self):
+                for obj_name in ("dbPortal", "dbPortalParked"):
+                    for portal in self.findChildren(QWidget, obj_name):
+                        if _qt_valid(portal):
+                            try:
+                                portal.deleteLater()
+                            except RuntimeError:
+                                pass
+            self._db_portal = None
+            if self._portal_shell_takeover:
+                self.set_portal_shell_takeover(False)
             if self._db_fullscreen:
                 self._set_db_window_fullscreen(False)
             return
-        close_portal(self)
+        try:
+            close_portal(self)
+        except RuntimeError:
+            self._db_portal = None
+        if self._portal_shell_takeover:
+            self.set_portal_shell_takeover(False)
         if self._db_fullscreen:
             self._set_db_window_fullscreen(False)
 
@@ -1147,7 +1350,11 @@ class StudioWindow(QMainWindow):
     @property
     def _db_portal_active(self) -> bool:
         # E5 状态来源选择：按 objectName 扫描活动覆盖层，跳过已进入 _closing / 显式隐藏但尚未 DeferredDelete 的残影
+        if not _qt_valid(self):
+            return False
         for w in self.findChildren(QWidget, "dbPortal"):
+            if not _qt_valid(w):
+                continue
             try:
                 if getattr(w, "_closing", False):
                     continue
@@ -1196,7 +1403,7 @@ class StudioWindow(QMainWindow):
         if key == "cinema_watch":
             pc = self._ensure_cinema_page()
             if getattr(pc, "_cur_item", None) is None:
-                self.toast.flash("请先在片库选择影片")
+                self._flash_toast("请先在片库选择影片")
                 self.switch_page("cinema_discover")
                 return
         if key in _EBOOK_NAV_KEYS and self._current_workspace != "ebook":
@@ -1407,7 +1614,7 @@ class StudioWindow(QMainWindow):
             return
         sink = player.video_sink() if hasattr(player, "video_sink") else None
         if sink is None:
-            self.toast.flash("播放后可打开小窗")
+            self._flash_toast("播放后可打开小窗")
             return
         if self._live_fullscreen:
             self._set_live_fullscreen(False)
@@ -1418,7 +1625,7 @@ class StudioWindow(QMainWindow):
         if self.page_cinema is not None:
             self.page_cinema._pip_keep_alive = (ws_id == "cinema")
         self.pip_window.attach(ws_id, player, title or "小窗")
-        self.toast.flash("小窗已打开，切换页面后仍会播放")
+        self._flash_toast("小窗已打开，切换页面后仍会播放")
 
     def _on_pip_closed_by_user(self, ws_id: str) -> None:
         # the button reads 「关闭小窗并停止播放」: the window is gone, its player must not go on unseen
@@ -1539,6 +1746,14 @@ class StudioWindow(QMainWindow):
         if watched is self.page_live and event.type() == QEvent.Hide:
             if not self._is_pip_keeping("live"):
                 self._stop_live_playback()
+        elif (
+            self._portal_shell_takeover
+            and not self._shut
+            and not getattr(self, "_closing", False)
+            and event.type() in (QEvent.Show, QEvent.ZOrderChange)
+            and watched in self._portal_guarded_overlays
+        ):
+            self._raise_active_db_portal()
         return super().eventFilter(watched, event)
 
     def _cycle_workspace(self) -> None:
@@ -1579,7 +1794,8 @@ class StudioWindow(QMainWindow):
         else:
             if self.page_live is not None:
                 self.page_live.set_fullscreen_mode(False)
-            self.omnibar.show()
+            if not self._portal_shell_takeover:
+                self.omnibar.show()
             self.nav_rail.show()
             self.omnibar.set_nav_rail_visible(True)
             if self.isVisible() and not self.isMinimized():
@@ -1628,7 +1844,8 @@ class StudioWindow(QMainWindow):
                 self.page_cinema.set_fullscreen_mode(True)
             self.showFullScreen()
         else:
-            self.omnibar.show()
+            if not self._portal_shell_takeover:
+                self.omnibar.show()
             self.nav_rail.show()
             self.omnibar.set_nav_rail_visible(True)
             if self.page_cinema is not None:
@@ -1656,7 +1873,13 @@ class StudioWindow(QMainWindow):
             self._pre_fs_maximized = self.isMaximized()
             self.showFullScreen()
         else:
-            if self.isVisible() and not self.isMinimized() and not getattr(self, "_in_hide_event", False):
+            if (
+                not self._shut
+                and not getattr(self, "_closing", False)
+                and self.isVisible()
+                and not self.isMinimized()
+                and not getattr(self, "_in_hide_event", False)
+            ):
                 if self._pre_fs_maximized:
                     self.showMaximized()
                 else:
@@ -1729,7 +1952,8 @@ class StudioWindow(QMainWindow):
                 self._page_ebook.set_fullscreen_mode(True)
             self.showFullScreen()
         else:
-            self.omnibar.show()
+            if not self._portal_shell_takeover:
+                self.omnibar.show()
             self.nav_rail.show()
             self.omnibar.set_nav_rail_visible(True)
             if self._page_ebook is not None and hasattr(self._page_ebook, "set_fullscreen_mode"):
@@ -1819,7 +2043,7 @@ class StudioWindow(QMainWindow):
             return False
         fp = Path(raw).resolve()
         if not fp.is_file():
-            self.toast.flash("未找到本地视频文件")
+            self._flash_toast("未找到本地视频文件")
             return False
         if self._is_pip_keeping("live"):
             self._close_pip()
@@ -1865,7 +2089,7 @@ class StudioWindow(QMainWindow):
                 updated_at=time.time(),
             )
         pg.open_item(item, auto_play=True, resume_entry=resume_entry)
-        self.toast.flash(f"已在影院打开：{fp.name}")
+        self._flash_toast(f"已在影院打开：{fp.name}")
         return True
 
     def enqueue_local_audio_in_music(self, file_paths: object) -> int:
@@ -1880,7 +2104,7 @@ class StudioWindow(QMainWindow):
             if fp.is_file():
                 resolved.append(fp)
         if not resolved:
-            self.toast.flash("未找到可播放的本地音频文件")
+            self._flash_toast("未找到可播放的本地音频文件")
             return 0
         self._stop_library_lightbox()
         self.switch_workspace("music", target_page="music_player")
@@ -1890,7 +2114,7 @@ class StudioWindow(QMainWindow):
         custom_fn = getattr(pg, "enqueue_local_files", None)
         if callable(custom_fn):
             n = int(custom_fn([str(p) for p in resolved]) or 0)
-            self.toast.flash(f"已将 {n or len(resolved)} 首本地音频加入音乐队列")
+            self._flash_toast(f"已将 {n or len(resolved)} 首本地音频加入音乐队列")
             return n or len(resolved)
 
         from .page_music import _MusicQueueTrack
@@ -1920,7 +2144,7 @@ class StudioWindow(QMainWindow):
         pg._play_queue_index(start_idx)
         if hasattr(pg, "set_section"):
             pg.set_section("music_player")
-        self.toast.flash(f"已将 {len(resolved)} 首本地音频加入音乐队列")
+        self._flash_toast(f"已将 {len(resolved)} 首本地音频加入音乐队列")
         return len(resolved)
 
     def _open_library_item_from_palette(self, item_id: int, fallback_query: str = "") -> None:
@@ -2547,17 +2771,17 @@ class StudioWindow(QMainWindow):
         """True when client pos may initiate Win32 frameless caption drag."""
         portal = getattr(self, "_db_portal", None)
         try:
-            if not (isinstance(portal, QWidget) and portal.isVisible()):
+            if not (isinstance(portal, QWidget) and _qt_valid(portal) and portal.isVisible()):
                 portal = next(
-                    (w for w in self.findChildren(QWidget, "dbPortal") if w.isVisible()),
+                    (w for w in self.findChildren(QWidget, "dbPortal") if _qt_valid(w) and w.isVisible()),
                     None,
                 )
         except RuntimeError:
             portal = next(
-                (w for w in self.findChildren(QWidget, "dbPortal") if w.isVisible()),
+                (w for w in self.findChildren(QWidget, "dbPortal") if _qt_valid(w) and w.isVisible()),
                 None,
             )
-        if portal is not None:
+        if portal is not None and _qt_valid(portal):
             fn = getattr(portal, "is_drag_region", None)
             return bool(fn(portal.mapFrom(self, pos))) if callable(fn) else False
         for ov in (
@@ -2566,9 +2790,9 @@ class StudioWindow(QMainWindow):
             getattr(self, "drawer", None),
             getattr(self, "drop_overlay", None),
         ):
-            if ov is not None and ov.isVisible() and ov.geometry().contains(pos):
+            if _qt_valid(ov) and ov.isVisible() and ov.geometry().contains(pos):
                 return False
-        if not self.omnibar.isVisible():
+        if not _qt_valid(getattr(self, "omnibar", None)) or not self.omnibar.isVisible():
             return False
         return self.omnibar.is_drag_region(self.omnibar.mapFrom(self, pos))
 
@@ -2628,7 +2852,9 @@ class StudioWindow(QMainWindow):
 
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
-        if event.type() == QEvent.WindowStateChange and hasattr(self, "omnibar"):
+        if self._shut or getattr(self, "_closing", False):
+            return
+        if event.type() == QEvent.WindowStateChange and _qt_valid(getattr(self, "omnibar", None)):
             self.omnibar.set_maximized(self.isMaximized())
             if self.isMinimized():
                 if self._db_portal_active or getattr(self, "_db_portal", None) is not None:
@@ -2647,12 +2873,31 @@ class StudioWindow(QMainWindow):
             ):
                 self._restore_live_window_mode()
 
-    def hideEvent(self, event) -> None:  # noqa: N802
-        if not self._shut:
+    def _close_db_portal_if_still_hidden(self) -> None:
+        self._pending_hide_portal_close = False
+        if self._shut or getattr(self, "_closing", False) or not _qt_valid(self):
+            return
+        if not (self.isHidden() or not self.isVisible()):
+            return
+        if self._db_portal_active or getattr(self, "_db_portal", None) is not None:
             self._in_hide_event = True
             try:
+                self._close_db_portal()
+            finally:
+                self._in_hide_event = False
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if not self._shut and not getattr(self, "_closing", False):
+            self._in_hide_event = True
+            try:
+                # Defer portal teardown to the next event-loop tick so Qt6 qwindows
+                # RasterSurface -> Direct3DSurface HWND recreation (triggered by the
+                # first QWebEngineView inside DbPortalOverlay) never destroys the
+                # web view mid-upgrade with a synchronous 0xC0000005 crash.
                 if self._db_portal_active or getattr(self, "_db_portal", None) is not None:
-                    self._close_db_portal()
+                    if not getattr(self, "_pending_hide_portal_close", False):
+                        self._pending_hide_portal_close = True
+                        QTimer.singleShot(0, self, self._close_db_portal_if_still_hidden)
                 if self._ebook_fullscreen:
                     self._set_ebook_fullscreen(False)
                 self._stop_live_playback()
@@ -2664,15 +2909,19 @@ class StudioWindow(QMainWindow):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        if self._shut or getattr(self, "_closing", False):
+            return
         if self._live_restore_pending and not self._live_fullscreen and not self.isMinimized():
             self._restore_live_window_mode()
         self._apply_win32_frameless_style()
         apply_windows_titlebar(self)
+        if self._portal_shell_takeover:
+            self._raise_active_db_portal()
         QTimer.singleShot(
             0,
             self,
             lambda: None
-            if self._shut
+            if self._shut or getattr(self, "_closing", False) or not _qt_valid(getattr(self, "nav_rail", None))
             else self.nav_rail.set_active_button(self._nav_buttons.get(self._current_page), animate=False),
         )
 
@@ -2691,36 +2940,41 @@ class StudioWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if self._shut or getattr(self, "_closing", False) or not _qt_valid(self):
+            return
         narrow = self.width() < 1080
-        if hasattr(self, "omnibar"):
+        if _qt_valid(getattr(self, "omnibar", None)):
             self.omnibar.set_compact(narrow)
         if self._user_rail_override is False and narrow and not self._rail_collapsed:
             self._set_rail_collapsed(True)
         else:
             self._apply_adaptive_rail_metrics()
-            if hasattr(self, "nav_rail"):
+            if _qt_valid(getattr(self, "nav_rail", None)):
                 self.nav_rail.set_active_button(self._nav_buttons.get(self._current_page), animate=False)
-        if hasattr(self, "drawer") and self.drawer.isVisible():
-            self.drawer.place()
-        if hasattr(self, "popover") and self.popover.isVisible():
-            self.popover.place()
-        ws_pop = getattr(self, "_workspace_popover", None)
-        if ws_pop is not None and ws_pop.isVisible():
-            ws_pop.place()
-        if hasattr(self, "toast") and self.toast.isVisible():
-            self.toast.place()
-        if hasattr(self, "clip_bar") and self.clip_bar.isVisible():
-            self.clip_bar.place()
-        pal = getattr(self, "_cmd_palette", None)
-        if pal is not None and pal.isVisible():
-            pal.place()
-        qhelp = getattr(self, "_quick_help", None)
-        if qhelp is not None and qhelp.isVisible():
-            qhelp.place()
+        for ov in (
+            getattr(self, "drawer", None),
+            getattr(self, "popover", None),
+            getattr(self, "_workspace_popover", None),
+            getattr(self, "toast", None),
+            getattr(self, "clip_bar", None),
+            getattr(self, "_cmd_palette", None),
+            getattr(self, "_quick_help", None),
+        ):
+            if _qt_valid(ov):
+                try:
+                    if ov.isVisible():
+                        ov.place()
+                except RuntimeError:
+                    pass
         # G4 兜底：门户覆盖层跟随窗口尺寸（portal 自挂事件过滤器，此处显式兜底无害）
-        portal = self.findChild(QWidget, "dbPortal")
-        if portal is not None and hasattr(portal, "sync_geometry"):
-            portal.sync_geometry()
+        portal = self._active_db_portal_widget()
+        if portal is not None and _qt_valid(portal) and hasattr(portal, "sync_geometry"):
+            try:
+                portal.sync_geometry()
+                if self._portal_shell_takeover:
+                    self._raise_active_db_portal()
+            except RuntimeError:
+                pass
 
     # ------------------------------------------------------------------ OmniBar / Discover / Accounts
     def _submit_from_omnibar(self, raw: str, code: str) -> None:
@@ -2752,11 +3006,11 @@ class StudioWindow(QMainWindow):
             self.omnibar.input.clear()
             self.switch_page("transfers")
             if errs:
-                self.toast.flash(errs[0])
+                self._flash_toast(errs[0])
         elif errs:
-            self.toast.flash(errs[0])
+            self._flash_toast(errs[0])
         else:
-            self.toast.flash("未识别到下载链接，可搜索关键词")
+            self._flash_toast("未识别到下载链接，可搜索关键词")
 
     def _search_in_discover(self, keyword: str, tab: str | None = None) -> None:
         self.switch_page("discover")
@@ -2866,9 +3120,9 @@ class StudioWindow(QMainWindow):
         if hasattr(self, "toast"):
             if failed_scopes:
                 scope_desc = "、".join(failed_scopes)
-                self.toast.flash(f"搜索记录清空失败（未清空：{scope_desc}），原有记录已保留")
+                self._flash_toast(f"搜索记录清空失败（未清空：{scope_desc}），原有记录已保留")
             else:
-                self.toast.flash("已清空全站搜索历史（播放历史与收藏已保留）")
+                self._flash_toast("已清空全站搜索历史（播放历史与收藏已保留）")
         return cleared
 
     def _recall_search_history(self, scope: str, keyword: str) -> None:
@@ -2935,24 +3189,24 @@ class StudioWindow(QMainWindow):
                 if added > 0:
                     self.omnibar.input.clear()
                     self.switch_page("transfers")
-                    self.toast.flash(f"已从网页批量添加 {added} 个有效分享" + (f"（跳过 {dup} 个重复）" if dup else ""))
+                    self._flash_toast(f"已从网页批量添加 {added} 个有效分享" + (f"（跳过 {dup} 个重复）" if dup else ""))
                 elif dup > 0:
-                    self.toast.flash(f"选中的 {dup} 个分享均已在活跃队列中")
+                    self._flash_toast(f"选中的 {dup} 个分享均已在活跃队列中")
                 elif errs:
-                    self.toast.flash(errs[0])
+                    self._flash_toast(errs[0])
         dlg.deleteLater()
 
     def _route_sniff_url(self, url: str) -> None:
         self.page_capture.link_edit.setPlainText(url)
         self.page_capture._refresh_analysis()
         self.switch_page("capture")
-        self.toast.flash("链接已导入采集")
+        self._flash_toast("链接已导入采集")
 
     def _open_url_in_sniff(self, url: str, password: str = "") -> None:
         self.switch_page("sniff")
         self.page_sniff.open_url(url, password=password)
         pwd_note = f"（提取码：{password} 已置顶）" if password else ""
-        self.toast.flash(f"已打开网页{pwd_note}，点击网页下载按钮可接管下载")
+        self._flash_toast(f"已打开网页{pwd_note}，点击网页下载按钮可接管下载")
 
     def offer_clipboard_text(self, text: str, *, async_probe: bool = True, probe_fn=None) -> bool:
         """Analyze copied text and show ClipboardBar immediately, then refine async if short/netdisk link."""
@@ -2974,7 +3228,7 @@ class StudioWindow(QMainWindow):
         upwds = tuple(info.get("unpack_passwords") or ())
         if upwds:
             summary += f" · 解压码: {upwds[0]}"
-        self.clip_bar.offer(raw, summary, can_pick=can_pick)
+        self._offer_clip_bar(raw, summary, can_pick=can_pick)
 
         gen = getattr(self, "_clip_probe_gen", 0) + 1
         self._clip_probe_gen = gen
@@ -3044,7 +3298,7 @@ class StudioWindow(QMainWindow):
                 if upwds and upwds[0] not in offered_raw:
                     offered_raw = f"{offered_raw}\n解压密码：{upwds[0]}"
                 can_pick_now = res.platform in ALL_NETDISK_SET
-                self.clip_bar.offer(offered_raw, msg, can_pick=can_pick_now)
+                self._offer_clip_bar(offered_raw, msg, can_pick=can_pick_now)
 
             w.done.connect(_done, Qt.QueuedConnection)
             w.start()
@@ -4149,6 +4403,7 @@ class StudioWindow(QMainWindow):
                 except Exception:
                     pass
             return
+        self._closing = True
         self._close_pip()
         self._stop_live_playback(force=True)
         self._pause_cinema_for_exit(force=True)
@@ -4199,7 +4454,7 @@ class StudioWindow(QMainWindow):
         cb = QApplication.clipboard()
         txt = (cb.text() if cb is not None else "").strip()
         if not txt:
-            self.toast.flash("剪贴板为空")
+            self._flash_toast("剪贴板为空")
             return
         self._submit_from_omnibar(txt, "")
 
@@ -4210,7 +4465,7 @@ class StudioWindow(QMainWindow):
                 cur.stop()
                 self._lan_remote = None
             self.page_control.set_lan_remote_state(False)
-            self.toast.flash("局域网手机遥控已关闭")
+            self._flash_toast("局域网手机遥控已关闭")
             return
         if cur is not None and cur.running:
             self.page_control.set_lan_remote_state(True, cur.access_url, cur.pin)
@@ -4339,11 +4594,11 @@ class StudioWindow(QMainWindow):
             url, pin = srv.start()
             self._lan_remote = srv
             self.page_control.set_lan_remote_state(True, url, pin)
-            self.toast.flash(f"局域网手机遥控已开启（PIN：{pin}）")
+            self._flash_toast(f"局域网手机遥控已开启（PIN：{pin}）")
         except Exception as exc:
             self._lan_remote = None
             self.page_control.set_lan_remote_state(False)
-            self.toast.flash(f"启动局域网遥控失败：{exc}")
+            self._flash_toast(f"启动局域网遥控失败：{exc}")
 
     def _on_bridge_takeover(self, payload: dict) -> None:
         if self._shut:
@@ -4384,7 +4639,7 @@ class StudioWindow(QMainWindow):
             return
         resumed = self.host.retry_tasks(candidates)
         if resumed > 0:
-            self.toast.flash(f"网络已恢复，自动续传 {resumed} 个因断网中断的任务")
+            self._flash_toast(f"网络已恢复，自动续传 {resumed} 个因断网中断的任务")
 
     def _check_network_recovery(self, *, probe_fn=None) -> int:
         """Auto-resume tasks that failed due to transient network drops once connectivity recovers."""
@@ -4402,7 +4657,7 @@ class StudioWindow(QMainWindow):
                 return 0
             resumed = self.host.retry_tasks(candidates)
             if resumed > 0:
-                self.toast.flash(f"网络已恢复，自动续传 {resumed} 个因断网中断的任务")
+                self._flash_toast(f"网络已恢复，自动续传 {resumed} 个因断网中断的任务")
             return resumed
 
         if getattr(self, "_net_recovery_worker", None) is not None:
@@ -4430,8 +4685,19 @@ class StudioWindow(QMainWindow):
         if self._shut:
             return
         self._shut = True
+        self._closing = True
+        self._portal_shell_takeover = False
+        self._pending_hide_portal_close = False
+        self._portal_takeover_state.clear()
+        for ov in tuple(getattr(self, "_portal_guarded_overlays", ())):
+            if _qt_valid(ov):
+                try:
+                    ov.removeEventFilter(self)
+                except RuntimeError:
+                    pass
+        self._portal_guarded_overlays = ()
         self._pending_refresh_page = ""
-        if hasattr(self, "_page_refresh_timer") and self._page_refresh_timer is not None:
+        if _qt_valid(getattr(self, "_page_refresh_timer", None)):
             try:
                 self._page_refresh_timer.stop()
             except Exception:
@@ -4439,10 +4705,11 @@ class StudioWindow(QMainWindow):
         upd_dlg = getattr(self, "_active_app_update_dialog", None)
         if upd_dlg is not None:
             self._active_app_update_dialog = None
-            try:
-                upd_dlg.close()
-            except Exception:
-                pass
+            if _qt_valid(upd_dlg):
+                try:
+                    upd_dlg.close()
+                except Exception:
+                    pass
         mkf = getattr(self, "_media_key_filter", None)
         if mkf is not None:
             mkf.uninstall()
@@ -4457,15 +4724,17 @@ class StudioWindow(QMainWindow):
         if callable(unbind_theme):
             unbind_theme()
         self._unsubscribe_media_focus()
-        if hasattr(self, "toast") and self.toast is not None:
+        if _qt_valid(getattr(self, "toast", None)):
             try:
                 clear_fn = getattr(self.toast, "clear", None)
                 if callable(clear_fn):
                     clear_fn()
                 else:
                     for it in list(getattr(self.toast, "_items", ())):
+                        if not _qt_valid(it):
+                            continue
                         tmr = getattr(it, "_timer", None)
-                        if tmr is not None:
+                        if _qt_valid(tmr):
                             tmr.stop()
                         it.hide()
                         it.deleteLater()
@@ -4478,7 +4747,15 @@ class StudioWindow(QMainWindow):
                     self.toast.hide()
             except Exception:
                 pass
-        if hasattr(self, "omnibar") and self.omnibar is not None:
+        if _qt_valid(getattr(self, "clip_bar", None)):
+            try:
+                tmr = getattr(self.clip_bar, "_timer", None)
+                if _qt_valid(tmr):
+                    tmr.stop()
+                self.clip_bar.hide()
+            except Exception:
+                pass
+        if _qt_valid(getattr(self, "omnibar", None)):
             try:
                 self.omnibar.shutdown()
             except Exception:
@@ -4489,7 +4766,7 @@ class StudioWindow(QMainWindow):
             self._close_db_portal()
         self._close_pip()
         self._stop_live_playback(force=True)
-        if hasattr(self, "_net_recovery_timer") and self._net_recovery_timer is not None:
+        if _qt_valid(getattr(self, "_net_recovery_timer", None)):
             try:
                 self._net_recovery_timer.stop()
             except Exception:
@@ -4506,27 +4783,30 @@ class StudioWindow(QMainWindow):
             except Exception:
                 pass
             self._bridge_server = None
-        try:
-            self.drawer.dismiss()
-            self.drawer.clear_body()
-        except Exception:
-            pass
+        if _qt_valid(getattr(self, "drawer", None)):
+            try:
+                self.drawer.dismiss()
+                self.drawer.clear_body()
+            except Exception:
+                pass
         if self._mini_pill is not None:
             try:
                 unbind_fn = getattr(self._mini_pill, "_unbind_theme", None)
                 if callable(unbind_fn):
                     unbind_fn()
-                self._mini_pill.hide()
-                self._mini_pill.close()
+                if _qt_valid(self._mini_pill):
+                    self._mini_pill.hide()
+                    self._mini_pill.close()
             except Exception:
                 pass
         if self._pip_window is not None:
             try:
-                if hasattr(self._pip_window, "shutdown"):
-                    self._pip_window.shutdown()
-                else:
-                    self._pip_window.detach()
-                self._pip_window.close()
+                if _qt_valid(self._pip_window):
+                    if hasattr(self._pip_window, "shutdown"):
+                        self._pip_window.shutdown()
+                    else:
+                        self._pip_window.detach()
+                    self._pip_window.close()
             except Exception:
                 pass
         for pg in (
@@ -4542,7 +4822,7 @@ class StudioWindow(QMainWindow):
             self.page_live,
             self.page_music,
         ):
-            if pg is None:
+            if pg is None or not _qt_valid(pg):
                 continue
             fn = getattr(pg, "shutdown", None)
             if callable(fn):
@@ -4579,26 +4859,30 @@ class StudioWindow(QMainWindow):
                 release(dw)
             except Exception:
                 pass
-        try:
-            self.popover.dismiss()
-        except Exception:
-            pass
+        if _qt_valid(getattr(self, "popover", None)):
+            try:
+                self.popover.dismiss()
+            except Exception:
+                pass
         if self._workspace_popover is not None:
             try:
                 unbind_fn = getattr(self._workspace_popover, "_unbind_theme", None)
                 if callable(unbind_fn):
                     unbind_fn()
-                self._workspace_popover.dismiss()
+                if _qt_valid(self._workspace_popover):
+                    self._workspace_popover.dismiss()
             except Exception:
                 pass
-        if self._cmd_palette is not None and self._cmd_palette.isVisible():
+        if _qt_valid(self._cmd_palette):
             try:
-                self._cmd_palette.dismiss()
+                if self._cmd_palette.isVisible():
+                    self._cmd_palette.dismiss()
             except Exception:
                 pass
-        if self._quick_help is not None and self._quick_help.isVisible():
+        if _qt_valid(self._quick_help):
             try:
-                self._quick_help.dismiss()
+                if self._quick_help.isVisible():
+                    self._quick_help.dismiss()
             except Exception:
                 pass
         if getattr(self, "frame_clock", None) is not None:

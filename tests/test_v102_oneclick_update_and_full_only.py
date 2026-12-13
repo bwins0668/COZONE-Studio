@@ -2,19 +2,17 @@
 
 Covers:
 1. Public GitHub release repository endpoints (bwins0668/COZONE-Studio).
-2. Full-only default and automatic Lite -> Full fallback in download_and_stage_release.
+2. Full-only Windows Setup EXE default and automatic Lite -> Full fallback in download_and_stage_release.
 3. Always-visible left-rail app_update_btn in collapsed/expanded modes above accounts and control.
 4. Startup background update check auto-popup (non-blocking 1-click prompt) and same-version dedup.
-5. Full-only build script contracts and UTF-8 BOM preservation across build/ship/deliver scripts.
+5. Full-only ZIP-free Setup EXE build script contracts and UTF-8 BOM preservation across all PowerShell scripts.
 """
 from __future__ import annotations
 
 import hashlib
-import io
 from pathlib import Path
 import re
 from types import SimpleNamespace
-import zipfile
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent
@@ -40,14 +38,6 @@ def _api_url(path: str) -> str:
     return f"{_SCHEME}://{_API_HOST}{path}"
 
 
-def _make_zip_bytes(entries: dict[str, bytes]) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name, data in entries.items():
-            zf.writestr(name, data)
-    return buf.getvalue()
-
-
 def _make_release_info(
     *,
     version: str = "1.0.3",
@@ -60,7 +50,7 @@ def _make_release_info(
     from cozone.core.app_updater import AppReleaseInfo
 
     tag = f"v{version}"
-    full_name = f"COZONE-win64-{tag}.zip"
+    full_name = f"COZONE-Setup-win64-{tag}.exe"
     lite_name = f"COZONE-win64-lite-{tag}.zip" if include_lite else ""
     return AppReleaseInfo(
         version=version,
@@ -114,21 +104,18 @@ def test_app_updater_targets_public_cozone_studio_repo() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Full-only default and Lite -> Full automatic fallback
+# 2. Full-only Windows Setup EXE default and Lite -> Full automatic fallback
 # ---------------------------------------------------------------------------
 
 def test_download_and_stage_release_defaults_to_full_and_falls_back_from_lite(tmp_path: Path) -> None:
     from cozone.core import app_updater
 
-    archive_bytes = _make_zip_bytes({"COZONE/COZONE.exe": b"MZ-FULL", "COZONE/_internal/ok.txt": b"ok"})
-    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
-    sha256_manifest = (
-        f"{archive_sha}  COZONE-win64-v1.0.3.zip\n"
-        f"{archive_sha}  COZONE-win64-lite-v1.0.3.zip\n"
-    ).encode("utf-8")
+    setup_bytes = app_updater.make_minimal_pe_bytes(b"COZONE-FULL-SETUP-PAYLOAD")
+    setup_sha = hashlib.sha256(setup_bytes).hexdigest()
+    sha256_manifest = f"{setup_sha}  COZONE-Setup-win64-v1.0.3.exe\n".encode("utf-8")
 
     def _resp(url: str):
-        payload = sha256_manifest if url.endswith("SHA256SUMS-win64.txt") else archive_bytes
+        payload = sha256_manifest if url.endswith("SHA256SUMS-win64.txt") else setup_bytes
         return SimpleNamespace(
             status_code=200,
             content=payload,
@@ -136,13 +123,13 @@ def test_download_and_stage_release_defaults_to_full_and_falls_back_from_lite(tm
             url=url,
         )
 
-    # Case A: variant=None defaults to "full" even when current_variant="lite" and lite asset exists
+    # Case A: variant=None defaults to Full Setup EXE even when current_variant="lite" and a legacy lite URL exists
     info_both = _make_release_info(
         version="1.0.3",
         current_version="1.0.2",
         current_variant="lite",
         include_lite=True,
-        full_size=len(archive_bytes),
+        full_size=len(setup_bytes),
     )
     requested_default: list[str] = []
 
@@ -159,15 +146,17 @@ def test_download_and_stage_release_defaults_to_full_and_falls_back_from_lite(tm
         sys_platform="win32",
     )
     assert set(requested_default) == {info_both.sha256_url, info_both.full_asset_url}
-    assert (staged_default / "COZONE.exe").is_file()
+    assert staged_default.is_file()
+    assert staged_default.name == "COZONE-Setup-win64-v1.0.3.exe"
+    assert hashlib.sha256(staged_default.read_bytes()).hexdigest() == setup_sha
 
-    # Case B: current_variant="lite" with lite_asset_url="" seamlessly falls back to Full
+    # Case B: current_variant="lite" with lite_asset_url="" seamlessly falls back to Full Setup EXE
     info_full_only = _make_release_info(
         version="1.0.3",
         current_version="1.0.2",
         current_variant="lite",
         include_lite=False,
-        full_size=len(archive_bytes),
+        full_size=len(setup_bytes),
     )
     assert info_full_only.lite_asset_url == ""
 
@@ -186,7 +175,9 @@ def test_download_and_stage_release_defaults_to_full_and_falls_back_from_lite(tm
         sys_platform="win32",
     )
     assert set(requested_fallback) == {info_full_only.sha256_url, info_full_only.full_asset_url}
-    assert (staged_fallback / "COZONE.exe").is_file()
+    assert staged_fallback.is_file()
+    assert staged_fallback.name == "COZONE-Setup-win64-v1.0.3.exe"
+    assert hashlib.sha256(staged_fallback.read_bytes()).hexdigest() == setup_sha
 
     requested_none: list[str] = []
 
@@ -203,7 +194,26 @@ def test_download_and_stage_release_defaults_to_full_and_falls_back_from_lite(tm
         sys_platform="win32",
     )
     assert set(requested_none) == {info_full_only.sha256_url, info_full_only.full_asset_url}
-    assert (staged_none / "COZONE.exe").is_file()
+    assert staged_none.is_file()
+    assert staged_none.name == "COZONE-Setup-win64-v1.0.3.exe"
+
+    # Case C: Legacy Windows .zip release asset is strictly rejected
+    legacy_zip_info = app_updater.AppReleaseInfo(
+        **{
+            **info_full_only.__dict__,
+            "full_asset_name": "COZONE-win64-v1.0.3.zip",
+            "full_asset_url": _gh_url(f"/{_PUBLIC_REPO}/releases/download/v1.0.3/COZONE-win64-v1.0.3.zip"),
+        }
+    )
+    with pytest.raises(app_updater.AppUpdateError):
+        app_updater.download_and_stage_release(
+            legacy_zip_info,
+            variant="full",
+            staging_root=tmp_path / "stage_legacy_zip",
+            fetcher=fetch_none,
+            run_selfcheck=False,
+            sys_platform="win32",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -310,39 +320,80 @@ def test_startup_background_update_auto_popup_and_dedup(qapp, tmp_path: Path, mo
 
 
 # ---------------------------------------------------------------------------
-# 5. Full-only PowerShell build/ship/deliver contracts & UTF-8 BOM
+# 5. Full-only ZIP-free PowerShell build/ship/deliver contracts & UTF-8 BOM
 # ---------------------------------------------------------------------------
 
 def test_powershell_build_scripts_full_only_and_utf8_bom() -> None:
-    scripts = ("build.ps1", "build_latest.ps1", "ship.ps1", "deliver.ps1")
+    scripts = (
+        "build.ps1",
+        "build_latest.ps1",
+        "ship.ps1",
+        "deliver.ps1",
+        "tools/install_latest.ps1",
+        "tools/build_installer.ps1",
+    )
     texts: dict[str, str] = {}
     for name in scripts:
         path = REPO_ROOT / name
         assert path.is_file(), f"Missing required build script: {name}"
         raw = path.read_bytes()
         assert raw.startswith(b"\xef\xbb\xbf"), f"{name} must start with UTF-8 BOM (\\xef\\xbb\\xbf)"
+        assert not raw.startswith(b"\xef\xbb\xbf\xef\xbb\xbf"), f"{name} must not have duplicate UTF-8 BOM"
         texts[name] = raw.decode("utf-8-sig")
 
-    # build.ps1 defaults to Full-only when neither -Full nor -Lite is passed
+    # build.ps1 defaults to Full-only, builds Windows Setup EXE via build_installer.ps1, and never packs Windows .zip
     build_text = texts["build.ps1"]
     assert re.search(
         r"if\s*\(\s*-not\s+\$Full\s+-and\s+-not\s+\$Lite\s*\)\s*\{\s*\$Full\s*=\s*\$true\s*;\s*\$Lite\s*=\s*\$false\s*\}",
         build_text,
     ), "build.ps1 must default to $Full = $true; $Lite = $false"
     assert "$Full = $true; $Lite = $true" not in build_text
+    assert "build_installer.ps1" in build_text
+    assert "COZONE-Setup-win64-v$version.exe" in build_text
+    assert "SHA256SUMS-win64.txt" in build_text
+    assert "release_gate.py" in build_text
+    assert "zipfile.ZipFile" not in build_text
+    assert "Compress-Archive" not in build_text
+    assert "CreateFromDirectory" not in build_text
+    assert "COZONE-win64-lite-" not in build_text
 
-    # build_latest.ps1 passes -Full explicitly and retires $lite completely
+    # build_latest.ps1 passes -Full explicitly, verifies COZONE-Setup-win64-v*.exe + SHA256SUMS-win64.txt, retires $lite
     latest_text = texts["build_latest.ps1"]
     assert "-Full" in latest_text
     assert "$lite" not in latest_text.lower()
+    assert "COZONE-Setup-win64-v$version.exe" in latest_text
+    assert "SHA256SUMS-win64.txt" in latest_text
+    assert "COZONE-win64-v" not in latest_text
 
-    # ship.ps1 builds Full only
+    # ship.ps1 builds Full only, ships Setup EXE + SHA256SUMS-win64.txt, and never packages Windows .zip
     ship_text = texts["ship.ps1"]
     assert "build.ps1 -Full" in ship_text
     assert "-Full -Lite" not in ship_text
+    assert "COZONE-Setup-win64-v$Version.exe" in ship_text
+    assert "SHA256SUMS-win64.txt" in ship_text
+    assert "zipfile.ZipFile" not in ship_text
+    assert "Compress-Archive" not in ship_text
+    assert "CreateFromDirectory" not in ship_text
+    assert "COZONE-win64-lite-" not in ship_text
 
-    # deliver.ps1 ships only the Full ZIP and retires $liteZip
+    # deliver.ps1 delivers COZONE-Setup-win64-v$Version.exe + SHA256SUMS-win64.txt with zero Windows .zip packaging
     deliver_text = texts["deliver.ps1"]
     assert "$litezip" not in deliver_text.lower()
     assert "COZONE-win64-lite-" not in deliver_text
-    assert "COZONE-win64-v$Version.zip" in deliver_text
+    assert "COZONE-Setup-win64-v$Version.exe" in deliver_text
+    assert "SHA256SUMS-win64.txt" in deliver_text
+    assert "COZONE-win64-v$Version.zip" not in deliver_text
+    assert "ZipFile::OpenRead" not in deliver_text
+    assert "Compress-Archive" not in deliver_text
+    assert "CreateFromDirectory" not in deliver_text
+
+    # tools/install_latest.ps1 and tools/build_installer.ps1 target COZONE-Setup-win64-v*.exe + SHA256SUMS-win64.txt
+    install_text = texts["tools/install_latest.ps1"]
+    assert "COZONE-Setup-win64-v$Version.exe" in install_text
+    assert "SHA256SUMS-win64.txt" in install_text
+    assert "COZONE-win64-v" not in install_text
+    assert "[string]$Zip" not in install_text
+
+    installer_text = texts["tools/build_installer.ps1"]
+    assert "COZONE-Setup-win64-v$version.exe" in installer_text
+    assert "SHA256SUMS-win64.txt" in installer_text

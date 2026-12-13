@@ -6,6 +6,7 @@ zero disk writes unless DPAPI persistence is explicitly enabled or invoked.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import ctypes
 from dataclasses import dataclass
 from datetime import timezone
@@ -23,7 +24,23 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
+from .javdb_models import (
+    SITE_BASE_URL,
+    SITE_HOST,
+    _canonical_official_host,
+    allowed_site_hosts,
+    is_official_site_host,
+)
+
 ALLOWED_SITE_HOSTS: frozenset[str] = frozenset({"javdb.com", "www.javdb.com"})
+_PERSISTENT_LOGIN_COOKIE_NAMES: frozenset[str] = frozenset(
+    {
+        "remember_me_token",
+        "remember_user_token",
+        "remember_token",
+        "remember_me",
+    }
+)
 _SESSION_COOKIE_NAMES: frozenset[str] = frozenset(
     {
         "_jdb_session",
@@ -98,16 +115,53 @@ def _normalize_cache_path(path: Path) -> str:
 def _normalize_domain(domain: object) -> str | None:
     if not isinstance(domain, str) or _has_control_chars(domain):
         return None
-    norm = domain.strip().lstrip(".").lower()
-    if norm not in ALLOWED_SITE_HOSTS:
+    norm = domain.strip().lower()
+    if norm.startswith("."):
+        norm = norm[1:]
+    if not norm or "/" in norm or ":" in norm or "@" in norm or " " in norm:
+        return None
+    if not is_official_site_host(norm):
         return None
     return norm
+
+
+def _canonical_domain(domain: str) -> str:
+    low = domain.lower()
+    return low[4:] if low.startswith("www.") else low
 
 
 def _domain_matches(cookie_domain: str, request_host: str) -> bool:
     if cookie_domain == request_host:
         return True
-    return cookie_domain == "javdb.com" and request_host == "www.javdb.com"
+    return is_official_site_host(cookie_domain) and is_official_site_host(request_host)
+
+
+def _normalize_official_base_url(url: object) -> str | None:
+    if not isinstance(url, str) or _has_control_chars(url):
+        return None
+    raw = url.strip()
+    if not raw or len(raw) > _MAX_URL_LENGTH or _RE_BAD_URL_CHARS.search(raw) is not None:
+        return None
+    if "://" in raw:
+        try:
+            parts = urlsplit(raw)
+            port = parts.port
+        except ValueError:
+            return None
+        if parts.scheme.lower() != "https":
+            return None
+        if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+            return None
+        if port is not None and port != 443:
+            return None
+        canonical = _canonical_official_host(parts.hostname or "")
+    else:
+        if "/" in raw or ":" in raw or "@" in raw:
+            return None
+        canonical = _canonical_official_host(raw)
+    if canonical is None:
+        return None
+    return f"https://{canonical}"
 
 
 def _path_matches(cookie_path: str, request_path: str) -> bool:
@@ -263,6 +317,10 @@ class JavdbSessionStore:
         self._account_hint: str = ""
         self._api_token: str = ""
         self._api_device_uuid: str = ""
+        self._web_authenticated: bool = False
+        self._web_auth_revoked: bool = False
+        self._web_user_label: str = ""
+        self._preferred_site_base_url: str = ""
         self._dpapi_cache_key: tuple[str, int, int] | None = None
         self._dpapi_cache_snapshot: tuple[str, tuple[_CookieEntry, ...]] | None = None
         self._dpapi_ram_dirty: bool = False
@@ -271,7 +329,11 @@ class JavdbSessionStore:
         with self._lock:
             self._prune_expired_unlocked()
             count = len(self._cookies)
-            authed = self._has_session_cookie_unlocked()
+            authed = (
+                self._has_session_cookie_unlocked()
+                or self._has_web_authenticated_session_unlocked()
+                or bool(self._api_token)
+            )
             persist = self._persist_dpapi
         return f"JavdbSessionStore(cookies={count}, authenticated={authed}, persist_dpapi={persist})"
 
@@ -369,6 +431,8 @@ class JavdbSessionStore:
             http_only=bool(http_only),
             expires=norm_expires,
         )
+        if name.lower() in _PERSISTENT_LOGIN_COOKIE_NAMES and value.strip():
+            self._web_auth_revoked = False
         self._dpapi_ram_dirty = True
         if _auto_save and self._persist_dpapi and self._dpapi_file is not None:
             self.save_dpapi()
@@ -596,7 +660,7 @@ class JavdbSessionStore:
         if parts.scheme.lower() != "https":
             return ""
         host = (parts.hostname or "").lower()
-        if host not in ALLOWED_SITE_HOSTS:
+        if not host or not is_official_site_host(host):
             return ""
         if parts.username is not None or parts.password is not None or "@" in parts.netloc:
             return ""
@@ -617,8 +681,21 @@ class JavdbSessionStore:
         if not matching:
             return ""
 
-        # Prefer more specific domain and longer path, breaking ties by most recent update.
-        matching.sort(key=lambda pair: (-len(pair[1].domain), -len(pair[1].path), -pair[0]))
+        # Prefer exact host, then same canonical host (www vs bare), then other official mirrors,
+        # breaking ties by longer path and most recent update.
+        req_canonical = _canonical_domain(host)
+
+        def _match_rank(pair: tuple[int, _CookieEntry]) -> tuple[int, int, int]:
+            idx, entry = pair
+            if entry.domain == host:
+                dom_rank = 0
+            elif _canonical_domain(entry.domain) == req_canonical:
+                dom_rank = 1
+            else:
+                dom_rank = 2
+            return (dom_rank, -len(entry.path), -idx)
+
+        matching.sort(key=_match_rank)
         seen_names: set[str] = set()
         selected: list[tuple[int, _CookieEntry]] = []
         for idx, entry in matching:
@@ -630,10 +707,67 @@ class JavdbSessionStore:
         selected.sort(key=lambda pair: pair[0])
         return "; ".join(f"{entry.name}={entry.value}" for _, entry in selected)
 
+    def cookie_header_for_host(self, host: str, *, path: str = "/") -> str:
+        """Return Cookie header shared across official site mirrors for *host*."""
+        if not isinstance(host, str) or not host or _has_control_chars(host):
+            return ""
+        raw = host.strip()
+        if not raw:
+            return ""
+        if "://" in raw:
+            return self.cookie_header_for(raw)
+        if "/" in raw or ":" in raw or "@" in raw or any(ch.isspace() for ch in raw):
+            return ""
+        clean_host = raw.lower()
+        if not is_official_site_host(clean_host):
+            return ""
+        if not isinstance(path, str) or _has_control_chars(path):
+            return ""
+        norm_path = path.strip() or "/"
+        if not norm_path.startswith("/"):
+            norm_path = "/" + norm_path
+        return self.cookie_header_for(f"https://{clean_host}{norm_path}")
+
+    def set_site_cookies(self, cookies: Mapping[str, str], host: str = SITE_HOST) -> int:
+        """Bulk-store official site cookies scoped to *host* and shared across official mirrors."""
+        if not isinstance(cookies, Mapping):
+            return 0
+        norm_host = _normalize_domain(host)
+        if norm_host is None and isinstance(host, str) and "://" in host:
+            base = _normalize_official_base_url(host)
+            if base is not None:
+                norm_host = (urlsplit(base).hostname or "").lower()
+        if not norm_host:
+            return 0
+
+        accepted = 0
+        with self._lock:
+            for name, value in cookies.items():
+                if not isinstance(name, str) or not isinstance(value, str):
+                    continue
+                if self._set_cookie_unlocked(
+                    name.strip(),
+                    value.strip(),
+                    norm_host,
+                    path="/",
+                    secure=True,
+                    http_only=False,
+                    expires=None,
+                    _auto_save=False,
+                ):
+                    accepted += 1
+            if accepted > 0 and self._persist_dpapi and self._dpapi_file is not None:
+                self.save_dpapi()
+        return accepted
+
     def cookies_dict(self) -> dict[str, str]:
         with self._lock:
             self._prune_expired_unlocked()
             return {entry.name: entry.value for entry in self._cookies.values()}
+
+    def site_cookies_dict(self) -> dict[str, str]:
+        """Return active official-site cookies as a ``{name: value}`` dictionary."""
+        return self.cookies_dict()
 
     def all_cookies(self) -> list[_CookieEntry]:
         """Return all active cookie entries with full metadata (domain, path, secure, etc.)."""
@@ -656,10 +790,92 @@ class JavdbSessionStore:
                 return True
         return False
 
+    def _has_persistent_login_cookie_unlocked(self) -> bool:
+        for entry in self._cookies.values():
+            if not entry.value.strip():
+                continue
+            if entry.name.lower() in _PERSISTENT_LOGIN_COOKIE_NAMES:
+                return True
+        return False
+
+    def _has_web_authenticated_session_unlocked(self) -> bool:
+        if self._web_authenticated:
+            return True
+        if self._web_auth_revoked:
+            return False
+        return self._has_persistent_login_cookie_unlocked()
+
     def has_session_cookie(self) -> bool:
         with self._lock:
             self._prune_expired_unlocked()
             return self._has_session_cookie_unlocked()
+
+    def set_web_authenticated(
+        self,
+        authenticated: bool,
+        *,
+        user_label: str = "",
+        site_base_url: str = "",
+    ) -> None:
+        """Record verified web-authenticated state, optional display label, and official mirror."""
+        flag = bool(authenticated)
+        clean_label = _sanitize_account_hint(user_label)
+        norm_base = _normalize_official_base_url(site_base_url) if site_base_url else None
+        with self._lock:
+            if flag:
+                self._web_authenticated = True
+                self._web_auth_revoked = False
+                if clean_label:
+                    self._web_user_label = clean_label
+                    self._account_hint = clean_label
+            else:
+                self._web_authenticated = False
+                self._web_auth_revoked = True
+                self._web_user_label = ""
+            if norm_base is not None:
+                self._preferred_site_base_url = norm_base
+
+    def has_web_authenticated_session(self) -> bool:
+        """Return True iff the session holds a verified web login or persistent login cookie."""
+        with self._lock:
+            self._prune_expired_unlocked()
+            return self._has_web_authenticated_session_unlocked()
+
+    def web_user_label(self) -> str:
+        """Return the display label captured for the active web-authenticated session."""
+        with self._lock:
+            return self._web_user_label
+
+    def set_preferred_site_base_url(self, url: str) -> None:
+        """Store a validated official HTTPS base URL (``https://<mirror>``) or clear when empty."""
+        if not isinstance(url, str):
+            return
+        if not url.strip():
+            with self._lock:
+                self._preferred_site_base_url = ""
+            return
+        norm = _normalize_official_base_url(url)
+        if norm is None:
+            return
+        with self._lock:
+            self._preferred_site_base_url = norm
+
+    def preferred_site_base_url(self) -> str:
+        """Return preferred official site base URL, falling back to registered mirror or SITE_BASE_URL."""
+        with self._lock:
+            if self._preferred_site_base_url:
+                return self._preferred_site_base_url
+        hosts = allowed_site_hosts()
+        if hosts:
+            return f"https://{hosts[0]}"
+        return SITE_BASE_URL
+
+    @property
+    def is_authenticated(self) -> bool:
+        """Return True when either an API token or a web-authenticated session is active."""
+        with self._lock:
+            self._prune_expired_unlocked()
+            return bool(self._api_token) or self._has_web_authenticated_session_unlocked()
 
     @property
     def account_hint(self) -> str:
@@ -817,6 +1033,9 @@ class JavdbSessionStore:
             self._account_hint = ""
             self._api_token = ""
             self._api_device_uuid = ""
+            self._web_authenticated = False
+            self._web_auth_revoked = False
+            self._web_user_label = ""
             self._invalidate_dpapi_cache_unlocked()
             dpapi_file = self._dpapi_file
             if remove_dpapi_file and dpapi_file is not None:
@@ -864,8 +1083,12 @@ class JavdbSessionStore:
             self._api_token = ""
 
 
+JavdbSession = JavdbSessionStore
+
+
 __all__ = [
     "ALLOWED_SITE_HOSTS",
+    "JavdbSession",
     "JavdbSessionStore",
     "redact_sensitive_text",
 ]

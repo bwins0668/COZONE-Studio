@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.util
 import json
 import os
@@ -352,6 +353,91 @@ def test_github_workflow_macos_dmg_matrix_and_artifacts():
     assert "COZONE-macos-${{ matrix.arch }}-v*.dmg" in upload_paths
     assert "COZONE-macos-${{ matrix.arch }}-lite-v*.dmg" in upload_paths
     assert "SHA256SUMS-macos-${{ matrix.arch }}.txt" in upload_paths
+
+    sha_job = jobs["publish-sha256sums"]
+    assert sha_job["needs"] == "build-macos-dmg"
+    sha_scripts = "\n".join(s.get("run", "") for s in sha_job["steps"])
+    assert "SHA256SUMS-macos.txt" in sha_scripts
+    assert "sha256sum -c SHA256SUMS-macos.txt" in sha_scripts
+    sha_upload = next(s for s in sha_job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
+    assert "dist-artifacts/SHA256SUMS-macos.txt" in sha_upload["with"]["path"]
+
+
+def test_workflow_windows_installer_and_checksum_are_published_together():
+    jobs = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))["jobs"]
+    win_steps = jobs["build-windows-full"]["steps"]
+    scripts = "\n".join(s.get("run", "") for s in win_steps)
+    assert "build.ps1 -Full" in scripts
+    assert "Get-FileHash" in scripts and "$source.sha256" in scripts
+    paths = [path.split("/")[-1] for step in win_steps if step.get("uses", "").startswith("actions/upload-artifact@")
+             for path in step["with"]["path"].splitlines()]
+    assert sorted(paths) == ["COZONE-Setup-win64-v*.exe", "SHA256SUMS-win64.txt"]
+    publish = jobs["publish-release"]
+    assert {"build-macos-dmg", "publish-sha256sums", "build-windows-full"} <= set(publish["needs"])
+    script = publish["steps"][-1]["run"]
+    assert ".zip" not in script.lower()
+    assert 'INSTALLER="COZONE-Setup-win64-${TAG_NAME}.exe"' in script
+    assert "SHA256SUMS-win64.txt" in script
+    assert 'COZONE-macos-arm64-${TAG_NAME}.dmg' in script
+    assert 'COZONE-macos-x86_64-${TAG_NAME}.dmg' in script
+    assert "SHA256SUMS-macos.txt" in script
+    assert 'gh release upload "${TAG_NAME}" "${ASSETS[@]}"' in script
+    assert 'gh release create "${TAG_NAME}" "${ASSETS[@]}"' in script
+
+
+def test_release_preflight_rejects_bad_windows_manifest_or_tag(tmp_path):
+    bash = shutil.which("bash")
+    if bash and "system32" in bash.lower():
+        bash = None
+    if sys.platform == "win32":
+        git_bash = Path(os.environ.get("ProgramFiles", "")) / "Git" / "bin" / "bash.exe"
+        if git_bash.is_file():
+            bash = str(git_bash)
+        elif not bash:
+            git_cmd = shutil.which("git")
+            if git_cmd:
+                candidate = Path(git_cmd).resolve().parents[1] / "bin" / "bash.exe"
+                if candidate.is_file():
+                    bash = str(candidate)
+    assert bash, "Release preflight requires bash (Git Bash on Windows)"
+    jobs = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))["jobs"]
+    script = jobs["publish-release"]["steps"][-1]["run"]
+    preflight, marker, _ = script.partition("if gh release view ")
+    assert marker and "gh release" not in preflight
+    assets = tmp_path / "release-assets"
+    assets.mkdir()
+    exe = assets / "COZONE-Setup-win64-v1.2.3.exe"
+    exe.write_bytes(b"installer")
+    macos_sums_lines: list[str] = []
+    for arch in ["arm64", "x86_64"]:
+        dmg = assets / f"COZONE-macos-{arch}-v1.2.3.dmg"
+        dmg.write_bytes(b"dmg")
+        macos_sums_lines.append(f"{hashlib.sha256(dmg.read_bytes()).hexdigest()}  {dmg.name}")
+    macos_manifest = assets / "SHA256SUMS-macos.txt"
+    macos_manifest.write_bytes(("\n".join(macos_sums_lines) + "\n").encode())
+    (assets / "COZONE-win64-v1.2.3.zip").write_bytes(b"old portable")
+    manifest = assets / "SHA256SUMS-win64.txt"
+
+    def run(tag="v1.2.3"):
+        return subprocess.run(
+            [bash, "--noprofile", "--norc", "-c", preflight], cwd=tmp_path, env=dict(os.environ, TAG_NAME=tag),
+            capture_output=True, text=True, timeout=15,
+        )
+
+    assert run().returncode != 0
+    manifest.write_bytes(f"{hashlib.sha256(exe.read_bytes()).hexdigest()}  {exe.name}\r\n".encode())
+    valid = run()
+    assert valid.returncode == 0, valid.stderr
+    assert exe.name in valid.stdout and manifest.name in valid.stdout
+    assert "COZONE-macos-arm64-v1.2.3.dmg" in valid.stdout
+    assert "COZONE-macos-x86_64-v1.2.3.dmg" in valid.stdout
+    assert macos_manifest.name in valid.stdout
+    assert ".zip" not in valid.stdout
+    assert run("v1.2.4").returncode != 0
+    exe.write_bytes(b"different")
+    assert run().returncode != 0
+    exe.unlink()
+    assert run().returncode != 0
 
 
 def test_macos_packaging_files_pass_privacy_gate_with_zero_hits(tmp_path):

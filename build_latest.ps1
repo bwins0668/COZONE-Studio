@@ -1,4 +1,4 @@
-﻿# One command for every build: build the full variant, scan it, install it as the latest version.
+﻿# One command for every build: build the Full Setup EXE installer, verify checksums, and install as latest.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File build_latest.ps1 [-OutRoot D:\cozone-build] [-Venv D:\og-venv-test]
 # Builds on D:, with an isolated profile; the result always lands behind Desktop\COZONE 最新版.lnk.
 # Saved as UTF-8 WITH a BOM (Windows PowerShell 5.1).
@@ -7,7 +7,9 @@ param(
     [string]$Venv = 'D:\og-venv-test',
     [string]$InstallRoot = '',
     [string]$DesktopDir = '',
-    [string]$NativeSourceCompanion = ''
+    [Alias('NativeSourceZip')]
+    [string]$NativeSourceCompanion = '',
+    [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -25,6 +27,7 @@ try {
     $env:TEMP = "$OutRoot\env\t"; $env:TMP = $env:TEMP; $env:TMPDIR = $env:TEMP; $env:PYTHONUTF8 = '1'
     Remove-Item Env:QT_QPA_PLATFORM, Env:OG_SKIP_ONBOARDING -ErrorAction SilentlyContinue
     $buildArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'build.ps1'), '-Full', '-Venv', $Venv, '-OutRoot', $OutRoot)
+    if ($NativeSourceCompanion) { $buildArgs += @('-NativeSourceCompanion', $NativeSourceCompanion) }
     if (Test-Path -LiteralPath (Join-Path $Venv 'Scripts\python.exe') -PathType Leaf) {
         $buildArgs += '-SkipDependencies'
     }
@@ -33,14 +36,16 @@ try {
 } finally {
     foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $saved[$n]) }
 }
-$full = Join-Path $OutRoot "release\COZONE-win64-v$version.zip"
+$setup = Join-Path $OutRoot "release\COZONE-Setup-win64-v$version.exe"
+$sums = Join-Path $OutRoot 'release\SHA256SUMS-win64.txt'
+if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "missing Setup EXE artifact: $setup" }
+if (-not (Test-Path -LiteralPath $sums -PathType Leaf)) { throw "missing Windows checksum manifest: $sums" }
 $pyExe = Join-Path $Venv 'Scripts\python.exe'
-& $pyExe -X utf8 (Join-Path $root 'tools\privacy_gate.py') --zip $full
-if ($LASTEXITCODE -ne 0) { throw "privacy gate refused the archive; the installed version was not changed" }
 $deliverArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'deliver.ps1'),
                  '-Version', $version, '-SourceRoot', $OutRoot, '-InstallRoot', $programs, '-DesktopDir', $desk,
                  '-Python', $pyExe)
 if ($NativeSourceCompanion) { $deliverArgs += @('-NativeSourceCompanion', $NativeSourceCompanion) }
+if ($Force) { $deliverArgs += '-Force' }
 & powershell @deliverArgs
 if ($LASTEXITCODE -ne 0) { throw "deliver.ps1 failed (exit $LASTEXITCODE); delivery/install gate did not pass" }
-Get-FileHash -LiteralPath $full -Algorithm SHA256 | ForEach-Object { Write-Host ("{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path -Leaf $_.Path)) }
+Get-FileHash -LiteralPath $setup -Algorithm SHA256 | ForEach-Object { Write-Host ("{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path -Leaf $_.Path)) }

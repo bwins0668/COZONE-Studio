@@ -31,6 +31,7 @@ from ...core.app_updater import (
     check_latest_release,
     cleanup_partial_downloads,
     installer_ready,
+    is_windows_setup,
     planned_update_target,
     prepare_gui_install,
     start_gui_installer,
@@ -38,7 +39,7 @@ from ...core.app_updater import (
     download_and_stage_release,
 )
 from ..guards import settle_default
-from ..qthreads import disconnect_all, release
+from ..qthreads import FnWorker, disconnect_all, release
 from .theme import mono_font, studio_theme
 from .widgets import (
     StatusBadge,
@@ -50,6 +51,13 @@ from .widgets import (
 
 _INSTALLER_READY_TICKS = 150  # x 200 ms: the installer window must appear within 30 s
 CLOSE_WHILE_APPLYING = "正在下载或校验新版本，关闭窗口将立即取消并清理临时文件。"
+
+
+def has_installable_asset(info: AppReleaseInfo | None) -> bool:
+    """A release may appear while the publisher is still uploading its files."""
+    if info is None or not info.full_asset_url or not info.sha256_url:
+        return False
+    return is_windows_setup(info) if sys.platform == "win32" else True
 
 
 def _fmt_size(size_bytes: int) -> str:
@@ -122,7 +130,7 @@ class _CheckWorker(QThread):
 
 
 class _ApplyWorker(QThread):
-    """Downloads, verifies SHA-256 + ZIP integrity, extracts, and self-checks a release archive."""
+    """Downloads and verifies the platform installer outside the UI thread."""
 
     progress = Signal(int, str, int, int)
     sha256_ready = Signal(str)
@@ -218,7 +226,7 @@ class AppUpdateDialog(QDialog):
             self,
             root,
             "检查更新",
-            "下载并校验 SHA-256 后自动重启",
+            "确认后下载并校验 SHA-256，安装完成后自动重启",
         )
 
         # Summary card: headline + current/target versions + status badge + SHA-256 digest
@@ -316,7 +324,7 @@ class AppUpdateDialog(QDialog):
 
         self.shortcut_check = QCheckBox("完成后在桌面创建快捷方式", self)
         self.shortcut_check.setChecked(True)
-        self.shortcut_check.setToolTip("默认开启")
+        self.shortcut_check.setToolTip("安装后保留桌面最新版快捷方式")
         self.shortcut_check.hide()
         root.addWidget(self.shortcut_check)
 
@@ -360,7 +368,7 @@ class AppUpdateDialog(QDialog):
         self.btn_retry.hide()
         self.btn_close = QPushButton("关闭", self)
         self.btn_install = QPushButton("一键更新", self)
-        self.btn_install.setToolTip("下载校验后自动重启")
+        self.btn_install.setToolTip("下载校验后自动安装并重启")
         self.btn_install.setEnabled(False)
 
         style_dialog_buttons(
@@ -525,7 +533,7 @@ class AppUpdateDialog(QDialog):
         return "full"
 
     def _has_selected_asset(self) -> bool:
-        return bool(self._info is not None and self._info.full_asset_url)
+        return has_installable_asset(self._info)
 
     def _update_sha256_display(self) -> None:
         digest = self._verified_sha256.strip()
@@ -551,24 +559,26 @@ class AppUpdateDialog(QDialog):
 
     def _sync_install_button(self) -> None:
         has_update = bool(self._info is not None and self._info.update_available)
+        handoff = self._worker_mode == "handoff"
         show_retry = (
             not self._running()
             and has_update
             and self._has_selected_asset()
             and self._last_apply_failed
         )
-        show_install = (has_update or self._applying()) and not show_retry
+        show_install = has_update and self._has_selected_asset() and not show_retry
         self.btn_retry.setVisible(show_retry)
         self.btn_retry.setEnabled(show_retry)
         self.btn_install.setVisible(show_install)
-        self.btn_check.setVisible(not (has_update or self._applying()))
+        self.btn_check.setVisible(not (self._applying() or handoff))
         self.btn_cancel.setVisible(self._applying())
         self.btn_cancel.setEnabled(self._applying())
         self.btn_close.setText("稍后" if (has_update and not self._applying()) else "关闭")
-        self.btn_close.setEnabled(True)
+        self.btn_close.setEnabled(not handoff)
+        self.shortcut_check.setEnabled(not self._running())
         self.variant_row_widget.hide()
         self.notes_view.hide()
-        self.progress_bar.setVisible(self._checking() or self._applying())
+        self.progress_bar.setVisible(self._checking() or self._applying() or handoff)
         can_install = not self._running() and has_update and self._has_selected_asset()
         self.btn_install.setEnabled(can_install)
 
@@ -577,7 +587,7 @@ class AppUpdateDialog(QDialog):
         if busy:
             self.btn_install.setEnabled(False)
             self.btn_retry.setEnabled(False)
-            if mode == "check":
+            if mode in ("check", "handoff"):
                 self.progress_bar.setRange(0, 0)
             else:
                 self.progress_bar.setRange(0, 100)
@@ -595,7 +605,7 @@ class AppUpdateDialog(QDialog):
             pass
         sigs = [
             getattr(worker, name, None)
-            for name in ("checked", "failed", "progress", "sha256_ready", "staged", "finished")
+            for name in ("checked", "failed", "progress", "sha256_ready", "staged", "done", "finished")
         ]
         disconnect_all(*(sig for sig in sigs if sig is not None))
         release(worker)
@@ -615,14 +625,22 @@ class AppUpdateDialog(QDialog):
         if info.update_available:
             self.headline_label.setText(f"发布了 v{info.version}")
             self.latest_badge.set_badge("发现新版本", "accent")
-            if info.full_asset_url:
+            if not self._has_selected_asset():
+                self.latest_badge.set_badge("暂不可安装", "warn")
+                if info.full_asset_url and not info.sha256_url:
+                    self.status_label.setText("尚无 SHA-256 校验清单，无法安全安装。请稍后重新检查。")
+                else:
+                    self.status_label.setText("该版本暂未提供适用的安装包，请稍后重新检查。")
+            elif is_windows_setup(info):
+                size = _fmt_size(info.full_asset_size)
+                label = f"Windows 安装程序（{size}）" if size else "Windows 安装程序"
+                self.status_label.setText(f"{label}。请先保存工作，确认更新后将自动下载校验，安装向导会显示进度并在完成后自动重启。")
+            else:
                 full_sz = _fmt_size(info.full_asset_size)
                 if full_sz:
                     self.status_label.setText(f"安装包大小约 {full_sz}，下载校验完成后自动重启。")
                 else:
                     self.status_label.setText("下载校验完成后将自动重启应用。")
-            else:
-                self.status_label.setText("该版本暂未提供完整安装包，请稍后再试。")
         else:
             self.headline_label.setText(f"当前已是最新版本 v{info.current_version}")
             self.latest_badge.set_badge("已是最新", "ok")
@@ -637,7 +655,7 @@ class AppUpdateDialog(QDialog):
         if info is None or not info.update_available:
             return ""
         try:
-            plan = planned_update_target(info.version)
+            plan = planned_update_target(info.version, setup=True) if is_windows_setup(info) else planned_update_target(info.version)
         except Exception:  # noqa: BLE001 - a hint must never block the update dialog
             return ""
         target = str(plan.get("target_dir") or "").strip()
@@ -645,19 +663,26 @@ class AppUpdateDialog(QDialog):
             return ""
         if plan.get("mode") == "macos":
             return f"更新后位置：{target}"
+        if is_windows_setup(info):
+            return f"更新后位置：{target}\n校验通过后会退出当前程序，安装窗口将显示更新进度，完成后自动重启。"
         return f"更新后位置：{target}\n下载校验完成后会打开安装窗口显示进度，装好后自动重启。"
 
     def _update_location_hint(self, info: AppReleaseInfo | None) -> None:
-        text = self.install_location_text(info)
+        installable = bool(info is not None and info.update_available and has_installable_asset(info))
+        text = self.install_location_text(info) if installable else ""
         self.location_label.setText(text)
         self.location_label.setVisible(bool(text))
-        self.shortcut_check.setVisible(bool(text) and sys.platform == "win32")
+        self.shortcut_check.setVisible(installable and sys.platform == "win32")
 
     # ------------------------------------------------------------------ actions
     def check(self) -> None:
-        if self._running():
+        if self._closed or self._running():
             return
-        self._cancel_event.clear()
+        self._cancel_event = threading.Event()
+        self._info = None
+        self._verified_sha256 = ""
+        self._update_sha256_display()
+        self._update_location_hint(None)
         self._last_apply_failed = False
         self._clear_error_diagnostics()
         self.headline_label.setText("正在检查更新…")
@@ -675,13 +700,14 @@ class AppUpdateDialog(QDialog):
 
     def start_install(self) -> None:
         if (
-            self._running()
+            self._closed
+            or self._running()
             or self._info is None
             or not self._info.update_available
             or not self._has_selected_asset()
         ):
             return
-        self._cancel_event.clear()
+        self._cancel_event = threading.Event()
         self._last_apply_failed = False
         self._clear_error_diagnostics()
         self.progress_bar.setValue(0)
@@ -698,14 +724,14 @@ class AppUpdateDialog(QDialog):
         self._worker_mode = "apply"
         worker.progress.connect(self._on_progress)
         worker.sha256_ready.connect(self._on_sha256_ready)
-        worker.staged.connect(self._on_staged)
+        worker.staged.connect(self._on_download_ready)
         worker.failed.connect(self._on_apply_failed)
         worker.finished.connect(self._on_worker_finished)
         self._set_busy(True, mode="apply")
         worker.start()
 
     def retry_download(self) -> None:
-        """Retry downloading and verifying the update archive after failure or cancellation."""
+        """Retry downloading and verifying the update installer after failure or cancellation."""
         if self._running():
             return
         if self._info is not None and self._info.update_available and self._has_selected_asset():
@@ -715,6 +741,8 @@ class AppUpdateDialog(QDialog):
 
     def cancel_apply(self) -> None:
         """Immediately cancel any in-flight check/download worker and clean up ``.part`` files."""
+        if self._worker_mode == "handoff":
+            return
         was_applying = self._applying()
         was_running = self._running()
         self._cancel_event.set()
@@ -769,13 +797,56 @@ class AppUpdateDialog(QDialog):
         elif msg:
             self.status_label.setText(f"{msg} ({val}%)")
 
+    def _on_download_ready(self, staged_dir: Path) -> None:
+        # Disconnecting a cancelled worker cannot retract an already queued signal.
+        if self._worker is not None and self.sender() is self._worker:
+            self._on_staged(staged_dir)
+
     def _on_staged(self, staged_dir: Path) -> None:
         if self._closed or self._cancel_event.is_set() or self._info is None:
             return
         self.latest_badge.set_badge("已校验", "ok")
+        if is_windows_setup(self._info):
+            self._start_setup(Path(staged_dir))
+            return
         if use_gui_installer() and self._start_gui_installer(Path(staged_dir)):
             return
         self._apply_with_helper_script(Path(staged_dir))
+
+    def _start_setup(self, installer: Path) -> None:
+        """The core rechecks the file immediately before launching Inno Setup."""
+        if self._info is None or not self._has_selected_asset() or self._worker_mode == "handoff":
+            return
+        version = self._info.version
+        shortcut = self.shortcut_check.isChecked()
+
+        def handoff(_stop):
+            return apply_staged_update(installer, version=version, create_shortcut=shortcut)
+
+        self._detach_worker()
+        self.status_label.setText("正在复核安装包并启动安装程序，请稍候…")
+        handoff_worker = FnWorker(handoff)
+        self._worker = handoff_worker
+        self._worker_mode = "handoff"
+        handoff_worker.done.connect(self._on_setup_started)
+        self._set_busy(True, mode="handoff")
+        handoff_worker.start()
+
+    def _on_setup_started(self, result, error) -> None:
+        if self._closed or self._worker is None or self.sender() is not self._worker:
+            return
+        self._detach_worker()
+        if not error and isinstance(result, dict) and result.get("launched") is True:
+            self._finish_and_quit()
+            return
+        self._last_apply_failed = True
+        self.latest_badge.set_badge("启动失败", "err")
+        self.status_label.setText("安装程序未启动，当前版本仍可使用。请重新检查或重试下载。")
+        self._set_error_diagnostics(
+            "启动安装程序失败",
+            str(error or "").strip() or "未收到安装程序的启动确认",
+        )
+        self._set_busy(False)
 
     def _start_gui_installer(self, staged_dir: Path) -> bool:
         """Open the visible installer from the staged copy; quit once its window is up."""
@@ -834,8 +905,7 @@ class AppUpdateDialog(QDialog):
 
     def _finish_and_quit(self) -> None:
         self._installer_proc = None
-        self._worker = None
-        self._worker_mode = ""
+        self._detach_worker()
         self.progress_bar.setValue(100)
         self.accept()
         if callable(self._request_app_quit):
@@ -872,6 +942,8 @@ class AppUpdateDialog(QDialog):
 
     def _on_worker_finished(self) -> None:
         worker = self._worker
+        if self.sender() is not worker:
+            return
         self._worker = None
         self._worker_mode = ""
         if worker is not None:
@@ -902,9 +974,14 @@ class AppUpdateDialog(QDialog):
         cleanup_partial_downloads(self._staging_root)
 
     def done(self, result: int) -> None:  # noqa: N802
+        if self._worker_mode == "handoff":
+            return
         self._cancel_and_cleanup_for_close()
         super().done(result)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self._worker_mode == "handoff":
+            event.ignore()
+            return
         self._cancel_and_cleanup_for_close()
         super().closeEvent(event)

@@ -15,6 +15,7 @@ from .javdb_models import (
     JavdbPageState,
     JavdbStreamCandidate,
     candidates_to_routes,
+    is_official_site_host,
     sanitize_external_javdb_url,
     state_label,
 )
@@ -244,19 +245,43 @@ def _has_non_media_ext(url: str) -> bool:
     return bool(_NON_MEDIA_EXT_RE.search(path))
 
 
+def _is_official_site_https_url(url: str) -> bool:
+    """Return True iff *url* targets an official JavDB host/mirror over HTTPS:443 without userinfo."""
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned or len(cleaned) > 8192 or _CONTROL_OR_BACKSLASH_RE.search(cleaned):
+        return False
+    if any(ch.isspace() for ch in cleaned):
+        return False
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    if port is not None and port != 443:
+        return False
+    host = (parsed.hostname or "").lower()
+    return bool(host and is_official_site_host(host))
+
+
 def _normalize_site_referer(url: str) -> str:
-    """Normalize an official JavDB site URL for Referer headers, stripping any fragment."""
+    """Normalize an official JavDB site or mirror URL for Referer headers, stripping any fragment."""
     if not isinstance(url, str):
         return HOME_URL
     cleaned = url.strip()
-    if not cleaned or not is_allowed_site_url(cleaned):
+    if not cleaned or not _is_official_site_https_url(cleaned):
         return HOME_URL
     try:
         parsed = urlsplit(cleaned)
     except ValueError:
         return HOME_URL
     host = (parsed.hostname or "").lower()
-    if host not in ALLOWED_SITE_HOSTS:
+    if not is_official_site_host(host):
         return HOME_URL
     return urlunsplit(("https", host, parsed.path or "/", parsed.query, ""))
 
@@ -267,6 +292,7 @@ def _normalize_public_url(
     base_url: str = "",
     allow_relative: bool = False,
     mime: str = "",
+    require_media_for_relative: bool = True,
 ) -> str:
     """Normalize and strictly validate a public HTTPS port-443 media/poster URL.
 
@@ -285,7 +311,12 @@ def _normalize_public_url(
     was_relative = False
     if u.startswith("//"):
         u = f"https:{u}"
-    elif allow_relative and u.startswith("/") and base_url and is_allowed_site_url(base_url):
+    elif (
+        allow_relative
+        and u.startswith("/")
+        and base_url
+        and (_is_official_site_https_url(base_url) or is_allowed_site_url(base_url))
+    ):
         u = urljoin(base_url, u)
         was_relative = True
 
@@ -310,7 +341,7 @@ def _normalize_public_url(
     canonical = urlunsplit(("https", netloc, parsed.path, parsed.query, ""))
     if not is_safe_public_https_url(canonical, resolve_dns=False):
         return ""
-    if was_relative and not _looks_like_media_url(canonical, mime):
+    if was_relative and require_media_for_relative and not _looks_like_media_url(canonical, mime):
         return ""
     return canonical
 
@@ -493,7 +524,14 @@ class _JavdbDetailParser(HTMLParser):
     def _set_poster(self, raw_url: str, priority: int) -> None:
         if priority <= self._poster_priority:
             return
-        norm = _normalize_public_url(raw_url)
+        raw_clean = str(raw_url or "").strip()
+        allow_rel = raw_clean.startswith("/") and not raw_clean.startswith("//") and "placeholder" not in raw_clean.lower()
+        norm = _normalize_public_url(
+            raw_clean,
+            base_url=self._final_url,
+            allow_relative=allow_rel,
+            require_media_for_relative=False,
+        )
         if norm:
             self.poster_url = norm
             self._poster_priority = priority
@@ -857,7 +895,13 @@ def parse_detail_html(
 
     meta = _parse_panel_metadata(parser.panel_blocks)
     vid = _extract_vid_from_url(final_url)
-    canonical_detail_url = sanitize_external_javdb_url(final_url) if vid else ""
+    canonical_detail_url = ""
+    if vid:
+        if _is_official_site_https_url(final_url):
+            final_host = (urlsplit(final_url.strip()).hostname or "").lower()
+            canonical_detail_url = f"https://{final_host}/v/{vid}"
+        else:
+            canonical_detail_url = sanitize_external_javdb_url(final_url)
 
     if base_item is not None:
         item = replace(
@@ -1003,18 +1047,18 @@ def build_stream_headers(
     *,
     referer: str = "https://javdb.com/",
 ) -> dict[str, str]:
-    """Build playback HTTP headers, strictly scoping Cookie to official JavDB site hosts."""
+    """Build playback HTTP headers, strictly scoping Cookie to official JavDB site/mirror hosts."""
     safe_referer = _normalize_site_referer(referer)
     headers: dict[str, str] = {
         "User-Agent": DEFAULT_USER_AGENT,
         "Referer": safe_referer,
     }
-    if session_store is not None and is_allowed_site_url(stream_url):
+    if session_store is not None and (_is_official_site_https_url(stream_url) or is_allowed_site_url(stream_url)):
         try:
             host = (urlsplit(stream_url).hostname or "").lower()
         except ValueError:
             host = ""
-        if host in ALLOWED_SITE_HOSTS:
+        if host and is_official_site_host(host):
             cookie_hdr = session_store.cookie_header_for(stream_url)
             if cookie_hdr:
                 headers["Cookie"] = cookie_hdr

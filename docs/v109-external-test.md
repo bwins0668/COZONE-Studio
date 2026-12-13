@@ -1,11 +1,12 @@
 # COZONE v1.0.9 外测使用说明
 
-1. 校验压缩包完整并隔离启动测试：
-   - 打开同目录的 `SHA256SUMS.txt` 或发布清单 `SHA256SUMS-win64.txt`，在 Windows PowerShell 运行 `Get-FileHash -LiteralPath .\COZONE-win64-v1.0.9.zip -Algorithm SHA256`（macOS 运行 `shasum -a 256 <安装包>`），确认计算结果与清单完全一致。
-   - 将 `COZONE-win64-v1.0.9.zip` 完整解压到单独的可写文件夹，打开里面的 `COZONE` 目录，双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`；macOS 执行 `COZONE.app/Contents/MacOS/COZONE --test-profile`）。
+1. 校验安装包完整、完成向导安装并隔离启动测试：
+   - 打开同目录的 `SHA256SUMS.txt` 或官方发布清单 `SHA256SUMS-win64.txt`，在 Windows PowerShell 运行 `Get-FileHash -LiteralPath .\COZONE-Setup-win64-v1.0.9.exe -Algorithm SHA256`（macOS 运行 `shasum -a 256 <安装包>`），确认计算结果与清单完全一致。
+   - 双击运行官方向导安装程序 `COZONE-Setup-win64-v1.0.9.exe`，按向导完成当前用户安装（默认安装至 `%LOCALAPPDATA%\Programs\COZONE`，无需管理员权限，自动保留既有个人设置与自定义来源，并在桌面创建「`COZONE 最新版`」快捷方式）。
+   - 如需隔离外测，打开安装目录（默认 `%LOCALAPPDATA%\Programs\COZONE`），双击 `Start-COZONE-Test.cmd`（或执行 `COZONE.exe --test-profile`；macOS 执行 `COZONE.app/Contents/MacOS/COZONE --test-profile`）。
    - 隔离测试模式不会读取或改动你平时使用的个人设置、登录信息、下载列表和本地记录。启动后进入「控制中心 → 清理与健康」，确认显示的版本号为 `1.0.9`。
 2. 运行快速环境自检（`--selfcheck`）：
-   - 在解压后的 `COZONE` 目录运行 `COZONE.exe --selfcheck`。
+   - 在安装目录（默认 `%LOCALAPPDATA%\Programs\COZONE`）运行 `COZONE.exe --selfcheck`。
    - 确认命令正常结束（返回码为 `0`），结果中版本为 `"1.0.9"`、完整版运行环境与内置播放组件均就绪、无报错项，且不会往日常个人目录写入文件。
 3. 验收影院独立宽屏播放窗口与进度条悬停气泡：
    - 在「影院」点击任意影片海报或「继续观看 / 观看历史」卡片，确认自动弹出独立的宽屏播放窗口，画面默认铺满整个窗口；点击右上角「选集」按钮可平滑展开/收起剧集与多线路切换抽屉，切集或换线流畅不重建窗口。
@@ -24,10 +25,11 @@
 8. 验收四套深浅主题与高分屏缩放清晰度：
    - 在 `obsidian`（深黑默认）、`midnight`（午夜灰）、`alabaster`（浅白）、`paper`（暖纸护眼）四套主题间冷启动和实时切换，并在 `100% / 125% / 150% / 200%` 系统缩放下核对影院独立播放窗、登录弹窗、骨架屏与五大工作台。
    - 确认文字、按钮、表格与浮窗均满足高对比度可读要求，无深底深字、浅底浅字、图标锯齿或文字裁切。
-9. 验收在线检查更新、图形安装进度窗与自动重启：
-   - 在左侧底栏或控制中心点击检查更新，确认通过官方安全通道核对 `SHA256SUMS-win64.txt` 并支持图形化安装进度窗与自动重启；最后关闭窗口或执行 `COZONE.exe --test-profile --quit` 确认无残留进程。
+9. 验收在线一键更新、图形向导安装进度窗、桌面快捷方式与自动重启：
+   - 在左侧底栏或控制中心点击「检查更新」，确认通过官方 HTTPS 安全通道识别 Windows 安装程序 `COZONE-Setup-win64-v1.0.9.exe`（或更高版本）并严格核对 `SHA256SUMS-win64.txt` 与 PE 文件头完整性。
+   - 确认一键升级时自动拉起图形化安装进度窗完成覆盖安装、默认自动创建或更新桌面「`COZONE 最新版`」快捷方式并在完成后自动重启进入新版本（保留个人设置与自定义来源）；最后关闭窗口或执行 `COZONE.exe --test-profile --quit` 确认无残留进程。
 10. 问题反馈方式：
-   - 反馈问题时请附上版本号（`1.0.9`）、压缩包文件名（`COZONE-win64-v1.0.9.zip`）、操作系统版本、当前主题、系统缩放比例以及操作步骤。
+   - 反馈问题时请附上版本号（`1.0.9`）、安装程序文件名（`COZONE-Setup-win64-v1.0.9.exe`）、操作系统版本、当前主题、系统缩放比例以及操作步骤。
    - 发送截图或日志前，请先隐去个人账号、Cookie、访问令牌、网盘提取码和本机私人文件夹路径。
 
 使用说明：公开网络资源的播放与访问状态取决于对应网站与网络环境；本软件不绕过登录限制、付费墙、地区限制、验证码、年龄门槛或版权保护。

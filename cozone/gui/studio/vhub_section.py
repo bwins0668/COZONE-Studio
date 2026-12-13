@@ -81,6 +81,7 @@ _SCROLL_COVER_THROTTLE_MS = 60
 _SCROLL_OVERSCAN_COUNT = 8
 _INFINITE_SCROLL_THRESHOLD = 0.78
 _HOVER_PRERESOLVE_DELAY_MS = 400
+_RESOLVE_CANCEL_DEBOUNCE_S = 0.45
 _FEDERATED_MAX_WORKERS = 16
 _FEDERATED_WAVE_BUDGET_S = 2.6
 _CATALOG_WATCHDOG_DEFAULT_MS = 2_800
@@ -167,6 +168,7 @@ class VhubSection(DbSectionPage):
         self._fed_site_titles: dict[str, str] = {}
         self._stream_req_id: str = ""
         self._resolving_item: VhubVideoItem | None = None
+        self._resolving_started_at: float = 0.0
         self._hover_preresolve_row: int = -1
         self._hover_preresolve_worker: FnWorker | None = None
         self._retry_action: Callable[[], None] = self._load_catalog
@@ -894,6 +896,21 @@ class VhubSection(DbSectionPage):
         self.shutdown()
         super().closeEvent(event)
 
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
     # ------------------------------------------------------------------ sources & categories
     def _ensure_web_context(self) -> tuple["QWebEngineProfile | None", VhubCookieJar | None]:
         if not webengine_available():
@@ -1408,11 +1425,17 @@ class VhubSection(DbSectionPage):
             # Stale-While-Revalidate: populate cached cards in 0ms with ZERO skeleton flash,
             # while still revalidating silently through self.catalog_loader.load_async(...) below.
             wall_ts, cached_page = cached_entry
-            self._swr_active_key = cache_key
-            self._displayed_query_sig = cache_key
-            self._displayed_cached_at = wall_ts
             if cached_page.categories:
                 self._rebuild_categories(list(cached_page.categories), select_key=self._category)
+            cache_key = self._catalog_cache_key(self._current_key, self._category, self._page, self._query)
+            if cache_key not in self._catalog_cache:
+                self._catalog_cache[cache_key] = (time.monotonic(), wall_ts, cached_page)
+                self._catalog_cache.move_to_end(cache_key)
+                while len(self._catalog_cache) > _CATALOG_CACHE_MAX:
+                    self._catalog_cache.popitem(last=False)
+            self._swr_active_key = cache_key
+            self._displayed_query_sig = self._current_query_sig()
+            self._displayed_cached_at = wall_ts
             self._has_next = bool(cached_page.has_next)
             self.card_model.set_items(list(cached_page.items))
             self.pager.set(cached_page.page, cached_page.has_next)
@@ -1458,7 +1481,7 @@ class VhubSection(DbSectionPage):
         )
         self._canceled_req_ids.discard(req_id)
         self._catalog_req_id = req_id
-        self._req_sig_map[req_id] = cache_key
+        self._req_sig_map[req_id] = self._current_query_sig()
         self._start_catalog_watchdog()
 
     def _collect_federated_targets(self, query: str) -> list[tuple[str, str, VhubSiteAdapter, dict[str, str] | None]]:
@@ -1815,8 +1838,8 @@ class VhubSection(DbSectionPage):
         dyn_cats = list(filtered_page.categories)
         filtered_page = replace(filtered_page, site_key=loaded_site, items=tuple(items), page=page_num)
 
-        cache_key = self._catalog_cache_key(loaded_site, self._category, page_num, self._query)
-        was_swr = self._swr_active_key == cache_key
+        prev_swr_key = self._swr_active_key
+        pre_cache_key = self._catalog_cache_key(loaded_site, self._category, page_num, self._query)
         self._swr_active_key = None
 
         self._push_live_latency(loaded_site)
@@ -1826,6 +1849,8 @@ class VhubSection(DbSectionPage):
 
         self._page = page_num
         self._has_next = has_next
+        cache_key = self._catalog_cache_key(loaded_site, self._category, page_num, self._query)
+        was_swr = bool(prev_swr_key is not None and prev_swr_key in (pre_cache_key, cache_key))
         if items:
             self._put_cached_catalog(cache_key, filtered_page)
 
@@ -1867,7 +1892,7 @@ class VhubSection(DbSectionPage):
             self.card_model.set_items(items)
             if not was_swr:
                 self.card_view.scrollToTop()
-        self._displayed_query_sig = cache_key
+        self._displayed_query_sig = self._current_query_sig()
         self._displayed_cached_at = None
         self.body_stack.setCurrentWidget(self.card_view)
         self.state.show()
@@ -2010,6 +2035,20 @@ class VhubSection(DbSectionPage):
 
         filtered_page = filter_compliant_catalog_page(raw_page)
         actual_page = max(self._page + 1, int(filtered_page.page or expected_page))
+        normalized_items: list[VhubVideoItem] = []
+        for it in filtered_page.items:
+            if it is None:
+                continue
+            it_sk = str(getattr(it, "site_key", "") or "").strip()
+            if not it_sk and site_key:
+                try:
+                    it = replace(it, site_key=site_key)
+                except Exception:  # noqa: BLE001
+                    pass
+            elif it_sk and site_key and it_sk != site_key:
+                continue
+            normalized_items.append(it)
+        filtered_page = replace(filtered_page, site_key=site_key, items=tuple(normalized_items), page=actual_page)
         cache_key = self._catalog_cache_key(site_key, self._category, actual_page, self._query)
         if filtered_page.items:
             self._put_cached_catalog(cache_key, filtered_page)
@@ -2025,8 +2064,6 @@ class VhubSection(DbSectionPage):
 
         added: list[VhubVideoItem] = []
         for item in filtered_page.items:
-            if item is None:
-                continue
             norm_u = _normalize_dedup_url(str(getattr(item, "url", "") or ""))
             pk = (str(getattr(item, "site_key", "") or site_key), str(getattr(item, "video_id", "") or ""))
             if norm_u and norm_u in seen_urls:
@@ -2043,7 +2080,7 @@ class VhubSection(DbSectionPage):
             self.card_model.append_items(added)
         self._page = actual_page
         self._has_next = bool(filtered_page.has_next and bool(added))
-        self._displayed_query_sig = self._catalog_cache_key(site_key, self._category, self._page, self._query)
+        self._displayed_query_sig = self._current_query_sig()
         self._displayed_cached_at = None
         self.pager.set(self._page, self._has_next)
         self.state.show()
@@ -2116,10 +2153,12 @@ class VhubSection(DbSectionPage):
         cached_entry = None if cur_sig[0] == "__federated__" else self._get_cached_catalog_entry(cur_sig)
         if cached_entry is not None and cached_entry[1].items:
             wall_ts, cached_page = cached_entry
+            if cached_page.categories:
+                self._rebuild_categories(list(cached_page.categories), select_key=self._category)
             if not self._has_bound_cards_for_current_query():
                 self.card_model.set_items(list(cached_page.items))
                 self.pager.set(cached_page.page, cached_page.has_next)
-            self._displayed_query_sig = cur_sig
+            self._displayed_query_sig = self._current_query_sig()
             self._displayed_cached_at = wall_ts
             self.body_stack.setCurrentWidget(self.card_view)
             self.state.show()
@@ -2331,8 +2370,11 @@ class VhubSection(DbSectionPage):
         if self.body_stack.currentWidget() is not self.card_view:
             return
         if not self._federated_active:
-            if self._displayed_query_sig is not None and self._displayed_query_sig != self._current_query_sig():
-                return
+            cur_sig = self._current_query_sig()
+            if self._displayed_query_sig is not None and self._displayed_query_sig != cur_sig:
+                same_source = bool(self._current_key and self._displayed_query_sig[0] == self._current_key)
+                if not same_source or (self._catalog_req_id and not self._swr_active_key):
+                    return
             if self._displayed_query_sig is None and self._catalog_req_id:
                 return
         if not index.isValid():
@@ -2346,6 +2388,11 @@ class VhubSection(DbSectionPage):
                 return
         item_url = str(getattr(item, "url", "") or "")
         if item_url and self.card_model.resolving_url() == item_url:
+            if (
+                self._resolving_started_at > 0.0
+                and (time.monotonic() - self._resolving_started_at) < _RESOLVE_CANCEL_DEBOUNCE_S
+            ):
+                return
             self._cancel_stream_resolve()
             return
         self._resolve_and_play(item)
@@ -2364,6 +2411,7 @@ class VhubSection(DbSectionPage):
             except Exception:  # noqa: BLE001
                 pass
         self._resolving_item = None
+        self._resolving_started_at = 0.0
         self.card_model.set_resolving_url("")
         self.card_view.sync_animation_state()
         if had_active and not silent:
@@ -2414,6 +2462,7 @@ class VhubSection(DbSectionPage):
             return
 
         self._resolving_item = item
+        self._resolving_started_at = time.monotonic()
         self._retry_action = lambda it=item: self._resolve_and_play(it, bypass_cache=True)
         self.card_model.set_resolving_url(item.url)
         self.card_view.sync_animation_state()
@@ -2440,6 +2489,7 @@ class VhubSection(DbSectionPage):
         self._stream_req_id = ""
         item = self._resolving_item
         self._resolving_item = None
+        self._resolving_started_at = 0.0
         self.card_model.set_resolving_url("")
         self.card_view.sync_animation_state()
         if (
@@ -2467,6 +2517,7 @@ class VhubSection(DbSectionPage):
         self._stream_req_id = ""
         item = self._resolving_item
         self._resolving_item = None
+        self._resolving_started_at = 0.0
         self.card_model.set_resolving_url("")
         self.card_view.sync_animation_state()
 
@@ -2491,6 +2542,7 @@ class VhubSection(DbSectionPage):
         self._stream_req_id = ""
         item = self._resolving_item
         self._resolving_item = None
+        self._resolving_started_at = 0.0
         self.card_model.set_resolving_url("")
         self.card_view.sync_animation_state()
         if item is not None:

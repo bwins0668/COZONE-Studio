@@ -504,7 +504,15 @@ def test_vhub_real_mouse_click_flow_offline(studio, qapp, monkeypatch) -> None:
     req_first = stream_calls[-1]["req_id"]
     assert stream_calls[-1]["item"] == first_item
 
-    # Click the same resolving card again -> cancels cleanly
+    # Rapid double-click (< 450ms) on the same resolving card does NOT self-cancel
+    QTest.mouseClick(vhub.card_view.viewport(), Qt.LeftButton, Qt.NoModifier, rect0.center())
+    qapp.processEvents()
+    assert vhub.card_model.is_resolving(0) is True
+    assert req_first not in stream_cancelled
+    assert portal.isVisible()
+
+    # Deliberate second click (>= 450ms) on the same resolving card cancels cleanly
+    vhub._resolving_started_at -= 0.5
     QTest.mouseClick(vhub.card_view.viewport(), Qt.LeftButton, Qt.NoModifier, rect0.center())
     qapp.processEvents()
     assert vhub.card_model.is_resolving(0) is False

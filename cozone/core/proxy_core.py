@@ -57,6 +57,12 @@ class _StrictJob:
         kernel.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
         kernel.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
         kernel.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+        kernel.QueryInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)]
+        kernel.QueryInformationJobObject.restype = wt.BOOL
+        kernel.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel.OpenProcess.restype = wt.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+        kernel.WaitForSingleObject.restype = wt.DWORD
         kernel.CloseHandle.argtypes = [wt.HANDLE]
 
         class Basic(ctypes.Structure):
@@ -101,6 +107,52 @@ class _StrictJob:
     def terminate(self):
         if self.handle:
             self.kernel.TerminateJobObject(self.handle, 1)
+
+    def open_member_sync_handles(self) -> list:
+        if not self.handle:
+            return []
+        class PidList(ctypes.Structure):
+            _fields_ = [("assigned", wt.DWORD), ("count", wt.DWORD), ("pids", ctypes.c_size_t * 64)]
+        pl = PidList()
+        returned = wt.DWORD()
+        if not self.kernel.QueryInformationJobObject(self.handle, 3, ctypes.byref(pl), ctypes.sizeof(pl), ctypes.byref(returned)):
+            return []
+        handles = []
+        for i in range(min(int(pl.count), 64)):
+            pid = int(pl.pids[i])
+            if pid > 0:
+                h = self.kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE only
+                if h:
+                    handles.append(h)
+        return handles
+
+    def wait_sync_handles(self, handles: list, timeout_ms: int = 3000) -> None:
+        for h in handles:
+            if h:
+                self.kernel.WaitForSingleObject(h, timeout_ms)
+
+    def close_sync_handles(self, handles: list) -> None:
+        for h in handles:
+            if h:
+                self.kernel.CloseHandle(h)
+
+    def wait_empty(self, timeout=2.0):
+        if not self.handle:
+            return
+        class Accounting(ctypes.Structure):
+            _fields_ = [("user_time", ctypes.c_int64), ("kernel_time", ctypes.c_int64),
+                        ("period_user_time", ctypes.c_int64), ("period_kernel_time", ctypes.c_int64),
+                        ("page_faults", wt.DWORD), ("total_processes", wt.DWORD),
+                        ("active_processes", wt.DWORD), ("terminated_processes", wt.DWORD)]
+        acct = Accounting()
+        returned = wt.DWORD()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self.kernel.QueryInformationJobObject(self.handle, 1, ctypes.byref(acct), ctypes.sizeof(acct), ctypes.byref(returned)):
+                return
+            if acct.active_processes == 0:
+                return
+            time.sleep(0.01)
 
     def close(self):
         if self.handle:
@@ -149,16 +201,22 @@ class _OwnedProcess:
         if self.closed:
             return
         # Terminate through original handles. Wait/reap BEFORE releasing the handles.
-        self.job.terminate()
-        if self.process.poll() is None:
-            self.job.kill_original(self.process)
+        sync_handles = self.job.open_member_sync_handles()
         try:
-            self.process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            self.job.kill_original(self.process)
-            self.process.wait(timeout=3)
-        if self.process.poll() is None:
-            raise ProxyCoreError("代理进程退出尚未确认；不能释放所有权")
+            self.job.terminate()
+            if self.process.poll() is None:
+                self.job.kill_original(self.process)
+            try:
+                self.process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.job.kill_original(self.process)
+                self.process.wait(timeout=3)
+            if self.process.poll() is None:
+                raise ProxyCoreError("代理进程退出尚未确认；不能释放所有权")
+            self.job.wait_sync_handles(sync_handles, 3000)
+            self.job.wait_empty(timeout=2.0)
+        finally:
+            self.job.close_sync_handles(sync_handles)
         self.job.close()
         handle = getattr(self.process, "_handle", None)
         if handle is not None:
@@ -384,8 +442,16 @@ class ProxyManager:
     def _dispose(self, epoch):
         try:
             epoch.owner.close()
-            if epoch.directory.exists():
-                shutil.rmtree(epoch.directory)
+            for attempt in range(20):
+                if not epoch.directory.exists():
+                    break
+                try:
+                    shutil.rmtree(epoch.directory)
+                    break
+                except PermissionError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(0.02)
         except Exception:
             self.last_error = "代理退出或凭据临时目录清理失败；保留所有权供再次收尾"
             raise ProxyCoreError(self.last_error) from None

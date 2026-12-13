@@ -1,4 +1,4 @@
-name: Build macOS DMG (arm64 & x86_64)
+name: Build COZONE Windows installer and macOS DMGs
 
 on:
   workflow_dispatch:
@@ -123,6 +123,7 @@ jobs:
       - name: Download arm64 & x86_64 artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: COZONE-macos-*-dmg
           path: dist-artifacts
           merge-multiple: true
 
@@ -147,8 +148,10 @@ jobs:
             dist-artifacts/SHA256SUMS-macos-*.txt
 
   build-windows-full:
-    name: Windows x64 Full ZIP
+    name: Windows x64 Full installer
     runs-on: windows-latest
+    permissions:
+      contents: read
     timeout-minutes: 60
     steps:
       - name: Checkout repository
@@ -167,21 +170,47 @@ jobs:
           restore-keys: |
             pip-win64-py312-
 
-      - name: Build Windows x64 Full portable ZIP
+      - name: Verify Windows installer inputs
+        shell: pwsh
+        env:
+          COZONE_NATIVE_SOURCES_URL: ${{ vars.COZONE_NATIVE_SOURCES_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'cozone-win'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          $source = (Get-Content assets/native/mihomo/distribution.json -Raw | ConvertFrom-Json).source_companion
+          $target = Join-Path $out $source.filename
+          $local = Join-Path 'OmniGrab-release-materials/v0.26.0' $source.filename
+          if (Test-Path -LiteralPath $local -PathType Leaf) {
+            Copy-Item -LiteralPath $local -Destination $target
+          } elseif ($env:COZONE_NATIVE_SOURCES_URL -match '^https://') {
+            # A repository-configured copy of the exact, immutable NOTICE source companion.
+            Invoke-WebRequest -Uri $env:COZONE_NATIVE_SOURCES_URL -OutFile $target
+          } else {
+            throw 'Set COZONE_NATIVE_SOURCES_URL to the HTTPS location of the pinned NOTICE source companion.'
+          }
+          if ((Get-Item -LiteralPath $target).Length -ne $source.bytes -or
+              (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $source.sha256) {
+            throw 'NOTICE source companion failed integrity verification'
+          }
+
+      - name: Build Windows x64 Full installer
         run: |
           powershell -ExecutionPolicy Bypass -File build.ps1 -Full -OutRoot "${{ runner.temp }}\cozone-win"
 
-      - name: Upload Windows x64 Full ZIP artifact
+      - name: Upload Windows x64 installer and checksum
         uses: actions/upload-artifact@v4
         with:
-          name: COZONE-win64-zip
+          name: COZONE-win64-installer
           if-no-files-found: error
           retention-days: 30
-          path: ${{ runner.temp }}/cozone-win/release/COZONE-win64-v*.zip
+          path: |
+            ${{ runner.temp }}/cozone-win/release/COZONE-Setup-win64-v*.exe
+            ${{ runner.temp }}/cozone-win/release/SHA256SUMS-win64.txt
 
   publish-release:
     name: Publish Full Release Assets
-    needs: [build-macos-dmg, build-windows-full]
+    needs: [build-macos-dmg, publish-sha256sums, build-windows-full]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -199,11 +228,24 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          mapfile -t ASSETS < <(
-            find release-assets -type f \( -name 'COZONE-win64-v*.zip' -o -name 'COZONE-macos-arm64-v*.dmg' -o -name 'COZONE-macos-x86_64-v*.dmg' \) ! -name '*-lite-*' | sort
+          [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version tag" >&2; exit 1; }
+          cd release-assets
+          INSTALLER="COZONE-Setup-win64-${TAG_NAME}.exe"
+          ASSETS=(
+            "$INSTALLER"
+            "SHA256SUMS-win64.txt"
+            "COZONE-macos-arm64-${TAG_NAME}.dmg"
+            "COZONE-macos-x86_64-${TAG_NAME}.dmg"
           )
-          if [[ ${#ASSETS[@]} -eq 0 ]]; then
-            echo "error: no Full release assets found" >&2
+          for asset in "${ASSETS[@]}"; do
+            [[ -f "$asset" && -s "$asset" ]] || { echo "Missing release asset: $asset" >&2; exit 1; }
+          done
+          if [[ -f "SHA256SUMS-macos.txt" && -s "SHA256SUMS-macos.txt" ]]; then
+            ASSETS+=("SHA256SUMS-macos.txt")
+          fi
+          digest="$(sha256sum "$INSTALLER" | cut -d' ' -f1)"
+          if [[ "$(tr -d '\r' < SHA256SUMS-win64.txt)" != "$digest  $INSTALLER" ]]; then
+            echo "Windows installer checksum or version mismatch" >&2
             exit 1
           fi
           printf 'Release assets (%s):\n' "${TAG_NAME}"

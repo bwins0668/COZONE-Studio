@@ -1,21 +1,24 @@
 """Pure-stdlib HTML classification, URL building, and catalog parsing for JavDB."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import html
 from html.parser import HTMLParser
 import ipaddress
 import re
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from .cinema_models import CinemaItem, extract_year
 from .javdb_models import (
+    AUTH_REQUIRED_CATEGORIES,
     CATEGORY_PATHS,
     HOME_URL,
     SITE_HOSTS,
     JavdbCatalogResult,
     JavdbPageState,
+    is_official_site_host,
     state_label,
 )
 
@@ -23,6 +26,7 @@ __all__ = [
     "JavdbHtmlClassification",
     "build_catalog_url",
     "classify_html_response",
+    "fetch_catalog_page",
     "parse_catalog_html",
 ]
 
@@ -89,14 +93,17 @@ _AGE_GATE_MARKER_RE: re.Pattern[str] = re.compile(
     re.I,
 )
 
-_LOGIN_PATH_RE: re.Pattern[str] = re.compile(r"^/(?:login|user_sessions)", re.I)
+_LOGIN_PATH_RE: re.Pattern[str] = re.compile(r"^/(?:login|user_sessions|users/sign_in)(?:/|$)", re.I)
 _PROFILE_PATH_RE: re.Pattern[str] = re.compile(r"^/users/profile(?:/|$)", re.I)
 _LOGOUT_PATH_RE: re.Pattern[str] = re.compile(r"^/(?:users/sign_out|logout)(?:/|$)", re.I)
 _USER_SESSIONS_PATH_RE: re.Pattern[str] = re.compile(r"^/user_sessions(?:/|$)", re.I)
 
-_MOVIE_LIST_RE: re.Pattern[str] = re.compile(r"""class\s*=\s*["'][^"']*\bmovie-list\b""", re.I)
+_MOVIE_LIST_RE: re.Pattern[str] = re.compile(
+    r"""class\s*=\s*["'][^"']*\b(?:movie-list|video-list|user-videos|watched-videos|want-watch-videos)\b""",
+    re.I,
+)
 _VIDEO_HREF_RE: re.Pattern[str] = re.compile(
-    r"""href\s*=\s*["'](?:https://(?:www\.)?javdb\.com)?/v/[A-Za-z0-9]+""",
+    r"""href\s*=\s*["'](?:https://(?:www\.)?javdb\d{0,4}\.com)?/v/[A-Za-z0-9]+""",
     re.I,
 )
 _VIDEO_PATH_RE: re.Pattern[str] = re.compile(r"^/v/([A-Za-z0-9]+)/?$")
@@ -151,6 +158,9 @@ _DURATION_CLASSES: frozenset[str] = frozenset({"duration", "video-duration", "ru
 _DATE_CLASSES: frozenset[str] = frozenset({"date", "release-date", "publish-date"})
 _ACTOR_DELIMITERS: frozenset[str] = frozenset({",", "、", "/", "·", ";", "|"})
 _POSTER_ATTRS: tuple[str, ...] = ("data-original", "data-src", "src")
+_CATALOG_LIST_CLASSES: frozenset[str] = frozenset(
+    {"movie-list", "video-list", "user-videos", "watched-videos", "want-watch-videos"}
+)
 
 
 class JavdbHtmlClassification(NamedTuple):
@@ -217,6 +227,30 @@ def _has_forbidden_url_chars(url: str) -> bool:
     return not url or len(url) > 4096 or bool(_FORBIDDEN_URL_CHAR_RE.search(url))
 
 
+def _resolve_site_origin_or_empty(url: str) -> str:
+    """Return canonical ``https://<host>`` when *url* targets an official site host over HTTPS:443."""
+    raw = str(url or "").strip()
+    if not raw or _has_forbidden_url_chars(raw):
+        return ""
+    sp = _safe_urlsplit(raw)
+    if sp is None or sp.scheme.lower() != "https":
+        return ""
+    host = (sp.hostname or "").lower()
+    if not host or not is_official_site_host(host):
+        return ""
+    if sp.username is not None or sp.password is not None:
+        return ""
+    port_ok, port = _safe_port(sp)
+    if not port_ok or (port is not None and port != 443):
+        return ""
+    return f"https://{host}"
+
+
+def _resolve_site_origin(url: str) -> str:
+    """Return canonical ``https://<host>`` for official mirrors, falling back to ``HOME_URL`` origin."""
+    return _resolve_site_origin_or_empty(url) or f"{_HOME_SPLIT.scheme}://{_HOME_SPLIT.netloc}"
+
+
 def _normalize_site_path(href: str) -> str:
     """Return normalized site-local path for relative or official-site HTTPS hrefs."""
     raw = str(href or "").strip()
@@ -230,7 +264,7 @@ def _normalize_site_path(href: str) -> str:
     if sp.scheme.lower() != "https":
         return ""
     host = (sp.hostname or "").lower()
-    if host not in SITE_HOSTS:
+    if not is_official_site_host(host):
         return ""
     if sp.username is not None or sp.password is not None:
         return ""
@@ -301,7 +335,7 @@ def _normalize_pagination_href(href: str) -> tuple[str, str] | None:
     if sp.scheme.lower() != "https":
         return None
     host = (sp.hostname or "").lower()
-    if host not in SITE_HOSTS:
+    if not is_official_site_host(host):
         return None
     if sp.username is not None or sp.password is not None:
         return None
@@ -327,13 +361,21 @@ def _is_public_ip_literal(host: str) -> bool | None:
     return bool(ip_obj.is_global)
 
 
-def _normalize_poster_url(raw_url: str) -> str:
-    """Normalize protocol-relative poster URLs and keep only safe HTTPS:443 URLs."""
+def _normalize_poster_url(raw_url: str, *, base_url: str = "") -> str:
+    """Normalize protocol-relative or official-mirror relative poster URLs into safe HTTPS:443 URLs."""
     u = str(raw_url or "").strip()
     if not u:
         return ""
     if u.startswith("//"):
         u = f"https:{u}"
+    elif u.startswith("/") and base_url:
+        low_u = u.lower()
+        if "placeholder" in low_u or low_u.startswith("/assets/"):
+            return ""
+        origin = _resolve_site_origin_or_empty(base_url)
+        if not origin:
+            return ""
+        u = urljoin(origin + "/", u)
     if _has_forbidden_url_chars(u):
         return ""
     sp = _safe_urlsplit(u)
@@ -450,7 +492,7 @@ class _AuthAndFormParser(HTMLParser):
 
         elif tag_l == "form":
             action_path = _normalize_site_path(attr_map.get("action", ""))
-            if action_path and _USER_SESSIONS_PATH_RE.match(action_path):
+            if action_path and _LOGIN_PATH_RE.match(action_path):
                 self._form_depth = depth
                 self._form_is_sessions = True
                 self._form_is_delete = attr_map.get("method", "").strip().lower() == "delete"
@@ -558,12 +600,16 @@ class _CatalogParser(HTMLParser):
         *,
         current_page: int = 1,
         current_target: tuple[str, str] = ("", ""),
+        base_url: str = "",
+        allow_unwrapped_cards: bool = False,
     ) -> None:
         super().__init__(convert_charrefs=True)
         self.cards: list[_RawCatalogCard] = []
         self.has_next_page: bool = False
         self._current_page: int = max(1, int(current_page or 1))
         self._current_target: tuple[str, str] = current_target
+        self._base_url: str = str(base_url or "")
+        self._allow_unwrapped_cards: bool = bool(allow_unwrapped_cards)
         self._stack: list[str] = []
         self._ignored_depth: int | None = None
         self._movie_list_depth: int | None = None
@@ -744,8 +790,8 @@ class _CatalogParser(HTMLParser):
         if tag_l in ("a", "link"):
             self._check_pagination_link(tag_l, attr_map, classes)
 
-        if self._movie_list_depth is None:
-            if "movie-list" in classes and not is_void:
+        if self._movie_list_depth is None and not self._allow_unwrapped_cards:
+            if (classes & _CATALOG_LIST_CLASSES) and not is_void:
                 self._movie_list_depth = depth
             return
 
@@ -781,7 +827,7 @@ class _CatalogParser(HTMLParser):
                 self._card.link_title = attr_map.get("title", "")
         elif tag_l == "img" and not self._card.poster_url:
             for attr_name in _POSTER_ATTRS:
-                norm = _normalize_poster_url(attr_map.get(attr_name, ""))
+                norm = _normalize_poster_url(attr_map.get(attr_name, ""), base_url=self._base_url)
                 if norm:
                     self._card.poster_url = norm
                     break
@@ -922,23 +968,32 @@ class _CatalogParser(HTMLParser):
         self.has_next_page = self._resolve_has_next_page()
 
 
-def build_catalog_url(category_id: str = "home", *, keyword: str = "", page: int = 1) -> str:
-    """Build a canonical official-site JavDB catalog or search URL."""
+def build_catalog_url(
+    category_id: str = "home",
+    *,
+    keyword: str = "",
+    page: int = 1,
+    base_url: str = "",
+) -> str:
+    """Build a canonical official-site (or official-mirror) JavDB catalog or search URL."""
     try:
         page_num = max(1, int(page or 1))
     except (TypeError, ValueError):
         page_num = 1
+
+    origin = _resolve_site_origin(base_url) if base_url else f"{_HOME_SPLIT.scheme}://{_HOME_SPLIT.netloc}"
+    origin_sp = urlsplit(origin)
 
     kw = _WS_RE.sub(" ", str(keyword or "")).strip()
     if kw:
         params: list[tuple[str, str]] = [("q", kw), ("f", "all")]
         if page_num > 1:
             params.append(("page", str(page_num)))
-        return urlunsplit((_HOME_SPLIT.scheme, _HOME_SPLIT.netloc, "/search", urlencode(params), ""))
+        return urlunsplit((origin_sp.scheme, origin_sp.netloc, "/search", urlencode(params), ""))
 
     cat_key = str(category_id or "").strip().lower()
     rel_path = CATEGORY_PATHS.get(cat_key, CATEGORY_PATHS["home"])
-    joined = urljoin(HOME_URL, rel_path)
+    joined = urljoin(origin + "/", rel_path)
     sp = urlsplit(joined)
     query_pairs = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True) if k != "page"]
     if page_num > 1:
@@ -1068,13 +1123,31 @@ def parse_catalog_html(
     final_page = _extract_page_number(final_url)
     current_page = final_page if (final_page and final_page > 0) else 1
     current_target = _normalize_pagination_href(final_url) or ("/", "")
+    origin = _resolve_site_origin(final_url)
 
-    parser = _CatalogParser(current_page=current_page, current_target=current_target)
+    parser = _CatalogParser(
+        current_page=current_page,
+        current_target=current_target,
+        base_url=final_url,
+    )
     raw_html = str(html_text or "")
     if raw_html:
         parser.feed(raw_html)
     parser.close()
     parser.finalize()
+
+    if not parser.cards and raw_html and _VIDEO_HREF_RE.search(raw_html):
+        fallback_parser = _CatalogParser(
+            current_page=current_page,
+            current_target=current_target,
+            base_url=final_url,
+            allow_unwrapped_cards=True,
+        )
+        fallback_parser.feed(raw_html)
+        fallback_parser.close()
+        fallback_parser.finalize()
+        if fallback_parser.cards:
+            parser = fallback_parser
 
     items: list[CinemaItem] = []
     seen_detail_paths: set[str] = set()
@@ -1123,6 +1196,7 @@ def parse_catalog_html(
             meta_parts_norm.append(duration_text)
         meta_display = " · ".join(meta_parts_norm)
         remarks = score_text or category or meta_display
+        card_origin = _resolve_site_origin_or_empty(card.href) or origin
 
         items.append(
             CinemaItem(
@@ -1136,7 +1210,7 @@ def parse_catalog_html(
                 category=category,
                 remarks=remarks,
                 actor=actor_text,
-                detail_url=f"https://javdb.com{detail_path}",
+                detail_url=f"{card_origin}{detail_path}",
             )
         )
 
@@ -1148,3 +1222,143 @@ def parse_catalog_html(
         has_next_page=parser.has_next_page,
         message=state_label(JavdbPageState.OK),
     )
+
+
+def _session_has_web_auth(session: Any) -> bool:
+    if session is None:
+        return False
+    fn = getattr(session, "has_web_authenticated_session", None)
+    if callable(fn):
+        return bool(fn())
+    has_cookie = getattr(session, "has_session_cookie", None)
+    if callable(has_cookie):
+        return bool(has_cookie())
+    return False
+
+
+def _session_user_label(session: Any) -> str:
+    if session is None:
+        return ""
+    for attr in ("web_user_label", "account_hint"):
+        raw = getattr(session, attr, None)
+        val = raw() if callable(raw) else raw
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def fetch_catalog_page(
+    transport: Any,
+    *,
+    category_id: str = "home",
+    keyword: str = "",
+    page: int = 1,
+    session: Any | None = None,
+    allow_mirror_fallback: bool = True,
+    timeout: float | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> JavdbCatalogResult:
+    """Fetch and parse a JavDB catalog, search, or user-list page across official mirrors."""
+    try:
+        page_num = max(1, int(page or 1))
+    except (TypeError, ValueError):
+        page_num = 1
+
+    cat_key = str(category_id or "home").strip().lower() or "home"
+    kw = _WS_RE.sub(" ", str(keyword or "")).strip()
+    requested_auth = (not kw) and (cat_key in AUTH_REQUIRED_CATEGORIES)
+
+    if requested_auth and session is not None and not _session_has_web_auth(session):
+        return JavdbCatalogResult(
+            state=JavdbPageState.UNAUTHENTICATED,
+            items=(),
+            authenticated=False,
+            account_hint="",
+            has_next_page=False,
+            message=state_label(JavdbPageState.UNAUTHENTICATED),
+        )
+
+    if kw:
+        path = "/search"
+        params: dict[str, Any] = {"q": kw, "f": "all"}
+        if page_num > 1:
+            params["page"] = page_num
+    else:
+        rel = CATEGORY_PATHS.get(cat_key, CATEGORY_PATHS["home"])
+        sp = urlsplit(rel)
+        path = sp.path or "/"
+        params = {k: v for k, v in parse_qsl(sp.query, keep_blank_values=True) if k != "page"}
+        if page_num > 1:
+            params["page"] = page_num
+
+    status_code = 200
+    final_url = HOME_URL
+    html_text = ""
+    try:
+        get_site_html = getattr(transport, "get_site_html", None)
+        if callable(get_site_html):
+            kwargs: dict[str, Any] = {
+                "params": params or None,
+                "session": session,
+                "allow_mirror_fallback": allow_mirror_fallback,
+                "timeout": timeout,
+                "cancel_check": cancel_check,
+            }
+            try:
+                raw_resp = get_site_html(path, **kwargs)
+            except TypeError:
+                try:
+                    kwargs.pop("cancel_check", None)
+                    raw_resp = get_site_html(path, **kwargs)
+                except TypeError:
+                    raw_resp = get_site_html(path, params=params or None, session=session)
+            if isinstance(raw_resp, tuple) and len(raw_resp) >= 2:
+                html_text = str(raw_resp[0] or "")
+                final_url = str(raw_resp[1] or HOME_URL)
+            else:
+                html_text = str(getattr(raw_resp, "text", "") or "")
+                final_url = str(getattr(raw_resp, "final_url", HOME_URL) or HOME_URL)
+                status_code = int(getattr(raw_resp, "status_code", 200) or 200)
+        else:
+            pref_base = ""
+            if session is not None:
+                pref_fn = getattr(session, "preferred_site_base_url", None)
+                pref_val = pref_fn() if callable(pref_fn) else pref_fn
+                if isinstance(pref_val, str):
+                    pref_base = pref_val
+            url = build_catalog_url(cat_key, keyword=kw, page=page_num, base_url=pref_base)
+            resp = transport.get_html(url, referer=_resolve_site_origin(url) + "/", cancel_check=cancel_check)
+            html_text = str(getattr(resp, "text", "") or "")
+            final_url = str(getattr(resp, "final_url", url) or url)
+            status_code = int(getattr(resp, "status_code", 200) or 200)
+    except Exception as exc:
+        err_state = getattr(exc, "state", JavdbPageState.NETWORK_ERROR)
+        if not isinstance(err_state, JavdbPageState):
+            err_state = JavdbPageState.NETWORK_ERROR
+        return JavdbCatalogResult(
+            state=err_state,
+            items=(),
+            authenticated=False,
+            account_hint="",
+            has_next_page=False,
+            message=state_label(err_state),
+        )
+
+    result = parse_catalog_html(
+        html_text,
+        status_code=status_code,
+        final_url=final_url,
+        requested_auth_page=requested_auth,
+    )
+    if result.state == JavdbPageState.OK and session is not None and _session_has_web_auth(session):
+        hint = result.account_hint or _session_user_label(session)
+        if not result.authenticated or (hint and hint != result.account_hint):
+            return JavdbCatalogResult(
+                state=result.state,
+                items=result.items,
+                authenticated=True,
+                account_hint=hint,
+                has_next_page=result.has_next_page,
+                message=result.message,
+            )
+    return result

@@ -1,18 +1,55 @@
 """Core data models, page-state taxonomy, UI presentation specs, and URL helpers for the isolated JavDB workspace."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 import re
-from typing import Final
+import threading
+from typing import Any, Final
 from urllib.parse import urlsplit
 
 from .cinema_models import CinemaCategory, CinemaItem, PlayEpisode, PlayRoute
 
+SITE_HOST: Final[str] = "javdb.com"
+SITE_BASE_URL: Final[str] = "https://javdb.com"
+DEFAULT_API_HOSTS: Final[tuple[str, ...]] = ("jdforrepam.com",)
 LOGIN_URL: Final[str] = "https://javdb.com/login?locale=en"
 HOME_URL: Final[str] = "https://javdb.com/"
 SITE_HOSTS: Final[frozenset[str]] = frozenset({"javdb.com", "www.javdb.com"})
+OFFICIAL_SITE_HOST_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:www\.)?javdb\d{0,4}\.com$",
+    re.IGNORECASE,
+)
+
+_NUMBERED_MIRROR_HOST_RE: Final[re.Pattern[str]] = re.compile(
+    r"^javdb\d{1,4}\.com$",
+    re.IGNORECASE,
+)
+_STARTUP_MIRROR_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:(?<![A-Za-z0-9._/-])https?://|(?<![A-Za-z0-9._/@-]))"
+    r"((?:www\.)?javdb\d{0,4}\.com)"
+    r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+_STARTUP_PRIORITY_KEYS: Final[tuple[str, ...]] = (
+    "data",
+    "settings",
+    "NOTICE",
+    "notice",
+    "WEB_HOST",
+    "web_host",
+    "MIRRORS",
+    "mirrors",
+    "DOMAINS",
+    "domains",
+    "URLS",
+    "urls",
+)
+_MAX_REGISTERED_MIRRORS: Final[int] = 32
+_MAX_STARTUP_SCAN_DEPTH: Final[int] = 12
+_MIRROR_REGISTRY_LOCK = threading.RLock()
+_REGISTERED_MIRROR_HOSTS: list[str] = []
 
 _VIDEO_PATH_RE: Final[re.Pattern[str]] = re.compile(r"/v/[A-Za-z0-9]+")
 _UNSAFE_URL_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f\\\s]")
@@ -355,6 +392,147 @@ def candidates_to_routes(
     return ()
 
 
+def _extract_official_host(host: str) -> str | None:
+    """Return lowercase official hostname from a bare host, host:port, or http(s) URL."""
+    if not isinstance(host, str):
+        return None
+    if any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in host):
+        return None
+    raw = host.strip()
+    if not raw or _UNSAFE_URL_CHARS_RE.search(raw) is not None:
+        return None
+    if "://" in raw:
+        try:
+            parsed = urlsplit(raw)
+            _ = parsed.port
+        except ValueError:
+            return None
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None
+    elif raw.startswith("//"):
+        try:
+            parsed = urlsplit(f"https:{raw}")
+            _ = parsed.port
+        except ValueError:
+            return None
+    else:
+        if raw.count(":") > 1:
+            return None
+        try:
+            parsed = urlsplit(f"https://{raw}")
+            _ = parsed.port
+        except ValueError:
+            return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or OFFICIAL_SITE_HOST_RE.match(hostname) is None:
+        return None
+    return hostname
+
+
+def _canonical_official_host(host: str) -> str | None:
+    """Return canonical lowercase official hostname without leading ``www.``."""
+    extracted = _extract_official_host(host)
+    if extracted is None:
+        return None
+    return extracted[4:] if extracted.startswith("www.") else extracted
+
+
+def is_official_site_host(host: str) -> bool:
+    """Return True iff *host* (bare hostname, host:port, or URL) matches an official site host."""
+    return _extract_official_host(host) is not None
+
+
+def register_official_mirror_hosts(hosts: Iterable[str]) -> list[str]:
+    """Register official mirror hosts in priority order and return the current registry list."""
+    raw_items: Iterable[object] = (hosts,) if isinstance(hosts, str) else hosts
+    normalized: list[str] = []
+    seen_new: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, str):
+            continue
+        canonical = _canonical_official_host(item)
+        if canonical is None or canonical in seen_new:
+            continue
+        seen_new.add(canonical)
+        normalized.append(canonical)
+
+    with _MIRROR_REGISTRY_LOCK:
+        if not normalized:
+            return list(_REGISTERED_MIRROR_HOSTS)
+        merged: list[str] = list(normalized)
+        for existing in _REGISTERED_MIRROR_HOSTS:
+            if existing not in seen_new:
+                merged.append(existing)
+        del merged[_MAX_REGISTERED_MIRRORS:]
+        _REGISTERED_MIRROR_HOSTS[:] = merged
+        return list(_REGISTERED_MIRROR_HOSTS)
+
+
+def clear_official_mirror_hosts() -> None:
+    """Clear the in-memory official mirror registry."""
+    with _MIRROR_REGISTRY_LOCK:
+        _REGISTERED_MIRROR_HOSTS.clear()
+
+
+def _scan_startup_node_for_mirrors(
+    node: Any,
+    found: list[str],
+    seen: set[str],
+    *,
+    depth: int = 0,
+) -> None:
+    if node is None or depth > _MAX_STARTUP_SCAN_DEPTH:
+        return
+    if isinstance(node, str):
+        for match in _STARTUP_MIRROR_RE.finditer(node):
+            canonical = _canonical_official_host(match.group(1))
+            if canonical and canonical not in seen:
+                seen.add(canonical)
+                found.append(canonical)
+        return
+    if isinstance(node, Mapping):
+        visited: set[Any] = set()
+        for key in _STARTUP_PRIORITY_KEYS:
+            if key in node:
+                visited.add(key)
+                _scan_startup_node_for_mirrors(node[key], found, seen, depth=depth + 1)
+        for key, val in node.items():
+            if key in visited:
+                continue
+            _scan_startup_node_for_mirrors(val, found, seen, depth=depth + 1)
+        return
+    if isinstance(node, (list, tuple, set)):
+        for item in node:
+            _scan_startup_node_for_mirrors(item, found, seen, depth=depth + 1)
+
+
+def extract_official_mirrors_from_startup(payload: Mapping[str, Any] | None) -> list[str]:
+    """Recursively discover official mirror hosts in a startup payload and register them."""
+    if not isinstance(payload, Mapping):
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    _scan_startup_node_for_mirrors(payload, found, seen, depth=0)
+    if not found:
+        return []
+    numbered = [h for h in found if _NUMBERED_MIRROR_HOST_RE.match(h) is not None]
+    primary = [h for h in found if _NUMBERED_MIRROR_HOST_RE.match(h) is None]
+    ordered = numbered + primary
+    register_official_mirror_hosts(ordered)
+    return ordered
+
+
+def allowed_site_hosts() -> tuple[str, ...]:
+    """Return deduplicated tuple of registered official mirror hosts plus ``SITE_HOST``."""
+    with _MIRROR_REGISTRY_LOCK:
+        ordered = list(_REGISTERED_MIRROR_HOSTS)
+    if SITE_HOST not in ordered:
+        ordered.append(SITE_HOST)
+    return tuple(ordered)
+
+
 def sanitize_external_javdb_url(url: str) -> str:
     """Return a canonical official JavDB video URL or fall back to LOGIN_URL."""
     if not isinstance(url, str):
@@ -371,18 +549,20 @@ def sanitize_external_javdb_url(url: str) -> str:
         return LOGIN_URL
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return LOGIN_URL
-    if (parsed.hostname or "").lower() not in SITE_HOSTS:
+    canonical_host = _canonical_official_host(parsed.hostname or "")
+    if canonical_host is None:
         return LOGIN_URL
     if port is not None and port != 443:
         return LOGIN_URL
     if not _VIDEO_PATH_RE.fullmatch(parsed.path):
         return LOGIN_URL
-    return f"https://javdb.com{parsed.path}"
+    return f"https://{canonical_host}{parsed.path}"
 
 
 __all__ = [
     "AUTH_REQUIRED_CATEGORIES",
     "CATEGORY_PATHS",
+    "DEFAULT_API_HOSTS",
     "HOME_URL",
     "JAVDB_CATEGORIES",
     "JavdbCatalogResult",
@@ -394,10 +574,18 @@ __all__ = [
     "JavdbStreamCandidate",
     "JavdbUserInfo",
     "LOGIN_URL",
+    "OFFICIAL_SITE_HOST_RE",
+    "SITE_BASE_URL",
+    "SITE_HOST",
     "SITE_HOSTS",
     "STATE_MESSAGES",
     "access_state_ui_spec",
+    "allowed_site_hosts",
     "candidates_to_routes",
+    "clear_official_mirror_hosts",
+    "extract_official_mirrors_from_startup",
+    "is_official_site_host",
+    "register_official_mirror_hosts",
     "sanitize_external_javdb_url",
     "state_label",
 ]

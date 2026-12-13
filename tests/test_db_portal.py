@@ -407,18 +407,23 @@ def test_t7_portal_open_clears_cinema_and_live_fullscreen(studio, qapp, db_regis
     portal = open_portal(studio)
     qapp.processEvents()
     assert studio._cinema_fullscreen is False
-    assert studio.omnibar.isVisible()
+    # v1.0.9 shell takeover intentionally hides omnibar while portal is open
+    assert not studio.omnibar.isVisible()
     assert portal.isVisible()
     close_portal(studio)
     _flush_deletes(qapp)
+    assert studio.omnibar.isVisible()
 
     # live side: flag set without invoking the real setter (page_live may be None)
     studio._live_fullscreen = True
     portal = open_portal(studio)
     qapp.processEvents()
     assert studio._live_fullscreen is False
+    assert not studio.omnibar.isVisible()
+    assert portal.isVisible()
     close_portal(studio)
     _flush_deletes(qapp)
+    assert studio.omnibar.isVisible()
 
 
 # --------------------------------------------------------------------------- T8 text red line

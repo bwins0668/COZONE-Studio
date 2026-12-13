@@ -642,6 +642,18 @@ class _SourceStripViewport(QWidget):
         self._clock.set_active(False)
         super().hideEvent(event)
 
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
     def shutdown(self) -> None:
         self._clock.close()
 
@@ -783,6 +795,21 @@ class VhubSourceBar(QWidget):
         if callable(unbind):
             unbind()
         self._strip.shutdown()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        event.accept()
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        event.accept()
 
 
 # --------------------------------------------------------------------------- VhubSourceDrawer
@@ -2200,6 +2227,26 @@ class VhubCardView(QListView):
                 return
         super().keyPressEvent(event)
 
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        super().mousePressEvent(event)
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        super().mouseReleaseEvent(event)
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        super().mouseDoubleClickEvent(event)
+        event.accept()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        super().wheelEvent(event)
+        event.accept()
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        super().contextMenuEvent(event)
+        event.accept()
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._sync_grid_metrics()
@@ -2633,6 +2680,21 @@ class VhubGridSkeleton(QWidget):
     def hideEvent(self, event) -> None:  # noqa: N802
         self._clock.set_active(False)
         super().hideEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        event.accept()
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        event.accept()
 
     def shutdown(self) -> None:
         unbind = getattr(self, "_unbind_theme", None)

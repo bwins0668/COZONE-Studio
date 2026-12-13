@@ -1,22 +1,26 @@
-﻿# Delivers one already-built COZONE version on this machine (v0.66+):
-#   1. portable external-test package on the Desktop: <ver>\ full ZIP, the GPL source companion
-#      (NOTICE requirement), SHA256SUMS.txt, 测试说明.txt and 外测说明.md, all hashes read back;
-#   2. optional install as the latest version (tools\install_latest.ps1): the fixed %LOCALAPPDATA%\Programs\COZONE;
-#   3. the one fixed desktop shortcut "COZONE 最新版.lnk", read back and asserted;
-#   4. a delivery receipt JSON in the package directory.
-# The build itself is done by build.ps1 (Full-only). Nothing here starts the GUI.
-# usage: powershell -NoProfile -ExecutionPolicy Bypass -File deliver.ps1 -Version 0.66.0
-#        [-SourceRoot <dir with release\ and dist-full\>] [-NativeSourceCompanion <source ZIP>]
-#        [-InstallRoot <Programs directory>] [-NoInstall]
+﻿# Delivers one already-built COZONE Setup EXE version on this machine (ZIP-free Windows delivery):
+#   1. external-test installer package on the Desktop: <ver>\ COZONE-Setup-win64-v<ver>.exe,
+#      SHA256SUMS.txt, 测试说明.txt, 外测说明.md, and 交付回执.json (ZERO .zip files);
+#   2. optional local install as the latest version (tools\install_latest.ps1) into %LOCALAPPDATA%\Programs\COZONE,
+#      preserving user data and custom aggregation_sources.json;
+#   3. desktop shortcut "COZONE 最新版.lnk", read back and asserted;
+#   4. end-to-end verification via tools\release_gate.py verify-delivery.
+# The build itself is done by build.ps1 (Full-only Setup EXE). Nothing here starts the GUI.
+# usage: powershell -NoProfile -ExecutionPolicy Bypass -File deliver.ps1 -Version 1.0.9
+#        [-SourceRoot <dir with release\ and dist-full\>] [-NativeSourceCompanion <source companion>]
+#        [-InstallRoot <Programs directory>] [-DesktopDir <Desktop directory>] [-NoInstall] [-Force]
 # Saved as UTF-8 WITH a BOM: Windows PowerShell 5.1 otherwise reads Chinese literals in the ANSI code page.
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$SourceRoot = "",
+    [Alias('NativeSourceZip')]
     [string]$NativeSourceCompanion = "",
     [string]$InstallRoot = "",
     [string]$DesktopDir = "",
     [string]$Python = "",
-    [switch]$NoInstall
+    [switch]$NoInstall,
+    [switch]$IsolatedCopy,
+    [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must be numeric major.minor.patch" }
@@ -24,37 +28,74 @@ if (-not $SourceRoot) { $SourceRoot = Join-Path $env:LOCALAPPDATA 'Temp\og' }
 $SourceRoot = [System.IO.Path]::GetFullPath($SourceRoot)
 $repo = $PSScriptRoot
 $release = Join-Path $SourceRoot 'release'
-$fullZip = Join-Path $release "COZONE-win64-v$Version.zip"
+$setupName = "COZONE-Setup-win64-v$Version.exe"
+$setupExe = Join-Path $release $setupName
+$winManifest = Join-Path $release 'SHA256SUMS-win64.txt'
 $distFolder = Join-Path $SourceRoot 'dist-full\COZONE'
-if (-not (Test-Path -LiteralPath $fullZip -PathType Leaf)) { throw "missing build artifact: $fullZip" }
+
+if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) { throw "missing build artifact: $setupExe" }
+if (-not (Test-Path -LiteralPath $winManifest -PathType Leaf)) { throw "missing Windows checksum manifest: $winManifest" }
 if (-not $NoInstall -and -not (Test-Path -LiteralPath (Join-Path $distFolder 'COZONE.exe') -PathType Leaf)) {
     throw "missing full build folder: $distFolder"
 }
 $newline = [Environment]::NewLine
 
 function Get-Sha256([string]$path) {
-    $h = Get-FileHash -LiteralPath $path -Algorithm SHA256
-    return $h.Hash.ToLowerInvariant()
-}
-
-function Assert-Zip([string]$path) {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = [System.IO.Compression.ZipFile]::OpenRead($path)
+    $algo = [System.Security.Cryptography.SHA256]::Create()
+    $stream = $null
     try {
-        $count = $zip.Entries.Count
-        if ($count -lt 10) { throw "archive has too few members ($count): $path" }
-        $hasExe = $false
-        foreach ($entry in $zip.Entries) { if ($entry.FullName -like '*COZONE.exe') { $hasExe = $true; break } }
-        if (-not $hasExe) { throw "archive has no COZONE.exe member: $path" }
-        return $count
-    } finally { $zip.Dispose() }
+        $stream = [System.IO.File]::OpenRead($path)
+        return [BitConverter]::ToString($algo.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+        $algo.Dispose()
+    }
 }
 
-# Resolve and verify immutable inputs before creating the desktop or installation directories.
-# NOTICE: every portable package that carries the Mihomo runtime must ship the unchanged source companion.
+function Assert-ValidPe([string]$path) {
+    if (-not [IO.File]::Exists($path)) { throw "missing installer executable: $path" }
+    $fi = New-Object System.IO.FileInfo($path)
+    if ($fi.Length -lt 68) { throw "installer executable is truncated ($($fi.Length) bytes): $path" }
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $hdr = New-Object byte[] 64
+        if ($stream.Read($hdr, 0, 64) -ne 64) { throw "cannot read DOS header: $path" }
+        if ($hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { throw "invalid Windows PE header (missing MZ): $path" }
+        $peOffset = [BitConverter]::ToUInt32($hdr, 60)
+        if ($peOffset -lt 64 -or ($peOffset + 4) -gt $fi.Length) {
+            throw "invalid Windows PE header offset ($peOffset): $path"
+        }
+        $null = $stream.Seek([int64]$peOffset, [IO.SeekOrigin]::Begin)
+        $sig = New-Object byte[] 4
+        if ($stream.Read($sig, 0, 4) -ne 4) { throw "cannot read PE signature: $path" }
+        if ($sig[0] -ne 0x50 -or $sig[1] -ne 0x45 -or $sig[2] -ne 0x00 -or $sig[3] -ne 0x00) {
+            throw "invalid Windows PE header (missing PE signature): $path"
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+Assert-ValidPe $setupExe
+$setupSha = Get-Sha256 $setupExe
+
+$realDesktop = ([Environment]::GetFolderPath('Desktop')).TrimEnd('\')
+$realPrograms = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs').TrimEnd('\')
+$desk = if ($DesktopDir) { [System.IO.Path]::GetFullPath($DesktopDir).TrimEnd('\') } else { $realDesktop }
+$dest = ''
+if (-not $NoInstall) {
+    if (-not $InstallRoot) { $InstallRoot = $realPrograms }
+    $InstallRoot = [System.IO.Path]::GetFullPath($InstallRoot).TrimEnd('\')
+    $dest = Join-Path $InstallRoot 'COZONE'
+}
+$useIsolatedCopy = [bool]$IsolatedCopy -or ((-not $NoInstall) -and ($desk -ne $realDesktop) -and ($InstallRoot -ne $realPrograms))
+
+# Resolve and verify NOTICE GPL source companion when explicitly passed or needed for isolated test copy.
+# (In production Setup EXE installs, the companion is already embedded inside COZONE-Setup-win64-v<ver>.exe.)
 $companionName = 'OmniGrab-native-sources-v0.26.0.zip'
+$companionSha = 'f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b'
 $companion = $NativeSourceCompanion
-$realDesktop = [Environment]::GetFolderPath('Desktop')
+$explicitCompanion = [bool]$NativeSourceCompanion
 if (-not $companion) {
     $companion = @(
         (Join-Path $SourceRoot $companionName),
@@ -64,12 +105,16 @@ if (-not $companion) {
         (Join-Path $realDesktop "视频全平台\OmniGrab-release-materials\v0.26.0\$companionName")
     ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
-if (-not $companion -or -not (Test-Path -LiteralPath $companion -PathType Leaf)) {
-    throw "GPL source companion is missing (NOTICE requirement). Pass its path with -NativeSourceCompanion."
+if ($explicitCompanion -or $useIsolatedCopy) {
+    if (-not $companion -or -not (Test-Path -LiteralPath $companion -PathType Leaf)) {
+        throw "GPL source companion is missing (NOTICE requirement). Pass its path with -NativeSourceCompanion."
+    }
+    $companion = (Resolve-Path -LiteralPath $companion).Path
+    if ((Get-Sha256 $companion) -ne $companionSha) { throw "GPL source companion hash mismatch: $companion" }
+} elseif ($companion -and (Test-Path -LiteralPath $companion -PathType Leaf)) {
+    $companion = (Resolve-Path -LiteralPath $companion).Path
+    if ((Get-Sha256 $companion) -ne $companionSha) { throw "GPL source companion hash mismatch: $companion" }
 }
-$companion = (Resolve-Path -LiteralPath $companion).Path
-$companionSha = 'f2a433590bb6581308c137d31cda2cac599bde8dd5c530701da2ff9c07c64f8b'
-if ((Get-Sha256 $companion) -ne $companionSha) { throw "GPL source companion hash mismatch: $companion" }
 
 $python = if ($Python) {
     $Python
@@ -80,12 +125,31 @@ $python = if ($Python) {
 } else {
     'python'
 }
-& $python -X utf8 (Join-Path $repo 'tools\privacy_gate.py') --zip $fullZip
-if ($LASTEXITCODE -ne 0) { throw "privacy gate refused the archive (exit $LASTEXITCODE)" }
+
+if (Test-Path -LiteralPath $distFolder -PathType Container) {
+    & $python -B -X utf8 (Join-Path $repo 'tools\privacy_gate.py') --tree $distFolder
+    if ($LASTEXITCODE -ne 0) { throw "privacy gate refused the build tree (exit $LASTEXITCODE)" }
+}
 
 # Shared version manifest preflight: verify release\SHA256SUMS-win64.txt via app_updater before touching Desktop/InstallRoot.
-& $python -X utf8 (Join-Path $repo 'tools\release_gate.py') verify-manifest --root $SourceRoot --version $Version --variant full
+& $python -B -X utf8 (Join-Path $repo 'tools\release_gate.py') verify-manifest --root $SourceRoot --version $Version --variant full
 if ($LASTEXITCODE -ne 0) { throw "release manifest verification failed (exit $LASTEXITCODE)" }
+
+$manifestLines = @(Get-Content -LiteralPath $winManifest -Encoding UTF8 | Where-Object { $_.Trim() })
+$manifestMatch = $false
+foreach ($line in $manifestLines) {
+    if ($line -match '^\s*([a-fA-F0-9]{64})\s+\*?(.+?)\s*$') {
+        if ((Split-Path -Leaf $Matches[2]) -eq $setupName) {
+            if ($Matches[1].ToLowerInvariant() -ne $setupSha) {
+                throw "SHA-256 mismatch between $setupName and SHA256SUMS-win64.txt"
+            }
+            $manifestMatch = $true
+        }
+    }
+}
+if (-not $manifestMatch) {
+    throw "SHA256SUMS-win64.txt does not contain an entry for $setupName"
+}
 
 $vParts = $Version.Split('.')
 $docCandidates = @(
@@ -98,84 +162,137 @@ if ([int]$vParts[2] -eq 0) {
 }
 $testDoc = $docCandidates | ForEach-Object { Join-Path $repo $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 if (-not $testDoc) {
+    $distExtDoc = Join-Path $distFolder '外测说明.md'
+    if (Test-Path -LiteralPath $distExtDoc -PathType Leaf) { $testDoc = $distExtDoc }
+}
+if (-not $testDoc) {
     throw "versioned external test instructions missing for v$Version (checked: $($docCandidates -join ', '))"
 }
 
-$desk = if ($DesktopDir) { [System.IO.Path]::GetFullPath($DesktopDir) } else { $realDesktop }
 if (-not (Test-Path -LiteralPath $desk -PathType Container)) { New-Item -ItemType Directory -Force -Path $desk | Out-Null }
 $packRoot = Join-Path $desk 'COZONE 便携测试包'
 $packDir = Join-Path $packRoot "v$Version"
-if (Test-Path -LiteralPath $packDir) { throw "Desktop test package directory already exists: $packDir" }
-if (-not $NoInstall) {
-    if (-not $InstallRoot) { $InstallRoot = Join-Path $env:LOCALAPPDATA 'Programs' }
-    $InstallRoot = [System.IO.Path]::GetFullPath($InstallRoot)
-    $dest = Join-Path $InstallRoot 'COZONE'
+$packDirExisted = Test-Path -LiteralPath $packDir
+if ($packDirExisted -and -not $Force) {
+    throw "Desktop test package directory already exists: $packDir"
 }
 
-# ---- 1. portable test package + 2. hashes + 3. install & release_gate verification ---------------
+# ---- 1. ZIP-free Setup EXE test package + 2. hashes + 3. install & release_gate verification ----
 New-Item -ItemType Directory -Force -Path $packRoot | Out-Null
-New-Item -ItemType Directory -Path $packDir | Out-Null
+if (-not $packDirExisted) {
+    New-Item -ItemType Directory -Path $packDir | Out-Null
+}
 $deliverySucceeded = $false
 try {
-    Copy-Item -LiteralPath $fullZip -Destination (Join-Path $packDir (Split-Path -Leaf $fullZip))
-    Copy-Item -LiteralPath $companion -Destination (Join-Path $packDir $companionName)
+    # Clear any stale .zip files inside v<Version> so the delivered desktop pack is 100% ZIP-free.
+    Get-ChildItem -LiteralPath $packDir -Recurse -File -Filter '*.zip' -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+
+    $packSetupExe = Join-Path $packDir $setupName
+    Copy-Item -LiteralPath $setupExe -Destination $packSetupExe -Force
     Copy-Item -LiteralPath $testDoc -Destination (Join-Path $packDir '外测说明.md') -Force
 
     $guideLines = @(
-        "COZONE v$Version 便携外测说明（简明版）",
-        "=====================================",
+        "COZONE v$Version 安装与外测说明（简明版）",
+        "=========================================",
         "",
-        "1. 把 ZIP 解压到一个可写目录，进入解压出的 COZONE 文件夹。",
-        "2. 双击 Start-COZONE-Test.cmd 启动隔离测试实例（不读写你日常使用的设置、下载目录与登录数据）；",
-        "   也可以直接运行 COZONE.exe 使用默认配置。",
-        "3. 详细测试步骤见同目录的 外测说明.md（与包内 COZONE 文件夹中的外测说明.md 相同，覆盖影院、直播、音乐、采集、电子书五大工作台）。",
+        "1. 双击 $setupName 启动官方图形化安装向导，按提示安装到当前用户目录（默认 %LOCALAPPDATA%\Programs\COZONE）。",
+        "   - 覆盖升级会自动保留你的个人设置、书架、下载记录与自定义聚合源，不会清除 %APPDATA%\COZONE 中的用户数据。",
+        "   - 默认勾选创建桌面快捷方式「COZONE 最新版」，安装后可直接双击打开。",
+        "2. 如需隔离测试（不读写日常个人配置、登录数据与下载列表），请在安装目录中双击 Start-COZONE-Test.cmd",
+        "   或运行 COZONE.exe --test-profile。",
+        "3. 详细测试步骤见同目录的 外测说明.md（覆盖影院、直播、音乐、采集、电子书五大工作台与在线一键更新）。",
         "",
-        "校验 ZIP 完整性（PowerShell，把文件名换成实际路径）：",
+        "校验安装程序完整性（PowerShell，在当前目录执行）：",
         "",
-        "  Get-FileHash -LiteralPath .\COZONE-win64-v$Version.zip -Algorithm SHA256",
+        "  Get-FileHash -LiteralPath .\$setupName -Algorithm SHA256",
         "",
         "结果应与 SHA256SUMS.txt 中对应行的 SHA-256 完全一致。",
-        "OmniGrab-native-sources-v0.26.0.zip 是 Mihomo 运行时的 GPL-3.0 对应源码附件，按 NOTICE 要求随包分发；",
-        "运行程序本身不需要它，请一并保留。",
+        "所需的开源许可与对应源码附件已内置于安装程序，安装后位于安装目录的 licenses 子目录内，无需额外压缩包。",
         "",
-        "注意：外部来源可用性取决于站点、账号权限与网络；本包不绕过付费墙、DRM、人机验证或站点配额。",
-        "反馈时请附版本号（v$Version）、Windows 版本、缩放比例、当前主题、复现步骤与脱敏截图（删去 Cookie、令牌、账号、提取码、",
-        "带鉴权参数的链接和私人路径）。"
+        "注意：外部来源可用性取决于站点、账号权限与网络；本程序不绕过付费墙、DRM、人机验证或站点配额。",
+        "反馈时请附版本号（v$Version）、安装包文件名（$setupName）、Windows 版本、缩放比例、当前主题、复现步骤与脱敏截图",
+        "（删去 Cookie、令牌、账号、提取码、带鉴权参数的链接和私人路径）。"
     )
     $guidePath = Join-Path $packDir '测试说明.txt'
     [System.IO.File]::WriteAllText($guidePath, (($guideLines -join $newline) + $newline), (New-Object System.Text.UTF8Encoding($false)))
 
-    $sums = New-Object System.Collections.Generic.List[string]
-    foreach ($file in (Get-ChildItem -LiteralPath $packDir -File -Filter '*.zip' | Sort-Object Name)) {
-        $sums.Add(((Get-Sha256 $file.FullName) + '  ' + $file.Name))
-    }
+    Assert-ValidPe $packSetupExe
+    $packSetupSha = Get-Sha256 $packSetupExe
+    if ($packSetupSha -ne $setupSha) { throw "copied Setup EXE hash mismatch: $packSetupExe" }
+    $packSetupSize = (Get-Item -LiteralPath $packSetupExe).Length
+
     $sumsPath = Join-Path $packDir 'SHA256SUMS.txt'
-    [System.IO.File]::WriteAllText($sumsPath, (($sums -join $newline) + $newline), (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText($sumsPath, ("$packSetupSha  $setupName" + $newline), (New-Object System.Text.UTF8Encoding($false)))
+
     $verification = @()
     foreach ($line in Get-Content -LiteralPath $sumsPath -Encoding UTF8) {
         if (-not $line.Trim()) { continue }
         $parts = $line -split '\s+', 2
-        $actual = Get-Sha256 (Join-Path $packDir $parts[1])
+        $targetPath = Join-Path $packDir $parts[1]
+        Assert-ValidPe $targetPath
+        $actual = Get-Sha256 $targetPath
         if ($actual -ne $parts[0]) { throw "hash read-back mismatch: $($parts[1])" }
-        $entries = $null
-        if ($parts[1] -like 'COZONE-win64*.zip') { $entries = Assert-Zip (Join-Path $packDir $parts[1]) }
-        $verification += [PSCustomObject]@{ file = $parts[1]; sha256 = $actual; zip_entries = $entries }
+        $verification += [PSCustomObject]@{
+            file = $parts[1]
+            size = (Get-Item -LiteralPath $targetPath).Length
+            sha256 = $actual
+            type = 'setup_exe'
+        }
     }
 
+    $remainingZips = @(Get-ChildItem -LiteralPath $packDir -Recurse -File -Filter '*.zip' -ErrorAction SilentlyContinue)
+    if ($remainingZips.Count -gt 0) {
+        throw "Delivery package must contain zero .zip files; found: $($remainingZips.Name -join ', ')"
+    }
+
+    $installedExePath = ''
+    $shortcutTarget = ''
+    $shortcuts = @()
+    if (-not $NoInstall) {
+        $installParams = @{
+            Installer    = $setupExe
+            Version      = $Version
+            SourceFolder = $distFolder
+            ExpectedHash = $setupSha
+            InstallRoot  = $InstallRoot
+            DesktopDir   = $desk
+        }
+        if ($companion) { $installParams.NativeSourceCompanion = $companion }
+        if ($useIsolatedCopy) { $installParams.IsolatedCopy = $true }
+        & (Join-Path $repo 'tools\install_latest.ps1') @installParams
+        $installedExePath = Join-Path $dest 'COZONE.exe'
+        $shortcutTarget = $installedExePath
+        $shortcuts += [PSCustomObject]@{
+            path = (Join-Path $desk 'COZONE 最新版.lnk')
+            target = $installedExePath
+            working_directory = $dest
+        }
+    }
+
+    $receiptPath = Join-Path $packDir '交付回执.json'
+    $packFiles = @(Get-ChildItem -LiteralPath $packDir -File | Sort-Object Name | Select-Object -ExpandProperty Name)
+    if ($packFiles -notcontains '交付回执.json') { $packFiles += '交付回执.json' }
     $result = [ordered]@{
         version = $Version
         packaged_at = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz')
         package_dir = $packDir
-        files = @(Get-ChildItem -LiteralPath $packDir -File | Select-Object -ExpandProperty Name)
+        exe = $setupName
+        installer_file = $setupName
+        size = $packSetupSize
+        installer_size = $packSetupSize
+        sha256 = $packSetupSha
+        installer_sha256 = $packSetupSha
+        zip_files = @()
+        zero_zip_files = $true
+        files = @($packFiles | Sort-Object -Unique)
         archives = $verification
-        installed = $false
-        shortcuts = @()
+        installed = (-not $NoInstall)
+        installed_exe = $installedExePath
+        shortcut_target = $shortcutTarget
+        shortcuts = $shortcuts
     }
-    if (-not $NoInstall) {
-        & (Join-Path $repo 'tools\install_latest.ps1') -Zip $fullZip -Version $Version -InstallRoot $InstallRoot -DesktopDir $desk
-        $result.installed = $true
-        $result.shortcuts += [PSCustomObject]@{ path = (Join-Path $desk 'COZONE 最新版.lnk'); target = (Join-Path $dest 'COZONE.exe'); working_directory = $dest }
-    }
+    [System.IO.File]::WriteAllText($receiptPath, (($result | ConvertTo-Json -Depth 6) + $newline), (New-Object System.Text.UTF8Encoding($false)))
 
     $gateArgs = @((Join-Path $repo 'tools\release_gate.py'), 'verify-delivery', '--version', $Version, '--source-root', $SourceRoot, '--pack-dir', $packDir)
     if ($NoInstall) {
@@ -183,19 +300,17 @@ try {
     } else {
         $gateArgs += @('--install-root', $InstallRoot, '--desktop-dir', $desk)
     }
-    & $python -X utf8 @gateArgs
+    & $python -B -X utf8 @gateArgs
     if ($LASTEXITCODE -ne 0) { throw "release_gate verify-delivery failed (exit $LASTEXITCODE)" }
 
-    $receiptPath = Join-Path $packDir '交付回执.json'
-    [System.IO.File]::WriteAllText($receiptPath, ($result | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
     $deliverySucceeded = $true
 } finally {
-    if (-not $deliverySucceeded -and (Test-Path -LiteralPath $packDir)) {
+    if (-not $deliverySucceeded -and -not $packDirExisted -and (Test-Path -LiteralPath $packDir)) {
         Remove-Item -LiteralPath $packDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 Write-Host "package: $packDir"
-foreach ($row in $result.archives) { Write-Host ("  {0}  {1}  entries={2}" -f $row.sha256, $row.file, $row.zip_entries) }
+foreach ($row in $result.archives) { Write-Host ("  {0}  {1}  size={2}" -f $row.sha256, $row.file, $row.size) }
 if ($result.installed) { Write-Host "installed: $dest" }
 foreach ($row in $result.shortcuts) { Write-Host ("shortcut: {0} -> {1}" -f $row.path, $row.target) }
 Write-Host 'delivery verified'

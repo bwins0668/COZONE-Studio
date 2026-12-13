@@ -6,6 +6,7 @@ unit tests can import it cleanly without loading Chromium DLLs.
 """
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 import weakref
 
-from PySide6.QtCore import QEvent, QByteArray, QObject, QSize, QUrl, Qt, Signal, Slot
+from PySide6.QtCore import QEvent, QByteArray, QObject, QSize, QTimer, QUrl, Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -26,8 +27,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...core.javdb_models import HOME_URL, LOGIN_URL, STATE_MESSAGES, JavdbPageState
-from ...core.javdb_session import ALLOWED_SITE_HOSTS, JavdbSessionStore, redact_sensitive_text
+from ...core.javdb_models import (
+    SITE_BASE_URL,
+    STATE_MESSAGES,
+    JavdbPageState,
+    allowed_site_hosts,
+    is_official_site_host,
+)
+from ...core.javdb_session import JavdbSessionStore, redact_sensitive_text
 from .theme import mono_font, studio_theme
 from .widgets import EmptyState, _bind_theme_changed
 
@@ -36,6 +43,7 @@ _REDACT_MARK = "[REDACTED]"
 _READY_TEXT = "官方站点"
 _LOADING_TEXT = "正在加载 · 官方站点"
 _LOAD_FAILED_TEXT = "页面未能加载"
+_MIRROR_SWITCHING_TEXT = "当前线路受限，已自动切换官方备用站…"
 _VARIANT_MARKER = "cozone_variant.txt"
 _ALLOWED_SUBFRAME_SCHEMES = frozenset({"https", "about", "blob", "data"})
 _MAX_URL_LENGTH = 8192
@@ -131,7 +139,7 @@ _PREVIEW_URL_RE = re.compile(
 )
 
 # Runs in QWebEngineScript.ScriptWorldId.ApplicationWorld on official JavDB pages.
-_PROBE_JS = """(() => {
+_PROBE_JS = """((loginOnly) => {
     try {
         const text = (document.body && document.body.innerText ? document.body.innerText : '').slice(0, 4096);
         const title = String(document.title || '');
@@ -151,20 +159,37 @@ _PROBE_JS = """(() => {
             || (/over\\s*18|年滿\\s*18|年满\\s*18|18\\s*[歲岁]/i.test(text)
                 && /enter|進入|进入|confirm|確認|确认/i.test(text))
         );
-        const signOutEl = document.querySelector(
-            'a[href*="/users/sign_out"], a[href*="/logout"], a[href*="/user_sessions"][data-method="delete"]'
-        );
-        const profileEl = document.querySelector(
-            'a[href*="/users/profile"], a[href*="/users/watched_videos"], .navbar-item.has-dropdown .navbar-link'
-        );
-        const authenticated = Boolean(signOutEl || document.querySelector('a[href*="/users/profile"]'));
+        // A visitor can have a session cookie. Only use the official page's own
+        // account controls, never a redirect URL, query parameter or input value.
+        let signOut = false;
+        let profileEl = null;
+        let loginForm = false;
+        for (const el of document.querySelectorAll('a[href], form[action]')) {
+            const form = el.tagName === 'FORM';
+            let target;
+            try { target = new URL(form ? el.action : el.href); } catch { continue; }
+            if (target.origin !== location.origin) continue;
+            const path = target.pathname.toLowerCase().replace(/\\/+$/, '');
+            if (path === '/users/sign_out' || path === '/logout') signOut = true;
+            if (!form && path === '/users/profile') profileEl = el;
+            if (path === '/user_sessions') {
+                if (el.matches('[data-method="delete" i], [data-turbo-method="delete" i]')
+                    || (form && el.querySelector('input[name="_method"][value="delete" i]'))) {
+                    signOut = true;
+                } else if (form) loginForm = true;
+            }
+            if (form && (path === '/login' || path === '/users/sign_in')) loginForm = true;
+        }
+        const authenticated = Boolean(!loginForm && (signOut || profileEl));
+        loginForm ||= !authenticated && /^\\/(?:login|user_sessions|users\\/sign_in)(?:\\/|$)/i.test(location.pathname);
         const accountHint = authenticated && profileEl
             ? String(profileEl.textContent || '').trim().slice(0, 80)
             : '';
-        const loginForm = !authenticated && Boolean(
-            document.querySelector('form[action*="/user_sessions"]')
-            || /^\\/(?:login|user_sessions)/i.test(location.pathname || '')
-        );
+        if (loginOnly) {
+            return {region_blocked: regionBlocked, human_challenge: humanChallenge,
+                    age_gate: ageGate, authenticated, login_form: loginForm,
+                    account_hint: accountHint};
+        }
         const media = [];
         const seen = new Set();
         const pushMedia = (raw, isPreview) => {
@@ -207,7 +232,7 @@ _PROBE_JS = """(() => {
     } catch (_err) {
         return null;
     }
-})()"""
+})"""
 
 
 def _is_frozen_lite() -> bool:
@@ -287,8 +312,15 @@ def _sync_delete_qobject(obj: Any) -> None:
                 pass
 
 
+def _canonical_host(host: str) -> str:
+    norm = str(host or "").strip().lstrip(".").lower()
+    if norm.startswith("www."):
+        norm = norm[4:]
+    return norm
+
+
 def _is_site_url(url: QUrl) -> bool:
-    """Return True iff *url* targets official https://[www.]javdb.com:443 without userinfo."""
+    """Return True iff *url* targets an official HTTPS:443 JavDB mirror host without userinfo."""
     if not isinstance(url, QUrl) or not url.isValid():
         return False
     raw = url.toString(QUrl.FullyEncoded)
@@ -296,12 +328,30 @@ def _is_site_url(url: QUrl) -> bool:
         return False
     if any(ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in raw):
         return False
+    host = url.host().strip().lower()
     return (
         url.scheme() == "https"
-        and url.host().lower() in ALLOWED_SITE_HOSTS
+        and bool(host)
+        and is_official_site_host(host)
         and not url.userInfo()
         and url.port(443) == 443
     )
+
+
+def _site_base_url_from_qurl(url: QUrl) -> str:
+    if not _is_site_url(url):
+        return ""
+    host = url.host().strip().lower()
+    return f"https://{host}" if host else ""
+
+
+def _normalize_site_base_url(raw: str) -> str:
+    clean = str(raw or "").strip().rstrip("/")
+    if not clean:
+        return ""
+    if "://" not in clean:
+        clean = f"https://{clean}"
+    return _site_base_url_from_qurl(QUrl(clean))
 
 
 def _looks_like_media_url(raw_url: str) -> bool:
@@ -346,6 +396,8 @@ class JavdbWebBridge(QWidget):
     html_snapshot_ready = Signal(str, str, int)
     fullscreen_requested = Signal(object)
     sync_requested = Signal()
+    login_succeeded = Signal(str)
+    login_cancelled = Signal()
     media_handoff_requested = Signal(str, bool)
     import_cookies_requested = Signal()
     open_external_requested = Signal()
@@ -361,6 +413,16 @@ class JavdbWebBridge(QWidget):
         self._available = False
         self._shut = False
         self._generation = 0
+        self._login_active = False
+        self._login_page_ready = False
+        self._saw_login_form = False
+        self._suspended = False
+        self._tried_login_hosts: set[str] = set()
+        self._pending_load_status = ""
+        self._check_timer = QTimer(self)
+        self._check_timer.setSingleShot(True)
+        self._check_timer.setInterval(6000)
+        self._check_timer.timeout.connect(self._on_check_timeout)
         self._app_world_id = 1
         self._last_auth_state: tuple[bool, str] | None = None
         self._observed_media: set[tuple[str, bool]] = set()
@@ -385,6 +447,7 @@ class JavdbWebBridge(QWidget):
         self._url_input: QLineEdit | None = None
         self._sync_btn: QPushButton | None = None
         self._handoff_btn: QPushButton | None = None
+        self.cancel_login_btn: QPushButton | None = None
         self._lite_empty_state: EmptyState | None = None
 
         self.toolbar: QFrame | None = None
@@ -527,6 +590,19 @@ class JavdbWebBridge(QWidget):
         handoff_btn.setAccessibleName("移交影院播放器")
         handoff_btn.clicked.connect(self._on_handoff_clicked)
         bar_lay.addWidget(handoff_btn)
+
+        cancel_btn = QPushButton("返回目录", toolbar)
+        cancel_btn.setObjectName("javdbWebCancelLogin")
+        cancel_btn.setProperty("tier", "ghost")
+        cancel_btn.setFixedHeight(32)
+        cancel_btn.setAutoDefault(False)
+        cancel_btn.setCursor(Qt.PointingHandCursor)
+        cancel_btn.setToolTip("不检查登录状态，直接返回目录")
+        cancel_btn.setAccessibleName("取消登录检查并返回目录")
+        cancel_btn.clicked.connect(self._cancel_login)
+        cancel_btn.hide()
+        bar_lay.addWidget(cancel_btn)
+        self.cancel_login_btn = cancel_btn
 
         self._toolbar = self.toolbar = toolbar
         self._back_btn = self.back_btn = back_btn
@@ -688,6 +764,45 @@ class JavdbWebBridge(QWidget):
             return
         self._set_address_url(self.current_url())
 
+    def _preferred_site_base_url(self) -> str:
+        getter = getattr(self._session_store, "preferred_site_base_url", None)
+        if callable(getter):
+            try:
+                base = _normalize_site_base_url(getter())
+                if base:
+                    return base
+            except Exception:
+                pass
+        for host in allowed_site_hosts():
+            base = _normalize_site_base_url(host)
+            if base:
+                return base
+        return SITE_BASE_URL
+
+    def _candidate_site_hosts(self) -> list[str]:
+        """Return deduplicated official mirror hosts in priority order."""
+        hosts: list[str] = []
+        seen: set[str] = set()
+
+        def _add(raw_host: str) -> None:
+            base = _normalize_site_base_url(raw_host)
+            if not base:
+                return
+            host = QUrl(base).host().strip().lower()
+            canon = _canonical_host(host)
+            if not canon or canon in seen:
+                return
+            seen.add(canon)
+            hosts.append(host)
+
+        pref = self._preferred_site_base_url()
+        if pref:
+            _add(pref)
+        for entry in allowed_site_hosts():
+            _add(entry)
+        _add(SITE_BASE_URL)
+        return hosts
+
     @Slot()
     def _on_address_submitted(self) -> None:
         if self._shut or not self.is_available or self._url_input is None:
@@ -696,14 +811,21 @@ class JavdbWebBridge(QWidget):
         if not raw:
             self._sync_address_bar()
             return
-        raw_low = raw.lower()
         if raw.startswith("/") and not raw.startswith("//"):
-            candidate = f"https://javdb.com{raw}"
-        elif "://" not in raw and (
-            raw_low in ("javdb.com", "www.javdb.com")
-            or raw_low.startswith(("javdb.com/", "www.javdb.com/"))
-        ):
-            candidate = f"https://{raw}"
+            cur_base = _site_base_url_from_qurl(self.current_url())
+            base = (cur_base or self._preferred_site_base_url()).rstrip("/")
+            candidate = f"{base}{raw}"
+        elif "://" not in raw:
+            host_part = re.split(r"[/?#]", raw, maxsplit=1)[0].strip()
+            if (
+                host_part
+                and "@" not in host_part
+                and ":" not in host_part
+                and is_official_site_host(host_part)
+            ):
+                candidate = f"https://{raw}"
+            else:
+                candidate = raw
         else:
             candidate = raw
         if not self.open_url(candidate):
@@ -719,7 +841,59 @@ class JavdbWebBridge(QWidget):
     def _on_sync_clicked(self) -> None:
         if self._shut or not self.is_available:
             return
+        if self._login_active:
+            if self._login_page_ready and not self._check_timer.isActive():
+                self._probe_page(return_on_success=True)
+            return
         self.sync_requested.emit()
+
+    @property
+    def login_active(self) -> bool:
+        return self._login_active and not self._shut
+
+    def _set_login_controls(self, active: bool) -> None:
+        if self._sync_btn is None:
+            return
+        label = "检查并返回" if active else "同步到影院"
+        self._sync_btn.setText(label)
+        self._sync_btn.setAccessibleName(label)
+        self._sync_btn.setToolTip(
+            "完成网页登录后检查并返回目录" if active else "同步网页会话和目录"
+        )
+        self._sync_btn.setEnabled(not active)
+        if self.cancel_login_btn is not None and _alive(self.cancel_login_btn):
+            self.cancel_login_btn.setVisible(active)
+        if self._handoff_btn is not None and _alive(self._handoff_btn):
+            self._handoff_btn.setVisible(not active)
+
+    def end_login(self) -> None:
+        """Stop an interactive check without treating the website as an API login."""
+        self._check_timer.stop()
+        self._pending_load_status = ""
+        if not self.login_active:
+            return
+        self._generation += 1
+        self._login_active = False
+        self._login_page_ready = False
+        self._saw_login_form = False
+        self._tried_login_hosts.clear()
+        self._suspended = True
+        self._set_login_controls(False)
+        if self.is_available:
+            self._view.stop()
+
+    @Slot()
+    def _cancel_login(self) -> None:
+        if self.login_active:
+            self.end_login()
+            self.login_cancelled.emit()
+
+    @Slot()
+    def _on_check_timeout(self) -> None:
+        if self.login_active:
+            self._generation += 1
+            self._sync_btn.setEnabled(True)
+            self._emit_page_state(JavdbPageState.NETWORK_ERROR.value, "检查超时，请重试或刷新网页")
 
     @Slot()
     def _on_handoff_clicked(self) -> None:
@@ -942,14 +1116,37 @@ class JavdbWebBridge(QWidget):
     def open_login(self) -> None:
         if not self.is_available:
             return
-        target = QUrl(LOGIN_URL)
+        self._generation += 1
+        self._check_timer.stop()
+        self._suspended = False
+        self._login_active = True
+        self._login_page_ready = False
+        self._saw_login_form = False
+        self._pending_load_status = ""
+        self._tried_login_hosts.clear()
+        self._last_auth_state = None
+        self._set_login_controls(True)
+        base = self._preferred_site_base_url().rstrip("/")
+        target = QUrl(f"{base}/login")
+        host_canon = _canonical_host(target.host())
+        if host_canon:
+            self._tried_login_hosts.add(host_canon)
         self._view.load(target)
         self._set_address_url(target)
 
     def open_home(self) -> None:
         if not self.is_available:
             return
-        target = QUrl(HOME_URL)
+        self._suspended = False
+        self._pending_load_status = ""
+        cur_base = _site_base_url_from_qurl(self.current_url())
+        base = (cur_base or self._preferred_site_base_url()).rstrip("/")
+        target = QUrl(f"{base}/")
+        if not self.login_active:
+            self._tried_login_hosts.clear()
+        host_canon = _canonical_host(target.host())
+        if host_canon:
+            self._tried_login_hosts.add(host_canon)
         self._view.load(target)
         self._set_address_url(target)
 
@@ -964,6 +1161,13 @@ class JavdbWebBridge(QWidget):
             return False
         if not _is_site_url(target):
             return False
+        self._suspended = False
+        self._pending_load_status = ""
+        if not self.login_active:
+            self._tried_login_hosts.clear()
+        host_canon = _canonical_host(target.host())
+        if host_canon:
+            self._tried_login_hosts.add(host_canon)
         self._view.load(target)
         self._set_address_url(target)
         return True
@@ -974,7 +1178,7 @@ class JavdbWebBridge(QWidget):
         return self._view.url()
 
     def request_html(self, req_id: int = 0) -> None:
-        if not self.is_available:
+        if not self.is_available or self.login_active or self._suspended:
             return
         current_gen = self._generation
         target_req_id = int(req_id)
@@ -994,7 +1198,14 @@ class JavdbWebBridge(QWidget):
         if self._shut:
             return
         self._shut = True
+        self._check_timer.stop()
         self._available = False
+        self._login_active = False
+        self._login_page_ready = False
+        self._saw_login_form = False
+        self._suspended = True
+        self._pending_load_status = ""
+        self._tried_login_hosts.clear()
         self._generation += 1
         self._observed_media.clear()
         self._latest_media = None
@@ -1130,11 +1341,11 @@ class JavdbWebBridge(QWidget):
 
     @Slot(object)
     def _on_cookie_added(self, cookie: Any) -> None:
-        if self._shut:
+        if self._shut or self._suspended:
             return
         try:
             norm_domain = str(cookie.domain() or "").strip().lstrip(".").lower()
-            if norm_domain not in ALLOWED_SITE_HOSTS:
+            if not is_official_site_host(norm_domain):
                 return
             name = bytes(cookie.name()).decode("utf-8", errors="ignore").strip()
             value = bytes(cookie.value()).decode("utf-8", errors="ignore").strip()
@@ -1146,8 +1357,9 @@ class JavdbWebBridge(QWidget):
                 exp_dt = cookie.expirationDate()
                 if exp_dt is not None and exp_dt.isValid():
                     expires = float(exp_dt.toSecsSinceEpoch())
-            had_session = self._session_store.has_session_cookie()
-            accepted = self._session_store.set_cookie(
+            # Keep the existing in-memory transport in sync, but a session
+            # cookie can be issued to anonymous visitors before sign-in.
+            self._session_store.set_cookie(
                 name,
                 value,
                 norm_domain,
@@ -1156,12 +1368,8 @@ class JavdbWebBridge(QWidget):
                 http_only=bool(cookie.isHttpOnly()),
                 expires=expires,
             )
-            if accepted:
-                has_session = self._session_store.has_session_cookie()
-                if has_session != had_session:
-                    self._emit_auth_if_changed(has_session, self._session_store.account_hint)
         except Exception as exc:
-            self._log_bridge_event("cookie_added", f"{type(exc).__name__}: {exc}")
+            self._log_bridge_event("cookie_added", type(exc).__name__)
 
     def sync_cookies_to_webengine(self) -> int:
         """Write all cookies from ``JavdbSessionStore`` into QtWebEngine's cookie store.
@@ -1171,55 +1379,59 @@ class JavdbWebBridge(QWidget):
         if not self.is_available or self._cookie_store is None:
             return 0
         try:
+            from PySide6.QtCore import QDateTime
             from PySide6.QtNetwork import QNetworkCookie
         except ImportError:
             return 0
 
         cookies = self._session_store.all_cookies()
+        base_hosts = self._candidate_site_hosts()
         synced = 0
-        javdb_url = QUrl("https://javdb.com/")
-        www_url = QUrl("https://www.javdb.com/")
 
         for entry in cookies:
             if not entry.name or not entry.value:
                 continue
             try:
-                cookie = QNetworkCookie(
-                    QByteArray(entry.name.encode("utf-8")),
-                    QByteArray(entry.value.encode("utf-8")),
-                )
-                domain = str(entry.domain or "javdb.com").lstrip(".").lower()
-                cookie.setDomain(domain)
-                cookie.setPath(entry.path or "/")
-                cookie.setSecure(bool(entry.secure))
-                cookie.setHttpOnly(bool(entry.http_only))
-                if entry.expires is not None and int(entry.expires or 0) > 0:
-                    from PySide6.QtCore import QDateTime
+                entry_domain = str(entry.domain or "").strip().lstrip(".").lower()
+                target_hosts: list[str] = []
+                seen_hosts: set[str] = set()
 
-                    cookie.setExpirationDate(QDateTime.fromSecsSinceEpoch(int(entry.expires)))
-                # QWebEngineCookieStore only exposes setCookie(); apply it to the
-                # canonical origins this bridge is allowed to navigate to.
-                self._cookie_store.setCookie(cookie, javdb_url)
-                if domain == "javdb.com":
-                    # also cover the www host variant used by some pages
-                    www_cookie = QNetworkCookie(
+                def _push_host(h: str) -> None:
+                    norm = str(h or "").strip().lstrip(".").lower()
+                    if norm and is_official_site_host(norm) and norm not in seen_hosts:
+                        seen_hosts.add(norm)
+                        target_hosts.append(norm)
+
+                if entry_domain:
+                    _push_host(entry_domain)
+                for h in base_hosts:
+                    _push_host(h)
+                if "javdb.com" in seen_hosts:
+                    _push_host("www.javdb.com")
+
+                if not target_hosts:
+                    continue
+
+                exp_dt = (
+                    QDateTime.fromSecsSinceEpoch(int(entry.expires))
+                    if entry.expires is not None and int(entry.expires or 0) > 0
+                    else None
+                )
+                for target_host in target_hosts:
+                    cookie = QNetworkCookie(
                         QByteArray(entry.name.encode("utf-8")),
                         QByteArray(entry.value.encode("utf-8")),
                     )
-                    www_cookie.setDomain("www.javdb.com")
-                    www_cookie.setPath(entry.path or "/")
-                    www_cookie.setSecure(bool(entry.secure))
-                    www_cookie.setHttpOnly(bool(entry.http_only))
-                    if entry.expires is not None and int(entry.expires or 0) > 0:
-                        from PySide6.QtCore import QDateTime
-
-                        www_cookie.setExpirationDate(
-                            QDateTime.fromSecsSinceEpoch(int(entry.expires))
-                        )
-                    self._cookie_store.setCookie(www_cookie, www_url)
+                    cookie.setDomain(target_host)
+                    cookie.setPath(entry.path or "/")
+                    cookie.setSecure(bool(entry.secure))
+                    cookie.setHttpOnly(bool(entry.http_only))
+                    if exp_dt is not None:
+                        cookie.setExpirationDate(exp_dt)
+                    self._cookie_store.setCookie(cookie, QUrl(f"https://{target_host}/"))
                 synced += 1
             except Exception as exc:
-                self._log_bridge_event("sync_cookie", f"{type(exc).__name__}: {exc}")
+                self._log_bridge_event("sync_cookie", type(exc).__name__)
                 continue
 
         return synced
@@ -1247,21 +1459,28 @@ class JavdbWebBridge(QWidget):
             return
         try:
             norm_domain = str(cookie.domain() or "").strip().lstrip(".").lower()
-            if norm_domain not in ALLOWED_SITE_HOSTS:
+            if not is_official_site_host(norm_domain):
                 return
             name = bytes(cookie.name()).decode("utf-8", errors="ignore").strip()
             if not name:
                 return
             had_session = self._session_store.has_session_cookie()
             removed = self._session_store.remove_cookie(name, domain=norm_domain)
-            if removed:
-                has_session = self._session_store.has_session_cookie()
-                if has_session != had_session:
-                    if not has_session:
-                        self._session_store.set_account_hint("")
-                    self._emit_auth_if_changed(has_session, self._session_store.account_hint)
+            if (
+                removed
+                and had_session
+                and not self._session_store.has_session_cookie()
+                and not self.login_active
+                and not self._suspended
+            ):
+                if not self._session_store.has_api_token():
+                    self._session_store.set_account_hint("")
+                    set_web_auth = getattr(self._session_store, "set_web_authenticated", None)
+                    if callable(set_web_auth):
+                        set_web_auth(False)
+                self._emit_auth_if_changed(False, "")
         except Exception as exc:
-            self._log_bridge_event("cookie_removed", f"{type(exc).__name__}: {exc}")
+            self._log_bridge_event("cookie_removed", type(exc).__name__)
 
     @Slot(str)
     def _on_intercepted_media_url(self, raw_url: str) -> None:
@@ -1291,80 +1510,211 @@ class JavdbWebBridge(QWidget):
 
     @Slot()
     def _on_load_started(self) -> None:
-        if self._shut:
+        if self._shut or self._suspended:
             return
         self._generation += 1
+        if self.login_active:
+            self._login_page_ready = False
+            self._check_timer.stop()
+            if self._sync_btn is not None and _alive(self._sync_btn):
+                self._sync_btn.setEnabled(False)
         self._observed_media.clear()
         self._clear_observed_media_ui()
-        self._emit_page_state("loading", _LOADING_TEXT)
+        load_status = self._pending_load_status or _LOADING_TEXT
+        self._pending_load_status = ""
+        self._emit_page_state("loading", load_status)
+
+    def _try_switch_next_mirror(self) -> bool:
+        """Cycle to the next untried official mirror when the current host is region-blocked."""
+        if not self.is_available or self._shut or self._suspended:
+            return False
+        cur = self.current_url()
+        cur_canon = _canonical_host(cur.host()) if isinstance(cur, QUrl) and cur.isValid() else ""
+        if cur_canon:
+            self._tried_login_hosts.add(cur_canon)
+        next_host = ""
+        for cand in self._candidate_site_hosts():
+            canon = _canonical_host(cand)
+            if canon and canon not in self._tried_login_hosts:
+                next_host = cand
+                self._tried_login_hosts.add(canon)
+                break
+        if not next_host:
+            return False
+        if self.login_active:
+            path = "/login"
+            self._login_page_ready = False
+            if self._sync_btn is not None and _alive(self._sync_btn):
+                self._sync_btn.setEnabled(False)
+        else:
+            raw_path = cur.path() if isinstance(cur, QUrl) and cur.isValid() else ""
+            path = raw_path if raw_path.startswith("/") else "/"
+        self._generation += 1
+        self._check_timer.stop()
+        target = QUrl(f"https://{next_host}{path}")
+        self._pending_load_status = _MIRROR_SWITCHING_TEXT
+        self._log_bridge_event("mirror_fallback", f"switched_to={next_host}")
+        self._emit_page_state("loading", _MIRROR_SWITCHING_TEXT)
+        self._view.load(target)
+        self._set_address_url(target)
+        return True
+
+    def _complete_web_login(self, user_label: str, site_base_url: str) -> None:
+        safe_label = _RE_CTRL_CHARS.sub(" ", redact_portal_text(user_label)).strip()
+        clean_base = _normalize_site_base_url(site_base_url) or self._preferred_site_base_url()
+        setter = getattr(self._session_store, "set_web_authenticated", None)
+        if callable(setter):
+            setter(True, user_label=safe_label, site_base_url=clean_base)
+        elif safe_label:
+            self._session_store.set_account_hint(safe_label)
+        effective_label = safe_label or str(self._session_store.account_hint or "").strip()
+        self._emit_auth_if_changed(True, effective_label)
+        self._log_bridge_event(
+            "web_login_succeeded",
+            f"host={QUrl(clean_base).host().lower() or 'unknown'}",
+        )
+        self.end_login()
+        self.login_succeeded.emit(effective_label)
 
     @Slot(bool)
     def _on_load_finished(self, ok: bool) -> None:
-        if self._shut:
+        if self._shut or self._suspended:
             return
         self._generation += 1
+        self._check_timer.stop()
+        if self.login_active:
+            self._login_page_ready = bool(ok and _is_site_url(self.current_url()))
+            self._sync_btn.setEnabled(self._login_page_ready)
         if not ok:
             self._log_bridge_event("load_finished", "network_error", level=logging.WARNING)
             self._emit_page_state(
                 JavdbPageState.NETWORK_ERROR.value,
-                _LOAD_FAILED_TEXT,
+                "登录页未加载，请点刷新重试或返回目录" if self.login_active else _LOAD_FAILED_TEXT,
             )
             return
-        self._emit_page_state(JavdbPageState.OK.value, _READY_TEXT)
+        self._emit_page_state(JavdbPageState.OK.value, "请在官网完成登录，再点「检查并返回」" if self.login_active else _READY_TEXT)
         if not self.is_available:
             return
         self._sync_address_bar()
-        if not _is_site_url(self._view.url()):
+        self._probe_page()
+
+    def _probe_page(self, *, return_on_success: bool = False) -> None:
+        """Read public page indicators only. Recheck after same-document sign-in."""
+        if not self.is_available or self._suspended or not _is_site_url(self.current_url()):
             return
+        if return_on_success:
+            self._generation += 1  # supersede an in-flight automatic check
+            self._sync_btn.setEnabled(False)
+            self._check_timer.start()
         current = self._generation
 
         def checked(result: Any) -> None:
-            self._handle_probe_result(current, result)
+            if self._shut or current != self._generation or not self.is_available:
+                return
+            if return_on_success:
+                self._check_timer.stop()
+                self._sync_btn.setEnabled(True)
+            if not _is_site_url(self.current_url()):
+                return
+            self._handle_probe_result(current, result, return_on_success=return_on_success)
 
-        self._page.runJavaScript(_PROBE_JS, self._app_world_id, checked)
+        probe = f"JSON.stringify({_PROBE_JS}({'true' if self.login_active else 'false'}))"
+        try:
+            self._page.runJavaScript(probe, self._app_world_id, checked)
+        except RuntimeError:
+            checked(None)
 
-    def _handle_probe_result(self, generation: int, result: Any) -> None:
-        if self._shut or generation != self._generation:
+    def _handle_probe_result(self, generation: int, result: Any, *, return_on_success: bool = False) -> None:
+        if self._shut or self._suspended or generation != self._generation:
             return
+        if isinstance(result, str):
+            raw_json = result.strip()
+            if not raw_json:
+                result = None
+            else:
+                try:
+                    result = json.loads(raw_json)
+                except (ValueError, TypeError):
+                    result = None
         if result is True:
+            if self._try_switch_next_mirror():
+                return
             self._emit_page_state(
                 JavdbPageState.REGION_BLOCKED.value,
                 STATE_MESSAGES[JavdbPageState.REGION_BLOCKED],
             )
             return
         if not isinstance(result, dict):
+            if return_on_success:
+                self._emit_page_state(JavdbPageState.NETWORK_ERROR.value, "无法检查网页，请刷新后重试")
             return
 
         if result.get("region_blocked"):
+            if self._try_switch_next_mirror():
+                return
             self._emit_page_state(
                 JavdbPageState.REGION_BLOCKED.value,
                 STATE_MESSAGES[JavdbPageState.REGION_BLOCKED],
             )
+            return
         elif result.get("human_challenge"):
             self._emit_page_state(
                 JavdbPageState.HUMAN_CHALLENGE_REQUIRED.value,
                 STATE_MESSAGES[JavdbPageState.HUMAN_CHALLENGE_REQUIRED],
             )
+            return
         elif result.get("age_gate"):
             self._emit_page_state(
                 JavdbPageState.AGE_GATE_REQUIRED.value,
                 STATE_MESSAGES[JavdbPageState.AGE_GATE_REQUIRED],
             )
-        elif result.get("login_form") and not result.get("authenticated"):
+            return
+
+        cur_base = _site_base_url_from_qurl(self.current_url())
+        if cur_base:
+            set_pref = getattr(self._session_store, "set_preferred_site_base_url", None)
+            if callable(set_pref):
+                set_pref(cur_base)
+
+        if result.get("login_form"):
+            if self.login_active:
+                self._saw_login_form = True
+            if not self._session_store.has_api_token():
+                self._session_store.set_account_hint("")
+                set_web_auth = getattr(self._session_store, "set_web_authenticated", None)
+                if callable(set_web_auth):
+                    set_web_auth(False)
+            self._emit_auth_if_changed(False, "")
             self._emit_page_state(
                 JavdbPageState.UNAUTHENTICATED.value,
-                STATE_MESSAGES[JavdbPageState.UNAUTHENTICATED],
+                "请在官网完成登录，再点「检查并返回」" if self.login_active else STATE_MESSAGES[JavdbPageState.UNAUTHENTICATED],
             )
+            return
 
-        authenticated = bool(result.get("authenticated"))
-        raw_hint = str(result.get("account_hint") or "").strip()
+        authenticated = result.get("authenticated") is True
+        raw_hint = str(result.get("account_hint") or result.get("user_label") or "").strip()
+        safe_hint = _RE_CTRL_CHARS.sub(" ", redact_portal_text(raw_hint)).strip()
+        if self.login_active:
+            if authenticated:
+                if (return_on_success or self._saw_login_form) and generation == self._generation:
+                    self._complete_web_login(safe_hint, cur_base)
+                else:
+                    self._emit_auth_if_changed(True, safe_hint)
+                    self._emit_page_state(
+                        JavdbPageState.OK.value,
+                        "已检测到登录状态，请点「检查并返回」",
+                    )
+            elif return_on_success:
+                self._emit_page_state(JavdbPageState.UNAUTHENTICATED.value, "未能确认登录，请打开官网首页后再次检查")
+            return
+
         if authenticated:
-            if raw_hint:
-                self._session_store.set_account_hint(raw_hint)
-            self._emit_auth_if_changed(True, self._session_store.account_hint)
-        elif result.get("login_form"):
-            self._session_store.set_account_hint("")
-            self._emit_auth_if_changed(False, "")
+            set_web_auth = getattr(self._session_store, "set_web_authenticated", None)
+            if callable(set_web_auth):
+                set_web_auth(True, user_label=safe_hint, site_base_url=cur_base)
+            elif safe_hint:
+                self._session_store.set_account_hint(safe_hint)
+            self._emit_auth_if_changed(True, safe_hint or self._session_store.account_hint)
 
         media_items = result.get("media")
         if isinstance(media_items, list):

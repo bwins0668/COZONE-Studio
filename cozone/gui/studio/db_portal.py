@@ -39,6 +39,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+try:
+    import shiboken6
+except Exception:  # noqa: BLE001
+    shiboken6 = None  # type: ignore[assignment]
+
 from .db_section import (
     DbSectionProvider,
     call_section_enter,
@@ -81,6 +86,17 @@ def _last_section() -> str:
     return str(_ui_state().value(_LAST_KEY, "") or "")
 
 
+def _qt_valid(obj: Any) -> bool:
+    if obj is None:
+        return False
+    if shiboken6 is not None:
+        try:
+            return bool(shiboken6.isValid(obj))
+        except Exception:  # noqa: BLE001
+            return False
+    return True
+
+
 # --------------------------------------------------------------------------- reveal veil
 
 
@@ -97,12 +113,21 @@ class _PortalRevealVeil(WindowThemeVeil):
     """
 
     def capture_and_run(self, switch_fn, *, duration: int = _PORTAL_VEIL_MS) -> None:
+        if not _qt_valid(self):
+            switch_fn()
+            return
         host = self.parentWidget()
         if self.isVisible():
             self.hide()
         self._pix = None
         switch_fn()
-        if host is None or not motion_enabled(host) or host.width() < 80 or host.height() < 80:
+        if (
+            not _qt_valid(self)
+            or not _qt_valid(host)
+            or not motion_enabled(host)
+            or host.width() < 80
+            or host.height() < 80
+        ):
             return
         self._opacity = 0.52
         self.setGeometry(0, 0, host.width(), host.height())
@@ -110,10 +135,14 @@ class _PortalRevealVeil(WindowThemeVeil):
         self.raise_()
 
         def _tick(val) -> None:
+            if not _qt_valid(self):
+                return
             self._opacity = max(0.0, 0.52 * (1.0 - float(val)))
             self.update()
 
         def _end() -> None:
+            if not _qt_valid(self):
+                return
             self._opacity = 0.0
             self.hide()
 
@@ -191,6 +220,8 @@ class _PortalBodySplitter(QSplitter):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         parent = self.parentWidget()
+        if not _qt_valid(parent) or getattr(parent, "_closing", False):
+            return
         fn = getattr(parent, "_sync_theater_layout", None)
         if callable(fn) and not getattr(parent, "_syncing_splitter", False):
             fn()
@@ -281,6 +312,7 @@ class DbPortalOverlay(QWidget):
         self._chrome_visible = True
         self._closing = False
         self._parked = False
+        self._in_sync_geometry: bool = False
         self._docked_player: QWidget | None = None
         self._docked_fullscreen = False
         self._theater_h_ratio: float = 0.62
@@ -373,7 +405,39 @@ class DbPortalOverlay(QWidget):
         except (AttributeError, RuntimeError, TypeError):
             pass
 
-    # --------------------------------------------------------------- geometry
+    # --------------------------------------------------------------- geometry & shell takeover
+
+    def _set_shell_takeover(self, active: bool) -> None:
+        """Engage or release host shell takeover so sibling surfaces cannot bleed over the portal."""
+        candidates: list[Any] = []
+        if _qt_valid(self):
+            try:
+                win = self.window()
+                if win is not None and win is not self and _qt_valid(win):
+                    candidates.append(win)
+            except RuntimeError:
+                pass
+        studio = getattr(self, "_studio", None)
+        if studio is not None and studio not in candidates and _qt_valid(studio):
+            candidates.append(studio)
+        for win in candidates:
+            handler = getattr(win, "set_portal_shell_takeover", None)
+            if callable(handler):
+                try:
+                    handler(bool(active))
+                except RuntimeError:
+                    pass
+                except Exception:  # noqa: BLE001
+                    logger.exception("db_portal: shell takeover(%s) failed", bool(active))
+                return
+
+    def _remove_central_event_filter(self) -> None:
+        central = getattr(self, "_central", None)
+        if _qt_valid(central) and _qt_valid(self):
+            try:
+                central.removeEventFilter(self)
+            except RuntimeError:
+                pass
 
     def sync_geometry(self) -> None:
         """Follow the central surface's geometry (host resize hook, A07 G4)."""
@@ -388,30 +452,73 @@ class DbPortalOverlay(QWidget):
         return self.portal_bar.is_drag_region(self.portal_bar.mapFrom(self, local_pos))
 
     def _sync_geometry(self) -> None:
-        if self._central is not None:
-            self.setGeometry(0, 0, self._central.width(), self._central.height())
+        if self._in_sync_geometry or getattr(self, "_closing", False):
+            return
+        central = getattr(self, "_central", None)
+        if not _qt_valid(self) or not _qt_valid(central):
+            return
+        self._in_sync_geometry = True
+        try:
+            self.setGeometry(0, 0, central.width(), central.height())
+        except RuntimeError:
+            pass
+        finally:
+            self._in_sync_geometry = False
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         # B1 stand-in for Wave C G4: the portal watches the central widget so
         # resizes re-cover the surface even before window.py learns about it.
+        if getattr(self, "_closing", False) or not _qt_valid(self):
+            return False
+        central = getattr(self, "_central", None)
+        if not _qt_valid(central):
+            return False
         if (
-            watched is self._central
+            watched is central
+            and event is not None
             and event.type() == QEvent.Resize
-            and not self._parked
-            and not self._closing
+            and not getattr(self, "_parked", False)
+            and not self._in_sync_geometry
         ):
             self._sync_geometry()
-        return super().eventFilter(watched, event)
+        try:
+            return super().eventFilter(watched, event)
+        except RuntimeError:
+            return False
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        if getattr(self, "_closing", False) or not _qt_valid(self):
+            return
         self._sync_theater_layout()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        if getattr(self, "_closing", False) or not _qt_valid(self):
+            return
         self._sync_geometry()
         self._sync_theater_layout()
         self.setFocus()
+
+    # --------------------------------------------------------------- pointer isolation
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        event.accept()
 
     # --------------------------------------------------------------- keyboard / shortcut guard
 
@@ -468,7 +575,14 @@ class DbPortalOverlay(QWidget):
             self._theater_h_ratio = ratio
 
     def _sync_theater_layout(self) -> None:
-        if self.theater_stage.isHidden() or self._docked_fullscreen:
+        if (
+            getattr(self, "_closing", False)
+            or not _qt_valid(self)
+            or not _qt_valid(self.theater_stage)
+            or not _qt_valid(self.body_splitter)
+            or self.theater_stage.isHidden()
+            or self._docked_fullscreen
+        ):
             return
         width = self.width() or self.body_splitter.width()
         if width <= 0:
@@ -533,6 +647,8 @@ class DbPortalOverlay(QWidget):
             self._theater_lay.addWidget(win, 1)
         self.theater_stage.show()
         self._sync_theater_layout()
+        if not self._closing and not self._parked and _qt_valid(self):
+            self.raise_()
 
     def _detach_docked_widget(self, win: QWidget) -> None:
         if self._docked_fullscreen:
@@ -566,13 +682,20 @@ class DbPortalOverlay(QWidget):
                 self.theater_stage.hide()
                 return False
             self._sync_theater_layout()
+            if not self._parked and _qt_valid(self):
+                self.raise_()
             return True
         dock_fn = getattr(win, "dock_into_portal", None)
         if callable(dock_fn):
-            return bool(dock_fn(self))
+            ok = bool(dock_fn(self))
+            if ok and not self._closing and not self._parked and _qt_valid(self):
+                self.raise_()
+            return ok
         win.setParent(self.theater_stage, Qt.Widget)
         self._attach_docked_widget(win)
         win.show()
+        if not self._parked and _qt_valid(self):
+            self.raise_()
         return True
 
     def undock_player_window(self, win: QWidget | None = None, *, restore_window: bool = True) -> bool:
@@ -608,7 +731,8 @@ class DbPortalOverlay(QWidget):
     def _teardown_docked_player(self) -> None:
         player = self.docked_player
         if player is None:
-            self.theater_stage.hide()
+            if _qt_valid(self.theater_stage):
+                self.theater_stage.hide()
             return
         if self._docked_fullscreen:
             self._set_docked_fullscreen(False)
@@ -625,7 +749,8 @@ class DbPortalOverlay(QWidget):
                 self.undock_player_window(self._docked_player, restore_window=False)
             except RuntimeError:
                 self._docked_player = None
-                self.theater_stage.hide()
+                if _qt_valid(self.theater_stage):
+                    self.theater_stage.hide()
 
     # --------------------------------------------------------------- open / close
 
@@ -648,6 +773,7 @@ class DbPortalOverlay(QWidget):
             self._clear_host_fullscreen_modes()
             self._sync_geometry()
             self.show()
+            self._set_shell_takeover(True)
             self.raise_()
             self.setFocus()
 
@@ -664,13 +790,14 @@ class DbPortalOverlay(QWidget):
         call_section_leave(active)
         self._parked = True
         try:
-            if self._veil is not None and self._veil.isVisible():
+            if _qt_valid(self._veil) and self._veil.isVisible():
                 self._veil.hide()
         except RuntimeError:
             pass
         self.setObjectName("dbPortalParked")
         self.setAttribute(Qt.WA_WState_ExplicitShowHide, True)
         self.hide()
+        self._set_shell_takeover(False)
 
     def unpark(self) -> None:
         """Instantly re-reveal a parked portal and re-enter its active section."""
@@ -686,12 +813,16 @@ class DbPortalOverlay(QWidget):
             active = self._sections.get(self._active_key)
             if active is not None:
                 call_section_enter(active, {})
+        self._set_shell_takeover(True)
+        if _qt_valid(self):
+            self.raise_()
 
     def request_exit(self) -> None:
         """User-driven exit (button / Esc / section request): veil-covered."""
         if self._closing:
             return
         self._closing = True
+        self._remove_central_event_filter()
         active = self._sections.get(self._active_key)
         if section_has_native_surface(active) or self.docked_player is not None:
             self._exit_switch()
@@ -701,27 +832,43 @@ class DbPortalOverlay(QWidget):
 
     def close_now(self) -> None:
         """Host-driven teardown (tray minimize / shutdown): no veil, immediate."""
+        self._remove_central_event_filter()
         if self._closing:
+            self._set_shell_takeover(False)
             return
         self._closing = True
-        self._exit_switch()
-        self._finish_close()
+        try:
+            self._exit_switch()
+        finally:
+            self._set_shell_takeover(False)
+            self._finish_close()
 
     def shutdown(self) -> None:
         """Idempotently tear down any docked player, sections, and the portal overlay."""
+        self._remove_central_event_filter()
         self.close_now()
 
     def _exit_switch(self) -> None:
         self._teardown_docked_player()
         self._teardown_sections()
-        self.hide()
+        if _qt_valid(self):
+            try:
+                self.hide()
+            except RuntimeError:
+                pass
+        self._set_shell_takeover(False)
 
     def _finish_close(self) -> None:
+        self._remove_central_event_filter()
+        self._set_shell_takeover(False)
         try:
-            self.portal_closed.emit()
+            if _qt_valid(self):
+                self.portal_closed.emit()
         finally:
-            self._veil.retire_after(_PORTAL_VEIL_MS)
-            self.deleteLater()
+            if _qt_valid(self._veil):
+                self._veil.retire_after(_PORTAL_VEIL_MS)
+            if _qt_valid(self):
+                self.deleteLater()
 
     def _teardown_sections(self) -> None:
         if not self._parked:
@@ -732,10 +879,12 @@ class DbPortalOverlay(QWidget):
             page = self._sections.pop(key)
             call_section_shutdown(page)
             try:
-                self.section_stack.removeWidget(page)
+                if _qt_valid(self.section_stack):
+                    self.section_stack.removeWidget(page)
             except RuntimeError:
                 pass
-            page.deleteLater()
+            if _qt_valid(page):
+                page.deleteLater()
         self._active_key = ""
 
     # --------------------------------------------------------------- routing
@@ -772,6 +921,8 @@ class DbPortalOverlay(QWidget):
         if key == self._active_key:
             if params:
                 call_section_enter(page, params)
+            if not self._parked and _qt_valid(self):
+                self.raise_()
             return True
         if self.docked_player is not None:
             self._teardown_docked_player()
@@ -782,6 +933,8 @@ class DbPortalOverlay(QWidget):
         self.portal_bar.set_active(key)
         self.notice.hide()
         _remember_section(key)
+        if not self._parked and _qt_valid(self):
+            self.raise_()
         return True
 
     def _wire_section_page(self, page: QWidget) -> None:
@@ -955,6 +1108,7 @@ def open_portal(studio: QWidget) -> DbPortalOverlay:
                 return existing
             existing.close_now()
         else:
+            existing._set_shell_takeover(True)
             existing.raise_()
             existing.activateWindow()
             return existing
@@ -1014,6 +1168,15 @@ def close_portal(studio: QWidget) -> None:
         setattr(studio, "_db_portal", None)
     except Exception:  # noqa: BLE001
         pass
+    if _qt_valid(studio):
+        takeover_fn = getattr(studio, "set_portal_shell_takeover", None)
+        if callable(takeover_fn):
+            try:
+                takeover_fn(False)
+            except RuntimeError:
+                pass
+            except Exception:  # noqa: BLE001
+                logger.exception("db_portal: releasing shell takeover on close_portal failed")
 
 
 # --------------------------------------------------------------------------- QSS

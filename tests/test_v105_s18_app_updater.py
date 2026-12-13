@@ -11,8 +11,8 @@ import hashlib
 import io
 import json
 import os
+import struct
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -59,9 +59,10 @@ def _make_info(
     include_sha256: bool = True,
     update_available: bool | None = None,
     expected_sha256: str = "",
+    asset_name: str | None = None,
 ) -> app_updater.AppReleaseInfo:
     tag = f"v{version}"
-    full_name = f"COZONE-win64-{tag}.zip"
+    full_name = asset_name if asset_name is not None else f"COZONE-Setup-win64-{tag}.exe"
     if update_available is None:
         update_available = app_updater.is_newer_version(version, current_version)
     kwargs = dict(
@@ -146,8 +147,13 @@ def test_select_sha256_url_prefers_win64_manifest() -> None:
     assets = [
         {
             "name": "COZONE-win64-v1.0.5.zip",
-            "size": 1000,
+            "size": 900,
             "browser_download_url": f"{_RELEASE_BASE}/v1.0.5/COZONE-win64-v1.0.5.zip",
+        },
+        {
+            "name": "COZONE-Setup-win64-v1.0.5.exe",
+            "size": 1000,
+            "browser_download_url": f"{_RELEASE_BASE}/v1.0.5/COZONE-Setup-win64-v1.0.5.exe",
         },
         {
             "name": "SHA256SUMS.txt",
@@ -162,33 +168,37 @@ def test_select_sha256_url_prefers_win64_manifest() -> None:
     ]
     picked = app_updater._select_sha256_url(assets, sys_platform="win32")
     assert picked.endswith("SHA256SUMS-win64.txt")
+    selected = app_updater.select_release_asset(assets, "full", sys_platform="win32")
+    assert selected is not None
+    assert selected["name"] == "COZONE-Setup-win64-v1.0.5.exe"
+    assert app_updater.select_release_asset(assets[:1], "full", sys_platform="win32") is None
 
 
 def test_rejects_missing_sha256sums_manifest_and_missing_entry(tmp_path: Path) -> None:
-    valid_zip = _make_zip_bytes({"COZONE/COZONE.exe": b"MZ-105"})
+    valid_exe = app_updater.make_minimal_pe_bytes(b"COZONE-SETUP-105")
 
     # 1) Empty sha256_url MUST be rejected immediately
-    info_no_sha = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(valid_zip), include_sha256=False)
+    info_no_sha = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(valid_exe), include_sha256=False)
     stage_a = tmp_path / "no_sha"
     with pytest.raises(app_updater.AppUpdateError, match="SHA256SUMS"):
         app_updater.download_and_stage_release(
             info_no_sha,
             staging_root=stage_a,
-            fetcher=lambda u, **_k: _mock_resp(valid_zip, u),
+            fetcher=lambda u, **_k: _mock_resp(valid_exe, u),
             run_selfcheck=False,
             sys_platform="win32",
         )
     assert list(stage_a.rglob("*.part")) == []
-    assert list(stage_a.rglob("*.zip")) == []
+    assert list(stage_a.rglob("*.exe")) == []
 
     # 2) HTTP 404 for SHA256SUMS-win64.txt MUST be rejected
-    info_404 = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(valid_zip))
+    info_404 = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(valid_exe))
     stage_b = tmp_path / "sha_404"
 
     def fetch_404(url: str, **_kw):
         if "SHA256SUMS" in url:
             return _mock_resp(b"Not Found", url, status=404)
-        return _mock_resp(valid_zip, url)
+        return _mock_resp(valid_exe, url)
 
     with pytest.raises(app_updater.AppUpdateError):
         app_updater.download_and_stage_release(
@@ -199,15 +209,15 @@ def test_rejects_missing_sha256sums_manifest_and_missing_entry(tmp_path: Path) -
             sys_platform="win32",
         )
     assert list(stage_b.rglob("*.part")) == []
-    assert list(stage_b.rglob("*.zip")) == []
+    assert list(stage_b.rglob("*.exe")) == []
 
-    # 3) SHA256SUMS-win64.txt missing target zip filename MUST be rejected
+    # 3) SHA256SUMS-win64.txt missing target .exe filename MUST be rejected
     stage_c = tmp_path / "sha_missing_entry"
 
     def fetch_other_entry(url: str, **_kw):
         if "SHA256SUMS" in url:
-            return _mock_resp((f"{'a' * 64}  COZONE-win64-v1.0.4.zip\n").encode("utf-8"), url)
-        return _mock_resp(valid_zip, url)
+            return _mock_resp((f"{'a' * 64}  COZONE-Setup-win64-v1.0.4.exe\n").encode("utf-8"), url)
+        return _mock_resp(valid_exe, url)
 
     with pytest.raises(app_updater.AppUpdateError, match="SHA256SUMS|校验"):
         app_updater.download_and_stage_release(
@@ -218,32 +228,50 @@ def test_rejects_missing_sha256sums_manifest_and_missing_entry(tmp_path: Path) -
             sys_platform="win32",
         )
     assert list(stage_c.rglob("*.part")) == []
-    assert list(stage_c.rglob("*.zip")) == []
+    assert list(stage_c.rglob("*.exe")) == []
+
+    # 4) Legacy Windows .zip asset MUST be rejected before any download
+    legacy_zip_info = _make_info(
+        version="1.0.5",
+        current_version="1.0.4",
+        archive_size=len(valid_exe),
+        asset_name="COZONE-win64-v1.0.5.zip",
+    )
+    fetch_calls: list[str] = []
+    with pytest.raises(app_updater.AppUpdateError, match="EXE|安装"):
+        app_updater.download_and_stage_release(
+            legacy_zip_info,
+            staging_root=tmp_path / "legacy_zip_rejected",
+            fetcher=lambda u, **_k: (fetch_calls.append(u), _mock_resp(valid_exe, u))[1],
+            run_selfcheck=False,
+            sys_platform="win32",
+        )
+    assert fetch_calls == []
 
 
 def test_rejects_sha256_tampering_before_atomic_rename_and_cleans_part(tmp_path: Path) -> None:
-    good_zip = _make_zip_bytes({"COZONE/COZONE.exe": b"MZ-ORIGINAL"})
-    tampered_zip = _make_zip_bytes({"COZONE/COZONE.exe": b"MZ-TAMPERED"})
-    expected_sha = hashlib.sha256(good_zip).hexdigest()
-    info = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(tampered_zip))
+    good_exe = app_updater.make_minimal_pe_bytes(b"ORIGINAL-SETUP-PAYLOAD-" * 32)
+    tampered_exe = app_updater.make_minimal_pe_bytes(b"TAMPERED-SETUP-PAYLOAD-" * 32)
+    expected_sha = hashlib.sha256(good_exe).hexdigest()
+    info = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(tampered_exe))
 
     observed_during_download: dict[str, bool] = {}
     stage_root = tmp_path / "tampered"
 
     class _ChunkedTamperedResp:
         status_code = 200
-        headers = {"Content-Length": str(len(tampered_zip))}
+        headers = {"Content-Length": str(len(tampered_exe))}
 
         def __init__(self, url: str) -> None:
             self.url = url
 
         def iter_content(self, chunk_size: int = 65536):
-            mid = max(1, len(tampered_zip) // 2)
-            yield tampered_zip[:mid]
+            mid = max(1, len(tampered_exe) // 2)
+            yield tampered_exe[:mid]
             stage_dir = stage_root / "v1.0.5"
             observed_during_download["part_exists"] = (stage_dir / f"{info.full_asset_name}.part").is_file()
             observed_during_download["final_exists"] = (stage_dir / info.full_asset_name).is_file()
-            yield tampered_zip[mid:]
+            yield tampered_exe[mid:]
 
         def close(self) -> None:
             pass
@@ -264,12 +292,12 @@ def test_rejects_sha256_tampering_before_atomic_rename_and_cleans_part(tmp_path:
 
     assert observed_during_download.get("part_exists") is True
     assert observed_during_download.get("final_exists") is False
-    # After failure, BOTH .part and final .zip MUST NOT exist
+    # After failure, BOTH .part and final .exe MUST NOT exist
     assert list(stage_root.rglob("*.part")) == []
-    assert list(stage_root.rglob("*.zip")) == []
+    assert list(stage_root.rglob("*.exe")) == []
 
 
-# ====================================================================== 2. 0-byte, corrupt ZIP, ZipSlip, downgrade
+# ====================================================================== 2. 0-byte, corrupt/non-PE EXE, ZipSlip defense, downgrade
 
 
 def test_rejects_zero_byte_archive_even_with_matching_sha256(tmp_path: Path) -> None:
@@ -292,7 +320,70 @@ def test_rejects_zero_byte_archive_even_with_matching_sha256(tmp_path: Path) -> 
             sys_platform="win32",
         )
     assert list(stage_root.rglob("*.part")) == []
-    assert list(stage_root.rglob("*.zip")) == []
+    assert list(stage_root.rglob("*.exe")) == []
+
+
+@pytest.mark.parametrize(
+    ("case_name", "bad_payload"),
+    [
+        ("truncated_short", b"MZ" + b"\x00" * 30),
+        ("html_error_page", b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>" + b" " * 64),
+        ("zip_disguised_as_exe", _make_zip_bytes({"COZONE/COZONE.exe": b"MZ-ZIP"})),
+        (
+            "bad_e_lfanew_too_small",
+            b"MZ" + (b"\x00" * (0x3C - 2)) + struct.pack("<I", 0x20) + b"PE\x00\x00" + (b"\x00" * 64),
+        ),
+        (
+            "bad_e_lfanew_out_of_bounds",
+            b"MZ" + (b"\x00" * (0x3C - 2)) + struct.pack("<I", 0x1000) + b"PE\x00\x00" + (b"\x00" * 64),
+        ),
+        (
+            "corrupt_pe_signature",
+            b"MZ" + (b"\x00" * (0x3C - 2)) + struct.pack("<I", 0x40) + b"NE\x00\x00" + (b"\x00" * 64),
+        ),
+    ],
+)
+def test_rejects_corrupt_or_non_pe_exe_before_rename(tmp_path: Path, case_name: str, bad_payload: bytes) -> None:
+    bad_sha = hashlib.sha256(bad_payload).hexdigest()
+    info = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(bad_payload))
+    stage_root = tmp_path / f"bad_pe_{case_name}"
+    observed: dict[str, bool] = {}
+
+    class _ChunkedBadPeResp:
+        status_code = 200
+        headers = {"Content-Length": str(len(bad_payload))}
+
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        def iter_content(self, chunk_size: int = 65536):
+            mid = max(1, len(bad_payload) // 2)
+            yield bad_payload[:mid]
+            stage_dir = stage_root / "v1.0.5"
+            observed["part_exists"] = (stage_dir / f"{info.full_asset_name}.part").is_file()
+            observed["final_exists"] = (stage_dir / info.full_asset_name).is_file()
+            yield bad_payload[mid:]
+
+        def close(self) -> None:
+            pass
+
+    def fetcher(url: str, **_kw):
+        if "SHA256SUMS" in url:
+            return _mock_resp(f"{bad_sha}  {info.full_asset_name}\n".encode("utf-8"), url)
+        return _ChunkedBadPeResp(url)
+
+    with pytest.raises(app_updater.AppUpdateError, match="PE|MZ|可执行"):
+        app_updater.download_and_stage_release(
+            info,
+            staging_root=stage_root,
+            fetcher=fetcher,
+            run_selfcheck=False,
+            sys_platform="win32",
+        )
+    assert observed.get("part_exists") is True
+    assert observed.get("final_exists") is False
+    assert list(stage_root.rglob("*.part")) == []
+    assert list(stage_root.rglob("*.exe")) == []
 
 
 def test_rejects_corrupt_zip_crc_via_testzip_before_rename(tmp_path: Path) -> None:
@@ -311,25 +402,10 @@ def test_rejects_corrupt_zip_crc_via_testzip_before_rename(tmp_path: Path) -> No
     with zipfile.ZipFile(io.BytesIO(corrupt_bytes), "r") as zf:
         assert zf.testzip() is not None
 
-    corrupt_sha = hashlib.sha256(corrupt_bytes).hexdigest()
-    info = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(corrupt_bytes))
-    stage_root = tmp_path / "corrupt_zip"
-
-    def fetcher(url: str, **_kw):
-        if "SHA256SUMS" in url:
-            return _mock_resp(f"{corrupt_sha}  {info.full_asset_name}\n".encode("utf-8"), url)
-        return _mock_resp(corrupt_bytes, url)
-
+    corrupt_path = tmp_path / "corrupt.zip"
+    corrupt_path.write_bytes(corrupt_bytes)
     with pytest.raises(app_updater.AppUpdateError, match="ZIP|损坏|校验"):
-        app_updater.download_and_stage_release(
-            info,
-            staging_root=stage_root,
-            fetcher=fetcher,
-            run_selfcheck=False,
-            sys_platform="win32",
-        )
-    assert list(stage_root.rglob("*.part")) == []
-    assert list(stage_root.rglob("*.zip")) == []
+        app_updater._validate_zip_archive(corrupt_path)
 
 
 @pytest.mark.parametrize(
@@ -345,34 +421,22 @@ def test_rejects_corrupt_zip_crc_via_testzip_before_rename(tmp_path: Path) -> No
 )
 def test_rejects_zip_path_traversal_dotdot_and_drive_root(tmp_path: Path, bad_entry: str) -> None:
     slip_zip = _make_zip_bytes({bad_entry: b"bad", "COZONE/COZONE.exe": b"MZ"})
-    slip_sha = hashlib.sha256(slip_zip).hexdigest()
-    info = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(slip_zip))
-    stage_root = tmp_path / "zipslip"
-
-    def fetcher(url: str, **_kw):
-        if "SHA256SUMS" in url:
-            return _mock_resp(f"{slip_sha}  {info.full_asset_name}\n".encode("utf-8"), url)
-        return _mock_resp(slip_zip, url)
+    zip_path = tmp_path / "zipslip.zip"
+    zip_path.write_bytes(slip_zip)
+    dest_dir = tmp_path / "extracted"
 
     with pytest.raises(app_updater.AppUpdateError, match="ZipSlip|穿越|盘符|绝对路径"):
-        app_updater.download_and_stage_release(
-            info,
-            staging_root=stage_root,
-            fetcher=fetcher,
-            run_selfcheck=False,
-            sys_platform="win32",
-        )
-    assert list(stage_root.rglob("*.part")) == []
-    assert list(stage_root.rglob("*.zip")) == []
+        app_updater._safe_extract_zip(zip_path, dest_dir)
+    assert not dest_dir.exists()
 
 
 def test_rejects_downgrade_unless_allow_downgrade_true(tmp_path: Path) -> None:
-    pkg_zip = _make_zip_bytes({"COZONE/COZONE.exe": b"MZ-104"})
-    pkg_sha = hashlib.sha256(pkg_zip).hexdigest()
+    pkg_exe = app_updater.make_minimal_pe_bytes(b"SETUP-PAYLOAD-104")
+    pkg_sha = hashlib.sha256(pkg_exe).hexdigest()
     downgrade_info = _make_info(
         version="1.0.4",
         current_version="1.0.5",
-        archive_size=len(pkg_zip),
+        archive_size=len(pkg_exe),
         update_available=False,
     )
     fetch_calls: list[str] = []
@@ -381,7 +445,7 @@ def test_rejects_downgrade_unless_allow_downgrade_true(tmp_path: Path) -> None:
         fetch_calls.append(url)
         if "SHA256SUMS" in url:
             return _mock_resp(f"{pkg_sha}  {downgrade_info.full_asset_name}\n".encode("utf-8"), url)
-        return _mock_resp(pkg_zip, url)
+        return _mock_resp(pkg_exe, url)
 
     # Default allow_downgrade=False MUST reject before any download
     with pytest.raises(app_updater.AppUpdateError, match="降级"):
@@ -394,7 +458,7 @@ def test_rejects_downgrade_unless_allow_downgrade_true(tmp_path: Path) -> None:
         )
     assert fetch_calls == []
 
-    # Explicit allow_downgrade=True succeeds
+    # Explicit allow_downgrade=True succeeds and stages verified Setup EXE
     staged = app_updater.download_and_stage_release(
         downgrade_info,
         staging_root=tmp_path / "downgrade_allowed",
@@ -403,33 +467,35 @@ def test_rejects_downgrade_unless_allow_downgrade_true(tmp_path: Path) -> None:
         allow_downgrade=True,
         sys_platform="win32",
     )
-    assert (staged / "COZONE.exe").read_bytes() == b"MZ-104"
+    assert staged.name == "COZONE-Setup-win64-v1.0.4.exe"
+    assert staged.read_bytes() == pkg_exe
+    assert app_updater._lookup_verified_setup(staged) == pkg_sha
 
 
-# ====================================================================== 3. Cancel .part cleanup & atomic helper scripts
+# ====================================================================== 3. Cancel .part cleanup, Inno Setup handoff & atomic helper scripts
 
 
 def test_cancel_mid_download_cleans_part_immediately(tmp_path: Path) -> None:
-    valid_zip = _make_zip_bytes({"COZONE/COZONE.exe": b"MZ" + (b"X" * 16384)})
-    valid_sha = hashlib.sha256(valid_zip).hexdigest()
-    info = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(valid_zip))
+    valid_exe = app_updater.make_minimal_pe_bytes(b"X" * 16384)
+    valid_sha = hashlib.sha256(valid_exe).hexdigest()
+    info = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(valid_exe))
     stage_root = tmp_path / "cancel_stage"
     cancelled = threading.Event()
     saw_part = [False]
 
     class _StreamResp:
         status_code = 200
-        headers = {"Content-Length": str(len(valid_zip))}
+        headers = {"Content-Length": str(len(valid_exe))}
 
         def __init__(self, url: str) -> None:
             self.url = url
 
         def iter_content(self, chunk_size: int = 65536):
-            yield valid_zip[:1024]
+            yield valid_exe[:1024]
             part = stage_root / "v1.0.5" / f"{info.full_asset_name}.part"
             saw_part[0] = part.is_file()
             cancelled.set()
-            yield valid_zip[1024:]
+            yield valid_exe[1024:]
 
         def close(self) -> None:
             pass
@@ -451,7 +517,85 @@ def test_cancel_mid_download_cleans_part_immediately(tmp_path: Path) -> None:
 
     assert saw_part[0] is True
     assert list(stage_root.rglob("*.part")) == []
-    assert list(stage_root.rglob("*.zip")) == []
+    assert list(stage_root.rglob("*.exe")) == []
+
+
+def test_apply_staged_setup_exe_inno_flags_and_toctou_tamper_rejection(tmp_path: Path) -> None:
+    setup_bytes = app_updater.make_minimal_pe_bytes(b"VALID-INNO-SETUP-105" * 16)
+    setup_sha = hashlib.sha256(setup_bytes).hexdigest()
+    info = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(setup_bytes))
+    stage_root = tmp_path / "setup_stage"
+
+    def fetcher(url: str, **_kw):
+        if "SHA256SUMS" in url:
+            return _mock_resp(f"{setup_sha}  {info.full_asset_name}\n".encode("utf-8"), url)
+        return _mock_resp(setup_bytes, url)
+
+    staged_exe = app_updater.download_and_stage_release(
+        info,
+        staging_root=stage_root,
+        fetcher=fetcher,
+        run_selfcheck=False,
+        sys_platform="win32",
+    )
+    assert staged_exe.name == "COZONE-Setup-win64-v1.0.5.exe"
+
+    target_dir = tmp_path / "Programs" / "COZONE"
+    launched_cmds: list[list[str]] = []
+
+    res_on = app_updater.apply_staged_update(
+        staged_exe,
+        version="1.0.5",
+        pid=43210,
+        sys_platform="win32",
+        create_shortcut=True,
+        install_dir=target_dir,
+        launcher=lambda cmd, **_kw: launched_cmds.append(list(cmd)),
+    )
+    assert res_on["mode"] == "windows_setup"
+    assert res_on["launched"] is True
+    assert res_on["should_exit"] is True
+    assert res_on["sha256"] == setup_sha
+    assert launched_cmds[-1] == [
+        str(staged_exe.resolve()),
+        "/CURRENTUSER",
+        "/SILENT",
+        "/SP-",
+        "/NOCANCEL",
+        "/CLOSEAPPLICATIONS",
+        "/UPDATE",
+        "/WAITPID=43210",
+        f"/DIR={target_dir.resolve()}",
+        "/TASKS=desktopicon",
+    ]
+
+    res_off = app_updater.apply_staged_update(
+        staged_exe,
+        version="1.0.5",
+        pid=43210,
+        sys_platform="win32",
+        create_shortcut=False,
+        install_dir=target_dir,
+        launcher=lambda cmd, **_kw: launched_cmds.append(list(cmd)),
+    )
+    assert res_off["create_shortcut"] is False
+    assert launched_cmds[-1][-1] == "/MERGETASKS=!desktopicon"
+
+    # TOCTOU tamper between stage and apply MUST be rejected before launching!
+    tampered = bytearray(staged_exe.read_bytes())
+    tampered[-1] ^= 0xFF
+    staged_exe.write_bytes(bytes(tampered))
+    before_count = len(launched_cmds)
+    with pytest.raises(app_updater.AppUpdateError, match="SHA-256|篡改"):
+        app_updater.apply_staged_update(
+            staged_exe,
+            version="1.0.5",
+            pid=43210,
+            sys_platform="win32",
+            install_dir=target_dir,
+            launcher=lambda cmd, **_kw: launched_cmds.append(list(cmd)),
+        )
+    assert len(launched_cmds) == before_count
 
 
 def test_windows_helper_scripts_atomic_utf8_bom_and_transactional_tokens(
@@ -785,13 +929,13 @@ def test_dialog_4_themes_apply_theme_contrast_and_version_sha256_display(qapp: Q
 def test_dialog_error_diagnostics_and_retry_download_button(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    good_zip = _make_zip_bytes({"COZONE/COZONE.exe": b"MZ-105"})
-    good_sha = hashlib.sha256(good_zip).hexdigest()
-    info = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(good_zip))
+    good_exe = app_updater.make_minimal_pe_bytes(b"COZONE-SETUP-105")
+    good_sha = hashlib.sha256(good_exe).hexdigest()
+    info = _make_info(version="1.0.5", current_version="1.0.4", archive_size=len(good_exe))
     fake_host = SimpleNamespace(s=SimpleNamespace(proxy_for=lambda _n: ""))
 
     attempts = [0]
-    applied_calls: list[tuple[Path, str]] = []
+    applied_calls: list[tuple[Path, str, bool]] = []
     quit_called = [False]
 
     def mock_download(rel_info, **kw):
@@ -801,16 +945,19 @@ def test_dialog_error_diagnostics_and_retry_download_button(
             sha_cb(good_sha)
         if attempts[0] == 1:
             raise app_updater.AppUpdateError("SHA-256 校验失败: 期望 aaaa…，实际 bbbb…")
-        staged = tmp_path / "retry_staged" / "COZONE"
-        staged.mkdir(parents=True, exist_ok=True)
-        (staged / "COZONE.exe").write_bytes(b"MZ-105")
-        return staged
+        staged_exe = tmp_path / "retry_staged" / rel_info.full_asset_name
+        staged_exe.parent.mkdir(parents=True, exist_ok=True)
+        staged_exe.write_bytes(good_exe)
+        return staged_exe
 
     monkeypatch.setattr(app_update_dialog, "download_and_stage_release", mock_download)
     monkeypatch.setattr(
         app_update_dialog,
         "apply_staged_update",
-        lambda d, *, version, **_k: (applied_calls.append((Path(d), version)), {"launched": True})[1],
+        lambda d, *, version, create_shortcut=True, **_k: (
+            applied_calls.append((Path(d), version, bool(create_shortcut))),
+            {"launched": True, "should_exit": True},
+        )[1],
     )
 
     dlg = AppUpdateDialog(
@@ -824,6 +971,7 @@ def test_dialog_error_diagnostics_and_retry_download_button(
         qapp.processEvents()
         assert not dlg.btn_retry.isVisible()
         assert not dlg.error_panel.isVisible()
+        assert ".zip" not in dlg.status_label.text().lower()
 
         # First attempt fails -> error diagnostics + "重试下载" visible
         dlg.start_install()
@@ -841,7 +989,7 @@ def test_dialog_error_diagnostics_and_retry_download_button(
         assert dlg.btn_retry.text() == "重试下载"
         assert good_sha[:16] in dlg.sha256_label.text()
 
-        # Click "重试下载" -> succeeds cleanly
+        # Click "重试下载" -> succeeds cleanly and launches Setup EXE handoff
         dlg.btn_retry.click()
         deadline = time.monotonic() + 5.0
         while (dlg._running() or not quit_called[0]) and time.monotonic() < deadline:
@@ -851,7 +999,9 @@ def test_dialog_error_diagnostics_and_retry_download_button(
 
         assert attempts[0] == 2
         assert len(applied_calls) == 1
+        assert applied_calls[0][0].name == "COZONE-Setup-win64-v1.0.5.exe"
         assert applied_calls[0][1] == "1.0.5"
+        assert applied_calls[0][2] is True
         assert quit_called[0] is True
     finally:
         dlg.close()

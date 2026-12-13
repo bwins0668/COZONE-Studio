@@ -6,6 +6,7 @@ the program afterwards and nobody said where it was.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -14,6 +15,7 @@ import sys
 import pytest
 
 from cozone.core import app_updater, desktop_shortcut as ds
+from cozone.core.app_updater import make_minimal_pe_bytes
 
 WINDOWS = os.name == "nt"
 
@@ -194,6 +196,16 @@ def test_test_profile_update_keeps_real_install_folder_and_profile_shortcut(
         "target_dir": str(portable_exe.resolve().parent),
         "target_exe": str(portable_exe.resolve().parent / "COZONE.exe"),
     }
+    assert app_updater.planned_update_target("1.0.6", current_exe=portable_exe, sys_platform="win32", setup=True) == {
+        "mode": "setup",
+        "target_dir": str(portable_exe.resolve().parent),
+        "target_exe": str(portable_exe.resolve().parent / "COZONE.exe"),
+    }
+    assert app_updater.planned_update_target("1.0.6", current_exe=None, sys_platform="win32", setup=True) == {
+        "mode": "setup",
+        "target_dir": str(real_local / "Programs" / "COZONE"),
+        "target_exe": str(real_local / "Programs" / "COZONE" / "COZONE.exe"),
+    }
 
 
 # ---------------------------------------------------------------------------- real Windows runs
@@ -296,7 +308,26 @@ def test_standard_update_moves_primary_to_new_version_only(tmp_path: Path, monke
     assert leftovers == [ds.PRIMARY_NAME], leftovers
 
 
-# ---------------------------------------------------------------------------- update dialog
+# ---------------------------------------------------------------------------- update dialog & setup EXE
+
+
+def _setup_release_info(version: str = "1.0.6", current_version: str = "1.0.4", *, size: int = 1024):
+    base = f"https://github.com/bwins0668/COZONE-Studio/releases/download/v{version}"
+    exe_name = f"COZONE-Setup-win64-v{version}.exe"
+    return app_updater._build_release_info(
+        tag_name=f"v{version}",
+        html_url=f"https://github.com/bwins0668/COZONE-Studio/releases/tag/v{version}",
+        body="",
+        published_at="2026-12-13T00:00:00Z",
+        assets=[
+            {"name": exe_name, "size": size, "browser_download_url": f"{base}/{exe_name}"},
+            {"name": "SHA256SUMS-win64.txt", "size": 96, "browser_download_url": f"{base}/SHA256SUMS-win64.txt"},
+        ],
+        current_version=current_version,
+        current_variant="full",
+        sys_platform="win32",
+        machine="AMD64",
+    )
 
 
 def test_update_dialog_says_where_the_program_will_be(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -306,31 +337,107 @@ def test_update_dialog_says_where_the_program_will_be(tmp_path: Path, monkeypatc
 
     _app = QApplication.instance() or QApplication([])
     target = tmp_path / "Downloads" / "COZONE"
-    monkeypatch.setattr(
-        dlg_mod,
-        "planned_update_target",
-        lambda version, **_kw: {"mode": "portable", "target_dir": str(target), "target_exe": str(target / "COZONE.exe")},
-    )
-    info = app_updater._build_release_info(
-        tag_name="v1.0.6",
-        html_url="https://github.com/bwins0668/COZONE-Studio/releases/tag/v1.0.6",
-        body="",
-        published_at="2026-12-13T00:00:00Z",
-        assets=[
-            {"name": "COZONE-win64-v1.0.6.zip", "size": 1, "browser_download_url": "https://github.com/bwins0668/COZONE-Studio/releases/download/v1.0.6/COZONE-win64-v1.0.6.zip"},
-            {"name": "SHA256SUMS-win64.txt", "size": 1, "browser_download_url": "https://github.com/bwins0668/COZONE-Studio/releases/download/v1.0.6/SHA256SUMS-win64.txt"},
-        ],
-        current_version="1.0.4",
-        current_variant="full",
-        sys_platform="win32",
-        machine="AMD64",
-    )
+    seen_kw: list[dict] = []
+
+    def fake_plan(version, **kw):
+        seen_kw.append(dict(kw))
+        return {"mode": "setup", "target_dir": str(target), "target_exe": str(target / "COZONE.exe")}
+
+    monkeypatch.setattr(dlg_mod, "planned_update_target", fake_plan)
+    info = _setup_release_info("1.0.6", "1.0.4")
+    assert app_updater.is_windows_setup(info)
+    assert info.full_asset_name == "COZONE-Setup-win64-v1.0.6.exe"
     dlg = dlg_mod.AppUpdateDialog(None, None, preloaded_info=info)
     try:
+        assert seen_kw and seen_kw[-1].get("setup") is True
         assert not dlg.location_label.isHidden()
         text = dlg.location_label.text()
         assert str(target) in text and "更新后位置" in text and "安装窗口" in text
         assert dlg.shortcut_check.isChecked()
+        if WINDOWS:
+            assert not dlg.shortcut_check.isHidden()
     finally:
         dlg.done(0)
         dlg.deleteLater()
+
+
+def test_setup_exe_launch_honors_desktop_shortcut_task_flags(tmp_path: Path) -> None:
+    """Windows Setup EXE passes /TASKS=desktopicon vs /MERGETASKS=!desktopicon without touching target."""
+    pe_bytes = make_minimal_pe_bytes(b"COZONE-SETUP-V106" * 32)
+    pe_sha = hashlib.sha256(pe_bytes).hexdigest()
+    exe_name = "COZONE-Setup-win64-v1.0.6.exe"
+    info = _setup_release_info("1.0.6", "1.0.4", size=len(pe_bytes))
+    routes = {
+        info.sha256_url: f"{pe_sha}  {exe_name}\n".encode("utf-8"),
+        info.full_asset_url: pe_bytes,
+    }
+    stage_root = tmp_path / "staging"
+    target = tmp_path / "Downloads" / "COZONE"
+    _touch(target / "COZONE.exe", b"OLD-EXE")
+    _touch(target / "aggregation_sources.json", b'{"mine": true}')
+
+    staged_exe = app_updater.download_and_stage_release(
+        info,
+        staging_root=stage_root,
+        fetcher=lambda url, **_kw: routes[url],
+        sys_platform="win32",
+    )
+    try:
+        assert staged_exe == stage_root / "v1.0.6" / exe_name
+        assert staged_exe.read_bytes() == pe_bytes
+
+        launched_cmds: list[list[str]] = []
+
+        def fake_launcher(cmd, **_kw):
+            launched_cmds.append(list(cmd))
+
+        res_on = app_updater.apply_staged_update(
+            staged_exe,
+            version="1.0.6",
+            current_exe=target / "COZONE.exe",
+            pid=4321,
+            create_shortcut=True,
+            sys_platform="win32",
+            launcher=fake_launcher,
+        )
+        assert res_on["mode"] == "windows_setup"
+        assert res_on["launched"] is True and res_on["should_exit"] is True
+        assert res_on["create_shortcut"] is True
+        cmd_on = launched_cmds[-1]
+        assert cmd_on == res_on["argv"]
+        assert cmd_on[0] == str(staged_exe.resolve())
+        for flag in (
+            "/CURRENTUSER",
+            "/SILENT",
+            "/SP-",
+            "/NOCANCEL",
+            "/CLOSEAPPLICATIONS",
+            "/UPDATE",
+            "/WAITPID=4321",
+            f"/DIR={target.resolve()}",
+            "/TASKS=desktopicon",
+        ):
+            assert flag in cmd_on, cmd_on
+        assert "/MERGETASKS=!desktopicon" not in cmd_on
+
+        res_off = app_updater.apply_staged_update(
+            staged_exe,
+            version="1.0.6",
+            current_exe=target / "COZONE.exe",
+            pid=4321,
+            create_shortcut=False,
+            sys_platform="win32",
+            launcher=fake_launcher,
+        )
+        assert res_off["mode"] == "windows_setup"
+        assert res_off["launched"] is True and res_off["should_exit"] is True
+        assert res_off["create_shortcut"] is False
+        cmd_off = launched_cmds[-1]
+        assert "/MERGETASKS=!desktopicon" in cmd_off
+        assert "/TASKS=desktopicon" not in cmd_off
+
+        # Non-destructive handoff: existing install & custom sources remain untouched
+        assert (target / "COZONE.exe").read_bytes() == b"OLD-EXE"
+        assert (target / "aggregation_sources.json").read_bytes() == b'{"mine": true}'
+    finally:
+        app_updater.cleanup_staging_leftovers(stage_root)

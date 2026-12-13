@@ -37,32 +37,33 @@ def _make_release_info(
     notes: str = "## 更新内容\n- **珍珠白灰** 视觉系统\n- 修复若干问题",
     include_asset: bool = True,
 ):
-    from cozone.core.app_updater import AppReleaseInfo
+    from cozone.core.app_updater import AppReleaseInfo, GITHUB_REPO
 
     tag = f"v{latest_version}"
+    full_name = f"COZONE-Setup-win64-{tag}.exe" if include_asset else ""
     full_url = (
-        f"https://github.com/bwins0668/COZONE/releases/download/{tag}/COZONE-win64-{tag}.zip"
+        f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{full_name}"
         if include_asset
         else ""
     )
-    lite_url = (
-        f"https://github.com/bwins0668/COZONE/releases/download/{tag}/COZONE-win64-lite-{tag}.zip"
+    sha_url = (
+        f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/SHA256SUMS-win64.txt"
         if include_asset
         else ""
     )
     return AppReleaseInfo(
         version=latest_version,
         tag_name=tag,
-        html_url=f"https://github.com/bwins0668/COZONE/releases/tag/{tag}",
+        html_url=f"https://github.com/{GITHUB_REPO}/releases/tag/{tag}",
         body=notes,
         published_at="2026-11-29T00:00:00Z",
         full_asset_url=full_url,
-        full_asset_name=f"COZONE-win64-{tag}.zip" if include_asset else "",
+        full_asset_name=full_name,
         full_asset_size=120_000_000 if include_asset else 0,
-        lite_asset_url=lite_url,
-        lite_asset_name=f"COZONE-win64-lite-{tag}.zip" if include_asset else "",
-        lite_asset_size=65_000_000 if include_asset else 0,
-        sha256_url="",
+        lite_asset_url="",
+        lite_asset_name="",
+        lite_asset_size=0,
+        sha256_url=sha_url,
         update_available=update_available,
         current_version=current_version,
         current_variant="full",

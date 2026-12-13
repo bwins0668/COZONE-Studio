@@ -862,8 +862,16 @@ def run_gui(start_in_tray: bool = False) -> int:
         import PySide6.QtWebEngineWidgets  # noqa: F401
     except Exception:
         pass
-    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
-    app = QApplication(sys.argv)
+    # Prevent Qt6 qwindows from promoting sibling widgets (e.g. body/page_cinema) into native Win32 child HWNDs
+    # above in-window overlays such as DbPortalOverlay.
+    QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings, True)
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings, True)
+    if QCoreApplication.instance() is None:
+        QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+        app = QApplication(sys.argv)
+    else:
+        existing = QApplication.instance()
+        app = existing if isinstance(existing, QApplication) else QApplication(sys.argv)
     app.setApplicationName("COZONE")
     install_qt_translations(app)        # before the first box: the takeover question's buttons read 是 / 否
     # one instance per user: a second start (double-clicking the exe while the first one sits in the

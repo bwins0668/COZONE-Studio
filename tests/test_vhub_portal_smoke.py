@@ -472,7 +472,13 @@ def test_click_again_and_escape_cancel_resolving(env) -> None:
     req0 = stream_resolver.calls[-1]["req_id"]
     assert widget.card_model.is_resolving(0) is True
 
-    # Clicking the resolving card again cancels it
+    # Rapid double-click (< 450ms) on the resolving card does NOT self-cancel
+    widget._on_card_clicked(idx0)
+    assert widget.card_model.is_resolving(0) is True
+    assert req0 not in stream_resolver.cancelled
+
+    # Deliberate second click (>= 450ms) cancels stream resolution cleanly
+    widget._resolving_started_at -= 0.5
     widget._on_card_clicked(idx0)
     assert widget.card_model.is_resolving(0) is False
     assert req0 in stream_resolver.cancelled

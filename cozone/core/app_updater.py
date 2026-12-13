@@ -3,15 +3,12 @@
 Fetches the latest GitHub Release for ``bwins0668/COZONE-Studio`` (with an HTML
 fallback when the GitHub REST API is rate-limited), selects the matching
 platform/architecture/variant asset:
-- Windows x64: ``COZONE-win64-v*.zip`` / ``COZONE-win64-lite-v*.zip``
+- Windows x64: ``COZONE-Setup-win64-v*.exe``
 - macOS Apple Silicon: ``COZONE-macos-arm64-v*.dmg`` / ``COZONE-macos-arm64-lite-v*.dmg``
 - macOS Intel: ``COZONE-macos-x86_64-v*.dmg`` / ``COZONE-macos-x86_64-lite-v*.dmg``
 
-Streams and verifies the archive against ``SHA256SUMS*.txt`` with strict GitHub
-HTTPS host allowlisting, stages it safely (ZipSlip-hardened ZIP extraction on
-Windows; read-only ``hdiutil`` mount + ``ditto`` bundle copy or Finder handoff
-on macOS), runs ``--selfcheck`` on the staged binary, and generates an update
-helper script to complete the swap/relaunch after the running process exits.
+Windows hands a verified installer to Inno Setup for an in-place upgrade.
+macOS continues to verify and mount the DMG, then copy or hand off the bundle.
 """
 from __future__ import annotations
 
@@ -25,6 +22,7 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,7 +33,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Callable, Iterable
+from typing import Any, BinaryIO, Callable, Iterable
 
 from .. import __version__ as _APP_VERSION
 from . import desktop_shortcut as _desktop
@@ -60,6 +58,47 @@ _CHUNK_BYTES = 64 * 1024
 _SELFCHECK_TIMEOUT_S = 45
 _SAFE_VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z._+\-]{0,63}$")
 _SAFE_FILENAME_RE = re.compile(r"^[0-9A-Za-z._+\-]{1,180}$")
+_WIN_SETUP_RE = re.compile(r"COZONE-Setup-win64-v([0-9]+\.[0-9]+\.[0-9]+)\.exe")
+_WIN_SUMS = "SHA256SUMS-win64.txt"
+_MAX_SETUP_BYTES = 2 * 1024**3
+# Trust only hash values received during this process's release download.
+# Never execute a staged file based on a user-writable on-disk receipt.
+_verified_setups: dict[str, str] = {}
+_setup_lock = threading.Lock()
+
+
+def _record_verified_setup(staged_path: Path, expected_sha256: str) -> None:
+    """Record a verified staged setup executable and its expected SHA-256 in memory."""
+    key = str(Path(staged_path).resolve())
+    digest = str(expected_sha256 or "").strip().lower()
+    with _setup_lock:
+        _verified_setups[key] = digest
+
+
+def _lookup_verified_setup(staged_path: Path) -> str | None:
+    """Look up the in-memory verified SHA-256 recorded for ``staged_path``."""
+    resolved = Path(staged_path).resolve()
+    key_str = str(resolved)
+    norm_str = os.path.normcase(key_str)
+    with _setup_lock:
+        val = _verified_setups.get(key_str)
+        if val is not None:
+            return val
+        val = _verified_setups.get(resolved)  # type: ignore[arg-type]
+        if val is not None:
+            return val
+        for k, v in _verified_setups.items():
+            if os.path.normcase(str(k)) == norm_str:
+                return v
+    return None
+
+
+def _prune_verified_setups() -> None:
+    """Remove in-memory setup verification entries whose files no longer exist."""
+    with _setup_lock:
+        stale = [k for k in _verified_setups if not Path(k).is_file()]
+        for k in stale:
+            _verified_setups.pop(k, None)
 _SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 _TAG_URL_RE = re.compile(r"/releases/tag/([^\"/?#\s]+)")
 _ASSET_HREF_RE = re.compile(r'href="(/[^"]*/releases/download/[^"]+)"')
@@ -303,6 +342,22 @@ def _is_lite_asset_name(low_name: str) -> bool:
     return "-lite-" in low_name or low_name.endswith("-lite.zip") or low_name.endswith("-lite.dmg") or "lite" in low_name
 
 
+def is_windows_setup(info: AppReleaseInfo) -> bool:
+    match = _WIN_SETUP_RE.fullmatch(info.full_asset_name or "")
+    return bool(match and match[1] == info.version)
+
+
+def _check_setup_source(info: AppReleaseInfo) -> None:
+    """Bind the executable and checksum to the same official repository and tag."""
+    if not is_windows_setup(info) or info.tag_name not in (info.version, f"v{info.version}", f"V{info.version}"):
+        raise AppUpdateError("缺少匹配当前发布版本的 Windows EXE 安装包")
+    base = f"https://github.com/{GITHUB_REPO}/releases/download/{info.tag_name}/"
+    if info.full_asset_url != base + info.full_asset_name:
+        raise AppUpdateError("安装程序必须来自当前版本的官方发布页")
+    if info.sha256_url != base + _WIN_SUMS:
+        raise AppUpdateError(f"缺少对应发布版本的官方 {_WIN_SUMS} 校验清单")
+
+
 def _matches_macos_arch(low_name: str, arch: str) -> bool:
     if "win64" in low_name or "win32" in low_name or "windows" in low_name:
         return False
@@ -328,20 +383,26 @@ def select_release_asset(
 
     - On ``darwin`` + ``arm64``: selects ``COZONE-macos-arm64-*.dmg`` (or ``-lite-``).
     - On ``darwin`` + ``x86_64``: selects ``COZONE-macos-x86_64-*.dmg`` (or ``-lite-``).
-    - On ``win32``: selects ``COZONE-win64-*.zip`` (or ``-lite-``).
+    - On Windows: selects only the full EXE setup, including for migrating Lite users.
 
     Enforces :func:`_validate_url` on the chosen asset URL.
     """
     plat = str(sys_platform if sys_platform is not None else sys.platform).strip().lower()
     want_lite = str(variant or "").strip().lower() == "lite"
     if variant is None:
-        if isinstance(assets_or_info, AppReleaseInfo):
+        if plat != "darwin":
+            want_lite = False
+        elif isinstance(assets_or_info, AppReleaseInfo):
             want_lite = str(assets_or_info.current_variant or "").strip().lower() == "lite"
         else:
             want_lite = detect_running_variant() == "lite"
     chosen_variant = "lite" if want_lite else "full"
 
     if isinstance(assets_or_info, AppReleaseInfo):
+        if plat != "darwin":
+            if want_lite or not is_windows_setup(assets_or_info):
+                return None
+            _check_setup_source(assets_or_info)
         url = assets_or_info.lite_asset_url if want_lite else assets_or_info.full_asset_url
         name = assets_or_info.lite_asset_name if want_lite else assets_or_info.full_asset_name
         size = int((assets_or_info.lite_asset_size if want_lite else assets_or_info.full_asset_size) or 0)
@@ -394,14 +455,11 @@ def select_release_asset(
                 )
             )
         else:
-            if not low.endswith(".zip"):
+            if not _WIN_SETUP_RE.fullmatch(name):
                 continue
-            if "macos" in low or "darwin" in low:
-                continue
-            prio = 0 if "win64" in low else (1 if "win" in low else 2)
             candidates.append(
                 (
-                    prio,
+                    0,
                     {
                         "name": name,
                         "browser_download_url": url,
@@ -416,6 +474,8 @@ def select_release_asset(
 
     if not candidates:
         return None
+    if plat != "darwin" and len(candidates) > 1:
+        raise AppUpdateError("当前发布包含多个 Windows 安装程序，无法确定更新包")
     candidates.sort(key=lambda pair: pair[0])
     best = candidates[0][1]
     _validate_url(best["browser_download_url"])
@@ -454,17 +514,13 @@ def _select_sha256_url(
             elif "win" not in low:
                 sums.append((4, url))
         else:
-            if low == "sha256sums-win64.txt":
+            if name == _WIN_SUMS:
                 sums.append((0, url))
-            elif low == "sha256sums.txt":
-                sums.append((1, url))
-            elif "win64" in low or "win" in low:
-                sums.append((2, url))
-            elif "macos" not in low and "darwin" not in low:
-                sums.append((3, url))
 
     if not sums:
         return ""
+    if plat != "darwin" and len(sums) > 1:
+        raise AppUpdateError("Windows 发布校验清单重复")
     sums.sort(key=lambda pair: pair[0])
     return sums[0][1]
 
@@ -507,6 +563,10 @@ def _build_release_info(
     if not version or not _SAFE_VERSION_RE.fullmatch(version):
         raise AppUpdateError(f"发布版本号非法或缺失: {clean_tag!r}")
 
+    windows = str(sys_platform if sys_platform is not None else sys.platform).lower() != "darwin"
+    setup_name = f"COZONE-Setup-win64-v{version}.exe"
+    if windows:
+        assets = [a for a in assets if isinstance(a, dict) and a.get("name") in (setup_name, _WIN_SUMS)]
     full_url, full_name, full_size, lite_url, lite_name, lite_size, sha256_url = _classify_assets(
         assets,
         sys_platform=sys_platform,
@@ -519,7 +579,14 @@ def _build_release_info(
     final_html_url = str(html_url or f"https://github.com/{GITHUB_REPO}/releases/tag/{clean_tag}").strip()
     _validate_url(final_html_url)
 
-    return AppReleaseInfo(
+    expected = ""
+    if windows and full_url:
+        digest = next((a.get("digest") for a in assets if a.get("name") == full_name), None)
+        if digest:
+            if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", str(digest)):
+                raise AppUpdateError("GitHub 发布资产摘要格式无效")
+            expected = str(digest)[7:].lower()
+    info = AppReleaseInfo(
         version=version,
         tag_name=clean_tag,
         html_url=final_html_url,
@@ -535,7 +602,11 @@ def _build_release_info(
         update_available=is_newer_version(version, current_version),
         current_version=current_version,
         current_variant=current_variant,
+        expected_sha256=expected,
     )
+    if windows and full_url and sha256_url:
+        _check_setup_source(info)
+    return info
 
 
 def _check_via_web_fallback(
@@ -740,7 +811,7 @@ def _default_staging_root() -> Path:
 
 def _parse_sha256sums(text: str) -> dict[str, str]:
     table: dict[str, str] = {}
-    for line in str(text or "").splitlines():
+    for line in str(text or "").lstrip("\ufeff").splitlines():
         m = _SHA256_LINE_RE.match(line)
         if not m:
             continue
@@ -800,6 +871,7 @@ def _download_to_part_once(
     proxy: str | None = None,
     timeout: float = 30.0,
     expected_size: int = 0,
+    max_bytes: int = 0,
     fetcher: Callable[..., Any] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_chunk: Callable[[int, int], None] | None = None,
@@ -808,6 +880,8 @@ def _download_to_part_once(
     hasher = hashlib.sha256()
     if callable(cancel_check) and cancel_check():
         raise AppUpdateError("已取消更新")
+    if max_bytes > 0 and expected_size > max_bytes:
+        raise AppUpdateError(f"安装包体积超出安全限制: {expected_size} 字节")
 
     if fetcher is not None:
         resp = _call_custom_fetcher(fetcher, url, proxy=proxy, timeout=timeout, stream=True)
@@ -820,6 +894,8 @@ def _download_to_part_once(
             data = bytes(resp)
             if callable(cancel_check) and cancel_check():
                 raise AppUpdateError("已取消更新")
+            if max_bytes > 0 and len(data) > max_bytes:
+                raise AppUpdateError(f"安装包体积超出安全限制: {len(data)} 字节")
             with part.open("wb") as fh:
                 if data:
                     fh.write(data)
@@ -836,6 +912,8 @@ def _download_to_part_once(
             data = resp.encode("utf-8")
             if callable(cancel_check) and cancel_check():
                 raise AppUpdateError("已取消更新")
+            if max_bytes > 0 and len(data) > max_bytes:
+                raise AppUpdateError(f"安装包体积超出安全限制: {len(data)} 字节")
             with part.open("wb") as fh:
                 if data:
                     fh.write(data)
@@ -860,6 +938,8 @@ def _download_to_part_once(
                     total = cl
             except (TypeError, ValueError):
                 pass
+            if max_bytes > 0 and total > max_bytes:
+                raise AppUpdateError(f"安装包体积超出安全限制: {total} 字节")
 
             iter_content = getattr(resp, "iter_content", None)
             with part.open("wb") as fh:
@@ -869,6 +949,8 @@ def _download_to_part_once(
                             raise AppUpdateError("已取消更新")
                         if not chunk:
                             continue
+                        if max_bytes > 0 and done + len(chunk) > max_bytes:
+                            raise AppUpdateError(f"安装包体积超出安全限制 (>{max_bytes} 字节)")
                         fh.write(chunk)
                         hasher.update(chunk)
                         done += len(chunk)
@@ -881,6 +963,8 @@ def _download_to_part_once(
                         chunk = resp.read(_CHUNK_BYTES)
                         if not chunk:
                             break
+                        if max_bytes > 0 and done + len(chunk) > max_bytes:
+                            raise AppUpdateError(f"安装包体积超出安全限制 (>{max_bytes} 字节)")
                         fh.write(chunk)
                         hasher.update(chunk)
                         done += len(chunk)
@@ -892,6 +976,8 @@ def _download_to_part_once(
                         raw = raw.encode("utf-8")
                     if callable(cancel_check) and cancel_check():
                         raise AppUpdateError("已取消更新")
+                    if max_bytes > 0 and len(raw) > max_bytes:
+                        raise AppUpdateError(f"安装包体积超出安全限制: {len(raw)} 字节")
                     if raw:
                         fh.write(raw)
                         hasher.update(raw)
@@ -926,6 +1012,7 @@ def _download_to_part(
     proxy: str | None = None,
     timeout: float = 30.0,
     expected_size: int = 0,
+    max_bytes: int = 0,
     fetcher: Callable[..., Any] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     on_chunk: Callable[[int, int], None] | None = None,
@@ -942,6 +1029,7 @@ def _download_to_part(
             proxy=proxy,
             timeout=timeout,
             expected_size=expected_size,
+            max_bytes=max_bytes,
             fetcher=fetcher,
             cancel_check=cancel_check,
             on_chunk=on_chunk,
@@ -955,6 +1043,7 @@ def _download_to_part(
                 proxy=None,
                 timeout=timeout,
                 expected_size=expected_size,
+                max_bytes=max_bytes,
                 fetcher=None,
                 cancel_check=cancel_check,
                 on_chunk=on_chunk,
@@ -1000,6 +1089,90 @@ def _download_to_file(
         except OSError:
             pass
         raise
+
+
+def make_minimal_pe_bytes(extra_payload: bytes = b"") -> bytes:
+    """Build a minimal valid Windows PE binary (DOS MZ header + ``e_lfanew=0x40`` + ``PE\\0\\0`` + payload)."""
+    dos_header = b"MZ" + (b"\x00" * (0x3C - 2)) + struct.pack("<I", 0x40)
+    return dos_header + b"PE\x00\x00" + bytes(extra_payload)
+
+
+def _validate_pe_stream(fh: BinaryIO, file_size: int) -> None:
+    """Validate DOS MZ header, ``e_lfanew`` bounds, and ``PE\\0\\0`` signature on an open binary stream."""
+    if file_size <= 0:
+        raise AppUpdateError("安装包为空文件 (0 字节)，已拒绝")
+    if file_size < 68:
+        raise AppUpdateError(f"安装包不是有效的 Windows PE 可执行文件（文件过短: {file_size} 字节）")
+    if file_size > _MAX_SETUP_BYTES:
+        raise AppUpdateError(f"安装包体积超出安全限制: {file_size} 字节")
+
+    fh.seek(0)
+    header = fh.read(64)
+    if len(header) < 64 or header[:2] != b"MZ":
+        raise AppUpdateError("安装包不是有效的 Windows PE 可执行文件（缺少 MZ 文件头）")
+
+    e_lfanew = struct.unpack_from("<I", header, 0x3C)[0]
+    if e_lfanew < 0x40 or e_lfanew + 4 > file_size:
+        raise AppUpdateError(f"安装包不是有效的 Windows PE 可执行文件（PE 头偏移 e_lfanew={e_lfanew} 无效或越界）")
+
+    fh.seek(e_lfanew)
+    pe_sig = fh.read(4)
+    if pe_sig != b"PE\x00\x00":
+        raise AppUpdateError("安装包不是有效的 Windows PE 可执行文件（缺少 PE 签名）")
+
+
+def _validate_pe_executable(path: Path) -> None:
+    """Verify ``path`` is a regular file containing a structurally valid Windows PE header."""
+    p = Path(path)
+    try:
+        st = os.lstat(p)
+    except OSError as exc:
+        raise AppUpdateError(f"无法读取安装包文件: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise AppUpdateError(f"安装包路径不是有效文件: {p.name}")
+    try:
+        with p.open("rb") as fh:
+            _validate_pe_stream(fh, int(st.st_size))
+    except AppUpdateError:
+        raise
+    except OSError as exc:
+        raise AppUpdateError(f"读取安装包 PE 头失败: {exc}") from exc
+
+
+def _sha256_and_validate_pe_file(path: Path, *, max_bytes: int = _MAX_SETUP_BYTES) -> str:
+    """Validate PE header and compute SHA-256 on one open file handle to minimize TOCTOU exposure."""
+    p = Path(path)
+    try:
+        lst = os.lstat(p)
+    except OSError as exc:
+        raise AppUpdateError(f"无法读取安装包文件: {exc}") from exc
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise AppUpdateError(f"安装包路径不是有效文件: {p.name}")
+    try:
+        with p.open("rb") as fh:
+            fst = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                raise AppUpdateError(f"安装包路径不是常规文件: {p.name}")
+            file_size = int(fst.st_size)
+            _validate_pe_stream(fh, file_size)
+            fh.seek(0)
+            hasher = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = fh.read(_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if max_bytes > 0 and total > max_bytes:
+                    raise AppUpdateError(f"安装包体积超出安全限制 (>{max_bytes} 字节)")
+                hasher.update(chunk)
+            if total != file_size:
+                raise AppUpdateError("安装包在校验期间大小发生变化，已拒绝执行")
+            return hasher.hexdigest().lower()
+    except AppUpdateError:
+        raise
+    except OSError as exc:
+        raise AppUpdateError(f"复核安装包失败: {exc}") from exc
 
 
 def _validate_zip_member_path(raw_name: str, *, is_symlink: bool = False) -> PurePosixPath:
@@ -1290,6 +1463,7 @@ def download_and_stage_release(
     proxy: str | None = None,
     progress_cb: Callable[[int, str, int, int], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    cancel_event: threading.Event | None = None,
     staging_root: Path | None = None,
     fetcher: Callable[..., Any] | None = None,
     run_selfcheck: bool = True,
@@ -1299,11 +1473,17 @@ def download_and_stage_release(
     sys_platform: str | None = None,
     machine: str | None = None,
 ) -> Path:
-    """Download into ``.part``, strictly verify SHA-256 + ZIP integrity, atomically rename, stage, and self-check.
+    """Download into ``.part``, strictly verify SHA-256 + platform payload integrity, and stage atomically.
 
-    Rejects missing ``SHA256SUMS-win64.txt`` / ``SHA256SUMS*.txt``, SHA-256 mismatch,
-    0-byte archives, corrupt ZIPs (``testzip()``), ZipSlip/drive-root paths, and
-    downgrades (unless ``allow_downgrade=True``).
+    - Windows: downloads ``COZONE-Setup-win64-v<ver>.exe`` (permanently retiring ``.zip``), verifies
+      ``SHA256SUMS-win64.txt`` and the PE executable header before atomic ``os.replace``, and records
+      ``(str(staged_path.resolve()), expected_sha256)`` in ``_verified_setups`` for pre-launch TOCTOU verification.
+    - macOS: downloads ``COZONE-macos-*.dmg``, verifies ``SHA256SUMS*.txt``, mounts read-only, copies the
+      ``.app`` bundle (or returns the verified ``.dmg`` when ``hdiutil`` is unavailable and ``run_selfcheck=False``),
+      and runs ``--selfcheck`` when enabled.
+
+    Rejects missing checksum manifests, SHA-256 mismatch, 0-byte files, invalid PE headers, legacy Windows
+    ``.zip`` assets, untrusted hosts/repos, and downgrades (unless ``allow_downgrade=True``).
     """
     ver = str(info.version or "").strip().lstrip("vV")
     if not ver or not _SAFE_VERSION_RE.fullmatch(ver):
@@ -1315,73 +1495,105 @@ def download_and_stage_release(
     if not allow_downgrade and cur_ver and is_downgrade_version(ver, cur_ver):
         raise AppUpdateError(f"拒绝降级安装：目标版本 v{ver} 低于当前版本 v{cur_ver}")
 
+    def _is_cancelled() -> bool:
+        return bool(
+            (cancel_event is not None and cancel_event.is_set())
+            or (callable(cancel_check) and cancel_check())
+        )
+
+    def _check_cancel() -> None:
+        if _is_cancelled():
+            raise AppUpdateError("已取消更新")
+
     plat = str(sys_platform if sys_platform is not None else sys.platform).strip().lower()
     is_darwin = plat == "darwin"
     arch = normalize_macos_arch(machine) if is_darwin else "win64"
 
-    chosen = str(variant or "full").strip().lower()
-    if chosen == "lite" and not info.lite_asset_url and info.full_asset_url:
-        log.info("Release v%s has no lite asset; upgrading to full build", ver)
-        chosen = "full"
-    if chosen == "lite":
-        asset_url = info.lite_asset_url
-        default_name = (
-            f"COZONE-macos-{arch}-lite-v{ver}.dmg" if is_darwin else f"COZONE-win64-lite-v{ver}.zip"
-        )
-        asset_name = info.lite_asset_name or default_name
-        asset_size = int(info.lite_asset_size or 0)
+    if is_darwin:
+        chosen = str(variant or "full").strip().lower()
+        if chosen == "lite" and not info.lite_asset_url and info.full_asset_url:
+            log.info("Release v%s has no lite asset; upgrading to full build", ver)
+            chosen = "full"
+        if chosen == "lite":
+            asset_url = info.lite_asset_url
+            default_name = f"COZONE-macos-{arch}-lite-v{ver}.dmg"
+            asset_name = info.lite_asset_name or default_name
+            asset_size = int(info.lite_asset_size or 0)
+        else:
+            chosen = "full"
+            asset_url = info.full_asset_url
+            default_name = f"COZONE-macos-{arch}-v{ver}.dmg"
+            asset_name = info.full_asset_name or default_name
+            asset_size = int(info.full_asset_size or 0)
+
+        if not asset_url:
+            raise AppUpdateError(f"当前发布缺少 {chosen} 版本安装包")
+        _validate_url(asset_url)
+
+        safe_name = os.path.basename(asset_name.replace("\\", "/"))
+        if not _SAFE_FILENAME_RE.fullmatch(safe_name) or not safe_name.lower().endswith(".dmg"):
+            raise AppUpdateError(f"安装包文件名非法: {asset_name!r}")
+
+        sha_url = str(info.sha256_url or "").strip()
+        if not sha_url:
+            raise AppUpdateError(f"发布缺少 SHA256SUMS-macos-{arch}.txt 校验清单，已拒绝未经校验的安装包")
+        _validate_url(sha_url)
     else:
-        chosen = "full"
-        asset_url = info.full_asset_url
-        default_name = (
-            f"COZONE-macos-{arch}-v{ver}.dmg" if is_darwin else f"COZONE-win64-v{ver}.zip"
-        )
-        asset_name = info.full_asset_name or default_name
+        if str(variant or "").strip().lower() == "lite":
+            log.info("Windows release v%s uses the unified Setup EXE; upgrading to full build", ver)
+        asset_url = str(info.full_asset_url or "").strip()
+        asset_name = str(info.full_asset_name or "").strip()
         asset_size = int(info.full_asset_size or 0)
+        if not asset_url:
+            raise AppUpdateError("当前发布缺少 Windows 安装包")
+        _validate_url(asset_url)
 
-    if not asset_url:
-        raise AppUpdateError(f"当前发布缺少 {chosen} 版本安装包")
-    _validate_url(asset_url)
+        sha_url = str(info.sha256_url or "").strip()
+        if not sha_url:
+            raise AppUpdateError(f"发布缺少 {_WIN_SUMS} 校验清单，已拒绝未经校验的安装包")
+        _validate_url(sha_url)
+        _check_setup_source(info)
 
-    safe_name = os.path.basename(asset_name.replace("\\", "/"))
-    expected_ext = ".dmg" if is_darwin else ".zip"
-    if not _SAFE_FILENAME_RE.fullmatch(safe_name) or not safe_name.lower().endswith(expected_ext):
-        raise AppUpdateError(f"安装包文件名非法: {asset_name!r}")
-
-    sha_url = str(info.sha256_url or "").strip()
-    if not sha_url:
-        manifest_label = f"SHA256SUMS-macos-{arch}.txt" if is_darwin else "SHA256SUMS-win64.txt"
-        raise AppUpdateError(f"发布缺少 {manifest_label} 校验清单，已拒绝未经校验的安装包")
-    _validate_url(sha_url)
+        safe_name = os.path.basename(asset_name.replace("\\", "/"))
+        if (
+            not _SAFE_FILENAME_RE.fullmatch(safe_name)
+            or not safe_name.lower().endswith(".exe")
+            or not _WIN_SETUP_RE.fullmatch(safe_name)
+        ):
+            raise AppUpdateError(f"安装包文件名非法（仅允许官方 Windows EXE 安装程序）: {asset_name!r}")
+        if asset_size > _MAX_SETUP_BYTES:
+            raise AppUpdateError(f"安装包体积超出安全限制: {asset_size} 字节")
 
     def _emit(pct: int, msg: str, done_b: int = 0, total_b: int = 0) -> None:
         if callable(progress_cb):
             progress_cb(max(0, min(100, int(pct))), msg, int(done_b), int(total_b))
 
-    def _check_cancel() -> None:
-        if callable(cancel_check) and cancel_check():
-            raise AppUpdateError("已取消更新")
-
+    _check_cancel()
     root = Path(staging_root) if staging_root is not None else _default_staging_root()
     stage_dir = root / f"v{ver}"
     stage_dir.mkdir(parents=True, exist_ok=True)
 
-    _check_cancel()
     _emit(2, "正在下载 SHA256SUMS 校验清单…", 0, 0)
-    sha_path = stage_dir / "SHA256SUMS.txt"
+    sha_path = stage_dir / (_WIN_SUMS if not is_darwin else "SHA256SUMS.txt")
     _download_to_file(
         sha_url,
         sha_path,
         proxy=proxy,
         timeout=20.0,
         fetcher=fetcher,
-        cancel_check=cancel_check,
+        cancel_check=_is_cancelled,
         allow_empty=False,
     )
     sums = _parse_sha256sums(sha_path.read_text(encoding="utf-8", errors="replace"))
-    expected_sha256 = sums.get(safe_name) or sums.get(safe_name.lower())
+    expected_sha256 = (sums.get(safe_name) or sums.get(safe_name.lower()) or "").strip().lower()
     if not expected_sha256:
         raise AppUpdateError(f"SHA256SUMS 校验清单中未找到 {safe_name} 的校验值")
+    if info.expected_sha256:
+        hint_sha = str(info.expected_sha256).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", hint_sha):
+            raise AppUpdateError("发布资产摘要格式无效")
+        if hint_sha != expected_sha256:
+            raise AppUpdateError("SHA256SUMS 校验清单与发布资产摘要不一致，已拒绝安装")
     if callable(sha256_cb):
         try:
             sha256_cb(expected_sha256)
@@ -1409,8 +1621,9 @@ def download_and_stage_release(
         proxy=proxy,
         timeout=60.0,
         expected_size=asset_size,
+        max_bytes=0 if is_darwin else _MAX_SETUP_BYTES,
         fetcher=fetcher,
-        cancel_check=cancel_check,
+        cancel_check=_is_cancelled,
         on_chunk=_on_chunk,
     )
 
@@ -1426,8 +1639,8 @@ def download_and_stage_release(
             )
 
         if not is_darwin:
-            _emit(84, "正在校验 ZIP 完整性…", bytes_written, asset_size or bytes_written)
-            _validate_zip_archive(part_path, cancel_check=cancel_check)
+            _emit(90, "正在校验安装程序文件头…", bytes_written, asset_size or bytes_written)
+            _validate_pe_executable(part_path)
 
         _check_cancel()
         os.replace(part_path, archive_path)
@@ -1447,28 +1660,15 @@ def download_and_stage_release(
             stage_dir,
             ver=ver,
             run_selfcheck=run_selfcheck,
-            cancel_check=cancel_check,
+            cancel_check=_is_cancelled,
             emit=lambda p, m: _emit(p, m, 0, 0),
         )
         _emit(100, f"v{ver} 已就绪，准备应用更新", 0, 0)
         return staged_target
 
-    _emit(86, "正在安全解压安装包…", 0, 0)
-    extract_dir = stage_dir / "extracted"
-    _safe_extract_zip(archive_path, extract_dir, cancel_check=cancel_check)
-
-    staged_cozone = extract_dir / "COZONE"
-    cozone_exe = staged_cozone / "COZONE.exe"
-    if not cozone_exe.is_file():
-        raise AppUpdateError("安装包解压后缺少主程序，请重新下载安装包")
-
-    if run_selfcheck:
-        _check_cancel()
-        _emit(93, "正在运行新版本自检 (--selfcheck)…", 0, 0)
-        _run_staged_selfcheck(cozone_exe, ver)
-
-    _emit(100, f"v{ver} 已就绪，准备应用更新", 0, 0)
-    return staged_cozone
+    _record_verified_setup(archive_path, expected_sha256)
+    _emit(100, f"v{ver} 安装程序已就绪，准备启动安装", bytes_written, asset_size or bytes_written)
+    return archive_path
 
 
 # ====================================================================== apply staged update & macOS DMG handoff
@@ -1936,6 +2136,8 @@ def planned_update_target(
     *,
     current_exe: Path | None = None,
     sys_platform: str | None = None,
+    setup: bool = False,
+    install_dir: Path | None = None,
 ) -> dict[str, str]:
     """Where ``apply_staged_update`` will put ``version`` (no side effects), for the update dialog."""
     ver = str(version or "").strip().lstrip("vV")
@@ -1950,6 +2152,25 @@ def planned_update_target(
     if plat == "darwin":
         target_app = _resolve_macos_target_app(cur)
         return {"mode": "macos", "target_dir": target_app, "target_exe": target_app}
+    if install_dir is not None:
+        target_dir = Path(install_dir).resolve()
+        mode = "setup" if setup else "portable"
+        return {"mode": mode, "target_dir": str(target_dir), "target_exe": str(target_dir / "COZONE.exe")}
+    if setup:
+        if _is_standard_install(cur):
+            default_dir = _desktop.default_install_dir()
+            target_dir = (
+                default_dir
+                if default_dir is not None
+                else Path(tempfile.gettempdir()) / "Programs" / "COZONE"
+            )
+        else:
+            assert cur is not None
+            try:
+                target_dir = cur.resolve().parent
+            except OSError:
+                target_dir = cur.parent
+        return {"mode": "setup", "target_dir": str(target_dir), "target_exe": str(target_dir / "COZONE.exe")}
     if _is_standard_install(cur):
         local_appdata = _desktop.real_local_appdata() or Path(tempfile.gettempdir())
         target_dir = local_appdata / "Programs" / f"COZONE-v{ver}" / "COZONE"
@@ -2063,26 +2284,81 @@ def cleanup_staging_leftovers(staging_root: Path | None = None, *, keep_exe: Pat
                         pass
                 shutil.rmtree(child, ignore_errors=True)
                 removed += 0 if child.exists() else 1
-            elif child.is_file() and child.name.startswith("apply_update_v") and child.suffix in (".ps1", ".sh"):
+            elif child.is_file() and (
+                (child.name.startswith("apply_update_v") and child.suffix in (".ps1", ".sh"))
+                or child.suffix == ".part"
+            ):
                 child.unlink()
                 removed += 1
         except OSError:
             continue
+    _prune_verified_setups()
     return removed
 
 
+def build_inno_setup_args(
+    installer_path: Path,
+    target_dir: Path,
+    *,
+    wait_pid: int | None = None,
+    create_shortcut: bool = True,
+) -> list[str]:
+    """Build the Inno Setup silent in-place upgrade argv for a verified Windows Setup EXE."""
+    pid_val = int(wait_pid) if wait_pid is not None else os.getpid()
+    dir_text = str(target_dir)
+    if any(ch in dir_text for ch in ("\r", "\n", "\x00")):
+        raise AppUpdateError("安装目录包含非法控制字符")
+    return [
+        str(installer_path),
+        "/CURRENTUSER",
+        "/SILENT",
+        "/SP-",
+        "/NOCANCEL",
+        "/CLOSEAPPLICATIONS",
+        "/UPDATE",
+        f"/WAITPID={pid_val}",
+        f"/DIR={dir_text}",
+        "/TASKS=desktopicon" if create_shortcut else "/MERGETASKS=!desktopicon",
+    ]
+
+
+def _invoke_launcher(
+    launcher: Callable[..., Any],
+    cmd: list[str],
+    *,
+    cwd: str,
+    creationflags: int,
+) -> Any:
+    try:
+        return launcher(cmd, cwd=cwd, creationflags=creationflags, close_fds=True)
+    except TypeError:
+        try:
+            return launcher(cmd, creationflags=creationflags)
+        except TypeError:
+            return launcher(cmd)
+
+
 def apply_staged_update(
-    staged_cozone_dir: Path,
+    staged_path: Path,
     *,
     version: str,
     current_exe: Path | None = None,
     pid: int | None = None,
     dry_run: bool = False,
     sys_platform: str | None = None,
+    create_shortcut: bool = True,
+    expected_sha256: str | None = None,
+    install_dir: Path | None = None,
+    launcher: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Install or swap ``staged_cozone_dir`` and launch the platform update helper script.
+    """Apply a verified staged update (Windows Setup EXE, legacy directory swap, or macOS DMG/app).
 
-    Returns ``{"mode", "target_dir", "target_exe", "script_path", "launched"}``.
+    - Windows ``.exe`` setup: re-verifies file existence, non-symlink status, PE header, and SHA-256
+      against ``_verified_setups`` (or explicit ``expected_sha256``) right before launch to block
+      TOCTOU tampering, then starts Inno Setup detached with ``/CURRENTUSER /SILENT /SP- /NOCANCEL
+      /CLOSEAPPLICATIONS /UPDATE /WAITPID=<pid> /DIR=<target_dir>`` and shortcut task flags.
+    - Windows staged directory: preserves transactional swap + PowerShell helper script compatibility.
+    - macOS: generates and launches the ``.sh`` helper for ``.app`` or ``.dmg``.
     """
     ver = str(version or "").strip().lstrip("vV")
     if not ver or not _SAFE_VERSION_RE.fullmatch(ver):
@@ -2090,7 +2366,10 @@ def apply_staged_update(
 
     wait_pid = int(pid) if pid is not None else os.getpid()
     plat = str(sys_platform if sys_platform is not None else sys.platform).strip().lower()
-    staged = Path(staged_cozone_dir).resolve()
+    raw_staged = Path(staged_path)
+    if raw_staged.is_symlink():
+        raise AppUpdateError(f"拒绝使用符号链接作为更新安装包：{raw_staged}")
+    staged = raw_staged.resolve()
 
     if plat == "darwin":
         is_dmg = staged.is_file() and not staged.is_symlink() and staged.name.lower().endswith(".dmg")
@@ -2150,6 +2429,89 @@ def apply_staged_update(
             "target_exe": target_exe_str,
             "script_path": str(script_path),
             "launched": launched,
+        }
+
+    if raw_staged.suffix.lower() == ".exe" or (staged.is_file() and staged.suffix.lower() == ".exe"):
+        if not staged.is_file():
+            raise AppUpdateError(f"更新安装程序不存在或不可用：{raw_staged}，请重新下载更新")
+        m_setup = _WIN_SETUP_RE.fullmatch(staged.name)
+        if m_setup and m_setup.group(1) != ver:
+            raise AppUpdateError(f"安装程序版本不匹配：{staged.name} 与目标版本 v{ver} 不一致")
+
+        registered_sha = _lookup_verified_setup(staged)
+        if expected_sha256 is not None:
+            passed_sha = str(expected_sha256).strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", passed_sha):
+                raise AppUpdateError("期望的 SHA-256 校验值格式无效")
+            if registered_sha is not None and registered_sha.lower() != passed_sha:
+                raise AppUpdateError("安装包 SHA-256 与当前进程已校验记录不一致，已拒绝启动")
+            want_sha = passed_sha
+        else:
+            if registered_sha is None:
+                raise AppUpdateError("安装包未经当前进程校验，拒绝启动安装程序（请重新下载更新）")
+            want_sha = registered_sha.lower()
+
+        _validate_pe_executable(staged)
+        actual_sha = _sha256_and_validate_pe_file(staged, max_bytes=_MAX_SETUP_BYTES)
+        if actual_sha != want_sha:
+            raise AppUpdateError(
+                f"安装包在启动前被篡改或损坏 (SHA-256 校验失败): 期望 {want_sha[:16]}…，实际 {actual_sha[:16]}…"
+            )
+
+        cur_exe: Path | None
+        if current_exe is not None:
+            cur_exe = Path(current_exe).resolve()
+        elif getattr(sys, "frozen", False):
+            cur_exe = Path(sys.executable).resolve()
+        else:
+            cur_exe = None
+
+        target_plan = planned_update_target(
+            ver,
+            current_exe=cur_exe,
+            sys_platform=plat,
+            setup=True,
+            install_dir=install_dir,
+        )
+        target_dir = Path(target_plan["target_dir"])
+        target_exe = Path(target_plan["target_exe"])
+        cmd = build_inno_setup_args(
+            staged,
+            target_dir,
+            wait_pid=wait_pid,
+            create_shortcut=bool(create_shortcut),
+        )
+
+        launched = False
+        if not dry_run:
+            creationflags = (_DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+            try:
+                if launcher is not None:
+                    _invoke_launcher(launcher, cmd, cwd=str(staged.parent), creationflags=creationflags)
+                else:
+                    subprocess.Popen(
+                        cmd,
+                        cwd=str(staged.parent),
+                        creationflags=creationflags,
+                        close_fds=True,
+                    )
+            except OSError as exc:
+                raise AppUpdateError(f"启动 Windows 安装程序失败: {exc}") from exc
+            if launcher is None and target_dir.is_dir():
+                _desktop.set_shortcut_opt_out(target_dir, not create_shortcut)
+            launched = True
+
+        return {
+            "mode": "windows_setup",
+            "installer_path": str(staged),
+            "target_dir": str(target_dir),
+            "target_exe": str(target_exe),
+            "script_path": "",
+            "argv": list(cmd),
+            "sha256": actual_sha,
+            "create_shortcut": bool(create_shortcut),
+            "launched": launched,
+            "should_exit": launched,
         }
 
     if not staged.is_dir() or not (staged / "COZONE.exe").is_file():

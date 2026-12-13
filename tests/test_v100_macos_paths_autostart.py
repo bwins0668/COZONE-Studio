@@ -324,15 +324,17 @@ def test_app_slimmer_darwin_caches_sqlite_wal_and_windows_only_lzx(
 
 
 def _sample_multiplatform_assets(ver: str = "1.0.0") -> list[dict]:
-    base = f"https://github.com/bwins0668/COZONE/releases/download/v{ver}"
+    base = f"https://github.com/{app_updater.GITHUB_REPO}/releases/download/v{ver}"
     names = [
+        (f"COZONE-Setup-win64-v{ver}.exe", 180_000_000),
         (f"COZONE-win64-v{ver}.zip", 180_000_000),
         (f"COZONE-win64-lite-v{ver}.zip", 65_000_000),
         (f"COZONE-macos-arm64-v{ver}.dmg", 160_000_000),
         (f"COZONE-macos-arm64-lite-v{ver}.dmg", 58_000_000),
         (f"COZONE-macos-x86_64-v{ver}.dmg", 168_000_000),
         (f"COZONE-macos-x86_64-lite-v{ver}.dmg", 60_000_000),
-        ("SHA256SUMS.txt", 512),
+        ("SHA256SUMS-win64.txt", 512),
+        ("SHA256SUMS-macos.txt", 512),
         ("SHA256SUMS-macos-arm64.txt", 256),
         ("SHA256SUMS-macos-x86_64.txt", 256),
     ]
@@ -346,14 +348,14 @@ def _sample_multiplatform_assets(ver: str = "1.0.0") -> list[dict]:
         ("darwin", "arm64", "lite", "COZONE-macos-arm64-lite-v1.0.0.dmg", "SHA256SUMS-macos-arm64.txt"),
         ("darwin", "x86_64", "full", "COZONE-macos-x86_64-v1.0.0.dmg", "SHA256SUMS-macos-x86_64.txt"),
         ("darwin", "x86_64", "lite", "COZONE-macos-x86_64-lite-v1.0.0.dmg", "SHA256SUMS-macos-x86_64.txt"),
-        ("win32", "AMD64", "full", "COZONE-win64-v1.0.0.zip", "SHA256SUMS.txt"),
-        ("win32", "AMD64", "lite", "COZONE-win64-lite-v1.0.0.zip", "SHA256SUMS.txt"),
+        ("win32", "AMD64", "full", "COZONE-Setup-win64-v1.0.0.exe", "SHA256SUMS-win64.txt"),
+        ("win32", "AMD64", None, "COZONE-Setup-win64-v1.0.0.exe", "SHA256SUMS-win64.txt"),
     ],
 )
 def test_select_release_asset_and_check_latest_across_platforms(
     plat: str,
     arch: str,
-    variant: str,
+    variant: str | None,
     expected_name: str,
     expected_sha_suffix: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -369,7 +371,7 @@ def test_select_release_asset_and_check_latest_across_platforms(
 
     payload = {
         "tag_name": "v1.0.0",
-        "html_url": "https://github.com/bwins0668/COZONE/releases/tag/v1.0.0",
+        "html_url": f"https://github.com/{app_updater.GITHUB_REPO}/releases/tag/v1.0.0",
         "body": "### v1.0.0",
         "published_at": "2026-12-03T00:00:00Z",
         "assets": assets,
@@ -382,6 +384,50 @@ def test_select_release_asset_and_check_latest_across_platforms(
     assert info.sha256_url.endswith(expected_sha_suffix)
     picked = info.lite_asset_name if variant == "lite" else info.full_asset_name
     assert picked == expected_name
+    if plat == "win32":
+        assert info.lite_asset_name == ""
+        assert info.lite_asset_url == ""
+        assert not info.full_asset_name.lower().endswith(".zip")
+        assert app_updater.select_release_asset(assets, "lite", sys_platform="win32", machine="AMD64") is None
+
+
+def test_windows_rejects_legacy_zip_only_release_and_macos_supports_unified_sha256sums(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = f"https://github.com/{app_updater.GITHUB_REPO}/releases/download/v1.0.0"
+    legacy_win_only = [
+        {"name": "COZONE-win64-v1.0.0.zip", "size": 180_000_000, "browser_download_url": f"{base}/COZONE-win64-v1.0.0.zip"},
+        {"name": "COZONE-win64-lite-v1.0.0.zip", "size": 65_000_000, "browser_download_url": f"{base}/COZONE-win64-lite-v1.0.0.zip"},
+        {"name": "SHA256SUMS.txt", "size": 256, "browser_download_url": f"{base}/SHA256SUMS.txt"},
+    ]
+    assert app_updater.select_release_asset(legacy_win_only, "full", sys_platform="win32", machine="AMD64") is None
+    assert app_updater.select_release_asset(legacy_win_only, "lite", sys_platform="win32", machine="AMD64") is None
+    assert app_updater.select_release_asset(legacy_win_only, None, sys_platform="win32", machine="AMD64") is None
+
+    # macOS strictly resolves DMG + unified SHA256SUMS-macos.txt when arch-specific manifest is absent
+    macos_unified_assets = [
+        {"name": "COZONE-Setup-win64-v1.0.0.exe", "size": 180_000_000, "browser_download_url": f"{base}/COZONE-Setup-win64-v1.0.0.exe"},
+        {"name": "SHA256SUMS-win64.txt", "size": 128, "browser_download_url": f"{base}/SHA256SUMS-win64.txt"},
+        {"name": "COZONE-macos-arm64-v1.0.0.dmg", "size": 160_000_000, "browser_download_url": f"{base}/COZONE-macos-arm64-v1.0.0.dmg"},
+        {"name": "COZONE-macos-x86_64-v1.0.0.dmg", "size": 168_000_000, "browser_download_url": f"{base}/COZONE-macos-x86_64-v1.0.0.dmg"},
+        {"name": "SHA256SUMS-macos.txt", "size": 256, "browser_download_url": f"{base}/SHA256SUMS-macos.txt"},
+    ]
+    for arch in ("arm64", "x86_64"):
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(platform, "machine", lambda a=arch: a)
+        payload = {
+            "tag_name": "v1.0.0",
+            "html_url": f"https://github.com/{app_updater.GITHUB_REPO}/releases/tag/v1.0.0",
+            "body": "### v1.0.0",
+            "published_at": "2026-12-03T00:00:00Z",
+            "assets": macos_unified_assets,
+        }
+        info = app_updater.check_latest_release(
+            current_version="0.99.0",
+            fetcher=lambda url, **_kw: (200, json.dumps(payload).encode("utf-8"), url),
+        )
+        assert info.full_asset_name == f"COZONE-macos-{arch}-v1.0.0.dmg"
+        assert info.sha256_url.endswith("SHA256SUMS-macos.txt")
 
 
 def test_macos_dmg_ssrf_sha256_mount_selfcheck_and_apply_helpers(

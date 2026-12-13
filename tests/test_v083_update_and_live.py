@@ -8,9 +8,10 @@ Covers all 6 v0.83 deliverables with zero external network access:
    WorkspaceSwitcherPopover & LiveHubPage buttons).
 4. StudioWindow left NavRail app_update_btn ("更新") positioned above accounts_btn ("账号")
    and control ("设置"), badge on update_available=True, and AppUpdateDialog offscreen smoke.
-5. Offline app_updater regression: GitHub API JSON + HTML 403/429 rate-limit fallback, Full/Lite
-   selection, SHA256SUMS.txt mismatch rejection, ZipSlip path-traversal rejection, non-GitHub
-   SSRF host rejection, --selfcheck verification gate, and dry_run standard + portable PS1 generation.
+5. Offline app_updater regression: GitHub API JSON + HTML 403/429 rate-limit fallback, Windows
+   Setup EXE (COZONE-Setup-win64-v*.exe + SHA256SUMS-win64.txt) selection, SHA-256 mismatch
+   rejection, PE header & ZipSlip path-traversal rejection, non-GitHub SSRF host rejection,
+   --selfcheck verification gate, and dry_run Windows setup + standard/portable PS1 generation.
 6. Live <=2s fast-fail on dead manifest, 4-hop continuous failover (MAX_AUTO_SWITCH_HOPS=4),
    and clean detail_res_lbl / detail_bitrate_lbl separation (no 预取 text in 分辨率, real Mbps/kbps in 码率).
 """
@@ -235,7 +236,7 @@ def test_zero_colored_emoji_in_workspace_switcher_and_live_hub(qapp, tmp_path):
 
 def test_studio_window_nav_rail_update_button_and_dialog_smoke(qapp, tmp_path, monkeypatch):
     monkeypatch.setenv("OG_SKIP_UPDATE_CHECK", "1")
-    from cozone.core.app_updater import AppReleaseInfo
+    from cozone.core.app_updater import AppReleaseInfo, GITHUB_REPO
     from cozone.gui.studio.app_update_dialog import AppUpdateDialog
     from cozone.gui.studio.window import StudioWindow
 
@@ -289,16 +290,16 @@ def test_studio_window_nav_rail_update_button_and_dialog_smoke(qapp, tmp_path, m
     info = AppReleaseInfo(
         version="0.84.0",
         tag_name="v0.84.0",
-        html_url="https://github.com/bwins0668/COZONE/releases/tag/v0.84.0",
+        html_url=f"https://github.com/{GITHUB_REPO}/releases/tag/v0.84.0",
         body="### v0.84.0\n- Test release notes",
         published_at="2026-11-30T00:00:00Z",
-        full_asset_url="https://github.com/bwins0668/COZONE/releases/download/v0.84.0/COZONE-win64-v0.84.0.zip",
-        full_asset_name="COZONE-win64-v0.84.0.zip",
+        full_asset_url=f"https://github.com/{GITHUB_REPO}/releases/download/v0.84.0/COZONE-Setup-win64-v0.84.0.exe",
+        full_asset_name="COZONE-Setup-win64-v0.84.0.exe",
         full_asset_size=123_456_789,
-        lite_asset_url="https://github.com/bwins0668/COZONE/releases/download/v0.84.0/COZONE-win64-lite-v0.84.0.zip",
-        lite_asset_name="COZONE-win64-lite-v0.84.0.zip",
-        lite_asset_size=45_678_901,
-        sha256_url="https://github.com/bwins0668/COZONE/releases/download/v0.84.0/SHA256SUMS.txt",
+        lite_asset_url="",
+        lite_asset_name="",
+        lite_asset_size=0,
+        sha256_url=f"https://github.com/{GITHUB_REPO}/releases/download/v0.84.0/SHA256SUMS-win64.txt",
         update_available=True,
         current_version="0.83.0",
         current_variant="full",
@@ -308,6 +309,7 @@ def test_studio_window_nav_rail_update_button_and_dialog_smoke(qapp, tmp_path, m
         dlg.show()
         qapp.processEvents()
         assert dlg.isVisible()
+        assert dlg.btn_install.isEnabled()
     finally:
         dlg.close()
         qapp.processEvents()
@@ -343,26 +345,22 @@ def test_app_updater_version_and_test_guard():
 def test_app_updater_github_api_and_html_rate_limit_fallback():
     from cozone.core import app_updater
 
+    repo = app_updater.GITHUB_REPO
     api_payload = {
         "tag_name": "v0.84.0",
-        "html_url": "https://github.com/bwins0668/COZONE/releases/tag/v0.84.0",
+        "html_url": f"https://github.com/{repo}/releases/tag/v0.84.0",
         "body": "Release notes for 0.84.0",
         "published_at": "2026-12-01T00:00:00Z",
         "assets": [
             {
-                "name": "COZONE-win64-v0.84.0.zip",
+                "name": "COZONE-Setup-win64-v0.84.0.exe",
                 "size": 1000,
-                "browser_download_url": "https://github.com/bwins0668/COZONE/releases/download/v0.84.0/COZONE-win64-v0.84.0.zip",
+                "browser_download_url": f"https://github.com/{repo}/releases/download/v0.84.0/COZONE-Setup-win64-v0.84.0.exe",
             },
             {
-                "name": "COZONE-win64-lite-v0.84.0.zip",
-                "size": 500,
-                "browser_download_url": "https://github.com/bwins0668/COZONE/releases/download/v0.84.0/COZONE-win64-lite-v0.84.0.zip",
-            },
-            {
-                "name": "SHA256SUMS.txt",
+                "name": "SHA256SUMS-win64.txt",
                 "size": 128,
-                "browser_download_url": "https://github.com/bwins0668/COZONE/releases/download/v0.84.0/SHA256SUMS.txt",
+                "browser_download_url": f"https://github.com/{repo}/releases/download/v0.84.0/SHA256SUMS-win64.txt",
             },
         ],
     }
@@ -371,57 +369,64 @@ def test_app_updater_github_api_and_html_rate_limit_fallback():
         assert url == app_updater.RELEASES_API_URL
         return 200, json.dumps(api_payload).encode("utf-8"), url
 
-    info = app_updater.check_latest_release(current_version="0.83.0", fetcher=api_fetcher)
+    info = app_updater.check_latest_release(current_version="0.83.0", fetcher=api_fetcher, sys_platform="win32")
     assert info.version == "0.84.0"
     assert info.update_available is True
-    assert info.full_asset_name == "COZONE-win64-v0.84.0.zip"
-    assert info.lite_asset_name == "COZONE-win64-lite-v0.84.0.zip"
-    assert info.sha256_url.endswith("SHA256SUMS.txt")
+    assert info.full_asset_name == "COZONE-Setup-win64-v0.84.0.exe"
+    assert info.lite_asset_name == ""
+    assert info.sha256_url.endswith("SHA256SUMS-win64.txt")
+    assert app_updater.is_windows_setup(info) is True
 
     # HTML fallback when API returns 403 rate-limit
     def rate_limited_fetcher(url: str, **_kw):
         if "api.github.com" in url:
             return 403, b'{"message":"API rate limit exceeded"}', url
         if url == app_updater.RELEASES_WEB_URL:
-            final = "https://github.com/bwins0668/COZONE/releases/tag/v0.85.0"
-            html = '<title>Release COZONE v0.85.0</title><a href="/bwins0668/COZONE/releases/download/v0.85.0/COZONE-win64-v0.85.0.zip">full</a>'
+            final = f"https://github.com/{repo}/releases/tag/v0.85.0"
+            html = (
+                "<title>Release COZONE v0.85.0</title>"
+                f'<a href="/{repo}/releases/download/v0.85.0/COZONE-Setup-win64-v0.85.0.exe">setup</a>'
+            )
             return 200, html.encode("utf-8"), final
         if "expanded_assets/v0.85.0" in url:
             html = (
-                '<a href="/bwins0668/COZONE/releases/download/v0.85.0/COZONE-win64-v0.85.0.zip">full</a>'
-                '<a href="/bwins0668/COZONE/releases/download/v0.85.0/COZONE-win64-lite-v0.85.0.zip">lite</a>'
-                '<a href="/bwins0668/COZONE/releases/download/v0.85.0/SHA256SUMS.txt">sha</a>'
+                f'<a href="/{repo}/releases/download/v0.85.0/COZONE-Setup-win64-v0.85.0.exe">setup</a>'
+                f'<a href="/{repo}/releases/download/v0.85.0/SHA256SUMS-win64.txt">sha</a>'
             )
             return 200, html.encode("utf-8"), url
         return 404, b"", url
 
-    info2 = app_updater.check_latest_release(current_version="0.83.0", fetcher=rate_limited_fetcher)
+    info2 = app_updater.check_latest_release(current_version="0.83.0", fetcher=rate_limited_fetcher, sys_platform="win32")
     assert info2.version == "0.85.0"
     assert info2.update_available is True
-    assert info2.full_asset_name == "COZONE-win64-v0.85.0.zip"
-    assert info2.lite_asset_name == "COZONE-win64-lite-v0.85.0.zip"
+    assert info2.full_asset_name == "COZONE-Setup-win64-v0.85.0.exe"
+    assert info2.lite_asset_name == ""
+    assert info2.sha256_url.endswith("SHA256SUMS-win64.txt")
+    assert app_updater.is_windows_setup(info2) is True
 
 
 def test_app_updater_ssrf_sha256_zipslip_selfcheck_and_apply_dry_run(tmp_path: Path, monkeypatch):
     from cozone.core import app_updater
 
-    good_zip = _make_zip_bytes({"COZONE/COZONE.exe": b"MZ-FAKE-EXE", "COZONE/_internal/keep.txt": b"ok"})
-    good_sha = hashlib.sha256(good_zip).hexdigest()
-    sha_txt = f"{good_sha}  COZONE-win64-v0.84.0.zip\n".encode("utf-8")
+    repo = app_updater.GITHUB_REPO
+    setup_name = "COZONE-Setup-win64-v0.84.0.exe"
+    good_setup = app_updater.make_minimal_pe_bytes(b"COZONE-SETUP-0.84.0")
+    good_sha = hashlib.sha256(good_setup).hexdigest()
+    sha_txt = f"{good_sha}  {setup_name}\n".encode("utf-8")
 
     base_info = app_updater.AppReleaseInfo(
         version="0.84.0",
         tag_name="v0.84.0",
-        html_url="https://github.com/bwins0668/COZONE/releases/tag/v0.84.0",
+        html_url=f"https://github.com/{repo}/releases/tag/v0.84.0",
         body="notes",
         published_at="2026-12-01T00:00:00Z",
-        full_asset_url="https://github.com/bwins0668/COZONE/releases/download/v0.84.0/COZONE-win64-v0.84.0.zip",
-        full_asset_name="COZONE-win64-v0.84.0.zip",
-        full_asset_size=len(good_zip),
-        lite_asset_url="https://github.com/bwins0668/COZONE/releases/download/v0.84.0/COZONE-win64-lite-v0.84.0.zip",
-        lite_asset_name="COZONE-win64-lite-v0.84.0.zip",
-        lite_asset_size=len(good_zip),
-        sha256_url="https://github.com/bwins0668/COZONE/releases/download/v0.84.0/SHA256SUMS.txt",
+        full_asset_url=f"https://github.com/{repo}/releases/download/v0.84.0/{setup_name}",
+        full_asset_name=setup_name,
+        full_asset_size=len(good_setup),
+        lite_asset_url="",
+        lite_asset_name="",
+        lite_asset_size=0,
+        sha256_url=f"https://github.com/{repo}/releases/download/v0.84.0/SHA256SUMS-win64.txt",
         update_available=True,
         current_version="0.83.0",
         current_variant="full",
@@ -432,66 +437,113 @@ def test_app_updater_ssrf_sha256_zipslip_selfcheck_and_apply_dry_run(tmp_path: P
 
     # 1) Non-GitHub SSRF host rejection
     evil_info = app_updater.AppReleaseInfo(
-        **{**base_info.__dict__, "sha256_url": "", "full_asset_url": "https://evil.example.com/COZONE-win64-v0.84.0.zip"}
+        **{**base_info.__dict__, "sha256_url": "", "full_asset_url": f"https://evil.example.com/{setup_name}"}
     )
     with pytest.raises(app_updater.AppUpdateError):
         app_updater.download_and_stage_release(
-            evil_info, variant="full", staging_root=tmp_path / "ssrf", fetcher=lambda _u, **_k: _resp(b"", _u), run_selfcheck=False
+            evil_info,
+            variant="full",
+            staging_root=tmp_path / "ssrf",
+            fetcher=lambda _u, **_k: _resp(b"", _u),
+            run_selfcheck=False,
+            sys_platform="win32",
         )
 
     # 2) SHA256 mismatch rejection
     def bad_sha_fetcher(url: str, **_kw):
-        if url.endswith("SHA256SUMS.txt"):
-            return _resp(b"0" * 64 + b"  COZONE-win64-v0.84.0.zip\n", url)
-        return _resp(good_zip, url)
+        if url.endswith("SHA256SUMS-win64.txt"):
+            return _resp(b"0" * 64 + f"  {setup_name}\n".encode("utf-8"), url)
+        return _resp(good_setup, url)
 
     with pytest.raises(app_updater.AppUpdateError, match="(?i)sha|校验"):
         app_updater.download_and_stage_release(
-            base_info, variant="full", staging_root=tmp_path / "badsha", fetcher=bad_sha_fetcher, run_selfcheck=False
+            base_info,
+            variant="full",
+            staging_root=tmp_path / "badsha",
+            fetcher=bad_sha_fetcher,
+            run_selfcheck=False,
+            sys_platform="win32",
         )
 
-    # 3) ZipSlip path-traversal rejection
-    slip_zip = _make_zip_bytes({"../evil.exe": b"pwn", "COZONE/COZONE.exe": b"MZ"})
-    slip_sha = hashlib.sha256(slip_zip).hexdigest()
+    # 3a) Non-PE / corrupt executable rejection (even when SHA-256 matches)
+    bad_pe = b"<html>not a valid PE executable</html>" * 4
+    bad_pe_sha = hashlib.sha256(bad_pe).hexdigest()
 
-    def slip_fetcher(url: str, **_kw):
-        if url.endswith("SHA256SUMS.txt"):
-            return _resp(f"{slip_sha}  COZONE-win64-v0.84.0.zip\n".encode("utf-8"), url)
-        return _resp(slip_zip, url)
+    def bad_pe_fetcher(url: str, **_kw):
+        if url.endswith("SHA256SUMS-win64.txt"):
+            return _resp(f"{bad_pe_sha}  {setup_name}\n".encode("utf-8"), url)
+        return _resp(bad_pe, url)
 
     with pytest.raises(app_updater.AppUpdateError):
         app_updater.download_and_stage_release(
-            base_info, variant="full", staging_root=tmp_path / "slip", fetcher=slip_fetcher, run_selfcheck=False
+            base_info,
+            variant="full",
+            staging_root=tmp_path / "badpe",
+            fetcher=bad_pe_fetcher,
+            run_selfcheck=False,
+            sys_platform="win32",
         )
 
-    # 4) Selfcheck gate: version mismatch fails, matching version passes
+    # 3b) ZipSlip path-traversal rejection
+    slip_zip_path = tmp_path / "slip_archive.zip"
+    slip_zip_path.write_bytes(
+        _make_zip_bytes({"../evil.exe": b"pwn", "COZONE/COZONE.exe": app_updater.make_minimal_pe_bytes()})
+    )
+    with pytest.raises(app_updater.AppUpdateError, match="(?i)zipslip|穿越|越界"):
+        app_updater._safe_extract_zip(slip_zip_path, tmp_path / "slip_out")
+
+    # 4) Verified Windows Setup EXE staging + --selfcheck version gate
     def ok_fetcher(url: str, **_kw):
-        if url.endswith("SHA256SUMS.txt"):
+        if url.endswith("SHA256SUMS-win64.txt"):
             return _resp(sha_txt, url)
-        return _resp(good_zip, url)
+        return _resp(good_setup, url)
+
+    staged_setup = app_updater.download_and_stage_release(
+        base_info,
+        variant="full",
+        staging_root=tmp_path / "okstage",
+        fetcher=ok_fetcher,
+        run_selfcheck=False,
+        sys_platform="win32",
+    )
+    assert staged_setup.is_file()
+    assert staged_setup.name == setup_name
+    assert hashlib.sha256(staged_setup.read_bytes()).hexdigest() == good_sha
+
+    staged_dir = tmp_path / "staged_dir" / "COZONE"
+    staged_dir.mkdir(parents=True, exist_ok=True)
+    staged_exe = staged_dir / "COZONE.exe"
+    staged_exe.write_bytes(app_updater.make_minimal_pe_bytes())
 
     def wrong_ver_run(*_a, **_kw):
         return SimpleNamespace(returncode=0, stdout='{"version":"0.82.0"}', stderr="")
 
     monkeypatch.setattr(subprocess, "run", wrong_ver_run)
     with pytest.raises(app_updater.AppUpdateError):
-        app_updater.download_and_stage_release(
-            base_info, variant="full", staging_root=tmp_path / "badver", fetcher=ok_fetcher, run_selfcheck=True
-        )
+        app_updater._run_staged_selfcheck(staged_exe, "0.84.0")
 
     def ok_ver_run(*_a, **_kw):
         return SimpleNamespace(returncode=0, stdout='{"version":"0.84.0"}', stderr="")
 
     monkeypatch.setattr(subprocess, "run", ok_ver_run)
-    staged_dir = app_updater.download_and_stage_release(
-        base_info, variant="full", staging_root=tmp_path / "okstage", fetcher=ok_fetcher, run_selfcheck=True
-    )
-    assert (staged_dir / "COZONE.exe").is_file()
+    sc_payload = app_updater._run_staged_selfcheck(staged_exe, "0.84.0")
+    assert sc_payload["version"] == "0.84.0"
 
-    # 5) dry_run standard & portable PS1 script generation
+    # 5) dry_run Windows Setup EXE + standard & portable PS1 script generation
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localapp"))
+    setup_res = app_updater.apply_staged_update(
+        staged_setup, version="0.84.0", current_exe=None, pid=999999, dry_run=True, sys_platform="win32"
+    )
+    assert setup_res["mode"] == "windows_setup"
+    assert setup_res["launched"] is False
+    assert setup_res["sha256"] == good_sha
+    assert "/SILENT" in setup_res["argv"]
+    assert "/UPDATE" in setup_res["argv"]
+    assert "/WAITPID=999999" in setup_res["argv"]
+    assert "/TASKS=desktopicon" in setup_res["argv"]
+
     std_res = app_updater.apply_staged_update(
-        staged_dir, version="0.84.0", current_exe=None, pid=999999, dry_run=True
+        staged_dir, version="0.84.0", current_exe=None, pid=999999, dry_run=True, sys_platform="win32"
     )
     assert std_res["launched"] is False
     assert Path(std_res["script_path"]).is_file()
@@ -504,7 +556,7 @@ def test_app_updater_ssrf_sha256_zipslip_selfcheck_and_apply_dry_run(tmp_path: P
     portable_exe = portable_dir / "COZONE.exe"
     portable_exe.write_bytes(b"OLD")
     port_res = app_updater.apply_staged_update(
-        staged_dir, version="0.84.0", current_exe=portable_exe, pid=999999, dry_run=True
+        staged_dir, version="0.84.0", current_exe=portable_exe, pid=999999, dry_run=True, sys_platform="win32"
     )
     assert port_res["launched"] is False
     assert Path(port_res["script_path"]).is_file()
