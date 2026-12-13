@@ -31,6 +31,12 @@ from PySide6.QtWidgets import (
 from ... import __version__
 from ...core import platforms as PF
 from ...core.bt_policy import bt_enabled
+from ...core.global_resume_hub import (
+    GlobalResumeHub,
+    ResumeEntry,
+    is_private_portal_entry,
+    shared_global_resume_hub,
+)
 from ...core.platform_groups import ALL_NETDISK_SET, LOGIN_PROMPT_NETDISK_KEYS
 from ...core.path_preview import describe_path
 from ...core.search_history_store import shared_search_history_store, should_record_query
@@ -64,11 +70,17 @@ def _ensure_contrast(fg_hex: str, bg_hex: str, *, min_ratio: float = 4.5, fallba
         fb = QColor(fallback_hex)
         if fb.isValid() and bg.isValid() and _wcag_contrast(fb, bg) >= min_ratio:
             return fb.name()
-    light = QColor("#ffffff")
-    dark = QColor("#09090b")
+    candidates = [
+        QColor(studio_theme.token(tok))
+        for tok in ("text", "accent_fg", "surface", "bg", "accent_hover", "card")
+    ]
+    valid_cands = [c for c in candidates if c.isValid()]
     if not bg.isValid():
-        return fg.name() if fg.isValid() else "#ffffff"
-    return light.name() if _wcag_contrast(light, bg) >= _wcag_contrast(dark, bg) else dark.name()
+        if fg.isValid():
+            return fg.name()
+        return valid_cands[0].name() if valid_cands else studio_theme.token("text")
+    best = max(valid_cands, key=lambda c: _wcag_contrast(c, bg))
+    return best.name()
 
 
 def _measure_text_height(font: QFont, sample: str = "粘贴下载链接中文Agqy0123") -> int:
@@ -163,6 +175,7 @@ class IntentPopover(QFrame):
     discover_all_requested = Signal(str) # keyword -> Federated 4-tab search
     scrape_web_requested = Signal(str)   # webpage URL -> batch scrape netdisk/magnet shares
     music_open_requested = Signal(str)   # CNHiFi / Music URL -> open directly in Music / CNHiFi
+    resume_requested = Signal(object)    # ResumeEntry -> instant cross-workspace resume
 
     def __init__(self, host: QWidget, anchor: QWidget):
         super().__init__(host)
@@ -170,11 +183,14 @@ class IntentPopover(QFrame):
         self.setAccessibleName("链接解析浮层")
         attach_elevation(self, blur=28, y_offset=8, alpha=110)
         self._anchor = anchor
+        self._override_anchor: QWidget | None = None
         self._raw = ""
         self._watching = False
         self._probe_gen = 0
         self._probe_worker = None
         self._probe_fn = None
+        self._resume_entries: list[ResumeEntry] = []
+        self._resume_suppressed = False
         self.auto_probe = True
 
         root = QVBoxLayout(self)
@@ -313,6 +329,32 @@ class IntentPopover(QFrame):
             self.submit_btn,
         )
 
+        self._resume_box = QFrame(self)
+        self._resume_box.setObjectName("studioResumeBar")
+        self._resume_box.setStyleSheet("background: transparent; border: none;")
+        res_lay = QVBoxLayout(self._resume_box)
+        res_lay.setContentsMargins(0, 2, 0, 2)
+        res_lay.setSpacing(5)
+        self._resume_hdr = QLabel("继续上次：", self._resume_box)
+        self._resume_hdr.setProperty("role", "muted")
+        res_lay.addWidget(self._resume_hdr)
+        chip_btns: list[QPushButton] = []
+        for idx in range(3):
+            cbtn = QPushButton("", self._resume_box)
+            cbtn.setObjectName("studioResumeChipBtn")
+            cbtn.setProperty("tier", "secondary")
+            cbtn.setProperty("_resume_index", -1)
+            cbtn.setFocusPolicy(Qt.StrongFocus)
+            cbtn.setAccessibleName(f"继续上次项目 {idx + 1}")
+            cbtn.setCursor(Qt.PointingHandCursor)
+            cbtn.clicked.connect(lambda _c=False, i=idx: self._on_resume_chip_clicked(i))
+            cbtn.hide()
+            res_lay.addWidget(cbtn)
+            chip_btns.append(cbtn)
+        self._resume_chip_btns: tuple[QPushButton, ...] = tuple(chip_btns)
+        self._resume_box.hide()
+        root.addWidget(self._resume_box)
+
         self.history_bar = SearchHistoryBar(
             self,
             label_text="最近搜源：",
@@ -374,6 +416,7 @@ class IntentPopover(QFrame):
         )
 
         self._sync_metrics_layout()
+        self._harden_resume_bar()
         self._harden_history_bar()
         if self.isVisible():
             self.place()
@@ -406,6 +449,137 @@ class IntentPopover(QFrame):
             sample = btn.text().strip() or "加入传输队列Agqy"
             bt_h = _measure_text_height(btn.font(), sample)
             btn.setMinimumHeight(max(30, bt_h + 2 * btn_py + 6))
+
+    @staticmethod
+    def _format_resume_chip_label(entry: ResumeEntry, *, max_chars: int = 44) -> str:
+        sub_part = f"（{entry.subtitle}）" if entry.subtitle and entry.subtitle not in entry.title else ""
+        head = f"{entry.workspace_label} · {entry.title}{sub_part}"
+        if len(head) > max_chars:
+            head = f"{head[: max(12, max_chars - 1)]}…"
+        prog = entry.progress_label
+        if prog and " · " in prog and entry.subtitle:
+            p_head, p_tail = prog.split(" · ", 1)
+            stem = p_head.rstrip("…").strip()
+            if stem and stem in entry.subtitle:
+                prog = p_tail
+        return f"{head}  ·  {prog}" if prog else head
+
+    def resume_chip_buttons(self) -> tuple[QPushButton, ...]:
+        return tuple(
+            btn
+            for idx, btn in enumerate(self._resume_chip_btns)
+            if idx < len(self._resume_entries)
+        )
+
+    def set_resume_entries(self, entries) -> list[ResumeEntry]:
+        clean = [
+            e
+            for e in (entries or ())
+            if isinstance(e, ResumeEntry) and not is_private_portal_entry(e)
+        ][:3]
+        self._resume_entries = clean
+        for idx, btn in enumerate(self._resume_chip_btns):
+            if idx < len(clean):
+                entry = clean[idx]
+                btn.setProperty("_resume_index", idx)
+                btn.setProperty("_resume_workspace", entry.workspace)
+                btn.setText(self._format_resume_chip_label(entry))
+                btn.setAccessibleName(
+                    f"继续{entry.workspace_label} {entry.title} {entry.progress_label}".strip()
+                )
+                tip = f"继续{entry.workspace_label}：{entry.title}"
+                btn.setToolTip(tip if len(tip) <= 18 else f"{tip[:17]}…")
+                btn.setIcon(studio_theme.icon(entry.icon_name, "accent", 14))
+                btn.show()
+            else:
+                btn.setProperty("_resume_index", -1)
+                btn.setProperty("_resume_workspace", "")
+                btn.setText("")
+                btn.setAccessibleName(f"继续上次项目 {idx + 1}")
+                btn.setToolTip("")
+                btn.hide()
+        self._resume_box.setVisible(bool(clean) and not self._resume_suppressed)
+        self._harden_resume_bar()
+        if self.isVisible():
+            self.place()
+        return list(clean)
+
+    def _on_resume_chip_clicked(self, index: int) -> None:
+        if 0 <= index < len(self._resume_entries):
+            entry = self._resume_entries[index]
+            if not is_private_portal_entry(entry):
+                self.dismiss()
+                self.resume_requested.emit(entry)
+
+    def _harden_resume_bar(self) -> None:
+        if not _qt_valid(self._resume_box):
+            return
+        card_hex = studio_theme.token("card")
+        card2_hex = studio_theme.token("card2")
+        hover_hex = studio_theme.token("hover")
+        border_hex = studio_theme.token("border")
+        accent_hex = studio_theme.token("accent")
+
+        hdr_fg = _ensure_contrast(studio_theme.token("muted"), card_hex, fallback_hex=studio_theme.token("text"))
+        chip_fg = _ensure_contrast(studio_theme.token("text"), card2_hex)
+        hover_fg = _ensure_contrast(studio_theme.token("text"), hover_hex)
+
+        app = QApplication.instance()
+        ui_font = QFont(app.font()) if isinstance(app, QApplication) else QFont(self.font())
+        base_pt = ui_font.pointSizeF() if ui_font.pointSizeF() > 0 else 9.5
+        chip_pt = round(max(8.6, base_pt * 0.94), 1)
+        chip_font = QFont(ui_font)
+        chip_font.setPointSizeF(chip_pt)
+
+        chip_th = _measure_text_height(chip_font, "继续上次影院电子书音乐Agqy0123")
+        chip_py = max(4, round(chip_th * 0.22))
+        chip_h = max(30, chip_th + 2 * chip_py + 6)
+        rad = min(14, chip_h // 2)
+        icon_px = max(14, round(chip_th * 0.85))
+
+        self._resume_hdr.setFont(chip_font)
+        self._resume_hdr.setMinimumHeight(chip_th + 2)
+        self._resume_hdr.setStyleSheet(
+            f"color: {hdr_fg}; background: {card_hex}; border: none; font-weight: 600;"
+        )
+
+        chip_qss = (
+            f"QPushButton#studioResumeChipBtn {{ background: {card2_hex}; color: {chip_fg}; "
+            f"border: 1px solid {border_hex}; border-radius: {rad}px; "
+            f"padding: {chip_py}px 12px; text-align: left; font-weight: 500; }}"
+            f"QPushButton#studioResumeChipBtn:hover {{ background: {hover_hex}; color: {hover_fg}; "
+            f"border: 1px solid {accent_hex}; }}"
+            f"QPushButton#studioResumeChipBtn:focus {{ background: {hover_hex}; color: {hover_fg}; "
+            f"border: 1.5px solid {accent_hex}; }}"
+        )
+
+        host = self.parentWidget()
+        max_pop_w = max(280, (host.width() - 32) if _qt_valid(host) else 620)
+        avail_text_w = max(160, max_pop_w - 36 - icon_px - 34)
+        fm = QFontMetrics(chip_font)
+
+        max_chip_w = 0
+        for idx, btn in enumerate(self._resume_chip_btns):
+            btn.setFont(chip_font)
+            btn.setFixedHeight(chip_h)
+            btn.setIconSize(QSize(icon_px, icon_px))
+            btn.setStyleSheet(chip_qss)
+            if idx < len(self._resume_entries):
+                entry = self._resume_entries[idx]
+                raw_lbl = self._format_resume_chip_label(entry, max_chars=52)
+                elided = fm.elidedText(raw_lbl, Qt.ElideMiddle, avail_text_w)
+                btn.setText(elided)
+                btn.setIcon(studio_theme.icon(entry.icon_name, "accent", icon_px))
+                need_w = min(max_pop_w - 36, fm.horizontalAdvance(elided) + icon_px + 34)
+                btn.setMinimumWidth(max(160, need_w))
+                max_chip_w = max(max_chip_w, need_w)
+            else:
+                btn.setMinimumWidth(0)
+
+        self._resume_bar_needed_w = max_chip_w
+        if self._resume_box.layout() is not None:
+            self._resume_box.layout().activate()
+        self._resume_box.updateGeometry()
 
     def _harden_history_bar(self) -> None:
         """Ensure embedded search history chips maintain WCAG >= 4.5:1 contrast & HiDPI zero-clip heights."""
@@ -526,6 +700,7 @@ class IntentPopover(QFrame):
         dpr_ev = getattr(QEvent, "DevicePixelRatioChange", None)
         if et in (QEvent.FontChange, QEvent.ApplicationFontChange, QEvent.StyleChange) or (dpr_ev is not None and et == dpr_ev):
             self._sync_metrics_layout()
+            self._harden_resume_bar()
             self._harden_history_bar()
             if self.isVisible():
                 self.place()
@@ -579,7 +754,65 @@ class IntentPopover(QFrame):
         if self.isVisible():
             self.place()
 
+    def show_resume_suggestions(
+        self,
+        entries=None,
+        *,
+        anchor: QWidget | None = None,
+    ) -> bool:
+        self._override_anchor = anchor
+        if entries is not None:
+            self.set_resume_entries(entries)
+        self._resume_suppressed = False
+        has_resume = bool(self._resume_entries)
+        self._resume_box.setVisible(has_resume)
+        self._harden_resume_bar()
+
+        self.history_bar.set_suppressed(False)
+        self.history_bar.refresh()
+        self._harden_history_bar()
+        has_hist = bool(self.history_bar.chip_queries())
+        if not has_resume and not has_hist:
+            return False
+
+        self._raw = ""
+        self._probe_gen += 1
+        self.probe_lbl.hide()
+        self.probe_lbl.clear()
+        self._apply_probe_label_contrast()
+        if has_resume:
+            self.avatar.set_platform("unknown", "续")
+            self.title_lbl.setText("继续上次进度")
+            self.kind_badge.set_badge(f"{len(self._resume_entries)} 项最近记录", "accent")
+            self.path_lbl.setText("点击项目直达对应工作区续播或续读")
+        else:
+            self.avatar.set_platform("unknown", "史")
+            self.title_lbl.setText("最近搜索历史")
+            self.kind_badge.set_badge(f"{len(self.history_bar.chip_queries())} 条记录", "muted")
+            self.path_lbl.setText("点击标签重新搜索")
+
+        self.pwd_edit.hide()
+        self.login_hint_btn.hide()
+        self.scrape_web_btn.hide()
+        self.open_music_btn.hide()
+        self.discover_netdisk_btn.hide()
+        self.discover_btn.hide()
+        self.discover_all_btn.hide()
+        self.submit_btn.hide()
+        self.history_bar.setVisible(has_hist)
+        self._sync_metrics_layout()
+        self.place()
+        self.show()
+        self.raise_()
+        if not self._watching and QApplication.instance() is not None:
+            QApplication.instance().installEventFilter(self)
+            self._watching = True
+        return True
+
     def show_recent_history(self) -> bool:
+        self._override_anchor = None
+        self._resume_suppressed = True
+        self._resume_box.hide()
         self.history_bar.set_suppressed(False)
         self.history_bar.refresh()
         self._harden_history_bar()
@@ -619,6 +852,9 @@ class IntentPopover(QFrame):
         self.submit_requested.emit(raw, code)
 
     def show_analysis(self, raw: str, info: dict, host_obj) -> None:
+        self._override_anchor = None
+        self._resume_suppressed = True
+        self._resume_box.hide()
         self._raw = raw.strip()
         self._probe_gen += 1
         if not self._raw:
@@ -819,13 +1055,23 @@ class IntentPopover(QFrame):
         self._sync_metrics_layout()
         self.place()
 
+    def _effective_anchor(self) -> QWidget | None:
+        if self._override_anchor is not None and _qt_valid(self._override_anchor) and self._override_anchor.isVisible():
+            return self._override_anchor
+        if _qt_valid(self._anchor) and self._anchor.isVisible():
+            return self._anchor
+        if self._override_anchor is not None and _qt_valid(self._override_anchor):
+            return self._override_anchor
+        return self._anchor if _qt_valid(self._anchor) else None
+
     def place(self) -> None:
         host = self.parentWidget()
-        if not _qt_valid(host) or not _qt_valid(self._anchor):
+        anchor = self._effective_anchor()
+        if not _qt_valid(host) or anchor is None:
             return
-        pos = self._anchor.mapTo(host, QPoint(0, self._anchor.height() + 6))
+        pos = anchor.mapTo(host, QPoint(0, anchor.height() + 6))
         max_w = max(280, host.width() - 32)
-        w = min(max_w, max(min(460, max_w), min(680, self._anchor.width() + 60)))
+        w = min(max_w, max(min(460, max_w), min(680, anchor.width() + 60)))
         hist_w = 0
         if not self.history_bar.isHidden():
             if self.history_bar.layout() is not None:
@@ -836,11 +1082,21 @@ class IntentPopover(QFrame):
                 self.history_bar.minimumSizeHint().width(),
                 int(getattr(self, "_history_bar_needed_w", 0) or 0),
             ) + 36
+        res_w = 0
+        if not self._resume_box.isHidden():
+            if self._resume_box.layout() is not None:
+                self._resume_box.layout().activate()
+            self._resume_box.updateGeometry()
+            res_w = max(
+                self._resume_box.sizeHint().width(),
+                self._resume_box.minimumSizeHint().width(),
+                int(getattr(self, "_resume_bar_needed_w", 0) or 0),
+            ) + 36
         if self.layout() is not None:
             self.layout().activate()
         self.adjustSize()
         sh = self.sizeHint()
-        w = min(max_w, max(w, min(max(sh.width(), hist_w), max_w)))
+        w = min(max_w, max(w, min(max(sh.width(), hist_w, res_w), max_w)))
         max_h = max(112, host.height() - 24)
         h = min(max_h, max(112, sh.height()))
         x = max(16, min(pos.x(), max(16, host.width() - w - 16)))
@@ -894,7 +1150,10 @@ class IntentPopover(QFrame):
 
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802
         if ev.type() == QEvent.MouseButtonPress and self.isVisible() and isinstance(obj, QWidget):
-            if not (obj is self or self.isAncestorOf(obj) or obj is self._anchor or self._anchor.isAncestorOf(obj)):
+            eff_anchor = self._effective_anchor()
+            in_anchor = eff_anchor is not None and (obj is eff_anchor or eff_anchor.isAncestorOf(obj))
+            in_base = _qt_valid(self._anchor) and (obj is self._anchor or self._anchor.isAncestorOf(obj))
+            if not (obj is self or self.isAncestorOf(obj) or in_anchor or in_base):
                 self.dismiss()
         elif ev.type() == QEvent.KeyPress and ev.key() == Qt.Key_Escape and self.isVisible():
             self.dismiss()
@@ -1186,7 +1445,10 @@ class WorkspaceSwitcherPopover(QFrame):
 
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802
         if ev.type() == QEvent.MouseButtonPress and self.isVisible() and isinstance(obj, QWidget):
-            if not (obj is self or self.isAncestorOf(obj) or obj is self._anchor or self._anchor.isAncestorOf(obj)):
+            eff_anchor = self._effective_anchor()
+            in_anchor = eff_anchor is not None and (obj is eff_anchor or eff_anchor.isAncestorOf(obj))
+            in_base = _qt_valid(self._anchor) and (obj is self._anchor or self._anchor.isAncestorOf(obj))
+            if not (obj is self or self.isAncestorOf(obj) or in_anchor or in_base):
                 self.dismiss()
         elif ev.type() == QEvent.KeyPress and ev.key() == Qt.Key_Escape and self.isVisible():
             self.dismiss()
@@ -1213,6 +1475,7 @@ class OmniBar(QWidget):
     win_minimize_clicked = Signal()
     win_maximize_clicked = Signal()
     win_close_clicked = Signal()
+    resume_requested = Signal(object)
 
     def __init__(self, host_obj, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1226,6 +1489,8 @@ class OmniBar(QWidget):
         self._active_workspace = "cinema"
         self._bridge_port = 0
         self._nav_rail_visible = True
+        self._resume_hub: GlobalResumeHub | None = None
+        self._resume_entries: list[ResumeEntry] = []
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 7, 10, 7)
@@ -1325,6 +1590,18 @@ class OmniBar(QWidget):
         self.cmd_btn.hide()
         lay.addWidget(self.cmd_btn, 0, Qt.AlignVCenter)
         lay.addStretch(1)
+
+        self.resume_btn = QPushButton("继续上次", self)
+        self.resume_btn.setObjectName("studioOmniResumeBtn")
+        self.resume_btn.setProperty("pill", True)
+        self.resume_btn.setFocusPolicy(Qt.StrongFocus)
+        self.resume_btn.setAccessibleName("继续上次进度")
+        self.resume_btn.setFixedHeight(30)
+        self.resume_btn.setCursor(Qt.PointingHandCursor)
+        self.resume_btn.setToolTip("继续上次进度")
+        self.resume_btn.clicked.connect(self._on_resume_btn_clicked)
+        self.resume_btn.hide()
+        lay.addWidget(self.resume_btn, 0, Qt.AlignVCenter)
 
         self.bridge_btn = QPushButton("伴侣", self)
         self.bridge_btn.setProperty("pill", True)
@@ -1448,6 +1725,7 @@ class OmniBar(QWidget):
             self.workspace_btn,
             self.input,
             self.cmd_btn,
+            self.resume_btn,
             self.bridge_btn,
             self.speed_btn,
             self.notify_btn,
@@ -1592,6 +1870,7 @@ class OmniBar(QWidget):
             _measure_text_height(self.speed_btn.font(), "↓ 999.9 MB/s 队列已暂停Agqy"),
             _measure_text_height(self.cmd_btn.font(), "Ctrl K"),
             _measure_text_height(self.bridge_btn.font(), "伴侣"),
+            _measure_text_height(self.resume_btn.font(), "继续上次进度Agqy"),
         )
         pill_py = max(3, studio_theme.metric("pill_py"))
         pill_px = max(10, studio_theme.metric("pill_px"))
@@ -1609,7 +1888,7 @@ class OmniBar(QWidget):
             f"QPushButton:hover {{ border-color: {acc}; color: {s_txt}; }}"
             f"QPushButton:focus {{ border: 1.5px solid {acc}; }}"
         )
-        for pb in (self.cmd_btn, self.speed_btn, self.notify_btn):
+        for pb in (self.cmd_btn, self.resume_btn, self.speed_btn, self.notify_btn):
             pb.setFixedHeight(pill_h)
             pb.setStyleSheet(pill_qss)
         self.bridge_btn.setFixedHeight(pill_h)
@@ -1767,12 +2046,26 @@ class OmniBar(QWidget):
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802
         if (
             obj is self.input
+            and ev.type() == QEvent.MouseButtonPress
+            and getattr(ev, "button", lambda: Qt.NoButton)() == Qt.LeftButton
+            and not self.input.text().strip()
+            and self.popover is not None
+            and self.input.isVisible()
+        ):
+            entries = self.refresh_resume_suggestions(limit=3, popup=False)
+            if entries:
+                self.popover.show_resume_suggestions(entries, anchor=self.input)
+        if (
+            obj is self.input
             and ev.type() == QEvent.KeyPress
             and ev.key() == Qt.Key_Down
             and not self.input.text().strip()
             and self.popover is not None
             and self.input.isVisible()
         ):
+            entries = self.refresh_resume_suggestions(limit=3, popup=False)
+            if entries and self.popover.show_resume_suggestions(entries, anchor=self.input):
+                return True
             if self.popover.show_recent_history():
                 return True
         if obj is self.input and ev.type() == QEvent.KeyPress and ev.matches(QKeySequence.Paste):
@@ -1798,7 +2091,81 @@ class OmniBar(QWidget):
     def set_compact(self, compact: bool) -> None:
         self._compact = bool(compact)
         self.cmd_btn.hide()
+        self._sync_resume_btn_copy()
         self.refresh_status()
+
+    def set_resume_hub(self, hub: GlobalResumeHub | None) -> None:
+        self._resume_hub = hub
+
+    def resume_entries(self) -> tuple[ResumeEntry, ...]:
+        return tuple(self._resume_entries)
+
+    def resume_chip_buttons(self) -> tuple[QPushButton, ...]:
+        if self.popover is not None and _qt_valid(self.popover):
+            return self.popover.resume_chip_buttons()
+        return ()
+
+    def _sync_resume_btn_copy(self) -> None:
+        if not self._resume_entries:
+            self.resume_btn.setText("继续上次")
+            self.resume_btn.setAccessibleName("继续上次进度")
+            self.resume_btn.hide()
+            return
+        top = self._resume_entries[0]
+        short_t = top.title if len(top.title) <= 8 else f"{top.title[:7]}…"
+        self.resume_btn.setText("继续上次" if self._compact else f"继续 · {short_t}")
+        self.resume_btn.setAccessibleName(f"继续上次 {top.workspace_label} {top.title}")
+        self.resume_btn.show()
+
+    def _emit_resume_entry(self, entry_obj: object) -> None:
+        if isinstance(entry_obj, (ResumeEntry, dict)) and not is_private_portal_entry(entry_obj):
+            self.resume_requested.emit(entry_obj)
+
+    def _on_resume_btn_clicked(self) -> None:
+        if self.popover is not None and _qt_valid(self.popover):
+            if self.popover.isVisible() and not self.popover._resume_box.isHidden():
+                self.popover.dismiss()
+                return
+            if self.show_resume_suggestions():
+                return
+        if self._resume_entries:
+            self._emit_resume_entry(self._resume_entries[0])
+
+    def refresh_resume_suggestions(self, *, limit: int = 3, popup: bool = False) -> list[ResumeEntry]:
+        hub = self._resume_hub or shared_global_resume_hub()
+        cap = max(1, min(3, int(limit or 3)))
+        entries = [
+            e
+            for e in hub.list_recent(limit=cap)
+            if isinstance(e, ResumeEntry) and not is_private_portal_entry(e)
+        ]
+        self._resume_entries = entries
+        self._sync_resume_btn_copy()
+        if self.popover is not None and _qt_valid(self.popover):
+            self.popover.set_resume_entries(entries)
+            if popup and entries:
+                anchor = self.input if self.input.isVisible() else self.resume_btn
+                self.popover.show_resume_suggestions(entries, anchor=anchor)
+        self._sync_metrics_layout()
+        return list(entries)
+
+    def show_resume_suggestions(self) -> bool:
+        entries = self.refresh_resume_suggestions(limit=3, popup=False)
+        if self.popover is not None and _qt_valid(self.popover):
+            anchor = self.input if self.input.isVisible() else self.resume_btn
+            return self.popover.show_resume_suggestions(entries, anchor=anchor)
+        if entries:
+            self._emit_resume_entry(entries[0])
+            return True
+        return False
+
+    def trigger_resume(self, index: int = 0) -> bool:
+        if 0 <= index < len(self._resume_entries):
+            entry = self._resume_entries[index]
+            if not is_private_portal_entry(entry):
+                self._emit_resume_entry(entry)
+                return True
+        return False
 
     def set_bridge_status(self, port: int) -> None:
         self._bridge_port = max(0, int(port or 0))
@@ -1808,6 +2175,9 @@ class OmniBar(QWidget):
 
     def attach_popover(self, host_widget: QWidget) -> IntentPopover:
         self.popover = IntentPopover(host_widget, self.input)
+        self.popover.resume_requested.connect(self._emit_resume_entry)
+        if self._resume_entries:
+            self.popover.set_resume_entries(self._resume_entries)
         return self.popover
 
     @staticmethod
@@ -1984,6 +2354,7 @@ class OmniBar(QWidget):
                 }.get(self._active_workspace, "download")
                 self._brand_dot.setText("")
                 self._brand_dot.setPixmap(studio_theme.icon(fallback_key, "accent", 16).pixmap(16, 16))
+        self.resume_btn.setIcon(studio_theme.icon("play", "accent", 13))
         self.bridge_btn.setIcon(studio_theme.icon("link", "accent", 13))
         self.mini_btn.setIcon(studio_theme.icon("pin", "muted", 14))
         self._set_help_icon(self.help_btn.isDown())
