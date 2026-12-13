@@ -234,14 +234,27 @@ def attach_window_frame_clock(
 
 
 def sync_window_motion_policy(window: QWidget | None, settings: Any = None) -> None:
-    """Synchronize mounted window MotionPolicy with Settings and studio_theme."""
+    """Synchronize mounted window MotionPolicy and active motion widgets with Settings and studio_theme."""
     if not _qt_valid(window):
         return
+    assert window is not None
     policy = getattr(window, "_og_motion_policy", None)
-    if policy is None or not _qt_valid(policy):
-        return
-    mode, fps = _effective_motion_policy_args(settings)
-    policy.set_preferences(mode, fps)
+    if policy is not None and _qt_valid(policy):
+        mode, fps = _effective_motion_policy_args(settings)
+        policy.set_preferences(mode, fps)
+    targets: list[QWidget] = [window]
+    try:
+        targets.extend(w for w in window.findChildren(QWidget) if _qt_valid(w))
+    except RuntimeError:
+        pass
+    for w in targets:
+        sync_fn = getattr(w, "_sync_motion_state", None)
+        if callable(sync_fn):
+            try:
+                sync_fn()
+                w.update()
+            except RuntimeError:
+                pass
 
 
 def window_frame_clock(widget: QWidget | None) -> FrameClock | None:
@@ -374,9 +387,17 @@ class _ClockBinding:
                 clk.update_active(self._token, True)
             return
         if self._fallback_timer is None or not _qt_valid(self._fallback_timer):
-            self._fallback_timer = QTimer(self._widget)
-            self._fallback_timer.setInterval(16)
-            self._fallback_timer.timeout.connect(self._on_fallback)
+            tmr = QTimer(self._widget)
+            tmr.setInterval(16)
+            self_ref = weakref.ref(self)
+
+            def _weak_fb() -> None:
+                b = self_ref()
+                if b is not None:
+                    b._on_fallback()
+
+            tmr.timeout.connect(_weak_fb)
+            self._fallback_timer = tmr
         if not self._fallback_timer.isActive():
             self._fallback_timer.start()
 
@@ -559,6 +580,9 @@ class _SpringDriver:
             self.stop(invoke_finished=False)
             return
         self.on_value(self._pack(vals))
+        if not _qt_valid(self.parent):
+            self.stop(invoke_finished=False)
+            return
         if all(sp.settled for sp in self._springs):
             self._finish()
 
@@ -669,7 +693,10 @@ def animate_property(
     eff_dur = scaled_duration(int(duration))
     if not motion_enabled(target) or eff_dur <= 0:
         if _qt_valid(target):
-            target.setProperty(prop_name.decode("ascii", "ignore"), end)
+            try:
+                target.setProperty(prop_name.decode("ascii", "ignore"), end)
+            except RuntimeError:
+                return None
             if callable(on_finished) and _qt_valid(target):
                 on_finished()
         return None
@@ -680,6 +707,20 @@ def animate_property(
     anim.setEasingCurve(curve)
     anim.setStartValue(start)
     anim.setEndValue(end)
+    anim_ref = weakref.ref(anim)
+
+    def _cancel_on_destroy(*_args) -> None:
+        a = anim_ref()
+        if a is not None:
+            try:
+                setattr(a, "_og_cancelled", True)
+            except Exception:
+                pass
+
+    try:
+        target.destroyed.connect(_cancel_on_destroy)
+    except Exception:
+        pass
 
     def _done() -> None:
         if getattr(anim, "_og_cancelled", False):
@@ -746,6 +787,20 @@ def animate_variant(
     anim.setEasingCurve(curve)
     anim.setStartValue(start)
     anim.setEndValue(end)
+    anim_ref = weakref.ref(anim)
+
+    def _cancel_on_destroy(*_args) -> None:
+        a = anim_ref()
+        if a is not None:
+            try:
+                setattr(a, "_og_cancelled", True)
+            except Exception:
+                pass
+
+    try:
+        parent.destroyed.connect(_cancel_on_destroy)
+    except Exception:
+        pass
 
     def _on_val(val: Any) -> None:
         if getattr(anim, "_og_cancelled", False):
@@ -834,6 +889,20 @@ def schedule_guarded_delay(
     setattr(tmr, "_og_cancelled", False)
     tmr.setSingleShot(True)
     tmr.setInterval(ms)
+    tmr_ref = weakref.ref(tmr)
+
+    def _cancel_on_destroy(*_args) -> None:
+        t = tmr_ref()
+        if t is not None:
+            try:
+                setattr(t, "_og_cancelled", True)
+            except Exception:
+                pass
+
+    try:
+        widget.destroyed.connect(_cancel_on_destroy)
+    except Exception:
+        pass
 
     def _fire() -> None:
         if getattr(tmr, "_og_cancelled", False):
@@ -946,7 +1015,7 @@ def stop_animations_for(widget: QWidget | None, *, recursive: bool = True) -> in
                 stopped += 1
             ch.deactivate()
 
-        # 6. ShimmerSkeleton / Veil helpers
+        # 6. ShimmerSkeleton / LoadingPulseBar / SkeletonView / Veil helpers
         if isinstance(w, ShimmerSkeleton):
             if _qt_valid(w._anim):
                 seen_anims.add(id(w._anim))
@@ -957,6 +1026,19 @@ def stop_animations_for(widget: QWidget | None, *, recursive: bool = True) -> in
                 if w._clock_binding.active:
                     stopped += 1
                 w._clock_binding.set_active(False)
+        elif hasattr(w, "_stop_motion") and callable(getattr(w, "_stop_motion", None)):
+            was_anim = getattr(w, "is_animating", False)
+            if callable(was_anim):
+                try:
+                    was_anim = bool(was_anim())
+                except Exception:
+                    was_anim = False
+            try:
+                w._stop_motion()
+                if was_anim:
+                    stopped += 1
+            except Exception:
+                pass
         elif isinstance(w, _CrossfadeVeil):
             w.cancel()
         elif isinstance(w, WindowThemeVeil):
@@ -1370,7 +1452,7 @@ class FadeSlideStack(QStackedWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if self._veil.isVisible():
+        if _qt_valid(self._veil) and self._veil.isVisible():
             self._veil.setGeometry(0, 0, self.width(), self.height())
 
 
@@ -1387,38 +1469,66 @@ class ShimmerSkeleton(QWidget):
         self._anim.setStartValue(-0.35)
         self._anim.setEndValue(1.35)
         self._anim.setLoopCount(-1)
-        self._anim.valueChanged.connect(self._on_tick)
+        self_ref = weakref.ref(self)
+
+        def _weak_tick(val: Any) -> None:
+            skel = self_ref()
+            if skel is not None and _qt_valid(skel):
+                skel._on_tick(val)
+
+        self._anim.valueChanged.connect(_weak_tick)
         self._clock_binding: _ClockBinding | None = None
+        self._unbind_theme = self._bind_theme()
         self.setMinimumHeight(self._rows * (self._card_h + 10) + 16)
 
-    def _on_tick(self, val) -> None:
-        if not _qt_valid(self):
-            return
-        if _is_reduced_motion():
-            if _qt_valid(self._anim) and self._anim.state() == QVariantAnimation.Running:
-                self._anim.stop()
-            return
-        self._phase = float(val)
-        self.update()
+    def _bind_theme(self) -> Callable[[], None]:
+        ref = weakref.ref(self)
+        bound = [True]
 
-    def _on_frame_tick(self, now: float) -> None:
+        def _unbind(*_args) -> None:
+            if not bound[0]:
+                return
+            bound[0] = False
+            try:
+                studio_theme.theme_changed.disconnect(_on_theme)
+            except (RuntimeError, TypeError):
+                pass
+
+        def _on_theme(_name: str = "") -> None:
+            skel = ref()
+            if skel is None or not _qt_valid(skel):
+                _unbind()
+                return
+            try:
+                skel._sync_motion_state()
+                skel.update()
+            except RuntimeError:
+                _unbind()
+
+        studio_theme.theme_changed.connect(_on_theme)
+        try:
+            self.destroyed.connect(_unbind)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+        return _unbind
+
+    def is_animating(self) -> bool:
+        clk_on = bool(self._clock_binding is not None and self._clock_binding.active)
+        anim_on = bool(_qt_valid(self._anim) and self._anim.state() == QVariantAnimation.Running)
+        return clk_on or anim_on
+
+    def _stop_motion(self) -> None:
+        if self._clock_binding is not None:
+            self._clock_binding.set_active(False)
+        if _qt_valid(self._anim) and self._anim.state() == QVariantAnimation.Running:
+            self._anim.stop()
+
+    def _sync_motion_state(self) -> None:
         if not _qt_valid(self) or not self.isVisible() or not motion_enabled(self):
-            if self._clock_binding is not None:
-                self._clock_binding.set_active(False)
-            return
-        self._phase = -0.35 + ((now / 1.35) % 1.0) * 1.70
-        self.update()
-
-    def showEvent(self, event) -> None:  # noqa: N802
-        super().showEvent(event)
-        if not motion_enabled(self):
-            if self._clock_binding is not None:
-                self._clock_binding.set_active(False)
-            if self._anim.state() == QVariantAnimation.Running:
-                self._anim.stop()
+            self._stop_motion()
             return
         if window_frame_clock(self) is not None:
-            if self._anim.state() == QVariantAnimation.Running:
+            if _qt_valid(self._anim) and self._anim.state() == QVariantAnimation.Running:
                 self._anim.stop()
             if self._clock_binding is None:
                 self._clock_binding = bind_frame_clock(self, self._on_frame_tick)
@@ -1426,23 +1536,66 @@ class ShimmerSkeleton(QWidget):
         else:
             if self._clock_binding is not None:
                 self._clock_binding.set_active(False)
-            if self._anim.state() != QVariantAnimation.Running:
+            if _qt_valid(self._anim) and self._anim.state() != QVariantAnimation.Running:
                 self._anim.start()
 
+    def shutdown(self) -> None:
+        self._stop_motion()
+        binding = getattr(self, "_clock_binding", None)
+        self._clock_binding = None
+        if binding is not None:
+            try:
+                binding.close()
+            except Exception:
+                pass
+        unbind = getattr(self, "_unbind_theme", None)
+        if callable(unbind):
+            self._unbind_theme = None
+            unbind()
+        if _qt_valid(self) and self.isVisible():
+            self.hide()
+
+    def _on_tick(self, val) -> None:
+        if not _qt_valid(self) or not self.isVisible() or not motion_enabled(self):
+            self._stop_motion()
+            return
+        self._phase = float(val)
+        self.update()
+
+    def _on_frame_tick(self, now: float) -> None:
+        if not _qt_valid(self) or not self.isVisible() or not motion_enabled(self):
+            self._stop_motion()
+            return
+        self._phase = -0.35 + ((now / 1.35) % 1.0) * 1.70
+        self.update()
+
+    def event(self, ev) -> bool:  # noqa: N802
+        if ev is not None and ev.type() == QEvent.DeferredDelete:
+            self.shutdown()
+        return super().event(ev)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_motion_state()
+
     def hideEvent(self, event) -> None:  # noqa: N802
-        if self._clock_binding is not None:
-            self._clock_binding.set_active(False)
-        if self._anim.state() == QVariantAnimation.Running:
-            self._anim.stop()
+        self._stop_motion()
         super().hideEvent(event)
 
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._stop_motion()
+        super().closeEvent(event)
+
     def paintEvent(self, event) -> None:  # noqa: N802
+        if not _qt_valid(self):
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        base_col = QColor(studio_theme.token("card"))
-        bar_col = QColor(studio_theme.token("card2"))
-        edge_col = QColor(studio_theme.token("border"))
-        hi_col = QColor(255, 255, 255, 24 if studio_theme.is_dark else 110)
+        base_col = studio_theme.color("card")
+        bar_col = studio_theme.color("card2")
+        edge_col = studio_theme.color("border")
+        hi_col = QColor(studio_theme.color("text" if studio_theme.is_dark else "surface"))
+        hi_col.setAlpha(24 if studio_theme.is_dark else 110)
 
         w = float(self.width())
         y = 8.0
@@ -1509,7 +1662,14 @@ class LoadingPulseBar(QWidget):
         self._anim.setStartValue(0.0)
         self._anim.setEndValue(1.0)
         self._anim.setLoopCount(-1)
-        self._anim.valueChanged.connect(self._on_anim_tick)
+        self_ref = weakref.ref(self)
+
+        def _weak_bar_tick(val: Any) -> None:
+            bar = self_ref()
+            if bar is not None and _qt_valid(bar):
+                bar._on_anim_tick(val)
+
+        self._anim.valueChanged.connect(_weak_bar_tick)
         self._unbind_theme = self._bind_theme()
 
     def _bind_policy(self, clk: FrameClock | None) -> None:
@@ -1631,6 +1791,11 @@ class LoadingPulseBar(QWidget):
         self._phase = (now / self._period_sec) % 1.0
         self.update()
 
+    def event(self, ev) -> bool:  # noqa: N802
+        if ev is not None and ev.type() == QEvent.DeferredDelete:
+            self.shutdown()
+        return super().event(ev)
+
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         self._sync_motion_state()
@@ -1658,6 +1823,8 @@ class LoadingPulseBar(QWidget):
             unbind()
 
     def paintEvent(self, event) -> None:  # noqa: N802
+        if not _qt_valid(self):
+            return
         w = float(self.width())
         h = float(self.height())
         if w <= 1.0 or h <= 0.5:
@@ -1666,7 +1833,9 @@ class LoadingPulseBar(QWidget):
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setPen(Qt.NoPen)
 
-        accent = QColor(studio_theme.token("accent") or "#3b82f6")
+        accent = studio_theme.color("accent")
+        if not accent.isValid():
+            accent = QColor(244, 244, 246) if studio_theme.is_dark else QColor(24, 24, 27)
         radius = min(h * 0.5, 2.0)
         bar_rect = QRectF(0.0, 0.0, w, h)
 
@@ -1730,7 +1899,8 @@ class CollapsibleSection(QWidget):
             return
         self._expanded = target_exp
         self._content.adjustSize()
-        w = max(240, self.width() or (self.parentWidget().width() if self.parentWidget() else 760))
+        parent_w = self.parentWidget()
+        w = max(240, self.width() or (parent_w.width() if _qt_valid(parent_w) else 760))
         h = self._content.heightForWidth(w)
         if h <= 0:
             h = max(40, self._content.sizeHint().height())
@@ -1873,9 +2043,11 @@ def paint_console_hover(
         return
 
     is_dark = studio_theme.is_dark
-    rim_hex = "#E4E4E7" if is_dark else "#52525B"
+    rim_col = QColor(228, 228, 231) if is_dark else QColor(82, 82, 91)
     try:
-        rim_hex = studio_theme.token("console_rim") or rim_hex
+        tok_col = studio_theme.color("console_rim")
+        if tok_col.isValid():
+            rim_col = tok_col
     except Exception:
         pass
     rad = max(2.0, min(float(radius), r.width() * 0.5, r.height() * 0.5))
@@ -1936,7 +2108,7 @@ def paint_console_hover(
 
     # 4. 2px crisp pearl/charcoal focus ring for keyboard / remote navigation
     if focused:
-        focus_col = QColor(rim_hex)
+        focus_col = QColor(rim_col)
         focus_col.setAlpha(225 if is_dark else 210)
         painter.setBrush(Qt.NoBrush)
         painter.setPen(QPen(focus_col, 2.0))
@@ -2194,6 +2366,11 @@ class ConsoleHoverController(QObject):
         if self._closed:
             return
         self._closed = True
+        if _qt_valid(self._widget) and _qt_valid(self):
+            try:
+                self._widget.removeEventFilter(self)
+            except Exception:
+                pass
         self._binding.set_active(False)
         self._binding.close()
 
