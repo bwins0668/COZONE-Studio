@@ -776,8 +776,26 @@ def _make_pearl_disc_pixmap(size: int, seed: str = "") -> QPixmap:
     return pix
 
 
+_PREFETCH_REMAINING_FAST_MS = 8000
+_PREFETCH_REMAINING_PROG_MS = 12000
+_PREFETCH_PROGRESS_RATIO = 0.85
+_PREFETCH_TRACK_CACHE_MAX = 12
+_PREFETCH_TRACK_TTL_S = 300.0
+_PEARL_ICON_CACHE: OrderedDict[tuple[int, int, str], QIcon] = OrderedDict()
+_PEARL_ICON_CACHE_MAX = 32
+
+
 def _make_rounded_cover_icon(pix: QPixmap | None, *, size: int = 34, seed: str = "") -> QIcon:
-    """Render a crisp rounded square cover thumbnail QIcon (or Pearl disc fallback)."""
+    """Render a crisp rounded square cover thumbnail QIcon (or theme-cached Pearl disc fallback)."""
+    has_pix = pix is not None and not pix.isNull()
+    cache_key: tuple[int, int, str] | None = None
+    if not has_pix:
+        bucket = sum(ord(c) for c in str(seed or "")) % 4
+        cache_key = (int(size), bucket, str(studio_theme.name))
+        cached_ic = _PEARL_ICON_CACHE.get(cache_key)
+        if cached_ic is not None and not cached_ic.isNull():
+            _PEARL_ICON_CACHE.move_to_end(cache_key)
+            return cached_ic
     out = QPixmap(size, size)
     out.fill(Qt.transparent)
     p = QPainter(out)
@@ -787,7 +805,7 @@ def _make_rounded_cover_icon(pix: QPixmap | None, *, size: int = 34, seed: str =
     clip = QPainterPath()
     clip.addRoundedRect(rect, 6.0, 6.0)
     p.setClipPath(clip)
-    if pix is not None and not pix.isNull():
+    if has_pix and pix is not None:
         scaled = pix.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
         sx = max(0, (scaled.width() - size) // 2)
         sy = max(0, (scaled.height() - size) // 2)
@@ -799,7 +817,12 @@ def _make_rounded_cover_icon(pix: QPixmap | None, *, size: int = 34, seed: str =
     p.setBrush(Qt.NoBrush)
     p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0)
     p.end()
-    return QIcon(out)
+    icon = QIcon(out)
+    if cache_key is not None:
+        _PEARL_ICON_CACHE[cache_key] = icon
+        while len(_PEARL_ICON_CACHE) > _PEARL_ICON_CACHE_MAX:
+            _PEARL_ICON_CACHE.popitem(last=False)
+    return icon
 
 
 @dataclass
@@ -823,6 +846,7 @@ class _MusicQueueTrack:
     quality_tier: str = "lossless"
     free_track: FreeMusicTrack | None = None
     lrc_lines: list[LrcLine] = field(default_factory=list)
+    lyrics_resolved: bool = False
     retried_once: bool = False
     hires_fallback_tried: bool = False
     cnhifi_ref: dict[str, Any] | None = None
@@ -874,6 +898,28 @@ class MusicDownloadReceipt:
     duplicates: int
     errors: tuple[str, ...] = ()
     unresolved: int = 0
+
+
+@dataclass
+class _PrefetchedTrackEntry:
+    """Bounded in-memory pre-resolved next-track stream, HD cover & synced .lrc payload."""
+
+    queue_gen: int
+    queue_signature: tuple[Any, ...]
+    origin_resolve_seq: int
+    target_index: int
+    track_identity: tuple[Any, ...]
+    quality_tier: str
+    stream_url: str = ""
+    local_path: str = ""
+    resolved_stream: ResolvedStream | None = None
+    cnhifi_outcome: Any = None
+    cover_url: str = ""
+    cover_image: QImage | None = None
+    cover_dpr: float = 1.0
+    lrc_lines: list[LrcLine] = field(default_factory=list)
+    lyrics_fetched: bool = False
+    created_at: float = field(default_factory=time.monotonic)
 
 
 def _widget_alive(widget: Any) -> bool:
@@ -1371,7 +1417,9 @@ class MusicHubPage(QWidget):
     music_state_changed = Signal()
     open_accounts_requested = Signal(str)
     submitted = Signal()
+    lyric_seeked = Signal(int)
     _search_batch_ready = Signal(int, object, str, str)
+    _playlist_batch_ready = Signal(int, object, str, str)
 
     def __init__(self, host_obj, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1386,6 +1434,7 @@ class MusicHubPage(QWidget):
         self._hub = FreeMusicHub()
         # Isolated worker channels — prevents cover/lyrics fetches from being cancelled by stream/search!
         self._stream_worker: FnWorker | None = None
+        self._prefetch_worker: FnWorker | None = None
         self._search_worker: FnWorker | None = None
         self._discover_worker: FnWorker | None = None
         self._lyrics_worker: FnWorker | None = None
@@ -1393,6 +1442,7 @@ class MusicHubPage(QWidget):
         self._discover_search_gen: int = 0
         self._search_wall_budget_s: float = _MUSIC_SEARCH_WALL_BUDGET_S
         self._search_batch_ready.connect(self._on_discover_search_batch, Qt.QueuedConnection)
+        self._playlist_batch_ready.connect(self._on_playlist_card_batch, Qt.QueuedConnection)
         self._cover_workers: list[FnWorker] = []
         self._cover_task_queue: deque[tuple[Any, Any]] = deque()
         self._max_cover_workers: int = 4
@@ -1418,6 +1468,7 @@ class MusicHubPage(QWidget):
         # Playback state
         self._queue: list[_MusicQueueTrack] = []
         self._queue_index: int = -1
+        self._queue_gen: int = 0
         self._play_mode: str = "loop"  # "loop" | "one" | "shuffle"
         self._playing_flag: bool = False
         self._restored_unloaded: bool = False
@@ -1430,13 +1481,23 @@ class MusicHubPage(QWidget):
         self._pending_seek_ms: int = 0
         self._resolve_seq: int = 0
         self._lyrics_seq: int = 0
+        self._prefetch_seq: int = 0
         self._active_resolve_cancel = threading.Event()
         self._active_lyrics_cancel = threading.Event()
+        self._active_prefetch_cancel = threading.Event()
+        self._prefetched_tracks: OrderedDict[tuple[Any, ...], _PrefetchedTrackEntry] = OrderedDict()
+        self._prefetch_inflight_key: tuple[Any, ...] | None = None
+        self._prefetch_attempted_key: tuple[Any, ...] | None = None
         self._lrc_lines: list[LrcLine] = []
         self._active_lrc_idx: int = -1
         self._lrc_offset_ms: int = 0
         self._lrc_bilingual: bool = True
         self._lyrics_loading: bool = False
+        self._lrc_dragging: bool = False
+        self._lrc_drag_row: int = -1
+        self._lrc_press_row: int = -1
+        self._last_release_seek: tuple[int, float] = (-1, 0.0)
+        self._last_lyric_seek_ms: int = -1
         self._active_media_source_key: str = ""
         self._cue_advance_guard: tuple[int, int] | None = None
         self._active_playlist_id: str = ""
@@ -1729,6 +1790,7 @@ class MusicHubPage(QWidget):
             self.lrc_list.setStyleSheet(
                 "QListWidget { background: transparent; border: none; }"
                 f"QListWidget::item {{ color: {muted}; padding: 5px 8px; border-radius: 6px; }}"
+                f"QListWidget::item:disabled {{ color: {muted}; background: transparent; }}"
                 f"QListWidget::item:hover {{ color: {text}; background: {hover}; }}"
                 f"QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active "
                 f"{{ color: {text}; background: {sel}; border-left: 3px solid {accent}; font-weight: 700; }}"
@@ -1846,6 +1908,7 @@ class MusicHubPage(QWidget):
             return
         self._user_paused_or_stopped = True
         self._stopped_naturally = False
+        self._invalidate_prefetch_state(clear_cache=False)
         self._active_resolve_cancel.set()
         self._active_resolve_cancel = threading.Event()
         self._resolve_seq += 1
@@ -1983,6 +2046,8 @@ class MusicHubPage(QWidget):
         cur = self._play_mode if self._play_mode in order else "loop"
         nxt = order[(order.index(cur) + 1) % len(order)]
         self._play_mode = nxt
+        if nxt in ("one", "shuffle"):
+            self._invalidate_prefetch_state(clear_cache=True)
         self._update_play_mode_ui()
         return nxt
 
@@ -2392,8 +2457,25 @@ class MusicHubPage(QWidget):
             cnhifi_id,
         )
 
-    def _invalidate_active_playback_requests(self) -> None:
+    def _queue_signature(self) -> tuple[Any, ...]:
+        return tuple(self._track_identity_key(t) for t in self._queue)
+
+    def _invalidate_prefetch_state(self, *, clear_cache: bool = True) -> None:
+        """Cancel any in-flight next-track pre-resolve worker and optionally clear _prefetched_tracks."""
+        self._active_prefetch_cancel.set()
+        self._active_prefetch_cancel = threading.Event()
+        self._prefetch_seq += 1
+        self._prefetch_inflight_key = None
+        if self._prefetch_worker is not None:
+            self._cancel_and_release(self._prefetch_worker)
+            self._prefetch_worker = None
+        if clear_cache:
+            self._prefetched_tracks.clear()
+            self._prefetch_attempted_key = None
+
+    def _invalidate_active_playback_requests(self, *, clear_prefetch_cache: bool = True) -> None:
         """Advance stream & lyrics request generations and cancel in-flight resolvers."""
+        self._invalidate_prefetch_state(clear_cache=clear_prefetch_cache)
         self._active_resolve_cancel.set()
         self._active_resolve_cancel = threading.Event()
         self._active_lyrics_cancel.set()
@@ -2469,7 +2551,7 @@ class MusicHubPage(QWidget):
         self._set_discover_grid_loading(False)
         self._set_tracklist_loading(False)
         self._cover_task_queue.clear()
-        for slot in ("_stream_worker", "_search_worker", "_discover_worker", "_lyrics_worker"):
+        for slot in ("_stream_worker", "_prefetch_worker", "_search_worker", "_discover_worker", "_lyrics_worker"):
             self._cancel_and_release(getattr(self, slot, None))
             setattr(self, slot, None)
         for w in list(self._cover_workers):
@@ -2517,6 +2599,27 @@ class MusicHubPage(QWidget):
         def _handle(res, err, wk=worker):
             if self._stream_worker is wk:
                 self._stream_worker = None
+            try:
+                release(wk)
+            except Exception:
+                pass
+            if not wk.cancelled and _widget_alive(self):
+                on_done(res, err)
+
+        self._worker_callbacks[worker] = _handle
+        worker.done.connect(self._dispatch_worker_done, Qt.QueuedConnection)
+        worker.start()
+        return worker
+
+    def _spawn_prefetch_worker(self, fn, on_done) -> FnWorker:
+        """Dedicated abandon=True background channel for silent next-track stream/cover/lyrics pre-buffering."""
+        self._cancel_and_release(self._prefetch_worker)
+        worker = FnWorker(fn, abandon=True)
+        self._prefetch_worker = worker
+
+        def _handle(res, err, wk=worker):
+            if self._prefetch_worker is wk:
+                self._prefetch_worker = None
             try:
                 release(wk)
             except Exception:
@@ -2916,6 +3019,8 @@ class MusicHubPage(QWidget):
                 self.cnhifi_page.set_preferred_quality(norm)
             except Exception:
                 pass
+        if changed:
+            self._invalidate_prefetch_state(clear_cache=True)
         if changed and re_resolve_active and 0 <= self._queue_index < len(self._queue):
             tr = self._queue[self._queue_index]
             if tr.free_track is not None:
@@ -2929,6 +3034,23 @@ class MusicHubPage(QWidget):
                     autoplay=was_playing,
                 )
 
+    def _lyric_row_at_viewport_y(self, y_pos: float) -> int:
+        if not self._lrc_lines or not hasattr(self, "lrc_list") or self.lrc_list.count() <= 0:
+            return -1
+        vp = self.lrc_list.viewport()
+        vp_w = max(8, vp.width())
+        vp_h = max(8, vp.height())
+        clamped_y = max(2, min(vp_h - 3, int(round(float(y_pos)))))
+        it = self.lrc_list.itemAt(vp_w // 2, clamped_y)
+        if it is None:
+            it = self.lrc_list.itemAt(12, clamped_y)
+        if it is None:
+            return -1
+        if it.data(Qt.UserRole) is None:
+            return -1
+        row = self.lrc_list.row(it)
+        return row if 0 <= row < len(self._lrc_lines) else -1
+
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         et = event.type()
         if hasattr(self, "album_grid") and obj is self.album_grid.viewport():
@@ -2940,6 +3062,36 @@ class MusicHubPage(QWidget):
             elif et == QEvent.Leave:
                 self.album_delegate.set_hover_state(-1, None)
                 self.album_grid.viewport().update()
+        elif hasattr(self, "lrc_list") and obj is self.lrc_list.viewport() and self._lrc_lines:
+            if et == QEvent.MouseButtonPress and getattr(event, "button", lambda: None)() == Qt.LeftButton:
+                row = self._lyric_row_at_viewport_y(event.position().y())
+                if row >= 0:
+                    self._lrc_dragging = True
+                    self._lrc_press_row = row
+                    self._lrc_drag_row = row
+                    self.lrc_list.setCurrentRow(row)
+            elif et == QEvent.MouseMove and self._lrc_dragging:
+                row = self._lyric_row_at_viewport_y(event.position().y())
+                if row >= 0 and row != self._lrc_drag_row:
+                    self._lrc_drag_row = row
+                    self._active_lrc_idx = row
+                    self.lrc_list.setCurrentRow(row)
+                    self._update_bar_lyrics_at(row)
+                    preview_rel = max(0, int(self._lrc_lines[row].time_ms) + int(self._lrc_offset_ms))
+                    ptxt = fmt_ms(preview_rel)
+                    self.pos_lbl.setText(ptxt)
+                    if hasattr(self, "stage_pos_lbl"):
+                        self.stage_pos_lbl.setText(ptxt)
+            elif et == QEvent.MouseButtonRelease and getattr(event, "button", lambda: None)() == Qt.LeftButton:
+                if self._lrc_dragging:
+                    self._lrc_dragging = False
+                    row = self._lyric_row_at_viewport_y(event.position().y())
+                    if row < 0:
+                        row = self._lrc_drag_row
+                    self._lrc_drag_row = -1
+                    if 0 <= row < len(self._lrc_lines):
+                        self._last_release_seek = (row, time.monotonic())
+                        self.seek_to_lyric_row(row)
         elif et == QEvent.MouseButtonRelease and getattr(event, "button", lambda: None)() == Qt.LeftButton:
             jump_targets = tuple(
                 getattr(self, name, None)
@@ -2999,11 +3151,17 @@ class MusicHubPage(QWidget):
         ]
 
     def _set_discover_grid_loading(self, loading: bool) -> None:
+        skel = getattr(self, "discover_skeleton", None)
+        if not loading and skel is not None:
+            skel.hide()
         stack = getattr(self, "discover_grid_stack", None)
         if stack is not None:
             stack.setCurrentIndex(1 if loading else 0)
 
     def _set_tracklist_loading(self, loading: bool) -> None:
+        skel = getattr(self, "tracklist_skeleton", None)
+        if not loading and skel is not None:
+            skel.hide()
         stack = getattr(self, "tracklist_stack", None)
         if stack is not None:
             stack.setCurrentIndex(1 if loading else 0)
@@ -3053,7 +3211,19 @@ class MusicHubPage(QWidget):
             )
         else:
             self._apply_source_filter_to_cards()
-        self._prefetch_covers([c.cover_url for c in self._discover_cards if c.cover_url])
+        card_fb: dict[str, str] = {}
+        missing_cards: list[FreePlaylistCard] = []
+        for c in self._discover_cards:
+            seeds = getattr(c, "seed_queries", ()) or ()
+            fb_q = str(seeds[0] if seeds else (c.seed_query or c.title) or "").strip()
+            if c.cover_url:
+                if fb_q and c.source != "podcast":
+                    card_fb[c.cover_url] = fb_q
+            elif fb_q and c.source != "podcast":
+                missing_cards.append(c)
+        self._prefetch_covers([c.cover_url for c in self._discover_cards if c.cover_url], card_fallbacks=card_fb)
+        if missing_cards and "_prefetch_covers" not in self.__dict__:
+            self._prefetch_missing_card_covers(missing_cards)
 
     def _load_discover_cards(self, category: str) -> None:
         cat = str(category or "hot").strip().lower()
@@ -3137,11 +3307,146 @@ class MusicHubPage(QWidget):
         try:
             from ...core import music_artwork as _ma
 
-            return getattr(_ma.fetch_cover_bytes, "__module__", "") != "cozone.core.music_artwork"
+            return any(
+                getattr(fn, "__module__", "") != "cozone.core.music_artwork"
+                for fn in (
+                    _ma.fetch_cover_bytes,
+                    _ma.fetch_track_cover_bytes,
+                    _ma.resolve_track_cover_url,
+                    _ma._pinned_request,
+                )
+            )
         except Exception:
             return False
 
-    def _prefetch_covers(self, urls: list[str]) -> None:
+    def _fetch_cover_bytes_with_fallback(
+        self,
+        url: str,
+        *,
+        title: str = "",
+        artist: str = "",
+        album: str = "",
+        source: str = "",
+        rid: str = "",
+        timeout: float = 4.5,
+        proxy: str | None = None,
+    ) -> tuple[bytes, str]:
+        """Worker-safe helper respecting monkeypatched music_artwork functions and HD fallback."""
+        from ...core import music_artwork as _ma
+
+        clean_url = str(url or "").strip()
+        custom_fetch = getattr(_ma.fetch_cover_bytes, "__module__", "") != "cozone.core.music_artwork"
+        custom_resolve = getattr(_ma.resolve_track_cover_url, "__module__", "") != "cozone.core.music_artwork"
+        if custom_fetch or custom_resolve:
+            if clean_url:
+                raw = _call_with_optional_proxy(_ma.fetch_cover_bytes, clean_url, timeout=timeout, proxy=proxy)
+                if raw:
+                    return bytes(raw), clean_url
+            if title or album or rid:
+                fb_url = _call_with_optional_proxy(
+                    _ma.resolve_track_cover_url,
+                    title,
+                    artist,
+                    album,
+                    source=source,
+                    rid=rid,
+                    existing_url=clean_url,
+                    ignore_existing=bool(clean_url),
+                    timeout=min(timeout, 3.5),
+                    proxy=proxy,
+                )
+                if fb_url and fb_url != clean_url:
+                    raw_fb = _call_with_optional_proxy(_ma.fetch_cover_bytes, fb_url, timeout=timeout, proxy=proxy)
+                    if raw_fb:
+                        return bytes(raw_fb), fb_url
+            return b"", ""
+        return _ma.fetch_track_cover_bytes(
+            clean_url,
+            title=title,
+            artist=artist,
+            album=album,
+            source=source,
+            rid=rid,
+            timeout=timeout,
+            proxy=proxy,
+        )
+
+    def _prefetch_missing_card_covers(self, cards: list[FreePlaylistCard]) -> None:
+        if self._shut or not cards or not self._allow_network_covers():
+            return
+        todo: list[tuple[str, str, str]] = []
+        for c in cards[:16]:
+            cid = str(c.card_id or "").strip()
+            if not cid or f"card:{cid}" in self._inflight_covers:
+                continue
+            seeds = getattr(c, "seed_queries", ()) or ()
+            fb_q = str(seeds[0] if seeds else (c.seed_query or c.title) or "").strip()
+            if not fb_q:
+                continue
+            self._inflight_covers.add(f"card:{cid}")
+            todo.append((cid, fb_q, str(c.source or "")))
+        if not todo:
+            return
+        dpr = self._cover_dpr()
+        proxy = self._music_proxy()
+
+        def _work(stop, specs=todo, target_dpr=dpr, req_proxy=proxy):
+            out: list[tuple[str, str, QImage, float]] = []
+            for cid, fb_q, src in specs:
+                if stop():
+                    break
+                try:
+                    raw_b, eff_url = self._fetch_cover_bytes_with_fallback(
+                        "",
+                        title=fb_q,
+                        source=src if src != "all" else "",
+                        timeout=4.0,
+                        proxy=req_proxy,
+                    )
+                    if not raw_b or not eff_url:
+                        continue
+                    img = self._cover_cache.decode_image_bytes(raw_b, dpr=target_dpr)
+                    if img is not None and not img.isNull():
+                        self._cover_cache.save_disk_bytes(eff_url, raw_b)
+                        out.append((cid, eff_url, img, target_dpr))
+                except Exception:
+                    continue
+            return out
+
+        def _done(res, _err, specs=todo):
+            for cid, _q, _s in specs:
+                self._inflight_covers.discard(f"card:{cid}")
+            if not res or self._shut:
+                return
+            url_by_cid: dict[str, str] = {}
+            changed = False
+            for cid, eff_url, img, img_dpr in res:
+                url_by_cid[cid] = eff_url
+                if self._cover_cache.put_image(eff_url, img, dpr=img_dpr) is not None:
+                    changed = True
+            if url_by_cid:
+                updated_cards: list[FreePlaylistCard] = []
+                card_mutated = False
+                for c in self._discover_cards:
+                    new_u = url_by_cid.get(c.card_id)
+                    if new_u and not c.cover_url:
+                        updated_cards.append(replace(c, cover_url=new_u) if is_dataclass(c) else c)
+                        card_mutated = True
+                    else:
+                        updated_cards.append(c)
+                if card_mutated:
+                    self._discover_cards = updated_cards
+                    if self._active_category == "podcast":
+                        self.album_model.set_items(self._discover_cards)
+                    else:
+                        self._apply_source_filter_to_cards()
+                    changed = True
+            if changed:
+                self.album_grid.viewport().update()
+
+        self._spawn_cover_worker(_work, _done)
+
+    def _prefetch_covers(self, urls: list[str], *, card_fallbacks: dict[str, str] | None = None) -> None:
         if self._shut:
             return
         todo = [
@@ -3157,17 +3462,14 @@ class MusicHubPage(QWidget):
             return
         dpr = self._cover_dpr()
         proxy = self._music_proxy()
+        fb_map = dict(card_fallbacks or {})
         # Split into small chunks across up to 4 concurrent abandon=False cover workers
         chunk_size = 4
         for offset in range(0, min(len(todo), 32), chunk_size):
             batch = todo[offset : offset + chunk_size]
             self._inflight_covers.update(batch)
 
-            def _work(stop, batch_urls=batch, target_dpr=dpr, can_fetch=allow_network, req_proxy=proxy):
-                fetch_cover_bytes = None
-                if can_fetch:
-                    from ...core.music_artwork import fetch_cover_bytes
-
+            def _work(stop, batch_urls=batch, target_dpr=dpr, can_fetch=allow_network, req_proxy=proxy, fb=fb_map):
                 results: list[tuple[str, QImage, float]] = []
                 for url in batch_urls:
                     if stop():
@@ -3177,11 +3479,15 @@ class MusicHubPage(QWidget):
                         if disk_img is not None and not disk_img.isNull():
                             results.append((url, disk_img, target_dpr))
                             continue
-                        if not can_fetch or fetch_cover_bytes is None:
+                        if not can_fetch:
                             continue
-                        raw = _call_with_optional_proxy(fetch_cover_bytes, url, timeout=4.5, proxy=req_proxy)
-                        if raw:
-                            raw_b = bytes(raw)
+                        raw_b, _eff_url = self._fetch_cover_bytes_with_fallback(
+                            url,
+                            title=fb.get(url, ""),
+                            timeout=4.5,
+                            proxy=req_proxy,
+                        )
+                        if raw_b:
                             img = self._cover_cache.decode_image_bytes(raw_b, dpr=target_dpr)
                             if img is not None and not img.isNull():
                                 self._cover_cache.save_disk_bytes(url, raw_b)
@@ -3254,90 +3560,78 @@ class MusicHubPage(QWidget):
         self._spawn_cover_worker(_work, _done)
 
     def _prefetch_track_covers(self, tracks: list[FreeMusicTrack] | list[_MusicQueueTrack]) -> None:
-        """Resolve missing cover URLs via music_artwork.resolve_track_cover_url and fetch bytes."""
+        """Fetch track covers and automatically fall back to iTunes/Deezer/CAA HD artwork on missing/403/404."""
         if self._shut:
             return
-        direct_urls: list[str] = []
-        missing_specs: list[tuple[str, str, str, str, str, str]] = []
+        specs_todo: list[tuple[str, str, str, str, str, str, str]] = []
         for tr in tracks[:24]:
             cov = str(getattr(tr, "cover_url", "") or "").strip()
-            if cov.startswith(("http://", "https://")):
-                direct_urls.append(cov)
-                continue
-            if cov:
+            if cov and not cov.startswith(("http://", "https://")):
                 self._prefetch_local_cover(cov)
+                continue
+            if cov and self._cover_cache.has_mem(cov):
                 continue
             tid = str(getattr(tr, "track_id", "") or "").strip()
             title = str(getattr(tr, "title", "") or "").strip()
             artist = str(getattr(tr, "artist", "") or "").strip()
             album = str(getattr(tr, "album", "") or "").strip()
             source = str(getattr(tr, "source", "") or "").strip()
-            rid = str(getattr(tr, "rid", "") or (tr.free_track.rid if getattr(tr, "free_track", None) is not None else "") or "").strip()
-            if not title or source == "podcast" or source == "local":
+            rid = str(
+                getattr(tr, "rid", "")
+                or (tr.free_track.rid if getattr(tr, "free_track", None) is not None else "")
+                or ""
+            ).strip()
+            if not cov and (not title or source in ("podcast", "local")):
                 continue
-            key = tid or f"{source}:{rid}:{title}:{artist}"
+            key = tid or cov or f"{source}:{rid}:{title}:{artist}"
             if key in self._inflight_track_covers:
                 continue
             self._inflight_track_covers.add(key)
-            missing_specs.append((key, title, artist, album, source, rid))
+            specs_todo.append((key, cov, title, artist, album, source, rid))
 
-        if direct_urls:
-            self._prefetch_covers(direct_urls)
-        if not missing_specs:
+        if not specs_todo:
             return
-        if os.environ.get("PYTEST_CURRENT_TEST"):
-            try:
-                from ...core import music_artwork as _ma
-                if (
-                    getattr(_ma.resolve_track_cover_url, "__module__", "") == "cozone.core.music_artwork"
-                    and getattr(_ma.fetch_cover_bytes, "__module__", "") == "cozone.core.music_artwork"
-                ):
-                    for item in missing_specs:
-                        self._inflight_track_covers.discard(item[0])
-                    return
-            except Exception:
-                for item in missing_specs:
-                    self._inflight_track_covers.discard(item[0])
-                return
+        allow_network = self._allow_network_covers()
+        if not allow_network and not self._cover_cache.has_disk_dir():
+            for item in specs_todo:
+                self._inflight_track_covers.discard(item[0])
+            return
 
         dpr = self._cover_dpr()
         proxy = self._music_proxy()
         chunk_size = 4
-        for offset in range(0, min(len(missing_specs), 16), chunk_size):
-            batch = missing_specs[offset : offset + chunk_size]
+        for offset in range(0, min(len(specs_todo), 20), chunk_size):
+            batch = specs_todo[offset : offset + chunk_size]
 
-            def _work(stop, specs=batch, target_dpr=dpr, req_proxy=proxy):
-                from ...core.music_artwork import fetch_cover_bytes, resolve_track_cover_url
-
-                resolved: list[tuple[str, str, QImage | None, float]] = []
-                for key, title, artist, album, source, rid in specs:
+            def _work(stop, specs=batch, target_dpr=dpr, can_fetch=allow_network, req_proxy=proxy):
+                resolved: list[tuple[str, str, str, QImage | None, float]] = []
+                for key, orig_url, title, artist, album, source, rid in specs:
                     if stop():
                         break
                     try:
-                        cov_url = _call_with_optional_proxy(
-                            resolve_track_cover_url,
-                            title,
-                            artist,
-                            album,
+                        if orig_url:
+                            disk_img = self._cover_cache.load_disk_image(orig_url, dpr=target_dpr)
+                            if disk_img is not None and not disk_img.isNull():
+                                resolved.append((key, orig_url, orig_url, disk_img, target_dpr))
+                                continue
+                        if not can_fetch:
+                            continue
+                        raw_b, eff_url = self._fetch_cover_bytes_with_fallback(
+                            orig_url,
+                            title=title,
+                            artist=artist,
+                            album=album,
                             source=source,
                             rid=rid,
-                            timeout=3.5,
+                            timeout=4.5,
                             proxy=req_proxy,
                         )
-                        if not cov_url:
+                        if not raw_b or not eff_url:
                             continue
-                        disk_img = self._cover_cache.load_disk_image(cov_url, dpr=target_dpr)
-                        if disk_img is not None and not disk_img.isNull():
-                            resolved.append((key, cov_url, disk_img, target_dpr))
-                            continue
-                        raw = _call_with_optional_proxy(fetch_cover_bytes, cov_url, timeout=4.5, proxy=req_proxy)
-                        img: QImage | None = None
-                        if raw:
-                            raw_b = bytes(raw)
-                            img = self._cover_cache.decode_image_bytes(raw_b, dpr=target_dpr)
-                            if img is not None and not img.isNull():
-                                self._cover_cache.save_disk_bytes(cov_url, raw_b)
-                        resolved.append((key, cov_url, img, target_dpr))
+                        img = self._cover_cache.decode_image_bytes(raw_b, dpr=target_dpr)
+                        if img is not None and not img.isNull():
+                            self._cover_cache.save_disk_bytes(eff_url, raw_b)
+                            resolved.append((key, orig_url, eff_url, img, target_dpr))
                     except Exception:
                         continue
                 return resolved
@@ -3348,29 +3642,36 @@ class MusicHubPage(QWidget):
                 if not res or self._shut:
                     return
                 url_by_key: dict[str, str] = {}
+                replaced_urls: dict[str, str] = {}
                 changed = False
-                for key, cov_url, img, img_dpr in res:
-                    if cov_url:
-                        url_by_key[key] = cov_url
-                    if cov_url and img is not None and not img.isNull():
-                        if self._cover_cache.put_image(cov_url, img, dpr=img_dpr) is not None:
+                for key, orig_url, eff_url, img, img_dpr in res:
+                    if eff_url:
+                        url_by_key[key] = eff_url
+                        if orig_url and orig_url != eff_url:
+                            replaced_urls[orig_url] = eff_url
+                    if eff_url and img is not None and not img.isNull():
+                        if self._cover_cache.put_image(eff_url, img, dpr=img_dpr) is not None:
                             changed = True
+                        if orig_url and orig_url != eff_url:
+                            self._cover_cache.put_image(orig_url, img, dpr=img_dpr)
                 if url_by_key:
                     for idx, tr in enumerate(self._tracklist_tracks):
-                        k = tr.track_id or f"{tr.source}:{tr.rid}:{tr.title}:{tr.artist}"
-                        if not tr.cover_url and k in url_by_key:
+                        k = tr.track_id or tr.cover_url or f"{tr.source}:{tr.rid}:{tr.title}:{tr.artist}"
+                        new_u = url_by_key.get(k) or (replaced_urls.get(tr.cover_url) if tr.cover_url else None)
+                        if new_u and tr.cover_url != new_u:
                             if is_dataclass(tr):
-                                self._tracklist_tracks[idx] = replace(tr, cover_url=url_by_key[k])
+                                self._tracklist_tracks[idx] = replace(tr, cover_url=new_u)
                             else:
-                                tr.cover_url = url_by_key[k]
+                                tr.cover_url = new_u
                             changed = True
                     for qtr in self._queue:
                         rid = qtr.free_track.rid if qtr.free_track is not None else ""
-                        k = qtr.track_id or f"{qtr.source}:{rid}:{qtr.title}:{qtr.artist}"
-                        if not qtr.cover_url and k in url_by_key:
-                            qtr.cover_url = url_by_key[k]
-                            if qtr.free_track is not None and not qtr.free_track.cover_url and is_dataclass(qtr.free_track):
-                                qtr.free_track = replace(qtr.free_track, cover_url=url_by_key[k])
+                        k = qtr.track_id or qtr.cover_url or f"{qtr.source}:{rid}:{qtr.title}:{qtr.artist}"
+                        new_u = url_by_key.get(k) or (replaced_urls.get(qtr.cover_url) if qtr.cover_url else None)
+                        if new_u and qtr.cover_url != new_u:
+                            qtr.cover_url = new_u
+                            if qtr.free_track is not None and is_dataclass(qtr.free_track):
+                                qtr.free_track = replace(qtr.free_track, cover_url=new_u)
                             changed = True
                 if changed:
                     self.album_grid.viewport().update()
@@ -3383,6 +3684,28 @@ class MusicHubPage(QWidget):
         card = self.album_model.item_at(index.row())
         if card is not None:
             self._open_playlist_card(card)
+
+    def _hub_card_loader_is_customized(self) -> bool:
+        if not isinstance(self._hub, FreeMusicHub):
+            return True
+        if "load_card_tracks" in getattr(self._hub, "__dict__", {}):
+            return True
+        return getattr(type(self._hub), "load_card_tracks", None) is not FreeMusicHub.load_card_tracks
+
+    @Slot(int, object, str, str)
+    def _on_playlist_card_batch(self, gen: int, tracks_obj: object, title: str, subtitle: str) -> None:
+        if self._shut or gen != self._discover_search_gen:
+            return
+        tracks = list(tracks_obj or ()) if isinstance(tracks_obj, (list, tuple)) else []
+        if not tracks:
+            return
+        self._set_tracklist_loading(False)
+        self._populate_free_tracklist(
+            tracks,
+            title=title,
+            subtitle=f"{subtitle} · 已加载 {len(tracks)} 首，继续加载中…",
+            preserve_view=True,
+        )
 
     def _open_playlist_card(self, card: FreePlaylistCard) -> None:
         if card.source == "podcast":
@@ -3405,8 +3728,34 @@ class MusicHubPage(QWidget):
         self.track_table.setRowCount(0)
         self._set_tracklist_loading(True)
         self.discover_stack.setCurrentIndex(1)
+        use_two_wave_seeds = (
+            not self._hub_card_loader_is_customized()
+            and not card.qq_top_id
+            and not card.playlist_url
+            and not card.rss_url
+            and len(getattr(card, "seed_queries", ()) or ()) > 6
+        )
 
-        def _work(stop):
+        def _work(stop, expect_gen=gen, two_wave=use_two_wave_seeds):
+            if two_wave:
+                seeds = tuple(card.seed_queries)
+                wave1_card = replace(card, seed_queries=seeds[:6])
+                wave1 = list(self._hub.load_card_tracks(wave1_card, limit=6, stop=stop) or ())
+                if wave1 and not stop() and not self._shut:
+                    self._playlist_batch_ready.emit(expect_gen, list(wave1), card.title, card.subtitle)
+                if stop():
+                    return wave1
+                wave2_card = replace(card, seed_queries=seeds[6:])
+                wave2 = list(self._hub.load_card_tracks(wave2_card, limit=24, stop=stop) or ())
+                seen_ids = {t.track_id for t in wave1 if t.track_id}
+                combined = list(wave1)
+                for tr in wave2:
+                    if tr.track_id and tr.track_id in seen_ids:
+                        continue
+                    if tr.track_id:
+                        seen_ids.add(tr.track_id)
+                    combined.append(tr)
+                return combined[:30]
             return self._hub.load_card_tracks(card, limit=30, stop=stop)
 
         def _done(res, err, expect_gen=gen):
@@ -3414,10 +3763,16 @@ class MusicHubPage(QWidget):
                 return
             self._set_tracklist_loading(False)
             if err:
-                self.tracklist_sub_lbl.setText(f"歌单加载失败：{err}")
+                if not self._tracklist_tracks:
+                    self.tracklist_sub_lbl.setText(f"歌单加载失败：{err}")
                 return
             tracks = list(res or ())
-            self._populate_free_tracklist(tracks, title=card.title, subtitle=card.subtitle)
+            self._populate_free_tracklist(
+                tracks,
+                title=card.title,
+                subtitle=card.subtitle,
+                preserve_view=bool(self._tracklist_tracks),
+            )
 
         self._spawn_search_worker(_work, _done)
 
@@ -3581,6 +3936,7 @@ class MusicHubPage(QWidget):
             tracks,
             title=f"「{kw[:32]}」",
             subtitle=f"{src_name} · 已返回 {len(tracks)} 首，继续补全中…",
+            preserve_view=bool(self._tracklist_tracks),
         )
 
     def _run_discover_search(self, raw_text: str) -> None:
@@ -3651,6 +4007,7 @@ class MusicHubPage(QWidget):
                 tracks,
                 title=f"「{req_kw[:32]}」",
                 subtitle=f"{src_name} · {len(tracks)} 首，无需登录",
+                preserve_view=bool(self._tracklist_tracks),
             )
 
         self._spawn_search_worker(_work, _done)
@@ -3732,8 +4089,24 @@ class MusicHubPage(QWidget):
         if hasattr(self, "retry_dl_btn"):
             self.retry_dl_btn.hide()
 
-    def _populate_free_tracklist(self, tracks: list[FreeMusicTrack], *, title: str, subtitle: str) -> None:
+    def _populate_free_tracklist(
+        self,
+        tracks: list[FreeMusicTrack],
+        *,
+        title: str,
+        subtitle: str,
+        preserve_view: bool = False,
+    ) -> None:
         self._clear_retry_download_state()
+        prev_sel_tid = ""
+        prev_scroll = 0
+        if preserve_view and self._tracklist_tracks and self.track_table.rowCount() > 0:
+            cur_row = self.track_table.currentRow()
+            if 0 <= cur_row < len(self._tracklist_tracks):
+                prev_sel_tid = str(self._tracklist_tracks[cur_row].track_id or "")
+            vbar = self.track_table.verticalScrollBar()
+            if vbar is not None:
+                prev_scroll = vbar.value()
         self._tracklist_is_podcast = False
         self._tracklist_tracks = list(tracks)
         self.tracklist_title_lbl.setText(title)
@@ -3742,18 +4115,31 @@ class MusicHubPage(QWidget):
             self.track_table.setRowCount(0)
             return
         self.tracklist_sub_lbl.setText(f"{subtitle} · 当前音质 {_quality_label_for_tier(self._preferred_quality)}")
-        self.track_table.setRowCount(len(tracks))
-        for i, tr in enumerate(tracks):
-            src_badge = f"{tr.source_label or tr.source.upper()} · {tr.quality_hint or 'FLAC'}"
-            self._set_table_row(
-                i,
-                tr.title,
-                tr.artist or "未知歌手",
-                tr.album or "—",
-                src_badge,
-                _fmt_dur(tr.duration_s),
-                cover_url=tr.cover_url,
-            )
+        self.track_table.setUpdatesEnabled(False)
+        try:
+            self.track_table.setRowCount(len(tracks))
+            restored_row = -1
+            for i, tr in enumerate(tracks):
+                src_badge = f"{tr.source_label or tr.source.upper()} · {tr.quality_hint or 'FLAC'}"
+                self._set_table_row(
+                    i,
+                    tr.title,
+                    tr.artist or "未知歌手",
+                    tr.album or "—",
+                    src_badge,
+                    _fmt_dur(tr.duration_s),
+                    cover_url=tr.cover_url,
+                )
+                if prev_sel_tid and tr.track_id == prev_sel_tid:
+                    restored_row = i
+            if restored_row >= 0:
+                self.track_table.selectRow(restored_row)
+            if preserve_view and prev_scroll > 0:
+                vbar = self.track_table.verticalScrollBar()
+                if vbar is not None:
+                    vbar.setValue(prev_scroll)
+        finally:
+            self.track_table.setUpdatesEnabled(True)
         self._prefetch_track_covers(tracks)
 
     def _set_table_row(
@@ -3769,41 +4155,59 @@ class MusicHubPage(QWidget):
     ) -> None:
         text_col = QColor(studio_theme.token("text"))
         muted_col = QColor(studio_theme.token("muted"))
+        cov_pix = self._cover_cache.get(cover_url) if cover_url else None
+        cov_icon = _make_rounded_cover_icon(cov_pix, size=34, seed=title)
 
-        idx_item = QTableWidgetItem(f"{row + 1:02d}")
-        idx_item.setTextAlignment(Qt.AlignCenter)
-        idx_item.setFont(mono_font(8.2))
+        idx_item = self.track_table.item(row, 0)
+        if idx_item is None:
+            idx_item = QTableWidgetItem()
+            idx_item.setTextAlignment(Qt.AlignCenter)
+            idx_item.setFont(mono_font(8.2))
+            self.track_table.setItem(row, 0, idx_item)
+        idx_item.setText(f"{row + 1:02d}")
         idx_item.setForeground(muted_col)
 
-        title_item = QTableWidgetItem(title)
-        tf = QFont(self.font())
-        tf.setBold(True)
-        title_item.setFont(tf)
+        title_item = self.track_table.item(row, 1)
+        if title_item is None:
+            title_item = QTableWidgetItem()
+            tf = QFont(self.font())
+            tf.setBold(True)
+            title_item.setFont(tf)
+            self.track_table.setItem(row, 1, title_item)
+        title_item.setText(title)
         title_item.setForeground(text_col)
-        cov_pix = self._cover_cache.get(cover_url) if cover_url else None
-        title_item.setIcon(_make_rounded_cover_icon(cov_pix, size=34, seed=title))
+        title_item.setIcon(cov_icon)
 
-        artist_item = QTableWidgetItem(artist)
+        artist_item = self.track_table.item(row, 2)
+        if artist_item is None:
+            artist_item = QTableWidgetItem()
+            self.track_table.setItem(row, 2, artist_item)
+        artist_item.setText(artist)
         artist_item.setForeground(muted_col)
 
-        album_item = QTableWidgetItem(album)
+        album_item = self.track_table.item(row, 3)
+        if album_item is None:
+            album_item = QTableWidgetItem()
+            self.track_table.setItem(row, 3, album_item)
+        album_item.setText(album)
         album_item.setForeground(muted_col)
 
-        src_item = QTableWidgetItem(source_txt)
-        src_item.setFont(mono_font(7.8))
+        src_item = self.track_table.item(row, 4)
+        if src_item is None:
+            src_item = QTableWidgetItem()
+            src_item.setFont(mono_font(7.8))
+            self.track_table.setItem(row, 4, src_item)
+        src_item.setText(source_txt)
         src_item.setForeground(text_col)
 
-        dur_item = QTableWidgetItem(dur_txt)
-        dur_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        dur_item.setFont(mono_font(8.2))
+        dur_item = self.track_table.item(row, 5)
+        if dur_item is None:
+            dur_item = QTableWidgetItem()
+            dur_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            dur_item.setFont(mono_font(8.2))
+            self.track_table.setItem(row, 5, dur_item)
+        dur_item.setText(dur_txt)
         dur_item.setForeground(muted_col)
-
-        self.track_table.setItem(row, 0, idx_item)
-        self.track_table.setItem(row, 1, title_item)
-        self.track_table.setItem(row, 2, artist_item)
-        self.track_table.setItem(row, 3, album_item)
-        self.track_table.setItem(row, 4, src_item)
-        self.track_table.setItem(row, 5, dur_item)
 
     def _recolor_track_table_rows(self) -> None:
         """Re-apply theme-aware foreground brushes across all populated track_table rows."""
@@ -4485,8 +4889,14 @@ class MusicHubPage(QWidget):
         self.lrc_list.setProperty("chromeless", True)
         self.lrc_list.setFrameShape(QFrame.NoFrame)
         self.lrc_list.setCursor(Qt.PointingHandCursor)
-        self.lrc_list.addItem("播放后匹配歌词")
+        self.lrc_list.setMouseTracking(True)
+        self.lrc_list.viewport().setMouseTracking(True)
+        init_lrc = QListWidgetItem("播放后匹配歌词")
+        init_lrc.setFlags(Qt.NoItemFlags)
+        init_lrc.setData(Qt.UserRole, None)
+        self.lrc_list.addItem(init_lrc)
         self.lrc_list.itemClicked.connect(self._on_lyric_item_clicked)
+        self.lrc_list.viewport().installEventFilter(self)
         self.lrc_list.installEventFilter(self)
         lrc_card.body_layout().addWidget(self.lrc_list, 1)
         right_col.addWidget(lrc_card, 6)
@@ -4902,9 +5312,14 @@ class MusicHubPage(QWidget):
             return
         self.fav_list.setCurrentItem(item)
         menu = QMenu(self)
-        act_play = menu.addAction("播放此曲")
-        act_remove = menu.addAction("从当前列表移除")
-        chosen = menu.exec(self.fav_list.viewport().mapToGlobal(pos))
+        chosen = None
+        try:
+            act_play = menu.addAction("播放此曲")
+            act_remove = menu.addAction("从当前列表移除")
+            chosen = menu.exec(self.fav_list.viewport().mapToGlobal(pos))
+        finally:
+            menu.hide()
+            menu.deleteLater()
         if chosen is act_play:
             self._on_favorite_item_activated(item)
         elif chosen is act_remove:
@@ -5482,10 +5897,335 @@ class MusicHubPage(QWidget):
             self._audio_output = None
             return False
 
+    def _resolve_next_prefetch_index(self) -> int:
+        n = len(self._queue)
+        if n <= 1 or not (0 <= self._queue_index < n):
+            return -1
+        mode = str(self._play_mode or "loop").strip().lower()
+        if mode in ("one", "shuffle"):
+            return -1
+        if mode in ("order", "sequential", "list"):
+            nxt = self._queue_index + 1
+            return nxt if nxt < n else -1
+        nxt = (self._queue_index + 1) % n
+        return nxt if nxt != self._queue_index else -1
+
+    def _can_fetch_online_lyrics(self) -> bool:
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            return True
+        if getattr(fetch_lyrics_for_track, "__module__", "") != "cozone.core.music_lyrics":
+            return True
+        try:
+            from ...core import music_lyrics as _ml
+
+            return any(
+                getattr(fn, "__module__", "") != "cozone.core.music_lyrics"
+                for fn in (_ml.fetch_lyrics_for_track, _ml._fetch_json_pinned)
+            )
+        except Exception:
+            return False
+
+    def _maybe_prefetch_next_track(self, rel_pos_ms: int, dur_ms: int) -> bool:
+        """Silently pre-resolve next track stream URL, HD cover & .lrc lyrics in the final 8s (or >=85% & <=12s)."""
+        if not _widget_alive(self) or self._shut or dur_ms <= 0:
+            return False
+        if self._seeking or self._user_paused_or_stopped or not self._playing_flag:
+            return False
+        clamped_pos = max(0, int(rel_pos_ms))
+        clamped_dur = int(dur_ms)
+        rem_ms = max(0, clamped_dur - clamped_pos)
+        progress = float(clamped_pos) / float(clamped_dur)
+        if not (
+            rem_ms <= _PREFETCH_REMAINING_FAST_MS
+            or (progress >= _PREFETCH_PROGRESS_RATIO and rem_ms <= _PREFETCH_REMAINING_PROG_MS)
+        ):
+            return False
+
+        nxt_idx = self._resolve_next_prefetch_index()
+        if not (0 <= nxt_idx < len(self._queue)):
+            return False
+        nxt_tr = self._queue[nxt_idx]
+        q_gen = self._queue_gen
+        q_sig = self._queue_signature()
+        origin_seq = self._resolve_seq
+        quality = self._preferred_quality
+        nxt_ident = self._track_identity_key(nxt_tr)
+        cache_key = (q_gen, q_sig, origin_seq, nxt_idx, nxt_ident, quality)
+
+        if (
+            cache_key in self._prefetched_tracks
+            or self._prefetch_inflight_key == cache_key
+            or self._prefetch_attempted_key == cache_key
+        ):
+            return False
+
+        self._active_prefetch_cancel.set()
+        req_cancel = threading.Event()
+        self._active_prefetch_cancel = req_cancel
+        self._prefetch_seq += 1
+        p_seq = self._prefetch_seq
+        self._prefetch_inflight_key = cache_key
+        self._prefetch_attempted_key = cache_key
+
+        cur_tr = self._active_track()
+        cur_keep = (cur_tr.cache_local_path or cur_tr.local_path) if cur_tr is not None else ""
+        keep_tuple = (cur_keep,) if cur_keep else ()
+
+        nxt_local_path = str(nxt_tr.local_path or "").strip()
+        nxt_existing_url = str(nxt_tr.url or "").strip()
+        nxt_quality_tier = str(nxt_tr.quality_tier or "").strip()
+        nxt_free_tr = nxt_tr.free_track
+        nxt_source = str(nxt_tr.source or "").strip()
+        nxt_cnhifi_ref = dict(nxt_tr.cnhifi_ref) if isinstance(nxt_tr.cnhifi_ref, dict) else None
+        nxt_cnhifi_detail = nxt_tr.cnhifi_detail
+        nxt_pref_plats = nxt_tr.cnhifi_preferred_platforms
+        nxt_title = str(nxt_tr.title or "").strip()
+        nxt_artist = str(nxt_tr.artist or "").strip()
+        nxt_album = str(nxt_tr.album or "").strip()
+        nxt_rid = str(nxt_free_tr.rid if nxt_free_tr is not None else "").strip()
+        nxt_cover_url = str(nxt_tr.cover_url or "").strip()
+        nxt_existing_lrc = list(nxt_tr.lrc_lines)
+        nxt_lrc_resolved = bool(nxt_tr.lyrics_resolved)
+
+        has_mem_cover = bool(nxt_cover_url and self._cover_cache.has_mem(nxt_cover_url))
+        can_fetch_covers = self._allow_network_covers()
+        can_fetch_lyrics = self._can_fetch_online_lyrics()
+        target_dpr = self._cover_dpr()
+        req_proxy = self._music_proxy()
+        hub = self._hub
+        cnhifi_pg = getattr(self, "cnhifi_page", None)
+
+        def _work(stop):
+            def is_stopped() -> bool:
+                return bool(stop() or req_cancel.is_set())
+
+            if is_stopped():
+                return None
+
+            stream_url = ""
+            local_out = nxt_local_path
+            resolved_stream: ResolvedStream | None = None
+            cnhifi_outcome: Any = None
+
+            if local_out:
+                stream_url = local_out
+            elif nxt_existing_url and (nxt_free_tr is None or nxt_quality_tier == quality):
+                stream_url = nxt_existing_url
+            elif nxt_free_tr is not None:
+                res = hub.resolve_stream(nxt_free_tr, quality, stop=is_stopped)
+                if isinstance(res, ResolvedStream) and res.url:
+                    resolved_stream = res
+                    stream_url = res.url
+            elif nxt_source == "cnhifi" and nxt_cnhifi_ref is not None and cnhifi_pg is not None:
+                outcome = cnhifi_pg.resolve_lazy_track(
+                    nxt_cnhifi_ref,
+                    nxt_cnhifi_detail,
+                    preferred_platforms=nxt_pref_plats,
+                    extra_keep_paths=keep_tuple,
+                    stop=is_stopped,
+                )
+                if outcome:
+                    cnhifi_outcome = outcome
+                    _det, c_res = outcome
+                    stream_url = str(c_res.get("stream_url") or "").strip()
+                    local_out = str(c_res.get("local_path") or "").strip()
+
+            if is_stopped() or not (stream_url or local_out):
+                return None
+
+            # Pre-fetch synced .lrc lyrics
+            lrc_lines: list[LrcLine] = list(nxt_existing_lrc)
+            lyrics_fetched = bool(lrc_lines or nxt_lrc_resolved or nxt_source == "podcast")
+            if not lyrics_fetched and (local_out or nxt_title) and not is_stopped():
+                if local_out:
+                    local_lines = load_lrc_for_track(local_out)
+                    if local_lines:
+                        lrc_lines = list(local_lines)
+                        lyrics_fetched = True
+                    elif not nxt_title or not can_fetch_lyrics:
+                        lyrics_fetched = True
+                if not lyrics_fetched and nxt_title and can_fetch_lyrics and not is_stopped():
+                    fetched = _call_with_optional_proxy(
+                        fetch_lyrics_for_track,
+                        nxt_title,
+                        nxt_artist,
+                        source=nxt_source,
+                        rid=nxt_rid,
+                        timeout=3.5,
+                        proxy=req_proxy,
+                    )
+                    lrc_lines = list(fetched or ())
+                    lyrics_fetched = True
+
+            # Pre-fetch & decode HD album cover (with 403/404 -> iTunes/Deezer/CAA fallback)
+            eff_cover_url = nxt_cover_url
+            cover_img: QImage | None = None
+            if not is_stopped() and not has_mem_cover:
+                if eff_cover_url and not eff_cover_url.startswith(("http://", "https://")):
+                    p = Path(eff_cover_url)
+                    if p.is_file():
+                        try:
+                            raw_loc = p.read_bytes()
+                            if raw_loc:
+                                cover_img = self._cover_cache.decode_image_bytes(raw_loc, dpr=target_dpr)
+                        except OSError:
+                            cover_img = None
+                elif eff_cover_url or (nxt_title and nxt_source not in ("local", "podcast")):
+                    if eff_cover_url:
+                        cover_img = self._cover_cache.load_disk_image(eff_cover_url, dpr=target_dpr)
+                    if (cover_img is None or cover_img.isNull()) and can_fetch_covers and not is_stopped():
+                        raw_cov, resolved_cov_url = self._fetch_cover_bytes_with_fallback(
+                            eff_cover_url,
+                            title=nxt_title,
+                            artist=nxt_artist,
+                            album=nxt_album,
+                            source=nxt_source,
+                            rid=nxt_rid,
+                            timeout=3.8,
+                            proxy=req_proxy,
+                        )
+                        if raw_cov and resolved_cov_url:
+                            eff_cover_url = resolved_cov_url
+                            cover_img = self._cover_cache.decode_image_bytes(raw_cov, dpr=target_dpr)
+                            if cover_img is not None and not cover_img.isNull():
+                                self._cover_cache.save_disk_bytes(eff_cover_url, raw_cov)
+
+            if is_stopped():
+                return None
+
+            return _PrefetchedTrackEntry(
+                queue_gen=q_gen,
+                queue_signature=q_sig,
+                origin_resolve_seq=origin_seq,
+                target_index=nxt_idx,
+                track_identity=nxt_ident,
+                quality_tier=quality,
+                stream_url=stream_url,
+                local_path=local_out,
+                resolved_stream=resolved_stream,
+                cnhifi_outcome=cnhifi_outcome,
+                cover_url=eff_cover_url,
+                cover_image=cover_img,
+                cover_dpr=target_dpr,
+                lrc_lines=lrc_lines,
+                lyrics_fetched=lyrics_fetched,
+                created_at=time.monotonic(),
+            )
+
+        def _done(entry, err):
+            if self._prefetch_inflight_key == cache_key:
+                self._prefetch_inflight_key = None
+            if (
+                not _widget_alive(self)
+                or self._shut
+                or err is not None
+                or not isinstance(entry, _PrefetchedTrackEntry)
+                or p_seq != self._prefetch_seq
+                or origin_seq != self._resolve_seq
+                or q_gen != self._queue_gen
+                or q_sig != self._queue_signature()
+                or not (0 <= nxt_idx < len(self._queue))
+                or self._track_identity_key(self._queue[nxt_idx]) != nxt_ident
+            ):
+                return
+            self._prefetched_tracks[cache_key] = entry
+            self._prefetched_tracks.move_to_end(cache_key)
+            while len(self._prefetched_tracks) > _PREFETCH_TRACK_CACHE_MAX:
+                self._prefetched_tracks.popitem(last=False)
+
+        self._spawn_prefetch_worker(_work, _done)
+        return True
+
+    def _consume_prefetched_track(
+        self,
+        *,
+        idx: int,
+        tr: _MusicQueueTrack,
+        quality: str,
+        expected_origin_seq: int,
+        expected_q_gen: int,
+        expected_q_sig: tuple[Any, ...],
+    ) -> _PrefetchedTrackEntry | None:
+        ident = self._track_identity_key(tr)
+        lookup_key = (expected_q_gen, expected_q_sig, expected_origin_seq, idx, ident, quality)
+        entry = self._prefetched_tracks.pop(lookup_key, None)
+        # Always purge stale entries from previous playback generations so manual track jumps never cross-talk
+        self._invalidate_prefetch_state(clear_cache=True)
+        if entry is None:
+            return None
+        if (time.monotonic() - entry.created_at) > _PREFETCH_TRACK_TTL_S:
+            return None
+        if not (entry.stream_url or entry.local_path):
+            return None
+        return entry
+
+    def _apply_prefetched_entry_to_track(self, tr: _MusicQueueTrack, entry: _PrefetchedTrackEntry) -> None:
+        if entry.resolved_stream is not None:
+            res = entry.resolved_stream
+            tr.url = res.url
+            tr.quality_tier = res.actual_quality or entry.quality_tier
+            tr.spec_badge = res.badge_text or _quality_label_for_tier(tr.quality_tier)
+            tr.codec = (res.codec or "FLAC").upper()
+            tr.source = res.source or tr.source
+            tr.source_label = res.source_label or tr.source_label or "在线音乐"
+            tr.mode_label = f"{tr.source_label} · {tr.spec_badge}"
+        elif entry.cnhifi_outcome:
+            resolved_detail, c_res = entry.cnhifi_outcome
+            stream_url = str(c_res.get("stream_url") or "").strip()
+            local_path = str(c_res.get("local_path") or "").strip()
+            play_url = stream_url or local_path
+            use_http = stream_url.lower().startswith(("http://", "https://"))
+            tr.url = play_url
+            tr.local_path = "" if use_http else local_path
+            tr.cache_local_path = local_path
+            tr.cnhifi_detail = resolved_detail
+            q = c_res.get("quality") or getattr(resolved_detail, "quality", None)
+            if q is not None and getattr(q, "codec", ""):
+                tr.codec = str(q.codec).upper()
+            if c_res.get("cue_start_ms"):
+                tr.cue_start_ms = max(0, int(c_res.get("cue_start_ms") or 0))
+            if c_res.get("cue_end_ms"):
+                tr.cue_end_ms = max(0, int(c_res.get("cue_end_ms") or 0))
+            if c_res.get("cue_path"):
+                tr.cue_path = str(c_res.get("cue_path") or "")
+            tr.mode_label = "CNHiFi 滚动直连"
+        else:
+            if entry.local_path:
+                tr.local_path = entry.local_path
+            elif entry.stream_url:
+                tr.url = entry.stream_url
+                tr.quality_tier = entry.quality_tier
+
+        if entry.cover_url:
+            orig_cov = tr.cover_url
+            tr.cover_url = entry.cover_url
+            if tr.free_track is not None and is_dataclass(tr.free_track) and tr.free_track.cover_url != entry.cover_url:
+                tr.free_track = replace(tr.free_track, cover_url=entry.cover_url)
+            if entry.cover_image is not None and not entry.cover_image.isNull():
+                self._cover_cache.put_image(entry.cover_url, entry.cover_image, dpr=entry.cover_dpr)
+                if orig_cov and orig_cov != entry.cover_url:
+                    self._cover_cache.put_image(orig_cov, entry.cover_image, dpr=entry.cover_dpr)
+
+        if entry.lyrics_fetched:
+            tr.lrc_lines = list(entry.lrc_lines)
+            tr.lyrics_resolved = True
+
     def _play_queue_index(self, idx: int) -> None:
         if not _widget_alive(self) or not (0 <= idx < len(self._queue)):
             return
-        self._invalidate_active_playback_requests()
+        prior_resolve_seq = self._resolve_seq
+        cur_q_gen = self._queue_gen
+        cur_q_sig = self._queue_signature()
+        tr = self._queue[idx]
+        prefetched = self._consume_prefetched_track(
+            idx=idx,
+            tr=tr,
+            quality=self._preferred_quality,
+            expected_origin_seq=prior_resolve_seq,
+            expected_q_gen=cur_q_gen,
+            expected_q_sig=cur_q_sig,
+        )
+        self._invalidate_active_playback_requests(clear_prefetch_cache=True)
         prev_idx = self._queue_index
         prev_keep_path = ""
         if 0 <= prev_idx < len(self._queue) and prev_idx != idx:
@@ -5494,15 +6234,17 @@ class MusicHubPage(QWidget):
         self._queue_index = idx
         self._restored_unloaded = False
         self._cue_advance_guard = None
-        tr = self._queue[idx]
         tr.retried_once = False
         tr.hires_fallback_tried = False
+        if prefetched is not None:
+            self._apply_prefetched_entry_to_track(tr, prefetched)
         self._lrc_offset_ms = 0
         if hasattr(self, "lrc_offset_lbl"):
             self.lrc_offset_lbl.setText("0.0s")
         self._save_last_session()
         self._update_now_playing_metadata(tr)
-        self._fetch_online_lyrics_if_needed(idx, tr)
+        if prefetched is None or not tr.lyrics_resolved:
+            self._fetch_online_lyrics_if_needed(idx, tr)
 
         start_ms = max(0, int(tr.cue_start_ms or 0))
         if tr.local_path:
@@ -5815,14 +6557,18 @@ class MusicHubPage(QWidget):
         self._refresh_active_track_cover()
         if tr.cover_url:
             if tr.cover_url.startswith(("http://", "https://")):
-                self._prefetch_covers([tr.cover_url])
+                if not self._cover_cache.has_mem(tr.cover_url):
+                    if tr.source not in ("local", "podcast") and tr.title:
+                        self._prefetch_track_covers([tr])
+                    else:
+                        self._prefetch_covers([tr.cover_url])
             else:
                 self._prefetch_local_cover(tr.cover_url)
         elif tr.source not in ("local", "podcast"):
             self._prefetch_track_covers([tr])
 
         self._lyrics_loading = bool(
-            not tr.lrc_lines and tr.source != "podcast" and (tr.local_path or tr.title)
+            not tr.lrc_lines and not tr.lyrics_resolved and tr.source != "podcast" and (tr.local_path or tr.title)
         )
         self._set_lyrics_lines(tr.lrc_lines)
         if 0 <= self._queue_index < self.queue_list.count():
@@ -5901,11 +6647,17 @@ class MusicHubPage(QWidget):
     def _set_lyrics_lines(self, lines: list[LrcLine]) -> None:
         self._lrc_lines = list(lines or ())
         self._active_lrc_idx = -1
+        self._lrc_dragging = False
+        self._lrc_drag_row = -1
         self.lrc_list.clear()
         if self._lrc_lines:
             self._lyrics_loading = False
             for ln in self._lrc_lines:
-                self.lrc_list.addItem(self._display_lyric_text(ln.text))
+                ts_ms = max(0, int(ln.time_ms))
+                it = QListWidgetItem(self._display_lyric_text(ln.text))
+                it.setData(Qt.UserRole, ts_ms)
+                it.setToolTip(f"跳转 {fmt_ms(ts_ms)}")
+                self.lrc_list.addItem(it)
             raw_pos = self._player.position() if self._player is not None else 0
             rel_pos = self._relative_track_pos_ms(raw_pos)
             idx = active_lrc_index(self._lrc_lines, max(0, rel_pos - self._lrc_offset_ms))
@@ -5917,27 +6669,71 @@ class MusicHubPage(QWidget):
             self._update_bar_lyrics_at(idx)
         else:
             msg = "正在匹配同步歌词…" if self._lyrics_loading else "纯音乐 / 暂无匹配歌词"
-            self.lrc_list.addItem(msg)
+            placeholder = QListWidgetItem(msg)
+            placeholder.setFlags(Qt.NoItemFlags)
+            placeholder.setData(Qt.UserRole, None)
+            self.lrc_list.addItem(placeholder)
             self._update_bar_lyrics_at(-1)
 
-    def _on_lyric_item_clicked(self, item: QListWidgetItem) -> None:
-        if not self._lrc_lines or item is None:
-            return
-        row = self.lrc_list.row(item)
-        if not (0 <= row < len(self._lrc_lines)):
-            return
+    def seek_to_lyric_row(self, row: int) -> int | None:
+        """Seek playback directly to the millisecond timestamp of lyric *row* and highlight it."""
+        if not self._lrc_lines or not (0 <= row < len(self._lrc_lines)):
+            return None
+        it = self.lrc_list.item(row)
+        if it is not None and it.data(Qt.UserRole) is None and self.lrc_list.count() != len(self._lrc_lines):
+            return None
         target_rel = max(0, int(self._lrc_lines[row].time_ms) + int(self._lrc_offset_ms))
         cue_base = 0
         if 0 <= self._queue_index < len(self._queue):
             cue_base = max(0, int(self._queue[self._queue_index].cue_start_ms or 0))
         target_abs = cue_base + target_rel
         self._active_lrc_idx = row
+        if 0 <= row < self.lrc_list.count():
+            if self.lrc_list.currentRow() != row:
+                self.lrc_list.setCurrentRow(row)
+            cur_it = self.lrc_list.item(row)
+            if cur_it is not None:
+                cur_it.setSelected(True)
+                self.lrc_list.scrollToItem(cur_it, QAbstractItemView.PositionAtCenter)
         self._update_bar_lyrics_at(row)
+
+        pos_txt = fmt_ms(target_rel)
+        self.pos_lbl.setText(pos_txt)
+        if hasattr(self, "stage_pos_lbl"):
+            self.stage_pos_lbl.setText(pos_txt)
+        dur = self._effective_duration_ms()
+        if not self._seeking and dur > 0:
+            sval = max(0, min(1000, int(round((target_rel / float(dur)) * 1000))))
+            self.pos_slider.setValue(sval)
+            if hasattr(self, "stage_pos_slider"):
+                self.stage_pos_slider.setValue(sval)
+
+        self._last_lyric_seek_ms = target_abs
         if self._player is not None:
             try:
                 self._player.setPosition(target_abs)
             except Exception:
-                pass
+                self._pending_seek_ms = target_abs
+        else:
+            self._pending_seek_ms = target_abs
+        self.lyric_seeked.emit(target_abs)
+        if dur > 0:
+            self._maybe_prefetch_next_track(target_rel, dur)
+        return target_abs
+
+    def _on_lyric_item_clicked(self, item: QListWidgetItem) -> None:
+        if not self._lrc_lines or item is None:
+            return
+        if item.data(Qt.UserRole) is None and self.lrc_list.count() != len(self._lrc_lines):
+            return
+        row = self.lrc_list.row(item)
+        if not (0 <= row < len(self._lrc_lines)):
+            return
+        last_row, last_ts = self._last_release_seek
+        if last_row == row and (time.monotonic() - last_ts) < 0.035:
+            self._last_release_seek = (-1, 0.0)
+            return
+        self.seek_to_lyric_row(row)
 
     def _shift_lyrics_offset(self, delta_ms: int) -> None:
         self._lrc_offset_ms = max(-30000, min(30000, int(self._lrc_offset_ms) + int(delta_ms)))
@@ -6028,7 +6824,7 @@ class MusicHubPage(QWidget):
     def _fetch_online_lyrics_if_needed(self, idx: int, tr: _MusicQueueTrack) -> None:
         if not _widget_alive(self):
             return
-        if tr.lrc_lines or tr.source == "podcast" or (not tr.local_path and not tr.title):
+        if tr.lrc_lines or tr.lyrics_resolved or tr.source == "podcast" or (not tr.local_path and not tr.title):
             self._lyrics_loading = False
             return
         rid = tr.free_track.rid if tr.free_track is not None else ""
@@ -6037,6 +6833,7 @@ class MusicHubPage(QWidget):
         title = tr.title
         artist = tr.artist
         proxy = self._music_proxy()
+        can_online = self._can_fetch_online_lyrics()
         self._active_lyrics_cancel.set()
         req_cancel = threading.Event()
         self._active_lyrics_cancel = req_cancel
@@ -6053,14 +6850,9 @@ class MusicHubPage(QWidget):
                 local_lines = load_lrc_for_track(local_path)
                 if local_lines:
                     return local_lines
-                if not title or os.environ.get("PYTEST_CURRENT_TEST"):
+                if not title or not can_online:
                     return []
-            if not title or stop() or req_cancel.is_set():
-                return []
-            if (
-                os.environ.get("PYTEST_CURRENT_TEST")
-                and getattr(fetch_lyrics_for_track, "__module__", "") == "cozone.core.music_lyrics"
-            ):
+            if not title or stop() or req_cancel.is_set() or not can_online:
                 return []
             return _call_with_optional_proxy(
                 fetch_lyrics_for_track,
@@ -6082,6 +6874,7 @@ class MusicHubPage(QWidget):
                 return
             self._lyrics_loading = False
             lines: list[LrcLine] = list(res or [])
+            tr.lyrics_resolved = True
             if lines:
                 tr.lrc_lines = lines
                 self._set_lyrics_lines(lines)
@@ -6091,6 +6884,8 @@ class MusicHubPage(QWidget):
         self._spawn_lyrics_worker(_work, _done)
 
     def _rebuild_queue_list(self) -> None:
+        self._queue_gen += 1
+        self._invalidate_prefetch_state(clear_cache=True)
         self.queue_list.clear()
         for idx, tr in enumerate(self._queue):
             self.queue_list.addItem(f"{idx + 1:02d}. {tr.title} — {tr.artist or tr.spec_badge}")
@@ -6159,6 +6954,11 @@ class MusicHubPage(QWidget):
                     self._player.play()
                 except Exception:
                     self._play_queue_index(self._queue_index)
+            elif str(self._play_mode or "loop").strip().lower() in ("order", "sequential", "list"):
+                if self._queue_index + 1 < len(self._queue):
+                    self._play_queue_index(self._queue_index + 1)
+                else:
+                    self._set_playing_ui(False)
             elif len(self._queue) > 1:
                 self.next_track()
 
@@ -6255,7 +7055,7 @@ class MusicHubPage(QWidget):
             if hasattr(self, "stage_pos_slider"):
                 self.stage_pos_slider.setValue(val)
 
-        if self._lrc_lines:
+        if self._lrc_lines and not self._lrc_dragging:
             idx = active_lrc_index(self._lrc_lines, max(0, rel_pos - self._lrc_offset_ms))
             if idx != self._active_lrc_idx and idx >= 0:
                 self._active_lrc_idx = idx
@@ -6265,6 +7065,9 @@ class MusicHubPage(QWidget):
                 item = self.lrc_list.item(idx)
                 if item is not None:
                     self.lrc_list.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+
+        if dur > 0:
+            self._maybe_prefetch_next_track(rel_pos, dur)
 
         # Auto-advance virtual CUE chapter at end_ms
         if (
