@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
+import errno
 import io
 import json
 import math
@@ -28,9 +29,11 @@ from .live_sources_store import default_custom_sources_path as _default_live_cus
 
 BACKUP_SCHEMA = 3
 SUPPORTED_BACKUP_SCHEMAS: frozenset[int] = frozenset({1, 2, 3})
+SUPPORTED_CAPSULE_SCHEMAS: frozenset[int] = frozenset({1, 2, 3, 4})
 
 MAX_ZIP_ENTRIES = 64
 MAX_ZIP_UNCOMPRESSED_BYTES = 32 * 1024 * 1024  # 32 MiB
+MIN_FREE_DISK_HEADROOM_BYTES = 2 * 1024 * 1024  # 2 MiB preflight safety floor
 _STREAM_CHUNK_BYTES = 64 * 1024
 _FILE_ATTR_REPARSE_POINT = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
@@ -184,6 +187,16 @@ _ALLOWED_BUNDLE_FILES: frozenset[str] = frozenset(
         "live_custom_sources.json",
     )
 )
+_CANONICAL_SECTION_ORDER: tuple[str, ...] = (
+    *_APP_DIR_JSON_FILES,
+    *_LIVE_JSON_FILES,
+    _CINEMA_STATE_VIRTUAL,
+    _MUSIC_LIBRARY_STATE_VIRTUAL,
+    _EBOOK_LIBRARY_STATE_VIRTUAL,
+    _COMIC_STATE_VIRTUAL,
+    TASKS_SNAPSHOT_FILENAME,
+)
+_CANONICAL_SECTION_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_CANONICAL_SECTION_ORDER)}
 
 _EBOOK_BOOK_COLS: tuple[str, ...] = (
     "book_id",
@@ -659,7 +672,7 @@ def _sanitize_ebook_url(raw_url: str) -> str:
             clean_opt[ks] = copy.deepcopy(ov)
 
     if clean_opt and cleaned_url:
-        return f"{cleaned_url},{json.dumps(clean_opt, ensure_ascii=False)}"
+        return f"{cleaned_url},{json.dumps(clean_opt, ensure_ascii=False, sort_keys=True, separators=(',', ':'))}"
     return cleaned_url
 
 
@@ -683,7 +696,7 @@ def _sanitize_custom_ebook_source(raw: dict, *, root: Path | None = None) -> dic
                     if isinstance(parsed_h, dict):
                         cleaned_h = _sanitize_header_mapping(parsed_h)
                         if cleaned_h:
-                            out[ks] = json.dumps(cleaned_h, ensure_ascii=False)
+                            out[ks] = json.dumps(cleaned_h, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 except (ValueError, RecursionError):
                     pass
             continue
@@ -1120,13 +1133,111 @@ def _read_json(path: Path) -> dict | list | None:
         return None
 
 
-def _write_json(path: Path, payload: Any) -> None:
+class InsufficientDiskSpaceError(OSError):
+    """Raised before staging or exporting when ``shutil.disk_usage`` reports insufficient free bytes."""
+
+    def __init__(self, message: str, target: Path | str, *, required_bytes: int = 0, free_bytes: int = 0) -> None:
+        super().__init__(errno.ENOSPC, message, os.fspath(target))
+        self.required_bytes = int(required_bytes)
+        self.free_bytes = int(free_bytes)
+
+
+def serialize_capsule_json(payload: Any, *, compact: bool = True) -> str:
+    """Deterministically serialize capsule JSON payload with sorted keys and compact separators."""
+    if compact:
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
+
+
+def _nearest_existing_dir(path: Path) -> Path:
+    cur = Path(os.path.abspath(os.fspath(path)))
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    if cur.is_file():
+        return cur.parent
+    return cur
+
+
+def check_target_disk_space(target_dir: Path, required_bytes: int, *, context: str = "恢复目标目录") -> int:
+    """Preflight ``shutil.disk_usage`` on ``target_dir`` (or nearest existing parent) before any disk write."""
+    probe = _nearest_existing_dir(target_dir)
+    needed = max(1, int(required_bytes))
+    try:
+        usage = shutil.disk_usage(probe)
+    except FileNotFoundError:
+        probe = _nearest_existing_dir(probe.parent)
+        usage = shutil.disk_usage(probe)
+    free_bytes = int(getattr(usage, "free", 0))
+    if free_bytes < needed:
+        raise InsufficientDiskSpaceError(
+            f"{context}磁盘可用空间不足（需要至少 {needed} 字节，当前仅剩 {free_bytes} 字节）",
+            probe,
+            required_bytes=needed,
+            free_bytes=free_bytes,
+        )
+    return free_bytes
+
+
+def _existing_file_and_sidecars_bytes(path: Path, *, is_sqlite: bool = False) -> int:
+    total = 0
+    suffixes = ("", *_SQLITE_SIDECAR_SUFFIXES) if is_sqlite else ("", _durable.BAK_SUFFIX)
+    for suf in suffixes:
+        cand = Path(f"{path}{suf}")
+        try:
+            if os.path.lexists(cand) and not _is_reparse_or_link(cand):
+                total += max(0, int(cand.stat().st_size))
+        except OSError:
+            pass
+    return total
+
+
+def _estimate_restore_required_bytes(root: Path, validated: list[tuple[str, Any]], payload_bytes: int) -> int:
+    existing_overhead = 0
+    root_exists = False
+    try:
+        root_exists = root.is_dir() and not _is_reparse_or_link(root)
+    except OSError:
+        root_exists = False
+
+    for fname, _data in validated:
+        if fname == _CINEMA_STATE_VIRTUAL:
+            db_sz = _existing_file_and_sidecars_bytes(root / CINEMA_DB_FILENAME, is_sqlite=True) if root_exists else 0
+            existing_overhead += db_sz * 2 + 65_536
+        elif fname == _MUSIC_LIBRARY_STATE_VIRTUAL:
+            db_sz = _existing_file_and_sidecars_bytes(root / MUSIC_LIBRARY_DB_FILENAME, is_sqlite=True) if root_exists else 0
+            existing_overhead += db_sz * 2 + 65_536
+        elif fname == _EBOOK_LIBRARY_STATE_VIRTUAL:
+            db_sz = _existing_file_and_sidecars_bytes(root / EBOOK_LIBRARY_DB_FILENAME, is_sqlite=True) if root_exists else 0
+            cs_sz = _existing_file_and_sidecars_bytes(root / _CUSTOM_EBOOK_SOURCES_FILENAME) if root_exists else 0
+            st_sz = _existing_file_and_sidecars_bytes(root / _EBOOK_SOURCE_STATE_FILENAME) if root_exists else 0
+            existing_overhead += db_sz * 2 + (cs_sz + st_sz) * 2 + 65_536
+        elif fname == _COMIC_STATE_VIRTUAL:
+            db_sz = _existing_file_and_sidecars_bytes(root / COMIC_STATE_DB_FILENAME, is_sqlite=True) if root_exists else 0
+            existing_overhead += db_sz * 2 + 65_536
+        elif fname not in ("live-prefs.json", "live-custom-sources.json"):
+            js_sz = _existing_file_and_sidecars_bytes(root / fname) if root_exists else 0
+            existing_overhead += js_sz * 2 + 4_096
+
+    return MIN_FREE_DISK_HEADROOM_BYTES + max(4_096, int(payload_bytes)) * 3 + existing_overhead
+
+
+def _write_json(path: Path, payload: Any, *, compact_capsule: bool = False) -> None:
     _reject_reparse_path(path, context="写入目标")
+    text = serialize_capsule_json(payload, compact=True) if compact_capsule else json.dumps(payload, ensure_ascii=False, indent=2)
+    encoded_len = len(text.encode("utf-8"))
+    existing_len = _existing_file_and_sidecars_bytes(path)
+    check_target_disk_space(
+        path.parent,
+        MIN_FREE_DISK_HEADROOM_BYTES + encoded_len * 2 + existing_len,
+        context="配置导出目录",
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     _reject_reparse_path(path.parent, context="写入父目录")
     _reject_reparse_path(_durable.tmp_path(path), context="临时写入文件")
     _reject_reparse_path(_durable.bak_path(path), context="备份写入文件")
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
     _durable.atomic_write_text(path, text, encoding="utf-8", keep_bak=0)
 
 
@@ -1148,14 +1259,22 @@ def _sqlite_readonly_uri(db_path: Path) -> str:
     return f"file:{encoded}?mode=ro"
 
 
+def _sql_exec_close(conn: sqlite3.Connection, sql: str) -> list[Any]:
+    cur = conn.execute(sql)
+    try:
+        return cur.fetchall()
+    finally:
+        cur.close()
+
+
 def _connect_sqlite_readonly(db_path: Path, *, busy_timeout_ms: int = _SQLITE_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
     uri = _sqlite_readonly_uri(db_path)
     timeout_s = max(1.0, float(busy_timeout_ms) / 1000.0)
     conn = sqlite3.connect(uri, uri=True, timeout=timeout_s)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-        conn.execute("PRAGMA query_only=ON")
+        _sql_exec_close(conn, f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        _sql_exec_close(conn, "PRAGMA query_only=ON")
     except sqlite3.Error:
         conn.close()
         raise
@@ -1177,7 +1296,7 @@ def _seed_staged_db_from_existing(target_db: Path, staged_db: Path) -> None:
     try:
         src_conn = _connect_sqlite_readonly(target_db)
         dst_conn = sqlite3.connect(str(staged_db), timeout=5.0)
-        dst_conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+        _sql_exec_close(dst_conn, f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
         src_conn.backup(dst_conn)
     except sqlite3.Error:
         if dst_conn is not None:
@@ -1210,16 +1329,17 @@ def _finalize_staged_sqlite_db(staged_db: Path) -> None:
         raise OSError(f"临时数据库文件未生成: {staged_db.name}")
     conn = sqlite3.connect(str(staged_db), timeout=5.0)
     try:
-        conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+        _sql_exec_close(conn, f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
         try:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            _sql_exec_close(conn, "PRAGMA wal_checkpoint(TRUNCATE)")
         except sqlite3.Error:
             pass
         try:
-            conn.execute("PRAGMA journal_mode=DELETE").fetchall()
+            _sql_exec_close(conn, "PRAGMA journal_mode=DELETE")
         except sqlite3.Error:
             pass
-        row = conn.execute("PRAGMA quick_check(1)").fetchone()
+        qrows = _sql_exec_close(conn, "PRAGMA quick_check(1)")
+        row = qrows[0] if qrows else None
         if not row or str(row[0]).strip().lower() != "ok":
             raise ValueError(f"临时数据库完整性校验失败 ({staged_db.name}): {row[0] if row else 'empty'}")
     finally:
@@ -1380,10 +1500,11 @@ def _export_cinema_state(root: Path, *, include_sensitive: bool = False) -> dict
     try:
         conn = _connect_sqlite_readonly(db_path)
         try:
-            conn.execute("BEGIN")
+            _sql_exec_close(conn, "BEGIN")
             for table, cols in _CINEMA_TABLES.items():
+                order_clause = " ORDER BY item_key ASC" if "item_key" in cols else ""
                 try:
-                    rows = conn.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall()
+                    rows = _sql_exec_close(conn, f"SELECT {', '.join(cols)} FROM {table}{order_clause}")
                 except sqlite3.Error:
                     rows = []
                 items: list[dict[str, Any]] = []
@@ -1499,11 +1620,13 @@ def _export_music_library_state(root: Path, *, include_sensitive: bool = False) 
         try:
             conn = _connect_sqlite_readonly(db_path)
             try:
-                conn.execute("BEGIN")
+                _sql_exec_close(conn, "BEGIN")
                 try:
-                    fav_rows = conn.execute(
-                        "SELECT track_id, payload_json, favorited_at FROM music_favorites ORDER BY favorited_at DESC"
-                    ).fetchall()
+                    fav_rows = _sql_exec_close(
+                        conn,
+                        "SELECT track_id, payload_json, favorited_at FROM music_favorites "
+                        "ORDER BY favorited_at DESC, track_id ASC",
+                    )
                 except sqlite3.Error:
                     fav_rows = []
                 for r in fav_rows:
@@ -1530,7 +1653,7 @@ def _export_music_library_state(root: Path, *, include_sensitive: bool = False) 
                     )
 
                 try:
-                    pref_rows = conn.execute("SELECT key, value FROM music_prefs").fetchall()
+                    pref_rows = _sql_exec_close(conn, "SELECT key, value FROM music_prefs ORDER BY key ASC")
                 except sqlite3.Error:
                     pref_rows = []
                 for r in pref_rows:
@@ -1555,14 +1678,14 @@ def _export_music_library_state(root: Path, *, include_sensitive: bool = False) 
                 try:
                     tables = {
                         str(row["name"])
-                        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                        for row in _sql_exec_close(conn, "SELECT name FROM sqlite_master WHERE type='table'")
                     }
                 except sqlite3.Error:
                     tables = set()
                 for tbl in ("user_playlists", "music_playlists"):
                     if tbl in tables:
                         try:
-                            pl_rows = conn.execute(f"SELECT * FROM {tbl}").fetchall()
+                            pl_rows = _sql_exec_close(conn, f"SELECT * FROM {tbl}")
                         except sqlite3.Error:
                             pl_rows = []
                         for pr in pl_rows:
@@ -1783,20 +1906,32 @@ def _export_ebook_library_state(root: Path, *, include_sensitive: bool = False) 
         try:
             conn = _connect_sqlite_readonly(db_path)
             try:
-                conn.execute("BEGIN")
+                _sql_exec_close(conn, "BEGIN")
+                ebook_orders: dict[str, str] = {
+                    "books": "book_id ASC",
+                    "reading_progress": "book_id ASC",
+                    "bookmarks": "bookmark_id ASC",
+                    "annotations": "annotation_id ASC",
+                    "collections": "sort_order ASC, collection_id ASC",
+                    "book_collection_map": "collection_id ASC, book_id ASC",
+                }
                 for table, cols in _EBOOK_TABLES.items():
                     try:
                         avail_cols = {
                             str(r["name"])
-                            for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+                            for r in _sql_exec_close(conn, f"PRAGMA table_info({table})")
                         }
                     except sqlite3.Error:
                         avail_cols = set()
                     sel_cols = [c for c in cols if c in avail_cols]
                     if not sel_cols:
                         continue
+                    ord_by = ebook_orders.get(table, "")
+                    ord_sql = f" ORDER BY {ord_by}" if ord_by and all(
+                        tok.split()[0] in avail_cols for tok in ord_by.split(",")
+                    ) else ""
                     try:
-                        rows = conn.execute(f"SELECT {', '.join(sel_cols)} FROM {table}").fetchall()
+                        rows = _sql_exec_close(conn, f"SELECT {', '.join(sel_cols)} FROM {table}{ord_sql}")
                     except sqlite3.Error:
                         rows = []
                     items: list[dict[str, Any]] = []
@@ -1814,7 +1949,7 @@ def _export_ebook_library_state(root: Path, *, include_sensitive: bool = False) 
                     tables_data[table] = items
 
                 try:
-                    pref_rows = conn.execute("SELECT key, value FROM reader_prefs").fetchall()
+                    pref_rows = _sql_exec_close(conn, "SELECT key, value FROM reader_prefs ORDER BY key ASC")
                 except sqlite3.Error:
                     pref_rows = []
                 for pr in pref_rows:
@@ -2259,10 +2394,11 @@ def _export_comic_state(root: Path, *, include_sensitive: bool = False) -> dict 
     try:
         conn = _connect_sqlite_readonly(db_path)
         try:
-            conn.execute("BEGIN")
+            _sql_exec_close(conn, "BEGIN")
             for table, cols in _COMIC_TABLES.items():
+                ord_sql = " ORDER BY source ASC, id ASC" if ("source" in cols and "id" in cols) else ""
                 try:
-                    rows = conn.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall()
+                    rows = _sql_exec_close(conn, f"SELECT {', '.join(cols)} FROM {table}{ord_sql}")
                 except sqlite3.Error:
                     rows = []
                 items: list[dict[str, Any]] = []
@@ -2281,7 +2417,7 @@ def _export_comic_state(root: Path, *, include_sensitive: bool = False) -> dict 
                 tables_data[table] = items
 
             try:
-                pref_rows = conn.execute("SELECT key, value FROM prefs").fetchall()
+                pref_rows = _sql_exec_close(conn, "SELECT key, value FROM prefs ORDER BY key ASC")
             except sqlite3.Error:
                 pref_rows = []
             for pr in pref_rows:
@@ -2670,7 +2806,12 @@ def _count_section_items(fname: str, data: Any) -> int:
     return 0
 
 
-def _validate_and_normalize_bundle(bundle: Any, *, allow_empty: bool = False) -> list[tuple[str, Any]]:
+def _validate_and_normalize_bundle(
+    bundle: Any,
+    *,
+    allow_empty: bool = False,
+    supported_schemas: frozenset[int] = SUPPORTED_BACKUP_SCHEMAS,
+) -> list[tuple[str, Any]]:
     """Validate top-level and per-section JSON schemas BEFORE any file is written on disk."""
     from .legacy_names import LEGACY_APP_NAME
 
@@ -2679,7 +2820,7 @@ def _validate_and_normalize_bundle(bundle: Any, *, allow_empty: bool = False) ->
 
     raw_schema = bundle.get("schema")
     if raw_schema is not None:
-        if isinstance(raw_schema, bool) or not isinstance(raw_schema, int) or raw_schema not in SUPPORTED_BACKUP_SCHEMAS:
+        if isinstance(raw_schema, bool) or not isinstance(raw_schema, int) or raw_schema not in supported_schemas:
             raise ValueError(f"不支持的备份配置版本: schema={raw_schema!r}")
 
     files = bundle.get("files")
@@ -2798,6 +2939,7 @@ def _validate_and_normalize_bundle(bundle: Any, *, allow_empty: bool = False) ->
 
     if not validated and not allow_empty:
         raise ValueError("备份文件中未识别到有效配置")
+    validated.sort(key=lambda pair: (_CANONICAL_SECTION_RANK.get(pair[0], 999), pair[0]))
     return validated
 
 
@@ -2994,6 +3136,7 @@ def export_config_bundle(base_dir: Path | None = None, *, include_sensitive: boo
     tasks_snapshot, export_summary = _export_tasks_snapshot(root, include_sensitive=include_sensitive)
     if tasks_snapshot is not None:
         bundle["files"][TASKS_SNAPSHOT_FILENAME] = tasks_snapshot
+    bundle["files"] = dict(sorted(bundle["files"].items()))
     bundle["export_summary"] = export_summary
 
     if not include_sensitive:
@@ -3007,15 +3150,19 @@ def import_config_bundle(
     base_dir: Path | None = None,
     *,
     overwrite_local_paths: bool = False,
+    supported_schemas: frozenset[int] = SUPPORTED_BACKUP_SCHEMAS,
 ) -> dict[str, int]:
     """Restore validated configuration and virtual SQLite stores via temp staging with full rollback."""
-    validated = _validate_and_normalize_bundle(bundle)
+    validated = _validate_and_normalize_bundle(bundle, supported_schemas=supported_schemas)
     has_separate_playlist_file = any(k == "music_playlist_favorites.json" for k, _ in validated)
 
     root = _reject_reparse_path(Path(base_dir) if base_dir is not None else app_dir(), context="配置目录")
+    external_live_parents: list[Path] = []
     for fname, _data in validated:
         if fname in ("live-prefs.json", "live-custom-sources.json"):
-            _reject_reparse_path(_resolve_live_file(fname, base_dir), context="直播配置文件")
+            live_target = _reject_reparse_path(_resolve_live_file(fname, base_dir), context="直播配置文件")
+            if live_target.parent != root and live_target.parent not in external_live_parents:
+                external_live_parents.append(live_target.parent)
         elif fname == _CINEMA_STATE_VIRTUAL:
             _reject_reparse_path(root / CINEMA_DB_FILENAME, context="影院状态数据库")
         elif fname == _MUSIC_LIBRARY_STATE_VIRTUAL:
@@ -3028,6 +3175,16 @@ def import_config_bundle(
             _reject_reparse_path(root / COMIC_STATE_DB_FILENAME, context="漫画状态数据库")
         else:
             _reject_reparse_path(root / fname, context="配置文件")
+
+    payload_bytes = len(serialize_capsule_json(bundle, compact=True).encode("utf-8"))
+    required_root_bytes = _estimate_restore_required_bytes(root, validated, payload_bytes)
+    check_target_disk_space(root, required_root_bytes, context="恢复目标目录")
+    for ext_parent in external_live_parents:
+        check_target_disk_space(
+            ext_parent,
+            MIN_FREE_DISK_HEADROOM_BYTES + max(4_096, payload_bytes),
+            context="直播配置恢复目录",
+        )
 
     root.mkdir(parents=True, exist_ok=True)
     _reject_reparse_path(root, context="配置目录")
@@ -3130,7 +3287,11 @@ def inspect_backup_capsule(zip_path: str | Path) -> dict[str, Any]:
     ``sections`` (per-section item counts), ``section_counts``, ``total_items``, and ``export_summary``.
     """
     manifest, bundle = _load_capsule_from_path(zip_path)
-    validated = _validate_and_normalize_bundle(bundle, allow_empty=True)
+    validated = _validate_and_normalize_bundle(
+        bundle,
+        allow_empty=True,
+        supported_schemas=SUPPORTED_CAPSULE_SCHEMAS,
+    )
 
     section_counts: dict[str, int] = {}
     for fname, data in validated:
@@ -3199,10 +3360,9 @@ def export_migration_capsule(
     bundle = export_config_bundle(base_dir=base_dir, include_sensitive=include_sensitive)
     if not include_sensitive:
         validate_export_bundle(bundle)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    _reject_reparse_path(dest.parent, context="导出目标目录")
     if dest.suffix.lower() == ".zip":
-        section_counts = {k: _count_section_items(k, v) for k, v in bundle["files"].items()}
+        sorted_files = sorted(bundle["files"].keys())
+        section_counts = {k: _count_section_items(k, bundle["files"][k]) for k in sorted_files}
         manifest = {
             "app": bundle["app"],
             "schema": bundle["schema"],
@@ -3210,22 +3370,31 @@ def export_migration_capsule(
             "created_at": bundle["created_at"],
             "exported_at": bundle["exported_at"],
             "redacted": bundle["redacted"],
-            "sections": sorted(bundle["files"].keys()),
+            "sections": sorted_files,
             "section_counts": section_counts,
             "export_summary": bundle.get("export_summary", {}),
         }
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-            zf.writestr("bundle.json", json.dumps(bundle, ensure_ascii=False, indent=2))
+            zf.writestr("manifest.json", serialize_capsule_json(manifest, compact=True))
+            zf.writestr("bundle.json", serialize_capsule_json(bundle, compact=True))
+        zip_bytes = buf.getvalue()
+        existing_len = _existing_file_and_sidecars_bytes(dest)
+        check_target_disk_space(
+            dest.parent,
+            MIN_FREE_DISK_HEADROOM_BYTES + len(zip_bytes) * 2 + existing_len,
+            context="备份导出目录",
+        )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        _reject_reparse_path(dest.parent, context="导出目标目录")
         _reject_reparse_path(dest, context="导出目标路径")
         _durable.atomic_export_bytes(
             dest,
-            buf.getvalue(),
+            zip_bytes,
             validator=_validate_zip_capsule_file,
         )
     else:
-        _write_json(dest, bundle)
+        _write_json(dest, bundle, compact_capsule=True)
     return bundle
 
 
@@ -3237,7 +3406,12 @@ def import_migration_capsule(
 ) -> dict[str, int]:
     """Import a Full Migration Capsule from either a ``.zip`` archive or ``.json`` bundle file."""
     _manifest, bundle = _load_capsule_from_path(src_path)
-    return import_config_bundle(bundle, base_dir=base_dir, overwrite_local_paths=overwrite_local_paths)
+    return import_config_bundle(
+        bundle,
+        base_dir=base_dir,
+        overwrite_local_paths=overwrite_local_paths,
+        supported_schemas=SUPPORTED_CAPSULE_SCHEMAS,
+    )
 
 
 inspect_backup = inspect_backup_capsule
@@ -3296,12 +3470,16 @@ __all__ = [
     "BACKUP_SCHEMA",
     "COMIC_STATE_DB_FILENAME",
     "EBOOK_LIBRARY_DB_FILENAME",
+    "InsufficientDiskSpaceError",
     "MAX_ZIP_ENTRIES",
     "MAX_ZIP_UNCOMPRESSED_BYTES",
+    "MIN_FREE_DISK_HEADROOM_BYTES",
     "MUSIC_LIBRARY_DB_FILENAME",
     "SUPPORTED_BACKUP_SCHEMAS",
+    "SUPPORTED_CAPSULE_SCHEMAS",
     "TASKS_READONLY_DELTA_FILENAME",
     "TASKS_SNAPSHOT_FILENAME",
+    "check_target_disk_space",
     "create_pre_restore_backup",
     "export_config_bundle",
     "export_migration_capsule",
@@ -3311,5 +3489,6 @@ __all__ = [
     "inspect_backup_capsule",
     "latest_pre_restore_backup",
     "restore_backup",
+    "serialize_capsule_json",
     "validate_export_bundle",
 ]
