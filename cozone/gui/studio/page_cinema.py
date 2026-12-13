@@ -19,7 +19,7 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import SIGNAL, QModelIndex, QObject, QPoint, QSize, QTimer, Qt, Signal
+from PySide6.QtCore import SIGNAL, QEvent, QModelIndex, QObject, QPoint, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -191,6 +191,7 @@ class CinemaHubPage(QWidget):
         self._cross_matched_by_ep: set[tuple[str, str]] = set()
         self._last_ep_pos_ms: int = 0
         self._last_ep_pos_key: tuple[str, str] = ("", "")
+        self._active_resume_entry: WatchHistoryEntry | None = None
         self._raw_discover_items: list[CinemaItem] = []
         self._watchlist_keys_cache: set[str] = set()
         self._poster_cache = _PosterCache(disk_dir=base_dir / "cinema_posters")
@@ -1008,6 +1009,7 @@ class CinemaHubPage(QWidget):
     def stop_and_cancel_playback(self) -> None:
         """Cancel pending playback resolution/failover work, stop the player, and release media focus."""
         self._play_gen += 1
+        self._active_resume_entry = None
         self._cancel_playback_workers()
         self._disarm_player_timers()
         player = getattr(self, "player", None)
@@ -2134,6 +2136,7 @@ class CinemaHubPage(QWidget):
         self._cross_matched_by_ep.clear()
         self._last_ep_pos_ms = 0
         self._last_ep_pos_key = ("", "")
+        self._active_resume_entry = resume_entry
         self.set_section("cinema_watch")
         self._store.clear_update_flag(item.key)
         self.watchlist_badge_changed.emit(self._store.count_updates())
@@ -2146,7 +2149,12 @@ class CinemaHubPage(QWidget):
             pass
 
         if item.playable:
-            self._populate_routes(item, auto_play=auto_play, resume_entry=resume_entry)
+            self._populate_routes(
+                item,
+                auto_play=auto_play,
+                resume_entry=resume_entry,
+                skip_cross_match=bool(hydrate_routes_bg),
+            )
             if item.source_id == "rrdynb_catalog" and item.detail_url and not item.download_links:
                 self._enrich_catalog_detail_async(item)
             if hydrate_routes_bg:
@@ -2184,7 +2192,11 @@ class CinemaHubPage(QWidget):
                 return
             self._cur_item = res
             self._render_watch_meta(res)
-            self._populate_routes(res, auto_play=auto_play, resume_entry=resume_entry)
+            eff_resume = resume_entry
+            if eff_resume is None:
+                eff_resume = self._lookup_history_for_item(res) or self._lookup_history_for_item(item)
+                self._active_resume_entry = eff_resume
+            self._populate_routes(res, auto_play=auto_play, resume_entry=eff_resume)
 
         QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
@@ -2678,12 +2690,30 @@ class CinemaHubPage(QWidget):
         QObject.connect(w, SIGNAL("done(PyObject,PyObject)"), self, _done, Qt.QueuedConnection)
         w.start()
 
+    def _lookup_history_for_item(self, item: CinemaItem | None) -> WatchHistoryEntry | None:
+        if item is None:
+            return None
+        finder = getattr(self._store, "find_progress", None)
+        if callable(finder):
+            try:
+                return finder(
+                    item.key,
+                    title=item.title,
+                    year=item.year,
+                    vod_id=item.vod_id,
+                    source_id=item.source_id,
+                )
+            except Exception:
+                pass
+        return self._store.get_progress(item.key)
+
     def _populate_routes(
         self,
         item: CinemaItem,
         *,
         auto_play: bool = True,
         resume_entry: WatchHistoryEntry | None = None,
+        skip_cross_match: bool = False,
     ) -> None:
         self.route_combo.blockSignals(True)
         self.route_combo.clear()
@@ -2704,7 +2734,9 @@ class CinemaHubPage(QWidget):
 
         self._failed_routes_by_ep.clear()
         self._cross_matched_by_ep.clear()
-        hist = resume_entry or self._store.get_progress(item.key)
+        hist = resume_entry or self._lookup_history_for_item(item)
+        if hist is not None and self._active_resume_entry is None:
+            self._active_resume_entry = hist
         r_idx = 0
         e_idx = 0
         resume_ms = 0
@@ -2720,10 +2752,13 @@ class CinemaHubPage(QWidget):
                     PlayEpisode(hist.episode_name, hist.episode_url, hist.episode_index),
                     hist.episode_index if 0 <= hist.episode_index < len(eps) else 0,
                 )
-                resume_ms = hist.position_ms
+                resume_ms = max(0, int(hist.position_ms or 0))
             elif 0 <= hist.episode_index < len(eps):
                 e_idx = hist.episode_index
-                resume_ms = hist.position_ms
+                resume_ms = max(0, int(hist.position_ms or 0))
+            elif resume_entry is not None or len(eps) == 1:
+                e_idx = 0
+                resume_ms = max(0, int(hist.position_ms or 0))
             # Smart >95% watched auto-advance: if previous episode was finished, start next episode from 00:00!
             if hist.duration_ms > 60_000 and resume_ms >= int(hist.duration_ms * 0.95):
                 nxt_e = self._next_episode_index_on_route(item.routes[r_idx], e_idx)
@@ -2743,7 +2778,7 @@ class CinemaHubPage(QWidget):
         if auto_play and item.routes[r_idx].episodes and self._can_auto_play_watch(pgen, item.key):
             self._start_episode(r_idx, e_idx, resume_ms=resume_ms, preflight=True)
             # Silently populate additional backup 1080P routes in background when <3 routes exist
-            if len(item.routes) < 3 and item.source_id != "direct":
+            if not skip_cross_match and len(item.routes) < 3 and item.source_id != "direct":
                 self._cross_match_current(silent=True)
 
     def _clear_layout_widgets(self, layout) -> None:
@@ -3081,6 +3116,27 @@ class CinemaHubPage(QWidget):
                         pass
         if self._cur_item is not None and self._last_ep_pos_key == cur_id:
             candidates.append(max(0, int(self._last_ep_pos_ms or 0)))
+        active_hist = getattr(self, "_active_resume_entry", None)
+        if active_hist is not None and self._cur_item is not None and active_hist.position_ms > 0:
+            hist_ep = PlayEpisode(
+                active_hist.episode_name or "",
+                active_hist.episode_url or "",
+                max(0, int(active_hist.episode_index or 0)),
+            )
+            cur_base = str(self._cur_item.key or "").split("|", 1)[0].strip().lower()
+            hist_base = str(active_hist.item_key or "").split("|", 1)[0].strip().lower()
+            same_item = active_hist.item_key == self._cur_item.key or (bool(cur_base) and cur_base == hist_base)
+            cur_route_eps = (
+                len(self._cur_item.routes[self._cur_route_idx].episodes)
+                if 0 <= self._cur_route_idx < len(self._cur_item.routes)
+                else 0
+            )
+            if same_item and (
+                self._episode_identity(self._cur_item, hist_ep, hist_ep.index) == cur_id
+                or (cur_ep is not None and cur_ep.url == active_hist.episode_url)
+                or (cur_route_eps == 1 and hist_ep.index == 0)
+            ):
+                candidates.append(max(0, int(active_hist.position_ms)))
         return max(candidates)
 
     def retry_current_episode(self) -> None:
@@ -3266,7 +3322,7 @@ class CinemaHubPage(QWidget):
             and len(self._cur_item.routes) == len(extra)
             and self._can_auto_play_watch(self._play_gen if play_gen is None else play_gen, self._cur_item.key)
         ):
-            self._populate_routes(self._cur_item, auto_play=True)
+            self._populate_routes(self._cur_item, auto_play=True, resume_entry=self._active_resume_entry)
         elif announce:
             self._flash_toast(f"已补充 {len(extra)} 条免登录播放线路（不中断当前播放）")
         return len(extra)
@@ -3350,6 +3406,35 @@ class CinemaHubPage(QWidget):
         w.start()
 
     # ------------------------------------------------------------------ Continue Watching, Watchlist & History
+    @staticmethod
+    def _bind_card_click(card: QWidget, callback, *, ignore_widgets: tuple[QWidget, ...] = ()) -> None:
+        """Make clicking anywhere on a history card (except excluded action buttons) invoke ``callback``."""
+
+        class _CardClickFilter(QObject):
+            def eventFilter(self, obj, event):  # noqa: N802
+                if event.type() == QEvent.MouseButtonRelease and getattr(event, "button", lambda: None)() == Qt.LeftButton:
+                    pos_fn = getattr(event, "position", None)
+                    pt = pos_fn().toPoint() if callable(pos_fn) else event.pos()
+                    gpos = obj.mapToGlobal(pt)
+                    for ig in ignore_widgets:
+                        if ig is not None and ig.isVisible():
+                            local_ig = ig.mapFromGlobal(gpos)
+                            if ig.rect().contains(local_ig):
+                                return False
+                    callback()
+                    return True
+                return False
+
+        flt = _CardClickFilter(card)
+        card._click_filter = flt  # type: ignore[attr-defined]
+        card.setCursor(Qt.PointingHandCursor)
+        card.installEventFilter(flt)
+        for child in card.findChildren(QWidget):
+            if child in ignore_widgets or isinstance(child, QPushButton):
+                continue
+            child.setCursor(Qt.PointingHandCursor)
+            child.installEventFilter(flt)
+
     def _make_thumb_label(self, poster_url: str, parent: QWidget, w: int = 44, h: int = 60) -> QLabel:
         lbl = QLabel(parent)
         lbl.setFixedSize(w, h)
@@ -3438,6 +3523,7 @@ class CinemaHubPage(QWidget):
             x_btn.setToolTip("从继续观看移除")
             x_btn.clicked.connect(lambda _c=False, key=h.item_key: (self._store.delete_history(key), self._refresh_continue_bar()))
             cl.addWidget(x_btn)
+            self._bind_card_click(card, lambda entry=h: self._resume_history_entry(entry), ignore_widgets=(x_btn, go_btn))
 
             self._continue_cards_lay.addWidget(card)
         self._continue_cards_lay.addStretch(1)
@@ -3599,6 +3685,7 @@ class CinemaHubPage(QWidget):
             )
             row.addWidget(del_btn)
             card.body_layout().addLayout(row)
+            self._bind_card_click(card, lambda entry=h: self._resume_history_entry(entry), ignore_widgets=(del_btn, go_btn))
             self._hist_lay.addWidget(card)
         self._hist_lay.addStretch(1)
         self._refresh_continue_bar()
@@ -3624,11 +3711,27 @@ class CinemaHubPage(QWidget):
         self._store.toggle_watchlist(dummy)
         self._refresh_watchlist_views()
 
+    def _resolve_history_route_source_id(self, entry: WatchHistoryEntry) -> str:
+        """Resolve actual playable source_id for a history route so custom headers survive instant resume."""
+        raw_src_id = str(entry.source_id or "").strip()
+        if any(s.id == raw_src_id and s.kind in ("maccms_json", "m3u_playlist") for s in self._sources):
+            return raw_src_id
+        rname = str(entry.route_name or "").strip().lower()
+        if rname:
+            prefix = rname.split("·", 1)[0].strip()
+            for s in self._sources:
+                sname = str(s.name or "").strip().lower()
+                if sname and (rname.startswith(sname) or (prefix and prefix in sname)):
+                    return s.id
+        return raw_src_id
+
     def _resume_history_entry(self, entry: WatchHistoryEntry) -> None:
         """Instant resume using cached episode_url, while hydrating full routes & episodes in background!"""
-        ep = PlayEpisode(name=entry.episode_name or "续播", url=entry.episode_url, index=0)
+        ep_idx = max(0, int(entry.episode_index or 0))
+        ep = PlayEpisode(name=entry.episode_name or "续播", url=entry.episode_url, index=ep_idx)
+        route_src_id = self._resolve_history_route_source_id(entry)
         routes = (
-            PlayRoute(name=entry.route_name or "上次线路", source_id=entry.source_id, source_name=entry.route_name, episodes=(ep,)),
+            PlayRoute(name=entry.route_name or "上次线路", source_id=route_src_id, source_name=entry.route_name, episodes=(ep,)),
         ) if entry.episode_url else ()
         item = CinemaItem(
             key=entry.item_key,

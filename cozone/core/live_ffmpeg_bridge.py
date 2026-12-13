@@ -325,6 +325,7 @@ class LiveFFmpegRemuxSession:
         public_only: bool = True,
         ffmpeg_exe: str | None = None,
         http_proxy: str | None = None,
+        start_sec: float = 0.0,
     ) -> None:
         if public_only:
             live_catalog.validate_public_http_url(url)
@@ -340,6 +341,13 @@ class LiveFFmpegRemuxSession:
         proxy_text = str(http_proxy or "").strip()
         if proxy_text and proxy_text.startswith(("http://", "https://")) and not any(c in proxy_text for c in "\r\n"):
             proxy_args = ["-http_proxy", proxy_text]
+        seek_args: list[str] = []
+        try:
+            ss = max(0.0, float(start_sec or 0.0))
+        except (TypeError, ValueError):
+            ss = 0.0
+        if ss > 2.0:
+            seek_args = ["-ss", f"{ss:.3f}"]
         cmd = [
             exe,
             "-hide_banner",
@@ -356,6 +364,7 @@ class LiveFFmpegRemuxSession:
             "8000000",
             *proxy_args,
             *_safe_headers_arg(headers),
+            *seek_args,
             "-i",
             self._url,
             "-map",

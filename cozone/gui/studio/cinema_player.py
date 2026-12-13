@@ -485,6 +485,7 @@ def find_external_video_player() -> tuple[str, str]:
 
 
 _AUTO_SEEK_TOLERANCE_MS = 3000
+_AUTO_SEEK_KEYFRAME_TOLERANCE_MS = 15_000
 _AUTO_SEEK_SETTLE_S = 0.4
 _AUTO_SEEK_RETRY_S = 2.5
 _AUTO_SEEK_RETRIES = 2
@@ -564,6 +565,7 @@ class CinemaPlayerWidget(QFrame):
         self._auto_seek_kind = ""          # "" | "resume" | "intro"
         self._auto_seek_tries = 0
         self._auto_seek_issued_at = 0.0
+        self._auto_seek_landed_pos = -1
         # Host customisation; the defaults change nothing (see set_hidden_actions).
         self.hidden_actions: set[str] = set()
         self.screenshot_name_for: Callable[[], str] | None = None
@@ -3176,6 +3178,8 @@ class CinemaPlayerWidget(QFrame):
             mp.playbackStateChanged.connect(self._on_state)
             mp.mediaStatusChanged.connect(self._on_media_status)
             mp.errorOccurred.connect(self._on_error)
+            if hasattr(mp, "seekableChanged"):
+                mp.seekableChanged.connect(self._on_seekable_changed)
             if hasattr(mp, "bufferProgressChanged"):
                 mp.bufferProgressChanged.connect(self._on_buffer_progress)
             if hasattr(mp, "metaDataChanged"):
@@ -4215,9 +4219,12 @@ class CinemaPlayerWidget(QFrame):
                 self._refresh_icons()
                 if self._dur_ms > 0 or self._live_mode:
                     self.state_badge.setText("已暂停")
-            elif not hasattr(self._mp, "playbackState") and hasattr(self._mp, "pause"):
-                if not getattr(self._mp, "paused", False):
-                    self._mp.pause()
+            else:
+                if not hasattr(self._mp, "playbackState") and hasattr(self._mp, "pause"):
+                    if not getattr(self._mp, "paused", False):
+                        self._mp.pause()
+                if not self._live_mode and self._cur_item is not None and self._last_valid_pos_ms > 0:
+                    self._emit_progress()
         except Exception as exc:
             _diag_log("E_PLAYBACK_PAUSE", exc, warn=False)
 
@@ -4267,6 +4274,7 @@ class CinemaPlayerWidget(QFrame):
         self._auto_seek_kind = ""
         self._auto_seek_tries = 0
         self._auto_seek_issued_at = 0.0
+        self._auto_seek_landed_pos = -1
 
     def _arm_auto_seek(self, kind: str, target: int) -> None:
         if self._auto_seek_kind == kind and self._auto_seek_target == target:
@@ -4275,17 +4283,48 @@ class CinemaPlayerWidget(QFrame):
         self._auto_seek_target = int(target)
         self._auto_seek_tries = 0
         self._auto_seek_issued_at = 0.0
+        self._auto_seek_landed_pos = -1
         self._drive_auto_seek(self.current_position_ms())
+
+    def _maybe_arm_pending_resume(self) -> None:
+        if self._live_mode or self._mp is None or self._auto_seek_kind:
+            return
+        if self._pending_seek_ms <= 2000:
+            return
+        dur = self._dur_ms
+        if dur <= 0 and hasattr(self._mp, "duration"):
+            try:
+                dur = max(0, int(self._mp.duration() or 0))
+            except Exception:
+                dur = 0
+            if dur > 0:
+                self._dur_ms = dur
+                self.seek_slider.setRange(0, self._dur_ms)
+        if dur > self._pending_seek_ms + 3000:
+            self._intro_applied = True
+            self._arm_auto_seek("resume", self._pending_seek_ms)
+
+    def _on_seekable_changed(self, seekable: bool) -> None:
+        if self._shut or not _qt_valid(self) or self._live_mode or not seekable:
+            return
+        self._maybe_arm_pending_resume()
+        if self._auto_seek_kind and self._auto_seek_tries == 0:
+            self._drive_auto_seek(self.current_position_ms())
 
     def _drive_auto_seek(self, pos: int) -> None:
         """Issue / verify / retry the armed automatic seek; runs on every position update."""
         target, kind = self._auto_seek_target, self._auto_seek_kind
-        if not kind or pos <= 0 or self._live_mode or self._mp is None:
+        if not kind or self._live_mode or self._mp is None:
+            return
+        # Before the first seek, wait for real playback progress (ffmpeg drops HLS seeks at pos=0).
+        # Once a seek has been issued, do NOT ignore pos=0 (a dropped seek may reset position to 0).
+        if self._auto_seek_tries == 0 and pos <= 0:
             return
         now = time.monotonic()
         elapsed = now - self._auto_seek_issued_at
         if pos >= target - _AUTO_SEEK_TOLERANCE_MS and (
-            self._auto_seek_tries == 0 or elapsed >= _AUTO_SEEK_SETTLE_S
+            (self._auto_seek_tries == 0 and kind != "resume")
+            or (self._auto_seek_tries > 0 and elapsed >= _AUTO_SEEK_SETTLE_S)
         ):
             # the backend may echo the requested position before dropping the seek: settle first
             landed = self._auto_seek_tries > 0
@@ -4298,6 +4337,30 @@ class CinemaPlayerWidget(QFrame):
             else:
                 self.show_osd(f"已跳过片头 {_fmt_ms(target)}")
             return
+        # HLS streams with 5s–12s TS segments may land on the preceding segment keyframe; once
+        # real playback advances from that keyframe past the settle window, accept it instead of
+        # fighting the demuxer in a retry loop.
+        kf_floor = max(target - _AUTO_SEEK_KEYFRAME_TOLERANCE_MS, int(target * 0.5))
+        if (
+            self._auto_seek_tries > 0
+            and target > 20_000
+            and kf_floor <= pos < target - _AUTO_SEEK_TOLERANCE_MS
+            and elapsed >= _AUTO_SEEK_SETTLE_S
+        ):
+            if self._auto_seek_landed_pos < 0:
+                self._auto_seek_landed_pos = pos
+                return
+            if pos >= self._auto_seek_landed_pos + 250:
+                self._cancel_auto_seek()
+                if kind == "resume":
+                    self.status_message.emit(f"已自动续播至 {_fmt_ms(pos)}")
+                    self.show_osd(f"已续播至 {_fmt_ms(pos)}")
+                else:
+                    self.show_osd(f"已跳过片头 {_fmt_ms(pos)}")
+                return
+            return
+        if self._auto_seek_tries and pos < kf_floor:
+            self._auto_seek_landed_pos = -1
         if self._auto_seek_tries and elapsed < _AUTO_SEEK_RETRY_S:
             return
         if self._auto_seek_tries > _AUTO_SEEK_RETRIES:
@@ -4307,6 +4370,7 @@ class CinemaPlayerWidget(QFrame):
             return
         self._auto_seek_tries += 1
         self._auto_seek_issued_at = now
+        self._auto_seek_landed_pos = -1
         self._last_stall_pos = pos
         self._stall_since = now
         try:
@@ -4472,6 +4536,8 @@ class CinemaPlayerWidget(QFrame):
             self._update_subtitle_overlay(pos_i)
         if not self._live_mode and not self._dragging and self._ab_loop.on_position(pos_i):
             return
+        if not self._live_mode and not self._auto_seek_kind and self._pending_seek_ms > 2000:
+            self._maybe_arm_pending_resume()
         if self._auto_seek_kind:
             self._drive_auto_seek(pos_i)
         if pos_i != self._last_stall_pos:
@@ -4606,6 +4672,7 @@ class CinemaPlayerWidget(QFrame):
                 self._refresh_media_info()
                 if self._video_widget is not None:
                     self._stage_stack.setCurrentWidget(self._video_widget)
+                self._maybe_arm_pending_resume()
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             if self._user_paused_or_stopped:
                 return
@@ -4660,6 +4727,8 @@ class CinemaPlayerWidget(QFrame):
             return
         stalled_sec = now - self._stall_since
         threshold = self._effective_stall_threshold_sec()
+        if not self._live_mode and self._auto_seek_kind == "resume" and self._auto_seek_tries > 0:
+            threshold = max(threshold, 18.0)
         if stalled_sec < threshold:
             return
         cur_pos = self.current_position_ms()
@@ -4772,12 +4841,22 @@ class CinemaPlayerWidget(QFrame):
                         if saved_pos > 0:
                             self._pending_seek_ms = saved_pos
                     prev_proxy_url = self._cur_proxy_url
-                    remux_url = self._proxy.register_remux_stream(
-                        ep_url,
-                        headers=self._cur_headers,
-                        public_only=self._live_mode,
-                        trusted_proxy=trusted_proxy,
-                    )
+                    remux_start_sec = 0.0 if self._live_mode else max(0.0, saved_pos / 1000.0)
+                    try:
+                        remux_url = self._proxy.register_remux_stream(
+                            ep_url,
+                            headers=self._cur_headers,
+                            public_only=self._live_mode,
+                            trusted_proxy=trusted_proxy,
+                            start_sec=remux_start_sec,
+                        )
+                    except TypeError:
+                        remux_url = self._proxy.register_remux_stream(
+                            ep_url,
+                            headers=self._cur_headers,
+                            public_only=self._live_mode,
+                            trusted_proxy=trusted_proxy,
+                        )
                     self._remux_retried = True
                     self._cur_proxy_url = remux_url
                     self._pin_proxy_stream(remux_url)
@@ -4983,6 +5062,7 @@ class CinemaPlayerWidget(QFrame):
                 ("playbackStateChanged", self._on_state),
                 ("mediaStatusChanged", self._on_media_status),
                 ("errorOccurred", self._on_error),
+                ("seekableChanged", self._on_seekable_changed),
                 ("bufferProgressChanged", self._on_buffer_progress),
                 ("metaDataChanged", self._refresh_media_info),
             ):

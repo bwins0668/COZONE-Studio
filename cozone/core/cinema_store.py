@@ -14,7 +14,7 @@ import time
 from typing import Callable, TypeVar
 import weakref
 
-from .cinema_models import CinemaItem
+from .cinema_models import CinemaItem, extract_year, make_item_key, normalize_cinema_title
 from .durable import quarantine_corrupt_sqlite
 from .settings import app_dir
 
@@ -563,6 +563,74 @@ class CinemaStore:
         if row is None:
             return None
         return WatchHistoryEntry(**dict(row))
+
+    def find_progress(
+        self,
+        item_key: str = "",
+        *,
+        title: str = "",
+        year: str = "",
+        vod_id: str = "",
+        source_id: str = "",
+    ) -> WatchHistoryEntry | None:
+        """Look up watch history by exact key, then (source_id, vod_id), then normalized title/year.
+
+        Curated Douban items often carry no year (``key='片名'``) while MacCMS search results
+        carry a year (``key='片名|2026'``); matching the normalized base title bridges both.
+        """
+        key = str(item_key or "").strip()
+        if key:
+            exact = self.get_progress(key)
+            if exact is not None:
+                return exact
+
+        src_s = str(source_id or "").strip()
+        vid_s = str(vod_id or "").strip()
+        if src_s and vid_s:
+            row = self._run_locked(
+                lambda conn: _query_one(
+                    conn,
+                    "SELECT * FROM watch_history WHERE source_id = ? AND vod_id = ? ORDER BY updated_at DESC LIMIT 1",
+                    (src_s, vid_s),
+                )
+            )
+            if row is not None:
+                return WatchHistoryEntry(**dict(row))
+
+        want_base = ""
+        want_year = extract_year(year) or extract_year(title)
+        if key:
+            k_parts = key.split("|", 1)
+            want_base = k_parts[0].strip().lower()
+            if not want_year and len(k_parts) == 2:
+                want_year = extract_year(k_parts[1])
+        elif title:
+            t_key = make_item_key(title, "")
+            want_base = t_key.split("|", 1)[0].strip().lower() or normalize_cinema_title(title)
+        if not want_base:
+            return None
+
+        rows = self._run_locked(
+            lambda conn: _query_all(
+                conn,
+                "SELECT * FROM watch_history ORDER BY updated_at DESC LIMIT 200",
+            )
+        )
+        for r in rows:
+            entry = WatchHistoryEntry(**dict(r))
+            e_parts = str(entry.item_key or "").split("|", 1)
+            e_base = e_parts[0].strip().lower() if e_parts else ""
+            if not e_base or e_base != want_base:
+                continue
+            e_year = (extract_year(e_parts[1]) if len(e_parts) == 2 else "") or extract_year(entry.title)
+            if want_year and e_year:
+                try:
+                    if abs(int(want_year) - int(e_year)) > 1:
+                        continue
+                except ValueError:
+                    pass
+            return entry
+        return None
 
     def list_history(self, limit: int = 60) -> list[WatchHistoryEntry]:
         lim = max(1, int(limit))

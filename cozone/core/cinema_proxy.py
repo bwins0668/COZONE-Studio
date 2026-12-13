@@ -688,6 +688,7 @@ class _RegisteredStream:
     last_access_ts: float = field(default_factory=time.monotonic)
     access_seq: int = 0
     pin_gen: int = 0
+    start_sec: float = 0.0
 
     @property
     def timeshift_ram_bytes(self) -> int:
@@ -2781,6 +2782,7 @@ class LocalCinemaProxy:
         headers: dict[str, str] | None = None,
         public_only: bool = True,
         trusted_proxy: str | None = None,
+        start_sec: float = 0.0,
     ) -> str:
         """Register a stream to be transparently remuxed via bundled FFmpeg MPEG-TS pipe."""
         if public_only:
@@ -2791,6 +2793,10 @@ class LocalCinemaProxy:
         self._close_all_remux()
         token = secrets.token_urlsafe(18)
         clean_hdrs = {str(k): str(v) for k, v in (headers or {}).items() if str(k).strip() and str(v).strip()}
+        try:
+            ss = max(0.0, float(start_sec or 0.0))
+        except (TypeError, ValueError):
+            ss = 0.0
         reg = _RegisteredStream(
             token=token,
             url=str(url or "").strip(),
@@ -2799,6 +2805,7 @@ class LocalCinemaProxy:
             filter_ads=False,
             public_only=bool(public_only),
             trusted_proxy=trusted,
+            start_sec=ss,
         )
         with self._lock:
             self._access_seq += 1
@@ -2858,6 +2865,7 @@ class LocalCinemaProxy:
                 headers=None,
                 public_only=False,
                 http_proxy=None,
+                start_sec=reg.start_sec,
             )
         except live_catalog.PublicHTTPURLError:
             if sub_stream_url:
