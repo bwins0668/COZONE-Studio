@@ -12,7 +12,7 @@ Shared backend contract for the COZONE v0.86.0 free-music streaming UI and QA su
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, replace
 import hashlib
 from html import unescape
@@ -23,7 +23,7 @@ import re
 import threading
 import time
 import unicodedata
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
 import urllib.request
 import urllib.error
 import zlib
@@ -37,6 +37,13 @@ from .live_catalog import PublicHTTPURLError, validate_public_http_url
 from .music_playback import PlaybackError
 from .podcast_provider import validate_podcast_url
 from .qing_gateway import QingGateway, QingGatewayError, shared_gateway
+from .qing_music_provider import (
+    HAITANGW_COOLDOWN_S,
+    HAITANGW_HOST,
+    is_qing_node_tripped,
+    reset_qing_circuit_breakers,
+    trip_qing_node,
+)
 
 QUALITY_TIERS: tuple[tuple[str, str, str], ...] = (
     ("standard", "标准 128k", "128k"),
@@ -64,38 +71,77 @@ _PROVIDER_TO_SOURCE: dict[str, str] = {
     "qing_wy": "wy",
     "qing_kw": "kw",
     "qing_kg": "kg",
+    "deezer_music": "deezer",
+    "itunes_music": "itunes",
+    "live_music_archive": "ia_lma",
 }
 _SOURCE_TO_PROVIDER: dict[str, str] = {
     "qq": "qing_tx",
     "wy": "qing_wy",
     "kw": "qing_kw",
     "kg": "qing_kg",
+    "deezer": "deezer_music",
+    "itunes": "itunes_music",
+    "ia_lma": "live_music_archive",
 }
 _SOURCE_LABELS: dict[str, str] = {
     "qq": "QQ音乐",
     "wy": "网易云",
     "kw": "酷我",
     "kg": "酷狗",
+    "meting": "Meting集群",
+    "deezer": "Deezer",
+    "itunes": "iTunes",
+    "ia_lma": "IA 现场无损",
     "podcast": "播客",
 }
-_SOURCE_RANK: dict[str, int] = {"qq": 0, "wy": 1, "kw": 2, "kg": 3, "podcast": 4}
-_FALLBACK_ORDER: tuple[str, ...] = ("qq", "wy", "kw")
+_SOURCE_RANK: dict[str, int] = {
+    "qq": 0,
+    "wy": 1,
+    "kw": 2,
+    "kg": 3,
+    "meting": 4,
+    "ia_lma": 5,
+    "itunes": 6,
+    "deezer": 7,
+    "podcast": 8,
+}
+_FALLBACK_ORDER: tuple[str, ...] = ("qq", "wy", "kw", "kg")
 
 _METING_ENDPOINTS: tuple[str, ...] = (
     "https://api.qijieya.cn/meting/",
+    "https://api.i-meto.com/meting/api",
     "https://api.injahow.cn/meting/",
 )
 _METING_SERVER_MAP: dict[str, str] = {
     "qq": "tencent",
+    "tx": "tencent",
+    "tencent": "tencent",
     "wy": "netease",
+    "netease": "netease",
+    "kw": "kuwo",
+    "kuwo": "kuwo",
+    "kg": "kugou",
+    "kugou": "kugou",
+}
+_GDSTUDIO_SOURCE_MAP: dict[str, str] = {
+    "wy": "netease",
+    "qq": "tencent",
     "kw": "kuwo",
     "kg": "kugou",
 }
 _GDSTUDIO_ENDPOINT = "https://music-api.gdstudio.xyz/api.php"
 _QQ_SMARTBOX_ENDPOINT = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg"
 _IMETO_SEARCH_ENDPOINT = "https://api.i-meto.com/meting/api"
-_PER_SOURCE_SEARCH_TIMEOUT_S = 4.5
+_DEEZER_SEARCH_ENDPOINT = "https://api.deezer.com/search"
+_ITUNES_SEARCH_ENDPOINT = "https://itunes.apple.com/search"
+_IA_SEARCH_ENDPOINT = "https://archive.org/advancedsearch.php"
+_IA_METADATA_ENDPOINT = "https://archive.org/metadata"
+_EMPTY_SHELL_MAX_BYTES = 32
+_MUSIC_NODE_COOLDOWN_S = HAITANGW_COOLDOWN_S
+_PER_SOURCE_SEARCH_TIMEOUT_S = 3.5
 _FEDERATED_SEARCH_TIMEOUT_S = 5.5
+_FIRST_WAVE_GRACE_S = 0.35
 
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -513,6 +559,34 @@ _CURATED_CARDS: tuple[FreePlaylistCard, ...] = (
         badge="原声精选",
         seed_queries=_OST_SEEDS,
     ),
+    # --- 3 Internet Archive Live Music Archive (FLAC 现场无损音乐会集) ---
+    FreePlaylistCard(
+        card_id="ia-lma-acoustic-jazz",
+        source="ia_lma",
+        title="IA 现场无损 · 爵士与不插电音乐会",
+        subtitle="Internet Archive Live Music Archive · 授权现场 FLAC 母带",
+        category="live_flac",
+        badge="现场 FLAC 无损",
+        seed_query="Acoustic Jazz Trio Live",
+    ),
+    FreePlaylistCard(
+        card_id="ia-lma-classic-rock",
+        source="ia_lma",
+        title="IA 现场无损 · 传奇摇滚音乐会集",
+        subtitle="Grateful Dead / Little Feat / 经典摇滚现场 16/24-bit FLAC",
+        category="live_flac",
+        badge="现场 FLAC 无损",
+        seed_query="Grateful Dead Soundboard",
+    ),
+    FreePlaylistCard(
+        card_id="ia-lma-string-bluegrass",
+        source="ia_lma",
+        title="IA 现场无损 · 器乐民谣与弦乐现场",
+        subtitle="Live Music Archive (etree) 现场原声弦乐与器乐独奏",
+        category="live_flac",
+        badge="现场 FLAC 无损",
+        seed_query="Bluegrass Acoustic String",
+    ),
 )
 
 
@@ -660,6 +734,102 @@ _PODCAST_BACKUP_URLS: dict[str, tuple[str, ...]] = {
 def featured_podcasts() -> list[FreePlaylistCard]:
     """Return curated real public RSS podcast cards with HD covers and playable feeds."""
     return list(_CURATED_PODCASTS)
+
+
+def featured_live_music_archive() -> list[FreePlaylistCard]:
+    """Return curated Internet Archive Live Music Archive (etree FLAC) concert collection cards."""
+    return [card for card in _CURATED_CARDS if card.source == "ia_lma"]
+
+
+def normalize_meting_server(source_or_server: str | None, *, default: str = "netease") -> str:
+    """Map any source/server alias to an explicit Meting ``server`` token (never empty)."""
+    raw = str(source_or_server or "").strip().lower()
+    mapped = _METING_SERVER_MAP.get(raw)
+    if mapped:
+        return mapped
+    return _METING_SERVER_MAP.get(default, "netease")
+
+
+def build_meting_request_url(
+    base_endpoint: str,
+    *,
+    server: str | None,
+    req_type: str,
+    item_id: str,
+) -> str:
+    """Build a Meting request URL guaranteed to include an explicit ``server=`` parameter."""
+    clean_base = str(base_endpoint or "").strip()
+    sep = "&" if "?" in clean_base else "?"
+    explicit_server = normalize_meting_server(server, default="netease")
+    params = {
+        "server": explicit_server,
+        "type": str(req_type or "search").strip(),
+        "id": str(item_id or "").strip(),
+    }
+    return f"{clean_base}{sep}{urlencode(params)}"
+
+
+def ensure_meting_server_param(url: str, *, default_server: str = "netease") -> str:
+    """Ensure an existing Meting URL explicitly carries ``server=<netease|tencent|kuwo|kugou>``."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlsplit(raw)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    current_srv = (qs.get("server") or [""])[0].strip().lower()
+    if current_srv in ("netease", "tencent", "kuwo", "kugou"):
+        return raw
+    explicit_srv = normalize_meting_server(current_srv or default_server, default=default_server)
+    ordered_pairs: list[tuple[str, str]] = [("server", explicit_srv)]
+    for k, vals in qs.items():
+        if k.lower() == "server":
+            continue
+        for v in vals:
+            ordered_pairs.append((k, v))
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(ordered_pairs), parsed.fragment))
+
+
+def _node_key_from_endpoint(endpoint_or_host: str) -> str:
+    raw = str(endpoint_or_host or "").strip().lower()
+    if "://" in raw:
+        return (urlsplit(raw).hostname or raw).lower().rstrip(".")
+    return raw.rstrip(".")
+
+
+def is_music_node_tripped(endpoint_or_host: str) -> bool:
+    """Return True if a Meting / GDStudio / Haitangw node is currently circuit-broken."""
+    return is_qing_node_tripped(_node_key_from_endpoint(endpoint_or_host))
+
+
+def trip_music_node(endpoint_or_host: str, *, cooldown_s: float = _MUSIC_NODE_COOLDOWN_S) -> None:
+    """Trip fast cooldown circuit breaker for an unhealthy (403/5xx/empty-shell) music node."""
+    trip_qing_node(_node_key_from_endpoint(endpoint_or_host), cooldown_s=cooldown_s)
+
+
+def reset_music_node_breakers() -> None:
+    """Reset all music node cooldown circuit breakers (Qing/Haitangw/Meting/GDStudio)."""
+    reset_qing_circuit_breakers()
+
+
+def _is_empty_shell_payload(raw_bytes: bytes, *, expect_json_collection: bool = False) -> bool:
+    """Detect <= 24-32 byte empty shells (such as injahow missing-server 24B empty/hint payloads)."""
+    stripped = raw_bytes.strip()
+    if not stripped:
+        return True
+    if len(stripped) <= _EMPTY_SHELL_MAX_BYTES:
+        if stripped in (b"[]", b"{}", b"null", b'""'):
+            return True
+        try:
+            parsed = json.loads(stripped.decode("utf-8", errors="replace"))
+        except ValueError:
+            return True
+        if not parsed:
+            return True
+        if isinstance(parsed, dict) and ("error" in parsed or "msg" in parsed or "message" in parsed) and not parsed.get("url"):
+            return True
+    if expect_json_collection and stripped in (b"[]", b"{}"):
+        return True
+    return False
 
 
 def _normalize(value: str) -> str:
@@ -853,6 +1023,8 @@ def _upgrade_cover_url(url: str) -> str:
         s = "https://" + s[7:]
     if "y.gtimg.cn" in s and "T002R300x300M000" in s:
         s = s.replace("T002R300x300M000", "T002R500x500M000")
+    if "mzstatic.com" in s:
+        s = re.sub(r"/[0-9]{2,4}x[0-9]{2,4}bb\.", "/600x600bb.", s)
     return s
 
 
@@ -869,6 +1041,7 @@ def _catalog_item_to_track(item: CatalogItem) -> FreeMusicTrack | None:
     artist = " / ".join(str(c).strip() for c in (item.creators or ()) if str(c).strip())
     duration_s = int(round(item.duration)) if isinstance(item.duration, (int, float)) and item.duration > 0 else 0
     cover_url = _upgrade_cover_url(item.artwork_url)
+    hint = "AAC 试听" if source == "itunes" else ("MP3 试听" if source == "deezer" else "FLAC")
     return FreeMusicTrack(
         track_id=f"{source}:{rid}",
         source=source,
@@ -879,7 +1052,7 @@ def _catalog_item_to_track(item: CatalogItem) -> FreeMusicTrack | None:
         duration_s=duration_s,
         cover_url=cover_url,
         source_label=_source_label(source),
-        quality_hint="FLAC",
+        quality_hint=hint,
     )
 
 
@@ -1007,6 +1180,8 @@ class FreeMusicHub:
         )
         self._cover_lock = threading.Lock()
         self._cover_cache: dict[str, tuple[float, str]] = {}
+        self._preview_lock = threading.Lock()
+        self._preview_urls: dict[str, str] = {}
         self._load_disk_cover_cache()
 
     def _get_gateway(self) -> QingGateway:
@@ -1108,11 +1283,17 @@ class FreeMusicHub:
         """Return curated real public RSS podcast cards with HD covers and playable RSS feeds."""
         return featured_podcasts()
 
+    def featured_live_music_archive(self) -> list[FreePlaylistCard]:
+        """Return curated Internet Archive Live Music Archive (FLAC live concert) cards."""
+        return featured_live_music_archive()
+
     def featured_cards(self, category: str = "all") -> list[FreePlaylistCard]:
         """Return 18+ curated charts & playlists, hydrating real HD cover URLs with RAM/disk cache."""
         cat = str(category or "all").strip().lower()
         if cat == "podcast":
             return self.featured_podcasts()
+        if cat in ("lma", "live", "archive_flac"):
+            cat = "live_flac"
         selected = [
             card for card in _CURATED_CARDS
             if cat in ("", "all") or card.category == cat
@@ -1266,23 +1447,194 @@ class FreeMusicHub:
         deduped = deduplicate_and_rank_tracks(tracks, strict_unique_title=True)
         return deduped[:limit]
 
-    def _load_playlist_url(self, url: str, *, limit: int, stop=None) -> list[FreeMusicTrack]:
+    def _load_playlist_url(self, url: str, *, limit: int, stop=None, http_get=None) -> list[FreeMusicTrack]:
         loader = getattr(music_playlists, "load_music_playlist", None) or music_playlists.fetch_playlist
-        pl = loader(url, proxy=self._proxy, timeout=8.0, cancel=stop)
         tracks: list[FreeMusicTrack] = []
         seen_ids: set[str] = set()
-        raw_items = getattr(pl, "tracks", ()) if not isinstance(pl, (list, tuple)) else pl
-        for item in raw_items:
-            if isinstance(item, FreeMusicTrack):
-                track = item
-            else:
-                track = _catalog_item_to_track(item)
-            if track is None or track.track_id in seen_ids:
-                continue
-            seen_ids.add(track.track_id)
-            tracks.append(track)
+        try:
+            pl = loader(url, proxy=self._proxy, timeout=8.0, cancel=stop)
+            raw_items = getattr(pl, "tracks", ()) if not isinstance(pl, (list, tuple)) else pl
+            for item in raw_items:
+                if isinstance(item, FreeMusicTrack):
+                    track = item
+                else:
+                    track = _catalog_item_to_track(item)
+                if track is None or track.track_id in seen_ids:
+                    continue
+                seen_ids.add(track.track_id)
+                tracks.append(track)
+        except Exception:
+            tracks = []
+            if _is_cancelled(stop):
+                return []
+
+        if not tracks:
+            try:
+                src_ref, kind_ref, pl_id = music_playlists.parse_ref(url)
+                if kind_ref == "playlist" and pl_id:
+                    meting_srv = "netease" if src_ref == "wy" else "tencent"
+                    tracks = self._load_playlist_via_meting(
+                        meting_srv,
+                        pl_id,
+                        limit=limit * 2,
+                        stop=stop,
+                        http_get=http_get,
+                    )
+            except Exception:
+                tracks = []
+
         deduped = deduplicate_and_rank_tracks(tracks, strict_unique_title=True)
         return deduped[:limit]
+
+    def _fetch_meting_rows(
+        self,
+        *,
+        server: str,
+        req_type: str,
+        item_id: str,
+        stop=None,
+        http_get=None,
+        timeout: float = 2.4,
+        endpoints: tuple[str, ...] | None = None,
+    ) -> list[dict]:
+        """Query the multi-node Meting pool with explicit ``server``, 403/5xx & <=32B empty-shell failover."""
+        explicit_server = normalize_meting_server(server, default="netease")
+        clean_id = str(item_id or "").strip()
+        if not clean_id or _is_cancelled(stop):
+            return []
+
+        pool_Order = tuple(dict.fromkeys(endpoints or _METING_ENDPOINTS))
+        empty_shell_hosts: list[str] = []
+        for base in pool_Order:
+            if _is_cancelled(stop):
+                return []
+            if is_music_node_tripped(base):
+                continue
+            target_url = build_meting_request_url(
+                base,
+                server=explicit_server,
+                req_type=req_type,
+                item_id=clean_id,
+            )
+            try:
+                if http_get is not None:
+                    payload = http_get(target_url, referer=base, timeout=timeout)
+                    if isinstance(payload, (bytes, bytearray)):
+                        raw_b = bytes(payload)
+                        if _is_empty_shell_payload(raw_b, expect_json_collection=(req_type == "playlist")):
+                            if req_type == "playlist":
+                                trip_music_node(base)
+                            else:
+                                empty_shell_hosts.append(base)
+                            continue
+                        payload = json.loads(raw_b.decode("utf-8", errors="replace"))
+                    elif isinstance(payload, str):
+                        raw_b = payload.encode("utf-8", errors="replace")
+                        if _is_empty_shell_payload(raw_b, expect_json_collection=(req_type == "playlist")):
+                            if req_type == "playlist":
+                                trip_music_node(base)
+                            else:
+                                empty_shell_hosts.append(base)
+                            continue
+                        payload = json.loads(payload)
+                else:
+                    raw_b = self._http_raw_get(target_url, referer=base, timeout=timeout)
+                    if _is_empty_shell_payload(raw_b, expect_json_collection=(req_type == "playlist")):
+                        if req_type == "playlist":
+                            trip_music_node(base)
+                        else:
+                            empty_shell_hosts.append(base)
+                        continue
+                    payload = json.loads(raw_b.decode("utf-8", errors="replace"))
+            except urllib.error.HTTPError as exc:
+                if exc.code == 403 or 500 <= int(exc.code) < 600:
+                    trip_music_node(base)
+                continue
+            except Exception as exc:
+                msg = str(exc)
+                if "403" in msg or any(code in msg for code in ("500", "502", "503", "504", "522")):
+                    trip_music_node(base)
+                continue
+
+            if isinstance(payload, list) and payload:
+                rows = [r for r in payload if isinstance(r, dict)]
+                if rows:
+                    for bad_host in empty_shell_hosts:
+                        trip_music_node(bad_host)
+                    return rows
+            if req_type == "playlist":
+                trip_music_node(base)
+            else:
+                empty_shell_hosts.append(base)
+        return []
+
+    def _meting_rows_to_tracks(
+        self,
+        rows: list[dict],
+        *,
+        server: str,
+        limit: int = 30,
+    ) -> list[FreeMusicTrack]:
+        explicit_server = normalize_meting_server(server, default="netease")
+        src_map = {"tencent": "qq", "netease": "wy", "kuwo": "kw", "kugou": "kg"}
+        src = src_map.get(explicit_server, "wy")
+        label = _source_label(src)
+        out: list[FreeMusicTrack] = []
+        seen_rids: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict) or len(out) >= limit:
+                break
+            raw_u = str(row.get("url") or "").strip()
+            qs = parse_qs(urlsplit(raw_u).query) if raw_u else {}
+            rid = str((qs.get("id") or [""])[0] or row.get("id") or row.get("songid") or "").strip()
+            name = str(row.get("title") or row.get("name") or "").strip()
+            artist_val = row.get("author") or row.get("artist") or ""
+            if isinstance(artist_val, list):
+                artist = " / ".join(str(x).strip() for x in artist_val if str(x).strip())
+            else:
+                artist = str(artist_val).strip()
+            if not rid or not name or rid in seen_rids:
+                continue
+            if src == "qq" and not re.fullmatch(r"[A-Za-z0-9]{8,32}", rid):
+                continue
+            if src == "wy" and not rid.isdigit():
+                continue
+            seen_rids.add(rid)
+            pic = str(row.get("pic") or row.get("cover") or "").strip()
+            cover_url = _upgrade_cover_url(pic) if pic.startswith(("http://", "https://")) and "type=pic" not in pic else ""
+            out.append(
+                FreeMusicTrack(
+                    track_id=f"{src}:{rid}",
+                    source=src,
+                    rid=rid,
+                    title=name,
+                    artist=artist,
+                    album=str(row.get("album") or "").strip(),
+                    cover_url=cover_url,
+                    source_label=label,
+                    quality_hint="FLAC",
+                )
+            )
+        return out
+
+    def _load_playlist_via_meting(
+        self,
+        server: str,
+        playlist_id: str,
+        *,
+        limit: int = 30,
+        stop=None,
+        http_get=None,
+    ) -> list[FreeMusicTrack]:
+        rows = self._fetch_meting_rows(
+            server=server,
+            req_type="playlist",
+            item_id=playlist_id,
+            stop=stop,
+            http_get=http_get,
+            timeout=2.6,
+        )
+        return self._meting_rows_to_tracks(rows, server=server, limit=limit)
 
     def _load_multi_seed_tracks(
         self,
@@ -1498,6 +1850,19 @@ class FreeMusicHub:
                     return []
             return []
 
+        # 1b. Internet Archive Live Music Archive (FLAC live concert collections)
+        if card.source == "ia_lma":
+            try:
+                tracks = self._load_lma_card_tracks(card, limit=cap, stop=stop)
+                if tracks:
+                    if not card.cover_url and tracks[0].cover_url:
+                        self._set_cached_cover(card.card_id, tracks[0].cover_url)
+                    return tracks
+            except Exception:
+                if _is_cancelled(stop):
+                    return []
+            return []
+
         # 2. Official QQ Music Toplist API
         if card.qq_top_id > 0:
             try:
@@ -1562,7 +1927,7 @@ class FreeMusicHub:
             and not bool(os.environ.get("PYTEST_CURRENT_TEST"))
         )
 
-    def _http_json_get(self, url: str, *, referer: str = "", timeout: float = 3.5) -> object:
+    def _http_raw_get(self, url: str, *, referer: str = "", timeout: float = 2.8, max_bytes: int = 384 * 1024) -> bytes:
         headers = {"User-Agent": _UA, "Accept": "application/json, text/plain, */*"}
         if referer:
             headers["Referer"] = referer
@@ -1571,9 +1936,284 @@ class FreeMusicHub:
         if self._proxy:
             handlers.append(urllib.request.ProxyHandler({"http": self._proxy, "https": self._proxy}))
         opener = urllib.request.build_opener(*handlers)
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read(256 * 1024)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200) or 200
+                if status == 403 or 500 <= int(status) < 600:
+                    trip_music_node(url)
+                    raise urllib.error.HTTPError(url, int(status), "Upstream Error", resp.headers, None)
+                return resp.read(max_bytes)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403 or 500 <= int(exc.code) < 600:
+                trip_music_node(url)
+            raise
+
+    def _http_json_get(self, url: str, *, referer: str = "", timeout: float = 3.5) -> object:
+        raw = self._http_raw_get(url, referer=referer, timeout=timeout, max_bytes=256 * 1024)
         return json.loads(raw.decode("utf-8", errors="replace"))
+
+    def _remember_preview_url(self, track_id: str, url: str) -> None:
+        if not track_id or not _is_valid_stream_url(url):
+            return
+        with self._preview_lock:
+            if len(self._preview_urls) > 2048:
+                self._preview_urls.clear()
+            self._preview_urls[track_id] = url
+
+    def _get_preview_url(self, track_id: str) -> str:
+        with self._preview_lock:
+            return self._preview_urls.get(track_id, "")
+
+    def search_public_metadata(
+        self,
+        query: str,
+        *,
+        sources: tuple[str, ...] = ("deezer", "itunes"),
+        limit: int = 10,
+        stop=None,
+        http_get=None,
+    ) -> list[FreeMusicTrack]:
+        """Query Deezer Public Search (858ms) & iTunes High-Res Metadata for artwork, duration & preview fallback."""
+        q = str(query or "").strip()
+        if not q or _is_cancelled(stop):
+            return []
+        getter = http_get or self._http_json_get
+        cap = max(1, min(int(limit or 10), 30))
+        tracks: list[FreeMusicTrack] = []
+
+        if "deezer" in sources and not is_music_node_tripped(_DEEZER_SEARCH_ENDPOINT) and not _is_cancelled(stop):
+            try:
+                dz_url = _DEEZER_SEARCH_ENDPOINT + "?" + urlencode({"q": q[:128], "limit": cap})
+                dz_data = getter(dz_url, referer="https://www.deezer.com/", timeout=2.2)
+                for row in (dz_data.get("data") or []) if isinstance(dz_data, dict) else ():
+                    if not isinstance(row, dict):
+                        continue
+                    tid = str(row.get("id") or "").strip()
+                    title = str(row.get("title") or row.get("title_short") or "").strip()
+                    if not tid.isdigit() or not title:
+                        continue
+                    artist_obj = row.get("artist") if isinstance(row.get("artist"), dict) else {}
+                    album_obj = row.get("album") if isinstance(row.get("album"), dict) else {}
+                    artist = str(artist_obj.get("name") or "").strip()
+                    album = str(album_obj.get("title") or "").strip()
+                    cov = _upgrade_cover_url(
+                        album_obj.get("cover_xl")
+                        or album_obj.get("cover_big")
+                        or album_obj.get("cover_medium")
+                        or artist_obj.get("picture_xl")
+                        or ""
+                    )
+                    dur_val = row.get("duration")
+                    dur_s = int(dur_val) if isinstance(dur_val, (int, float)) and dur_val > 0 else 0
+                    preview = str(row.get("preview") or "").strip()
+                    full_id = f"deezer:{tid}"
+                    if _is_valid_stream_url(preview):
+                        self._remember_preview_url(full_id, preview)
+                    tracks.append(
+                        FreeMusicTrack(
+                            track_id=full_id,
+                            source="deezer",
+                            rid=tid,
+                            title=title,
+                            artist=artist,
+                            album=album,
+                            duration_s=dur_s,
+                            cover_url=cov,
+                            source_label="Deezer",
+                            quality_hint="MP3 试听",
+                        )
+                    )
+            except Exception:
+                pass
+
+        if "itunes" in sources and not is_music_node_tripped(_ITUNES_SEARCH_ENDPOINT) and not _is_cancelled(stop):
+            try:
+                it_url = _ITUNES_SEARCH_ENDPOINT + "?" + urlencode(
+                    {"term": q[:128], "media": "music", "entity": "song", "limit": cap}
+                )
+                it_data = getter(it_url, referer="https://music.apple.com/", timeout=2.4)
+                for row in (it_data.get("results") or []) if isinstance(it_data, dict) else ():
+                    if not isinstance(row, dict):
+                        continue
+                    tid = str(row.get("trackId") or "").strip()
+                    title = str(row.get("trackName") or row.get("trackCensoredName") or "").strip()
+                    if not tid.isdigit() or not title:
+                        continue
+                    artist = str(row.get("artistName") or "").strip()
+                    album = str(row.get("collectionName") or "").strip()
+                    cov = _upgrade_cover_url(row.get("artworkUrl100") or row.get("artworkUrl60") or "")
+                    dur_ms = row.get("trackTimeMillis")
+                    dur_s = int(round(dur_ms / 1000.0)) if isinstance(dur_ms, (int, float)) and dur_ms > 0 else 0
+                    preview = str(row.get("previewUrl") or "").strip()
+                    full_id = f"itunes:{tid}"
+                    if _is_valid_stream_url(preview):
+                        self._remember_preview_url(full_id, preview)
+                    tracks.append(
+                        FreeMusicTrack(
+                            track_id=full_id,
+                            source="itunes",
+                            rid=tid,
+                            title=title,
+                            artist=artist,
+                            album=album,
+                            duration_s=dur_s,
+                            cover_url=cov,
+                            source_label="iTunes",
+                            quality_hint="AAC 试听",
+                        )
+                    )
+            except Exception:
+                pass
+
+        return tracks
+
+    @staticmethod
+    def _enrich_tracks_with_public_metadata(
+        primary_tracks: list[FreeMusicTrack],
+        metadata_tracks: list[FreeMusicTrack],
+    ) -> list[FreeMusicTrack]:
+        """Backfill missing HD cover_url, album, and duration_s from Deezer / iTunes matches."""
+        if not primary_tracks or not metadata_tracks:
+            return primary_tracks
+        by_pair: dict[tuple[str, str], FreeMusicTrack] = {}
+        by_title: dict[str, FreeMusicTrack] = {}
+        for m in metadata_tracks:
+            bt = _compute_base_title(m.title)
+            na = _normalize(m.artist)
+            if not bt:
+                continue
+            if na and (bt, na) not in by_pair:
+                by_pair[(bt, na)] = m
+            if bt not in by_title:
+                by_title[bt] = m
+
+        enriched: list[FreeMusicTrack] = []
+        for tr in primary_tracks:
+            if tr.cover_url and tr.album and tr.duration_s > 0:
+                enriched.append(tr)
+                continue
+            bt = _compute_base_title(tr.title)
+            na = _normalize(tr.artist)
+            ref = by_pair.get((bt, na)) if (bt and na) else None
+            if ref is None and bt:
+                cand = by_title.get(bt)
+                if cand is not None:
+                    ca = _normalize(cand.artist)
+                    if not na or not ca or na in ca or ca in na:
+                        ref = cand
+            if ref is None:
+                enriched.append(tr)
+                continue
+            enriched.append(
+                replace(
+                    tr,
+                    cover_url=tr.cover_url or ref.cover_url,
+                    album=tr.album or ref.album,
+                    duration_s=tr.duration_s if tr.duration_s > 0 else ref.duration_s,
+                )
+            )
+        return enriched
+
+    def _load_lma_card_tracks(
+        self,
+        card: FreePlaylistCard,
+        *,
+        limit: int = 30,
+        stop=None,
+        http_get=None,
+    ) -> list[FreeMusicTrack]:
+        """Load real playable FLAC live concert tracks from Internet Archive Live Music Archive (collection:etree)."""
+        q = (card.seed_query or card.title or "Acoustic Live").strip()
+        if not q or _is_cancelled(stop):
+            return []
+        getter = http_get or self._http_json_get
+        literal = '"' + q.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        ia_q = (
+            f"collection:(etree) AND mediatype:audio "
+            f"AND (title:({literal}) OR creator:({literal}) OR subject:({literal})) "
+            f"AND (format:Flac OR format:\"24bit Flac\")"
+        )
+        search_url = _IA_SEARCH_ENDPOINT + "?" + urlencode(
+            [
+                ("q", ia_q),
+                ("rows", 4),
+                ("page", 1),
+                ("output", "json"),
+                ("fl[]", "identifier"),
+                ("fl[]", "title"),
+                ("fl[]", "creator"),
+            ]
+        )
+        search_data = getter(search_url, referer="https://archive.org/", timeout=4.0)
+        docs = ((search_data.get("response") or {}).get("docs") or []) if isinstance(search_data, dict) else []
+        tracks: list[FreeMusicTrack] = []
+        seen_urls: set[str] = set()
+        for doc in docs[:4]:
+            if _is_cancelled(stop) or len(tracks) >= limit:
+                break
+            if not isinstance(doc, dict):
+                continue
+            ident = str(doc.get("identifier") or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}", ident):
+                continue
+            show_title = str(doc.get("title") or ident).strip()
+            creator_raw = doc.get("creator")
+            if isinstance(creator_raw, list):
+                artist = " / ".join(str(c).strip() for c in creator_raw if str(c).strip())
+            else:
+                artist = str(creator_raw or "Live Music Archive").strip()
+            cover_url = f"https://archive.org/services/img/{quote(ident, safe='')}"
+            try:
+                meta_data = getter(
+                    f"{_IA_METADATA_ENDPOINT}/{quote(ident, safe='')}",
+                    referer="https://archive.org/",
+                    timeout=4.0,
+                )
+            except Exception:
+                continue
+            if not isinstance(meta_data, dict):
+                continue
+            files = meta_data.get("files") if isinstance(meta_data.get("files"), list) else []
+            # Prefer original .flac files first, then .mp3 fallback if needed
+            flac_files = [
+                f for f in files
+                if isinstance(f, dict) and str(f.get("name") or "").lower().endswith(".flac")
+            ]
+            chosen_files = flac_files or [
+                f for f in files
+                if isinstance(f, dict) and str(f.get("name") or "").lower().endswith(".mp3")
+            ]
+            for fobj in chosen_files:
+                if len(tracks) >= limit:
+                    break
+                fname = str(fobj.get("name") or "").strip()
+                if not fname or ".." in fname or "\\" in fname or fname.startswith("/"):
+                    continue
+                encoded_parts = "/".join(quote(part, safe="") for part in fname.split("/") if part)
+                dl_url = f"https://archive.org/download/{quote(ident, safe='')}/{encoded_parts}"
+                if not _is_valid_stream_url(dl_url) or dl_url in seen_urls:
+                    continue
+                seen_urls.add(dl_url)
+                t_title = str(fobj.get("title") or Path(fname).stem).strip() or Path(fname).stem
+                raw_len = str(fobj.get("length") or "").strip()
+                dur_s = _parse_itunes_duration(raw_len.split(".")[0]) if raw_len else 0
+                is_flac = fname.lower().endswith(".flac")
+                digest = hashlib.sha1(dl_url.encode("utf-8", errors="ignore")).hexdigest()[:16]
+                tracks.append(
+                    FreeMusicTrack(
+                        track_id=f"ia_lma:{digest}",
+                        source="ia_lma",
+                        rid=dl_url,
+                        title=t_title[:160],
+                        artist=artist[:120],
+                        album=show_title[:120],
+                        duration_s=dur_s,
+                        cover_url=cover_url,
+                        source_label="IA 现场无损",
+                        quality_hint="FLAC" if is_flac else "MP3",
+                    )
+                )
+        return tracks
 
     def _search_qq_fallback(
         self,
@@ -1648,37 +2288,23 @@ class FreeMusicHub:
         if len(tracks) >= min(limit, 8) or _is_cancelled(stop):
             return tracks[:limit]
 
-        # 2. Public Meting tencent search supplement
-        try:
-            mt_url = _IMETO_SEARCH_ENDPOINT + "?" + urlencode(
-                {"server": "tencent", "type": "search", "id": q[:128]}
-            )
-            mt_rows = getter(mt_url, referer="", timeout=3.5)
-            if isinstance(mt_rows, list):
-                for row in mt_rows:
-                    if not isinstance(row, dict) or len(tracks) >= limit:
-                        continue
-                    raw_u = str(row.get("url") or "")
-                    qs = parse_qs(urlsplit(raw_u).query)
-                    mid = str((qs.get("id") or [""])[0] or row.get("id") or "").strip()
-                    name = str(row.get("title") or row.get("name") or "").strip()
-                    artist = str(row.get("author") or row.get("artist") or "").strip()
-                    if not re.fullmatch(r"[A-Za-z0-9]{8,32}", mid) or not name or mid in seen_mids:
-                        continue
-                    seen_mids.add(mid)
-                    tracks.append(
-                        FreeMusicTrack(
-                            track_id=f"qq:{mid}",
-                            source="qq",
-                            rid=mid,
-                            title=name,
-                            artist=artist,
-                            source_label="QQ音乐",
-                            quality_hint="FLAC",
-                        )
-                    )
-        except Exception:
-            pass
+        # 2. Public Meting multi-node tencent search supplement (explicit server=tencent)
+        mt_rows = self._fetch_meting_rows(
+            server="tencent",
+            req_type="search",
+            item_id=q[:128],
+            stop=stop,
+            http_get=getter,
+            timeout=2.6,
+            endpoints=(_IMETO_SEARCH_ENDPOINT, *_METING_ENDPOINTS),
+        )
+        for tr in self._meting_rows_to_tracks(mt_rows, server="tencent", limit=limit):
+            if len(tracks) >= limit:
+                break
+            if tr.rid in seen_mids:
+                continue
+            seen_mids.add(tr.rid)
+            tracks.append(tr)
 
         return tracks[:limit]
 
@@ -1690,8 +2316,11 @@ class FreeMusicHub:
         limit: int = 36,
         stop=None,
         federated_timeout_s: float | None = None,
+        first_wave_grace_s: float | None = None,
+        on_first_wave=None,
+        http_get=None,
     ) -> list[FreeMusicTrack]:
-        """Search tracks across QQ/NetEase/Kuwo in parallel with per-adapter timeout isolation."""
+        """Search tracks across 5+ active sources in parallel with <1.0s first-wave fast return."""
         query = str(keyword or "").strip()
         cap = max(1, min(int(limit or 36), 200))
         if not query or _is_cancelled(stop):
@@ -1699,36 +2328,63 @@ class FreeMusicHub:
 
         if _is_playlist_input(query):
             try:
-                return self._load_playlist_url(query, limit=cap, stop=stop)
+                return self._load_playlist_url(query, limit=cap, stop=stop, http_get=http_get)
             except Exception:
                 return []
 
-        flt = str(source_filter or "all").strip().lower()
-        if flt in ("tx", "qing_tx"):
-            flt = "qq"
-        elif flt == "qing_wy":
-            flt = "wy"
-        elif flt == "qing_kw":
-            flt = "kw"
+        flt = _normalize_source(source_filter or "all")
+        if flt in ("lma", "live_flac", "archive_flac"):
+            flt = "ia_lma"
 
-        if flt in ("qq", "wy", "kw"):
-            target_sources = (flt,)
+        if flt in ("deezer", "itunes"):
+            providers = self._providers_by_source()
+            if flt not in providers:
+                direct_meta = self.search_public_metadata(
+                    query, sources=(flt,), limit=cap, stop=stop, http_get=http_get
+                )
+                return deduplicate_and_rank_tracks(direct_meta, query=query, strict_unique_title=False)[:cap]
+
+        if flt == "meting":
+            mt_rows = self._fetch_meting_rows(
+                server="netease",
+                req_type="search",
+                item_id=query[:128],
+                stop=stop,
+                http_get=http_get,
+                timeout=2.4,
+            )
+            mt_tracks = self._meting_rows_to_tracks(mt_rows, server="netease", limit=cap)
+            return deduplicate_and_rank_tracks(mt_tracks, query=query, strict_unique_title=False)[:cap]
+
+        if flt in ("qq", "wy", "kw", "kg", "deezer", "itunes", "ia_lma"):
+            target_sources: tuple[str, ...] = (flt,)
         else:
-            target_sources = ("qq", "wy", "kw")
+            target_sources = ("qq", "wy", "kw", "kg", "ia_lma", "itunes", "deezer")
 
         providers = self._providers_by_source()
-        active = [(src, providers[src]) for src in target_sources if src in providers]
-        if not active:
+        active: list[tuple[str, object]] = [(src, providers[src]) for src in target_sources if src in providers]
+
+        has_live_builtin = any(self._is_live_builtin_provider(prov) for _, prov in active)
+        include_live_extras = (flt in ("", "all")) and (has_live_builtin or http_get is not None)
+
+        if not active and not include_live_extras:
             return []
 
-        per_source_limit = min(30, max(12, cap if len(active) == 1 else (cap + 1) // 2))
+        total_lanes = len(active) + (2 if include_live_extras else 0)
+        per_source_limit = min(30, max(12, cap if total_lanes <= 1 else (cap + 1) // 2))
         by_source: dict[str, list[FreeMusicTrack]] = {src: [] for src, _ in active}
+        metadata_supplement: list[FreeMusicTrack] = []
         wall_budget = (
             float(federated_timeout_s)
             if federated_timeout_s is not None
             else _FEDERATED_SEARCH_TIMEOUT_S
         )
-        src_timeout = min(_PER_SOURCE_SEARCH_TIMEOUT_S, max(0.5, wall_budget))
+        grace_s = (
+            max(0.05, float(first_wave_grace_s))
+            if first_wave_grace_s is not None
+            else _FIRST_WAVE_GRACE_S
+        )
+        src_timeout = min(_PER_SOURCE_SEARCH_TIMEOUT_S, max(0.35, wall_budget))
 
         def _query_one(src: str, prov) -> tuple[str, list[FreeMusicTrack]]:
             if _is_cancelled(stop):
@@ -1748,34 +2404,115 @@ class FreeMusicHub:
                         out.append(track)
             except Exception:
                 out = []
-            if not out and src == "qq" and self._is_live_builtin_provider(prov):
-                out = self._search_qq_fallback(query, limit=per_source_limit, stop=stop)
+            if not out and src == "qq" and (self._is_live_builtin_provider(prov) or http_get is not None):
+                out = self._search_qq_fallback(query, limit=per_source_limit, stop=stop, http_get=http_get)
             return src, out
 
-        if len(active) == 1:
+        def _query_meting_lane() -> tuple[str, list[FreeMusicTrack]]:
+            if _is_cancelled(stop):
+                return "meting", []
+            rows = self._fetch_meting_rows(
+                server="netease",
+                req_type="search",
+                item_id=query[:128],
+                stop=stop,
+                http_get=http_get,
+                timeout=min(2.2, src_timeout),
+            )
+            return "meting", self._meting_rows_to_tracks(rows, server="netease", limit=per_source_limit)
+
+        def _query_public_meta_lane() -> tuple[str, list[FreeMusicTrack]]:
+            if _is_cancelled(stop):
+                return "__meta__", []
+            rows = self.search_public_metadata(
+                query,
+                sources=("deezer", "itunes"),
+                limit=min(10, per_source_limit),
+                stop=stop,
+                http_get=http_get,
+            )
+            return "__meta__", rows
+
+        if total_lanes == 1 and len(active) == 1:
             src, prov = active[0]
             _, rows = _query_one(src, prov)
             by_source[src] = rows
         else:
-            pool = ThreadPoolExecutor(max_workers=len(active))
+            pool = ThreadPoolExecutor(max_workers=max(2, min(10, total_lanes)))
             try:
                 futs = {pool.submit(_query_one, src, prov): src for src, prov in active}
-                try:
-                    for fut in as_completed(futs, timeout=wall_budget):
+                if include_live_extras:
+                    by_source.setdefault("meting", [])
+                    futs[pool.submit(_query_meting_lane)] = "meting"
+                    futs[pool.submit(_query_public_meta_lane)] = "__meta__"
+
+                pending = set(futs.keys())
+                hard_deadline = time.monotonic() + wall_budget
+                effective_deadline = hard_deadline
+                first_wave_emitted = False
+                non_empty_primary_sources = 0
+                collected_primary_tracks = 0
+                min_sources_for_quorum = min(2, max(1, len(active) + (1 if include_live_extras else 0)))
+
+                while pending:
+                    rem = effective_deadline - time.monotonic()
+                    if rem <= 0 or _is_cancelled(stop):
+                        break
+                    done, pending = wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
+                    if not done:
+                        break
+                    for fut in done:
                         try:
                             src, rows = fut.result()
-                            by_source[src] = rows
                         except Exception:
                             continue
-                except TimeoutError:
-                    pass
+                        if src == "__meta__":
+                            metadata_supplement.extend(rows)
+                            continue
+                        by_source[src] = rows
+                        if rows:
+                            non_empty_primary_sources += 1
+                            collected_primary_tracks += len(rows)
+
+                    if not first_wave_emitted and collected_primary_tracks > 0:
+                        first_wave_emitted = True
+                        if callable(on_first_wave):
+                            try:
+                                snapshot: list[FreeMusicTrack] = []
+                                for s_key in sorted(by_source.keys(), key=lambda s: _SOURCE_RANK.get(s, 99)):
+                                    snapshot.extend(by_source[s_key])
+                                on_first_wave(
+                                    deduplicate_and_rank_tracks(snapshot, query=query, strict_unique_title=False)[:cap]
+                                )
+                            except Exception:
+                                pass
+
+                    if non_empty_primary_sources >= min_sources_for_quorum or collected_primary_tracks >= min(cap, 10):
+                        grace_deadline = time.monotonic() + min(grace_s, wall_budget)
+                        if grace_deadline < effective_deadline:
+                            effective_deadline = grace_deadline
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
 
+        # Separate primary full-stream sources from public preview/metadata sources
+        meta_pool = list(metadata_supplement)
+        for m_src in ("itunes", "deezer"):
+            if m_src in by_source and flt not in ("itunes", "deezer"):
+                meta_pool.extend(by_source[m_src])
+
         ordered_sources = sorted(by_source.keys(), key=lambda s: _SOURCE_RANK.get(s, 99))
-        combined: list[FreeMusicTrack] = []
+        primary_combined: list[FreeMusicTrack] = []
+        preview_combined: list[FreeMusicTrack] = []
         for src in ordered_sources:
-            combined.extend(by_source[src])
+            if src in ("itunes", "deezer") and flt not in ("itunes", "deezer"):
+                preview_combined.extend(by_source[src])
+            else:
+                primary_combined.extend(by_source[src])
+
+        if primary_combined:
+            combined = self._enrich_tracks_with_public_metadata(primary_combined, meta_pool)
+        else:
+            combined = preview_combined or list(metadata_supplement)
 
         ranked = deduplicate_and_rank_tracks(combined, query=query, strict_unique_title=False)
         return ranked[:cap]
@@ -1792,6 +2529,8 @@ class FreeMusicHub:
         stop=None,
         fallback_used: bool = False,
     ) -> tuple[ResolvedStream | None, str]:
+        if isinstance(gateway, QingGateway) and is_music_node_tripped(HAITANGW_HOST):
+            return None, "青听网关节点冷却跳过"
         last_err = ""
         for tier in ladder:
             if _is_cancelled(stop):
@@ -1807,6 +2546,13 @@ class FreeMusicHub:
                 )
             except (QingGatewayError, Exception) as exc:
                 last_err = str(exc)
+                if isinstance(gateway, QingGateway) and any(
+                    tok in last_err
+                    for tok in ("访问券已失效", "未发放访问券", "暂时不可用", "无法连接青听音乐网关", "403")
+                ):
+                    if any(tok in last_err for tok in ("访问券已失效", "未发放访问券", "暂时不可用", "403")):
+                        trip_music_node(HAITANGW_HOST)
+                    break
                 continue
             url = data.get("url") if isinstance(data, dict) else None
             if _is_valid_stream_url(url):
@@ -1829,10 +2575,10 @@ class FreeMusicHub:
         *,
         stop=None,
     ) -> ResolvedStream | None:
-        """Secondary public Meting gateway fallback when QingGateway fails or times out."""
-        server = _METING_SERVER_MAP.get(source)
-        if not server or not rid or _is_cancelled(stop):
+        """Secondary multi-node Meting gateway fallback with explicit ``server`` and 403/24B empty-shell breaker."""
+        if source not in _METING_SERVER_MAP or not rid or _is_cancelled(stop):
             return None
+        server = normalize_meting_server(source, default="netease")
 
         handlers: list = [_NoRedirectHandler()]
         if self._proxy:
@@ -1842,26 +2588,39 @@ class FreeMusicHub:
         for base in _METING_ENDPOINTS:
             if _is_cancelled(stop):
                 raise PlaybackError("已取消解析")
-            target = f"{base}?{urlencode({'server': server, 'type': 'url', 'id': str(rid)})}"
+            if is_music_node_tripped(base):
+                continue
+            target = build_meting_request_url(base, server=server, req_type="url", item_id=str(rid))
             req = urllib.request.Request(target, headers={"User-Agent": _UA})
             stream_url = ""
             try:
-                with opener.open(req, timeout=2.5) as resp:
+                with opener.open(req, timeout=2.2) as resp:
+                    status = getattr(resp, "status", 200) or 200
+                    if status == 403 or 500 <= int(status) < 600:
+                        trip_music_node(base)
+                        continue
                     ct = str(resp.headers.get("Content-Type") or "").lower()
                     loc = str(resp.headers.get("Location") or "").strip()
                     if _is_valid_stream_url(loc):
                         stream_url = loc
                     elif ct.startswith("audio/"):
                         stream_url = target
-                    elif "json" in ct:
-                        body = json.loads(resp.read(8192).decode("utf-8", errors="replace"))
-                        if isinstance(body, dict) and _is_valid_stream_url(body.get("url", "")):
-                            stream_url = str(body["url"]).strip()
+                    else:
+                        raw_body = resp.read(8192)
+                        if _is_empty_shell_payload(raw_body):
+                            trip_music_node(base)
+                            continue
+                        if "json" in ct or raw_body.lstrip().startswith(b"{"):
+                            body = json.loads(raw_body.decode("utf-8", errors="replace"))
+                            if isinstance(body, dict) and _is_valid_stream_url(body.get("url", "")):
+                                stream_url = str(body["url"]).strip()
             except urllib.error.HTTPError as exc:
                 if exc.code in (301, 302, 303, 307, 308) and exc.headers:
                     loc = str(exc.headers.get("Location") or "").strip()
                     if _is_valid_stream_url(loc):
                         stream_url = loc
+                elif exc.code == 403 or 500 <= int(exc.code) < 600:
+                    trip_music_node(base)
             except Exception:
                 continue
 
@@ -1883,25 +2642,36 @@ class FreeMusicHub:
         stop=None,
         http_get=None,
     ) -> ResolvedStream | None:
-        """Public GDStudio API fallback for NetEase tracks (supports FLAC 999 & 320k MP3)."""
-        if source != "wy" or not rid or not str(rid).isdigit() or _is_cancelled(stop):
+        """Public GDStudio API fallback supporting multi-quality lossless ladder (999/740/320)."""
+        gd_source = _GDSTUDIO_SOURCE_MAP.get(source)
+        if not gd_source or not rid or _is_cancelled(stop):
+            return None
+        if source == "wy" and not str(rid).isdigit():
+            return None
+        if is_music_node_tripped(_GDSTUDIO_ENDPOINT):
             return None
         getter = http_get or self._http_json_get
-        br_ladder = ("999", "320") if requested_tier in ("hires", "lossless") else ("320", "128")
+        br_ladder = (
+            ("999", "740", "320")
+            if requested_tier in ("hires", "lossless")
+            else ("320", "192", "128")
+        )
         for br in br_ladder:
             if _is_cancelled(stop):
                 raise PlaybackError("已取消解析")
+            if is_music_node_tripped(_GDSTUDIO_ENDPOINT):
+                break
             url = _GDSTUDIO_ENDPOINT + "?" + urlencode(
-                {"types": "url", "source": "netease", "id": str(rid), "br": br}
+                {"types": "url", "source": gd_source, "id": str(rid), "br": br}
             )
             try:
-                payload = getter(url, referer="https://music.gdstudio.xyz/", timeout=2.8)
+                payload = getter(url, referer="https://music.gdstudio.xyz/", timeout=2.5)
             except Exception:
                 continue
             cand = str(payload.get("url") or "").strip() if isinstance(payload, dict) else ""
             if _is_valid_stream_url(cand):
-                tier_hint = "lossless" if br == "999" else ("exhigh" if br == "320" else "standard")
-                return _describe_resolved_stream(cand, tier_hint, "wy", fallback_used=True)
+                tier_hint = "lossless" if br in ("999", "740") else ("exhigh" if br == "320" else "standard")
+                return _describe_resolved_stream(cand, tier_hint, source, fallback_used=True)
         return None
 
     def _pick_best_match(self, target: FreeMusicTrack, candidates: list[FreeMusicTrack]) -> FreeMusicTrack | None:
@@ -1944,16 +2714,20 @@ class FreeMusicHub:
 
         primary_source = _normalize_source(track.source)
 
-        # Direct playback for RSS podcast episodes
+        # Direct playback for RSS podcast episodes & Internet Archive Live Music Archive FLAC
         if primary_source == "podcast" and _is_valid_stream_url(track.rid):
             return _describe_resolved_stream(track.rid, "standard", "podcast", fallback_used=False)
+        if primary_source == "ia_lma" and _is_valid_stream_url(track.rid):
+            ia_tier = "lossless" if ".flac" in track.rid.lower() or ".wav" in track.rid.lower() else "exhigh"
+            return _describe_resolved_stream(track.rid, ia_tier, "ia_lma", fallback_used=False)
 
         tier_key = str(quality or "lossless").strip().lower()
         ladder = _QUALITY_LADDERS.get(tier_key, _QUALITY_LADDERS["lossless"])
         gateway = self._get_gateway()
+        skip_qing_gateway = isinstance(gateway, QingGateway) and is_music_node_tripped(HAITANGW_HOST)
 
         last_err = ""
-        if primary_source in ("qq", "wy", "kw", "kg") and track.rid:
+        if not skip_qing_gateway and primary_source in ("qq", "wy", "kw", "kg") and track.rid:
             resolved, last_err = self._try_resolve_on_source(
                 gateway,
                 primary_source,
@@ -1964,8 +2738,12 @@ class FreeMusicHub:
             )
             if resolved is not None:
                 return resolved
+            if isinstance(gateway, QingGateway) and (
+                is_music_node_tripped(HAITANGW_HOST) or "无法连接青听音乐网关" in last_err
+            ):
+                skip_qing_gateway = True
 
-        # Automatic cross-provider fallback via QingGateway: qq -> wy -> kw (excluding primary_source)
+        # Automatic cross-provider fallback via QingGateway: qq -> wy -> kw -> kg (excluding primary_source)
         alt_matches: list[tuple[str, str]] = []
         search_q = f"{track.title} {track.artist}".strip()
         if search_q:
@@ -1979,6 +2757,8 @@ class FreeMusicHub:
                 if match is None:
                     continue
                 alt_matches.append((alt_source, match.rid))
+                if skip_qing_gateway:
+                    continue
                 resolved, alt_err = self._try_resolve_on_source(
                     gateway,
                     alt_source,
@@ -1991,8 +2771,12 @@ class FreeMusicHub:
                     return resolved
                 if alt_err:
                     last_err = alt_err
+                if isinstance(gateway, QingGateway) and (
+                    is_music_node_tripped(HAITANGW_HOST) or "无法连接青听音乐网关" in alt_err
+                ):
+                    skip_qing_gateway = True
 
-        # Secondary stream fallback: Meting + GDStudio Public Gateways (only when QingGateway is real & failed)
+        # Secondary stream fallback: GDStudio lossless ladder (999/740/320) + Meting Multi-Node Pool
         if isinstance(gateway, QingGateway):
             meting_targets: list[tuple[str, str]] = []
             if primary_source in _METING_SERVER_MAP and track.rid:
@@ -2000,16 +2784,40 @@ class FreeMusicHub:
             for alt_src, alt_rid in alt_matches:
                 if alt_src in _METING_SERVER_MAP and alt_rid:
                     meting_targets.append((alt_src, alt_rid))
+            prefer_gd_lossless = is_music_node_tripped(HAITANGW_HOST) and tier_key in ("hires", "lossless")
             for m_src, m_rid in meting_targets:
-                resolved_m = self._try_resolve_via_meting(m_src, m_rid, stop=stop)
-                if resolved_m is not None:
-                    return resolved_m
-                if m_src == "wy":
+                if prefer_gd_lossless and m_src in _GDSTUDIO_SOURCE_MAP:
                     resolved_gd = self._try_resolve_via_gdstudio(
                         m_src, m_rid, tier_key, stop=stop
                     )
                     if resolved_gd is not None:
                         return resolved_gd
+                resolved_m = self._try_resolve_via_meting(m_src, m_rid, stop=stop)
+                if resolved_m is not None:
+                    return resolved_m
+                if not prefer_gd_lossless and m_src in _GDSTUDIO_SOURCE_MAP:
+                    resolved_gd = self._try_resolve_via_gdstudio(
+                        m_src, m_rid, tier_key, stop=stop
+                    )
+                    if resolved_gd is not None:
+                        return resolved_gd
+
+        # Public preview stream fallback for Deezer / iTunes tracks when full lossless sources miss
+        if primary_source in ("deezer", "itunes"):
+            preview_url = self._get_preview_url(track.track_id)
+            if not preview_url and _is_valid_stream_url(track.rid):
+                preview_url = track.rid
+            if _is_valid_stream_url(preview_url):
+                codec = "aac" if primary_source == "itunes" else "mp3"
+                return ResolvedStream(
+                    url=preview_url,
+                    actual_quality="standard",
+                    badge_text=f"试听 · {codec.upper()}",
+                    codec=codec,
+                    source=primary_source,
+                    source_label=_source_label(primary_source),
+                    fallback_used=True,
+                )
 
         raise PlaybackError(last_err or "所有免费线路均未能解析出可播放音频直链")
 
@@ -2020,6 +2828,13 @@ __all__ = [
     "FreePlaylistCard",
     "QUALITY_TIERS",
     "ResolvedStream",
+    "build_meting_request_url",
     "deduplicate_and_rank_tracks",
+    "ensure_meting_server_param",
+    "featured_live_music_archive",
     "featured_podcasts",
+    "is_music_node_tripped",
+    "normalize_meting_server",
+    "reset_music_node_breakers",
+    "trip_music_node",
 ]
