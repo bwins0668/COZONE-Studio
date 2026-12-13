@@ -440,6 +440,7 @@ class MangaDexSource:
         order: tuple[str, str] = ("followedCount", "desc"),
         tag_id: str = "",
         languages: list[str] | tuple[str, ...] | None = None,
+        original_languages: list[str] | tuple[str, ...] = (),
     ) -> ComicPage:
         page = max(1, int(page))
         offset = (page - 1) * PAGE
@@ -453,6 +454,7 @@ class MangaDexSource:
             ("hasAvailableChapters", "true"),
             *self._rating_query(),
             *(("availableTranslatedLanguage[]", x) for x in langs),
+            *(("originalLanguage[]", x) for x in original_languages),
             *(("excludedTags[]", x) for x in sorted(BLOCKED_TAGS)),
         ]
         if tag_id:

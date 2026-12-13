@@ -29,11 +29,17 @@ from ...core.comic_mangadex import (
     MangaDexSource,
 )
 from ...core.comic_models import Chapter, ComicError, ComicItem, PageRef, natural_key
+from ...core.comic_open_sources import (
+    OnlineSourceSpec,
+    OpdsPseComicSource,
+    build_open_comic_sources,
+    online_source_specs,
+)
 from ...core.comic_store import ComicStore, ShelfEntry
 from ...core.comic_webtoon import CATEGORIES, WebtoonSource, fold as webtoon_fold
 from ...core.search_history_store import sanitize_search_query, should_record_query
 from ..qthreads import FnWorker, disconnect_all, release
-from .comic_reader import ComicReader
+from .comic_reader import ComicReader, _ensure_wcag_contrast
 from .db_section import DbSectionPage
 from .motion import ShimmerSkeleton, motion_enabled
 from .search_history_bar import SearchHistoryBar
@@ -53,9 +59,22 @@ _LANGUAGE_CHOICES = (
     ("en", "只看英文"),
     ("zh,zh-hk,en:merge", "中英合并补全"),
 )
-_SHELF_SOURCES = (("all", "全部来源"), ("webtoon", "WEBTOON"), ("mangadex", "MangaDex"), ("local", "本机"))
+_SHELF_SOURCES = (
+    ("all", "全部来源"),
+    ("webtoon", "WEBTOON"),
+    ("mangadex", "MangaDex"),
+    ("mangadex_zh", "MangaDex 中文"),
+    ("archive_manga", "Archive 日漫库"),
+    ("archive_comics", "Archive 欧美漫"),
+    ("peppercarrot", "小辣椒与胡萝卜"),
+    ("xkcd", "xkcd 极客条漫"),
+    ("wikimedia_comics", "维基公版漫画"),
+    ("opds_pse", "OPDS-PSE 漫库"),
+    ("local", "本机"),
+)
 _SHELF_SORTS = (("recent", "最近阅读"), ("added", "加入时间"), ("title", "书名"))
-_LANGUAGE_NAMES = {"zh": "简体中文", "zh-hk": "繁体中文", "en": "英文", "ja": "日文"}
+_LANGUAGE_NAMES = {"zh": "简体中文", "zh-hk": "繁体中文", "en": "英文", "ja": "日文", "fr": "法文"}
+_OPDS_URL_PREF_KEY = "opds_pse_url"
 _DATA = Qt.UserRole
 _SEARCH_HISTORY_PREF_KEY = "search_history"
 _SEARCH_HISTORY_MAX_ITEMS = 10
@@ -211,7 +230,7 @@ class ComicSection(DbSectionPage):
     section_key = KEY
 
     def __init__(self, parent: QWidget | None = None, *, host: QWidget | None = None, store: ComicStore | None = None,
-                 local=None, online=None, webtoon=None):
+                 local=None, online=None, webtoon=None, extra_sources: dict[str, object] | None = None):
         super().__init__(parent)
         self.setObjectName("dbComicSection")
         self._host = host
@@ -219,7 +238,19 @@ class ComicSection(DbSectionPage):
         self.local = local or LocalSource()
         self.online = online or MangaDexSource(self._proxy)
         self.webtoon = webtoon or WebtoonSource(self._proxy)
-        self._pages: dict[str, tuple[str, object]] = {}      # what each tab shows: (words, result)
+        self._source_specs: dict[str, OnlineSourceSpec] = {sp.key: sp for sp in online_source_specs()}
+        built_open = build_open_comic_sources(
+            self._proxy,
+            opds_url=self.store.pref(_OPDS_URL_PREF_KEY, ""),
+        )
+        if extra_sources:
+            built_open.update(extra_sources)
+        self._extra_sources: dict[str, object] = built_open
+        self._active_online_key: str = "webtoon"
+        self._browse_gen: int = 0
+        self._syncing_source_combo: bool = False
+        self._active_menu: QMenu | None = None
+        self._pages: dict[str, tuple[str, object]] = {}      # what each source shows: (words, result)
         self._page_cache: OrderedDict[tuple[str, str, str, str, int, str], tuple[float, object]] = OrderedDict()
         self._interactive_timeout_s: float = _INTERACTIVE_TIMEOUT_S
         self._pending_req_ctx: tuple[FnWorker, StateLine] | None = None
@@ -280,6 +311,7 @@ class ComicSection(DbSectionPage):
         self._bind_theme()
         self._apply_theme_styles()
         self._apply_filters()
+        self._sync_bar()
 
     def _bind_theme(self) -> None:
         ref = weakref.ref(self)
@@ -312,14 +344,56 @@ class ComicSection(DbSectionPage):
         except (AttributeError, RuntimeError, TypeError):
             pass
 
+    def apply_theme(self) -> None:
+        if self._db_section_shut:
+            return
+        self._apply_theme_styles()
+
     def _apply_theme_styles(self) -> None:
+        bg_c = studio_theme.color("bg")
+        surface_c = studio_theme.color("surface")
+        card_c = studio_theme.color("card")
+        input_c = studio_theme.color("input")
+        accent_c = studio_theme.color("accent")
+        accent_hover_c = studio_theme.color("accent_hover")
         div = studio_theme.token("divider")
+        border_strong = studio_theme.token("border_strong")
+
+        bg_text = _ensure_wcag_contrast(studio_theme.color("text"), bg_c, 4.5).name()
+        bg_muted = _ensure_wcag_contrast(studio_theme.color("muted"), bg_c, 4.5).name()
+        card_text = _ensure_wcag_contrast(studio_theme.color("text"), card_c, 4.5).name()
+        card_muted = _ensure_wcag_contrast(studio_theme.color("muted"), card_c, 4.5).name()
+        input_fg = _ensure_wcag_contrast(studio_theme.color("text"), input_c, 4.5).name()
+        surface_fg = _ensure_wcag_contrast(studio_theme.color("text"), surface_c, 4.5).name()
+        accent_fg = _ensure_wcag_contrast(studio_theme.color("accent_fg"), accent_c, 4.5).name()
+        accent_hover_fg = _ensure_wcag_contrast(studio_theme.color("accent_fg"), accent_hover_c, 4.5).name()
+
         self._search_ico.setPixmap(studio_theme.pixmap("search", "subtle", 14))
-        self.grid.setStyleSheet("QListWidget#comicPosterGrid { background: transparent; border: none; }")
-        self.list.setStyleSheet(
-            "QListWidget#comicChapterList { background: transparent; border: none; }"
-            f"QListWidget#comicChapterList::item {{ border-bottom: 1px solid {div}; padding: 8px 10px; }}"
+        self.grid.setStyleSheet(
+            f"QListWidget#comicPosterGrid {{ background: transparent; border: none; color: {bg_text}; }}"
+            f"QListWidget#comicPosterGrid::item {{ color: {bg_text}; }}"
         )
+        self.list.setStyleSheet(
+            f"QListWidget#comicChapterList {{ background: transparent; border: none; color: {bg_text}; }}"
+            f"QListWidget#comicChapterList::item {{ border-bottom: 1px solid {div}; padding: 8px 10px; color: {bg_text}; }}"
+        )
+        self.credit.setStyleSheet(f"QLabel {{ color: {bg_muted}; background: transparent; }}")
+        self.about.setStyleSheet(f"QLabel {{ color: {bg_text}; background: transparent; }}")
+        self.source_combo.setStyleSheet(
+            f"QComboBox#comicOnlineSourceCombo {{ background: {input_c.name()}; color: {input_fg}; "
+            f"border: 1px solid {border_strong}; border-radius: 7px; padding: 0px 10px; }}"
+        )
+        self.opds_bar.setStyleSheet(
+            f"QFrame#comicOpdsBar {{ background: {card_c.name()}; border: 1px solid {border_strong}; border-radius: 8px; }}"
+            f"QFrame#comicOpdsBar QLabel {{ color: {card_muted}; background: transparent; }}"
+            f"QFrame#comicOpdsBar QLineEdit {{ background: {input_c.name()}; color: {input_fg}; "
+            f"border: 1px solid {border_strong}; border-radius: 6px; padding: 0px 8px; }}"
+            f"QFrame#comicOpdsBar QPushButton#comicOpdsConnectBtn {{ background: {accent_c.name()}; color: {accent_fg}; "
+            f"border: none; border-radius: 6px; padding: 0px 12px; }}"
+            f"QFrame#comicOpdsBar QPushButton#comicOpdsConnectBtn:hover {{ background: {accent_hover_c.name()}; color: {accent_hover_fg}; }}"
+            f"QFrame#comicOpdsBar QLabel#comicOpdsHint {{ color: {card_text}; }}"
+        )
+        _ = surface_fg
         self.browse_skeleton.update()
         self.chapter_skeleton.update()
 
@@ -340,7 +414,11 @@ class ComicSection(DbSectionPage):
         lay.setContentsMargins(12, 10, 12, 8)
         row = QHBoxLayout()
         row.setSpacing(8)
-        self.where = PillSegment([("webtoon", "WEBTOON"), ("online", "MangaDex"), ("shelf", "书架")], page)
+        self._browse_top_row = row
+        self.where = PillSegment(
+            [("webtoon", "WEBTOON"), ("online", "MangaDex"), ("hub", "更多漫源"), ("shelf", "书架")],
+            page,
+        )
         self.where.setFixedHeight(32)
         self.where.setStyleSheet("QFrame#studioSegmentBox QPushButton { padding: 0px 11px; }")
         for seg_btn in self.where._buttons.values():
@@ -348,6 +426,20 @@ class ComicSection(DbSectionPage):
             seg_btn.setFixedHeight(26)
         self.where.changed.connect(self._show_where)
         row.addWidget(self.where, 0, Qt.AlignVCenter)
+
+        self.source_combo = QComboBox(page)
+        self.source_combo.setObjectName("comicOnlineSourceCombo")
+        for spec in online_source_specs():
+            self.source_combo.addItem(spec.title, spec.key)
+        self.source_combo.setAccessibleName("在线漫画源")
+        self.source_combo.setToolTip("切换在线漫画源")
+        self.source_combo.setFixedHeight(32)
+        self.source_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.source_combo.setMinimumContentsLength(10)
+        self.source_combo.setMinimumWidth(148)
+        self.source_combo.setMaximumWidth(196)
+        self.source_combo.activated.connect(lambda _i: self._on_source_combo_activated())
+        row.addWidget(self.source_combo, 0, Qt.AlignVCenter)
         row.addStretch(1)
         self.add_folder = self._button("添加文件夹", self._pick_folder)
         self.add_book = self._button("打开 CBZ / ZIP", self._pick_books)
@@ -410,6 +502,8 @@ class ComicSection(DbSectionPage):
         self._category_tab = "webtoon"
         self.category.setAccessibleName("分类")
         self.category.setFixedHeight(32)
+        self.category.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.category.setMinimumContentsLength(7)
         self.category.setStyleSheet("QComboBox { padding-top: 0px; padding-bottom: 0px; }")
         self.category.activated.connect(lambda _i: self._category_changed())
         row.addWidget(self.category, 0, Qt.AlignVCenter)
@@ -423,11 +517,46 @@ class ComicSection(DbSectionPage):
         self.rating.setAccessibleName("内容分级")
         for combo, pref in ((self.language, "language"), (self.rating, "rating")):
             combo.setFixedHeight(32)
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(9 if combo is self.language else 8)
             combo.setStyleSheet("QComboBox { padding-top: 0px; padding-bottom: 0px; }")
             combo.setCurrentIndex(max(0, combo.findData(self.store.pref(pref))))
             combo.activated.connect(lambda _i, c=combo, k=pref: self._filter_changed(k, c.currentData()))
             row.addWidget(combo, 0, Qt.AlignVCenter)
         lay.addLayout(row)
+
+        self.opds_bar = QFrame(page)
+        self.opds_bar.setObjectName("comicOpdsBar")
+        self.opds_bar.setFixedHeight(38)
+        opds_lay = QHBoxLayout(self.opds_bar)
+        opds_lay.setContentsMargins(10, 4, 8, 4)
+        opds_lay.setSpacing(8)
+        self.opds_label = QLabel("OPDS 漫库地址", self.opds_bar)
+        self.opds_label.setObjectName("comicOpdsLabel")
+        opds_lay.addWidget(self.opds_label, 0, Qt.AlignVCenter)
+        self.opds_url_edit = QLineEdit(self.opds_bar)
+        self.opds_url_edit.setObjectName("comicOpdsUrlEdit")
+        self.opds_url_edit.setAccessibleName("OPDS 目录地址")
+        self.opds_url_edit.setPlaceholderText("输入公开 OPDS 1.2 / Komga / Kavita 目录地址（http 或 https）")
+        self.opds_url_edit.setMaxLength(1024)
+        self.opds_url_edit.setFixedHeight(28)
+        self.opds_url_edit.setText(self.store.pref(_OPDS_URL_PREF_KEY, ""))
+        self.opds_url_edit.returnPressed.connect(self._apply_opds_url)
+        opds_lay.addWidget(self.opds_url_edit, 1, Qt.AlignVCenter)
+        self.opds_connect_btn = self._button(
+            "连接漫库",
+            self._apply_opds_url,
+            primary=True,
+            name="连接 OPDS 漫库",
+            parent=self.opds_bar,
+        )
+        self.opds_connect_btn.setObjectName("comicOpdsConnectBtn")
+        self.opds_connect_btn.setFixedHeight(28)
+        self.opds_connect_btn.setToolTip("连接远程 OPDS 目录")
+        opds_lay.addWidget(self.opds_connect_btn, 0, Qt.AlignVCenter)
+        self.opds_bar.hide()
+        lay.addWidget(self.opds_bar)
+
         self.search_history_bar = SearchHistoryBar(page, max_visible=8, compact=True)
         self.search_history_bar.bind_callbacks(
             load_fn=self._load_search_history,
@@ -532,15 +661,39 @@ class ComicSection(DbSectionPage):
         self.stack.addWidget(page)
 
     # ------------------------------------------------------------ section protocol
+    def _hide_popups(self) -> None:
+        menu, self._active_menu = self._active_menu, None
+        if menu is not None:
+            try:
+                menu.hide()
+                menu.close()
+                menu.deleteLater()
+            except RuntimeError:
+                pass
+        self.reader._hide_jump_popup()
+
     def on_enter(self, params: dict | None = None) -> None:
+        if params and isinstance(params.get("source"), str):
+            req_src = str(params["source"]).strip()
+            if req_src in self._source_specs:
+                self.select_online_source(req_src)
+                self.grid.setFocus()
+                return
         if self.stack.currentIndex() == 0:
             last = self.store.pref("where", "webtoon")
+            if last not in ("webtoon", "online", "hub", "shelf"):
+                if last in self._extra_sources:
+                    self.store.set_pref("hub_source", last)
+                    last = "hub"
+                else:
+                    last = "webtoon"
             if last != self.where.current:
-                self.where.set_current(last)
+                self.where.set_current(last, emit=False)
             self._show_where(self.where.current)
         (self.reader if self.stack.currentWidget() is self.reader else self.grid).setFocus()
 
     def on_leave(self) -> None:
+        self._hide_popups()
         self._clear_preload()
         self.reader.flush()
         self.reader.canvas._resized.stop()
@@ -560,6 +713,7 @@ class ComicSection(DbSectionPage):
         if self._db_section_shut:
             return
         self._db_section_shut = True
+        self._hide_popups()
         if self._unbind_theme is not None:
             self._unbind_theme()
             self._unbind_theme = None
@@ -574,7 +728,7 @@ class ComicSection(DbSectionPage):
         self.chapter_skeleton.shutdown()
         self.reader.shutdown()
         self.covers.close()
-        for source in (self.online, self.webtoon):
+        for source in (self.online, self.webtoon, *self._extra_sources.values()):
             close = getattr(source, "close", None)
             if callable(close):
                 close()
@@ -626,11 +780,102 @@ class ComicSection(DbSectionPage):
         fn = getattr(self._settings(), "proxy_for", None)
         return fn("sites") if callable(fn) else None
 
+    def online_source_keys(self) -> tuple[str, ...]:
+        """Return ordered keys for all 9 registered online comic sources."""
+        return tuple(self._source_specs.keys())
+
+    @property
+    def active_online_source_key(self) -> str:
+        return self._resolve_online_key(self.where.current)
+
+    def _resolve_online_key(self, tab: str) -> str:
+        if tab == "webtoon":
+            return "webtoon"
+        if tab == "online":
+            return "mangadex"
+        if tab == "hub":
+            saved = self.store.pref("hub_source", "mangadex_zh")
+            return saved if saved in self._extra_sources else "mangadex_zh"
+        return self._active_online_key
+
     def _source(self, key: str):
-        return {"local": self.local, "webtoon": self.webtoon}.get(key, self.online)
+        if key == "local":
+            return self.local
+        if key == "webtoon":
+            return self.webtoon
+        if key in ("mangadex", "online"):
+            return self.online
+        return self._extra_sources.get(key, self.online)
 
     def _tab_source(self):
-        return self.webtoon if self.where.current == "webtoon" else self.online
+        return self._source(self.active_online_source_key)
+
+    def select_online_source(self, source_key: str) -> None:
+        """Switch directly to any of the 9 online comic sources with full state isolation."""
+        key = str(source_key or "").strip()
+        if key == "online":
+            key = "mangadex"
+        if key not in self._source_specs:
+            raise ValueError(f"Unknown online comic source: {source_key!r}")
+        if key == "webtoon":
+            self._active_online_key = "webtoon"
+            if self.where.current != "webtoon":
+                self.where.set_current("webtoon", emit=False)
+            self._show_where("webtoon")
+        elif key == "mangadex":
+            self._active_online_key = "mangadex"
+            if self.where.current != "online":
+                self.where.set_current("online", emit=False)
+            self._show_where("online")
+        else:
+            self.store.set_pref("hub_source", key)
+            self._active_online_key = key
+            if self.where.current != "hub":
+                self.where.set_current("hub", emit=False)
+            self._show_where("hub")
+
+    def _on_source_combo_activated(self) -> None:
+        if self._syncing_source_combo:
+            return
+        chosen = str(self.source_combo.currentData() or "")
+        if chosen in self._source_specs:
+            self.select_online_source(chosen)
+
+    def set_opds_url(self, url: str, *, reload: bool = True) -> bool:
+        """Configure and SSRF-validate the OPDS-PSE catalog URL."""
+        cleaned = str(url or "").strip()
+        opds_src = self._extra_sources.get("opds_pse")
+        if not isinstance(opds_src, OpdsPseComicSource):
+            return False
+        try:
+            checked = opds_src.set_feed_url(cleaned)
+        except ComicError as exc:
+            self._cancel()
+            self._pages.pop("opds_pse", None)
+            self._evict_source_page_cache("opds_pse")
+            if self.active_online_source_key == "opds_pse" and self.where.current != "shelf":
+                self.grid.clear()
+                self._cover_items.clear()
+                self.pager.set(1, False)
+                self._set_empty("地址未通过安全检查", str(exc))
+                self.state.set(str(exc), retry=False)
+            return False
+        self.store.set_pref(_OPDS_URL_PREF_KEY, checked)
+        self.opds_url_edit.setText(checked)
+        self._pages.pop("opds_pse", None)
+        self._evict_source_page_cache("opds_pse")
+        if reload and self.active_online_source_key == "opds_pse" and self.where.current != "shelf":
+            self._search(1)
+        return True
+
+    def _apply_opds_url(self) -> None:
+        self.set_opds_url(self.opds_url_edit.text(), reload=True)
+
+    def _evict_source_page_cache(self, src_key: str) -> None:
+        aliases = {src_key, "online"} if src_key == "mangadex" else {src_key}
+        for k in list(self._page_cache.keys()):
+            if k and k[0] in aliases:
+                self._page_cache.pop(k, None)
 
     def set_interactive_timeout_s(self, timeout_s: float) -> None:
         """Configure interactive catalog/search/chapter timeout budget in seconds."""
@@ -642,14 +887,23 @@ class ComicSection(DbSectionPage):
         p = max(1, int(page or 1))
         if t == "webtoon":
             return ("webtoon", str(getattr(self.webtoon, "category", "today") or "today"), "", "", p, q)
-        return (
-            "online",
-            str(getattr(self.online, "category", "latest") or "latest"),
-            str(self.language.currentData() or ""),
-            str(self.rating.currentData() or ""),
-            p,
-            q,
-        )
+        if t in ("online", "mangadex"):
+            return (
+                "online",
+                str(getattr(self.online, "category", "latest") or "latest"),
+                str(self.language.currentData() or ""),
+                str(self.rating.currentData() or ""),
+                p,
+                q,
+            )
+        src = self._source(t)
+        cat = str(getattr(src, "category", "") or "")
+        extra = ""
+        if t == "mangadex_zh":
+            extra = str(self.rating.currentData() or "")
+        elif t == "opds_pse":
+            extra = str(getattr(src, "feed_url", "") or "")
+        return (t, cat, extra, "", p, q)
 
     def _get_cached_page(self, key: tuple[str, str, str, str, int, str]):
         if self._db_section_shut:
@@ -771,44 +1025,73 @@ class ComicSection(DbSectionPage):
 
     # ------------------------------------------------------------ browse
     def _show_where(self, key: str) -> None:
+        self._hide_popups()
+        self._browse_gen += 1
         self._cancel()
         self.state.set("")
         self.store.set_pref("where", key)
+        if key != "shelf":
+            self._active_online_key = self._resolve_online_key(key)
+            self.store.set_pref("online_source", self._active_online_key)
         (self._show_shelf if key == "shelf" else self._show_online)()
 
-    def _populate_categories(self, tab: str) -> None:
-        if tab not in ("webtoon", "online"):
+    def _populate_categories(self, src_key: str) -> None:
+        spec = self._source_specs.get(src_key)
+        if spec is None:
             return
-        want = CATEGORIES if tab == "webtoon" else MANGADEX_CATEGORIES
-        if self._category_tab != tab:
+        want = spec.categories
+        if self._category_tab != src_key:
             self.category.blockSignals(True)
             try:
                 self.category.clear()
                 for key, text in want:
                     self.category.addItem(text, key)
-                self._category_tab = tab
+                self._category_tab = src_key
             finally:
                 self.category.blockSignals(False)
-        current_cat = getattr(self.webtoon, "category", "today") if tab == "webtoon" else getattr(self.online, "category", "latest")
+        src = self._source(src_key)
+        default_cat = want[0][0] if want else ""
+        current_cat = getattr(src, "category", default_cat) or default_cat
         idx = self.category.findData(current_cat)
         self.category.setCurrentIndex(max(0, idx))
 
     def _sync_bar(self) -> None:
         tab = self.where.current
         shelf = tab == "shelf"
+        src_key = self._active_online_key if not shelf else ""
         for w in (self.add_folder, self.add_book, self.check_updates_button, self.shelf_source, self.shelf_sort):
             w.setVisible(shelf)
+        self.source_combo.setVisible(not shelf)
+        if not shelf:
+            self._syncing_source_combo = True
+            try:
+                idx = self.source_combo.findData(src_key)
+                if idx >= 0:
+                    self.source_combo.setCurrentIndex(idx)
+            finally:
+                self._syncing_source_combo = False
         for w in (self._search_box, self.search, self.search_button):
             w.setVisible(True)
         self.search.setPlaceholderText("筛选书架作品（简/繁）" if shelf else "搜索作品名")
+        self.opds_bar.setVisible(not shelf and src_key == "opds_pse")
         self.credit.setVisible(not shelf)
         if not shelf:
-            self._populate_categories(tab)
-        self.category.setVisible(not shelf)
-        for w in (self.language, self.rating):
-            w.setVisible(tab == "online")
-        self.credit.setText("官方免费作品，来自 WEBTOON 繁体中文" if tab == "webtoon"
-                            else "作品信息与图片来自 MangaDex，翻译来自各汉化组")
+            self._populate_categories(src_key)
+        self.category.setVisible(not shelf and self.category.count() > 0)
+        self.language.setVisible(not shelf and src_key == "mangadex")
+        self.rating.setVisible(not shelf and src_key in ("mangadex", "mangadex_zh"))
+        if not shelf:
+            spec = self._source_specs.get(src_key)
+            self.credit.setText(spec.credit if spec is not None else "")
+        browse_page = self.stack.widget(0)
+        if hasattr(self, "_browse_top_row"):
+            self._browse_top_row.invalidate()
+        if browse_page is not None and browse_page.layout() is not None:
+            browse_page.layout().invalidate()
+        if self.stack.layout() is not None:
+            self.stack.layout().invalidate()
+        if self.layout() is not None:
+            self.layout().invalidate()
 
     def _set_empty(self, title: str, text: str) -> None:
         self.empty.title_lbl.setText(title)
@@ -887,7 +1170,11 @@ class ComicSection(DbSectionPage):
             return
         self._cancel_update_check()
         entries = self.store.shelf_entries()
-        targets = [e.item for e in entries if e.item.source in ("webtoon", "mangadex")]
+        targets = [
+            e.item
+            for e in entries
+            if e.item.source != "local" and getattr(self._source(e.item.source), "online", False)
+        ]
         if not targets:
             self.state.set("书架上没有在线漫画可检查")
             return
@@ -959,7 +1246,8 @@ class ComicSection(DbSectionPage):
 
     def _show_online(self) -> None:
         self._sync_bar()
-        known = self._pages.get(self.where.current)
+        src_key = self.active_online_source_key
+        known = self._pages.get(src_key)
         self._query = known[0] if known else ""
         self._syncing_search = True
         try:
@@ -1087,23 +1375,29 @@ class ComicSection(DbSectionPage):
         lang_spec = raw_lang[:-6] if merge else raw_lang
         self.online.languages = tuple(lang_spec.split(","))
         self.online.merge_languages = merge
-        self.online.ratings = RATINGS + (MORE_RATINGS if self.rating.currentData() == "more" else ())
+        ratings = RATINGS + (MORE_RATINGS if self.rating.currentData() == "more" else ())
+        self.online.ratings = ratings
+        md_zh = self._extra_sources.get("mangadex_zh")
+        if md_zh is not None and hasattr(md_zh, "ratings"):
+            md_zh.ratings = ratings
 
     def _filter_changed(self, key: str, value: str) -> None:
         self.store.set_pref(key, value)
         self._apply_filters()
-        self._pages.pop("online", None)
-        if self.where.current == "online":
+        self._pages.pop("mangadex", None)
+        self._pages.pop("mangadex_zh", None)
+        if self.where.current != "shelf" and self.active_online_source_key in ("mangadex", "mangadex_zh"):
             self._search(1)
 
     def _category_changed(self) -> None:
         cat = self.category.currentData()
-        if self.where.current == "webtoon":
-            self.webtoon.category = cat
-            self._pages.pop("webtoon", None)
-        elif self.where.current == "online":
-            self.online.category = cat
-            self._pages.pop("online", None)
+        if self.where.current == "shelf":
+            return
+        src_key = self.active_online_source_key
+        src = self._source(src_key)
+        if hasattr(src, "category"):
+            src.category = cat
+        self._pages.pop(src_key, None)
         self._syncing_search = True
         try:
             self.search.clear()
@@ -1211,22 +1505,39 @@ class ComicSection(DbSectionPage):
         self._load_page(page)
 
     def _load_page(self, page: int) -> None:
-        text, tab, source = self._query, self.where.current, self._tab_source()
-        cache_key = self._page_cache_key(tab, page, text)
+        text, src_key, source = self._query, self.active_online_source_key, self._tab_source()
+        if src_key == "opds_pse" and not getattr(source, "feed_url", ""):
+            self._cancel()
+            self.grid.clear()
+            self._cover_items.clear()
+            self.pager.set(1, False)
+            self._set_empty("未配置 OPDS 漫库", "在上方输入公开 OPDS 1.2 / Komga / Kavita 目录地址后点击连接漫库")
+            return
+        self._browse_gen += 1
+        req_gen = self._browse_gen
+        cache_key = self._page_cache_key(src_key, page, text)
         cached = self._get_cached_page(cache_key)
         was_swr = cached is not None
         if was_swr:
-            self._pages[tab] = (text, cached)
+            self._pages[src_key] = (text, cached)
             self._show_page(cached)
         else:
             self.grid.clear()
             self._cover_items.clear()
             self.body.setCurrentWidget(self.browse_skeleton)
 
-        def done(result) -> None:
+        def done(result, expected_src=src_key, expected_gen=req_gen) -> None:
+            if self._db_section_shut:
+                return
             if getattr(result, "items", None):
                 self._put_cached_page(cache_key, result)
-            self._pages[tab] = (text, result)
+            self._pages[expected_src] = (text, result)
+            if (
+                self.where.current == "shelf"
+                or self.active_online_source_key != expected_src
+                or self._browse_gen != expected_gen
+            ):
+                return
             if was_swr and getattr(result, "items", None):
                 existing_ids = [
                     (self.grid.item(i).data(_DATA).source, self.grid.item(i).data(_DATA).id)
@@ -1253,19 +1564,32 @@ class ComicSection(DbSectionPage):
         self.grid.scrollToTop()
         self.pager.set(result.page, result.has_next)
         if not result.items:
-            self._set_empty("没有找到", "换个关键词" if self.where.current == "webtoon" else "换个关键词，或在语言里选「中文优先，含英文」")
+            hint = (
+                "换个关键词，或在语言里选「中文优先，含英文」"
+                if self.active_online_source_key == "mangadex"
+                else "换个关键词或切换其他分类"
+            )
+            self._set_empty("没有找到", hint)
 
     def _grid_menu(self, at) -> None:
         row = self.grid.itemAt(at)
         if row is None:
             return
+        self._hide_popups()
         item: ComicItem = row.data(_DATA)
         menu = QMenu(self)
+        self._active_menu = menu
         menu.addAction("开始或继续阅读", lambda: self._read_now(item))
         menu.addAction("查看章节", lambda: self._open_item(item))
         if self.store.on_shelf(item.source, item.id):
             menu.addAction("移出书架", lambda: self._drop_from_shelf(item))
-        menu.exec(self.grid.viewport().mapToGlobal(at))
+        try:
+            menu.exec(self.grid.viewport().mapToGlobal(at))
+        finally:
+            if self._active_menu is menu:
+                self._active_menu = None
+            menu.hide()
+            menu.deleteLater()
 
     def _drop_from_shelf(self, item: ComicItem) -> None:
         self.store.remove(item.source, item.id)
@@ -1301,7 +1625,7 @@ class ComicSection(DbSectionPage):
         local = item.source == "local"
         self.site_button.setText("打开所在文件夹" if local else "在原站打开")
         for w in (self.download_button, self.select_button, self.refresh_button):
-            w.setVisible(item.source == "mangadex")
+            w.setVisible(item.source in ("mangadex", "mangadex_zh"))
         self.chapter_pager.set(1, False)
         self._sync_detail()
         self.stack.setCurrentIndex(1)
