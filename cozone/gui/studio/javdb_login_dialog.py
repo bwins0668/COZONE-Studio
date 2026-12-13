@@ -34,8 +34,8 @@ import logging
 import uuid
 from typing import Any
 
-from PySide6.QtCore import Qt, QVariantAnimation, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QPalette, QPixmap, QTransform
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QSize, Qt, QVariantAnimation, Signal
+from PySide6.QtGui import QCloseEvent, QColor, QMovie, QPalette, QPixmap, QShowEvent, QTransform
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -71,6 +71,9 @@ __all__ = ["JavdbLoginDialog", "verify_and_import_cookie_text"]
 _UNAUTH_COPY = "账号或密码不正确"
 _NETWORK_COPY = "连接官方接口失败，请重试"
 _EMPTY_INPUT_COPY = "请输入账号和密码"
+_EMPTY_CAPTCHA_COPY = "请输入图形验证码"
+_CAPTCHA_LOADING_COPY = "正在获取验证码…"
+_CAPTCHA_RETRY_COPY = "点击刷新"
 _EMPTY_TOKEN_COPY = "请输入访问令牌"
 _EMPTY_COOKIE_COPY = "请粘贴 Cookie 内容后再登录"
 _COOKIE_FAILED_COPY = "Cookie 验证失败，请确认内容有效后重试"
@@ -381,6 +384,12 @@ class JavdbLoginDialog(QDialog):
         self._cookie_verifier = cookie_verifier
         self._mode = "password"
         self._worker: FnWorker | None = None
+        self._captcha_worker: FnWorker | None = None
+        self._captcha_key: str = ""
+        self._captcha_loading: bool = False
+        self._captcha_bytes: QByteArray | None = None
+        self._captcha_buffer: QBuffer | None = None
+        self._captcha_movie: QMovie | None = None
         self._spinner: QVariantAnimation | None = None
         self._busy = False
         self._closing = False
@@ -471,6 +480,50 @@ class JavdbLoginDialog(QDialog):
             QLineEdit.ActionPosition.LeadingPosition,
         )
         card_form.addRow("密码", self.password_edit)
+
+        self._captcha_label = QLabel("验证码", self._password_panel)
+        self._captcha_label.setObjectName("javdbCaptchaRowLabel")
+        self._captcha_row = QWidget(self._password_panel)
+        self._captcha_row.setObjectName("javdbCaptchaRow")
+        captcha_layout = QHBoxLayout(self._captcha_row)
+        captcha_layout.setContentsMargins(0, 0, 0, 0)
+        captcha_layout.setSpacing(6)
+
+        self.captcha_edit = QLineEdit(self._captcha_row)
+        self.captcha_edit.setObjectName("javdbCaptchaField")
+        self.captcha_edit.setAccessibleName("图形验证码")
+        self.captcha_edit.setPlaceholderText("输入右侧图片字符")
+        self.captcha_edit.setMinimumHeight(34)
+        self.captcha_edit.setMaxLength(12)
+        self.captcha_edit.returnPressed.connect(self._on_confirm)
+        self.captcha_edit.textChanged.connect(self._on_text_changed)
+
+        self.captcha_image_label = QLabel(_CAPTCHA_LOADING_COPY, self._captcha_row)
+        self.captcha_image_label.setObjectName("javdbCaptchaPreview")
+        self.captcha_image_label.setAccessibleName("图形验证码图片")
+        self.captcha_image_label.setFixedSize(128, 42)
+        self.captcha_image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.captcha_image_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.captcha_image_label.setToolTip("点击图片更换验证码")
+        self.captcha_image_label.installEventFilter(self)
+
+        self.captcha_refresh_btn = _make_button(
+            self._captcha_row,
+            "换一张",
+            object_name="javdbCaptchaRefreshBtn",
+            pill=True,
+            height=32,
+        )
+        self.captcha_refresh_btn.setToolTip("刷新图形验证码")
+        self.captcha_refresh_btn.clicked.connect(lambda: self.refresh_captcha(keep_feedback=False))
+
+        captcha_layout.addWidget(self.captcha_edit, 1)
+        captcha_layout.addWidget(self.captcha_image_label)
+        captcha_layout.addWidget(self.captcha_refresh_btn)
+        card_form.addRow(self._captcha_label, self._captcha_row)
+        has_captcha_api = self._supports_captcha_login()
+        self._captcha_label.setVisible(has_captcha_api)
+        self._captcha_row.setVisible(has_captcha_api)
 
         self.remember_box = QCheckBox("记住密码", self._password_panel)
         self.remember_box.setObjectName("javdbRememberPwd")
@@ -654,7 +707,17 @@ class JavdbLoginDialog(QDialog):
         _bind_theme_changed(self, "apply_theme")
         self.apply_theme()
         self._prefill_from_creds()
-        self.username_edit.setFocus()
+        if self._supports_captcha_login():
+            self.resize(488, 456)
+            self._ensure_client_device_uuid()
+        if (
+            self._supports_captcha_login()
+            and self.username_edit.text().strip()
+            and self.password_edit.text()
+        ):
+            self.captcha_edit.setFocus()
+        else:
+            self.username_edit.setFocus()
 
     # ------------------------------------------------------------------ compatibility aliases
 
@@ -690,6 +753,51 @@ class JavdbLoginDialog(QDialog):
     def token_input(self) -> QLineEdit:
         return self.token_edit
 
+    @property
+    def captcha_input(self) -> QLineEdit:
+        return self.captcha_edit
+
+    def _supports_captcha_login(self) -> bool:
+        return bool(
+            callable(getattr(self._client, "fetch_login_captcha", None))
+            and callable(getattr(self._client, "login_with_captcha", None))
+        )
+
+    def _ensure_client_device_uuid(self) -> str:
+        if not self._device_uuid:
+            self._device_uuid = uuid.uuid4().hex
+        set_uuid = getattr(self._client, "set_device_uuid", None)
+        if callable(set_uuid):
+            try:
+                set_uuid(self._device_uuid)
+            except Exception:
+                pass
+        return self._device_uuid
+
+    def eventFilter(self, watched: Any, event: Any) -> bool:  # noqa: N802
+        if (
+            watched is getattr(self, "captcha_image_label", None)
+            and event is not None
+            and event.type() == QEvent.Type.MouseButtonPress
+            and not self._busy
+            and not self._closing
+        ):
+            self.refresh_captcha(keep_feedback=False)
+            return True
+        return super().eventFilter(watched, event)
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        if (
+            not self._closing
+            and self._mode == "password"
+            and self._supports_captcha_login()
+            and not self._captcha_key
+            and not self._captcha_loading
+            and self._captcha_worker is None
+        ):
+            self.refresh_captcha(keep_feedback=True)
+
     # ------------------------------------------------------------------ ui helpers
 
     def set_login_mode(self, mode: str) -> None:
@@ -715,13 +823,22 @@ class JavdbLoginDialog(QDialog):
         else:
             self._footer.setText(_PASSWORD_FOOTNOTE)
         self._upgrade_bar.hide()
+        self.web_login_btn.show()
         self._show_feedback("")
         if is_cookie:
             self.cookie_input.setFocus()
         elif is_token:
             self.token_edit.setFocus()
         else:
-            self.username_edit.setFocus()
+            has_captcha = self._supports_captcha_login()
+            self._captcha_label.setVisible(has_captcha)
+            self._captcha_row.setVisible(has_captcha)
+            if has_captcha and self.isVisible() and not self._captcha_key and not self._captcha_loading:
+                self.refresh_captcha(keep_feedback=True)
+            if has_captcha and self.username_edit.text().strip() and self.password_edit.text():
+                self.captcha_edit.setFocus()
+            else:
+                self.username_edit.setFocus()
 
     def _on_web_login_requested(self) -> None:
         if self._busy or self._closing:
@@ -759,11 +876,16 @@ class JavdbLoginDialog(QDialog):
             f"QFrame#studioSurfaceCard {{ background: {card}; border: 1px solid {border}; border-radius: 12px; }}"
             f"QFrame#studioSurfaceCard QLabel {{ color: {text_card}; background: transparent; }}"
             f"QWidget#javdbPasswordPanel, QWidget#javdbTokenPanel, QWidget#javdbCookiePanel {{ background: transparent; }}"
-            f"QLineEdit#javdbAccountField, QLineEdit#javdbPasswordField, QLineEdit#javdbTokenField {{"
+            f"QLineEdit#javdbAccountField, QLineEdit#javdbPasswordField,"
+            f" QLineEdit#javdbCaptchaField, QLineEdit#javdbTokenField {{"
             f" background: {inp}; color: {text_inp}; border: 1px solid {border_strong};"
             f" border-radius: 8px; padding: 4px 10px; }}"
-            f"QLineEdit#javdbAccountField:focus, QLineEdit#javdbPasswordField:focus, QLineEdit#javdbTokenField:focus {{"
+            f"QLineEdit#javdbAccountField:focus, QLineEdit#javdbPasswordField:focus,"
+            f" QLineEdit#javdbCaptchaField:focus, QLineEdit#javdbTokenField:focus {{"
             f" border: 1px solid {t('accent')}; }}"
+            f"QLabel#javdbCaptchaPreview {{"
+            f" background: #f8fafc; color: #18181b; border: 1px solid {border_strong};"
+            f" border-radius: 8px; font-size: 12px; font-weight: 600; }}"
             f"QPlainTextEdit#javdbCookieField {{"
             f" background: {inp}; color: {text_inp}; border: 1px solid {border_strong};"
             f" border-radius: 8px; padding: 6px 8px; }}"
@@ -790,10 +912,12 @@ class JavdbLoginDialog(QDialog):
             f"QPushButton#javdbConfirmAccountLogin:hover, QPushButton#javdbUpgradeWebLoginBtn:hover {{"
             f" background: {pri_hover}; }}"
             f"QPushButton#javdbCancelAccountLogin, QPushButton#javdbWebLoginBtn,"
+            f" QPushButton#javdbCaptchaRefreshBtn,"
             f" QPushButton#javdbSwitchToCookieBtn, QPushButton#javdbSwitchToTokenBtn {{"
             f" background: {card2}; color: {text_card2}; border: 1px solid {border_strong};"
             f" border-radius: 8px; padding: 0px 10px; }}"
             f"QPushButton#javdbCancelAccountLogin:hover, QPushButton#javdbWebLoginBtn:hover,"
+            f" QPushButton#javdbCaptchaRefreshBtn:hover,"
             f" QPushButton#javdbSwitchToCookieBtn:hover, QPushButton#javdbSwitchToTokenBtn:hover {{"
             f" background: {hover}; }}"
         )
@@ -895,10 +1019,146 @@ class JavdbLoginDialog(QDialog):
         if self._upgrade_bar.isVisibleTo(self):
             self._upgrade_bar.hide()
 
+    def _dispose_captcha_media(self) -> None:
+        movie, self._captcha_movie = self._captcha_movie, None
+        buf, self._captcha_buffer = self._captcha_buffer, None
+        self._captcha_bytes = None
+        if getattr(self, "captcha_image_label", None) is not None:
+            try:
+                self.captcha_image_label.setMovie(None)
+                self.captcha_image_label.setPixmap(QPixmap())
+            except RuntimeError:
+                pass
+        if movie is not None:
+            for call in ("stop", "deleteLater"):
+                try:
+                    getattr(movie, call)()
+                except RuntimeError:
+                    pass
+        if buf is not None:
+            for call in ("close", "deleteLater"):
+                try:
+                    getattr(buf, call)()
+                except RuntimeError:
+                    pass
+
+    def _set_captcha_image(self, image_bytes: bytes) -> bool:
+        self._dispose_captcha_media()
+        if not image_bytes:
+            return False
+        qbytes = QByteArray(image_bytes)
+        buf = QBuffer(qbytes, self)
+        if buf.open(QIODevice.OpenModeFlag.ReadOnly):
+            movie = QMovie(buf, QByteArray(), self)
+            if movie.isValid():
+                movie.setCacheMode(QMovie.CacheMode.CacheAll)
+                movie.jumpToFrame(0)
+                nat = movie.currentImage().size()
+                box = QSize(124, 38)
+                target = nat.scaled(box, Qt.AspectRatioMode.KeepAspectRatio) if not nat.isEmpty() else box
+                movie.setScaledSize(target)
+                self._captcha_bytes = qbytes
+                self._captcha_buffer = buf
+                self._captcha_movie = movie
+                self.captcha_image_label.setText("")
+                self.captcha_image_label.setMovie(movie)
+                movie.start()
+                return True
+            buf.close()
+            buf.deleteLater()
+        pix = QPixmap()
+        if pix.loadFromData(image_bytes) and not pix.isNull():
+            scaled = pix.scaled(
+                124,
+                38,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.captcha_image_label.setText("")
+            self.captcha_image_label.setPixmap(scaled)
+            return True
+        return False
+
+    def refresh_captcha(self, *, keep_feedback: bool = False) -> None:
+        """Fetch a fresh server-issued verification image for manual entry."""
+        if self._closing or not self._supports_captcha_login():
+            return
+        if self._captcha_loading or self._captcha_worker is not None:
+            return
+        fetch_fn = getattr(self._client, "fetch_login_captcha", None)
+        if not callable(fetch_fn):
+            return
+        self._ensure_client_device_uuid()
+        self._captcha_key = ""
+        self._captcha_loading = True
+        self._dispose_captcha_media()
+        self.captcha_image_label.setText(_CAPTCHA_LOADING_COPY)
+        self.captcha_refresh_btn.setEnabled(False)
+        if not keep_feedback:
+            self._show_feedback("")
+
+        def _captcha_work(stop) -> dict[str, Any]:
+            try:
+                challenge = fetch_fn(cancel_check=stop)
+            except JavdbApiError as exc:
+                return {
+                    "ok": False,
+                    "message": redact_portal_text(str(getattr(exc, "message", "") or exc)),
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "message": redact_portal_text(f"{type(exc).__name__}: {exc}"),
+                }
+            key = str(getattr(challenge, "captcha_key", "") or "").strip()
+            img = bytes(getattr(challenge, "image_bytes", b"") or b"")
+            if not key or not img:
+                return {"ok": False, "message": "图形验证码返回为空，请点击刷新重试"}
+            return {"ok": True, "captcha_key": key, "image_bytes": img}
+
+        captcha_worker = FnWorker(_captcha_work, parent=None, abandon=True)
+        captcha_worker.done.connect(self._on_captcha_worker_done, Qt.ConnectionType.QueuedConnection)
+        self._captcha_worker = captcha_worker
+        captcha_worker.start()
+
+    def _on_captcha_worker_done(self, result: Any, error: Any) -> None:
+        cworker, self._captcha_worker = self._captcha_worker, None
+        if cworker is not None:
+            disconnect_all(cworker.done)
+            release(cworker)
+        self._captcha_loading = False
+        if self._closing:
+            return
+        self.captcha_refresh_btn.setEnabled(not self._busy)
+        if error is not None or not isinstance(result, dict) or not result.get("ok"):
+            msg = ""
+            if isinstance(result, dict):
+                msg = str(result.get("message") or "")
+            elif error is not None:
+                msg = str(error)
+            self._captcha_key = ""
+            self._dispose_captcha_media()
+            self.captcha_image_label.setText(_CAPTCHA_RETRY_COPY)
+            if msg and not self._feedback.isVisibleTo(self):
+                self._show_feedback(msg)
+            return
+        img_bytes = bytes(result.get("image_bytes") or b"")
+        key = str(result.get("captcha_key") or "").strip()
+        if not key or not self._set_captcha_image(img_bytes):
+            self._captcha_key = ""
+            self._dispose_captcha_media()
+            self.captcha_image_label.setText(_CAPTCHA_RETRY_COPY)
+            if not self._feedback.isVisibleTo(self):
+                self._show_feedback("图形验证码渲染失败，请点击换一张")
+            return
+        self._captcha_key = key
+
     def _set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
         self.username_edit.setEnabled(not busy)
         self.password_edit.setEnabled(not busy)
+        self.captcha_edit.setEnabled(not busy)
+        self.captcha_refresh_btn.setEnabled(not busy and not self._captcha_loading)
         self.remember_box.setEnabled(not busy)
         self.token_edit.setEnabled(not busy)
         self.cookie_input.setEnabled(not busy)
@@ -999,25 +1259,46 @@ class JavdbLoginDialog(QDialog):
             self._show_feedback(_EMPTY_INPUT_COPY)
             return
         client = self._client
+        use_captcha = self._supports_captcha_login()
+        login_with_captcha = getattr(client, "login_with_captcha", None) if use_captcha else None
         login = getattr(client, "login", None)
-        if not callable(login):
+        if not (callable(login_with_captcha) if use_captcha else callable(login)):
             self._show_feedback(_NO_CLIENT_COPY)
             return
-        device_uuid = self._device_uuid or uuid.uuid4().hex
-        set_uuid = getattr(client, "set_device_uuid", None)
-        if callable(set_uuid):
-            try:
-                set_uuid(device_uuid)
-            except Exception:
-                pass
+        captcha_key = ""
+        captcha_code = ""
+        if use_captcha:
+            if self._captcha_loading or self._captcha_worker is not None:
+                self._show_feedback("正在获取图形验证码，请稍候")
+                return
+            if not self._captcha_key:
+                self.refresh_captcha(keep_feedback=True)
+                self._show_feedback("正在获取图形验证码，请稍候输入")
+                return
+            captcha_code = _clean_single_line(self.captcha_edit.text())
+            if not captcha_code:
+                self._show_feedback(_EMPTY_CAPTCHA_COPY)
+                self.captcha_edit.setFocus()
+                return
+            captcha_key = self._captcha_key
+        device_uuid = self._ensure_client_device_uuid()
         self._pending_mode = "password"
         self._pending_username = username
         self._pending_device_uuid = device_uuid
         self._set_busy(True)
 
-        def _work(_stop) -> dict[str, Any]:
+        def _work(stop) -> dict[str, Any]:
             try:
-                token, _user_info = client.login(username, password)
+                if use_captcha and callable(login_with_captcha):
+                    token, _user_info = login_with_captcha(
+                        username,
+                        password,
+                        captcha_key,
+                        captcha_code,
+                        cancel_check=stop,
+                    )
+                else:
+                    token, _user_info = client.login(username, password)
             except JavdbApiError as exc:
                 state = getattr(exc, "state", None)
                 return {
@@ -1152,12 +1433,21 @@ class JavdbLoginDialog(QDialog):
             self._set_busy(False)
         pending_mode = self._pending_mode or "password"
         if error is not None:  # FnWorker stringifies internal errors
+            if pending_mode == "password" and self._supports_captcha_login():
+                self._captcha_key = ""
+                self.captcha_edit.clear()
+                self.refresh_captcha(keep_feedback=True)
             self._show_error(str(error), JavdbPageState.NETWORK_ERROR.value, mode=pending_mode)
             return
         payload = result if isinstance(result, dict) else None
         if not payload or not payload.get("ok"):
             data = payload or {}
             err_mode = str(data.get("mode") or pending_mode)
+            if err_mode == "password" and self._supports_captcha_login():
+                self._captcha_key = ""
+                self.captcha_edit.clear()
+                self.refresh_captcha(keep_feedback=True)
+                self.captcha_edit.setFocus()
             self._show_error(
                 str(data.get("message", "")),
                 str(data.get("state", "")),
@@ -1200,8 +1490,11 @@ class JavdbLoginDialog(QDialog):
     def _clear_secrets(self) -> None:
         self.password_edit.clear()
         self.username_edit.clear()
+        self.captcha_edit.clear()
+        self._captcha_key = ""
         self.token_edit.clear()
         self.cookie_input.clear()
+        self._dispose_captcha_media()
 
     # ------------------------------------------------------------------ teardown
 
@@ -1213,6 +1506,13 @@ class JavdbLoginDialog(QDialog):
             disconnect_all(worker.done)
             worker.cancel()
             release(worker)
+        cworker, self._captcha_worker = self._captcha_worker, None
+        self._captcha_loading = False
+        if cworker is not None:
+            disconnect_all(cworker.done)
+            cworker.cancel()
+            release(cworker)
+        self._dispose_captcha_media()
         if self._busy:  # return the dialog to idle controls even on the cancel path
             self._set_busy(False)
         self._stop_spinner()

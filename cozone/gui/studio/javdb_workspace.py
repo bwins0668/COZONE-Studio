@@ -69,6 +69,7 @@ _HOME_URL = HOME_URL
 _SITE_HOSTS = set(SITE_HOSTS)
 _READY = "官方站点"
 _CALM_LOGIN_PROMPT = "点击登录（支持内置网页 / Cookie）"
+_CAPTCHA_LOGIN_PROMPT = "点击「登录」输入图形验证码即可登录账号"
 _WEB_SESSION_LABEL = "网页会话"
 _VIDEO_PATH_RE = re.compile(r"^/v/([A-Za-z0-9]+)$")
 _VIDEO_ID_IN_URL_RE = re.compile(r"/v/([A-Za-z0-9]{1,64})(?=[/?#]|$)")
@@ -1215,6 +1216,17 @@ class _JavdbWorkspaceController(QObject):
             return
         if device_uuid:
             client.set_device_uuid(device_uuid)
+        if isinstance(client, _REAL_JAVDB_API_CLIENT_CLS) and callable(
+            getattr(client, "fetch_login_captcha", None)
+        ):
+            safe_user = redact_portal_text(username).strip()
+            self._login_note = (
+                f"已记住账号 {safe_user}，点击「登录」输入图形验证码即可"
+                if safe_user
+                else _CAPTCHA_LOGIN_PROMPT
+            )
+            self.auth_panel.set_status_text(self._login_note)
+            return
         self.auth_panel.set_busy(True, "正在自动登录…")
 
         secret_cell: list[str] = [password]

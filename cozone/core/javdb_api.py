@@ -17,7 +17,8 @@ Security posture (matches ``javdb_transport`` red lines):
 """
 from __future__ import annotations
 
-from dataclasses import replace
+import base64
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import logging
 import hashlib
@@ -26,6 +27,7 @@ import re
 import threading
 import time
 import urllib.parse
+import uuid
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import requests
@@ -49,6 +51,7 @@ __all__ = [
     "API_HOSTS",
     "JavdbApiClient",
     "JavdbApiError",
+    "JavdbLoginCaptcha",
     "jd_signature",
     "movie_record_to_item",
     "records_to_catalog_result",
@@ -123,6 +126,26 @@ _RE_INLINE_KV_SECRET: re.Pattern[str] = re.compile(
 _DEFAULT_PLAY_SOURCE_IDS: tuple[str, ...] = ("1", "2", "4", "3", "5", "0")
 
 _PLAYABLE_URL_EXTS: tuple[str, ...] = (".m3u8", ".mp4", ".flv", ".ts", ".webm", ".mkv")
+
+
+_MAX_CAPTCHA_IMAGE_BYTES = 2 * 1024 * 1024
+_CAPTCHA_IMAGE_MAGICS: tuple[bytes, ...] = (
+    b"GIF87a",
+    b"GIF89a",
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"RIFF",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class JavdbLoginCaptcha:
+    """Server-issued manual verification image challenge for account/password login."""
+
+    captcha_type: str
+    captcha_key: str
+    image_bytes: bytes
+    expires_in: int = 300
 
 
 def jd_signature() -> str:
@@ -218,6 +241,30 @@ def _map_envelope_error(
         state = JavdbPageState.SESSION_EXPIRED if had_token else JavdbPageState.UNAUTHENTICATED
         text = "账号未登录或登录已过期，请登录账号" if not msg else msg
         return JavdbApiError(text, state=state, action=act, status_code=status_code)
+    if act in ("InvalidCaptcha", "CaptchaExpired", "CaptchaRequired"):
+        text = msg or "验证码错误或已过期，请重新输入"
+        return JavdbApiError(
+            text,
+            state=JavdbPageState.UNAUTHENTICATED,
+            action=act,
+            status_code=status_code,
+        )
+    if act in (
+        "InvalidCredentials",
+        "AuthenticationFailed",
+        "AccountOrPasswordIncorrect",
+        "InvalidPassword",
+        "UserNotFound",
+    ) or any(
+        hint in msg
+        for hint in ("密码错误", "密碼錯誤", "账号或密码", "帳號或密碼", "用戶不存在", "用户不存在")
+    ):
+        return JavdbApiError(
+            msg or "账号或密码不正确",
+            state=JavdbPageState.UNAUTHENTICATED,
+            action=act,
+            status_code=status_code,
+        )
     if act == "PermissionDeniedToPayment":
         text = "此内容需要 VIP 权限才能播放" if not msg else msg
         return JavdbApiError(text, state=JavdbPageState.PERMISSION_DENIED, action=act, status_code=status_code)
@@ -393,6 +440,12 @@ class JavdbApiClient:
         proxy = _strip_text(proxy)
         return proxy or None
 
+    def _ensure_device_uuid(self) -> str:
+        with self._lock:
+            if not self._device_uuid:
+                self._device_uuid = uuid.uuid4().hex
+            return self._device_uuid
+
     def _request(
         self,
         method: str,
@@ -400,6 +453,8 @@ class JavdbApiClient:
         *,
         params: Mapping[str, Any] | None = None,
         json_body: Mapping[str, Any] | None = None,
+        form_body: Mapping[str, Any] | None = None,
+        multipart_body: Mapping[str, Any] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Perform one signed API call and return the ``data`` payload.
@@ -440,6 +495,17 @@ class JavdbApiClient:
             raise JavdbApiError("已取消", state=JavdbPageState.NETWORK_ERROR)
 
         proxies = {"http": proxy, "https": proxy} if proxy else None
+        extra_req_kwargs: dict[str, Any] = {}
+        if form_body is not None:
+            extra_req_kwargs["data"] = {
+                str(k): str(v) for k, v in form_body.items() if v is not None
+            }
+        elif multipart_body is not None:
+            extra_req_kwargs["files"] = {
+                str(k): (None, str(v))
+                for k, v in multipart_body.items()
+                if v is not None
+            }
         try:
             resp = session.request(
                 method.upper(),
@@ -451,6 +517,7 @@ class JavdbApiClient:
                 allow_redirects=False,
                 verify=True,
                 proxies=proxies,
+                **extra_req_kwargs,
             )
         except (requests.RequestException, OSError) as exc:
             if cancel_check is not None and cancel_check():
@@ -488,6 +555,11 @@ class JavdbApiClient:
                 "JWTVerificationError",
                 "PermissionDeniedToPayment",
                 "UpgradeRequired",
+                "InvalidCaptcha",
+                "CaptchaExpired",
+                "CaptchaRequired",
+                "InvalidCredentials",
+                "AuthenticationFailed",
             ):
                 raise _map_envelope_error(
                     envelope.get("action", ""),
@@ -674,6 +746,108 @@ class JavdbApiClient:
         token = _strip_text(data.get("token") or data.get("access_token") or "")
         if not token:
             # token may live one level down (e.g. {"user": {...}, "token": ...})
+            nested = data.get("user") if isinstance(data.get("user"), Mapping) else {}
+            token = _strip_text((nested or {}).get("token") or "")
+        if not token:
+            raise JavdbApiError(
+                "登录成功但未返回令牌（协议异常）",
+                state=JavdbPageState.UNAUTHENTICATED,
+            )
+        self.set_token(token)
+        return token, data
+
+    def fetch_login_captcha(
+        self,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> JavdbLoginCaptcha:
+        """Request a server-issued verification image for manual human entry in the login UI."""
+        device_uuid = self._ensure_device_uuid()
+        form = dict(_LOGIN_DEVICE_FIELDS)
+        form["device_uuid"] = device_uuid
+        data = self._request(
+            "POST",
+            "/api/v1/auth/captcha",
+            form_body=form,
+            cancel_check=cancel_check,
+        )
+        ctype = _strip_text(data.get("captcha_type")).lower()
+        ckey = _strip_text(data.get("captcha_key"))
+        raw_b64 = _strip_text(data.get("image"))
+        if ctype != "image" or not ckey or not raw_b64:
+            raise JavdbApiError(
+                "图形验证码获取失败，请点击刷新重试",
+                state=JavdbPageState.NETWORK_ERROR,
+            )
+        if "," in raw_b64 and raw_b64.lower().startswith("data:image/"):
+            raw_b64 = raw_b64.split(",", 1)[1].strip()
+        try:
+            image_bytes = base64.b64decode(raw_b64, validate=False)
+        except (ValueError, TypeError):
+            raise JavdbApiError(
+                "图形验证码图片解析失败，请点击刷新重试",
+                state=JavdbPageState.NETWORK_ERROR,
+            ) from None
+        if (
+            not image_bytes
+            or len(image_bytes) > _MAX_CAPTCHA_IMAGE_BYTES
+            or not any(image_bytes.startswith(magic) for magic in _CAPTCHA_IMAGE_MAGICS)
+        ):
+            raise JavdbApiError(
+                "图形验证码图片无效，请点击刷新重试",
+                state=JavdbPageState.NETWORK_ERROR,
+            )
+        expires = _clean_int(data.get("expires_in"), 300)
+        return JavdbLoginCaptcha(
+            captcha_type=ctype,
+            captcha_key=ckey,
+            image_bytes=image_bytes,
+            expires_in=max(15, min(expires, 3600)),
+        )
+
+    def login_with_captcha(
+        self,
+        username: str,
+        password: str,
+        captcha_key: str,
+        captcha_code: str,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Submit account, password, and user-typed verification code to ``POST /api/v1/sessions``."""
+        user = _strip_text(username)
+        secret = password if isinstance(password, str) else ""
+        if not user or not secret:
+            raise JavdbApiError(
+                "请输入账号与密码", state=JavdbPageState.UNAUTHENTICATED
+            )
+        clean_key = _strip_text(captcha_key)
+        clean_code = _strip_text(captcha_code)
+        if not clean_key or not clean_code:
+            raise JavdbApiError(
+                "请输入图形验证码",
+                state=JavdbPageState.UNAUTHENTICATED,
+                action="CaptchaRequired",
+            )
+        device_uuid = self._ensure_device_uuid()
+        fields: dict[str, str] = dict(_LOGIN_DEVICE_FIELDS)
+        fields.update(
+            {
+                "device_uuid": device_uuid,
+                "username": user,
+                "password": secret,
+                "captcha_key": clean_key,
+                "captcha": clean_code,
+            }
+        )
+        data = self._request(
+            "POST",
+            "/api/v1/sessions",
+            multipart_body=fields,
+            cancel_check=cancel_check,
+        )
+        token = _strip_text(data.get("token") or data.get("access_token") or "")
+        if not token:
             nested = data.get("user") if isinstance(data.get("user"), Mapping) else {}
             token = _strip_text((nested or {}).get("token") or "")
         if not token:

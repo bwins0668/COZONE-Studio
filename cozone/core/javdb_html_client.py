@@ -1961,6 +1961,36 @@ class JavdbHybridClient:
             raise JavdbApiError("官方接口未就绪", state=JavdbPageState.NETWORK_ERROR)
         return client.login(username, password)
 
+    def fetch_login_captcha(
+        self,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ):
+        client = self._active_api_client()
+        if client is None or not hasattr(client, "fetch_login_captcha"):
+            raise JavdbApiError("官方接口未就绪", state=JavdbPageState.NETWORK_ERROR)
+        return client.fetch_login_captcha(cancel_check=cancel_check)
+
+    def login_with_captcha(
+        self,
+        username: str,
+        password: str,
+        captcha_key: str,
+        captcha_code: str,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        client = self._active_api_client()
+        if client is None or not hasattr(client, "login_with_captcha"):
+            raise JavdbApiError("官方接口未就绪", state=JavdbPageState.NETWORK_ERROR)
+        return client.login_with_captcha(
+            username,
+            password,
+            captcha_key,
+            captcha_code,
+            cancel_check=cancel_check,
+        )
+
     def login_with_token(
         self,
         token: str,
